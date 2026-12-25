@@ -152,7 +152,7 @@ class TestPluginRegistration(unittest.TestCase):
             owner = Ctx()
             register_tools(owner)
             self.assertEqual(sorted(owner.tools), sorted(spec.name for spec in TOOL_SPECS))
-            self.assertEqual(len(owner.tools), 21)
+            self.assertEqual(len(owner.tools), 22)
             for label, ctx, env in (("profile", Ctx("factonio"), {}), ("kanban run", Ctx(), {"HERMES_KANBAN_TASK": "t_w"})):
                 with self.subTest(label), mock.patch.dict(os.environ, env):
                     register_tools(ctx)
@@ -278,8 +278,8 @@ class TestManifestGlossaryLabels(unittest.TestCase):
         self.assertEqual(manifest["provides_hooks"], [
             "on_kanban_dispatch_tick", "kanban_task_blocked", "kanban_task_completed", "on_kanban_worker_exited",
             "pre_tool_call", "post_approval_response", "pre_llm_call", "post_compaction", "post_api_request"])
-        self.assertEqual(len(manifest["provides_tools"]), 21)
-        self.assertEqual(len(set(manifest["provides_tools"])), 21)
+        self.assertEqual(len(manifest["provides_tools"]), 22)
+        self.assertEqual(len(set(manifest["provides_tools"])), 22)
         for tool in ("factonio_start", "factonio_spawn_build", "factonio_spawn_verify", "factonio_land_change",
                      "factonio_publish_change", "factonio_evaluate_panel", "factonio_triage_issues"):
             self.assertIn(tool, manifest["provides_tools"])
@@ -363,7 +363,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                     "Storybook", "Michaela", "OverlayScrollbars", "AI-3", "OMN-")
 
     def test_design_skill_requires_outputs_not_methods(self):
-        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         text = self._read("skills/design/SKILL.md")
         outcome = text.split("## Outcome\n", 1)[1].split("\n## ", 1)[0]
@@ -396,7 +396,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             for ritual in self._DESIGN_RITUALS:
                 self.assertNotIn(ritual, body, f"{doc} still mandates {ritual!r}")
         self.assertLess(text.index("## Outcome"), text.index("## Procedure"))
-        self.assertLessEqual(measure_skill_bloat(PLUGIN_ROOT / "skills" / "design" / "SKILL.md")["estimated_tokens"], 3000)
+        self.assertLessEqual(measure_skill_bloat(PLUGIN_ROOT / "skills" / "design" / "SKILL.md")["estimated_tokens"], DEFAULT_SOFT_TOKENS)
 
         prose = self._FENCED_BLOCK.sub("", text)
         self.assertIn("[references/design-reference.md](references/design-reference.md)", prose)
@@ -661,7 +661,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
     def test_verify_formal_skill_contract_and_budget(self):
         from factonio import SKILL_NAMES
-        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         self.assertIn("verify-formal", SKILL_NAMES)
         text = self._read("skills/verify-formal/SKILL.md")
@@ -681,7 +681,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         ), "quint trace reference")
         self.assertNotIn("holdout", ref)
         res = measure_skill_bloat(PLUGIN_ROOT / "skills" / "verify-formal" / "SKILL.md")
-        self.assertLess(res["estimated_tokens"], 3000)
+        self.assertLess(res["estimated_tokens"], DEFAULT_SOFT_TOKENS)
 
     def test_onboard_skill_adopt_first_workflow_contract_and_budget(self):
         import factonio
@@ -1103,7 +1103,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                          "`shortcut:", "Never-cut safety floor")
 
     def test_build_skill_folds_ponytail_rules_into_matching_steps(self):
-        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import CHARS_PER_TOKEN, DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         text = self._read("skills/build/SKILL.md")
 
@@ -1128,8 +1128,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
         res = measure_skill_bloat(PLUGIN_ROOT / "skills" / "build" / "SKILL.md")
         self.assertEqual(res["status"], "ok", res)
-        self.assertLessEqual(res["estimated_tokens"], 3000)
-        self.assertLessEqual(res["chars"], 12000)
+        self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS)
+        self.assertLessEqual(res["chars"], DEFAULT_SOFT_TOKENS * CHARS_PER_TOKEN)
 
     def test_build_skill_steps_stay_ordered_beside_ponytail_rules(self):
         text = self._read("skills/build/SKILL.md")
@@ -1202,6 +1202,11 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "the owning domain suite", "shared fixtures", "each rule tested once at its lowest layer", "pure core",
             "only a `spec.md`/`repro/` destination binds",
         ), "build 2b")
+        cost = hygiene.split("- **Test cost:**", 1)[1].split("\n", 1)[0]
+        self._assert_all_in(cost, ("a wrong behavior you can name", "temporary probes don't ship",
+                                   "only for cases a cheaper check cannot show"), "build 2b test cost")
+        self._assert_all_in(define.split("- **Verification Rung:**", 1)[1].split("\n", 1)[0], (
+            "name the wrong behavior it catches", "only where a cheaper check cannot show it"), "define 1d")
         long_form = self._read("skills/build/references/workflow-reference.md").split(
             "\n## Code and comment hygiene (long form)", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(long_form, (
@@ -1244,7 +1249,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                             "copy() bypasses init")
 
     def test_define_skill_documents_planned_units_within_budget(self):
-        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import CHARS_PER_TOKEN, DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         define = self._read("skills/define/SKILL.md")
         complete = define.split("### 4. Complete the Card", 1)[1].split("\n## ", 1)[0]
@@ -1260,11 +1265,11 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             self.assertEqual(retired.findall(prose.sub("", text)), [])
             self.assertNotIn("skill_view(", text.replace('skill_view(name="factonio:define"', ""))
         res = measure_skill_bloat(PLUGIN_ROOT / "skills" / "define" / "SKILL.md")
-        self.assertLessEqual(res["estimated_tokens"], 3000)
-        self.assertLessEqual(res["chars"], 12000)
+        self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS)
+        self.assertLessEqual(res["chars"], DEFAULT_SOFT_TOKENS * CHARS_PER_TOKEN)
 
     def test_define_and_behavior_skills_keep_completion_summaries_barrier_clean(self):
-        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import CHARS_PER_TOKEN, DEFAULT_SOFT_TOKENS, measure_skill_bloat
         from factonio.foundation.vocabulary import contains_holdout_reference
 
         retired = TestCanonicalSkillsAndGlossaryCopy.RETIRED_PROSE
@@ -1285,8 +1290,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                 for body in (text, guide):
                     self.assertEqual(retired.findall(prose.sub("", body)), [])
                 res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
-                self.assertLessEqual(res["estimated_tokens"], 3000)
-                self.assertLessEqual(res["chars"], 12000)
+                self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS)
+                self.assertLessEqual(res["chars"], DEFAULT_SOFT_TOKENS * CHARS_PER_TOKEN)
         self.assertIn("integer `holdout_count`", self._read("skills/define/references/spec-and-modes-reference.md"))
 
     def test_build_skill_ponytail_prose_follows_glossary_and_stays_out_of_other_skills(self):
@@ -1388,7 +1393,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
     def test_all_bundled_skills_within_soft_budget_and_references_resolve(self):
         from factonio import SKILL_NAMES
-        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import CHARS_PER_TOKEN, DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         disclosed = {"define", "design", "build", "orchestrator", "verify-behavior", "verify-code", "onboard"}
         self.assertLessEqual(disclosed, set(SKILL_NAMES))
@@ -1396,9 +1401,9 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             with self.subTest(skill=skill):
                 res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
                 self.assertEqual(res["status"], "ok", res)
-                self.assertEqual(res["soft_tokens"], 3000)  # "ok" status = within the soft ceiling
-                self.assertLessEqual(res["estimated_tokens"], 3000)
-                self.assertLessEqual(res["chars"], 12000)
+                self.assertEqual(res["soft_tokens"], DEFAULT_SOFT_TOKENS)  # "ok" status = within the soft ceiling
+                self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS)
+                self.assertLessEqual(res["chars"], DEFAULT_SOFT_TOKENS * CHARS_PER_TOKEN)
                 self.assertFalse(res.get("over_budget"))
                 prose = self._FENCED_BLOCK.sub("", self._read(f"skills/{skill}/SKILL.md"))
                 views = self._SKILL_VIEW_REF.findall(prose)
@@ -1822,11 +1827,11 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         from factonio.entrypoints.commands import COMMAND_SPECS
 
         readme = readme_and_guides()
-        self.assertEqual(len(COMMAND_SPECS), 33)
+        self.assertEqual(len(COMMAND_SPECS), 36)
         for spec in COMMAND_SPECS:
             self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
         tools = self._manifest()["provides_tools"]
-        self.assertEqual(len(tools), 21)
+        self.assertEqual(len(tools), 22)
         for tool in tools:
             self.assertIn(f"- `{tool}` —", readme, tool)
         self.assertIn(f"all {len(tools)} agent tool names (including `factonio_spawn_build`) and all {len(COMMAND_SPECS)} CLI subcommands", readme)
@@ -1859,7 +1864,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
             sys.path.pop(0)
         guide = self._read("docs/cli-and-tools.md")
         routes = re.findall(r'@router\.(get|post|patch|put|delete)\("([^"]+)"', self._read("dashboard/plugin_api.py"))
-        self.assertEqual(len(routes), 48)
+        self.assertEqual(len(routes), 52)
         for verb, path in routes:
             self.assertIn(f"`{verb.upper()} /api/plugins/factonio{path}`", guide)
         self.assertEqual(len(integrity.EXPECTED_SKILLS), 10)

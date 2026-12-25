@@ -1,16 +1,15 @@
-"""Read-only Workstream closure projection and Unit Retry budget guards (kanban.db + trail.db)."""
+"""Read-only Workstream closure projection and Unit Retry budget guards (kanban.db + trail.db); only `keep_wait` writes."""
 
 from __future__ import annotations
 
 import os
 import sqlite3
-from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
-from ..metrics import define_planned_units, load_card_parents, merged_prs_from_trail, workstream_modes_from_trail
-from ..foundation.store_kanban import current_board, open_kanban_ro, query_workstream_cards, resolve_kanban_db_path
+from ..metrics import card_scope, define_planned_units, merged_prs_from_trail, workstream_modes_from_trail
+from ..foundation.store_kanban import current_board, open_board, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
@@ -23,9 +22,12 @@ from ..verification.panel import (
     parse_workstream_mode,
 )
 from ..verification.findings_ledger import (
-    build_findings_ledger, has_build_card, open_non_code_only, render_findings_ledger, unfinished_verify_cards,
+    GROUP_OPEN_CODE, build_findings_ledger, has_build_card, ledger_groups, open_non_code_only,
+    render_findings_ledger, review_reports, unfinished_verify_cards, unit_builds,
 )
-from ..verification.retry_assessment import PROMISE_APPROVAL_DECISION, AmendmentStamps, promise_approved
+from ..verification.retry_assessment import (
+    PROMISE_APPROVAL_DECISION, AmendmentStamps, early_wait, promise_approved, repeated_blockers, stamp_repeated_blockers,
+)
 from .common import facade
 
 
@@ -159,16 +161,16 @@ def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
 
 
 def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """``tasks`` with their Kanban ``parents``, so a Verify Card keeps the round of the Build it was linked to."""
+    """`card_scope.linked_cards` on ``board`` without the specialist attempts a rerun replaced (an older attempt neither
+    reports nor votes); ``ValueError`` when either store cannot be read."""
     try:
-        conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
-        if conn is None:
-            raise sqlite3.OperationalError("the database is missing")
-        with closing(conn):
-            parents = load_card_parents(conn, [t["id"] for t in tasks], strict=True)
+        linked = card_scope.linked_cards(resolve_kanban_db_path(board), tasks)
     except sqlite3.Error as exc:
         raise ValueError(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
-    return [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
+    try:
+        return card_scope.without_replaced_attempts(linked)
+    except (sqlite3.Error, OSError):
+        raise ValueError("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
 
 
 def restricted_scenario_names(workstream: str) -> Optional[list[str]]:
@@ -190,17 +192,23 @@ def ledger_snapshot(board: Optional[str], repository: str, workstream: str, unit
     return {"board": board or current_board(), "repository": repository, "workstream": workstream, "unit": unit}
 
 
+def finding_sources(entries: list[dict[str, Any]]) -> dict[str, tuple[Any, Any]]:
+    """Each ledger entry's source run and head by id, for `rounds.prior_sources_stamp`."""
+    return {e["id"]: (e["source"].get("run_id"), e["head_sha"]) for e in entries}
+
+
 def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
                           runs: Mapping[str, Any], *, retry_number: int, max_retries: Optional[int],
-                          repository: str) -> str:
-    """The generated ``## Findings Ledger`` of a Retry Build Card, read-only; ``""`` for the Unit's first Build.
+                          repository: str) -> tuple[str, dict[str, tuple[Any, Any]]]:
+    """The generated ``## Findings Ledger`` of a Retry Build Card and the `finding_sources` of the repairs it owes, from
+    one read-only ledger; ``("", {})`` for the Unit's first Build.
 
     A Retry is any Build after an earlier Build Card of the Unit (archived or not), whatever Retry budget that Card's runs
     spent. Refuses (``ValueError``) while any Verify Card of the Unit is unfinished, so a Retry starts from complete
     rounds.
     """
     if not has_build_card(tasks, unit):
-        return ""
+        return "", {}
     unfinished = unfinished_verify_cards(tasks, unit)
     if unfinished:
         raise ValueError(
@@ -210,7 +218,8 @@ def retry_findings_ledger(workstream: str, board: Optional[str], unit: Optional[
     ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit,
                                    restricted_names=restricted_scenario_names(workstream))
     return render_findings_ledger(ledger, retry_number=retry_number, max_retries=max_retries,
-                                  snapshot=ledger_snapshot(board, repository, workstream, unit))
+                                  snapshot=ledger_snapshot(board, repository, workstream, unit)), \
+        finding_sources(ledger_groups(ledger)[GROUP_OPEN_CODE])
 
 
 def guard_non_code_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
@@ -228,6 +237,38 @@ def guard_non_code_only(workstream: str, board: Optional[str], unit: Optional[st
             "finding is open; they go to a scenario fix or a verification fix, never a Build Retry. No Build Card "
             "was created."
         )
+
+
+def confirmed_repeats(workstream: str, board: Optional[str], repository: str, unit: Optional[str],
+                      tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> list[str]:
+    """The Unit's `repeated_blockers`, read-only; ``[]`` while a Verify Card is unfinished (its own guard refuses)."""
+    if unfinished_verify_cards(tasks, unit):
+        return []
+    linked = linked_cards(board, tasks)
+    ledger = build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit)
+    return repeated_blockers(ledger, review_reports(linked, runs, unit=unit), unit_builds(tasks, unit), linked, runs,
+                             repo=repository)
+
+
+def awaited_repeats(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
+                    tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
+                    decision: Optional[Mapping[str, Any]], allowed: bool) -> list[str]:
+    """The repeated blockers this request waits on (`early_wait`), confirmed anew only for an ``allowed`` Build."""
+    if not builds:
+        return []
+    return early_wait(tasks, unit, str(builds[-1]["id"]), decision, confirmed_repeats(
+        workstream, board, str(repo["repo"]), unit, tasks, runs) if allowed else [])
+
+
+def keep_wait(board: Optional[str], card: Mapping[str, Any], repeats: list[str]) -> None:
+    """Record the ``repeats`` a Build waits on in a reused assessment Card created without them."""
+    from hermes_cli import kanban_db
+
+    body = stamp_repeated_blockers(card["body"], repeats)
+    if body != card["body"]:
+        with open_board(board) as conn:
+            if not kanban_db.edit_task(conn, str(card["id"]), body=body, board=board):
+                raise ValueError(f"assessment Card {card['id']} cannot record the repeated blockers a Build waits on")
 
 
 def promise_approval_recorded(card_id: str, workstream: str, unit: Optional[str],

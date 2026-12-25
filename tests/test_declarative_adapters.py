@@ -20,9 +20,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 CLI_COMMANDS = [
     "init", "add", "update", "remove", "list", "models", "panel", "specialists", "start", "status", "verify", "change-gate",
-    "restack-change", "publish-change", "land-change", "countersign", "retry-decision", "decision-host", "close-change", "archive",
+    "restack-change", "publish-change", "land-change", "countersign", "retry-decision", "decision-host", "plan", "merge-only-limit", "close-change", "archive",
     "done", "pause",
-    "resume", "worktrees", "cache", "trail", "metrics", "harness", "issues", "eval", "doctor", "arena",
+    "resume", "worktrees", "cache", "resources", "trail", "metrics", "harness", "issues", "eval", "doctor", "arena",
     "telemetry",
 ]
 
@@ -74,12 +74,12 @@ def _cli() -> tuple[argparse.ArgumentParser, Any]:
 
 
 class TestCommandSpecRegistry(unittest.TestCase):
-    def test_registry_lists_thirty_three_commands_with_literal_add_parser_calls(self):
+    def test_registry_lists_thirty_six_commands_with_literal_add_parser_calls(self):
         from factonio.entrypoints import commands
 
         names = [spec.name for spec in commands.COMMAND_SPECS]
         self.assertEqual(names, CLI_COMMANDS)
-        self.assertEqual(len(set(names)), 33)
+        self.assertEqual(len(set(names)), 36)
         update = next(s for s in commands.COMMAND_SPECS if s.name == "update")
         self.assertEqual(update.aliases, ("edit",))
         with self.assertRaises(FrozenInstanceError):
@@ -151,7 +151,7 @@ class TestToolSpecRegistry(unittest.TestCase):
         from factonio.entrypoints.agent_tools import register_tools
 
         expected = _provides_tools()
-        self.assertEqual(len(expected), 21)
+        self.assertEqual(len(expected), 22)
         self.assertEqual(sorted(s.name for s in agent_tools.TOOL_SPECS), sorted(expected))
         ctx = _FakeCtx()
         register_tools(ctx)
@@ -191,7 +191,10 @@ class TestToolSpecRegistry(unittest.TestCase):
         for attr, tool, args in cases:
             with self.subTest(attr=attr), isolated_hermes_home(), auto, \
                     mock.patch(f"factonio.repos.{attr}", return_value={"ok": True, "seam": attr}) as fake:
-                self.assertEqual(json.loads(tools[tool](args)), {"ok": True, "seam": attr})
+                out = json.loads(tools[tool](args))
+                self.assertEqual("merge_restriction" in out, tool == "factonio_change_gate")
+                out.pop("merge_restriction", None)
+                self.assertEqual(out, {"ok": True, "seam": attr})
                 self.assertEqual(fake.call_count, 1)
 
 

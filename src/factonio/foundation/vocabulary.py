@@ -25,11 +25,29 @@ DESIGN_PROVIDERS: tuple[str, ...] = ("hermes", "claude-design", "off")
 # Read-only aliases accepted from older saved settings; legacy `auto` resolves to `hermes` without probing.
 LEGACY_DESIGN_PROVIDERS: tuple[str, ...] = ("auto",)
 DESIGN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
+PLAN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
+PLAN_CHOICES: tuple[str, ...] = ("approve", "hold", "request-changes")
+# The owner's choice on one exact reviewed plan (`verification.plan_review`): written only by `hermes factonio plan`.
+PLAN_DECISION = "plan_decision"
+# A further merge-only Build past the cap: the question, and the owner's one answer (`hermes factonio merge-only-limit`).
+MERGE_ONLY_REQUEST = "merge_only_request"
+MERGE_ONLY_CHOICE = "merge_only_choice"
+MERGE_ONLY_DECISIONS = (MERGE_ONLY_REQUEST, MERGE_ONLY_CHOICE)
+# One accepted replacement of a specialist reviewer's attempt (`verification.rounds`), and one attempt's
+# result as its Card run ended (`repos.specialist_results`: audit only, never read by a gate).
+RERUN_SPECIALIST_DECISION = "rerun_specialist"
+SPECIALIST_RESULT_DECISION = "specialist_result"
+SPECIALIST_ATTEMPT_DECISIONS = (RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION)
+# Private key of a `repos.specialist_gate.specialist_reviews` review (never served): failing reviewer id -> the id of the
+# Card run that decided it.
+DECIDING_RUNS = "_deciding_run_ids"
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 # `gh pr merge` strategy flags; `squash` is the global default.
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 # Every method a `land_change` row may record: a local checkout also lands a pure fast-forward.
 LAND_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
+# Where a Change is delivered: the owner's integration fork, or the registered Repository.
+DELIVERY_TARGETS: tuple[str, ...] = ("integration", "upstream")
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Hermes's `none` + `VALID_REASONING_EFFORTS`; `none` is a real level (thinking off), never "unset".
@@ -471,6 +489,7 @@ _INVISIBLE = frozenset(
     [0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0, *range(0x180B, 0x1810), *range(0xFE00, 0xFE10),
      *range(0xE0100, 0xE01F0)]
 )
+INVISIBLE_CODE_POINTS = _INVISIBLE
 
 
 # Complete terminal escape sequences (7-bit ESC and 8-bit C1 forms). Deleting only the ESC byte
@@ -580,6 +599,21 @@ def contains_holdout_reference(text: Any) -> bool:
     if s.isascii() and s.isprintable():  # both barrier readings are `s` itself
         return HOLDOUT_RE.search(s) is not None
     return has_holdout_reference(s)
+
+
+_ASCII_CONTROLS_TO_SPACE = {cp: " " for cp in (*range(0x20), 0x7F)}
+
+
+def clip_line(value: Any, limit: int) -> Optional[str]:
+    """One collapsed line of raw text: whitespace folded, barrier-checked, ellipsized past ``limit`` code points."""
+    if not isinstance(value, str) or contains_holdout_reference(value):
+        return None
+    if value.isascii():  # every ASCII whitespace or control character is a C0 control, DEL or the space itself
+        folded = value if value.isprintable() else value.translate(_ASCII_CONTROLS_TO_SPACE)
+    else:
+        folded = "".join(" " if ch.isspace() or unicodedata.category(ch)[0] == "C" else ch for ch in value)
+    s = (re.sub(" +", " ", folded) if "  " in folded else folded).strip()
+    return f"{s[:limit - 1].rstrip()}…" if len(s) > limit else s or None
 
 
 def canonical_or_legacy(mapping: Mapping[Any, Any], key: str, legacy_key: str, default: Any = None) -> Any:
@@ -715,14 +749,19 @@ HOST_PATH_RE = re.compile(
 # Narrower than `HOST_PATH_RE` for free-text evidence: ``...`` ellipses, ``a..b`` ranges and ``GET /cards`` survive.
 _HOST_PATH_START_RE = re.compile(r"(?:/|~/|~\\|[A-Za-z]:[\\/])")
 _HOST_PATH_MARKER_RE = re.compile(r"\.hermes|hermes_home|hermes-home|plugin-data", re.IGNORECASE)
+# The path of a URI without an authority (``sqlite:///home/...``) counts; ``https://b.example/home/x`` does not.
 _HOST_PATH_TOKEN_RE = re.compile(
-    r"(?:^|[\s\"'=(\[:,`])(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/|[A-Za-z]:\\)"
+    r"(?:^|[\s\"'=(\[:,`]|:/{2,})(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/|[A-Za-z]:\\)"
 )
+# A ``file:`` URI that names something, with or without a host; the bare scheme in prose does not count.
+_FILE_URI_RE = re.compile(r"(?<![A-Za-z0-9])file:[\\/]+[\w.~%$@+\[-]", re.IGNORECASE)
 
 
-# `_HOST_PATH_START_RE` (anchored), `_HOST_PATH_MARKER_RE` (case-insensitive) or `_HOST_PATH_TOKEN_RE`, in one scan.
+# `_HOST_PATH_START_RE` (anchored), `_HOST_PATH_MARKER_RE` and `_FILE_URI_RE` (case-insensitive) or
+# `_HOST_PATH_TOKEN_RE`, in one scan.
 _HOST_PATH_ANY_RE = re.compile(
-    rf"\A(?:{_HOST_PATH_START_RE.pattern})|(?i:{_HOST_PATH_MARKER_RE.pattern})|(?:{_HOST_PATH_TOKEN_RE.pattern})"
+    rf"\A(?:{_HOST_PATH_START_RE.pattern})|(?i:{_HOST_PATH_MARKER_RE.pattern}|{_FILE_URI_RE.pattern})"
+    rf"|(?:{_HOST_PATH_TOKEN_RE.pattern})"
 )
 
 

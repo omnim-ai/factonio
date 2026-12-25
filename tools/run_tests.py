@@ -27,6 +27,7 @@ explicit dotted modules, classes and methods always run as requested.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -151,6 +152,36 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
     json.dump(result, fh)
 """
 
+# ``--timings`` worker: `python -m unittest <target>` whose own runner (never one the tests start) also
+# writes the case IDs it ran and skipped to this script's ``.json`` sibling, best effort. It lives outside the
+# checkout, so coverage never measures it. A case with only some subtests skipped is in both lists.
+_RECORD_SCRIPT = """
+import contextlib, json, os, sys, unittest
+started, whole, skipped = set(), set(), set()
+class Recorder(unittest.TextTestResult):
+    def startTest(self, test):
+        started.add(unittest.TestCase.id(test))  # a test may define its own ``id`` or ``test_case``
+        super().startTest(test)
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        case = test.test_case if isinstance(test, unittest.case._SubTest) else test
+        if isinstance(case, unittest.TestCase):  # not a class or module level skip
+            skipped.add(unittest.TestCase.id(case))
+            whole.update([unittest.TestCase.id(case)] if case is test else [])
+    def stopTestRun(self):
+        super().stopTestRun()
+        with contextlib.suppress(OSError), open(__file__[:-2] + "json", "w", encoding="utf-8") as fh:
+            json.dump({"ran": sorted(started - whole), "skipped": sorted(skipped)}, fh)
+class Runner(unittest.TextTestRunner):
+    resultclass = Recorder
+if __name__ == "__main__":  # a multiprocessing spawn child re-imports this script
+    if not sys.flags.safe_path:  # then sys.path[0] is this script's directory
+        del sys.path[0]
+    sys.path.insert(0, os.getcwd())
+    sys.argv[0] = "python -m unittest"
+    unittest.main(module=None, testRunner=Runner)
+"""
+
 
 @dataclass(frozen=True)
 class ModuleResult:
@@ -159,6 +190,7 @@ class ModuleResult:
     tests_ran: int
     duration_s: float
     output: str
+    cases: str = ""  # with --timings, the JSON _RECORD_SCRIPT wrote; empty when there is none
 
 
 def default_workers() -> int:
@@ -410,13 +442,14 @@ def _build_env(root: Path) -> dict[str, str]:
     return env
 
 
-def _worker_cmd(python_exe: str, module: str, coverage_dir: Optional[Path]) -> list[str]:
+def _worker_cmd(python_exe: str, module: str, coverage_dir: Optional[Path], recorder: Optional[Path] = None) -> list[str]:
+    program = ["-m", "unittest"] if recorder is None else [str(recorder)]
     if coverage_dir is None:
-        return [python_exe, "-m", "unittest", module]
+        return [python_exe, *program, module]
     data_file = coverage_data_file(coverage_dir, module)
     return [
         python_exe, "-m", "coverage", "run", "--parallel-mode",
-        f"--data-file={data_file}", "--source=.", "-m", "unittest", module,
+        f"--data-file={data_file}", "--source=.", *program, module,
     ]
 
 
@@ -426,11 +459,17 @@ def run_module(
     module: str,
     env: dict[str, str],
     coverage_dir: Optional[Path] = None,
+    recorder: Optional[Path] = None,
 ) -> ModuleResult:
     """Execute one unittest module in an isolated subprocess."""
+    if recorder is not None:
+        try:
+            recorder.write_text(_RECORD_SCRIPT, encoding="utf-8")
+        except OSError:
+            recorder = None  # recording is advisory: run the plain worker instead
     started = time.monotonic()
     proc = subprocess.run(
-        _worker_cmd(python_exe, module, coverage_dir),
+        _worker_cmd(python_exe, module, coverage_dir, recorder),
         cwd=str(root),
         env=env,
         stdin=subprocess.DEVNULL,
@@ -442,12 +481,16 @@ def run_module(
     )
     elapsed = round(time.monotonic() - started, 3)
     output = proc.stdout or ""
+    cases = ""
+    with contextlib.suppress(OSError, ValueError):
+        cases = recorder.with_suffix(".json").read_text(encoding="utf-8") if recorder is not None else ""
     return ModuleResult(
         module=module,
         returncode=effective_returncode(proc.returncode, output),
         tests_ran=parse_ran_count(output),
         duration_s=elapsed,
         output=output,
+        cases=cases,
     )
 
 
@@ -508,6 +551,7 @@ def _run_one(
     failfast: bool,
     stop_event: threading.Event,
     tmp_root: Optional[Path] = None,
+    record: bool = False,
 ) -> Optional[ModuleResult]:
     if failfast and stop_event.is_set():
         return None
@@ -515,7 +559,8 @@ def _run_one(
         # A private TMPDIR per target: tests asserting "no leaked <prefix>-* dirs in gettempdir()" must
         # not observe the temp dirs of targets running concurrently in other workers.
         env = {**env, "TMPDIR": tempfile.mkdtemp(prefix="t-", dir=tmp_root)}
-    res = run_module(python_exe, root, module, env, coverage_dir)
+    recorder = Path(env["TMPDIR"]).with_suffix(".py") if record else None
+    res = run_module(python_exe, root, module, env, coverage_dir, recorder)
     if res.returncode != 0:
         stop_event.set()
     return res
@@ -532,12 +577,13 @@ def _run_pool(
     failfast: bool,
     verbose: bool,
     tmp_root: Optional[Path] = None,
+    record: bool = False,
 ) -> list[ModuleResult]:
     stop_event = threading.Event()
     results: list[ModuleResult] = []
     with ThreadPoolExecutor(max_workers=min(workers, len(modules))) as pool:
         futures = [
-            pool.submit(_run_one, python_exe, root, mod, env, coverage_dir, failfast, stop_event, tmp_root)
+            pool.submit(_run_one, python_exe, root, mod, env, coverage_dir, failfast, stop_event, tmp_root, record)
             for mod in modules
         ]
         for fut in as_completed(futures):
@@ -576,6 +622,7 @@ def run_suite(
     coverage_shard: Optional[Path] = None,
     failfast: bool = False,
     verbose: bool = False,
+    record: bool = False,
 ) -> tuple[int, list[ModuleResult], float]:
     """Run ``modules`` in parallel and return ``(exit_code, results, wall_seconds)``."""
     if not modules:
@@ -590,6 +637,7 @@ def run_suite(
         results = _run_pool(
             python_exe, root, modules, env,
             workers=workers, coverage_dir=coverage_dir, failfast=failfast, verbose=verbose, tmp_root=Path(tmp_root),
+            record=record,
         )
         cov_ok = _export_coverage_if_needed(
             python_exe, root, coverage_dir, env, results, coverage_shard=coverage_shard,
@@ -611,6 +659,21 @@ def _print_summary(results: list[ModuleResult], wall_s: float, exit_code: int) -
     print("OK" if exit_code == 0 else f"FAILED ({len(failed)} module(s) failed)")
 
 
+def _write_timings(path: Path, targets: list[str], results: list[ModuleResult], omitted: list[str]) -> None:
+    """Advisory, so never fatal. A target without a case record (crash, ``--failfast``) leaves no file at all."""
+    try:
+        path.unlink(missing_ok=True)
+        cases = [json.loads(r.cases) for r in results]
+        if len(cases) != len(targets):
+            raise ValueError("not every target ran")
+        path.write_text(json.dumps({
+            "seconds": {r.module: r.duration_s for r in results}, "omitted": sorted(omitted),
+            **{key: sorted({case for c in cases for case in c[key]}) for key in ("ran", "skipped")},
+        }), encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        print(f"Timings not written: {exc}", file=sys.stderr)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run Factonio unittest modules in parallel.")
     parser.add_argument("modules", nargs="*", help="Dotted unittest targets (default: everyday discovery).")
@@ -624,6 +687,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--coverage-shard", type=Path, default=None, help="Write combined shard .coverage here (skip JSON).")
     parser.add_argument("--combine-coverage-dir", type=Path, default=None, help="Combine shard files in DIR to JSON and exit.")
     parser.add_argument("--coverage-json", type=Path, default=None, help="Output JSON path for --combine-coverage-dir.")
+    parser.add_argument("--timings", type=Path, metavar="FILE", help="Write target seconds and case IDs as JSON.")
     parser.add_argument("--failfast", action="store_true", help="Stop starting new modules after the first failure.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print each module as it finishes.")
     return parser
@@ -671,16 +735,18 @@ def _unaffected(paths: list[str]) -> frozenset[str]:
     return skip if paths else frozenset()
 
 
-def _affected_targets(root: Path, targets: list[str], base: str) -> list[str]:
+def _affected_targets(root: Path, targets: list[str], base: str, omitted: Optional[list[str]] = None) -> list[str]:
     skip = _unaffected(_changed_paths(root, base))
     if not skip:
         return targets
     split = frozenset(".".join(t.split(".")[:2]) for t in skip)
     expanded, _ = expand_targets(root, targets, split=split)
+    if omitted is not None:
+        omitted.extend(t for t in expanded if t in skip)
     return [t for t in expanded if t not in skip]
 
 
-def _resolve_target_modules(args: argparse.Namespace) -> list[str]:
+def _resolve_target_modules(args: argparse.Namespace, omitted: Optional[list[str]] = None) -> list[str]:
     shard = parse_shard(args.shard) if args.shard is not None else None
     modules = discover_modules(args.root, args.modules or None)
     targets, counts = expand_targets(args.root, modules, strict=shard is not None)
@@ -692,7 +758,7 @@ def _resolve_target_modules(args: argparse.Namespace) -> list[str]:
     selected = shard_modules(ordered, *shard, seconds) if shard is not None else ordered
     # Filter *after* sharding so a missing base or failed optional split never moves tests between shards.
     if everyday and args.affected_base:
-        return _affected_targets(args.root, selected, args.affected_base)
+        return _affected_targets(args.root, selected, args.affected_base, omitted)
     return selected
 
 
@@ -709,8 +775,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.workers < 1:
         print("--workers must be >= 1", file=sys.stderr)
         return 2
+    omitted: list[str] = []
     try:
-        modules = _resolve_target_modules(args)
+        modules = _resolve_target_modules(args, omitted)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -727,7 +794,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         coverage_shard=args.coverage_shard,
         failfast=args.failfast,
         verbose=args.verbose,
+        record=args.timings is not None,
     )
+    if args.timings is not None:
+        _write_timings(args.timings, modules, results, omitted)
     _print_summary(results, wall, code)
     return code
 

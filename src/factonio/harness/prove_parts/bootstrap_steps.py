@@ -136,8 +136,8 @@ def prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[di
 
 def prior_setup_fields(harness_json: Path, existing: list[str]) -> dict[str, Any]:
     """The committed harness's opt-in setup (a v2 ``setup_command`` carried forward as v3 ``setup_steps``),
-    ``setup_timeout``, other schema-v3 fields and the schema-v4 ``toolkit`` / ``gap_waivers`` (kept verbatim on
-    ``--force``); an invalid value fails closed instead of being silently dropped."""
+    ``setup_timeout``, other schema-v3 fields and the schema-v4 ``toolkit`` / ``gap_waivers`` /
+    ``hook_batches`` / ``publish_preview`` (kept verbatim on ``--force``); an invalid value fails closed instead of being silently dropped."""
     if not existing or not harness_json.is_file():
         return {}
     prior = load_json(harness_json)

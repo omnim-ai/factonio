@@ -20,7 +20,7 @@ import math
 import re
 import sqlite3
 from datetime import date
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Collection, Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional, TypeVar
 
 from ..foundation.store_kanban import (
@@ -37,7 +37,9 @@ from ..metrics.observation import RunSummary, finite_number, summary_matches
 from ..metrics.observation_store import read_run_calls, read_run_summaries
 from ..metrics.kpi import metric_runs, metric_tasks, percentile, phase_active_seconds, unit_executions, verdict_key
 from .. import trail
+from ..trail import merge_only_card_ids
 from ..trail.decisions import workstream_repos_on_conn
+from ..verification.merge_only import repair_cards
 from ..verification.panel import card_targets, card_verdict, classify_phase, parse_unit_slug
 from . import memo, performance
 from .repos import read_registry
@@ -128,8 +130,10 @@ def _card_fact(task: dict[str, Any], runs: list[dict[str, Any]]) -> list[Fact]:
     return out
 
 
-def card_facts(tasks: Iterable[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[Fact]:
-    """Every fact of ``tasks`` (chronological Factonio cards, archived included) and their ``runs_by_task``."""
+def card_facts(tasks: Iterable[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
+               merge_only: Collection[str] = ()) -> list[Fact]:
+    """Every fact of ``tasks`` (chronological Factonio cards, archived included) and their ``runs_by_task``; the
+    Decision Trail's ``merge_only`` Builds are no Unit execution."""
     facts: list[Fact] = []
     first: dict[Optional[str], int] = {}
     started: dict[str, int] = {}
@@ -143,7 +147,7 @@ def card_facts(tasks: Iterable[dict[str, Any]], runs_by_task: Mapping[str, list[
         if classify_phase(task) == "build":
             builds.append(task)
         facts += _card_fact(task, runs_by_task.get(task["id"], []))
-    facts += _unit_facts(builds, runs_by_task)
+    facts += _unit_facts(repair_cards(builds, merge_only), runs_by_task)
     facts += [Fact("started", ms, ws, 1.0) for ws, ms in started.items()]
     facts += [Fact("first", ms, ws, 0.0) for ws, ms in first.items()]
     return facts
@@ -451,7 +455,7 @@ def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[Performance
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     workstream_repos = {ws: resolve_workstream_repo(ws, cards, newest.get(ws), repos) for ws, cards in by_ws.items()}
-    quality = (card_facts(tasks, quality_runs), workstream_repos, repos)
+    quality = (card_facts(tasks, quality_runs, merge_only_card_ids()), workstream_repos, repos)
     if not with_performance:
         return quality, None
     cards = [c for group in worker_ws.values() for c in group]

@@ -2,6 +2,8 @@
 `?scene=dependencies*` scene at 1024 and 1440 px in light and dark has zero horizontal overflow, readable new text
 (contrast at least 4.5:1, nothing clipped) and new controls at least 24 by 24 px. Real key presses: Tab reaches a
 Depends-on chip with visible focus, and Enter or Space focuses its plan row in view without navigating or fetching.
+A stacked reason's link is a separate Tab stop beside its row's own button, which still covers the rest of the row.
+Refreshes that change a focused row's reason under real React keep that very button focused and the whole row clickable.
 The legacy scene renders today's list without a table or reason line."""
 
 from __future__ import annotations
@@ -13,7 +15,8 @@ from typing import Any
 
 from tests.test_desktop_rail_chromium import _probe
 
-SCENES = ("dependencies", "dependencies-no-plan", "dependencies-stress", "dependencies-legacy")
+SCENES = ("dependencies", "dependencies-no-plan", "dependencies-stress", "dependencies-legacy", "dependencies-stacked",
+          "dependencies-stacked-no-plan")
 WIDTHS = (1024, 1440)
 WS = "omnim-ai-factonio-insights-performance-plots"
 
@@ -27,14 +30,17 @@ MEASURE_JS = r"""(() => {
   const ratio = el => { const bg = backdrop(el), fg = over(parse(getComputedStyle(el).color), bg); const [a, b] = [lum(fg), lum(bg)].sort((x, y) => y - x); return (a + 0.05) / (b + 0.05); };
   const work = [...document.querySelectorAll('.fc2-work-list, .fc2-work-detail')];
   const all = sel => work.flatMap(r => [...r.querySelectorAll(sel)]);
-  const text = all('.fc2-unit-reason, .fc2-unit-ref, .fc2-deps th, .fc2-dep-num, .fc2-dep-open, .fc2-dep-plain, .fc2-dep-state, .fc2-dep-none, .fc2-dep-chip, .fc2-dep-outside');
-  const controls = all('.fc2-dep-chip, .fc2-dep-open, .fc2-deps [data-action="open-change"]');
+  const text = all('.fc2-unit-reason, .fc2-unit-ref, .fc2-parent-ref, .fc2-deps th, .fc2-dep-num, .fc2-dep-open, .fc2-dep-plain, .fc2-dep-state, .fc2-dep-none, .fc2-dep-chip, .fc2-dep-outside');
+  const shown = all('.fc2-parent-ref').filter(e => e.getClientRects().length > 0); // the list pane is hidden at 1024 px
+  const controls = [...shown, ...all('.fc2-dep-chip, .fc2-dep-open, .fc2-deps [data-action="open-change"]')];
   const box = el => el.getBoundingClientRect();
   return {
     overflow: document.body.dataset.qaOverflow ?? null,
     scroll_x: document.documentElement.scrollWidth > document.documentElement.clientWidth,
     table: document.querySelectorAll('.fc2-work-detail .fc2-deps').length, rows: all('.fc2-dep-row').length,
     outside: all('.fc2-dep-outside').map(e => e.textContent), reasons: all('.fc2-unit-reason').length,
+    parents: all('.fc2-parent-ref').map(e => [e.textContent, e.href, e.closest('button') === null]),
+    shown_parents: shown.length,
     contrast: Math.min(99, ...text.map(ratio)), low: text.filter(e => ratio(e) < 4.5).map(e => `${e.className}:${ratio(e).toFixed(2)}`),
     changes: all('.fc2-deps [data-action="open-change"]').map(e => [e.textContent, Number(ratio(e).toFixed(2))]),
     small: controls.filter(e => box(e).width < 24 || box(e).height < 24).map(e => `${e.className}:${box(e).width}x${box(e).height}`),
@@ -50,6 +56,62 @@ ROW_JS = r"""(() => { const a = document.activeElement, r = a.getBoundingClientR
   return { id: a.id, tag: a.tagName, href_same: location.href === window.__fcProbeHref, in_view: r.top >= 0 && r.bottom <= innerHeight,
     outline: getComputedStyle(a).outlineStyle }; })()"""
 
+# What a click lands on at each spot of the first stacked list row: its spine, state words, reason text and link.
+HITS_JS = r"""(() => { const row = document.querySelector('.fc2-work-list .fc2-unit-row--link'); row.scrollIntoView({ block: 'center' });
+  const at = (x, y) => document.elementFromPoint(x, y)?.closest('[data-action]')?.dataset.action ?? null;
+  const mid = el => { const r = el.getBoundingClientRect(); return at(r.left + r.width / 2, r.top + r.height / 2); };
+  const why = row.querySelector('.fc2-unit-reason').getBoundingClientRect();
+  row.querySelector('[data-action="open-unit"]').focus();
+  return { spine: mid(row.querySelector('.fc2-spine')), state: mid(row.querySelector('.fc2-unit-state')), reason: at(why.left + 4, why.top + 8),
+    link: mid(row.querySelector('.fc2-parent-ref')) }; })()"""
+
+
+# One served Unit of the list whose `queue_reason` each refresh replaces; its button is focused once, before the first.
+UNIT = "pr:571"
+VERIFY = "Its Build passed. Verify hasn't started yet."
+STACKED = "Its Build passed. It's stacked on #568, which hasn't landed yet."
+URL = "https://github.com/omnim-ai/factonio/pull/568"
+LINKED = {"kind": "stack_parent", "sentence": STACKED, "on": [], "parent": {"ref": "#568", "url": URL, "unit_key": None}}
+ORDINARY = {"kind": "verify_not_started", "sentence": VERIFY, "on": [], "parent": None}
+UNUSABLE = (None, {}, {"ref": "#568", "url": "http://forge.example/pull/568"}, {"ref": "#568", "url": "javascript:alert(1)"},
+            {"ref": "#568", "url": "https://user:pw@forge.example/pull/568"}, {"ref": "#568"}, {"ref": 568, "url": URL}, {"ref": "", "url": URL},
+            {"ref": "x#568", "url": URL}, {"ref": "#568x", "url": URL}, {"ref": "#56", "url": URL}, {"ref": "#569", "url": URL},
+            {"ref": "stacked", "url": URL})
+REFRESHES: tuple[Any, ...] = (ORDINARY, LINKED, ORDINARY, LINKED, None, LINKED, *({**LINKED, "parent": p} for p in UNUSABLE), LINKED)
+WATCH_JS = r"""(() => { const answer = window.__fcV2Scene;
+  const served = v => Array.isArray(v) ? v.map(served) : v === null || typeof v !== 'object' ? v
+    : { ...Object.fromEntries(Object.entries(v).map(([k, x]) => [k, served(x)])), ...(v.key === '__UNIT__' && 'queue_reason' in v ? { queue_reason: window.__reason } : {}) };
+  window.__fcV2Scene = (route, query) => served(answer(route, query));
+  window.__row = () => document.querySelector('.fc2-work-list .fc2-unit[data-unit="__UNIT__"]');
+  window.__button = window.__row().querySelector('[data-action="open-unit"]'); window.__button.focus(); })()""".replace("__UNIT__", UNIT)
+ROW_STATE_JS = r"""(() => { const row = window.__row(), a = document.activeElement; row.scrollIntoView({ block: 'center' });
+  const hit = (x, y) => document.elementFromPoint(x, y)?.closest('[data-action]');
+  const mid = el => { const r = el.getBoundingClientRect(); return hit(r.left + r.width / 2, r.top + r.height / 2); };
+  const why = row.querySelector('.fc2-unit-reason'), link = row.querySelector('.fc2-parent-ref'), box = row.getBoundingClientRect(), w = why?.getBoundingClientRect();
+  const spots = [mid(row.querySelector('.fc2-spine')), mid(row.querySelector('.fc2-unit-state')), hit(box.left + 2, box.bottom - 2), hit(box.right - 2, box.top + 3),
+    ...(w ? [hit(w.left + 4, w.top + 8)] : [])];
+  return { same: window.__button.isConnected && row.querySelector('[data-action="open-unit"]') === window.__button && a === window.__button,
+    ring: getComputedStyle(a, '::after').outlineStyle, reason: why ? why.textContent : null, links: row.querySelectorAll('a').length,
+    row_opens: spots.every(s => s === window.__button), link_opens: link ? mid(link) === link : null }; })()"""
+
+
+def _refresh(mod: Any, page: Any, base: str) -> dict[str, Any]:
+    page.goto(f"{base}/__harness/dashboard.html?scene=dependencies-stacked-no-plan")
+    page.settle(300)
+    page.evaluate(WATCH_JS)
+    steps = []
+    for reason in REFRESHES:
+        page.evaluate(f"window.__reason = {json.dumps(reason)}")
+        page.evaluate(mod.REFRESH_JS)
+        steps.append(page.evaluate(ROW_STATE_JS))
+    page.press("Tab")
+    out: dict[str, Any] = {"steps": steps, "tab": page.evaluate("document.activeElement === window.__row().querySelector('.fc2-parent-ref')"), "opened": {}}
+    for key in ("Enter", "Space"):
+        page.evaluate("window.__fcMock.lastNav = null; window.__button.focus()")
+        page.press(key, 300)
+        out["opened"][key] = page.evaluate("[window.__fcMock.lastNav, window.__button.isConnected && window.__button.getAttribute('aria-current')]")
+    return out
+
 
 def _run(mod: Any, page: Any, base: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
@@ -60,6 +122,11 @@ def _run(mod: Any, page: Any, base: str) -> dict[str, Any]:
                 page.goto(f"{base}/__harness/dashboard.html?scene={scene}&theme={theme}")
                 page.settle(300)
                 out[f"{scene} {width} {theme}"] = page.evaluate(MEASURE_JS)
+    page.goto(f"{base}/__harness/dashboard.html?scene=dependencies-stacked-no-plan")
+    page.settle(300)
+    hits = page.evaluate(HITS_JS)
+    page.press("Tab")
+    out["chip link"] = {"hits": hits, "focus": page.focus()}
     page.send("Emulation.setDeviceMetricsOverride", {"width": 1024, "height": 500, "deviceScaleFactor": 1, "mobile": False})
     for key in ("Enter", "Space"):
         page.goto(f"{base}/__harness/dashboard.html?scene=dependencies")
@@ -115,7 +182,36 @@ class TestWorkDependenciesInChromium(unittest.TestCase):
             with self.subTest(react=react, width=width, theme=theme):
                 # Reasons: the detail and the list each show every served one (2 Queued Units; 5 under stress).
                 self.assertEqual(got, {"dependencies": (1, 5, ["Outside the plan"], 4), "dependencies-no-plan": (0, 0, [], 4),
-                                       "dependencies-stress": (1, 12, ["Outside the plan"], 10), "dependencies-legacy": (0, 0, [], 0)})
+                                       "dependencies-stress": (1, 12, ["Outside the plan"], 10), "dependencies-legacy": (0, 0, [], 0),
+                                       "dependencies-stacked": (1, 5, ["Outside the plan"], 6), "dependencies-stacked-no-plan": (0, 0, [], 6)})
+
+    def test_a_stacked_reason_links_only_its_reference_outside_every_button(self):
+        for name, r in self.rows.items():
+            if " chip " not in name:
+                with self.subTest(scene=name):
+                    link = ["#568", "https://github.com/omnim-ai/factonio/pull/568", True]
+                    self.assertEqual(r["parents"], [link] * 4 if "-stacked" in name else [])
+                    self.assertEqual(r["shown_parents"], (2 if " 1024 " in name else 4) if "-stacked" in name else 0)
+
+    def test_a_linked_row_opens_its_unit_everywhere_but_on_the_link_which_is_the_next_tab_stop(self):
+        for react, rows in self.runs.items():
+            with self.subTest(react=react):
+                r = rows["chip link"]
+                self.assertEqual(r["hits"], {"spine": "open-unit", "state": "open-unit", "reason": "open-unit", "link": "open-parent"})
+                self.assertEqual((r["focus"]["action"], r["focus"]["focus_visible"]), ("open-parent", True))
+
+    def test_a_refresh_that_changes_the_reason_keeps_the_focused_button_and_the_whole_row_clickable(self):
+        r = _probe("real", _refresh)
+        for n, (reason, step) in enumerate(zip(REFRESHES, r["steps"], strict=True)):
+            linked = reason is LINKED
+            with self.subTest(refresh=n, reason=reason):
+                self.assertEqual(step, {"same": True, "ring": "solid", "reason": reason and reason["sentence"], "links": int(linked),
+                                        "row_opens": True, "link_opens": True if linked else None})
+        self.assertTrue(r["tab"])  # the link is the next Tab stop
+        for key, (nav, current) in r["opened"].items():
+            with self.subTest(key=key):
+                self.assertIn("unit=pr%3A571", nav or "")
+                self.assertEqual(current, "true")
 
     def test_tab_reaches_a_chip_with_visible_focus_and_enter_or_space_focuses_its_row_without_navigating(self):
         for react, key in itertools.product(self.runs, ("Enter", "Space")):

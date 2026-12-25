@@ -170,6 +170,8 @@ def handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
         print(f"  Read-only investigation report: {res['report_path']}")
     elif res["phase"] == "define":
         print(f"  Spec: {res['spec_path']}")
+    if res.get("plan_review_command"):
+        print(f"  Plan approval: {res['plan_approval']}; Design and Build wait for the owner: {res['plan_review_command']}")
 
 
 def build_status_parser(p: Any) -> Any:
@@ -285,7 +287,8 @@ def _print_verify(res: dict[str, Any]) -> None:
     if res.get("blocked_by"):
         print("Blocked: no Verify Cards were spawned.")
     elif res.get("spawned_cards"):
-        print("Spawned: " + ", ".join(res["spawned_cards"]))
+        label = "Reused the active round (no new Cards)" if res.get("round_reused") else "Spawned"
+        print(f"{label}: " + ", ".join(res["spawned_cards"]))
     for reviewer in (res.get("specialists") or {}).get("reviewers") or []:
         print(f"Specialist {reviewer['id']} ({reviewer['role']}): {reviewer['card_id'] or 'not started'}")
 
@@ -514,13 +517,17 @@ def build_land_change_parser(p: Any) -> Any:
     p.add_argument("--method", choices=list(LAND_METHODS), default=None,
                    help="Merge method (default: the Repository's merge_method, then settings.default_merge_method); "
                         "fast-forward (ff-only) lands only a local-forge branch.")
-    p.add_argument("--keep-branch", action="store_true", help="Keep the head branch after landing.")
+    p.add_argument("--keep-branch", action="store_true", help="Leave local worktrees and open children's bases alone (a remote branch is always kept).")
     p.add_argument("--allow-patch-continuity", action="store_true",
                    help="Accept a live head whose `git patch-id --stable` matches the verified patch.")
     p.add_argument("--allow-stacked-merge", action="store_true", help="Land a stacked Change into its parent branch.")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
-    p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail.")
-    p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
+    p.add_argument("--workstream", default=None,
+                   help="Workstream for the Decision Trail; when several reviewed this Change, also the one whose "
+                        "Verify round must pass.")
+    p.add_argument("--card-id", default=None,
+                   help="Kanban Card id for the Decision Trail; when several Units of the Workstream reviewed this "
+                        "Change, pass one of the Unit's own Verify Cards to choose that Unit (its latest round decides).")
     return p
 
 
@@ -528,8 +535,20 @@ def print_land(res: dict[str, Any], repo: str, change_id: Any) -> None:
     if res.get("merged") or res.get("queued"):
         state = "Landed" if res.get("merged") else "Queued"
         print(f"{state} {repo}#{change_id} at {res.get('head_sha')} ({res.get('method')})")
+        _print_child_protection(res.get("child_protection"))
+        if res.get("trail_recorded") is False:
+            print(f"Warning: {res.get('warning') or res.get('error')}", file=sys.stderr)
         return
     print(f"Refused: {res.get('error')}", file=sys.stderr)
+
+
+def _print_child_protection(report: Any) -> None:
+    if not isinstance(report, dict):
+        return
+    print(f"  source branch {report['branch_action']}: {report['reason']} (child discovery: {report['discovery']})")
+    for child in report["children"]:
+        print(f"  child {child['change_id']} {child['outcome']} on {child['base_branch'] or 'an unknown base'}: "
+              f"{child['reason']}")
 
 
 def build_countersign_parser(p: Any) -> Any:
@@ -545,6 +564,9 @@ def build_countersign_parser(p: Any) -> Any:
     p.add_argument("--policy-revision", default=None,
                    help="With --specialist: the required_policy_revision the failing round was reviewed under.")
     p.add_argument("--base-branch", default=None, help="With --specialist: the expected target base branch.")
+    p.add_argument("--specialist-generation", default=None,
+                   help="With --specialist, once a required reviewer was rerun: the `generation` of the attempts you "
+                        "accept, as `specialists status` shows it.")
     p.add_argument("--revoke", default=None, metavar="DECISION_ID", help="Revoke this active countersign instead.")
     p.add_argument("--why", default=None, help="Required owner rationale recorded in the Decision Trail.")
     p.add_argument("--confirm", action="store_true", help="Required: confirm you accept the rejected round's risk.")
@@ -560,7 +582,7 @@ def countersign_preflight(args: Any) -> Optional[str]:
     if args.revoke is not None:
         if args.cards or args.panel is not None or args.expected_head_sha is not None or _specialist_args(args):
             return ("--revoke takes only --why and --confirm (no --card, --panel, --specialist, --policy-revision, "
-                    "--base-branch or --expected-head-sha)")
+                    "--base-branch, --specialist-generation or --expected-head-sha)")
         return None
     if args.expected_head_sha is None:
         return "countersign needs --expected-head-sha"
@@ -576,7 +598,8 @@ def countersign_preflight(args: Any) -> Optional[str]:
 
 
 def _specialist_args(args: Any) -> bool:
-    return bool(args.specialists) or args.policy_revision is not None or args.base_branch is not None
+    return bool(args.specialists) or any(
+        v is not None for v in (args.policy_revision, args.base_branch, args.specialist_generation))
 
 
 def print_countersign(res: dict[str, Any]) -> None:

@@ -1,6 +1,6 @@
 """What the owner's pause and resume share (`orchestrator.pause_actions`, `orchestrator.pause_resume`): the
-owner-only preflight, the recorded reason, the Workstream's repository, the one pause / resume row writer and the
-board-scoped pending-decision count."""
+owner-only preflight, the recorded reason, the Workstream's repository, the one pause / resume row writer, the
+board-scoped pending-decision count and the landed / restacked Changes the Decision Trail recorded."""
 
 from __future__ import annotations
 
@@ -19,9 +19,10 @@ from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardCreationRef
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import (PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS,
                                      scrub_loosening_hints, workstream_archived)
-from ..trail import log_decision_once
+from ..trail import log_decision_once, query_decisions_by_name
 from ..trail.decisions import workstream_repos_on_conn
 from ..trail.pause import latest_on, read_known
+from ..verification.pause import FORGE_DECISIONS
 from .common import facade
 
 WHY_MAX_CHARS = 4000
@@ -52,7 +53,7 @@ def reported_pending(workstream: str, board: Optional[str]) -> Optional[int]:
         return None
 
 
-def _board_slug(db_path: str) -> Optional[str]:
+def board_slug(db_path: str) -> Optional[str]:
     """The slug of the Hermes board whose `kanban.db` is ``db_path`` (a real path, as pause entries record it),
     ``None`` when no board resolves to it."""
     from hermes_cli.kanban_db import kanban_db_path
@@ -85,7 +86,7 @@ def pending_on_board(workstream: str, db_path: Optional[str], *, strict: bool = 
     decided on: status and the pause summary)."""
     try:
         here = db_path is None or db_path == os.path.realpath(resolve_kanban_db_path(None))
-        slug = None if here else _board_slug(str(db_path))
+        slug = None if here else board_slug(str(db_path))
         if not here and slug is None:
             raise LookupError(f"no board resolves to {db_path}")
         return pending_decisions(workstream, slug)
@@ -203,3 +204,40 @@ def listed_holds(path: Path, names: list[str]) -> tuple[Optional[str], Optional[
         raise
     except (sqlite3.Error, OSError):
         return None, None
+
+
+# --- Trail rows as resume facts ---------------------------------------------------------------------------------------
+
+
+def row_evidence(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    raw = row.get("evidence")
+    return raw if isinstance(raw, Mapping) else {}
+
+
+def canonical_repo(value: Any, workstream_repo: str) -> Optional[str]:
+    """One spelling per registered Repository (its ``repo``), so a slug and an ``owner/name`` target compare equal."""
+    spec = str(value or workstream_repo or "")
+    entry = facade().get_repo(spec) if spec else None
+    return str(entry.get("repo") or entry.get("slug")) if entry is not None else (spec or None)
+
+
+def _change_fact(row: Mapping[str, Any], repo: str, head: Any) -> dict[str, Any]:
+    """A ``land_change`` / ``restack_change`` row as a target fact: ``change_id`` is a branch or a Change number."""
+    change = row_evidence(row).get("change_id")
+    target: dict[str, Any] = {"branch": change} if isinstance(change, str) else {"pr_number": change}
+    return {**target, "repo": canonical_repo(row_evidence(row).get("repo") or row.get("repo_slug"), repo),
+            "head_sha": head, "ts": row.get("ts")}
+
+
+def landed_changes(repo: str) -> list[dict[str, Any]]:
+    """Every ``land_change`` row with result ``merged``, of any Workstream (a landing may record none)."""
+    return [_change_fact(r, repo, None) for r in query_decisions_by_name("land_change") if r.get("result") == "merged"]
+
+
+def sent_restacks(repo: str) -> list[dict[str, Any]]:
+    """Every sent restack or base-only update of any Workstream (the owner CLI records them unscoped), matched to its Build
+    by repository and target (`recorded_head`) or, base-only, by its Card (`published_build`)."""
+    rows = [(r, row_evidence(r)) for name in ("restack_change", "rebase_change") for r in query_decisions_by_name(name)
+            if r.get("result") in FORGE_DECISIONS[name] and not row_evidence(r).get("dry_run")]
+    return [{**_change_fact(r, repo, ev.get("new_head_sha")), "head_branch": ev.get("head_branch"),
+             "build_card_id": r.get("card_id") if r["decision"] == "rebase_change" else None} for r, ev in rows]

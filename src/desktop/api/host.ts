@@ -1,4 +1,4 @@
-import type { HostComposer, PluginContext, ReadableAtom } from '@hermes/plugin-sdk'
+import type { Host, HostComposer, PluginContext, ReadableAtom } from '@hermes/plugin-sdk'
 import { canonicalParam, safeHttpsUrl } from '../pure/formatters'
 import { PANE_ID, ROUTE_PATH } from '../pure/constants'
 import { host, useEffect, useMemo, useRef, useState } from './runtime'
@@ -7,6 +7,24 @@ const NO_FOCUSED_SESSION: ReadableAtom<string | null> = { get: () => null, subsc
 
 // The focused stored session atom; an older or minimal host without `host.state` reads as unfocused.
 export const focusedSessionAtom = (): ReadableAtom<string | null> => host.state?.focusedStoredSessionId ?? NO_FOCUSED_SESSION
+
+/** The connection and profile a `ctx.rest` call made now reaches (the focused agent's, else the window's own), as one
+ * comparable key; null on a host that does not say. */
+export function requestScope(): string | null {
+  const { focusedSessionOwner, connectionId, gatewayProfile } = hostState()
+  const owner = focusedSessionOwner?.get()
+  const profile = owner?.profile || gatewayProfile?.get()
+  return profile ? JSON.stringify([owner?.connectionId || connectionId?.get() || '', profile]) : null
+}
+
+const hostState = (): Partial<Host['state']> => host.state ?? {}
+
+/** Called whenever anything `requestScope` reads may have changed. */
+export function onRequestScope(listener: () => void): () => void {
+  const { focusedSessionOwner, connectionId, gatewayProfile } = hostState()
+  const stops = [focusedSessionOwner, connectionId, gatewayProfile].map(atom => atom?.subscribe(listener))
+  return () => { for (const stop of stops) stop?.() }
+}
 
 const currentRoute = (): string => {
   try {

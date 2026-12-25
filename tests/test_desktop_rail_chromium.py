@@ -3,11 +3,12 @@ sticks right under the dynamically sized top bar while the pane scrolls, is capp
 still reachable inside it, and `Show unit` lands below the whole pinned area, at a narrow and a wide pane. Real key
 presses: Escape closes an open stage's detail from its row or its detail, and a control Tab focuses inside the capped
 stack stays in its visible box through a re-render, under both renderers. A live Define row is one line; its model shows
-once the step is opened."""
+once the step is opened. Checks sharing one served name stay one row each across polls."""
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import unittest
 from collections.abc import Callable
 from typing import Any
@@ -294,6 +295,112 @@ class TestLiveFramingRowInChromium(unittest.TestCase):
         for pane, r in self.rows.items():
             with self.subTest(pane=pane):
                 self.assertEqual(r["opened"], {"expanded": "true", "models": ["gpt-6.1", "claude-opus-5-5"]})
+
+
+# `?scene=retry-3`'s running Build row with the longest approved counts line: whether its sentence is in view (else the
+# compact form is, one box height above it), the compact form's width, and the line's box beside its row's name.
+COUNTS_JS = r"""(() => {
+  const line = document.querySelector('.fc2-sp-stage[data-stage="build"] .fc2-rc'), inner = line.firstElementChild, full = inner.firstElementChild;
+  full.textContent = 'Restarted 4\u00d7 \u00b7 4 crashed \u00b7 3 waited for you';
+  inner.dataset.short = '4 restarts \u00b7 4 crashes \u00b7 3 waits';
+  const box = line.getBoundingClientRect(), f = full.getBoundingClientRect(), short = getComputedStyle(inner, '::after');
+  return { sentence: f.top === box.top && f.right <= box.right, compact: parseFloat(short.top) === 0,
+    fits: parseFloat(short.width) < box.width, height: box.height, aligned: box.left === line.parentElement.querySelector('.fc2-ln-name').getBoundingClientRect().left };
+})()"""
+
+
+class TestCountsLineInChromium(unittest.TestCase):
+    """The counts line is one 16 px line: its sentence where that fits, else the whole compact form."""
+
+    def test_quiet_run_history_the_sentence_shows_where_it_fits_and_compacts_at_260_px(self):
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            out = {}
+            for pane in (260, 320, 560):
+                page.goto(f"{base}/__harness/sidebar.html?scene=retry-3&pane={pane}")
+                out[pane] = page.evaluate(COUNTS_JS)
+            return out
+
+        for pane, r in _probe("real", run).items():
+            with self.subTest(pane=pane):
+                self.assertEqual(r, {"sentence": pane > 260, "compact": pane == 260, "fits": True, "height": 16, "aligned": True})
+
+
+# `?scene=ci-freshness`' Unit with its served checks taken from `window.__checks`; `__poll(checks)` serves the next poll
+# to the mounted page and reads its check rows (the Inspector's list or the open rail detail's) and repro commands.
+POLLED_CHECKS_JS = r"""(() => {
+  const base = window.__fcV2Scene;
+  window.__fcV2Scene = (route, query) => {
+    const served = base(route, query);
+    if (!window.__checks || !served?.units?.[0]?.stage_flow) return served;
+    const status = window.__checks.some(c => c.state === 'running') ? 'running' : 'fail';
+    return { ...served, units: served.units.map(u => ({ ...u, checks: window.__checks,
+      stage_flow: u.stage_flow.map(s => (s.stage === 'mechanical_verification' ? { ...s, status } : s)) })) };
+  };
+  window.__poll = async checks => {
+    window.__checks = checks;
+    window.__fcMock.__version++;
+    (await import('react')).__rerender();
+    await new Promise(r => setTimeout(r, 60));
+    const row = document.querySelector('.fc2-sp-row[data-stage="mechanical_verification"][aria-expanded="false"]');
+    if (row) { row.click(); await new Promise(r => setTimeout(r, 60)); }
+    const list = document.querySelector('#fc2-stage-panel') ?? document.querySelector('.fc2-sp-peek[data-stage="mechanical_verification"]');
+    return { rows: [...list.querySelectorAll('.fc2-check, .fc2-ck')].map(e => [e.dataset.name, e.dataset.state]),
+      repro: [...list.querySelectorAll('.fc2-cmd code')].map(e => e.textContent) };
+  };
+})()"""
+REDACTED = "[redacted]"
+CHECK_PAGES = {
+    "inspector": "dashboard.html?scene=ci-freshness&tab=work&ws=ws-ci&unit=pr%3A7&stage=mechanical_verification",
+    "rail": "sidebar.html?scene=ci-freshness&pane=320",
+}
+Polls = list[list[tuple[str, str]]]
+
+
+def _two_checks_settle(first: str, second: str, outcomes: tuple[str, str]) -> Polls:
+    """An optional `docs` failure listed first while `first` runs; settled, the required checks lead. Polled again in each
+    order, as a rerun is."""
+    live = [("docs", "fail"), (first, "running"), (second, outcomes[1])]
+    settled = [(first, outcomes[0]), (second, outcomes[1]), ("docs", "fail")]
+    return [live, settled, settled, live, settled]
+
+
+CHECK_POLLS: dict[str, Polls] = {
+    "redacted pass": _two_checks_settle(REDACTED, REDACTED, ("pass", "pass")),
+    "redacted fail": _two_checks_settle(REDACTED, REDACTED, ("fail", "fail")),
+    "redacted mixed": _two_checks_settle(REDACTED, REDACTED, ("fail", "pass")),
+    "distinct fail": _two_checks_settle("safe-1", "safe-2", ("fail", "fail")),
+    "fresh mount": _two_checks_settle(REDACTED, REDACTED, ("fail", "fail"))[1:2],
+}
+
+
+class TestRepeatedCheckRowsInChromium(unittest.TestCase):
+    """Checks that share one served name (`[redacted]`) stay one row each, in served order, as polls reorder them."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            out: dict[Any, Any] = {}
+            for where, path in CHECK_PAGES.items():
+                for case, polls in CHECK_POLLS.items():
+                    page.goto(f"{base}/__harness/{path}")
+                    page.evaluate(POLLED_CHECKS_JS)
+                    out[(where, case)] = []
+                    for poll in polls:
+                        checks = [{"group": "harness", "name": name, "state": state, "url": None, "duration_seconds": None,
+                                   "repro_command": f"run {i} {state}"} for i, (name, state) in enumerate(poll)]
+                        out[(where, case)].append(page.evaluate(f"window.__poll({json.dumps(checks)})"))
+            return out
+
+        cls.seen = _probe("real", run)
+
+    def test_every_poll_shows_exactly_the_served_rows_in_order(self):
+        for (where, case), seen in self.seen.items():
+            for i, poll in enumerate(CHECK_POLLS[case]):
+                with self.subTest(where=where, case=case, poll=i):
+                    # The rail lists only checks that are not green; the Inspector lists all of them.
+                    shown = [(n, (name, state)) for n, (name, state) in enumerate(poll) if where == "inspector" or state != "pass"]
+                    self.assertEqual(seen[i]["rows"], [list(row) for _, row in shown])
+                    self.assertEqual(seen[i]["repro"], [f"run {n} {state}" for n, (_, state) in shown])
 
 
 if __name__ == "__main__":

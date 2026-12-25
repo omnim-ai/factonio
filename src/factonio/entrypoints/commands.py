@@ -32,6 +32,7 @@ from .commands_admin import (
     print_doctor,
     print_init,
     print_issue_triage,
+    print_resources,
     print_telemetry,
     print_trail_export,
     render_trail_summary_text,
@@ -72,6 +73,8 @@ from .commands_repos import (
     handle_models,
     handle_panel,
     handle_remove,
+    integration_kwargs,
+    integration_line,
     max_retries_label,
     opt_ins_line,
     rebuild_command_kwargs,
@@ -80,6 +83,9 @@ from .commands_repos import (
     UPDATE_FIELDS,
 )
 from .commands_decision_host import build_decision_host_parser, handle_decision_host
+from .commands_plan import (
+    build_merge_only_limit_parser, build_plan_parser, handle_merge_only_limit, handle_plan,
+)
 from .commands_retry import build_retry_decision_parser, handle_retry_decision
 from .commands_specialists import build_specialists_parser, handle_specialists
 from .commands_workstreams import (
@@ -167,7 +173,7 @@ def _refuse_in_worker(command: str, as_json: bool) -> None:
 
 
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    from ..repos import add_repo
+    from ..repos import RegistryUnavailableError, add_repo
 
     policy_kwargs = {
         k: getattr(args, k)
@@ -176,6 +182,9 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     }
     policy_kwargs.update(retry_limit_kwargs(args))
     try:
+        fork = integration_kwargs(args)
+        _refuse_owner_only_in_worker(fork, as_json)
+        policy_kwargs.update(fork)
         if "overlap_rebase_policy" in policy_kwargs:
             strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
         policy_kwargs.update(rebuild_command_kwargs(args))
@@ -191,7 +200,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
             forge=args.forge,
             **policy_kwargs,
         )
-    except ValueError as exc:
+    except (RegistryUnavailableError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:
         emit_json(res)
@@ -209,6 +218,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     print(f"  CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}")
     print(f"  Generated rebuild: {rebuild_command_label(r)}")
     print(opt_ins_line(r))
+    print(integration_line(r))
 
 
 def _parser_update(sub: Any) -> Any:
@@ -221,16 +231,17 @@ def _parser_update(sub: Any) -> Any:
 
 
 def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    from ..repos import RepoNotFoundError, update_repo
+    from ..repos import RegistryUnavailableError, RepoNotFoundError, update_repo
 
     flag_map = {field: getattr(args, field, None) for field in UPDATE_FIELDS}
     kwargs = {k: v for k, v in flag_map.items() if v is not None}
     kwargs.update(retry_limit_kwargs(args))
     try:
+        kwargs.update(integration_kwargs(args))
         kwargs.update(rebuild_command_kwargs(args))
         _refuse_owner_only_in_worker(kwargs, as_json)
         res = update_repo(args.repo, actor="cli", **kwargs)
-    except (RepoNotFoundError, ValueError) as exc:
+    except (RegistryUnavailableError, RepoNotFoundError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:
         emit_json(res)
@@ -251,6 +262,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     )
     print(f"  Generated rebuild: {rebuild_command_label(r)}")
     print(opt_ins_line(r))
+    print(integration_line(r))
 
 
 def _parser_remove(sub: Any) -> Any:
@@ -414,7 +426,8 @@ def _handle_countersign(args: Any, as_json: bool, plugin_dir: Path) -> None:
             res = countersign_specialists(
                 args.repo, args.change_id, expected_head_sha=args.expected_head_sha,
                 specialist_reviewer_ids=args.specialists, policy_revision=args.policy_revision,
-                base_branch=args.base_branch, why=args.why, actor="cli",
+                base_branch=args.base_branch, specialist_generation=args.specialist_generation, why=args.why,
+                actor="cli",
             )
         else:
             res = countersign_change(
@@ -424,9 +437,11 @@ def _handle_countersign(args: Any, as_json: bool, plugin_dir: Path) -> None:
     except CountersignConflictError as exc:
         expected = exc.expected
         if "specialist_reviewer_ids" in expected:
+            attempts = f", specialist_generation {expected['specialist_generation']!r}" \
+                if "specialist_generation" in expected else ""
             emit_error_and_exit(f"{exc} (expected specialist_reviewer_ids {expected['specialist_reviewer_ids']}, "
                                 f"policy_revision {expected.get('policy_revision')!r}, head_sha "
-                                f"{expected.get('head_sha')!r}, base_branch {expected.get('base_branch')!r})", as_json)
+                                f"{expected.get('head_sha')!r}, base_branch {expected.get('base_branch')!r}{attempts})", as_json)
         emit_error_and_exit(f"{exc} (expected verify_card_ids {expected.get('verify_card_ids')}, panel_id "
                              f"{expected.get('panel_id')!r})", as_json)
     except (CountersignOwnerOnlyError, CountersignForgeError, CountersignUnavailableError, RepoNotFoundError,
@@ -498,6 +513,29 @@ def _parser_cache(sub: Any) -> Any:
         "checkouts below plugin-data/factonio/.",
     )
     return build_cache_parser(p)
+
+
+def _parser_resources(sub: Any) -> Any:
+    return sub.add_parser(
+        "resources",
+        help="Show the host's shared resource pools: slots in use and every waiting request with its reason (read-only).",
+    )
+
+
+def _handle_resources(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..harness.resource_queue import ResourceError
+    from ..harness.runtime_parts.resource_slots import read_pools
+
+    try:
+        pools = read_pools()
+    except ResourceError as exc:
+        emit_error_and_exit(exc, as_json)
+    rows = [{"name": pool.name, "capacity": pool.capacity, "in_use": pool.in_use,
+             "waiting": [{"slots": w.slots, "reason": w.reason} for w in pool.waiting]} for pool in pools]
+    if as_json:
+        emit_json({"ok": True, "resources": rows})
+    else:
+        print_resources(rows)
 
 
 def _parser_trail(sub: Any) -> Any:
@@ -782,6 +820,21 @@ def _parser_decision_host(sub: Any) -> Any:
     return build_decision_host_parser(p)
 
 
+def _parser_plan(sub: Any) -> Any:
+    p = sub.add_parser(
+        "plan",
+        help="Read and decide on a Workstream's completed Specification (review, owner), show its state (status), or "
+             "whether Design and Build wait for that decision (policy).",
+    )
+    return build_plan_parser(p)
+
+
+def _parser_merge_only_limit(sub: Any) -> Any:
+    return build_merge_only_limit_parser(sub.add_parser(
+        "merge-only-limit",
+        help="Read the question a Change past its merge-only Build cap raised, or answer it once (--choice, owner)."))
+
+
 def _parser_telemetry(sub: Any) -> Any:
     p = sub.add_parser(
         "telemetry",
@@ -847,6 +900,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("countersign", _parser_countersign, _handle_countersign),
     CommandSpec("retry-decision", _parser_retry_decision, handle_retry_decision),
     CommandSpec("decision-host", _parser_decision_host, handle_decision_host),
+    CommandSpec("plan", _parser_plan, handle_plan),
+    CommandSpec("merge-only-limit", _parser_merge_only_limit, handle_merge_only_limit),
     CommandSpec("close-change", _parser_close_change, handle_close_change),
     CommandSpec("archive", _parser_archive, handle_archive),
     CommandSpec("done", _parser_done, _handle_done),
@@ -854,6 +909,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("resume", _parser_resume, handle_resume),
     CommandSpec("worktrees", _parser_worktrees, handle_worktrees),
     CommandSpec("cache", _parser_cache, handle_cache),
+    CommandSpec("resources", _parser_resources, _handle_resources),
     CommandSpec("trail", _parser_trail, _handle_trail, json_help="Output the {decisions, summary, filters} JSON contract."),
     CommandSpec("metrics", _parser_metrics, handle_metrics),
     CommandSpec("harness", _parser_harness, _handle_harness),
@@ -871,7 +927,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|retry-decision|decision-host|close-change|archive|done|pause|resume|restack-change|worktrees|cache"
+    "|land-change|countersign|retry-decision|decision-host|plan|merge-only-limit|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
@@ -905,7 +961,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, close-change, archive, pause, resume, restack-change, worktrees, cache, "
+            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, plan, merge-only-limit, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, telemetry, doctor)."

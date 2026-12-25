@@ -103,7 +103,7 @@ def work_root_device() -> tuple[bool, Optional[int]]:
     return owned_dir_device(((work.parent, 0o022), (work, 0o077)))
 
 
-def _usable_work_root() -> Path:
+def usable_work_root() -> Path:
     """``<P>/work`` once ``<P>`` has no group/other write bits (``0755``, what other Factonio writers create, is fine)
     and ``work/`` has no group/other bits at all, both owned, writable, real directories (each created ``0700`` when
     absent, ``<P>`` checked before ``work/`` is created in it); `OSError` otherwise, before anything is written below
@@ -189,7 +189,7 @@ def private_run_dir(prefix: str, remove: Remover) -> RunDir:
     `sweep_stale` with ``remove``, with its owner lock held; on ANY failure a system temp directory with
     ``root_kind="temp_fallback"`` (the caller reports `WORK_ROOT_WARNING` once)."""
     try:
-        work = _usable_work_root()
+        work = usable_work_root()
         sweep_stale(work, remove)
         return _locked_run_dir(work, prefix)
     except (OSError, ImportError):
@@ -379,7 +379,7 @@ def slot_run_dir(prefix: str, key: str, remove: Remover, slots: int = SLOT_COUNT
     never written through otherwise, and its identity is kept for `release_run_dir`. No usable slot (all busy,
     unusable, or not empty after wiping) -> `private_run_dir`."""
     try:
-        work = _usable_work_root()
+        work = usable_work_root()
         sweep_stale(work, remove)
         run = _acquire_slot(work, (f"{prefix}-slots", slot_key_name(key)), slots)
         if run is not None:

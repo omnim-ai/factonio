@@ -267,8 +267,11 @@ class TestReleaseWorkflowShape(unittest.TestCase):
         self.assertEqual(CI["permissions"], {"contents": "read"})
         perms = {jid: job.get("permissions") for jid, job in RELEASE["jobs"].items()}
         self.assertEqual(perms, {"admission": {"contents": "read", "actions": "read"},
-                                 "verify": {"contents": "read", "pull-requests": "read"},
+                                 "verify": {"contents": "read", "pull-requests": "read", "actions": "read"},
                                  "publish": {"contents": "write", "actions": "read"}})
+        self.assertEqual({jid: job["permissions"] for jid, job in CI["jobs"].items() if "permissions" in job},
+                         {"media": {"contents": "read", "pull-requests": "read"},
+                          "code-health": {"contents": "read", "actions": "read"}})
         for wf, jid, job in _all_jobs():
             writes = [k for k, v in (job.get("permissions") or {}).items() if v == "write"]
             self.assertEqual(writes, ["contents"] if (wf, jid) == ("release.yml", "publish") else [], (wf, jid))
@@ -548,6 +551,30 @@ class TestCiShellSteps(unittest.TestCase):
                 argv = argv_file.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(argv[:argv.index("--shard")], ["tools/run_tests.py", *selection])
                 self.assertEqual(argv[argv.index("--shard") + 1], "2/6")
+                self.assertEqual(argv[argv.index("--timings") + 1], str(self.tmp / "cov" / "timing-2.json"))
+
+    def test_the_timing_report_is_pull_request_only_and_survives_a_failed_fetch(self) -> None:
+        self.assertIn("/timing-${{ matrix.shard }}.json", _step(CI["jobs"]["tests"], name="Upload coverage")["with"]["path"])
+        steps = CI["jobs"]["code-health"]["steps"]
+        self.assertIs(steps[0]["with"]["persist-credentials"], False)
+        fetch, show = steps[-2:]
+        self.assertEqual([s["name"] for s in steps if "GH_TOKEN" in s.get("env", {})], [fetch["name"]])
+        when = "${{ !cancelled() && github.event_name == 'pull_request' }}"
+        self.assertEqual([(s["if"], s["continue-on-error"]) for s in (fetch, show)], [(when, True)] * 2)
+        gh, log, summary = self.tmp / "bin" / "gh", self.tmp / "gh.log", self.tmp / "summary"
+        gh.write_text('#!/bin/sh\necho "$*" >> "$LOG"\n[ "$2" != "$FAIL" ] || exit 1\n[ "$2" = download ] || echo "11 12"\n')
+        gh.chmod(0o755)
+        for fail, calls in (("list", 1), ("download", 1 + 3)):  # one log across both rounds
+            env = {**self.base_env, "LOG": str(log), "FAIL": fail, "GITHUB_REPOSITORY": "o/r",
+                   "RUNNER_TEMP": str(self.tmp), "GITHUB_STEP_SUMMARY": str(summary)}
+            self.assertEqual(_bash(fetch["run"], env, self.tmp).returncode, 0, fail)
+            self.assertEqual(len(log.read_text().splitlines()), calls, fail)
+            shown = _bash(f"cd '{PLUGIN_ROOT}'\n{show['run']}", env, self.tmp)
+            self.assertEqual((shown.returncode, shown.stdout[-19:]), (0, "timing unavailable\n"), fail)
+            self.assertTrue(summary.read_text().endswith(shown.stdout))
+        _, listed, first, _ = log.read_text().splitlines()
+        self.assertTrue(listed.startswith("run list -R o/r -w ci.yml -b main -e push -s success -L 5 --json databaseId"))
+        self.assertEqual(first, f"run download 11 -R o/r -p coverage-shard-* -D {self.tmp}/main-runs/11")
 
     def test_ci_benchmark_validation_and_the_publisher_policy_agree(self) -> None:
         script = _step(CI["jobs"]["benchmarks"], name="Measure cold and history journeys")["run"]

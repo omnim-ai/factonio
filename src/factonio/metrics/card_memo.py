@@ -11,9 +11,11 @@ from functools import partial
 from typing import Any, Callable, Iterable, Mapping, Optional, Pattern
 
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
-from ..verification.panel import (card_targets, parse_json_dict, parse_unit_slug, parse_workstream_mode,
-                                  unit_slug_anywhere)
-from ..verification.panel_parts.stamps import REPO_LINE_RE, UNIT_BARE_RE, UNIT_STAMP_RE, card_header_block, classify_phase
+from ..verification.panel import (card_targets, local_target_from_metadata, parse_json_dict, parse_unit_slug,
+                                  parse_workstream_mode, recorded_change, unit_slug_anywhere)
+from ..verification.panel_parts.stamps import (REPO_LINE_RE, UNIT_BARE_RE, UNIT_STAMP_RE, card_header_block, classify_phase,
+                                               has_pr_metadata, selected_finding_ids)
+from ..verification.review_correction import SEED_BRANCH_RE, parse_mandatory_findings
 from .workstream_summary.core import barrier_str
 
 Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
@@ -39,10 +41,23 @@ def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]
     return header if body.startswith(header) else None
 
 
-def header_stamps(header: str) -> dict[str, Optional[str]]:
-    """A Thread Card's trusted header identity: its ``- Unit:`` slug (``unit``) and its one ``- Repository:`` stamp
-    (``repo_stamp``; none or several: ``None``)."""
-    return {"unit": parse_unit_slug(header), "repo_stamp": _stamped_once(header, REPO_LINE_RE)}
+def header_stamps(header: str) -> dict[str, Any]:
+    """A Thread Card's trusted header identity: its ``- Unit:`` slug (``unit``), its one ``- Repository:`` stamp
+    (``repo_stamp``; none or several: ``None``) and, on a Retry that has them, its ``retry_sources`` and its one
+    ``seed_branch``."""
+    sources, seed = _retry_sources(header), _stamped_once(header, SEED_BRANCH_RE)
+    return {"unit": parse_unit_slug(header), "repo_stamp": _stamped_once(header, REPO_LINE_RE),
+            **({"retry_sources": sources} if sources else {}), **({"seed_branch": seed} if seed else {})}
+
+
+def _retry_sources(header: str) -> list[str]:
+    """The review Cards whose findings a Retry Build was created to repair, from its generated stamps: the selected
+    findings when it was requested for some (all of the current round), else the mandatory ones."""
+    try:
+        ids = selected_finding_ids(header) or parse_mandatory_findings(header) or ()
+    except ValueError:  # a malformed stamp proves nothing
+        return []
+    return sorted({i.partition("#")[0] for i in ids if i.startswith("t_")})
 
 
 def _stamped_once(header: str, *patterns: Pattern[str]) -> Optional[str]:
@@ -77,6 +92,19 @@ def targets_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optiona
 
     pr, local = _once(memo, ("targets", task["id"]), resolve)
     return (None if pr is None else dict(pr), None if local is None else dict(local))
+
+
+def pr_runs(runs: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The metadata of each run that records a PR, oldest first (read-only): what tells a Card's recorded ``pr`` from
+    one only its header names (`card_targets`)."""
+    return [meta for run in runs if has_pr_metadata(meta := parse_json_dict(run.get("metadata")))]
+
+
+def target_run(runs: list[dict[str, Any]]) -> Optional[int]:
+    """The id of the newest run whose metadata alone names the target it worked on (a Change or a local branch), else
+    ``None``."""
+    return next((run["id"] for run in reversed(runs) if recorded_change([run]) is not None
+                 or local_target_from_metadata(parse_json_dict(run.get("metadata"))) is not None), None)
 
 
 def workstream_mode_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]

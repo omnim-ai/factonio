@@ -2,11 +2,15 @@ import type { ReactNode } from 'react'
 import { TONE_GLYPH } from './Badge'
 import type { Tone } from './Badge'
 import { Glyph } from './Glyph'
+import type { StateView } from './Spine'
 
 /** A served tone as its shape glyph; decorative unless `label` names it. */
 export function ToneGlyph({ tone, label }: { tone: Tone; label?: string | undefined }) {
   return <span className="fc2-tone" data-tone={tone}><Glyph kind={TONE_GLYPH[tone] ?? 'ring'} label={label} /></span>
 }
+
+/** A state view's decorative mark (visible text names the state). */
+export const StateMark = ({ view }: { view: StateView }) => <span className="fc2-tone" data-tone={view.tone}><Glyph kind={view.glyph} label={null} /></span>
 
 /** A served running item's decorative mark (visible text names the state). */
 export const RunningGlyph = () => <span className="fc2-tone" data-tone="info"><Glyph kind="running" label={null} /></span>

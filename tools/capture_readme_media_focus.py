@@ -51,6 +51,8 @@ KEYS: dict[str, tuple[str, str, int, str]] = {
     "Enter": ("Enter", "Enter", 13, "\r"),
     "Space": (" ", "Space", 32, " "),
     "Escape": ("Escape", "Escape", 27, ""),
+    "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37, ""),
+    "ArrowRight": ("ArrowRight", "ArrowRight", 39, ""),
 }
 
 CONTROLS_HTML = f"""<!doctype html>

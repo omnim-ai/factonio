@@ -33,6 +33,7 @@ from tests.test_v2_workstreams import API, _client  # noqa: E402
 FULL = core.HostFacts(hermes_version="1.0.6", host_admission=True, process_ancestry=True, keyed_injection=True)
 BROWSER = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
 PROBE_DECISIONS = ("decision_host_probe", "decision_host_choice", "decision_host_continuation")
+TRAIL_DECISIONS = (*PROBE_DECISIONS, "decision_host_reservation")  # a Desktop test's one attempt
 OWNER_SHELL = {"SHELL": "/bin/zsh"}  # a readable, unmarked ancestor: the owner's own terminal
 
 
@@ -68,9 +69,9 @@ def trail_rows(home: Path) -> list[tuple[str, str]]:
     if not db.exists():
         return []
     with contextlib.closing(sqlite3.connect(db)) as conn:
-        marks = ",".join("?" * len(PROBE_DECISIONS))
+        marks = ",".join("?" * len(TRAIL_DECISIONS))
         return conn.execute(f"SELECT decision, actor FROM decisions WHERE decision IN ({marks}) ORDER BY rowid",
-                            PROBE_DECISIONS).fetchall()
+                            TRAIL_DECISIONS).fetchall()
 
 
 # The generic writers of a previous Factonio sharing the Trail, which did not reserve the probe names: the human
@@ -290,7 +291,7 @@ class TestAuthorityCore(unittest.TestCase):
         self.assertFalse(core.typed_prefix_verdict(digest[:7], terms).allowed)
 
     def test_authority_probe_choice_names_are_reserved_from_notes_and_agent_tools(self):
-        for name in PROBE_DECISIONS:
+        for name in TRAIL_DECISIONS:
             self.assertIn(name, RESERVED_SYSTEM_DECISIONS)
             with self.assertRaises(ValueError):
                 validate_user_decision(name.upper())

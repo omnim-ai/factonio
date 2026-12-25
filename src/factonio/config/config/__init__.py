@@ -18,14 +18,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 
 from ...foundation.store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
 from ...foundation.store_kanban import BoardUnavailable, mark_spawn_lock_held
-from ...foundation.store_kanban import (  # re-exports for the Decision Trail, which sits on config, not on the board
-    KANBAN_WORKSTREAM_COLUMN as KANBAN_WORKSTREAM_COLUMN,
-    StoreProblem as StoreProblem,
-    open_kanban_ro as open_kanban_ro,
-    resolve_kanban_db_path as resolve_kanban_db_path,
-    sqlite_problem as sqlite_problem,
-    store_health as store_health,
-)
+from ...foundation.store_kanban import StoreProblem as StoreProblem  # re-export for `trail.pause`, which sits on config
 from ...foundation.store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
 from ...foundation.store_kanban import normalize_reasoning_effort as normalize_reasoning_effort  # re-export
 from ...foundation.validators import is_local_only_entry, normalize_repo
@@ -73,10 +66,14 @@ from .panel import (
     validate_verify_panel as validate_verify_panel,
 )
 from .policies import (
+    PLAN_APPROVAL_INVALID as PLAN_APPROVAL_INVALID,
+    PlanApproval as PlanApproval,
     VERIFY_PANEL_AUX_KEY as VERIFY_PANEL_AUX_KEY,
     merge_policy_or_ask,
     normalize_rigor,
     resolve_generated_rebuild_command as resolve_generated_rebuild_command,
+    stored_plan_approval as stored_plan_approval,
+    with_plan_approval as with_plan_approval,
     strict_gate_verify_on_ci as strict_gate_verify_on_ci,
     strict_generated_rebuild_command as strict_generated_rebuild_command,
     strict_merge_method as strict_merge_method,
@@ -208,6 +205,24 @@ def _read_repos_store() -> dict[str, dict[str, Any]]:
     return dict(data)
 
 
+@contextlib.contextmanager
+def _file_lock(path: Path, *, exclusive: bool = True) -> Iterator[None]:
+    """Hold an advisory ``flock`` on the owner-only lockfile ``path``, created when missing and never through a
+    symlink. Each holder opens its own descriptor, which is what makes ``flock`` exclude across processes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_EX if exclusive else _fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 _REPOS_STORE_THREAD_LOCK = threading.RLock()
 _REPOS_STORE_LOCK_STATE = threading.local()
 
@@ -218,9 +233,7 @@ def repos_store_lock() -> Iterator[None]:
 
     Acquires an in-process re-entrant lock plus an exclusive ``fcntl.flock`` on a sibling
     ``repos.json.lock`` file so writers in other threads *and* other processes are
-    serialized. Re-entrant within the same thread: nested acquisitions reuse the outer
-    lock (the lockfile is opened once per outermost acquisition so each holder has its
-    own open file description, which is what makes ``flock`` exclude across processes).
+    serialized. Re-entrant within the same thread: nested acquisitions reuse the outer lock.
     """
     with _REPOS_STORE_THREAD_LOCK:
         depth = getattr(_REPOS_STORE_LOCK_STATE, "depth", 0)
@@ -232,21 +245,20 @@ def repos_store_lock() -> Iterator[None]:
                 _REPOS_STORE_LOCK_STATE.depth -= 1
             return
 
-        lock_path = repos_store_lock_path()
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            if _fcntl is not None:
-                _fcntl.flock(fd, _fcntl.LOCK_EX)
+        with _file_lock(repos_store_lock_path()):
             _REPOS_STORE_LOCK_STATE.depth = 1
             try:
                 yield
             finally:
                 _REPOS_STORE_LOCK_STATE.depth = 0
-                if _fcntl is not None:
-                    _fcntl.flock(fd, _fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+
+
+@contextlib.contextmanager
+def plan_approval_lock(*, exclusive: bool = False) -> Iterator[None]:
+    """Hold the plan approval setting still: admissions and owner choices share it (on any boards at once), a change
+    takes it ``exclusive``. Not re-entrant; taken after `kanban_spawn_lock` and before `repos_store_lock`."""
+    with _file_lock(repos_store_file().with_name("plan-approval.lock"), exclusive=exclusive):
+        yield
 
 
 _SPAWN_THREAD_LOCKS: dict[str, threading.Lock] = {}
@@ -284,12 +296,11 @@ def kanban_spawn_lock(kanban_db: Path) -> Iterator[None]:
             os.close(fd)  # closing the only descriptor releases the flock
 
 
-def save_repos_store(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+def write_repos_store(repos: Mapping[str, Any]) -> None:
     """Persist registered repositories to durable plugin-data/factonio/repos.json.
 
-    Writes go to a unique temporary file in the same directory (fsynced) which then
-    atomically replaces ``repos.json``; the whole write runs under ``repos_store_lock()``
-    (re-entrant, so callers already holding the lock for a read-modify-write are fine).
+    A unique fsynced temporary file in the same directory atomically replaces ``repos.json`` under the re-entrant
+    ``repos_store_lock()``. An error raised to a caller that already holds that lock means nothing changed.
     """
     import json
 
@@ -300,12 +311,7 @@ def save_repos_store(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         tmp_path: Optional[str] = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=path.parent,
-                prefix=".repos.",
-                suffix=".tmp",
-                delete=False,
+                mode="w", encoding="utf-8", dir=path.parent, prefix=".repos.", suffix=".tmp", delete=False,
             ) as fh:
                 tmp_path = fh.name
                 fh.write(payload)
@@ -317,6 +323,12 @@ def save_repos_store(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
             if tmp_path is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_path)
+
+
+def save_repos_store(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """`write_repos_store`, then the stored registry as read back under the same lock."""
+    with repos_store_lock():
+        write_repos_store(repos)
         return _read_repos_store()
 
 
@@ -407,6 +419,20 @@ def get_repo(slug_or_full: str, repos: Optional[dict[str, dict[str, Any]]] = Non
     except ValueError:
         return None
     return registered_entry(repos, canonical) if canonical != needle else None
+
+
+def live_plan_approval(repo_slug: str) -> PlanApproval:
+    """The registered Repository's plan approval setting read now; one no longer registered is never ``auto``."""
+    repo = get_repo(repo_slug)
+    return PlanApproval(PLAN_APPROVAL_INVALID) if repo is None else stored_plan_approval(repo)
+
+
+def resolve_repo_slug(repo: Optional[str]) -> str:
+    """Map a registered `owner/repo` (or slug) to its slug; fall back to the raw value."""
+    raw = str(repo or "").strip()
+    with contextlib.suppress(Exception):  # an unreadable registry resolves nothing
+        return str((get_repo(raw) or {}).get("slug") or raw)
+    return raw
 
 
 def registered_repo_for_path(path: str | os.PathLike[str]) -> Optional[dict[str, Any]]:

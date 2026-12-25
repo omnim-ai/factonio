@@ -7,11 +7,11 @@ import contextlib
 import io
 import json
 import os
-import shutil
 import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from tests._env import BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
 
@@ -59,6 +59,17 @@ def _task(task_id: str) -> Any:
         task = kb.get_task(conn, task_id)
     assert task is not None
     return task
+
+
+def _claim(card_id: str) -> Path:
+    """Claim ``card_id`` and resolve its workspace the way the dispatcher does before it spawns the worker."""
+    from hermes_cli import kanban_db as kb, kanban_db_workspace as kbw
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        checkout = kbw.resolve_workspace(kb.claim_task(conn, card_id) or kb.get_task(conn, card_id))
+        kbw.set_workspace_path(conn, card_id, checkout)
+    return checkout
 
 
 def _task_count() -> int:
@@ -139,18 +150,14 @@ class TestStartWorkstreamModes(unittest.TestCase):
             res = start_workstream("acme/sample", "Speed up parse", mode="  PERF ", issue_number=4)
             self.assertEqual(res["mode"], "perf")
 
-    def test_bug_card_probes_in_a_clone_or_worktree_never_a_scratch_copy(self):
+    def test_bug_card_reads_its_own_worktree_and_experiments_in_scratch(self):
         from factonio.orchestrator import start_workstream
 
         with isolated_hermes_home(stores=True) as home:
             _register(home)
             body = _task(start_workstream("acme/sample", "Crash", mode="bug", issue_number=5)["task_id"]).body
         contract = body[body.index("## Bug Regression Contract"):]
-        self.assertIn("`git clone` or `git worktree`", contract)
-        ref = (PLUGIN_ROOT / "skills" / "define" / "references" / "spec-and-modes-reference.md").read_text()
-        self.assertIn("`git clone` or `git worktree`", ref)
-        for text in (body, ref):
-            self.assertNotIn("scratch copy", text)
+        self.assertIn("this Card's own worktree; experiments belong in scratch", contract)
 
     def test_refactor_embeds_behavior_preservation_pins(self):
         from factonio.orchestrator import start_workstream
@@ -360,6 +367,30 @@ class TestStartCli(unittest.TestCase):
             return code, out.getvalue(), err.getvalue()
 
         return run
+
+    def test_shared_edit_does_not_stop_define(self):
+        from factonio.entrypoints.agent_tools import make_pre_tool_call_hook
+        from hermes_cli import kanban_db as kb, kanban_db_workspace as kbw
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with isolated_hermes_home(stores=True) as home:
+            _register(home)
+            code, out, err = self._cli()("start", "acme/sample", "Diagnose", "--mode", "bug", "--json")
+            self.assertEqual(code, 0, err)
+            cid = json.loads(out)["task_id"]
+            with connect_closing() as conn:
+                task = kb.claim_task(conn, cid)
+                self.assertIsNotNone(task)
+                checkout = kbw.resolve_workspace(task)
+                kbw.set_workspace_path(conn, cid, checkout)
+            hook = make_pre_tool_call_hook(None)
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": cid, "HERMES_KANBAN_WORKSPACE": str(checkout)}):
+                self.assertIsNone(hook(tool_name="terminal", args={"command": "pwd"}))
+                (home / "dev/sample/README.md").write_text("another session\n")
+                refusal = hook(tool_name="terminal", args={"command": "pwd"})
+                self.assertEqual(refusal and refusal["action"], None, "shared edit stopped Define")
+                self.assertEqual(task.workspace_kind, "worktree")
+                self.assertEqual((checkout / "README.md").read_text(), "# sample\n")
 
     def test_start_json_for_every_mode(self):
         from factonio.orchestrator import WORKSTREAM_MODES
@@ -656,7 +687,6 @@ class TestDefineHandoffGate(unittest.TestCase):
                 self.assertEqual((card.card_id, card.mode, card.arena, card.workstream),
                                  (res["task_id"], mode, False, res["workstream"]))
                 self.assertEqual(card.workspace, (self.home / "dev" / "sample").resolve())
-                self.assertEqual(card.scratch, self.home / "cache" / "scratch" / res["task_id"])
                 spec_mode = mode != "investigate"
                 self.assertEqual(card.spec_path, Path(res["spec_path"]) if spec_mode else None)
                 self.assertEqual(card.acceptance_path, Path(res["acceptance_path"]) if spec_mode else None)
@@ -769,6 +799,7 @@ class TestDefineHandoffGate(unittest.TestCase):
                 card = self.dg.load_define_card(card_id)
                 assert card is not None
                 self.assertEqual((card.factory, card.arena), (False, False))
+                self.assertFalse(self.dg.role_drift_decision(card, elapsed=9e9, primary_ok=False, modified=()))
                 self.assertIsNone(self._complete(card_id))
                 leak = self._complete(card_id, {"summary": "all holdouts passed"})
                 assert leak is not None
@@ -857,7 +888,7 @@ class TestInterventionProducer(unittest.TestCase):
             stack.enter_context(mock.patch.dict(os.environ, {key: ""}))
             os.environ.pop(key)
         stack.enter_context(mock.patch.dict(os.environ, {"HERMES_PROFILE": ""}))
-        for clear in (define_guardrails.clear_define_card_cache, define_guardrails.clear_registered_roots_cache):
+        for clear in (define_guardrails.clear_define_card_cache,):
             clear()
             self.addCleanup(clear)
         (self.home / "plugins").mkdir(parents=True, exist_ok=True)
@@ -1261,7 +1292,7 @@ class TestInterventionProducer(unittest.TestCase):
                 self.assertLogs("factonio.agent_tools", "WARNING"):  # an unreadable kanban.db: the check fails
             self.assertEqual(self._block(card, run), [])  # a failed check
         self.assertEqual(self._block(card, run)[0]["action"], "block")
-        (self.home / "dev" / "sample" / "README.md").write_text("edited\n")
+        (_claim(card) / "README.md").write_text("edited\n")
         with self._env(card, run):
             drift = self.mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={"command": "ls"})
         self.assertTrue(drift[0]["message"].startswith("BLOCKED: role_drift:"))
@@ -1273,9 +1304,8 @@ class TestInterventionProducer(unittest.TestCase):
 
 
 class TestRoleDriftGuard(unittest.TestCase):
-    """While a Define Card's workspace, or a checkout within three levels of its scratch directory or of a workspace
-    with no `.git` entry, reports a modified tracked file, every tool call except `kanban_block` is refused; the first
-    detection lands one Trail row."""
+    """While a Define Card's own worktree has a modified tracked file, or its run reached the deadline without its
+    primary output, every tool call except `kanban_block` is refused; the first detection lands one Trail row."""
 
     def setUp(self) -> None:
         from unittest import mock
@@ -1292,8 +1322,6 @@ class TestRoleDriftGuard(unittest.TestCase):
         stack.enter_context(mock.patch.dict(os.environ, {"HERMES_PROFILE": ""}))
         define_guardrails.clear_define_card_cache()
         self.addCleanup(define_guardrails.clear_define_card_cache)
-        define_guardrails.clear_registered_roots_cache()
-        self.addCleanup(define_guardrails.clear_registered_roots_cache)
         stack.enter_context(mock.patch.object(agent_tools, "_ROLE_DRIFT_LOGGED", set()))
         self.dg, self.tools = define_guardrails, agent_tools
         self.hook = agent_tools.make_pre_tool_call_hook(None)
@@ -1303,7 +1331,9 @@ class TestRoleDriftGuard(unittest.TestCase):
     def _start(self, mode: str = "feature", n: int = 1) -> str:
         from factonio.orchestrator import start_workstream
 
-        return start_workstream("acme/sample", f"Drift {mode} {n}", mode=mode, issue_number=200 + n)["task_id"]
+        card = start_workstream("acme/sample", f"Drift {mode} {n}", mode=mode, issue_number=200 + n)["task_id"]
+        self.workspace = _claim(card)
+        return card
 
     def _call(self, card_id: str, tool: str = "terminal") -> Any:
         from unittest import mock
@@ -1334,7 +1364,7 @@ class TestRoleDriftGuard(unittest.TestCase):
         self.assertIsNone(self._call(card_id, "kanban_block"))
         return reason
 
-    def test_modified_and_staged_files_block_in_workspace_and_scratch_until_kanban_block(self):
+    def test_modified_and_staged_files_block_until_kanban_block(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
         from tests._harness_fixtures import _git
@@ -1356,7 +1386,7 @@ class TestRoleDriftGuard(unittest.TestCase):
             self.assertIn("BLOCKED: role_drift:", str(_dispatch_pre_tool_call_hooks("terminal", {"command": "ls"})[0]))
             self.assertIsNone(_dispatch_pre_tool_call_hooks("kanban_block", {"reason": "role_drift: x"})[0])
         _git(self.workspace, "checkout", "--", "README.md")
-        deep = self._scratch(card, "a/b/c")
+        deep = self.workspace
         (deep / "new.txt").write_text("x\n")
         _git(deep, "add", "new.txt")
         (deep / "README.md").write_text("edited\n")
@@ -1364,14 +1394,13 @@ class TestRoleDriftGuard(unittest.TestCase):
         for name in ("read_file", "kanban_complete", "kanban_heartbeat", "delegate_task", "factonio_log_decision"):
             self.assertTrue(self._call(card, name)["message"].startswith("BLOCKED: role_drift:"), name)
         with connect_closing() as conn:
-            self.assertIsNotNone(kb.claim_task(conn, card))
             self.assertTrue(kb.block_task(conn, card, reason=reason, kind="needs_input"))
         task = _task(card)
         self.assertEqual((task.status, task.block_kind), ("blocked", "needs_input"))
 
     def test_files_are_capped_per_checkout_and_every_checkout_is_listed(self):
         card = self._start()
-        clone = self._scratch(card)
+        clone = self.workspace
         names = [f"f{i:02d}.txt" for i in range(12)]
         from tests._harness_fixtures import _commit_all
 
@@ -1380,15 +1409,14 @@ class TestRoleDriftGuard(unittest.TestCase):
         _commit_all(clone, "more")
         for name in names:
             (clone / name).write_text("y\n")
-        (self.workspace / "README.md").write_text("edited\n")
         msg = self._call(card)["message"]
-        self.assertIn("hold 13 modified tracked file(s)", msg)
-        self.assertIn(f"- {self.workspace}: README.md\n", msg)
+        self.assertIn("hold 12 modified tracked file(s)", msg)
         self.assertIn(f"- {clone}: {', '.join(names[:10])} (+2 more)\n", msg)
 
-    def test_clean_checkouts_pass_in_every_mode(self):
+    def test_scratch_and_shared_checkout_edits_pass_in_every_mode(self):
         from tests._harness_fixtures import _commit_all, _git
 
+        repo = self._wide()
         for n, mode in enumerate(("feature", "bug", "refactor", "perf", "investigate")):
             with self.subTest(mode=mode):
                 card = self._start(mode, n)
@@ -1398,19 +1426,12 @@ class TestRoleDriftGuard(unittest.TestCase):
                 (clone / "README.md").write_text("v2\n")
                 _commit_all(clone, "new commit")
                 _git(clone, "checkout", "-q", "--detach", "HEAD~1")
-                too_deep = self._scratch(card, "a/b/c/d")
-                vendored = self._scratch(card, "node_modules/pkg")
-                nested = _checkout(clone / "sub" / "inner")
-                linked = self.home / "cache" / "scratch" / card / "link"
-                linked.symlink_to(self.workspace.parent / "elsewhere", target_is_directory=True)
-                _checkout(self.workspace.parent / "elsewhere")
-                for dirty in (too_deep, vendored, nested, self.workspace.parent / "elsewhere"):
-                    (dirty / "README.md").write_text("drift outside the walk\n")
+                copy = self._archive(repo, self.home / "cache" / "scratch" / card / "copy")
+                for dirty in (clone, copy, repo, self.home / "dev" / "sample"):
+                    (dirty / "README.md").write_text("edited\n")
                 (self.workspace / "untracked.txt").write_text("x\n")
                 self.assertIsNone(self._call(card))
                 self.assertEqual(self._rows(card), [])
-                shutil.rmtree(self.workspace.parent / "elsewhere")
-                (self.workspace / "untracked.txt").unlink()
 
     def test_first_detection_appends_one_trail_row_and_a_failed_write_still_blocks(self):
         from unittest import mock
@@ -1472,11 +1493,9 @@ class TestRoleDriftGuard(unittest.TestCase):
         import sqlite3
         from unittest import mock
 
-        from hermes_cli.kanban_db_connect import connect_closing
-
         card = self._start()
-        broken = self.home / "cache" / "scratch" / card / "broken"
-        broken.mkdir(parents=True)
+        broken = self.workspace
+        link = (broken / ".git").read_text()
         (broken / ".git").write_text("garbage\n")
         failures = {"git exits non-zero": None,
                     "card read raises": mock.patch.object(self.dg, "load_define_card",
@@ -1490,21 +1509,13 @@ class TestRoleDriftGuard(unittest.TestCase):
                 self.assertTrue(out["message"].endswith('Call kanban_block with kind "needs_input" and reason '
                                                         '"role_drift: guard failed closed".'))
                 self.assertIsNone(self._call(card, "kanban_block"))
-        (broken / ".git").unlink()
+        (broken / ".git").write_text(link)
         self.assertIsNone(self._call(card))
-        # An existing workspace that is not itself a checkout is walked and passes, even inside another repository.
-        # A removed workspace fails closed (docs/pipeline.md: restore the workspace, remove only scratch clones).
-        for not_a_checkout in (self.home / "not-a-checkout", self.workspace / "sub", self.home / "removed"):
-            if not_a_checkout.name != "removed":
-                not_a_checkout.mkdir()
-            with connect_closing() as conn:
-                conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(not_a_checkout), card))
-                conn.commit()
-            self.dg.clear_define_card_cache()
-            if not_a_checkout.name == "removed":
-                self.assertIn("role_drift guard failed closed", self._call(card)["message"])
-            else:
-                self.assertIsNone(self._call(card))
+        # A running Card never falls back to an enclosing or registered checkout, and a removed worktree fails closed.
+        (broken / "sub").mkdir()
+        for other in (self.home, broken / "sub", self.home / "removed", self.home / "dev" / "sample"):
+            self._set_workspace(card, other)
+            self.assertIn("role_drift guard failed closed", self._call(card)["message"])
             self.assertIsNone(self._call(card, "kanban_block"))
 
     def _set_workspace(self, card_id: str, workspace: Path | str) -> None:
@@ -1515,32 +1526,10 @@ class TestRoleDriftGuard(unittest.TestCase):
             conn.commit()
         self.dg.clear_define_card_cache()
 
-    def test_a_non_checkout_workspace_is_walked_and_never_reads_its_enclosing_checkout(self):
-        from unittest import mock
-
+    def test_a_linked_worktree_and_a_submodule_report_their_own_files(self):
         from tests._harness_fixtures import _git
 
         card = self._start()
-        enclosing = _checkout(self.home / "enclosing")
-        for rel in ("foo:bar/notrepo", "plain/notrepo", "a\nb/notrepo", "-lead/notrepo", "g*[?]/notrepo"):
-            not_a_checkout = enclosing / rel
-            not_a_checkout.mkdir(parents=True)
-            self._set_workspace(card, not_a_checkout)
-            for state in ("clean", "dirty"):
-                (enclosing / "README.md").write_text("drift\n" if state == "dirty" else "# sample\n")
-                with self.subTest(rel=rel, state=state):
-                    with mock.patch.object(self.dg, "run_git_ro", side_effect=AssertionError("git ran")):
-                        self.assertIsNone(self._call(card))
-                    self.assertIsNone(self._call(card, "kanban_block"))
-            clone = _checkout(not_a_checkout / "clone")
-            (clone / "README.md").write_text("edited\n")
-            with self.subTest(rel=rel, clone=True):
-                entry = str(clone).replace("\n", "\\x0a") + ": README.md"
-                lines = self._call(card)["message"].splitlines()
-                self.assertEqual((lines[1], lines[2]), (f"- {entry}", 'Stop now. Call kanban_block with kind '
-                                                                       '"needs_input" and this reason:'))
-                self.assertEqual(lines[3], f"role_drift: {entry}")
-            shutil.rmtree(clone)
         self._set_workspace(card, "dev/sample")
         self.assertIn("is not absolute", self._call(card)["message"])
         # A linked worktree and a submodule checkout (`.git` is a file) report their own files, under a colon path too.
@@ -1552,67 +1541,37 @@ class TestRoleDriftGuard(unittest.TestCase):
         for checkout in (self.home / "wt:x" / "linked", sub / "m"):
             self.assertTrue((checkout / ".git").is_file())
             self._set_workspace(card, checkout)
-            (enclosing / "README.md").write_text("# sample\n")
             self.assertIsNone(self._call(card))
             (checkout / "README.md").write_text("edited\n")
             self._assert_drift(card, {checkout: ["README.md"]})
 
-    def test_a_title_only_cards_plain_workspace_is_walked_like_scratch(self):
-        from hermes_cli import kanban_db as kb
+    def test_a_run_without_its_primary_output_stops_at_the_limit_until_it_is_written(self):
         from hermes_cli.kanban_db_connect import connect_closing
 
-        plain = self.home / "plainws"
-        plain.mkdir()
-        with connect_closing() as conn:
-            card = kb.create_task(conn, title="[define] Follow-up", body="Fix the expectation.",
-                                  workspace_kind="dir", workspace_path=str(plain))
-        self.assertIsNone(self._call(card))
-        outside = _checkout(self.home / "outside")
-        (outside / "README.md").write_text("drift outside the walk\n")
-        (plain / "link").symlink_to(outside, target_is_directory=True)
-        for rel in ("a/b/c/d", "node_modules/pkg", "x/node_modules/pkg"):
-            (_checkout(plain / rel) / "README.md").write_text("drift outside the walk\n")
-        self.assertIsNone(self._call(card))
-        for rel in ("clone", "p/q/r"):
-            with self.subTest(rel=rel):
-                clone = _checkout(plain / rel)
-                (clone / "README.md").write_text("edited\n")
-                self._assert_drift(card, {clone: ["README.md"]})
-                shutil.rmtree(clone)
-        self.assertIsNone(self._call(card))
-        clone, deep = _checkout(plain / "clone"), _checkout(plain / "p" / "q" / "r")
-        scratch = self._scratch(card)
-        for dirty in (clone, deep, scratch):
-            (dirty / "README.md").write_text("edited\n")
-        self._assert_drift(card, {clone: ["README.md"], deep: ["README.md"], scratch: ["README.md"]})
-        self._set_workspace(card, clone)  # the workspace itself is a checkout: read with git status as today
-        self._assert_drift(card, {clone: ["README.md"], scratch: ["README.md"]})
-        self.assertEqual(len(self._rows(card)), 1)
-        self._set_workspace(card, plain)
-        broken = plain / "garbage"
-        broken.mkdir()
-        (broken / ".git").write_text("garbage\n")
-        out = self._call(card)
-        self.assertTrue(out["message"].startswith("BLOCKED: role_drift guard failed closed: "), out["message"])
-        self.assertIsNone(self._call(card, "kanban_block"))
-        for path, detail in ((plain / "gone", "does not exist"), (plain / "file.txt", "Not a directory")):
-            if path.name == "file.txt":
-                path.write_text("x\n")
-            self._set_workspace(card, path)
-            out = self._call(card)
-            self.assertTrue(out["message"].startswith("BLOCKED: role_drift guard failed closed: "), out["message"])
-            self.assertIn(detail, out["message"])
-        if os.geteuid() != 0:
-            self._set_workspace(card, plain)
-            shutil.rmtree(broken)
-            for dirty in (clone, deep, scratch):
-                (dirty / "README.md").write_text("# sample\n")
-            self.assertIsNone(self._call(card))
-            plain.chmod(0)
-            self.addCleanup(plain.chmod, 0o700)
-            self.assertIn("role_drift guard failed closed", self._call(card)["message"])
-            plain.chmod(0o700)
-            self.assertIsNone(self._call(card))
+        for n, (mode, name, other) in enumerate((("feature", "spec.md", "investigation.md"),
+                                                 ("investigate", "investigation.md", "spec.md"))):
+            with self.subTest(mode=mode), mock.patch.object(self.dg, "time") as clock, connect_closing() as conn:
+                card = self._start(mode, n)
+                conn.executescript("UPDATE tasks SET started_at = 1")  # an earlier claim never counts
+                primary = (loaded := self.dg.load_define_card(card)).primary_path
+                (primary.parent / other).write_text("not this Card's output\n")
+                clock.time.return_value = loaded.run_started_at + 1799
+                self.assertIsNone(self._call(card))
+                clock.time.return_value += 1
+                for write in (lambda: None, primary.touch):
+                    write()
+                    self.assertIn(f"\nrole_drift: {primary}: missing or empty after 1800 seconds\n",
+                                  self._call(card)["message"])
+                    self.assertIsNone(self._call(card, "kanban_block"))
+                self.assertEqual([r["evidence"] for r in self._rows(card)], [
+                    {"checkouts": [], "total": 0, "primary_output": name, "limit_seconds": 1800}])
+                primary.write_text("# Draft\n")
+                self.assertIsNone(self._call(card))
+                (self.workspace / "README.md").write_text("edited\n")
+                self._assert_drift(card, {self.workspace: ["README.md"]})
+                conn.executescript("UPDATE tasks SET current_run_id = 999")
+                self.dg.clear_define_card_cache()
+                self.assertIn("no readable start time", self._call(card)["message"])
 
     def test_checkout_config_neither_redirects_nor_hides_status(self):
         from tests._harness_fixtures import _git
@@ -1628,7 +1587,7 @@ class TestRoleDriftGuard(unittest.TestCase):
         for n, (label, settings) in enumerate(cases.items(), start=2):
             with self.subTest(label):
                 card = self._start(n=n)
-                clone = self._scratch(card)
+                clone = self.workspace
                 if label.endswith("ignore") or label.endswith("Submodules"):
                     _git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(twin), "m")
                     _git(clone, "commit", "-qm", "submodule")
@@ -1641,16 +1600,19 @@ class TestRoleDriftGuard(unittest.TestCase):
                     _git(clone, "status")  # caches the hook's token in the index, so git trusts the hook from now on
                 edited.write_text("edited\n")
                 self._assert_drift(card, {clone: expected})
+                for key, _ in settings:  # the worktrees share one config
+                    _git(clone, "config", "--unset", key)
 
     def test_no_line_boundary_in_a_path_can_split_the_refusal(self):
-        from tests._harness_fixtures import _commit_all
+        from tests._harness_fixtures import _commit_all, _git
 
         breaks = [chr(c) for c in range(0x110000) if len(f"a{chr(c)}b".splitlines()) == 2]
         names = sorted(f"{ord(ch):x}{ch}.txt" for ch in breaks)
         card = self._start()
-        clone = self._scratch(card, "line\nbreak")
-        plain = self._scratch(card, "café-日本")
-        for checkout, files in ((clone, names), (plain, ["naïve-ü-文件.txt"])):
+        clone = self.home / "line\nbreak-日本"
+        _git(self.workspace, "worktree", "add", "-q", "--detach", str(clone))
+        self._set_workspace(card, clone)
+        for checkout, files in ((clone, names),):
             for name in files:
                 (checkout / name).write_text("x\n")
             _commit_all(checkout, "odd names")
@@ -1661,11 +1623,10 @@ class TestRoleDriftGuard(unittest.TestCase):
             return "".join(ch if ch not in breaks else f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else
                            f"\\u{ord(ch):04x}" for ch in text)
 
-        entries = [f"{escaped(str(clone))}: {', '.join(map(escaped, names))}", f"{plain}: naïve-ü-文件.txt"]
+        entry = f"{escaped(str(clone))}: {', '.join(map(escaped, names))}"
         message = self._call(card)["message"]
-        self.assertEqual(message.splitlines()[1:3], [f"- {entry}" for entry in sorted(entries)])
-        self.assertIn(f"\nrole_drift: {'; '.join(sorted(entries))}\n", message)
-        self.assertEqual(len(message.splitlines()), 6)
+        self.assertEqual((message.splitlines()[1], len(message.splitlines())), (f"- {entry}", 5))
+        self.assertIn(f"\nrole_drift: {entry}\n", message)
         self.assertIn("\\u2028", message)
 
     def test_the_documented_recovery_clears_a_drifted_submodule(self):
@@ -1674,10 +1635,10 @@ class TestRoleDriftGuard(unittest.TestCase):
 
         from tests._harness_fixtures import _git
 
+        card = self._start()
         twin = _checkout(self.home / "twin")
         _git(self.workspace, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(twin), "m")
         _git(self.workspace, "commit", "-qm", "submodule")
-        card = self._start()
         (self.workspace / "m" / "README.md").write_text("edited\n")
         (self.workspace / "README.md").write_text("edited\n")
         self._assert_drift(card, {self.workspace: ["README.md", "m"]})
@@ -1685,16 +1646,6 @@ class TestRoleDriftGuard(unittest.TestCase):
                       if line.startswith("- **`role_drift` block:**"))
         command = shlex.split(re.search(r"restore the listed checkout \(`(git restore [^`]+)`", bullet).group(1))
         _git(self.workspace, *command[1:])
-        self.assertIsNone(self._call(card))
-
-    def test_a_symlinked_scratch_root_is_not_followed(self):
-        card = self._start()
-        outside = self.workspace.parent / "outside"
-        (_checkout(outside / "clone") / "README.md").write_text("drift outside the scratch tree\n")
-        scratch = self.home / "cache" / "scratch" / card
-        scratch.parent.mkdir(parents=True, exist_ok=True)
-        scratch.symlink_to(outside, target_is_directory=True)
-        self.assertEqual(self.dg.scratch_checkouts(scratch), [])
         self.assertIsNone(self._call(card))
 
     def test_inherited_git_location_variables_redirect_neither_the_fixture_nor_the_guard(self):
@@ -1732,25 +1683,18 @@ class TestRoleDriftGuard(unittest.TestCase):
         with connect_closing() as conn:
             build = kb.create_task(conn, title="[build] unit", skills=["factonio:build"], body="## Factonio Build Card\n",
                                    workspace_kind="dir", workspace_path=str(self.workspace))
-            arena = kb.create_task(conn, title="[define] arena candidate", skills=["factonio:define"], body=(
-                "## Factonio Arena Candidate Card (define)\n- Workstream: `w`\n"
-                "- Arena: `ar_abcdef12` (role=`candidate`, target=`define`, slot=`a`, vendor=`openai`, model=`m`)\n"
-                "\n## Request\nx\n"))
+            shared = kb.create_task(conn, title="[define] shared checkout", workspace_kind="dir",
+                                    workspace_path=str(self.workspace))
         (self.workspace / "README.md").write_text("edited\n")
         self._scratch(build)
         with mock.patch.object(self.dg, "run_git_ro", side_effect=AssertionError("git ran")), \
                 mock.patch.object(self.dg, "read_task_row", wraps=self.dg.read_task_row) as opened:
-            for card in (build, self._start("quick"), "t_missing"):
+            for card in (build, shared, self._start("quick"), "t_missing"):
                 for tool in ("terminal", "read_file", "kanban_complete"):
                     self.assertIsNone(self._call(card, tool), (card, tool))
-            self.assertEqual(opened.call_count, 3)
+            self.assertEqual(opened.call_count, 4)
             self.assertIsNone(self.hook(tool_name="terminal", args={}))
-            self.assertEqual(opened.call_count, 3)
-        arena_clone = self._scratch(arena)
-        (arena_clone / "README.md").write_text("edited\n")
-        self.assertTrue(self._call(arena)["message"].startswith("BLOCKED: role_drift: "))
-
-    # --- copies of a registered Repository without .git ---------------------------------------------------------
+            self.assertEqual(opened.call_count, 4)
 
     _WIDE_FILES = ("README.md", "LICENSE", "Makefile", "package.json", ".gitignore")
 
@@ -1768,7 +1712,6 @@ class TestRoleDriftGuard(unittest.TestCase):
         (repo / "link.md").symlink_to("README.md")
         _commit_all(repo, "initial")
         add_repo(f"acme/{name}", local_path=str(repo), clone=False, inspect_remote=False)
-        self.dg.clear_registered_roots_cache()
         return repo
 
     def _archive(self, repo: Path, dest: Path) -> Path:
@@ -1782,151 +1725,6 @@ class TestRoleDriftGuard(unittest.TestCase):
         with tarfile.open(tar) as archive:
             archive.extractall(dest, filter="data")
         return dest
-
-    def test_copy_matches_is_a_subset_test_over_root_file_names(self):
-        roots = ((("acme-a",), frozenset({"a", "b", "c", "d"})), (("acme-b", "acme-c"), frozenset({"a", "b", "c", "e"})))
-        cases = {frozenset("abcd"): ("acme-a",), frozenset("abcde"): ("acme-a", "acme-b", "acme-c"),
-                 frozenset("abc"): (), frozenset("abcdx"): ("acme-a",), frozenset(): (), frozenset("abce"):
-                 ("acme-b", "acme-c")}
-        for names, expected in cases.items():
-            with self.subTest(names=sorted(names)):
-                self.assertEqual(self.dg.copy_matches(names, roots), expected)
-        self.assertEqual(self.dg.copy_matches(frozenset("abcd"), ()), ())
-
-    def test_an_archive_copy_blocks_with_its_entry_until_it_is_deleted(self):
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        repo = self._wide()
-        card = self._start()
-        copy = self._archive(repo, self.home / "cache" / "scratch" / card / "copy")
-        (copy / "README.md").write_text("edited in the copy\n")
-        entry = f"{copy}: copy of acme-wide (no .git)"
-        out = self._call(card)
-        lines = out["message"].splitlines()
-        self.assertEqual(out["action"], "block")
-        self.assertTrue(lines[0].startswith("BLOCKED: role_drift: this Define Card can see 1 copy(ies) of a "
-                                            "registered Repository without .git."), lines[0])
-        self.assertEqual(lines[1:4], [f"- {entry}", 'Stop now. Call kanban_block with kind "needs_input" and this '
-                                                    'reason:', f"role_drift: {entry}"])
-        self.assertIn("git clone or git worktree", lines[4])
-        self.assertEqual(len(lines), 5)
-        self.assertIsNone(self._call(card, "kanban_block"))
-        rows = self._rows(card)
-        self.assertEqual([r["evidence"] for r in rows], [{"checkouts": [], "total": 0, "copies": [
-            {"path": str(copy), "repositories": ["acme-wide"]}]}])
-        self.assertIn("copy", rows[0]["why"])
-        with connect_closing() as conn:
-            self.assertIsNotNone(kb.claim_task(conn, card))
-            self.assertTrue(kb.block_task(conn, card, reason=lines[3], kind="needs_input"))
-        shutil.rmtree(copy)
-        self.assertIsNone(self._call(card))
-        self.assertEqual(len(self._rows(card)), 1)
-
-    def test_a_title_only_cards_workspace_copy_and_a_modified_clone_give_both_entries(self):
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        repo = self._wide()
-        plain = self.home / "plainws"
-        plain.mkdir()
-        with connect_closing() as conn:
-            card = kb.create_task(conn, title="[define] Follow-up", body="Fix the expectation.",
-                                  workspace_kind="dir", workspace_path=str(plain))
-        self.assertIsNone(self._call(card))
-        shutil.copytree(repo, plain, symlinks=True, dirs_exist_ok=True)  # depth 0: the workspace itself is the copy
-        shutil.rmtree(plain / ".git")
-        cp_copy = shutil.copytree(repo, self.home / "cache" / "scratch" / card / "x" / "cp", symlinks=True)
-        shutil.rmtree(cp_copy / ".git")
-        clone = self._scratch(card)
-        (clone / "README.md").write_text("edited\n")
-        msg = self._call(card)["message"]
-        entries = [f"{clone}: README.md", f"{cp_copy}: copy of acme-wide (no .git)", f"{plain}: copy of acme-wide "
-                   "(no .git)"]
-        self.assertTrue(msg.startswith("BLOCKED: role_drift: this Define Card can see 2 copy(ies) of a registered "
-                                       "Repository without .git, and its checkouts hold 1 modified tracked file(s)."))
-        self.assertEqual(msg.splitlines()[1:4], [f"- {entries[0]}", *sorted(f"- {e}" for e in entries[1:])])
-        self.assertIn("\nrole_drift: " + "; ".join([entries[0], *sorted(entries[1:])]) + "\n", msg)
-        evidence = self._rows(card)[0]["evidence"]
-        self.assertEqual((evidence["total"], [c["path"] for c in evidence["copies"]]),
-                         (1, sorted([str(plain), str(cp_copy)])))
-
-    def test_near_copies_clones_and_worktrees_pass(self):
-        from tests._harness_fixtures import _git
-
-        repo = self._wide()
-        card = self._start()
-        scratch = self.home / "cache" / "scratch" / card
-        _git(repo, "clone", "-q", str(repo), str(scratch / "clone"))
-        _git(repo, "worktree", "add", "-q", "--detach", str(scratch / "wt"))
-        lacking = self._archive(repo, scratch / "lacking")
-        (lacking / "Makefile").unlink()
-        symlinked = self._archive(repo, scratch / "symlinked")
-        (symlinked / "LICENSE").unlink()
-        (symlinked / "LICENSE").symlink_to("README.md")
-        self._archive(repo, scratch / "a" / "b" / "c" / "deep")
-        self._archive(repo, scratch / "node_modules" / "pkg")
-        self._archive(repo, scratch / "x" / "node_modules")
-        self.assertIsNone(self._call(card))
-        self.assertEqual(self._rows(card), [])
-
-    def test_small_unborn_and_missing_registrations_are_skipped(self):
-        from factonio.repos import add_repo
-        from tests._harness_fixtures import _git
-
-        small = self._wide("small", files=("README.md", "LICENSE", "go.mod"))
-        unborn = self.home / "dev" / "unborn"
-        unborn.mkdir(parents=True)
-        _git(unborn, "init", "-q")
-        add_repo("acme/unborn", local_path=str(unborn), clone=False, inspect_remote=False)
-        gone = self._wide("gone")
-        card = self._start()
-        self._archive(small, self.home / "cache" / "scratch" / card / "small")
-        self._archive(gone, self.home / "cache" / "scratch" / card / "gone")
-        shutil.rmtree(gone)
-        self.dg.clear_registered_roots_cache()
-        self.assertEqual(self.dg.registered_root_files(), ())
-        self.assertIsNone(self._call(card))
-
-    def test_an_unreadable_registration_fails_closed_until_it_is_repaired(self):
-        from factonio.config.config import list_repos, save_repos_store
-
-        repo = self._wide()
-        card = self._start()
-        self.assertIsNone(self._call(card))
-        (repo / ".git").rename(repo / "dotgit.moved")
-        self.dg.clear_registered_roots_cache()
-        for _ in range(2):  # a failure is not cached
-            out = self._call(card)
-            self.assertTrue(out["message"].startswith("BLOCKED: role_drift guard failed closed: "), out["message"])
-            self.assertIn(f"registered Repository {repo} cannot be read as a git checkout", out["message"])
-            self.assertIsNone(self._call(card, "kanban_block"))
-        (repo / "dotgit.moved").rename(repo / ".git")
-        self.assertIsNone(self._call(card))
-        copy = self._archive(repo, self.home / "cache" / "scratch" / card / "copy")
-        save_repos_store({**list_repos(), "acme-alias": {**list_repos()["acme-wide"], "slug": "acme-alias"}})
-        self.dg.clear_registered_roots_cache()
-        self.assertIn(f"- {copy}: copy of acme-alias, acme-wide (no .git)\n", self._call(card)["message"])
-
-    def test_other_cards_and_sessions_read_no_registration(self):
-        from unittest import mock
-
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        repo = self._wide()
-        with connect_closing() as conn:
-            build = kb.create_task(conn, title="[build] unit", skills=["factonio:build"], body="## Factonio Build Card\n",
-                                   workspace_kind="dir", workspace_path=str(self.workspace))
-        quick, define = self._start("quick"), self._start()
-        self._archive(repo, self.home / "cache" / "scratch" / build / "copy")
-        self.dg.clear_registered_roots_cache()
-        with mock.patch.object(self.dg, "list_repos", side_effect=AssertionError("registry read")), \
-                mock.patch.object(self.dg.git_cli, "run_git_ro", side_effect=AssertionError("git ran")):
-            for card in (build, quick, "t_missing"):
-                self.assertIsNone(self._call(card), card)
-            self.assertIsNone(self.hook(tool_name="terminal", args={}))
-            self.assertIn("registry read", self._call(define)["message"])
 
 
 if __name__ == "__main__":

@@ -23,10 +23,10 @@ __all__ = [
     "InsightsPerformance", "InsightsPerformanceResponse", "InsightsDetailGroup", "InsightsDetailContributor",
     "InsightsDetailResponse", "InsightsCallDistribution", "InsightsHookTiming", "InsightsContributorResponse",
     "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "FramingLatestV2",
-    "QueueReasonV2", "DependencyNodeV2", "DependencyPlanV2", "CiFreshnessV2",
+    "QueueParentV2", "QueueReasonV2", "DependencyNodeV2", "DependencyPlanV2", "CiFreshnessV2",
     "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
     "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
-    "CountersignV2", "EarlierRunV2", "MechanicalRunV2", "MechanicalRoundV2", "RetrySummaryV2", "SpecialistReviewerV2",
+    "CountersignV2", "EarlierRunV2", "RunCountsV2", "CrashStopV2", "MechanicalRunV2", "MechanicalRoundV2", "RetrySummaryV2", "SpecialistReviewerV2",
     "SpecialistRoundV2", "SpecialistHistoryV2", "SpecialistReviewV2", "RetryV2", "UnitDetailV2", "ArenaV2",
     "PauseRunningV2", "PauseForgeOperationV2", "WorkstreamPauseV2", "WorkstreamDetailResponse", "PauseResponse",
     "ResumeInvalidatedV2", "ResumeStartedV2", "ResumeResponse", "AttentionPreviewV2",
@@ -38,8 +38,10 @@ __all__ = [
     "InterventionCommentV2", "InterventionClosedV2", "InterventionPriorDecisionV2", "InterventionPriorV2",
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
+    "RejectionChoiceV2", "RejectionDecisionResponse",
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
-    "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse",
+    "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
+    "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -459,16 +461,13 @@ def _load_part(stem: str) -> Any:
 
 
 _insights = _load_part("schemas_insights")
-InsightsPassTally, InsightsEscapes, InsightsRetries = (
-    _insights.InsightsPassTally, _insights.InsightsEscapes, _insights.InsightsRetries)
-InsightsBucket, InsightsTile, InsightsPhaseDuration = (
-    _insights.InsightsBucket, _insights.InsightsTile, _insights.InsightsPhaseDuration)
+InsightsPassTally, InsightsEscapes, InsightsRetries = _insights.InsightsPassTally, _insights.InsightsEscapes, _insights.InsightsRetries
+InsightsBucket, InsightsTile, InsightsPhaseDuration = _insights.InsightsBucket, _insights.InsightsTile, _insights.InsightsPhaseDuration
 InsightsResponse, InsightsPerformancePoint = _insights.InsightsResponse, _insights.InsightsPerformancePoint
 InsightsPerformanceSeries, InsightsPerformance = _insights.InsightsPerformanceSeries, _insights.InsightsPerformance
 InsightsPerformanceResponse, InsightsDetailGroup = _insights.InsightsPerformanceResponse, _insights.InsightsDetailGroup
 InsightsDetailContributor, InsightsDetailResponse = _insights.InsightsDetailContributor, _insights.InsightsDetailResponse
-InsightsCallDistribution, InsightsHookTiming = _insights.InsightsCallDistribution, _insights.InsightsHookTiming
-InsightsContributorResponse = _insights.InsightsContributorResponse
+InsightsCallDistribution, InsightsHookTiming, InsightsContributorResponse = _insights.InsightsCallDistribution, _insights.InsightsHookTiming, _insights.InsightsContributorResponse
 
 
 # --- /v2 workstreams ------------------------------------------------------------------------------------------
@@ -476,7 +475,7 @@ InsightsContributorResponse = _insights.InsightsContributorResponse
 WorkstreamStatusV2 = Literal["needs_you", "attention", "in_progress", "waiting", "done"]
 UnitStateV2 = Literal["queued", "running", "gate_wait", "attention", "needs_input", "human", "done", "countersigned",
                       "merged"]
-StageStatusV2 = Literal["pending", "running", "pass", "fail", "warn", "skipped"]
+StageStatusV2 = Literal["pending", "running", "pass", "fail", "warn", "skipped", "needs_input"]
 ToneV2 = Literal["ok", "bad", "warn", "info", "muted"]
 UnitStageV2 = Literal["build", "mechanical_verification", "ai_verification", "merge_gate"]
 MergeStateV2 = Literal["not_started", "checking", "held", "ready", "merged"]
@@ -487,12 +486,16 @@ _UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_ga
 WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
 if TYPE_CHECKING:
-    from dashboard.schemas_history import (CardV2, EarlierRunV2, MechanicalRoundV2, MechanicalRunV2, RetryAssessmentV2, RetryDecisionResponseV2,
+    from dashboard.schemas_history import (CardV2, CrashStopV2, DisplayStatusV2, EarlierRunV2, StageHintV2, _check_stage_hints, MechanicalRoundV2, MechanicalRunV2, RejectionChoiceV2,
+                                           RejectionDecisionResponse, RetryAssessmentV2, RetryDecisionResponseV2, RunCountsV2,
                                            RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:
-    from dashboard.schemas_dependencies import DependencyNodeV2, DependencyPlanV2, QueueReasonV2, _check_dependencies
+    from dashboard.schemas_dependencies import DependencyNodeV2, DependencyPlanV2, QueueParentV2 as QueueParentV2, QueueReasonV2, _check_dependencies
 with open(__file__.removesuffix("schemas.py") + "schemas_dependencies.py", encoding="utf-8") as _deps: exec(compile(_deps.read(), _deps.name, "exec"))  # the same way
+if TYPE_CHECKING:
+    from dashboard.schemas_resources import ResourceConfirmRequest, ResourceHolderV2, ResourceLimitV2, ResourcePoolV2, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse, ResourceWaiterV2
+with open(__file__.removesuffix("schemas.py") + "schemas_resources.py", encoding="utf-8") as _resources: exec(compile(_resources.read(), _resources.name, "exec"))  # the same way
 
 
 def _non_negative(value: Optional[int], field: str) -> None:
@@ -532,7 +535,7 @@ class FramingActiveV2(_Wire):
 
 
 class FramingLatestV2(_Wire):
-    """The newest card of a framing step; live seconds = ``active_seconds + (now - anchor) / 1000``."""
+    """The card a framing step speaks for (`FramingStepV2.latest`); live seconds = ``active_seconds + (now - anchor) / 1000``."""
 
     card_id: str
     title: str
@@ -540,16 +543,17 @@ class FramingLatestV2(_Wire):
     vendor: Optional[str]
     model_short: Optional[str]
     active_seconds: Optional[int] = Field(ge=0)  # null: no recorded current attempt (no clock, never a zero)
-    anchor_epoch_ms: Optional[int]
+    anchor_epoch_ms: Optional[int]; display_status: Optional[DisplayStatusV2] = None
 
 
 class FramingStepV2(_Wire):
-    """The Define or Design stage of a workstream: ``latest`` is its newest card (live seconds as `CardV2`) and
-    ``need`` its first needs-you inbox item; ``awaiting`` is a design waiting for the owner's approval."""
+    """The Define or Design stage of a workstream: ``latest`` is its newest card, or while it is
+    ``awaiting`` the newest card awaiting approval (live seconds as `CardV2`), and ``need`` its first needs-you inbox
+    item; ``needs_input`` is a newest card blocked on a question to the owner."""
 
     phase: Literal["define", "design"]
     label: str
-    status: Literal["pending", "running", "pass", "warn", "fail", "skipped", "awaiting"]
+    status: Literal["pending", "running", "pass", "warn", "fail", "skipped", "awaiting", "needs_input"]
     card_count: int = Field(ge=0)
     latest: Optional[FramingLatestV2]
     wall_seconds: Optional[int] = Field(ge=0)
@@ -597,10 +601,12 @@ class _UnitFieldsV2(_Wire):
     merge_state: MergeStateV2
     activity: UnitActivityV2; retry_summary: Optional[RetrySummaryV2] = None  # summary and detail alike; absent from an older backend
     queue_reason: Optional[QueueReasonV2] = None  # a Queued Unit's served reason; absent from an older backend
+    stage_hints: Optional[dict[str, StageHintV2]] = None  # by stage code, sparse; absent from an older backend
     ci_freshness: Optional[CiFreshnessV2] = None  # null: no automatic refresh target; absent from an older backend
 
     @model_validator(mode="after")
     def _merge_truth(self) -> "_UnitFieldsV2":
+        _check_stage_hints(self.stage_hints, self.spine)
         merged = self.change is not None and self.change.state == "merged"
         truths = {self.merge_state == "merged", self.spine[-1] == "pass", self.badge == "Merged", self.tone == "ok",
                   self.activity == "merged"}
@@ -754,7 +760,7 @@ class MergeGateV2(_Wire):
     observed_head_sha: Optional[str] = None  # an open snapshot's own HEAD (vs the Unit's head_sha); absent: older backend
 
 
-class PanelLaneV2(_Wire): card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]; model_short: Optional[str]
+class PanelLaneV2(_Wire): card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]; model_short: Optional[str]; display_status: Optional[DisplayStatusV2] = None
 
 
 class PanelV2(_Wire):
@@ -928,6 +934,7 @@ class InboxItemV2(_Wire):
     in_session: Optional[bool]  # with `focus_session` only: the item is in that chat session's inbox
     intervention: Optional[InterventionV2] = None  # absent from an older backend
     reason: Optional[str] = None  # needs-you lane only: one line (<= 80 chars) from structured facts, never worker text
+    rejection_choice: Optional[RejectionChoiceV2] = None  # a current rejection's open owner choice, confirmed on the Dashboard
 
     _text = field_validator("id", "title", "sentence")(staticmethod(_non_blank_text))
     _relative_link = field_validator("deep_link")(staticmethod(_check_endpoint))

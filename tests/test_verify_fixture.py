@@ -48,6 +48,7 @@ _spec.loader.exec_module(vf)
 
 import verify_fixture_examples as vfx  # noqa: E402  (tools/, on sys.path once the fixture module loaded)
 import verify_fixture_seed as vfs  # noqa: E402
+import verify_fixture_store as vfstore  # noqa: E402
 
 WORKER_KEYS = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE", "HERMES_PROFILE", "HERMES_DELEGATED_CHILD_CONTEXT")
 
@@ -136,13 +137,14 @@ class TestAdmissionPolicy(unittest.TestCase):
         p = vf.API_PREFIX
         for method, path in (("GET", "/status"), ("GET", "/cards"), ("GET", "/trail"), ("GET", "/v2/workstreams"),
                              ("GET", "/v2/workstreams/w"), ("GET", "/v2/inbox"), ("GET", "/v2/inbox/x-0"),
-                             ("POST", "/workstreams/w/pause"),
+                             ("GET", "/v2/resources"), ("PUT", "/v2/resources"), ("POST", "/workstreams/w/pause"),
                              ("POST", "/workstreams/w/resume")):
             self.assertTrue(vf.route_allowed(method, p + path), path)
         for method, path in (("POST", p + "/status"), ("GET", p + "/doctor"), ("POST", p + "/workstreams/w/done"),
                              ("POST", p + "/trail/decisions"), ("GET", p + "/v2/workstreams/w/x"), ("GET", "/docs"),
                              ("GET", p + "/workstreams/w/pause"), ("GET", p), ("POST", p + "/v2/inbox"),
-                             ("POST", p + "/v2/inbox/x-0/recheck"), ("GET", p + "/v2/inbox/x-0/recheck")):
+                             ("POST", p + "/v2/inbox/x-0/recheck"), ("GET", p + "/v2/inbox/x-0/recheck"),
+                             ("POST", p + "/v2/resources"), ("PUT", p + "/v2/resources/x"), ("PUT", p + "/status")):
             self.assertFalse(vf.route_allowed(method, path), path)
 
     def test_default_parent_is_the_user_cache_else_the_user_home(self):
@@ -278,6 +280,15 @@ def _call(ready: dict[str, Any], path: str, header: Optional[str] = "own", body:
     return vf.fetch(ready["base_url"], path, chosen, None if body is None else json.dumps(body).encode())
 
 
+def _put_resources(ready: dict[str, Any], body: bytes) -> tuple[int, str]:
+    name, _, value = _header(ready).partition(":")
+    host, _, prefix = ready["base_url"].removeprefix("http://").partition("/")
+    with contextlib.closing(http.client.HTTPConnection(host, timeout=60)) as conn:
+        conn.request("PUT", f"/{prefix}/v2/resources", body, {name: value.strip(), "Content-Type": "application/json"})
+        res = conn.getresponse()
+        return res.status, json.loads(res.read())["detail"]["code"]
+
+
 def _snapshot(ready: dict[str, Any], ws: str) -> tuple[Any, ...]:
     cards = _call(ready, f"/cards?workstream={ws}")[1]["cards"]
     decisions = _call(ready, f"/trail?workstream={ws}")[1]["decisions"]
@@ -378,7 +389,13 @@ class _SessionChecks:
             status, body = _call(ready, f"/workstreams/{ws}/{action}", body={"confirmed": True})
             self.assertEqual(status, 403, body)
             self.assertIn("owner-only", body["detail"])
-        self.assertEqual(_snapshot(ready, ws), before)
+        pools = _call(ready, "/v2/resources")
+        self.assertEqual((pools[0], pools[1]["can_edit"], pools[1]["resources"]), (200, False, []), pools)
+        for body in (b"{", json.dumps({"revision": pools[1]["revision"], "resources": [{"name": "browser", "capacity": 2}],
+                                       "confirmed": False}).encode()):
+            self.assertEqual(_put_resources(ready, body), (403, "forbidden"))
+        self.assertEqual(_call(ready, "/v2/resources", header=None)[0], 401)
+        self.assertEqual((_snapshot(ready, ws), _call(ready, "/v2/resources")), (before, pools))
 
     def _assert_inbox_reads(self, ready: dict[str, Any], ws: str) -> None:
         """Block the seeded Card inside this session's own home (the in-process environment is the session's), then
@@ -695,6 +712,10 @@ def _bad_seeds() -> dict[str, tuple[Any, str]]:
         "target on a Design": (_repo_ws([_card(phase="design", status="done", target=sha)]), "only on a build Card"),
         "target while ready": (_repo_ws([_card(target=sha)]), "only on a build Card"),
         "boolean PR": (_repo_ws([_card(status="done", target={**sha, "pr_number": True})]), "positive integer"),
+        "zero stack parent": (_repo_ws([_card(status="done", target={**sha, "stack_parent_pr": 0})]),
+                              r"target\.stack_parent_pr must be a positive integer"),
+        "text stack parent": (_repo_ws([_card(status="done", target={**sha, "stack_parent_pr": f"8` {SECRET}"})]),
+                              r"target\.stack_parent_pr must be a positive integer"),
         "zero PR": (_repo_ws([_card(status="done", target={**sha, "pr_number": 0})]), "positive integer"),
         "short head": (_repo_ws([_card(status="done", target={**sha, "head_sha": "abc"})]), "full 40- or 64-hex"),
         "PR and branch": (_repo_ws([_card(status="done", target={**sha, "branch": "f"})]), "exactly one of"),
@@ -788,6 +809,14 @@ class TestSeedContract(unittest.TestCase):
         self.assertEqual(ws.cards[0].target, vfs.Target(None, "feat/x", "main", HEAD))
         self.assertEqual([c.title for c in ws.cards[3:]], ["[specialist:sdk] acme/sample@feat/x",
                                                           "[specialist:maint] acme/sample@feat/x"])
+
+    def test_a_stack_parent_stamps_only_its_own_build_header(self):
+        seed = _repo_ws([_round(_pair()), _card("t_00000009", status="done", target={
+            "pr_number": 10, "base_branch": "feature/nine", "head_sha": HEAD, "stack_parent_pr": 9})])
+        ws, = vfs.parse_seed(json.dumps(seed).encode(), _identity).workstreams
+        stamp = "- Stack parent Change: `acme/sample#9`\n"
+        self.assertEqual([c.id for c in ws.cards if stamp in vfstore.card_body(ws, c, None)], ["t_00000009"])
+        self.assertEqual(sorted(vfs.pr_builds(ws)), [9, 10])
 
     def test_every_status_and_phase_is_accepted(self):
         cards = [_card(f"t_1{i:07x}", phase=vfs.PHASES[i % len(vfs.PHASES)], status=status)

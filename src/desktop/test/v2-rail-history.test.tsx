@@ -1,5 +1,5 @@
 // The Unit rail's retry history (sidebar-history): the head's one retry line from the served `retry_summary`, one row
-// grammar for Build, Mechanical Verification and AI Verification (current rows, the folded `Rerun K · after` line,
+// grammar for Build, Mechanical Verification and AI Verification (current rows, the served `run_counts` line,
 // earlier rounds under one hairline), the `Specialist reviews` disclosure, the 24×24 dashboard icons, and an older
 // backend without the additions. Renders served fields only: every count, mark, verdict and fold below is served.
 // No JSX: views load after ./harness mocks the jsx-runtime.
@@ -27,7 +27,8 @@ let ids = 0
 /** A served Card (served `superseded` and `earlier_runs` unless `legacy`). */
 const card = (phase: string, status: string, verdict: string | null, secs: number | null, o: Rec = {}) =>
   ({ id: `c${++ids}`, phase, title: `[${phase}]`, status, verdict, vendor: 'openai', model_short: 'gpt-6', active_seconds: status === 'running' ? 0 : secs, anchor_epoch_ms: status === 'running' ? NOW - (secs ?? 0) * 1000 : null, panel_id: null, superseded: false, earlier_runs: [], ...o })
-const build = (status: string, secs: number, earlier: Rec[] = []) => card('build', status, null, secs, { earlier_runs: earlier })
+const build = (status: string, secs: number, earlier: Rec[] = [], o: Rec = {}) => card('build', status, null, secs, { earlier_runs: earlier, ...o })
+const counts = (restarts: number, crashed = 0, waits = 0) => ({ restarts, crashed, waits })
 const code = (status: string, verdict: string | null, secs: number, o: Rec = {}) => card('verify-code', status, verdict, secs, o)
 const beh = (status: string, verdict: string | null, secs: number, o: Rec = {}) => card('verify-behavior', status, verdict, secs, o)
 const OLD = { superseded: true }
@@ -111,7 +112,7 @@ describe('the Unit head: one retry line from the served retry_summary', () => {
       [{ used: 2, limit: null, rounds: ['fail', 'fail', 'running'], reruns: 1 }, ['Round 3 · Retries 2', 3, expect.any(String)]],
       // Retries counted against the round count the server serves (a restart can spend budget without a new round).
       [{ used: 2, limit: 3, rounds: ['fail', 'running'], reruns: 0 }, ['Round 2 · Retries 2 of 3', 2, expect.any(String)]],
-      [{ used: 0, limit: 3, rounds: ['running'], reruns: 3 }, ['Round 1 · Reruns 3', 0, null]],
+      [{ used: 0, limit: 3, rounds: ['running'], reruns: 3 }, ['Round 1 · Retries 0 of 3', 1, 'Rounds, oldest to newest: 1 running']],
       [null, null],
     ]
     for (const [s, want] of cases) {
@@ -152,16 +153,16 @@ describe('the Unit head: one retry line from the served retry_summary', () => {
 })
 
 describe('one row grammar for Build, Mechanical Verification and AI Verification', () => {
-  test('Build: the current row first, a restart in place folded as Rerun K · after its served earlier runs, oldest first', () => {
+  test('Build: the current row first, a restart in place as one served counts line (quiet_run_history)', () => {
     const u = unit({ spine: ['running', 'pending', 'pending', 'pending'], stage_flow: flow('running', 'pending', 'pending'), retry_summary: { used: 1, limit: 3, rounds: ['fail', 'running'], reruns: 2 },
+      stage_hints: { mechanical_verification: 'waiting', ai_verification: 'waiting' },
       rounds: [round(1, [build('done', 1166), code('done', 'reject', 247), beh('done', 'pass', 362)], mech(9, 9, 79, 'pass')),
-        round(2, [build('running', 252, [{ label: 'Blocked', tone: 'bad', active_seconds: 125 }, { label: 'Crashed', tone: 'bad', active_seconds: null }])])] })
+        round(2, [build('running', 252, [{ label: 'Blocked', tone: 'bad', active_seconds: 125 }, { label: 'Crashed', tone: 'bad', active_seconds: null }], { run_counts: counts(2, 1, 1) })])] })
     const m = mount(u)
-    // Running: live without a click; the fold sits under its row (one row, never a sibling).
-    expect(rows(live(m, 'build'))).toEqual(['Build Running 4m 12s Rerun 2 · after Blocked 2m 5s Crashed'])
-    expect(get(live(m, 'build'), hasCls('fc2-ln-sub')).props['data-rerun']).toBe(2)
+    // Running: live without a click; the counts sit under its row (one row, never a sibling).
+    expect(rows(live(m, 'build'))).toEqual(['Build Running 4m 12s Restarted 2× · 1 crashed · 1 waited for you'])
     openStage(m, 'build')
-    expect([find(stageLi(m, 'build'), hasCls('fc2-sp-live')), rows(peek(m, 'build'))[0]]).toEqual([null, 'Build Running 4m 12s Rerun 2 · after Blocked 2m 5s Crashed'])
+    expect([find(stageLi(m, 'build'), hasCls('fc2-sp-live')), rows(peek(m, 'build'))[0]]).toEqual([null, 'Build Running 4m 12s Restarted 2× · 1 crashed · 1 waited for you'])
     expect(table(get(peek(m, 'build'), hasCls('fc2-hist')))).toEqual([['Round', 'Build', 'Time'], ['1', 'Done', '19m 26s']])
     // During the Build retry, stages that ran in an earlier round wait; AI Verification names what the retry answers.
     expect([stageBtn(m, 'mechanical_verification').props['aria-label'], stageBtn(m, 'ai_verification').props['aria-label'], stageBtn(m, 'merge_gate').props['aria-label']])
@@ -169,12 +170,12 @@ describe('one row grammar for Build, Mechanical Verification and AI Verification
     expect(normText(live(m, 'ai_verification'))).toBe('Round 1 · Code Check Rejected')
   })
 
-  test('Mechanical Verification: Harness passed/total and time from the governing receipt, replaced receipts folded, a timeless Formal flush right', () => {
+  test('Mechanical Verification: Harness passed/total and time from the governing receipt, replaced receipts counted, a timeless Formal flush right', () => {
     const u = unit({ spine: ['pass', 'fail', 'pending', 'pending'], stage_flow: flow('pass', 'fail', 'pending'),
-      rounds: [round(1, [build('done', 600)], mech(6, 7, 64, 'pass', [run(5, 7, 70), run(6, 7, null)]))] })
+      rounds: [round(1, [build('done', 600)], { ...mech(6, 7, 64, 'pass', [run(5, 7, 70), run(6, 7, null)]), run_counts: counts(2) })] })
     const m = mount(u)
     const p = peek(m, 'mechanical_verification')
-    expect(rows(p)).toEqual(['Harness 6/7 1m 4s Rerun 2 · after 5/7 1m 10s 6/7', 'Formal Passed'])
+    expect(rows(p)).toEqual(['Harness 6/7 1m 4s Reran 2×', 'Formal Passed'])
     const formal = get(p, n => n.props['data-name'] === 'Formal')
     expect([findAll(formal, hasCls('fc2-timer')).length, get(formal, hasCls('fc2-ln-word')).props['data-span'], get(formal, hasCls('fc2-ln-word')).props['data-tone']]).toEqual([0, 'end', 'ok'])
     expect(get(get(p, n => n.props['data-name'] === 'Harness'), byAttr('role', 'img')).props['aria-label']).toBe('Harness rejected')
@@ -183,35 +184,15 @@ describe('one row grammar for Build, Mechanical Verification and AI Verification
     expect(rows(peek(mount(unit({ spine: ['pass', 'fail', 'pending', 'pending'], stage_flow: flow('pass', 'fail', 'pending'), rounds: [round(1, [], { ...mech(1, 2, 0, 'skipped') })] })), 'mechanical_verification'))).toEqual(['Harness 1/2 0s', 'Formal Skipped'])
   })
 
-  test('AI Verification: served superseded Cards fold under the current one (use case: Behavior Check ran three times)', () => {
+  test('AI Verification: served superseded Cards leave one counts line under the current one (use case: Behavior Check ran three times)', () => {
     const u = unit({ retry_summary: { used: 0, limit: 3, rounds: ['running'], reruns: 3 },
-      rounds: [round(1, [build('done', 600), code('done', 'reject', 205, OLD), beh('done', 'reject', 242, OLD), beh('done', 'inconclusive', 471, OLD), code('done', 'pass', 114), beh('running', null, 346)], mech(7, 7, 78), { 'verify-code': 'pass' })] })
+      rounds: [round(1, [build('done', 600), code('done', 'reject', 205, OLD), beh('done', 'reject', 242, OLD), beh('done', 'inconclusive', 471, OLD), code('done', 'pass', 114, { run_counts: counts(1) }), beh('running', null, 346, { run_counts: counts(2) })], mech(7, 7, 78), { 'verify-code': 'pass' })] })
     const m = mount(u)
-    expect(rows(live(m, 'ai_verification'))).toEqual(['Code Check Pass 1m 54s Rerun 1 · after Rejected 3m 25s', 'Behavior Check Running 5m 46s Rerun 2 · after Rejected 4m 2s Inconclusive 7m 51s'])
+    const shown = ['Code Check Pass 1m 54s Reran 1×', 'Behavior Check Running 5m 46s Reran 2×']
+    expect(rows(live(m, 'ai_verification'))).toEqual(shown)
     openStage(m, 'ai_verification')
-    // One current row per check; the earlier runs keep a toned glyph and a neutral word, oldest first.
-    const sub = findAll(peek(m, 'ai_verification'), hasCls('fc2-ln-sub'))[1]?.node as HostNode
-    expect([rows(peek(m, 'ai_verification')).length, findAll(sub, hasCls('fc2-was')).map(h => [normText(h.node), get(h.node, hasCls('fc2-tone')).props['data-tone']])])
-      .toEqual([2, [['Rejected 4m 2s', 'bad'], ['Inconclusive 7m 51s', 'warn']]])
-    expect(find(sub, n => n.props['data-tone'] !== undefined && n.props['className'] === 'fc2-ln-word')).toBeNull()
+    expect(rows(peek(m, 'ai_verification'))).toEqual(shown)
     expect(normText(li(m))).not.toMatch(/gpt|openai/u)
-  })
-
-  test('AI Verification: a Card restarted in place folds its served earlier runs; a replaced Card keeps its own, oldest first', () => {
-    const blocked = [{ label: 'Blocked', tone: 'bad', active_seconds: 10 }]
-    for (const [phase, name] of [['verify-code', 'Code Check'], ['verify-behavior', 'Behavior Check']]) {
-      const c = (o: Rec) => card(phase as string, 'done', 'pass', 30, o)
-      const at = (cards: Rec[]) => {
-        const m = mount(unit({ stage_flow: flow('pass', 'pass', 'pass'), rounds: [round(1, [build('done', 600), ...cards], mech(7, 7, 78))] }))
-        openStage(m, 'ai_verification')
-        return rows(peek(m, 'ai_verification'))
-      }
-      // A restarted current Card: one row, its earlier attempt folded under it.
-      expect(at([c({ earlier_runs: blocked })])).toEqual([`${name} Pass 30s Rerun 1 · after Blocked 10s`])
-      // A replaced Card with its own restart, then a restarted current one: one fold, oldest first, no duplicate rows.
-      expect(at([c({ ...OLD, verdict: 'reject', earlier_runs: blocked }), c({ earlier_runs: [{ label: 'Crashed', tone: 'bad', active_seconds: 5 }] })]))
-        .toEqual([`${name} Pass 30s Rerun 3 · after Blocked 10s Rejected 30s Crashed 5s`])
-    }
   })
 
   test('Harness reads its own counts: a receipt failing only on Formal keeps Harness green and the failure on Formal', () => {
@@ -222,7 +203,6 @@ describe('one row grammar for Build, Mechanical Verification and AI Verification
     const p = peek(m, 'mechanical_verification')
     const state = (name: string) => get(get(p, n => n.props['data-name'] === name), hasCls('fc2-spine-step')).props['data-state']
     expect([get(get(p, n => n.props['data-name'] === 'Harness'), byAttr('role', 'img')).props['aria-label'], state('Harness'), state('Formal')]).toEqual(['Harness passed', 'pass', 'fail'])
-    expect(findAll(get(p, hasCls('fc2-ln-sub')), hasCls('fc2-was')).map(h => get(h.node, hasCls('fc2-spine-step')).props['data-state'])).toEqual(['pass', 'fail'])
     const hist = get(p, hasCls('fc2-hist'))
     const cells = findAll(get(hist, n => n.type === 'tbody'), hasCls('fc2-hc')).map(h => get(h.node, hasCls('fc2-spine-step')).props['data-state'])
     expect([table(hist), cells]).toEqual([[['Round', 'Harness', 'Formal'], ['1', '1/1', 'Rejected']], ['pass', 'fail']])
@@ -273,7 +253,55 @@ describe('one row grammar for Build, Mechanical Verification and AI Verification
     expect(normText(live(m, 'ai_verification'))).toBe('Consensus: Rejected 3 of 4 lanes decided A lane disagrees. Behavior Check Lane 2 Running 2m 10s')
     openStage(m, 'ai_verification')
     expect(rows(peek(m, 'ai_verification'))).toEqual(['Lane 1 Pass 3m 10s', 'Lane 2 Rejected 2m 44s', 'Lane 1 Pass 5m 12s', 'Lane 2 Running 2m 10s'])
-    expect([find(li(m), hasCls('fc2-ln-sub')), normText(li(m))]).toEqual([null, expect.not.stringMatching(/openai|anthropic|gpt/u)])
+    expect([find(li(m), hasCls('fc2-rc')), normText(li(m))]).toEqual([null, expect.not.stringMatching(/openai|anthropic|gpt/u)])
+  })
+})
+
+describe('quiet_run_history: one counts line per stage row and the crash stop', () => {
+  const stopFlow = { state: 'attention', spine: ['fail', 'pending', 'pending', 'pending'], stage_flow: flow('fail', 'pending', 'pending') }
+  const buildUnit = (o: Rec, u: Rec = {}) => unit({ spine: ['running', 'pending', 'pending', 'pending'], stage_flow: flow('running', 'pending', 'pending'), rounds: [round(1, [build('running', 60, [], o)])], ...u })
+  const line = (m: Mounted) => find(stageLi(m, 'build'), hasCls('fc2-rc'))?.node ?? null
+
+  test('quiet_run_history: positive terms in order, the sentence as text and tooltip, the compact form for narrow rows', () => {
+    const cases: [unknown, [string, string] | null][] = [
+      [counts(11, 4, 3), ['Restarted 11\u00d7 \u00b7 4 crashed \u00b7 3 waited for you', '11 restarts \u00b7 4 crashes \u00b7 3 waits']],
+      [counts(1, 1), ['Restarted 1\u00d7 \u00b7 1 crashed', '1 restart \u00b7 1 crash']],
+      [counts(1, 0, 1), ['Restarted 1\u00d7 \u00b7 1 waited for you', '1 restart \u00b7 1 wait']],
+      [counts(12_345), ['Restarted 12345\u00d7', '12k restarts']],
+      [counts(0), null], [null, null], [undefined, null], ['4', null], [{ restarts: 2 }, null], [counts(2, -1), null], [counts(1.5), null],
+    ]
+    for (const [served, want] of cases) {
+      const l = line(mount(buildUnit({ run_counts: served })))
+      expect([served, l === null ? null : [normText(l), get(l, hasCls('fc2-rc-in')).props['data-short']]]).toEqual([served, want])
+      if (l !== null) expect(l.props['title']).toBe(normText(l))
+    }
+    // Served counts only: earlier runs without counts never make a line.
+    expect(line(mount(buildUnit({ earlier_runs: [{ label: 'Crashed', tone: 'bad', active_seconds: 5 }] })))).toBeNull()
+  })
+
+  test('quiet_run_history: a rerun Code Check or Panel lane counts on that lane only', () => {
+    const at = (o: Rec) => {
+      const m = mount(unit({ stage_flow: flow('pass', 'pass', 'pass'), ...o }))
+      openStage(m, 'ai_verification')
+      return rows(peek(m, 'ai_verification'))
+    }
+    const cards = [code('done', 'pass', 30, { run_counts: counts(2) }), beh('done', 'pass', 40, { run_counts: counts(0) })]
+    expect(at({ rounds: [round(1, [build('done', 60), ...cards])] })).toEqual(['Code Check Pass 30s Reran 2\u00d7', 'Behavior Check Pass 40s'])
+    const lanes = [code('done', 'pass', 30, { panel_id: 'p1', run_counts: counts(1, 1) }), code('done', 'pass', 40, { panel_id: 'p1', run_counts: counts(0) })]
+    const panel = { id: 'p1', consensus: 'pass', has_disagreement: false, dissent_lead: null, expected_lanes: 2, decided_lanes: 2,
+      lanes: lanes.map(l => ({ card_id: l.id, phase: l.phase, status: l.status, verdict: l.verdict, vendor: l.vendor, model_short: l.model_short })) }
+    expect(at({ panel, rounds: [round(1, [build('done', 60), ...lanes])] })).toEqual(['Lane 1 Pass 30s Reran 1\u00d7 \u00b7 1 crashed', 'Lane 2 Pass 40s'])
+  })
+
+  test('quiet_run_history: a served crash stop reads Blocked with its sentence; an ordinary block or a cleared stop does not', () => {
+    const blocked = (o: Rec) => mount(unit({ ...stopFlow, rounds: [round(1, [build('blocked', 19, [], { run_counts: counts(1, 1), ...o })])] }))
+    const m = blocked({ crash_stop: { crashes: 2 } })
+    expect(rows(stageLi(m, 'build'))).toEqual(['Build Blocked 19s Restarted 1\u00d7 \u00b7 1 crashed The worker crashed 2 times in a row without completing the Build. Unblock the Card to run it again.'])
+    expect(stageBtn(m, 'build').props['aria-label']).toBe('Build Blocked')
+    expect(normText(stageLi(blocked({ crash_stop: { crashes: 1 } }), 'build'))).toContain('The worker crashed without completing the Build.')
+    for (const crash_stop of [null, undefined, { crashes: 0 }, {}]) {
+      expect(rows(stageLi(blocked({ crash_stop }), 'build'))).toEqual(['Build Blocked 19s Restarted 1\u00d7 \u00b7 1 crashed'])
+    }
   })
 })
 
@@ -393,7 +421,7 @@ describe('open-in-dashboard icons', () => {
 })
 
 describe('an older backend without the additions', () => {
-  test('no counts, marks or folds it does not serve; standard checks fold by creation order; a Panel keeps its lanes', () => {
+  test('no counts, marks or folds it does not serve; replaced standard checks stay out by creation order; a Panel keeps its lanes', () => {
     const legacyCard = (c: Rec) => without(c, ['superseded', 'earlier_runs'])
     const legacyRound = (r: Rec) => ({ ...without(r, ['mechanical']), cards: (r['cards'] as Rec[]).map(legacyCard) })
     const u = without(unit({ checks: [{ group: 'harness', name: 'tests', state: 'pass', url: null, repro_command: null, duration_seconds: 9 }, { group: 'formal', name: 'Formal', state: 'pass', url: null, repro_command: null, duration_seconds: null }],
@@ -402,14 +430,14 @@ describe('an older backend without the additions', () => {
     expect(rt(m)).toBeNull()
     for (const c of ['build', 'mechanical_verification', 'ai_verification']) openStage(m, c)
     expect([rows(peek(m, 'build')), rows(peek(m, 'mechanical_verification')), find(peek(m, 'mechanical_verification'), hasCls('fc2-hist'))]).toEqual([['Build Done 1m 0s'], ['Harness 1/1 —', 'Formal Passed'], null])
-    expect(rows(peek(m, 'ai_verification'))).toEqual(['Code Check Pass 1m 54s Rerun 1 · after Rejected 3m 25s', 'Behavior Check Running 5m 46s Rerun 1 · after Rejected 4m 2s'])
+    expect(rows(peek(m, 'ai_verification'))).toEqual(['Code Check Pass 1m 54s', 'Behavior Check Running 5m 46s'])
     // Use case: the server omits the additions and serves a Panel: parallel lanes stay separate, nothing invented.
     const lanes: Rec[] = [{ ...code('done', 'pass', 190), panel_id: 'p1' }, { ...code('done', 'reject', 164), panel_id: 'p1' }].map(legacyCard)
     const panel = { id: 'p1', consensus: 'reject', has_disagreement: true, dissent_lead: null, expected_lanes: 2, decided_lanes: 2,
       lanes: lanes.map(l => ({ card_id: l['id'], phase: l['phase'], status: l['status'], verdict: l['verdict'], vendor: null, model_short: null })) }
     const p = mount(without(unit({ panel, stage_flow: flow('pass', 'pass', 'fail'), rounds: [legacyRound(round(1, [build('done', 60), ...lanes]))] }), ['retry_summary']))
     openStage(p, 'ai_verification')
-    expect([rows(peek(p, 'ai_verification')), find(li(p), hasCls('fc2-ln-sub')), normText(li(p))]).toEqual([['Lane 1 Pass 3m 10s', 'Lane 2 Rejected 2m 44s'], null, expect.not.stringMatching(/Retries|Reruns|Rerun/u)])
+    expect([rows(peek(p, 'ai_verification')), find(li(p), hasCls('fc2-rc')), normText(li(p))]).toEqual([['Lane 1 Pass 3m 10s', 'Lane 2 Rejected 2m 44s'], null, expect.not.stringMatching(/Retries|Reruns|Rerun/u)])
   })
 })
 

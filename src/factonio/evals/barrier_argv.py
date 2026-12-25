@@ -39,7 +39,7 @@ Finding = tuple[str, Optional[str], str]  # (rule, path or None, reason)
 # Bucket 1 helpers: lexical path checks ---------------------------------------------------
 
 _BB_DIRS = frozenset({".factonio", "holdout", "design", "docs"})
-_BB_RUN_DIRS = frozenset({".factonio", "holdout", "design"})
+_BB_RUN_DIRS = frozenset({".factonio", "holdout", "design", "designs"})
 _BB_NAME_RE = re.compile(
     r"(?:readme|changelog|license)(?:\.(?:md|rst|txt))?|pyproject\.toml|package\.json|makefile|(?:spec|acceptance)\.md",
     re.IGNORECASE,

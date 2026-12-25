@@ -9,8 +9,7 @@ import functools
 import re
 from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
-from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, is_host_path_value
-from ..metrics.workstream_summary.core import clip_line
+from ..foundation.vocabulary import HOLDOUT_REDACTED, clip_line, contains_holdout_reference, is_host_path_value
 
 TITLE_MAX_CHARS = 200
 TEXT_MAX_CHARS = 200
@@ -30,6 +29,16 @@ def served_text(value: Any, limit: int = TEXT_MAX_CHARS, roots: Sequence[str] = 
     if any(withholds_line(line, markers, host_paths=True) for line in value.split("\n")):
         return None
     return clip_line(value, limit)
+
+
+def served_reason(value: Any, limit: int, roots: Sequence[str] = ()) -> Optional[str]:
+    """An owner's multi-line reason with its line breaks, each `withholds_line` line replaced by `HOLDOUT_REDACTED`, cut
+    only past ``limit`` characters; ``None`` when it is not a string or blank."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    served = served_lines(value, _served_markers(tuple(roots)), max_bytes=len(value.encode("utf-8", "replace")) * 4 + 64,
+                          host_paths=True).text
+    return served if len(value) <= limit else served[:limit]
 
 
 class ServedLines(NamedTuple):

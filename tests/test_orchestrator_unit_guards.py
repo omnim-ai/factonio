@@ -23,6 +23,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 # AI Verification-focused: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
+from tests._repo_fixtures import _register as _register_checkout
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -303,12 +304,12 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Retry budget exhausted"):
                 spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
 
-    def test_known_interruptions_spend_no_retry_but_unknown_crashes_do(self):
+    def test_runs_spend_no_retry_but_repeat_build_cards_do(self):
         from factonio.orchestrator import spawn_build_card
         from tests.test_glossary_read_compat import EXEMPT_RUNS, insert_task_runs
 
         with isolated_hermes_home() as home:
-            _register(home, max_retries=1)
+            _register(home, max_retries=2)
             _seed([("t_a", "[implement] A", WS, "done", {}), ("t_b", "[implement] A", WS, "blocked", None)],
                   body=UNIT_STAMP)
             insert_task_runs(_board(), "t_b", EXEMPT_RUNS)
@@ -317,7 +318,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
                              {r["card_id"]: r["evidence"] for r in _rows("spawn_build")}[retry["task_id"]])
             insert_task_runs(_board(), retry["task_id"], [{"outcome": "crashed", "error": "pid 9 exited with code 1"},
                                                           EXEMPT_RUNS[2]])
-            with self.assertRaisesRegex(ValueError, r"Retry budget exhausted: 1 of 1 retries used"):
+            with self.assertRaisesRegex(ValueError, r"Retry budget exhausted: 2 of 2 retries used"):
                 spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
             self.assertEqual(len(_tasks()), 3)
 
@@ -391,7 +392,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
         from factonio.verification.panel import parse_unit_slug
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home, specs=(WS,))
+            _register_checkout(home, REPO, git_repo=True, specs=(WS,))
             pr = spawn_verification_pair(REPO, WS, 5, unit="API-Guards")
             local = spawn_verification_pair(REPO, WS, branch="feat/x", head_sha=SHA, unit="api-guards")
             for res in (pr, local):
@@ -410,14 +411,12 @@ class TestSpawnVerifyUnit(unittest.TestCase):
         from factonio.orchestrator import spawn_verification_pair
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home, specs=(WS,))
+            _register_checkout(home, REPO, git_repo=True, specs=(WS,))
             for target in ({"pr_number": 5}, {"branch": "feat/x", "head_sha": SHA}):
                 res = spawn_verification_pair(REPO, WS, rigor="high", panel_models=TWO_VENDORS, unit="api-guards",
                                               **target)
-                lanes = res["panel"]["lanes"]
-                self.assertEqual(len(lanes), 2)
-                self._assert_stamped([lane[k] for lane in lanes for k in ("verify_code_task_id",
-                                                                         "verify_behavior_task_id")])
+                self.assertEqual(len(res["spawned_cards"]), 3)
+                self._assert_stamped(res["spawned_cards"])
                 self.assertEqual(res["unit"], "api-guards")
 
     def test_invalid_unit_fails_before_gate_or_cards(self):

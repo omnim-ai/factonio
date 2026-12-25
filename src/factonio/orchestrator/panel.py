@@ -20,6 +20,7 @@ from ..foundation.vocabulary import StateUnknown
 from ..runtime.watchdog import status_findings
 from ..summaries import enqueue_best_effort
 from ..trail import query_decisions_by_name, record_transition
+from ..verification.panel import recorded_panel_roster
 from .common import facade
 
 
@@ -94,6 +95,14 @@ def _panel_target(workstream: Optional[str], pr_number: Optional[int], branch_fi
     )
 
 
+def _panel_summary(panel_id: str, lanes: list[dict[str, Any]]) -> dict[str, Any]:
+    """One panel's lanes judged against its recorded roster (without a recorded one, against themselves alone)."""
+    summary: dict[str, Any] = facade().summarize_panel(
+        panel_id, lanes, expected_lane_ids=facade().expected_panel_lane_ids(panel_id, lanes),
+        roster=recorded_panel_roster(panel_id, lanes))
+    return summary
+
+
 def _panel_candidates(
     board: Optional[str], pid: Optional[str], workstream: Optional[str], pr_number: Optional[int],
     branch_filter: Optional[str],
@@ -108,7 +117,7 @@ def _panel_candidates(
     )
     return sorted(
         (
-            facade().summarize_panel(key, lanes, expected_lane_ids=facade().expected_panel_lane_ids(key, lanes))
+            _panel_summary(key, lanes)
             for key, lanes in grouped.items()
         ),
         key=lambda p: (p.get("created_at") or 0, p.get("seq") or 0),
@@ -295,7 +304,7 @@ def workstream_status(
         grouped = facade().load_panel_lanes(db_path, panel_ids=panel_ids)
         panels = sorted(
             (
-                facade().summarize_panel(pid, lanes, expected_lane_ids=facade().expected_panel_lane_ids(pid, lanes))
+                _panel_summary(pid, lanes)
                 for pid, lanes in grouped.items()
             ),
             key=lambda p: (p.get("created_at") or 0, p.get("seq") or 0),

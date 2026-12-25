@@ -1,0 +1,68 @@
+name: Hermes SDK
+
+# Advisory, never a required check: how far the committed plugin package is from the Hermes Python SDK, measured on the
+# reviewed 1.1.0 revision, plus the offline `factonio_status` comparison (tests/sdk_status.py). Known findings are
+# reported as noncompliance and do not fail the job; new findings, missing evidence and failing tests do.
+
+on:
+  schedule:
+    - cron: "7 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hermes-sdk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sdk-readiness:
+    name: SDK readiness (advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40  # over the three 10-minute limits of the report, so it can say what is missing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: factonio
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: NousResearch/hermes-agent
+          # `hermes_revision` of tools/sdk_advisory_baseline.json; the report rejects any other.
+          ref: 064c0c9df2d1df27a813b5978bcd11fd757dcb2d
+          path: hermes-agent
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: hermes-agent/uv.lock
+      - name: Sync Hermes Agent runtime
+        working-directory: hermes-agent
+        run: uv sync --locked --python 3.14 --group dev
+      - name: Report SDK readiness
+        working-directory: factonio
+        env:
+          HERMES: ${{ github.workspace }}/hermes-agent
+          OUT: ${{ runner.temp }}/sdk-advisory
+        run: |
+          "$HERMES/.venv/bin/python" -B tools/sdk_advisory.py --hermes "$HERMES" --out "$OUT"
+      - name: Show the report
+        if: always()
+        env:
+          REPORT: ${{ runner.temp }}/sdk-advisory/report.md
+        run: |
+          if [ -f "$REPORT" ]; then
+            cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=Advisory::$(head -n 1 "$REPORT" | sed 's/^# //')"
+          else
+            echo "::error title=Advisory::Hermes SDK readiness: NO RESULT (the report was not written)"
+          fi
+      - name: Upload the raw evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: sdk-advisory-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-advisory
+          if-no-files-found: error
+          retention-days: 30

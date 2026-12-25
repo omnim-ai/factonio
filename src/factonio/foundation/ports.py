@@ -18,25 +18,14 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
 
+from .change_identity import (  # re-exported: every caller reads the forge port from here
+    ChangeCreatedError as ChangeCreatedError, ChangeEndpoints, ChangeId, ForgeError as ForgeError, RepoIdentity,
+)
 from .journey_contract import JourneyContract, JourneyEvidence
-
-ChangeId = Union[int, str]
 
 # Normalized vocabularies every adapter maps its forge's states onto.
 CHANGE_STATES: tuple[str, ...] = ("open", "merged", "closed")
 CHECK_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
-
-
-class ForgeError(RuntimeError):
-    """A forge command failed or returned something unusable (exit code, invalid JSON, readback mismatch)."""
-
-
-class ChangeCreatedError(ForgeError):
-    """The forge created the Change, but reading it back failed: callers must still report it as created."""
-
-    def __init__(self, message: str, *, url: Optional[str] = None) -> None:
-        super().__init__(message)
-        self.url = url
 
 
 def _require_member(value: str, allowed: tuple[str, ...], what: str) -> None:
@@ -45,21 +34,10 @@ def _require_member(value: str, allowed: tuple[str, ...], what: str) -> None:
 
 
 @dataclass(frozen=True)
-class RepoIdentity:
-    """A repository on one forge; ``host`` is ``None`` on the forge's default host (and always on ``local``)."""
-
-    forge: str
-    host: Optional[str]
-    path: str
-    slug: str
-    local_only: bool = False
-
-
-@dataclass(frozen=True)
 class ChangeCheck:
     """One CI check; ``optional`` checks never block (e.g. GitLab ``allow_failure``); adapters set ``duration_s`` only
     to a finite non-negative wall time (`vocabulary.duration_or_none`) and ``raw`` to the forge's verbatim conclusion /
-    state (``status`` normalizes it, e.g. GitHub NEUTRAL is ``pass``)."""
+    state (``status`` normalizes it, e.g. GitHub NEUTRAL is ``pass``); ``confirmed``: a job's own failure at the head."""
 
     name: str
     status: str
@@ -67,6 +45,7 @@ class ChangeCheck:
     optional: bool = False
     duration_s: Optional[float] = None
     raw: Optional[str] = None
+    confirmed: Optional[bool] = None
 
     def __post_init__(self) -> None:
         _require_member(self.status, CHECK_STATUSES, "check status")
@@ -74,7 +53,7 @@ class ChangeCheck:
 
 @dataclass(frozen=True)
 class ReviewThread:
-    """One unresolved review thread / resolvable discussion."""
+    """One unresolved review thread / resolvable discussion; ``confirmed``: the forge says so explicitly."""
 
     thread_id: str
     author: str
@@ -82,10 +61,11 @@ class ReviewThread:
     path: Optional[str] = None
     is_review_bot: bool = False
     comment_id: Optional[int] = None
+    confirmed: Optional[bool] = None
 
 
 @dataclass(frozen=True)
-class ChangeState:
+class ChangeState(ChangeEndpoints):
     """Live, read-only state of one Change. ``mergeable`` / ``approved`` are ``None`` when the forge cannot tell;
     ``had_previous_passing_ci`` is whether an earlier commit of the Change had passing CI (a flake signal).
     ``is_cross_repository`` is ``None`` when the forge cannot tell; callers treat that as a fork."""
@@ -104,6 +84,7 @@ class ChangeState:
     url: Optional[str] = None
     had_previous_passing_ci: bool = False
     is_cross_repository: Optional[bool] = None
+    fits_base: Optional[bool] = None  # no base conflict, also while a failed check hides that from `mergeable`
 
     def __post_init__(self) -> None:
         _require_member(self.state, CHANGE_STATES, "change state")
@@ -115,6 +96,9 @@ class ChangeState:
 
 @dataclass(frozen=True)
 class CreateChangeReq:
+    """Open a Change on ``repo`` (the destination). ``source_repo`` is the repository holding ``head_branch`` when it is
+    another one on the same forge and host; ``None`` means ``repo`` itself."""
+
     repo: RepoIdentity
     head_branch: str
     base_branch: str
@@ -123,11 +107,13 @@ class CreateChangeReq:
     body: str = ""
     draft: bool = False
     checkout: Optional[Path] = None
+    source_repo: Optional[RepoIdentity] = None
 
 
 @dataclass(frozen=True)
-class ChangeSummary:
-    """One listed Change. ``is_cross_repository`` is ``None`` when the forge cannot tell; callers treat that as a fork."""
+class ChangeSummary(ChangeEndpoints):
+    """One listed or created Change. ``is_cross_repository`` is ``None`` when the forge cannot tell; callers treat that
+    as a fork."""
 
     change_id: ChangeId
     head_branch: str
@@ -199,6 +185,19 @@ class ChangeMerge:
     merge_sha: Optional[str] = None
     is_cross_repository: Optional[bool] = None
     url: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ChangeBase:
+    """What one numbered Change's forge diff compares right now: ``base_sha`` is the live tip of ``base_branch`` and
+    ``head_sha`` the Change's head. ``diff_base_sha`` is the stored base commit of a forge that keeps a diff until the
+    next push (GitLab), ``None`` when the forge derives the diff from the two commits (GitHub).
+    A forge that does not name each commit in full is a `ForgeError`, never a partial record."""
+
+    base_branch: str
+    base_sha: str
+    head_sha: str
+    diff_base_sha: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -292,13 +291,29 @@ class ForgeAdapter(Protocol):
         """One targeted read of how ``change_id`` merged (`ChangeMerge`); `ForgeError` when it cannot be read."""
         ...
 
-    def create_change(self, req: CreateChangeReq) -> ChangeSummary: ...
+    def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase: ...
+
+    def create_change(self, req: CreateChangeReq) -> ChangeSummary:
+        """Open the Change and return it only when its live readback is exactly the requested one: both repositories,
+        both branches and the full head SHA. `ChangeCreatedError` when it was created but not so confirmed."""
+        ...
 
     def land_change(self, req: LandReq) -> LandResult: ...
 
     def close_change(self, req: CloseChangeReq) -> CloseChangeResult: ...
 
     def retarget_change(self, repo: RepoIdentity, change_id: ChangeId, base_branch: str) -> None: ...
+
+    def source_branch_exists(
+        self, repo: RepoIdentity, change_id: ChangeId, *, checkout: Optional[Path] = None,
+    ) -> Optional[bool]:
+        """Whether ``change_id``'s head branch exists right now; ``None`` when the forge does not say."""
+        ...
+
+    def source_branch_protected(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[bool]:
+        """Whether a branch protection or rule covers ``change_id``'s head branch; ``None`` when the forge does not
+        say."""
+        ...
 
     def list_open_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, base_branch: Optional[str] = None,
@@ -318,7 +333,6 @@ class ForgeAdapter(Protocol):
     ) -> ForgeCardSnippets: ...
 
     def doctor_checks(self) -> tuple[DoctorCheck, ...]: ...
-
 
 
 @dataclass(frozen=True)

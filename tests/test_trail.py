@@ -547,14 +547,16 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
 
         self.assertEqual(trail.RESERVED_SYSTEM_DECISIONS, frozenset({
             "deterministic_verify", "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel", "pause_workstream",
-            "verify_panel_consensus", "land_change", "publish_change", "change_gate", "restack_change", "close_change",
+            "verify_panel_consensus", "land_change", "publish_change", "change_gate", "restack_change", "rebase_change", "close_change",
             "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "intervention_request", "blocker_recheck",
             "close_workstream", "archive_workstream", "start_workstream", "resume_workstream", "escaped_regression", "spawn_implement",
             "spawn_build", "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval",
             "harness_audit", "harness_migrate", "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix",
             "skill_eval", "countersign_rejection", "countersign_specialist", "update_specialist_policy", "journey_contract_acceptance", "role_drift", "retry_limit_decision", "promise_approval", "spawn_assessment",
-            "spawn_amendment", "workstream_board",
-            "decision_host_probe", "decision_host_choice", "decision_host_continuation"}))
+            "spawn_amendment", "spawn_revision", "workstream_board",
+            "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", "plan_decision",
+            "merge_only_request", "merge_only_choice", "rerun_specialist", "specialist_result",
+            "dismiss_rejection", "undo_rejection_dismissal"}))
         for name in ("land_change", "LAND_CHANGE", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",
                      "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR ", "countersign_rejection", " Countersign_Specialist ",
                      " Countersign_Rejection\n", "COUNTERSIGN_REJECTION", " Intervention_Request ", "BLOCKER_RECHECK"):
@@ -1906,6 +1908,8 @@ HOST_PATH_CASES: tuple[tuple[str, bool], ...] = (
     ("/home/u/.hermes/plugin-data/x.md", True), ("/", True), ("~/a", True), ("~\\a", True), ("C:\\x", True),
     ("d:/x", True), (" /tmp/a", True), ("see /Users/a/b", True), ("x (/var/y)", True), ("a=~/q", True),
     ("plugin-data/runs", True), ("X/.HERMES", True), ("hermes_home", True), ("hermes-home", True),
+    ("at file:///home/u/x.js:3", True), ("-FILE://localhost/etc/p", True), ("db sqlite:///home/u/x", True),
+    ("the file:// scheme", False), ("profile:/x", False), ("https://b.example/home/x", False), ("https://home/x", False),
     ("a...b", False), ("3f80d2a..a0d89dd", False), ("GET /cards", False), ("feat/x", False), ("acme/api", False),
     ("", False), ("..", False), ("home/u", False), ("panel (a/b) disagreed...", False),
 )

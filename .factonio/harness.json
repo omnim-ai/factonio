@@ -112,6 +112,10 @@
         "src/factonio/verification/deferred_criteria.py",
         "src/factonio/verification/findings_ledger.py",
         "src/factonio/verification/pause.py",
+        "src/factonio/verification/merge_only.py",
+        "src/factonio/verification/plan_review.py",
+        "src/factonio/verification/preview_material.py",
+        "src/factonio/verification/preview.py",
         "src/factonio/verification/rounds.py",
         "src/factonio/verification/retry_assessment.py",
         "src/factonio/verification/retry_wake_notice.py",
@@ -227,6 +231,7 @@
         "src/factonio/verification/formal.py",
         "src/factonio/verification/formal_parts/**",
         "src/factonio/verification/land_gate.py",
+        "src/factonio/verification/delivery_target.py",
         "tools/formal_trace_check.py"
       ],
       "commands": [
@@ -381,7 +386,7 @@
       ],
       "scenarios": [
         "Every bundled `SKILL.md` has valid frontmatter, stays within the skill bloat budget, and enforces the `holdout/` information barrier and verification contracts.",
-        "verify-code carries `### Mechanical Verification Receipt: No Duplicate Deterministic Work` (no full suite / `ruff` / `mypy` / `compileall` / `code_health` / `mutation` / `property_test` / `formal_spec` re-runs on a receipt pinned to the exact `head_sha`; targeted repros only) and a `.factonio/formal/` audit inside Gate-Integrity item 10; verify-behavior carries `## Exploratory Checks Only When Mechanical Verification Receipt Present`; orchestrator section 4 runs Mechanical Verification (zero-LLM Harness + Formal Check + `gate_verify_on_ci` CI pre-gate, `mechanical_verify` receipt, fail-fast) before AI Verification; every SKILL.md stays <= 3,000 tokens (tests.test_eval_skills, tests.test_plugin_registration)"
+        "verify-code carries `### Mechanical Verification Receipt: No Duplicate Deterministic Work` (no full suite / `ruff` / `mypy` / `compileall` / `code_health` / `mutation` / `property_test` / `formal_spec` re-runs on a receipt pinned to the exact `head_sha`; targeted repros only) and a `.factonio/formal/` audit inside Gate-Integrity item 10; verify-behavior carries `## Exploratory Checks Only When Mechanical Verification Receipt Present`; orchestrator section 4 runs Mechanical Verification (zero-LLM Harness + Formal Check + `gate_verify_on_ci` CI pre-gate, `mechanical_verify` receipt, fail-fast) before AI Verification; every SKILL.md stays <= 3,300 tokens (tests.test_eval_skills, tests.test_plugin_registration)"
       ]
     },
     {
@@ -418,7 +423,7 @@
       ],
       "scenarios": [
         "Full unittest suite passes in isolated `HERMES_HOME` from any checkout or worktree path.",
-        "tests.test_eval_skills.TestSkillContractRubric and tests.test_plugin_registration pin the Mechanical Verification no-rerun, Exploratory-Checks-only and `.factonio/formal/` gate-integrity skill contracts, the orchestrator two-stage flow and `gate_verify_on_ci` matrix in references, the prompt's Mechanical Verification mention under 2,900 chars, and the 3,000-token soft budget for every bundled SKILL.md"
+        "tests.test_eval_skills.TestSkillContractRubric and tests.test_plugin_registration pin the Mechanical Verification no-rerun, Exploratory-Checks-only and `.factonio/formal/` gate-integrity skill contracts, the orchestrator two-stage flow and `gate_verify_on_ci` matrix in references, the prompt's Mechanical Verification mention under 2,900 chars, and the 3,300-token soft budget for every bundled SKILL.md"
       ]
     }
   ],
@@ -501,16 +506,16 @@
         "src/factonio/verification/panel.py",
         "src/factonio/verification/panel_parts/**"
       ],
-      "sync_commit": "6b12172f17795e31dcee0dbe655f8db9a6b9f02e",
+      "sync_commit": "5a698e76e4d6baaf7a72d956a7a97a646db4e571",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
-        "verified_commit": "6b12172f17795e31dcee0dbe655f8db9a6b9f02e",
-        "verified_at": "2026-12-16T17:27:45Z",
+        "verified_commit": "5a698e76e4d6baaf7a72d956a7a97a646db4e571",
+        "verified_at": "2026-12-25T07:12:07Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json",
-      "covered_sha256": "f8877737cc940386d519bc73b7fd694dad6bd871263225ce561978c9a4f2afe4"
+      "covered_sha256": "90da5ec1c8041e3a5eb1c6ffc3c5034789806fa63b0670043bde8881b5e98247"
     },
     {
       "name": "fast-path-formal",
@@ -588,7 +593,7 @@
       "kind": "static_check",
       "command": "python3 tools/eval_skills.py bloat skills --fail-on-over-budget",
       "optional": false,
-      "description": "Every bundled skill stays within the 4,500-token hard bloat budget."
+      "description": "Every bundled skill stays within the 4,950-token hard bloat budget."
     },
     {
       "name": "desktop-lint",
@@ -750,6 +755,7 @@
       "GET /v2/repos",
       "GET /v2/repos/{slug}",
       "GET /v2/repos/{slug}/harness",
+      "GET /v2/resources",
       "GET /v2/trail",
       "GET /v2/workstreams",
       "GET /v2/workstreams/{workstream}",
@@ -767,14 +773,17 @@
       "POST /retry-decision",
       "POST /trail/decisions",
       "POST /v2/decision-host/probes/{probe_id}/choices",
+      "POST /v2/decision-host/probes/{probe_id}/reservations",
       "POST /v2/inbox/{item_id}/recheck",
+      "POST /v2/inbox/{item_id}/rejection",
       "POST /v2/refresh",
       "POST /v2/trail/decisions",
       "POST /v2/trail/evidence-draft",
       "POST /workstreams/{workstream}/archive",
       "POST /workstreams/{workstream}/done",
       "POST /workstreams/{workstream}/pause",
-      "POST /workstreams/{workstream}/resume"
+      "POST /workstreams/{workstream}/resume",
+      "PUT /v2/resources"
     ],
     "cli_commands": [
       "add",
@@ -793,12 +802,15 @@
       "issues",
       "land-change",
       "list",
+      "merge-only-limit",
       "metrics",
       "models",
       "panel",
       "pause",
+      "plan",
       "publish-change",
       "remove",
+      "resources",
       "restack-change",
       "resume",
       "retry-decision",

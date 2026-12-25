@@ -39,28 +39,32 @@ export function servedRetryDetail(unit: UnitDetailV2): RetryLimitDetailV2 | null
   return { ...base, assessment: assessmentOf(r['assessment']), decision, amendment }
 }
 
-/** How a state reads: its mark (shape and tone) and its word tone (`idle` quiet, `live` running, `warn` amber, `said`
+/** How a state reads: its mark (shape and tone) and its word tone (`idle` quiet, `live` running, `warn` amber,
+ * `fail` red, `said`
  * a recorded decision: primary text, never a status colour). */
-export interface RetryView { readonly glyph: GlyphKind; readonly glyphTone: string; readonly tone: 'idle' | 'live' | 'warn' | 'said' }
+export interface RetryView { readonly glyph: GlyphKind; readonly glyphTone: string; readonly tone: 'idle' | 'live' | 'warn' | 'fail' | 'said' }
 
 const QUIET: RetryView = { glyph: 'ring', glyphTone: 'muted', tone: 'idle' }
+const ASKS: RetryView = { glyph: 'dia', glyphTone: 'warn', tone: 'warn' }
+const STOPPED: RetryView = { glyph: 'x', glyphTone: 'bad', tone: 'fail' }
 const BY_STATE: Readonly<Record<string, RetryView>> = {
   verify: QUIET, not_started: QUIET,
-  owner_decision: { glyph: 'dia', glyphTone: 'warn', tone: 'warn' },
+  owner_decision: ASKS,
   build_allowed: { glyph: 'check', glyphTone: 'ok', tone: 'said' },
-  amendment: { glyph: 'half', glyphTone: 'muted', tone: 'said' },
   stopped: { glyph: 'dash', glyphTone: 'muted', tone: 'said' },
 }
-const ASSESSMENT: Readonly<Record<string, RetryView>> = {
-  running: { glyph: 'running', glyphTone: 'info', tone: 'live' },
-  warn: { glyph: 'dia', glyphTone: 'warn', tone: 'warn' },
+/** The states a Card decides, by served status (`warn`: an older backend's blocked assessment). */
+const BY_CARD: Readonly<Record<string, Readonly<Record<string, RetryView>>>> = {
+  assessment: { pending: { glyph: 'clock', glyphTone: 'muted', tone: 'idle' }, running: { glyph: 'running', glyphTone: 'info', tone: 'live' }, needs_input: ASKS, warn: ASKS, fail: STOPPED },
+  amendment: { pending: { glyph: 'clock', glyphTone: 'muted', tone: 'said' }, needs_input: ASKS, fail: STOPPED },
 }
 
-/** A served state's view: an assessment by its served status (running, blocked, else queued); an unknown state
- * from a newer server draws the neutral ring. */
+/** A served state's view: an assessment or amendment by its served status; an unknown state or status from a newer
+ * server draws the neutral ring. */
 export function retryView(r: Pick<RetryLimitV2, 'state' | 'status'>): RetryView {
-  if (r.state === 'assessment') return ASSESSMENT[r.status] ?? QUIET
-  return Object.hasOwn(BY_STATE, r.state) ? BY_STATE[r.state] ?? QUIET : QUIET
+  const views = Object.hasOwn(BY_CARD, r.state) ? BY_CARD[r.state] : undefined
+  const [from, code] = views === undefined ? [BY_STATE, r.state] : [views, r.status]
+  return Object.hasOwn(from, code) ? from[code] ?? QUIET : QUIET
 }
 
 /** The step's mark, named `Retry assessment <label>` (decorative when `label` is null). */
@@ -88,10 +92,12 @@ const Sentence = ({ r }: { r: RetryLimitV2 }) => <p className="fc2-rl-say" data-
 
 interface StepProps { unit: UnitDetailV2; retry: RetryLimitDetailV2; taxonomy: Tax }
 
-/** Under the closed row: the amendment Card while it runs, then the served sentence. */
+const SHOWN: ReadonlySet<unknown> = new Set(['needs_input', 'blocked'])
+
+/** Under the closed row: the amendment Card while it runs or is stopped, then the served sentence. */
 export function RetryLive({ retry, taxonomy }: Omit<StepProps, 'unit'>) {
   const a = retry.amendment
-  return [a !== null && a.status === 'running' ? <Amendment key="a" card={a} taxonomy={taxonomy} /> : null, <Sentence key="s" r={retry} />]
+  return [a !== null && (a.status === 'running' || SHOWN.has(a.display_status)) ? <Amendment key="a" card={a} taxonomy={taxonomy} /> : null, <Sentence key="s" r={retry} />]
 }
 
 const FOUR = 'one more Build, a different approach, a Specification change or a verification fix'

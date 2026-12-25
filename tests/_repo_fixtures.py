@@ -234,7 +234,8 @@ class PublishGh:
             self.body_text = Path(self.body_path).read_text(encoding="utf-8")
             self.draft = "--draft" in args
             if self.create_rc:
-                return _proc("", rc=self.create_rc, stderr="a pull request already exists")
+                return _proc("", rc=self.create_rc, stderr=f"pull request create failed: GraphQL: No commits between "
+                             f"{self.base} and feat/x (createPullRequest)\n")
             return _proc(f"https://github.com/acme/sample/pull/{self.number}\n")
         if args[:2] == ["pr", "view"]:
             if self.view_rc:
@@ -409,12 +410,19 @@ def _get_task(task_id: str):
     return task
 
 
+def _no_plugin_scan() -> contextlib.AbstractContextManager:
+    """Completing a Card fires a lifecycle hook, and the first hook in a fresh home makes Hermes scan and load every
+    bundled plugin (most of a small test's time). A home with no `config.yaml` enables no plugin, so skip the scan."""
+    enabled = (Path(os.environ["HERMES_HOME"]) / "config.yaml").exists()
+    return contextlib.nullcontext() if enabled else mock.patch.dict(os.environ, {"HERMES_SAFE_MODE": "1"})
+
+
 def _complete(task_id: str, verdict: Optional[str], **meta: Any) -> None:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
     metadata = dict(meta) if verdict is None else {"verdict": verdict, **meta}
-    with connect_closing() as conn:
+    with _no_plugin_scan(), connect_closing() as conn:
         assert kb.complete_task(conn, task_id, summary=f"verdict {verdict}", metadata=metadata), task_id
 
 
@@ -443,6 +451,15 @@ def seed_local_verification(repo: str, branch: str, sha: str, base: str = "main"
     for task_id in ids:
         _complete(task_id, verdict)
     return ids
+
+
+def published_bases(state: str = "present", *, repo: str = "acme/api", base: str = "main") -> Any:
+    """The `PublishBases` of one read in which ``base`` of the registered GitHub ``repo`` reads as ``state``."""
+    from factonio.projections.workstream_units import PublishBases
+    from factonio.trail import base_key
+
+    remote = {"forge": "github", "host": None, "repo": repo, "checkout": "/src/api", "remote": "origin", "base": ""}
+    return PublishBases({repo: remote}, {base_key({**remote, "base": base}): state})
 
 
 def _task_count() -> int:

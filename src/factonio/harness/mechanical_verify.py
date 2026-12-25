@@ -9,31 +9,31 @@ import re
 import stat
 import time
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..foundation.git_cli import clean_git_env
 from ..foundation.ports import EnvRunnerError, EnvSession
 from ..foundation.validators import validate_full_sha
 from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
-from .journey_acceptance import accept_journey_loosening, accepted_digests
+from .journey_acceptance import ACCEPTED_KEY, accept_journey_loosening, accepted_digests
 from .journey_receipt import journey_receipt_fields
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
 from .failure_log import collect_hook_runs, failed_hook_runs, failure_log_fields, with_full_streams
 from .read_only_probes import read_only_commands
 from .mechanical_checks import (
     classify_scenarios,
-    first_output_line,
-    harness_flags,
-    hook_evidence,
-    host_suffix,
-    optional_hook_evidence,
-    public_error,
+    failing_hook_error,
+    first_output_line, harness_flags, hook_evidence,
+    optional_hook_evidence, optional_not_run,
     public_gate as _gate,
     remove_temp_dir,
     resolve_holdout_scope,
     supported_kwargs,
 )
-from .loosening import accepted_head, committed_text, existed_at
+from .public_evidence import (
+    declared_names, formal_evidence, public_check_errors, public_error, withheld_names,
+)
+from .loosening import accepted_head, baseline_gates, committed_text, existed_at
 from .runtime import (
     CONTAINER_RUNNER,
     ProgressCallback,
@@ -48,8 +48,7 @@ from .runtime import (
     resolve_commit,
     resolve_repo,
     run_setup_steps,
-    private_clone_setup_error,
-    private_clone_snapshot,
+    private_clone_setup_error, private_clone_snapshot,
     runtime_runner,
     snapshot_cache_env,
     strict_git_probe,
@@ -439,14 +438,14 @@ def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[
     construction raises instead, the run dir is removed and its owner lock released before the exception propagates."""
     run = slot_run_dir(prefix, slot_key, remove_temp_dir) if slot_key else private_run_dir(prefix, remove_temp_dir)
     try:
-        wt, effective = _build_checkout(run.path, root, common_dir, sha, base, self_contained)
+        wt, effective = build_checkout(run.path, root, common_dir, sha, base, self_contained)
     except BaseException:
         remove_private_checkout(run)
         raise
     return run, wt, effective, bool(effective)
 
 
-def _build_checkout(tmp: Path, root: Path, common_dir: Path, sha: str, base: tuple[str, str, str],
+def build_checkout(tmp: Path, root: Path, common_dir: Path, sha: str, base: tuple[str, str, str],
                     self_contained: bool) -> tuple[Path, str]:
     """``(checkout, effective_base_ref)`` of `create_private_checkout` below ``tmp``; ``""`` on a failed step."""
     base_ref, base_sha, base_sym = base
@@ -494,45 +493,11 @@ def _pure_core_globs(info: dict[str, Any]) -> list[str]:
     return [g for g in globs if isinstance(g, str) and g.strip()]
 
 
-def _formal_duration(chk: dict[str, Any]) -> dict[str, Any]:
-    """``{"duration_s": total}`` of the `formal_spec` hooks that ran (wall seconds), else ``{}``."""
-    durations = [r["duration_s"] for r in (chk.get("hook_results") or {}).get("results") or []
-                 if isinstance(r, dict) and r.get("kind") == "formal_spec" and type(r.get("duration_s")) in (int, float)]
-    return {"duration_s": round(sum(durations), 3)} if durations else {}
-
-
-def _formal_spec(chk: dict[str, Any], in_sync: bool, hidden: tuple[str, ...]) -> dict[str, Any]:
-    formal = chk.get("formal_invariants") or {}
-    count = sum(1 for h in chk.get("hooks") or [] if isinstance(h, dict) and h.get("kind") == "formal_spec")
-    status = "skipped" if not count and in_sync else "pass" if in_sync else "fail"
-    return {"status": status, "in_sync": in_sync, "checked": bool(formal.get("checked")), "hook_count": count,
-            "stale_count": len(formal.get("stale_formal_specs") or []),
-            "errors": [public_error(str(e), hidden) for e in formal.get("errors") or []], **_formal_duration(chk)}
-
-
 def _removed_harness_files(work: Path, base_ref: str) -> list[str]:
     """One finding per `.factonio/` harness file committed at ``base_ref`` but missing from ``work``."""
     names = (f"{HARNESS_DIR_NAME}/{name}" for name in (VERIFY_MD_NAME, HARNESS_JSON_NAME))
     return [f"Gate loosening: {rel} committed at the base was removed"
             for rel in names if existed_at(work, base_ref, rel) and not os.path.lexists(work / rel)]
-
-
-def failing_hook_error(entry: Mapping[str, Any]) -> Optional[str]:
-    """The public error line of one failing ``hook_results`` entry (with its `failing_hook_diagnostics`), ``None``
-    for a passing one: ``Required hook '<name>' exited <code>: <excerpt>`` (or ``timed out after <n>s``), then
-    ``; report: <first violation or error_code>`` when the hook has a failing report, ending with its `host_suffix`."""
-    if entry.get("ok") is not False:
-        return None
-    if entry.get("timed_out") is True:
-        why = f"timed out after {entry.get('timeout_s')}s"
-    elif entry.get("exit_code") is None:
-        why = "failed without an exit code"
-    else:
-        why = f"exited {entry['exit_code']}"
-    excerpt = entry.get("output_excerpt")
-    line = f"Required hook '{entry['name']}' {why}" + (f": {excerpt}" if excerpt else "")
-    report = next(iter(entry.get("report_violations") or []), None) or entry.get("report_error_code")
-    return line + (f"; report: {report}" if report else "") + host_suffix(entry.get("host"))
 
 
 def _raw_failure_text(chk: dict[str, Any]) -> list[str]:
@@ -561,16 +526,16 @@ def _harness_result(work: Path, base_ref: str, public: tuple[PathSpellings, Path
     flags = harness_flags(chk)
     required, results = hook_evidence(with_full_streams(chk, failed), timings=True, worktree_paths=public[0], hidden=hidden)
     removed = _removed_harness_files(work, base_ref)
-    errors = [*removed, *(public_error(str(e), hidden) for e in chk.get("errors") or []),
+    errors = [*removed, *public_check_errors(chk, hidden),
               *(public_error(line, hidden) for line in map(failing_hook_error, results) if line)]
     return {
         "flags": flags,
-        "formal_spec": _formal_spec(chk, flags["formal_specs_in_sync"], hidden),
+        "formal_spec": formal_evidence(chk, flags["formal_specs_in_sync"], hidden),
         "gate_loosening": _gate(chk.get("gate_loosening") or {}, removed, hidden),
         "watched_file_changes": _watched(chk.get("watched_file_changes"), hidden),
         "required_hooks": required,
         "hook_results": results,
-        "optional_hook_results": optional_hook_evidence(chk),
+        "optional_hook_results": optional_hook_evidence(chk), "optional_not_run": optional_not_run(chk, *public),
         "public_errors": errors,
         "_raw_failure_text": _raw_failure_text(chk),
         "_hook_results": (chk.get("hook_results") or {}).get("results"),
@@ -616,11 +581,6 @@ def _z_paths(out: str, *, status: bool) -> list[str]:
     return [e[3:] if status and len(e) > 3 and e[2] == " " else e for e in entries]
 
 
-def setup_index_listing(work: Path) -> Optional[str]:
-    """``work``'s strict index listing (``None`` on a git failure), taken before setup for `setup_mutation_error`."""
-    return strict_git_probe(work, _INDEX_LISTING)
-
-
 def setup_mutation_error(work: Path, sha: str, index_before: Optional[str],
                          public: tuple[PathSpellings, PathSpellings]) -> Optional[str]:
     """Why ``setup_command`` broke the checked-out commit, or ``None`` when it changed no tracked file, no index
@@ -650,6 +610,18 @@ def setup_mutation_error(work: Path, sha: str, index_before: Optional[str],
             f"files such as dependencies): {paths}")
 
 
+def guarded_setup(work: Path, sha: str, public: tuple[PathSpellings, PathSpellings],
+                  run: Callable[[], dict[str, Any]]) -> tuple[dict[str, Any], Optional[str]]:
+    """``(setup result, None or how it broke the checkout)`` of ``run`` in the private clone ``work``: a passed setup
+    must leave the commit (`setup_mutation_error`) and the whole `private_clone_snapshot` (every ref, ``shallow``,
+    ``info/grafts``, ``objects/info/``, ...; only private config / hooks / ``info/exclude`` may change) untouched."""
+    before, index_before = private_clone_snapshot(work), strict_git_probe(work, _INDEX_LISTING)
+    res = run()
+    if not res["ok"]:
+        return res, None
+    return res, setup_mutation_error(work, sha, index_before, public) or private_clone_setup_error(work, before)
+
+
 def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[dict[str, Any]],
                       approval_key: Optional[str]) -> Optional[str]:
     """Why the owner has not approved what Mechanical Verification would run in ``work`` (setup and its schema-v3
@@ -669,16 +641,13 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
                runner_session: Optional[EnvSession] = None, cache_root: Optional[str] = None,
                approval_key: Optional[str] = None) -> tuple[dict[str, Any], Optional[str], list[str]]:
     """``(setup receipt, public error or None, private raw stdout / stderr)``: runs the setup steps once in ``work`` (in ``runner_session``) with
-    ``shell=False``, then fails closed unless the checked-out commit (tracked files, index, ``HEAD``, ``.factonio/``)
-    and the clone's whole `private_clone_snapshot` (every ref, ``shallow``, ``info/grafts``, ``objects/info/``, ...;
-    only its private config / hooks / ``info/exclude`` may change) are untouched. ``public`` is
-    ``(worktree_paths, hidden)``; ``cache_env`` resolves below the run's shared ``cache_root`` and ``dep_cache``
-    snapshots live in the registered checkout's (``approval_key``) persistent store."""
-    before = private_clone_snapshot(work)
-    index_before = setup_index_listing(work)
-    res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
-                          runner_session=runner_session, cache_root=cache_root, approval_key=approval_key,
-                          cache_env_opt_outs=plan["cache_env_opt_outs"], slotted_cache_env=plan["slotted_cache_env"])
+    ``shell=False``, failing closed when they changed the checkout (`guarded_setup`). ``public`` is ``(worktree_paths,
+    hidden)``; ``cache_env`` resolves below the run's shared ``cache_root`` and ``dep_cache`` snapshots live in the
+    registered checkout's (``approval_key``) persistent store."""
+    res, mutation = guarded_setup(work, sha, public, lambda: run_setup_steps(
+        work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
+        runner_session=runner_session, cache_root=cache_root, approval_key=approval_key,
+        cache_env_opt_outs=plan["cache_env_opt_outs"], slotted_cache_env=plan["slotted_cache_env"]))
     setup = normalize_setup_receipt(res)
     raw = [str(res.get("stdout") or ""), str(res.get("stderr") or "")]
     if not setup["ok"] and res["error"]:
@@ -688,7 +657,6 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
             exit_code=setup["exit_code"], timed_out=setup["timed_out"], timeout=plan["timeout"],
             first_output_line=first_output_line(res), worktree_paths=public[0], hidden=public[1],
             label=res["label"]), raw
-    mutation = setup_mutation_error(work, sha, index_before, public) or private_clone_setup_error(work, before)
     if mutation is None:
         return setup, None, []
     return normalize_setup_receipt({**setup, "status": "fail"}), f"{mutation}; {_FAILED_CLOSED}", []
@@ -709,10 +677,10 @@ def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...],
     return _gate(accept_journey_loosening(loosening, accepted, head_sha=head), _removed_harness_files(work, ref), hidden)
 
 
-def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...]) -> dict[str, Any]:
+def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...], **how: Any) -> dict[str, Any]:
     """Strictly read-only gate loosening of the setup-tampered ``work`` against each of ``refs`` (the base, and the
     target commit so setup-only removals of gates the target added are named too), merged without duplicates."""
-    gates = [_ref_tamper_gate(work, ref, hidden) for ref in dict.fromkeys(refs)]
+    gates = [_ref_tamper_gate(work, ref, hidden, **how) for ref in dict.fromkeys(refs)]
     merged = {"checked": any(g["checked"] for g in gates), "loosened": any(g["loosened"] for g in gates),
               "findings": list(dict.fromkeys(f for g in gates for f in g["findings"]))}
     journeys = {json.dumps(j, sort_keys=True): j for g in gates for j in g.get("loosened_journeys") or []}
@@ -779,6 +747,19 @@ def submodule_failure_evidence(raw_outputs: Sequence[str], public_errors: Sequen
 
 
 _RUNTIME_FAILED = "Harness runtime session failed ({}); " + _FAILED_CLOSED
+_TEARDOWN_FAILED = "Harness runtime session failed ({}) after the checks ran"
+
+
+def _teardown_failed(result: dict[str, Any], why: str, gate: dict[str, Any]) -> None:
+    """Fail a finished run whose runner teardown failed: every check keeps its outcome, and what the teardown loosened
+    (``gate``, read after it) joins the recorded gate, ending any owner acceptance there."""
+    result["public_errors"].append(why)
+    if gate["loosened"]:
+        old = {k: v for k, v in result["gate_loosening"].items() if k != ACCEPTED_KEY}
+        merged = {k: [*old.get(k, []), *(e for e in gate[k] if e not in old.get(k, []))]
+                  for k in ("findings", "loosened_journeys") if k in gate}
+        result["gate_loosening"] = {**old, **merged, "loosened": True}
+        result["public_errors"] = list(dict.fromkeys([*result["public_errors"], *merged["findings"]]))
 
 
 def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
@@ -827,16 +808,21 @@ def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Op
     runner that cannot start, or whose startup tampered with the clone, fails closed (``None``) reporting the gate
     loosening of the clone as it stands against the pinned base and ``sha`` (read-only). The root's fixed fallback
     warning lands once in ``warnings`` (nested consumers share the root, so add none)."""
+    flags: Optional[dict[str, bool]] = None
     try:
         effective = effective_stack_metadata(manifest)
         with cache_root_scope(work, effective["cache_env"], progress[1], slotted=effective["slotted_cache_env"]) as (
                 cache_root, cache_warnings), open_runner_session(work, manifest) as session:
             result["warnings"].extend(cache_warnings)
-            return _checks_in_session(work, sha, refs, plan, result, public, progress, session, cache_root)
+            flags = _checks_in_session(work, sha, refs, plan, result, public, progress, session, cache_root)
     except EnvRunnerError as exc:
+        if flags is not None:
+            _teardown_failed(result, public_error(_TEARDOWN_FAILED.format(exc), public[1]), _tamper_gate(
+                work, (refs[2], sha), public[1], stage="after the runtime session closed", accepted=progress[2]))
+            return flags
         gate = _tamper_gate(work, (refs[2], sha), public[1])
         _setup_failed(result, _RUNTIME_FAILED.format(exc), public[1], gate)
-        return None
+    return flags
 
 
 def _valid_manifest(info: dict[str, Any]) -> bool:
@@ -844,6 +830,14 @@ def _valid_manifest(info: dict[str, Any]) -> bool:
     manifest = info.get("manifest")
     return bool(info.get("present") and not info.get("manifest_error") and isinstance(manifest, dict)
                 and not validate_manifest(manifest))
+
+
+def _base_hooks(work: Path, base_sha: str) -> list[dict[str, Any]]:
+    """The hooks committed at the base, which gate loosening findings may name; ``[]`` when it cannot be read."""
+    try:
+        return list((baseline_gates(work, base_sha) or {"hooks": []})["hooks"])
+    except (OSError, ValueError):
+        return []
 
 
 def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
@@ -857,7 +851,8 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
     root_base, base_ref, base_sha = refs
     info = discover_harness(work)
     result = _base_result(harness_present=bool(info.get("present")), scenarios=scenarios)
-    result.update(ran=True, changed_files=_changed_files(root, root_base, sha), pure_core_globs=_pure_core_globs(info))
+    result.update(ran=True, changed_files=_changed_files(root, root_base, sha), pure_core_globs=_pure_core_globs(info),
+                  _declared_hooks=[*info["hooks"], *_base_hooks(work, base_sha)])
     gate = _ref_tamper_gate(work, base_ref, hidden, stage=_UNCOMPARABLE_BEFORE_RUN, accepted=progress[2])
     if gate["loosened"]:  # before approval and setup_command: a loosened gate runs zero repository commands
         return _setup_failed(result, _GATE_LOOSENED_BEFORE_RUN, hidden, gate)
@@ -988,13 +983,18 @@ def _worktree_paths(run: RunDir, wt: Path) -> PathSpellings:
 
 def _scrub_worktree_paths(result: dict[str, Any], paths: PathSpellings, hidden: tuple[str, ...]) -> dict[str, Any]:
     """No temp clone path or hidden scenario reference in ``public_errors``, ``gate_loosening.findings`` /
-    ``loosened_journeys``, ``formal_spec.errors`` or the ``git_advisories`` path lists and hints."""
-    advisories = result["git_advisories"]
-    for holder, key in ((result, "public_errors"), (result["gate_loosening"], "findings"),
-                        (result["formal_spec"], "errors"), *((advisories, k) for k in _ADVISORY_LISTS)):
-        holder[key] = [public_error(scrub_worktree_paths(str(text), paths), hidden) for text in holder.get(key) or []]
-    gate = result["gate_loosening"]
+    ``loosened_journeys``, ``formal_spec.errors`` or the ``git_advisories`` path lists and hints,
+    and no path-like name of a hook declared here or at the base (`withheld_names`) in any but the latter."""
+    names = withheld_names(declared_names(result.pop("_declared_hooks", None)))
+
+    def clean(text: Any) -> str:
+        return public_error(scrub_worktree_paths(str(text), paths), hidden, names)
+
+    for holder, key in ((result, "public_errors"), (result["gate_loosening"], "findings"), (result["formal_spec"], "errors")):
+        holder[key] = [clean(text) for text in holder.get(key) or []]
+    gate, advisories = result["gate_loosening"], result["git_advisories"]
+    for key in _ADVISORY_LISTS:
+        advisories[key] = [public_error(scrub_worktree_paths(str(text), paths), hidden) for text in advisories.get(key) or []]
     if "loosened_journeys" in gate:
-        gate["loosened_journeys"] = [{k: public_error(scrub_worktree_paths(str(v), paths), hidden) for k, v in j.items()}
-                                     for j in gate["loosened_journeys"]]
+        gate["loosened_journeys"] = [{k: clean(v) for k, v in j.items()} for j in gate["loosened_journeys"]]
     return result

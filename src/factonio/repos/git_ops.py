@@ -19,6 +19,7 @@ from ..foundation.git_cli import (
     git_err,
     run_gh,
     run_git,
+    run_git_lookup,
 )
 from ..foundation.validators import (
     DEFAULT_GITHUB_HOST,
@@ -92,7 +93,10 @@ def run_git_default(
     timeout: int = 30,
 ) -> subprocess.CompletedProcess[str]:
     """Default `git` runner, bound as the facade seam ``factonio.repos._run_git``. Every call targets its explicit
-    ``cwd``, so an inherited ``GIT_DIR`` / ``GIT_WORK_TREE`` (e.g. from a Git hook) never redirects it."""
+    ``cwd``, so an inherited ``GIT_DIR`` / ``GIT_WORK_TREE`` (e.g. from a Git hook) never redirects it. A remote lookup
+    (``ls-remote``) runs without a terminal and its timeout also ends the transport helper it started."""
+    if args[:1] == ["ls-remote"]:
+        return run_git_lookup(args, cwd=cwd, timeout=timeout, env=clean_git_env())
     return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout, env=clean_git_env())
 
 
@@ -345,7 +349,7 @@ def parse_check_attr_z(stdout: bytes) -> Optional[set[bytes]]:
 
 
 def _isolated_attr_env(home: str, objects_dir: str) -> dict[str, str]:
-    """Environment for a `git check-attr` that reads no config or attribute file outside the source tree.
+    """Environment for a git command that reads no config or attribute file outside the source tree.
 
     Drops every inherited ``GIT_*`` variable and ``XDG_CONFIG_HOME``, points ``HOME`` at an empty directory,
     disables system/global config and system attributes, and serves objects from the real object store.
@@ -372,25 +376,35 @@ def _resolve_attr_source(cwd: Path, ref: str) -> Optional[tuple[str, str]]:
     return commit, objects_dir
 
 
-def _check_attr_isolated(commit: str, objects_dir: str, stdin: bytes) -> Optional[bytes]:
-    """Run `check-attr` against ``commit``'s tree in a throwaway config-less ``GIT_DIR``; stdout or ``None``.
+def run_git_isolated(
+    objects_dir: str, args: list[str], *, stdin: Optional[bytes] = None, timeout: int = 60, sha256: bool = False,
+) -> subprocess.CompletedProcess:
+    """Run git over the objects of ``objects_dir`` in a throwaway config-less ``GIT_DIR``; byte output, never raises.
 
-    The temporary ``GIT_DIR`` holds only ``HEAD`` and ``refs/`` (no ``config``, no ``info/attributes``) so
-    neither the registered checkout's ``.git/info/attributes`` nor its working tree, repo, global or system
-    configuration can add or strip an attribute; the checkout itself is never touched.
+    The temporary ``GIT_DIR`` holds only ``HEAD`` and ``refs/`` (no ``info/attributes``, and no ``config`` unless the
+    objects are ``sha256``) so neither the registered checkout's ``.git/info/attributes`` nor its working tree, repo,
+    global or system configuration can change the result; the checkout itself is never touched.
     """
     with _facade.tempfile.TemporaryDirectory(prefix="factonio-attr-") as tmp:
         git_dir = os.path.join(tmp, "git")
         os.makedirs(os.path.join(git_dir, "refs"))
         with open(os.path.join(git_dir, "HEAD"), "w", encoding="ascii") as fh:
             fh.write("ref: refs/heads/main\n")
-        proc = run_git(
+        if sha256:
+            with open(os.path.join(git_dir, "config"), "w", encoding="ascii") as fh:
+                fh.write("[core]\nrepositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n")
+        return run_git(
             [f"--git-dir={git_dir}", "--no-optional-locks", "-c", "core.bare=true",
-             "-c", f"core.attributesFile={os.devnull}", "check-attr", f"--source={commit}", "--stdin", "-z",
-             "linguist-generated", "--"],
-            cwd=tmp, input_text=stdin, timeout=60, text=False, capture_errors=True,
+             "-c", f"core.attributesFile={os.devnull}", *args],
+            cwd=tmp, input_text=stdin, timeout=timeout, text=False, capture_errors=True,
             env=_isolated_attr_env(tmp, objects_dir),
         )
+
+
+def _check_attr_isolated(commit: str, objects_dir: str, stdin: bytes) -> Optional[bytes]:
+    """Run `check-attr` against ``commit``'s tree (`run_git_isolated`); stdout or ``None``."""
+    proc = run_git_isolated(objects_dir, ["check-attr", f"--source={commit}", "--stdin", "-z", "linguist-generated", "--"],
+                            stdin=stdin, sha256=len(commit) == 64)
     if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
         return None
     return proc.stdout
@@ -467,17 +481,16 @@ def _collect_drift_inputs(
         proc = _facade._run_git(["fetch", "--", remote, branch], cwd=cwd, timeout=120)
         if proc.returncode != 0:
             raise RuntimeError(git_err(proc, "fetch"))
-    proc = _facade._run_git(["merge-base", trunk_ref, head_ref], cwd=cwd)
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise RuntimeError(git_err(proc, "merge-base"))
-    merge_base = proc.stdout.strip()
-    proc = _facade._run_git(["rev-list", "--count", f"{merge_base}..{trunk_ref}"], cwd=cwd)
+    ancestor = merge_base(cwd, trunk_ref, head_ref)
+    if ancestor is None:
+        raise RuntimeError("git merge-base failed: no common ancestor")
+    proc = _facade._run_git(["rev-list", "--count", f"{ancestor}..{trunk_ref}"], cwd=cwd)
     if proc.returncode != 0:
         raise RuntimeError(git_err(proc, "rev-list"))
     ahead = int(proc.stdout.strip() or 0)
-    trunk_raw = diff_name_bytes(cwd, f"{merge_base}..{trunk_ref}")
-    pr_raw = diff_name_bytes(cwd, f"{merge_base}..{head_ref}")
-    return merge_base, ahead, trunk_raw, pr_raw
+    trunk_raw = diff_name_bytes(cwd, f"{ancestor}..{trunk_ref}")
+    pr_raw = diff_name_bytes(cwd, f"{ancestor}..{head_ref}")
+    return ancestor, ahead, trunk_raw, pr_raw
 
 
 def assess_trunk_drift(
@@ -569,6 +582,29 @@ def fetch_refspec(cwd: Path, remote: str, refspec: str) -> bool:
 
 def fetch_branch(cwd: Path, remote: str, branch: str) -> bool:
     return fetch_refspec(cwd, remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}")
+
+
+def merge_base(cwd: Path, left: str, right: str) -> Optional[str]:
+    """The best common ancestor of two commits, ``None`` when they share no history; ``RuntimeError`` when unreadable."""
+    proc = _facade._run_git(["merge-base", left, right], cwd=cwd)
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(git_err(proc, "merge-base"))
+    return proc.stdout.strip() or None
+
+
+def create_branch_at(cwd: Path, branch: str, sha: str) -> None:
+    """Create the new local ``branch`` at exactly ``sha``; ``RuntimeError`` when Git refuses."""
+    proc = _facade._run_git(["branch", "--no-track", "--", branch, sha], cwd=cwd)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git branch failed (exit {proc.returncode})")
+
+
+def drop_branch(cwd: Path, branch: str) -> None:
+    """Best effort: remove a local ``branch`` made for a Card that was never created."""
+    try:
+        _facade._run_git(["branch", "-D", "--", branch], cwd=cwd)
+    except (OSError, subprocess.SubprocessError):
+        pass  # a leftover local branch holds no work
 
 
 def seed_stacked_branch(

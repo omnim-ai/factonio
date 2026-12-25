@@ -102,6 +102,9 @@ const VERIFY = {
     lanes: [...PASSED, codeLane('grok', 'ready', null, null), behaviorLane('grok', 'running', null, 37, null)], consensus: 'pending', ai: 'running', aiTo: null, gate: false, more: true }),
 };
 
+/** What still waits: undecided lanes, and an open Merge Gate that has a snapshot. */
+const vHints = (ai, gate) => ({ ...(ai === 'pending' ? { ai_verification: 'waiting' } : {}), ...(gate !== null && gate.state !== 'fail' ? { merge_gate: 'waiting' } : {}) });
+
 function verifyState(name) {
   const s = VERIFY[name]();
   const flow = vFlow(s.ai, s.lanes.some(l => l.active_seconds !== null) ? 1090 : null, s.aiTo, s.gate ? s.gateState ?? 'pass' : 'pending');
@@ -110,7 +113,7 @@ function verifyState(name) {
   const gate = s.gate ? s.gateServed ?? vGate(s.ready === true) : null;
   const key = s.key ?? VU;
   const unit = railUnit(key, 'Restore the search filter', s.unit.state, flow.map(f => f.status), { change: VCHANGE, active_seconds: active,
-    landable: gate?.ready_to_land === true, ...s.unit });
+    landable: gate?.ready_to_land === true, ...(s.unit.older_backend ? {} : { stage_hints: vHints(s.ai, gate) }), ...s.unit });
   const panel = s.consensus ? vPanel(s.lanes, s.consensus, 4, s.panel) : null;
   const served = { stage_flow: flow, fast_path: s.fast === true, checks: [...MECH, ...(s.gate ? CI : [])], merge_gate: gate,
     rounds: [...EARLIER, vRound(5, [NEWEST_BUILD, ...s.lanes], 1500, null)], panel, actions: [...(panel ? [RECHECK] : []), ...(s.gate ? [REFRESH] : [])] };

@@ -38,10 +38,20 @@ V3_MANIFEST_KEYS = frozenset({
 V4_SCHEMA_VERSION = 4
 
 
-V4_ONLY_MANIFEST_KEYS = frozenset({"toolkit", "gap_waivers"})
+V4_ONLY_MANIFEST_KEYS = frozenset({"toolkit", "gap_waivers", "hook_batches", "publish_preview"})
 
 
 V4_MANIFEST_KEYS = V3_MANIFEST_KEYS | V4_ONLY_MANIFEST_KEYS
+
+
+# The schema-v4 `publish_preview` recipe: its required keys, and its optional ones with their defaults.
+PUBLISH_PREVIEW_KINDS: tuple[str, ...] = ("live", "artifact")
+
+
+PUBLISH_PREVIEW_REQUIRED_KEYS: tuple[str, ...] = ("kind", "start", "cleanup")
+
+
+PUBLISH_PREVIEW_DEFAULTS: dict[str, Any] = {"run_setup": True, "start_timeout": 300, "cleanup_timeout": 60}
 
 
 MIGRATE_HINT = "run `hermes factonio harness migrate <repo>`"
@@ -257,8 +267,9 @@ HOOK_META_KEYS: tuple[str, ...] = tuple(dict.fromkeys(
 
 
 # Hook keys only a schema-v3 harness.json may declare (`hook_report_version_errors`); `exclusive` is a scheduling hint
-# (`runtime.hook_schedule`), outside the approval digest and gate-loosening checks.
-V3_ONLY_HOOK_KEYS: tuple[str, ...] = ("report", "exclusive")
+# (`runtime.hook_schedule`), outside the approval digest and gate-loosening checks; `resource` is a host resource
+# request (`resource_request.parse_request`), pinned by the approval digest.
+V3_ONLY_HOOK_KEYS: tuple[str, ...] = ("report", "exclusive", "resource")
 
 
 # Every key a hook may declare: any other key is rejected rather than silently dropped, so a gate a newer Factonio

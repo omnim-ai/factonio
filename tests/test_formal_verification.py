@@ -85,7 +85,7 @@ def _jsonl(*records: Any) -> str:
 # `tools/formal_trace_check.py` plus the production modules its `_load` imports, `adapters/` included (the checkout is
 # never the cwd).
 _FIXTURE_FILES = ("tools/formal_trace_check.py", *(f"src/factonio/foundation/{m}.py" for m in (
-    "vocabulary", "validators", "store_kanban", "kanban_subscribe", "journey_contract", "ports", "registries",
+    "hook_accounting", "vocabulary", "validators", "store_kanban", "kanban_subscribe", "change_identity", "journey_contract", "ports", "registries",
     "git_cli", "lazy_exports")),
     "src/factonio/verification/panel.py", "src/factonio/verification/formal.py",
     *(f"src/factonio/verification/{m}.py" for m in (
@@ -388,7 +388,7 @@ class TestTraceParser(unittest.TestCase):
         cfg = fv.validate_trace_config(_panel_config())
         parsed = fv.parse_and_validate_trace(tool.emit_panel_traces(), allowed_events=cfg["event_actions"],
                                              state_vars=cfg["state_vars"])
-        self.assertEqual((parsed["schema_version"], parsed["trace_count"], parsed["record_count"]), (1, 5, 19))
+        self.assertEqual((parsed["schema_version"], parsed["trace_count"], parsed["record_count"]), (1, 5, 23))
         self.assertEqual(list(parsed["traces"]), [name for name, _ in tool.PANEL_SCENARIOS])
         for records in parsed["traces"].values():
             self.assertEqual([r["seq"] for r in records], list(range(1, len(records) + 1)))
@@ -472,7 +472,7 @@ class TestTraceConfig(unittest.TestCase):
     def test_committed_config_normalizes_with_defaults(self):
         cfg = fv.validate_trace_config(_panel_config())
         self.assertEqual((cfg["spec_path"], cfg["module"], cfg["invariants"], cfg["set_vars"]),
-                         (".factonio/formal/panel_consensus.qnt", "panel_consensus", ["safety_inv"], ["known_vendors"]))
+                         (".factonio/formal/panel_consensus.qnt", "panel_consensus", ["safety_inv"], ["known_vendors", "code_vendors"]))
         self.assertEqual((cfg["max_samples"], cfg["max_steps"], cfg["seed"]), (500, 8, 42))
         minimal = {k: v for k, v in _panel_config().items() if k not in ("max_samples", "max_steps", "seed", "set_vars")}
         cfg = fv.validate_trace_config(minimal)
@@ -530,11 +530,11 @@ class TestQuintReplay(unittest.TestCase):
         self.assertIn('module _factonio_trace_replay {\n  import panel_consensus.* from "./panel_consensus"', module)
         self.assertEqual(module.count("run trace_"), 5)
         self.assertIn("// trace_id: two_vendor_pass\n  run trace_1_Test = init\n", module)
-        self.assertIn('.then(add_lane("openai", "done", "pass"))', module)
+        self.assertIn('.then(add_lane("verify-code", "openai", "done", "pass"))', module)
         self.assertIn('.then(resolve_pending_lane("pass"))', module)
         self.assertIn('assert(known_vendors == Set("anthropic", "openai"))', module)
-        self.assertEqual(module.count("assert(safety_inv)"), 19)
-        self.assertEqual(module.count(", stutter })"), 19)
+        self.assertEqual(module.count("assert(safety_inv)"), 23)
+        self.assertEqual(module.count(", stutter })"), 23)
         named = fv.generate_quint_trace_replay(parsed, cfg, replay_module="other_replay")
         self.assertIn("module other_replay {", named)
 
@@ -867,7 +867,7 @@ class TestFormalTraceCheckTool(unittest.TestCase):
         self.assertEqual((res["model_check"]["ran"], res["model_check"]["ok"], res["model_check"]["invariants"]),
                          (True, True, ["safety_inv"]))
         tv = res["trace_validation"]
-        self.assertEqual((tv["ran"], tv["ok"], tv["trace_count"], tv["record_count"]), (True, True, 5, 19))
+        self.assertEqual((tv["ran"], tv["ok"], tv["trace_count"], tv["record_count"]), (True, True, 5, 23))
         self.assertEqual([s["name"] for s in res["steps"]], ["parse", "typecheck", "run", "test"])
         self.assertEqual(subprocess.run(status, cwd=clone, capture_output=True, text=True, check=True).stdout, "")
         self.assertEqual(_tree(clone) - before, set())
@@ -894,7 +894,7 @@ class TestFormalTraceCheckTool(unittest.TestCase):
 
     def test_emitted_trace_file_replays_and_matches_the_real_code(self):
         (code, res, _), replay, out = _quint("panel_emit_replay")
-        self.assertEqual((code, res["trace_count"], res["record_count"]), (0, 5, 19), res)
+        self.assertEqual((code, res["trace_count"], res["record_count"]), (0, 5, 23), res)
         self.assertEqual(Path(out).read_text(encoding="utf-8"), tool.emit_panel_traces())
         code, res, _ = replay
         self.assertEqual(code, 0, res)
@@ -1072,11 +1072,17 @@ class TestFormalTraceCheckUsage(unittest.TestCase):
             "incomplete_pass_stays_pending": ("pass", True),
         })
         pending = [r for r in records if r["trace_id"] == "incomplete_pass_stays_pending"]
-        self.assertEqual(pending[2]["state"]["consensus"], "pending")
+        self.assertEqual(pending[3]["state"]["consensus"], "pending")
         self.assertTrue(final["reject_dominates_disagreement"]["has_disagreement"])
-        lanes = [{"phase": "verify-diff", "task_id": "t_lane1", "vendor": "openai", "status": "done", "verdict": "pass"},
-                 {"phase": "verify-diff", "task_id": "t_lane2", "vendor": "anthropic", "status": "done",
-                  "verdict": "pass"}]
+        # Every prefix: Code Checks alone never pass, the new 2 + 1 panel does, and so does the historical 2 + 2 one.
+        self.assertEqual([r["state"]["consensus"] for r in records if r["trace_id"] == "two_vendor_pass"],
+                         ["inconclusive", "inconclusive", "inconclusive", "pass", "pass"])
+        rescued = final["single_vendor_degenerate"]  # the Behavior vendor differs but cannot rescue one Code family
+        self.assertEqual((rescued["distinct_vendor_count"], rescued["code_vendors"], rescued["behavior_count"]),
+                         (2, ["openai"], 1))
+        lanes = [{"phase": phase, "task_id": f"t_lane{i}", "vendor": vendor, "status": "done", "verdict": "pass"}
+                 for i, (phase, vendor) in enumerate((("verify-code", "openai"), ("verify-code", "anthropic"),
+                                                      ("verify-behavior", "openai"), ("verify-behavior", "anthropic")), 1)]
         self.assertEqual(final["two_vendor_pass"], tool._panel_state(aggregate_panel_verdicts(lanes)))
 
 
@@ -1247,7 +1253,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
                         for cfg in (PANEL_CONFIG_REL, ".factonio/formal/explicit.json")]
             self.assertEqual(runs[0], runs[1])
             self.assertEqual((runs[0]["ok"], runs[0]["formal_backend"], runs[0]["backend"], runs[0]["record_count"]),
-                             (True, "quint", "typescript", 19), runs[0])
+                             (True, "quint", "typescript", 23), runs[0])
             self.assertEqual([c.args[0][3] for c in run.call_args_list], ["test", "test"])
             with self.assertRaisesRegex(ValueError, "backend must be one of quint"):
                 verify_formal_trace(str(repo), config_path=".factonio/formal/unknown.json", trace_path="traces/real.jsonl")
@@ -1268,7 +1274,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
             # Runs alone first: it installs Quint into this isolated HOME's npx cache, which later runs then share.
             ok = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/real.jsonl")
             self.assertEqual((ok["ok"], ok["exit_code"], ok["trace_count"], ok["record_count"], ok["backend"]),
-                             (True, 0, 5, 19, "typescript"), ok)
+                             (True, 0, 5, 23, "typescript"), ok)
             self.assertEqual(ok["formal_backend"], "quint")
             jobs = _start_quint_jobs()
             bad_job = jobs["pool"].submit(verify_formal_trace, str(repo), config_path=PANEL_CONFIG_REL,

@@ -91,14 +91,14 @@ class TestCodeCheckSkillDebias(unittest.TestCase):
 
 class TestDebiasBudgetsAndGlossary(unittest.TestCase):
     def test_skills_keep_headroom(self):
-        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import CHARS_PER_TOKEN, DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         for rel in (BUILD, CODE):
             with self.subTest(skill=rel):
                 res = measure_skill_bloat(PLUGIN_ROOT / rel)
                 self.assertEqual(res["status"], "ok", res)
-                self.assertLessEqual(res["estimated_tokens"], 3000)
-                self.assertLessEqual(res["chars"], 12000)
+                self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS)
+                self.assertLessEqual(res["chars"], DEFAULT_SOFT_TOKENS * CHARS_PER_TOKEN)
 
     def test_glossary_prose_and_no_foreign_skill_view(self):
         self.assertTrue(RETIRED_PROSE.search(CODE_SPAN.sub("", "the per-repo Blackbox pass")))

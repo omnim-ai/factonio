@@ -23,6 +23,7 @@ from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, leaked_threads
+from tests._repo_fixtures import published_bases
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -255,18 +256,17 @@ class TestStatusAndActions(unittest.TestCase):
                  _card("t_vc", "verify-code", "done", T0 + 1, local_target=local, parents=["t_b1"], verdict="pass"),
                  _card("t_vb", "verify-behavior", "done", T0 + 2, local_target=local, parents=["t_b1"],
                        verdict="pass")]
-        detail = ws.project_workstream(_facts(cards))
+        detail = ws.project_workstream(_facts(cards, publish_bases=published_bases()))
         publish = _kinds(detail["units"][0])["publish_change"]
         self.assertEqual((detail["status"], detail["units"][0]["state"]), ("needs_you", "human"))
         self.assertEqual(publish["pins"], {"repo": "acme/api", "branch": "feat-x", "expected_head_sha": SHA,
-                                           "title": "t_b1", "workstream": "ws-a", "card_id": "t_b1"})
+                                           "title": "t_b1", "workstream": "ws-a", "card_id": "t_b1", "base_branch": "main"})
         self.assertEqual(detail["units"][0]["change"]["forge"], "local")
 
         blocked = [_card("t_b1", "build", "blocked", T0, block_kind="needs_input", pr=_pr())]
         self.assertEqual(ws.project_workstream(_facts(blocked))["status"], "needs_you")
 
-        design = [_card("t_ds", "design", "done", T0)]
-        detail = ws.project_workstream(_facts(design))
+        detail = ws.project_workstream(_facts([_card("t_ds", "design", "done", T0)]))
         self.assertEqual([a["kind"] for a in detail["actions"]], ["approve_design", "request_design_revision"])
         self.assertEqual((detail["status"], detail["needs_you_count"]), ("needs_you", 1))
 
@@ -987,7 +987,7 @@ class TestUnitEnrichments(unittest.TestCase):
         self.assertEqual(_kinds(detail["units"][0])["land_change"]["label"], "Land #7")
         [unit] = ws.summary_of(detail, [])["units"]
         copied = ("badge", "tone", "change", "featured_stage", "merge_state", "activity", "status_line",
-                  "active_seconds", "live_anchors_ms", "need", "retry_summary", "queue_reason")
+                  "active_seconds", "live_anchors_ms", "need", "retry_summary", "queue_reason", "stage_hints")
         self.assertEqual(list(unit), ["key", "title", "state", "spine", *copied, "retry_limit"])
         self.assertEqual({k: unit[k] for k in copied}, {k: detail["units"][0][k] for k in copied})
         self.assertEqual((unit["status_line"], unit["need"]), ("Ready to merge", None))  # no inbox item: the badge
@@ -1109,9 +1109,9 @@ class TestFramingSteps(unittest.TestCase):
             "pass": ([_card("t_df", "define", "done", T0)], "define"),
             "awaiting": ([_card("t_df", "define", "done", T0), _card("t_ds", "design", "done", T0 + 9)], "design"),
             "warn": ([_card("t_df", "define", "done", T0, verdict="inconclusive")], "define"),
-            "fail": ([_card("t_df", "define", "blocked", T0, block_kind="needs_input")], "define"),
-            "skipped": ([_card("t_df", "define", "done", T0), *units], "design"),
-        }
+            "fail": ([_card("t_df", "define", "blocked", T0, block_kind="capability")], "define"),
+            "needs_input": ([_card("t_df", "define", "blocked", T0, block_kind="needs_input")], "define"),
+            "skipped": ([_card("t_df", "define", "done", T0), *units], "design")}
         self.assertEqual(set(cases), set(framing.FRAMING_STATUSES))
         for status, (cards, phase) in cases.items():
             with self.subTest(status=status):
@@ -1134,12 +1134,12 @@ class TestFramingSteps(unittest.TestCase):
         self.assertEqual((define["status"], design["status"]), ("running", "pending"))
         self.assertEqual(define["latest"], {"card_id": "t_df", "title": "t_df", "status": "running",
                                             "vendor": "anthropic", "model_short": "claude-opus-5-5",
-                                            "active_seconds": 0, "anchor_epoch_ms": 1_790_000_007_000})
+                                            "active_seconds": 0, "anchor_epoch_ms": 1_790_000_007_000,
+                                            "display_status": None})
         self.assertEqual(design["latest"], {"card_id": "t_ds", "title": "t_ds", "status": "ready",
                                             "vendor": "openai", "model_short": "gpt-6.1", "active_seconds": None,
-                                            "anchor_epoch_ms": None})
-        self.assertEqual((define["started_ms"], define["ended_ms"], define["wall_seconds"]),
-                         (1_790_000_007_000, None, None))  # its open run, never its creation
+                                            "anchor_epoch_ms": None, "display_status": "queued"})
+        self.assertEqual((define["started_ms"], define["ended_ms"], define["wall_seconds"]), (1_790_000_007_000, None, None))
         self.assertEqual((design["card_count"], design["need"]), (1, None))
 
     def test_card_counts_spans_and_arenas_per_phase(self):

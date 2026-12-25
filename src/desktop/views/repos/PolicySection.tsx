@@ -1,6 +1,8 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { MouseEvent, ReactNode } from 'react'
 import { useV2Query } from '../../api/live'
+import { retryQuery } from '../../api/queries'
+import type { PolicyHealth } from '../../api/resourceEditor'
 import { host, useQueryClient } from '../../api/runtime'
 import { getPolicy, v2Key } from '../../api/v2'
 import { Badge } from '../../components/Badge'
@@ -11,6 +13,7 @@ import { KeyValue } from '../../components/KeyValue'
 import { ScreenState } from '../../components/ScreenState'
 import { DEFAULT_AUX_MODEL_ROUTE, plural } from '../../pure/formatters'
 import type { DoctorSummaryV2, ModelFieldV2, OtlpEndpointV2, PolicyResponse, TelemetryPolicyV2, VerifyPanelV2, WatchdogPolicyV2 } from '../../types/api.generated'
+import { SharedResources } from '../resources/SharedResources'
 import { PolicyList, PolicyValue } from './policyFields'
 
 export const POLICY_KEY = v2Key('policy')
@@ -123,28 +126,41 @@ function openAgentSettings(e: MouseEvent<HTMLAnchorElement>) {
   host.navigate(DEFAULT_AUX_MODEL_ROUTE)
 }
 
-function PolicyView({ ctx, data, onRecheck }: { ctx: PluginContext; data: PolicyResponse; onRecheck: () => void }) {
-  const panelBadge = data.verify_panel.valid ? <Badge key="b" tone="ok" glyph="dot">{'Ready'}</Badge> : <Badge key="b" tone="warn">{'Needs attention'}</Badge>
+function PolicyTop({ data }: { data: PolicyResponse }) {
   return [
     <div key="lead" className="fc2-policy-lead">
       <p key="p" className="fc2-sub">{`Read-only here. ${precedenceLine(data.precedence)}.`}</p>
       <a key="a" className="fc2-btn fc2-btn--sm" href={DEFAULT_AUX_MODEL_ROUTE} data-action="open-agent-settings" onClick={openAgentSettings}>{'Edit in Agent settings'}</a>
     </div>,
     <Section key="defaults" id="fc2-pg-h" title="Global defaults"><PolicyList fields={data.defaults} level="global" /></Section>,
-    <Section key="models" id="fc2-pm-h" title="Phase models"><PhaseModels models={data.phase_models} /></Section>,
-    <Section key="panel" id="fc2-pv-h" title="Verification Panel" aside={panelBadge}><VerifyPanel panel={data.verify_panel} /></Section>,
-    <Section key="watchdog" id="fc2-pw-h" title="Watchdog"><KeyValue rows={watchdogRows(data.watchdog)} /></Section>,
-    <TraceExport key="telemetry" ctx={ctx} telemetry={data.telemetry} />,
-    <Doctor key="doctor" doctor={data.doctor} onRecheck={onRecheck} />,
   ]
 }
 
-/** "Factory policy & Doctor" (`GET /v2/policy`): read-only; edits happen in the host Agent settings. */
+function PolicyRest({ ctx, data, onRecheck }: { ctx: PluginContext; data: PolicyResponse; onRecheck: () => void }) {
+  const panelBadge = data.verify_panel.valid ? <Badge key="b" tone="ok" glyph="dot">{'Ready'}</Badge> : <Badge key="b" tone="warn">{'Needs attention'}</Badge>
+  return <div className="fc2-content">
+    <Section key="models" id="fc2-pm-h" title="Phase models"><PhaseModels models={data.phase_models} /></Section>
+    <Section key="panel" id="fc2-pv-h" title="Verification Panel" aside={panelBadge}><VerifyPanel panel={data.verify_panel} /></Section>
+    <Section key="watchdog" id="fc2-pw-h" title="Watchdog"><KeyValue rows={watchdogRows(data.watchdog)} /></Section>
+    <TraceExport key="telemetry" ctx={ctx} telemetry={data.telemetry} />
+    <Doctor key="doctor" doctor={data.doctor} onRecheck={onRecheck} />
+  </div>
+}
+
+const healthOf = (query: { readonly data: unknown; readonly isError: boolean }): PolicyHealth => {
+  if (query.isError) return 'failed'
+  return query.data === undefined ? 'loading' : 'ok'
+}
+
+/** "Factory policy & Doctor" (`GET /v2/policy`): read-only; edits happen in the host Agent settings. Shared Resources is
+ * a sibling of the policy content, never inside it: a failed policy read must not unmount an open draft. */
 export function PolicySection({ ctx }: { ctx: PluginContext }) {
   const client = useQueryClient()
   const { query, paused } = useV2Query<PolicyResponse>(ctx, { queryKey: POLICY_KEY, queryFn: () => getPolicy(ctx) })
   const recheck = () => { client.invalidateQueries({ queryKey: POLICY_KEY }).catch(() => undefined) }
   return <div className="fc2-policy">
-    <ScreenState query={query} paused={paused}>{data => <PolicyView ctx={ctx} data={data} onRecheck={recheck} />}</ScreenState>
+    <ScreenState key="top" query={query} paused={paused}>{data => <PolicyTop data={data} />}</ScreenState>
+    <SharedResources key="resources" ctx={ctx} policy={healthOf(query)} onRetryPolicy={() => { retryQuery(query, client, POLICY_KEY) }} />
+    {query.data === undefined ? null : <PolicyRest key="rest" ctx={ctx} data={query.data} onRecheck={recheck} />}
   </div>
 }

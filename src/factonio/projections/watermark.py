@@ -1,7 +1,7 @@
 """Read-only store watermark of the `/v2` read models and its opaque change-feed cursor codec.
 
 The watermark is the newest non-heartbeat `kanban.db` ``task_events`` id (``k``), the newest `trail.db` ``decisions``
-rowid (``t``), ``os.stat`` fingerprints (``f``) of `pr-gates/`, `repos.json`, `harness_approvals.json` and the root
+rowid (``t``), ``os.stat`` fingerprints (``f``) of `pr-gates/` with `publish-bases/`, `repos.json`, `harness_approvals.json` and the root
 `config.yaml`, and the lineage (``l``) of both databases. Every store is opened read-only (``mode=ro``, or
 ``query_only`` in `_pinned`); nothing is created, migrated, locked for writing or spawned.
 
@@ -41,7 +41,7 @@ from ..trail.store import busy_timeout_ms, enrich as enrich, query_trail_ro, tra
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 512
-# Fingerprinted sources: `harness_approvals.json`, root `config.yaml`, `pr-gates/`, `repos.json`.
+# Fingerprinted sources: `harness_approvals.json`, root `config.yaml`, `pr-gates/` with `publish-bases/`, `repos.json`.
 FINGERPRINT_KEYS: tuple[str, ...] = ("a", "c", "g", "r")
 # Lineage of `kanban.db` (``k*``) and `trail.db` (``t*``): ``a`` = anchor row digest, ``i`` = file identity digest.
 LINEAGE_KEYS: tuple[str, ...] = ("ka", "ki", "ta", "ti")
@@ -110,12 +110,18 @@ def _plugin_data_dir() -> Path:
     return repos_store_path().parent
 
 
+def _observations_fingerprint() -> str:
+    """The stored forge observations: Merge Gate snapshots and, once any exist, remote base observations."""
+    gates, bases = _dir_fingerprint(trail.gate_snapshots_dir()), _dir_fingerprint(trail.remote_bases_dir())
+    return gates if bases == ABSENT else _digest(f"{gates}|{bases}")
+
+
 def read_fingerprints() -> tuple[tuple[str, str], ...]:
     """``os.stat``-only fingerprints of the file-backed sources (``ABSENT`` when missing; ``OSError`` otherwise)."""
     return (
         ("a", _file_fingerprint(_plugin_data_dir() / APPROVALS_FILE)),
         ("c", _file_fingerprint(get_root_hermes_home_path() / "config.yaml")),
-        ("g", _dir_fingerprint(trail.gate_snapshots_dir())),
+        ("g", _observations_fingerprint()),
         ("r", _file_fingerprint(repos_store_path())),
     )
 

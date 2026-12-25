@@ -25,6 +25,7 @@ from factonio import trail
 from factonio.config.config import repos_store_file
 from factonio.config.config.specialists import POLICY_KEY, ROSTER_SCHEMA_VERSION, SpecialistReviewer, brief_sha256
 from factonio.foundation import store_kanban
+from factonio.orchestrator.build import stack_sections
 from factonio.orchestrator.common import unit_line
 from factonio.orchestrator.verify_cards import local_target_lines, panel_card_line
 from factonio.trail.gate_snapshots import gate_snapshots_dir
@@ -179,6 +180,9 @@ def card_body(ws: Workstream, card: Card, panel_id: Optional[str]) -> str:
         lines += local_target_lines({"branch": t.branch, "base_branch": t.base_branch, "head_sha": t.head_sha}) \
             if t.branch else f"- Pull Request: `{target_ref(t, str(card.repo))}`\n- Expected HEAD SHA: `{t.head_sha}`\n"
     lines += f"- Workstream: `{ws.name}`\n{unit_line(card.unit)}"
+    if card.phase == "build" and card.target is not None and card.target.stack_parent_pr is not None:
+        lines += stack_sections(full_repo=str(card.repo), target_base=card.target.base_branch, default_branch="main",
+                                stack_parent_pr=card.target.stack_parent_pr, publish_policy="auto")[0]
     if card.lane is not None and card.lane.vendor is not None and panel_id is not None:
         lines += panel_card_line(panel_id, {"vendor": card.lane.vendor, "label": card.lane.vendor})
     if card.lane is not None and card.lane.reviewer is not None:
@@ -266,7 +270,8 @@ def roster(ws: Workstream, rnd: Round) -> dict[str, Any]:
 
 
 def spawn_evidence(ws: Workstream, rnd: Round) -> dict[str, Any]:
-    """The round's `spawn_verify` evidence, as `orchestrator.verify.record_spawn_verify` records it."""
+    """The round's `spawn_verify` evidence, as `orchestrator.verify.record_spawn_verify` records it (a panel in the
+    historical shape: one Code and Behavior Check pair per vendor)."""
     t = rnd.target
     ev: dict[str, Any] = {
         "pr_number": t.pr_number, "target_mode": "local" if t.branch else "pr", "branch": t.branch,

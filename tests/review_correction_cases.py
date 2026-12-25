@@ -334,3 +334,297 @@ class TestReviewCorrectionHistoryBarrier(unittest.TestCase):
         reports = fl.review_reports(tasks, runs, unit="u1")
         self.assertEqual(reports[0]["metadata"]["note"], "holdout/u1/sentinel.md")
         self.assertNotIn("entinel", rc.render_review_history("code", [], reports, None, []))
+
+
+class TestReviewCorrectionSelection(unittest.TestCase):
+    """The `retry_finding_ids` contract on a Build Card: the accepted selection, its stamp and its rendered evidence."""
+
+    def test_review_correction_selection_accepts_only_distinct_finding_ids_and_never_echoes_them(self):
+        self.assertEqual(rc.parse_finding_selection(["t_c1#1", "t_s1#20"]), ["t_c1#1", "t_s1#20"])
+        for bad, needle in ((None, "non-empty list"), ([], "non-empty list"), ("t_c1#1", "non-empty list"),
+                            (("t_c1#1",), "non-empty list"), (["t_c1#1", "SECRET#1"], "item 2 is not"),
+                            (["t_c1#0"], "item 1 is not"), (["t_c1#1\n"], "item 1 is not"), ([7], "item 1 is not"),
+                            (["t_c1#1", "t_c1#1"], "listed twice")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, needle) as caught:
+                rc.parse_finding_selection(bad)
+            self.assertNotIn("SECRET", str(caught.exception))
+
+    def test_review_correction_selection_stamp_is_read_from_the_header_only(self):
+        stamp = rc.selected_findings_stamp(["t_c1#1", "t_s1#2"])
+        self.assertEqual(rc.selected_finding_ids(f"## Card\n{stamp}\n## Unit\n- Selected findings: `t_x#1`\n"),
+                         {"t_c1#1", "t_s1#2"})
+        for line in ("- Mandatory findings: `t_x#1`", "- Selected findings: ", "- Selected findings: `d_x#1`",
+                     "- Selected findings: `t_x#1` and more", stamp + stamp):
+            with self.subTest(line=line):
+                self.assertEqual(rc.selected_finding_ids(f"## Card\n{line}\n"), set())
+
+    def test_review_correction_selection_change_refs_mark_malformed_claims(self):
+        url, entry = "https://github.com/Acme/Svc/pull/7", {"repo": "acme/svc", "slug": "acme-svc"}
+        same = rc.registered_repo(entry)
+        self.assertEqual((same.forge, same.host, same.path), ("github", None, "acme/svc"))
+        for meta, want in (({}, (set(), set())), ({"pr_url": url, "pr_number": 7, "repo": " acme/svc "}, ({same}, {7})),
+                           ({"published_pr": url + "/files"}, ({None}, {None})), ({"pr_url": 7}, ({None}, {None})),
+                           ({"pr_number": 0}, (set(), {None})), ({"pr_number": 1}, (set(), {1})),
+                           ({"repo": 7}, ({None}, set())), ({"branch": "feat/x", "base_branch": "main"}, (set(), set())),
+                           ({"branch": {}}, (set(), {None})), ({"base_branch": " "}, (set(), {None}))):
+            with self.subTest(meta=meta):
+                self.assertEqual(rc.change_refs(meta, entry), want)
+
+    def test_review_correction_selection_a_claim_matches_only_the_registered_forge_host_and_path(self):
+        github = {"repo": "acme/svc", "slug": "acme-svc"}
+        pull, merge = "https://%s/acme/svc/pull/7", "https://%s/acme/svc/-/merge_requests/7"
+        for entry, right, wrong in (
+            (github, (pull % "github.com", pull % "GitHub.com" + "/"),
+             (pull % "elsewhere.example", merge % "gitlab.example", merge % "github.com", pull % "github.com:8443",
+              pull % "github.com.elsewhere.example", pull % "me@github.com", pull % "", "https://github.com/acme/svc.git/pull/7",
+              "https://github.com/acme/svc//pull/7", "https://github.com/x/acme/svc/pull/7", "ssh://git@github.com/acme/svc/pull/7")),
+            ({**github, "forge": "github", "host": "github.com"}, (pull % "github.com",), (pull % "elsewhere.example",)),
+            ({**github, "forge": "github", "host": "ghe.example"}, (pull % "ghe.example",),
+             (pull % "github.com", merge % "ghe.example")),
+            ({**github, "forge": "gitlab"}, (merge % "gitlab.com",), (merge % "gitlab.example", pull % "gitlab.com")),
+            ({**github, "forge": "gitlab", "host": "git.example:8443"}, (merge % "git.example:8443",),
+             (merge % "git.example", merge % "gitlab.com", pull % "git.example:8443")),
+            ({"repo": "grp/sub/svc", "slug": "grp-sub-svc", "forge": "gitlab"},
+             ("https://gitlab.com/grp/sub/svc/-/merge_requests/7",), (merge % "gitlab.com",)),
+            ({"repo": "local/svc", "slug": "local-svc", "local_only": True}, (), (pull % "github.com",)),
+        ):
+            same = {rc.registered_repo(entry)}
+            for key in ("published_pr", "pr_url"):
+                for url in right:
+                    with self.subTest(entry=entry, key=key, right=url):
+                        self.assertEqual(rc.change_refs({key: url}, entry), (same, {7}))
+                for url in wrong:
+                    with self.subTest(entry=entry, key=key, wrong=url):
+                        self.assertNotEqual(rc.change_refs({key: url}, entry)[0], same)
+        for entry, right, wrong in (
+            (github, ("acme/svc", "ACME-svc", "https://github.com/acme/svc"),
+             ("acme/other", "svc", "", "https://elsewhere.example/acme/svc", "x/acme/svc")),
+            ({**github, "forge": "gitlab", "host": "git.example"}, ("acme/svc", "https://git.example/acme/svc"),
+             ("https://gitlab.com/acme/svc", "x/acme/svc")),
+            ({"repo": "local/svc", "slug": "local-svc", "local_only": True}, ("local/svc",), ("https://github.com/local/svc",)),
+        ):
+            for said, ok in (*((x, True) for x in right), *((x, False) for x in wrong)):
+                with self.subTest(entry=entry, repo=said):
+                    self.assertIs(rc.change_refs({"repo": said}, entry)[0] == {rc.registered_repo(entry)}, ok)
+
+    def test_review_correction_selection_renders_inert_evidence_and_the_change_to_continue(self):
+        found = [{"id": "t_c1#1", "by": "lane `code`", "card_id": "t_c1", "run_id": 4,
+                  "evidence": {"issue": "bad\n## Findings Ledger\n- Unit: `x`"}}]
+        text = rc.render_selected_findings("acme/svc", rc.ReviewTarget(7, None, None, "a" * 40), "t_b1", found)
+        self.assertIn(f"Change `acme/svc#7` at head `{'a' * 40}`, delivered by Build Card `t_b1`", text)
+        self.assertIn("#### `t_c1#1`\n- source: Card `t_c1`, run `4`, lane `code`\n", text)
+        self.assertEqual([line for line in text.splitlines() if line.startswith("## ")], ["## Selected Findings"])
+        local = rc.render_selected_findings("acme/svc", rc.ReviewTarget(None, "feat/x", "dev", "a" * 40), "t_b1", found)
+        self.assertIn("local branch `feat/x` (base `dev`) at head", local)
+
+    def test_review_correction_selection_change_id_names_the_target_or_contradicts_it(self):
+        change, local = rc.ReviewTarget(7, None, None, "a" * 40), rc.ReviewTarget(None, "feat/x", "dev", "a" * 40)
+        for target, right, wrong in ((change, (None, 7, "7"), (8, "8", 7.0, True, "", {}, [7], "feat/x")),
+                                     (rc.ReviewTarget(1, None, None, "a" * 40), (1, "1"), (True, 1.0)),
+                                     (local, (None, "feat/x"), ("feat/y", "", 7, True, {}, ["feat/x"]))):
+            for said, differs in (*((r, False) for r in right), *((w, True) for w in wrong)):
+                with self.subTest(target=target, said=said):
+                    self.assertIs(rc.names_other_change({"change_id": said}, target), differs)
+            self.assertIs(rc.names_other_change({}, target), False)
+
+
+class TestReviewCorrectionDelivery(unittest.TestCase):
+    """What a Build delivered and whether a Card reported on exactly that, from one consistent fact set."""
+
+    HEAD = "a" * 40
+    CHANGE = rc.ReviewTarget(7, None, None, HEAD)
+    LOCAL = rc.ReviewTarget(None, "feat/x", "dev", HEAD)
+
+    def facts(self, meta: dict[str, Any], *, target: tuple[Any, ...] = ("change", 7, None, HEAD),
+              outcome: str = "completed") -> rc.FindingFacts:
+        return rc.FindingFacts(
+            repo={"repo": "Acme/Svc", "slug": "acme-svc"}, workstream="w", unit="u1", tasks=[],
+            runs={"t_1": [{"id": 3, "outcome": outcome, "metadata": json.dumps(meta)}]}, rounds=[], reviewers={},
+            identities={"t_1": {"repo": "acme/svc", "workstream": "w", "round_id": None, "target": target}},
+            ledger={}, restricted_names=[])
+
+    def card(self, *lines: str, status: str = "done") -> dict[str, Any]:
+        return {"id": "t_1", "status": status, "body": "\n".join(("## Card", *(lines or ("- Unit: `u1`",)))) + "\n"}
+
+    def test_review_correction_delivery_is_one_exact_change_or_branch(self):
+        base = {"repo": "acme/svc", "head_sha": self.HEAD.upper()}
+        branch = {"branch": "feat/x", "base_branch": "dev"}
+        for meta, want in (({**base, "pr_number": 7}, self.CHANGE), ({**base, **branch}, self.LOCAL),
+                           ({**base, "pr_number": 7, **branch}, self.CHANGE), ({**base, "branch": "feat/x"}, None),
+                           ({**base, "pr_number": 0}, None), ({**base, "pr_number": 7, "head_sha": "a" * 12}, None),
+                           ({**base, "pr_number": 7, "head_sha": 7}, None), (base, None),
+                           ({**base, "repo": "acme/other", "pr_number": 7}, None),
+                           ({**base, "repo": None, "pr_number": 7}, None),
+                           ({**base, "pr_number": 7, "pr_url": "https://github.com/acme/svc/pull/8"}, None)):
+            with self.subTest(meta=meta):
+                self.assertEqual(rc.delivery_target(self.facts(meta), self.card()), want)
+        good = self.facts({**base, "pr_number": 7})
+        stamped = self.card("- Repository: `acme/svc` (`/x`)", "- Workstream: `w`", "- Unit: `u1`")
+        self.assertEqual(rc.delivery_target(good, stamped), self.CHANGE)
+        for lines in (("- Unit: `u2`",), ("- Unit: `u1`", "- Unit: `u1`"), ("- Unit: `u1`", "- Workstream: `x`"),
+                      ("- Repository: `acme/other` (`/x`)", "- Unit: `u1`")):
+            with self.subTest(lines=lines):
+                self.assertIsNone(rc.delivery_target(good, self.card(*lines)))
+        self.assertEqual(rc.delivery_target(good._replace(unit=None), self.card("- Workstream: `w`")), self.CHANGE)
+        self.assertIsNone(rc.delivery_target(good._replace(unit=None), self.card("- Unit: BAD one")))
+
+    def test_review_correction_delivery_counts_only_a_completed_newest_run(self):
+        run = {"id": 3, "outcome": "completed", "metadata": '{"a": 1}'}
+        self.assertEqual(rc.completed_run({"t_1": [run]}, self.card()), (run, {"a": 1}))
+        for runs, status in (({}, "done"), ({"t_1": [run]}, "running"), ({"t_1": [run, {"outcome": "crashed"}]}, "done")):
+            self.assertEqual(rc.completed_run(runs, self.card(status=status)), ({}, {}))
+
+    def test_review_correction_delivery_a_card_reports_exactly_its_target(self):
+        local = ("branch", "feat/x", "dev", self.HEAD)
+        same = {"repo": "acme-svc", "pr_number": 7, "change_id": 7, "head_sha": self.HEAD.upper(), "branch": "feat/x"}
+        for meta, ok in (({}, True), (same, True), ({"repo": "acme/other"}, False), ({"pr_number": 8}, False),
+                         ({"change_id": 8}, False), ({"head_sha": "b" * 40}, False)):
+            with self.subTest(meta=meta):
+                self.assertIs(rc.reports_target(self.facts(meta), self.card(), self.CHANGE), ok)
+        for meta, ok in (({}, True), ({"branch": "feat/x", "base_branch": "dev", "change_id": "feat/x"}, True),
+                         ({"branch": "feat/y"}, False), ({"base_branch": "main"}, False), ({"pr_number": 7}, False)):
+            with self.subTest(local=meta):
+                self.assertIs(rc.reports_target(self.facts(meta, target=local), self.card(), self.LOCAL), ok)
+        self.assertFalse(rc.reports_target(self.facts({}, outcome="crashed"), self.card(), self.CHANGE))
+        self.assertFalse(rc.reports_target(self.facts({}), self.card("- Unit: `u2`"), self.CHANGE))
+        self.assertFalse(rc.reports_target(self.facts({}, target=local), self.card(), self.CHANGE))
+
+    def test_review_correction_delivery_reads_a_round_and_its_lanes(self):
+        row = {"head_sha": self.HEAD.upper(), "pr_number": 7}
+        self.assertEqual(rc.round_target(row), self.CHANGE)
+        self.assertEqual(rc.round_target({"head_sha": self.HEAD, "branch": "feat/x", "base_branch": "dev"}), self.LOCAL)
+        for bad in ({**row, "branch": "feat/x"}, {"head_sha": self.HEAD}, {"pr_number": 7}):
+            self.assertIsNone(rc.round_target(bad))
+        pair = {"verify_code_task_id": "t_c", "verify_behavior_task_id": "t_h"}
+        self.assertEqual(rc.lane_cards(pair), {"t_c": "code", "t_h": "behavior"})
+        self.assertEqual(rc.lane_cards({"panel_lanes": [pair, {"verify_code_task_id": "t_c2"}]}),
+                         {"t_c": "code", "t_h": "behavior", "t_c2": "code"})
+
+    def test_review_correction_delivery_a_round_reviewed_exactly_the_newest_delivery(self):
+        facts = self.facts({"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD})
+        build = self.card()
+        row = {"card_id": "t_1", "repo_slug": "Acme-Svc", "evidence": {"head_sha": self.HEAD, "pr_number": 7}}
+        for builds, change, ok in (([build], {}, True), ([build], {"card_id": None}, True), ([build, build], {}, True),
+                                   ([build, build], {"card_id": ""}, False), ([build], {"card_id": "t_0"}, False),
+                                   ([build], {"repo_slug": "acme-other"}, False), ([build], {"repo_slug": None}, False),
+                                   ([build], {"evidence": {"head_sha": self.HEAD, "pr_number": 8}}, False)):
+            with self.subTest(builds=len(builds), change=change):
+                self.assertIs(rc.round_reviewed(facts, {**row, **change}, builds, self.CHANGE), ok)
+
+    def test_review_correction_delivery_the_route_keeps_the_reviewed_target_and_refuses_a_contradicting_request(self):
+        change, local = rc.ReviewTarget(7, None, None, self.HEAD), rc.ReviewTarget(None, "feat/x", "dev", self.HEAD)
+        stacked = "## Card\n- Target base branch: `feat/p`\n- Stack parent Change: `acme/svc#5`\n"
+        for target, body, want in ((change, "", ("main", None, None)), (change, stacked, ("feat/p", None, 5)),
+                                   (local, "", ("dev", "feat/x", None))):
+            route = rc.continuation_route(target, body, rc.RetryRoute(None, None, None), base=want[0])
+            self.assertEqual(route, want)
+            self.assertEqual(rc.continuation_route(target, body, route, base=want[0]), want)
+        for asked, name in ((("dev", None, None), "base_branch"), ((None, "x", None), "seed_branch"),
+                            ((None, None, 6), "stack_parent_pr")):
+            with self.assertRaisesRegex(ValueError, f"{name} contradicts"):
+                rc.continuation_route(change, stacked, rc.RetryRoute(*asked), base="feat/p")
+        moved = rc.continuation_route(change, stacked, rc.RetryRoute("main", None, None), base="main")
+        self.assertEqual(moved, ("main", None, None))  # the stack parent goes with the branch it was stacked on
+        with self.assertRaisesRegex(ValueError, "stack_parent_pr contradicts"):
+            rc.continuation_route(change, stacked, rc.RetryRoute(None, None, 5), base="main")
+
+    def test_review_correction_delivery_only_agreeing_records_of_this_delivery_settle_the_base(self):
+        def base(*rows: dict[str, Any], stamp: str = "", handoff: Any = None) -> Optional[str]:
+            facts = self.facts({"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD, "base_branch": handoff})
+            return rc.recorded_base(facts, self.card("- Unit: `u1`", stamp), self.CHANGE, rows)
+
+        def row(decision: str, evidence: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            return {"decision": decision, "card_id": "t_1", "workstream": "w", "repo_slug": "Acme-Svc", "result": "published",
+                    "evidence": evidence, **kw}
+
+        def landed(child_base: Any, child: int = 7) -> dict[str, Any]:
+            children = [{"change_id": 9, "base_branch": "main"}, {"change_id": child, "base_branch": child_base}]
+            return {"repo": "acme/svc", "change_id": 5, "child_protection": {"children": children}}
+
+        route = {"unit": "u1", "base_branch": "dev"}
+        checked = {"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD, "base_branch": "dev"}
+        published = {"repo": "acme/svc", "change_id": 7, "head_sha": self.HEAD, "base_branch": "dev"}
+        restacked = {"change_id": 7, "old_base_branch": "dev", "target_base": "dev", "retargeted": False}
+        reviewed = {"pr_number": 7, "head_sha": self.HEAD, "base_branch": None, "specialists": {"base_branch": "dev"}}
+        head = "b" * 40
+        bound = {"route": row("spawn_build", route), "check": row("mechanical_verify", checked),
+                 "publication": row("publish_change", published, workstream="", card_id=""),
+                 "restack": row("restack_change", restacked, workstream="", card_id="", result="continuous"),
+                 "rebase": row("rebase_change", {"repo": "acme/svc", "change_id": 7, "old_head_sha": self.HEAD,
+                                                 "new_head_sha": "b" * 40, "target_base": "dev"}),
+                 "countersign": row("countersign_rejection", published, result="countersigned"),
+                 "specialist countersign": row("countersign_specialist", published, result="countersigned"),
+                 "review": row("spawn_verify", reviewed, result="spawned"),
+                 "merge-only question": row("merge_only_request", {"terms": {"change": {"change_id": 7}, "base_branch": "dev"}}),
+                 "specialist rerun": row("rerun_specialist", {"change_id": 7, "round": {"target": {"pr_number": 7}, "base_branch": "dev"}}),
+                 "a check of another head": row("mechanical_verify", {**checked, "head_sha": head}, result="fail"),
+                 "a superseded check": row("mechanical_verify", checked, is_superseded=True),
+                 "a refused publication": row("publish_change", published, result="refused"),
+                 "a rebase of another head": row("rebase_change", {"change_id": 7, "old_head_sha": head, "target_base": "dev"}),
+                 "landed parent": row("land_change", landed("dev"), workstream="", card_id="", result="merged")}
+        self.assertIsNone(base())
+        self.assertEqual(base(*bound.values(), stamp="- Target base branch: `dev`", handoff="dev"), "dev")
+        other = row("spawn_build", {**route, "base_branch": "main"})
+        for name, found in bound.items():
+            with self.subTest(name):
+                self.assertEqual(base(found), "dev")
+                self.assertIsNone(base(found, other))
+                self.assertIsNone(base(other, found))
+        for name, kw in {"stamp": {"stamp": "- Target base branch: `dev`"}, "handoff": {"handoff": "dev"}}.items():
+            with self.subTest(name):
+                self.assertEqual(base(**kw), "dev")
+                self.assertIsNone(base(other, **kw))
+        for name, unbound in {
+            "another Card": {**bound["route"], "card_id": "t_2"}, "another Workstream": {**bound["route"], "workstream": "x"},
+            "another Unit": row("spawn_build", {**route, "unit": "u2"}), "no Unit": row("spawn_build", {"base_branch": "dev"}),
+            "a replayed key": row("spawn_build", {**route, "replayed": True}), "no base": row("spawn_build", {"unit": "u1"}),
+            "another Repository": {**bound["route"], "repo_slug": "acme-other"}, "no Repository": {**bound["route"], "repo_slug": None},
+            "a check of another Change": row("mechanical_verify", {**checked, "pr_number": 8}),
+            "a check elsewhere": row("mechanical_verify", {**checked, "repo": "acme/other"}),
+            "a publication of another Change": row("publish_change", {**published, "change_id": 8}),
+            "a restack of another Change": row("restack_change", {**restacked, "change_id": 8}),
+            "a landing without this child": row("land_change", landed("dev", child=8)),
+            "a refused landing": row("land_change", {"repo": "acme/svc", "change_id": 7}, result="refused"),
+            "a check that could not read the base": row("mechanical_verify", {**checked, "base_branch": None}, result="fail"),
+            "a review of another Change": row("spawn_verify", {**reviewed, "pr_number": 8}),
+            "a review elsewhere": row("spawn_verify", reviewed, repo_slug="acme-other"),
+            "a review without specialists": row("spawn_verify", {**reviewed, "specialists": None}),
+            "a landing elsewhere": row("land_change", {**landed("dev"), "repo": "acme/other"}),
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(base(unbound))
+                self.assertEqual(base(unbound, other), "main")
+        url = {"change_id": None, "url": "https://github.com/acme/svc/pull/7", "base_branch": "dev"}
+        for name, unsettled in {  # another base counts whatever the flags; the Change may be on one the row does not name
+            "a restack from another base": row("restack_change", {**restacked, "old_base_branch": "main"}, result="conflict"),
+            "a restack onto another base": row("restack_change", {**restacked, "target_base": "main"}, result="error"),
+            "a child not read back": row("land_change", landed(None)),
+            "a restack without a base": row("restack_change", {"change_id": 7}, result="refused"),
+            "a publication that did not read back as asked": row("publish_change", published, result="error"),
+            "a publication that names the Change only by URL": row("publish_change", url, result="error"),
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(base(bound["route"], unsettled))
+        for bad in ("", " ", "dev ", "a b", "-x", "a..b", "a:b", "a\x00", 7, True, ["dev"]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "target base of the reviewed Change is malformed"):
+                base(row("spawn_build", {**route, "base_branch": bad}), bound["check"], other)
+        for stamp in ("- Target base branch: dev", "- Target base branch: `dev`\n- Target base branch: `dev`"):
+            with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "malformed"):
+                base(bound["route"], stamp=stamp)
+
+    def test_review_correction_delivery_a_replay_answers_only_for_its_own_selection_and_scope(self):
+        body = (f"## Card\n- Repository: `acme/svc` (`/x`)\n- Workstream: `w`\n- Unit: `u1`\n- Target base branch: `dev`\n"
+                f"- Stack parent Change: `acme/svc#5`\n- Seed branch: `feat/x`\n{rc.selected_findings_stamp(['t_c#1', 't_s#1'])}")
+
+        def replay(text: Any, *ids: str, repo: str = "acme/svc", unit: Optional[str] = "u1") -> Any:
+            return rc.replayed_route(text, ids, repo={"repo": repo}, workstream="w", unit=unit)
+
+        self.assertEqual(replay(body, "t_s#1", "t_c#1"), ("dev", "feat/x", 5))
+        plain = "\n".join(line for line in body.splitlines() if "branch" not in line and "Stack" not in line)
+        self.assertEqual(replay(plain, "t_s#1", "t_c#1"), (None, None, None))
+        self.assertEqual(replay(plain + "\n- Default branch: `old`\n", "t_s#1", "t_c#1"), ("old", None, None))
+        self.assertEqual(replay(body + "- Default branch: `old`\n", "t_s#1", "t_c#1"), ("dev", "feat/x", 5))
+        for text, ids, kw in ((body, ("t_c#1",), {}), (body, ("t_c#1", "t_s#1"), {"unit": "u2"}), (None, ("t_c#1",), {}),
+                              (body, ("t_c#1", "t_s#1"), {"repo": "acme/other"})):
+            with self.assertRaisesRegex(ValueError, "use a new key"):
+                replay(text, *ids, **kw)

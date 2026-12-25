@@ -5,7 +5,9 @@ workstream's ``start_workstream`` reason and the Retry-limit inputs (`load_retry
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -15,25 +17,38 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
+from ..metrics.card_scope import without_replaced_attempts
 from ..metrics.cards import load_card_parents
+from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase_from_card
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
-_RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha")
+_RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha", "block_kind", "id",
+               "unreadable")
+# What `unit_history` reads to tell what blocks a card now: crashes, the breaker's give-up, whatever replaces or clears
+# it, and each new run (`claimed`: a card can leave ``blocked`` without an ``unblocked`` event).
+STOP_EVENTS = ("crashed", "timed_out", "protocol_violation", "gave_up", "blocked", "block_loop_detected", "unblocked",
+               "completed", "claimed")
 
 
 def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
-    """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded and only the
-    budget evidence `run_spends_retry` reads: the error of a crashed or reclaimed run, a crashed run's metadata) and
-    its board insertion order (``tasks`` rowid: the same-second tie-break of `rounds.card_age_key`); never served."""
+    """``(runs, seq)``: each card's runs oldest first (times, outcome, the full head its metadata recorded, the kind of
+    the block that ended it, its id, whether its metadata is ``unreadable`` (present but no JSON object; absent is not)
+    and only the budget evidence `run_spends_retry` reads: the error of a crashed or reclaimed run, a crashed run's
+    metadata) and its board insertion order (``tasks`` rowid: the same-second tie-break of `rounds.card_age_key`); never served."""
     error = "CASE WHEN r.outcome IN ('crashed', 'reclaimed') THEN r.error END" \
         if "error" in table_columns(conn, "task_runs") else "NULL"
+    block = "CASE WHEN r.outcome = 'blocked' THEN (SELECT CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, " \
+            "'$.kind') END FROM task_events e WHERE e.run_id = r.id AND e.task_id = t.id AND e.kind IN ('blocked', " \
+            "'block_loop_detected') ORDER BY e.id DESC LIMIT 1) END" if has_table(conn, "task_events") else "NULL"
+    unreadable = "CASE WHEN r.metadata IS NULL THEN 0 WHEN json_valid(r.metadata) THEN json_type(r.metadata) <> 'object' " \
+                 "ELSE 1 END"
     rows = chunked_in_query(conn, f"SELECT t.id, t.rowid, r.id, r.started_at, r.ended_at, r.outcome, {error}, CASE WHEN "
                             "r.outcome = 'crashed' THEN r.metadata END, CASE WHEN json_valid(r.metadata) THEN "
-                            "json_extract(r.metadata, '$.head_sha') END FROM tasks t LEFT JOIN task_runs r ON "
-                            f"r.task_id = t.id WHERE t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
+                            f"json_extract(r.metadata, '$.head_sha') END, {block}, {unreadable} FROM tasks t LEFT JOIN "
+                            f"task_runs r ON r.task_id = t.id WHERE t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
                             "ORDER BY t.rowid, r.id", list(names))
     runs: dict[str, list[dict[str, Any]]] = {}
     seq: dict[str, int] = {}
@@ -41,8 +56,25 @@ def load_runs(conn: sqlite3.Connection, names: Sequence[str]) -> tuple[dict[str,
         seq[str(row[0])] = int(row[1])
         if row[2] is not None:
             head = row[8].lower() if isinstance(row[8], str) and FULL_SHA_RE.fullmatch(row[8].lower()) else None
-            runs.setdefault(str(row[0]), []).append(dict(zip(_RUN_FIELDS, (*row[3:8], head), strict=True)))
+            values = (*row[3:8], head, row[9], row[2], bool(row[10]))
+            runs.setdefault(str(row[0]), []).append(dict(zip(_RUN_FIELDS, values, strict=True)))
     return runs, seq
+
+
+def load_stop_events(conn: sqlite3.Connection, cards: Sequence[Mapping[str, Any]]
+                     ) -> dict[str, list[tuple[str, dict[str, Any]]]]:
+    """``{card id: [(kind, payload), ...]}``: the `STOP_EVENTS` of every ``blocked`` card in ``cards``, oldest first."""
+    ids = sorted({str(c.get("id")) for c in cards if c.get("status") == "blocked"})
+    if not ids or not has_table(conn, "task_events"):
+        return {}
+    kinds = ", ".join(f"'{kind}'" for kind in STOP_EVENTS)
+    out: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for task_id, kind, raw in chunked_in_query(
+            conn, "SELECT task_id, kind, CASE WHEN json_valid(payload) THEN payload END FROM task_events WHERE task_id "
+                  f"IN ({{placeholders}}) AND kind IN ({kinds}) ORDER BY id", ids):
+        payload = json.loads(raw) if raw else None
+        out.setdefault(str(task_id), []).append((str(kind), payload if isinstance(payload, dict) else {}))
+    return out
 
 
 def start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict[str, str]:
@@ -122,10 +154,12 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         kconn, "SELECT id, idempotency_key FROM tasks WHERE id IN ({placeholders}) AND idempotency_key IS NOT NULL",
         ids)} if ids and "idempotency_key" in table_columns(kconn, "tasks") else {}
     out = {}
+    merge_only = trail.merge_only_card_ids(conn=tconn) if tconn is not None else frozenset()
     for name in wanted:
-        mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks.get(name, [])]
+        mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(tasks.get(name, []), merge_only)]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,
+            linked=mine if tconn is None else without_replaced_attempts(mine, conn=tconn),
             runs={str(t["id"]): runs.get(t["id"], []) for t in mine},
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
             decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],

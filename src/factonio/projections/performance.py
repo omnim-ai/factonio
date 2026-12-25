@@ -669,28 +669,27 @@ def receipt_facet(receipt: Receipt, board: set[tuple[Any, Any]]) -> list[Any]:
     return [receipt_card(receipt, board), [list(h) for h in receipt.hooks]]
 
 
+def _valued(observations: Iterable[Observation], metric: str, point: tuple[int, int],
+            cut: int) -> list[tuple[int, float]]:
+    """``(ts_ms, unrounded value)`` of each valued ``metric`` observation in the half-open ``point`` up to ``cut``."""
+    return [(o.ts_ms, o.value) for o in observations
+            if o.metric == metric and o.value is not None and _within(o, *point, cut)]
+
+
 def worker_contributors(runs: Iterable[tuple[WorkerRun, Optional[RunSummary], str]], metric: str,
                         point: tuple[int, int], cut: int) -> list[Contributor]:
-    out = []
-    for run, summary, route in runs:
-        for o in run_observations(run, summary):
-            if o.metric == metric and o.value is not None and _within(o, *point, cut):
-                out.append(Contributor(contributor_key(run.identity), _card_id(run.identity), o.ts_ms, o.value,
-                                       run.phase, route, _model(summary), WorkerSource(run, summary, route)))
-    return out
+    return [Contributor(contributor_key(run.identity), _card_id(run.identity), ts_ms, value, run.phase, route,
+                        _model(summary), WorkerSource(run, summary, route))
+            for run, summary, route in runs
+            for ts_ms, value in _valued(run_observations(run, summary), metric, point, cut)]
 
 
 def receipt_contributors(receipts: Iterable[Receipt], board: set[tuple[Any, Any]], metric: str,
                          point: tuple[int, int], cut: int) -> list[Contributor]:
     """Receipt contributors, each with its `receipt_card` link into the scoped `card_board`."""
-    out = []
-    for receipt in receipts:
-        for o in receipt_observations(receipt):
-            if o.metric == metric and o.value is not None and _within(o, *point, cut):
-                card = receipt_card(receipt, board)
-                out.append(Contributor(contributor_key(receipt.identity), card, o.ts_ms, o.value, None, None, None,
-                                       receipt))
-    return out
+    return [Contributor(contributor_key(receipt.identity), receipt_card(receipt, board), ts_ms, value, None, None, None,
+                        receipt)
+            for receipt in receipts for ts_ms, value in _valued(receipt_observations(receipt), metric, point, cut)]
 
 
 def ordered(contributors: Iterable[Contributor]) -> list[Contributor]:
@@ -759,14 +758,10 @@ def call_distributions(call_state: str, calls: Sequence[CallRow]) -> list[dict[s
     """Individual measured call seconds and reported output tokens, each only from a complete retained series."""
     if call_state != "ok" or not calls:
         return []
-    out = []
-    durations = [c.duration for c in calls]
-    if all(d is not None for d in durations):
-        out.append(_distribution("call_seconds", [float(d) for d in durations if d is not None]))
-    outputs = [c.output_tokens for c in calls]
-    if all(o is not None for o in outputs):
-        out.append(_distribution("output_tokens", [float(o) for o in outputs if o is not None]))
-    return out
+    measured: dict[str, Sequence[Optional[float]]] = {
+        "call_seconds": [c.duration for c in calls], "output_tokens": [c.output_tokens for c in calls]}
+    return [_distribution(metric, [float(v) for v in values if v is not None])
+            for metric, values in measured.items() if all(v is not None for v in values)]
 
 
 def tokens_per_second(summary: Optional[RunSummary]) -> Optional[float]:

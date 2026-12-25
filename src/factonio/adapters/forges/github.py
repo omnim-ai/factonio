@@ -14,7 +14,9 @@ from typing import Any, Mapping, Optional
 
 from ...foundation.git_cli import run_gh
 from ...foundation.ports import (
+    ChangeBase,
     ChangeCheck,
+    ChangeCreatedError,
     ChangeId,
     ChangeMerge,
     ChangeState,
@@ -47,27 +49,48 @@ from ...foundation.validators import (
 from .common import (
     close_outcome,
     command_error,
+    creation_mismatch,
+    cross_source,
     dict_field,
+    forge_sha,
     json_list,
     json_object,
     json_output,
     list_field,
     land_refusal,
     require_ok,
+    same_repo_path,
     shell_command,
     text_field,
     validated_close,
     validated_land,
 )
 
-_PR_URL_RE = re.compile(r"/pull/([1-9][0-9]*)$")
+_PR_URL_RE = re.compile(r"https?://([^/\s]+)/([^/\s]+/[^/\s]+)/pull/([1-9][0-9]*)$")
 _THREADS_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){"
     "pullRequest(number:$number){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} "
     "nodes{id isResolved path comments(first:1){nodes{databaseId body author{login __typename}}}}}}}}"
 )
-_VIEW_FIELDS = "number,state,isDraft,headRefOid,headRefName,baseRefName,mergeable,reviewDecision,statusCheckRollup,url"
-_SUMMARY_FIELDS = "number,headRefName,baseRefName,headRefOid,title,url,isDraft"
+# `baseRef.target` is the branch tip right now; the PR's own `baseRefOid` can lag behind it.
+_BASE_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+    "pullRequest(number:$number){headRefOid baseRefName baseRef{target{oid}}}}}"
+)
+_HEAD_REF_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+    "pullRequest(number:$number){headRef{name}}}}"
+)
+# Without admin access `branchProtectionRule` is null even on a protected branch; `refUpdateRule` is not.
+_HEAD_RULES_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+    "pullRequest(number:$number){headRef{branchProtectionRule{id} refUpdateRule{pattern} rules(first:1){totalCount}}}}}"
+)
+_SOURCE_FIELDS = "headRepository,headRepositoryOwner"
+_VIEW_FIELDS = ("number,state,isDraft,headRefOid,headRefName,baseRefName,mergeable,reviewDecision,statusCheckRollup,url,"
+                f"isCrossRepository,{_SOURCE_FIELDS}")
+_SUMMARY_FIELDS = f"number,headRefName,baseRefName,headRefOid,title,url,isDraft,{_SOURCE_FIELDS}"
+_LISTED_FIELDS = f"{_SUMMARY_FIELDS},state,isCrossRepository"
 _MERGE_FIELDS = "number,state,headRefName,headRefOid,baseRefName,isCrossRepository,mergedAt,mergeCommit,url"
 _STATES = {"OPEN": "open", "MERGED": "merged", "CLOSED": "closed"}
 _MERGEABLE = {"MERGEABLE": True, "CONFLICTING": False}
@@ -106,13 +129,6 @@ def thread_from_node(node: Mapping[str, Any]) -> ReviewThread:
     )
 
 
-def _head_sha(value: Any, what: str) -> str:
-    try:
-        return validate_full_sha(value, what)
-    except ValueError as exc:
-        raise ForgeError(str(exc)) from None
-
-
 def merge_from_view(data: Mapping[str, Any]) -> ChangeMerge:
     """A `ChangeMerge` from ``gh pr view`` fields: ``mergedAt`` and ``mergeCommit.oid`` stay ``None`` unless the PR is
     MERGED and the forge names them; a non-boolean ``isCrossRepository`` is unknown."""
@@ -130,19 +146,36 @@ def merge_from_view(data: Mapping[str, Any]) -> ChangeMerge:
     )
 
 
-def _summary(data: Mapping[str, Any]) -> ChangeSummary:
+def _source_repo(data: Mapping[str, Any]) -> Optional[str]:
+    """The ``owner/name`` GitHub attests for the head's repository; ``None`` when unknown (a deleted fork)."""
+    head = dict_field(data, "headRepository")
+    owner, name = text_field(dict_field(data, "headRepositoryOwner"), "login"), text_field(head, "name")
+    return text_field(head, "nameWithOwner") or (f"{owner}/{name}" if owner and name else None)
+
+
+def _target_repo(repo: RepoIdentity, url: str, number: Any) -> Optional[str]:
+    """The ``owner/name`` in the canonical ``url`` GitHub attests for pull request ``number`` (``gh`` has no base
+    repository field); ``None`` unless it is that pull request on ``repo``'s host."""
+    found = _PR_URL_RE.fullmatch(url)
+    if found is None or found.group(1).lower() != (repo.host or DEFAULT_GITHUB_HOST) or found.group(3) != str(number):
+        return None
+    return found.group(2)
+
+
+def _summary(repo: RepoIdentity, data: Mapping[str, Any]) -> ChangeSummary:
     return ChangeSummary(
         change_id=validate_change_id(data.get("number")), head_branch=text_field(data, "headRefName"),
         base_branch=text_field(data, "baseRefName"), head_sha=text_field(data, "headRefOid").lower(),
         title=text_field(data, "title"), draft=data.get("isDraft") is True, url=text_field(data, "url") or None,
+        source_repo=_source_repo(data), target_repo=_target_repo(repo, text_field(data, "url"), data.get("number")),
     )
 
 
-def _listed(data: Mapping[str, Any]) -> ChangeSummary:
+def _listed(repo: RepoIdentity, data: Mapping[str, Any]) -> ChangeSummary:
     """`_summary` plus state and provenance; an unknown state reads ``open`` and a non-boolean
     ``isCrossRepository`` stays unknown (``None``), so neither can make a Change look finished or same-repository."""
     cross = data.get("isCrossRepository")
-    return replace(_summary(data), state=_STATES.get(text_field(data, "state"), "open"),
+    return replace(_summary(repo, data), state=_STATES.get(text_field(data, "state"), "open"),
                    is_cross_repository=cross if isinstance(cross, bool) else None)
 
 
@@ -229,14 +262,17 @@ class GitHubForgeAdapter:
         state = _STATES.get(text_field(data, "state"))
         if state is None:
             raise ForgeError(f"gh pr view returned an unknown state {data.get('state')!r}")
+        cross = data.get("isCrossRepository")
         return ChangeState(
-            forge=self.id, change_id=number, state=state, head_sha=_head_sha(data.get("headRefOid"), "headRefOid"),
+            forge=self.id, change_id=number, state=state, head_sha=forge_sha(data.get("headRefOid"), "headRefOid"),
             head_branch=text_field(data, "headRefName"), base_branch=text_field(data, "baseRefName"),
             draft=data.get("isDraft") is True, mergeable=_MERGEABLE.get(text_field(data, "mergeable")),
             approved=_REVIEW_DECISIONS.get(text_field(data, "reviewDecision")),
             checks=tuple(check_from_rollup(i) for i in list_field(data, "statusCheckRollup") if isinstance(i, dict)),
             review_threads=self._review_threads(repo, int(number)),
             url=text_field(data, "url") or self.change_url(repo, number),
+            is_cross_repository=cross if isinstance(cross, bool) else None, source_repo=_source_repo(data),
+            target_repo=_target_repo(repo, text_field(data, "url"), number),
         )
 
     def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
@@ -245,6 +281,35 @@ class GitHubForgeAdapter:
         if found.change_id != number:
             raise ForgeError(f"gh pr view returned #{found.change_id}, not #{number}")
         return found
+
+    def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
+        pull = self._queried_pull(repo, change_id, _BASE_QUERY)
+        return ChangeBase(
+            base_branch=text_field(pull, "baseRefName"), head_sha=forge_sha(pull.get("headRefOid"), "headRefOid"),
+            base_sha=forge_sha(dict_field(dict_field(pull, "baseRef"), "target").get("oid"), "baseRef.target.oid"))
+
+    def source_branch_exists(
+        self, repo: RepoIdentity, change_id: ChangeId, *, checkout: Optional[Path] = None,
+    ) -> Optional[bool]:
+        pull = self._queried_pull(repo, change_id, _HEAD_REF_QUERY)
+        return pull["headRef"] is not None if "headRef" in pull else None
+
+    def source_branch_protected(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[bool]:
+        pull = self._queried_pull(repo, change_id, _HEAD_RULES_QUERY)
+        if pull and "headRef" not in pull:  # it answered for the pull request and reports no rule on its head
+            return False
+        ref = dict_field(pull, "headRef")
+        if ref.get("branchProtectionRule") or ref.get("refUpdateRule"):
+            return True
+        count = dict_field(ref, "rules").get("totalCount")
+        if type(count) is not int or "branchProtectionRule" not in ref or "refUpdateRule" not in ref:
+            return None
+        return count > 0
+
+    def _queried_pull(self, repo: RepoIdentity, change_id: ChangeId, query: str) -> dict[str, Any]:
+        owner, name = repo.path.split("/", 1)
+        return self._pull_node(repo, ["api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}",
+                                      "-f", f"name={name}", "-F", f"number={validate_change_id(change_id)}"])
 
     def _review_threads(self, repo: RepoIdentity, number: int) -> tuple[ReviewThread, ...]:
         owner, name = repo.path.split("/", 1)
@@ -262,13 +327,14 @@ class GitHubForgeAdapter:
                 return tuple(threads)
         raise ForgeError(f"review threads of #{number} exceed {MAX_THREAD_PAGES} pages")
 
-    def _threads_page(self, repo: RepoIdentity, args: list[str]) -> dict[str, Any]:
+    def _pull_node(self, repo: RepoIdentity, args: list[str]) -> dict[str, Any]:
         payload = json_object(self._gh(repo, args), "gh api graphql")
         if payload.get("errors"):
             raise ForgeError(f"gh api graphql returned errors: {payload['errors']!r}")
-        node: Any = payload
-        for key in ("data", "repository", "pullRequest", "reviewThreads"):
-            node = node.get(key) if isinstance(node, dict) else None
+        return dict_field(dict_field(dict_field(payload, "data"), "repository"), "pullRequest")
+
+    def _threads_page(self, repo: RepoIdentity, args: list[str]) -> dict[str, Any]:
+        node = self._pull_node(repo, args).get("reviewThreads")
         if not isinstance(node, dict):
             raise ForgeError("gh api graphql returned no pull request review threads")
         return node
@@ -276,18 +342,45 @@ class GitHubForgeAdapter:
     def create_change(self, req: CreateChangeReq) -> ChangeSummary:
         head = validate_branch_field(req.head_branch, "head_branch")
         base = validate_branch_field(req.base_branch, "base_branch")
-        sha = validate_full_sha(req.head_sha, "head_sha")
+        validate_full_sha(req.head_sha, "head_sha")
         require_clean_str(req.title, "title", non_empty=True)
         require_clean_str(req.body, "body")
+        source = cross_source(self, req)
+        if source is not None:
+            head = f"{self._head_owner(req.repo, source)}:{head}"
         args = ["pr", "create", "--repo", self._repo_arg(req.repo), "--base", base, "--head", head,
                 "--title", req.title, "--body", req.body, *(["--draft"] if req.draft else [])]
-        created = _PR_URL_RE.search(require_ok(self._gh(req.repo, args, timeout=60), "gh pr create").strip())
+        proc = self._gh(req.repo, args, timeout=60)
+        created = _PR_URL_RE.search(str(proc.stdout or "").strip())
         if created is None:
-            raise ForgeError("gh pr create printed no pull request URL to read back")
-        summary = _summary(self._pr_view(req.repo, created.group(1), _SUMMARY_FIELDS))
-        if summary.head_sha != sha or summary.base_branch != base:
-            raise ForgeError(f"gh pr create readback mismatch: head {summary.head_sha} on {summary.base_branch!r}, "
-                             f"expected {sha} on {base!r}")
+            require_ok(proc, "gh pr create")
+            raise ChangeCreatedError("gh pr create printed no pull request URL to read back")
+        url, number = created.group(0), int(created.group(3))
+        try:
+            # gh prints the URL once the pull request exists, so a failure after that is still a created one.
+            require_ok(proc, "gh pr create")
+            return self._created_pr(req, source, url, number)
+        except (ForgeError, ValueError) as exc:
+            raise ChangeCreatedError(f"gh pr create opened {url}, but {exc}", url=url, change_id=number) from exc
+
+    @staticmethod
+    def _head_owner(repo: RepoIdentity, source: RepoIdentity) -> str:
+        """The owner qualifying a cross-repository ``--head``. GitHub names a fork only by its owner, so a second
+        repository of the destination's own owner would silently resolve to the destination: refused."""
+        owner = source.path.split("/", 1)[0]
+        if owner.lower() == repo.path.split("/", 1)[0].lower():
+            raise ForgeError(f"gh cannot address a head in {source.path!r}: it has the same owner as {repo.path!r}")
+        return owner
+
+    def _created_pr(self, req: CreateChangeReq, source: Optional[RepoIdentity], url: str, number: int) -> ChangeSummary:
+        if not same_repo_path(_target_repo(req.repo, url, number), req.repo.path):
+            raise ForgeError(f"it is not on {self.repo_url(req.repo)}")
+        summary = _listed(req.repo, self._pr_view(req.repo, str(number), _LISTED_FIELDS))
+        problem = creation_mismatch(req, source, summary)
+        if problem is None and summary.change_id != number:
+            problem = f"pull request #{summary.change_id}, expected #{number}"
+        if problem:
+            raise ForgeError(f"readback mismatch: {problem}")
         return summary
 
     def land_change(self, req: LandReq) -> LandResult:
@@ -371,15 +464,17 @@ class GitHubForgeAdapter:
         base = None if base_branch is None else validate_branch_field(base_branch, "base_branch")
         args = ["pr", "list", "--repo", self._repo_arg(repo), "--state", "open", "--limit", str(MAX_LIST + 1),
                 "--json", _SUMMARY_FIELDS, *(["--base", base] if base is not None else [])]
-        rows = tuple(_summary(row) for row in json_list(self._gh(repo, args), "gh pr list"))
+        rows = tuple(_summary(repo, row) for row in json_list(self._gh(repo, args), "gh pr list"))
         if len(rows) > MAX_LIST:
             raise ForgeError(f"gh pr list found more than {MAX_LIST} open pull requests; refusing a partial list")
+        if any(not r.base_branch for r in rows):
+            raise ForgeError("gh pr list returned a pull request without its base branch; refusing a partial list")
         return rows if base is None else tuple(r for r in rows if r.base_branch == base)
 
     def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:
         args = ["pr", "list", "--repo", self._repo_arg(repo), "--state", "all", "--limit", str(MAX_LIST + 1),
-                "--json", f"{_SUMMARY_FIELDS},state,isCrossRepository"]
-        rows = tuple(_listed(row) for row in json_list(self._gh(repo, args), "gh pr list"))
+                "--json", _LISTED_FIELDS]
+        rows = tuple(_listed(repo, row) for row in json_list(self._gh(repo, args), "gh pr list"))
         if len(rows) > MAX_LIST:
             raise ForgeError(f"gh pr list found more than {MAX_LIST} pull requests; refusing a partial list")
         return rows

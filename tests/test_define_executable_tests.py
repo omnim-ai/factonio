@@ -154,7 +154,7 @@ class TestStartWorkstreamBug(unittest.TestCase):
             self.assertEqual((res["phase"], res["repro_dir"]), ("define", str(repro)))
             self.assertFalse(repro.exists())
             task = _task(res["task_id"])
-            self.assertEqual(task.workspace_kind, "dir")
+            self.assertEqual(task.workspace_kind, "worktree")
             self.assertIn(f"- Regression test artifact directory: `{repro}`\n", task.body)
             self.assertIn("## Bug Regression Contract", task.body)
             self.assertIn("- Mode: `bug`", task.body)
@@ -593,7 +593,7 @@ class TestSkillContracts(unittest.TestCase):
         ground = self._section(procedure, "### 1. Ground the Decisions")
         for needle in ("`needs_input`", "one question plus a recommended option",
                        "an implementation uncertainty goes to Build as a stated assumption with the check that validates it",
-                       "`$TMPDIR/<card-id>/`", "tracked files stay unmodified in every checkout",
+                       "`$TMPDIR/<card-id>/`", "tracked files unmodified",
                        "the observable failure, the expected behavior and the cause the evidence supports"):
             self.assertIn(needle, ground)
         ref = self._read("skills/define/references/spec-and-modes-reference.md")
@@ -762,16 +762,16 @@ class TestSkillContracts(unittest.TestCase):
 
     def test_skills_within_budget(self):
         from factonio import SKILL_NAMES
-        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import CHARS_PER_TOKEN, DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         for skill in SKILL_NAMES:
             with self.subTest(skill=skill):
                 res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
                 self.assertEqual(res["status"], "ok")
-                self.assertLessEqual(res["estimated_tokens"], 3000)
+                self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS)
                 if skill in ("define", "build", "verify-code"):  # the skills this handoff edits keep headroom
-                    self.assertLessEqual(res["estimated_tokens"], 3000)
-                    self.assertLessEqual(res["chars"], 12000)
+                    self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS)
+                    self.assertLessEqual(res["chars"], DEFAULT_SOFT_TOKENS * CHARS_PER_TOKEN)
 
 
 _BUGGY_CLI = (

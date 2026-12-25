@@ -140,6 +140,23 @@ class TestRetryEvidenceReadBinding(unittest.TestCase):
                 self.assertEqual(rounds.stamped_run_seen(sel, [old], stamped, head), expected)
         self.assertEqual(rounds.stamped_run_seen({"id": 9}, [], ("9", None), head), ("bound", None))
 
+    def test_retry_evidence_a_repair_is_bound_to_the_run_its_issued_card_carried(self):
+        tasks, old = [card("t_b1", "build", 100), card("t_a", "code", 101)], ran(5, "reject", [CODE], 103, head_sha=SHA1)
+        new = {**old, "id": 9, "ended_at": 105}
+        now = fl.review_reports(tasks, {"t_a": [old, new]}, unit="u1")[0]
+        told = {rid: fl.render_finding_evidence(fl.build_findings_ledger(tasks, {"t_a": [row]}, [], unit="u1"))
+                for rid, row in ((5, old), (9, new))}
+        for name, created, stamp, evidence, expected in (
+                ("stamped, tied", 105, src("9"), "", True), ("stamped with the replaced run", 106, src("5"), told[9], False),
+                ("stamp wins over evidence", 106, src("9"), told[5], True), ("unstamped", 106, None, "", True),
+                ("unstamped, tied", 105, None, told[9], False), ("unstamped, same evidence", 106, None, told[9], True),
+                ("unstamped, replaced evidence", 106, None, told[5], False)):
+            with self.subTest(name):
+                build = card("t_b2", "build", created, f"{rounds.PRIOR_SOURCES_LABEL} {stamp}\n" if stamp else "")
+                self.assertIs(fl.repair_saw({**build, "body": build["body"] + evidence}, [{"id": 11}], now, "t_a#1"), expected)
+        self.assertFalse(fl.repair_saw(card("t_b2", "build", 106), [{"id": 7}, {"id": 11}], now, "t_a#1"))
+        self.assertTrue(fl.repair_saw(card("t_b2", "build", 106), [], now, "t_a#1"))
+
 
 def panel_board(members: list[tuple[str, float, Optional[str], Optional[str]]], *, independent: bool = True
                 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -181,6 +198,21 @@ class TestRetryEvidencePanelVotes(unittest.TestCase):
         self.assertEqual(status(("fixed", "fixed"), "9"), "fixed")
         self.assertEqual(status(("open", "open"), "5", independent=True), "fixed")  # a stale shared read: no vote
         self.assertEqual(status(("fixed", "fixed"), "5"), "open")
+
+    def test_retry_evidence_a_shared_panel_keeps_every_verdict_while_it_governs_any_lane(self):
+        panel = "- Verification panel: `vp_a` (rigor=`high`, vendor=`v`, model=`m`)\n"
+        tasks = [card("t_b1", "build", 0), card("t_c1", "code", 1), card("t_b2", "build", 2), card("t_c2", "code", 3, panel),
+                 card("t_h2", "behavior", 4, panel), card("t_c3", "code", 5)]
+        runs = {"t_c1": [ran(1, "reject", [CODE])], "t_h2": [ran(3, "inconclusive")], "t_c3": [ran(4, "pass")],
+                "t_c2": [{"id": 2, "metadata": "{}", "outcome": "changes_requested"}]}
+        self.assertEqual(fl.newest_round_verdicts(tasks, runs, unit="u1"), ["reject", "inconclusive", "pass"])
+        tasks.append(card("t_h3", "behavior", 6))  # now no lane's newest Verdict is the panel's
+        self.assertEqual(fl.newest_round_verdicts(tasks, {**runs, "t_h3": [ran(5, "pass")]}, unit="u1"), ["pass", "pass"])
+        self.assertEqual(fl.newest_round_verdicts(tasks[1:2], runs, unit="u1"), [])  # no Build
+        reports = {r["card_id"]: r for r in fl.review_reports(tasks, runs, unit="u1")}
+        self.assertEqual([(reports[c]["verdict"], reports[c]["panel_id"]) for c in ("t_c1", "t_c2")],
+                         [("reject", None), ("reject", "vp_a")])
+        self.assertEqual(reports["t_c2"]["metadata"], {})  # the recorded report is not rewritten
 
 
 class TestRetryEvidenceUnorderableRuns(unittest.TestCase):

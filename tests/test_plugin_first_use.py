@@ -26,7 +26,7 @@ FACADES = ("harness", "metrics", "orchestrator", "repos", "summaries", "trail")
 EAGER_PACKAGES = ("config.", "entrypoints.", "foundation.", "summaries.", "trail.", "metrics.workstream_summary.")
 EAGER_MODULES = {
     "arena", "evals", "evals.eval_args", "harness", "metrics", "metrics.observation", "metrics.observation_store",
-    "metrics.worker_observation", "orchestrator", "repos", "repos.worktree_hooks", "runtime", "runtime.otlp_sinks",
+    "metrics.worker_observation", "orchestrator", "repos", "repos.specialist_results", "repos.worktree_hooks", "runtime", "runtime.otlp_sinks",
     "runtime.summary_hooks", "verification", "verification.decision_host", "verification.land_gate",
     "verification.panel_parts", "verification.panel_parts.stamps",
     # The `kanban_block` handoff check lets the call through when it cannot read, so it never waits for an import.
@@ -334,7 +334,7 @@ class TestWorkerAndOwnerInventory(_FreshHome):
 
         self.assertEqual(tools(worker["inv"]), {"factonio_change_gate", "factonio_log_decision",
                                                 "factonio_request_intervention"})
-        self.assertEqual(len(tools(owner["inv"])), 21)
+        self.assertEqual(len(tools(owner["inv"])), 22)
         self.assertEqual([i for i in owner["inv"] if not i.startswith("tool:")],
                          [i for i in worker["inv"] if not i.startswith("tool:")])
         self.assertIn("refused in the factonio worker profile", worker["land"][0])

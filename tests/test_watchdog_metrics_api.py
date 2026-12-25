@@ -1771,7 +1771,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
             missing = status(home / "nope.db", repo="acme/svc", branch="feat/x", head_sha=_SHA)
             self.assertEqual((missing["verified"], missing["mode"]), (False, "none"))
             self.assertFalse((home / "nope.db").exists())
-            _cp_register(home, specs=("ws-loc",))
+            _cp_register(home, git_repo=True, specs=("ws-loc",))
             self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"])
             pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
             pending = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)
@@ -1788,7 +1788,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            _cp_register(home, specs=("ws-loc",))
+            _cp_register(home, git_repo=True, specs=("ws-loc",))
             pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
             _cp_complete(pair["verify_code_task_id"], "pass")
             _cp_complete(pair["verify_behavior_task_id"], "pass")
@@ -1813,21 +1813,18 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             db = home / "kanban.db"
-            _cp_register(home, specs=("ws-p",))
+            _cp_register(home, git_repo=True, specs=("ws-p",))
             loc = spawn_verification_pair("acme/svc", "ws-p", branch="feat/p", head_sha=_SHA, rigor="high",
                                           panel_models=TWO_VENDORS)
             lanes = loc["panel"]["lanes"]
-            for lane in lanes[:1]:
-                _cp_complete(lane["verify_code_task_id"], "pass")
-                _cp_complete(lane["verify_behavior_task_id"], "pass")
+            _cp_complete(lanes[0]["verify_code_task_id"], "pass")
+            _cp_complete(loc["verify_behavior_task_id"], "pass")
             partial = status(db, repo="acme/svc", branch="feat/p", head_sha=_SHA)
             self.assertEqual((partial["verified"], partial["mode"], partial["consensus"]), (False, "panel", "pending"))
             self.assertEqual(partial["panel_id"], loc["panel"]["panel_id"])
-            for lane in lanes[1:]:
-                _cp_complete(lane["verify_code_task_id"], "pass")
-                _cp_complete(lane["verify_behavior_task_id"], "pass")
+            _cp_complete(lanes[1]["verify_code_task_id"], "pass")
             ok = status(db, repo="acme/svc", branch="feat/p", head_sha=_SHA)
-            self.assertEqual((ok["verified"], ok["consensus"], len(ok["lanes"])), (True, "pass", 4))
+            self.assertEqual((ok["verified"], ok["consensus"], len(ok["lanes"])), (True, "pass", 3))
             # Archiving a spawned lane shrinks the panel: the recorded roster makes it fail closed.
             from hermes_cli.kanban_db_connect import connect_closing
 
@@ -1883,7 +1880,7 @@ class TestPublishPrApi(unittest.TestCase):
         from unittest import mock
 
         with isolated_hermes_home(stores=True) as home:
-            _cp_register(home, specs=("ws-pub",))
+            _cp_register(home, git_repo=True, specs=("ws-pub",))
             mod = _load_plugin_api()
             client = _client(mod)
             with mock.patch.object(mod._repos, "publish_pr", side_effect=AssertionError("must not publish")), \
@@ -1912,7 +1909,7 @@ class TestPublishPrApi(unittest.TestCase):
         from unittest import mock
 
         with isolated_hermes_home(stores=True) as home:
-            _cp_register(home, specs=("ws-pub",))
+            _cp_register(home, git_repo=True, specs=("ws-pub",))
             self._verified(home)
             mod = _load_plugin_api()
             client = _client(mod)
@@ -2257,9 +2254,8 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
                     self.assertEqual(client.post(url, json=payload).status_code, 422)
             self.assertEqual(client.post(url, json={"pr_number": 9}).status_code, 404)
             res = spawn_verification_pair("acme/svc", "ws-pan", 9, rigor="high", panel_models=TWO_VENDORS)
-            for lane in res["panel"]["lanes"]:
-                _cp_complete(lane["verify_code_task_id"], "pass", findings=["see holdout/s.md"])
-                _cp_complete(lane["verify_behavior_task_id"], "pass")
+            for card_id in res["spawned_cards"]:
+                _cp_complete(card_id, "pass", findings=["see holdout/s.md"])
             r = client.post(url, json={"workstream": "ws-pan", "pr_number": 9})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual((r.json()["consensus"], r.json()["merge_allowed"]), ("pass", True))
@@ -3003,11 +2999,11 @@ class TestThreadCardUnitFields(unittest.TestCase):
                 {"id": "t_hold", "body": "- Unit: `holdout`\n", "runs": [{}, {}]},
             ], now)
             cards = {c["id"]: c for c in metrics.thread_cards(db, workstream="ws-u")["cards"]}
-            self.assertEqual((cards["t_a"]["unit"], cards["t_a"]["retries"], cards["t_a"]["runs"]), ("auth-flow", 2, 3))
+            self.assertEqual((cards["t_a"]["unit"], cards["t_a"]["retries"], cards["t_a"]["runs"]), ("auth-flow", 0, 3))
             self.assertEqual((cards["t_legacy"]["unit"], cards["t_legacy"]["retries"]), (None, 0))
             self.assertEqual((cards["t_bad"]["unit"], cards["t_bad"]["retries"]), (None, 0))
             self.assertIsNone(cards["t_conflict"]["unit"])
-            self.assertEqual((cards["t_hold"]["unit"], cards["t_hold"]["retries"]), (None, 1))
+            self.assertEqual((cards["t_hold"]["unit"], cards["t_hold"]["retries"]), (None, 0))
 
     def test_cards_api_surfaces_unit_and_workstream_units(self):
         now = time.time()
@@ -3016,9 +3012,9 @@ class TestThreadCardUnitFields(unittest.TestCase):
             client = _api()
             body = client.get("/api/plugins/factonio/cards?workstream=ws-u").json()
             self.assertEqual(body["cards"][0]["unit"], "u1")
-            self.assertEqual(body["cards"][0]["retries"], 1)
+            self.assertEqual(body["cards"][0]["retries"], 0)
             ws = body["workstreams"]["ws-u"]
-            self.assertEqual(ws["units"]["u1"]["retries"], 1)
+            self.assertEqual(ws["units"]["u1"]["retries"], 0)
             self.assertEqual((ws["closed"], ws["closed_reason"]), (False, None))
 
 
@@ -3049,8 +3045,8 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws), (2, False))
             self.assertEqual(set(ws["units"]), {"auth", "billing"})
             self.assertEqual(ws["units"]["auth"], {
-                "card_ids": ["t_1", "t_2"], "card_count": 2, "run_count": 3, "executions": 3, "retries": 2,
-                "max_retries": 2, "retries_remaining": 0, "budget_exhausted": True,
+                "card_ids": ["t_1", "t_2"], "card_count": 2, "run_count": 3, "executions": 2, "retries": 1,
+                "max_retries": 2, "retries_remaining": 1, "budget_exhausted": False,
             })
             self.assertEqual(
                 {k: ws["units"]["billing"][k] for k in ("retries", "retries_remaining", "budget_exhausted")},
@@ -3153,7 +3149,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                     ws = body["workstreams"]["ws-retry"]
                     self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws), (2, False))
                     auth = ws["units"]["auth"]
-                    self.assertEqual((auth["executions"], auth["retries"]), (4, 3))
+                    self.assertEqual((auth["executions"], auth["retries"]), (3, 2))
                     self.assertEqual((auth["max_retries"], auth["retries_remaining"], auth["budget_exhausted"]),
                                      (2, 0, True))
 
@@ -3323,9 +3319,9 @@ class TestReworkUnits(unittest.TestCase):
                 "first_pass_rate": round(2 / 3, 3),
                 "units_total": 3,
                 "units_with_retries": 1,
-                "total_retries": 2,
-                "avg_retries_per_unit": round(2 / 3, 2),
-                "avg_executions_per_unit": round(5 / 3, 2),
+                "total_retries": 1,
+                "avg_retries_per_unit": round(1 / 3, 2),
+                "avg_executions_per_unit": round(4 / 3, 2),
             })
 
     def test_legacy_only_board_matches_per_card_counts(self):

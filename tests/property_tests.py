@@ -32,6 +32,8 @@ from typing import Any, Optional
 from hypothesis import configuration, given, settings
 from hypothesis import strategies as st
 
+from tests._json_leaves import leaves as _leaves
+
 _HYPOTHESIS_HOME = tempfile.mkdtemp(prefix="factonio-hypothesis-")
 atexit.register(shutil.rmtree, _HYPOTHESIS_HOME, True)
 configuration.set_hypothesis_home_dir(_HYPOTHESIS_HOME)
@@ -235,14 +237,6 @@ PROSE = st.sampled_from(["a...b", "3f80d2a..a0d89dd", "GET /cards", "feat/x", "a
 HOST_JSON = st.recursive(st.one_of(st.none(), st.integers(), SAFE_TEXT, HOST_PATHS, PROSE),
                          lambda kids: st.lists(kids, max_size=4) | st.dictionaries(SAFE_TEXT, kids, max_size=4),
                          max_leaves=12)
-
-
-def _leaves(value: Any) -> list[Any]:
-    if isinstance(value, dict):
-        return [x for v in value.values() for x in _leaves(v)]
-    if isinstance(value, list):
-        return [x for v in value for x in _leaves(v)]
-    return [value]
 
 
 class TestHostPathScrubProperties(unittest.TestCase):
@@ -604,7 +598,10 @@ class TestResolveDeadGlobsProperties(unittest.TestCase):
 
 
 VENDORS = st.sampled_from(["anthropic", "openai", "google", "mistral", "unknown-lab", None])
+ROLES = st.sampled_from(["verify-code", "verify-behavior", "verify-diff", "verify-blackbox"])
+CODE_PHASES = ("verify-code", "verify-diff")
 LANE = st.fixed_dictionaries({
+    "phase": st.one_of(ROLES, st.sampled_from(["build", None])),
     "status": st.sampled_from(["done", "running", "todo", "blocked"]),
     "verdict": st.sampled_from(["pass", "reject", "fail", "inconclusive", "weird", None, ""]),
     "vendor": VENDORS,
@@ -613,7 +610,7 @@ LANE = st.fixed_dictionaries({
 
 class TestPanelVerdictProperties(unittest.TestCase):
     @BOUNDED
-    @given(lanes=st.lists(LANE, max_size=5), seed=st.randoms(use_true_random=False))
+    @given(lanes=st.lists(LANE, max_size=8), seed=st.randoms(use_true_random=False))
     def test_consensus_is_fail_closed_and_order_independent(self, lanes: list[dict[str, Any]], seed: Any) -> None:
         out = verification.aggregate_panel_verdicts(lanes)
         self.assertEqual(out["merge_allowed"], out["consensus"] == "pass")
@@ -622,15 +619,31 @@ class TestPanelVerdictProperties(unittest.TestCase):
         if out["consensus"] == "pass":
             self.assertGreaterEqual(len(lanes), 2)
             self.assertTrue(all(lane["status"] == "done" and lane["verdict"] == "pass" for lane in lanes))
-            self.assertGreaterEqual(out["distinct_vendor_count"], 2)
+            self.assertGreaterEqual(len({lane["vendor"] for lane in lanes if lane["phase"] in CODE_PHASES} - {None}), 2)
+            self.assertTrue(any(lane["phase"] in ("verify-behavior", "verify-blackbox") for lane in lanes))
         shuffled = list(lanes)
         seed.shuffle(shuffled)
         self.assertEqual(verification.aggregate_panel_verdicts(shuffled)["consensus"], out["consensus"])
+
+    @BOUNDED
+    @given(code=st.lists(VENDORS, min_size=1, max_size=8), behavior=st.lists(VENDORS, max_size=8), data=st.data())
+    def test_an_all_passing_panel_passes_exactly_on_code_diversity_and_a_behavior_check(
+            self, code: list[Any], behavior: list[Any], data: Any) -> None:
+        lanes = [{"task_id": f"t{i}", "phase": phase, "vendor": vendor, "status": "done", "verdict": "pass"}
+                 for i, (phase, vendor) in enumerate([("verify-code", v) for v in code]
+                                                     + [("verify-behavior", v) for v in behavior])]
+        ids = [lane["task_id"] for lane in lanes]
+        out = verification.summarize_panel("vp_1", lanes, expected_lane_ids=ids)
+        self.assertEqual(out["merge_allowed"], len(set(code) - {None}) >= 2 and bool(behavior))
+        lost = data.draw(st.integers(min_value=0, max_value=len(lanes) - 1))
+        short = verification.summarize_panel("vp_1", lanes[:lost] + lanes[lost + 1:], expected_lane_ids=ids)
+        self.assertEqual((short["merge_allowed"], short["missing_lane_ids"]), (False, [ids[lost]]))
 
 
 workstream_core = _load("metrics.workstream_summary.core")
 PANEL_ID = "vp_0123abcdef"
 PANEL_LANE = st.fixed_dictionaries({
+    "phase": st.sampled_from(["verify-code", "verify-behavior"]),
     "status": st.sampled_from(["done", "running", "ready", "todo", "blocked"]),
     "verdict": st.sampled_from(["pass", "reject", "fail", "inconclusive", None]),
     "vendor": st.sampled_from(["anthropic", "openai", "google", "xai"]),
@@ -643,7 +656,7 @@ class TestPanelLaneCountProperties(unittest.TestCase):
            recorded=st.sampled_from([None, "pass", "reject", "inconclusive"]))
     def test_counts_are_bounded_and_a_pass_has_every_expected_lane_decided(
             self, lanes: list[dict[str, Any]], spawned: int, recorded: Optional[str]) -> None:
-        cards = [{"id": f"t_l{i}", "phase": "verify-code", "panel_id": PANEL_ID, "panel_vendor": lane["vendor"],
+        cards = [{"id": f"t_l{i}", "panel_id": PANEL_ID, "panel_vendor": lane["vendor"],
                   "created_at": 1_790_000_000 + i, **lane} for i, lane in enumerate(lanes)]
         rows = [{"decision": "spawn_verify", "evidence": {"panel_id": PANEL_ID, "expected_lane_count": spawned}}]
         if recorded is not None:
@@ -654,6 +667,8 @@ class TestPanelLaneCountProperties(unittest.TestCase):
         self.assertTrue(0 <= panel["decided_lanes"] <= panel["expected_lanes"])
         if panel["consensus"] == "pass":
             self.assertEqual(panel["decided_lanes"], panel["expected_lanes"])
+            live = verification.aggregate_panel_verdicts(lanes)
+            self.assertEqual(live["consensus"], "pass", "the summary and the gate share one eligibility rule")
 
 
 class TestWorkstreamModeProperties(unittest.TestCase):
@@ -844,11 +859,10 @@ FLAG = st.sampled_from([True, False, None])
 HIGH_RISK_FILE = st.sampled_from([".factonio/harness.json", ".github/workflows/ci.yml", "pyproject.toml",
                                   "store_kanban.py", "eval_skills.py", "commands.py", "dashboard/x.py",
                                   "desktop/plugin.js", "lib/auth.py", "db/schema.sql"])
-PANEL_LANE = st.one_of(
-    st.tuples(st.sampled_from(["openai", "anthropic", "google", "unknown"]), st.just("done"),
-              st.sampled_from(["pass", "reject", "inconclusive"])),
-    st.tuples(st.sampled_from(["openai", "anthropic", "google", "unknown"]), st.just("running"), st.just("pending")),
-)
+PANEL_LANE = st.tuples(
+    st.sampled_from(["verify-code", "verify-behavior"]), st.sampled_from(["openai", "anthropic", "google", "unknown"]),
+    st.one_of(st.tuples(st.just("done"), st.sampled_from(["pass", "reject", "inconclusive"])),
+              st.just(("running", "pending"))))
 
 
 def _eligible_fast_path(**over: Any) -> dict[str, Any]:
@@ -943,12 +957,14 @@ class TestFormalVerificationProperties(unittest.TestCase):
     def test_aggregate_panel_verdicts_satisfies_the_formal_model_invariants(self, lanes: list[Any]) -> None:
         tool = _load_formal_tool()
         result = verification.aggregate_panel_verdicts(
-            [{"vendor": v, "status": s, "verdict": b if s == "done" else None} for v, s, b in lanes])
+            [{"phase": p, "vendor": v, "status": s, "verdict": b if s == "done" else None} for p, v, (s, b) in lanes])
         st_ = tool._panel_state(result)
         self.assertEqual(st_["merge_allowed"], st_["consensus"] == "pass")
         if st_["consensus"] == "pass":
-            self.assertTrue(st_["lane_count"] >= 2 and st_["distinct_vendor_count"] >= 2)
             self.assertEqual(st_["completed_count"], st_["lane_count"])
+        self.assertEqual(st_["merge_allowed"], st_["pass_count"] == st_["lane_count"] and st_["behavior_count"] >= 1
+                         and len(st_["code_vendors"]) >= 2)
+        self.assertEqual(st_["code_count"] + st_["behavior_count"], st_["lane_count"])
         if st_["reject_count"]:
             self.assertEqual(st_["consensus"], "reject")
         if st_["inconclusive_count"] or st_["pending_count"]:
@@ -1440,8 +1456,7 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
         self.assertEqual(out["max_retries"], valid)
         for entry in out["by_unit"].values():
             self.assertEqual(entry["retries"], max(0, entry["executions"] - 1))
-            self.assertGreaterEqual(entry["executions"], entry["card_count"])
-            self.assertGreaterEqual(entry["executions"], entry["run_count"])
+            self.assertEqual(entry["executions"], entry["card_count"])  # no Verdict passed: every repeat is charged
             allowed, _ = verification.check_unit_retry_budget(entry, limit)
             self.assertEqual(allowed, valid is not None and entry["executions"] <= valid)
             if valid is not None:
@@ -3117,7 +3132,6 @@ refs = _load("verification.panel_parts.refs")
 audit = _load("trail.audit")
 trail_store = _load("trail.store")
 ledger = _load("projections.ledger")
-ws_core = _load("metrics.workstream_summary.core")
 card_memo = _load("metrics.card_memo")
 _BASE_SECTION_HEADING_RE = re.compile(r"^[ \t]*##(?:[ \t]|$)", re.MULTILINE)
 COLD_PIECES = st.sampled_from([
@@ -3260,7 +3274,7 @@ def _base_is_host_path_value(value: Any) -> bool:
         return False
     text = value.strip()
     return bool(vocabulary._HOST_PATH_START_RE.match(text) or vocabulary._HOST_PATH_MARKER_RE.search(text)
-                or vocabulary._HOST_PATH_TOKEN_RE.search(text))
+                or vocabulary._FILE_URI_RE.search(text) or vocabulary._HOST_PATH_TOKEN_RE.search(text))
 
 
 def _base_clip_line(value: Any, limit: int) -> Optional[str]:
@@ -3351,7 +3365,7 @@ class TestColdReadFastPathProperties(unittest.TestCase):
         self.assertEqual(vocabulary._public_key(text), _base_public_key(text))
         self.assertEqual(vocabulary.is_host_path_value(text), _base_is_host_path_value(text))
         self.assertEqual(vocabulary.norm_token_text(text), _base_norm_token_text(text))
-        self.assertEqual(ws_core.clip_line(text, limit), _base_clip_line(text, limit))
+        self.assertEqual(vocabulary.clip_line(text, limit), _base_clip_line(text, limit))
         self.assertEqual(summaries_core._clean_token(text), _base_clean_token(text))
         for phase in (text, text.strip().lower(), *vocabulary.CARD_PHASES, *vocabulary.CARD_PHASE_ALIASES):
             self.assertEqual(_either(vocabulary.normalize_card_phase, phase), _either(_base_normalize_card_phase, phase))

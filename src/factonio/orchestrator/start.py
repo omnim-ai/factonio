@@ -29,6 +29,7 @@ from .. import trail
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
 from ..foundation.validators import make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
+from .plan_checkpoint import define_start_fields, direct_start_gate, refuse_direct_start
 from .run_documents import publish_direct_spec
 from .pause import board_errors, start_board_claim, start_bootstrap
 from .common import (
@@ -122,8 +123,8 @@ def build_investigate_card(ctx: dict[str, Any], *, mode: str, report_path: Optio
         f"{ctx['issue_line']}{ctx['escape_line']}\n"
         f"## Request\n{ctx['request'].strip()}\n\n"
         f"## Instructions\n"
-        f"Follow the preloaded `factonio:define` skill (§1c investigate contract). Inspect the repository at "
-        f"`{ctx['repo_path']}` read-only, reproduce and root-cause the problem, and write the report to "
+        f"Follow the preloaded `factonio:define` skill (§1c investigate contract). Read the repository in "
+        f"this Card's own worktree, never the registered checkout, reproduce and root-cause the problem, and write the report to "
         f"`{report_path}`. Complete the card with `report_path` and `root_cause` in metadata.\n\n"
         + ctx["mode_section"]
     )
@@ -133,6 +134,18 @@ def build_investigate_card(ctx: dict[str, Any], *, mode: str, report_path: Optio
             + f"In investigate mode, write this analysis into `{report_path}` instead of `spec.md`.\n"
         )
     return f"{ctx['escape_prefix']}[define] [investigate] {ctx['short_title']}", body
+
+
+_REQUEST_START = "\n## Request\n"
+_REQUEST_END = "\n\n## Instructions\nFollow the preloaded `factonio:define` skill."
+
+
+def define_request(body: Any) -> Optional[str]:
+    """The request of a `build_define_card` ``body``, ``None`` when it does not hold one. The first start and last end
+    marker bound it, so a request that quotes either is still returned whole."""
+    _, start, rest = str(body or "").partition(_REQUEST_START)
+    request, end, _ = rest.rpartition(_REQUEST_END)
+    return request.strip() or None if start and end else None
 
 
 DEFINE_MODE_LABELS = {
@@ -178,10 +191,8 @@ def build_define_card(
         f"- Acceptance Contract output path: `{acceptance_path}`\n"
         f"- Hidden Holdout directory: `{holdout_dir}`\n"
         + (f"- Regression test artifact directory: `{repro_dir}`\n" if repro_dir is not None else "")
-        + f"{ctx['issue_line']}{ctx['escape_line']}\n"
-        f"## Request\n{ctx['request'].strip()}\n\n"
-        f"## Instructions\n"
-        f"Follow the preloaded `factonio:define` skill. From the repository at `{ctx['repo_path']}`, "
+        + f"{ctx['issue_line']}{ctx['escape_line']}"
+        f"{_REQUEST_START}{ctx['request'].strip()}{_REQUEST_END} From this Card's own worktree, never the registered checkout, "
         f"write `{spec_path}` (goals and acceptance criteria, non-goals, technical approach, verification commands, "
         f"and a task DAG whose unit count matches the reported `planned_units`), "
         f"and write hidden black-box verification scenarios under `{holdout_dir}` (never referenced inside `spec.md`).\n"
@@ -218,9 +229,10 @@ def enqueue_start_summaries(ctx: Mapping[str, Any], task_id: str, card_title: st
 
 def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, canon_mode: str, *, short_title: str,
                     go_direct: bool, read_only: bool, escaped_from: Optional[str], issue_number: Optional[int],
-                    unit: Optional[str], publish_policy: str) -> dict[str, Any]:
+                    unit: Optional[str], publish_policy: str, revision: tuple[str, str] = ("", "")) -> dict[str, Any]:
     """The first Card of a start (title, body, skill, completion contract) and its run paths. It creates the
-    Workstream's run directories, so start calls it only once the state check passed."""
+    Workstream's run directories, so start calls it only once the state check passed. ``revision`` is the
+    ``(header stamp, section)`` of a Define Card that returns the plan for changes (`plan_revision`)."""
     slug, full_repo, repo_path = str(repo["slug"]), str(repo["repo"]), str(repo["path"])
     spec_path = spec_file_path(workstream)
     holdout_dir = holdout_dir_path(workstream)
@@ -241,7 +253,8 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
         "mode_section": mode_section,
         "escape_prefix": "[escape] " if escaped_from else "",
         "escape_line": f"\nEscaped from: {escaped_from}\n" if escaped_from else "",
-        "issue_line": f"- GitHub Issue: {full_repo}#{int(issue_number)}\n" if issue_number is not None else "",
+        "issue_line": revision[0] + (
+            f"- GitHub Issue: {full_repo}#{int(issue_number)}\n" if issue_number is not None else ""),
         "escaped_from": escaped_from,
         "unit": unit,
     }
@@ -255,6 +268,8 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
             ctx, mode=canon_mode, spec_path=spec_path, holdout_dir=holdout_dir,
             report_path=report_path, acceptance_path=acceptance_path, repro_dir=repro_dir,
         )
+        if revision[1]:
+            card_body += "\n" + revision[1]
         journey_section = format_journey_section(repo_path)
         if journey_section:
             card_body += "\n" + journey_section
@@ -314,12 +329,14 @@ def start_workstream(
     workstream = validate_workstream_slug(
         make_workstream(slug, issue_number=issue_number, label=short_title if issue_number is None else None))
     go_direct = skip_define or canon_mode == "quick"
+    if go_direct:
+        refuse_direct_start(repo, workstream)
     publish_policy = resolve_publish_policy(repo=repo)
     phase = "build" if go_direct else "define"
     model_info = phase_model_kwargs(phase, slug)
     effective_session_id = resolve_calling_session_id(session_id)
     with board_errors(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), \
-            open_board(board) as conn, start_bootstrap(conn, workstream):
+            direct_start_gate(repo, workstream, go_direct), open_board(board) as conn, start_bootstrap(conn, workstream):
         # Run directories and the Card body come only after the state check: a refused start creates nothing.
         plan = start_card_plan(repo, workstream, request, canon_mode, short_title=short_title, go_direct=go_direct,
                                read_only=read_only, escaped_from=escaped_from, issue_number=issue_number,
@@ -342,7 +359,7 @@ def start_workstream(
                 body=plan["body"],
                 assignee=WORKER_PROFILE,
                 created_by=PLUGIN_ID,
-                workspace_kind="worktree" if go_direct else "dir",
+                workspace_kind="worktree",
                 workspace_path=str(repo["path"]),
                 project_id=project_slug if go_direct else "",
                 workstream=workstream,
@@ -398,4 +415,5 @@ def start_workstream(
         "repro_dir": str(repro_dir) if repro_dir is not None else None,
         "recall_count": recall_count,
         **unit_field(clean_unit),
+        **define_start_fields(repo, workstream, plan_follows=not (read_only or go_direct)),
     }

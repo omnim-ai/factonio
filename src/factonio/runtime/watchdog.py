@@ -32,6 +32,8 @@ from ..foundation.store_kanban import (
     table_columns,
 )
 from ..summaries import WATCHDOG_TIMEOUT_S, get_plugin_llm, plugin_llm_complete, summarize_watchdog_alert_sync
+from ..trail import merge_only_card_ids
+from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase, parse_unit_slug, summarize_unit_retries
 from ..foundation.vocabulary import scrub_public
 from ..metrics.card_activity import (
@@ -348,9 +350,10 @@ def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict
     A workstream whose cards cannot be read contributes nothing (``consecutive_failures`` still applies).
     """
     out: dict[Any, int] = {}
+    merge_only = merge_only_card_ids()
     for workstream, targets in _blocked_unit_targets(rows).items():
         status, tasks, runs = query_workstream_cards(db_path, workstream=workstream, assignee=assignee)
-        by_unit = summarize_unit_retries(tasks, runs)["by_unit"] if status == "ok" else {}
+        by_unit = summarize_unit_retries(repair_cards(tasks, merge_only), runs)["by_unit"] if status == "ok" else {}
         for task_id, unit in targets:
             if unit in by_unit:
                 out[task_id] = by_unit[unit]["retries"]

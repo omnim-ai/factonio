@@ -13,8 +13,9 @@ It also holds the receipt / CI pre-gate / registry and real-git feature-branch b
 from __future__ import annotations
 
 import json
+import unittest
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from unittest import mock
 
 from tests._env import write_spec
@@ -75,19 +76,39 @@ def skipped_mechanical_verify(repo_spec: str, workstream: str, pr_number: Option
     }
 
 
+def change_base_stub(live_base: Callable[[], str] = lambda: "main") -> Any:
+    """A patcher for suites without a forge: a Change's live base reads as one fixed commit of the branch ``live_base``
+    names, under the requested head (`tests/test_verify_identity.py` and `tests/test_forge_contracts.py` cover the real
+    read)."""
+    from factonio.foundation.ports import ChangeBase
+
+    return mock.patch("factonio.orchestrator.verify.pin_change_base", side_effect=lambda repo, change, head_sha, base_branch:
+                      ChangeBase(base_branch=base_branch or live_base(), base_sha="b" * 40, head_sha=head_sha))
+
+
+def start_change_base_stub() -> None:
+    """``setUpModule``: `change_base_stub` for the whole module, stopped by a module cleanup."""
+    patcher = change_base_stub()
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 _ACTIVE: list[Any] = []
 
 
 def start_legacy_gate_stub() -> None:
     """``setUpModule`` for a legacy suite: Mechanical Verification reports ``skipped`` (no receipt, no stamp)."""
-    patcher = mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify)
-    patcher.start()
-    _ACTIVE.append(patcher)
+    patchers = [mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify),
+                change_base_stub()]
+    for patcher in patchers:
+        patcher.start()
+    _ACTIVE.append(patchers)
 
 
 def stop_legacy_gate_stub() -> None:
     """``tearDownModule`` counterpart of `start_legacy_gate_stub`."""
-    _ACTIVE.pop().stop()
+    for patcher in _ACTIVE.pop():
+        patcher.stop()
 
 
 WORKSTREAM = "t-mv"

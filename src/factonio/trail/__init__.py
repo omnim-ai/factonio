@@ -8,7 +8,8 @@ append-only, enforced by SQLite triggers; a correction is a new row whose
 
 This package is the public facade over `store` (schema, migration, locking, retry budget),
 `decisions`, `audit`, `snapshots`, `recall`, `render`, `live_progress` (atomic live Mechanical Verification progress
-snapshots outside `trail.db`) and `gate_snapshots` (atomic remote Merge Gate snapshots outside `trail.db`). It is
+snapshots outside `trail.db`), `gate_snapshots` (atomic remote Merge Gate snapshots outside `trail.db`) and
+`remote_bases` (atomic remote base branch observations outside `trail.db`). It is
 also the single home of every
 patchable seam: the submodules look `_connect`, `_open`, `_open_trail_ro`, `log_decision`,
 `trail_db_path`, `audit_trail_evidence` and the `_BUSY_TIMEOUT_MS` / `_DURABLE_DEADLINE_S` /
@@ -47,7 +48,6 @@ from typing import (
 )
 
 # Eager: importing this submodule rebinds its name on the package, which a deferred function would lose.
-from .design_decided import design_decided as design_decided
 from ..foundation.lazy_exports import lazy_exports
 
 if TYPE_CHECKING:
@@ -74,7 +74,7 @@ if TYPE_CHECKING:
         scrub_loosening_hints as scrub_loosening_hints,
         scrub_public as scrub_public,
     )
-    from .audit import audit_trail_evidence as audit_trail_evidence
+    from .audit import audit_trail_evidence as audit_trail_evidence, evidence_object as evidence_object
     from .decisions import (
         MAX_QUERY_CHARS as MAX_QUERY_CHARS,
         DecisionNotFoundError as DecisionNotFoundError,
@@ -82,7 +82,6 @@ if TYPE_CHECKING:
         RESERVED_SYSTEM_DECISIONS as RESERVED_SYSTEM_DECISIONS,
         add_written_listener as add_written_listener,
         mechanical_verify_from_trail as mechanical_verify_from_trail,
-        find_active_spawn_verify as find_active_spawn_verify,
         find_mechanical_verify_receipt as find_mechanical_verify_receipt,
         get_decision as get_decision,
         governing_decisions_from_trail as governing_decisions_from_trail,
@@ -107,7 +106,15 @@ if TYPE_CHECKING:
         workstream_repos_from_trail as workstream_repos_from_trail,
     )
     from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
-    from .retry_decided import retry_decided_id as retry_decided_id, retry_decided_locked as retry_decided_locked
+    from .reserved_rows import (
+        decision_seq as decision_seq,
+        design_decided as design_decided,
+        merge_only_card_ids as merge_only_card_ids,
+        merge_only_rows as merge_only_rows,
+        merge_only_rows_on as merge_only_rows_on,
+        retry_decided_id as retry_decided_id,
+        retry_decided_locked as retry_decided_locked,
+    )
     from .gate_snapshots import (
         MAX_GATE_CHECKS as MAX_GATE_CHECKS,
         PENDING_TTL_S as PENDING_TTL_S,
@@ -125,6 +132,12 @@ if TYPE_CHECKING:
         LiveCheckTracker as LiveCheckTracker,
         merge_live_gates as merge_live_gates,
         read_live_check_progress as read_live_check_progress,
+    )
+    from .remote_bases import (
+        base_key as base_key,
+        read_remote_bases as read_remote_bases,
+        record_remote_base as record_remote_base,
+        remote_bases_dir as remote_bases_dir,
     )
     from .loosening_acceptance import journey_acceptances as journey_acceptances
     from .recall import (
@@ -158,9 +171,11 @@ if TYPE_CHECKING:
         SNAPSHOT_KPI_COLUMNS as SNAPSHOT_KPI_COLUMNS,
         best_effort as best_effort,
         read_trail_snapshot as read_trail_snapshot,
+        read_workstream_rows as read_workstream_rows,
         trail_db_path as trail_db_path,
         trail_writable as trail_writable,
         workstream_column as workstream_column,
+        workstream_rows_on_conn as workstream_rows_on_conn,
     )
 
     from . import store as _store
@@ -198,20 +213,22 @@ else:
         "_GATE_LOOSENING_TOKENS=GATE_LOOSENING_TOKENS _norm_token_text=norm_token_text _HOLDOUT_RE=HOLDOUT_RE "
         "_HOLDOUT_REDACTED=HOLDOUT_REDACTED _recall_fold=fold_text _recall_fold_plain=fold_text_plain "
         "_recall_has_holdout=has_holdout_reference _recall_redact_text=redact_holdout_text",
-        ".audit": "audit_trail_evidence",
+        ".audit": "audit_trail_evidence evidence_object",
         ".decisions": "MAX_QUERY_CHARS DecisionNotFoundError IdempotencyConflictError RESERVED_SYSTEM_DECISIONS "
-        "add_written_listener mechanical_verify_from_trail find_active_spawn_verify find_mechanical_verify_receipt "
+        "add_written_listener mechanical_verify_from_trail find_mechanical_verify_receipt "
         "get_decision governing_decisions_from_trail log_decision log_decision_idempotent log_decision_once logger "
         "merged_prs_from_trail new_decision_id published_changes_from_trail query_decisions query_decisions_by_name "
         "query_decisions_by_name_safe query_decisions_in_append_order query_decisions_safe receipt_history_from_trail "
         "record_transition summarize_trail trail_payload validate_user_decision workstream_modes_from_trail "
         "workstream_repos_from_trail",
         ".closure_marks": "workstream_closure_marks_from_trail",
-        ".retry_decided": "retry_decided_id retry_decided_locked",
+        ".reserved_rows": "decision_seq design_decided merge_only_card_ids merge_only_rows merge_only_rows_on "
+        "retry_decided_id retry_decided_locked",
         ".gate_snapshots": "MAX_GATE_CHECKS PENDING_TTL_S TERMINAL_TTL_S capture_gate_snapshot gate_snapshot_tokens "
         "gate_snapshots_dir is_gate_snapshot_due public_gate_snapshot read_gate_snapshot "
         "read_gate_snapshots_for_targets write_gate_snapshot",
         ".live_progress": "LiveCheckTracker merge_live_gates read_live_check_progress",
+        ".remote_bases": "base_key read_remote_bases record_remote_base remote_bases_dir",
         ".loosening_acceptance": "journey_acceptances",
         ".recall": "RECALL_DEFAULT_LIMIT RECALL_MAX_LIMIT recall_decisions",
         ".render": "render_metric_snapshots_text render_recall_markdown render_recall_text render_trail_audit_markdown "
@@ -219,7 +236,8 @@ else:
         ".snapshots": "flatten_metrics metrics_history_payload query_metric_snapshots record_metric_snapshot "
         "resolve_since summarize_metric_snapshots",
         ".store": "BEST_EFFORT_BUDGET_S DEFAULT_LIMIT MAX_LIMIT SCHEMA_VERSION SNAPSHOT_COLUMNS SNAPSHOT_KPI_COLUMNS "
-        "best_effort read_trail_snapshot trail_db_path trail_writable workstream_column _store= fcntl "
+        "best_effort read_trail_snapshot read_workstream_rows trail_db_path trail_writable workstream_column "
+        "workstream_rows_on_conn _store= fcntl "
         "_BUSY_TIMEOUT_MS=BUSY_TIMEOUT_MS _DURABLE_DEADLINE_S=DURABLE_DEADLINE_S _RETRY_ATTEMPTS=RETRY_ATTEMPTS "
         "_INIT_LOCK=INIT_LOCK _SCHEMA_SQL=SCHEMA_SQL _MIGRATION_V2_SQL=MIGRATION_V2_SQL _connect=connect "
         "_open=open_store _open_trail_ro=open_trail_ro _iso=iso _now_iso=now_iso _parse_iso=parse_iso",
@@ -264,7 +282,6 @@ __all__ = [
     "best_effort",
     "contains_holdout_reference",
     "mechanical_verify_from_trail",
-    "find_active_spawn_verify",
     "find_mechanical_verify_receipt",
     "journey_acceptances",
     "flatten_metrics",
@@ -313,6 +330,10 @@ __all__ = [
     "validate_user_decision",
     "workstream_column",
     "workstream_closure_marks_from_trail",
+    "decision_seq",
+    "merge_only_card_ids",
+    "merge_only_rows",
+    "merge_only_rows_on",
     "retry_decided_id",
     "retry_decided_locked",
     "design_decided",

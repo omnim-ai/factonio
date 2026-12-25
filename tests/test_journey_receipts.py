@@ -568,6 +568,7 @@ class TestJourneyReceiptLanding(unittest.TestCase):
 
     def test_the_forge_gate_judges_the_live_and_the_active_round_heads_before_any_countersign(self):
         from factonio.repos import publish_verify as pv
+        from factonio.repos import round_scope
 
         other, seen = "c" * 40, []
 
@@ -575,15 +576,15 @@ class TestJourneyReceiptLanding(unittest.TestCase):
             seen.append(head)
             return [{"id": "d_round", "evidence": _journey_receipt()}] if head == other else []
 
-        with mock.patch.object(pv, "_latest_spawn_verify", return_value=(True, {"evidence": {"head_sha": other.upper()}})), \
+        governing = round_scope.LandingRound(row={"evidence": {"head_sha": other.upper()}})
+        with mock.patch.object(pv, "read_landing_round", return_value=governing), \
                 mock.patch.object(pv, "latest_mechanical_verify_receipts", side_effect=rows), \
                 mock.patch.object(pv, "verify_state_outcome") as state:
             accepted, outcome = pv.verify_gate("acme/sample", 7, live_head=SHA, allow_patch_continuity=True, cwd=None,
                                                base_branch="main")
         self.assertEqual((seen, accepted, outcome.countersignable), ([SHA, other], None, False))
-        with mock.patch.object(pv, "_latest_spawn_verify", return_value=(True, None)) as spawn, \
-                mock.patch.object(pv, "latest_mechanical_verify_receipts", return_value=[]), \
-                mock.patch.object(pv, "_read_verify_cards", return_value=[]):
+        with mock.patch.object(pv, "read_landing_round", return_value=round_scope.LandingRound()) as spawn, \
+                mock.patch.object(pv, "latest_mechanical_verify_receipts", return_value=[]):
             pv.verify_gate("acme/sample", 7, live_head=SHA, allow_patch_continuity=True, cwd=None, base_branch="main")
         self.assertEqual(spawn.call_count, 1, "the journey check and the verdict judge one round read")
         self.assertEqual(outcome.refusal, "Mechanical Verification receipt d_round cannot land: journey evidence "
@@ -939,6 +940,21 @@ class TestJourneyAcceptanceMechanicalVerification(unittest.TestCase):
             moved = self._run(head, spy)
             self.assertEqual((moved["reused"], moved["status"], spy.calls), (False, "fail", 2),
                              "the acceptance binds the old base: the moved base loosens the gate again")
+
+    def test_a_failed_teardown_keeps_the_acceptance_unless_it_loosened_more(self):
+        from tests.test_hook_accounting import failing_teardown
+
+        for removes in (False, True):
+            with self.subTest(removes=removes), isolated_hermes_home() as home:
+                _, _, head = self._relaxed(home)
+                self._accept(head)
+                with failing_teardown(lambda work, on=removes: (work / ".factonio/verify.md").unlink() if on else None):
+                    res = self._run(head)
+                gate = res["receipt"]["gate_loosening"]
+                self.assertEqual((res["status"], gate["loosened"], ja.ACCEPTED_KEY in res["receipt"]),
+                                 ("fail", removes, not removes))
+                self.assertEqual(len(gate["findings"]), 2 if removes else 1)
+                self.assertIn("container still running", res["public_errors"][0])
 
     def test_a_revoked_acceptance_is_neither_reused_nor_landed(self):
         from factonio.repos import publish_verify as pv

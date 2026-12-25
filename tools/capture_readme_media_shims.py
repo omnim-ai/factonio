@@ -324,6 +324,22 @@ window.__fcMock = state;
 
 const cache = new Map();
 
+// The profile `ctx.rest` reaches, like the host's atoms; `window.__fcSetProfile(name)` switches it.
+const profileListeners = new Set();
+let profile = 'default';
+window.__fcSetProfile = (name) => {
+  profile = name;
+  for (const listener of [...profileListeners]) listener(name);
+};
+const gatewayProfile = {
+  get: () => profile,
+  subscribe(listener) {
+    listener(profile);
+    profileListeners.add(listener);
+    return () => profileListeners.delete(listener);
+  }
+};
+
 export const host = {
   // Like the host: the route moves in the hash, so ROUTE readers re-render on `hashchange`.
   navigate(path) {
@@ -350,7 +366,8 @@ export const host = {
     focus() {}
   },
   state: {
-    focusedStoredSessionId: { get: () => state.sessionId }
+    focusedStoredSessionId: { get: () => state.sessionId },
+    gatewayProfile
   },
   revealPane(id) {
     state.lastReveal = id;
@@ -402,6 +419,12 @@ export function useQuery({ queryKey, queryFn, enabled = true }) {
   return { data: hit.data, isLoading: hit.isLoading, isError: hit.isError, error: hit.error ?? null, dataUpdatedAt: hit.updated, refetch };
 }
 
+// Snapshot of the cached queries under `queryKey` (all of them without one), safe to edit the cache over.
+function matching({ queryKey } = {}) {
+  const prefix = queryKey ? JSON.stringify(queryKey).slice(0, -1) : '';
+  return [...cache].filter(([k]) => k.startsWith(prefix));
+}
+
 export function useQueryClient() {
   return {
     setQueryData(queryKey, updater) {
@@ -412,20 +435,14 @@ export function useQueryClient() {
       __rerender();
     },
     // Like the host's: matching queries refetch on their next render and keep their cached data meanwhile.
-    invalidateQueries({ queryKey } = {}) {
-      const prefix = queryKey ? JSON.stringify(queryKey).slice(0, -1) : '';
-      for (const [k, hit] of [...cache.entries()]) {
-        if (k.startsWith(prefix)) cache.set(k, { ...hit, version: -1 });
-      }
+    invalidateQueries(filters) {
+      for (const [k, hit] of matching(filters)) cache.set(k, { ...hit, version: -1 });
       __rerender();
       return Promise.resolve();
     },
     // Like the host's: matching queries leave the cache, so their next read fetches anew.
-    removeQueries({ queryKey } = {}) {
-      const prefix = queryKey ? JSON.stringify(queryKey).slice(0, -1) : '';
-      for (const k of [...cache.keys()]) {
-        if (k.startsWith(prefix)) cache.delete(k);
-      }
+    removeQueries(filters) {
+      for (const [k] of matching(filters)) cache.delete(k);
       __rerender();
     }
   };

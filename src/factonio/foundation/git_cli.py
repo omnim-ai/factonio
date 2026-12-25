@@ -49,6 +49,8 @@ SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = frozenset({
     "FACTONIO_FORMAL_TRACE_JSONL", "FACTONIO_FAST_PATH_TRACE_JSONL", "FACTONIO_MAX_CLONE_PERCENT",
     "FACTONIO_MAX_CRAP", "FACTONIO_MAX_DIFF", "FACTONIO_MAX_MUTANTS", "FACTONIO_MIN_KILL_RATE",
     "FACTONIO_MUTATION_MANIFEST", "FACTONIO_PARALLEL_HOOKS",
+    # What the hook above this process holds (`host_lock`): a hook run below it, however started, must not wait for it
+    "FACTONIO_CALLING_HOOK", "FACTONIO_HOST_HOOK_LOCK",
 })
 
 
@@ -126,10 +128,51 @@ def capture_full_streams() -> Iterator[list[tuple[str, str]]]:
         _FULL_STREAMS.reset(token)
 
 
+def publish_full_streams(stdout: str, stderr: str) -> None:
+    """Hand one command's complete streams to the open `capture_full_streams`, if any."""
+    sink = _FULL_STREAMS.get()
+    if sink is not None:
+        sink.append((stdout, stderr))
+
+
+# The callback of `watch_commands`, per thread / task context (never process-wide).
+CommandWatch = Callable[["subprocess.Popen[Any]"], bool]
+_WATCH: contextvars.ContextVar[Optional[CommandWatch]] = contextvars.ContextVar("factonio_command_watch", default=None)
+WATCH_INTERVAL_S = 0.2
+
+
+@contextlib.contextmanager
+def watch_commands(watch: CommandWatch) -> Iterator[None]:
+    """While open, ``watch`` sees the process of every `run_process_captured` call made in this context right after its
+    start and then every `WATCH_INTERVAL_S`; once it returns True, that command's process group is killed."""
+    token = _WATCH.set(watch)
+    try:
+        yield
+    finally:
+        _WATCH.reset(token)
+
+
+def _wait_output(proc: subprocess.Popen[Any], timeout: Union[int, float], mod: Any) -> tuple[Any, Any]:
+    """``proc.communicate(timeout=timeout)`` under the open `watch_commands`, if any."""
+    watch = _WATCH.get()
+    if watch is None:
+        return proc.communicate(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while not watch(proc):
+        left = deadline - time.monotonic()
+        try:
+            return proc.communicate(timeout=max(0.0, min(left, WATCH_INTERVAL_S)))
+        except mod.TimeoutExpired:
+            if left <= WATCH_INTERVAL_S:
+                raise
+    kill_process_tree(proc)
+    return proc.communicate(timeout=5)
+
+
 def _communicate(proc: subprocess.Popen[Any], timeout: Union[int, float], mod: Any) -> tuple[bytes, bytes, bool]:
     """``(stdout, stderr, timed_out)``; a timeout kills the process group and appends a note to ``stderr``."""
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, err = _wait_output(proc, timeout, mod)
         return out or b"", err or b"", False
     except mod.TimeoutExpired:
         kill_process_tree(proc)
@@ -182,9 +225,7 @@ def run_process_captured(
             code = None if timed_out else proc.returncode
         finally:
             _release(proc)
-    sink = _FULL_STREAMS.get()
-    if sink is not None:
-        sink.append((_decode(out), _decode(err)))
+    publish_full_streams(_decode(out), _decode(err))
     return {
         "command": command,
         "exit_code": code,
@@ -260,6 +301,20 @@ def run_git(
         ["git", *args], cwd=cwd, input_text=input_text, timeout=timeout, text=text,
         capture_errors=capture_errors, runner=runner, env=env,
     )
+
+
+def run_git_lookup(args: list[str], *, cwd: PathLike, timeout: float, env: Mapping[str, str]
+                   ) -> subprocess.CompletedProcess:
+    """A remote-reading Git command that can neither prompt nor outlive ``timeout``: it runs in its own session (no
+    terminal, no askpass program or SSH passphrase dialog), and a timeout kills the transport helper too, which would otherwise keep
+    waiting on a stalled remote."""
+    quiet = {**{k: v for k, v in env.items() if k != "SSH_ASKPASS"}, "GIT_TERMINAL_PROMPT": "0",
+             "GIT_ASKPASS": "",  # empty, not unset: also overrides `core.askPass`
+             "SSH_ASKPASS_REQUIRE": "never", "GCM_INTERACTIVE": "never"}
+    done = run_process_captured(["git", *args], cwd, timeout, quiet, max_output_chars=1 << 20)
+    if done["timed_out"]:
+        raise subprocess.TimeoutExpired(["git", *args], timeout)
+    return subprocess.CompletedProcess(["git", *args], done["exit_code"], done["stdout"], done["stderr"])
 
 
 def run_git_ro(

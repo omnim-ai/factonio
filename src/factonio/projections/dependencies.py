@@ -4,7 +4,7 @@ The plan is the intent the Workstream `spec.md` ``## Task DAG`` declares, matche
 trusted Build header ``- Unit:`` slug (`metrics.cards` ``unit``): any doubt serves no plan (``None``), never a partial
 one. Every non-blank line of the section must be a node, so no entry is ever dropped; a Define ``planned_units``
 count is never read. A Queued Unit's reason is the first wait one snapshot proves, independent of the plan: a plan
-edge is never the cause of a wait.
+edge is never the cause of a wait. `stack_waits` names the Units whose passed Build may wait on a stack parent.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from typing import Any, NamedTuple, Optional
 
 from ..foundation.validators import UNIT_SLUG_RE
 from ..foundation.vocabulary import contains_holdout_reference
-from ..metrics.workstream_summary import norm_phase
+from ..metrics.workstream_summary.core import norm_phase
 from ..verification.rounds import card_age_key
 
 Card = Mapping[str, Any]
@@ -236,6 +236,14 @@ def _latest(cards: Sequence[Card]) -> Optional[Card]:
     return max(tied, key=card_age_key)
 
 
+def _passed_build(newest: Sequence[Card]) -> Optional[Card]:
+    """The newest round's Build when it is ``done`` and the round has no Verify Card."""
+    build = newest[0] if newest and norm_phase(newest[0]) == "build" else None
+    passed = build is not None and build.get("status") == "done" and not any(norm_phase(c) in _VERIFY_PHASES
+                                                                              for c in newest)
+    return build if passed else None
+
+
 def _reason(index: int, rounds: Sequence[Sequence[Card]], owner: Mapping[str, int], by_id: Mapping[str, Card],
             keys: Sequence[str]) -> dict[str, Any]:
     """The first proven wait of the Queued Unit ``index`` (`queue_reasons`)."""
@@ -247,9 +255,7 @@ def _reason(index: int, rounds: Sequence[Sequence[Card]], owner: Mapping[str, in
     if waits:
         return {"kind": "upstream_unit", "sentence": UPSTREAM_ONE if len(waits) == 1 else UPSTREAM_MANY,
                 "on": [keys[i] for i in waits]}
-    build = newest[0] if newest and norm_phase(newest[0]) == "build" else None
-    if build is not None and build.get("status") == "done" and not any(norm_phase(c) in _VERIFY_PHASES
-                                                                         for c in newest):
+    if _passed_build(newest) is not None:
         return {"kind": "verify_not_started", "sentence": VERIFY_NOT_STARTED, "on": []}
     return {"kind": "unknown", "sentence": UNKNOWN, "on": []}
 
@@ -264,6 +270,34 @@ def queue_reasons(keys: Sequence[str], badges: Sequence[str], units: Sequence[Se
     by_id = {str(c.get("id")): c for cards in units for c in cards}
     return [_reason(i, rounds[i], owner, by_id, keys) if badge == "Queued" else None
             for i, badge in enumerate(badges)]
+
+
+def _change(card: Card) -> tuple[Optional[str], Any]:
+    """``(lowercase repository, Change number)`` a Card served its work on; ``(None, None)`` when none is."""
+    target = card.get("pr") or card.get("local_target") or {}
+    repo = target.get("repo")
+    return repo.strip().lower() if isinstance(repo, str) else None, target.get("number")
+
+
+def stack_waits(detail: Mapping[str, Any], units: Sequence[Sequence[Card]], rounds: Sequence[Sequence[Sequence[Card]]],
+                stacks: Mapping[str, Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+    """``{served key: candidate}`` of each Unit of ``detail`` (`attach`) whose reason is ``verify_not_started`` and
+    whose newest round's own Build (never an earlier one) has a stack parent candidate in ``stacks``
+    (`stack_parent.evidence`) that is another Change of the Repository the Build served. An ``upstream_unit`` wait
+    always wins. The candidates are clock-free: `stack_parent.at` decides per read which still hold."""
+    out: dict[str, Mapping[str, Any]] = {}
+    for unit, cards, mine in zip(detail["units"], units, rounds, strict=True):
+        if not stacks or (unit["queue_reason"] or {}).get("kind") != "verify_not_started":
+            continue
+        build = _passed_build(mine[-1])
+        found = stacks.get(str(build.get("id"))) if build is not None else None
+        if build is None or found is None:
+            continue
+        names = {found["repo"].lower(), found["slug"].lower()}
+        if _change(build)[0] in {None, *names} and not any(
+                repo in names and number == found["number"] for repo, number in map(_change, cards)):
+            out[unit["key"]] = found
+    return out
 
 
 def attach(detail: Mapping[str, Any], spec_text: Any, units: Sequence[Sequence[Card]],

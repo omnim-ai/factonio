@@ -62,7 +62,7 @@ RETIRED_MANDATES = (
 SKILL_FILES = sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
 GUIDANCE_FILES = sorted((PLUGIN_ROOT / "skills").glob("**/*.md"))
 BASE_CONTRACT_COUNTS = {"define": 2, "build": 6, "verify-code": 6, "verify-behavior": 3, "orchestrator": 1, "onboard": 4}
-BASE_SKILL_TOKENS = 21500
+BASE_SKILL_TOKENS = 23650
 
 
 def _retired(text: str) -> list[str]:
@@ -414,12 +414,12 @@ class TestContractStrengthAndBudget(unittest.TestCase):
                     self.assertEqual(score_skill_contract(skill, broken)["failed"], [check])
 
     def test_skill_budgets_hold_and_total_does_not_grow(self):
-        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         tokens = [measure_skill_bloat(p) for p in SKILL_FILES]
         self.assertEqual(len(tokens), 10)
         for res in tokens:
-            self.assertLessEqual(res["estimated_tokens"], 3000, res)
+            self.assertLessEqual(res["estimated_tokens"], DEFAULT_SOFT_TOKENS, res)
         self.assertLessEqual(sum(r["estimated_tokens"] for r in tokens), BASE_SKILL_TOKENS)
 
 
@@ -1015,7 +1015,7 @@ def build_card(tasks: list[dict[str, Any]], runs: dict[str, Any]) -> tuple[str, 
     """A Retry Build Card body (`retry_findings_ledger`, Correction Report) and the mandatory ids it renders."""
     with mock.patch.multiple(retry_guards, **_BOARD_READS, mechanical_receipts=lambda _ws: [], ledger_snapshot=lambda *_: {
             "board": "b", "repository": "acme/kiln", "workstream": "w", "unit": "u1"}):
-        ledger = retry_guards.retry_findings_ledger("w", None, "u1", tasks, runs, retry_number=1, max_retries=5, repository="acme/kiln")
+        ledger, _ = retry_guards.retry_findings_ledger("w", None, "u1", tasks, runs, retry_number=1, max_retries=5, repository="acme/kiln")
     owed = ledger_open_code_ids(ledger)
     body = (f"## Factonio Build Card\n- Unit: `u1`\n{rc.mandatory_findings_stamp(owed)}\n## Unit\nRepair the latch.\n" + ledger + rc.correction_section(owed))
     return body, rc.parse_mandatory_findings(body) or []

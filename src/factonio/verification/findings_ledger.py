@@ -47,17 +47,20 @@ from ..foundation.vocabulary import (
     WITHHELD_BARRIER as WITHHELD_BARRIER, WITHHELD_SENSITIVE as WITHHELD_SENSITIVE, barrier_text as _barrier,
     DEFERRED_CRITERIA_CONTRACT, VERIFY_HANDOFF_PREFIX as VERIFY_HANDOFF_PREFIX, hidden_names as hidden_names,
 )
+from .deferred_criteria import deferred_kinds
 # Other foundation names come through the `panel` facade, which already imports them (one edge, a stable module).
 from .panel import (
     FULL_SHA_RE, INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, classify_phase_from_card, contains_holdout_reference,
-    deferred_kinds, explicit_verify_verdict, local_target_from_body, parse_json_dict, parse_panel_tag, parse_unit_slug,
+    explicit_verify_verdict, local_target_from_body, newest_verdict_run as _verdict_run, parse_json_dict,
+    parse_panel_tag, parse_unit_slug,
 )
 from .panel_parts.stamps import card_header_block, parse_specialist_stamp
 from .review_correction import (
     CAUSE_FIELDS, REVIEW_RULE, SURFACE_RULE as SURFACE_RULE, cause_siblings, surface_rule_section as surface_rule_section,
 )
 from .rounds import (
-    board_order, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, run_seen, stamped_run_seen, unit_rounds,
+    board_order, parse_prior_sources, prior_sources_stamp as prior_sources_stamp, round_lanes, run_seen, stamped_run_seen,
+    unit_rounds,
 )
 
 LEDGER_HEADING = "## Findings Ledger"
@@ -132,19 +135,6 @@ def unfinished_verify_cards(tasks: Any, unit: Optional[str]) -> list[str]:
     """Ids of the Unit's ledger-lane Verify Cards that are not ``done``, ``archived`` or ``cancelled``."""
     return [str(c["id"]) for c in unit_cards(tasks, unit)
             if c["phase"] != "build" and str(c.get("status") or "").strip().lower() not in INACTIVE_CARD_STATUSES]
-
-
-def _verdict_run(runs: Any) -> tuple[Optional[str], Optional[dict[str, Any]], list[dict[str, Any]]]:
-    """``(verdict, run, runs)`` of the newest run with an explicit ``metadata.verdict``, else of the newest whose
-    outcome alone carries one: the one precedence rule, for the live run and the run a later Card saw (`_seen`)."""
-    listed = [dict(r) for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
-    for strip_outcome in (True, False):
-        for index in reversed(range(len(listed))):
-            run = listed[index]
-            verdict = explicit_verify_verdict([{**run, "outcome": None} if strip_outcome else run])
-            if verdict:
-                return verdict, run, listed
-    return None, None, listed
 
 
 def _full_sha(value: Any) -> Optional[str]:
@@ -544,10 +534,8 @@ def newest_round_verdicts(tasks: Any, runs_by_task: Any, *, unit: Optional[str])
     """The Verdicts governing the newest Build's round: each lane's newest completed one there, with its panel."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
     newest = max((rounds[str(c["id"])] for c in cards if c["phase"] == "build"), default=None)
-    done = [v for v in _verdicts(cards, runs, rounds) if v["completed"] and v["round"] == newest]
-    latest = {v["lane"]: v for v in done}.values()
-    return [v["verdict"] for v in done if any(v is g or (g["panel_id"] is not None and v["panel_id"] == g["panel_id"])
-                                              for g in latest)]
+    done = [v for v in _verdicts(cards, runs, rounds) if v["completed"]]
+    return [v["verdict"] for v, lanes in round_lanes(done, newest) if lanes]
 
 
 def newest_round_passed(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> bool:
@@ -694,11 +682,23 @@ def completed_verdict_lanes(tasks: Any, runs_by_task: Any, *, unit: Optional[str
 
 
 def review_reports(tasks: Any, runs_by_task: Any, *, unit: Optional[str]) -> list[dict[str, Any]]:
-    """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, round, head, recorded ``coverage`` and
-    whole ``metadata`` (read only to find restricted names, never rendered)."""
+    """Each completed Verdict of ``unit`` (Card order): its Card, run, lane, panel, round, head, resolved ``verdict``,
+    recorded ``coverage``, whole ``metadata`` (read only to find restricted names, never rendered) and the run facts
+    `repair_saw` compares."""
     runs, cards, rounds = _unit_rounds(tasks, runs_by_task, unit)
-    return [{**{k: v[k] for k in ("card_id", "run_id", "lane", "round", "head_sha")}, "coverage": v["meta"].get(
-        "coverage"), "metadata": v["meta"]} for v in _verdicts(cards, runs, rounds) if v["completed"]]
+    return [{**{k: v[k] for k in ("card_id", "run_id", "lane", "panel_id", "round", "head_sha", "verdict", "run",
+                                  "other_runs", "target")},
+             "coverage": v["meta"].get("coverage"), "metadata": v["meta"]} for v in _verdicts(cards, runs, rounds) if v["completed"]]
+
+
+def repair_saw(build: Mapping[str, Any], runs: Sequence[Any], report: Mapping[str, Any], finding_id: str) -> bool:
+    """Was the Retry ``build`` issued for ``finding_id`` of the run ``report`` (`review_reports`) selects now (`_seen`)?
+    An older Card without a source stamp is read by its creation and first run, unless its own evidence names another."""
+    stamp, first = _card_stamp(parse_prior_sources_stamp, build), runs[0] if runs else {}
+    told = re.search(rf"^#### `{re.escape(finding_id)}`\n- group: .*\n- source: (.*), finding [0-9]+;",
+                     str(build.get("body")).rpartition(f"\n{EVIDENCE_HEADING}\n")[2], re.M) if stamp is None else None
+    return (told is None or told[1] == _source_ref({k: report[k] for k in ("card_id", "run_id")})) and _seen(
+        {"sources": stamp, "created": build.get("created_at"), "run": first}, report, finding_id)[0] == "bound"
 
 
 def build_card_count(tasks: Any, unit: Optional[str]) -> int:
@@ -831,7 +831,7 @@ def _shown_id(value: str) -> str:
     return f"`{value}`" if _FINDING_ID_RE.fullmatch(value) else "an id that is not a finding id"
 
 
-def _finding_failures(lane: str, n: int, item: Any) -> list[str]:
+def finding_failures(lane: str, n: int, item: Any) -> list[str]:
     if not isinstance(item, Mapping):
         return [f"findings[{n}] must be an object with rule, severity and kind"]
     out = [] if _nonblank(item.get("rule")) else [f"findings[{n}].rule must be a non-blank string"]
@@ -934,7 +934,7 @@ def verify_handoff_failures(lane: str, prior: Optional[Mapping[str, tuple[str, s
     if not isinstance(findings, list):
         failures.append("findings must be a list of finding objects (empty when there is none)")
         findings = []
-    failures += [line for n, item in enumerate(findings, start=1) for line in _finding_failures(lane, n, item)]
+    failures += [line for n, item in enumerate(findings, start=1) for line in finding_failures(lane, n, item)]
     if repro_detail and lane == "code":
         failures += [line for n, item in enumerate(findings, start=1) for line in _repro_failures(n, item)]
     failures += _coverage_failures(meta.get("coverage"))

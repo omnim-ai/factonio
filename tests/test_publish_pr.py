@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -272,7 +274,7 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual((res["head_sha"], res["expected_head_sha"]), (fx.sha, fx.sha))
             self.assertEqual((res["branch"], res["base_branch"]), ("feat/x", "main"))
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
-            self.assertIn(["push", "origin", f"{fx.sha}:refs/heads/feat/x"], git_calls)
+            self.assertIn(["push", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"], git_calls)
 
             create = next(c for c in gh.calls if c[:2] == ["pr", "create"])
             self.assertEqual(
@@ -306,6 +308,7 @@ class TestPublishPr(unittest.TestCase):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = PublishFixture(home, verified_base="release")
             _git(fx.local, "branch", "release", fx.base_sha)
+            _git(fx.local, "push", "-q", "origin", "release")
             body = fx.local / "docs" / "briefing.md"
             body.parent.mkdir()
             body.write_text("Ünïcode body `$(rm -rf /)`\n", encoding="utf-8")
@@ -545,7 +548,7 @@ class TestPublishPr(unittest.TestCase):
                     mock.patch("factonio.repos._require_clean_str", lambda *a, **k: None):
                 res, _ = self._publish(fx, gh, body="bad \ud800 body")
             self.assertEqual((res["ok"], res["pushed"], res["created"], res["refused"]), (False, True, False, False))
-            self.assertIn("gh pr create failed", res["error"])
+            self.assertIn("its request could not be prepared", res["error"])
             self.assertEqual(gh.calls, [])
             self.assertTrue(made)
             self.assertFalse(any(Path(p).exists() for p in made))
@@ -567,10 +570,10 @@ class TestPublishPr(unittest.TestCase):
     def test_push_failure_is_error_without_gh(self):
         with isolated_hermes_home(stores=True) as home, _git_env():
             fx = PublishFixture(home)
-            _git(fx.local, "remote", "set-url", "origin", str(home / "missing-origin.git"))
+            _origin_hook(fx, "pre-receive", "exit 1")  # the base lookup succeeds, then the push is rejected
             gh = PublishGh(head=fx.sha)
             res, git_calls = self._publish(fx, gh)
-            self.assertIn(["push", "origin", f"{fx.sha}:refs/heads/feat/x"], git_calls)
+            self.assertIn(["push", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"], git_calls)
             self.assertFalse(res["ok"])
             self.assertFalse(res["refused"])
             self.assertEqual((res["pushed"], res["created"], res["published"]), (False, False, False))
@@ -584,7 +587,8 @@ class TestPublishPr(unittest.TestCase):
             gh = PublishGh(head=fx.sha, create_rc=1)
             res, _ = self._publish(fx, gh)
             self.assertEqual((res["ok"], res["pushed"], res["created"], res["published"]), (False, True, False, False))
-            self.assertIn("gh pr create failed", res["error"])
+            self.assertEqual(res["error"], "Kept origin/feat/x. GitHub could not open the pull request because there are no "
+                                           "commits between main and feat/x.")
             self.assertFalse(Path(gh.body_path).exists())
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
             self.assertFalse(any(c[:2] == ["pr", "view"] for c in gh.calls))
@@ -1209,7 +1213,7 @@ class TestLocalVerifyTargetValidation(unittest.TestCase):
 
     def test_tool_passes_raw_inputs_and_schema(self):
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, git_repo=True)
             write_spec("t-tool")
             tool = _tools()["factonio_spawn_verify"]
             params = tool["schema"]["parameters"]
@@ -1242,6 +1246,8 @@ class TestLocalVerifyCards(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo = _register(home, git_repo=True)
+            base = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "update-ref", "refs/remotes/origin/develop", base)
             write_spec("t-loc")
             bootstrap_verify_harness("acme/svc")
             res = spawn_verification_pair(
@@ -1264,10 +1270,10 @@ class TestLocalVerifyCards(unittest.TestCase):
 
             self.assertEqual(diff.skills, ["factonio:verify-code"])
             self.assertIn(f"```sh\ngit -C {repo} rev-parse refs/heads/feat/x\n```", diff.body)
-            self.assertIn(f"git -C {repo} fetch origin develop\ngit -C {repo} diff origin/develop...{SHA256}\n", diff.body)
-            self.assertIn(f"git -C {repo} diff refs/heads/develop...{SHA256}\n", diff.body)
-            self.assertIn("`origin/develop`", diff.body)
-            self.assertIn("`refs/heads/develop`", diff.body)
+            self.assertIn(f"against `origin/develop`, pinned to its commit when this round was created (do not `git fetch` "
+                          f"or use a newer base):\n```sh\ngit -C {repo} diff {base}...{SHA256}\n```", diff.body)
+            self.assertEqual(diff.body.count(f"git -C {repo} diff "), 1)
+            self.assertNotIn(f"git -C {repo} fetch", diff.body)
             self.assertIn("skip the forge diff, `factonio_change_gate`", diff.body)
             self.assertNotIn("gh pr diff feat", diff.body)
             self.assertNotIn(holdout, diff.body)
@@ -1314,6 +1320,7 @@ class TestLocalVerifyCards(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             repo = _register(home, git_repo=True)
+            base = _git(repo, "rev-parse", "main")
             write_spec("t-hl")
             bootstrap_verify_harness("acme/svc")
             with self.assertRaisesRegex(ValueError, "single vendor family"):
@@ -1328,19 +1335,20 @@ class TestLocalVerifyCards(unittest.TestCase):
             self.assertEqual((res["rigor"], res["target_mode"], res["pr_number"]), ("high", "local", None))
             panel = res["panel"]
             self.assertEqual(panel["vendors"], ["anthropic", "openai"])
-            self.assertEqual(_task_count(), 4)
+            self.assertEqual(_task_count(), 3)
             holdout = str(holdout_dir_path("t-hl"))
-            for lane in panel["lanes"]:
-                diff, bb = _get_task(lane["verify_code_task_id"]), _get_task(lane["verify_behavior_task_id"])
+            bb = _get_task(res["verify_behavior_task_id"])
+            self.assertEqual(bb.title, "[verify:behavior] acme/svc@feat/x [panel:unknown]")
+            for lane in panel["lanes"][:-1]:
+                diff = _get_task(lane["verify_code_task_id"])
                 with self.subTest(vendor=lane["vendor"]):
                     self.assertEqual(diff.title, f"[verify:code] acme/svc@feat/x [panel:{lane['vendor']}]")
-                    self.assertEqual(bb.title, f"[verify:behavior] acme/svc@feat/x [panel:{lane['vendor']}]")
                     for task in (diff, bb):
                         self.assertIn(f"Verification panel: `{panel['panel_id']}`", task.body)
                         self.assertIn(f"- Local branch target: `feat/x` (base=`main`, head=`{SHA}`)", task.body)
                         self.assertIn("## Verification Panel Lane", task.body)
                     self.assertNotIn(holdout, diff.body)
-                    self.assertIn(f"git -C {repo} diff origin/main...{SHA}", diff.body)
+                    self.assertIn(f"git -C {repo} diff {base}...{SHA}", diff.body)
                     self.assertIn(holdout, bb.body)
                     self.assertIn("## Repo Verification Harness", bb.body)
                     self.assertIn("--no-hardlinks", bb.body)
@@ -1382,10 +1390,12 @@ class TestLocalVerifyCards(unittest.TestCase):
             diff_body = _get_task(res["verify_code_task_id"]).body
             bb_body = _get_task(res["verify_behavior_task_id"]).body
             diff_cmds, bb_cmds = fences.findall(diff_body), fences.findall(bb_body)
-            self.assertEqual(len(diff_cmds), 3, diff_body)
+            self.assertEqual(len(diff_cmds), 2, diff_body)
             self.assertEqual(len(bb_cmds), 1, bb_body)
             q = shlex.quote
             self.assertEqual(diff_cmds[0], f"git -C {q(str(repo))} rev-parse {q('refs/heads/' + branch)}")
+            pinned = _git(repo, "rev-parse", f"refs/heads/{base}")
+            self.assertEqual(diff_cmds[1], f"git -C {q(str(repo))} diff {pinned}...{sha}")
 
             scratch = home / "scratch dir"
             scratch.mkdir()
@@ -1395,15 +1405,12 @@ class TestLocalVerifyCards(unittest.TestCase):
 
             proc = sh(diff_cmds[0])
             self.assertEqual((proc.returncode, proc.stdout.strip()), (0, sha), proc.stderr)
-            expected_remote = subprocess.run(
+            expected = subprocess.run(
                 ["git", "-C", str(repo), "diff", f"refs/heads/{base}...{sha}"], capture_output=True, text=True, check=True
             ).stdout
-            self.assertIn("b.txt", expected_remote)
+            self.assertIn("b.txt", expected)
             proc = sh(diff_cmds[1])
-            self.assertEqual((proc.returncode, proc.stdout), (0, expected_remote), proc.stderr)
-            self.assertEqual(_git(repo, "rev-parse", f"refs/remotes/origin/{base}"), _git(repo, "rev-parse", f"refs/heads/{base}"))
-            proc = sh(diff_cmds[2])
-            self.assertEqual((proc.returncode, proc.stdout), (0, expected_remote), proc.stderr)
+            self.assertEqual((proc.returncode, proc.stdout), (0, expected), proc.stderr)
             proc = sh(bb_cmds[0] + " && git rev-parse HEAD")
             self.assertEqual((proc.returncode, proc.stdout.strip()), (0, sha), proc.stderr)
             self.assertTrue((scratch / "app" / "b.txt").is_file())
@@ -1471,7 +1478,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
         from factonio.orchestrator import evaluate_verification_panel, spawn_verification_pair, workstream_status
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, git_repo=True)
             write_spec("t-lp")
             pr_panel = spawn_verification_pair("acme/svc", "t-lp", 9, rigor="high", panel_models=TWO_VENDORS)
             loc = spawn_verification_pair(
@@ -1502,9 +1509,9 @@ class TestLocalTargetMetrics(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "branch"):
                 evaluate_verification_panel(branch="  ")
 
-            for lane in loc["panel"]["lanes"]:
+            for lane in loc["panel"]["lanes"][:-1]:
                 _complete(lane["verify_code_task_id"], "pass", branch="feat/x#12", head_sha=SHA)
-                _complete(lane["verify_behavior_task_id"], "pass", scenarios_run=2)
+            _complete(loc["verify_behavior_task_id"], "pass", scenarios_run=2)
             ev = evaluate_verification_panel(branch="feat/x#12")
             self.assertEqual((ev["consensus"], ev["merge_allowed"], ev["recorded"]), ("pass", True, True))
             rows = _trail_rows("verify_panel_consensus", "t-lp")
@@ -1518,7 +1525,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertTrue(audit["clean"], audit["findings"])
             self.assertFalse(evaluate_verification_panel(branch="feat/x#12")["recorded"])
 
-            for lane in other["panel"]["lanes"]:
+            for lane in other["panel"]["lanes"][:-1]:
                 _complete(lane["verify_code_task_id"], "reject", findings=["bad"])
             rej = evaluate_verification_panel(branch="feat/other")
             self.assertEqual((rej["consensus"], rej["merge_allowed"]), ("reject", False))
@@ -1565,7 +1572,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("[acme/svc@feat/x#12]", text)
             self.assertIn("[acme/svc#9]", text)
-            self.assertIn(f"Panel {pid}: pass (4/4 lanes done) [acme/svc@feat/x#12]", text)
+            self.assertIn(f"Panel {pid}: pass (3/3 lanes done) [acme/svc@feat/x#12]", text)
             self.assertIn("Merge method (default_merge_method): squash", text)
             code, text, _ = run("--json", "status", "--workstream", "t-lp")
             self.assertEqual(code, 0)
@@ -1576,14 +1583,14 @@ class TestLocalTargetMetrics(unittest.TestCase):
         from factonio.orchestrator import evaluate_verification_panel, spawn_verification_pair
 
         with isolated_hermes_home(stores=True) as home:
-            _register(home)
+            _register(home, git_repo=True)
             write_spec("t-sh2")
             loc = spawn_verification_pair(
                 "acme/svc", "t-sh2", branch="feat/x", head_sha=SHA, rigor="high", panel_models=TWO_VENDORS,
             )
-            for lane in loc["panel"]["lanes"]:
+            for lane in loc["panel"]["lanes"][:-1]:
                 _complete(lane["verify_code_task_id"], "pass", branch="feat/x", head_sha=SHA)
-                _complete(lane["verify_behavior_task_id"], "pass", scenarios_run=1)
+            _complete(loc["verify_behavior_task_id"], "pass", scenarios_run=1)
             pr = spawn_verification_pair("acme/svc", "t-sh2", 9, head_sha=SHA, rigor="high", panel_models=TWO_VENDORS)
             leaked = pr["panel"]["lanes"][0]["verify_code_task_id"]
             _complete(leaked, "pass", branch="feat/x", head_sha=SHA)
@@ -1595,7 +1602,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
 
             grouped = load_panel_lanes(home / "kanban.db", workstream="t-sh2")
             pr_lanes = grouped[pr["panel"]["panel_id"]]
-            self.assertEqual(len(pr_lanes), 4)
+            self.assertEqual(len(pr_lanes), 3)
             for lane in pr_lanes:
                 self.assertEqual(lane["pr"]["number"], 9)
                 self.assertIsNone(lane["local_target"])
@@ -1876,6 +1883,110 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
                         self.assertEqual(kick.call_args.args[0], [{
                             "forge": "github", "repo": fx.REPO, "repo_slug": "acme-api", "change_id": fx.CHANGE_ID,
                             "head_sha": fx.SHA, "merged": False}])
+
+
+def _origin_hook(fx: PublishFixture, name: str, line: str) -> None:
+    hook = fx.origin / "hooks" / name
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\n{line}\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+
+class TestPublishKeepsThePushedBranch(unittest.TestCase):
+    """A push whose Change was not opened: actual remote ref, Git calls, result and the one Trail row, per cause."""
+
+    def _attempt(self, *, seed=None, gh=None, stderr="", patch=None):
+        """The result of one publish whose creation fails; ``seed`` is a `PublishFixture` SHA the remote branch already
+        holds, ``gh(args)`` handles the request, ``patch`` is an active mock around the call."""
+        from factonio import repos
+
+        with isolated_hermes_home(stores=True) as home, _git_env():
+            fx = PublishFixture(home)
+            if seed:
+                _git(fx.local, "push", "-q", "origin", f"{getattr(fx, seed)}:refs/heads/feat/x")
+            create = mock.Mock(side_effect=gh or (lambda args, **_k: subprocess.CompletedProcess(args, 1, "", stderr)))
+            with mock.patch.object(repos, "_run_gh", create), patch or contextlib.nullcontext(), \
+                    mock.patch.object(repos, "_run_git", wraps=repos._run_git) as git:
+                res = repos.publish_pr("acme/sample", "feat/x", expected_head_sha=fx.sha, title="T", workstream="t-pub")
+            pushes = [c.args[0] for c in git.call_args_list if c.args[0][0] == "push"]
+            self.assertEqual(pushes, [["push", "--", str(fx.origin), f"{fx.sha}:refs/heads/feat/x"]])
+            self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
+            (row,) = _publish_rows()
+            self.assertEqual([res[k] for k in ("ok", "refused", "check", "pushed", "created", "published")],
+                             [False, False, "create_failed", True, False, False])
+            self.assertEqual((row["result"], row["why"]), ("error", res["error"]))
+            for found in (res, row["evidence"]):
+                self.assertEqual([found[k] for k in ("remote", "branch", "head_sha")], ["origin", "feat/x", fx.sha])
+            self.assertEqual(row["evidence"]["gate"],
+                             {"check": "create_failed", "pushed": True, "created": False, "published": False})
+            self.assertNotIn("rollback", {**res, **row["evidence"]})
+            self.assertNotRegex(json.dumps([res, row["evidence"], row["why"]]), "ghp_|/home/me|GraphQL|" + re.escape(str(home)))
+            return res["error"], create.call_count
+
+    def test_a_new_or_existing_branch_stays_and_the_cause_is_named_without_noise(self):
+        noise = "HTTP 403: Resource not accessible token=ghp_s3cret /home/me/.config (https://api.github.com/graphql)"
+        for seed in (None, "base_sha", "sha"):
+            with self.subTest(seed=seed):
+                self.assertEqual(self._attempt(seed=seed, stderr=noise)[0],
+                                 "Kept origin/feat/x. GitHub denied permission to open a pull request on acme/sample.")
+
+    def test_a_call_that_never_returned_a_result_keeps_the_branch(self):
+        from factonio import repos
+
+        def raising(exc):
+            def gh(_args, **_kw):
+                raise exc
+            return gh
+
+        not_opened = "Kept origin/feat/x. The pull request was not opened because "
+        for says, asked, kw in (
+            ("Kept origin/feat/x. GitHub timed out before confirming whether the pull request was opened. "
+             "Check GitHub before trying again.", 1, {"gh": raising(subprocess.TimeoutExpired(["gh", "/home/me"], 60))}),
+            (not_opened + "gh is not installed.", 1, {"gh": raising(FileNotFoundError(2, "No such file", "/home/me/gh"))}),
+            (not_opened + "gh could not be started.", 1, {"gh": raising(PermissionError(13, "denied", "/home/me/gh"))}),
+            ("Kept origin/feat/x. gh returned a response that could not be read. It is not confirmed whether the pull "
+             "request was opened: check GitHub before trying again.", 1,
+             {"gh": raising(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"))}),
+            (not_opened + "its request could not be prepared.", 0,
+             {"patch": mock.patch.object(repos.tempfile, "mkstemp", side_effect=FileNotFoundError(2, "gone", "/home/me/t"))}),
+        ):
+            with self.subTest(says=says):
+                self.assertEqual(self._attempt(**kw), (says, asked))
+
+
+class TestPublishMissingBase(unittest.TestCase):
+    def test_verified_local_base_absent_on_origin(self):
+        from factonio import repos, trail
+
+        with isolated_hermes_home(stores=True) as home, _git_env():
+            fx = PublishFixture(home, verified_base="redesign")
+            _git(fx.local, "branch", "redesign", fx.base_sha)
+            self.assertEqual(_git(fx.local, "rev-parse", "refs/heads/redesign"), fx.base_sha)
+            self.assertEqual(fx.origin_ref("main"), fx.base_sha)
+            self.assertIsNone(fx.origin_ref("redesign"))
+            self.assertIsNone(fx.origin_ref("feat/x"))
+            gh = PublishGh(head=fx.sha, base="redesign", create_rc=1)
+            with mock.patch.object(repos, "_run_gh", gh), mock.patch.object(
+                repos, "_run_git", wraps=repos._run_git
+            ) as git:
+                result = repos.publish_pr(
+                    "acme/sample", "feat/x", expected_head_sha=fx.sha, title="Add x",
+                    base_branch="redesign", workstream="t-pub",
+                )
+            self.assertIsNone(fx.origin_ref("feat/x"), "published a branch despite a missing remote base")
+            self.assertFalse(any(c.args[0][0] == "push" for c in git.call_args_list))
+            self.assertFalse(any(c[:2] == ["pr", "create"] for c in gh.calls))
+            self.assertEqual(result.get("check"), "base_missing")
+            self.assertTrue(result["refused"])
+            for key in ("ok", "pushed", "created", "published"):
+                self.assertIs(result[key], False)
+            self.assertIn("redesign", result["error"])
+            self.assertIn("acme/sample", result["error"])
+            rows = [r for r in trail.query_decisions(workstream="t-pub") if r["decision"] == "publish_change"]
+            self.assertEqual([r["result"] for r in rows], ["refused"])
+            self.assertEqual(rows[0]["evidence"]["gate"], {
+                "check": "base_missing", "pushed": False, "created": False, "published": False,
+            })
 
 
 if __name__ == "__main__":

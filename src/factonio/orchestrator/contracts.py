@@ -14,7 +14,7 @@ from ..config.config import repro_dir_path
 from ..foundation.journey_contract import JourneyContract, format_ms, validate_journeys
 from ..foundation.vocabulary import is_v3_plus_manifest
 from ..harness import HARNESS_DIR_NAME, validate_runtime
-from ..harness.schema_parts.hook_rules import JOURNEY_PARSER
+from ..harness.schema import JOURNEY_PARSER
 from ..trail import contains_holdout_reference
 from .common import facade, shell_block
 
@@ -23,6 +23,9 @@ IMPL_PREFLIGHT_COMMANDS: tuple[str, ...] = (
     "hermes factonio harness check . --json",
     "hermes factonio harness audit . --json",
 )
+
+
+IMPL_MANAGED_HOOKS_COMMAND = "hermes factonio harness check . --run-hooks --json"
 
 
 FORMAL_SPEC_SUFFIXES = (".qnt", ".tla")
@@ -272,13 +275,22 @@ def render_impl_verification_contract(
     lines += contract_journey_lines(hooks)
     lines += contract_runtime_lines(info.get("manifest"))
     lines += contract_setup_lines(info.get("manifest"))
+    if any(isinstance(h.get("resource"), dict) for h in hooks):
+        run_checks = (
+            "The repository's own build, test and lint commands also pass when run directly in the worktree. The declared "
+            f"hooks pass through one managed run from the worktree root, `{IMPL_MANAGED_HOOKS_COMMAND}`: some need shared "
+            "host resources, and only that run waits for its turn. Never run their commands directly as well. A wait is "
+            "pending, not a failure; `hermes factonio resources --json` shows it. If the run reports that the owner has "
+            "not approved the commands, leave the hooks to Mechanical Verification and say so in the handoff. ")
+    else:
+        run_checks = ("Each declared hook's command and the repository's own build, test and lint commands also pass when "
+                      "run directly in the worktree. ")
     lines += [
         "",
         "Before opening or updating the PR (and after every fix round), both validate-only pre-flight commands pass "
         "from the worktree root (neither needs owner approval); fix every failure:",
         shell_block("\n".join(IMPL_PREFLIGHT_COMMANDS)).rstrip("\n"),
-        "Each declared hook's command and the repository's own build, test and lint commands also pass when run "
-        "directly in the worktree. Never run `hermes factonio harness approve`: it is owner-only, and Mechanical "
+        run_checks + "Never run `hermes factonio harness approve`: it is owner-only, and Mechanical "
         "Verification runs the approved hooks after push.",
         "A failing required hook or a non-clean audit (gate loosening, uncovered changes, stale formal specs) "
         "blocks the PR. Never loosen a hook, threshold, baseline or `sync_commit` to pass. When you edit a file "

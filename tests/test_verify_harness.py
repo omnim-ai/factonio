@@ -1814,7 +1814,8 @@ class TestBlackboxHarnessHookSanitization(unittest.TestCase):
     @staticmethod
     def _lanes(res: dict[str, Any]) -> list[tuple[str, str]]:
         lanes = (res.get("panel") or {}).get("lanes") or [res]
-        return [(lane["verify_code_task_id"], lane["verify_behavior_task_id"]) for lane in lanes]
+        return [(lane["verify_code_task_id"], res["verify_behavior_task_id"]) for lane in lanes
+                if lane["verify_code_task_id"]]
 
     def test_malformed_hooks_drop_and_valid_siblings_keep_exact_format_in_all_modes(self):
         from factonio.orchestrator import _format_harness_section
@@ -1946,7 +1947,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
 
 SUBMODULES = ("schema", "markdown", "runtime", "detect", "read_only_probes", "loosening", "check", "mechanical_checks", "mechanical_verify", "prove",
               "audit", "approval", "reports", "work_root", "dep_policy", "dep_snapshot", "storage", "journey_receipt", "journey_acceptance",
-              "stateful_core", "formal_starter", "gaps", "flags", "o11y_starter", "arch_starter", "structure_starter", "journey_eval", "failure_log", "checked_directory")
+              "stateful_core", "formal_starter", "gaps", "flags", "o11y_starter", "arch_starter", "structure_starter", "journey_eval", "failure_log", "checked_directory", "resource_queue", "public_evidence", "resource_policy")
 
 
 PUBLIC = (

@@ -28,9 +28,9 @@ try:
 except ImportError:  # non-POSIX: fall back to the in-process lock plus retry
     fcntl = None  # type: ignore[assignment]
 
-from ..config.config import (
+from ..foundation.shared_reads import guarded_ro
+from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
-    PLUGIN_ID,
     StoreProblem,
     get_root_hermes_home_path,
     open_kanban_ro,
@@ -38,7 +38,7 @@ from ..config.config import (
     sqlite_problem,
     store_health,
 )
-from ..foundation.vocabulary import StateUnknown, contains_holdout_reference, trail_phase_filter_values
+from ..foundation.vocabulary import PLUGIN_ID, StateUnknown, contains_holdout_reference, trail_phase_filter_values
 from ..foundation.vocabulary import parse_iso as parse_iso  # re-export for trail callers
 
 SCHEMA_VERSION = "5"
@@ -750,22 +750,6 @@ def resolve_db_path(db_path: Optional[Path]) -> Path:
     return Path(db_path) if db_path is not None else facade().trail_db_path()
 
 
-def resolve_repo_slug(repo: Optional[str]) -> str:
-    """Map a registered `owner/repo` (or slug) to its slug; fall back to the raw value."""
-    raw = str(repo or "").strip()
-    if not raw:
-        return ""
-    try:
-        from ..config.config import get_repo
-
-        entry = get_repo(raw)
-        if entry and entry.get("slug"):
-            return str(entry["slug"])
-    except Exception:
-        pass
-    return raw
-
-
 def clamp_limit(limit: Any) -> int:
     try:
         value = int(limit)
@@ -795,6 +779,22 @@ def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         else:
             out[key] = row[key]
     return out
+
+
+def read_workstream_rows(workstream: str, decisions: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Every row of ``workstream`` named in ``decisions`` in append order (never windowed), read `guarded_ro`, so no
+    sidecar is left behind; a missing or unreadable store raises ``sqlite3.Error`` or ``OSError``."""
+    with guarded_ro(resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable)) as conn:
+        assert conn is not None  # `query_trail_ro` raises instead
+        return workstream_rows_on_conn(conn, workstream, decisions)
+
+
+def workstream_rows_on_conn(conn: sqlite3.Connection, workstream: str, decisions: tuple[str, ...]
+                            ) -> list[dict[str, Any]]:
+    """`read_workstream_rows` on the caller's ``conn``, e.g. inside its append transaction."""
+    sql = (f"SELECT * FROM decisions WHERE {workstream_column(conn, 'decisions')} = ? "
+           f"AND decision IN ({', '.join('?' for _ in decisions)}) ORDER BY rowid")
+    return [row_to_dict(row) for row in conn.execute(sql, (workstream, *decisions)).fetchall()]
 
 
 def _superseded_by_map(conn: sqlite3.Connection, ids: Iterable[str]) -> dict[str, list[str]]:
@@ -857,6 +857,7 @@ def _append_scalar_filters(
     *,
     workstream: Optional[str],
     repo: Optional[str],
+    repo_slug: Optional[str],
     phase: Optional[str],
     card_id: Optional[str],
     since: Optional[str],
@@ -867,10 +868,8 @@ def _append_scalar_filters(
         where.append(f"{a}{workstream_col} = ?")
         params.append(str(workstream).strip())
     if repo:
-        raw = str(repo).strip()
-        slug = resolve_repo_slug(raw)
         where.append(f"{a}repo_slug IN (?, ?)")
-        params.extend([slug, raw])
+        params.extend([repo_slug, str(repo).strip()])
     if phase:
         # Canonical and legacy spellings (`build` / `implement`, ...) are one read filter.
         values = trail_phase_filter_values(str(phase))
@@ -913,6 +912,7 @@ def filter_sql(
     *,
     workstream: Optional[str],
     repo: Optional[str],
+    repo_slug: Optional[str],
     phase: Optional[str],
     card_id: Optional[str],
     since: Optional[str],
@@ -924,15 +924,18 @@ def filter_sql(
     attention_ids: Optional[tuple[list[str], list[str]]] = None,
     workstream_col: str = "workstream",
 ) -> tuple[str, list[Any]]:
-    """``(WHERE clause, params)`` over `decisions`; ``workstream_col`` is the store's `workstream_column`."""
+    """``(WHERE clause, params)`` over `decisions`; ``workstream_col`` is the store's `workstream_column`.
+
+    ``repo_slug`` is ``repo`` resolved by the caller (`config.resolve_repo_slug`): the store never reads the registry.
+    """
     a = f"{alias}." if alias else ""
     # Correlated subqueries need the outer table spelled out: a bare `id` would bind to the inner alias.
     outer = alias or "decisions"
     where: list[str] = []
     params: list[Any] = []
     _append_scalar_filters(
-        where, params, a, workstream=workstream, repo=repo, phase=phase, card_id=card_id, since=since, actor=actor,
-        workstream_col=workstream_col,
+        where, params, a, workstream=workstream, repo=repo, repo_slug=repo_slug, phase=phase, card_id=card_id,
+        since=since, actor=actor, workstream_col=workstream_col,
     )
     if isinstance(q, str) and contains_holdout_reference(q.strip()):
         # Barrier oracle guard: a search naming holdout must not reveal which rows were redacted.

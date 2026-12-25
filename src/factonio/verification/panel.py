@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Collection, Mapping, Optional
 
 # `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
 # reaches the thin `store_kanban` / `trail` query shells.
@@ -37,28 +37,35 @@ from .deferred_criteria import (
     deferral_ci_status as deferral_ci_status, deferred_kinds as deferred_kinds, superseded_card_ids,
 )
 from .panel_parts.stamps import (
-    ARENA_ROLES as _ARENA_ROLES, ARENA_TAG_RE as _ARENA_TAG_RE, BEHAVIOR_TASK_KEYS as _BEHAVIOR_TASK_KEYS,
+    ARENA_ROLES as _ARENA_ROLES, ARENA_TAG_RE as _ARENA_TAG_RE,
     card_header_block as _card_header_block, classify_phase, CODE_TASK_KEYS as _CODE_TASK_KEYS,
     evidence_id as _evidence_id, has_pr_metadata as _has_pr_metadata, KANBAN_UNAVAILABLE as _KANBAN_UNAVAILABLE,
-    mechanical_checks_row_matches as _mechanical_checks_row_matches, MODE_HEADING_HINT as _MODE_HEADING_HINT,
+    mechanical_checks_row_matches as _mechanical_checks_row_matches, known_vendor as _known_vendor,
+    MODE_HEADING_HINT as _MODE_HEADING_HINT,
     MODE_HEADINGS as _MODE_HEADINGS,
     MODE_LINE_RE as _MODE_LINE_RE, PANEL_MODEL_RE as _PANEL_MODEL_RE, parse_json_list as parse_json_list,
-    parse_panel_tag, phase_passed as _phase_passed, REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE,
+    panel_roster as panel_roster, panel_shortfall as _panel_shortfall, PanelRoster as PanelRoster,
+    recorded_lane_ids as recorded_lane_ids,
+    parse_panel_tag, parse_specialist_stamp as _parse_specialist_stamp, phase_passed as _phase_passed,
+    REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE, selected_finding_ids as _selected_finding_ids,
     status_result as _status_result, UNIT_BARE_RE as _UNIT_BARE_RE, UNIT_STAMP_RE as _UNIT_STAMP_RE,
 )
 from .panel_parts.consensus import (
-    collect_lane_evidence as _collect_lane_evidence, group_panels as _group_panels, known_vendor as _known_vendor,
+    collect_lane_evidence as _collect_lane_evidence, group_panels as _group_panels,
     lane_label as _lane_label, lane_matches_filters as _lane_matches_filters, panel_consensus as _panel_consensus,
     panel_disagreement as _panel_disagreement, require_expected_lanes as _require_expected_lanes,
+    require_whole_roster as _require_whole_roster,
     text_or_none as text_or_none,
 )
 from .panel_parts.refs import (
     card_pr_key as _card_pr_key, card_status as _card_status, check_unit_retry_budget as check_unit_retry_budget,
-    closure as _closure, counted_cards as _counted_cards, extract_pr_ref,
+    agreed_change as _agreed_change, closure as _closure, counted_cards as _counted_cards,
+    extract_pr_ref as extract_pr_ref, identity_claims as _identity_claims, of_repository as _of_repository,
+    recorded_change as recorded_change,
     merged_keys as _merged_keys, parse_json_dict, parse_json_object_or_none as parse_json_object_or_none,
-    positive_int as _positive_int, pr_ref_from_text, retry_entry as _retry_entry, run_spends_retry as run_spends_retry,
+    positive_int as _positive_int, pr_ref_from_text as pr_ref_from_text, retry_entry as _retry_entry,
+    run_spends_retry as run_spends_retry,
     task_budgeted_runs as task_budgeted_runs,
-    task_run_count as _run_count,
 )
 
 
@@ -94,6 +101,19 @@ def explicit_verify_verdict(runs: list[dict[str, Any]]) -> Optional[str]:
     if outcome in INCONCLUSIVE_VERDICTS:
         return "inconclusive"
     return None
+
+
+def newest_verdict_run(runs: Any) -> tuple[Optional[str], Optional[dict[str, Any]], list[dict[str, Any]]]:
+    """``(verdict, run, runs)`` of the newest run with an explicit ``metadata.verdict``, else of the newest whose
+    outcome alone carries one: the one precedence rule, for the findings ledger and the Retry counter."""
+    listed = [dict(r) for r in (runs if isinstance(runs, (list, tuple)) else []) if isinstance(r, Mapping)]
+    for strip_outcome in (True, False):
+        for index in reversed(range(len(listed))):
+            run = listed[index]
+            verdict = explicit_verify_verdict([{**run, "outcome": None} if strip_outcome else run])
+            if verdict:
+                return verdict, run, listed
+    return None, None, listed
 
 
 def card_verdict(phase: str, status: str, runs: list[dict[str, Any]]) -> Optional[str]:
@@ -225,14 +245,20 @@ def _normalize_panel_lane(raw: Any) -> dict[str, Any]:
     return lane
 
 
+def _lane_role(lane: Mapping[str, Any]) -> Optional[str]:
+    phase = lane.get("phase")
+    return canonical_glossary_phase(phase) if isinstance(phase, str) else None
+
+
 def aggregate_panel_verdicts(lanes: list[dict[str, Any]]) -> dict[str, Any]:
     """Fail-closed consensus over high-rigor verification panel lanes.
 
-    Each lane is a dict with ``status``, ``verdict`` and ``vendor`` (plus optional ``task_id``,
-    ``phase``, ``model``, ``findings``, ``disclosed_limits``). Rules, in order: any reject-family
+    Each lane is a dict with ``status``, ``verdict``, ``vendor`` and ``phase`` (plus optional
+    ``task_id``, ``model``, ``findings``, ``disclosed_limits``). Rules, in order: any reject-family
     verdict -> ``reject``; any inconclusive -> ``inconclusive``; any lane not done or without a
-    verdict -> ``pending``; >= 2 lanes over >= 2 distinct known vendors -> ``pass``; otherwise
-    ``inconclusive`` (degenerate single-vendor panel). Only ``pass`` sets ``merge_allowed``.
+    verdict -> ``pending``; Code Checks over >= 2 distinct known vendors plus a Behavior Check (of any
+    vendor) -> ``pass``; otherwise ``inconclusive`` (degenerate, `panel_shortfall`). Only ``pass`` sets
+    ``merge_allowed``. ``vendors`` reports every lane's known vendor, not only the Code Checks'.
     """
     norm_lanes: list[dict[str, Any]] = []
     buckets: dict[str, list[str]] = {"pass": [], "reject": [], "inconclusive": [], "pending": []}
@@ -250,7 +276,8 @@ def aggregate_panel_verdicts(lanes: list[dict[str, Any]]) -> dict[str, Any]:
         buckets[bucket if decided else "pending"].append(lane["label"])
         _collect_lane_evidence(lane, findings, limits)
 
-    consensus, reason = _panel_consensus(norm_lanes, buckets, vendors)
+    consensus, reason = _panel_consensus(
+        norm_lanes, buckets, vendors, _panel_shortfall((_lane_role(lane), lane.get("vendor")) for lane in norm_lanes))
     has_disagreement, disagreement_summary = _panel_disagreement(norm_lanes, buckets)
 
     return {
@@ -336,26 +363,31 @@ def card_targets(task: dict[str, Any], runs: list[dict[str, Any]], *, header: Op
                  ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """``(pr, local_target)``; at most one is set.
 
-    A stamped local card has no PR, even if its branch name looks like ``a/b#1``. Verification cards
-    only ever take their target from the orchestrator stamp: worker-reported ``branch`` / ``head_sha``
-    metadata on a PR-target lane must never turn it into a local-branch lane. Otherwise the newest run
-    carrying a structured target (PR or local handoff) wins; free-text ``owner/repo#N`` mentions in the
-    title/body/result (e.g. ``- GitHub Issue:`` or ``- Stack parent PR:`` lines) are only a fallback. A caller that
-    already cut the body's `card_header_block` passes it as ``header``.
+    Only trusted records count: a mention in the title, the body or the result is never a target, and records that
+    are incomplete, contradict each other or name another repository than the ``- Repository:`` stamp give none.
+
+    A stamped local card has no PR, even if its branch name looks like ``a/b#1``. A review card takes its target from
+    its generated stamp (`identity_claims`) before any worker-reported metadata, and a Verification card's ``branch`` /
+    ``head_sha`` metadata never turns it into a local-branch lane. Otherwise the newest run carrying a structured
+    target (PR or local handoff) wins, then the Card's own identity fields. A caller that already cut the body's
+    `card_header_block` passes it as ``header``.
     """
-    stamped = local_target_from_body(task.get("body") if header is None else header)
+    text = _card_header_block(task.get("body") if header is None else header)
+    stamped = local_target_from_body(text)
     if stamped is not None:
         return None, stamped
-    if classify_phase(task) in VERIFY_PHASES:
-        return extract_pr_ref(task, runs), None
+    phase, repos = classify_phase_from_card(task), _REPO_LINE_RE.findall(text)
+    claims = _identity_claims(task, phase, text)
+    if phase in VERIFY_PHASES or (phase == SPECIALIST_PHASE and claims):
+        return _of_repository(_agreed_change(claims) if claims else recorded_change(runs), repos), None
     for run in reversed(runs):
         meta = parse_json_dict(run.get("metadata"))
         if _has_pr_metadata(meta):
-            return extract_pr_ref(task, runs), None
+            return _of_repository(recorded_change(runs), repos), None
         local = local_target_from_metadata(meta)
         if local is not None:
             return None, local
-    return pr_ref_from_text(task), None
+    return _of_repository(_agreed_change(claims), repos), None
 
 
 def panel_lane(task: dict[str, Any], runs: list[dict[str, Any]], tag: dict[str, str]) -> dict[str, Any]:
@@ -383,15 +415,20 @@ def panel_lane(task: dict[str, Any], runs: list[dict[str, Any]], tag: dict[str, 
 
 
 def summarize_panel(
-    panel_id: str, lanes: list[dict[str, Any]], *, expected_lane_ids: Optional[list[str]] = None
+    panel_id: str, lanes: list[dict[str, Any]], *, expected_lane_ids: Optional[list[str]] = None,
+    roster: Optional[PanelRoster] = None,
 ) -> dict[str, Any]:
     """`aggregate_panel_verdicts` plus panel identity (workstream, PR) derived from its lanes.
 
     ``expected_lane_ids`` (every task id spawned for the panel, when known) makes the summary fail
-    closed if any spawned lane is absent, so a panel can never shrink into a passing subset.
+    closed if any spawned lane is absent, so a panel can never shrink into a passing subset. The recorded
+    ``roster`` supplies those ids by default and fails it closed too when it is not whole (`PanelRoster.problem`).
     """
     agg = aggregate_panel_verdicts(lanes)
-    missing = _require_expected_lanes(agg, lanes, expected_lane_ids) if expected_lane_ids else []
+    expected = expected_lane_ids or (list(roster.lane_ids) if roster is not None else None)
+    missing = _require_expected_lanes(agg, lanes, expected) if expected else []
+    if roster is not None and roster.problem is not None:
+        _require_whole_roster(agg, roster.problem)
     first = lanes[0] if lanes else {}
     return {
         "panel_id": panel_id,
@@ -402,7 +439,7 @@ def summarize_panel(
         "created_at": min((lane.get("created_at") or 0 for lane in lanes), default=None),
         "seq": max((lane.get("seq") or 0 for lane in lanes), default=0),
         **agg,
-        "expected_lane_count": len(set(expected_lane_ids)) if expected_lane_ids else None,
+        "expected_lane_count": len(set(expected)) if expected else None,
         "missing_lane_ids": missing,
     }
 
@@ -480,10 +517,10 @@ def _apply_panel_status(
 
     pid = max(panels, key=_recency)
     panel_lanes = [panel_lane(t, r, parse_panel_tag(t.get("body")) or {}) for t, r in panels[pid]]
-    expected = expected_panel_lane_ids(pid, panel_lanes, db_path=trail_db)
-    summary = summarize_panel(pid, panel_lanes, expected_lane_ids=expected)
+    roster = recorded_panel_roster(pid, panel_lanes, db_path=trail_db)
+    summary = summarize_panel(pid, panel_lanes, roster=roster)
     out.update(mode="panel", panel_id=pid, consensus=str(summary["consensus"]))
-    if expected is None:
+    if roster is None or not roster.lane_ids:
         out["reason"] = f"Panel {pid} has no recorded lane roster (spawn_verify); it cannot be confirmed complete."
     elif summary["consensus"] != "pass" or summary.get("merge_allowed") is not True or summary["missing_lane_ids"]:
         out["reason"] = f"Panel {pid} consensus is {summary['consensus']}: {summary.get('reason') or 'not passing'}"
@@ -589,11 +626,12 @@ def local_branch_verification_status(
     head_sha: str,
     workstream: Optional[str] = None,
     trail_db: Optional[Path] = None,
+    exclude: Collection[str] = (),
 ) -> dict[str, Any]:
     """Has the exact unpublished ``(repo, branch, head_sha)`` passed local verification? Read-only.
 
     Only Verification cards carrying the orchestrator-written ``Local branch target:`` stamp for that
-    branch and full SHA (and ``- Repository:`` line for ``repo``) count. When a high-rigor panel exists
+    branch and full SHA (and ``- Repository:`` line for ``repo``) count, less the ``exclude`` ids (another Unit's). When a high-rigor panel exists
     its newest round decides: ``summarize_panel`` with the lane roster from ``spawn_verify`` must reach
     ``consensus: pass`` with ``merge_allowed`` and no missing lane (an unknown roster fails closed).
     Otherwise the standard pair needs a ``done`` ``verify-code`` and a ``done`` ``verify-behavior``
@@ -616,6 +654,7 @@ def local_branch_verification_status(
     if state != "ok":
         return _status_result(reason=_KANBAN_UNAVAILABLE[state])
 
+    tasks = [t for t in tasks if str(t["id"]) not in exclude]
     matched = _match_local_verify_cards(tasks, runs_by_task, branch=branch, sha=sha, repo_key=repo_key)
     if not matched:
         return _status_result(reason=f"No local verification cards found for {branch} at {sha}.")
@@ -646,10 +685,10 @@ def local_branch_verification_status(
                            mechanical_checks=mechanical_checks)
     return out
 
-def expected_panel_lane_ids(
+def recorded_panel_roster(
     panel_id: str, lanes: list[dict[str, Any]], *, db_path: Optional[Path] = None
-) -> Optional[list[str]]:
-    """Every task id ``spawn_verification_pair`` recorded in `trail.db` for ``panel_id``; ``None`` if unknown."""
+) -> Optional[PanelRoster]:
+    """The `panel_roster` of the newest ``spawn_verify`` row of ``panel_id`` in `trail.db`; ``None`` without one."""
     workstream = next((lane.get("workstream") for lane in lanes if lane.get("workstream")), None)
     rows = _spawn_verify_rows(workstream, db_path)
     if rows is None:
@@ -658,18 +697,48 @@ def expected_panel_lane_ids(
         ev = row.get("evidence") or {}
         if row.get("decision") != "spawn_verify" or ev.get("panel_id") != panel_id:
             continue
-        ids = [
-            str(lane[key])
-            for lane in ev.get("panel_lanes") or []
-            if isinstance(lane, dict)
-            for key in (*_CODE_TASK_KEYS, *_BEHAVIOR_TASK_KEYS)
-            if lane.get(key)
-        ]
-        return list(dict.fromkeys(ids)) or None
+        return panel_roster(ev)
     return None
 
 
+def expected_panel_lane_ids(
+    panel_id: str, lanes: list[dict[str, Any]], *, db_path: Optional[Path] = None
+) -> Optional[list[str]]:
+    """Every task id ``spawn_verification_pair`` recorded in `trail.db` for ``panel_id``; ``None`` if unknown. It lists
+    what the row still names; only `recorded_panel_roster` says whether that is the whole panel."""
+    roster = recorded_panel_roster(panel_id, lanes, db_path=db_path)
+    return list(roster.lane_ids) or None if roster is not None else None
+
+
 # --- Unit, Retry and Workstream closure (pure projections; no new tables) --------------------------
+
+
+def _ended_after(run: Mapping[str, Any], cutoff: Any) -> bool:
+    ended = run.get("ended_at")
+    return isinstance(ended, (int, float)) and isinstance(cutoff, (int, float)) and ended > cutoff
+
+
+def _round_passed(checks: list[Mapping[str, Any]], runs: Mapping[Any, Any], cutoff: Any) -> bool:
+    """Did the Verify Cards that followed a Build Card pass it, so the next Build Card (created at ``cutoff``) is free?
+
+    Any recorded rejection (a required specialist's too) says no, whatever passed later. Otherwise the newest
+    uncancelled Card of every lane (phase, plus vendor in a panel) must have recorded an explicit pass, and there must
+    be one. Runs decide, never whether the Card is open: reopening it changes no charge. A run that ended after
+    ``cutoff`` never counts as a pass: it cannot refund the charge.
+    """
+    lanes: dict[tuple[str, Optional[str]], bool] = {}
+    for card in checks:
+        phase = classify_phase_from_card(card)
+        if phase == SPECIALIST_PHASE and (_parse_specialist_stamp(card.get("body")) or {}).get("role") != "required":
+            continue
+        _, _, listed = newest_verdict_run(runs.get(card["id"]))
+        if any(verdict_bucket(explicit_verify_verdict([run])) == "reject" for run in listed):
+            return False
+        if phase in VERIFY_PHASES and _card_status(card) != "cancelled":
+            panel = parse_panel_tag(card.get("body"))
+            verdict, _, _ = newest_verdict_run([run for run in listed if not _ended_after(run, cutoff)])
+            lanes[phase, panel["vendor"] if panel else None] = verdict_bucket(verdict) == "pass"
+    return bool(lanes) and all(lanes.values())
 
 
 def summarize_unit_retries(
@@ -679,32 +748,46 @@ def summarize_unit_retries(
     max_retries: Optional[int] = None,
     implicit_unit: bool = False,
 ) -> dict[str, Any]:
-    """Unified `Retry` accounting: ``task_runs`` attempts plus repeat Build cards on one ``(workstream, unit)``.
+    """`Retry` accounting per ``(workstream, unit)``: Build Cards are counted, never their runs.
 
-    Build cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one
-    Unit per ``(workstream, unit)``; ``executions`` sums each card's `task_budgeted_runs` (proven provider and operator
-    interruptions spend nothing; ``run_count`` stays raw) and ``retries = max(0, executions - 1)``, budgeted against a
-    positive-int ``max_retries`` (else ``None``). ``by_unit`` is keyed by slug when every Unit shares one
-    workstream, else by ``(workstream, unit)``. ``by_card`` holds every counted card's own ``max(0, runs - 1)``.
+    Build cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one Unit per
+    ``(workstream, unit)``. The first is free; each later one is charged once unless the Unit's Verify Cards between
+    the Build Card before it and itself passed (`_round_passed`), so a caller supplying Build Cards alone shows no
+    pass. A Retry requested for named findings (`selected_finding_ids`) is charged once whatever that round's Verdict.
+    A later pass never refunds a charge. ``executions = retries + 1``, budgeted against a positive-int
+    ``max_retries`` (else ``None``); ``run_count`` stays raw. ``by_unit`` is keyed by slug when every Unit shares one
+    workstream, else by ``(workstream, unit)``. ``by_card`` holds every counted card's own charge: 1 for a charged Build Card, else 0.
     Cancelled cards that never ran are excluded; ``tasks`` are expected in chronological order. ``implicit_unit``
-    also groups unstamped Build cards into their workstream's implicit Unit (``unit: None``); stamped Units are
+    also groups unstamped cards into their workstream's implicit Unit (``unit: None``); stamped Units are
     unchanged either way.
     """
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
     limit = _positive_int(max_retries)
-    groups: dict[tuple[str, Optional[str]], list[Any]] = {}
+    groups: dict[tuple[str, Optional[str]], list[list[Mapping[str, Any]]]] = {}  # per round: [Build, *Verify Cards]
     by_card: dict[str, int] = {}
     for task in _counted_cards(tasks, runs):
-        by_card[str(task["id"])] = max(0, _run_count(runs, task["id"]) - 1)
-        if classify_phase_from_card(task) != "build":
+        by_card[str(task["id"])] = 0
+        phase = classify_phase_from_card(task)
+        if phase not in ("build", SPECIALIST_PHASE, *VERIFY_PHASES):
             continue
         unit = _card_unit(task)
-        if unit is not None or implicit_unit is True:
-            groups.setdefault((str(task.get("workstream") or ""), unit), []).append(task["id"])
+        if unit is None and implicit_unit is not True:
+            continue
+        key = (str(task.get("workstream") or ""), unit)
+        if phase == "build":
+            groups.setdefault(key, []).append([task])
+        elif key in groups:
+            groups[key][-1].append(task)
+    for rounds in groups.values():
+        for (_, *checks), (build, *_) in zip(rounds, rounds[1:], strict=False):
+            by_card[str(build["id"])] = int(
+                bool(_selected_finding_ids(build.get("body"))) or not _round_passed(checks, runs, build.get("created_at")))
     single_workstream = len({workstream for workstream, _ in groups}) <= 1
     by_unit: dict[Any, dict[str, Any]] = {
-        (unit if single_workstream else (workstream, unit)): _retry_entry(workstream, unit, ids, runs, limit)
-        for (workstream, unit), ids in groups.items()
+        (unit if single_workstream else (workstream, unit)): _retry_entry(
+            workstream, unit, [rnd[0]["id"] for rnd in rounds], runs, limit,
+            sum(by_card[str(rnd[0]["id"])] for rnd in rounds))
+        for (workstream, unit), rounds in groups.items()
     }
     entries = list(by_unit.values())
     return {

@@ -95,7 +95,7 @@ def names_change(record: IdentityRecord, repo: str, number: int, card_repo: Any 
     trusted stamp) in any letter case and one of its numbers, or by any URL that reads as that Change anywhere."""
     claimed = record.repo if _recorded(record.repo) else card_repo
     if isinstance(claimed, str) and claimed.lower() == repo.lower() \
-            and any(_number(n) and n == number for n in record.numbers):
+            and any(is_change_number(n) and n == number for n in record.numbers):
         return True
     return any(_url_names(u, repo, number) for u in record.urls)
 
@@ -111,18 +111,18 @@ def identity_refusal(canonical_url: Optional[str], repo: str, number: int,
             return "a record cannot be read"
         if _recorded(record.repo) and record.repo != repo:
             return "a record names another repository"
-        if any(_recorded(n) and not (_number(n) and n == number) for n in record.numbers):
+        if any(_recorded(n) and not (is_change_number(n) and n == number) for n in record.numbers):
             return "a record names another Change number"
         if any(_recorded(u) and (canonical_url is None or u != canonical_url) for u in record.urls):
             return "a record names another Change URL"
     return None
 
 
-def _branch(value: Any) -> bool:
+def is_branch(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
-def _number(value: Any) -> bool:
+def is_change_number(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
@@ -133,21 +133,26 @@ def merge_is_head(merge_sha: Any, head_sha: Any) -> Optional[bool]:
     return None if merge is None or head is None else merge == head
 
 
+def head_in_repository(parent: ParentLanding) -> bool:
+    """Whether the forge attests that ``parent``'s head branch lives in its registered repository."""
+    return parent.is_cross_repository is False and isinstance(parent.repo, str) and bool(parent.repo) \
+        and isinstance(parent.head_repository, str) and parent.head_repository.lower() == parent.repo.lower()
+
+
 def parent_refusal(parent: ParentLanding) -> Optional[str]:
     """Why ``parent`` cannot deliver a stacked child (``None``: it can)."""
-    if not _number(parent.change_id):
+    if not is_change_number(parent.change_id):
         return "the parent is not a numbered Change"
     if not is_full_sha(parent.head_sha) or parent.verified_head_sha != parent.head_sha:
         return "the parent's Verify did not pass at its exact landed head"
-    if not _branch(parent.default_branch) or parent.base_branch != parent.default_branch \
+    if not is_branch(parent.default_branch) or parent.base_branch != parent.default_branch \
             or parent.merged_base_branch != parent.default_branch:
         return "the parent did not land on the default branch"
     if not is_full_sha(parent.merge_commit_sha):
         return "the forge attests no parent merge or squash commit"
-    if not _branch(parent.head_branch) or parent.head_branch == parent.default_branch:
+    if not is_branch(parent.head_branch) or parent.head_branch == parent.default_branch:
         return "the parent's head branch is unknown"
-    if parent.is_cross_repository is not False or not isinstance(parent.repo, str) or not parent.repo \
-            or not isinstance(parent.head_repository, str) or parent.head_repository.lower() != parent.repo.lower():
+    if not head_in_repository(parent):
         return "the parent's head branch is not in the registered repository"
     if forge_instant(parent.merged_at) is None:
         return "the parent's merge time is unknown"
@@ -156,7 +161,7 @@ def parent_refusal(parent: ParentLanding) -> Optional[str]:
 
 def child_refusal(parent: ParentLanding, child: ChangeMerge) -> Optional[str]:
     """Why ``child``'s forge merge record (`ports.ChangeMerge`) cannot be credited to ``parent``'s landing, before any ancestry check."""
-    if not _number(child.change_id) or child.change_id == parent.change_id:
+    if not is_change_number(child.change_id) or child.change_id == parent.change_id:
         return "the child is not a distinct numbered Change"
     if child.state != "merged":
         return "the child is not merged"

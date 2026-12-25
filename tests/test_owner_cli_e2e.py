@@ -1,5 +1,5 @@
 """Real `hermes factonio` CLI subprocesses on the owner-only surfaces (`harness approve`, `cache prune`,
-`specialists set|remove`, `pause`, `resume`).
+`specialists set|remove`, `pause`, `resume`) and the owner-only fork settings of `add|update`.
 
 The worker-context refusal controls always run, Kanban workers included (the worker-ancestor ones need Linux
 `/proc`). The owner-context flows (register ->
@@ -9,18 +9,24 @@ refuses them by design; ``FACTONIO_REQUIRE_OWNER_CLI_TESTS=1`` (set in CI) turns
 
 from __future__ import annotations
 
+import argparse
 import contextlib
+import io
 import json
 import os
+import pty
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from typing import Any, Iterator
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _commit_all, _git, _make_repo
@@ -30,7 +36,10 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.config.config import in_worker_context  # noqa: E402
 from factonio.harness import bootstrap_verify_harness  # noqa: E402
+from factonio.config import config as config_module  # noqa: E402
+from tests import test_merge_only_build as merge_only  # noqa: E402
 
+_REAL_ANCESTORS = config_module._ancestor_environs  # `isolated_hermes_home` replaces it for the suite
 CLI = (sys.executable, "-m", "hermes_cli.main", "factonio")
 CLI_TIMEOUT = 300
 # The setup step: fills the `node_modules` dep_cache tree from deps.lock and writes into the shared tool cache.
@@ -144,6 +153,14 @@ def _remove_home(home: Path) -> None:
     shutil.rmtree(home)
 
 
+def _offline_path(root: Path) -> str:
+    """A ``PATH`` whose ``gh`` always fails, so registration reads nothing from GitHub."""
+    (root / "bin").mkdir()
+    (root / "bin" / "gh").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    (root / "bin" / "gh").chmod(0o755)
+    return f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}"
+
+
 @contextlib.contextmanager
 def _hermes() -> Iterator[_Hermes]:
     """The subprocesses' HERMES_HOME lives outside `isolated_hermes_home` (which holds the fixture repo) so its
@@ -251,6 +268,21 @@ class TestWorkerContextRefusal(unittest.TestCase):
             self.assertEqual(_tree(h.data), before)
             self.assertFalse((h.data / "trail.db").exists())
 
+    def test_a_worker_marker_or_ancestor_refuses_fork_settings_with_zero_mutations(self) -> None:
+        with _hermes() as h:
+            before = (_tree(h.data), _tree(h.repo))
+            runners: list[tuple[str, Any]] = [("env marker", lambda *argv: h.run(*argv, HERMES_KANBAN_TASK="t_probe"))]
+            if os.path.isdir("/proc"):
+                runners.append(("ancestor marker", h.via_worker_ancestor))
+            for name, run in runners:
+                for argv in (("update", h.slug, "--integration-merge-policy", "auto", "--max-retries", "9"),
+                             ("update", h.slug, "--clear-integration"),
+                             ("add", "acme/app", "--no-clone", "--integration-publish-policy", "auto")):
+                    code, res = run(*argv)
+                    self.assertEqual((code, res["ok"]), (1, False), (name, argv, res))
+                    self.assertIn("Owner-only field(s) integration_", res["error"], (name, argv))
+            self.assertEqual((_tree(h.data), _tree(h.repo)), before)
+
     def test_ci_never_skips_the_owner_context_flows(self) -> None:
         ci = (PLUGIN_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn('FACTONIO_REQUIRE_OWNER_CLI_TESTS: "1"', ci)
@@ -297,6 +329,25 @@ class TestOwnerContextCli(unittest.TestCase):
                              [(res["decision_id"], "cli", "No more units planned")])
             code, missing = h.run("done", "acme-svc-none")
             self.assertEqual((code, missing["ok"], missing["not_found"]), (1, False, True), missing)
+
+    def test_fork_settings_add_update_and_clear(self) -> None:
+        from factonio import trail
+
+        with _hermes() as h, isolated_hermes_home() as fixtures:
+            checkout = _make_repo(fixtures, "app")
+            _git(checkout, "remote", "add", "origin", "https://github.com/acme/app.git")
+            _git(checkout, "remote", "add", "fork", "git@github.com:me/app.git")
+            code, res = h.run("add", "acme/app", "--path", str(checkout), "--no-clone", "--integration-remote", "fork",
+                              "--integration-repo", "me/app", PATH=_offline_path(fixtures))
+            self.assertEqual((code, res["repo"]["integration_repo"]), (0, "me/app"), res)
+            code, res = h.run("update", "acme/app", "--integration-publish-policy", "auto")
+            self.assertEqual((code, res["repo"]["integration_publish_policy"]), (0, "auto"), res)
+            code, res = h.run("update", "acme/app", "--integration-repo", "acme/app")
+            self.assertEqual((code, res["ok"]), (1, False), res)
+            code, res = h.run("update", "acme/app", "--clear-integration")
+            self.assertEqual((code, "integration_repo" in res["repo"]), (0, False), res)
+            rows = trail.query_decisions(repo="acme-app", db_path=h.data / "trail.db")
+            self.assertEqual([(r["decision"], r["actor"]) for r in rows], [("update_repo", "cli")] * 3)
 
     def test_specialist_policy_set_list_and_remove(self) -> None:
         with _hermes() as h:
@@ -421,6 +472,112 @@ class TestOwnerContextCli(unittest.TestCase):
                              (0, True, resumed["decision_id"]))
             code, status = h.run("status", "--workstream", "acme-ws")
             self.assertEqual((code, status["paused"]), (0, False), status)
+
+
+class TestMergeOnlyLimitOwnerCli(unittest.TestCase):
+    """Outside a Kanban worker only: the owner answers a merge-only cap question through the registered CLI on a real
+    terminal, and the ordinary tool then uses that answer. The forge is simulated and the Repository disposable."""
+
+    setUp = TestOwnerContextCli.setUp
+
+    def _answer(self, fx: Any, *argv: str, typed: str = "") -> tuple[int, dict[str, Any], str]:
+        """``(exit code, JSON result, what the terminal showed)`` of ``merge-only-limit``. ``typed`` replaces the shown
+        code; ``"^D"`` closes the terminal's input. The caller check reads this process's real ancestors; only the CI
+        runner's own markers are hidden from it."""
+        controller, terminal = pty.openpty()
+        shown: list[str] = []
+
+        def owner() -> None:
+            with contextlib.suppress(OSError):
+                while chunk := os.read(controller, 65536).decode("utf-8", "replace"):
+                    shown.append(chunk)
+                    asked = re.findall(r"Type ([0-9a-f]{8}) to confirm[^:]*: $", "".join(shown))
+                    if asked:
+                        os.write(controller, b"\x04" if typed == "^D" else f"{typed or asked[-1]}\n".encode())
+                        return
+
+        def owned(env: Any) -> dict[str, str]:
+            return {k: v for k, v in env.items() if k not in ("CI", "GITHUB_ACTIONS")}
+
+        ancestors = [owned(env) for env in _REAL_ANCESTORS()]
+        thread = threading.Thread(target=owner, daemon=True)
+        out, code = io.StringIO(), 0
+        with open(terminal, encoding="utf-8") as tin, \
+                open(os.dup(terminal), "w", encoding="utf-8") as tout, \
+                mock.patch.object(config_module, "_ancestor_environs", return_value=ancestors), \
+                mock.patch.dict(os.environ, owned(os.environ), clear=True), \
+                mock.patch("factonio.repos._run_gh", fx.forge), mock.patch.object(sys, "stdin", tin), \
+                mock.patch.object(sys, "stderr", tout), contextlib.redirect_stdout(out):
+            thread.start()
+            code = _in_process_cli(*argv, "--json")
+        os.close(controller)
+        return code, json.loads(out.getvalue()), "".join(shown)
+
+    def _asked(self, fx: Any) -> tuple[str, str]:
+        source = merge_only.at_cap(fx)
+        return source, merge_only.ask(fx, "mo-3", card_id=source)["request_id"]
+
+    def test_merge_only_grant_is_confirmed_on_a_terminal_and_used_once_by_the_ordinary_tool(self) -> None:
+        with merge_only.fixture(merge_only.CONFLICT) as fx:
+            source, request_id = self._asked(fx)
+            refs, cards, retries = fx.refs(), merge_only.cards(), merge_only.retries()
+            code, res, shown = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")
+            self.assertEqual((code, res["ok"], res["choice"], res["admitted_card_id"]), (0, True, "grant", None), res)
+            for exact in (request_id, fx.ref("feat/unit"), fx.ref("main"), *res["earlier_card_ids"]):
+                self.assertIn(exact, shown)
+            self.assertEqual((fx.refs(), merge_only.cards(), merge_only.retries()), (refs, cards, retries))
+            code, again, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")
+            self.assertEqual((code, again["decision_id"]), (0, res["decision_id"]))
+            code, other, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "decline")
+            self.assertEqual((code, other["ok"]), (1, False))
+            built = merge_only.ask(fx, "mo-3", card_id=source)
+            self.assertEqual((built["ok"], built["count_used"]), (True, 3), built)
+            self.assertFalse(merge_only.ask(fx, "mo-4", card_id=source)["ok"])
+            self.assertEqual([r["result"] for r in merge_only._trail_rows("merge_only_choice")], ["grant"])
+            for name in ("land_change", "publish_change", "retry_limit_decision", "rebase_change"):
+                self.assertEqual(merge_only._trail_rows(name), [], name)
+
+    def test_merge_only_decline_keeps_the_cap_closed(self) -> None:
+        with merge_only.fixture(merge_only.CONFLICT) as fx:
+            source, request_id = self._asked(fx)
+            code, res, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "decline")
+            self.assertEqual((code, res["choice"]), (0, "decline"), res)
+            self.assertFalse(merge_only.ask(fx, "mo-3", card_id=source)["ok"])
+
+    def test_merge_only_wrong_code_cancellation_and_drift_record_nothing(self) -> None:
+        with merge_only.fixture(merge_only.CONFLICT) as fx:
+            _, request_id = self._asked(fx)
+            for typed, why in (("00000000", "does not match"), ("yes", "does not match"), ("^D", "Cancelled")):
+                code, res, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant", typed=typed)
+                self.assertEqual((code, res["ok"]), (1, False), (typed, res))
+                self.assertIn(why, res["error"])
+            fx.move_base({"drift.txt": "d\n"})
+            code, res, _ = self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")
+            self.assertEqual((code, res["ok"]), (1, False), res)
+            self.assertIn("not the live head of main", res["error"])
+            self.assertEqual(merge_only._trail_rows("merge_only_choice"), [])
+
+    def test_merge_only_grant_does_not_survive_a_moved_base(self) -> None:
+        with merge_only.fixture(merge_only.CONFLICT) as fx:
+            source, request_id = self._asked(fx)
+            self.assertEqual(self._answer(fx, "merge-only-limit", request_id, "--choice", "grant")[0], 0)
+            fx.move_base({"drift.txt": "d\n"})
+            res = merge_only.ask(fx, "mo-3", card_id=source)
+            self.assertEqual((res["ok"], res["blocked_by"]), (False, "merge_only_limit"))
+            self.assertNotEqual(res["request_id"], request_id)
+
+
+def _in_process_cli(*argv: str) -> int:
+    """The registered `hermes factonio` parser and handler in this process, on whatever streams `sys` has now."""
+    from factonio.entrypoints.commands import handle_cli, setup_parser
+
+    parser = argparse.ArgumentParser(prog="hermes factonio")
+    setup_parser(parser)
+    try:
+        handle_cli(parser.parse_args(list(argv)), PLUGIN_ROOT)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    return 0
 
 
 if __name__ == "__main__":

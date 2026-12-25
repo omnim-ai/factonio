@@ -12,6 +12,7 @@ from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, load_runs_by_tas
 from ..foundation.vocabulary import WORKER_PROFILE
 from ..verification.panel import card_targets, parse_json_dict, parse_json_object_or_none
 from ..verification.pause import build_handoff, build_target, card_phase
+from ..verification.preview_material import handoff_hint
 
 
 def worker_builds(*, scoped: bool = False
@@ -56,8 +57,14 @@ def recorded_target(task: Mapping[str, Any], runs: list[dict[str, Any]], *, free
                     ) -> tuple[Mapping[str, Any], Optional[dict[str, Any]], dict[str, Any]]:
     """``(newest handoff, Change reference, target)`` a Build Card recorded (`build_handoff`, `card_targets`,
     `build_target`); `TypeError` / `ValueError` when its recorded target cannot be parsed. Without ``free_text`` only
-    structured records count: a Change reference in the Card's title, body or result is never read, while its
-    header still stamps a local target."""
+    run records count: a Change the Card's own fields name (`identity_claims`) is never read, while its header still
+    stamps a local target."""
     handoff = build_handoff(run_handoffs(runs))
     pr, local = card_targets(dict(task), runs) if free_text else card_targets({}, runs, header=task.get("body"))
     return handoff, pr, build_target(pr, local, handoff)
+
+
+def recorded_preview_hint(runs: list[dict[str, Any]], *, branch: str, head_sha: str) -> Optional[str]:
+    """The safe routing hint (`handoff_hint`) the governing Build's own ``runs`` recorded for exactly ``branch`` and
+    ``head_sha``. Its newest handoff alone counts, never an earlier one or the Card's text; ``None`` omits it."""
+    return handoff_hint(readable_handoffs(runs), branch=branch, head_sha=head_sha)

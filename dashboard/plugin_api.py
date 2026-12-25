@@ -69,9 +69,11 @@ _report = importlib.import_module(f"{_DASHBOARD}.dashboard.report")
 _control_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.control_actions")
 _change_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.change_actions")
 _v2_writes = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_writes")
+_resources = importlib.import_module(f"{_DASHBOARD}.dashboard.resources")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
 _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
+_rejection_choice = importlib.import_module(f"{_DASHBOARD}.dashboard.rejection_choice")
 _runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
 
 # The Hermes core modules every sidebar read resolves lazily (`resolve_kanban_db_path`, the worker-profile check),
@@ -99,7 +101,7 @@ _PANEL_EVALUATE_FIELDS = _control_actions.PANEL_EVALUATE_FIELDS
 PANEL_ID_RE = _control_actions.PANEL_ID_RE
 _V2_DECISION_FIELDS = _v2_writes.V2_DECISION_FIELDS
 
-router = APIRouter()
+router = APIRouter(route_class=_v2_writes.DocumentedBodyRoute)
 Range = Literal["1d", "3d", "7d", "30d", "90d", "all"]
 
 
@@ -465,10 +467,11 @@ def _v2_query(request: Request, allowed: tuple[str, ...]) -> dict[str, str]:
     return {key: params[key] for key in params.keys() if key in allowed}
 
 
-def _v2_public(model: Any, payload: Any) -> dict[str, Any]:
-    """``payload`` validated through ``model``, barrier-scrubbed, then re-validated (a redaction never breaks shape)."""
-    scrubbed = _validation.scrub_public(model.model_validate(payload).model_dump(mode="json"))
-    return dict(model.model_validate(scrubbed).model_dump(mode="json"))
+def _v2_public(model: Any, payload: Any, *, omit_unset: bool = False) -> dict[str, Any]:
+    """``payload`` validated through ``model``, barrier-scrubbed, then re-validated (a redaction never breaks shape);
+    with ``omit_unset``, optional fields the payload omits stay absent."""
+    scrubbed = _validation.scrub_public(model.model_validate(payload).model_dump(mode="json", exclude_unset=omit_unset))
+    return dict(model.model_validate(scrubbed).model_dump(mode="json", exclude_unset=omit_unset))
 
 
 @router.get("/v2/meta/taxonomy")
@@ -487,23 +490,6 @@ def _events_wait(raw: Optional[str]) -> int:
     return int(raw)
 
 
-# One list member: unquoted text and whole quoted strings, so a comma inside a quoted entity tag never splits it.
-_ETAG_MEMBER_RE = re.compile(r'(?:[^,"]|"[^"]*"?)+')
-
-
-def _if_none_match(request: Request) -> tuple[set[str], bool]:
-    """``(entity tags, wildcard)`` of ``If-None-Match``: tags (weak or strong) unquoted; ``wildcard`` iff a member is
-    the bare ``*`` (RFC 9110 13.1.2), never a quoted ``"*"``."""
-    tags, wildcard = set(), False
-    for raw in request.headers.getlist("if-none-match"):
-        for part in _ETAG_MEMBER_RE.findall(raw):
-            tag = part.strip()
-            wildcard |= tag == "*"
-            tag = tag.removeprefix("W/")
-            tags.add(tag[1:-1] if len(tag) >= 2 and tag[0] == tag[-1] == '"' else tag)
-    return tags, wildcard
-
-
 @router.get("/v2/events")
 def v2_events(request: Request):
     """Change feed ``{cursor, reset, events[]}`` after ``since``; ``wait=0..25`` long-polls (watermark re-read every
@@ -516,7 +502,7 @@ def v2_events(request: Request):
         except ValueError:
             raise _v2_error(422, "invalid_request", "since must be a cursor returned by GET /v2/events.") from None
     deadline = time.monotonic() + _events_wait(query.get("wait"))
-    tags, wildcard = _if_none_match(request)
+    tags, wildcard = _validation.if_none_match(request)
     while True:
         try:
             events, cursor, reset = _projection_events.changes_since(since)
@@ -630,30 +616,38 @@ def _as_v2_error() -> Iterator[None]:
         raise _v2_error(status, _V2_ERROR_CODES[status], str(exc.detail)) from None
 
 
-def _v2_reject_override_target(supersedes_id: str) -> None:
-    """``409 conflict`` when a correction targets an override row; ``404`` when it targets no row; ``503`` when
-    `trail.db` exists but is unreadable."""
-    try:
-        is_override = _projection_ledger.load_override_target(supersedes_id)
-    except _projection_watermark.StoreUnavailableError:
-        raise _v2_error(503, "store_unavailable", "trail.db is unreadable: the decision was not recorded.") from None
-    if is_override is None:
-        raise _v2_error(404, "not_found", "supersedes_id does not reference an existing decision.")
-    if is_override:
-        raise _v2_error(409, "conflict", "A correction may not supersede an override; record a new override instead.")
-
-
 async def _v2_json_body(request: Request) -> Any:
-    """The request body parsed inside the `/v2` error boundary: ``None`` when empty, the raw bytes when it is not
-    declared JSON (then rejected as not an object), else the JSON value; malformed JSON or invalid UTF-8 is a
-    ``422 invalid_request`` envelope (never FastAPI's list-shaped 422 or a 400)."""
-    raw = await request.body()
-    if not raw or not _v2_writes.is_json_media_type(request.headers.get("content-type")):
-        return raw or None
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError):
-        raise _v2_error(422, "invalid_request", "Request body must be valid UTF-8 JSON.") from None
+    return await _v2_writes.json_body(request, _v2_error)
+
+
+async def _v2_unique_json_body(request: Request) -> Any:
+    return await _v2_writes.json_body(request, _v2_error, _validators.no_duplicate_keys)
+
+
+@router.get("/v2/resources", responses={
+    200: {"model": _schemas.ResourcesResponse}, **{code: {"model": _schemas.V2Error} for code in (422, 503)}})
+def v2_resources(request: Request):
+    """Every shared host pool now (`resources.board`): active requests, waiters with their reason, and ``can_edit``."""
+    _v2_query(request, ())
+    return _v2_public(_schemas.ResourcesResponse, _resources.board(_v2_error))
+
+
+def _check_root_settings() -> None:
+    if _config.read_plugin_settings_strict() is None:
+        raise _projection_watermark.StoreUnavailableError(_projection_repos.SETTINGS_UNAVAILABLE)
+    _projection_repos.read_registry()
+
+
+@router.put("/v2/resources", responses={
+    200: {"model": _schemas.ResourceReplacementResponse}, **{code: {"model": _schemas.V2Error} for code in (403, 409, 422, 503)}},
+    dependencies=[Depends(lambda: _resources.refuse_worker(_v2_error))])  # 403 before the query, body or pools are read
+@_v2_writes.documents_body(_schemas.ResourcePreviewRequest | _schemas.ResourceConfirmRequest)
+def v2_replace_resources(request: Request, payload: Any = Depends(_v2_unique_json_body)):
+    """Owner-only replacement of the whole pool list: ``confirmed: false`` previews, then the same terms with
+    ``confirmed: true`` and that ``preview`` save it (`resources.replace`); every refusal changes nothing."""
+    _v2_query(request, ())
+    return _v2_public(_schemas.ResourceReplacementResponse, _resources.replace(
+        payload, _check_root_settings, _projection_watermark.StoreUnavailableError, _v2_error))
 
 
 @router.post("/v2/trail/decisions", status_code=201)
@@ -669,7 +663,7 @@ def v2_trail_decision(request: Request, response: Response, payload: Any = Depen
         decision, fields, key = _v2_writes.v2_decision_request(request, body)
     registered = _v2_registry()
     if decision == "correction":
-        _v2_reject_override_target(str(fields["supersedes_id"]))
+        _v2_writes.reject_override_target(str(fields["supersedes_id"]), _v2_error)
     row, replayed = _v2_writes.log_human_decision(decision, fields, key, _v2_error)
     item = _v2_writes.recorded_item(str(row["id"]), registered, _v2_error)
     response.status_code = 200 if replayed else 201
@@ -700,39 +694,28 @@ def v2_trail_evidence_draft(request: Request, payload: Any = Depends(_v2_json_bo
     return _v2_public(_schemas.EvidenceDraftResponse, body)
 
 
-_V2_REFRESH_FIELDS = ("workstream",)
-
-
-def _v2_refresh_workstream(payload: Any) -> Optional[str]:
-    """The optional ``workstream`` of a strictly validated `POST /v2/refresh` JSON object body (an empty body or
-    ``null`` is not one)."""
-    with _as_v2_error():
-        body = _validation.require_json_object(payload)
-        if any(k not in _V2_REFRESH_FIELDS for k in body):
-            raise _validation.unprocessable(f"Unknown field; allowed: {', '.join(_V2_REFRESH_FIELDS)}.")
-        return _validation.validate_workstream_slug(body["workstream"]) if "workstream" in body else None
-
-
 @router.post("/v2/refresh", status_code=202)
 def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
     """Kick the summary drainer and the TTL-throttled Merge Gate refresher: with ``workstream``, for its open,
     unmerged remote Changes (v1 `GET /cards?workstream=` semantics); without, for the countersign Changes whose
-    lifecycle is unknown or due (`inbox.countersign_refresh_targets`; skipped while a store is unreadable). Never waits
-    on the forge and never writes a store itself; ``404`` when the workstream has no live card, ``503`` when a store
-    is unreadable. ``202 {summaries_kicked, gate_refresh_kicked}``."""
+    lifecycle is unknown or due (`inbox.countersign_refresh_targets`; skipped while a store is unreadable); the due
+    remote bases of the publishable Units in scope too. Never waits on the forge and never writes a store itself;
+    ``404``: no live card, ``503``: unreadable store. ``202 {summaries_kicked, gate_refresh_kicked}``."""
     _v2_query(request, ())
-    workstream = _v2_refresh_workstream(payload)
+    with _as_v2_error():
+        workstream = _v2_writes.refresh_workstream(payload)
     if workstream is not None:
-        found = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
-        if not found:
+        views = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
+        if not views:
             raise _v2_error(404, "not_found", "No live workstream with that name.")
-        gate_kicked = _repos.kick_gate_refresh_if_due(found[0][1]["gate_targets"]) is not None
     else:
         try:
-            targets = _projection_inbox.countersign_refresh_targets(_projection_workstreams.load_views())
+            views = _projection_workstreams.load_views()
         except _projection_watermark.StoreUnavailableError:
-            targets = []
-        gate_kicked = bool(targets) and _repos.kick_gate_refresh_if_due(targets) is not None
+            views = []
+    targets = _projection_inbox.countersign_refresh_targets(views) if workstream is None else views[0][1]["gate_targets"]
+    gate_kicked = (workstream is not None or bool(targets)) and _repos.kick_gate_refresh_if_due(targets) is not None
+    _repos.kick_base_refresh([t for view in views for t in view[1]["publish_targets"]])
     return _v2_public(_schemas.V2RefreshResponse,
                       {"summaries_kicked": _kick_summary_drainer(), "gate_refresh_kicked": gate_kicked})
 
@@ -783,10 +766,10 @@ def v2_insights_detail(request: Request):
     return _v2_public(model, payload)
 
 
-def _v2_openapi(model: Any) -> dict[int | str, dict[str, Any]]:
-    """OpenAPI ``responses`` of a `/v2` read: ``model`` on 200 and the `V2Error` envelope (documentation only: the
-    route still validates its own body through `_v2_public`)."""
-    return {200: {"model": model}, **{code: {"model": _schemas.V2Error} for code in (404, 422, 503)}}
+def _v2_openapi(model: Any, ok: int = 200, errors: tuple[int, ...] = (404, 422, 503)) -> dict[int | str, dict[str, Any]]:
+    """OpenAPI ``responses`` of a `/v2` read (or, ``ok`` 201, write): ``model`` and the `V2Error` envelope
+    (documentation only: the route still validates its own body through `_v2_public`)."""
+    return {ok: {"model": model}, **{code: {"model": _schemas.V2Error} for code in errors}}
 
 
 def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -822,21 +805,23 @@ def v2_workstreams(request: Request):
     # Equal view versions name the very same memoized views: one page build serves them all.
     unpaused = rows() if read.focus is not None else \
         _projection_memo.get_or_compute(("v2_workstreams_rows", parsed, roots), read.versions, rows)
-    # Read per request for the page's rows only, outside every memo: the pause state follows store health, and CI
-    # freshness the clock (`ci_freshness.at`), which no view version keys.
+    # Read per request, outside every memo: the pause state (the page's rows only) follows store health, CI freshness
+    # the clock (`ci_freshness.at`) and a stack wait the clock and any recorded landing; no view version keys them.
     paused = _orchestrator.listed_paused([s["workstream"] for s in unpaused["workstreams"]])
     ci, now = _projection_workstreams.ci_freshness, _projection_workstreams.ci_freshness.now_ms()
     clocks = {view[0]["workstream"]: ci.at(view, now) for view in read.views}
+    stacks = _projection_workstreams.stack_parent
+    waits = stacks.at(read.views, now)
 
     def page() -> dict[str, Any]:
-        listed = [_projection_workstream_pause.with_pause(ci.apply(s, clocks.get(s["workstream"], {})), paused.get(s["workstream"])) for s in unpaused["workstreams"]]
+        listed = [_projection_workstream_pause.with_pause(ci.apply(stacks.apply(s, waits), clocks.get(s["workstream"], {})), paused.get(s["workstream"])) for s in unpaused["workstreams"]]
         return _v2_public(_schemas.WorkstreamListResponse, {**unpaused, "workstreams": listed})
 
     if read.focus is not None:
         return page()
-    # Equal view versions, pause states and served freshness (a version, never a key: a deadline replaces, never adds) name one page.
+    # Equal view versions, pause states, served freshness and waits (a version, never a key: a deadline replaces, never adds) name one page.
     return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots, tuple(paused.items())),
-                                                    (read.versions, ci.page_key(clocks)), lambda: JSONResponse(page()).body),
+                                                    (read.versions, ci.page_key(clocks), stacks.page_key(waits)), lambda: JSONResponse(page()).body),
                     media_type="application/json")
 
 
@@ -934,32 +919,49 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     return _v2_public(_schemas.InterventionRecheckResponse, body)
 
 
-@router.get("/v2/decision-host/probes/{probe_id}", responses={
-    200: {"model": _schemas.DecisionHostProbeResponse}, **{code: {"model": _schemas.V2Error} for code in (404, 503)}})
+def _refuse_rejection_caller(request: Request) -> None:
+    _rejection_choice.refuse_caller(request, _v2_error)
+
+
+_DECISION_ERRORS = (403, 404, 409, 422, 503)
+
+
+@router.post("/v2/inbox/{item_id}/rejection", status_code=201, dependencies=[Depends(_refuse_rejection_caller)],  # 403 first
+             responses=_v2_openapi(_schemas.RejectionDecisionResponse, 201, _DECISION_ERRORS))
+def v2_inbox_rejection(item_id: str, request: Request, response: Response, payload: Any = Depends(_v2_json_body)):
+    """The owner's Dashboard-only dismissal of one rejected round, or its undo (`rejection_choice`): ``201``, ``200`` replay."""
+    _v2_query(request, ())
+    with _as_v2_error():
+        response.status_code, body = _rejection_choice.choose(
+            item_id, payload, lambda: _projection_workstreams.load_scope(None).views, _projection_watermark.StoreUnavailableError, _v2_error)
+    return _v2_public(_schemas.RejectionDecisionResponse, body)
+
+
+@router.get("/v2/decision-host/probes/{probe_id}", responses=_v2_openapi(_schemas.DecisionHostProbeResponse))
 def v2_decision_host_probe(probe_id: str, request: Request):
-    """One disposable decision-host probe ``{request}`` for ``?surface=`` (default ``dashboard``): each open choice
-    carries its binding ``intent``. Read-only; ``404``, ``422``, ``503``."""
-    body = _decision_host.view(probe_id, _v2_query(request, ("surface",)), _v2_error)
-    return _v2_public(_schemas.DecisionHostProbeResponse, body)
+    """One disposable probe ``{request}`` for ``?surface=`` (default ``dashboard``), each open choice with its ``intent``."""
+    return _v2_public(_schemas.DecisionHostProbeResponse, _decision_host.view(
+        probe_id, request, _v2_query(request, ("surface",)), _v2_error), omit_unset=True)
 
 
-def _refuse_decision_caller(request: Request) -> None:
+def _refuse_decision_caller(request: Request) -> None:  # 403 before the body or the probe is read
     _decision_host.refuse_caller(request, _v2_query(request, ("surface",)), _v2_error)
 
 
-@router.post("/v2/decision-host/probes/{probe_id}/choices", status_code=201, responses={
-    201: {"model": _schemas.DecisionHostChoiceResponse},
-    **{code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}},
-    dependencies=[Depends(_refuse_decision_caller)])  # 403 before the body or the probe is read
-def v2_decision_host_choice(probe_id: str, request: Request, response: Response,
-                            payload: Any = Depends(_v2_json_body)):
-    """The owner's one choice on a probe: exactly ``{version, choice, inputs: {}, idempotency_key, intent}`` (the
-    served ``intent`` of that choice). ``201`` new, ``200`` replay of the same key (same receipt, no new effect);
-    ``403`` worker, agent or automation caller (before any read), ``404``, ``409`` ``stale_snapshot`` / ``conflict``,
-    ``422``, ``503``; refusals write nothing."""
-    status, body = _decision_host.choose(probe_id, request, _v2_query(request, ("surface",)), payload, _v2_error)
-    response.status_code = status
-    return _v2_public(_schemas.DecisionHostChoiceResponse, body)
+@router.post("/v2/decision-host/probes/{probe_id}/reservations", status_code=201, dependencies=[Depends(_refuse_decision_caller)],
+             responses=_v2_openapi(_schemas.DecisionHostReservationResponse, 201, _DECISION_ERRORS))
+def v2_decision_host_reservation(probe_id: str, request: Request, payload: Any = Depends(_v2_unique_json_body)):
+    """Reserve a Desktop test's one attempt, no choice: only its own commit is ``201``; refusals write nothing."""
+    return _v2_public(_schemas.DecisionHostReservationResponse, _decision_host.reserve(
+        probe_id, request, _v2_query(request, ("surface",)), payload, _v2_error), omit_unset=True)
+
+
+@router.post("/v2/decision-host/probes/{probe_id}/choices", status_code=201, dependencies=[Depends(_refuse_decision_caller)],
+             responses=_v2_openapi(_schemas.DecisionHostChoiceResponse, 201, _DECISION_ERRORS))
+def v2_decision_host_choice(probe_id: str, request: Request, response: Response, payload: Any = Depends(_decision_host.choice_reader(_v2_json_body, _v2_unique_json_body))):
+    """The owner's one choice (`_decision_host.choose`): ``201`` new, ``200`` same receipt; refusals write nothing."""
+    response.status_code, body = _decision_host.choose(probe_id, request, _v2_query(request, ("surface",)), payload, _v2_error)
+    return _v2_public(_schemas.DecisionHostChoiceResponse, body, omit_unset=True)
 
 
 @router.post("/retry-decision", status_code=201, responses={201: {"model": _schemas.RetryDecisionResponseV2}, **{
@@ -989,7 +991,9 @@ def v2_workstream_detail(workstream: str, request: Request):
     if not found:
         raise _v2_error(404, "not_found", "No live workstream with that name.")
     roots = _projection_workstreams.host_roots(_v2_registry())
-    detail = _projection_workstreams.ci_freshness.clocked(found[0], _v2_attention_view(found[0], roots)[0])  # per read
+    ci, stacks = _projection_workstreams.ci_freshness, _projection_workstreams.stack_parent
+    now = ci.now_ms()  # one clock per read
+    detail = ci.apply(stacks.apply(_v2_attention_view(found[0], roots)[0], stacks.at(found, now)), ci.at(found[0], now))
     pause = _orchestrator.detail_pause_fields(workstream)  # owner status's answer, per request
     return _v2_public(_schemas.WorkstreamDetailResponse, _projection_workstream_pause.with_pause(
         detail, pause.get("paused"), _control_actions.served_pause(pause.get("pause"))))

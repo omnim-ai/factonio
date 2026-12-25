@@ -2,7 +2,7 @@
 Specialist reviews cases.
 
 Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers). `retry-1` … `retry-7` each serve one
-Workstream holding the approved Design's numbered case (served `retry_summary`, Card `superseded` / `earlier_runs`,
+Workstream holding the approved Design's numbered case (served `retry_summary`, Card `superseded` / `earlier_runs` / `run_counts`,
 round `mechanical` receipts and `specialist_review`); `retry-all` serves all seven in the preview's two Workstreams;
 `retry-fallback` serves Cases 1, 3 and 6 as an older backend does (none of those additions); `retry-reruns` serves Case 1
 with a second earlier Behavior Check (`reruns: 4`, the preview's `scene=reruns`). Not a production route
@@ -35,10 +35,14 @@ const rtCode = (status, verdict, secs, o) => rtCard('verify-code', status, verdi
 const rtBeh = (status, verdict, secs, o) => rtCard('verify-behavior', status, verdict, secs, o);
 const OLD = { superseded: true };
 const rtRun = (passed, total, secs, formal = null) => ({ state: passed === total ? 'pass' : 'fail', harness_passed: passed, harness_total: total, formal, duration_seconds: secs });
-const rtMech = (passed, total, secs, formal = null, earlier = []) => ({ ...rtRun(passed, total, secs, formal), earlier_runs: earlier });
+const rtCounts = (restarts, crashed = 0, waits = 0) => ({ restarts, crashed, waits });
+const rtMech = (passed, total, secs, formal = null, earlier = []) => ({ ...rtRun(passed, total, secs, formal), earlier_runs: earlier, run_counts: rtCounts(earlier.length) });
+/** The served `run_counts` of each current Card: its own earlier runs and the Cards it replaced in the round. */
+const rtCounted = (cards) => cards.map(c => (c.superseded ? { ...c, run_counts: null } : { ...c, run_counts: rtCounts(c.earlier_runs.length
+  + (c.phase === 'build' || c.panel_id ? 0 : cards.filter(o => o.superseded && o.phase === c.phase).length), 0, c.earlier_runs.filter(e => e.label === 'Blocked').length) }));
 /** One served round: its decided verdicts (or `verdicts` as given), Cards and governing receipt. */
 const rtRound = (index, cards, mechanical = null, verdicts = null) => ({ index, started_ms: V2_NOW - (8 - index) * 3600000, ended_ms: null, duration_seconds: null,
-  verdicts: verdicts ?? Object.fromEntries(cards.filter(c => c.verdict !== null && !c.superseded).map(c => [c.phase, c.verdict])), cards, mechanical });
+  verdicts: verdicts ?? Object.fromEntries(cards.filter(c => c.verdict !== null && !c.superseded).map(c => [c.phase, c.verdict])), cards: rtCounted(cards), mechanical });
 /** The served checks of the newest receipt: its harness commands (passed first) and its Formal outcome. */
 const rtChecks = (m) => m === null ? [] : [...Array.from({ length: m.harness_total }, (_, i) => railCheck('harness', `hook-${i + 1}`, i < m.harness_passed ? 'pass' : 'fail', 9 + i)),
   ...(m.formal === null ? [] : [railCheck('formal', 'Formal', m.formal, null)])];
@@ -141,10 +145,10 @@ const RETRY_CASES = {
   },
 };
 
-/** An older backend's payload of a case: no `retry_summary`, `superseded`, `earlier_runs` or `mechanical`. */
+/** An older backend's payload of a case: no `retry_summary`, `superseded`, `earlier_runs`, `run_counts` or `mechanical`. */
 const rtLegacy = (c) => {
   const { retry_summary: _summary, ...unit } = c.unit;
-  return { ...c, unit, rounds: c.rounds.map(({ mechanical: _m, ...r }) => ({ ...r, cards: r.cards.map(({ superseded: _s, earlier_runs: _e, ...card }) => card) })) };
+  return { ...c, unit, rounds: c.rounds.map(({ mechanical: _m, ...r }) => ({ ...r, cards: r.cards.map(({ superseded: _s, earlier_runs: _e, run_counts: _r, ...card }) => card) })) };
 };
 
 const rtUnit = (c) => railUnit(c.key, c.title, c.state, c.spine, { change: null, active_seconds: 0, ...c.unit });

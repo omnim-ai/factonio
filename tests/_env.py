@@ -23,6 +23,10 @@ PLUGIN_CONFIG = "plugins:\n  enabled:\n    - factonio\n"
 # Behavior-test fixtures only (owner decision d_11e29d4bb344): a loaded CI runner can overrun the 10 s deadline,
 # which skips the plugin (no tools, no hooks); the host's maximum keeps the deadline-bounded load path.
 BEHAVIOR_PLUGIN_CONFIG = PLUGIN_CONFIG + "  load_timeout_seconds: 600\n"
+# `git maintenance run --auto` detaches from the Git command that started it, so it can still hold
+# `objects/maintenance.lock` while a test compares or removes that repository.
+# A fixture with its own global Git configuration writes this into it.
+NO_GIT_MAINTENANCE = "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n[receive]\n\tautogc = false\n"
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -34,6 +38,8 @@ def isolate_test_process() -> Path:
     drop every inherited ``HERMES_*`` variable (the delegated-child fence, worker task/profile pins, the real
     ``HERMES_HOME``) and point ``HOME`` / ``HERMES_HOME`` at a disposable directory removed at exit. A ``TMPDIR``
     inside the real Hermes root (a worker's scratch dir) moves out too, so no test can reach the real ``~/.hermes``.
+    ``GIT_CONFIG_GLOBAL`` names a file there that turns automatic Git maintenance off: unlike ``GIT_CONFIG_COUNT`` it
+    reaches a push's receiver and product code's reduced environments, and it outlives a test's own ``HOME``.
     Only this process's ``os.environ`` changes, never the caller's; tests of worker or owner-only behaviour set the
     markers they assert on themselves. Returns the disposable directory."""
     real_homes = {Path.home() / ".hermes"}
@@ -62,6 +68,8 @@ def isolate_test_process() -> Path:
     (proc / "home" / ".hermes").mkdir(parents=True)
     os.environ["HOME"] = str(proc / "home")
     os.environ["HERMES_HOME"] = str(proc / "home" / ".hermes")
+    (proc / "gitconfig").write_text(NO_GIT_MAINTENANCE, encoding="utf-8")
+    os.environ["GIT_CONFIG_GLOBAL"] = str(proc / "gitconfig")
     if relocate:
         (proc / "tmp").mkdir()
         os.environ["TMPDIR"] = str(proc / "tmp")
@@ -77,6 +85,20 @@ def _join_gate_refresher() -> None:
             worker = getattr(module, "_WORKER", {}).get("thread")
             if worker is not None:
                 worker.join()
+
+
+def _join_verify_runs() -> None:
+    """Wait for a Verify the spawn tool left running past its reply: it writes to this home's stores."""
+    for thread in threading.enumerate():
+        if thread.name == "factonio-verify-run":
+            thread.join()
+
+
+def _join_base_refreshers() -> None:
+    """Wait for the remote base checks a ``POST /v2/refresh`` left running: they record what they saw in this home."""
+    for thread in threading.enumerate():
+        if thread.name == "factonio-base-refresher":
+            thread.join()
 
 
 ANYIO_WORKER = "AnyIO worker thread"  # TestClient runs sync routes on it; it exits when its request loop closes
@@ -99,6 +121,18 @@ def profile_free_temp_root() -> Path:
         if root.is_dir() and "profiles" not in root.resolve().parts:
             return root
     raise RuntimeError("no temp root without a `profiles` path segment; set TMPDIR to one")
+
+
+def _adapter_gh(args: list[str], **kwargs: Any) -> Any:
+    """The GitHub adapter's ``gh`` inside `isolated_hermes_home`: a test double installed as ``factonio.repos._run_gh``
+    serves it too, so a landing under that double never reaches the live tool through the adapter."""
+    from factonio.foundation.git_cli import run_gh
+    from factonio.repos import _run_gh
+    from factonio.repos.git_ops import run_gh_default
+
+    if _run_gh is run_gh_default:
+        return run_gh(args, **kwargs)
+    return _run_gh(args, **{k: v for k, v in kwargs.items() if k == "timeout" or (k == "host" and v is not None)})
 
 
 @contextlib.contextmanager
@@ -159,7 +193,8 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fres
 
         # Test seam: the owner-only `/proc` ancestry probe would see the Kanban worker running this suite.
         try:
-            with mock.patch("factonio.config.config._ancestor_environs", return_value=[]):
+            with mock.patch("factonio.config.config._ancestor_environs", return_value=[]), \
+                    mock.patch("factonio.adapters.forges.github.run_gh", _adapter_gh):
                 if stores:
                     init_land_stores()
                 elif not fresh:
@@ -167,6 +202,8 @@ def isolated_hermes_home(root: Path | None = None, *, stores: bool = False, fres
                 yield home
         finally:
             _join_gate_refresher()
+            _join_verify_runs()
+            _join_base_refreshers()
             for k, v in saved.items():
                 if v is None:
                     os.environ.pop(k, None)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import partial
 from typing import Any
 
 from ..config.config import (
@@ -24,6 +26,7 @@ from .agent_tools_common import (
     MODEL_ENTRY_SCHEMA,
     passthrough,
     present,
+    refusal_fields,
     strict_bool,
     strict_int,
     ToolSpec,
@@ -143,8 +146,9 @@ UPDATE_REPO_TOOL = ToolSpec(
         "merge_method, max_retries, default_branch, design_provider. Pass 'inherit' (or null) "
         "for merge_method/design_provider to clear the per-Repository override and use the global default. The "
         "owner-only policy fields (merge_policy, publish_policy, design_approval, default_rigor, overlap_rebase_policy, "
-        "gate_verify_on_ci, generated_rebuild_command, o11y_check, flag_audit) are refused: the owner sets them with `hermes factonio update` "
-        "or the Dashboard. specialist_reviewers is refused too: the owner uses `hermes factonio specialists set|remove`."
+        "gate_verify_on_ci, generated_rebuild_command, o11y_check, flag_audit) are refused, and so are the integration_* "
+        "fork settings: the owner sets them with `hermes factonio update` or the Dashboard. "
+        "specialist_reviewers is refused too: the owner uses `hermes factonio specialists set|remove`."
     ),
     parameters={
         "type": "object",
@@ -262,9 +266,12 @@ SPAWN_DESIGN_TOOL = ToolSpec(
 
 def tool_spawn_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     from ..orchestrator import spawn_verification_pair
+    from ..orchestrator.verify_runs import pinned_board, start_verify_run
 
+    args = deepcopy(args)  # the run may outlive this call, so it never reads the caller's objects
     # Target fields pass through raw so spawn_verification_pair fails closed on bad input.
-    return spawn_verification_pair(
+    operation = partial(
+        spawn_verification_pair,
         str(args["repo"]),
         str(args["workstream"]),
         args.get("change_id"),
@@ -276,12 +283,22 @@ def tool_spawn_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         rigor=args.get("rigor") or None,
         panel_models=args.get("panel_models") or None,
         session_id=kwargs.get("session_id"),
+        board=pinned_board(),
         fast_path=args.get("fast_path"),
         gate_verify_on_ci=args.get("gate_verify_on_ci"),
         mechanical_only=strict_bool(args.get("mechanical_only", False), "mechanical_only"),
         has_ui=args.get("has_ui"),
         **passthrough(args, "unit"),
     )
+    return start_verify_run(args, kwargs.get("session_id"), operation)
+
+
+def _spawn_verify_reply(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    """`tool_spawn_verify` for the registered tool: a refusal is the usual error envelope plus ``state``."""
+    try:
+        return tool_spawn_verify(args, **kwargs)
+    except Exception as exc:
+        return {"ok": False, "state": "fail", **refusal_fields(exc), "error": str(exc)}
 
 
 _HOOK_EVIDENCE_ITEMS: dict[str, Any] = {"type": "object", "properties": {"name": {"type": "string"}}}
@@ -323,15 +340,18 @@ SPAWN_VERIFY_TOOL = ToolSpec(
         "no Holdouts) and Behavior Check (built artifact + Holdouts, no diff), both using the Verify model. "
         "Target either change_id OR (publish_policy: ask) an unpublished local branch via branch + full head_sha "
         "(+ optional base_branch); passing both, neither, or a branch without a full SHA fails closed. "
-        "rigor='high' (or the Repository's default_rigor) instead fans out one Code Check + Behavior Check pair per "
-        "member of a multi-vendor Verification Panel under a shared panel_id, failing closed unless it spans >= 2 vendor "
-        "families; aggregate the lanes with factonio_evaluate_panel. Optional fast_path evidence (from "
+        "rigor='high' (or the Repository's default_rigor) instead spawns one Code Check per member of a "
+        "multi-vendor Verification Panel plus one Behavior Check on the Verify model under a shared panel_id, "
+        "failing closed unless the panel spans >= 2 vendor families; aggregate the lanes with "
+        "factonio_evaluate_panel. Optional fast_path evidence (from "
         "factonio_bootstrap_verify action=run-mechanical-checks) can earn a fast_path Code Check and, at rigor=standard with a "
         "clean passing Mechanical Checks receipt and zero Holdouts, replace the Behavior Check Card with the Mechanical Checks "
         "(blackbox_mode: mechanical_only). The zero-LLM Mechanical Verification always runs (or reuses a "
         "passing head_sha-pinned mechanical_verify receipt) first: on fail or pending it spawns zero Cards "
         "(blocked_by: mechanical_verification); on pass it derives the earned fast path from the receipt and stamps it "
-        "on every Card. mechanical_only=true runs the Mechanical Verification without spawning Cards."
+        "on every Card. mechanical_only=true runs the Mechanical Verification without spawning Cards. Read `state` "
+        "first: pass or fail is the finished result; running (after about 10 s) means the same Verify continues without "
+        "you and still spawns its Cards, so follow it with factonio_status(verify_run_id=...) and never start another."
     ),
     parameters={
         "type": "object",
@@ -385,7 +405,7 @@ SPAWN_VERIFY_TOOL = ToolSpec(
         },
         "required": ["repo", "workstream"],
     },
-    handler=tool_spawn_verify,
+    handler=_spawn_verify_reply,
 )
 
 
@@ -409,7 +429,8 @@ EVALUATE_PANEL_TOOL = ToolSpec(
     description=(
         "Aggregate a rigor='high' Verification Panel's lanes (read-only from Kanban) into a fail-closed "
         "consensus: any reject -> reject, any inconclusive -> inconclusive, unfinished lanes -> pending, pass "
-        "only when every lane passed across >= 2 vendor families. Returns merge_allowed, per-Verdict lanes, "
+        "only when every lane passed, Behavior Check included, with Code Checks across >= 2 vendor families. "
+        "Returns merge_allowed, per-Verdict lanes, "
         "disagreement_summary and aggregated findings, and records terminal consensus in the Decision Trail (trail.db)."
     ),
     parameters={
@@ -532,6 +553,14 @@ EVALUATE_ARENA_TOOL = ToolSpec(
 def tool_status(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     from ..orchestrator import workstream_status
 
+    if "verify_run_id" in args:
+        from ..orchestrator.verify_runs import read_verify_run
+
+        if len(args) > 1:
+            return {"ok": False, "state": "fail",
+                    "error": "verify_run_id is read alone: call factonio_status with no other argument."}
+        return read_verify_run(args["verify_run_id"])
+
     res = workstream_status(
         workstream=args.get("workstream"),
         # An explicit workstream inspects that workstream from any chat; the session scope applies otherwise.
@@ -548,7 +577,8 @@ STATUS_TOOL = ToolSpec(
     name="factonio_status",
     description=(
         "Inspect active Factonio Workstream Cards, Phase progress, registered Repositories, "
-        "and resolved per-Phase provider/model assignments."
+        "and resolved per-Phase provider/model assignments. With only verify_run_id: read one Verify started by "
+        "factonio_spawn_verify (state running, pass or fail plus its result), changing nothing."
     ),
     parameters={
         "type": "object",
@@ -556,6 +586,10 @@ STATUS_TOOL = ToolSpec(
             "workstream": {"type": "string", "description": "Optional workstream filter."},
             "repo": {"type": "string", "description": "Optional Repository slug to inspect per-Repository model overrides."},
             "all": {"type": "boolean", "default": False, "description": "Include Cards from all sessions."},
+            "verify_run_id": {
+                "type": "string",
+                "description": "Exact ID from a running factonio_spawn_verify reply; pass it with no other argument.",
+            },
         },
     },
     handler=tool_status,

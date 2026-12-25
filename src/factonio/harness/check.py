@@ -47,6 +47,7 @@ from .runtime import (
     snapshot_cache_env,
     verify_md_hook_errors,
 )
+from .runtime_parts.hook_runs import InterruptedHooks, hook_failed_error, hooks_not_run_error
 from .schema import (
     DEFAULT_SETUP_TIMEOUT,
     EXTRA_SECTIONS,
@@ -89,6 +90,13 @@ def check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warnin
     return doctor
 
 
+def _hook_findings(hooks_res: dict[str, Any], errors: list[str], warnings: list[str]) -> None:
+    warnings.extend(hooks_res["warnings"])
+    errors.extend(map(hook_failed_error, hooks_res["failed_required"]))
+    if hooks_res.get("skipped"):
+        errors.append(hooks_not_run_error(hooks_res["skipped"]))
+
+
 def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str], errors: list[str],
                      warnings: list[str], base_ref: Optional[str] = None,
                      progress_cb: Optional[ProgressCallback] = None,
@@ -100,9 +108,10 @@ def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str],
         hooks_res = run_harness_hooks(root, hooks=info["hooks"], base_ref=base_ref, progress_cb=progress_cb,
                                       parallel_hooks=parallel_hooks, approval=approval,
                                       runner_session=session, cache_root=cache_root, **snapshot_cache_env(info["manifest"]))
-        warnings.extend(hooks_res["warnings"])
-        for name in hooks_res["failed_required"]:
-            errors.append(f"Required hook {name!r} failed")
+        _hook_findings(hooks_res, errors, warnings)
+    except InterruptedHooks as exc:
+        _hook_findings(exc.report, errors, warnings)
+        raise
     except ValueError as exc:
         if not md_hook_errors:
             errors.append(str(exc))
@@ -256,8 +265,32 @@ def check_execute(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool
             if run_probes:
                 out["probes"] = check_run_read_only_probes(root, info, errors, opts["approval"], session, cache_root)
     except EnvRunnerError as exc:
+        out["hooks"] = _finished_hooks(exc) or out["hooks"]
         errors.append(RUNTIME_SESSION_ERROR.format(exc))
     return out
+
+
+def _finished_hooks(exc: Optional[BaseException]) -> Optional[dict[str, Any]]:
+    """The report of the hooks that finished before the session failed, also when its teardown then failed too (that
+    error is chained from the first), else ``None``."""
+    while exc is not None and not isinstance(exc, InterruptedHooks):
+        exc = exc.__cause__
+    return exc.report if exc is not None else None
+
+
+def formal_in_sync(manifest_errors: Any, formal: Mapping[str, Any]) -> bool:
+    """Whether every `formal_spec` is proven in sync: no manifest error and nothing stale, dead or unresolved in the
+    `check_formal_invariants` result ``formal``."""
+    return not manifest_errors and not any(
+        formal.get(key) for key in ("stale_formal_specs", "dead_cover_globs", "unresolved_sync_commits", "errors"))
+
+
+def _with_formal_sync(progress_cb: Optional[ProgressCallback], in_sync: bool) -> Optional[ProgressCallback]:
+    """``progress_cb`` whose ``hooks_planned`` event also carries ``formal_in_sync``: a passing model alone does not
+    prove a Formal pass."""
+    if progress_cb is None:
+        return None
+    return lambda event: progress_cb({**event, "formal_in_sync": in_sync} if event["event"] == "hooks_planned" else event)
 
 
 def execution_blocker(manifest_errors: list[str], gate: dict[str, Any]) -> Optional[str]:
@@ -323,7 +356,8 @@ def check_harness(
     pre_sha, pre_frozen = pre_execution_frozen_contract(root, gate, info["hooks"]) if executes else (None, {})
     ran = check_execute(root, info, (run_doctor, run_hooks, run_read_only_probes), steps,
                         {"approval": approval, "md_hook_errors": md_hook_errors, "base_ref": base_ref,
-                         "progress_cb": progress_cb, "parallel_hooks": parallel_hooks, "cache_root": cache_root},
+                         "progress_cb": _with_formal_sync(progress_cb, formal_in_sync(manifest_errors, formal)),
+                         "parallel_hooks": parallel_hooks, "cache_root": cache_root},
                         errors, warnings, runner_session)
     if executes:
         formal = recheck_formal_invariants(root, info, harness_base, formal, errors, warnings)

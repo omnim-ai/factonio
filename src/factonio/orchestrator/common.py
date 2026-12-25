@@ -59,6 +59,13 @@ def has_design_artifacts(workstream: str) -> Optional[Path]:
     return None
 
 
+def effective_ui(receipt: Mapping[str, Any], has_ui: Any) -> Optional[bool]:
+    """The UI choice a round on ``receipt`` reviews under, shared by its earned mode and its ``review_key``: the
+    request's ``has_ui``, else the receipt's own. ``None`` is unknown (a malformed value never defers to the receipt)."""
+    choice = receipt.get("has_ui") if has_ui is None else has_ui
+    return choice if isinstance(choice, bool) else None
+
+
 def phase_model_kwargs(phase: str, repo_slug: str, subphase: Optional[str] = None) -> dict[str, Any]:
     resolved = resolve_phase_model(phase, repo_slug=repo_slug, subphase=subphase)
     model = resolved.get("model")
@@ -100,9 +107,8 @@ def bug_repro_contract(repro_dir: Optional[Path]) -> str:
         "## Bug Regression Contract\n"
         f"1. Author ONE self-contained failing regression test into {target} that exercises the bug through a "
         "public boundary (CLI, HTTP API, or documented entrypoint). Never write to, commit in, or mutate the "
-        "repository checkout; probe in your own `git clone` or `git worktree` of it, so the role-drift guard sees "
-        "every edit.\n"
-        "2. Prove it fails on the current base checkout (read-only) and record the exit code.\n"
+        "registered checkout or a tracked file of this Card's own worktree; experiments belong in scratch.\n"
+        "2. Prove it fails on the current base checkout (this Card's worktree, read-only) and record the exit code.\n"
         "3. Add `## Failing Regression Test` to `spec.md` with: the exact artifact path, the intended repo "
         "destination path, the exact run command, and the observed failing exit code plus a 1-line error "
         "signature on base.\n"

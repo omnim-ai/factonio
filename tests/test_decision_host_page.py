@@ -26,6 +26,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 from tests.test_decision_host import (
+    API,
     FakeHost,
     _Http,
     choice_body,
@@ -291,6 +292,42 @@ class TestAuthorityPage(unittest.TestCase):
         self.assertEqual((settled["choices"], settled["recheck"]), ([], []))
         self.assertEqual(page.posts(), 1, "a recheck only reads; nothing is resent")
         self.assertEqual((rows.count(("decision_host_choice", "human")), len(host.calls)), (1, 1))
+
+    def test_authority_page_sends_a_desktop_test_to_desktop_without_a_control(self):
+        api = _Http()
+        with owner_home() as home:
+            probe_id = dh.open_probe(owner_cli(), driver_session=None, desktop_test=True)["id"]
+            with review(api, probe_id) as page:
+                state = page.settled(1)
+            self.assertEqual(trail_rows(home), [("decision_host_probe", "cli")])
+        self.assertIn("Only Hermes Desktop can answer this test", state["status"])
+        self.assertEqual((state["choices"], state["recheck"]), ([], []))
+
+    def test_authority_page_only_reads_a_reserved_desktop_test(self):
+        api = _Http()
+        with owner_home() as home:
+            view = dh.open_probe(owner_cli(), driver_session=None, desktop_test=True)
+            res = api.client.post(f"{API}/v2/decision-host/probes/{view['id']}/reservations?surface=desktop", headers=headers(),
+                                  json={"version": "1", "terms_digest": view["terms_digest"], "attempt_id": "key-0001"})
+            self.assertEqual(res.status_code, 201, res.text)
+            rows = trail_rows(home)
+            with review(api, view["id"]) as page:
+                state = page.settled(1)
+            self.assertEqual(trail_rows(home), rows)
+        self.assertEqual(state["status"], "This Desktop test's only attempt is reserved; no choice is recorded. This page only "
+                                          "reads it.")
+        self.assertEqual((state["choices"], state["recheck"]), ([], []))
+
+    def test_authority_page_says_nothing_can_be_recorded_for_an_expired_desktop_test(self):
+        api = _Http()
+        with owner_home() as home:
+            opened = datetime.now(timezone.utc) - timedelta(hours=1)
+            probe_id = dh.open_probe(owner_cli(), driver_session=None, desktop_test=True, now=lambda: opened)["id"]
+            with review(api, probe_id) as page:
+                state = page.settled(1)
+            self.assertEqual(trail_rows(home), [("decision_host_probe", "cli")])
+        self.assertEqual(state["status"], "This probe is expired; nothing can be recorded.")
+        self.assertEqual((state["choices"], state["recheck"]), ([], []))
 
     def test_authority_page_an_unreadable_check_after_a_lost_answer_stays_unknown_and_never_unlocks(self):
         api = _Http()

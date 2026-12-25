@@ -33,8 +33,10 @@ from ..metrics.workstream_summary.core import local_round_current
 from ..repos.registry import SPECIALIST_POLICY_OWNER_ONLY_ERROR
 from ..repos.roster_index import RosterIndex, repo_spellings
 from ..repos.specialist_gate import review_applies, roster_index, specialist_reviews
+from ..verification.rounds import MAX_RERUN_WHY_CHARS
 from . import actions
-from .served import served_text
+from .memo import MAX_ENTRIES, remember_bounded
+from .served import served_reason, served_text
 from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
 from .workstream_units import lifecycle_unit, safe_card_id
 
@@ -124,11 +126,16 @@ def _reviewer(row: Mapping[str, Any], roots: Sequence[str]) -> dict[str, Any]:
 
 def redacted_review(review: Mapping[str, Any], roots: Sequence[str]) -> dict[str, Any]:
     """``review`` (`specialist_gate.specialist_review`) in its own shape with the free text `review_view` serves
-    (the reason and every reviewer's name, reason and findings, history included) withheld under the host ``roots``
-    exactly as there; ids, digests, heads and revisions are kept as is."""
-    def row(r: Mapping[str, Any]) -> dict[str, Any]:
-        return {**r, "name": _text(r.get("name"), roots, 80) or r.get("id"), "reason": _text(r.get("reason"), roots),
+    (the reason and every reviewer's name, reason and findings, each attempt's and the history's included) withheld
+    under the host ``roots`` exactly as there, and each rerun's reason whole up to its accepted length; ids, digests,
+    heads and revisions are kept as is."""
+    def result(r: Mapping[str, Any]) -> dict[str, Any]:
+        return {**r, "reason": _text(r.get("reason"), roots),
                 "findings": [_text(f, roots) or HOLDOUT_REDACTED for f in r.get("findings") or ()]}
+
+    def row(r: Mapping[str, Any]) -> dict[str, Any]:
+        return {**result(r), "name": _text(r.get("name"), roots, 80) or r.get("id"), "attempts": [
+            {**result(a), "why": served_reason(a.get("why"), MAX_RERUN_WHY_CHARS, roots)} for a in r.get("attempts") or ()]}
 
     return {**review, "reason": _text(review.get("reason"), roots),
             "reviewers": [row(r) for r in review.get("reviewers") or ()],
@@ -164,6 +171,7 @@ def review_actions(review: Mapping[str, Any], request: Mapping[str, Any], *, slu
     return [actions.countersign_specialists_action(
         repo=slug, change_id=cid, expected_head_sha=head, specialist_reviewer_ids=failing,
         policy_revision=review["policy_revision"], base_branch=request.get("target_base"),
+        specialist_generation=review.get("generation"),
         disabled_reason=retry_reason)]
 
 
@@ -215,9 +223,11 @@ def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retire
 
 
 def _roster_cards(review: Any) -> set[str]:
-    """Ids of the specialist Cards the review's governing roster round started."""
+    """Ids of the specialist Cards of the review's governing roster round, every attempt's included: a rerun continues
+    its round, so it never moves the round's start."""
     rows = review.get("reviewers") if isinstance(review, Mapping) else None
-    return {str(r["card_id"]) for r in rows or () if isinstance(r, Mapping) and r.get("card_id")}
+    return {str(a["card_id"]) for r in rows or () if isinstance(r, Mapping) for a in (r, *(r.get("attempts") or ()))
+            if a.get("card_id")}
 
 
 # --- Unit reviews (thin shell) -------------------------------------------------------------------------------------
@@ -355,7 +365,7 @@ class _Record(NamedTuple):
 
 
 _RECORDS: dict[str, _Record] = {}
-_RECORDS_MAX = 512  # one per memoized workstream view (`memo.MAX_ENTRIES`; not imported, keeping this module stable)
+_RECORDS_MAX = MAX_ENTRIES  # one per memoized workstream view
 _LOCK = threading.Lock()
 _INDEX: dict[str, tuple[int, str, RosterIndex]] = {}  # trail.db identity -> (rowid, its anchor, index up to it)
 
@@ -414,10 +424,7 @@ def review_versions(unders: Mapping[str, Hashable], registry: Mapping[str, Any],
 def record_reviews(name: str, under: Hashable, version: Hashable, done: Reviewed) -> None:
     """Record what the view of ``name`` stored under ``version`` decided (`review_versions` reads it back)."""
     with _LOCK:
-        _RECORDS.pop(name, None)
-        _RECORDS[name] = _Record(under, done, version)
-        while len(_RECORDS) > _RECORDS_MAX:
-            del _RECORDS[next(iter(_RECORDS))]
+        remember_bounded(_RECORDS, name, _Record(under, done, version), _RECORDS_MAX)
 
 
 # --- Repository policy (pure view, read only when a policy is stored) ----------------------------------------------

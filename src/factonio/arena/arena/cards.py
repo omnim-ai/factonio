@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ...config.config import PLUGIN_ID, WORKER_PROFILE, design_dir_path, holdout_dir_path, spec_file_path
+from ...foundation.host_bindings import AdmittedDesign
 from ...foundation.store_kanban import auto_subscribe_task, create_workstream_task
 from ...foundation.validators import SLUG_RE, stamp_token
 
@@ -40,8 +41,10 @@ def candidate_body(
     arena_dir: Path,
     request: str,
     canonical_spec: Path,
+    plan_line: str = "",
 ) -> str:
     stamp = _stamp(arena_id, role="candidate", target=target, slot=cand["slot"], vendor=cand["vendor"], model=cand["label"])
+    stamp += plan_line
     isolation = (
         f"## Arena Isolation\n"
         f"You are one independent candidate in an opt-in arena. Write ONLY inside `{cand['dir']}`. Do not read, "
@@ -60,7 +63,7 @@ def candidate_body(
             f"## Request\n{request}\n\n"
             f"{isolation}"
             f"## Instructions\n"
-            f"Follow the preloaded `factonio:define` skill. From the repository at `{repo_path}`, write "
+            f"Follow the preloaded `factonio:define` skill. From this Card's own worktree, never the registered checkout, write "
             f"`{cand['spec_path']}` (goals and acceptance criteria, non-goals, technical approach, verification "
             f"commands, and task DAG), and write "
             f"hidden black-box verification scenarios under `{cand['holdout_dir']}` (never referenced inside the spec). "
@@ -100,8 +103,9 @@ def _judge_body(
     canonical_spec: Path,
     canonical_holdout: Optional[Path],
     canonical_design: Optional[Path],
+    plan_line: str = "",
 ) -> str:
-    stamp = _stamp(arena_id, role="judge", target=target, vendor=judge.get("vendor"), model=judge.get("label"))
+    stamp = _stamp(arena_id, role="judge", target=target, vendor=judge.get("vendor"), model=judge.get("label")) + plan_line
     lines = []
     for cand in candidates:
         if target == "define":
@@ -120,9 +124,11 @@ def _judge_body(
         canonical = f"`{canonical_spec}` (and the merged hidden scenarios under `{canonical_holdout}`, never referenced or quoted inside `spec.md`)"
         skill = "factonio:define"
         switcher = ""
-        barrier = ""
+        barrier = "Read the repository in this Card's own worktree, never the registered checkout.\n\n"
         canonical_path = str(canonical_spec)
+        signal = ", `has_ui` (whether the plan changes user-facing UI)"
     else:
+        signal = ""
         outputs = (
             f"- Spec: `{canonical_spec}`\n- Canonical design output directory: `{canonical_design}`\n"
             f"- Design provider: `hermes` (pure-Hermes synthesis on this judge's own model)\n"
@@ -163,7 +169,7 @@ def _judge_body(
         f"3. The outcome is logged with `factonio_log_decision` (decision `arena_synthesis`, phase `{target}`, "
         f"workstream `{workstream}`, result `synthesized`, evidence: `arena_id`, `candidates`, `grafted_from`, "
         f"`strengths`, `risks`, `canonical_path`) in the Decision Trail.\n"
-        f"4. Completion metadata carries `arena_id: {arena_id}`, `canonical_path: {canonical_path}`, and the "
+        f"4. Completion metadata carries `arena_id: {arena_id}`, `canonical_path: {canonical_path}`{signal}, and the "
         f"`arena_synthesis` decision id.\n"
     )
 
@@ -182,8 +188,15 @@ def create_judge_card(
     short_title: str,
     session_id: Optional[str],
     board: Optional[str],
+    admitted: Optional[AdmittedDesign] = None,
 ) -> str:
-    canonical_spec = spec_file_path(workstream)
+    canonical_spec = admitted.spec_path if admitted else spec_file_path(workstream)
+    canonical_design = None
+    if admitted is not None:
+        canonical_design = admitted.design_dir
+        canonical_design.mkdir(parents=True)
+    elif target == "design":
+        canonical_design = design_dir_path(workstream)
     body = _judge_body(
         target=target,
         arena_id=arena_id,
@@ -196,7 +209,8 @@ def create_judge_card(
         request=request,
         canonical_spec=canonical_spec,
         canonical_holdout=holdout_dir_path(workstream) if target == "define" else None,
-        canonical_design=design_dir_path(workstream) if target == "design" else None,
+        canonical_design=canonical_design,
+        plan_line=admitted.card_line if admitted else "",
     )
     return create_workstream_task(
         conn,
@@ -204,7 +218,7 @@ def create_judge_card(
         body=body,
         assignee=WORKER_PROFILE,
         created_by=PLUGIN_ID,
-        workspace_kind="dir",
+        workspace_kind="worktree" if target == "define" else "dir",
         workspace_path=str(repo["path"]),
         project_id="",
         workstream=workstream,

@@ -28,6 +28,7 @@ from ..foundation.validators import (
     validate_repo_path,
 )
 from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
+from ..verification.panel_parts.stamps import card_header_block
 from .observation import PHASES, RunContext
 from .workstream_summary.core import positive_int
 
@@ -98,10 +99,13 @@ def _workstream_prefix_repo(workstream: str, repos: Mapping[str, Any]) -> Option
 
 
 def _body_repo(card: Mapping[str, Any]) -> Optional[str]:
-    """The orchestrator-stamped ``- Repository: `owner/repo``` line of a card body, else ``None``."""
-    body = card.get("body")
-    match = _REPO_STAMP_RE.search(body) if isinstance(body, str) else None
-    return match.group(1).strip() if match else None
+    """The repository a card's trusted header stamps (``- Repository: `owner/repo```); ``None`` without a stamp or when
+    stamps disagree. A barrier-tainted stamp is returned as it is, so the callers fail closed on it."""
+    header = card.get("header")  # memoized on a snapshot row
+    header = header if isinstance(header, str) else card_header_block(card.get("body"))
+    stamps = {m.strip() for m in _REPO_STAMP_RE.findall(header)}
+    tainted = next((s for s in sorted(stamps) if contains_holdout_reference(s)), None)
+    return tainted or (stamps.pop() if len(stamps) == 1 else None)
 
 
 def _repo_needles(cards_newest_first: Sequence[Mapping[str, Any]], trail_repo: Optional[str]) -> Iterable[Optional[str]]:
@@ -173,8 +177,8 @@ def resolve_workstream_repo(
     return _repo_path(info.get("repo")) if info is not None else None
 
 
-def _observation_stamps(body: str) -> Iterable[str]:
-    for line in body.splitlines():
+def _observation_stamps(header: str) -> Iterable[str]:
+    for line in header.splitlines():
         if line.startswith("- Repository:"):
             stamp = _REPO_STAMP_RE.match(line)
             yield stamp[1] if stamp else ""  # an invalid stamp must veto even a valid trail slug
@@ -185,9 +189,7 @@ def _observation_repo(cards: Sequence[Mapping[str, Any]], trail_repo: Optional[s
     """Strict variant of Workstream resolution: every explicit stamp must name the same registered slug."""
     needles = [trail_repo] if trail_repo is not None else []
     for card in cards:
-        body = card.get("body")
-        if isinstance(body, str):
-            needles.extend(_observation_stamps(body))
+        needles.extend(_observation_stamps(card_header_block(card.get("body"))))
         for target in (card.get("pr"), card.get("local_target")):
             if target is not None:
                 if not isinstance(target, Mapping) or not isinstance(target.get("repo"), str):
@@ -316,7 +318,7 @@ def registered_repo_aliases(repos: Mapping[str, Any]) -> dict[str, str]:
 _GATE_FORGES = ("github", "gitlab")
 
 
-def _remote_repo_index(repos: Mapping[str, Any]) -> dict[str, tuple[str, str, str]]:
+def remote_repo_index(repos: Mapping[str, Any]) -> dict[str, tuple[str, str, str]]:
     """Lowercase ``owner/repo`` and slug keys onto ``(slug, forge, owner/repo)`` of each registered GitHub / GitLab repository
     (local-forge, local-only and unreadable entries are left out)."""
     index: dict[str, tuple[str, str, str]] = {}
@@ -337,7 +339,7 @@ def _remote_repo_index(repos: Mapping[str, Any]) -> dict[str, tuple[str, str, st
 def change_gate_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, Any]) -> list[dict[str, Any]]:
     """``{forge, repo, repo_slug, change_id, head_sha}`` of each distinct numbered remote Change (GitHub PR / GitLab MR) on
     ``cards`` whose repository is registered on a numbered forge; ``head_sha`` is the first full SHA in card order."""
-    index = _remote_repo_index(repos)
+    index = remote_repo_index(repos)
     out: dict[tuple[str, int], dict[str, Any]] = {}
     for card in cards:
         pr = card.get("pr")

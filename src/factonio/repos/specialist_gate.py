@@ -10,9 +10,8 @@ built-in checks judged. Publication (`publish_change`), every landing path
 (`publish_merge`) and `hermes factonio specialists status` call this function and nothing else decides it. Strictly
 read-only: an unreadable store, an invalid policy or a malformed roster is a ``blocked`` review, never "no policy".
 The `/v2` projection reads a merged target's review through `landed_review`, pinned to its landing's record.
-Every landing path also reads here, through the same publication links, whether Factonio's stores still hold the
-Change's Verification (`land_store_refusal`) and the deferred Merge Gate criteria of the Behavior Checks bound to the
-landed target (`deferral_gate`).
+Reserved ``rerun_specialist`` rows replace one reviewer's attempt inside its round: `RepoRounds` folds them into each
+roster (`verification.rounds.effective_roster`), so every reader here sees only the controlling attempt.
 """
 
 from __future__ import annotations
@@ -26,10 +25,12 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from ..config.config import get_repo
 from ..config.config.specialists import brief_sha256, parse_roster, required_policy_revision, stored_policy, validate_policy
 from ..foundation.store_kanban import chunked_in_query, load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, VERIFY_PHASES
+from ..foundation.vocabulary import DECIDING_RUNS, MECHANICAL_VERIFY_DECISION, RERUN_SPECIALIST_DECISION
 from ..foundation.validators import (
-    FULL_SHA_LOWER_PATTERN, is_full_sha, validate_branch_field, validate_full_sha, validate_pr_number,
+    FULL_SHA_LOWER_PATTERN, validate_branch_field, validate_full_sha, validate_pr_number, validate_unit_slug,
+    validate_workstream_slug,
 )
+from ..metrics.card_scope import load_card_parents
 from ..trail.audit import ACTIVE_DV_SQL, evidence_rowids
 from ..trail.countersign import (
     SPECIALIST_COUNTERSIGN_DECISION,
@@ -37,12 +38,14 @@ from ..trail.countersign import (
     covering_specialist_countersign_id,
 )
 from ..trail.gate_snapshots import read_gate_snapshot
+from ..trail.reserved_rows import specialist_reruns_on
 from ..trail.store import (
     decode_evidence, query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists,
 )
 from .forge import entry_checkout, repo_forge_id
 from .git_ops import verify_commit
 from .roster_index import RosterIndex, index_rosters, repo_spellings
+from .round_scope import read_landing_round, round_matches as _round_matches
 from ..verification.land_gate import (
     SPECIALIST_ACTIONS,
     SPECIALIST_VERDICTS,
@@ -50,14 +53,12 @@ from ..verification.land_gate import (
     specialist_gate,
     specialist_reviewer_state,
 )
-# The `deferred_criteria` core through the `panel` facade, which already applies its supersession rule.
-from ..verification.panel import (
-    card_targets, deferral_ci_status, deferred_kinds, local_target_from_body, parse_json_dict,
-)
-from ..verification.deferred_criteria import store_loss_refusal
-from ..verification.findings_ledger import card_target_head
-from ..verification.panel_parts.stamps import (
-    BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, card_header_block, classify_phase, parse_specialist_stamp,
+from ..verification.panel import local_target_from_body, parse_json_dict, parse_unit_slug
+from ..verification.pause import round_lane_ids
+from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block, classify_phase, parse_specialist_stamp
+from ..verification.rounds import (
+    UNREADABLE_RERUN, SubjectClaim, build_result_evidence, compared_pins, effective_roster, pinned_roster,
+    recorded_pins, required_attempts, rerun_round_id, review_generation,
 )
 
 Target = Mapping[str, Any]  # {"pr_number": int} or {"branch": str}
@@ -67,7 +68,9 @@ _WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`$", re.MULTILINE)
 _PR_LINE_RE = re.compile(r"^- Pull Request: `([^`\n]+)#([1-9][0-9]*)`$", re.MULTILINE)
 _HEAD_LINE_RE = re.compile(r"^- Expected HEAD SHA: `(" + FULL_SHA_LOWER_PATTERN + r")`$", re.MULTILINE)
 _CARD_COLUMNS = ("id", "title", "status", "skills", "body")
-_ROUND_SQL = ACTIVE_DV_SQL.format(decisions="?, ?, ?", where="AND d.repo_slug IN (?, ?, ?)")
+_ROUND_SQL = ACTIVE_DV_SQL.format(decisions="?, ?, ?", where="AND d.repo_slug IN (?, ?, ?)").replace(
+    "SELECT d.*", "SELECT d.*, d.rowid AS seq", 1)
+_RECORDED_SQL = "SELECT d.rowid, d.evidence_json FROM decisions d WHERE d.decision IN (?, ?) AND d.repo_slug IN (?, ?, ?)"
 
 
 class SpecialistStoreUnavailableError(RuntimeError):
@@ -86,7 +89,7 @@ def _policy(entry: Optional[Mapping[str, Any]]) -> tuple[Optional[str], list[dic
 
 def _trail_rows(entry: Mapping[str, Any], conn: Any = _OWN) -> list[dict[str, Any]]:
     """Every active ``spawn_verify``, ``publish_change`` and ``countersign_specialist`` row of the Repository, newest
-    first, from one snapshot (``[]`` without a `trail.db`; read errors propagate). A lent ``conn`` (inside the
+    first, then its ``rerun_specialist`` rows (superseded too) in append order, from one snapshot (``[]`` without a `trail.db`; read errors propagate). A lent ``conn`` (inside the
     caller's read snapshot; ``None``: no `trail.db`) serves the read and is never closed."""
     if conn is not _OWN:
         return [] if conn is None else _query_rows(conn, entry)
@@ -95,6 +98,27 @@ def _trail_rows(entry: Mapping[str, Any], conn: Any = _OWN) -> list[dict[str, An
         return []
     with closing(query_trail_ro(path)) as own, read_trail_snapshot(own):
         return _query_rows(own, entry)
+
+
+def _entry(full_repo: str) -> dict[str, Any]:
+    """The registry entry of ``full_repo``; one the registry does not list has only its recorded rounds."""
+    return get_repo(full_repo) or {"repo": full_repo, "slug": ""}
+
+
+def verify_trail_rows(full_repo: str) -> list[dict[str, Any]]:
+    """`_trail_rows` of ``full_repo`` for the store loss and deferral reads of a landing (`land_evidence`)."""
+    return _trail_rows(_entry(full_repo))
+
+
+def round_recorded(full_repo: str, target: Target, links: Mapping[str, list[tuple[str, str]]]) -> bool:
+    """Whether any ``spawn_verify`` / ``mechanical_verify`` row of the Repository (superseded too) binds ``target``
+    (`round_matches`); a row whose evidence is not a JSON object binds nothing (`evidence_rowids`)."""
+    entry = _entry(full_repo)
+    repo = str(entry.get("repo") or "")
+    with closing(query_trail_ro(resolve_db_path(None))) as conn, read_trail_snapshot(conn):
+        return bool(evidence_rowids(conn, _RECORDED_SQL, ["spawn_verify", MECHANICAL_VERIFY_DECISION,
+                                                          str(entry.get("slug") or ""), repo, repo.lower()],
+                                    lambda ev: ev is not None and _round_matches(ev, target, links)))
 
 
 def _query_rows(conn: sqlite3.Connection, entry: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -106,37 +130,7 @@ def _query_rows(conn: sqlite3.Connection, entry: Mapping[str, Any]) -> list[dict
         if str(exc) == "no such table: decisions":
             return []
         raise
-    return [row_to_dict(r) for r in cursor]
-
-
-def _published_branches(rows: list[dict[str, Any]], pr_number: int) -> dict[str, list[tuple[str, str]]]:
-    """Branch -> every ``(head_sha, base_branch)`` a ``published`` ``publish_change`` row links to Change
-    ``pr_number`` (the only proof that a local-first round belongs to that Change)."""
-    links: dict[str, list[tuple[str, str]]] = {}
-    for row in rows:
-        ev = row["evidence"]
-        if row["decision"] == "publish_change" and row.get("result") == "published" \
-                and ev.get("change_id") == pr_number and isinstance(ev.get("branch"), str):
-            links.setdefault(ev["branch"], []).append((str(ev.get("head_sha") or "").lower(),
-                                                       str(ev.get("base_branch") or "")))
-    return links
-
-
-def _round_matches(ev: Mapping[str, Any], target: Target, links: Mapping[str, list[tuple[str, str]]]) -> bool:
-    if "branch" in target:
-        return ev.get("pr_number") is None and ev.get("branch") == target["branch"]
-    if ev.get("pr_number") == target["pr_number"]:
-        return True
-    branch = ev.get("branch")
-    linked = links.get(branch, []) if ev.get("pr_number") is None and isinstance(branch, str) else []
-    return (str(ev.get("head_sha") or "").lower(), str(ev.get("base_branch") or "")) in linked
-
-
-def target_rounds(rows: list[dict[str, Any]], target: Target) -> list[dict[str, Any]]:
-    """The target's active ``spawn_verify`` rows among ``rows`` (`_trail_rows`), newest first: a local branch's own
-    rows; a numbered Change's rows plus the rows of a branch a ``published`` ``publish_change`` row links to it at
-    the same head and base."""
-    return [row for row, _ in RepoRounds(rows).rounds_of(target)]
+    return [*({**row_to_dict(r), "seq": r["seq"]} for r in cursor), *specialist_reruns_on(conn, repo_spellings(entry))]
 
 
 # Only a row that may carry a roster or a published link (`index_rosters` checks each exactly).
@@ -180,6 +174,8 @@ class RepoRounds:
     ``published`` links by Change and its owner countersign rows; each round's roster is parsed at most once. A batch
     looks every target up here, so it scans the Repository's rows once however many targets it decides."""
 
+    repo = ""  # the Repository the rows belong to (`_repo_index`), which every rerun record names
+
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
         self.countersigns: list[dict[str, Any]] = []  # `_ROUND_SQL` reads only unsuperseded rows
@@ -190,7 +186,11 @@ class RepoRounds:
         self._links: dict[Any, dict[str, list[tuple[str, str]]]] = {}
         self._rosters: dict[int, Any] = {}
         self._owners: Optional[dict[str, set[str]]] = None
+        self._reruns_by_round: dict[Optional[str], list[dict[str, Any]]] = {}  # append order, as `_query_rows` reads them
         for at, row in enumerate(rows):
+            if row["decision"] == RERUN_SPECIALIST_DECISION:
+                self._reruns_by_round.setdefault(rerun_round_id(row), []).append(row)
+                continue
             ev = row["evidence"]
             pr, branch = ev.get("pr_number"), ev.get("branch")
             if row["decision"] == "spawn_verify":
@@ -214,11 +214,23 @@ class RepoRounds:
 
     def _roster(self, at: int) -> Any:
         if at not in self._rosters:
-            self._rosters[at] = parse_roster(self.rows[at]["evidence"].get("specialists"))
+            self._rosters[at] = self.roster_of(self.rows[at])
         return self._rosters[at]
 
+    def roster_of(self, row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+        """``row``'s parsed roster with the attempts its recorded reruns make (`effective_roster`), ``None`` when it is
+        malformed. A rerun that names no round counts against every earlier round of its Workstream, so a fresh Verify
+        recovers from it."""
+        roster = parse_roster(row["evidence"].get("specialists"))
+        if roster is None:
+            return None
+        lost = any(r["seq"] > (row.get("seq") or 0) and r.get("workstream") in (row.get("workstream"), "", None)
+                   for r in self._reruns_by_round.get(None, ()))
+        out = effective_roster(row, roster, self._reruns_by_round.get(str(row["id"]), ()), repo=self.repo)
+        return {**out, "attempts_error": UNREADABLE_RERUN} if lost and roster["reviewers"] else out
+
     def rounds_of(self, target: Target) -> list[tuple[dict[str, Any], Any]]:
-        """``[(round row, parsed roster)]`` of ``target`` (the rows `target_rounds` finds), newest first."""
+        """``[(round row, parsed roster)]`` of ``target`` (the rows `_round_matches` finds), newest first."""
         links: Mapping[str, list[tuple[str, str]]] = {}
         if "branch" in target:
             found = self._by_branch.get(target["branch"], []) if _hashable(target["branch"]) else []
@@ -236,14 +248,18 @@ class RepoRounds:
             self._owners = round_owners([(self.rows[at], self._roster(at)) for at in self._rounds])
         return self._owners
 
+    def rostering(self, card_id: str) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
+        """``(round row, roster)`` of the one round naming ``card_id``; ``None`` when none or several do."""
+        named = self.owners().get(card_id)
+        return next(((self.rows[at], self._roster(at)) for at in self._rounds if {str(self.rows[at]["id"])} == named), None)
+
 
 def round_owners(rounds: Iterable[tuple[Mapping[str, Any], Any]]) -> dict[str, set[str]]:
-    """Card id -> the ids of the ``rounds`` (``[(round row, parsed roster)]``) whose roster names it."""
+    """Card id -> the ids of the ``rounds`` (``[(round row, parsed roster)]``) whose roster or reruns name it."""
     owners: dict[str, set[str]] = {}
     for row, roster in rounds:
-        for r in (roster or {}).get("reviewers", []):
-            if r["card_id"]:
-                owners.setdefault(str(r["card_id"]), set()).add(str(row["id"]))
+        for card_id in _card_ids([(row, roster)]):
+            owners.setdefault(card_id, set()).add(str(row["id"]))
     return owners
 
 
@@ -309,17 +325,22 @@ def _card_rows(conn: sqlite3.Connection, card_ids: list[str]) -> tuple[list[dict
     available = table_columns(conn, "tasks", strict=True)
     tasks = [dict(r) for r in chunked_in_query(
         conn, f"SELECT {select_list(_CARD_COLUMNS, available)} FROM tasks WHERE id IN ({{placeholders}})", card_ids)]
-    return tasks, load_runs_by_task(conn, [t["id"] for t in tasks])
+    ids = [t["id"] for t in tasks]
+    parents = load_card_parents(conn, ids, strict=True) if table_columns(conn, "task_links") else None
+    linked = tasks if parents is None else [{**t, "parents": parents.get(t["id"], [])} for t in tasks]
+    return linked, load_runs_by_task(conn, ids)
 
 
 def card_facts(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], *, round_id: Optional[str]) -> dict[str, Any]:
     """The facts `land_gate.specialist_reviewer_state` reads from one Card: its status, skill-decided phase, trusted
     header stamp and identity (``round_id``: the one round rostering it, ``None`` when reused or unrostered) and
-    latest run's outcome and metadata. The title is never read."""
+    latest run's id, outcome and metadata; its ``unit`` stamp and ``parents`` (``None``: unknown) bind only a
+    replacement attempt (`_attempt_state`). The title is never read."""
     last = runs[-1] if runs else {}
     return {"status": task.get("status"), "phase": classify_phase({"skills": task.get("skills")}),
             "stamp": parse_specialist_stamp(task.get("body")), "identity": card_identity(task.get("body"), round_id),
-            "outcome": last.get("outcome"), "metadata": parse_json_dict(last.get("metadata"))}
+            "unit": parse_unit_slug(task.get("body")), "parents": task.get("parents"),
+            "run_id": last.get("id"), "outcome": last.get("outcome"), "metadata": parse_json_dict(last.get("metadata"))}
 
 
 def _round_view(row: Mapping[str, Any], roster: Mapping[str, Any], index: Optional[int] = None) -> dict[str, Any]:
@@ -327,18 +348,68 @@ def _round_view(row: Mapping[str, Any], roster: Mapping[str, Any], index: Option
     ev = row["evidence"]
     return {"id": row["id"], "index": index, "ts": row.get("ts"), "head_sha": ev.get("head_sha"), "base_branch": roster["base_branch"],
             "policy_revision": roster["policy_revision"], "pr_number": ev.get("pr_number"), "branch": ev.get("branch"),
-            "workstream": row.get("workstream"), "rostered": bool(roster["reviewers"])}
+            "workstream": row.get("workstream"), "unit": ev.get("unit"), "rostered": bool(roster["reviewers"]),
+            **recorded_pins(ev)}
 
 
-def _reviewer_row(entry: Mapping[str, Any], card: Optional[Mapping[str, Any]], *, role: str,
-                  revision: Optional[str], head: Any, identity: Mapping[str, Any]) -> dict[str, Any]:
-    state = specialist_reviewer_state(entry, card, role=role, policy_revision=revision, head_sha=head,
-                                      round_identity=identity)
-    meta = ((card or {}).get("metadata") or {}) if state in SPECIALIST_VERDICTS else {}
+def _attempt_state(entry: Mapping[str, Any], attempt: Mapping[str, Any], card: Optional[Mapping[str, Any]],
+                   row: Mapping[str, Any], *, role: str, revision: Optional[str], identity: Mapping[str, Any]) -> str:
+    """`specialist_reviewer_state` of one attempt on the round ``row``. A replacement's Card must also carry the
+    round's Unit stamp and have exactly the round's Build as its parent."""
+    if attempt["attempt"] > 1 and card is not None and card["identity"] is not None:
+        parent, linked = row.get("card_id"), card["parents"]
+        identity = {**identity, "unit": row["evidence"].get("unit"), "parents": [parent] if parent else []}
+        card = {**card, "identity": {**card["identity"], "unit": card["unit"], "parents": linked}}
+    return specialist_reviewer_state({**entry, "card_id": attempt["card_id"]}, card, role=role, policy_revision=revision,
+                                     head_sha=row["evidence"].get("head_sha"), round_identity=identity)
+
+
+def _reviewer_row(entry: Mapping[str, Any], cards: Mapping[str, Any], row: Mapping[str, Any], roster: Mapping[str, Any],
+                  *, role: str, revision: Optional[str], identity: Mapping[str, Any]) -> dict[str, Any]:
+    """One rostered reviewer: its controlling attempt judged for ``role`` under ``revision``, and every attempt as
+    recorded (the round's own role and revision). Contradictory recorded attempts are ``malformed``: none controls."""
+    def result(attempt: Mapping[str, Any], **as_: Any) -> tuple[str, Mapping[str, Any]]:
+        card = cards.get(str(attempt["card_id"]))
+        state = _attempt_state(entry, attempt, card, row, identity=identity, **as_)
+        return state, ((card or {}).get("metadata") or {}) if state in SPECIALIST_VERDICTS else {}
+
+    attempts = []
+    for attempt in entry["attempts"]:
+        state, meta = result(attempt, role=str(entry["role"]), revision=roster["policy_revision"])
+        attempts.append({**{k: attempt[k] for k in ("attempt", "card_id", "ts", "actor", "why")}, "state": state,
+                         **{k: meta.get(k) for k in ("verdict", "reason")}, "findings": meta.get("findings") or []})
+    broken = entry["attempts_error"] is not None
+    state, meta = ("malformed", {}) if broken else result(entry["attempts"][-1], role=role, revision=revision)
     return {"id": entry.get("id"), "name": entry.get("name"), "role": role, "state": state,
             "verdict": meta.get("verdict"),
             "reason": meta.get("reason"), "findings": meta.get("findings") or [], "model": entry.get("model"),
-            "card_id": entry.get("card_id"), "head_sha": meta.get("head_sha"), "brief_sha256": entry.get("brief_sha256")}
+            "card_id": entry.get("card_id"), "head_sha": meta.get("head_sha"), "brief_sha256": entry.get("brief_sha256"),
+            "controlling_attempt": None if broken else attempts[-1]["attempt"], "attempts": attempts}
+
+
+def attempt_result(conn: sqlite3.Connection, card_id: str, run_id: Optional[int] = None) -> Optional[dict[str, Any]]:
+    """``{workstream, repo_slug, evidence}`` of the ``specialist_result`` row of one ended run of a rostered Card
+    (``run_id``; default: its newest) on the lent `kanban.db` ``conn``: which attempt of which round it was and how
+    that run ended, judged by the gate's own rule. ``None``: no ended run, or no one round names the Card. Audit only."""
+    tasks, runs = _card_rows(conn, [card_id])
+    ended = [r for r in runs.get(card_id) or () if r.get("outcome") and run_id in (None, r.get("id"))]
+    identity = card_identity(tasks[0].get("body"), None) if tasks else None
+    if not ended or identity is None:
+        return None
+    entry = _entry(identity["repo"])
+    found = _repo_index(entry, _trail_rows(entry)).rostering(card_id)
+    if found is None:
+        return None
+    row, roster = found
+    reviewer, attempt = next((r, a) for r in roster["reviewers"] for a in r["attempts"] if a["card_id"] == card_id)
+    # The run is over even when a crash already made its Card ready again.
+    card = card_facts({**tasks[0], "status": "done"}, ended[-1:], round_id=str(row["id"]))
+    state = _attempt_state(reviewer, attempt, card, row, role=str(reviewer["role"]), revision=roster["policy_revision"],
+                           identity=round_identity(str(entry["repo"]), row, roster))
+    return {"workstream": row.get("workstream"), "repo_slug": row.get("repo_slug"), "evidence": build_result_evidence(
+        round_id=str(row["id"]), reviewer_id=str(reviewer["id"]), attempt=attempt, run_id=ended[-1].get("id"),
+        outcome=ended[-1].get("outcome"), state=state,
+        reported=card["metadata"] if state in SPECIALIST_VERDICTS else {})}
 
 
 def _history(repo: str, rounds: list[tuple[dict[str, Any], dict[str, Any], int]],
@@ -346,10 +417,23 @@ def _history(repo: str, rounds: list[tuple[dict[str, Any], dict[str, Any], int]]
     """Rounds of the target with each rostered reviewer's result as reviewed (its own identity, head, revision and
     brief digest), so a late advisory result or a Verdict of a removed reviewer stays visible under its round."""
     return [{**_round_view(row, roster, index), "reviewers": [
-        _reviewer_row(r, cards.get(str(r.get("card_id"))), role=str(r["role"]), revision=roster["policy_revision"],
-                      head=row["evidence"].get("head_sha"), identity=round_identity(repo, row, roster))
+        _reviewer_row(r, cards, row, roster, role=str(r["role"]), revision=roster["policy_revision"],
+                      identity=round_identity(repo, row, roster))
         for r in roster["reviewers"]]}
         for row, roster, index in rounds]
+
+
+def round_reviewers(entry: Mapping[str, Any], rows: Iterable[Mapping[str, Any]], tasks: list[dict[str, Any]],
+                    runs: Mapping[str, Any]) -> dict[str, Optional[list[dict[str, Any]]]]:
+    """``{round id: its rostered reviewers as reviewed (`_history`)}`` of ``spawn_verify`` ``rows`` over already read
+    Cards and runs (``None``: a malformed roster or unreadable reruns), required and advisory alike; `trail.db` read
+    errors propagate."""
+    index = _repo_index(entry, _trail_rows(entry))
+    cards = _cards_of(tasks, runs, index.owners())
+    recorded = {str(row["id"]): row for row in index.rows}
+    rosters = {rid: (row, index.roster_of(recorded.get(rid, row))) for row in rows if (rid := str(row["id"]))}
+    return {rid: None if roster is None or roster["attempts_error"] is not None else _history(str(entry["repo"]), [(dict(row), roster, 0)], cards)[0]["reviewers"]
+            for rid, (row, roster) in rosters.items()}
 
 
 Gathered = tuple[Optional[str], bool, list[tuple[dict[str, Any], Any]], dict[str, Any], list[dict[str, Any]]]
@@ -359,22 +443,38 @@ SIGNED_ROUNDS = "_signed_round_ids"
 UNSHOWN_HISTORY = "_unshown_history"  # Private `landed_review` key: earlier rounds of a malformed recorded round.
 _KANBAN_UNREADABLE = "kanban.db could not be read"
 _MALFORMED_ROSTER = "the newest Verify round's specialist roster is malformed"
+_UNREADABLE_RERUNS = f"{UNREADABLE_RERUN}, so which attempts of the newest Verify round count is unknown; run a fresh full Verify"
 
 
-def _card_ids(rounds: list[tuple[dict[str, Any], Any]]) -> list[str]:
-    return sorted({str(r["card_id"]) for _, roster in rounds if roster for r in roster["reviewers"] if r["card_id"]})
+def _repo_index(entry: Mapping[str, Any], rows: list[dict[str, Any]]) -> RepoRounds:
+    index = RepoRounds(rows)
+    index.repo = str(entry.get("repo") or "")
+    return index
+
+
+def _card_ids(rounds: Iterable[tuple[Mapping[str, Any], Any]]) -> list[str]:
+    """The Card of every attempt of every reviewer the ``rounds`` roster."""
+    return sorted({str(a["card_id"]) for _, roster in rounds if roster for r in roster["reviewers"]
+                   for a in r["attempts"] if a["card_id"]})
+
+
+def _roster_error(rounds: list[tuple[dict[str, Any], Any]]) -> Optional[str]:
+    """Why the deciding (first) round's roster cannot be judged; earlier rounds never matter."""
+    if not rounds:
+        return None
+    roster = rounds[0][1]
+    return _MALFORMED_ROSTER if roster is None else _UNREADABLE_RERUNS if roster["attempts_error"] else None
 
 
 def _gathered(index: RepoRounds, rounds: list[tuple[dict[str, Any], Any]], cards: dict[str, Any]) -> Gathered:
-    error = _MALFORMED_ROSTER if rounds and rounds[0][1] is None else None  # earlier rounds keep their countersigns
-    return error, False, rounds, cards, index.countersigns_for(rounds)
+    return _roster_error(rounds), False, rounds, cards, index.countersigns_for(rounds)
 
 
 def _gather(entry: Mapping[str, Any], target: Target) -> Gathered:
     """``(evidence error, whether a store was unreadable, [(round row, parsed roster)] newest first, rostered Cards,
     active countersign rows)``."""
     try:
-        index = RepoRounds(_trail_rows(entry))
+        index = _repo_index(entry, _trail_rows(entry))
         rounds = index.rounds_of(target)
     except (sqlite3.Error, OSError, ValueError):
         return _TRAIL_UNREADABLE, True, [], {}, []
@@ -390,10 +490,9 @@ def _repo_policy(repo_spec: str) -> tuple[Optional[dict[str, Any]], Optional[str
     """``(entry, error, reviewers, required revision)``. An unreadable registry is an error. A Repository the readable
     registry does not list has no stored policy, so only its recorded rounds can require a review."""
     try:
-        entry = get_repo(repo_spec)
+        entry = _entry(repo_spec)
     except ValueError:
         return None, "the Repository registry is unreadable", [], None
-    entry = entry or {"repo": repo_spec, "slug": ""}
     return (entry, *_policy(entry))
 
 
@@ -410,24 +509,56 @@ def _round_drift(target: Target, newest: Optional[tuple[dict[str, Any], Any]], v
            f"({verify_round_id or 'none'}); retry once the rounds settle"
 
 
+def _unit_gathered(gathered: Gathered, repo: str, target: Target, claim: SubjectClaim) -> Gathered:
+    """``gathered`` narrowed to the rounds of the Unit a landing's ``claim`` names, its governing round first: another
+    Unit's round neither clears nor blocks it, and an unknown Unit or round is an evidence error. So is a round of the
+    Unit recorded after ``gathered`` was read: no older round is judged in its place."""
+    found = read_landing_round(repo, target, claim)
+    if not found.readable:
+        return "trail.db or kanban.db could not be read", True, [], {}, []
+    by_id = {str(row["id"]): (row, roster) for row, roster in gathered[2]}
+    late = next((i for i in found.round_ids if i not in by_id), None)
+    rounds = [] if late is not None else [by_id[i] for i in found.round_ids]
+    error = found.refusal or found.problem or (
+        f"Verify round {late} was recorded while the review was read; retry once the rounds settle" if late is not None
+        else _roster_error(rounds))
+    return error, False, rounds, gathered[3], gathered[4]
+
+
 def specialist_review(repo_spec: str, target: Target, *, live_head: Any, target_base: Any,
-                      verify_round_id: Any = _UNBOUND, raise_unavailable: bool = False) -> dict[str, Any]:
+                      verify_round_id: Any = _UNBOUND, raise_unavailable: bool = False,
+                      claim: Optional[SubjectClaim] = None) -> dict[str, Any]:
     """The required specialist review of ``target`` at ``live_head`` against ``target_base``: ``state``
     (`land_gate.SPECIALIST_STATES`), ``reason``, ``policy_revision``, the deciding ``round`` (the target's newest,
     never an older passing one), ``countersignable``, ``failing_reviewer_ids``, ``countersign_id``, every current
     policy reviewer's row and, in ``history``, the earlier rounds plus the deciding one while any of its recorded
     reviewers is not shown fresh in ``reviewers`` (stale or removed). A gate passes ``verify_round_id``, the
     `VerifyOutcome.round_id` its built-in checks judged: a different deciding round blocks while a review applies.
+    A landing passes its ``claim`` too, so only its own Unit's rounds are read (``None``: every Unit's, for status).
     With ``raise_unavailable``, an unreadable store raises `SpecialistStoreUnavailableError` instead. Strictly
     read-only."""
     entry, error, reviewers, revision = _repo_policy(repo_spec)
     gathered: Gathered = (error, entry is None, [], {}, [])  # `_repo_policy` returns no entry only when unreadable
     if error is None and entry is not None:
         gathered = _gather(entry, target)
+        if claim is not None and not gathered[1]:
+            gathered = _unit_gathered(gathered, str(entry.get("repo") or repo_spec), target, claim)
     if gathered[1] and raise_unavailable:
         raise SpecialistStoreUnavailableError(f"specialist review evidence is unavailable: {gathered[0]}")
     return _assemble(entry or {"repo": repo_spec}, target, reviewers, revision, gathered, live_head=live_head,
                      target_base=target_base, verify_round_id=verify_round_id)
+
+
+def rostered_claims(repo_spec: str, target: Target) -> list[Optional[SubjectClaim]]:
+    """The `specialist_review` claim of each Unit with a rostered round on ``target``, the most recently reviewed Unit
+    first; ``[None]`` when no round rosters a Card or the evidence is unusable, which the review then reports."""
+    entry, error, _, _ = _repo_policy(repo_spec)
+    named: dict[tuple[str, str], str] = {}  # (Workstream, Unit) -> a Card its round rosters, which names that Unit
+    for row, roster in _gather(entry, target)[2] if entry is not None and error is None else []:
+        # A round's own lanes name its Unit; a replacement's Card is on no recorded round.
+        for card_id in round_lane_ids(row["evidence"])[:1] if _card_ids([(row, roster)]) else ():
+            named.setdefault((str(row.get("workstream") or ""), repr(row["evidence"].get("unit"))), card_id)
+    return [SubjectClaim(card_id=card_id) for card_id in named.values()] or [None]
 
 
 def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapping[str, Any], *, trail_conn: Any,
@@ -445,7 +576,8 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
     plans = {key: policies[str(req["repo"])] for key, req in requests.items()}
     landed = [plans[k][0] for k, req in requests.items() if req.get("landed")]
     rows_by_repo = _repo_trail_rows([*(p[0] for p in plans.values() if p[1] is None), *landed], trail_conn)
-    indexes = {repo: RepoRounds(rows) for repo, rows in rows_by_repo.items() if rows is not None}
+    entries = {_repo_key(entry): entry for entry, *_ in plans.values()}
+    indexes = {key: _repo_index(entries[key], rows) for key, rows in rows_by_repo.items() if rows is not None}
     landings = {repo: None if rows is None else _landing_index(rows)
                 for repo, rows in _repo_trail_rows(landed, trail_conn, read=_landing_rows).items()}
     rounds = {key: index.rounds_of(requests[key]["target"]) for key, (entry, error, _, _) in plans.items()
@@ -470,9 +602,19 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
             gathered = _request_gathered(*lent)
         out[key] = _assemble(entry, req["target"], reviewers, revision, gathered,
                              live_head=req["live_head"], target_base=req["target_base"])
+        if deciding := _deciding_runs(out[key], gathered[3]):
+            out[key][DECIDING_RUNS] = deciding
         if signed := signed_rounds(entry, req["target"], gathered):
             out[key][SIGNED_ROUNDS] = signed
     return out
+
+
+def _deciding_runs(review: Mapping[str, Any], cards: Mapping[str, Any]) -> dict[str, Any]:
+    """``{reviewer id: run id}`` of ``review``'s failing reviewers, read from the Cards that decided it (whichever
+    Workstream they belong to); a reviewer whose run is unknown is left out."""
+    failing = set(review["failing_reviewer_ids"])
+    runs = {r["id"]: (cards.get(str(r["card_id"])) or {}).get("run_id") for r in review["reviewers"] if r["id"] in failing}
+    return {rid: run for rid, run in runs.items() if run is not None}
 
 
 def _repo_key(entry: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -544,7 +686,12 @@ def _pinned_rounds(rounds: list[tuple[dict[str, Any], Any]], landing: Mapping[st
     their retry history) and the target's earlier rounds; none when it recorded no review or that round is missing or superseded."""
     recorded = landing.get("specialist_review")
     at = _landed_round(rounds, recorded) if isinstance(recorded, Mapping) else None
-    return [] if at is None else rounds[at:]
+    if at is None or not isinstance(recorded, Mapping):
+        return []
+    row, roster = rounds[at]
+    listed = recorded.get("reviewers")
+    cards = {r.get("id"): r.get("card_id") for r in listed if isinstance(r, Mapping)} if isinstance(listed, list) else {}
+    return [(row, None if roster is None else pinned_roster(roster, cards)), *rounds[at + 1:]]
 
 
 def landed_review(entry: Mapping[str, Any], target: Target, gathered: Gathered,
@@ -598,7 +745,7 @@ def signed_rounds(entry: Mapping[str, Any], target: Target, gathered: Gathered) 
     """Ids of the target's recorded rounds whose own failing required set an active owner countersign covers at that
     round's head and base (`countersign_expectation` of `_recorded_decision`; a revoked countersign is inactive)."""
     error, _, rounds, cards, countersigns = gathered
-    if error not in (None, _MALFORMED_ROSTER) or not countersigns:
+    if error not in (None, _MALFORMED_ROSTER, _UNREADABLE_RERUNS) or not countersigns:
         return []
     by_round: dict[str, list[Mapping[str, Any]]] = {}
     for cs in countersigns:
@@ -606,7 +753,7 @@ def signed_rounds(entry: Mapping[str, Any], target: Target, gathered: Gathered) 
     repo, out = str(entry.get("repo") or ""), []
     for i, (row, roster) in enumerate(rounds):
         bucket = by_round.get(rid := str(row["id"]))
-        if roster is None or not bucket:
+        if roster is None or roster["attempts_error"] is not None or not bucket:
             continue
         shown, decision = _recorded_decision(repo, (row, roster, len(rounds) - i), cards)
         recorded = {"countersignable": decision.countersignable, "round": shown, "reviewers": shown["reviewers"],
@@ -684,11 +831,9 @@ def _assemble(entry: Mapping[str, Any], target: Target, reviewers: list[dict[str
             revision is not None or newest is not None and newest[1]["policy_revision"] is not None):
         error = _round_drift(target, newest, verify_round_id)
     roster = {r["id"]: r for r in newest[1]["reviewers"]} if newest else {}
-    head = newest[0]["evidence"].get("head_sha") if newest else None
     identity = round_identity(repo, *newest) if newest else {}
-    rows = {r["id"]: _reviewer_row(roster[r["id"]], cards.get(str(roster[r["id"]].get("card_id"))), role=r["role"],
-                                   revision=revision, head=head, identity=identity)
-            for r in reviewers if r["id"] in roster}
+    rows = {r["id"]: _reviewer_row(roster[r["id"]], cards, *newest, role=r["role"], revision=revision, identity=identity)
+            for r in reviewers if newest and r["id"] in roster}
     newest_view = _round_view(newest[0], newest[1], len(rounds)) if newest else None
     facts = {"evidence_error": error, "policy_revision": revision,
              "reviewers": tuple((r["id"], r["role"]) for r in reviewers),
@@ -699,7 +844,7 @@ def _assemble(entry: Mapping[str, Any], target: Target, reviewers: list[dict[str
     out_rows = []
     for rid, role, state in decision.reviewers:
         row = rows.get(rid) or {"verdict": None, "reason": None, "findings": [], "model": None, "card_id": None,
-                                "head_sha": None}
+                                "head_sha": None, "controlling_attempt": None, "attempts": []}
         shown = state in SPECIALIST_VERDICTS  # a shown verdict keeps the brief digest it reviewed
         if not shown:
             row = {**row, "verdict": None, "reason": None, "findings": []}
@@ -712,6 +857,7 @@ def _assemble(entry: Mapping[str, Any], target: Target, reviewers: list[dict[str
     review = {"state": decision.state, "reason": decision.reason, "policy_revision": revision,
               "round": newest_view, "countersignable": decision.countersignable,
               "failing_reviewer_ids": list(decision.failing), "countersign_id": None, "reviewers": out_rows,
+              "generation": review_generation(newest[0]["id"], out_rows) if newest else None,
               "history": _history(repo, [(r, ro, i) for r, ro, i in indexed[0 if keep_newest else 1:]
                                          if ro is not None], cards)}
     expected = countersign_expectation(entry, target, review, live_head=live_head, target_base=target_base)
@@ -726,7 +872,8 @@ def countersign_expectation(entry: Mapping[str, Any], target: Target, review: Ma
                             target_base: Any) -> Optional[dict[str, Any]]:
     """The ``countersign_specialist`` evidence that covers ``review``'s failing set for ``target`` at ``live_head``
     against ``target_base`` (`trail.countersign.build_specialist_countersign_evidence`): ``None`` unless the review is
-    countersignable and every fact is valid. A branch target stays a branch (``str``), so its countersign never
+    countersignable and every fact is valid. Once a required reviewer was replaced it names every required attempt, so
+    no signature outlives a later replacement. A branch target stays a branch (``str``), so its countersign never
     covers the Change opened from it."""
     round_ = review.get("round")
     if not review.get("countersignable") or not round_ or not review.get("failing_reviewer_ids"):
@@ -738,22 +885,30 @@ def countersign_expectation(entry: Mapping[str, Any], target: Target, review: Ma
             change_id=target["pr_number"] if "pr_number" in target else target["branch"], base_branch=target_base,
             head_sha=live_head, policy_revision=review.get("policy_revision"), round_id=round_.get("id"),
             reviewers=[{"id": r["id"], "card_id": r["card_id"], "verdict": r["state"],
-                        "brief_sha256": r["brief_sha256"]} for r in review["reviewers"] if r["id"] in failing])
+                        "brief_sha256": r["brief_sha256"]} for r in review["reviewers"] if r["id"] in failing],
+            attempts=required_attempts(review["reviewers"]))
     except (ValueError, TypeError, KeyError):
         return None
 
 
 def specialist_status(repo_spec: str, *, change: Optional[int] = None, branch: Optional[str] = None,
-                      head_sha: Optional[str] = None, base_branch: Optional[str] = None) -> dict[str, Any]:
+                      head_sha: Optional[str] = None, base_branch: Optional[str] = None,
+                      workstream: Optional[str] = None, unit: Optional[str] = None) -> dict[str, Any]:
     """`specialist_review` for ``specialists status`` (read-only, no network): the head and base default to the local
     branch tip and the registered default branch, or to the Change's last recorded Merge Gate snapshot; an unknown
-    head or base blocks a required review as ``stale``. ``ValueError`` for an unregistered Repository or a bad
-    target."""
+    head or base blocks a required review as ``stale``. ``workstream`` (with its stamped ``unit``) reads only that
+    Unit's rounds, its governing one first in append order; without it every Unit's on the target, as before.
+    ``comparison`` sets what the deciding round recorded against what this read knows now. ``ValueError`` for an
+    unregistered Repository, a bad target or a scope that names no one reviewed Unit."""
     entry = get_repo(repo_spec)
     if entry is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio")
     if (change is None) == (branch is None):
         raise ValueError("pass exactly one of --change or --branch")
+    if unit is not None and workstream is None:
+        raise ValueError("--unit needs its --workstream")
+    claim = None if workstream is None else SubjectClaim(
+        validate_workstream_slug(workstream), unit=None if unit is None else validate_unit_slug(unit))
     head = validate_full_sha(head_sha, "head_sha") if head_sha is not None else None
     base = validate_branch_field(base_branch, "base_branch") if base_branch is not None else None
     if branch is not None:
@@ -772,9 +927,14 @@ def specialist_status(repo_spec: str, *, change: Optional[int] = None, branch: O
         snapshot = read_gate_snapshot(entry.get("slug"), validate_pr_number(change)) or {}
         head, base = head or snapshot.get("head_sha"), base or snapshot.get("base_branch")
         target = {"pr_number": validate_pr_number(change)}
-    review = specialist_review(str(entry.get("repo") or repo_spec), target, live_head=head, target_base=base)
+    full_repo = str(entry.get("repo") or repo_spec)
+    if claim is not None and (refusal := read_landing_round(full_repo, target, claim).refusal) is not None:
+        raise ValueError(f"{refusal}; name one reviewed Unit with --workstream and --unit")
+    review = specialist_review(full_repo, target, live_head=head, target_base=base, claim=claim)
     return {"ok": True, "repo": str(entry.get("slug") or repo_spec), "target": target, "head_sha": head,
-            "base_branch": base, "specialist_review": review}
+            "base_branch": base, "workstream": workstream, "unit": unit, "specialist_review": review,
+            "comparison": compared_pins(review["round"], head_sha=head, base_branch=base,
+                                        policy_revision=review["policy_revision"])}
 
 
 def review_applies(review: Optional[Mapping[str, Any]]) -> bool:
@@ -802,176 +962,3 @@ def specialist_summary(review: Mapping[str, Any]) -> dict[str, Any]:
             "round_id": (review.get("round") or {}).get("id"),
             "reviewers": [{"id": r["id"], "role": r["role"], "state": r["state"], "card_id": r["card_id"]}
                           for r in review["reviewers"]]}
-
-
-
-# --- Store loss and deferred Merge Gate criteria of a landing target (`verification.deferred_criteria`) ------------
-
-_VERIFY_COLUMNS = ("id", "title", "status", "skills", "body", "result")
-CardRuns = list[tuple[dict[str, Any], list[dict[str, Any]]]]
-_TRACKED_SQL = "SELECT d.rowid, d.evidence_json FROM decisions d WHERE d.decision IN (?, ?) AND d.repo_slug IN (?, ?, ?)"
-
-
-def _verify_cards() -> CardRuns:
-    """Every Code / Behavior Check card (archived too) with its runs; read errors propagate. Never creates the board
-    (a missing one raises: `land_store_refusal` refuses before any caller gets here)."""
-    conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
-    if conn is None:
-        raise sqlite3.OperationalError("kanban.db is missing")
-    with closing(conn):
-        available = table_columns(conn, "tasks", strict=True)
-        if not available:
-            return []
-        tasks = [t for t in (dict(r) for r in conn.execute(
-            f"SELECT {select_list(_VERIFY_COLUMNS, available)} FROM tasks")) if classify_phase(t) in VERIFY_PHASES]
-        runs = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
-    return [(t, runs.get(t["id"]) or []) for t in tasks]
-
-
-def _store_state(probe: Any) -> Optional[str]:
-    """``None`` when ``probe`` reads its store, else why not (``missing`` / ``unreadable or corrupt``)."""
-    try:
-        return None if probe() else "missing"
-    except (sqlite3.Error, OSError):
-        return "unreadable or corrupt"
-
-
-def _kanban_present() -> bool:
-    conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
-    if conn is None:
-        return False
-    with closing(conn):
-        table_columns(conn, "tasks", strict=True)  # a corrupt file raises; a board without tasks is no state
-    return True
-
-
-def _trail_present() -> bool:
-    path = resolve_db_path(None)
-    if not trail_db_exists(path):
-        return False
-    with closing(query_trail_ro(path)) as conn:
-        conn.execute("SELECT id FROM decisions LIMIT 1").fetchall()
-    return True
-
-
-def _tracked(entry: Mapping[str, Any], target: Target, links: Mapping[str, list[tuple[str, str]]]) -> bool:
-    """Whether any ``spawn_verify`` / ``mechanical_verify`` row of the Repository (superseded too) binds ``target``
-    (`_round_matches`); a row whose evidence is not a JSON object binds nothing (`evidence_rowids`)."""
-    repo = str(entry.get("repo") or "")
-    with closing(query_trail_ro(resolve_db_path(None))) as conn, read_trail_snapshot(conn):
-        return bool(evidence_rowids(conn, _TRACKED_SQL, ["spawn_verify", MECHANICAL_VERIFY_DECISION,
-                                                         str(entry.get("slug") or ""), repo, repo.lower()],
-                                    lambda ev: ev is not None and _round_matches(ev, target, links)))
-
-
-def _round_cards(row: Optional[Mapping[str, Any]]) -> frozenset[str]:
-    """Every Code / Behavior Check card id a ``spawn_verify`` ``row`` names (standard lanes and panel roster)."""
-    ev = row["evidence"] if row is not None else {}
-    lanes = ev.get("panel_lanes")
-    keys = (*CODE_TASK_KEYS, *BEHAVIOR_TASK_KEYS)
-    return frozenset(src[k].strip() for src in (ev, *(lane for lane in (lanes if isinstance(lanes, list) else [])
-                                                      if isinstance(lane, Mapping)))
-                     for k in keys if isinstance(src.get(k), str) and src[k].strip())
-
-
-def _card_head(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[str]:
-    """The head a PR-target Verification card ran at: its header ``- Expected HEAD SHA:`` stamp (`card_target_head`; a
-    malformed or conflicting stamp is unknown), else its latest run's ``head_sha``; ``None`` when unknown."""
-    if "- Expected HEAD SHA:" in card_header_block(task.get("body")):
-        return card_target_head(task.get("body"))
-    head = parse_json_dict((runs[-1] if runs else {}).get("metadata")).get("head_sha")
-    return str(head).lower() if is_full_sha(head) else None
-
-
-def _bound(task: dict[str, Any], runs: list[dict[str, Any]], key: str, target: Target, head_sha: Optional[str],
-           links: Mapping[str, list[tuple[str, str]]]) -> bool:
-    """Whether a Verification card is bound to the landed ``target``: a local branch's card (at exactly ``head_sha``
-    unless it is ``None``); a numbered Change's PR-target card unless its recorded head (`_card_head`) is
-    known and differs from a given ``head_sha`` (an unknown head stays bound: fail closed), or a local-target card at a
-    ``(head_sha, base_branch)`` a ``published`` ``publish_change`` row links to it (`_published_branches`, the rule
-    `target_rounds` applies) and, given ``head_sha``, at exactly that head (an older-head card binds no deferral)."""
-    try:
-        pr, local = card_targets(task, runs)
-    except (TypeError, ValueError):
-        return False  # malformed run metadata names no target
-    if local is not None and str(local.get("repo") or "").lower() != key:
-        return False
-    if "branch" in target:
-        return local is not None and local["branch"] == target["branch"] and head_sha in (None, local["head_sha"])
-    if local is not None:
-        return (local["head_sha"], local["base_branch"]) in links.get(local["branch"], []) \
-            and head_sha in (None, local["head_sha"])
-    return (pr is not None and str(pr.get("repo") or "").lower() == key and pr.get("number") == target["pr_number"]
-            and (not head_sha or _card_head(task, runs) in (None, head_sha)))
-
-
-def land_store_health() -> dict[str, Optional[str]]:
-    """`LAND_STORES` name -> ``None`` (readable) or why not; strictly read-only, never creating either store."""
-    return {"kanban.db": _store_state(_kanban_present), "trail.db": _store_state(_trail_present)}
-
-
-def land_store_refusal(full_repo: str, target: Target) -> Optional[str]:
-    """Why landing ``target`` is refused for lost Factonio state (``None``: it is not), decided by
-    `store_loss_refusal` over one read of both stores' health, of whether any Verify row binds the Change (tracked)
-    and of the cards its newest active round names (the round the Verify gate decides on). Strictly read-only; a
-    store that fails mid-read refuses as unreadable."""
-    health = land_store_health()
-    if any(health.values()):
-        return store_loss_refusal(health)
-    entry = get_repo(full_repo) or {"repo": full_repo, "slug": ""}
-    key = full_repo.lower()
-    try:
-        active = _trail_rows(entry)
-        links = _published_branches(active, int(target["pr_number"])) if "pr_number" in target else {}
-        tracked = _tracked(entry, target, links)
-        cards = _verify_cards() if tracked else []
-    except (sqlite3.Error, OSError, ValueError):
-        return store_loss_refusal({})
-    rounds = target_rounds(active, target)
-    return store_loss_refusal(
-        health, tracked=tracked, named=_round_cards(rounds[0] if rounds else None),
-        on_board=frozenset(str(t["id"]) for t, _ in cards),
-        bound_on_board=any(_bound(t, r, key, target, None, links) for t, r in cards))
-
-
-def _card_deferral(runs: list[dict[str, Any]]) -> Optional[frozenset[str]]:
-    return deferred_kinds(parse_json_dict((runs[-1] if runs else {}).get("metadata")))
-
-
-def bound_deferral(full_repo: str, target: Target, head_sha: str) -> Optional[frozenset[str]]:
-    """The union of the ``deferred_criteria`` kinds over every non-archived Behavior Check card bound to the landed
-    ``target`` at ``head_sha`` (`_bound`); ``None`` (fail closed) when a bound card's deferral is malformed. Read errors
-    propagate. Strictly read-only."""
-    entry = get_repo(full_repo) or {"repo": full_repo, "slug": ""}
-    key = full_repo.lower()
-    links = _published_branches(_trail_rows(entry), int(target["pr_number"])) if "pr_number" in target else {}
-    kinds: set[str] = set()
-    for task, runs in _verify_cards():
-        if task.get("status") == "archived" or classify_phase(task) != "verify-behavior" \
-                or not _bound(task, runs, key, target, head_sha.lower(), links):
-            continue
-        found = _card_deferral(runs)
-        if found is None:
-            return None
-        kinds |= found
-    return frozenset(kinds)
-
-
-DEFERRAL_UNREADABLE = ("the Behavior Checks bound to this Change could not be read (kanban.db / trail.db read "
-                       "failed); refusing to land")
-
-
-def deferral_gate(facts: dict[str, Any], gate: dict[str, Any], full_repo: str, target: Target, *, forge: str,
-                  conclusions: Any) -> tuple[dict[str, Any], Optional[str]]:
-    """``(gate, unreadable refusal)``: apply the bound deferral (`bound_deferral`) to the ``ci_status`` fact
-    (`deferral_ci_status` over the gate's raw ``conclusions``) before a land path's `land_authorization`; an unmet
-    deferral joins the returned gate's ``blockers``, so the Merge Gate refusal names its kind. A failed read leaves
-    ``facts`` unchanged and returns `DEFERRAL_UNREADABLE`, which the land path applies as its Verify refusal."""
-    try:
-        kinds = bound_deferral(full_repo, target, str(gate.get("head_sha") or ""))
-    except (sqlite3.Error, OSError, ValueError):
-        return gate, DEFERRAL_UNREADABLE
-    facts["ci_status"], why = deferral_ci_status(
-        facts.get("ci_status"), kinds, forge=forge, checks=gate.get("checks"), check_conclusions=conclusions,
-        blocker_categories=gate.get("blocker_categories"))
-    return (gate if why is None else {**gate, "blockers": [*(gate.get("blockers") or []), why]}), None

@@ -47,12 +47,29 @@ class _Grain(NamedTuple):
     reads: ReadSet
     token: Hashable  # `_read_tokens` of ``reads`` as projected; `_UNSURE` when a write may have raced the projection
     grain: Hashable  # the global (``pr-gates/``, `summaries.db`) `_grain_token` it was last validated at
+    prior: Optional[_Grain] = None  # the evidence of the base recorded before this one: a late read never drops it
 
 
 _UNSURE = object()
 GRAINS: dict[str, _Grain] = {}
 _RACES = [0]  # bumped per projection a gate / summary write raced: a fresh version never repeats a raced one's
 _GRAINS_LOCK = threading.Lock()
+
+
+def _grain_for(name: str, base: Hashable) -> Optional[_Grain]:
+    """The recorded `_Grain` of ``name`` at exactly ``base`` (the caller holds `_GRAINS_LOCK`)."""
+    grain = GRAINS.get(name)
+    while grain is not None and grain.base != base:
+        grain = grain.prior
+    return grain
+
+
+def _record(name: str, grain: _Grain) -> None:
+    """``grain`` as the newest evidence of ``name``, keeping that of one other base (the caller holds `_GRAINS_LOCK`)."""
+    other = GRAINS.pop(name, None)
+    while other is not None and other.base == grain.base:
+        other = other.prior
+    GRAINS[name] = grain._replace(prior=other and other._replace(prior=None))
 
 
 def _grain_token() -> tuple[str, str]:
@@ -74,7 +91,7 @@ def grain_versions(bases: Mapping[str, Hashable], grain: Hashable) -> dict[str, 
     (`_UNSURE`) is never reused and bumps `_RACES`, so a later fresh version never repeats its key even once the
     read state (and the ``pr-gates/`` listing in ``grain``) is back to the one it was selected at."""
     with _GRAINS_LOCK:
-        known = {n: g for n in bases if (g := GRAINS.get(n)) is not None and g.base == bases[n]}
+        known = {n: g for n in bases if (g := _grain_for(n, bases[n])) is not None}
         races = _RACES[0]
     now = _read_tokens({n: g.reads for n, g in known.items() if g.grain != grain and g.token is not _UNSURE})
     out: dict[str, Hashable] = {}
@@ -85,8 +102,9 @@ def grain_versions(bases: Mapping[str, Hashable], grain: Hashable) -> dict[str, 
             continue
         out[name] = g.version
         with _GRAINS_LOCK:
-            if g.grain != grain and GRAINS.get(name) is g:
-                GRAINS[name] = g._replace(grain=grain)
+            if g.grain != grain and _grain_for(name, base) is g:
+                newest, checked = GRAINS[name], g._replace(grain=grain)
+                GRAINS[name] = checked if newest is g else newest._replace(prior=checked)
     return out
 
 
@@ -104,8 +122,7 @@ def project_grained(own: list[str], bases: Mapping[str, Hashable], versions: Map
     with _GRAINS_LOCK:
         for name, read in reads.items():
             token = (before[name] if read == predicted.get(name) else after[name]) if steady else _UNSURE
-            GRAINS.pop(name, None)
-            GRAINS[name] = _Grain(bases[name], versions[name], read, token, grain)
+            _record(name, _Grain(bases[name], versions[name], read, token, grain))
         while len(GRAINS) > memo.MAX_ENTRIES:
             del GRAINS[next(iter(GRAINS))]
         _RACES[0] += not steady

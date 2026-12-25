@@ -17,6 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Optional, Sequence, Union
 
+from ..config.config import resolve_repo_slug
 from ..foundation.validators import (
     OWNER_REPO_RE,
     parse_forge_repo_spec,
@@ -40,13 +41,10 @@ from ..foundation.vocabulary import (
 from .store import (
     facade,
     filter_sql,
-    query_trail_ro,
     read_trail_snapshot,
     resolve_db_path,
-    resolve_repo_slug,
     row_to_dict,
     row_workstream,
-    trail_db_exists,
     workstream_column,
 )
 
@@ -61,11 +59,11 @@ _RESOLVING_RESULTS = frozenset({
 # A `fail` row (e.g. a blocking Mechanical Verification receipt) is closed only by a later row that passed, merged or published
 # the exact same target in the same workstream and repo: never by an unrelated PR or branch logged in the workstream.
 _FAIL_RESOLVING_RESULTS = frozenset({"pass", "merged", "published"})
-# Dispatch rows only *describe* work (a card title may be "fix the gate_loosening detector"), and
-# rejection/refusal rows quote the defect they blocked; neither enacts a loosening, so their prose is
-# not scanned. They are flagged only when evidence carries a truthy override key. A failing or pending
-# Mechanical Verification `mechanical_verify` receipt *blocked* the PR (possibly for gate_loosening), so it is one too.
-_NON_ENACTING_DECISIONS = frozenset({"start", "spawn_design", "spawn_implement", "spawn_build", "spawn_verify"})
+# Dispatch rows and an owner's (undone) dismissal only *describe* work (a title may be "fix the gate_loosening detector"),
+# and rejection/refusal rows, like a failing or pending `mechanical_verify` receipt, quote the defect they blocked: none
+# enacts a loosening, so their prose is not scanned. They are flagged only for a truthy override key in evidence.
+_NON_ENACTING_DECISIONS = frozenset({"start", "spawn_design", "spawn_implement", "spawn_build", "spawn_verify",
+                                      "dismiss_rejection", "undo_rejection_dismissal"})
 # `evidence.decision_kind` of a `POST /v2/trail/decisions` note / correction: it records, never enacts. Honoured only
 # when the stored decision code is that same kind, so a mislabelled override row is still audited.
 _NON_ENACTING_KINDS = frozenset({"note", "correction"})
@@ -486,7 +484,7 @@ def audit_trail_evidence(
       exact same target (integer ``change_id`` / ``pr_number``, or ``branch`` plus matching ``base_branch``); without a
       target, only by one on the same card.
     - ``gate_loosening``: a gate-loosening token in ``decision``/``why``/``result``/``evidence``.
-      Non-enacting rows (``start`` / ``spawn_*`` dispatches, ``refused`` results, rejecting
+      Non-enacting rows (``start`` / ``spawn_*`` dispatches, rejection dismissals, ``refused`` results, rejecting
       ``verify_panel_consensus``, failing / pending ``mechanical_verify`` receipts) are flagged only for a
       truthy override key in ``evidence``. A ``mechanical_verify`` receipt's structured ``gate_loosening``
       check object is exempt only when it reports ``loosened: False`` or the receipt failed / is pending.
@@ -599,8 +597,8 @@ def audit_trail_on_conn(
         "card_id": card_id or None,
     }
     with read_trail_snapshot(conn):
-        where_sql, params = filter_sql(workstream=workstream, repo=repo, phase=phase, card_id=card_id, since=None,
-                                       workstream_col=workstream_column(conn, "decisions"))
+        where_sql, params = filter_sql(workstream=workstream, repo=repo, repo_slug=resolve_repo_slug(repo), phase=phase,
+                                       card_id=card_id, since=None, workstream_col=workstream_column(conn, "decisions"))
         rows = conn.execute(
             f"SELECT rowid AS _seq, * FROM decisions{where_sql} ORDER BY ts ASC, rowid ASC", params
         ).fetchall()
@@ -719,11 +717,10 @@ def extract_merged_pr(row: Union[sqlite3.Row, Mapping[str, Any]], repo_aliases: 
 
 
 def _card_pr_aliases(
-    card_prs: Iterable[tuple[str, int]], repo_aliases: Mapping[str, str]
+    card_prs: Iterable[tuple[str, int]], names: Mapping[str, Sequence[str]]
 ) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
-    """``(canonical, alias)`` lowercase ``(repo, number)`` keys for the PRs on one workstream's cards."""
-    canonical: set[tuple[str, int]] = set()
-    alias: set[tuple[str, int]] = set()
+    """``(canonical, alias)`` lowercase ``(repo, number)`` keys for the PRs on a workstream's cards; ``names``: each repo's aliases."""
+    canonical, alias = set[tuple[str, int]](), set[tuple[str, int]]()
     for item in card_prs:
         repo, number = item if isinstance(item, tuple) and len(item) == 2 else (None, None)
         if not isinstance(repo, str) or not repo.strip() or type(number) is not int or number < 1:
@@ -731,7 +728,7 @@ def _card_pr_aliases(
         key = repo.strip().lower()
         canonical.add((key, number))
         alias.add((key, number))
-        alias.update((a, number) for a, full in repo_aliases.items() if full.lower() == key)
+        alias.update((a, number) for a in names.get(key, ()))
         try:
             alias.add((parse_forge_repo_spec(repo.strip(), default_host=None)[1], number))
         except ValueError:
@@ -790,8 +787,10 @@ def merged_prs_from_trail(
     if rows is None:
         return {}
     aliases = {str(k).lower(): str(v) for k, v in (repo_aliases or {}).items()}
-    by_card = card_prs_by_workstream or {}
-    keys = {t: _card_pr_aliases(by_card.get(t) or (), aliases) for t in wanted}
+    names: dict[str, list[str]] = {}
+    for name, full in aliases.items():
+        names.setdefault(full.lower(), []).append(name)
+    keys = {t: _card_pr_aliases((card_prs_by_workstream or {}).get(t) or (), names) for t in wanted}
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     for row in rows:
         entry = extract_merged_pr(row, aliases)
@@ -973,27 +972,3 @@ def find_mechanical_verify_receipt(
     except (sqlite3.Error, OSError):
         return None
     return None if row is None else {**row_to_dict(row), "superseded_by": [], "is_superseded": False}
-
-
-def find_active_spawn_verify(repo: str, pr_number: int, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
-    """The newest non-superseded ``spawn_verify`` row for ``repo#pr_number`` across every workstream, or ``None``.
-
-    Selected at the storage boundary (decision, repository spellings and supersession in SQL, the PR over every
-    remaining row) with no display cap, so unrelated trail rows can never push the authoritative round out of view.
-    Read-only (``mode=ro``): only a genuinely missing `trail.db` yields ``None``; a dangling symlink or non-regular
-    file raises ``OSError`` and ``sqlite3.Error`` / ``OSError`` propagate so the caller can fail closed. ``ValueError`` on a malformed repo or PR number.
-    """
-    require_clean_str(repo, "repo", non_empty=True)
-    pr = validate_pr_number(pr_number)
-    path = resolve_db_path(db_path)
-    if not trail_db_exists(path):
-        return None
-    raw = repo.strip()
-    slugs = [raw, resolve_repo_slug(raw), parse_forge_repo_spec(raw, default_host=None)[1]]
-    with closing(query_trail_ro(path)) as conn:
-        cursor = conn.execute(ACTIVE_DV_SQL.format(decisions="?", where="AND d.repo_slug IN (?, ?, ?)"), ["spawn_verify", *slugs])
-        for row in cursor:
-            found = row_to_dict(row)
-            if found["evidence"].get("pr_number") == pr:
-                return {**found, "superseded_by": [], "is_superseded": False}
-    return None

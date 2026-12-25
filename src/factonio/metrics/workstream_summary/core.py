@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import math
 import re
-import unicodedata
+from bisect import bisect_right
 from datetime import datetime
 from collections.abc import Mapping
-from typing import Any, Iterable, Optional, Sequence
+from functools import cached_property
+from typing import Any, Iterable, Iterator, Optional, Sequence
 
 from ...foundation.validators import FULL_SHA_RE, validate_repo_path
 from ...foundation.vocabulary import (
@@ -19,11 +20,13 @@ from ...foundation.vocabulary import (
     contains_holdout_reference,
     normalize_card_phase,
 )
+from ...verification.panel_parts.stamps import BEHAVIOR_ROLE, CODE_ROLE, panel_shortfall
 
 
 Card = Mapping[str, Any]
 
 UNIT_PHASES = frozenset({"build", "verify-code", "verify-behavior"})
+REVIEW_PHASES = frozenset({"verify-code", "verify-behavior", SPECIALIST_PHASE})
 FRAMING_PHASES = frozenset({"define", "design"})
 ATTENTION_STATUSES = frozenset({"blocked", "triage"})
 OPEN_VERDICTS = REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
@@ -303,53 +306,157 @@ def unit_is_settled(unit_key: str, unit_cards: Iterable[Card], merged_prs: Seque
     return key_is_merged(unit_key, merged_prs)
 
 
-def _accept_inherited_key(node: Card, key: str, merged_prs: Sequence[Any]) -> bool:
-    """Never ``unlinked``; a targetless Build never folds into an already-merged PR unit."""
-    if key == "unlinked":
-        return False
-    return not (norm_phase(node) == "build" and key_is_merged(key, merged_prs))
+def _target_repo(card: Card) -> str:
+    """The full repository path, lowercase, of ``card``'s own target, else of its Repository stamp (``""``: unknown).
+    Never `repo_key`, which gives two repositories one key."""
+    named = (t.get("repo") for t in (card.get("pr"), card.get("local_target")) if isinstance(t, Mapping))
+    return low_text(next((r for r in named if low_text(r)), None) or card.get("repo_stamp"))
 
 
-def _exhausted_unit_key(node: Card) -> str:
-    return f"card:{node.get('id')}" if norm_phase(node) == "build" else "unlinked"
+def _same_repository(node: Card, repo: str) -> bool:
+    """``node``'s own repository does not contradict the repository ``repo`` (either may be unknown)."""
+    mine = _target_repo(node)
+    return not mine or not repo or mine == repo
 
 
-def card_unit_key(card: Card, cards_by_id: Mapping[str, Card], *, merged_prs: Iterable[Any] = ()) -> str:
-    """Delivery unit of ``card``: target key -> cycle-safe parent unit -> ``card:<id>`` (build) -> ``unlinked``.
+def _delivers_same_unit(card: Card, node: Card, phases: frozenset[str]) -> bool:
+    """``card`` is a Card in ``phases`` with its own target, of ``node``'s Unit and Repository."""
+    return (norm_phase(card) in phases and _target_unit_key(card) is not None and unit_slug(card) == unit_slug(node)
+            and _same_repository(node, _target_repo(card)))
 
-    Iterative depth-first walk over ``parents`` with one shared ``seen`` set (no recursion limit); each hop must
-    pass `_can_inherit_parent` against the first ``unit`` slug on the walk. Non-unit phases get
-    ``other:<phase>`` so they never share a unit with delivery cards.
+
+_Created = tuple[float, float]  # a Card's creation order without its id (`chrono_key`)
+
+
+class RetryIndex:
+    """What a targetless Retry is looked up in (`_row_card`): the local branches and the reviewed deliveries of one
+    snapshot's Units, and its merged Changes. Built on first use in one pass over ``cards`` and one over
+    ``merged_prs``; one instance serves every `card_unit_key` of that snapshot, merge-aware or not. Entries are kept per
+    repository and once under ``None`` for a Retry of unknown repository, which any repository is compatible with
+    (`_same_repository`)."""
+
+    def __init__(self, cards: Iterable[Card], merged_prs: Iterable[Any]) -> None:
+        self._cards, self._merged_prs = cards, merged_prs
+
+    @cached_property
+    def _landings(self) -> LandingIndex:
+        return LandingIndex(self._merged_prs)
+
+    def merged(self, target: Card) -> bool:
+        """`key_is_merged` of ``target``'s own Change."""
+        return pr_unit_key(target) is not None and self._landings.pr_entry(pr_unit_key(target)) is not None
+
+    @cached_property
+    def _built(self) -> tuple[dict[tuple[Any, ...], tuple[int, Card]],
+                              dict[tuple[Any, ...], tuple[list[_Created], dict[_Created, set[str]]]]]:
+        branches: dict[tuple[Any, ...], tuple[int, Card]] = {}  # (unit, repo, unit key) -> its first Card
+        reviews: dict[tuple[Any, ...], dict[_Created, set[str]]] = {}  # (unit, repo) -> time -> unit keys
+        for pos, card in enumerate({str(c.get("id")): c for c in self._cards}.values()):
+            key, phase = _target_unit_key(card), norm_phase(card)
+            if key is None:
+                continue
+            for repo in (_target_repo(card), None):
+                if phase in UNIT_PHASES and key.startswith("local:"):
+                    branches.setdefault((unit_slug(card), repo, key), (pos, card))
+                if phase in REVIEW_PHASES:
+                    times = reviews.setdefault((unit_slug(card), repo), {})
+                    times.setdefault(chrono_key(card)[:2], set()).add(key)
+        return branches, {unit: (sorted(times), times) for unit, times in reviews.items()}
+
+    @staticmethod
+    def _repos(node: Card) -> tuple[Optional[str], ...]:
+        """The entries compatible with ``node``'s repository: its own and the unknown one, or all for an unknown."""
+        repo = _target_repo(node)
+        return (repo, "") if repo else (None,)
+
+    def seeded(self, node: Card) -> list[Card]:
+        """The first Card of ``node``'s Unit and Repository on the local branch its generated ``seed_branch`` stamp
+        names; every other one there is on the same row."""
+        seed = barrier_str(node.get("seed_branch"))
+        if not seed:
+            return []
+        found = [hit for repo in self._repos(node)
+                 if (hit := self._built[0].get((unit_slug(node), repo, f"local:{seed}")))]
+        return [min(found, key=lambda hit: hit[0])[1]] if found else []
+
+    def newest_reviewed(self, node: Card) -> set[str]:
+        """The unit keys ``node``'s Unit had reviewed last when ``node`` was created."""
+        newest: dict[_Created, set[str]] = {}
+        for repo in self._repos(node):
+            order, times = self._built[1].get((unit_slug(node), repo), ([], {}))
+            if at := bisect_right(order, chrono_key(node)[:2]):
+                newest.setdefault(order[at - 1], set()).update(times[order[at - 1]])
+        return newest[max(newest)] if newest else set()
+
+
+def _without_published_branches(linked: list[Card]) -> list[Card]:
+    """``linked`` less the targetless cards and the local branches older than a linked numbered Change: work on a
+    branch before its publication is that Change's own past, not another Change."""
+    published = latest_card(c for c in linked if pr_unit_key(c))
+    return [c for c in linked if pr_unit_key(c) or (_target_unit_key(c) and (
+        published is None or chrono_key(c)[:2] > chrono_key(published)[:2]))]
+
+
+def _row_card(node: Card, linked: Iterable[Card], cards_by_id: Mapping[str, Card], retries: RetryIndex,
+              merge_aware: bool) -> Optional[Card]:
+    """The Card whose row the targetless ``node`` is shown on, by its strongest evidence: the Cards it is ``linked``
+    to, else its seed branch, else the reviews whose findings it was created to repair (``retry_sources``; only when
+    every one is a review of its Unit and Repository, and only those of the Unit's newest reviewed delivery: a finding
+    can stay open for rounds, so an older one alone never says which round is current). Weaker evidence never
+    contradicts stronger, except that two different numbered Changes anywhere prove none; an already merged one is no
+    evidence for a Build. Without any Change: a linked targetless Build, else a Build itself."""
+    own = node if norm_phase(node) == "build" else None
+    linked = [c for c in linked if _same_repository(node, _target_repo(c))]
+    stamped = [cards_by_id.get(str(i), {}) for i in list_or_empty(node.get("retry_sources"))] if own else []
+    if own and merge_aware:
+        linked, stamped = ([c for c in cards if not retries.merged(c)] for cards in (linked, stamped))
+    sources = [c for c in stamped if _delivers_same_unit(c, node, REVIEW_PHASES)]
+    if len({pr_unit_key(c) for c in (*linked, *sources)} - {None}) > 1:
+        return own
+    targets = _without_published_branches(linked) or (retries.seeded(node) if own else [])
+    if not targets and sources and len(sources) == len(stamped):
+        newest = retries.newest_reviewed(node)
+        targets = [c for c in sources if _target_unit_key(c) in newest]
+    if targets:
+        return targets[0] if len({_target_unit_key(c) for c in targets}) == 1 else own
+    return next(iter(linked), own)
+
+
+def card_unit_key(card: Card, cards_by_id: Mapping[str, Card], *, merged_prs: Sequence[Any] = (),
+                  retries: Optional[RetryIndex] = None) -> str:
+    """Delivery unit of ``card``: target key -> the one Change its evidence proves (`_row_card`) -> ``card:<id>``
+    (build) -> ``unlinked``.
+
+    Iterative depth-first walk over ``parents`` with one shared ``seen`` set (cycle-safe, no recursion limit); each hop
+    must pass `_can_inherit_parent` against the first ``unit`` slug on the walk, and a link to a targetless card leads
+    to that card's own row. This only groups cards for display; the card itself still has no target. Non-unit phases
+    get ``other:<phase>`` so they never share a unit with delivery cards.
+    A caller that keys a whole snapshot passes one `RetryIndex` of its cards and ``merged_prs`` as ``retries``; without
+    ``merged_prs`` the key is not merge-aware.
     """
     if norm_phase(card) not in UNIT_PHASES:
         return f"other:{card.get('phase')}"
-    merged = tuple(merged_prs) if merged_prs else ()
-    seen: set[str] = set()
-    stack: list[tuple[Card, Optional[Iterable[Any]], Optional[str]]] = [(card, None, unit_slug(card))]
-    resolved: Optional[str] = None
+    if own := _target_unit_key(card):
+        return own
+    retries = retries or RetryIndex(cards_by_id.values(), merged_prs)
+    row: Optional[Card] = None
+    seen = {str(card.get("id"))}
+    stack: list[tuple[Card, Optional[str], Iterator[Any], list[Card]]] = [
+        (card, unit_slug(card), iter(list_or_empty(card.get("parents"))), [])]
     while stack:
-        node, parents, active_unit = stack[-1]
-        if parents is None:
-            resolved = _target_unit_key(node)
-            if resolved:
-                stack.pop()
-                continue
-            seen.add(str(node.get("id")))
-            raw = node.get("parents")
-            parents = iter(raw if isinstance(raw, list) else ())
-            stack[-1] = (node, parents, active_unit)
-        elif resolved is not None:
-            if _accept_inherited_key(node, resolved, merged):
-                stack.pop()
-                continue
-            resolved = None
-        parent = _next_unit_parent(node, parents, cards_by_id, seen, active_unit)
-        if parent is not None:
-            stack.append((parent, None, active_unit or unit_slug(parent)))
-            continue
-        stack.pop()
-        resolved = _exhausted_unit_key(node)
-    return resolved or "unlinked"
+        node, unit, parents, linked = stack[-1]
+        parent = _next_unit_parent(node, parents, cards_by_id, seen, unit)
+        if parent is None:
+            stack.pop()
+            row = _row_card(node, linked, cards_by_id, retries, bool(merged_prs))
+            if stack and row is not None:
+                stack[-1][3].append(row)
+        elif _target_unit_key(parent) is not None:
+            linked.append(parent)
+        else:
+            seen.add(str(parent.get("id")))
+            stack.append((parent, unit or unit_slug(parent), iter(list_or_empty(parent.get("parents"))), []))
+    return "unlinked" if row is None else _target_unit_key(row) or f"card:{row.get('id')}"
 
 
 # --- Verification panels (desktop `computeWorkstreamPanels`) --------------------------------------------------
@@ -367,34 +474,26 @@ def _lane_bucket(verdict: Any) -> Optional[str]:
     return "reject" if v in REJECT_VERDICTS else "pass" if v == "pass" else "inconclusive"
 
 
-def _known_vendor(value: Any) -> Optional[str]:
-    v = str(value or "").strip().lower()
-    return v if v and v not in ("unknown", "none") else None
-
-
-def _bucket_lanes(lanes: Sequence[Card]) -> tuple[dict[str, list[Card]], list[str], bool]:
+def _bucket_lanes(lanes: Sequence[Card]) -> tuple[dict[str, list[Card]], bool]:
     buckets: dict[str, list[Card]] = {"pass": [], "reject": [], "inconclusive": [], "pending": []}
-    vendors: list[str] = []
     incomplete = False
     for lane in lanes:
-        vendor = _known_vendor(lane.get("panel_vendor"))
-        if vendor and vendor not in vendors:
-            vendors.append(vendor)
         bucket = _lane_bucket(lane.get("verdict"))
         complete = lane.get("status") == "done" and bucket is not None
         incomplete = incomplete or not complete
         buckets[bucket if bucket is not None and (complete or bucket != "pass") else "pending"].append(lane)
-    return buckets, vendors, incomplete
+    return buckets, incomplete
 
 
-def _live_consensus(buckets: Mapping[str, list[Card]], incomplete: bool, lanes: int, vendors: int) -> str:
+def _live_consensus(buckets: Mapping[str, list[Card]], incomplete: bool, lanes: Sequence[Card]) -> str:
     if buckets["reject"]:
         return "reject"
     if buckets["inconclusive"]:
         return "inconclusive"
     if incomplete:
         return "pending"
-    return "pass" if lanes >= 2 and vendors >= 2 else "inconclusive"
+    shortfall = panel_shortfall((norm_phase(lane), lane.get("panel_vendor")) for lane in lanes)
+    return "pass" if shortfall is None else "inconclusive"
 
 
 def _lane_id(lane: Any) -> Optional[str]:
@@ -440,14 +539,24 @@ def _combined_consensus(live: str, recorded: Optional[str], stale: bool) -> str:
     return recorded if recorded and PANEL_SEVERITY[recorded] > PANEL_SEVERITY[consensus] else consensus
 
 
+_ROLE_LABELS = {CODE_ROLE: "Code Check", BEHAVIOR_ROLE: "Behavior Check"}
+
+
 def dissent_lead(buckets: Mapping[str, list[Card]]) -> Optional[str]:
+    """``<vendors> reject vs <vendors> pass``; a vendor whose own lanes disagree is named with each lane's check."""
     worst = "reject" if buckets["reject"] else "inconclusive"
     others = [b for b in ("pass", "reject", "inconclusive") if b != worst and buckets[b]]
     if not buckets[worst] or not others:
         return None
 
+    sides = [{str(lane.get("panel_vendor") or "unknown") for lane in buckets[b]} for b in (worst, *others)]
+
+    def name(lane: Card) -> str:
+        vendor, role = str(lane.get("panel_vendor") or "unknown"), _ROLE_LABELS.get(norm_phase(lane))
+        return f"{vendor} {role}" if role and sum(vendor in side for side in sides) > 1 else vendor
+
     def names(lanes: list[Card]) -> str:
-        return ", ".join(dict.fromkeys(str(lane.get("panel_vendor") or "unknown") for lane in lanes))
+        return ", ".join(dict.fromkeys(map(name, lanes)))
 
     return f"{names(buckets[worst])} {worst} vs " + ", ".join(f"{names(buckets[b])} {b}" for b in others)
 
@@ -459,8 +568,8 @@ def _panel_row(rows: Sequence[Mapping[str, Any]], panel_id: str) -> Optional[Map
 def _build_panel(panel_id: str, lanes: list[Card], consensus_rows: Sequence[Mapping[str, Any]],
                  spawn_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     lanes = sorted(lanes, key=chrono_key)
-    buckets, vendors, incomplete = _bucket_lanes(lanes)
-    live = _live_consensus(buckets, incomplete, len(lanes), len(vendors))
+    buckets, incomplete = _bucket_lanes(lanes)
+    live = _live_consensus(buckets, incomplete, lanes)
     row = _panel_row(consensus_rows, panel_id)
     result = row.get("result") if row is not None else None
     recorded = result if is_str_in(result, PANEL_SEVERITY) and result != "pending" else None
@@ -534,6 +643,15 @@ def _is_local_lane(card: Card, repo: str, branch: str, sha: str) -> bool:
     return lt.get("branch") == branch and low_text(lt.get("head_sha")) == sha and (not lane_repo or lane_repo == low_text(repo))
 
 
+def verified_base(card: Card, cards: Sequence[Card]) -> Optional[str]:
+    """The one base branch every local lane at ``card``'s exact publish target was verified against, else ``None``
+    (conflicting or unnamed: never guessed), as `verification.local_branch_verification_status` decides it."""
+    target = publish_target(card)
+    bases = {c["local_target"].get("base_branch") for c in cards if target is not None and _is_local_lane(c, *target)}
+    base = bases.pop() if len(bases) == 1 else None
+    return base if isinstance(base, str) and base.strip() else None
+
+
 def _standard_verified(standard: Sequence[Card]) -> bool:
     def passed(phase: str) -> bool:
         return any(norm_phase(c) == phase and c.get("status") == "done" and verdict_tone(c.get("verdict")) == "pass"
@@ -572,18 +690,3 @@ def can_publish(card: Card, cards: Sequence[Card], panels: Panels) -> bool:
         newest = next((p for pid, p in panels.items() if pid in panel_ids), None)
         return newest is not None and newest["consensus"] == "pass"
     return _standard_verified(standard)
-
-
-_ASCII_CONTROLS_TO_SPACE = {cp: " " for cp in (*range(0x20), 0x7F)}
-
-
-def clip_line(value: Any, limit: int) -> Optional[str]:
-    """One collapsed line of raw text: whitespace folded, barrier-checked, ellipsized past ``limit`` code points."""
-    if not isinstance(value, str) or contains_holdout_reference(value):
-        return None
-    if value.isascii():  # every ASCII whitespace or control character is a C0 control, DEL or the space itself
-        folded = value if value.isprintable() else value.translate(_ASCII_CONTROLS_TO_SPACE)
-    else:
-        folded = "".join(" " if ch.isspace() or unicodedata.category(ch)[0] == "C" else ch for ch in value)
-    s = (re.sub(" +", " ", folded) if "  " in folded else folded).strip()
-    return f"{s[:limit - 1].rstrip()}…" if len(s) > limit else s or None

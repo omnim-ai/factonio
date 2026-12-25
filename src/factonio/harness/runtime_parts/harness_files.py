@@ -13,9 +13,9 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from ..markdown import effective_hooks_and_phases, split_sections
 from ..schema import (
     HARNESS_DIR_NAME, HARNESS_JSON_NAME, HOOK_KINDS, MAX_FILE_BYTES, MAX_OUTPUT_CHARS, REQUIRED_SECTIONS,
-    SUPPORTED_HARNESS_SCHEMA_VERSIONS, VERIFY_MD_NAME, hook_report_version_errors, is_str_list,
+    SUPPORTED_HARNESS_SCHEMA_VERSIONS, VERIFY_MD_NAME, declared_selection, hook_report_version_errors, is_str_list,
     schema_deprecation_error, validate_hooks, validate_sensitivity_probes, sanitize_mutation_paths,
-    setup_command_errors, version_key_errors,
+    setup_command_errors, validate_manifest, version_key_errors,
 )
 from .fs_primitives import ABSENT_ERRNOS, path_is_file, read_confined_file
 
@@ -293,21 +293,32 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
 
 
 def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
-                    kinds: Optional[list[str]], manifest: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
-    """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds``. A hook
-    declaring ``report``, ``exclusive`` or ``flake_runs`` is rejected unless the harness (the discovered one, else
+                    kinds: Optional[list[str]], manifest: Optional[dict[str, Any]] = None,
+                    info: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
+    """Validated hooks to run (when ``hooks`` is None those of ``info``, else discovered here), filtered to
+    ``kinds``. A hook
+    declaring ``report``, ``exclusive``, ``resource`` or ``flake_runs`` is rejected unless the harness (the discovered one, else
     ``manifest``: explicit ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json
-    (`hook_report_version_errors`)."""
+    (`hook_report_version_errors`). A manifest declaring ``hook_batches`` must validate as a whole
+    (`validate_manifest`), so a schedule its schema does not accept never runs as a flat list; its
+    selection keeps declaration order and holds only hooks exactly as declared (`declared_selection`)."""
     bad = [k for k in kinds or [] if k not in HOOK_KINDS]
     if bad:
         raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
     if hooks is None:
-        info = discover_harness_dir(root)
+        info = discover_harness_dir(root) if info is None else info
         if info["schema_error"]:
             raise ValueError(info["schema_error"])
         hooks, manifest = info["hooks"], info["manifest"]
+    batched = manifest is not None and "hook_batches" in manifest
+    if manifest is not None and batched:
+        manifest_errors = validate_manifest(manifest)
+        if manifest_errors:
+            raise ValueError("; ".join(manifest_errors))
     version_errors = hook_report_version_errors(manifest, hooks)
     if version_errors:
         raise ValueError(version_errors[0])
     hook_list = validate_hooks(hooks)
+    if manifest is not None and batched:
+        hook_list = declared_selection(validate_hooks(manifest["hooks"]), hook_list)
     return hook_list if kinds is None else [h for h in hook_list if h["kind"] in kinds]

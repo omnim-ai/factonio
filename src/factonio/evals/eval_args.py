@@ -11,8 +11,8 @@ _EVAL_PHASE_HELP = (
     "legacy implement, "
     "verify-diff and verify-blackbox are accepted); required for ab and audit."
 )
-DEFAULT_SOFT_TOKENS = 3000
-DEFAULT_HARD_TOKENS = 4500
+DEFAULT_SOFT_TOKENS = 3300
+DEFAULT_HARD_TOKENS = 4950
 
 
 def add_eval_arguments(parser: argparse.ArgumentParser, *, json_default: Any = False) -> None:

@@ -3,24 +3,31 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib
+import os
 import shutil
+import sqlite3
 import sys
 import types
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from unittest import mock
 
+from tests import test_merge_only_build as mo
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
+from tests._repo_fixtures import _git, _trail_rows
 
 SUBMODULES = (
     "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
     "define_guardrails", "specialists", "pause", "pause_actions", "pause_owner", "pause_resume", "workstream_done",
-    "verify_prior", "retry_limit", "retry_wake", "run_documents", "design_decision",
+    "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "retry_wake", "run_documents", "design_decision",
+    "plan_review", "plan_checkpoint", "plan_choice", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
+    "merge_only",
 )
 SEAMS = {
-    "run_mechanical_verify", "acceptance_file_path", "get_repo", "_format_impl_verification_contract",
+    "run_mechanical_verify", "acceptance_file_path", "get_repo", "current_plan", "_format_impl_verification_contract",
     "_format_harness_section", "_closure_snapshot", "_mv_log", "render_recall_markdown", "load_panel_lanes",
     "summarize_panel", "expected_panel_lane_ids", "discover_harness", "auto_subscribe_task", "logger",
     "spawn_verification_pair", "needs_you_total",
@@ -54,7 +61,7 @@ PUBLIC = {
     "spawn_verification_pair": "verify", "start_workstream": "start", "verification_gap_section": "common",
     "workstream_closure_status": "guards", "workstream_status": "panel",
     "pause_workstream": "pause_actions", "resume_workstream": "pause_resume", "pause_fields": "panel",
-    "listed_paused": "panel", "detail_pause_fields": "panel",
+    "listed_paused": "panel", "detail_pause_fields": "panel", "current_plan": "plan_review",
 }
 # Names the former ``orchestrator.py`` imported from other factonio modules; still importable from the facade.
 LEGACY_REEXPORTS = {
@@ -128,12 +135,12 @@ class TestFacadeSurface(unittest.TestCase):
         from factonio import orchestrator
 
         reexports = {name for names in LEGACY_REEXPORTS.values() for name in names}
-        self.assertEqual(len(PUBLIC), 23)
+        self.assertEqual(len(PUBLIC), 24)
         self.assertEqual(len(reexports), 89)
         self.assertEqual(len(orchestrator.__all__), len(set(orchestrator.__all__)))
         # The former ``orchestrator.py`` had no ``__all__``: ``import *`` exported every public module name.
         self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports | set(LEGACY_STDLIB) | {"annotations"})
-        self.assertEqual(len(orchestrator.__all__), 128)
+        self.assertEqual(len(orchestrator.__all__), 129)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             target = "run_mechanical_verify" if name == "run_mechanical_verification" else name
@@ -215,7 +222,7 @@ class TestSeamsGoThroughTheFacade(unittest.TestCase):
                     if name in SEAMS:
                         bound.setdefault(name, []).append(mod)
         self.assertEqual(bound, {"logger": ["common"], "run_mechanical_verify": ["mechanical_verify"],
-                                 "spawn_verification_pair": ["verify"]})
+                                 "spawn_verification_pair": ["verify"], "current_plan": ["plan_review"]})
 
     def test_facade_attributes_are_seams_and_resolve_on_the_package(self):
         from factonio import orchestrator
@@ -336,6 +343,180 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
         subscribed = [c.args[1] for c in sub.call_args_list]
         self.assertEqual(len(subscribed), 5)
         self.assertEqual(subscribed[-2:], [pair["verify_code_task_id"], pair["verify_behavior_task_id"]])
+
+
+def _outside(board: Path) -> tuple[list[str], bool]:
+    """What another connection sees: ``(committed Card ids, whether it could start a write now)``."""
+    with contextlib.closing(sqlite3.connect(board, timeout=0, isolation_level=None)) as conn:
+        committed = [r[0] for r in conn.execute("SELECT id FROM tasks ORDER BY rowid")]
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            return committed, False
+        conn.execute("ROLLBACK")
+        return committed, True
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class TestMergeOnlyTransaction(mo._Case):
+    """When a merge-only admission writes, commits and subscribes, seen from other connections during the request."""
+
+    @contextlib.contextmanager
+    def subscriptions(self) -> Iterator[list[dict[str, Any]]]:
+        """Each subscription attempt with the state it was made in; the real one still runs, for a TUI session."""
+        from factonio import orchestrator
+
+        real, seen = orchestrator.auto_subscribe_task, []
+
+        def subscribe(conn: Any, card_id: str, **kw: Any) -> bool:
+            committed, free = _outside(mo._board())
+            seen.append({"card": card_id, "in_write": conn.in_transaction or not free, "committed": committed,
+                         "admitted": [(r["id"], r["card_id"]) for r in _trail_rows("spawn_build")]})
+            return real(conn, card_id, **kw)
+
+        with mock.patch.object(orchestrator, "auto_subscribe_task", subscribe), \
+                mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "tui-key"}):
+            yield seen
+
+    def heads(self, fx: Any) -> str:
+        return _git(fx.local, "for-each-ref", "refs/heads")
+
+    def assert_admitted(self, res: dict[str, Any], seen: list[dict[str, Any]]) -> None:
+        """One Card, one admission and one subscription, attempted once both were durable."""
+        self.assertTrue(res["ok"], res)
+        card, admission = res["task_id"], (res["decision_id"], res["task_id"])
+        self.assertEqual(seen, [{"card": card, "in_write": False, "committed": ["t_b1", card], "admitted": [admission]}])
+        self.assertIs(res["subscribed"], True)
+        self.assertEqual(mo.sql("SELECT task_id, platform, chat_id FROM kanban_notify_subs"), [(card, "tui", "tui-key")])
+
+    def assert_nothing_left(self, fx: Any, res: dict[str, Any], seen: list[dict[str, Any]], heads: str) -> None:
+        self.assertIs(res["ok"], False, res)
+        self.assertEqual((_outside(mo._board()), _trail_rows("spawn_build"), self.heads(fx), seen),
+                         ((["t_b1"], True), [], heads, []))
+
+    def test_subscription_is_attempted_once_after_the_card_and_admission_commit(self):
+        with mo.fixture(mo.CONFLICT) as fx, self.subscriptions() as seen:
+            fx.move_base(mo.TRUNK)
+            first = mo.ask(fx)
+            self.assert_admitted(first, seen)
+            again = mo.ask(fx)
+            self.assertEqual((again["task_id"], again["replayed"], len(seen)), (first["task_id"], True, 1))
+
+    def test_a_failed_admission_append_undoes_the_card_and_branch_without_subscribing(self):
+        with mo.fixture(mo.CONFLICT) as fx, self.subscriptions() as seen:
+            fx.move_base(mo.TRUNK)
+            heads, faults = self.heads(fx), []
+
+            def full(*_: Any, card_id: str, **__: Any) -> Any:
+                faults.append((bool(card_id), _outside(mo._board()), self.heads(fx) != heads))
+                raise sqlite3.OperationalError("full")
+
+            with mock.patch("factonio.orchestrator.merge_only.log_decision_once", full):
+                res = mo.ask(fx)
+            self.assertEqual(faults, [(True, (["t_b1"], False), True)], "Card created but uncommitted, branch seeded")
+            self.assert_nothing_left(fx, res, seen, heads)
+            self.assert_admitted(mo.ask(fx), seen)
+
+    def test_a_connection_already_in_a_transaction_is_refused_not_nested(self):
+        from hermes_cli import kanban_db, kanban_db_connect
+
+        real, still_open = kanban_db_connect.connect_closing, []
+
+        @contextlib.contextmanager
+        def busy(*args: Any, **kw: Any) -> Iterator[Any]:
+            with real(*args, **kw) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                finally:
+                    still_open.append(conn.in_transaction)
+
+        with mo.fixture(mo.CONFLICT) as fx, self.subscriptions() as seen:
+            fx.move_base(mo.TRUNK)
+            heads = self.heads(fx)
+            with mock.patch.object(kanban_db_connect, "connect_closing", busy), \
+                    mock.patch.object(kanban_db, "create_task", wraps=kanban_db.create_task) as create:
+                res = mo.ask(fx)
+            self.assert_nothing_left(fx, res, seen, heads)
+            self.assertRegex(res["error"], "already inside a transaction")
+            create.assert_not_called()
+            self.assertTrue(still_open and all(still_open), "the caller's transaction is neither committed nor ended")
+            self.assert_admitted(mo.ask(fx), seen)
+
+    @contextlib.contextmanager
+    def boardless(self) -> Iterator[Any]:
+        """An eligible Change of a Workstream whose Trail history names no board, so its next Card records one."""
+        from factonio import trail
+
+        real = trail.log_decision
+        with contextlib.ExitStack() as stack:
+            with mock.patch.object(trail, "log_decision", lambda name, **kw: real(
+                    "note" if name == "start_workstream" else name, **kw)):
+                fx = stack.enter_context(mo.fixture(mo.CONFLICT))
+            fx.move_base(mo.TRUNK)
+            yield fx
+
+    def test_recording_the_board_of_origin_joins_the_admission(self):
+        from factonio.orchestrator import pause
+
+        def boards() -> list[str]:
+            return [r["evidence"]["board"] for r in _trail_rows("workstream_board")]
+
+        real, during = pause.log_decision_once, []
+
+        def record(*args: Any, **kw: Any) -> Any:
+            during.append(_outside(mo._board()))
+            return real(*args, **kw)
+
+        failing = mock.Mock(side_effect=sqlite3.OperationalError("full"))
+        with self.boardless() as fx, self.subscriptions() as seen:
+            here, heads = os.path.realpath(mo._board()), self.heads(fx)
+            with self.subTest("the board cannot be recorded"), mock.patch.object(pause, "log_decision_once", failing):
+                res = mo.ask(fx)
+                failing.assert_called_once()
+                self.assert_nothing_left(fx, res, seen, heads)
+                self.assertEqual(boards(), [])
+            with self.subTest("recorded, then the admission fails"), \
+                    mock.patch.object(pause, "log_decision_once", record), \
+                    mock.patch("factonio.orchestrator.merge_only.log_decision_once", failing):
+                res = mo.ask(fx)
+                self.assertEqual((failing.call_count, during), (2, [(["t_b1"], False)]))
+                self.assert_nothing_left(fx, res, seen, heads)
+                self.assertEqual(boards(), [here], "the Trail commits separately")
+        during.clear()
+        with self.subTest("admitted"), self.boardless() as fx, self.subscriptions() as seen, \
+                mock.patch.object(pause, "log_decision_once", record):
+            res = mo.ask(fx)
+            self.assertEqual(during, [(["t_b1"], False)], "the Card is not committed before its admission")
+            self.assert_admitted(res, seen)
+            self.assertEqual(boards(), [os.path.realpath(mo._board())])
+
+    def test_a_card_created_inside_an_outer_write_commits_or_rolls_back_with_it(self):
+        from factonio import trail
+        from factonio.foundation import store_kanban as sk
+        from factonio.orchestrator import pause
+
+        def create(conn: Any, workstream: str) -> str:
+            return sk.create_workstream_task(conn, workstream=workstream, title="[build] x", assignee="factonio")
+
+        with isolated_hermes_home(stores=True):
+            for name in ("ws-commit", "ws-rollback", "ws-failed"):
+                trail.log_decision("note", workstream=name, why="Workstream with no start entry")
+            with pause.board_lock(None), sk.open_board(None) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                kept = create(conn, "ws-commit")
+                self.assertEqual((conn.in_transaction, _outside(mo._board())), (True, ([], False)))
+                with mock.patch.object(pause, "log_decision_once", side_effect=sqlite3.OperationalError("full")), \
+                        self.assertRaises(sqlite3.OperationalError):
+                    create(conn, "ws-failed")
+                self.assertEqual((conn.in_transaction, _outside(mo._board())), (True, ([], False)))
+                conn.execute("COMMIT")
+                self.assertEqual(_outside(mo._board()), ([kept], True), "only the failed Card was undone")
+                conn.execute("BEGIN IMMEDIATE")
+                create(conn, "ws-rollback")
+                conn.execute("ROLLBACK")
+                self.assertEqual(_outside(mo._board()), ([kept], True))
+            self.assertEqual(sorted(r["workstream"] for r in _trail_rows("workstream_board")), ["ws-commit", "ws-rollback"])
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")

@@ -109,8 +109,9 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-tab-n { display: inline-flex; align-items: center; height: 18px; padding: 0 5px; border-radius: var(--fc2-r1); background: color-mix(in srgb, var(--fc2-warn) 16%, transparent); color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); font-size: var(--fc2-t11); font-variant-numeric: tabular-nums; }
 .fc2-panel { padding-top: 4px; }
 /* Ledger, Insights and Settings keep their 992 px measure on the shared left edge; the tab strip never moves. */
-.fc2-panel:not([data-tab="work"]) { max-width: 992px; }
+.fc2-panel:not([data-tab="work"], [data-tab="resources"]) { max-width: 992px; }
 @container (max-width: 640px) { .fc2-wrap { padding: 16px 16px 40px; } }
+@container (max-width: 680px) { .fc2-tab { padding: 0 6px; } }
 
 /* == fc2:beacon == */
 .fc2-beacon-wrap { display: inline-flex; align-items: center; }
@@ -172,6 +173,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-item-act { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 400px; padding: 6px 8px; }
 .fc2-item-body { display: flex; flex-direction: column; gap: 12px; margin: 4px 4px 0; padding: 12px 8px 8px 33px; border-top: 1px solid var(--fc2-line); font-size: var(--fc2-t13); }
 .fc2-item-context { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; }
+/* A rejection's review and round, over what failed. */
+.fc2-item-review { display: block; color: var(--fc2-fg-1); font-weight: 600; overflow-wrap: anywhere; }
 .fc2-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 /* The one filled action of a page detail: the first served action of the selected needs-you item. */
 :is(.fc2-item-act, .fc2-acts)[data-emphasis="primary"] > .fc2-act:first-child:not(.fc2-confirm) .fc2-btn:is([data-action="run"], [data-action="hold"], [data-action="open-confirm"]) { background: var(--fc2-fg-0); border-color: var(--fc2-fg-0); color: var(--ui-bg-chrome, var(--ui-chat-surface-background)); }
@@ -254,9 +257,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-audit-link { color: var(--fc2-fg-2); font-weight: 400; }
 .fc2-ws > .fc2-audit-link { margin: 0 8px 6px; }
 .fc2-units { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
-.fc2-unit-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 4px 8px; border: 0; border-top: 1px solid var(--fc2-line); background: none; color: inherit; font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
+.fc2-unit-row { position: relative; display: flex; align-items: center; gap: 10px; box-sizing: border-box; width: 100%; min-height: 32px; padding: 4px 8px; border-top: 1px solid var(--fc2-line); font-size: var(--fc2-t13); cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
 .fc2-unit-row:hover { background: var(--fc2-bg-2); }
-.fc2-unit-row:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-unit-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc2-unit-state { flex: none; font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-ws .fc2-done, .fc2-sec .fc2-done { border-top: 1px solid var(--fc2-line); }
@@ -267,10 +269,19 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 /* == fc2:work-deps == A Queued unit's served reason line, and the selected workstream's plan table (Unit dependencies). */
 .fc2-unit-text { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
 /* A row with a reason line: spine, title and state share the first 20px line. */
-.fc2-unit-row:has(> .fc2-unit-text) { align-items: flex-start; }
-.fc2-unit-row:has(> .fc2-unit-text) > :is(.fc2-spine, .fc2-unit-state) { height: 20px; line-height: 20px; }
-.fc2-unit-text > .fc2-unit-title { line-height: 20px; }
+.fc2-unit-row:has(.fc2-unit-reason) { align-items: flex-start; }
+.fc2-unit-row:has(.fc2-unit-reason) > :is(.fc2-spine, .fc2-unit-state) { height: 20px; line-height: 20px; }
 .fc2-unit-reason { display: block; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); white-space: normal; overflow-wrap: anywhere; }
+/* A linked reference in a reason sentence: a 24px target on the sentence's own line height. */
+.fc2-link.fc2-parent-ref { justify-content: center; min-width: 24px; margin: -5px 0; white-space: nowrap; }
+/* The title button covers its whole row; a link in the reason sits above it. */
+.fc2-unit-open { padding: 0; border: 0; background: none; color: inherit; font: inherit; line-height: 20px; text-align: left; cursor: pointer; }
+.fc2-unit-open::after { content: ""; position: absolute; inset: 0; }
+.fc2-unit-open:focus-visible { outline: none; }
+.fc2-unit-open:focus-visible::after { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+.fc2-unit-row--link .fc2-parent-ref { position: relative; z-index: 1; }
+/* The raw dark accent reads below 4.5:1 on the selected row, so dark mixes it toward the text colour there. */
+.fc2-unit-row[data-current="true"] .fc2-parent-ref { color: light-dark(var(--fc2-accent-text), color-mix(in srgb, var(--fc2-accent-text) 60%, var(--fc2-fg-0))); }
 .fc2-unit-ref { color: var(--fc2-fg-1); font-weight: 500; }
 .fc2-deps { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); }
 .fc2-deps th { padding: 4px 8px; font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; color: var(--fc2-fg-2); text-align: left; white-space: nowrap; }
@@ -324,6 +335,10 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-card { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 28px; padding: 2px 8px; border-left: 2px solid var(--fc2-line); }
 .fc2-card-status { min-width: 56px; font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-card-title { flex: 1 1 200px; min-width: 0; }
+.fc2-cards :is(.fc2-card-status, .fc2-card-title).fc2-tone { gap: 6px; }
+/* A card's or lane's stopped state: its words mixed to stay AA in light, its mark in the full state tone. */
+.fc2-cards .fc2-tone:is([data-tone="warn"], [data-tone="bad"]) { color: color-mix(in srgb, var(--fc2-ink) 53%, var(--fc2-fg-0)); }
+.fc2-cards .fc2-tone:is([data-tone="warn"], [data-tone="bad"]) > .fc2-g { color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); }
 .fc2-timer { font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; color: var(--fc2-fg-1); }
 .fc2-timer[data-live="true"] { color: color-mix(in srgb, var(--fc2-info-text) 70%, var(--fc2-fg-0)); }
 .fc2-recap { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 12px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
@@ -394,7 +409,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-pick-text { flex: 1 1 auto; min-width: 0; }
 .fc2-pick-title { display: block; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc2-pick-sub { display: block; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc2-unit-row[aria-current="true"], .fc2-ws[data-current="true"] > .fc2-ws-head { background: var(--fc2-sel); }
+.fc2-unit-row[data-current="true"], .fc2-ws[data-current="true"] > .fc2-ws-head { background: var(--fc2-sel); }
 .fc2-ws[data-current="true"] > .fc2-ws-head { border-radius: var(--fc2-r2); }
 .fc2-work-item { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-work-item[data-needs="true"] { border-color: color-mix(in srgb, var(--fc2-warn) 35%, var(--fc2-line)); }
@@ -411,7 +426,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
   .fc2-work[data-picked="true"] > .fc2-work-list { display: none; }
   .fc2-work[data-picked="false"] > .fc2-work-detail { display: none; }
   /* Stacked: the default selection has no detail on screen, so no row reads as current. */
-  .fc2-work[data-picked="false"] :is(.fc2-pick, .fc2-unit-row)[aria-current="true"]:not(:hover) { background: none; }
+  .fc2-work[data-picked="false"] :is(.fc2-pick[aria-current="true"], .fc2-unit-row[data-current="true"]):not(:hover) { background: none; }
 }
 @media (forced-colors: active) {
   .fc2-picks, .fc2-work-item, .fc2-report { border-color: CanvasText; }
@@ -658,7 +673,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-repos-tab .fc2-savebar[data-guard="true"] { border-color: color-mix(in srgb, var(--fc2-warn) 55%, transparent); background: color-mix(in srgb, var(--fc2-warn) 10%, transparent); }
 .fc2-repos-tab .fc2-savebar-t { flex: 1; min-width: 0; color: var(--fc2-fg-1); }
 .fc2-repos-tab .fc2-savebar[data-guard="true"] .fc2-savebar-t { font-weight: 600; color: var(--fc2-fg-0); }
-.fc2-policy > .fc2-content { display: flex; flex-direction: column; gap: 12px; }
+.fc2-policy, .fc2-policy > .fc2-content { display: flex; flex-direction: column; gap: 12px; }
 .fc2-policy-lead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .fc2-policy-lead .fc2-sub { flex: 1; }
 .fc2-repos-tab .fc2-card { display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 10px; padding: 12px 16px; }
@@ -699,9 +714,84 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-repos-tab .fc2-savebar[data-guard="true"] > p { flex: 1 1 100%; margin: 0; text-wrap: pretty; }
 @container (max-width: 640px) { .fc2-repo-head, .fc2-pol, .fc2-repos-tab .fc2-drawer { padding-left: 12px; padding-right: 12px; } }
 
+/* == fc2:resources == The Resources board (one row of paired request lists per pool, stacked with repeated labels when
+   narrow) and the Shared Resources editor. Facts and warnings stay in primary text; tones only mark edges. */
+.fc2-res { padding-top: 12px; font-size: var(--fc2-t13); line-height: 20px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.fc2-res--edit { max-width: 760px; padding: 4px 0; }
+.fc2-res :is(p, ul, ol) { margin: 0; }
+.fc2-res :is(.fc2-view-title, .fc2-res-h, .fc2-res-warn):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
+.fc2-res-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.fc2-res--edit > .fc2-res-bar { min-height: 28px; margin-bottom: 4px; }
+.fc2-res-h { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-res-line { color: var(--fc2-fg-0); }
+.fc2-res-notice:not(:empty) { margin-top: 8px; font-weight: 600; }
+.fc2-res :is(.fc2-res-board, .fc2-res-pairs, .fc2-res-rows) { border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); overflow: clip; }
+:is(.fc2-res-head, .fc2-res-pool) { display: grid; grid-template-columns: 30% 25% minmax(0, 1fr); gap: 12px; padding: 14px 16px; }
+.fc2-res-head { padding-block: 9px; background: var(--fc2-bg-2); font-weight: 600; }
+:is(.fc2-res-head, .fc2-res-pool) + .fc2-res-pool, .fc2-res-pairs > li + li, .fc2-res-row + .fc2-res-row { border-top: 1px solid var(--fc2-line); }
+.fc2-res-col { min-width: 0; }
+.fc2-res-col :is(ul, ol), .fc2-res-warn-b > ul:not(.fc2-res-pairs) { padding-left: 19px; }
+.fc2-res-col li + li { margin-top: 4px; }
+.fc2-res-col .fc2-help { line-height: 20px; color: var(--fc2-fg-1); }
+.fc2-res-label { display: none; margin-bottom: 2px; font-size: var(--fc2-t12); font-weight: 600; }
+.fc2-res code { font: 600 var(--fc2-t13)/20px var(--dt-font-mono, ui-monospace, monospace); }
+.fc2-res-meter { height: 5px; max-width: 180px; margin: 7px 0 5px; overflow: hidden; border-radius: var(--fc2-r1); background: var(--fc2-line-2); }
+.fc2-res-meter > div { height: 100%; background: var(--fc2-focus); }
+.fc2-res-warn { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0; padding: 12px; border-left: 3px solid var(--fc2-warn); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); color: var(--fc2-fg-0); }
+.fc2-res-warn > .fc2-g { margin-top: 4px; color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); }
+.fc2-res-warn-b { flex: 1; min-width: 0; }
+.fc2-res-warn .fc2-act-row, .fc2-res-warn-b > ul { margin-top: 8px; }
+.fc2-res-edit { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; }
+.fc2-res-edit > .fc2-res-edit { margin-top: 0; }
+.fc2-res-edit > .fc2-res-warn { margin: 0; }
+.fc2-res-pairs { padding: 0; list-style: none; }
+.fc2-res-pairs > li { display: flex; justify-content: space-between; gap: 12px; padding: 9px 16px; }
+.fc2-res-pairs > li > span { flex: none; }
+.fc2-res-pairs[data-empty="true"], .fc2-res-rows > .fc2-res-line { padding: 9px 16px; }
+.fc2-res-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(100px, 25%) auto; align-items: start; gap: 12px; padding: 14px 16px; }
+.fc2-res-row .fc2-in { width: 100%; border-color: color-mix(in srgb, var(--fc2-fg-0) 55%, transparent); font-size: var(--fc2-t13); }
+.fc2-res-row .fc2-in[aria-invalid="true"] { border-color: var(--fc2-bad); }
+.fc2-res-row .fc2-in:read-only { opacity: .7; }
+.fc2-res-row > .fc2-btn { margin-top: 21px; }
+@container (max-width: 680px) {
+  .fc2-res-head { display: none; }
+  .fc2-res-head + .fc2-res-pool { border-top: 0; }
+  .fc2-res-pool { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px; }
+  .fc2-res-label { display: block; }
+  .fc2-res-meter { max-width: none; }
+  .fc2-res-row { grid-template-columns: minmax(0, 1fr) 90px; padding: 12px; }
+  .fc2-res .fc2-btn { flex: 0 1 auto; white-space: normal; }
+  .fc2-res-row > .fc2-btn { justify-self: start; margin-top: 0; }
+}
+@container (max-width: 240px) {
+  .fc2-res-row { grid-template-columns: minmax(0, 1fr); }
+  .fc2-res-pairs > li { flex-direction: column; gap: 0; padding-inline: 8px; }
+}
+@media (forced-colors: active) { .fc2-res :is(.fc2-res-board, .fc2-res-pairs, .fc2-res-rows, .fc2-res-warn, .fc2-res-meter) { border-color: CanvasText; } .fc2-res-meter { border: 1px solid; } .fc2-res-meter > div { background: CanvasText; } }
+
 /* == fc2:settings == */
 .fc2-settings { max-width: 640px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); }
 .fc2-settings .fc2-sub { margin: 0; font-size: var(--fc2-t13); line-height: 20px; color: var(--fc2-fg-1); }
+.fc2-dt { container-type: inline-size; margin: 0 0 20px; border-block: 1px solid var(--fc2-line); line-height: 20px; overflow-wrap: anywhere; }
+.fc2-dt .fc2-disc-btn { width: 100%; min-height: 40px; font-size: var(--fc2-t15); font-weight: 600; }
+.fc2-dt .fc2-disc-body { padding: 4px 4px 12px; }
+.fc2-dt-why, .fc2-dt-notice { margin: 0; }
+.fc2-dt-notice { margin-top: 12px; font-weight: 600; }
+.fc2-dt-p { margin: 6px 0; color: var(--fc2-fg-1); }
+.fc2-dt-cmd { display: block; padding: 6px 9px; border-radius: var(--fc2-r1); background: var(--fc2-bg-2); }
+:is(.fc2-dt-cmd, .fc2-dt dd) { font: var(--fc2-t12)/19px var(--dt-font-mono, ui-monospace, monospace); font-variant-ligatures: none; user-select: text; }
+.fc2-dt-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 10px 0 0; }
+.fc2-dt-row:empty { display: none; }
+.fc2-dt-row .fc2-in { flex: 1 1 155px; min-width: 0; font-size: var(--fc2-t12); }
+.fc2-dt-review { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--fc2-line); }
+.fc2-dt-q { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-dt .fc2-kv { margin: 10px 0; }
+.fc2-dt .fc2-kv dt { color: var(--fc2-fg-1); }
+.fc2-dt-status { padding: 10px 12px; border-left: 3px solid var(--fc2-focus); border-radius: var(--fc2-r1); background: var(--fc2-bg-2); }
+.fc2-dt-status[data-tone="warn"] { border-color: var(--fc2-warn); }
+.fc2-dt-status:focus { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
+.fc2-dt-status > :last-child { margin-bottom: 0; }
+@container (max-width: 440px) { .fc2-dt .fc2-kv { display: block; } .fc2-dt .fc2-kv dt { margin-top: 5px; } .fc2-dt-label { width: 100%; } }
 .fc2-settings a.fc2-btn, .fc2-repos-tab a.fc2-btn { text-decoration: none; }
 
 /* == fc2:rail == */
@@ -773,6 +863,21 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-item[data-variant="rail"] .fc2-iv-resp { gap: 6px; }
 /* An opened rail item's actions sit in its card, after the brief, aligned with it. */
 .fc2-item[data-variant="rail"] .fc2-iv .fc2-item-act { padding: 0; }
+/* A rejected round's owner choice: the effect, the equal outline pair (dismiss or undo, then Countersign), the handoff. */
+.fc2-rej { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; }
+.fc2-rej > p { margin: 0; overflow-wrap: anywhere; }
+.fc2-rej-status:empty { position: absolute; }  /* no gap, yet still a live region */
+.fc2-rej-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; min-width: 0; max-width: 100%; }
+.fc2-rej-row .fc2-btn { max-width: 100%; white-space: normal; text-align: left; }
+.fc2-rej .fc2-rej-row > :is(.fc2-item-act, .fc2-acts) { min-width: 0; max-width: 100%; margin: 0; padding: 0; }
+.fc2-rej-na { margin: 0; }
+.fc2-rej-hand { display: flex; flex-direction: column; align-items: stretch; gap: 8px; align-self: stretch; min-width: 0; margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--fc2-line); }
+.fc2-rej-hand > p { margin: 0; }
+.fc2-rej-h { margin: 0; font-size: inherit; font-weight: 600; }
+.fc2-rej-terms { margin: 0; padding-left: 12px; border-left: 2px solid var(--fc2-line-2); color: var(--fc2-fg-1); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fc2-rej-path { display: flex; flex-direction: column; gap: 4px; }
+.fc2-rej-path textarea.fc2-in { width: 100%; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); overflow-wrap: anywhere; resize: vertical; }
+.fc2-item[data-variant="rail"] .fc2-item-main > :is(.fc2-rej, .fc2-rej-na) { padding: 2px 8px 6px 27px; }
 /* An open item reads as one block, as an open unit does: the same tint, nothing else. */
 .fc2-item[data-variant="rail"][data-open="true"] { margin: 2px 0 6px; background: color-mix(in srgb, var(--fc2-bg-2) 62%, transparent); }
 .fc2-item[data-variant="rail"] .fc2-iv-more .fc2-disc-body:not([hidden]) { padding: 2px 0 8px; }
@@ -1015,7 +1120,18 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-body .fc2-ln-word { justify-self: end; text-align: right; font-variant-numeric: tabular-nums; }
 .fc2-u-body .fc2-ln-word[data-span="end"] { grid-column: 3 / -1; }
 .fc2-ln-sub { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 0 5px; margin-top: -3px; padding-bottom: 3px; min-width: 0; color: var(--fc2-fg-1); line-height: 16px; }
-.fc2-ln-sub > b { color: var(--fc2-fg-0); font-weight: 600; }
+/* The counts line: 16 px of an inner box whose sentence wraps to a second line when it does not fit; the compact form
+   sits 32 px above that box's end, so it is in view exactly then (and above the clip when the sentence fits). */
+.fc2-rc { grid-column: 2 / -1; display: block; min-width: 0; height: 16px; margin: -2px 0 3px; overflow: hidden; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; font-variant-numeric: tabular-nums; }
+.fc2-rc-in { position: relative; display: flex; flex-wrap: wrap; }
+.fc2-rc-in::before { content: ""; flex: 0 0 1px; height: 16px; }
+.fc2-rc-in::after { content: attr(data-short); content: attr(data-short) / ""; position: absolute; top: calc(100% - 32px); left: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.fc2-rc-full { flex: none; margin-left: -1px; white-space: nowrap; }
+.fc2-stop { min-width: 0; color: var(--fc2-fg-1); line-height: 16px; overflow-wrap: anywhere; text-wrap: pretty; }
+.fc2-ln > .fc2-stop { grid-column: 2 / -1; padding-bottom: 3px; }
+.fc2-pasts { display: flex; flex-direction: column; flex: 1 1 100%; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.fc2-past { display: grid; grid-template-columns: 11px minmax(0, 1fr) max-content; gap: 0 8px; align-items: center; min-height: 20px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; overflow-wrap: anywhere; }
+.fc2-past-row { padding: 2px 8px; border-left: 2px solid var(--fc2-line); }
 .fc2-was { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 :is(.fc2-was, .fc2-hc) .fc2-g { width: 9px; height: 9px; }
 .fc2-ln-grp { grid-column: 1 / -1; padding-top: 1px; color: var(--fc2-fg-1); font-weight: 500; line-height: 17px; }
@@ -1061,6 +1177,9 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-sp--framing .fc2-sp-row > .fc2-chev { margin-top: 3px; }
 .fc2-sp--framing .fc2-sp-name { flex-wrap: wrap; gap: 0 6px; }
 .fc2-sp-word { color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 400; white-space: nowrap; }
+.fc2-sp-word:is([data-tone="warn"], [data-tone="bad"]) { color: color-mix(in srgb, var(--fc2-tone) 53%, var(--fc2-fg-0)); font-weight: 500; }
+.fc2-sp-word[data-tone="warn"] { --fc2-tone: var(--fc2-warn); }
+.fc2-sp-word[data-tone="bad"] { --fc2-tone: var(--fc2-bad); }
 /* Settled Define and Design: one line of two controls (label, then its glyph; a skipped step says so), the opened
    step's detail under the whole line. */
 .fc2-sp--pair { display: flex; flex-wrap: wrap; gap: 0 12px; padding: 0 0 2px 3px; }
@@ -1151,6 +1270,7 @@ ${IDLE}::after {
   .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] .fc2-sp-state { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 }
 .fc2-sp-stage[data-stage="retry_limit"][data-tone="warn"] .fc2-sp-state, .fc2-rl[data-tone="warn"] .fc2-rl-w { color: color-mix(in srgb, var(--fc2-warn) 45%, var(--fc2-fg-0)); font-weight: 500; }
+.fc2-rl[data-tone="fail"] .fc2-rl-w { color: color-mix(in srgb, var(--fc2-bad) 53%, var(--fc2-fg-0)); font-weight: 500; }
 .fc2-rl-say, .fc2-rl-more { margin: 0; color: var(--fc2-fg-1); line-height: 16px; text-wrap: pretty; }
 .fc2-rl { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 0 5px; align-items: start; min-height: 18px; margin: 0; padding: 0 6px 2px; color: var(--fc2-fg-1); font-size: var(--fc2-t11); line-height: 16px; }
 .fc2-rl > .fc2-spine-step { justify-self: center; height: 16px; }
