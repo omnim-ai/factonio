@@ -3,6 +3,7 @@
 // 1100 px container the two sit side by side; below it the list shows alone until something is picked, then the detail
 // alone with `Back to Work` (CSS, `data-picked`).
 import type { PluginContext } from '@hermes/plugin-sdk'
+import { useActionExecutor } from '../../api/actions'
 import { useFocusWhen } from '../../api/host'
 import { laneOf } from '../../api/lanes'
 import { navigatePage, useRoute } from '../../api/routes'
@@ -67,10 +68,10 @@ function Detail({ ctx, sel, route, go, onBack }: { ctx: PluginContext; sel: Sele
   return <Inspector ctx={ctx} ws={sel.ws} route={route} go={go} />
 }
 
-/** `item`, else `ws` [+ `unit`]; with neither, the first needs-you gate is the default detail (wide layouts only). */
+/** `item`, else `ws` [+ `unit`]; with neither, the first listed needs-you gate is the default detail (wide layouts only). */
 function useSelection(ctx: PluginContext): { sel: Selection; picked: boolean } {
   const { item, ws, unit } = useRoute()
-  const first = useGlobalInbox(ctx).inbox.data?.items.find(i => laneOf(i) === 'needs_you')?.id
+  const first = useActionExecutor(ctx).listed(useGlobalInbox(ctx).inbox.data?.items ?? [])[0]?.id
   if (item !== null) return { sel: { item }, picked: true }
   if (ws !== null) return { sel: { ws, unit }, picked: true }
   return { sel: first === undefined ? null : { item: first }, picked: false }

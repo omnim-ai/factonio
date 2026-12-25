@@ -994,7 +994,7 @@ class TestAuthorityDiscovery(unittest.TestCase):
         self.assertEqual(seen[False], seen[True])
         linked = seen[False]
         self.assertEqual([k[5:] for k in linked["inventory"] if k.startswith("hook:")], HOOK_ORDER)
-        self.assertEqual((len(linked["schemas"]), len(linked["skills"]), linked["cli"]), (22, 10, ["factonio"]))
+        self.assertEqual((len(linked["schemas"]), len(linked["skills"]), linked["cli"]), (23, 10, ["factonio"]))
         self.assertGreater(linked["prompt"], 100)
         self.assertEqual(linked["offline_trial"], [], "the SDK trial stays out of a live load")
 
@@ -1021,7 +1021,7 @@ out["gate"] = gate(m, "factonio_land_change", {"repo": "acme/svc", "change_id": 
                     self.assertIn("refused in the factonio worker profile", out["gate"][0])
                     self.assertEqual(_trail(), [])
                 else:
-                    self.assertEqual((len(out["tools"]), out["start"]["ok"], len(_cards())), (22, True, 1), out)
+                    self.assertEqual((len(out["tools"]), out["start"]["ok"], len(_cards())), (23, True, 1), out)
                     self.assertEqual(out["gate"], [], "an auto policy is not vetoed for the owner")
 
     def test_authority_completion_vetoes_apply_in_order(self) -> None:

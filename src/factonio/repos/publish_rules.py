@@ -10,11 +10,10 @@ import re
 import subprocess
 from typing import Any, Mapping, Optional
 
-from ..foundation.validators import FULL_SHA_RE
+from ..foundation.validators import MISSING, PRESENT, UNKNOWN, lookup_state as lookup_state
 from ..foundation.vocabulary import contains_holdout_reference
 from ..trail import PENDING_TTL_S, TERMINAL_TTL_S
 
-PRESENT, MISSING, UNKNOWN = "present", "missing", "unknown"
 LOCAL_ONLY = "local_only"  # never observed: the Repository has no remote to publish to
 # The Merge Gate refresh cadence: an observation is re-checked once older than the first, and never served past the second.
 REFRESH_AFTER_MS, VALID_FOR_MS = 1000 * PENDING_TTL_S, 1000 * TERMINAL_TTL_S
@@ -28,17 +27,6 @@ UNAVAILABLE_WORDS: Mapping[str, tuple[str, str, str]] = {
 
 
 # --- remote base ----------------------------------------------------------------------------------------------------
-
-
-def lookup_state(returncode: int, stdout: str, ref: str) -> str:
-    """The state one ``git ls-remote --exit-code <remote> <ref>`` proves: ``present`` only for exactly one row naming
-    ``ref`` with a full object id, ``missing`` only for exit 2 without output; anything else is ``unknown``."""
-    if returncode == 2 and not stdout.strip():
-        return MISSING
-    rows = [line.split("\t") for line in stdout.splitlines()]
-    if returncode != 0 or any(len(row) != 2 or not FULL_SHA_RE.fullmatch(row[0]) for row in rows):
-        return UNKNOWN
-    return PRESENT if [name for _, name in rows].count(ref) == 1 else UNKNOWN
 
 
 def observed_state(observation: Optional[Mapping[str, Any]], now_ms: int) -> str:

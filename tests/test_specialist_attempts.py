@@ -91,6 +91,44 @@ class TestAttemptFold(unittest.TestCase):
                 self.assert_breaks(first, bad)
                 self.assert_breaks(first, bad, record(3, 2, "t_2", "t_3"))  # nothing after it repairs the chain
 
+    def test_only_an_unbroken_chain_of_the_rounds_own_repository_replaces_a_reviewer(self):
+        row = {**ROW, "repo_slug": "acme-svc"}
+        first, second = (record(n, n, f"t_{n}", f"t_{n + 1}", repo_slug="acme-svc") for n in (1, 2))
+        advisory = record(3, 1, None, "t_m", reviewer=1, repo_slug="acme-svc")
+
+        def replaced(*records: dict[str, Any], of: Any = row, roster: Any = ROSTER) -> list[tuple[str, tuple[str, ...]]]:
+            return [(r.reviewer_id, r.card_ids) for r in sa.replaced_reviewers([(of, roster)], records)]
+
+        sdk = ("sdk", ("t_1", "t_2", "t_3"))
+        self.assertEqual(replaced(first, second, advisory), [sdk, ("maint", ("", "t_m"))])
+        [one] = sa.replaced_reviewers([(row, ROSTER)], [first])
+        self.assertEqual((one.repo, one.head_sha, one.card_ids), (REPO.lower(), SHA.lower(), ("t_1", "t_2")))
+        self.assertEqual(one.admitted_at, (1767225600, 1767225600))
+        for ts, at in (("2026-01-01T00:00:07.999999Z", 1767225607), ("", None), ("soon", None), (None, None), (7, None)):
+            [one] = sa.replaced_reviewers([(row, ROSTER)], [{**first, "ts": ts}])
+            self.assertEqual(one.admitted_at, (1767225600, at), ts)
+        [one] = sa.replaced_reviewers([({**row, "ts": None}, ROSTER)], [first])
+        self.assertEqual(one.admitted_at, (None, 1767225600))
+        elsewhere = {**copy.deepcopy(first), "workstream": "other", "evidence": None}
+        self.assertEqual(replaced(first, second, elsewhere), [sdk], "another Workstream's record says nothing here")
+        foreign = copy.deepcopy(second)
+        foreign["evidence"]["round"]["repo"] = "acme/other"
+        nobody = copy.deepcopy(second)
+        nobody["evidence"]["reviewer"]["id"] = "nobody"
+        for name, got in {
+            "no record": replaced(), "a gap": replaced(second), "a contradiction": replaced(first, first),
+            "another Repository": replaced(first, foreign), "another registration": replaced(first, {**second, "repo_slug": "x"}),
+            "an unknown reviewer": replaced(first, nobody), "a malformed roster": replaced(first, roster=None),
+            "a record that names no round": replaced(first, {**second, "evidence": None}),
+            "one that names no Workstream either": replaced(first, {**second, "evidence": None, "workstream": None}),
+            "another round": replaced(first, of={**row, "id": "d_other"}),
+            "an unreadable round": replaced(first, of={**row, "evidence": None}),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(got, [])
+        self.assertEqual(replaced(first, {**advisory, "why": None}), [("sdk", ("t_1", "t_2"))],
+                         "a broken chain is that reviewer's alone")
+
     def test_every_pin_of_the_record_must_be_the_rounds_own(self):
         good = record(1, 1, "t_1", "t_2")
         changes: dict[str, Any] = {
@@ -601,7 +639,8 @@ class TestControllingAttemptGates(_Home):
                     ok=True, merged=True, state="MERGED", refused=False, landed_sha=SHA, url="u", error=None, merged_at=None,
                     merged_base_branch="main", merge_commit_sha=SHA)
                 with mock.patch.object(pm, "repo_forge", return_value=forge), mock.patch.object(pm, "repo_identity"):
-                    done = pm._land_with_adapter(res, {"repo": REPO}, 21, SHA, "squash", "main", False, clearance)
+                    done = pm._land_with_adapter(res, {"repo": REPO}, 21, SHA, "squash", {"base_branch": "main"}, False, clearance,
+                                                 lambda gate: None)
                 self.assertEqual((done, forge.land_change.called, res.get("check"), res["countersign_decision_id"]),
                                  (True, True, None, "d_1") if landed else (False, False, "specialist_review", None))
 

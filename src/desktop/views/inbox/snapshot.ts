@@ -5,6 +5,7 @@
 // they were read; a detail of another request is dropped and read again a bounded number of times (`retryDelay`), and
 // a detail is never shown when either read serves no key. Each item's last good detail of its listed request, and its
 // card's open disclosures, outlive the card (`cardMemory`), so a remount or a refresh that drops cached data keeps them.
+import { boundedSet } from '../../api/registry'
 import { useEffect, useQueryClient, useState } from '../../api/runtime'
 import { v2Key } from '../../api/v2'
 import type { InboxItemV2, InterventionDetailResponse } from '../../types/api.generated'
@@ -60,12 +61,7 @@ export function cardMemory(ctx: unknown, id: string): CardMemory {
     memories.set(ctx, all)
   }
   const kept = all.get(id) ?? blank()
-  all.delete(id)
-  all.set(id, kept)
-  for (const old of all.keys()) {
-    if (all.size <= MEMORY_MAX) break
-    all.delete(old)
-  }
+  boundedSet(all, id, kept, MEMORY_MAX)
   return kept
 }
 

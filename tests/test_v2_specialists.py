@@ -1020,6 +1020,35 @@ class TestInbox(_Home):
 
 
 class TestPureViews(unittest.TestCase):
+    def test_the_countersign_names_exactly_the_failing_required_reviewers_and_what_failed(self):
+        def row(rid: str, state: str, role: str = "required", **kw: Any) -> dict[str, Any]:
+            return {"id": rid, "name": rid.upper(), "role": role, "state": state, "verdict": state, "reason": None,
+                    "findings": [], **kw}
+
+        review = {"state": "blocked", "reason": "x", "round": {"id": "d_1", "index": 2}, "history": [],
+                  "countersignable": True, "failing_reviewer_ids": ["sdk", "sec", "ux"], "policy_revision": "e" * 64,
+                  "countersign_id": None, "generation": "g1", "reviewers": [
+                      row("sdk", "reject", findings=["Client.close was removed.", "see /home/alice/x"]),
+                      row("sec", "inconclusive", reason="No lockfile to read."),
+                      row("ux", "reject", reason="/srv/hermes-home/x"), row("perf", "pass", findings=["passing text"]),
+                      row("tidy", "reject", role="advisory", findings=["advisory text"])]}
+        view = sp.review_view({"review": review, "live_head": SHA, "change_id": 7, "target_base": "main"}, slug="s",
+                              roots=("/srv/hermes-home",))
+        assert view is not None
+        [act] = view["actions"]
+        self.assertEqual((act["confirmation"], [(i["name"], i["type"], i["required"], i["max_length"])
+                                                for i in act["inputs"]], act["accepts_idempotency_key"]),
+                         ("hold_or_sha", [("why", "multiline", True, 4000)], True))
+        self.assertEqual(set(act["pins"]), {"repo", "change_id", "expected_head_sha", "specialist_reviewer_ids",
+                                            "policy_revision", "base_branch", "specialist_generation"})
+        covers = act["consequence_label"].partition(" Covers ")[2]
+        self.assertTrue(covers.startswith("3 failures of Required specialist reviews · Round 2: (1) SDK · Rejected: "
+                                          "\u201cClient.close was removed.\u201d"), covers)
+        self.assertIn(" (2) SEC · Inconclusive: \u201cNo lockfile to read.\u201d (3) UX · Rejected: ", covers)
+        self.assertNotIn("(4)", covers)
+        for private in ("alice", "hermes-home", "passing text", "advisory text"):
+            self.assertNotIn(private, act["consequence_label"])
+
     def test_unknown_states_fail_closed_and_action_needs_a_full_head_and_slug(self):
         review = {"state": "mystery", "reason": "x", "reviewers": [{"id": "a", "state": "weird", "role": "required"}],
                   "round": None, "history": [], "countersignable": True, "failing_reviewer_ids": ["a"],

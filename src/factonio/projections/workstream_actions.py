@@ -25,6 +25,7 @@ from ..metrics.workstream_summary import (
 from ..metrics.workstream_summary.core import unit_slug
 from ..repos.publish_rules import unavailable_reason
 from . import actions
+from .covered_failures import covered_checks, review_line, summary
 from .served import served_text
 from .workstream_units import (Card, Policy, WorkstreamFacts, gate_green, safe_card_id, served_panel_id, specialist_hold,
                                unit_plan)
@@ -269,8 +270,8 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
         return []
     rounds = unit_rounds(unit["cards"]) if rounds is None else rounds
     retry = retry_round(unit["cards"], rounds)
-    rounds = rounds[:-1] if retry is not None else [unit["cards"]]
-    target = countersign_target(unit["key"], [c for rnd in rounds for c in rnd], panels)
+    cards = [c for rnd in rounds[:-1] for c in rnd] if retry is not None else unit["cards"]
+    target = countersign_target(unit["key"], cards, panels)
     slug = _change_slug(target["repo"], facts) if target is not None else None
     if target is None or slug is None:
         return []
@@ -280,9 +281,11 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
         done, reason = retired.retirement(str(unit["key"]), start, facts.meta.get("max_retries"))
         if done and reason is None:
             return []
+    covered = covered_checks(cards, target, facts, rounds)
     return [actions.countersign_action(
         repo=slug, change_id=target["change_id"], expected_head_sha=target["head_sha"],
         verify_card_ids=target["verify_card_ids"], panel_id=target["panel_id"], workstream=facts.workstream,
+        covers=covered and summary(review_line(covered.review, covered.round_index), covered.failures),
         disabled_reason=reason)]
 
 

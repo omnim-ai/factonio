@@ -32,8 +32,7 @@ from ..metrics.workstream_summary.evidence import (
 )
 from ..trail import base_key
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
-from ..verification.merge_only import repair_cards
-from ..verification.panel import summarize_unit_retries
+from ..verification.retry_charges import NO_RECORDS, RetryRecords, unit_retries
 from ..repos.publish_rules import LOCAL_ONLY, UNAVAILABLE_WORDS, UNKNOWN
 from . import taxonomy
 from .served import TITLE_MAX_CHARS, served_text
@@ -245,8 +244,10 @@ class WorkstreamFacts:
     builds: Sequence[Mapping[str, Any]] = ()  # `card_memo.build_stamps`: every Build Card, archived too (retirement)
     stacks: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # Build id -> `stack_parent.evidence`
     publish_bases: PublishBases = NO_PUBLISH_BASES  # remote base observations of the read (none: nothing publishable)
-    merge_only: frozenset[str] = frozenset()  # Cards the Decision Trail admitted as merge-only Builds
+    retries: RetryRecords = NO_RECORDS  # the Decision Trail's merge-only Builds (no Retry) and specialist reruns (one each)
+    charges: Mapping[str, int] = field(default_factory=dict)  # `unit_history.implicit_charges`, by Card id
     dismissals: Sequence[Mapping[str, Any]] = ()  # `rejection_dismissals.rows_on`: the owner's, in append order
+    gates: Any = None  # `owner_gates.GateInputs` (``None``: no Plan, Promise or Merge-only control)
 
     @cached_property
     def evidence(self) -> UnitEvidence:
@@ -258,11 +259,11 @@ class WorkstreamFacts:
 
     @cached_property
     def budgets(self) -> dict[str, Mapping[str, Any]]:
-        """Each counted Build Card's stamped Unit retry entry (``meta["units"]``: `summarize_unit_retries` over every
+        """Each counted Build Card's stamped Unit retry entry (``meta["units"]``: `unit_retries` over every
         card, archived ones included; else over ``cards``), indexed once by card id."""
         units = self.meta.get("units")
         if not isinstance(units, Mapping):
-            units = summarize_unit_retries(repair_cards(sorted(self.cards, key=chrono_key), self.merge_only), self.runs)["by_unit"]
+            units = unit_retries(sorted(self.cards, key=chrono_key), self.runs, self.retries)["by_unit"]
         return {str(cid): entry for entry in units.values() if isinstance(entry, Mapping)
                 for cid in entry.get("card_ids") or ()}
 

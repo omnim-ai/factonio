@@ -25,7 +25,7 @@ from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     HOLDOUT_REDACTED,
-    JOURNEY_ACCEPTANCE_DECISION,
+    INTEGRATION_BINDING_DECISION, JOURNEY_ACCEPTANCE_DECISION,
     MECHANICAL_VERIFY_DECISIONS,
     MERGE_ONLY_DECISIONS, PLAN_DECISION, SPECIALIST_ATTEMPT_DECISIONS,
     TRAIL_SIGNALS,
@@ -100,8 +100,8 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     *WORKSTREAM_PAUSE_DECISIONS,
     # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
     WORKSTREAM_BOARD_DECISION,
-    # Owner-opened disposable probes, their one owner choice and its continuation outcome (`trail.decision_host`); the owner's plan choice; merge-only cap questions and answers.
-    "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", PLAN_DECISION, *MERGE_ONLY_DECISIONS,
+    # Owner-opened disposable probes, their one owner choice and its continuation outcome (`trail.decision_host`); the owner's plan and binding choices; merge-only cap questions and answers.
+    "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", PLAN_DECISION, INTEGRATION_BINDING_DECISION, *MERGE_ONLY_DECISIONS,
 })
 
 
@@ -185,8 +185,8 @@ def log_decision_once(
     and the key, if any, is bound to it; else the row is appended (``"written"``) with the ``repo_slug`` and
     ``evidence`` an optional ``late()`` returns then (what ``existing`` observed), else the given ones. The key's
     request fingerprint covers ``request_evidence`` (default: the evidence), so mutable observations can stay out of
-    it. An exception from ``existing`` or ``late`` writes nothing.
-    ``row_id`` (a fresh `new_decision_id`) is the id a written row gets.
+    it. ``before_commit()`` runs once a row is written, right before its commit (again on a retry): a store that cannot
+    be written never reaches it. An exception from ``existing``, ``late`` or ``before_commit`` writes nothing. ``row_id`` (a fresh `new_decision_id`) is the id a written row gets.
     """
     return _append_decision(decision, existing=existing, request_evidence=request_evidence, **kwargs)
 
@@ -243,7 +243,7 @@ def _append_decision(
     db_path: Optional[Path] = None, reject_reserved: bool = False, idempotency_key: Optional[str] = None,
     existing: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
     request_evidence: Optional[Mapping[str, Any]] = None, chain: Optional[Chain] = None, late: Optional[Late] = None,
-    row_id: Optional[str] = None,
+    row_id: Optional[str] = None, before_commit: Optional[Callable[[], None]] = None,
 ) -> tuple[dict[str, Any], str]:
     text = str(decision or "").strip()
     if not text:
@@ -280,8 +280,9 @@ def _append_decision(
                                                            existing=existing, late=late)
                 stored = conn.execute("SELECT * FROM decisions WHERE id = ?", (stored_id,)).fetchone()
                 row = enrich(conn, [stored])[0]
-                # A replay wrote nothing: release the write lock without a commit.
-                if status == "replayed":
+                if before_commit is not None and status == "written":
+                    before_commit()
+                if status == "replayed":  # it wrote nothing: release the write lock without a commit
                     conn.rollback()
                 else:
                     conn.commit()

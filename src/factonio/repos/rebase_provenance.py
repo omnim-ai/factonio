@@ -22,10 +22,10 @@ from ..verification.pause import FORGE_DECISIONS, card_phase
 from .build_records import readable_handoffs, recorded_target
 from .forge import entry_checkout, repo_forge_id
 from .git_ops import fetch_branch, remote_branch_commit, verify_commit
-from .pause_gate import forge_pause_refusal
+from .pause_gate import live_source_refusal
 from .pr_gate import inspect_pr_gate
 from .rebase_core import (
-    HeadUpdate, RebaseRefused, RebaseRequest, follow_updates, newest_completed_build, require_target,
+    HeadUpdate, RebaseRefused, RebaseRequest, RebaseUnreadable, follow_updates, newest_completed_build, require_target,
 )
 
 
@@ -132,8 +132,10 @@ def load_provenance(req: RebaseRequest, entry: Mapping[str, Any]) -> Provenance:
     recorded this Change and ``expected_head_sha`` is its head or the end of the unbroken recorded updates from it."""
     try:
         status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(None), workstream=req.workstream)
+        if status != "ok":
+            raise RebaseRefused(f"the board cannot be read (kanban.db is {status})", blocked_by="state_unknown")
         card = next((t for t in tasks if str(t["id"]) == req.card_id), None)
-        if status != "ok" or card is None or card_phase(card) != "build":
+        if card is None or card_phase(card) != "build":
             raise RebaseRefused("card_id is not a Build Card of this Workstream on the board")
         unit = parse_unit_slug(card.get("body"))
         build = newest_completed_build(unit_builds(tasks, unit), req.card_id)
@@ -164,33 +166,39 @@ class Target:
     base_sha: str
 
 
+def _require_unheld(req: RebaseRequest, repo: str, gate: Mapping[str, Any]) -> None:
+    held = live_source_refusal(req.workstream, repo, req.change_id, "rebasing", gate)
+    if held is not None:
+        raise RebaseRefused(held["error"], **{k: held[k] for k in ("blocked_by",) if k in held})
+
+
 def read_target(req: RebaseRequest) -> Target:
     """The live, open, unstacked Change of ``req`` at the head its newest completed Build recorded (`RebaseRefused`)."""
     entry = get_repo(req.repo)
     forge = "" if entry is None else repo_forge_id(entry)
     if entry is None or forge not in ("github", "gitlab"):
         raise RebaseRefused("the Repository is not registered with a GitHub or GitLab forge")
-    paused = forge_pause_refusal(req.workstream, str(entry["repo"]), req.change_id, "rebasing")
-    if paused is not None:
-        raise RebaseRefused(paused["error"], **{k: paused[k] for k in ("blocked_by",) if k in paused})
+    _require_unheld(req, str(entry["repo"]), {})
     cwd = entry_checkout(entry)
     if cwd is None:
         raise RebaseRefused("the Repository's local checkout is not registered or missing")
     source = load_provenance(req, entry)
     base_branch = validate_default_branch(entry.get("default_branch") or "main")
     gate = inspect_pr_gate(req.repo, req.change_id, check_trunk_drift=False, record_trail=False, source=None)
+    _require_unheld(req, str(entry["repo"]), gate)
     live = gate.get("head_branch")
     recorded = live if live and stored_text(live) == source.branch else source.branch
     branch = validate_default_branch(require_target(
         gate, full_repo=str(entry["repo"]), default_branch=base_branch, expected_head=req.expected_head_sha,
         recorded_branch=recorded))
     base_sha = remote_branch_commit(cwd, REMOTE, base_branch)
-    if base_sha is None or remote_branch_commit(cwd, REMOTE, branch) != req.expected_head_sha:
-        raise RebaseRefused("the remote's current base or Change branch could not be read at the expected head")
+    head_sha = remote_branch_commit(cwd, REMOTE, branch)
+    if base_sha is None or head_sha != req.expected_head_sha:
+        raise (RebaseUnreadable if None in (base_sha, head_sha) else RebaseRefused)("the remote's current base or Change branch could not be read at the expected head")
     return Target(entry, forge, cwd, source, branch, base_branch, base_sha)
 
 
 def fetch_target(target: Target, head: str) -> None:
     fetched = [fetch_branch(target.cwd, REMOTE, b) for b in (target.base_branch, target.branch)]
     if not all(fetched) or not all(verify_commit(target.cwd, sha) for sha in (target.base_sha, head)):
-        raise RebaseRefused("the base and the Change could not be fetched at their current commits; request again")
+        raise RebaseUnreadable("the base and the Change could not be fetched at their current commits; request again")

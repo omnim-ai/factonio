@@ -18,9 +18,11 @@ from ..config.config import (
     strict_merge_method,
 )
 from ..foundation.vocabulary import ARENA_TARGETS, FORGE_IDS, HOOK_KINDS, WORKSTREAM_MODES
+from .agent_tools_schemas import RERUN_SPECIALIST_DESCRIPTION, RERUN_SPECIALIST_PARAMETERS
 from .agent_tools_common import (
     ALLOW_CLOSED_SCHEMA,
     GATE_VERIFY_ON_CI_HELP,
+    limit_refusal,
     MAX_RETRIES_HELP,
     MERGE_METHOD_HELP,
     MODEL_ENTRY_SCHEMA,
@@ -188,6 +190,7 @@ def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         escaped_from=args.get("escaped_from"),
         session_id=kwargs.get("session_id"),
         **passthrough(args, "unit"),
+        **({"integration_branch": args["integration_branch"]} if "integration_branch" in args else {}),
     )
 
 
@@ -212,6 +215,9 @@ START_TOOL = ToolSpec(
             "escaped_from": {"type": "string", "description": "Prior verified Card id when recording an Escaped Regression."},
             "unit": {**UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build Card (mode='quick' or "
                      "skip_define=true only); stamped as `- Unit:` and recorded in trail.db."},
+            "integration_branch": {"type": "string", "description": "Bind a new Workstream to this branch of the "
+                                   "Repository's integration fork: its Builds stay local on that branch. An existing "
+                                   "Workstream keeps its binding; only the owner changes it."},
         },
         "required": ["repo", "request"],
     },
@@ -594,6 +600,22 @@ STATUS_TOOL = ToolSpec(
     },
     handler=tool_status,
 )
+
+
+def tool_rerun_specialist(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator.retry_limit import RetryLimitReached
+    from ..orchestrator import rerun_specialist
+
+    try:
+        return rerun_specialist(args, actor="orchestrator", plugin_ctx=kwargs.get("plugin_ctx"),
+                                session_id=kwargs.get("session_id"))
+    except RetryLimitReached as exc:
+        return limit_refusal(exc)
+
+
+RERUN_SPECIALIST_TOOL = ToolSpec(
+    name="factonio_rerun_specialist", description=RERUN_SPECIALIST_DESCRIPTION, parameters=RERUN_SPECIALIST_PARAMETERS,
+    handler=tool_rerun_specialist)
 
 
 def tool_mark_done(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:

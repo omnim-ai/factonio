@@ -12,6 +12,7 @@ from ..config.config import PLUGIN_ID, WORKER_PROFILE, resolve_rigor, resolve_ve
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..foundation.store_kanban import (
     CardStateUnknown,
+    board_txn,
     create_workstream_task,
     open_board,
     preflight_card_creation,
@@ -153,7 +154,8 @@ def _create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str
         board=ctx["board"],
         completion_contract="local-only",
         resume_of=ctx.get("resume_of"),
-        idempotency_key=_resume_key(ctx, lane),
+        idempotency_key=ctx.get("held_key") or _resume_key(ctx, lane),
+        initial_status="blocked" if ctx.get("held_key") else "running",  # held until its rerun is recorded
     )
 
 
@@ -259,9 +261,7 @@ def staged_round(ctx: dict[str, Any], conn: Any) -> Iterator[None]:
     if ctx.get("resume_of") is not None:
         yield
         return
-    from hermes_cli.kanban_db_connect import write_txn
-
-    with write_txn(conn):
+    with board_txn(conn):
         yield
 
 

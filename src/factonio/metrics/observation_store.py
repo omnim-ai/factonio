@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from ..foundation.store_kanban import chunked_in_query, guarded_ro, open_kanban_ro, read_snapshot
+from ..foundation.shared_reads import guarded_ro
+from ..foundation.store_kanban import chunked_in_query, open_kanban_ro, read_snapshot
 from .observation import (
     RETENTION_S,
     CallFact,

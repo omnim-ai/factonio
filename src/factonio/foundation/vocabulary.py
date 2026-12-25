@@ -36,6 +36,8 @@ MERGE_ONLY_DECISIONS = (MERGE_ONLY_REQUEST, MERGE_ONLY_CHOICE)
 # One accepted replacement of a specialist reviewer's attempt (`verification.rounds`), and one attempt's
 # result as its Card run ended (`repos.specialist_results`: audit only, never read by a gate).
 RERUN_SPECIALIST_DECISION = "rerun_specialist"
+RERUN_OWNER_ONLY_ERROR = ("a specialist rerun is owner-only: the owner or the Orchestrator requests it, and it is refused in "
+                          "the factonio worker profile and Kanban worker runs")
 SPECIALIST_RESULT_DECISION = "specialist_result"
 SPECIALIST_ATTEMPT_DECISIONS = (RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION)
 # Private key of a `repos.specialist_gate.specialist_reviews` review (never served): failing reviewer id -> the id of the
@@ -94,6 +96,11 @@ WORKSTREAM_PAUSE_DECISIONS: tuple[str, ...] = (PAUSE_WORKSTREAM_DECISION, RESUME
 # (reserved); with ``start_workstream`` these are the origin rows naming the one board a Workstream lives on.
 WORKSTREAM_BOARD_DECISION = "workstream_board"
 ORIGIN_DECISIONS: tuple[str, ...] = ("start_workstream", WORKSTREAM_BOARD_DECISION)
+# `trail.db` decision name of an owner's change of a Workstream's integration branch (reserved). It and ``start_workstream``
+# are the only rows that bind one: the newest carrying `BINDING_KEY` governs, in append order, and ``null`` unbinds.
+INTEGRATION_BINDING_DECISION = "integration_binding"
+BINDING_DECISIONS: tuple[str, ...] = ("start_workstream", INTEGRATION_BINDING_DECISION)
+BINDING_KEY, BINDING_FORK_KEY = "integration_branch", "integration_fork"
 # The two owner choices on a Design Card, each keyed by every spelling that records it (the orchestrator's legacy
 # ``design_approved`` / ``design_revision_requested`` included): one source for `design_awaiting` and the once-only rule.
 DESIGN_DECISION_CHOICES: dict[str, str] = {

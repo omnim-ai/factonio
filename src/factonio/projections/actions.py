@@ -14,9 +14,10 @@ CONFIRMATIONS: tuple[str, ...] = ("none", "hold_or_sha", "confirm")
 ACTION_KINDS: tuple[str, ...] = (
     "land_change", "publish_change", "countersign", "revoke_countersign", "approve_design", "request_design_revision",
     "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel", "countersign_specialists",
-    "recheck_blocker", "record_retry_decision",
+    "recheck_blocker", "record_retry_decision", "plan_decision", "promise_approval", "merge_only_limit",
 )
 WHY_MAX_LENGTH = 4000
+COVERS_UNAVAILABLE = "What failed is not available here; read the review before countersigning."
 OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
 RESERVED_TARGET_REASON = "A reserved system decision cannot be corrected; record a note instead."
 # The only action endpoints whose body accepts ``idempotency_key`` (every other route rejects unknown keys).
@@ -30,9 +31,35 @@ Pin = Any  # str | int | bool | list[str]; None-valued pins are dropped
 
 
 def text_input(name: str, label: str, *, multiline: bool = False, required: bool = True,
-               max_length: int = 200) -> dict[str, Any]:
+               max_length: int = 200, initial: Optional[str] = None) -> dict[str, Any]:
     return {"name": name, "label": label, "type": "multiline" if multiline else "text", "required": required,
-            "max_length": max_length}
+            "max_length": max_length, "initial": initial}
+
+
+def _owner_action(kind: str, endpoint: str, pins: dict[str, Pin], label: str, consequence: str,
+                  inputs: list[dict[str, Any]], disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    """An owner decision whose every pin is served, an implicit Unit's ``None`` too, so the client posts it as ``null``."""
+    return {**action(kind, label, consequence, endpoint, pins=pins, inputs=inputs, disabled_reason=disabled_reason),
+            "pins": pins}
+
+
+def plan_decision_action(*, pins: dict[str, Pin], label: str, consequence: str, feedback: bool,
+                         recorded: Optional[str] = None, disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    """The owner's choice on the exact plan ``pins`` name (`POST /v2/plan-decision`); a request for changes asks for its
+    ``feedback``, filled in with the ``recorded`` one while that still has to be delivered."""
+    asked = text_input("why", "What should change", multiline=True, max_length=WHY_MAX_LENGTH, initial=recorded)
+    return _owner_action("plan_decision", "/v2/plan-decision", pins, label, consequence, [asked] if feedback else [],
+                         disabled_reason)
+
+
+def promise_approval_action(*, pins: dict[str, Pin], label: str, consequence: str) -> dict[str, Any]:
+    """The owner's one approval of an amendment Card's promise change (`POST /v2/promise-approval`)."""
+    return _owner_action("promise_approval", "/v2/promise-approval", pins, label, consequence, [_why()])
+
+
+def merge_only_limit_action(*, pins: dict[str, Pin], label: str, consequence: str) -> dict[str, Any]:
+    """The owner's one answer to a merge-only question past the cap (`POST /v2/merge-only-limit`)."""
+    return _owner_action("merge_only_limit", "/v2/merge-only-limit", pins, label, consequence, [_why()])
 
 
 def _why() -> dict[str, Any]:
@@ -95,36 +122,39 @@ def publish_change_action(*, repo: str, branch: str, expected_head_sha: str, tit
 
 
 def countersign_action(*, repo: str, change_id: Any, expected_head_sha: str, verify_card_ids: list[str],
-                panel_id: Optional[str] = None, workstream: Optional[str] = None,
+                panel_id: Optional[str] = None, workstream: Optional[str] = None, covers: Optional[str] = None,
                 disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    """The owner countersign of exactly the failing built-in round it pins; ``covers``: that round's plain-text
+    failures (`covered_failures.summary`), shown before either confirmation."""
     return action(
         "countersign", "Countersign",
         f"Accepts the failing verification round of change {change_id} at {_short(expected_head_sha)} so it may "
-        "land.", "/countersign",
+        f"land. {covers or COVERS_UNAVAILABLE}", "/countersign",
         pins={"repo": repo, "change_id": change_id, "expected_head_sha": expected_head_sha,
               "verify_card_ids": list(verify_card_ids), "panel_id": panel_id, "workstream": workstream},
-        inputs=[_why()], disabled_reason=disabled_reason,
+        inputs=[_why()], confirmation="hold_or_sha", disabled_reason=disabled_reason,
     )
 
 
 def countersign_specialists_action(*, repo: str, change_id: Any, expected_head_sha: str,
                                    specialist_reviewer_ids: list[str], policy_revision: str,
                                    base_branch: Optional[str] = None, specialist_generation: Optional[str] = None,
-                                   disabled_reason: Optional[str] = None) -> dict[str, Any]:
+                                   covers: Optional[str] = None, disabled_reason: Optional[str] = None) -> dict[str, Any]:
     """The owner countersign of exactly the failing required specialist reviewers of ``change_id`` (a Change number
     or a branch) at ``expected_head_sha`` under ``policy_revision`` (`POST /countersign` specialist fields), pinned to
-    the attempts it was offered on once a required reviewer was rerun (``specialist_generation``)."""
+    the attempts it was offered on once a required reviewer was rerun (``specialist_generation``); ``covers`` as in
+    `countersign_action`."""
     ids = list(specialist_reviewer_ids)
     target = f"branch {change_id}" if isinstance(change_id, str) else f"change {change_id}"
     return action(
         "countersign_specialists", f"Countersign {len(ids)} specialist review{'s' if len(ids) != 1 else ''}",
         f"Accepts the failing required specialist reviews ({', '.join(ids)}) of {target} at "
         f"{_short(expected_head_sha)} under required revision {policy_revision[:12]}. It covers only this {target}; "
-        "it is not publish approval and never covers a built-in check.", "/countersign",
+        f"it is not publish approval and never covers a built-in check. {covers or COVERS_UNAVAILABLE}", "/countersign",
         pins={"repo": repo, "change_id": change_id, "expected_head_sha": expected_head_sha,
               "specialist_reviewer_ids": ids, "policy_revision": policy_revision, "base_branch": base_branch,
               **({} if specialist_generation is None else {"specialist_generation": specialist_generation})},
-        inputs=[_why()], disabled_reason=disabled_reason,
+        inputs=[_why()], confirmation="hold_or_sha", disabled_reason=disabled_reason,
     )
 
 

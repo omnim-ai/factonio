@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -550,6 +551,55 @@ class TestRebaseOnlyRefusal(_Case):
                         mock.patch("factonio.repos._run_git", side_effect=AssertionError("git")):
                     self.assert_refused(fx, fx.call(), str(refusal))
             self.assertEqual(fx.forge.calls, 0)
+
+    def test_rebase_only_refusal_while_the_live_source_branch_belongs_to_another_held_workstream(self):
+        """Only ``owner``'s own Build record of the branch links the Change to it. A pause recorded during the replay counts
+        too, and the board's lock is held from that last check until the push is done."""
+        from factonio import trail
+        from factonio.config.config import kanban_spawn_lock
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.repos import rebase_only
+        from factonio.repos.rebase_replay import Replayer
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        original, push, owner, paused = Replayer.replay, rebase_only._push, "acme-owner", list[str]()
+
+        def gate(workstream: str, _action: str) -> Optional[str]:
+            return f"{workstream} is paused" if workstream in paused else None
+
+        def pausing(self_: Any, *args: Any) -> Any:
+            paused.append(owner)
+            return original(self_, *args)
+
+        with fixture() as fx, mock.patch("factonio.repos.pause_gate.forge_gate_refusal", gate):
+            fx.move_base({"t.txt": "t\n"})
+            trail.log_decision("start_workstream", workstream=owner, repo_slug=REPO, phase="define", result="spawned")
+            _seed([card("t_o1", "build", 1)], {"t_o1": [run(repo=REPO, branch=BRANCH, head_sha=fx.head)]})
+            with connect_closing() as conn:
+                conn.execute("UPDATE tasks SET tenant = ? WHERE id = 't_o1'", (owner,))
+                conn.commit()
+            with self.unpublished(fx), mock.patch.object(Replayer, "replay", pausing):
+                self.assert_refused(fx, fx.call(), f"{owner} is paused")
+            with self.unpublished(fx), mock.patch.object(Replayer, "replay", side_effect=AssertionError("replayed")):
+                self.assert_refused(fx, fx.call(), f"{owner} is paused")
+            paused.clear()
+            taken, seen = threading.Event(), list[bool]()
+
+            def take() -> None:
+                with kanban_spawn_lock(resolve_kanban_db_path()):
+                    taken.set()
+
+            waiting = threading.Thread(target=take)
+
+            def pushing(*args: Any) -> None:
+                waiting.start()
+                seen.append(taken.wait(timeout=0.5))
+                push(*args)
+
+            with mock.patch.object(rebase_only, "_push", pushing):
+                res = fx.call()
+            waiting.join(timeout=30)
+            self.assertEqual((res["ok"], res["pushed"], seen, taken.is_set()), (True, True, [False], True), res)
 
     def test_rebase_only_refusal_of_a_merge_history(self):
         with fixture() as fx:

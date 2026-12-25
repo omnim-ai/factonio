@@ -442,6 +442,20 @@ def validate_git_ref_name(cwd: Path, name: str, field: str, *, run_git: RunGit) 
         raise ValueError(f"{field} {name!r} is not a valid branch name")
 
 
+PRESENT, MISSING, UNKNOWN = "present", "missing", "unknown"  # what one read of a remote proves about a branch
+
+
+def lookup_state(returncode: int, stdout: str, ref: str) -> str:
+    """The state one ``git ls-remote --exit-code <remote> <ref>`` proves: ``present`` only for exactly one row naming
+    ``ref`` with a full object id, ``missing`` only for exit 2 without output; anything else is ``unknown``."""
+    if returncode == 2 and not stdout.strip():
+        return MISSING
+    rows = [line.split("\t") for line in stdout.splitlines()]
+    if returncode != 0 or any(len(row) != 2 or not FULL_SHA_RE.fullmatch(row[0]) for row in rows):
+        return UNKNOWN
+    return PRESENT if [name for _, name in rows].count(ref) == 1 else UNKNOWN
+
+
 def validate_workstream_slug(value: Any, field: str = "workstream") -> str:
     """A workstream usable as one path component: no separators, ``..``, controls or holdout."""
     if (

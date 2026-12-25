@@ -85,7 +85,7 @@ def _jsonl(*records: Any) -> str:
 # `tools/formal_trace_check.py` plus the production modules its `_load` imports, `adapters/` included (the checkout is
 # never the cwd).
 _FIXTURE_FILES = ("tools/formal_trace_check.py", *(f"src/factonio/foundation/{m}.py" for m in (
-    "hook_accounting", "vocabulary", "validators", "store_kanban", "kanban_subscribe", "change_identity", "journey_contract", "ports", "registries",
+    "hook_accounting", "vocabulary", "validators", "shared_reads", "store_kanban", "kanban_subscribe", "change_identity", "journey_contract", "ports", "registries",
     "git_cli", "lazy_exports")),
     "src/factonio/verification/panel.py", "src/factonio/verification/formal.py",
     *(f"src/factonio/verification/{m}.py" for m in (

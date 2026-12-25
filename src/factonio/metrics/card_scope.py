@@ -14,11 +14,13 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Optional
 
+from ..config.config.specialists import parse_roster
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, open_kanban_ro
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, SPECIALIST_PHASE, WORKER_PROFILE
-from ..trail.reserved_rows import specialist_reruns, specialist_reruns_on
+from ..trail import merge_only_card_ids, rerun_rounds, specialist_reruns, specialist_reruns_on
 from ..verification.panel import card_verdict, classify_phase, classify_phase_from_card
-from ..verification.rounds import replaced_card_ids
+from ..verification.rounds import replaced_card_ids, replaced_reviewers
+from ..verification.retry_charges import RetryRecords
 
 # A named workstream's `GET /status` shares decided by one read of an exact store state (`thread_cards`
 # ``status_shares``): ``(unresolved_attention, rejected, inconclusive)`` over its live cards.
@@ -220,6 +222,18 @@ def linked_cards(db_path: Path, tasks: list[dict[str, Any]]) -> list[dict[str, A
     with closing(conn):
         parents = load_card_parents(conn, [t["id"] for t in tasks], strict=True)
     return [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
+
+
+def read_retry_records(*, conn: Optional[sqlite3.Connection] = None, db_path: Optional[Path] = None) -> RetryRecords:
+    """The Decision Trail's `RetryRecords`, read on ``conn`` when lent. Unreadable reruns are ``None``: what a Unit has
+    left is then unknown, never more."""
+    try:
+        reruns = specialist_reruns(db_path=db_path) if conn is None else specialist_reruns_on(conn)
+        rounds = [(r, parse_roster((r["evidence"] or {}).get("specialists"))) for r in
+                  rerun_rounds(reruns, conn=conn, db_path=db_path)]
+    except (sqlite3.Error, OSError):
+        return RetryRecords(merge_only_card_ids(conn=conn, db_path=db_path), None)
+    return RetryRecords(merge_only_card_ids(conn=conn, db_path=db_path), reruns, replaced_reviewers(rounds, reruns))
 
 
 def without_replaced_attempts(cards: list[dict[str, Any]], *, conn: Optional[sqlite3.Connection] = None

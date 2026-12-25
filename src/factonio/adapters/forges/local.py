@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
-from ...foundation.git_cli import dirty_status_entries, run_git, run_git_ro
+from ...foundation.git_cli import dirty_status_entries, parse_worktrees_z, run_git, run_git_ro
 from ...foundation.ports import (
     ChangeBase,
     ChangeId,
@@ -131,14 +131,8 @@ def _git(cwd: Path, args: list[str], what: str) -> str:
 def _worktrees_on(cwd: Path, branch: str) -> list[Path]:
     """The (resolved) worktrees that have ``branch`` checked out."""
     proc = _ro(["worktree", "list", "--porcelain", "-z"], cwd)
-    paths: list[Path] = []
-    current: Optional[Path] = None
-    for field in require_ok(proc, "git worktree list").split("\0"):
-        if field.startswith("worktree "):
-            current = Path(field.removeprefix("worktree ")).resolve()
-        elif field == f"branch refs/heads/{branch}" and current is not None:
-            paths.append(current)
-    return paths
+    return [Path(path).resolve() for path, ref in parse_worktrees_z(require_ok(proc, "git worktree list"))
+            if ref == f"refs/heads/{branch}"]
 
 
 def _toplevel(cwd: Path) -> Path:
@@ -479,9 +473,12 @@ class LocalForgeAdapter:
         return tuple(ChangeSummary(change_id=name, head_branch=name, base_branch=base, head_sha=oid.lower())
                      for name, oid in rows if name != base)
 
-    def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:
+    def list_changes(
+        self, repo: RepoIdentity, *, checkout: Optional[Path] = None, head_branch: Optional[str] = None,
+    ) -> tuple[ChangeSummary, ...]:
         """Local branches keep no merged / closed history: only the open ones, all same-repository."""
-        return tuple(replace(c, is_cross_repository=False) for c in self.list_open_changes(repo, checkout=checkout))
+        return tuple(replace(c, is_cross_repository=False) for c in self.list_open_changes(repo, checkout=checkout)
+                     if head_branch in (None, c.head_branch))
 
     def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
         raise ForgeError("a local branch has no forge merge record")

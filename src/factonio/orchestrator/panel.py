@@ -14,13 +14,15 @@ from ..config.config import (
 from ..metrics import capture_metrics_snapshot, thread_cards
 from ..metrics.build_progress_evidence import build_progress_for_cards
 from ..metrics.card_activity import default_runs_root
-from ..foundation.store_kanban import StoreChangedError, resolve_kanban_db_path
+from ..foundation.shared_reads import StoreChangedError
+from ..foundation.store_kanban import resolve_kanban_db_path
 from ..foundation.vocabulary import StateUnknown
 from ..runtime.watchdog import status_findings
 from ..summaries import enqueue_best_effort
 from ..trail import query_decisions_by_name, record_transition
 from ..verification.panel import recorded_panel_roster
 from .common import facade
+from .integration import integration_fields
 
 
 TERMINAL_CONSENSUS = frozenset({"pass", "reject", "inconclusive"})
@@ -289,7 +291,7 @@ def workstream_status(
     board: Optional[str] = None,
 ) -> dict[str, Any]:
     """Return current Kanban cards, phase counts, and live high-rigor panel consensus for a workstream; with a named
-    ``workstream``, its read-only ``paused`` flag and ``pause`` summary too."""
+    ``workstream``, its read-only ``paused`` flag, ``pause`` summary and integration binding (`integration_fields`) too."""
     db_path = resolve_kanban_db_path(board)
     data = thread_cards(db_path, session_id=session_id, workstream=workstream)
     findings = status_findings(db_path, runs_root=default_runs_root())
@@ -314,6 +316,7 @@ def workstream_status(
         "ok": True,
         "workstream": workstream,
         **pause,
+        **integration_fields(workstream),
         "settings_merge_policy": load_settings(use_root=True).get("default_merge_policy", "ask"),
         **settings_value("publish_policy", resolve_default_publish_policy),
         **settings_value("gate_verify_on_ci", resolve_default_gate_verify_on_ci),

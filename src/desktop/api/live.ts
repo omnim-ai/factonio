@@ -3,8 +3,11 @@
 // cursor, and backs off on network / 5xx errors. Views read its health (`live | paused`) to fall back to
 // a 60 s refetch and to show the "Live updates paused · retrying" note.
 import type { PluginContext, QueryClient, QueryKey, UseQueryOptions, UseQueryResult } from '@hermes/plugin-sdk'
-import type { ChangeEvent, EventsResponse, StatusResponse } from '../types/api.generated'
-import { useEffect, useQuery, useQueryClient, useState } from './runtime'
+import type { ChangeEvent, EventsResponse, InboxItemV2, StatusResponse } from '../types/api.generated'
+import { useActionExecutor } from './actions'
+import { inLane } from './lanes'
+import { readLogFor } from './reads'
+import { useEffect, useMemo, useQuery, useQueryClient, useState } from './runtime'
 import { STATUS_KEY, V2_KEY, getEvents, getStatus, hasCapability, parseV2Error, v2Key } from './v2'
 
 export type FeedHealth =
@@ -234,7 +237,9 @@ export const pollInterval = (health: FeedHealth): number | false => (health.stat
 export function useStatusQuery(ctx: PluginContext): { status: UseQueryResult<StatusResponse>; health: FeedHealth } {
   const client = useQueryClient()
   const [health, setHealth] = useState<FeedHealth>(OFF)
-  const status = useKept(useQuery<StatusResponse>({ queryKey: STATUS_KEY, queryFn: () => getStatus(ctx), refetchInterval: pollInterval(health) }))
+  const status = useStatusCount(ctx, useKept(useQuery<StatusResponse>({
+    queryKey: STATUS_KEY, queryFn: () => readLogFor(ctx).track(STATUS_KEY, () => getStatus(ctx)), refetchInterval: pollInterval(health),
+  })))
   const enabled = hasCapability(status.data, 'v2_events')
   // Get-or-create is idempotent per ctx, so this survives an unstable query-client identity across renders.
   const feed = enabled ? liveFeedFor(ctx, client) : null
@@ -249,11 +254,48 @@ export function useStatusQuery(ctx: PluginContext): { status: UseQueryResult<Sta
   return { status, health: enabled ? health : OFF }
 }
 
+const isInbox = (d: unknown): d is { summary: { need_you_count: number; outside_need_you_count?: number | null }; items: InboxItemV2[] } =>
+  isRecord(d) && isRecord(d['summary']) && typeof d['summary']['need_you_count'] === 'number' && Array.isArray(d['items'])
+
+/** `count` without `spent` asks; never below zero. */
+const less = (count: number, spent: number): number => Math.max(0, count - spent)
+
+/** `query` with `data` counted without the asks recorded here that the served answer still includes. */
+function useCounted<T>(query: UseQueryResult<T>, spent: number, counted: (data: T & {}, spent: number) => T): UseQueryResult<T> {
+  const { data } = query
+  const shown = useMemo(() => (spent === 0 || data === undefined || data === null ? data : counted(data, spent)), [data, spent, counted])
+  return shown === data ? query : { ...query, data: shown }
+}
+
+const countStatus = (d: StatusResponse, spent: number): StatusResponse =>
+  (d.attention == null ? d : { ...d, attention: { ...d.attention, need_you_count: less(d.attention.need_you_count, spent) } })
+
+const useStatusCount = (ctx: PluginContext, query: UseQueryResult<StatusResponse>): UseQueryResult<StatusResponse> =>
+  useCounted(query, useActionExecutor(ctx).countedInStatus(), countStatus)
+
+const countInbox = <T,>(d: T & {}, spent: number): T =>
+  (isInbox(d) ? { ...d, summary: { ...d.summary, need_you_count: less(d.summary.need_you_count, spent) } } : d)
+
+const countOutside = <T,>(d: T & {}, spent: number): T =>
+  (isInbox(d) && typeof d.summary.outside_need_you_count === 'number'
+    ? { ...d, summary: { ...d.summary, outside_need_you_count: less(d.summary.outside_need_you_count, spent) } } : d)
+
+/** The needs-you items of an inbox answer whose ask is recorded here: still listed with their receipt, no longer counted. */
+const spentIn = (executor: ReturnType<typeof useActionExecutor>, data: unknown): number =>
+  (isInbox(data) ? inLane(data.items, 'needs_you').length - executor.pending(data.items).length : 0)
+
 /** A `/v2` query kept fresh by the feed: `paused` means show cached content with the paused note. */
 export function useV2Query<T>(ctx: PluginContext, opts: Omit<UseQueryOptions<T>, 'refetchInterval'>): { query: UseQueryResult<T>; paused: boolean } {
   const { health } = useStatusQuery(ctx)
-  const query = useQuery<T>({ ...opts, refetchInterval: pollInterval(health) })
-  return { query, paused: health.state === 'paused' }
+  const executor = useActionExecutor(ctx)
+  const { queryKey, queryFn } = opts
+  const query = useQuery<T>({ ...opts, queryFn: context => readLogFor(ctx).track(queryKey, () => queryFn(context)), refetchInterval: pollInterval(health) })
+  const { data } = query
+  const key = JSON.stringify(queryKey)
+  const log = readLogFor(ctx)
+  useEffect(() => { log.shown(key, data) }, [log, key, data])
+  const outside = isInbox(data) ? executor.countedOutside(queryKey, data.items) : 0
+  return { query: useCounted(useCounted(query, spentIn(executor, data), countInbox), outside, countOutside), paused: health.state === 'paused' }
 }
 
 /**

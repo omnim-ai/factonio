@@ -10,6 +10,7 @@ import type { ActionV2 } from '../types/api.generated'
 
 // Host-runtime modules load only after ./harness has mocked react, the jsx-runtime and @hermes/plugin-sdk.
 const { ActionExecutor, actionBody, inputErrors, isSafeEndpoint, rowActions } = await import('../api/actions')
+const { readLogFor } = await import('../api/reads')
 const { ActionControl, HOLD_MS, SHA_MISMATCH, shaPrefix } = await import('../components/ActionControl')
 
 type Rec = Record<string, unknown>
@@ -26,8 +27,8 @@ function action(over: Partial<ActionV2> = {}): ActionV2 {
 }
 
 const NOTE_INPUTS: ActionV2['inputs'] = [
-  { name: 'why', label: 'Rationale', type: 'multiline', required: true, max_length: 10 },
-  { name: 'ref', label: 'Reference', type: 'text', required: false, max_length: 5 },
+  { name: 'why', label: 'Rationale', type: 'multiline', required: true, initial: null, max_length: 10 },
+  { name: 'ref', label: 'Reference', type: 'text', required: false, initial: null, max_length: 5 },
 ]
 
 function fakeCtx(handler: (path: string, opts?: PluginRestOptions) => unknown = () => ({ ok: true })) {
@@ -91,13 +92,14 @@ describe('ActionV2 executor', () => {
     const { ctx, calls } = fakeCtx(() => { if (failNext) throw new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unavailable."}}'); return { ok: true } })
     let n = 0
     const ex = new ActionExecutor(ctx, () => `k${++n}`)
-    const a = action({ endpoint: '/v2/trail/decisions', inputs: NOTE_INPUTS, accepts_idempotency_key: true })
+    const a = action({ kind: 'add_evidence', endpoint: '/v2/trail/decisions', inputs: NOTE_INPUTS, accepts_idempotency_key: true })
     const first = await ex.run(a, { why: 'one' }, null)
     expect(first).toEqual({ ok: false, error: { status: 503, code: 'store_unavailable', message: 'trail.db is unavailable.' } })
     await ex.run(a, { why: 'one' }, null)
     await ex.run(a, { why: 'two' }, null)
     failNext = false
     await ex.run(a, { why: 'two' }, null)
+    await tick()
     await ex.run(a, { why: 'two' }, null)
     await new ActionExecutor(ctx, () => 'never').run(action(), {}, null)
     expect(calls.map(c => ((c.opts?.body ?? {}) as Rec)['idempotency_key'] ?? null)).toEqual(['k1', 'k1', 'k2', 'k2', 'k3', null])
@@ -159,7 +161,7 @@ function mountControl(a: ActionV2 | (() => ActionV2), handler?: (path: string, o
     hooks.flush()
     return tree
   }
-  return { render, calls, client, unmount: () => hooks.unmount() }
+  return { ctx, render, calls, client, unmount: () => hooks.unmount() }
 }
 
 const button = (tree: unknown, act: string): HostNode => get(tree, byAttr('data-action', act), act)
@@ -280,11 +282,11 @@ describe('ActionControl', () => {
     await settle()
     tree = m.render()
     expect(bodies(m.calls)).toEqual([{ kind: 'note', why: 'Looks ok', confirmed: true, idempotency_key: expect.stringMatching(/^ak_/) }])
-    expect(find(tree, byAttr('data-action', 'open-confirm'))).not.toBeNull()
-    press(button(tree, 'open-confirm'), 'onClick')
-    tree = m.render()
-    press(button(tree, 'cancel'), 'onClick')
-    expect([m.calls.length, find(m.render(), byAttr('data-action', 'open-confirm')) !== null]).toEqual([1, true])
+    expect([find(tree, byAttr('data-action', 'open-confirm')), normText(get(tree, byAttr('role', 'status')))]).toEqual([null, 'Recorded; refreshing\u2026'])
+    const other = mountControl(a)
+    press(button(other.render(), 'open-confirm'), 'onClick')
+    press(button(other.render(), 'cancel'), 'onClick')
+    expect([other.calls.length, find(other.render(), byAttr('data-action', 'open-confirm')) !== null]).toEqual([0, true])
   })
 
   test('hold_or_sha: a 1 s pointer hold posts; releasing early cancels', async () => {
@@ -328,6 +330,24 @@ describe('ActionControl', () => {
     timers.fireAll()
     await settle()
     expect(m.calls).toHaveLength(1)
+  })
+
+  test('hold_or_sha without a reason: a new read of its offer disarms it, and pressed meanwhile it says why it waits', async () => {
+    timers = holdTimers()
+    const m = mountControl(action({ confirmation: 'hold_or_sha' }))
+    const reading = deferred<unknown>()
+    const shown = () => [button(m.render(), 'hold').props['data-holding'], normText(m.render()).includes('Review refreshing. Hold again.')]
+    const hold = () => { press(button(m.render(), 'hold'), 'onPointerDown') }
+    hold()
+    expect(shown()).toEqual(['true', false])
+    const read = readLogFor(m.ctx).track(['k'], () => reading.promise)
+    expect([shown(), timers.held.size]).toEqual([['false', false], 0])
+    hold()
+    expect([shown(), timers.held.size]).toEqual([['false', true], 0])
+    reading.resolve({})
+    await read
+    hold()
+    expect([shown(), timers.held.size, m.calls]).toEqual([['true', false], 1, []])
   })
 
   test('hold_or_sha: focus loss (blur, window blur, hidden page) or unmount disarms a keyboard hold; nothing posts', async () => {
@@ -380,9 +400,8 @@ describe('ActionControl', () => {
     expect([normText(get(tree, byAttr('role', 'alert'))), button(tree, 'sha').props['aria-invalid']]).toEqual([SHA_MISMATCH, 'true'])
     type(button(tree, 'sha'), ' A1B2C3D')
     await settle()
-    tree = m.render()
-    type(button(tree, 'sha'), ' A1B2C3D4')
-    await settle()
+    // Recorded: its receipt replaces the field, so nothing can be typed or sent again.
+    expect(find(m.render(), byAttr('data-action', 'sha'))).toBeNull()
     expect(m.calls.map(c => c.path)).toEqual(['/land-change'])
     expect([shaPrefix({ expected_digest: 'FEEDBEEF00' }), shaPrefix({ expected_head_sha: HEAD, expected_digest: 'feedbee' }), shaPrefix({ expected_head_sha: 'zz12345' }), shaPrefix({})])
       .toEqual(['feedbee', 'a1b2c3d', null, null])

@@ -51,6 +51,7 @@
   "tests.test_design_decision_wake": 12.5,
   "tests.test_desktop_accent_chromium": 10.2,
   "tests.test_desktop_capture_scene_routing": 41.6,
+  "tests.test_desktop_countersign_chromium": 11.0,
   "tests.test_desktop_insights_chromium": 44.4,
   "tests.test_desktop_plugin": 53.4,
   "tests.test_desktop_rail_chromium": 57.9,

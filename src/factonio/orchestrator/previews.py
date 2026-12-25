@@ -15,7 +15,8 @@ from typing import Any, Callable, Collection, ContextManager, Iterable, Iterator
 
 from ..config.config import in_worker_context, list_repos
 from ..config.preview_store import PreviewStoreUnavailable
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, StoreChangedError, load_runs_by_task, read_snapshot
+from ..foundation.shared_reads import StoreChangedError
+from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, load_runs_by_task, read_snapshot
 from ..foundation.validators import validate_full_sha, validate_workstream_slug
 from ..projections import publish_bases
 from ..projections.preview_rows import (

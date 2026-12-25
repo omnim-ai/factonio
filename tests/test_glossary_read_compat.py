@@ -844,7 +844,7 @@ class TestAgentToolAlias(unittest.TestCase):
         except ImportError:
             import yaml
         manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(len(manifest["provides_tools"]), 22)
+        self.assertEqual(len(manifest["provides_tools"]), 23)
         self.assertEqual(sorted(_tools()), sorted(manifest["provides_tools"]))
 
     def test_schemas_expose_only_max_retries(self):
@@ -1009,7 +1009,7 @@ class TestCliAlias(unittest.TestCase):
         expected = {"add", "update", "edit", "remove", "list", "models", "trail", "eval", "metrics", "status", "verify"}
         self.assertTrue(expected <= set(_Cli().subcommands()))
         source = (PLUGIN_ROOT / "src/factonio/entrypoints/commands.py").read_text(encoding="utf-8")
-        self.assertEqual(len(re.findall(r"\badd_parser\(", source)), 36)
+        self.assertEqual(len(re.findall(r"\badd_parser\(", source)), 37)
 
     def test_help_text_uses_glossary_terms(self):
         cli = _Cli()
