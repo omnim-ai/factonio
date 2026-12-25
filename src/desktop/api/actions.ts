@@ -4,7 +4,7 @@
 // idempotency key is reused while a retried body is unchanged and rotated on any edit.
 import type { PluginContext, QueryClient, QueryKey } from '@hermes/plugin-sdk'
 import type { ActionV2, InboxItemV2 } from '../types/api.generated'
-import { INCOMPLETE_COUNTERSIGN, REPEATABLE_ACTIONS, actionId, decisionId, offered } from './actionOffer'
+import { INCOMPLETE_COUNTERSIGN, actionId, decisionId, offered } from './actionOffer'
 import { DESIGN_DECISION_ACTIONS, keepDesignOutcome } from './designOutcome'
 import { PendingLocks, refusalsFor, useRefusals, useSubscribed } from './locks'
 import { host } from './runtime'
@@ -32,6 +32,11 @@ const refreshesOnStale = (action: Pick<ActionV2, 'kind'>, error: Pick<V2ClientEr
   isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind)
 /** The served actions a rail control or an inbox row may render (`INSPECTOR_ONLY_ACTIONS` dropped). */
 export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.filter(a => !INSPECTOR_ONLY_ACTIONS.has(a.kind))
+
+/** The owner decisions shown with their own inbox item, whose served context names the whole target: never repeated beside
+ * another need or in the Design step. */
+const OWNER_GATES: ReadonlySet<string> = new Set(['plan_decision', 'promise_approval', 'merge_only_limit'])
+export const isOwnerGate = (action: Pick<ActionV2, 'kind'>): boolean => OWNER_GATES.has(action.kind)
 
 export type ActionOutcome =
   | { readonly ok: true; readonly result: unknown }
@@ -61,7 +66,8 @@ export function actionBody(action: Pick<ActionV2, 'pins' | 'inputs' | 'accepts_i
   const body: Record<string, unknown> = { ...action.pins }
   for (const input of action.inputs) {
     const v = valueOf(values, input.name)
-    if (v !== '') body[input.name] = v
+    // Served text left as it was is posted exactly: it repeats what was recorded.
+    if (v !== '') body[input.name] = values[input.name] === input.initial ? input.initial : v
   }
   body['confirmed'] = true
   if (action.accepts_idempotency_key === true && key !== null) body['idempotency_key'] = key
@@ -104,10 +110,21 @@ export function receiptOf(kind: string, result: unknown): string {
   return said === '' ? 'Recorded' : said
 }
 
+/** A recorded request no Define Card delivers yet: the server offers the very same action again to deliver it. */
+const isUndelivered = (result: unknown): boolean => typeof result === 'object' && result !== null && (result as { delivery?: unknown }).delivery === 'pending'
+
+/** An owner gate's served outcome; a request still waiting for its Define Card is a warning. */
+function announceGate(action: ActionV2, result: unknown): void {
+  const r = (typeof result === 'object' && result !== null ? result : {}) as { message?: unknown }
+  const message = typeof r.message === 'string' && r.message !== '' ? r.message : `${action.label} · done`
+  host.notify({ kind: isUndelivered(result) ? 'warning' : 'success', message })
+}
+
 /** A success's notice: a Design decision keeps (for its request scope) and announces its served outcome
- * (`keepDesignOutcome`), a queued landing says it is queued, any other action that it is done. */
+ * (`keepDesignOutcome`), an owner gate announces its own, a queued landing says it is queued, any other action that it is done. */
 function announce(scope: object, action: ActionV2, result: unknown, receipt: string): void {
   if (DESIGN_DECISION_ACTIONS.has(action.kind)) keepDesignOutcome(scope, action, result)
+  else if (isOwnerGate(action)) announceGate(action, result)
   else host.notify({ kind: receipt.startsWith('Queued') ? 'info' : 'success', message: `${action.label} · ${receipt.startsWith('Queued') ? receipt : 'done'}` })
 }
 
@@ -132,12 +149,18 @@ export class ActionExecutor {
     this.settlements = new Settlements(this.log, () => this.inflight.changed())
   }
 
-  /** Whether this very action is being sent, or (a repeatable one) refreshed. */
-  busy(action: ActionV2): boolean {
-    return this.running.has(actionId(action)) || (REPEATABLE_ACTIONS.has(action.kind) && this.settlements.of(action) !== null)
+  /** Whether `action` was recorded, and may be sent again once its refresh ends. */
+  private repeating(action: ActionV2): boolean {
+    const s = this.settlements.of(action)
+    return s !== null && s.repeats && s.mine
   }
 
-  /** Whether `action` was sent and its reads are still refreshing (a repeatable one; any other shows its receipt). */
+  /** Whether this very action is being sent, or (one that may be sent again) refreshed. */
+  busy(action: ActionV2): boolean {
+    return this.running.has(actionId(action)) || this.repeating(action)
+  }
+
+  /** Whether `action` was sent and its reads are still refreshing (one that may be sent again; any other shows its receipt). */
   refreshing(action: ActionV2): boolean {
     return this.busy(action) && !this.running.has(actionId(action))
   }
@@ -149,7 +172,7 @@ export class ActionExecutor {
 
   /** What became of the recorded decision `action` belongs to; null while it may be sent. */
   settled(action: ActionV2): Settled | null {
-    return REPEATABLE_ACTIONS.has(action.kind) || SELF_SETTLED_ACTIONS.has(action.kind) ? null : this.settlements.of(action)
+    return this.repeating(action) || SELF_SETTLED_ACTIONS.has(action.kind) ? null : this.settlements.of(action)
   }
 
   /** Whether an inbox item's ask is recorded here and no fresh read offers it still. */
@@ -227,7 +250,7 @@ export class ActionExecutor {
   private recorded(action: ActionV2, result: unknown, client: Pick<QueryClient, 'invalidateQueries'> | null): void {
     const receipt = receiptOf(action.kind, result)
     this.attempts.delete(actionId(action))
-    this.settlements.record(action, receipt)
+    this.settlements.record(action, receipt, isUndelivered(result))
     announce(this.scope, action, result, receipt)
     void this.settlements.follow(action, refreshAll(client))
   }

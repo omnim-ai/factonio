@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from capture_readme_media_cards import CARDS_SCENE_JS
 from capture_readme_media_ci_freshness import CI_FRESHNESS_SCENE_JS
+from capture_readme_media_direct_gates import DIRECT_GATES_SCENE_JS
 from capture_readme_media_dependencies import DEPENDENCIES_SCENE_JS
 from capture_readme_media_insights import INSIGHTS_SCENES_JS
 from capture_readme_media_interventions import INTERVENTION_SCENES_JS
@@ -979,4 +980,4 @@ export async function bootPlugin(restHandler, stored = {}) {
   plugin.register(ctx);
   return { regs, settingsPage, ctx };
 }
-""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS + CI_FRESHNESS_SCENE_JS + RESOURCES_SCENES_JS + SIGN_SCENE_JS
+""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS + CI_FRESHNESS_SCENE_JS + RESOURCES_SCENES_JS + SIGN_SCENE_JS + DIRECT_GATES_SCENE_JS

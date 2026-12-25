@@ -274,7 +274,7 @@ class TestWorkstreamItems(unittest.TestCase):
                            passed["id"]: [run("reject", ["never a passing check"])]})
         self.assertEqual((act["confirmation"], act["inputs"], act["accepts_idempotency_key"], act["enabled"]),
                          ("hold_or_sha", [{"name": "why", "label": "Why", "type": "multiline", "required": True,
-                                           "max_length": 4000}], True, True))
+                                           "max_length": 4000, "initial": None}], True, True))
         self.assertEqual(set(act["pins"]), {"repo", "change_id", "expected_head_sha", "verify_card_ids", "workstream"})
         head, _, covers = act["consequence_label"].partition(" Covers ")
         self.assertIn("Accepts the failing verification round of change 7", head)

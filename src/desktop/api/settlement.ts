@@ -6,7 +6,7 @@
 // offered it failed last. A later refresh is held to the same. State is per plugin context and request scope, bounded,
 // and never written into served data.
 import type { ActionV2, InboxItemV2 } from '../types/api.generated'
-import { REPEATABLE_ACTIONS, actionId, decisionId } from './actionOffer'
+import { REPEATABLE_ACTIONS, actionId, decisionId, keepsAsking } from './actionOffer'
 import type { Identity } from './actionOffer'
 import { laneOf } from './lanes'
 import type { ReadAnswer, ReadLog } from './reads'
@@ -23,6 +23,8 @@ export type Phase = 'refreshing' | 'reconciled' | 'unconfirmed'
 interface Entry {
   readonly action: ActionV2
   readonly receipt: string
+  /** It may be sent again once its refresh ends: a repeatable kind, or a request recorded but not delivered. */
+  readonly repeats: boolean
   readonly recordedAt: number
   /** Only reads started after this moment are evidence. */
   since: number
@@ -45,7 +47,7 @@ interface Entry {
   reopened: ReadonlySet<string>
 }
 
-export interface Settled { readonly mine: boolean; readonly label: string; readonly receipt: string; readonly phase: Phase; readonly doubt: Doubt | null }
+export interface Settled { readonly mine: boolean; readonly repeats: boolean; readonly label: string; readonly receipt: string; readonly phase: Phase; readonly doubt: Doubt | null }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
 const isAction = (v: Record<string, unknown>): boolean =>
@@ -86,14 +88,14 @@ export class Settlements {
   }
 
   /** Record a 2xx; the caller announces the change. */
-  record(action: ActionV2, receipt: string): void {
+  record(action: ActionV2, receipt: string, undelivered = false): void {
     const id = actionId(action)
     const decision = decisionId(action)
     const reads = this.log.latest()
     const asks = reads.flatMap(([key, data]) => asksIn(data).map(item => ({ key, item }))).filter(({ item }) => item.actions.some(a => actionId(a) === id))
     const at = this.log.mark()
     boundedSet(this.entries, decision, {
-      action, receipt, recordedAt: at, since: at, refresh: 'asked', phase: 'refreshing', doubt: null, answers: new Map(), goneAt: 0, staged: new Map(), reopened: new Set<string>(),
+      action, receipt, repeats: undelivered || REPEATABLE_ACTIONS.has(action.kind), recordedAt: at, since: at, refresh: 'asked', phase: 'refreshing', doubt: null, answers: new Map(), goneAt: 0, staged: new Map(), reopened: new Set<string>(),
       carriers: new Set(reads.filter(([, data]) => offersIn(data).some(a => actionId(a) === id)).map(([key]) => key)),
       items: new Set(asks.map(({ item }) => item.id)),
       chats: new Set(asks.filter(({ item }) => item.in_session === true).map(({ key }) => chatOf(key))),
@@ -105,17 +107,17 @@ export class Settlements {
     const e = this.entries.get(decisionId(action))
     const id = actionId(action)
     if (e === undefined || e.reopened.has(id)) return null
-    return { mine: actionId(e.action) === id, label: e.action.label, receipt: e.receipt, phase: e.phase, doubt: e.doubt }
+    return { mine: actionId(e.action) === id, repeats: e.repeats, label: e.action.label, receipt: e.receipt, phase: e.phase, doubt: e.doubt }
   }
 
   /** Whether an item's ask is recorded and no fresh read still offers it (one only waiting for the refresh to end does). */
   handled(item: Pick<InboxItemV2, 'actions'>): boolean {
-    return item.actions.some(a => a.enabled && !REPEATABLE_ACTIONS.has(a.kind) && !this.isStaged(a) && this.isSpent(this.of(a)))
+    return item.actions.some(a => a.enabled && !keepsAsking(a) && !this.isStaged(a) && this.isSpent(this.of(a)))
   }
 
   /** Whether inbox item `id`'s ask is recorded and nothing read since asks for it: a need naming it is an older read's. */
   decided(id: string): boolean {
-    return [...this.entries.values()].some(e => e.items.has(id) && !REPEATABLE_ACTIONS.has(e.action.kind) && this.isSpent(e)
+    return [...this.entries.values()].some(e => e.items.has(id) && !keepsAsking(e.action) && this.isSpent(e)
       && !this.log.since(e.recordedAt).some(data => asksFor(data, id)))
   }
 
@@ -124,11 +126,11 @@ export class Settlements {
     return e !== undefined && e.goneAt > 0 && stagedOn(e).has(actionId(action))
   }
 
-  private isSpent(s: Pick<Settled, 'doubt'> | null): boolean { return s !== null && s.doubt !== 'offered' }
+  private isSpent(s: Pick<Settled, 'doubt' | 'repeats'> | null): boolean { return s !== null && !s.repeats && s.doubt !== 'offered' }
 
   /** The asks recorded since `started`, which a count served then still includes. */
   private askedSince(started: number): Entry[] {
-    return [...this.entries.values()].filter(e => e.recordedAt > started && !REPEATABLE_ACTIONS.has(e.action.kind) && this.isSpent(e))
+    return [...this.entries.values()].filter(e => e.recordedAt > started && !keepsAsking(e.action) && this.isSpent(e))
   }
 
   /** How many asks recorded since `statusStarted` a count served then still includes. */
@@ -149,7 +151,7 @@ export class Settlements {
     if (e === undefined) return
     const since = e.since
     await refresh.catch(() => undefined)
-    if (e.phase === 'refreshing' && !REPEATABLE_ACTIONS.has(action.kind) && this.log.lastStart <= since) await new Promise(resolve => { setTimeout(resolve, SETTLE_GRACE_MS) })
+    if (e.phase === 'refreshing' && !e.repeats && this.log.lastStart <= since) await new Promise(resolve => { setTimeout(resolve, SETTLE_GRACE_MS) })
     if (e.since !== since || e.refresh !== 'asked') return
     e.refresh = 'answered'
     this.conclude(e)
@@ -174,7 +176,7 @@ export class Settlements {
     if (e.refresh !== 'answered' || this.log.pendingSince(e.since)) return
     e.refresh = 'ended'
     const failed = [...e.answers.values()].includes('failed')
-    if (REPEATABLE_ACTIONS.has(e.action.kind)) this.entries.delete(decisionId(e.action))
+    if (e.repeats) this.entries.delete(decisionId(e.action))
     else if (e.phase === 'reconciled' && !failed) this.open(e)
     else if (e.phase !== 'unconfirmed') this.doubt(e, failed ? 'failed' : 'unseen')
     this.changed()
@@ -198,7 +200,7 @@ export class Settlements {
     let moved = false
     for (const [decision, e] of [...this.entries]) {
       if (answer.started <= e.since) continue
-      if (!REPEATABLE_ACTIONS.has(e.action.kind) && !this.log.superseded(answer)) {
+      if (!e.repeats && !this.log.superseded(answer)) {
         moved = this.weigh(e, answer, offers.filter(a => decisionId(a) === decision).map(actionId)) || moved
       }
       this.conclude(e)

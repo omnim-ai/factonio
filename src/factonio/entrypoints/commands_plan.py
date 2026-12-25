@@ -163,7 +163,7 @@ def _status(args: Any, as_json: bool, display: TextIO) -> None:
 def _review(args: Any, as_json: bool, display: TextIO) -> None:
     owner = _require_owner("Reading a plan", display, as_json)
     from ..orchestrator import current_plan
-    from ..orchestrator.plan_revision import require_feedback
+    from ..orchestrator.plan_feedback import require_feedback
     from ..verification.plan_review import plan_status, render_review
 
     if args.why is not None:
@@ -249,7 +249,7 @@ def _choose_limit(args: Any, as_json: bool, display: TextIO) -> Optional[str]:
     if args.choice is None:
         return None
     caller, support = _require_owner("Deciding on a merge-only Build", display, as_json)
-    from ..orchestrator.merge_only import read_limit_request, record_limit_choice, recorded_choice
+    from ..orchestrator import read_limit_request, record_limit_choice, recorded_choice
     from ..verification.merge_only import choice_terms, render_question
 
     shown, view = read_limit_request(args.request_id)
@@ -269,7 +269,7 @@ def handle_merge_only_limit(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
     try:
         decision_id = _choose_limit(args, as_json, sys.stderr if as_json else sys.stdout)
-        from ..orchestrator.merge_only import read_limit_request
+        from ..orchestrator import read_limit_request
 
         view = read_limit_request(args.request_id)[1]
     except MergeOnlyRefused as exc:

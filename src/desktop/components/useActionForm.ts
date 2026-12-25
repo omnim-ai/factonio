@@ -4,10 +4,16 @@ import { useFocusWhen } from '../api/host'
 import { useState } from '../api/runtime'
 import { useActionRun } from './actionParts'
 import type { Focusable, Shared } from './actionParts'
+import type { ActionV2 } from '../types/api.generated'
+
+/** What a form starts with: the served `initial` of each input that has one. */
+const initialValues = (action: ActionV2): Readonly<Record<string, string>> =>
+  Object.fromEntries(action.inputs.flatMap(i => (typeof i.initial === 'string' ? [[i.name, i.initial]] : [])))
 
 export function useActionForm(p: Shared) {
   const [open, setOpen] = useState(false)
-  const [values, setValues] = useState<Readonly<Record<string, string>>>({})
+  // Only what the owner typed: a field they left alone follows the served `initial`, which a refresh can change.
+  const [edits, setEdits] = useState<Readonly<Record<string, string>>>({})
   // Bumped when the form opens or an attempt is refused before it is sent: the first field takes focus.
   const [fieldFocus, setFieldFocus] = useState(0)
   const run = useActionRun(p)
@@ -15,10 +21,10 @@ export function useActionForm(p: Shared) {
   const inputRef = useFocusWhen<Focusable>(p.focus, fieldFocus)
   const toField = () => setFieldFocus(n => n + 1)
   return {
-    ...run, open, values, inputRef, toField,
+    ...run, open, values: { ...initialValues(p.action), ...edits }, inputRef, toField,
     show: () => { setOpen(true); toField() },
     close: () => setOpen(false),
-    clear: () => setValues({}),
-    edit: (name: string, value: string) => setValues(prev => ({ ...prev, [name]: value })),
+    clear: () => setEdits({}),
+    edit: (name: string, value: string) => setEdits(prev => ({ ...prev, [name]: value })),
   }
 }

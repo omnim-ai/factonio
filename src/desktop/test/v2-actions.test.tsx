@@ -26,8 +26,8 @@ function action(over: Partial<ActionV2> = {}): ActionV2 {
 }
 
 const NOTE_INPUTS: ActionV2['inputs'] = [
-  { name: 'why', label: 'Rationale', type: 'multiline', required: true, max_length: 10 },
-  { name: 'ref', label: 'Reference', type: 'text', required: false, max_length: 5 },
+  { name: 'why', label: 'Rationale', type: 'multiline', required: true, initial: null, max_length: 10 },
+  { name: 'ref', label: 'Reference', type: 'text', required: false, initial: null, max_length: 5 },
 ]
 
 function fakeCtx(handler: (path: string, opts?: PluginRestOptions) => unknown = () => ({ ok: true })) {

@@ -1081,7 +1081,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
     """`GET /status` api_version + capability manifest, and the `dashboard/schemas.py` wire models."""
 
     CAPABILITIES = ("arena_evaluate", "countersign", "decision_host_probe", "harness_approve", "harness_audit", "land_change",
-                    "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
+                    "merge_only_limit", "metrics_history", "panel_evaluate", "plan_decision", "promise_approval", "publish_change", "record_decision", "refresh_gate",
                     "rejection_dismissal", "repo_settings", "retry_decision", "specialist_reviewers", "trail_audit", "v2_events", "v2_evidence_draft", "v2_inbox",
                     "v2_insights", "v2_insights_detail", "v2_insights_performance", "v2_interventions", "v2_meta_taxonomy", "v2_policy", "v2_recheck_blocker",
                     "v2_refresh", "v2_repos", "v2_resources", "v2_resources_write", "v2_trail", "v2_trail_decisions", "v2_workstreams",
@@ -1285,11 +1285,12 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
         self.assertEqual(fresh._schemas.ResourcesResponse.__module__, fresh._schemas.__name__)
         self.assertTrue(fresh._schemas.__doc__.startswith("Pydantic wire schemas"))  # the sibling keeps its docstring
         for path, typing_only, allowed in (
-                (schemas_path, ["dashboard.schemas_status", "dashboard.schemas_history", "dashboard.schemas_dependencies", "dashboard.schemas_resources"],
+                (schemas_path, ["dashboard.schemas_status", "dashboard.schemas_actions", "dashboard.schemas_history", "dashboard.schemas_dependencies", "dashboard.schemas_resources"],
                  {"importlib", "pathlib", "sys"}),
                 (history_path, ["dashboard.schemas"], set()), (schemas_path.with_name("schemas_dependencies.py"), ["dashboard.schemas"], set()),
                 (schemas_path.with_name("schemas_insights.py"), [], set()),
                 (schemas_path.with_name("schemas_status.py"), ["dashboard.schemas"], set()),
+                (schemas_path.with_name("schemas_actions.py"), ["dashboard.schemas"], set()),
                 (schemas_path.with_name("schemas_resources.py"), ["dashboard.schemas"], set())):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             guarded = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "TYPE_CHECKING"]

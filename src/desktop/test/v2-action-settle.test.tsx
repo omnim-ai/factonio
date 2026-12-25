@@ -14,7 +14,7 @@ const { STATUS_KEY, v2Key } = await import('../api/v2')
 
 type Rec = Record<string, unknown>
 const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
-const WHY: ActionV2['inputs'] = [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }]
+const WHY: ActionV2['inputs'] = [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000, initial: null }]
 
 const action = (over: Partial<ActionV2> = {}): ActionV2 => ({
   kind: 'land_change', label: 'Land', consequence_label: 'Merges it.', enabled: true, disabled_reason: null, endpoint: '/land-change', method: 'POST',
@@ -177,6 +177,44 @@ describe('a decision its own surface settles', () => {
     expect([r.ex.pending([asked] as never), r.ex.countedInStatus(), r.ex.settled(retry), r.ex.busy(retry)]).toEqual([[], 1, null, false])
     await r.read(INBOX, box(asked))
     expect([r.ex.pending([asked] as never).length, r.ex.countedInStatus()]).toEqual([1, 0])
+  })
+})
+
+describe('an owner gate', () => {
+  const plan = (choice: string, over: ActionV2['pins'] = {}) => action({ kind: 'plan_decision', label: choice, endpoint: '/v2/plan-decision', pins: { workstream: 'w', version: 'v', generation: 0, terms_digest: `t-${choice}`, choice, ...over } })
+  const limit = (choice: string, request = 'd_1') => action({ kind: 'merge_only_limit', label: choice, endpoint: '/v2/merge-only-limit', pins: { request_id: request, terms_digest: `t-${choice}`, choice } })
+
+  test('its choices share one decision; another plan version, a later round and another question do not', () => {
+    expect([decisionId(plan('approve')) === decisionId(plan('hold')), decisionId(limit('grant')) === decisionId(limit('decline'))]).toEqual([true, true])
+    for (const other of [plan('hold', { version: 'v2' }), plan('hold', { generation: 1 })]) expect(decisionId(other)).not.toBe(decisionId(plan('approve')))
+    expect(decisionId(limit('grant', 'd_2'))).not.toBe(decisionId(limit('grant')))
+  })
+
+  test('a request not delivered yet holds the plan while it refreshes, stays pending, then can be sent again as served', async () => {
+    const r = rig(() => ({ delivery: 'pending', message: 'Recorded, not delivered yet.' }))
+    const [ask, approve] = [plan('request-changes'), plan('approve')]
+    const asked = item('p', [ask, approve])
+    await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })
+    await r.read(INBOX, box(asked))
+    await r.ex.run(ask, {}, r.client)
+    expect([r.ex.busy(ask), r.ex.refreshing(ask), r.ex.settled(ask), r.ex.settled(approve)?.mine, r.ex.pending([asked] as never).length, r.ex.countedInStatus()]).toEqual([true, true, null, false, 1, 0])
+    expect([await r.ex.run(ask, {}, r.client), await r.ex.run(approve, {}, r.client), r.posts.length]).toEqual([{ ok: false, skipped: true }, { ok: false, skipped: true }, 1])
+    await r.read(INBOX, box(item('p', [ask])))
+    r.invalidation.resolve()
+    await tick()
+    expect([r.ex.busy(ask), (await r.ex.run(ask, {}, r.client)).ok, r.posts.length]).toEqual([false, true, 2])
+  })
+
+  test('a promise approval and a held plan leave their item waiting; an approved plan does not', async () => {
+    const promise = action({ kind: 'promise_approval', endpoint: '/v2/promise-approval', pins: { amendment_card_id: 't_1' } })
+    for (const [a, waits] of [[promise, 1], [plan('hold'), 1], [plan('approve'), 0], [limit('decline'), 0]] as const) {
+      const r = rig()
+      const asked = item('g', [a])
+      await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })
+      await r.read(INBOX, box(asked))
+      await r.ex.run(a, {}, r.client)
+      expect([a.kind, r.phase(a), r.ex.pending([asked] as never).length, r.ex.countedInStatus(), r.ex.decided('g')]).toEqual([a.kind, ['refreshing', null], waits, 1 - waits, waits === 0])
+    }
   })
 })
 

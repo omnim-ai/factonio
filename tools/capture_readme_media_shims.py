@@ -354,16 +354,21 @@ export const host = {
     submit(sid, msg) {
       state.lastSubmit = { sid, msg };
     },
-    // `Reply in chat` prefills (never sends): the draft is recorded for Behavior Checks.
+    // `Reply in chat` prefills (never sends): the draft is recorded for Behavior Checks, and shown by a page that has a
+    // composer (`mountHostComposer`).
     insertText(sid, text) {
       state.lastDraft = text;
+      window.__fcHostComposer?.insertText(text);
       return true;
     },
     setDraft(sid, text) {
       state.lastDraft = text;
+      window.__fcHostComposer?.setDraft(text);
       return true;
     },
-    focus() {}
+    focus() {
+      window.__fcHostComposer?.focus();
+    }
   },
   state: {
     focusedStoredSessionId: { get: () => state.sessionId },

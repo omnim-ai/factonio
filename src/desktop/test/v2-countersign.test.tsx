@@ -12,7 +12,7 @@ const { v2Key } = await import('../api/v2')
 
 type Rec = Record<string, unknown>
 const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
-const WHY: ActionV2['inputs'] = [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 20 }]
+const WHY: ActionV2['inputs'] = [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 20, initial: null }]
 const COVERS = 'Accepts it. Covers 1 failure of Code Check: (1) Code Check \u00b7 Rejected: \u201cLinks expire early.\u201d'
 const SCOPES: Readonly<Record<string, ActionV2['pins']>> = {
   countersign: { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD, verify_card_ids: ['t_1'], workstream: 'w' },

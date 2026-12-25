@@ -8,7 +8,7 @@
 // the Inspector.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
-import { actionId, rowActions, useActionExecutor } from '../../api/actions'
+import { actionId, isOwnerGate, rowActions, useActionExecutor } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
 import { laneOf } from '../../api/lanes'
 import { RETRY_KIND, RETRY_STAGE, gateHref, inspectorHref, specialistsHref } from '../../api/routes'
@@ -318,10 +318,11 @@ function RetryLimitStage({ workstream, unit, retry, taxonomy, ...p }: RetryProps
     detail={<RetryDetail unit={unit} retry={retry} taxonomy={taxonomy} />} />
 }
 
-/** Enabled served unit actions that neither the need item nor a stage detail already renders. */
+/** Enabled served unit actions that neither the need item nor a stage detail already renders (an owner gate acts on its
+ * own item in the pinned stack). */
 const strayActions = (unit: UnitDetailV2, item: InboxItemV2 | undefined): ActionV2[] => {
   const shown = new Set((item?.actions ?? []).map(a => a.kind))
-  return rowActions(unit.actions ?? []).filter(a => a.enabled && STAGE_ACTIONS[a.kind] === undefined && !shown.has(a.kind))
+  return rowActions(unit.actions ?? []).filter(a => a.enabled && !isOwnerGate(a) && STAGE_ACTIONS[a.kind] === undefined && !shown.has(a.kind))
 }
 
 interface NeedProps { ctx: PluginContext; unit: UnitDetailV2; item: InboxItemV2 | undefined }
