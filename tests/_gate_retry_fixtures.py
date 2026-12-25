@@ -8,7 +8,7 @@ import subprocess
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._repo_fixtures import Gh, _check, _pr_node
+from tests._repo_fixtures import Gh, _check, _pr_node, _trail_rows
 from tests.test_findings_ledger import REPO, WS, _bodies
 from tests.test_non_code_findings import CODE, HEAD, FindingRetryCase
 from tests.test_orchestrator_unit_guards import _call_tool
@@ -102,7 +102,7 @@ class GateCase(FindingRetryCase):
         out = self.ask(**extra)
         self.assert_refused(out, f"only open advisories {advisory} remain", before)
         self.assertIn(step, out["error"])
-        self.assertEqual(self.unit(), unit)
+        self.assertEqual((self.unit(), _trail_rows("change_gate")), (unit, []))
         return str(out["error"])
 
     def repaired(self, **extra: Any) -> tuple[str, str]:

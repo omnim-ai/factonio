@@ -266,7 +266,7 @@ class TestGateEvidence(GateCase):
     def test_only_the_units_own_change_is_read(self):
         with self.factory(), self.github(pull(**GREEN), pull(8, **FAILING)) as forge:
             advisory = self.passed()
-            self.build(unit="u2", number=8)
+            self.verify(self.build(unit="u2", number=8), unit="u2", change_id=8)
             for extra in ({}, {"body": f"CI failed on {REPO}#8, see https://github.com/{REPO}/pull/8"}):
                 self.assertTrue(self.refused(advisory, "", **extra).endswith("No Build Card was created."))
             self.assertEqual({a for c in forge.calls for a in c if a.startswith("number=")}, {"number=7"})

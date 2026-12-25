@@ -97,9 +97,8 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
 
     A request whose only reason would be open advisories (`advisory_only_retry`) raises ``ValueError`` first: no
     Card, assessment or Retry (``selected``: validated `retry_finding_ids` are the reason, so only that refusal is
-    skipped), unless ``repair`` (called only then; `gate_retry.gate_repair`) returns the reason for one: any value but a
-    ``str``, which is the next step the refusal ends with.
-    Returns ``{entry, decision_id, decision_section, repair}``: the Unit's retry entry, the governing
+    skipped). ``repair`` (`gate_retry.gate_repair`) is called only then: it returns a ``str``, the refusal's next step, or
+    the reason that lifts it. Returns ``{entry, decision_id, decision_section, repair}``: the retry entry, the governing
     decision the Build is stamped with (``None`` under the plain budget) and the ``## Fix Inventory`` a
     ``complete_fix`` Build carries. Merge-only Builds are left out throughout (`merge_only.repair_cards`): the limit,
     its assessment and the owner's decision stay on the last real repair. Must run under `kanban_spawn_lock`.
