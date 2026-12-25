@@ -21,6 +21,7 @@ from typing import Any, Callable, Mapping, Optional
 
 from . import (
     IdempotencyConflictError,
+    evidence_object,
     log_decision,
     log_decision_once,
     new_decision_id,
@@ -97,20 +98,12 @@ def _choice_exists(conn: sqlite3.Connection, probe_id: str) -> bool:
 
 
 def _all_reservations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """The in-transaction twin of `read_probe`'s reservations, of every test."""
+    """The in-transaction twin of `read_probe`'s reservations, of every test. Damaged evidence is ``{}``, which
+    `_reserves` reads as holding every test."""
     marks = ", ".join("?" * len(OWNER_ACTORS))
     rows = conn.execute(f"SELECT id, evidence_json FROM decisions WHERE decision = ? AND phase = ? AND actor IN ({marks})",
                         (RESERVATION_DECISION, PHASE, *OWNER_ACTORS)).fetchall()
-    return [{"id": row[0], "evidence": _evidence(row[1])} for row in rows]
-
-
-def _evidence(text: Any) -> dict[str, Any]:
-    """The stored evidence object, or ``{}`` when damaged (which `_reserves` reads as holding every test)."""
-    try:
-        evidence = json.loads(text)
-    except (TypeError, ValueError):
-        return {}
-    return evidence if isinstance(evidence, dict) else {}
+    return [{"id": row[0], "evidence": evidence_object(row[1]) or {}} for row in rows]
 
 
 def _opening(conn: sqlite3.Connection, probe_id: str) -> Optional[dict[str, Any]]:

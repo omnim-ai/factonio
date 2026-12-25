@@ -74,7 +74,7 @@ if TYPE_CHECKING:
         scrub_loosening_hints as scrub_loosening_hints,
         scrub_public as scrub_public,
     )
-    from .audit import audit_trail_evidence as audit_trail_evidence
+    from .audit import audit_trail_evidence as audit_trail_evidence, evidence_object as evidence_object
     from .decisions import (
         MAX_QUERY_CHARS as MAX_QUERY_CHARS,
         DecisionNotFoundError as DecisionNotFoundError,
@@ -213,7 +213,7 @@ else:
         "_GATE_LOOSENING_TOKENS=GATE_LOOSENING_TOKENS _norm_token_text=norm_token_text _HOLDOUT_RE=HOLDOUT_RE "
         "_HOLDOUT_REDACTED=HOLDOUT_REDACTED _recall_fold=fold_text _recall_fold_plain=fold_text_plain "
         "_recall_has_holdout=has_holdout_reference _recall_redact_text=redact_holdout_text",
-        ".audit": "audit_trail_evidence",
+        ".audit": "audit_trail_evidence evidence_object",
         ".decisions": "MAX_QUERY_CHARS DecisionNotFoundError IdempotencyConflictError RESERVED_SYSTEM_DECISIONS "
         "add_written_listener mechanical_verify_from_trail find_mechanical_verify_receipt "
         "get_decision governing_decisions_from_trail log_decision log_decision_idempotent log_decision_once logger "

@@ -75,12 +75,18 @@ class Desktop(_Http):
     def submit(self, probe_id: str, body: Any, hdrs: Optional[dict[str, str]] = None, surface: str = "desktop") -> Any:
         return self.post(probe_id, body, hdrs, surface)
 
+    def submit_text(self, probe_id: str, text: str, surface: str = "desktop") -> Any:
+        """A choice body sent as written: a dict cannot repeat a field."""
+        return self.client.post(f"{API}/v2/decision-host/probes/{probe_id}/choices?surface={surface}", content=text,
+                                headers={**headers(), "content-type": "application/json"})
+
 
 def under(test: dict[str, Any], reservation_id: str, choice: str = "confirm", key: str = KEY) -> dict[str, Any]:
     return {**choice_body(test, choice, key=key), "reservation_id": reservation_id}
 
 
 NO_RESERVATION = "d_ffffffffffff"
+CHOICE_FIELDS = ("version", "choice", "inputs", "idempotency_key", "intent", "reservation_id")
 
 
 def code_of(res: Any) -> tuple[int, Any]:
@@ -93,6 +99,11 @@ def trail(home: Path, sql: str, *params: Any) -> None:
         for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
             conn.execute(f'DROP TRIGGER "{name}"')
         conn.execute(sql, params)
+
+
+def spent_keys(home: Path) -> int:
+    with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db")) as conn:
+        return int(conn.execute("SELECT count(*) FROM decision_idempotency").fetchone()[0])
 
 
 def rewrite(home: Path, row_id: str, **fields: Any) -> None:
@@ -386,6 +397,35 @@ class TestDesktopProbeCommit(unittest.TestCase):
             self.assertEqual(trail_rows(home).count(CHOICE), 1)
             self.assertEqual(api.submit(other["id"], other_body).status_code, 201)
 
+    def test_desktop_probe_commit_a_repeated_choice_field_records_nothing_and_spends_nothing(self):
+        api = Desktop()
+        for repeat in (*CHOICE_FIELDS, "conflicting choice", "escaped name"):
+            with self.subTest(repeat=repeat), owner_home() as home:
+                test, good = api.reserved()
+                held = dh.store.read_probe(test["id"])
+                extra = {"conflicting choice": '"choice": "decline"', "escaped name": '"\\u0063hoice": "confirm"'}.get(
+                    repeat) or f"{json.dumps(repeat)}: {json.dumps(good[repeat])}"
+                body = f"{{{extra}, {json.dumps(good)[1:]}"
+                self.assertEqual(json.loads(body), good, "decoding alone hides the repeat")
+                with worker_origin("workspace"):
+                    self.assertEqual(code_of(api.submit_text(test["id"], body)), (403, "forbidden"))
+                self.assertEqual(code_of(api.submit_text(test["id"], body)), (422, "invalid_request"))
+                self.assertEqual((trail_rows(home), spent_keys(home)), ([OPENING, RESERVED], 0))
+                self.assertEqual(dh.store.read_probe(test["id"]), held)
+                first, again = (api.submit_text(test["id"], json.dumps(good)) for _ in range(2))
+                self.assertEqual((first.status_code, again.status_code), (201, 200), first.text)
+                self.assertEqual(first.json()["receipt"], again.json()["receipt"])
+                self.assertEqual(code_of(api.submit_text(test["id"], body)), (422, "invalid_request"))
+                self.assertEqual((trail_rows(home), spent_keys(home)), ([OPENING, RESERVED, CHOICE], 1))
+
+    def test_desktop_probe_commit_an_ordinary_choice_keeps_its_body_reader(self):
+        api = Desktop()
+        with owner_home() as home:
+            plain = api.open(session=None)
+            body = f'{{"version": "1", {json.dumps(choice_body(plain))[1:]}'
+            self.assertEqual(api.submit_text(plain["id"], body, "dashboard").status_code, 201)
+            self.assertEqual(trail_rows(home), [OPENING, CHOICE])
+
     def test_desktop_probe_commit_revalidates_the_opening_inside_either_write(self):
         def superseded(home: Path, test: dict[str, Any]) -> None:
             api.test()
@@ -539,14 +579,16 @@ class TestDesktopProbeReadback(unittest.TestCase):
                 self.assertEqual(trail_rows(home), [OPENING, RESERVED, OPENING])
                 self.assertEqual(api.post(plain["id"], choice_body(plain, key="key-0003")).status_code, 201,
                                  "an ordinary probe has no reservation to read")
-        with owner_home() as home:  # damaged between the read and the write
-            test = api.test()
-
-            def reserve_and_damage() -> None:
-                trail(home, "INSERT INTO decisions(id, ts, phase, actor, decision, evidence_json) VALUES "
-                            "('d_000000000001', '', 'decision_host', 'human', 'decision_host_reservation', '{')")
-            with between_read_and_write(reserve_and_damage, "reserve_attempt"):
-                self.assertEqual(code_of(api.reserve(test)), (409, "conflict"))
+        for stored in ("{", "", "null", "[]", "7", "{}", '{"probe_id": 7}', b"\xff", "[" * 200_000):
+            # damaged between the read and the write
+            with self.subTest(stored=stored[:20]), owner_home() as home:
+                test = api.test()
+                damaged = functools.partial(
+                    trail, home, "INSERT INTO decisions(id, ts, phase, actor, decision, evidence_json) VALUES "
+                    "('d_000000000001', '', 'decision_host', 'human', 'decision_host_reservation', ?)", stored)
+                with between_read_and_write(damaged, "reserve_attempt"):
+                    self.assertEqual(code_of(api.reserve(test)), (409, "conflict"))
+                self.assertEqual(trail_rows(home), [OPENING, RESERVED])
 
     def test_desktop_probe_readback_a_superseded_or_foreign_reservation_row_releases_or_holds_nothing(self):
         api = Desktop()

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import importlib
 import re
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Coroutine, Mapping
 
 from fastapi import Request
 
@@ -26,6 +26,7 @@ DESKTOP_CHOICE_FIELDS = CHOICE_FIELDS | {"reservation_id"}
 RESERVATION_FIELDS = frozenset({"version", "terms_digest", "attempt_id"})
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 Error = Callable[[int, str, str], Exception]
+BodyReader = Callable[[Request], Coroutine[Any, Any, Any]]
 
 
 def _surface(query: Mapping[str, str]) -> str:
@@ -61,6 +62,14 @@ def view(probe_id: str, request: Request, query: Mapping[str, str], error: Error
     if surface not in _core.HTTP_SURFACES:  # an intent bound to any other audience could never be confirmed
         raise error(422, "invalid_request", "surface must be desktop or dashboard.")
     return {"request": _domain(error, lambda: _dh.probe_view(probe_id, surface, caller=caller(request, query)))}
+
+
+def choice_reader(plain: BodyReader, unique: BodyReader) -> BodyReader:
+    """The choice route's body dependency. For ``surface=desktop``, the only audience that can answer a Desktop test, a
+    repeated field is a ``422`` here: once decoded it is lost. Ordinary choices keep the plain reader."""
+    async def read(request: Request) -> Any:
+        return await (unique if _surface(request.query_params) == "desktop" else plain)(request)
+    return read
 
 
 def _choice_body(payload: Any, error: Error) -> dict[str, Any]:

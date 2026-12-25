@@ -958,7 +958,7 @@ def v2_decision_host_reservation(probe_id: str, request: Request, payload: Any =
 
 @router.post("/v2/decision-host/probes/{probe_id}/choices", status_code=201, dependencies=[Depends(_refuse_decision_caller)],
              responses=_v2_openapi(_schemas.DecisionHostChoiceResponse, 201, _DECISION_ERRORS))
-def v2_decision_host_choice(probe_id: str, request: Request, response: Response, payload: Any = Depends(_v2_json_body)):
+def v2_decision_host_choice(probe_id: str, request: Request, response: Response, payload: Any = Depends(_decision_host.choice_reader(_v2_json_body, _v2_unique_json_body))):
     """The owner's one choice (`_decision_host.choose`): ``201`` new, ``200`` same receipt; refusals write nothing."""
     response.status_code, body = _decision_host.choose(probe_id, request, _v2_query(request, ("surface",)), payload, _v2_error)
     return _v2_public(_schemas.DecisionHostChoiceResponse, body, omit_unset=True)
