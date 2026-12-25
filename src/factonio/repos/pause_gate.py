@@ -32,7 +32,7 @@ from ..trail.audit import ACTIVE_DV_SQL
 from ..trail.decisions import workstream_repos_on_conn
 from ..trail.integration import binding_rows_on, recorded_at, recorded_before, workstreams_naming_branch
 from ..trail.store import (
-    query_trail_ro, resolve_db_path, row_to_dict, trail_db_exists, trail_health,
+    WorkstreamUnrecorded, query_trail_ro, resolve_db_path, row_to_dict, trail_db_exists, trail_health,
 )
 from ..verification.delivery_target import DeliveryBinding, DeliveryDecision, governing, recorded_binding
 from ..verification.panel import (
@@ -142,12 +142,15 @@ def recorded_workstream(workstream: str) -> tuple[DeliveryBinding, str]:
     return recorded_binding(workstream, rows, fork_context(entry)), slug
 
 
-def workstream_binding(workstream: str, action: str = "delivering", paused: Optional[dict[str, str]] = None
-                       ) -> DeliveryBinding:
+def workstream_binding(workstream: str, action: str = "delivering", paused: Optional[dict[str, str]] = None,
+                       *, only_verified: bool = False) -> DeliveryBinding:
     """The recorded binding of ``workstream``; ``unknown`` when its board or Trail state cannot be established. Why a pause
-    refuses ``action`` on its work is added to ``paused``."""
+    refuses ``action`` on its work is added to ``paused``. One that ``only_verified`` the work and that the Trail never
+    recorded was neither bound nor paused."""
     try:
         refusal = forge_gate_refusal(workstream, action)
+    except WorkstreamUnrecorded as exc:
+        return recorded_workstream(workstream)[0] if only_verified else DeliveryBinding("unknown", workstream, reason=str(exc))
     except (StateUnknown, sqlite3.Error, OSError, ValueError) as exc:
         return DeliveryBinding("unknown", workstream, reason=str(exc))
     if refusal is not None and paused is not None:
@@ -217,15 +220,16 @@ def _change_bindings(named: Optional[str], repo: Optional[str], change: Any, cla
                      read: _Owners) -> list[DeliveryBinding]:
     """The bindings of ``named``, of every Workstream recorded for ``change`` or owning it (`branch_owners`), and of those
     that only verified it (a named branch delivery reads the named one's Cards only)."""
-    names = [named] if named else []
+    names, verified = [named] if named else [], set[str]()
     if change:
         names += [*recording_workstreams(repo, change), *branch_owners(repo, change)]
         if repo and not (named and isinstance(change, str)):
-            names += sorted(_proof(repo, change, claim).workstreams())
-    for name in names:
+            verified = _proof(repo, change, claim).workstreams().difference(names)
+    found = [*dict.fromkeys(names), *sorted(verified)]
+    for name in found:
         if name not in read.bindings:
-            read.bindings[name] = workstream_binding(name, read.action, read.paused)
-    return [read.bindings[name] for name in dict.fromkeys(names)]
+            read.bindings[name] = workstream_binding(name, read.action, read.paused, only_verified=name in verified)
+    return [read.bindings[name] for name in found]
 
 
 class ChangeSource(NamedTuple):

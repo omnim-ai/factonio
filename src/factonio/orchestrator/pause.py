@@ -46,6 +46,7 @@ from ..trail import log_decision_once, query_decisions_by_name
 from ..trail.pause import (decision_row, histories_on, latest_on, origin_board_on, origin_on, pause_row, require_writable,
                            rows_by_id_on)
 from ..trail.store import (
+    WorkstreamUnrecorded,
     bootstrap_store,
     discard_bootstrap,
     parse_iso,
@@ -202,7 +203,8 @@ def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
     tasks = _read_board(conn, workstream)
     row, known, origin_board, has_origin = pause_row(workstream)
     if not known and set(_every_card_id(conn, workstream)) - created_in_this_hold():
-        raise CardStateUnknown(f"workstream {workstream!r} has Cards but no Decision Trail entries", workstream)
+        unknown = CardStateUnknown if open_holds(tasks) else WorkstreamUnrecorded
+        raise unknown(f"workstream {workstream!r} has Cards but no Decision Trail entries", workstream)
     board = recorded_board(row, origin_board, has_origin)
     resumed = resumed_pause_id(row) if row is not None else None
     holds = _holds_of(conn, row, tasks) if row is not None and resumed else (set(), set())

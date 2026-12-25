@@ -1248,7 +1248,10 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
     def test_forge_adapter_forge_checks_needs_raw_success_and_refuses_a_lost_store(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter, check_from_job
         from factonio.foundation.ports import ChangeState, LandResult
+        from factonio.foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX
         from factonio.repos import add_repo, land_change
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
 
         add_repo("https://gitlab.com/grp/svc", local_path=str(_local_git(self.home, "gl")), clone=False,
                  inspect_remote=False)
@@ -1275,6 +1278,10 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         res, lands = land(("ci", "skipped", False), ("lint", "success", False))
         self.assertEqual((res["merged"], lands.call_count), (True, 1), res)
         self.assertNotIn("_check_conclusions", res["gate"])
+        with connect_closing() as conn:
+            kb.create_task(conn, title="hold", tenant="t-def", idempotency_key=f"{PAUSE_HOLD_KEY_PREFIX}d_lost")
+        res, lands = land(("lint", "success", False))
+        self.assertEqual((res.get("blocked_by"), lands.call_count), ("state_unknown", 0), "a pause the Trail lost")
         board = Path(os.environ["HERMES_KANBAN_DB"])
         board.unlink()
         res, lands = land(("lint", "success", False))
