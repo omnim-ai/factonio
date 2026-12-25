@@ -166,6 +166,20 @@ describe('the needs-you count', () => {
   })
 })
 
+describe('a decision its own surface settles', () => {
+  test('leaves the pending counts once recorded, until a fresh read still asks; it takes no lock here', async () => {
+    const r = rig()
+    const retry = action({ kind: 'record_retry_decision', endpoint: '/retry-decision', pins: { assessment_card_id: 't_1', choice: 'complete_fix' } })
+    const asked = item('i', [retry, { ...retry, pins: { ...retry.pins, choice: 'spec_conflict' } }])
+    await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })
+    await r.read(INBOX, box(asked))
+    await r.ex.run(retry, {}, r.client)
+    expect([r.ex.pending([asked] as never), r.ex.countedInStatus(), r.ex.settled(retry), r.ex.busy(retry)]).toEqual([[], 1, null, false])
+    await r.read(INBOX, box(asked))
+    expect([r.ex.pending([asked] as never).length, r.ex.countedInStatus()]).toEqual([1, 0])
+  })
+})
+
 describe('what a success says', () => {
   test('a receipt never claims more than was served', () => {
     expect([receiptOf('land_change', { ok: true }), receiptOf('land_change', { merged: true }), receiptOf('land_change', { queued: true, merged: false }), receiptOf('approve_design', { message: 'Build started' }),
@@ -242,6 +256,123 @@ describe('the other choices of a recorded decision', () => {
       }
     })
   }
+
+  for (const [name, first, second] of pairs) {
+    /** Both queries offered both choices, and the first was recorded. */
+    const recorded = async () => {
+      const r = rig()
+      for (const key of [INBOX, DETAIL]) await r.read(key, box(item('i', [first, second])))
+      await r.ex.run(first, {}, r.client)
+      const locked = async (phase: ReturnType<typeof r.phase>) => {
+        const { length } = r.posts
+        expect([r.phase(first), r.ex.settled(second)?.mine, await r.ex.run(second, {}, r.client), r.posts.length]).toEqual([phase, false, { ok: false, skipped: true }, length])
+      }
+      const open = async () => { expect([r.ex.settled(second), (await r.ex.run(second, {}, r.client)).ok, r.posts.length]).toEqual([null, true, 2]) }
+      const slow = () => {
+        const gate = deferred<unknown>()
+        const reading = r.log.track(DETAIL, () => gate.promise).catch(() => undefined)
+        return { answer: async () => { gate.resolve({}); await reading }, fail: async () => { gate.reject(new Error('503')); await reading } }
+      }
+      /** The first refresh ends well with neither choice offered. */
+      const ended = async () => {
+        for (const key of [INBOX, DETAIL]) await r.read(key, {})
+        r.invalidation.resolve()
+        await tick()
+        await locked(['reconciled', null])
+      }
+      return { ...r, locked, open, slow, ended }
+    }
+
+    test(`${name}: a later refresh holds what it newly offers until its own reads end; one that fails keeps it held`, async () => {
+      for (const end of ['answer', 'fail'] as const) {
+        const r = await recorded()
+        await r.ended()
+        const detail = r.slow()
+        await r.read(INBOX, box(item('i', [second])))
+        await r.locked(['reconciled', null])
+        await detail[end]()
+        if (end === 'fail') {
+          await r.locked(['unconfirmed', 'failed'])
+          await r.read(DETAIL, {})
+        }
+        await r.open()
+      }
+    })
+
+    test(`${name}: a query that could not be read qualifies the receipt, whichever answers first, until a clean refresh`, async () => {
+      for (const order of ['gone first', 'failed first'] as const) {
+        const r = await recorded()
+        const detail = r.slow()
+        r.invalidation.resolve()
+        await tick()
+        const asked = item('i', [second])
+        if (order === 'failed first') {
+          const inbox = deferred<unknown>()
+          const reading = r.log.track(INBOX, () => inbox.promise)
+          await detail.fail()
+          await r.locked(['refreshing', null])
+          inbox.resolve(box(asked))
+          await reading
+        } else {
+          await r.read(INBOX, box(asked))
+          await detail.fail()
+        }
+        await r.locked(['unconfirmed', 'failed'])
+        // The fresh inbox still asks for the other choice, and its next answer alone clears nothing.
+        expect(r.ex.pending([asked] as never)).toHaveLength(1)
+        await r.read(INBOX, box(asked))
+        await r.locked(['unconfirmed', 'failed'])
+        void r.ex.recheck(first, r.client)
+        const again = r.slow()
+        await r.read(INBOX, box(asked))
+        await tick()
+        await r.locked(['reconciled', null])
+        await again.answer()
+        await r.open()
+      }
+    })
+
+    test(`${name}: a choice open since its refresh stays open through a later one, and once withdrawn waits like a new one`, async () => {
+      const r = await recorded()
+      await r.ended()
+      await r.read(INBOX, box(item('i', [second])))
+      const detail = r.slow()
+      await r.read(INBOX, box(item('i', [second])))
+      expect(r.ex.settled(second)).toBeNull()
+      await detail.fail()
+      expect([r.phase(first), r.ex.settled(second)]).toEqual([['reconciled', null], null])
+      const next = r.slow()
+      await r.read(INBOX, box())
+      await r.read(INBOX, box(item('i', [second])))
+      await r.locked(['reconciled', null])
+      await next.answer()
+      await r.open()
+    })
+  }
+
+  test('a decision seen gone, then offered anew after a failed read, may be sent again once a refresh ends well', async () => {
+    const r = rig()
+    const [, first] = pairs[0]
+    for (const key of [INBOX, DETAIL]) await r.read(key, box(item('i', [first])))
+    r.invalidation.resolve()
+    await r.ex.run(first, {}, r.client)
+    const slow = deferred<unknown>()
+    const reading = r.log.track(DETAIL, () => slow.promise).catch(() => undefined)
+    await r.read(INBOX, box())
+    slow.reject(new Error('503'))
+    await reading
+    await tick()
+    await r.read(INBOX, box(item('i', [first])))
+    expect([r.phase(first), await r.ex.run(first, {}, r.client)]).toEqual([['unconfirmed', 'failed'], { ok: false, skipped: true }])
+    void r.ex.recheck(first, r.client)
+    const both = [INBOX, DETAIL].map(key => ({ key, gate: deferred<unknown>() })).map(({ key, gate }) => ({ gate, done: r.log.track(key, () => gate.promise) }))
+    for (const { gate, done } of both) {
+      gate.resolve(box(item('i', [first])))
+      await done
+    }
+    await tick()
+    expect([r.phase(first), (await r.ex.run(first, {}, r.client)).ok, r.posts.length]).toEqual([null, true, 2])
+  })
 
   test('the same decision offered again waits for that end too, and one its query stopped offering never opens', async () => {
     const r = rig()

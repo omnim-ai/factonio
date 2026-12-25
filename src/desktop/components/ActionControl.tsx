@@ -5,13 +5,14 @@ import { useFocusWhen } from '../api/host'
 import { useRef, useState } from '../api/runtime'
 import { useRequestScope } from '../api/scope'
 import type { ActionV2 } from '../types/api.generated'
-import { ErrorLine, InputField, ProgressLine, btn, density, domId, useActionRun, useHold } from './actionParts'
+import { ErrorLine, InputField, ProgressLine, btn, density, domId, holdsFocus, useActionRun, useHold } from './actionParts'
 import type { FocusRef, Focusable, Shared } from './actionParts'
 import { marked } from './Marked'
 import { Opener } from './Opener'
 import { Receipt, Spent } from './Receipt'
 import { ReasonedHold } from './ReasonedHold'
 import { SHA_PREFIX_LEN, shaPrefix } from './sha'
+import { useActionForm } from './useActionForm'
 
 export { HOLD_MS, InputField } from './actionParts'
 export { SHA_PREFIX_LEN, shaPrefix } from './sha'
@@ -59,34 +60,29 @@ function PlainAction(p: Shared) {
 }
 
 function ConfirmAction(p: Shared) {
-  const { action, compact, name, focus } = p
-  const [open, setOpen] = useState(false)
-  const [values, setValues] = useState<Readonly<Record<string, string>>>({})
-  // Bumped when the form opens or a Confirm is refused by validation: the first field takes focus.
-  const [fieldFocus, setFieldFocus] = useState(0)
-  const r = useActionRun(p)
-  // Closed: the opener. Open: the first field, else Confirm, so a reveal reaches the open form and keeps its values.
-  const ref = useFocusWhen<Focusable>(focus, fieldFocus)
+  const { action, compact, name } = p
+  const f = useActionForm(p)
   const first = action.inputs.length > 0
-  if (!open) return <Opener p={p} {...r} inputRef={ref} onOpen={() => { setOpen(true); setFieldFocus(n => n + 1) }} />
+  if (!f.open) return <Opener p={p} {...f} onOpen={f.show} />
   const confirm = async () => {
-    if (await r.run(values)) {
-      setOpen(false)
-      setValues({})
-    } else {
-      setFieldFocus(n => n + 1)
+    const out = await f.run(f.values)
+    if (out === 'done') {
+      f.close()
+      f.clear()
+    } else if (out === 'invalid' || holdsFocus(p.rootRef.current)) {
+      f.toField()  // a sent request that failed never takes back focus the owner moved elsewhere
     }
   }
   return <div ref={p.rootRef} className="fc2-act fc2-confirm" data-kind={action.kind} data-confirmation="confirm" data-density={density(compact)} role="group" aria-label={name ?? action.label}>
     <p key="c" className="fc2-act-consequence">{marked(action.consequence_label)}</p>
-    {action.inputs.map((input, i) => <InputField key={input.name} id={domId(action, `in-${input.name}`)} input={input} value={values[input.name] ?? ''} error={r.fields[input.name]} inputRef={i === 0 ? ref : undefined}
-      onChange={v => setValues(prev => ({ ...prev, [input.name]: v }))} />)}
+    {action.inputs.map((input, i) => <InputField key={input.name} id={domId(action, `in-${input.name}`)} input={input} value={f.values[input.name] ?? ''} error={f.fields[input.name]} inputRef={i === 0 ? f.inputRef : undefined}
+      onChange={v => f.edit(input.name, v)} />)}
     <div key="row" className="fc2-act-row">
-      <button key="ok" ref={first ? undefined : ref} type="button" className={btn(compact, ' fc2-btn--pri')} data-action="confirm" aria-disabled={r.busy ? 'true' : undefined} aria-busy={r.own ? 'true' : 'false'} onClick={() => { if (!r.busy) void confirm() }}>{'Confirm'}</button>
-      <button key="no" type="button" className={btn(compact)} data-action="cancel" onClick={() => setOpen(false)}>{'Cancel'}</button>
+      <button key="ok" ref={first ? undefined : f.inputRef} type="button" className={btn(compact, ' fc2-btn--pri')} data-action="confirm" aria-disabled={f.busy ? 'true' : undefined} aria-busy={f.own ? 'true' : 'false'} onClick={() => { if (!f.busy) void confirm() }}>{'Confirm'}</button>
+      <button key="no" type="button" className={btn(compact)} data-action="cancel" onClick={f.close}>{'Cancel'}</button>
     </div>
-    <ProgressLine key="p" text={r.progress} />
-    <ErrorLine key="e" error={r.error} />
+    <ProgressLine key="p" text={f.progress} />
+    <ErrorLine key="e" error={f.error} />
   </div>
 }
 

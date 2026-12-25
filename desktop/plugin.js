@@ -2141,7 +2141,7 @@ class Settlements {
   }
   isStaged(action) {
     const e = this.entries.get(decisionId(action));
-    return e?.phase === "reconciled" && stagedOn(e).has(actionId(action));
+    return e !== undefined && e.goneAt > 0 && stagedOn(e).has(actionId(action));
   }
   isSpent(s) {
     return s !== null && s.doubt !== "offered";
@@ -2191,12 +2191,13 @@ class Settlements {
     if (e.refresh !== "answered" || this.log.pendingSince(e.since))
       return;
     e.refresh = "ended";
+    const failed = [...e.answers.values()].includes("failed");
     if (REPEATABLE_ACTIONS.has(e.action.kind))
       this.entries.delete(decisionId(e.action));
-    else if (e.phase === "reconciled")
+    else if (e.phase === "reconciled" && !failed)
       this.open(e);
-    else if (e.phase === "refreshing")
-      this.doubt(e, [...e.answers.values()].includes("failed") ? "failed" : "unseen");
+    else if (e.phase !== "unconfirmed")
+      this.doubt(e, failed ? "failed" : "unseen");
     this.changed();
   }
   open(e) {
@@ -2226,15 +2227,12 @@ class Settlements {
       this.changed();
   }
   weigh(e, answer, offers) {
-    if (!answer.ok) {
-      if (e.carriers.has(answer.key))
-        e.answers.set(answer.key, "failed");
-      return false;
-    }
-    const again = offers.includes(actionId(e.action));
-    if (again && (e.phase !== "reconciled" || answer.started < e.goneAt)) {
+    if (!answer.ok)
+      return this.sawFailure(e, answer.key);
+    if (offers.includes(actionId(e.action)) && (e.goneAt === 0 || answer.started < e.goneAt)) {
       e.staged.delete(answer.key);
       e.answers.set(answer.key, "offered");
+      e.goneAt = 0;
       this.doubt(e, "offered");
       return true;
     }
@@ -2242,24 +2240,41 @@ class Settlements {
       e.staged.set(answer.key, offers);
     else
       e.staged.delete(answer.key);
-    if (e.phase !== "reconciled" && !this.sawGone(e, answer.key))
+    this.sawGone(e, answer.key);
+    if (e.phase === "reconciled")
+      this.restage(e);
+    return true;
+  }
+  sawFailure(e, key) {
+    if (!e.carriers.has(key))
       return false;
-    if (e.refresh === "ended")
-      this.open(e);
+    e.answers.set(key, "failed");
+    if (e.phase !== "reconciled" || e.refresh === "ended")
+      return false;
+    this.doubt(e, "failed");
     return true;
   }
   sawGone(e, key) {
     if (!e.carriers.has(key) && !e.answers.has(key))
-      return false;
+      return;
     e.answers.set(key, "gone");
-    if ([...e.answers.values()].includes("offered"))
-      return false;
+    const answers = [...e.answers.values()];
+    if (answers.includes("offered"))
+      return;
+    if (e.goneAt === 0)
+      e.goneAt = this.log.mark();
+    if (e.phase === "reconciled" || answers.includes("failed"))
+      return;
     e.phase = "reconciled";
     e.doubt = null;
-    e.goneAt = this.log.mark();
     if (e.refresh === "ended")
       e.refresh = "answered";
-    return true;
+  }
+  restage(e) {
+    const offers = stagedOn(e);
+    if (e.refresh === "ended" && [...offers].some((id) => !e.reopened.has(id)))
+      e.refresh = "answered";
+    e.reopened = new Set([...e.reopened].filter((id) => offers.has(id)));
   }
 }
 
@@ -2535,7 +2550,7 @@ class ActionExecutor {
     return this.inflight.has(decisionId(action)) && !this.running.has(actionId(action));
   }
   settled(action) {
-    return REPEATABLE_ACTIONS.has(action.kind) ? null : this.settlements.of(action);
+    return REPEATABLE_ACTIONS.has(action.kind) || SELF_SETTLED_ACTIONS.has(action.kind) ? null : this.settlements.of(action);
   }
   handled(item) {
     return this.settlements.handled(item);
@@ -2590,13 +2605,9 @@ class ActionExecutor {
   recorded(action, result, client) {
     const receipt = receiptOf(action.kind, result);
     this.attempts.delete(actionId(action));
-    const settles = !SELF_SETTLED_ACTIONS.has(action.kind);
-    if (settles)
-      this.settlements.record(action, receipt);
+    this.settlements.record(action, receipt);
     announce(this.scope, action, result, receipt);
-    const refresh = refreshAll2(client);
-    if (settles)
-      this.settlements.follow(action, refresh);
+    this.settlements.follow(action, refreshAll2(client));
   }
   async run(action, values, client, settling) {
     const refused = this.refusal(action, values);
@@ -3547,6 +3558,10 @@ var holdsFocus = (el) => {
   const active = globalThis.document?.activeElement ?? null;
   return active !== null && typeof el?.contains === "function" && el.contains(active);
 };
+var focusIsFree = () => {
+  const doc = globalThis.document;
+  return doc?.activeElement == null || doc.activeElement === doc.body;
+};
 var progressOf = (busy, refreshing, waits) => refreshing ? "Recorded; refreshing…" : busy ? "Sending…" : waits ? "Another choice on this decision is being sent…" : null;
 function useActionRun({ ctx, action, onDone, rootRef, handoffRef }) {
   const client = useQueryClient();
@@ -3562,14 +3577,14 @@ function useActionRun({ ctx, action, onDone, rootRef, handoffRef }) {
     if (out.ok) {
       setFields({});
       onDone?.(out.result);
-      return true;
+      return "done";
     }
-    if (!("skipped" in out)) {
-      if (failedPosts.get(actionId(action)) === null)
-        setRefused(out.error.message);
-      setFields(out.fields ?? {});
-    }
-    return false;
+    if ("skipped" in out)
+      return "failed";
+    if (failedPosts.get(actionId(action)) === null)
+      setRefused(out.error.message);
+    setFields(out.fields ?? {});
+    return out.fields === undefined ? "failed" : "invalid";
   };
   const check = (values) => {
     const errors = inputErrors(action, values);
@@ -3700,7 +3715,7 @@ function useHold(post, busy, ready = () => true) {
     e.stopPropagation();
     cancel();
   };
-  return { holding: timer !== null, canceled, cancel, escape, handlers: holdHandlers({ armed: timer !== null, start, cancel, escape }) };
+  return { holding: timer !== null, canceled, cancel, escape, forget: () => setCanceled(false), handlers: holdHandlers({ armed: timer !== null, start, cancel, escape }) };
 }
 function holdHandlers({ armed, start, cancel, escape }) {
   const onKey = (act) => (e) => {
@@ -3787,10 +3802,6 @@ var receiptLine = ({ receipt, phase, doubt }) => {
   if (phase === "refreshing")
     return `${receipt}; refreshing…`;
   return doubt === null ? `${receipt}.` : `${receipt}, ${DOUBT[doubt]}`;
-};
-var focusIsFree = () => {
-  const doc = globalThis.document;
-  return doc?.activeElement == null || doc.activeElement === doc.body;
 };
 function Receipt({ ctx, action, compact, rootRef, handoffRef, settled }) {
   const executor = useActionExecutor(ctx);
@@ -3915,6 +3926,30 @@ function namesHead(typed, head) {
   return said !== "" && (said === full.slice(0, SHA_PREFIX_LEN) || said === full);
 }
 
+// src/desktop/components/useActionForm.ts
+function useActionForm(p) {
+  const [open, setOpen] = useState(false);
+  const [values, setValues] = useState({});
+  const [fieldFocus, setFieldFocus] = useState(0);
+  const run = useActionRun(p);
+  const inputRef = useFocusWhen(p.focus, fieldFocus);
+  const toField = () => setFieldFocus((n) => n + 1);
+  return {
+    ...run,
+    open,
+    values,
+    inputRef,
+    toField,
+    show: () => {
+      setOpen(true);
+      toField();
+    },
+    close: () => setOpen(false),
+    clear: () => setValues({}),
+    edit: (name, value) => setValues((prev) => ({ ...prev, [name]: value }))
+  };
+}
+
 // src/desktop/components/ReasonedHold.tsx
 import { jsx as jsx10, jsxs as jsxs7 } from "react/jsx-runtime";
 var pin2 = (pins, name) => String(pins[name] ?? "");
@@ -4029,42 +4064,37 @@ function TypedConfirm({ action, compact, busy, onConfirm }) {
   });
 }
 function ReasonedHold(p) {
-  const { action, compact, name, focus } = p;
-  const [open, setOpen] = useState(false);
-  const [values, setValues] = useState({});
-  const [fieldFocus, setFieldFocus] = useState(0);
-  const r = useActionRun(p);
-  const toField = () => setFieldFocus((n) => n + 1);
+  const { action, compact, name } = p;
+  const f = useActionForm(p);
   const complete = () => {
-    const ok = r.check(values);
+    const ok = f.check(f.values);
     if (!ok)
-      toField();
+      f.toField();
     return ok;
   };
   const send = async () => {
     if (!complete())
       return false;
-    await r.run(values);
+    await f.run(f.values);
     return true;
   };
   const hold = useHold(() => {
     send();
-  }, r.busy, complete);
-  const ref = useFocusWhen(focus, fieldFocus);
-  if (!open)
+  }, f.busy, complete);
+  if (!f.open)
     return /* @__PURE__ */ jsx10(Opener, {
       p,
-      ...r,
-      inputRef: ref,
-      onOpen: () => {
-        setOpen(true);
-        toField();
-      }
+      ...f,
+      onOpen: f.show
     });
   const hint = domId(action, "hint");
   const edit = (input) => (v) => {
     hold.cancel();
-    setValues((prev) => ({ ...prev, [input]: v }));
+    f.edit(input, v);
+  };
+  const sendTyped = () => {
+    hold.forget();
+    return send();
   };
   return /* @__PURE__ */ jsxs7("div", {
     ref: p.rootRef,
@@ -4086,9 +4116,9 @@ function ReasonedHold(p) {
       action.inputs.map((input, i) => /* @__PURE__ */ jsx10(InputField, {
         id: domId(action, `in-${input.name}`),
         input,
-        value: values[input.name] ?? "",
-        error: r.fields[input.name],
-        inputRef: i === 0 ? ref : undefined,
+        value: f.values[input.name] ?? "",
+        error: f.fields[input.name],
+        inputRef: i === 0 ? f.inputRef : undefined,
         onChange: edit(input.name)
       }, input.name)),
       /* @__PURE__ */ jsxs7("div", {
@@ -4099,8 +4129,8 @@ function ReasonedHold(p) {
             className: btn(compact, " fc2-btn--pri fc2-hold"),
             "data-action": "hold",
             "data-holding": hold.holding ? "true" : "false",
-            "aria-disabled": r.busy ? "true" : undefined,
-            "aria-busy": r.own ? "true" : "false",
+            "aria-disabled": f.busy ? "true" : undefined,
+            "aria-busy": f.own ? "true" : "false",
             "aria-describedby": hint,
             ...hold.handlers,
             children: marked(`Hold 1s · ${action.label}`)
@@ -4111,7 +4141,7 @@ function ReasonedHold(p) {
             "data-action": "cancel",
             onClick: () => {
               hold.cancel();
-              setOpen(false);
+              f.close();
             },
             children: "Cancel"
           }, "no")
@@ -4127,14 +4157,14 @@ function ReasonedHold(p) {
       /* @__PURE__ */ jsx10(TypedConfirm, {
         action,
         compact,
-        busy: r.busy,
-        onConfirm: send
+        busy: f.busy,
+        onConfirm: sendTyped
       }, "s"),
       /* @__PURE__ */ jsx10(ProgressLine, {
-        text: r.progress
+        text: f.progress
       }, "p"),
       /* @__PURE__ */ jsx10(ErrorLine, {
-        error: r.error
+        error: f.error
       }, "e")
     ]
   });
@@ -4227,29 +4257,22 @@ function PlainAction(p) {
   });
 }
 function ConfirmAction(p) {
-  const { action, compact, name, focus } = p;
-  const [open, setOpen] = useState(false);
-  const [values, setValues] = useState({});
-  const [fieldFocus, setFieldFocus] = useState(0);
-  const r = useActionRun(p);
-  const ref = useFocusWhen(focus, fieldFocus);
+  const { action, compact, name } = p;
+  const f = useActionForm(p);
   const first = action.inputs.length > 0;
-  if (!open)
+  if (!f.open)
     return /* @__PURE__ */ jsx11(Opener, {
       p,
-      ...r,
-      inputRef: ref,
-      onOpen: () => {
-        setOpen(true);
-        setFieldFocus((n) => n + 1);
-      }
+      ...f,
+      onOpen: f.show
     });
   const confirm = async () => {
-    if (await r.run(values)) {
-      setOpen(false);
-      setValues({});
-    } else {
-      setFieldFocus((n) => n + 1);
+    const out = await f.run(f.values);
+    if (out === "done") {
+      f.close();
+      f.clear();
+    } else if (out === "invalid" || holdsFocus(p.rootRef.current)) {
+      f.toField();
     }
   };
   return /* @__PURE__ */ jsxs8("div", {
@@ -4268,23 +4291,23 @@ function ConfirmAction(p) {
       action.inputs.map((input, i) => /* @__PURE__ */ jsx11(InputField, {
         id: domId(action, `in-${input.name}`),
         input,
-        value: values[input.name] ?? "",
-        error: r.fields[input.name],
-        inputRef: i === 0 ? ref : undefined,
-        onChange: (v) => setValues((prev) => ({ ...prev, [input.name]: v }))
+        value: f.values[input.name] ?? "",
+        error: f.fields[input.name],
+        inputRef: i === 0 ? f.inputRef : undefined,
+        onChange: (v) => f.edit(input.name, v)
       }, input.name)),
       /* @__PURE__ */ jsxs8("div", {
         className: "fc2-act-row",
         children: [
           /* @__PURE__ */ jsx11("button", {
-            ref: first ? undefined : ref,
+            ref: first ? undefined : f.inputRef,
             type: "button",
             className: btn(compact, " fc2-btn--pri"),
             "data-action": "confirm",
-            "aria-disabled": r.busy ? "true" : undefined,
-            "aria-busy": r.own ? "true" : "false",
+            "aria-disabled": f.busy ? "true" : undefined,
+            "aria-busy": f.own ? "true" : "false",
             onClick: () => {
-              if (!r.busy)
+              if (!f.busy)
                 confirm();
             },
             children: "Confirm"
@@ -4293,16 +4316,16 @@ function ConfirmAction(p) {
             type: "button",
             className: btn(compact),
             "data-action": "cancel",
-            onClick: () => setOpen(false),
+            onClick: f.close,
             children: "Cancel"
           }, "no")
         ]
       }, "row"),
       /* @__PURE__ */ jsx11(ProgressLine, {
-        text: r.progress
+        text: f.progress
       }, "p"),
       /* @__PURE__ */ jsx11(ErrorLine, {
-        error: r.error
+        error: f.error
       }, "e")
     ]
   });
@@ -19067,6 +19090,7 @@ function RetryChoices({ ctx, snap }) {
   const [draft, setDraft] = useDraft(ctx, scope);
   const s = useSubmit(ctx, snap);
   const [moved, setMoved] = useState({ to: "", n: 0 });
+  const rootRef = useRef(null);
   const awaiting = awaitingRefresh(snap, s.recorded);
   const offered = held === null && !(s.recorded || s.unknown || s.closed);
   const open = offered ? choices.find((a) => a.enabled && actionId(a) === draft.open) : undefined;
@@ -19086,10 +19110,10 @@ function RetryChoices({ ctx, snap }) {
   const confirm = async (a) => {
     const name = a.inputs[0]?.name;
     const out = await s.submit(a, name === undefined ? {} : { [name]: draft.text[actionId(a)] ?? "" });
-    if (out === "refused")
-      move(actionId(a));
-    else
+    if (out !== "refused")
       setDraft(EMPTY2);
+    else if (focusIsFree() || holdsFocus(rootRef.current))
+      move(actionId(a));
   };
   const focusFor = (to) => moved.to === to ? moved : undefined;
   const note = noteOf(s, awaiting, held);
@@ -19112,6 +19136,7 @@ function RetryChoices({ ctx, snap }) {
     focus: focusFor(`back:${actionId(a)}`)
   }, actionId(a));
   return /* @__PURE__ */ jsxs60("div", {
+    ref: rootRef,
     className: "fc2-ra-decide",
     "data-part": "choices",
     "data-held": note === null && !s.unchecked ? undefined : "true",

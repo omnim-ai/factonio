@@ -2,8 +2,9 @@
 // `reconciled` once a read that had offered it no longer does, or `unconfirmed` while that is not known. A spent offer
 // stays spent in every surface, whatever an older read or a remount shows; only a read started after it was seen gone
 // can offer it anew. What such a read offers (the same decision again, or its other choices) opens only once the whole
-// refresh ended: its invalidation resolved and no read started since the write is still pending. State is per plugin
-// context and request scope, bounded, and never written into served data.
+// refresh ended well: its invalidation resolved, no read started since the write is still pending, and no query that had
+// offered it failed last. A later refresh is held to the same. State is per plugin context and request scope, bounded,
+// and never written into served data.
 import type { ActionV2, InboxItemV2 } from '../types/api.generated'
 import { REPEATABLE_ACTIONS, actionId, decisionId } from './actionOffer'
 import type { Identity } from './actionOffer'
@@ -36,11 +37,11 @@ interface Entry {
   readonly items: ReadonlySet<string>
   /** The chats (`chatOf`) whose own ask it was. */
   readonly chats: ReadonlySet<string>
-  /** When a read first showed it gone. */
+  /** When a read first showed it gone; 0 while none did, or an older read still offers it. */
   goneAt: number
   /** What each query's newest read since then offers on this decision, by `actionId`. */
   readonly staged: Map<string, readonly string[]>
-  /** The other choices open again: the staged ones, once the refresh ended. */
+  /** The other choices open again: the staged ones, once the refresh that brought them ended. */
   reopened: ReadonlySet<string>
 }
 
@@ -113,7 +114,7 @@ export class Settlements {
 
   private isStaged(action: ActionV2): boolean {
     const e = this.entries.get(decisionId(action))
-    return e?.phase === 'reconciled' && stagedOn(e).has(actionId(action))
+    return e !== undefined && e.goneAt > 0 && stagedOn(e).has(actionId(action))
   }
 
   private isSpent(s: Pick<Settled, 'doubt'> | null): boolean { return s !== null && s.doubt !== 'offered' }
@@ -161,13 +162,14 @@ export class Settlements {
     return true
   }
 
-  /** End the refresh once nothing asked for since the write is pending: what it found opens, or stays in doubt. */
+  /** End the refresh once nothing asked for since the write is pending: what it found opens, or is in doubt. */
   private conclude(e: Entry): void {
     if (e.refresh !== 'answered' || this.log.pendingSince(e.since)) return
     e.refresh = 'ended'
+    const failed = [...e.answers.values()].includes('failed')
     if (REPEATABLE_ACTIONS.has(e.action.kind)) this.entries.delete(decisionId(e.action))
-    else if (e.phase === 'reconciled') this.open(e)
-    else if (e.phase === 'refreshing') this.doubt(e, [...e.answers.values()].includes('failed') ? 'failed' : 'unseen')
+    else if (e.phase === 'reconciled' && !failed) this.open(e)
+    else if (e.phase !== 'unconfirmed') this.doubt(e, failed ? 'failed' : 'unseen')
     this.changed()
   }
 
@@ -197,36 +199,50 @@ export class Settlements {
     if (moved) this.changed()
   }
 
-  /** One read started after the write, and what it offers on the decision. True when that changed anything. */
+  /** One read started after the write, and what it offers on the decision. True when that may have changed anything. */
   private weigh(e: Entry, answer: ReadAnswer, offers: readonly string[]): boolean {
-    if (!answer.ok) {
-      if (e.carriers.has(answer.key)) e.answers.set(answer.key, 'failed')
-      return false
-    }
-    const again = offers.includes(actionId(e.action))
+    if (!answer.ok) return this.sawFailure(e, answer.key)
     // An answer asked for before it was seen gone is the old offer still, its other choices too.
-    if (again && (e.phase !== 'reconciled' || answer.started < e.goneAt)) {
+    if (offers.includes(actionId(e.action)) && (e.goneAt === 0 || answer.started < e.goneAt)) {
       e.staged.delete(answer.key)
       e.answers.set(answer.key, 'offered')
+      e.goneAt = 0
       this.doubt(e, 'offered')
       return true
     }
     if (offers.length > 0) e.staged.set(answer.key, offers)
     else e.staged.delete(answer.key)
-    if (e.phase !== 'reconciled' && !this.sawGone(e, answer.key)) return false
-    if (e.refresh === 'ended') this.open(e)
+    this.sawGone(e, answer.key)
+    if (e.phase === 'reconciled') this.restage(e)
     return true
   }
 
-  /** `key` no longer offers it: reconciled, unless it never did or another query's newest read still does. */
-  private sawGone(e: Entry, key: string): boolean {
-    if (!e.carriers.has(key) && !e.answers.has(key)) return false
+  /** A query that had offered it could not be read. That qualifies a refresh under way; one that ended well stays confirmed. */
+  private sawFailure(e: Entry, key: string): boolean {
+    if (!e.carriers.has(key)) return false
+    e.answers.set(key, 'failed')
+    if (e.phase !== 'reconciled' || e.refresh === 'ended') return false
+    this.doubt(e, 'failed')
+    return true
+  }
+
+  /** `key` no longer offers it: reconciled, unless it never did, or another query's newest read still does or failed. */
+  private sawGone(e: Entry, key: string): void {
+    if (!e.carriers.has(key) && !e.answers.has(key)) return
     e.answers.set(key, 'gone')
-    if ([...e.answers.values()].includes('offered')) return false
+    const answers = [...e.answers.values()]
+    if (answers.includes('offered')) return
+    if (e.goneAt === 0) e.goneAt = this.log.mark()
+    if (e.phase === 'reconciled' || answers.includes('failed')) return
     e.phase = 'reconciled'
     e.doubt = null
-    e.goneAt = this.log.mark()
     if (e.refresh === 'ended') e.refresh = 'answered'  // seen only by a later refresh: it opens with that one
-    return true
+  }
+
+  /** Close at once what is no longer offered; anything offered anew after the refresh ended waits for the later one's end. */
+  private restage(e: Entry): void {
+    const offers = stagedOn(e)
+    if (e.refresh === 'ended' && [...offers].some(id => !e.reopened.has(id))) e.refresh = 'answered'
+    e.reopened = new Set([...e.reopened].filter(id => offers.has(id)))
   }
 }

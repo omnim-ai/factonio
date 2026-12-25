@@ -25,7 +25,8 @@ export type InputValues = Readonly<Record<string, string>>
  * whatever generic list serves them. Placement is never authorization: the server revalidates every POST. */
 export const INSPECTOR_ONLY_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision'])
 /** Kinds whose own surface settles a definite refusal (the Retry-limit decision closes its Card on a 409 and reads no
- * state): the executor shows nothing and refetches nothing for their 404 / 409. */
+ * state): the executor shows nothing and refetches nothing for their 404 / 409. Recorded, they only leave the pending
+ * counts and lists; that surface keeps its own locks and receipt. */
 export const SELF_SETTLED_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision'])
 const refreshesOnStale = (action: Pick<ActionV2, 'kind'>, error: Pick<V2ClientError, 'status'>): boolean =>
   isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind)
@@ -148,7 +149,7 @@ export class ActionExecutor {
 
   /** What became of the recorded decision `action` belongs to; null while it may be sent. */
   settled(action: ActionV2): Settled | null {
-    return REPEATABLE_ACTIONS.has(action.kind) ? null : this.settlements.of(action)
+    return REPEATABLE_ACTIONS.has(action.kind) || SELF_SETTLED_ACTIONS.has(action.kind) ? null : this.settlements.of(action)
   }
 
   /** Whether an inbox item's ask is recorded here and no fresh read offers it still. */
@@ -216,11 +217,9 @@ export class ActionExecutor {
   private recorded(action: ActionV2, result: unknown, client: Pick<QueryClient, 'invalidateQueries'> | null): void {
     const receipt = receiptOf(action.kind, result)
     this.attempts.delete(actionId(action))
-    const settles = !SELF_SETTLED_ACTIONS.has(action.kind)
-    if (settles) this.settlements.record(action, receipt)
+    this.settlements.record(action, receipt)
     announce(this.scope, action, result, receipt)
-    const refresh = refreshAll(client)
-    if (settles) void this.settlements.follow(action, refresh)
+    void this.settlements.follow(action, refreshAll(client))
   }
 
   /** Validate, then post once; success notifies and invalidates every `/v2` query. `settling` runs once it was

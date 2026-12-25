@@ -39,9 +39,15 @@ export type FocusRef = RefObject<Focusable | null>
 export const btn = (compact: boolean, extra = '') => `fc2-btn${compact ? ' fc2-btn--sm' : ''}${extra}`
 export const density = (compact: boolean) => (compact ? 'compact' : undefined)
 
-const holdsFocus = (el: { contains?: (other: Node | null) => boolean } | null): boolean => {
+export const holdsFocus = (el: { contains?: (other: Node | null) => boolean } | null): boolean => {
   const active = globalThis.document?.activeElement ?? null
   return active !== null && typeof el?.contains === 'function' && el.contains(active)
+}
+
+/** Whether nothing holds focus: it went with a control that is gone or disabled. */
+export const focusIsFree = (): boolean => {
+  const doc = globalThis.document as Partial<Document> | undefined
+  return doc?.activeElement == null || doc.activeElement === doc.body
 }
 
 /** What is outstanding on the action's decision, in words; null when nothing is. */
@@ -55,19 +61,19 @@ export function useActionRun({ ctx, action, onDone, rootRef, handoffRef }: Pick<
   const [refused, setRefused] = useState<string | null>(null)
   const executor = useActionExecutor(ctx)
   const failedPosts = useFailedPosts(ctx)
-  const run = async (values: InputValues): Promise<boolean> => {
+  /** `invalid`: refused for its values, before anything was sent. */
+  const run = async (values: InputValues): Promise<'done' | 'invalid' | 'failed'> => {
     setRefused(null)
     const out = await executor.run(action, values, client, () => { handoffRef.current = holdsFocus(rootRef.current) })
     if (out.ok) {
       setFields({})
       onDone?.(out.result)
-      return true
+      return 'done'
     }
-    if (!('skipped' in out)) {
-      if (failedPosts.get(actionId(action)) === null) setRefused(out.error.message)
-      setFields(out.fields ?? {})
-    }
-    return false
+    if ('skipped' in out) return 'failed'
+    if (failedPosts.get(actionId(action)) === null) setRefused(out.error.message)
+    setFields(out.fields ?? {})
+    return out.fields === undefined ? 'failed' : 'invalid'
   }
   /** Whether `values` can be sent; else its fields say what is missing. */
   const check = (values: InputValues): boolean => {
@@ -172,7 +178,7 @@ export function useHold(post: () => void, busy: boolean, ready: () => boolean = 
     e.stopPropagation()
     cancel()
   }
-  return { holding: timer !== null, canceled, cancel, escape, handlers: holdHandlers({ armed: timer !== null, start, cancel, escape }) }
+  return { holding: timer !== null, canceled, cancel, escape, forget: () => setCanceled(false), handlers: holdHandlers({ armed: timer !== null, start, cancel, escape }) }
 }
 
 /** The hold button's handlers: no click, so a tap, a click or a synthetic click never submits. */

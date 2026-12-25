@@ -1,14 +1,14 @@
 // A held confirmation that needs a reason (every owner countersign): its full target, what it accepts and why, then a
 // continuous 1 s hold or, without any timing, the head SHA typed beside its own Confirm. Both send the same request.
-import { useFocusWhen } from '../api/host'
 import { useState } from '../api/runtime'
 import type { ActionV2 } from '../types/api.generated'
-import { ErrorLine, InputField, ProgressLine, btn, density, domId, useActionRun, useHold } from './actionParts'
-import type { Focusable, Shared } from './actionParts'
+import { ErrorLine, InputField, ProgressLine, btn, density, domId, useHold } from './actionParts'
+import type { Shared } from './actionParts'
 import { CHEVRON } from './Disclosure'
 import { marked } from './Marked'
 import { Opener } from './Opener'
 import { SHA_PREFIX_LEN, namesHead } from './sha'
+import { useActionForm } from './useActionForm'
 
 const pin = (pins: ActionV2['pins'], name: string): string => String(pins[name] ?? '')
 
@@ -57,43 +57,42 @@ function TypedConfirm({ action, compact, busy, onConfirm }: TypedProps) {
 
 /** Keyed by its terms (`ActionControl`): a changed target, review or consequence starts over, closed and empty. */
 export function ReasonedHold(p: Shared) {
-  const { action, compact, name, focus } = p
-  const [open, setOpen] = useState(false)
-  const [values, setValues] = useState<Readonly<Record<string, string>>>({})
-  const [fieldFocus, setFieldFocus] = useState(0)
-  const r = useActionRun(p)
-  const toField = () => setFieldFocus(n => n + 1)
+  const { action, compact, name } = p
+  const f = useActionForm(p)
   const complete = (): boolean => {
-    const ok = r.check(values)
-    if (!ok) toField()
+    const ok = f.check(f.values)
+    if (!ok) f.toField()
     return ok
   }
   const send = async (): Promise<boolean> => {
     if (!complete()) return false
-    await r.run(values)
+    await f.run(f.values)
     return true
   }
-  const hold = useHold(() => { void send() }, r.busy, complete)
-  const ref = useFocusWhen<Focusable>(focus, fieldFocus)
-  if (!open) return <Opener p={p} {...r} inputRef={ref} onOpen={() => { setOpen(true); toField() }} />
+  const hold = useHold(() => { void send() }, f.busy, complete)
+  if (!f.open) return <Opener p={p} {...f} onOpen={f.show} />
   const hint = domId(action, 'hint')
   const edit = (input: string) => (v: string) => {
     hold.cancel()
-    setValues(prev => ({ ...prev, [input]: v }))
+    f.edit(input, v)
+  }
+  const sendTyped = () => {
+    hold.forget()  // what became of an earlier hold says nothing of this request
+    return send()
   }
   return <div ref={p.rootRef} className="fc2-act fc2-confirm" data-kind={action.kind} data-confirmation="hold_or_sha" data-density={density(compact)} role="group" aria-label={name ?? action.label} onKeyDown={hold.escape}>
     <Target key="t" pins={action.pins} />
     <p key="c" className="fc2-act-consequence">{marked(action.consequence_label)}</p>
-    {action.inputs.map((input, i) => <InputField key={input.name} id={domId(action, `in-${input.name}`)} input={input} value={values[input.name] ?? ''} error={r.fields[input.name]} inputRef={i === 0 ? ref : undefined} onChange={edit(input.name)} />)}
+    {action.inputs.map((input, i) => <InputField key={input.name} id={domId(action, `in-${input.name}`)} input={input} value={f.values[input.name] ?? ''} error={f.fields[input.name]} inputRef={i === 0 ? f.inputRef : undefined} onChange={edit(input.name)} />)}
     <div key="row" className="fc2-act-row">
-      <button key="h" type="button" className={btn(compact, ' fc2-btn--pri fc2-hold')} data-action="hold" data-holding={hold.holding ? 'true' : 'false'} aria-disabled={r.busy ? 'true' : undefined} aria-busy={r.own ? 'true' : 'false'} aria-describedby={hint} {...hold.handlers}>
+      <button key="h" type="button" className={btn(compact, ' fc2-btn--pri fc2-hold')} data-action="hold" data-holding={hold.holding ? 'true' : 'false'} aria-disabled={f.busy ? 'true' : undefined} aria-busy={f.own ? 'true' : 'false'} aria-describedby={hint} {...hold.handlers}>
         {marked(`Hold 1s \u00b7 ${action.label}`)}
       </button>
-      <button key="no" type="button" className={btn(compact)} data-action="cancel" onClick={() => { hold.cancel(); setOpen(false) }}>{'Cancel'}</button>
+      <button key="no" type="button" className={btn(compact)} data-action="cancel" onClick={() => { hold.cancel(); f.close() }}>{'Cancel'}</button>
     </div>
     <p key="g" id={hint} className="fc2-help" role="status" data-part="hold-hint">{HINT[hold.holding ? 'holding' : hold.canceled ? 'canceled' : 'idle']}</p>
-    <TypedConfirm key="s" action={action} compact={compact} busy={r.busy} onConfirm={send} />
-    <ProgressLine key="p" text={r.progress} />
-    <ErrorLine key="e" error={r.error} />
+    <TypedConfirm key="s" action={action} compact={compact} busy={f.busy} onConfirm={sendTyped} />
+    <ProgressLine key="p" text={f.progress} />
+    <ErrorLine key="e" error={f.error} />
   </div>
 }

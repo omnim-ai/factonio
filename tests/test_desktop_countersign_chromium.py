@@ -1,5 +1,6 @@
 """The owner countersign in real Chromium, on the capture harness's `?scene=sign`: a real mouse and keyboard hold, the
-typed SHA, Back and Forward during a hold, the receipt while slow reads answer, a refusal, and the review's layout at every sidebar width."""
+typed SHA, Back and Forward during a hold, the receipt while slow reads answer, a refusal, where focus stays when a form's
+write fails, and the review's layout at every sidebar width."""
 
 from __future__ import annotations
 
@@ -7,7 +8,9 @@ import json
 import time
 import unittest
 from typing import Any
+from unittest import mock
 
+import tests.test_desktop_rail_chromium as rail
 from tests.test_desktop_rail_chromium import _probe
 
 SIGN = '[data-kind="countersign"] '
@@ -133,6 +136,61 @@ def _run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
     for kind in SCOPES:
         out["navigated", kind] = _navigate_while_holding(page, base, kind)
     return out
+
+
+MOCK = "/__harness/mock-data.js"
+#: The scene's first question as a plain confirm form whose write fails.
+FAILING_FORM = (("sgSign({ kind: 'countersign', label: 'Countersign',\n", "sgSign({ kind: 'revoke_countersign', confirmation: 'confirm', label: 'Revoke',\n"),
+                ("status: 409, body: { detail: { ok: false, error: SG_REFUSAL } }", "status: 500, body: { detail: 'The write failed.' }"))
+FORM, OTHER = '[data-kind="revoke_countersign"] ', '[data-kind="countersign_specialists"] '
+FOCUS = """(() => { const act = k => document.querySelector(`.fc2-needs [data-kind="${k}"]`), e = document.activeElement, form = act('revoke_countersign');
+  return [e.closest('[data-kind]')?.dataset.kind ?? null, e.tagName, form.querySelector('textarea')?.value ?? null, act('countersign_specialists').querySelector('textarea')?.value ?? null,
+    form.innerText.includes('The write failed.')]; })()"""
+
+
+def _fail_a_form(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+    """Where focus and the text typed next are once the form's write failed, by where the owner was meanwhile."""
+    out: dict[Any, Any] = {}
+    hand = _Hand(page)
+    for where in ("moved", "canceled", "stayed"):
+        page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320&refuse=1")
+        hand.click(OTHER + "[data-action=open-confirm]")
+        hand.click(FORM + "[data-action=open-confirm]")
+        if where == "stayed":
+            hand.click(FORM + "[data-action=confirm]")  # refused for its blank reason, before anything is sent
+            out["blank"] = page.evaluate(FOCUS)
+        hand.write("first")
+        hand.click(FORM + "[data-action=confirm]")
+        if where == "canceled":
+            hand.click(FORM + "[data-action=cancel]")
+        if where != "stayed":
+            hand.click(OTHER + "textarea")
+            hand.write("half ")
+        end = time.monotonic() + 8
+        while not page.evaluate(FOCUS)[-1] and time.monotonic() < end:
+            time.sleep(0.05)
+        time.sleep(0.1)
+        held = page.evaluate(FOCUS)[:2]
+        hand.write("typed")
+        out[where] = [*held, *page.evaluate(FOCUS)[2:]]
+    return out
+
+
+class TestFailedFormFocusInChromium(unittest.TestCase):
+    def test_a_failed_write_leaves_focus_where_the_owner_went_and_a_missing_reason_takes_it_at_once(self) -> None:
+        mod = rail._focus_module()
+        kind, js = mod.media.VIRTUAL_ROUTES[MOCK]
+        for old, new in FAILING_FORM:
+            self.assertEqual(js.count(old), 1, old)
+            js = js.replace(old, new)
+        with mock.patch.dict(mod.media.VIRTUAL_ROUTES, {MOCK: (kind, js)}), mock.patch.object(rail, "_focus_module", return_value=mod):
+            got = _probe("real", _fail_a_form)
+        self.assertEqual(got, {
+            "moved": ["countersign_specialists", "TEXTAREA", "first", "half typed", True],
+            "canceled": ["countersign_specialists", "TEXTAREA", None, "half typed", True],
+            "blank": ["revoke_countersign", "TEXTAREA", "", "", False],
+            "stayed": ["revoke_countersign", "TEXTAREA", "firsttyped", "", True],
+        })
 
 
 class TestCountersignInChromium(unittest.TestCase):

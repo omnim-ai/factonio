@@ -589,6 +589,42 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
     }
   })
 
+  test('a recorded choice leaves the Work badge and heading while the reads still serve it; a refused or unknown one does not', async () => {
+    const answers = [[() => ({ ok: true, decision_id: 'd1', notified: true, message: 'Decision recorded.' }), null, 0], [http(409), '1', 1], [http(422), '1', 1], [http(500), '1', 1], [NETWORK, '1', 1]] as const
+    for (const [post, badge, count] of answers) {
+      serve(OWNER, [{ ...ITEM_ROW, intervention: { ...ITEM_ROW.intervention, responses: [] } }])
+      const m = mount(post, [() => Promise.reject(new TypeError('offline'))])
+      const counts = () => atLocation('#/factonio?tab=work', () => {
+        const tree = again(m)
+        const n = find(tree, byAttr('data-badge', 'need-you'))
+        return [n === null ? null : normText(n.node), normText(get(tree, byAttr('id', 'fc2-wk-need')))]
+      })
+      expect(counts()).toEqual(['1', 'Needs you \u00b7 1'])
+      atLocation(INSPECT, () => again(m))
+      decideOn(m, 'complete_fix')
+      await settle()
+      if (count === 0) expect(normText(held(again(m)))).toBe('Decision recorded.')
+      expect([counts(), posts(m).length]).toEqual([[badge, `Needs you \u00b7 ${count}`], 1])
+    }
+  })
+
+  test('a refused choice takes focus back only when the owner has not moved it', async () => {
+    const doc = globalThis.document as unknown as Rec
+    try {
+      for (const [active, moves] of [[undefined, ['Confirm']], [{}, []]] as const) {
+        serve(OWNER)
+        const m = mount(http(422), [])
+        atLocation(INSPECT, () => again(m))
+        decideOn(m, 'complete_fix')
+        again(m)
+        doc['activeElement'] = active
+        const seen = m.focusLog.length
+        await settle()
+        expect([err(again(m)), m.focusLog.slice(seen)]).toEqual(['Bad gateway.', [...moves]])
+      }
+    } finally { Reflect.deleteProperty(doc, 'activeElement') }
+  })
+
   test('a re-run 409 closes only that run: the same Card\u2019s fresh choices for its newer run are offered and post their own pin', async () => {
     serve(OWNER)
     const m = page((_path: string, o?: { method?: string; body?: unknown }) => {

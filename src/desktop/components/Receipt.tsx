@@ -2,7 +2,7 @@
 import { useActionExecutor } from '../api/actions'
 import { useEffect, useQueryClient } from '../api/runtime'
 import type { Doubt, Settled } from '../api/settlement'
-import { btn, density, domId } from './actionParts'
+import { btn, density, domId, focusIsFree } from './actionParts'
 import type { Shared } from './actionParts'
 import { marked } from './Marked'
 
@@ -19,11 +19,6 @@ export const receiptLine = ({ receipt, phase, doubt }: Settled): string => {
 }
 
 type Props = Shared & { settled: Settled }
-
-const focusIsFree = (): boolean => {
-  const doc = globalThis.document as Partial<Document> | undefined
-  return doc?.activeElement == null || doc.activeElement === doc.body
-}
 
 /** The receipt takes the focus its own control held when it was answered, unless the owner moved it meanwhile. */
 export function Receipt({ ctx, action, compact, rootRef, handoffRef, settled }: Props) {
