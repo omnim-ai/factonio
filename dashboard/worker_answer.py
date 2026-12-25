@@ -21,7 +21,8 @@ _validators = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.validato
 _schemas = bootstrap.schemas
 
 Error = Callable[[int, str, str], Exception]
-STATUS = {"not_found": 404, "conflict": 409, "stale_snapshot": 409, "resume_pending": 409, "store_unavailable": 503}
+STATUS = {"not_found": 404, "conflict": 409, "stale_snapshot": 409, "resume_pending": 409, "answer_saved": 409,
+          "store_unavailable": 503}
 
 
 def serve(inbox: dict[str, Any]) -> dict[str, Any]:

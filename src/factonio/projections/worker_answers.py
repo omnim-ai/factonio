@@ -44,6 +44,9 @@ SAVE_UNCONFIRMED = "Factonio cannot confirm whether your answer was saved. Refre
 UNREADABLE = "Factonio cannot read the saved answer, so it changed nothing. Refresh and try again."
 RESUME_UNAVAILABLE = "Your answer is saved, but this Card was not resumed: a store is unavailable. Try again."
 NOT_RESUMED = "Your answer is saved, but this attempt did not resume the Card."
+SAVED_ENDED = "Your answer is saved. This Card no longer waits on that question, so this attempt did not resume it."
+SAVED_REPLACED = ("Your answer is saved for the earlier question. The worker has since asked something new, which was not "
+                  "touched.")
 RESUME_UNCONFIRMED = ("Your answer is saved, but Factonio cannot confirm whether the Card resumed. Refresh before you do "
                       "anything else.")
 _KEY_RE = re.compile(rf"k[0-9a-f]{{{iv.REQUEST_KEY_HEX}}}")
@@ -252,11 +255,14 @@ def _already_answered(current_key: Optional[str], held: Answer) -> AnswerRefused
     return AnswerRefused("conflict", f"Already answered: {held.option_label}.{newer}")
 
 
-def unreleased(current_key: Optional[str], held: Answer) -> AnswerRefused:
+def unreleased(op: str, current_key: Optional[str], held: Answer) -> AnswerRefused:
     """What a refused release of ``held`` leaves: its Card not resumed only while its question is still the open one
-    (``current_key``, read after the refusal)."""
+    (``current_key``, read after the refusal). An ``answer`` gets here only once it saved ``held`` itself, so it is never
+    told what a click that saved nothing is."""
     if current_key == held.request_key:
         return AnswerRefused("resume_pending", NOT_RESUMED)
+    if op == ANSWER_OP:
+        return AnswerRefused("answer_saved", SAVED_ENDED if current_key is None else SAVED_REPLACED)
     return _already_answered(current_key, held)
 
 

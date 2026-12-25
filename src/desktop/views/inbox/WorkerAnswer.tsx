@@ -4,23 +4,48 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { actionId, useActionExecutor } from '../../api/actions'
-import { useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
+import { useEffect, useMemo, useQueryClient, useRef, useState } from '../../api/runtime'
 import { answerActions, answerEndsFor, checkAnswer, sendingOf, submitAnswer, useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import type { AnswerEnd } from '../../api/workerAnswer'
+import { focusIsFree, holdsFocus } from '../../components/actionParts'
 import { marked } from '../../components/Marked'
 import type { ActionV2, InboxItemV2, InterventionOptionV2, InterventionV2 } from '../../types/api.generated'
 
 const PLANE = <svg className="fc2-wa-icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M1.5 2 14 8 1.5 14 3 8Z M3 8h6" /></svg>
 const domId = (item: InboxItemV2, part: string) => `fc2-wa-${item.id.replace(/[^A-Za-z0-9_-]+/g, '-')}-${part}`
 
-/** An outcome: its title, what it means and its way on. It takes focus once, when `end`'s own submission put it on
- * screen (never on a background read). */
-function Outcome({ ctx, end, title, message, children }: { ctx: PluginContext; end: AnswerEnd | null; title: string; message: string; children?: ReactNode }) {
+/** The sidebar drops an answered question with its card: once no result of it is drawn, focus it held goes to the heading
+ * of the list. */
+function focusHeading(resultId: string): void {
+  const doc = globalThis.document
+  if (typeof doc?.getElementById !== 'function' || !focusIsFree() || doc.getElementById(resultId) !== null) return
+  doc.getElementById('fc2-needs-h')?.focus()
+}
+
+/** A ref for what may hold focus on `item`'s card. When it goes while it does, focus is handed on: to the end of
+ * submission `n`, where it is next drawn, else to the list's heading. */
+function useHandOn(item: InboxItemV2, ends: ReturnType<typeof useAnswerEnds>, n: number | null) {
+  const box = useRef<HTMLElement | null>(null)
+  const resultId = domId(item, 'end')
+  // React clears a ref while the element is still in the page, so what it holds is still focused.
+  const ref = useMemo(() => (el: HTMLElement | null) => {
+    if (el === null && holdsFocus(box.current)) {
+      if (n !== null) ends.askFocus(n)
+      setTimeout(() => { focusHeading(resultId) }, 0)
+    }
+    box.current = el
+  }, [ends, n, resultId])
+  return { box, ref }
+}
+
+/** An outcome: its title, what it means and its way on. It takes focus when `end`'s own submission put it on screen, or
+ * when the refreshed list draws it in another place than the one that held it; never on a background read alone. */
+function Outcome({ ctx, item, end, title, message, children }: { ctx: PluginContext; item: InboxItemV2; end: AnswerEnd | null; title: string; message: string; children?: ReactNode }) {
   const ends = useAnswerEnds(ctx)
-  const ref = useRef<HTMLDivElement | null>(null)
-  useEffect(() => { if (end !== null && ends.takeFocus(end)) ref.current?.focus?.() }, [ends, end])
+  const { box, ref } = useHandOn(item, ends, end?.n ?? null)
+  useEffect(() => { if (end !== null && ends.takeFocus(end)) box.current?.focus?.() }, [ends, end, box])
   return <div ref={ref} className="fc2-wa-end" tabIndex={-1} data-part="answer-end" data-end={end?.end ?? 'saved'}>
-    <div key="s" role="status"><strong key="t">{marked(title)}</strong><p key="m">{marked(message)}</p></div>
+    <div key="s" id={domId(item, 'end')} role="status"><strong key="t">{marked(title)}</strong><p key="m">{marked(message)}</p></div>
     {children}
   </div>
 }
@@ -45,7 +70,7 @@ const messageOf = (end: AnswerEnd): string => {
 
 /** `check`: nothing on screen can be sent, so a fresh read is offered. `earlier`: it stands above another question. */
 const Ended = ({ ctx, end, check = false, earlier = false }: { ctx: PluginContext; end: AnswerEnd; check?: boolean; earlier?: boolean }) =>
-  <Outcome ctx={ctx} end={end} title={earlier ? `Earlier question: ${end.title}` : end.title} message={messageOf(end)}>{check ? <Check ctx={ctx} end={end} /> : null}</Outcome>
+  <Outcome ctx={ctx} item={end.item} end={end} title={earlier ? `Earlier question: ${end.title}` : end.title} message={messageOf(end)}>{check ? <Check ctx={ctx} end={end} /> : null}</Outcome>
 
 /** Once its item left the Inbox: what was asked, for which work, and how the submission ended. */
 export function AnswerReceipt({ ctx, end }: { ctx: PluginContext; end: AnswerEnd }) {
@@ -65,10 +90,11 @@ interface ActProps { ctx: PluginContext; item: InboxItemV2; action: ActionV2; la
 function Submit({ ctx, item, action, label, sending, describedBy, children }: ActProps & { describedBy: string; children: ReactNode }) {
   const client = useQueryClient()
   const shownIn = useAnswerEnds(ctx)
+  const { ref } = useHandOn(item, shownIn, null)
   const locked = sending !== undefined || !action.enabled
   // Shown for one connection or profile, it sends nothing to another.
   const submit = () => { if (!locked && answerEndsFor(ctx) === shownIn) void submitAnswer(ctx, client, item, action, label) }
-  return <button type="button" className={`fc2-btn fc2-wa-send${action.kind === 'resume_worker' ? ' fc2-btn--pri' : ''}`} data-action={action.kind}
+  return <button ref={ref} type="button" className={`fc2-btn fc2-wa-send${action.kind === 'resume_worker' ? ' fc2-btn--pri' : ''}`} data-action={action.kind}
     aria-label={`${action.label}: ${label}`} aria-describedby={describedBy} disabled={!action.enabled} aria-disabled={locked ? 'true' : undefined}
     aria-busy={sending !== undefined && actionId(sending) === actionId(action) ? 'true' : undefined}
     onClick={submit}>{children}</button>
@@ -105,7 +131,7 @@ function Options({ ctx, item, iv, actions, sending }: { ctx: PluginContext; item
  * offered. */
 function Saved({ ctx, item, label, action, sending, end }: ActProps & { end: AnswerEnd | null }) {
   const why = domId(item, 'why')
-  return <Outcome ctx={ctx} end={end} title={`Answer saved: ${label}`} message={end?.message ?? 'The comment was added, but this Card is still blocked.'}>
+  return <Outcome ctx={ctx} item={item} end={end} title={`Answer saved: ${label}`} message={end?.message ?? 'The comment was added, but this Card is still blocked.'}>
     <Submit key="r" ctx={ctx} item={item} label={label} action={action} sending={sending} describedBy={why}>{marked(action.label)}</Submit>
     <p key="w" id={why} className={action.enabled ? 'fc2-help' : 'fc2-act-reason'}>{marked(action.enabled ? action.consequence_label : action.disabled_reason ?? 'Not available right now.')}</p>
     <Sending key="b" text={sending === undefined ? null : 'Resuming this Card\u2026'} />

@@ -1370,7 +1370,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
                "rejection_dismissal_owner", "v2_resources", "v2_owner_gates", "worker_answers"),
     **_domain("desktop-ui", "dashboard_dependencies_chromium", "desktop_capture_scene_routing", "desktop_plugin", "desktop_rail_chromium",
               "desktop_resources_chromium", "desktop_insights_chromium", "desktop_retry_limit_chromium", "desktop_accent_chromium",
-              "desktop_countersign_chromium"),
+              "desktop_countersign_chromium", "desktop_worker_answer_chromium"),
     **_domain("eval", "eval_skills", "eval_portability", "eval_outcomes"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "store_health_wal", "store_health_files",

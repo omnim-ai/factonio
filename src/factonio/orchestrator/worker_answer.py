@@ -95,7 +95,7 @@ def _held(pins: Mapping[str, str]) -> core.Answer:
     return answer
 
 
-def _require_released(outcome: ResumeOutcome, card_id: str, answer: core.Answer) -> None:
+def _require_released(outcome: ResumeOutcome, card_id: str, op: str, answer: core.Answer) -> None:
     """Return only for a release. A refused one leaves the saved answer waiting only if its question still waits: that is
     read again, under the caller's submission lock, because another submission or client may have ended the wait."""
     if outcome.state == "released":
@@ -105,7 +105,7 @@ def _require_released(outcome: ResumeOutcome, card_id: str, answer: core.Answer)
             current = load_question_key(card_id)
         except Exception:
             raise core.unconfirmed(core.RESUME_UNCONFIRMED) from None
-        raise core.unreleased(current, answer)
+        raise core.unreleased(op, current, answer)
     raise core.unconfirmed(core.RESUME_UNCONFIRMED)
 
 
@@ -118,6 +118,6 @@ def submit(card_id: str, workstream: str, pins: Mapping[str, str]) -> None:
             if reason is not None:
                 raise core.AnswerRefused("conflict", reason)
             answer = _save(card_id, pins) if pins["op"] == core.ANSWER_OP else _held(pins)
-            _require_released(guarded_resume.resume_saved_wait(answer.wait), card_id, answer)
+            _require_released(guarded_resume.resume_saved_wait(answer.wait), card_id, pins["op"], answer)
     except guarded_resume.Refused as exc:  # before any write: the release reports its own refusals as an outcome
         raise core.not_started(pins["op"], str(exc)) from None

@@ -146,7 +146,7 @@ with open(__file__.removesuffix("schemas.py") + "schemas_actions.py", encoding="
 
 class V2ErrorDetail(_Wire):
     code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable", "busy", "not_recheckable",
-                  "stale_snapshot", "resume_pending"]
+                  "stale_snapshot", "resume_pending", "answer_saved"]
     message: str
 
 

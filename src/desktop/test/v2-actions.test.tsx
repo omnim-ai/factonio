@@ -986,4 +986,72 @@ describe('worker answers', () => {
       expect(await retry(code, [SAVED])).toEqual([stuck, stuck])
     }
   })
+
+  // The replies of `projections/worker_answers.py` once this answer was saved and its release found the wait over.
+  const ENDED = 'Your answer is saved. This Card no longer waits on that question, so this attempt did not resume it.'
+  const REPLACED = 'Your answer is saved for the earlier question. The worker has since asked something new, which was not touched.'
+
+  test('an answer saved before its Card stopped waiting, or its question changed, names the saved choice and is never called unsent', async () => {
+    const overtaken = async (message: string, inbox: () => unknown) => {
+      const m = await refused(409, 'answer_saved', message, inbox)
+      return { m, cached: end(detail(again(m)))[0]?.[1] }
+    }
+    const ended = await overtaken(ENDED, () => inboxOf([]))
+    listed([])
+    expect([ended.cached, end(detail(again(ended.m))), sends(detail(again(ended.m))).length]).toEqual([`Answer saved: one ${ENDED} Refresh`, [['refused', `Answer saved: one ${ENDED}`]], 0])
+    listed([NEWER])  // a question asked after that is a new one: nothing of the old answer stands above it
+    expect([end(card(again(ended.m))), sends(card(again(ended.m))).length]).toEqual([[], 2])
+
+    const { m, cached } = await overtaken(REPLACED, () => inboxOf([NEWER]))
+    const above = `Earlier question: Answer saved: one ${REPLACED}`
+    listed([NEWER])
+    expect([cached, ...said(m)]).toEqual([above, above, 2, false, false])
+    expect(normText(get(card(again(m)), hasCls('fc2-iv-headline')))).toBe('Newer?')
+    listed([asked({ headline: 'Third?', request_key: 'k-3' })])
+    expect(said(m)).toEqual([undefined, 2, false, false])
+
+    const unread = await overtaken(ENDED, offline)  // not read yet: still saved, and nothing can be sent
+    expect(said(unread.m)).toEqual([`Answer saved: one ${ENDED} Could not refresh: kanban.db is unreadable. Refresh`, 0, false, true])
+  })
+
+  test('the result keeps focus each time the lists draw it in another place, and never takes it from where the owner moved it', async () => {
+    const doc = globalThis.document as unknown as Rec
+    const body = {}
+    const at = (name: string | undefined, part: string | null) => ({ name, closest: (s: string) => (part !== null && s.includes(part) ? {} : null) })
+    const sent = async (item: unknown, name: string, before: unknown) => {
+      listed([item])
+      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? { ok: true } : inboxOf([])) })
+      const press = find(card(open(m)), byAttr('aria-label', name))
+      m.focusLog.length = 0
+      doc['activeElement'] = before
+      fire(press)
+      await settle()
+      again(m)
+      return m
+    }
+    try {
+      doc['body'] = body
+      for (const [item, name] of [[ASKED, 'Send: one'], [SAVED, 'Retry resume: one']] as const) {
+        const m = await sent(item, name, body)
+        for (const items of [[], [item], []]) {  // it left the Inbox, an old copy came back, it left again
+          const held = m.focusLog.at(-1)
+          expect(held).toStartWith('Answered: one')
+          doc['activeElement'] = at(held, 'answer-end')
+          m.focusLog.length = 0
+          listed(items)
+          again(m)
+        }
+        expect(m.focusLog).toEqual([expect.stringMatching(/^Answered: one/)])
+        doc['activeElement'] = at('another gate', null)
+        listed([item])
+        again(m)
+        expect(m.focusLog).toHaveLength(1)
+      }
+      const moved = await sent(ASKED, 'Send: one', at('another gate', null))
+      doc['activeElement'] = body
+      listed([])
+      again(moved)
+      expect(moved.focusLog).toEqual([])
+    } finally { for (const k of ['body', 'activeElement']) Reflect.deleteProperty(doc, k) }
+  })
 })

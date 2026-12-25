@@ -3452,20 +3452,13 @@ class AnswerEnds extends Emitter {
   latest() {
     return [...this.ends.values()].findLast((e) => !e.left)?.item.id ?? null;
   }
-  set(id, end, focus) {
+  set(id, end) {
     this.ends.delete(id);
-    if (end !== null)
-      this.ends.set(id, end);
-    this.focus = focus && end !== null ? end.n : null;
+    this.ends.set(id, end);
     this.emit();
   }
   readsOf(id) {
-    let reads = this.reads.get(id);
-    if (reads === undefined) {
-      reads = new ItemReads;
-      this.reads.set(id, reads);
-    }
-    return reads;
+    return getOrCreate(this.reads, id, () => new ItemReads);
   }
   read(at, items, whole) {
     const found = new Map(items.map((i) => [i.id, i]));
@@ -3500,11 +3493,14 @@ class AnswerEnds extends Emitter {
         this.ends.set(id, { ...end, over: true, left: true });
     this.emit();
   }
+  askFocus(n) {
+    this.focus = Math.max(this.focus ?? 0, n);
+  }
   takeFocus(end) {
     if (this.focus !== end.n)
       return false;
     this.focus = null;
-    return true;
+    return focusIsOurs();
   }
 }
 var registry2 = new WeakMap;
@@ -3564,6 +3560,8 @@ function endOf(out, op, label) {
   if (status === null || status >= 500) {
     return { end: "unconfirmed", replaced: false, stuck: false, title: op === "answer" ? "Answer not confirmed" : "Resume not confirmed", message: status === null ? LOST : message };
   }
+  if (code === "answer_saved")
+    return { end: "refused", replaced: false, stuck: false, title: `Answer saved: ${label}`, message };
   if (code === "resume_pending")
     return { end: "refused", replaced: false, stuck: true, title: "Answer saved, Card not resumed", message };
   return { end: "refused", replaced: code === "stale_snapshot", stuck: op === "resume", title: op === "answer" ? "Your answer was not sent" : "This Card was not resumed", message };
@@ -3600,21 +3598,19 @@ async function checkInbox(ctx, ends, id) {
     return (held) => held.settled ? held : { ...held, unread };
   }
 }
-function change(ends, { item: { id }, n }, to, focus) {
+function change(ends, { item: { id }, n }, to) {
   const held = ends.get(id);
   if (held?.n === n)
-    ends.set(id, to(held), focus);
+    ends.set(id, to(held));
 }
-async function reconcile(ctx, ends, client, end, focus) {
+async function reconcile(ctx, ends, client, end) {
   const lists = client.invalidateQueries({ queryKey: V2_KEY }).catch(() => {
     return;
   });
   if (end.end !== "sent") {
-    const to = await checkInbox(ctx, ends, end.item.id);
-    change(ends, end, to, focus());
+    change(ends, end, await checkInbox(ctx, ends, end.item.id));
   }
   await lists;
-  change(ends, end, (held) => held, focusIsOurs());
 }
 var submissions = 0;
 var choiceOf = (out, op, label) => !out.ok && out.error.code === "resume_pending" ? `${op === "answer" ? "You chose" : "Saved answer"}: ${label}.` : null;
@@ -3628,7 +3624,7 @@ async function submitAnswer(ctx, client, item, action, label) {
     reads.take(0, item);
   const last = ends.get(item.id);
   if (last !== null)
-    ends.set(item.id, { ...last, over: true }, false);
+    ends.set(item.id, { ...last, over: true });
   const out = await actionExecutorFor(ctx).run(action, {}, null);
   if ("skipped" in out)
     return;
@@ -3648,9 +3644,10 @@ async function submitAnswer(ctx, client, item, action, label) {
     over: false,
     left: false
   };
-  ends.set(item.id, end, true);
+  ends.askFocus(end.n);
+  ends.set(item.id, end);
   if (end.end !== "unconfirmed")
-    await reconcile(ctx, ends, client, end, focusIsOurs);
+    await reconcile(ctx, ends, client, end);
 }
 function checkedEnd(end, now) {
   if (now === null)
@@ -3662,7 +3659,9 @@ function checkedEnd(end, now) {
   return { end: "refused", replaced: false, stuck: false, title: "Your answer was not sent", message: "It was not saved. You can choose again." };
 }
 async function checkAnswer(ctx, client, end) {
-  await reconcile(ctx, answerEndsFor(ctx), client, end, () => true);
+  const ends = answerEndsFor(ctx);
+  ends.askFocus(end.n);
+  await reconcile(ctx, ends, client, end);
 }
 
 // src/desktop/components/ScreenState.tsx
@@ -5641,13 +5640,34 @@ var PLANE = /* @__PURE__ */ jsx16("svg", {
   })
 });
 var domId2 = (item, part) => `fc2-wa-${item.id.replace(/[^A-Za-z0-9_-]+/g, "-")}-${part}`;
-function Outcome({ ctx, end, title, message, children }) {
+function focusHeading(resultId) {
+  const doc = globalThis.document;
+  if (typeof doc?.getElementById !== "function" || !focusIsFree() || doc.getElementById(resultId) !== null)
+    return;
+  doc.getElementById("fc2-needs-h")?.focus();
+}
+function useHandOn(item, ends, n) {
+  const box = useRef(null);
+  const resultId = domId2(item, "end");
+  const ref = useMemo(() => (el) => {
+    if (el === null && holdsFocus(box.current)) {
+      if (n !== null)
+        ends.askFocus(n);
+      setTimeout(() => {
+        focusHeading(resultId);
+      }, 0);
+    }
+    box.current = el;
+  }, [ends, n, resultId]);
+  return { box, ref };
+}
+function Outcome({ ctx, item, end, title, message, children }) {
   const ends = useAnswerEnds(ctx);
-  const ref = useRef(null);
+  const { box, ref } = useHandOn(item, ends, end?.n ?? null);
   useEffect(() => {
     if (end !== null && ends.takeFocus(end))
-      ref.current?.focus?.();
-  }, [ends, end]);
+      box.current?.focus?.();
+  }, [ends, end, box]);
   return /* @__PURE__ */ jsxs11("div", {
     ref,
     className: "fc2-wa-end",
@@ -5656,6 +5676,7 @@ function Outcome({ ctx, end, title, message, children }) {
     "data-end": end?.end ?? "saved",
     children: [
       /* @__PURE__ */ jsxs11("div", {
+        id: domId2(item, "end"),
         role: "status",
         children: [
           /* @__PURE__ */ jsx16("strong", {
@@ -5697,6 +5718,7 @@ var messageOf3 = (end) => {
 };
 var Ended = ({ ctx, end, check = false, earlier = false }) => /* @__PURE__ */ jsx16(Outcome, {
   ctx,
+  item: end.item,
   end,
   title: earlier ? `Earlier question: ${end.title}` : end.title,
   message: messageOf3(end),
@@ -5740,12 +5762,14 @@ function AnswerReceipt({ ctx, end }) {
 function Submit({ ctx, item, action, label, sending, describedBy, children }) {
   const client = useQueryClient();
   const shownIn = useAnswerEnds(ctx);
+  const { ref } = useHandOn(item, shownIn, null);
   const locked = sending !== undefined || !action.enabled;
   const submit = () => {
     if (!locked && answerEndsFor(ctx) === shownIn)
       submitAnswer(ctx, client, item, action, label);
   };
   return /* @__PURE__ */ jsx16("button", {
+    ref,
     type: "button",
     className: `fc2-btn fc2-wa-send${action.kind === "resume_worker" ? " fc2-btn--pri" : ""}`,
     "data-action": action.kind,
@@ -5843,6 +5867,7 @@ function Saved({ ctx, item, label, action, sending, end }) {
   const why = domId2(item, "why");
   return /* @__PURE__ */ jsxs11(Outcome, {
     ctx,
+    item,
     end,
     title: `Answer saved: ${label}`,
     message: end?.message ?? "The comment was added, but this Card is still blocked.",

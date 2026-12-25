@@ -92,6 +92,18 @@ class TestCore(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertIsNone(core.answer_of({**row, "evidence": {**row["evidence"], **change}}))
 
+    def test_a_refused_release_names_a_saved_answer_only_to_the_submission_that_saved_it(self):
+        held = core.Answer("d_a", self.asked.key, "one", "1x only", "digest", WAIT)
+
+        def says(op: str, current: str | None) -> tuple[str, str]:
+            refused = core.unreleased(op, current, held)
+            return refused.code, refused.message
+
+        self.assertEqual({says(op, held.request_key) for op in ("answer", "resume")}, {("resume_pending", core.NOT_RESUMED)})
+        self.assertEqual([says("answer", None), says("answer", "k-newer")],
+                         [("answer_saved", core.SAVED_ENDED), ("answer_saved", core.SAVED_REPLACED)])
+        self.assertEqual([says("resume", None)[0], says("resume", "k-newer")[0]], ["conflict", "conflict"])
+
     def test_an_unknown_pause_a_worker_and_an_unsupported_host_each_withhold(self):
         def why(**kw: Any) -> Any:
             return core.unavailable_reason(**{"worker": False, "host": True, "paused": False, **kw})
@@ -418,6 +430,39 @@ class TestOwner(_Boards):
             got = list(pool.map(self._post, [retry] * 4))
         self.assertEqual(sorted(got, key=lambda g: g[0]), [(200, {"ok": True})] + [(409, ("conflict", "Already answered: 1x only."))] * 3)
         self._answered(card)
+
+    def _overtaken(self, card: str, then: Any) -> tuple[int, Any]:
+        """The reply to answering ``card`` with ``one`` while ``then`` happens after the save and before its release."""
+        real = shell.guarded_resume.resume_saved_wait
+
+        def release(wait: Any) -> Any:
+            self.assertEqual(len(self._effects(card)[1]), 1)  # the answer is on the Card by now
+            self.assertTrue(then())
+            return real(wait)
+
+        with mock.patch.object(shell.guarded_resume, "resume_saved_wait", release):
+            return self._post(self._actions(card)["one"])
+
+    def test_an_answer_saved_before_another_client_resumed_the_card_is_reported_as_saved(self):
+        card = self._question()
+        late = self._actions(card)["two"]
+        self.assertEqual(self._overtaken(card, lambda: self._kb("unblock_task", card)), (409, ("answer_saved", core.SAVED_ENDED)))
+        self._answered(card)  # one comment, one unblock, one row
+        self.assertIsNone(self._item(card))
+        self.assertEqual(self._post(late), (409, ("conflict", "Already answered: 1x only.")))  # the control: it saved nothing
+        self._answered(card)
+
+    def test_an_answer_saved_before_the_worker_corrected_its_question_is_reported_as_saved_for_the_earlier_one(self):
+        card = self._question()
+        late, run = self._actions(card)["two"], int(self._read("task_runs", card)[-1]["id"])
+        got = self._overtaken(card, lambda: self._ask(card, run, headline="Another question?")["ok"])
+        self.assertEqual(got, (409, ("answer_saved", core.SAVED_REPLACED)))
+        self._answered(card, status="blocked")  # one comment, no unblock
+        item = self._item(card)
+        self.assertEqual((item["intervention"]["headline"], item["intervention"]["answer"], sorted(self._actions(card))),
+                         ("Another question?", None, ["one", "two"]))
+        self.assertEqual(self._post(late)[1][0], "conflict")
+        self._answered(card, status="blocked")
 
     def test_an_answer_to_an_unresumed_question_names_the_saved_one(self):
         card = self._question()

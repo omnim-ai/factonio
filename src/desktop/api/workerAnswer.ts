@@ -9,6 +9,7 @@ import type { ActionV2, InboxItemV2, InboxResponse } from '../types/api.generate
 import { ANSWER_ACTIONS, actionExecutorFor } from './actions'
 import type { ActionOutcome } from './actions'
 import { Emitter, storeFor, useSubscribed } from './locks'
+import { getOrCreate } from './registry'
 import { useEffect } from './runtime'
 import { scopeOf, useScopeOf } from './scope'
 import { V2_KEY, getInbox, parseV2Error } from './v2'
@@ -98,26 +99,18 @@ export interface AnswerEnd {
 class AnswerEnds extends Emitter {
   private readonly ends = new Map<string, AnswerEnd>()
   private readonly reads = new Map<string, ItemReads>()
-  /** The end whose text should take focus once it is on screen. */
+  /** The newest submission whose end should take focus once it is on screen. */
   private focus: number | null = null
   get(id: string): AnswerEnd | null { return this.ends.get(id) ?? null }
   /** The item of the newest end still kept. */
   latest(): string | null { return [...this.ends.values()].findLast(e => !e.left)?.item.id ?? null }
-  set(id: string, end: AnswerEnd | null, focus: boolean): void {
+  set(id: string, end: AnswerEnd): void {
     this.ends.delete(id)
-    if (end !== null) this.ends.set(id, end)
-    this.focus = focus && end !== null ? end.n : null
+    this.ends.set(id, end)
     this.emit()
   }
   /** What this client has read of the item `id`. */
-  readsOf(id: string): ItemReads {
-    let reads = this.reads.get(id)
-    if (reads === undefined) {
-      reads = new ItemReads()
-      this.reads.set(id, reads)
-    }
-    return reads
-  }
+  readsOf(id: string): ItemReads { return getOrCreate(this.reads, id, () => new ItemReads()) }
   /** Take in one successful Inbox read, started `at`; `whole`: an item it leaves out left the Inbox (a chat's own list
    * leaves out more). An older read, or one that shows a question already past, says nothing new. */
   read(at: number, items: readonly InboxItemV2[], whole: boolean): void {
@@ -147,11 +140,13 @@ class AnswerEnds extends Emitter {
     for (const [id, end] of this.ends) if (end.settled || end.end === 'sent') this.ends.set(id, { ...end, over: true, left: true })
     this.emit()
   }
-  /** Whether `end` still waits for focus; true once. */
+  /** The control or text of submission `n` that holds focus is about to go: its end takes focus where it is next drawn. */
+  askFocus(n: number): void { this.focus = Math.max(this.focus ?? 0, n) }
+  /** Whether `end` takes focus now; asked for once, and dropped if the owner has moved focus elsewhere. */
   takeFocus(end: AnswerEnd): boolean {
     if (this.focus !== end.n) return false
     this.focus = null
-    return true
+    return focusIsOurs()
   }
 }
 
@@ -245,6 +240,7 @@ function endOf(out: Posted, op: AnswerEnd['op'], label: string): Ended {
   if (status === null || status >= 500) {
     return { end: 'unconfirmed', replaced: false, stuck: false, title: op === 'answer' ? 'Answer not confirmed' : 'Resume not confirmed', message: status === null ? LOST : message }
   }
+  if (code === 'answer_saved') return { end: 'refused', replaced: false, stuck: false, title: `Answer saved: ${label}`, message }
   if (code === 'resume_pending') return { end: 'refused', replaced: false, stuck: true, title: 'Answer saved, Card not resumed', message }
   return { end: 'refused', replaced: code === 'stale_snapshot', stuck: op === 'resume', title: op === 'answer' ? 'Your answer was not sent' : 'This Card was not resumed', message }
 }
@@ -287,22 +283,19 @@ async function checkInbox(ctx: PluginContext, ends: AnswerEnds, id: string): Pro
 }
 
 /** Change the end of submission `n`, unless another submission replaced it. */
-function change(ends: AnswerEnds, { item: { id }, n }: AnswerEnd, to: (held: AnswerEnd) => AnswerEnd, focus: boolean): void {
+function change(ends: AnswerEnds, { item: { id }, n }: AnswerEnd, to: (held: AnswerEnd) => AnswerEnd): void {
   const held = ends.get(id)
-  if (held?.n === n) ends.set(id, to(held), focus)
+  if (held?.n === n) ends.set(id, to(held))
 }
 
 /** Refresh the lists and read the Inbox for `end` itself: a finished invalidation does not prove that a list was read. A
- * sent answer leaves nothing to send, so the lists are enough. Once they are drawn again, focus lost with the element
- * that held it returns to the end. */
-async function reconcile(ctx: PluginContext, ends: AnswerEnds, client: Client, end: AnswerEnd, focus: () => boolean): Promise<void> {
+ * sent answer leaves nothing to send, so the lists are enough. */
+async function reconcile(ctx: PluginContext, ends: AnswerEnds, client: Client, end: AnswerEnd): Promise<void> {
   const lists = client.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
   if (end.end !== 'sent') {
-    const to = await checkInbox(ctx, ends, end.item.id)
-    change(ends, end, to, focus())
+    change(ends, end, await checkInbox(ctx, ends, end.item.id))
   }
   await lists
-  change(ends, end, held => held, focusIsOurs())
 }
 
 let submissions = 0
@@ -320,14 +313,15 @@ export async function submitAnswer(ctx: PluginContext, client: Client, item: Inb
   reads.note(item)
   if (reads.at === 0) reads.take(0, item)
   const last = ends.get(item.id)
-  if (last !== null) ends.set(item.id, { ...last, over: true }, false)
+  if (last !== null) ends.set(item.id, { ...last, over: true })
   const out = await actionExecutorFor(ctx).run(action, {}, null)
   if ('skipped' in out) return
   const op = action.pins['op'] === 'resume' ? 'resume' : 'answer'
   const end: AnswerEnd = { ...endOf(out, op, label), n: ++submissions, at: ++clock, op, key: String(action.pins['request_key']), item, choice: choiceOf(out, op, label),
     unread: null, settled: false, now: null, next: undefined, over: false, left: false }
-  ends.set(item.id, end, true)
-  if (end.end !== 'unconfirmed') await reconcile(ctx, ends, client, end, focusIsOurs)
+  ends.askFocus(end.n)
+  ends.set(item.id, end)
+  if (end.end !== 'unconfirmed') await reconcile(ctx, ends, client, end)
 }
 
 /** What a fresh Inbox read says of an unconfirmed end. */
@@ -340,5 +334,7 @@ function checkedEnd(end: AnswerEnd, now: InboxItemV2 | null): Ended {
 
 /** Read the Inbox again for `end`: until that succeeds, nothing can be sent and it says why. */
 export async function checkAnswer(ctx: PluginContext, client: Client, end: AnswerEnd): Promise<void> {
-  await reconcile(ctx, answerEndsFor(ctx), client, end, () => true)
+  const ends = answerEndsFor(ctx)
+  ends.askFocus(end.n)
+  await reconcile(ctx, ends, client, end)
 }
