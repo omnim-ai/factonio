@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import os
 import stat
+import time
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, NamedTuple, Optional, Sequence
 
@@ -147,24 +148,53 @@ def owned_private_dir(path: Path) -> None:
 
 
 INUSE_LOCK = ".inuse.lock"
+LOCK_RETRY_S = 0.2
+# ``(check, deadline)`` of a bounded lock wait: ``check`` runs between tries and raises to give up; the wait ends with
+# `CacheRootBusy` at the `time.monotonic` ``deadline``.
+BoundedWait = tuple[Callable[[], None], float]
 
 
-def hold_inuse_lock(root: str) -> Optional[int]:
+class CacheRootBusy(Exception):
+    """Another process kept a cache root's `INUSE_LOCK` until the `BoundedWait` deadline."""
+
+
+def _lock_shared(fd: int, wait: Optional[BoundedWait]) -> None:
+    if wait is None:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        return
+    check, deadline = wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            pass
+        check()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise CacheRootBusy("another process kept the Repository's tool cache locked")
+        time.sleep(min(left, LOCK_RETRY_S))
+
+
+def hold_inuse_lock(root: str, wait: Optional[BoundedWait] = None) -> Optional[int]:
     """A descriptor holding a shared ``flock`` on ``root``'s `INUSE_LOCK` (created ``0600``, ``O_NOFOLLOW``, waiting
-    while `cache_gc` prunes) once it is still the regular file named there, else ``None``: the root was pruned (renamed
-    away) meanwhile or the lock is unusable."""
+    while `cache_gc` prunes, only as ``wait`` allows when given) once it is still the regular file named there, else
+    ``None``: the root was pruned (renamed away) meanwhile or the lock is unusable."""
     lock = os.path.join(root, INUSE_LOCK)
     try:
         fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except OSError:
         return None
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
+        _lock_shared(fd, wait)
         held, named = os.fstat(fd), os.lstat(lock)
         if stat.S_ISREG(held.st_mode) and (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino):
             return fd
     except OSError:
         pass
+    except BaseException:
+        os.close(fd)
+        raise
     os.close(fd)
     return None
 

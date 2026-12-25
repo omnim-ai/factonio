@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
+from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, TypeVar
 
 from ..config.preview_store import PreviewStore, PreviewStoreUnavailable
 from ..foundation.git_cli import capture_full_streams, minimal_subprocess_env, run_process_captured, watch_commands
@@ -18,8 +18,7 @@ from ..foundation.ports import EnvRunnerError
 from ..foundation.registries import validate_runtime_config
 from ..foundation.store_kanban import get_root_hermes_home_path
 from ..harness import (
-    build_checkout, git_common_dir, open_runner_session, private_clone_setup_error, private_clone_snapshot,
-    run_setup_steps, setup_index_listing, setup_mutation_error, snapshot_cache_env,
+    build_checkout, git_common_dir, guarded_setup, open_runner_session, run_setup_steps, snapshot_cache_env,
 )
 from ..harness.schema import DEFAULT_SETUP_TIMEOUT, validate_setup_timeout
 from ..verification import preview
@@ -30,6 +29,7 @@ from .preview_recipe import (
     Authority, NotAuthorized, authorize, granted_digests, head_is, registered_checkout, restore_tracked_files,
 )
 
+T = TypeVar("T")
 STORE: PreviewStore[preview.Review] = PreviewStore(preview.decode, preview.encode)
 # shortcut: a longer output is cut to its last whole lines before it is redacted; raise it if diagnoses miss context.
 MAX_REDACTED_CHARS = 256 * 1024
@@ -117,12 +117,12 @@ class PreviewRun:
         output = failure.output.strip("\n")
         clipped = len(output) > MAX_REDACTED_CHARS
         if clipped:
-            output = output[-MAX_REDACTED_CHARS:].partition("\n")[2]
-        if not output:
+            output = output[-MAX_REDACTED_CHARS:].partition("\n")[2]  # empty when the cut fell in one last long line
+        elif not output:
             return failure.reason
         limit = preview.MAX_ERROR_BYTES - len(failure.reason.encode("utf-8")) - 1
         shown = self._diagnose(output, roots=self._roots(), limit=limit, clipped=clipped)
-        return f"{failure.reason}\n{shown}"
+        return f"{failure.reason}\n{shown}".rstrip("\n")
 
     def _roots(self) -> tuple[str, ...]:
         """The private host directories nothing presented may name."""
@@ -150,12 +150,14 @@ class PreviewRun:
             return True
         return False
 
-    def _supervised(self, run: Callable[[], dict[str, Any]]) -> tuple[dict[str, Any], str]:
+    def _supervised(self, run: Callable[[], T]) -> tuple[T, str]:
         """``(result, whole output of its last command)`` of ``run``, stopped as soon as this run is fenced."""
-        with capture_full_streams() as streams, watch_commands(self._watch):
-            result = run()
-        space.forget_command(self.preview_id)
-        self._recorded = None
+        try:
+            with capture_full_streams() as streams, watch_commands(self._watch):
+                result = run()
+        finally:
+            space.forget_command(self.preview_id)
+            self._recorded = None
         self._check_fence()
         return result, "\n".join(s.strip("\n") for s in streams[-1] if s.strip()) if streams else ""
 
@@ -210,8 +212,8 @@ class PreviewRun:
             # From here on the record says that Repository commands may have run (`_cleanup`).
             self._report(lambda r: preview.bind_port(r, self.preview_id, job=self.job, port=port))
             if authority.committed.recipe["run_setup"] and authority.setup_steps:
-                self._setup(authority, attempt.candidate.head_sha)
-                authority = authorize(self._checkout, self.ref, attempt.candidate)
+                self._setup(authority, attempt.candidate)
+            authority = authorize(self._checkout, self.ref, attempt.candidate)
         finally:
             space.release(held)
         self._recipe_command(authority, "start")
@@ -233,20 +235,25 @@ class PreviewRun:
             raise _Failed("The reviewed revision could not be checked out.")
         os.chmod(checkout, 0o700)
 
-    def _setup(self, authority: Authority, sha: str) -> None:
+    def _setup(self, authority: Authority, candidate: preview.Candidate) -> None:
         """The approved setup steps directly on this host, whatever ``runtime`` the harness declares for its hooks.
         Every cache lock they take is released on return."""
         manifest, checkout = authority.committed.manifest, self._checkout
         timeout = validate_setup_timeout(manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT))
-        before, index = private_clone_snapshot(checkout), setup_index_listing(checkout)
+
+        def before_spawn() -> None:
+            """The review may be stopped, the approval revoked or ``HEAD`` moved while an earlier command runs."""
+            self._check_fence()
+            authorize(checkout, self.ref, candidate)
+
         with open_runner_session(checkout, runtime_config=validate_runtime_config({"runner": "host"})) as session:
-            result, output = self._supervised(lambda: run_setup_steps(
-                checkout, authority.setup_steps, timeout, runner_session=session, approval_key=authority.approval_key,
-                approval=authority.verdict, **snapshot_cache_env(manifest)))
-        if not result["ok"]:
-            raise _Failed(_ended("setup", result, timeout), output or str(result["error"] or ""))
-        changed = setup_mutation_error(checkout, sha, index, ((str(checkout),), ())) \
-            or private_clone_setup_error(checkout, before)
+            (result, changed), output = self._supervised(lambda: guarded_setup(
+                checkout, candidate.head_sha, ((str(checkout),), ()), lambda: run_setup_steps(
+                    checkout, authority.setup_steps, timeout, runner_session=session,
+                    approval_key=authority.approval_key, approval=authority.verdict, before_spawn=before_spawn,
+                    **snapshot_cache_env(manifest))))
+        if not result["ok"]:  # with an ``error`` the failed step never ran: any output is an earlier step's
+            raise _Failed(_ended("setup", result, timeout), str(result["error"] or output))
         if changed:
             raise _Failed("The preview setup changed the reviewed revision.", changed)
 
@@ -285,13 +292,12 @@ class PreviewRun:
             space.discard(self.preview_id)
 
     def _clean_up_effects(self, attempt: preview.Attempt) -> None:
-        sha = attempt.candidate.head_sha
         if not self._checkout.is_dir():
             raise NotAuthorized(MOVED)
-        authority = authorize(self._checkout, self.ref, attempt.candidate)
-        if not restore_tracked_files(self._checkout, sha):
+        authorize(self._checkout, self.ref, attempt.candidate)
+        if not restore_tracked_files(self._checkout, attempt.candidate.head_sha):
             raise NotAuthorized(MOVED)
-        self._recipe_command(authority, "cleanup")
+        self._recipe_command(authorize(self._checkout, self.ref, attempt.candidate), "cleanup")
         space.mark_cleaned(self.preview_id)
 
 

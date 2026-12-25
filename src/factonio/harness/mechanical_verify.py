@@ -9,7 +9,7 @@ import re
 import stat
 import time
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..foundation.git_cli import clean_git_env
 from ..foundation.ports import EnvRunnerError, EnvSession
@@ -23,9 +23,7 @@ from .read_only_probes import read_only_commands
 from .mechanical_checks import (
     classify_scenarios,
     failing_hook_error,
-    first_output_line,
-    harness_flags,
-    hook_evidence,
+    first_output_line, harness_flags, hook_evidence,
     optional_hook_evidence, optional_not_run,
     public_gate as _gate,
     remove_temp_dir,
@@ -50,8 +48,7 @@ from .runtime import (
     resolve_commit,
     resolve_repo,
     run_setup_steps,
-    private_clone_setup_error,
-    private_clone_snapshot,
+    private_clone_setup_error, private_clone_snapshot,
     runtime_runner,
     snapshot_cache_env,
     strict_git_probe,
@@ -584,11 +581,6 @@ def _z_paths(out: str, *, status: bool) -> list[str]:
     return [e[3:] if status and len(e) > 3 and e[2] == " " else e for e in entries]
 
 
-def setup_index_listing(work: Path) -> Optional[str]:
-    """``work``'s strict index listing (``None`` on a git failure), taken before setup for `setup_mutation_error`."""
-    return strict_git_probe(work, _INDEX_LISTING)
-
-
 def setup_mutation_error(work: Path, sha: str, index_before: Optional[str],
                          public: tuple[PathSpellings, PathSpellings]) -> Optional[str]:
     """Why ``setup_command`` broke the checked-out commit, or ``None`` when it changed no tracked file, no index
@@ -618,6 +610,18 @@ def setup_mutation_error(work: Path, sha: str, index_before: Optional[str],
             f"files such as dependencies): {paths}")
 
 
+def guarded_setup(work: Path, sha: str, public: tuple[PathSpellings, PathSpellings],
+                  run: Callable[[], dict[str, Any]]) -> tuple[dict[str, Any], Optional[str]]:
+    """``(setup result, None or how it broke the checkout)`` of ``run`` in the private clone ``work``: a passed setup
+    must leave the commit (`setup_mutation_error`) and the whole `private_clone_snapshot` (every ref, ``shallow``,
+    ``info/grafts``, ``objects/info/``, ...; only private config / hooks / ``info/exclude`` may change) untouched."""
+    before, index_before = private_clone_snapshot(work), strict_git_probe(work, _INDEX_LISTING)
+    res = run()
+    if not res["ok"]:
+        return res, None
+    return res, setup_mutation_error(work, sha, index_before, public) or private_clone_setup_error(work, before)
+
+
 def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[dict[str, Any]],
                       approval_key: Optional[str]) -> Optional[str]:
     """Why the owner has not approved what Mechanical Verification would run in ``work`` (setup and its schema-v3
@@ -637,16 +641,13 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
                runner_session: Optional[EnvSession] = None, cache_root: Optional[str] = None,
                approval_key: Optional[str] = None) -> tuple[dict[str, Any], Optional[str], list[str]]:
     """``(setup receipt, public error or None, private raw stdout / stderr)``: runs the setup steps once in ``work`` (in ``runner_session``) with
-    ``shell=False``, then fails closed unless the checked-out commit (tracked files, index, ``HEAD``, ``.factonio/``)
-    and the clone's whole `private_clone_snapshot` (every ref, ``shallow``, ``info/grafts``, ``objects/info/``, ...;
-    only its private config / hooks / ``info/exclude`` may change) are untouched. ``public`` is
-    ``(worktree_paths, hidden)``; ``cache_env`` resolves below the run's shared ``cache_root`` and ``dep_cache``
-    snapshots live in the registered checkout's (``approval_key``) persistent store."""
-    before = private_clone_snapshot(work)
-    index_before = setup_index_listing(work)
-    res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
-                          runner_session=runner_session, cache_root=cache_root, approval_key=approval_key,
-                          cache_env_opt_outs=plan["cache_env_opt_outs"], slotted_cache_env=plan["slotted_cache_env"])
+    ``shell=False``, failing closed when they changed the checkout (`guarded_setup`). ``public`` is ``(worktree_paths,
+    hidden)``; ``cache_env`` resolves below the run's shared ``cache_root`` and ``dep_cache`` snapshots live in the
+    registered checkout's (``approval_key``) persistent store."""
+    res, mutation = guarded_setup(work, sha, public, lambda: run_setup_steps(
+        work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
+        runner_session=runner_session, cache_root=cache_root, approval_key=approval_key,
+        cache_env_opt_outs=plan["cache_env_opt_outs"], slotted_cache_env=plan["slotted_cache_env"]))
     setup = normalize_setup_receipt(res)
     raw = [str(res.get("stdout") or ""), str(res.get("stderr") or "")]
     if not setup["ok"] and res["error"]:
@@ -656,7 +657,6 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
             exit_code=setup["exit_code"], timed_out=setup["timed_out"], timeout=plan["timeout"],
             first_output_line=first_output_line(res), worktree_paths=public[0], hidden=public[1],
             label=res["label"]), raw
-    mutation = setup_mutation_error(work, sha, index_before, public) or private_clone_setup_error(work, before)
     if mutation is None:
         return setup, None, []
     return normalize_setup_receipt({**setup, "status": "fail"}), f"{mutation}; {_FAILED_CLOSED}", []

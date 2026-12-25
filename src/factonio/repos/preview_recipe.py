@@ -107,10 +107,13 @@ def authorize(checkout: Path, ref: UnitRef, candidate: Candidate) -> Authority:
 
 def restore_tracked_files(checkout: Path, sha: str) -> bool:
     """Put every tracked file of the private ``checkout`` (already at ``sha``) back to its committed content, so the
-    cleanup command is the reviewed one whatever setup or start wrote. Only once no command runs in it."""
+    cleanup command is the reviewed one whatever setup or start wrote. Only once no command runs in it. ``HEAD`` is not
+    written, so a ref lock that a killed git left behind does not matter."""
     try:
-        (checkout / ".git" / "index.lock").unlink(missing_ok=True)  # left by a git that was killed
+        # That git may have left the lock too, and git would not restore a file the old index flags skip-worktree.
+        for name in ("index.lock", "index"):
+            (checkout / ".git" / name).unlink(missing_ok=True)
     except OSError:
         return False
-    return run_git(["-c", "core.hooksPath=/dev/null", "reset", "-q", "--hard", sha], cwd=checkout, timeout=300,
+    return run_git(["-c", "core.hooksPath=/dev/null", "read-tree", "--reset", "-u", sha], cwd=checkout, timeout=300,
                    capture_errors=True, env=clean_git_env()).returncode == 0

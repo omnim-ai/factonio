@@ -6,6 +6,7 @@ Most runs execute in this process (`HostCase.drain`); the `Detached` classes use
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import json
@@ -20,7 +21,7 @@ import time
 import unittest
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -34,7 +35,8 @@ from factonio.entrypoints import commands_preview_job as entry  # noqa: E402
 from factonio.foundation import git_cli  # noqa: E402
 from factonio.harness.approval import approve_harness  # noqa: E402
 from factonio.repos import preview_host as host, preview_run as run, preview_space as space  # noqa: E402
-from factonio.repos.preview_recipe import committed_recipe, granted_digests  # noqa: E402
+from factonio.harness.runtime import persistent_cache_root  # noqa: E402
+from factonio.repos.preview_recipe import committed_recipe, granted_digests, registered_checkout  # noqa: E402
 from factonio.repos.registry import add_repo  # noqa: E402
 from factonio.verification import preview as pv  # noqa: E402
 
@@ -150,6 +152,22 @@ class HostCase(unittest.TestCase):
         host.retry_preview_cleanup(self.ref(), attempt.preview_id, version=attempt.version)
         self.drain()
         return self.settled(attempt.preview_id)
+
+    def commit_cached_setup(self, **manifest: Any) -> pv.Candidate:
+        self.script("setup", 'echo ran >> "$LOG/setup"\n')
+        return self.commit(manifest={"cache_env": {"TOOL_CACHE": "{cache_dir}/tool"},
+                                     "setup_steps": [{"cwd": ".", "argv": ["tools/setup"]}], **manifest})
+
+    @contextlib.contextmanager
+    def locked_cache(self) -> Iterator[None]:
+        """The Repository's cache root as `cache prune` holds it."""
+        found = registered_checkout(self.ref())
+        assert found is not None
+        cache, warning = persistent_cache_root(found[1])
+        self.assertIsNone(warning)
+        with open(Path(cache) / harness.INUSE_LOCK, "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            yield
 
     def logged(self, name: str) -> list[str]:
         path = self.log / name
@@ -317,6 +335,69 @@ class TestIsolation(HostCase):
         self.assertEqual(a.state, "cleanup_blocked")
         self.assertEqual(sorted(p.name for p in self.log.iterdir()), [])
 
+    def test_every_setup_command_is_authorized_again(self) -> None:
+        """While step one runs the approval is revoked, or that step moves ``HEAD``: neither step two nor the probe the
+        dependency cache runs for it may start."""
+        move = "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved\n"
+        _write(self.repo, ".gitignore", "modules/\n")
+        _write(self.repo, "deps.lock", "1\n")
+        self.script("two", 'touch "$LOG/two"; mkdir modules\n')
+        self.script("probe", 'touch "$LOG/probe"; echo 1\n')
+        cached = {"regenerable_dirs": ["modules"], "dep_cache": {"trees": [
+            {"installer": ["tools/two"], "dir": "modules", "lockfiles": ["deps.lock"], "probes": [["tools/probe"]]}]}}
+        for unit, manifest, change, state, ran in (
+                ("steps", {}, None, "ready", ["one", "start", "two"]),
+                ("steps-revoked", {}, "revoke", "cleanup_blocked", ["one"]),
+                ("steps-moved", {}, "move", "cleanup_blocked", ["one"]),
+                ("probe", cached, None, "ready", ["one", "probe", "start", "two"]),
+                ("probe-revoked", cached, "revoke", "cleanup_blocked", ["one"]),
+                ("probe-moved", cached, "move", "cleanup_blocked", ["one"])):
+            with self.subTest(unit=unit):
+                self.script("one", f'# {unit}\ntouch "$LOG/one"; while ! [ -e "$LOG/go" ]; do sleep 0.05; done; '
+                            f'rm "$LOG/go"\n{move if change == "move" else ""}')
+                candidate = self.commit('touch "$LOG/start"\n' + LIVE, manifest={**manifest, "setup_steps": [
+                    {"cwd": ".", "argv": ["tools/one"]}, {"cwd": ".", "argv": ["tools/two"]}]})
+                preview_id = self.start(candidate, unit)
+                worker = threading.Thread(target=self.drain)
+                worker.start()
+                until((self.log / "one").exists, "step one")
+                if change == "revoke":
+                    approve_harness(str(self.repo), revoke=True)
+                (self.log / "go").touch()
+                worker.join(WAIT_S)
+                self.assertFalse(worker.is_alive())
+                found = sorted(p.name for p in self.log.iterdir())
+                self.assertEqual((self.settled(preview_id, unit).state, found), (state, ran))
+                for name in found:
+                    (self.log / name).unlink()
+        with self.assertRaises(ValueError):  # a check that could not run is refused, not skipped
+            harness.run_setup_steps(self.repo, [], 1, before_spawn=lambda: None)
+
+    def test_start_and_cleanup_are_authorized_right_before_they_run(self) -> None:
+        candidate = self.commit('touch "$LOG/served"\n' + LIVE)
+
+        def then_revoked(real: Callable[..., Any]) -> Callable[..., Any]:
+            def call(*args: Any) -> Any:
+                result = real(*args)
+                approve_harness(str(self.repo), revoke=True)
+                return result
+            return call
+
+        with mock.patch.object(space, "reserve_port", then_revoked(space.reserve_port)):
+            self.assertEqual(self.started(candidate, "two").state, "cleanup_blocked")
+        self.assertEqual(list(self.log.iterdir()), [])
+        approve_test_repo(self.repo)
+        a = self.started(candidate)
+        with mock.patch.object(run, "restore_tracked_files", then_revoked(run.restore_tracked_files)):
+            self.assertEqual((a.state, self.stop(a).state), ("ready", "cleanup_blocked"))
+        self.assertEqual(self.logged(f"stopped.{a.preview_id}"), [])
+
+    def test_cleanup_survives_git_state_the_start_left_behind(self) -> None:
+        a = self.started(self.commit("git update-index --skip-worktree tools/stop; echo 'touch $LOG/rewritten' > tools/stop\n"
+                                     "touch .git/HEAD.lock\n" + LIVE))
+        self.assertEqual((a.state, self.stop(a).state), ("ready", "closed"))
+        self.assertEqual((self.logged(f"stopped.{a.preview_id}"), (self.log / "rewritten").exists()), (["x"], False))
+
     def test_cleanup_runs_only_the_original_approved_recipe(self) -> None:
         a = self.started(self.commit())
         host.stop_preview(self.ref(), a.preview_id, version=a.version)
@@ -462,6 +543,22 @@ class TestTimeoutDetached(HostCase):
         self.assertEqual(self.logged(f"stopped.{preview_id}"), ["x"])
         self.assertGone(preview_id)
 
+    def test_stop_does_not_wait_for_a_locked_tool_cache(self) -> None:
+        candidate = self.commit_cached_setup(setup_timeout=600)
+        with self.locked_cache():
+            preview_id = self.start(candidate)
+
+            def bound() -> Optional[pv.Attempt]:
+                found = self.attempt(preview_id)
+                return found if found and found.port is not None else None
+            found = until(bound, "the run to reach its setup")
+            time.sleep(1)
+            self.assertEqual(self.attempt(preview_id), found)  # it waits for the cache
+            host.stop_preview(self.ref(), preview_id, version=found.version)
+            self.assertEqual(self.settled(preview_id).state, "closed")
+            self.assertEqual((self.logged("setup"), self.logged(f"stopped.{preview_id}")), ([], ["x"]))
+            self.assertGone(preview_id)
+
     def test_a_killed_run_is_reported_once_and_its_command_stopped(self) -> None:
         candidate = self.commit('echo $$ $PPID > "$LOG/pid"; sleep 600\n')
         preview_id = self.start(candidate)
@@ -520,6 +617,31 @@ class TestTimeout(HostCase):
         self.script("setup", "echo no such package; exit 4\n")
         a = self.started(self.commit(manifest={"setup_steps": [{"cwd": ".", "argv": ["tools/setup"]}]}))
         self.assertEqual(a.start_error, "The preview setup exited with status 4.\nno such package")
+
+    def test_a_setup_step_that_never_ran_is_not_explained_by_an_earlier_one(self) -> None:
+        self.script("setup", "echo step one is fine\n")
+        a = self.started(self.commit(manifest={"setup_steps": [
+            {"cwd": ".", "argv": ["tools/setup"]}, {"cwd": "missing", "argv": ["tools/setup"]}]}))
+        self.assertEqual(a.start_error, "The preview setup failed.\nsetup_steps[1].cwd is not a real directory in the "
+                                        "checkout (missing or a symlink)")
+
+    def test_output_cut_inside_one_long_line_says_so(self) -> None:
+        a = self.started(self.commit("head -c 300000 /dev/zero | tr '\\0' x; exit 3\n"))
+        self.assertEqual(a.start_error, "The preview start command exited with status 3.\n[output omitted]")
+
+    def test_a_locked_tool_cache_ends_setup_at_its_timeout(self) -> None:
+        candidate = self.commit_cached_setup(setup_timeout=2)
+        with self.locked_cache():
+            preview_id = self.start(candidate)
+            worker = threading.Thread(target=self.drain)
+            worker.start()
+            worker.join(30)
+            self.assertFalse(worker.is_alive())
+            a = self.settled(preview_id)
+            self.assertEqual((a.state, a.start_error, self.logged("setup"), self.logged(f"stopped.{a.preview_id}")),
+                             ("failed", "The preview setup timed out after 2 s.\nsetup did not run: another process kept "
+                                        "the Repository's tool cache locked", [], ["x"]))
+        self.assertEqual((self.started(candidate, "two").state, self.logged("setup")), ("ready", ["ran"]))
 
     def test_a_checkout_that_cannot_be_made_runs_no_recipe_command(self) -> None:
         candidate = self.commit()
