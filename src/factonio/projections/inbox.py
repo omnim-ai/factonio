@@ -277,17 +277,19 @@ def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (),
 def gate_items(gates: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping[str, Any],
                roots: Sequence[str] = ()) -> list[Item]:
     """The plan's one item and one per open merge-only question (`owner_gates.project`), each with all its choices and
-    its whole target as ``context``: already served text, too long for `make_item`'s one clipped line."""
+    its own ``repo``, and its whole target as ``context``: already served text, too long for `make_item`'s one clipped
+    line."""
     out, plan = [], gates["plan"]
     if plan is not None:
         item = make_item("plan_decision", (detail["workstream"], plan["card_id"]), title=detail["title"], roots=roots,
                          card_id=plan["card_id"], created_ms=plan["created_ms"], actions_=plan["actions"],
-                         reason=PLAN_REASONS[plan["held"]], **base)
+                         reason=PLAN_REASONS[plan["held"]], **{**base, "repo": served_text(plan["repo"], roots=roots)})
         out.append({**item, "context": plan["context"]})
     for limit in gates["limits"]:
         item = make_item("merge_only_limit", (limit["request_id"],), title=limit["title"], roots=roots,
                          card_id=limit["card_id"], created_ms=limit["created_ms"], unit_key=limit["unit_key"],
-                         actions_=limit["actions"], reason=LIMIT_REASON, **base)
+                         actions_=limit["actions"], reason=LIMIT_REASON,
+                         **{**base, "repo": served_text(limit["repo"], roots=roots)})
         out.append({**item, "context": limit["context"]})
     return out
 
@@ -301,7 +303,9 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
     name = detail["workstream"]
     base: dict[str, Any] = {"workstream": name, "repo": detail["repo"], "deep_link": f"/v2/workstreams/{name}"}
     gates = facts.get("gates") or {"plan": None, "promises": {}, "limits": []}
-    out = [{**i, "actions": [*i["actions"], gates["promises"][i["card_id"]]]} if i["card_id"] in gates["promises"] else i
+    promises = gates["promises"]
+    out = [{**i, "repo": served_text(promises[i["card_id"]]["repo"], roots=roots),
+            "actions": [*i["actions"], promises[i["card_id"]]["action"]]} if i["card_id"] in promises else i
            for i in reply_items(facts["reply"], roots, **base)]
     out += gate_items(gates, detail, base, roots)
     for card in facts["designs"]:

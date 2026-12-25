@@ -32,7 +32,8 @@ _LAPSED = "changes requested, but that request no longer applies; request them a
 
 class GateInputs(NamedTuple):
     plan: Optional[Plan]
-    promises: Mapping[str, Mapping[str, Any]]  # amendment Card id -> its `promise_pins`
+    plan_slug: Optional[str]  # the registry slug of the plan's own Repository
+    promises: Mapping[str, tuple[str, Mapping[str, Any]]]  # amendment Card id -> its Repository and `promise_pins`
     questions: Sequence[Mapping[str, Any]]  # `merge_only.open_questions`
 
 
@@ -52,7 +53,7 @@ def plan_excerpt(plan: Plan, roots: Sequence[str] = ()) -> Optional[str]:
 
 
 def plan_gate(plan: Optional[Plan], repo_slug: Optional[str], roots: Sequence[str] = ()) -> Optional[dict[str, Any]]:
-    """``{card_id, held, context, actions}`` of a plan the owner can decide on now, else ``None``."""
+    """``{card_id, repo, held, context, actions}`` of a plan the owner can decide on now, else ``None``."""
     offers = [] if plan is None or repo_slug is None else offered_choices(plan)
     if plan is None or not offers or not isinstance(plan.result, Producer):
         return None
@@ -76,7 +77,7 @@ def plan_gate(plan: Optional[Plan], repo_slug: Optional[str], roots: Sequence[st
     state = plan_state(plan)
     words = _LAPSED if state == CHANGES_REQUESTED and request is None else _STATE_WORDS.get(state, "awaiting your approval")
     context = f"{where}. State: {words}."
-    return {"card_id": producer.card_id, "actions": acts, "held": state == HELD,
+    return {"card_id": producer.card_id, "repo": target.repository, "actions": acts, "held": state == HELD,
             "context": context if excerpt is None else f"{context} Excerpt of its goals: {excerpt}"}
 
 
@@ -91,32 +92,36 @@ def promise_action(pins: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def limit_gate(question: Mapping[str, Any], unit_key: Optional[str]) -> dict[str, Any]:
-    """``{request_id, card_id, created_ms, unit_key, title, context, actions}`` of one open merge-only question."""
+    """``{request_id, repo, card_id, created_ms, unit_key, title, context, actions}`` of one open merge-only
+    question."""
     terms, choices = question["evidence"]["terms"], tuple(LIMIT_EFFECTS)
     pins = {choice: limit_pins(question, choice) for choice in choices}
     one = pins[choices[0]]
-    change = f"{repo_name(terms['change'])}#{one['change_id']}"
+    repo = repo_name(terms["change"])
+    change = f"{repo}#{one['change_id']}"
     where = (f"Request {one['request_id']}: Change {change}, Workstream {one['workstream']}, {_unit_words(one['unit'])}, "
              f"continues Build {one['source_card_id']}. Head {one['head_sha']}, target base {one['base_sha']}. "
              f"{one['count_used']} merge-only Builds so far; the cap is {one['cap']}. Reason: {REASONS[terms['reason']]}.")
-    return {"request_id": one["request_id"], "card_id": one["source_card_id"], "created_ms": epoch_ms(question.get("ts")),
-            "unit_key": unit_key, "title": f"One more merge-only Build for #{one['change_id']}?", "context": where,
+    return {"request_id": one["request_id"], "repo": repo, "card_id": one["source_card_id"],
+            "created_ms": epoch_ms(question.get("ts")), "unit_key": unit_key,
+            "title": f"One more merge-only Build for #{one['change_id']}?", "context": where,
             "actions": [actions.merge_only_limit_action(pins=pins[choice], label=_LIMIT_LABELS[choice],
                                                         consequence=f"{LIMIT_EFFECTS[choice]} {where}")
                         for choice in choices]}
 
 
-def project(inputs: Optional[GateInputs], repo_slug: Optional[str], unit_of: Mapping[str, Optional[str]],
-            replies: Collection[str], settled: Collection[str], created_ms: Mapping[str, Optional[int]],
+def project(inputs: Optional[GateInputs], unit_of: Mapping[str, Optional[str]], replies: Collection[str],
+            settled: Collection[str], created_ms: Mapping[str, Optional[int]],
             roots: Sequence[str] = ()) -> dict[str, Any]:
-    """``{plan, promises, limits}`` of one open Workstream. ``unit_of``: Card id -> the served key of its Unit;
-    ``replies``: the Cards whose reply item is served; ``settled``: the Cards of merged or closed Units, whose Change can
-    take no further Build; ``created_ms``: each live Card's creation time."""
+    """``{plan, promises, limits}`` of one open Workstream, each naming its own Repository as ``repo``.
+    ``unit_of``: Card id -> the served key of its Unit; ``replies``: the Cards whose reply item is served; ``settled``: the
+    Cards of merged or closed Units, whose Change can take no further Build; ``created_ms``: each live Card's creation time."""
     if inputs is None:
         return {"plan": None, "promises": {}, "limits": []}
-    plan = plan_gate(inputs.plan, repo_slug, roots)
+    plan = plan_gate(inputs.plan, inputs.plan_slug, roots)
     return {"plan": None if plan is None else {**plan, "created_ms": created_ms.get(plan["card_id"])},
-            "promises": {card_id: promise_action(pins) for card_id, pins in inputs.promises.items() if card_id in replies},
+            "promises": {card_id: {"repo": repo, "action": promise_action(pins)}
+                         for card_id, (repo, pins) in inputs.promises.items() if card_id in replies},
             "limits": [limit_gate(q, unit_of.get(str(q["evidence"]["terms"]["source_card_id"]))) for q in inputs.questions
                        if q["evidence"]["terms"]["source_card_id"] not in settled]}
 
@@ -127,5 +132,5 @@ def actions_of(gates: Mapping[str, Any], unit_of: Mapping[str, Optional[str]], u
     question's when its item is outside every Unit."""
     plan = gates["plan"]
     return [*(plan["actions"] if plan is not None and unit_key is None else ()),
-            *(a for card_id, a in gates["promises"].items() if unit_of.get(card_id) == unit_key),
+            *(p["action"] for card_id, p in gates["promises"].items() if unit_of.get(card_id) == unit_key),
             *(a for limit in gates["limits"] if limit["unit_key"] == unit_key for a in limit["actions"])]

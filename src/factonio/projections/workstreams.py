@@ -436,7 +436,7 @@ def _gates(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]], repli
     unit_of = {str(c.get("id")): _unit_key(u["key"], facts.host_roots) for u in unit_rows for c in u["cards"]}
     settled = {str(c.get("id")) for u in unit_rows if change_lifecycle(u, snapshots) in ("merged", "closed")
                for c in u["cards"]}
-    return owner_gates.project(None if closed else facts.gates, facts.registered_repo, unit_of,
+    return owner_gates.project(None if closed else facts.gates, unit_of,
                                {str(r["card_id"]) for r in replies}, settled,
                                {str(c.get("id")): epoch_ms(c.get("created_at")) for c in facts.cards}, facts.host_roots), unit_of
 
@@ -702,10 +702,9 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     receipts = receipt_history_from_trail(names, conn=tconn, keep=attributable(by_ws, runs))  # never others
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
     humans, remotes, dismissals = ledger.human_counts_on(tconn, names), stack_parent.registered(registry), rejection_dismissals.rows_on(tconn, names)
-    repos = {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(ws) or {}, policies) for ws in names}
-    retry = load_retry_inputs(kconn, tconn, names, repos)
-    gated = owner_gate_reads.load_gates(kconn, tconn, names, {ws: entry for ws, (entry, _, _) in repos.items()}, cards,
-                                        reasons, questions or {})
+    retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
+        ws) or {}, policies) for ws in names})
+    gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
     batch, merge_only = dict[str, WorkstreamFacts](), merge_only_card_ids(conn=tconn) if tconn is not None else frozenset[str]()
     for ws in names:
         mine = by_ws.get(ws, [])

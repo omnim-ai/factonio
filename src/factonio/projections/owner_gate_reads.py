@@ -27,11 +27,13 @@ from ..foundation.vocabulary import StateUnknown
 from ..trail.reserved_rows import merge_only_rows_on
 from ..trail.store import enrich
 from ..verification.merge_only import open_questions
+from ..verification.panel_parts.stamps import REPO_LINE_RE
 from ..verification.plan_review import ACCEPTANCE_NAME, ASK, SPEC_NAME, Plan, PlanRefused
 from ..verification.promise_wait import awaits_reply, promise_pins
 from ..verification.retry_assessment import PROMISE_APPROVAL_DECISION, newest_run_id
+from ..verification.review_correction import header_stamp
 from .owner_gates import GateInputs
-from .plan_source import PLAN_ROWS, StoreFacts, observe_plan, recorded_board
+from .plan_source import PLAN_ROWS, StoreFacts, belongs, observe_plan, origin_slugs, recorded_board
 
 Questions = dict[str, list[Mapping[str, Any]]]  # Workstream -> its open merge-only questions, oldest first
 
@@ -104,6 +106,10 @@ def _approved(tconn: sqlite3.Connection, card_ids: Sequence[str]) -> frozenset[s
     return frozenset(str(row[0]) for row in rows)
 
 
+def _only(entries: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
+    return entries[0] if len(entries) == 1 else None
+
+
 def _plan(repo: Mapping[str, Any], name: str, facts: StoreFacts) -> Optional[Plan]:
     """The current plan, ``None`` when it cannot be judged, lives on another board or its files changed meanwhile."""
     board = recorded_board(facts.rows)
@@ -117,30 +123,43 @@ def _plan(repo: Mapping[str, Any], name: str, facts: StoreFacts) -> Optional[Pla
 
 
 def load_gates(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str],
-               repos: Mapping[str, Optional[Mapping[str, Any]]], cards: Sequence[Mapping[str, Any]],
+               registry: Mapping[str, Any], cards: Sequence[Mapping[str, Any]],
                blocks: Mapping[str, Mapping[str, Any]], questions: Questions) -> dict[str, GateInputs]:
-    """The `GateInputs` of each Workstream that has any. ``repos``: its registered Repository entry with its ``slug``;
-    ``cards``: the read's live Cards; ``blocks``: their `intervention_reads.load_blocks` facts. ``sqlite3.Error`` when
-    a store cannot be read; an absent Decision Trail offers nothing."""
+    """The `GateInputs` of each Workstream that has any. A Workstream can hold Cards of several Repositories, so each gate
+    is judged with its own ``registry`` entry, as its write is: a plan with the one its Workstream belongs to
+    (`plan_source.belongs`), an amendment with the one its Card is stamped for. ``cards``: the read's live Cards;
+    ``blocks``: their `intervention_reads.load_blocks` facts. ``sqlite3.Error`` when a store cannot be read; an absent
+    Decision Trail offers nothing."""
     if tconn is None or not table_columns(tconn, "decisions", strict=True):
         return {}
-    asking = [n for n in names if _asks(repos.get(n))]
-    waiting = {str(c["id"]) for c in cards if awaits_reply(c) and c.get("workstream") in repos}
-    wanted = sorted({*asking, *(str(c["workstream"]) for c in cards if str(c.get("id")) in waiting)})
+    repos = [{**entry, "slug": slug} for slug, entry in registry.items()
+             if isinstance(entry, Mapping) and isinstance(entry.get("repo"), str)]
+    asking = {str(repo["slug"]): repo for repo in repos if _asks(repo)}
+    scope, rows = frozenset(names), _plan_rows(tconn, names) if asking else {}
+    planned = {n for n in names if origin_slugs(rows.get(n, [])) <= asking.keys()} if asking else set[str]()
+    waiting = {str(c["id"]) for c in cards if awaits_reply(c) and c.get("workstream") in scope}
+    wanted = sorted({*planned, *(str(c["workstream"]) for c in cards if str(c.get("id")) in waiting)})
     board = os.path.realpath(resolve_kanban_db_path())
     status, tasks, runs = query_workstreams_cards(Path(), workstreams=wanted, conn=kconn, include_card_fields=True)
     if status != "ok":
         raise sqlite3.OperationalError(f"kanban.db is {status}")
-    rows = _plan_rows(tconn, asking) if asking else {}
     approved = _approved(tconn, sorted(waiting)) if waiting else frozenset[str]()
     out = {}
     for name in names:
-        repo, mine = repos.get(name), tasks.get(name, [])
-        plan = _plan(repo, name, StoreFacts(board, rows.get(name, []), mine, runs)) \
-            if repo is not None and name in asking else None
-        promises = {str(c["id"]): pins for c in mine if repo is not None and str(c["id"]) in waiting - approved and (
-            pins := promise_pins(c, repo=repo, workstream=name, board=board, run_id=newest_run_id(runs.get(c["id"])),
-                                 event=(blocks.get(str(c["id"])) or {}).get("event"))) is not None}
+        mine = tasks.get(name, [])
+        facts = StoreFacts(board, rows.get(name, []), mine, runs)
+        owner = _only([repo for repo in asking.values() if belongs(facts, repo)]) if name in planned else None
+        plan = None if owner is None else _plan(owner, name, facts)
+        promises = {}
+        for card in mine:
+            card_id, stamp = str(card["id"]), header_stamp(REPO_LINE_RE, card.get("body"))
+            repo = _only([r for r in repos if r["repo"] == stamp]) if card_id in waiting - approved else None
+            pins = None if repo is None else promise_pins(
+                card, repo=repo, workstream=name, board=board, run_id=newest_run_id(runs.get(card["id"])),
+                event=(blocks.get(card_id) or {}).get("event"))
+            if repo is not None and pins is not None:
+                promises[card_id] = (str(repo["repo"]), pins)
         if plan is not None or promises or questions.get(name):
-            out[name] = GateInputs(plan, promises, tuple(questions.get(name, ())))
+            out[name] = GateInputs(plan, None if owner is None else str(owner["slug"]), promises,
+                                   tuple(questions.get(name, ())))
     return out

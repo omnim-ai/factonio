@@ -27,12 +27,14 @@ from factonio.verification.plan_review import Producer  # noqa: E402
 from tests import test_merge_only_build as mo  # noqa: E402
 from tests import test_plan_review as pr  # noqa: E402
 from tests.test_findings_ledger import REPO, WS, _register, _seed  # noqa: E402
+from tests.test_rejection_retry_repos import _register as _register_other  # noqa: E402
 from tests.test_retry_limit import D1, _approve, _db, _rows, amendment_card, at_limit  # noqa: E402
 from tests.test_v2_workstreams import API, _client  # noqa: E402
 
 PLAN, PROMISE, LIMIT = "/v2/plan-decision", "/v2/promise-approval", "/v2/merge-only-limit"
 KINDS = {PLAN: "plan_decision", PROMISE: "promise_approval", LIMIT: "merge_only_limit"}
 QUESTION = "May the greeting change?"
+OTHER = "other/project"
 
 
 class _Api:
@@ -66,6 +68,13 @@ class _Api:
 
 def body(action: dict[str, Any], why: Optional[str] = None) -> dict[str, Any]:
     return {**action["pins"], **({} if why is None else {"why": why}), "confirmed": True}
+
+
+def build_of(repo: str, workstream: str) -> None:
+    """A Build of ``repo`` added to ``workstream`` with the public tool: the Workstream's newest Card."""
+    call = {"repo": repo, "workstream": workstream, "title": "Other side", "body": "Do it.", "unit": "other-side"}
+    out = json.loads(pr._tools()["factonio_spawn_build"]["handler"](call))
+    assert out["ok"], out
 
 
 class _Case(unittest.TestCase):
@@ -201,6 +210,41 @@ class TestPlanGate(_Case):
             self.assertTrue(self.offers())
             (fx.dir / "acceptance.md").write_text("changed after the handoff\n", encoding="utf-8")
             self.assertEqual(self.offers(warm=True), {})
+
+    def test_a_build_of_another_repository_keeps_the_plan_waiting(self) -> None:
+        def seen(warm: bool = True) -> tuple[list[str], set[str], list[str], int, int]:
+            offers, items = self.offers(warm=warm), self.api.items("plan_decision", warm=warm)
+            return ([*offers], {a["pins"]["repo"] for a in offers.values()}, [i["repo"] for i in items],
+                    self.api.get(f"/v2/workstreams/{pr.WS}", warm=warm)["needs_you_count"],
+                    self.api.get("/v2/inbox", warm=warm)["summary"]["need_you_count"])
+
+        waits, none = (["approve", "hold", "request-changes"], {"acme-svc"}, ["acme/svc"], 1, 1), ([], set(), [], 0, 0)
+        with self.ready() as fx:
+            before = self.offers()
+            _register_other(fx.home, OTHER)
+            build_of(OTHER, pr.WS)
+            self.assertEqual((seen(), seen(warm=False), self.offers()), (waits, waits, before))
+            self.assertFalse(fx.build()["ok"])
+            fx.policy("auto")
+            self.assertEqual(seen(), none)
+            fx.owner("policy", OTHER, "--set", "ask")  # the newest Card's Repository asks, the plan's does not
+            self.assertEqual(seen(), none)
+            fx.policy("ask")
+            self.assertEqual(seen(), waits)
+            self.recorded(self.api.post(PLAN, body(self.offers(warm=True)["approve"])))
+            self.assertEqual((fx.status()["state"], seen()), ("approved", none))
+
+    def test_a_workstream_two_repositories_started_offers_no_plan(self) -> None:
+        from factonio import trail
+
+        with self.ready() as fx:
+            sent = body(self.offers()["approve"])
+            _register_other(fx.home, OTHER)
+            fx.owner("policy", OTHER, "--set", "ask")
+            trail.log_decision("start_workstream", workstream=pr.WS, repo_slug="other-project", phase="define", result="spawned")
+            self.assertEqual((self.offers(warm=True), self.api.items("plan_decision")), ({}, []))
+            self.refused(self.api.post(PLAN, sent), 404, "not_found")
+            self.assertEqual(fx.decisions(), [])
 
     def test_a_change_request_reaches_define_once_and_a_failed_delivery_can_be_finished(self) -> None:
         from factonio.orchestrator import plan_revision
@@ -361,11 +405,11 @@ class TestPromiseGate(_Case):
             self.block(QUESTION)
             yield home
 
-    def block(self, question: str, status: str = "blocked") -> None:
+    def block(self, question: str, status: str = "blocked", card_id: str = "t_am") -> None:
         with contextlib.closing(_db()) as conn, conn:
-            conn.execute("UPDATE tasks SET status = ?, block_kind = 'needs_input' WHERE id = 't_am'", (status,))
-            conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES ('t_am', 'blocked', ?, 99)",
-                         (json.dumps({"reason": question, "kind": "needs_input"}),))
+            conn.execute("UPDATE tasks SET status = ?, block_kind = 'needs_input' WHERE id = ?", (status, card_id))
+            conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'blocked', ?, 99)",
+                         (card_id, json.dumps({"reason": question, "kind": "needs_input"})))
 
     def offers(self, **kw: Any) -> dict[str, dict[str, Any]]:
         return self.api.offered(PROMISE, WS, **kw)
@@ -437,6 +481,65 @@ class TestPromiseGate(_Case):
             with contextlib.closing(_db()) as conn, conn:
                 conn.execute("UPDATE tasks SET body = replace(body, ?, 'short') WHERE id = 't_am'", ("e" * 64,))
             self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
+
+    def test_amendments_of_two_repositories_each_keep_their_own_approval(self) -> None:
+        def served() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+            """Amendment Card -> its approval, in the inbox (on its one reply item) and in the Workstream detail."""
+            items = self.api.items("reply_blocked", warm=True)
+            for item in items:
+                if item["actions"]:
+                    self.assertEqual(item["repo"], repos[item["card_id"]])
+            self.assertEqual(sorted(i["card_id"] for i in items), ["t_am", "t_other"])
+            detail = self.api.get(f"/v2/workstreams/{WS}", warm=True)
+            acts = [*detail["actions"], *(a for u in detail["units"] for a in u["actions"])]
+            return ({i["card_id"]: a for i in items for a in i["actions"] if a["kind"] == "promise_approval"},
+                    {a["pins"]["amendment_card_id"]: a for a in acts if a["kind"] == "promise_approval"})
+
+        repos = {"t_am": REPO, "t_other": OTHER}
+        with self.waiting() as home:
+            first = self.offers()[""]
+            _register_other(home, OTHER)
+            card = amendment_card(D1, "approach", status="blocked", cid="t_other", unit="u2")
+            card["body"] = card["body"].replace("Card\n", f"Card\n- Repository: `{OTHER}`\n", 1)
+            _seed([card], {})
+            self.block("May the other promise change?", card_id="t_other")
+            inbox, detail = served()
+            self.assertEqual(inbox, detail)
+            self.assertEqual({c: a["pins"]["repo"] for c, a in inbox.items()}, {"t_am": "acme-svc", "t_other": "other-project"})
+            self.assertEqual(inbox["t_am"], first)
+            for card_id, left in (("t_other", {"t_am"}), ("t_am", set())):
+                self.recorded(self.api.post(PROMISE, body(inbox[card_id], "The new wording is right.")))
+                now = served()  # both questions still wait
+                self.assertEqual((set(now[0]), now[0]), (left, now[1]))
+            self.assertEqual(sorted((r["card_id"], r["repo_slug"]) for r in _rows("promise_approval")),
+                             [("t_am", "acme-svc"), ("t_other", "other-project")])
+
+    def test_a_later_build_of_any_repository_changes_no_approval(self) -> None:
+        for repo in (REPO, OTHER):
+            with self.subTest(repo=repo), self.waiting() as home:
+                before = self.offers()
+                if repo == OTHER:
+                    _register_other(home, OTHER)
+                build_of(repo, WS)
+                self.assertEqual((self.offers(warm=True), self.offers()), (before, before))
+                self.assertEqual([i["repo"] for i in self.api.items("reply_blocked")], [REPO])
+                stamp = f"- Repository: `{REPO}`\n"
+                for bad in ("", "- Repository: `acme/none`\n", f"- Repository: `{OTHER.upper()}`\n", stamp * 2,
+                            f"{stamp}- Repository: `{OTHER}`\n"):
+                    with self.subTest(stamp=bad), contextlib.closing(_db()) as conn:
+                        [(text,)] = conn.execute("SELECT body FROM tasks WHERE id = 't_am'").fetchall()
+                        with conn:
+                            conn.execute("UPDATE tasks SET body = ? WHERE id = 't_am'", (text.replace(stamp, bad),))
+                        self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
+                        with conn:
+                            conn.execute("UPDATE tasks SET body = ? WHERE id = 't_am'", (text,))
+                self.recorded(self.api.post(PROMISE, body(before[""], "ok")))
+                self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
+            with self.subTest(repo=repo, reason="spec_conflict"), self.waiting("spec_conflict") as home:
+                if repo == OTHER:
+                    _register_other(home, OTHER)
+                build_of(repo, WS)
+                self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
 
     def test_a_reason_is_required(self) -> None:
         with self.waiting():

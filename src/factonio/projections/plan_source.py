@@ -60,9 +60,14 @@ def _card_repository(card: Mapping[str, Any]) -> Optional[str]:
     return match.group(1).lower() if match else None
 
 
-def _belongs(facts: StoreFacts, repo: Mapping[str, Any]) -> bool:
+def origin_slugs(rows: list[dict[str, Any]]) -> set[str]:
+    """The registered Repositories a Workstream's `PLAN_ROWS` name as its origin; the owner's choices name none."""
+    return {row["repo_slug"] for row in rows if row["decision"] != PLAN_DECISION and row.get("repo_slug")}
+
+
+def belongs(facts: StoreFacts, repo: Mapping[str, Any]) -> bool:
     """Whether the Workstream is ``repo``'s alone: by the Repository its origin rows name, else its Card headers."""
-    slugs = {row["repo_slug"] for row in facts.rows if row["decision"] != PLAN_DECISION and row.get("repo_slug")}
+    slugs = origin_slugs(facts.rows)
     if slugs:
         return slugs == {repo["slug"]}
     return {name for card in facts.cards if (name := _card_repository(card))} == {str(repo["repo"]).lower()}
@@ -170,7 +175,7 @@ def _checkpoint(repo: Mapping[str, Any], rows: list[dict[str, Any]], target: Tar
 
 def observe_plan(repo: Mapping[str, Any], workstream: str, facts: StoreFacts) -> Plan:
     """``repo``'s plan of ``workstream``; `PlanRefused`, ``OSError`` or ``ValueError`` when it cannot be judged."""
-    if not _belongs(facts, repo):
+    if not belongs(facts, repo):
         raise PlanNotFound("That Repository has no such Workstream.")
     run_dir = runs_root() / safe_workstream_dirname(workstream)
     target = Target(facts.board, str(repo["repo"]), workstream)
