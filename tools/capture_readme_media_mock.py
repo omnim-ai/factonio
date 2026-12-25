@@ -953,7 +953,7 @@ export async function bootPlugin(restHandler, stored = {}) {
   const ctx = {
     rest: (path, opts) => {
       restLog.push({ at: Date.now(), method: (opts && opts.method) || 'GET', path, body: opts && opts.body !== undefined ? opts.body : null });
-      const fault = typeof globalThis.__fcRestFault === 'function' ? globalThis.__fcRestFault(path) : undefined;
+      const fault = typeof globalThis.__fcRestFault === 'function' ? globalThis.__fcRestFault(path, opts) : undefined;
       if (fault !== undefined) return fault;
       const v2 = v2Fixture(path);
       // The SDK's `rest` always answers with a promise.

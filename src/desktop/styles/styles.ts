@@ -772,6 +772,26 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 /* == fc2:settings == */
 .fc2-settings { max-width: 640px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); }
 .fc2-settings .fc2-sub { margin: 0; font-size: var(--fc2-t13); line-height: 20px; color: var(--fc2-fg-1); }
+.fc2-dt { container-type: inline-size; margin: 0 0 20px; border-block: 1px solid var(--fc2-line); line-height: 20px; overflow-wrap: anywhere; }
+.fc2-dt .fc2-disc-btn { width: 100%; min-height: 40px; font-size: var(--fc2-t15); font-weight: 600; }
+.fc2-dt .fc2-disc-body { padding: 4px 4px 12px; }
+.fc2-dt-why, .fc2-dt-notice { margin: 0; }
+.fc2-dt-notice { margin-top: 12px; font-weight: 600; }
+.fc2-dt-p { margin: 6px 0; color: var(--fc2-fg-1); }
+.fc2-dt-cmd { display: block; padding: 6px 9px; border-radius: var(--fc2-r1); background: var(--fc2-bg-2); }
+:is(.fc2-dt-cmd, .fc2-dt dd) { font: var(--fc2-t12)/19px var(--dt-font-mono, ui-monospace, monospace); font-variant-ligatures: none; user-select: text; }
+.fc2-dt-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 10px 0 0; }
+.fc2-dt-row:empty { display: none; }
+.fc2-dt-row .fc2-in { flex: 1 1 155px; min-width: 0; font-size: var(--fc2-t12); }
+.fc2-dt-review { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--fc2-line); }
+.fc2-dt-q { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-dt .fc2-kv { margin: 10px 0; }
+.fc2-dt .fc2-kv dt { color: var(--fc2-fg-1); }
+.fc2-dt-status { padding: 10px 12px; border-left: 3px solid var(--fc2-focus); border-radius: var(--fc2-r1); background: var(--fc2-bg-2); }
+.fc2-dt-status[data-tone="warn"] { border-color: var(--fc2-warn); }
+.fc2-dt-status:focus { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
+.fc2-dt-status > :last-child { margin-bottom: 0; }
+@container (max-width: 440px) { .fc2-dt .fc2-kv { display: block; } .fc2-dt .fc2-kv dt { margin-top: 5px; } .fc2-dt-label { width: 100%; } }
 .fc2-settings a.fc2-btn, .fc2-repos-tab a.fc2-btn { text-decoration: none; }
 
 /* == fc2:rail == */

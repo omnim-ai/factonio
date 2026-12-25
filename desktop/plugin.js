@@ -116,6 +116,21 @@ var NO_FOCUSED_SESSION = { get: () => null, subscribe: () => () => {
   return;
 } };
 var focusedSessionAtom = () => host.state?.focusedStoredSessionId ?? NO_FOCUSED_SESSION;
+function requestScope() {
+  const { focusedSessionOwner, connectionId, gatewayProfile } = hostState();
+  const owner = focusedSessionOwner?.get();
+  const profile = owner?.profile || gatewayProfile?.get();
+  return profile ? JSON.stringify([owner?.connectionId || connectionId?.get() || "", profile]) : null;
+}
+var hostState = () => host.state ?? {};
+function onRequestScope(listener) {
+  const { focusedSessionOwner, connectionId, gatewayProfile } = hostState();
+  const stops = [focusedSessionOwner, connectionId, gatewayProfile].map((atom) => atom?.subscribe(listener));
+  return () => {
+    for (const stop of stops)
+      stop?.();
+  };
+}
 var currentRoute = () => {
   try {
     const loc = globalThis.location;
@@ -1227,6 +1242,26 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 /* == fc2:settings == */
 .fc2-settings { max-width: 640px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); }
 .fc2-settings .fc2-sub { margin: 0; font-size: var(--fc2-t13); line-height: 20px; color: var(--fc2-fg-1); }
+.fc2-dt { container-type: inline-size; margin: 0 0 20px; border-block: 1px solid var(--fc2-line); line-height: 20px; overflow-wrap: anywhere; }
+.fc2-dt .fc2-disc-btn { width: 100%; min-height: 40px; font-size: var(--fc2-t15); font-weight: 600; }
+.fc2-dt .fc2-disc-body { padding: 4px 4px 12px; }
+.fc2-dt-why, .fc2-dt-notice { margin: 0; }
+.fc2-dt-notice { margin-top: 12px; font-weight: 600; }
+.fc2-dt-p { margin: 6px 0; color: var(--fc2-fg-1); }
+.fc2-dt-cmd { display: block; padding: 6px 9px; border-radius: var(--fc2-r1); background: var(--fc2-bg-2); }
+:is(.fc2-dt-cmd, .fc2-dt dd) { font: var(--fc2-t12)/19px var(--dt-font-mono, ui-monospace, monospace); font-variant-ligatures: none; user-select: text; }
+.fc2-dt-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 10px 0 0; }
+.fc2-dt-row:empty { display: none; }
+.fc2-dt-row .fc2-in { flex: 1 1 155px; min-width: 0; font-size: var(--fc2-t12); }
+.fc2-dt-review { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--fc2-line); }
+.fc2-dt-q { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-dt .fc2-kv { margin: 10px 0; }
+.fc2-dt .fc2-kv dt { color: var(--fc2-fg-1); }
+.fc2-dt-status { padding: 10px 12px; border-left: 3px solid var(--fc2-focus); border-radius: var(--fc2-r1); background: var(--fc2-bg-2); }
+.fc2-dt-status[data-tone="warn"] { border-color: var(--fc2-warn); }
+.fc2-dt-status:focus { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
+.fc2-dt-status > :last-child { margin-bottom: 0; }
+@container (max-width: 440px) { .fc2-dt .fc2-kv { display: block; } .fc2-dt .fc2-kv dt { margin-top: 5px; } .fc2-dt-label { width: 100%; } }
 .fc2-settings a.fc2-btn, .fc2-repos-tab a.fc2-btn { text-decoration: none; }
 
 /* == fc2:rail == */
@@ -21433,44 +21468,539 @@ function RailPane({ ctx }) {
   });
 }
 
+// src/desktop/api/desktopTest.ts
+var CHOICES2 = ["confirm", "decline"];
+var TERMS = [["version", "version"], ["question", "question"], ["effect", "effect"], ["expires_at", "expiry"], ["terms_digest", "terms digest"]];
+var TEST_ID = /^d_[0-9a-f]{12}$/;
+var DIGEST = /^[0-9a-f]{64}$/;
+var isTestId = (id) => TEST_ID.test(id);
+var isRecord6 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+var isText = (v) => typeof v === "string" && v.trim() !== "";
+var isTime = (v) => isText(v) && Number.isFinite(Date.parse(v));
+var isDigest = (v) => typeof v === "string" && DIGEST.test(v);
+var isChoice = (v) => CHOICES2.includes(v);
+function parseReceipt(v) {
+  if (!isRecord6(v))
+    return null;
+  const { id, choice, surface, recorded_at } = v;
+  return typeof id === "string" && isTestId(id) && isChoice(choice) && isText(surface) && isTime(recorded_at) ? { id, choice, surface, recorded_at } : null;
+}
+function parseTerms(v) {
+  const { version, question, effect, expires_at, terms_digest } = v;
+  return isText(version) && isText(question) && isText(effect) && isTime(expires_at) && isDigest(terms_digest) ? { version, question, effect, expires_at, terms_digest } : null;
+}
+function parseIntents(v) {
+  if (!Array.isArray(v) || v.length !== CHOICES2.length)
+    return null;
+  const intentOf = (id) => {
+    const entry = v.find((c) => isRecord6(c) && c["id"] === id && isText(c["label"]));
+    return isRecord6(entry) ? entry["intent"] : null;
+  };
+  const confirm = intentOf("confirm");
+  const decline = intentOf("decline");
+  return isDigest(confirm) && isDigest(decline) && confirm !== decline ? { confirm, decline } : null;
+}
+var isDesktopTest = (v) => v["kind"] === "decision_host_probe" && v["desktop_test"] === true && v["driver"] === false && v["continuation"] === "not_requested";
+var isEmpty2 = (v) => Array.isArray(v) && v.length === 0;
+var isUndecided = (v) => v === "open" || v === "expired";
+function parseEligible(v) {
+  const intents = v["state"] === "open" && v["reserved"] === false && v["receipt"] === null ? parseIntents(v["choices"]) : null;
+  return intents && { state: "open", reserved: false, intents, receipt: null };
+}
+function parseReadOnly(v) {
+  const { state, reserved } = v;
+  if (typeof reserved !== "boolean" || !isEmpty2(v["choices"]))
+    return null;
+  if (isUndecided(state))
+    return v["receipt"] === null ? { state, reserved, intents: null, receipt: null } : null;
+  const receipt = state === "decided" && reserved ? parseReceipt(v["receipt"]) : null;
+  return receipt && { state: "decided", reserved, intents: null, receipt };
+}
+function parseState(v) {
+  if (v["can_submit"] !== false || typeof v["can_reserve"] !== "boolean")
+    return null;
+  return v["can_reserve"] ? parseEligible(v) : parseReadOnly(v);
+}
+function parseReview(body) {
+  const v = isRecord6(body) ? body["request"] : null;
+  if (!isRecord6(v) || !isDesktopTest(v) || typeof v["id"] !== "string")
+    return null;
+  const terms = parseTerms(v);
+  const state = parseState(v);
+  return terms && state && { id: v["id"], ...terms, ...state };
+}
+var knownBy = new WeakMap;
+var knownOf = (ctx, id) => knownBy.get(ctx)?.get(id);
+function learn(ctx, scope, id, news) {
+  const tests = knownBy.get(ctx) ?? new Map;
+  knownBy.set(ctx, tests.set(id, { scope, attempt: null, pending: false, reserved: false, ...tests.get(id), ...news }));
+}
+function isHeld(ctx, id) {
+  const known = knownOf(ctx, id);
+  return known !== undefined && (known.pending || known.reserved);
+}
+function carried(ctx, scope, id) {
+  const known = knownOf(ctx, id);
+  return known?.scope === scope && isHeld(ctx, id) && known.attempt?.refused === false ? known.attempt : null;
+}
+var expectedOf = (id, shown, attempt) => ({ id, terms: shown, choice: attempt?.choice ?? null, receipt: shown?.receipt ?? null });
+var RECEIPT = [["id", "receipt ID"], ["choice", "choice"], ["surface", "audience"], ["recorded_at", "recorded time"]];
+function receiptDifference(expected, got) {
+  const known = expected.receipt;
+  if (got === null)
+    return known === null ? null : "receipt";
+  if (got.surface !== "desktop")
+    return "audience";
+  if (expected.choice !== null && got.choice !== expected.choice)
+    return "choice";
+  return known === null ? null : RECEIPT.find(([key]) => known[key] !== got[key])?.[1] ?? null;
+}
+function termDifference({ id, terms }, got) {
+  if (got.id !== id)
+    return "test ID";
+  return terms === null ? null : TERMS.find(([key]) => terms[key] !== got[key])?.[1] ?? null;
+}
+var expiresInMs = (review) => Date.parse(review.expires_at) - Date.now();
+var HELD = "This test's only attempt is already reserved, with no choice recorded. This view cannot tell which choice was selected or whether it was sent.";
+var heldReason2 = (ctx, id) => knownOf(ctx, id)?.reserved ? HELD : "An earlier attempt on this test, from another profile or connection, is unresolved.";
+var unresolved = (attempt, review, reason) => ({ phase: attempt.refused ? "refused" : "uncertain", review, attempt, reason: `${reason} ${attempt.sent ? "Your choice may still be recorded." : "No choice was sent from this view."}` });
+function openPhase(got) {
+  if (got.state === "expired" || expiresInMs(got) <= 0)
+    return "expired";
+  return got.intents === null ? "closed" : "ready";
+}
+function settled(ctx, got, attempt) {
+  if (got.receipt !== null)
+    return { phase: "recorded", review: got, attempt: null, reason: "" };
+  if (attempt !== null)
+    return unresolved(attempt, got, `The test reads ${got.state} and ${got.reserved ? "reserved" : "not reserved as of this check"}.`);
+  if (isHeld(ctx, got.id) && got.state === "open")
+    return { phase: "uncertain", review: got, attempt, reason: heldReason2(ctx, got.id) };
+  return { phase: openPhase(got), review: got, attempt, reason: got.reserved ? "Its only attempt was reserved, but no choice was recorded." : "" };
+}
+function judge(ctx, shown, attempt, expected, got) {
+  const term = termDifference(expected, got);
+  const field = term ?? receiptDifference(expected, got.receipt);
+  if (field === null)
+    return settled(ctx, got, attempt);
+  const reason = field === "choice" && expected.choice !== null ? `The returned choice differs from ${expected.choice}.` : `The returned ${field} differs.`;
+  return { phase: term === null ? "mismatch" : "changed", review: shown, attempt, reason };
+}
+async function fetchReview(ctx, id) {
+  try {
+    return parseReview(await ctx.rest(`/v2/decision-host/probes/${id}?surface=desktop`));
+  } catch {
+    return null;
+  }
+}
+async function readTest(ctx, scope, id, shown, own) {
+  const got = await fetchReview(ctx, id);
+  if (got?.reserved)
+    learn(ctx, scope, got.id, { reserved: true });
+  const attempt = own ?? carried(ctx, scope, id);
+  if (got !== null)
+    return judge(ctx, shown, attempt, expectedOf(id, shown, attempt), got);
+  if (attempt !== null && !shown?.receipt)
+    return unresolved(attempt, shown, "The test could not be read.");
+  return { phase: shown === null ? "unavailable" : "stale", review: shown, attempt, reason: "" };
+}
+function heldOutcome(ctx, scope, review) {
+  if (!isHeld(ctx, review.id))
+    return null;
+  const attempt = carried(ctx, scope, review.id);
+  return attempt === null ? { phase: "uncertain", review, attempt, reason: heldReason2(ctx, review.id) } : unresolved(attempt, review, "An earlier attempt is unresolved.");
+}
+var REFUSALS = new Set([401, 403, 404, 409, 422]);
+async function post(ctx, id, step, body) {
+  try {
+    return { body: await ctx.rest(`/v2/decision-host/probes/${id}/${step}?surface=desktop`, { method: "POST", body }) };
+  } catch (err) {
+    return REFUSALS.has(parseV2Error(err).status) ? "refused" : "lost";
+  }
+}
+function acknowledged(body, review, attemptId) {
+  const got = parseReview(body);
+  if (!isRecord6(body) || got === null || termDifference({ id: review.id, terms: review }, got) !== null)
+    return null;
+  const reference = body["reservation_id"];
+  const own = body["attempt_id"] === attemptId && got.state === "open" && got.reserved;
+  return own && typeof reference === "string" && isTestId(reference) ? reference : null;
+}
+function judgeReply(ctx, review, attempt, body) {
+  const got = parseReview(body);
+  const receipt = isRecord6(body) && typeof body["replayed"] === "boolean" ? parseReceipt(body["receipt"]) : null;
+  if (got === null || got.receipt === null || receipt === null)
+    return unresolved(attempt, review, "No usable response was received.");
+  return judge(ctx, review, attempt, { id: review.id, terms: review, choice: attempt.choice, receipt }, got);
+}
+async function submitChoice(ctx, scope, review, choice, live) {
+  let attempt = { choice, sent: false, refused: false };
+  const { id, version, terms_digest } = review;
+  const stop = (why, reason) => {
+    attempt = { ...attempt, refused: why === "refused" };
+    return unresolved(attempt, review, reason);
+  };
+  learn(ctx, scope, id, { scope, attempt, pending: true });
+  try {
+    const attemptId = newIdempotencyKey();
+    const reserved = await post(ctx, id, "reservations", { version, terms_digest, attempt_id: attemptId });
+    if (typeof reserved === "string")
+      return stop(reserved, "No usable reservation reply was received.");
+    const reservationId = acknowledged(reserved.body, review, attemptId);
+    if (reservationId === null)
+      return stop("lost", "No usable reservation reply was received.");
+    learn(ctx, scope, id, { reserved: true });
+    if (!live() || expiresInMs(review) <= 0)
+      return stop("lost", "The test was reserved, but this review ended first.");
+    attempt = { ...attempt, sent: true };
+    learn(ctx, scope, id, { attempt });
+    const sent = await post(ctx, id, "choices", { version, choice, inputs: {}, idempotency_key: attemptId, intent: review.intents?.[choice], reservation_id: reservationId });
+    return typeof sent === "string" ? stop(sent, "No usable response was received.") : judgeReply(ctx, review, attempt, sent.body);
+  } finally {
+    learn(ctx, scope, id, { attempt, pending: false });
+  }
+}
+
+// src/desktop/api/desktopTestSession.ts
+var ENTRY = { phase: "entry", notice: "" };
+
+class DesktopTestSession {
+  ctx;
+  view = ENTRY;
+  turn = 0;
+  expiry;
+  listener = () => {
+    return;
+  };
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+  start(listener) {
+    this.listener = listener;
+    listener(this.view);
+    const stop = onRequestScope(() => {
+      this.inScope();
+    });
+    return () => {
+      stop();
+      this.listener = () => {
+        return;
+      };
+      this.show(ENTRY);
+    };
+  }
+  show(next) {
+    this.turn++;
+    this.view = next;
+    clearTimeout(this.expiry);
+    if (next.phase === "ready" && next.review !== null) {
+      this.expiry = setTimeout(() => {
+        this.show({ ...next, phase: "expired" });
+      }, Math.max(0, expiresInMs(next.review)));
+    }
+    this.listener(next);
+  }
+  inScope() {
+    if (this.view.phase === "entry" || this.view.scope === requestScope())
+      return true;
+    this.show({ phase: "entry", notice: "Profile changed. Review a test in this profile." });
+    return false;
+  }
+  async follow(pending, ask) {
+    this.show(pending);
+    const asked = this.turn;
+    const live = () => asked === this.turn && this.inScope();
+    const outcome = await ask(live);
+    if (live())
+      this.show({ ...pending, ...outcome });
+  }
+  review(raw) {
+    const id = raw.trim();
+    const scope = requestScope();
+    const base = { id, scope, review: null, attempt: null, reason: "" };
+    if (scope === null || !isTestId(id))
+      this.show({ ...base, phase: "unavailable" });
+    else
+      this.follow({ ...base, phase: "loading" }, () => readTest(this.ctx, scope, id, null, null));
+  }
+  check() {
+    const at = this.view;
+    if (!this.inScope() || at.phase === "entry" || at.scope === null)
+      return;
+    const { scope, id, review, attempt } = at;
+    this.follow({ ...at, phase: "checking" }, () => readTest(this.ctx, scope, id, review, attempt));
+  }
+  choose(choice) {
+    const at = this.view;
+    if (!this.inScope() || at.phase !== "ready" || at.review === null || at.scope === null)
+      return;
+    const { scope, review } = at;
+    const held = heldOutcome(this.ctx, scope, review);
+    if (expiresInMs(review) <= 0)
+      this.show({ ...at, phase: "expired" });
+    else if (held !== null)
+      this.show({ ...at, ...held });
+    else
+      this.follow({ ...at, phase: "sending", attempt: { choice, sent: false, refused: false } }, (live) => submitChoice(this.ctx, scope, review, choice, live));
+  }
+  changeId() {
+    this.show(ENTRY);
+  }
+}
+
+// src/desktop/views/settings/DesktopTest.tsx
+import { jsx as jsx80, jsxs as jsxs71, Fragment as Fragment19 } from "react/jsx-runtime";
+var OPEN_COMMAND = "hermes factonio decision-host open --desktop --json";
+var showCommand = (id) => `hermes factonio decision-host show ${id} --json`;
+var READ_ONLY2 = "Do not submit again. Check again only reads this test.";
+var COPY2 = {
+  loading: ["Loading test…", ""],
+  checking: ["Checking this test…", ""],
+  sending: ["Recording {choice}…", "Do not submit again."],
+  ready: ["Ready to choose", "Compare these terms with your terminal. If anything differs, stop. Either choice records only this test."],
+  closed: ["Test unavailable", "This request cannot reserve this test. Stop if access was refused."],
+  expired: ["Test expired", "This test is closed. No choice is available. {reason}"],
+  recorded: ["Test choice recorded", "Compare the original terms and receipt in your terminal. Stop if anything differs. This receipt does not prove who sent the choice or which app they used."],
+  uncertain: ["Outcome uncertain{choice}", `{reason} ${READ_ONLY2}`],
+  refused: ["Submission refused", "Stop the trial. No further choice is available. Check again only reads this test."],
+  changed: ["Test does not match", `{reason} Stop the trial. ${READ_ONLY2}`],
+  mismatch: ["Receipt does not match", `{reason} Stop the trial. ${READ_ONLY2}`],
+  stale: ["Cannot refresh", "These are the last terms shown. Do not choose from this copy."],
+  unavailable: ["Test unavailable", "Cannot read an eligible Desktop test. Check the ID, host and profile. Stop if access was refused."]
+};
+var WARN = new Set(["closed", "expired", "uncertain", "refused", "changed", "mismatch", "stale", "unavailable"]);
+var NO_CHECK = new Set(["loading", "checking", "sending", "closed", "expired", "unavailable"]);
+var CHANGE_ID = new Set(["ready", "closed", "expired", "recorded", "stale", "unavailable"]);
+function textOf(view) {
+  const [title, copy] = COPY2[view.phase];
+  const attempted = view.attempt?.choice ?? "";
+  const choice = view.phase === "uncertain" && attempted !== "" ? ` · ${attempted}` : attempted;
+  return { title: title.replace("{choice}", choice), copy: copy.replace("{reason}", view.reason).trim() };
+}
+function moveFocus(target) {
+  const active = globalThis.document?.activeElement;
+  if (!active || active === document.body || active.closest?.(".fc2-dt-body"))
+    target?.focus();
+}
+function Terms({ review }) {
+  return /* @__PURE__ */ jsxs71(Fragment19, {
+    children: [
+      /* @__PURE__ */ jsx80("h3", {
+        className: "fc2-dt-q",
+        children: review.question
+      }, "q"),
+      /* @__PURE__ */ jsx80("p", {
+        className: "fc2-dt-p",
+        children: review.effect
+      }, "e"),
+      /* @__PURE__ */ jsx80(KeyValue, {
+        rows: [["Test ID", review.id], ["Version", review.version], ["Terms digest", review.terms_digest], ["Expires", review.expires_at]]
+      }, "t")
+    ]
+  });
+}
+function Status2({ view, statusRef }) {
+  const { title, copy } = textOf(view);
+  const receipt = view.phase === "recorded" || view.phase === "stale" ? view.review?.receipt : null;
+  return /* @__PURE__ */ jsxs71("article", {
+    ref: statusRef,
+    className: "fc2-dt-status",
+    "data-phase": view.phase,
+    "data-tone": WARN.has(view.phase) ? "warn" : "info",
+    "aria-label": title,
+    tabIndex: -1,
+    children: [
+      /* @__PURE__ */ jsx80("strong", {
+        children: title
+      }, "t"),
+      receipt ? /* @__PURE__ */ jsx80(KeyValue, {
+        rows: [["Receipt ID", receipt.id], ["Choice", receipt.choice], ["Recorded", receipt.recorded_at], ["Audience", receipt.surface], ["Continuation", "not_requested"]]
+      }, "r") : null,
+      copy ? /* @__PURE__ */ jsx80("p", {
+        className: "fc2-dt-p",
+        children: copy
+      }, "c") : null,
+      receipt ? /* @__PURE__ */ jsx80("code", {
+        className: "fc2-dt-cmd",
+        children: showCommand(view.id)
+      }, "s") : null
+    ]
+  });
+}
+function Lookup({ notice, fieldRef, onReview }) {
+  const [id, setId] = useState("");
+  const submit = (e) => {
+    e.preventDefault();
+    if (id.trim() !== "")
+      onReview(id);
+  };
+  return /* @__PURE__ */ jsxs71(Fragment19, {
+    children: [
+      /* @__PURE__ */ jsx80("p", {
+        className: "fc2-dt-p",
+        children: "In your own interactive terminal on this host and profile, run:"
+      }, "h"),
+      /* @__PURE__ */ jsx80("code", {
+        className: "fc2-dt-cmd",
+        children: OPEN_COMMAND
+      }, "o"),
+      /* @__PURE__ */ jsxs71("p", {
+        className: "fc2-dt-p",
+        children: [
+          "Paste ",
+          /* @__PURE__ */ jsx80("b", {
+            children: "request.id"
+          }, "b"),
+          " below. The test lasts 30 minutes."
+        ]
+      }, "p"),
+      /* @__PURE__ */ jsxs71("form", {
+        className: "fc2-dt-row",
+        onSubmit: submit,
+        children: [
+          /* @__PURE__ */ jsx80("label", {
+            className: "fc2-dt-label",
+            htmlFor: "fc2-dt-id",
+            children: "Test ID"
+          }, "l"),
+          /* @__PURE__ */ jsx80("input", {
+            ref: fieldRef,
+            id: "fc2-dt-id",
+            className: "fc2-in fc2-mono",
+            autoComplete: "off",
+            spellCheck: false,
+            value: id,
+            onChange: (e) => setId(e.target.value)
+          }, "i"),
+          /* @__PURE__ */ jsx80("button", {
+            type: "submit",
+            className: "fc2-btn",
+            "data-action": "review-test",
+            disabled: id.trim() === "",
+            children: "Review test"
+          }, "b")
+        ]
+      }, "f"),
+      notice ? /* @__PURE__ */ jsx80("p", {
+        className: "fc2-dt-notice",
+        children: notice
+      }, "n") : null
+    ]
+  });
+}
+function DesktopTest({ ctx }) {
+  const session = useMemo(() => new DesktopTestSession(ctx), [ctx]);
+  const [view, setView] = useState(ENTRY);
+  useEffect(() => session.start(setView), [session]);
+  const statusRef = useRef(null);
+  const fieldRef = useRef(null);
+  const shownRef = useRef(view);
+  useEffect(() => {
+    if (shownRef.current === view)
+      return;
+    shownRef.current = view;
+    moveFocus(view.phase === "entry" ? fieldRef.current : statusRef.current);
+  }, [view]);
+  const button = (action, label, run) => /* @__PURE__ */ jsx80("button", {
+    type: "button",
+    className: "fc2-btn",
+    "data-action": action,
+    onClick: run,
+    children: label
+  }, action);
+  const said = view.phase === "entry" ? view.notice : Object.values(textOf(view)).join(" ");
+  return /* @__PURE__ */ jsxs71("div", {
+    className: "fc2-dt",
+    children: [
+      /* @__PURE__ */ jsx80(Disclosure, {
+        id: "fc2-desktop-test",
+        summary: "Desktop test",
+        children: /* @__PURE__ */ jsxs71("div", {
+          className: "fc2-dt-body",
+          children: [
+            /* @__PURE__ */ jsx80("p", {
+              className: "fc2-dt-why",
+              children: "Test whether Factonio can record a choice from Desktop. Neither choice authorizes or resumes work."
+            }, "w"),
+            view.phase === "entry" ? /* @__PURE__ */ jsx80(Lookup, {
+              notice: view.notice,
+              fieldRef,
+              onReview: (id) => session.review(id)
+            }, "l") : /* @__PURE__ */ jsxs71("section", {
+              className: "fc2-dt-review",
+              children: [
+                view.review ? /* @__PURE__ */ jsx80(Terms, {
+                  review: view.review
+                }, "t") : null,
+                /* @__PURE__ */ jsx80(Status2, {
+                  view,
+                  statusRef
+                }, "s"),
+                /* @__PURE__ */ jsxs71("div", {
+                  className: "fc2-dt-row",
+                  children: [
+                    view.phase === "ready" ? CHOICES2.map((c) => button(c, c === "confirm" ? "Confirm" : "Decline", () => session.choose(c))) : null,
+                    NO_CHECK.has(view.phase) ? null : button("check-again", "Check again", () => session.check()),
+                    CHANGE_ID.has(view.phase) ? button("change-id", "Change ID", () => session.changeId()) : null
+                  ]
+                }, "a")
+              ]
+            }, "v")
+          ]
+        }, "s")
+      }, "d"),
+      /* @__PURE__ */ jsx80("div", {
+        role: "status",
+        className: "fc2-sr-only",
+        children: said
+      }, "live")
+    ]
+  });
+}
+
 // src/desktop/views/settings/SettingsPage.tsx
-import { jsx as jsx80, jsxs as jsxs71 } from "react/jsx-runtime";
+import { jsx as jsx81, jsxs as jsxs72 } from "react/jsx-runtime";
 function SettingsPage({ ctx }) {
   const { status } = useStatusQuery(ctx);
-  return /* @__PURE__ */ jsx80("div", {
+  return /* @__PURE__ */ jsxs72("div", {
     className: "fc2-root fc2-settings",
-    children: /* @__PURE__ */ jsxs71("div", {
-      className: "fc2-repos-tab",
-      "data-section": "policy",
-      children: [
-        /* @__PURE__ */ jsxs71("div", {
-          className: "fc2-repos-nav",
-          children: [
-            /* @__PURE__ */ jsx80("h2", {
-              className: "fc2-view-title",
-              children: "Factory policy & Doctor"
-            }, "t"),
-            /* @__PURE__ */ jsx80(NavLink, {
-              href: pageHref({ tab: "settings" }),
-              children: "Repositories"
-            }, "repos")
-          ]
-        }, "nav"),
-        /* @__PURE__ */ jsx80(CapabilityGate, {
-          status,
-          requires: ["v2_policy"],
-          surface: "Factory policy & Doctor",
-          children: () => /* @__PURE__ */ jsx80(PolicySection, {
-            ctx
-          })
-        }, "policy")
-      ]
-    })
+    children: [
+      /* @__PURE__ */ jsx81(DesktopTest, {
+        ctx
+      }, "desktop-test"),
+      /* @__PURE__ */ jsxs72("div", {
+        className: "fc2-repos-tab",
+        "data-section": "policy",
+        children: [
+          /* @__PURE__ */ jsxs72("div", {
+            className: "fc2-repos-nav",
+            children: [
+              /* @__PURE__ */ jsx81("h2", {
+                className: "fc2-view-title",
+                children: "Factory policy & Doctor"
+              }, "t"),
+              /* @__PURE__ */ jsx81(NavLink, {
+                href: pageHref({ tab: "settings" }),
+                children: "Repositories"
+              }, "repos")
+            ]
+          }, "nav"),
+          /* @__PURE__ */ jsx81(CapabilityGate, {
+            status,
+            requires: ["v2_policy"],
+            surface: "Factory policy & Doctor",
+            children: () => /* @__PURE__ */ jsx81(PolicySection, {
+              ctx
+            })
+          }, "policy")
+        ]
+      }, "policy")
+    ]
   });
 }
 
 // src/desktop/index.tsx
-import { jsx as jsx81 } from "react/jsx-runtime";
+import { jsx as jsx82 } from "react/jsx-runtime";
 function injectStyles(ctx) {
   const style = document.createElement("style");
   style.textContent = STYLES;
@@ -21483,7 +22013,7 @@ function pageContributions(ctx) {
       id: "page",
       area: ROUTES_AREA,
       data: { path: ROUTE_PATH },
-      render: () => /* @__PURE__ */ jsx81(FactonioPage, {
+      render: () => /* @__PURE__ */ jsx82(FactonioPage, {
         ctx
       })
     },
@@ -21528,7 +22058,7 @@ function sidebarContributions(ctx) {
         hideOnly: true,
         dock: { pane: "files", pos: "center", enforce: true }
       },
-      render: () => /* @__PURE__ */ jsx81(RailPane, {
+      render: () => /* @__PURE__ */ jsx82(RailPane, {
         ctx
       })
     },
@@ -21536,14 +22066,14 @@ function sidebarContributions(ctx) {
       id: "status-pill",
       area: STATUSBAR_AREAS.right,
       order: 72,
-      render: () => /* @__PURE__ */ jsx81(Beacon, {
+      render: () => /* @__PURE__ */ jsx82(Beacon, {
         ctx
       })
     },
     {
       id: "your-turn",
       area: TRANSCRIPT_DIRECTIVE_AREA,
-      data: { name: "your-turn", render: (props) => /* @__PURE__ */ jsx81(YourTurnCard, {
+      data: { name: "your-turn", render: (props) => /* @__PURE__ */ jsx82(YourTurnCard, {
         ...props,
         ctx
       }) }
@@ -21560,7 +22090,7 @@ var desktop_default = {
       id: "settings",
       title: "Factonio",
       icon: "circuit-board",
-      render: () => /* @__PURE__ */ jsx81(SettingsPage, {
+      render: () => /* @__PURE__ */ jsx82(SettingsPage, {
         ctx
       })
     });

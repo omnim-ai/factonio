@@ -13,7 +13,8 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping, Optional
+from datetime import datetime
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 SURFACES: tuple[str, ...] = ("desktop", "dashboard", "cli", "mobile")
 HTTP_SURFACES: tuple[str, ...] = ("desktop", "dashboard")
@@ -54,6 +55,13 @@ AUTOMATION_USER_AGENT_VALUES: frozenset[str] = frozenset({"node", "bun", "deno"}
 OTHER_PAGE_FETCH_SITES: frozenset[str] = frozenset({"cross-site", "same-site"})
 INTENT_PREFIX_CHARS = 8
 PROBE_CHOICES: tuple[str, ...] = ("confirm", "decline")
+PROBE_QUESTION = "Confirm this harmless decision-host probe?"
+# What an opening is for. A Desktop test is the one target a Desktop caller may answer before Desktop owner input is
+# demonstrated; its purpose and effect are part of the digested terms. A row naming any other purpose is `INVALID`.
+ORDINARY, DESKTOP_TEST, INVALID = "ordinary", "desktop_test", "invalid"
+DESKTOP_TEST_EFFECT = ("Reserve this test\u2019s only attempt, then record Confirm or Decline. An interruption can leave this "
+                       "test read-only with no choice recorded. No notification is sent and no work is authorized or "
+                       "resumed.")
 
 
 @dataclass(frozen=True)
@@ -176,6 +184,11 @@ def caller_verdict(caller: Caller, support: Mapping[str, Mapping[str, Any]]) -> 
         return Verdict(False, "unsupported_surface", "This surface cannot record owner decisions.")
     if not entry.get("owner_input"):
         return Verdict(False, "owner_input_unavailable", str(entry.get("reason") or "Owner input is unavailable."))
+    return _origin_verdict(caller)
+
+
+def _origin_verdict(caller: Caller) -> Verdict:
+    """The worker, agent, automation and interactivity refusals every owner choice shares."""
     if caller.worker:
         return Verdict(False, "worker_origin", "Owner decisions cannot be recorded from a Factonio worker.")
     if caller.automation:
@@ -184,6 +197,68 @@ def caller_verdict(caller: Caller, support: Mapping[str, Mapping[str, Any]]) -> 
     if not caller.interactive:
         return Verdict(False, "not_interactive", "Owner decisions need an explicit choice in an interactive surface.")
     return ALLOWED
+
+
+def desktop_test_verdict(caller: Caller, facts: HostFacts) -> Verdict:
+    """Whether ``caller`` may answer a Desktop test: `caller_verdict` for Desktop owner input, less only the earlier
+    demonstration that the test itself exists to make possible. Never support for a real decision."""
+    if caller.surface != "desktop":
+        return Verdict(False, "unsupported_surface",
+                       "A Desktop test can only be answered in Hermes Desktop, while it is open and unreserved; nothing was "
+                       "recorded.")
+    missing = _prerequisites("desktop", "owner_input", facts)
+    if missing:
+        return Verdict(False, "owner_input_unavailable", "Missing " + "; ".join(missing) + ".")
+    return _origin_verdict(caller)
+
+
+def submission_verdict(caller: Caller, facts: HostFacts) -> Verdict:
+    """Whether ``caller`` may submit to any probe at all, before the body or the target is read."""
+    if caller.surface == "desktop":
+        return desktop_test_verdict(caller, facts)
+    return caller_verdict(caller, support_report(facts))
+
+
+def target_verdict(purpose: str, caller: Caller, facts: HostFacts) -> Verdict:
+    """Whether ``caller`` may answer an opening of ``purpose``: the Desktop exception reaches a Desktop test only."""
+    if purpose == DESKTOP_TEST:
+        return desktop_test_verdict(caller, facts)
+    if purpose == ORDINARY:
+        return caller_verdict(caller, support_report(facts))
+    return Verdict(False, "ineligible", "This probe cannot be answered; nothing was recorded.")
+
+
+def reservation_verdict(purpose: str, caller: Caller, facts: HostFacts) -> Verdict:
+    """Whether ``caller`` may reserve the one attempt on an opening of ``purpose``: only a Desktop test has one."""
+    if purpose == ORDINARY:
+        return Verdict(False, "ineligible", "Only a Desktop test takes a reservation; nothing was recorded.")
+    return target_verdict(purpose, caller, facts)
+
+
+def desktop_test_evidence(expires_at: str, generation: int = 1) -> dict[str, Any]:
+    """The one harmless opening template of a Desktop test: never a session."""
+    return {"purpose": DESKTOP_TEST, "generation": generation, "question": PROBE_QUESTION,
+            "choices": list(PROBE_CHOICES), "effect": DESKTOP_TEST_EFFECT, "expires_at": expires_at,
+            "driver_session": None}
+
+
+def _aware_time(value: Any) -> bool:
+    try:
+        return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def probe_purpose(evidence: Mapping[str, Any], actor: Any) -> str:
+    """`ORDINARY` for an opening that names no purpose, `DESKTOP_TEST` for exactly the owner CLI's harmless template,
+    else `INVALID` (another purpose, a session, changed text, an unusable generation or expiry, an unknown field)."""
+    if "purpose" not in evidence:
+        return ORDINARY
+    generation, expires_at = evidence.get("generation"), evidence.get("expires_at")
+    if actor != "cli" or type(generation) is not int or generation < 1 or not _aware_time(expires_at):
+        return INVALID
+    opening = {k: v for k, v in evidence.items() if k not in ("schema", "probe_id")}
+    return DESKTOP_TEST if opening == desktop_test_evidence(str(expires_at), generation) else INVALID
 
 
 @dataclass(frozen=True)
@@ -203,6 +278,45 @@ def intent_digest(terms: Terms) -> str:
     raw = json.dumps([terms.request_id, terms.generation, terms.terms_digest, terms.choice, dict(terms.inputs),
                       terms.audience], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def choice_evidence(terms: Terms) -> dict[str, Any]:
+    """The binding a committed choice on ``terms`` stores."""
+    return {"generation": terms.generation, "terms_digest": terms.terms_digest, "choice": terms.choice,
+            "surface": terms.audience, "intent": intent_digest(terms)}
+
+
+def attempt_digest(attempt_id: str) -> str:
+    """The stored form of one click's attempt key: a stored reservation never shows the key itself."""
+    return hashlib.sha256(attempt_id.encode("utf-8")).hexdigest()
+
+
+def reservation_evidence(generation: int, digest: str, attempt: str) -> dict[str, Any]:
+    """The choice-neutral binding a reservation stores: the reviewed terms and the `attempt_digest` of one click."""
+    return {"generation": generation, "terms_digest": digest, "surface": "desktop", "attempt": attempt}
+
+
+def attempt_consistent(reservations: Sequence[Mapping[str, Any]], choice: Optional[Mapping[str, Any]],
+                       bindings: Iterable[Terms]) -> bool:
+    """Whether the stored rows (``{id, evidence}``) of one Desktop test are its own: at most one reservation, on the
+    current terms, and a choice only as one of ``bindings`` made under that reservation."""
+    allowed = list(bindings)
+    for row in reservations:
+        attempt = row["evidence"].get("attempt")
+        if not isinstance(attempt, str) or not any(
+                row["evidence"] == {**reservation_evidence(t.generation, t.terms_digest, attempt), "probe_id": t.request_id}
+                for t in allowed):
+            return False
+    if choice is None:
+        return len(reservations) <= 1
+    return len(reservations) == 1 and any(
+        choice["evidence"] == {**reserved_choice_evidence(t, str(reservations[0]["id"])), "probe_id": t.request_id}
+        for t in allowed)
+
+
+def reserved_choice_evidence(terms: Terms, reservation_id: str) -> dict[str, Any]:
+    """`choice_evidence` of a Desktop test's choice, which also names the reservation it was made under."""
+    return {**choice_evidence(terms), "reservation_id": reservation_id}
 
 
 def terms_digest(fields: Mapping[str, Any]) -> str:

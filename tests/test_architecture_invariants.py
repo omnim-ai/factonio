@@ -1356,7 +1356,7 @@ def _domain(name: str, *files: str) -> dict[str, str]:
 TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("arena", "arena"),
     **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e", "decision_host",
-              "decision_host_page", "decision_host_dashboard", "resource_status"),
+              "decision_host_page", "decision_host_dashboard", "decision_host_desktop", "resource_status"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
               "mechanical_verify_live_progress", "v2_foundation", "v2_insights", "insights_observation",
               "insights_performance_summary", "insights_performance_detail", "insights_hook_isolation",
