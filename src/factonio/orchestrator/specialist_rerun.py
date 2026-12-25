@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
-from collections.abc import Callable, Iterator, Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Any, Optional
 
@@ -201,6 +202,14 @@ def _commit(conn: Any, repo: Row, request: RerunRequest, actor: str, ctx: dict[s
         raise
 
 
+def _outlast_second(builds: Sequence[Row]) -> None:
+    """Wait (under a second) until none of ``builds`` was created in the current one. Cards record whole seconds, so this
+    is what tells an attempt made after an archived Build from one made before it once the attempt's Card is deleted."""
+    left = max((b["created_at"] for b in builds), default=0) + 1 - time.time()
+    if 0 < left <= 1:
+        time.sleep(left)
+
+
 def _admit(conn: Any, repo: Row, request: RerunRequest, actor: str, session_id: Optional[str],
            board: Optional[str]) -> dict[str, Any]:
     workstream = request.workstream
@@ -224,8 +233,9 @@ def _admit(conn: Any, repo: Row, request: RerunRequest, actor: str, session_id: 
     binding = round_binding(row, roster, str(repo["repo"]))
     if binding["workstream"] != workstream:
         raise ValueError(f"Verify round {row['id']} does not belong to Workstream {workstream}")
-    require_current_build(tasks, binding)
+    builds = require_current_build(tasks, binding)
     live = prove_target(repo, request.change_id, binding)  # may wait for a forge, so before the settings are held
+    _outlast_second([b for b in builds if str(b["id"]) != binding["parent"]])
     with _settings_held(repo) as repo:
         ctx, entry = _plan(repo, request, row, roster, binding, live, session_id, board)
         budget, epoch = _guard_limit(workstream, board, repo, binding["unit"], tasks, runs)

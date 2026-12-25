@@ -103,6 +103,12 @@ class TestAttemptFold(unittest.TestCase):
         self.assertEqual(replaced(first, second, advisory), [sdk, ("maint", ("", "t_m"))])
         [one] = sa.replaced_reviewers([(row, ROSTER)], [first])
         self.assertEqual((one.repo, one.head_sha, one.card_ids), (REPO.lower(), SHA.lower(), ("t_1", "t_2")))
+        self.assertEqual(one.admitted_at, (1767225600, 1767225600))
+        for ts, at in (("2026-01-01T00:00:07.999999Z", 1767225607), ("", None), ("soon", None), (None, None), (7, None)):
+            [one] = sa.replaced_reviewers([(row, ROSTER)], [{**first, "ts": ts}])
+            self.assertEqual(one.admitted_at, (1767225600, at), ts)
+        [one] = sa.replaced_reviewers([({**row, "ts": None}, ROSTER)], [first])
+        self.assertEqual(one.admitted_at, (None, 1767225600))
         elsewhere = {**copy.deepcopy(first), "workstream": "other", "evidence": None}
         self.assertEqual(replaced(first, second, elsewhere), [sdk], "another Workstream's record says nothing here")
         foreign = copy.deepcopy(second)

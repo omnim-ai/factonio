@@ -24,7 +24,7 @@ from typing import Any, NamedTuple, Optional
 
 from ..foundation.ports import RepoIdentity
 from ..foundation.validators import full_sha_or_none, validate_full_sha
-from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, normalize_card_phase
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, normalize_card_phase, parse_iso
 
 Card = Mapping[str, Any]
 PRIOR_SOURCES_LABEL = "- Prior finding sources:"
@@ -847,12 +847,22 @@ def effective_roster(row: Row, roster: Row, records: Iterable[Row], *, repo: str
 
 class ReplacedReviewer(NamedTuple):
     """One reviewer of one round after its accepted reruns: the Cards of its attempts, oldest first (``""``: the first
-    never started), and what each reviewed."""
+    never started), when the Trail admitted each (`_admitted_at`), and what each reviewed."""
 
     repo: str
     head_sha: str
     reviewer_id: str
     card_ids: tuple[str, ...]
+    admitted_at: tuple[Optional[float], ...]
+
+
+def _admitted_at(attempt: Row) -> Optional[float]:
+    """The whole second the row that made ``attempt`` was recorded in, the precision of a Card's ``created_at``; ``None``
+    when it is unreadable."""
+    try:
+        return parse_iso(attempt["ts"]).replace(microsecond=0).timestamp()
+    except (AttributeError, ValueError):
+        return None
 
 
 def replaced_reviewers(rounds: Iterable[tuple[Row, Optional[Row]]], records: Sequence[Row]) -> list[ReplacedReviewer]:
@@ -871,7 +881,8 @@ def replaced_reviewers(rounds: Iterable[tuple[Row, Optional[Row]]], records: Seq
         found = effective_roster(row, roster, mine, repo=repo)
         if found["attempts_error"] is None:
             head = str(_object(row.get("evidence")).get("head_sha") or "").lower()
-            out += [ReplacedReviewer(repo, head, r["id"], tuple(str(a["card_id"] or "") for a in r["attempts"]))
+            out += [ReplacedReviewer(repo, head, r["id"], tuple(str(a["card_id"] or "") for a in r["attempts"]),
+                                     tuple(_admitted_at(a) for a in r["attempts"]))
                     for r in found["reviewers"] if r["attempts_error"] is None and len(r["attempts"]) > 1]
     return out
 

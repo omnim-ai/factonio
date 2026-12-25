@@ -223,13 +223,14 @@ class TestRerunCore(unittest.TestCase):
 
         def charge(second: Any, *, ids: tuple[str, ...] = ("t_a", "t_b"), repo: str = "acme/svc", at: Any = 9,
                    order: tuple[str, ...] = ("t_a", "t_b", "t_2"), first: str = "reject", third: Any = None,
-                   unit: str = UNIT, code: str = "pass", replaced: bool = True) -> int:
+                   unit: str = UNIT, code: str = "pass", replaced: bool = True,
+                   admitted: tuple[Any, ...] = (3, 4, 5)) -> int:
             cards = {"t_2": {**_task("t_2", 9), "created_at": at}, "t_a": _task("t_a", 3, body=header, phase="verify-specialist"),
                      "t_b": _task("t_b", 4, unit, body=header, phase="verify-specialist"),
                      "t_c": _task("t_c", 5, body=header, phase="verify-specialist")}
             runs = {"t_a": [run(first, 3)], "t_b": second, "t_c": third, "t_v": [run(code, 3)]}
             tasks = [_task("t_1", 1), _task("t_v", 2, phase="verify-code"), *(cards[c] for c in order)]
-            chain = [rn.ReplacedReviewer(repo, head, "sdk", ids)] if replaced else []
+            chain = [rn.ReplacedReviewer(repo, head, "sdk", ids, admitted[:len(ids)])] if replaced else []
             out = rc.unit_retries(tasks, {k: v for k, v in runs.items() if v is not None},
                                   rc.RetryRecords(replaced=chain), max_retries=3)
             self.assertEqual(set(out["by_card"]), {t["id"] for t in tasks}, "an answered Card is still counted")
@@ -257,6 +258,12 @@ class TestRerunCore(unittest.TestCase):
                 ("the replacement came after the Build", 1, charge(passed, order=("t_a", "t_2", "t_b"))),
                 ("the replacement's Card is gone", 1, charge(None, order=("t_a", "t_2"))),
                 ("a newest attempt whose Card is gone", 1, charge(passed, ids=three)),
+                ("one deleted that was admitted after the Build", 0, charge(passed, ids=three, admitted=(3, 4, 10))),
+                ("one deleted that was admitted in the Build's second", 1, charge(passed, ids=three, admitted=(3, 4, 9))),
+                ("one deleted at an unknown time", 1, charge(passed, ids=three, admitted=(3, 4, None))),
+                ("a present attempt needs no recorded time", 0, charge(passed, admitted=(None, None))),
+                ("a present attempt recorded a second after its Card", 0, charge(passed, admitted=(3, 10))),
+                ("only a later attempt was deleted, the rejection stands", 1, charge(None, order=("t_a", "t_2"), admitted=(3, 10))),
                 ("a newest attempt that is unfinished", 1, charge(passed, ids=three, order=(*three, "t_2"))),
                 ("a chain that ends in a pass", 0, charge([run("reject", 4)], ids=three, order=(*three, "t_2"), third=passed)),
                 ("an attempt made after the Build", 0, charge(passed, ids=three, order=("t_a", "t_b", "t_2", "t_c"),
@@ -935,6 +942,14 @@ def _archive(card_id: str) -> None:
         assert kanban_db.archive_task(conn, card_id), card_id
 
 
+def _delete(card_id: str) -> None:
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        assert kanban_db.delete_archived_task(conn, card_id), card_id
+
+
 class TestSharedRetries(_Case):
     def test_every_reader_counts_the_same_retries(self):
         from factonio.orchestrator import workstream_status
@@ -1043,6 +1058,47 @@ class TestSharedRetries(_Case):
                 fx.settle("sdk", late, res["card_id"])
                 _archive(_rows()[0]["card_id"])
                 self.assertEqual(self._counted(fx, build), (charge, len(verdicts) + charge))
+
+    def test_a_deleted_attempt_controls_only_the_builds_created_after_it(self):
+        for rejected_only in (False, True):
+            with self.subTest("deleted after the Build", rejected_only=rejected_only), fixture(max_retries=5) as fx:
+                verdicts = ("reject",) if rejected_only else ("reject", "pass")
+                self._reviewed(fx, *verdicts)
+                build, charge = _build()["task_id"], int(rejected_only)
+                _archive(build)
+                res = fx.tool(expected_attempt=len(verdicts))
+                self.assertTrue(res["ok"], res)
+                want = charge, len(verdicts) + charge
+                self.assertEqual(self._counted(fx, build), want)
+                _archive(res["card_id"])
+                self.assertEqual(self._counted(fx, build), want)
+                _delete(res["card_id"])
+                self.assertEqual(self._counted(fx, build), want, "the Build keeps its charge, the attempt its own")
+                self.assertEqual((_reviewer()["state"], _reviewer()["controlling_attempt"]), ("missing", len(verdicts) + 1))
+        with self.subTest("deleted before the Build"), fixture(max_retries=5) as fx:
+            self._reviewed(fx, "reject", "pass")
+            gone = fx.tool(expected_attempt=2)["card_id"]
+            _archive(gone)
+            _delete(gone)
+            build = _build()
+            self.assertTrue(build["ok"], build)
+            self.assertEqual(self._counted(fx, build["task_id"]), (1, 3), "a missing attempt never frees a Build")
+
+    def test_an_attempt_is_never_admitted_in_the_second_an_archived_later_build_was_created_in(self):
+        from factonio.orchestrator import specialist_rerun as shell
+
+        for created, waits in (((), []), ((99,), []), ((99, 100), [0.75]), ((101,), []), ((5000,), [])):
+            with self.subTest(created=created), mock.patch.object(shell, "time") as clock:
+                clock.time.return_value = 100.25
+                shell._outlast_second([{"created_at": at} for at in created])
+                self.assertEqual([c.args[0] for c in clock.sleep.call_args_list], waits)
+        with fixture() as fx:
+            self._reviewed(fx, "pass")
+            build = _build()["task_id"]
+            _archive(build)
+            with mock.patch.object(shell, "_outlast_second") as wait:
+                self.assertTrue(fx.tool()["ok"])
+            self.assertEqual([b["id"] for b in wait.call_args.args[0]], [build])
 
     def test_a_replacement_the_trail_cannot_prove_leaves_the_build_charged(self):
         for name, sql in (("the round is gone", "DELETE FROM decisions WHERE decision = 'spawn_verify'"),

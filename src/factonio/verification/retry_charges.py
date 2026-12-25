@@ -101,8 +101,10 @@ def _answered(cards: Sequence[Row], runs: Mapping[Any, Any], replaced: Sequence[
         elif phase == "build":
             seen = since.pop(key, {})
             for reviewer in replaced if _is_time(card.get("created_at")) else ():
-                # An attempt made after this Build is not its concern; one whose Card is gone controlled and never passed.
-                ids = [i for i in reviewer.card_ids if i in seen or i not in board]
+                # An attempt made after this Build is not its concern. One whose Card is gone never passed, and it controlled
+                # unless its row proves a later second (`orchestrator.specialist_rerun` never admits one in the Build's own).
+                ids = [i for i, at in zip(reviewer.card_ids, reviewer.admitted_at, strict=True)
+                       if i in seen or i not in board and (at is None or at <= card["created_at"])]
                 last = seen.get(ids[-1]) if ids else None
                 if last is not None and _header_repo(last) == reviewer.repo \
                         and _had_passed(reviewer, last, runs, card["created_at"]):
