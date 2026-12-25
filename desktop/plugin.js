@@ -3618,9 +3618,10 @@ async function reconcile(ctx, ends, client, end, focus) {
 }
 var submissions = 0;
 var choiceOf = (out, op, label) => !out.ok && out.error.code === "resume_pending" ? `${op === "answer" ? "You chose" : "Saved answer"}: ${label}.` : null;
-async function submitAnswer(ctx, client, item, action, label, ends = answerEndsFor(ctx)) {
-  if (answerEndsFor(ctx) !== ends || sendingOf(ctx, item) !== undefined)
+async function submitAnswer(ctx, client, item, action, label) {
+  if (sendingOf(ctx, item) !== undefined)
     return;
+  const ends = answerEndsFor(ctx);
   const reads = ends.readsOf(item.id);
   reads.note(item);
   if (reads.at === 0)
@@ -5738,8 +5739,12 @@ function AnswerReceipt({ ctx, end }) {
 }
 function Submit({ ctx, item, action, label, sending, describedBy, children }) {
   const client = useQueryClient();
-  const ends = useAnswerEnds(ctx);
+  const shownIn = useAnswerEnds(ctx);
   const locked = sending !== undefined || !action.enabled;
+  const submit = () => {
+    if (!locked && answerEndsFor(ctx) === shownIn)
+      submitAnswer(ctx, client, item, action, label);
+  };
   return /* @__PURE__ */ jsx16("button", {
     type: "button",
     className: `fc2-btn fc2-wa-send${action.kind === "resume_worker" ? " fc2-btn--pri" : ""}`,
@@ -5749,10 +5754,7 @@ function Submit({ ctx, item, action, label, sending, describedBy, children }) {
     disabled: !action.enabled,
     "aria-disabled": locked ? "true" : undefined,
     "aria-busy": sending !== undefined && actionId(sending) === actionId(action) ? "true" : undefined,
-    onClick: () => {
-      if (!locked)
-        submitAnswer(ctx, client, item, action, label, ends);
-    },
+    onClick: submit,
     children
   });
 }

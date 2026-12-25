@@ -1209,14 +1209,6 @@ describe('Work tab: answering a worker in the card', () => {
     expect(discs(open).map(d => d[0])).toContain('Worker message')
   })
 
-  test('a withheld answer says why once and offers no Send; its drafts stay', () => {
-    const off = { enabled: false, disabled_reason: 'Only the Repository owner can answer.' }
-    cardEnv([asked(A_ID, 'Build: sidebar budget', null, 'Why.', {}, OPTIONS.map(o => sendOf(A_ID, o.id, off)))])
-    const c = card(at(mountArea('page'), HREF))
-    expect([sends(c), findAll(c, byAttr('data-part', 'withheld')).map(h => normText(h.node)), discs(c).map(d => d[0])])
-      .toEqual([[], ['Only the Repository owner can answer.'], ['Draft in chat instead', 'Card details']])
-  })
-
   test('saved but not resumed: the choice and only Retry resume, at once and after a reload; the retry never answers again', async () => {
     cardEnv([ASKED])
     let reply: () => unknown = refusal(409, 'resume_pending', 'Your answer is saved, but this attempt did not resume the Card.')
@@ -1234,42 +1226,6 @@ describe('Work tab: answering a worker in the card', () => {
     await settle()
     expect(m.posts().at(-1)?.opts?.body).toEqual({ request_key: `k-${A_ID}`, op: 'resume', intent: 'i-resume', confirmed: true })
     expect([end(card(again(m))), m.posts().length]).toEqual([[['sent', 'Answered: Restart at 1x only This Card resumed and is queued to run. No new comment was added.']], 2])
-  })
-
-  test('a stale choice shows what happened: answered or closed in its place, a replacement above the current question', async () => {
-    const after = async (items: unknown[], status: number, code: string, message: string) => {
-      cardEnv([ASKED])
-      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? refusal(status, code, message)() : inboxOf(items)) })
-      fire(find(card(at(m, HREF)), byAttr('aria-label', 'Send: Restart at 1x only')))
-      await tick()
-      cardEnv(items)
-      await settle()
-      const tree = detail(again(m))
-      return [end(tree)[0]?.[1], findAll(tree, hasCls('fc2-iv-headline')).map(h => normText(h.node)), sends(tree).length, m.focusLog.at(-1)?.startsWith('Your answer was not sent')]
-    }
-    expect(await after([], 409, 'conflict', 'Already answered: 1x and 2x.')).toEqual(['Your answer was not sent Already answered: 1x and 2x.', ['Which cases must stay fast?'], 0, true])
-    expect(await after([], 404, 'not_found', 'This question is closed. Nothing was sent.')).toEqual(['Your answer was not sent This question is closed. Nothing was sent.', ['Which cases must stay fast?'], 0, true])
-    expect(await after([NEWER], 409, 'stale_snapshot', 'The worker replaced this question.')).toEqual(['Your answer was not sent The worker replaced this question.', ['Which hosts count?'], 3, true])
-  })
-
-  test('an unconfirmed end is never a success: nothing can be sent until a fresh read succeeds', async () => {
-    for (const lost of [refusal(503, 'store_unavailable', 'Factonio cannot confirm it.'), () => Promise.reject(new Error('socket closed'))]) {
-      cardEnv([ASKED])
-      let inbox: () => unknown = refusal(503, 'store_unavailable', 'kanban.db is unreadable.')
-      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? lost() : inbox()) })
-      fire(find(card(at(m, HREF)), byAttr('aria-label', 'Send: Restart at 1x only')))
-      await settle()
-      const locked = () => { const c = card(again(m)); return [end(c)[0]?.[0], normText(c).includes('Answer not confirmed'), sends(c).length, button(c, 'resume_worker')] }
-      expect(locked()).toEqual(['unconfirmed', true, 0, null])
-      fire(button(card(again(m)), 'check-answer'))
-      await settle()
-      expect([locked(), end(card(again(m)))[0]?.[1]]).toEqual([['unconfirmed', true, 0, null], 'Answer not confirmed Could not refresh: kanban.db is unreadable. Refresh'])
-      inbox = () => inboxOf([SAVED])
-      cardEnv([SAVED])
-      fire(button(card(again(m)), 'check-answer'))
-      await settle()
-      expect([end(card(again(m)))[0]?.[1], m.posts().length]).toEqual(['Answer saved: Restart at 1x only Your answer is saved. This Card is still blocked. Retry resume Retries only this Card. No new answer or comment.', 1])
-    }
   })
 })
 

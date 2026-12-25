@@ -571,16 +571,17 @@ describe('worker answers', () => {
       const [post, late] = [deferred<unknown>(), deferred<unknown>()]
       const { ctx, calls } = fakeCtx((_p, o) => (o?.method === 'POST' ? post.promise : late.promise))
       const one = answerEndsFor(ctx)
+      const shown = expand(InboxItem({ ctx, item: asked(), open: true, onToggle: () => undefined, taxonomy: undefined, variant: 'rail' }))
       const reading = readInbox(ctx, { scope: 'global' })
       const sending = submitAnswer(ctx, makeClient(), asked(), send('one'), 'one')
       profile = 'two'
       const two = answerEndsFor(ctx)
-      await submitAnswer(ctx, makeClient(), asked(), send('two'), 'two', one)
+      fire(find(shown, byAttr('aria-label', 'Send: two')))  // still showing the first: nothing goes to the second
       late.resolve({ items: [asked()] })
       await reading
       post.reject({ status: 409, body: { detail: { code: 'conflict', message: 'Paused.' } } })
       await sending
-      expect([two.get(ID), two.readsOf(ID).at, one.readsOf(ID).at > 0, calls.length]).toEqual([null, 0, true, 2])
+      expect([two.get(ID), two.readsOf(ID).at, one.readsOf(ID).at > 0, calls.map(c => c.opts?.method ?? 'GET')]).toEqual([null, 0, true, ['GET', 'POST']])
       expect([one.get(ID)?.settled, one.get(ID)?.unread]).toEqual([false, 'Could not refresh: the connection or profile changed.'])
     } finally { restore() }
   })
@@ -626,6 +627,50 @@ describe('worker answers', () => {
   const refusal = (status: number, code: string, message: string) => () => Promise.reject({ status, body: { detail: { code, message } } })
   const settle = async () => { await tick(); await tick() }
   afterEach(() => { env.queryData = {} })
+
+  test('a withheld answer says why once and offers no Send; its drafts stay', () => {
+    const responses = ['one', 'two'].map(id => ({ id, label: `Draft answer: ${id}`, effect: 'Nothing is sent.', draft: id }))
+    listed([{ ...(asked({ responses }) as Rec), actions: OFF.actions.map(a => ({ ...a, disabled_reason: 'Only the Repository owner can answer.' })) }])
+    const c = card(open(mountArea('page')))
+    expect([sends(c), findAll(c, byAttr('data-part', 'withheld')).map(h => normText(h.node)), findAll(c, hasCls('fc2-disc-btn')).map(h => normText(h.node))])
+      .toEqual([[], ['Only the Repository owner can answer.'], ['Draft in chat instead', 'Card details']])
+  })
+
+  test('a stale choice shows what happened: answered or closed in its place, a replacement above the current question', async () => {
+    const after = async (items: unknown[], status: number, code: string, message: string) => {
+      listed([ASKED])
+      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? refusal(status, code, message)() : inboxOf(items)) })
+      fire(find(card(open(m)), byAttr('aria-label', 'Send: one')))
+      await tick()
+      listed(items)
+      await settle()
+      const tree = detail(again(m))
+      return [end(tree)[0]?.[1], findAll(tree, hasCls('fc2-iv-headline')).map(h => normText(h.node)), sends(tree).length, m.focusLog.at(-1)?.startsWith('Your answer was not sent')]
+    }
+    expect(await after([], 409, 'conflict', 'Already answered: two.')).toEqual(['Your answer was not sent Already answered: two.', ['Which?'], 0, true])
+    expect(await after([], 404, 'not_found', 'This question is closed. Nothing was sent.')).toEqual(['Your answer was not sent This question is closed. Nothing was sent.', ['Which?'], 0, true])
+    expect(await after([NEWER], 409, 'stale_snapshot', 'The worker replaced this question.')).toEqual(['Your answer was not sent The worker replaced this question.', ['Newer?'], 2, true])
+  })
+
+  test('an unconfirmed end is never a success: nothing can be sent until a fresh read succeeds', async () => {
+    for (const lost of [refusal(503, 'store_unavailable', 'Factonio cannot confirm it.'), () => Promise.reject(new Error('socket closed'))]) {
+      listed([ASKED])
+      let inbox: () => unknown = refusal(503, 'store_unavailable', 'kanban.db is unreadable.')
+      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? lost() : inbox()) })
+      fire(find(card(open(m)), byAttr('aria-label', 'Send: one')))
+      await settle()
+      const locked = () => { const c = card(again(m)); return [end(c)[0]?.[0], normText(c).includes('Answer not confirmed'), sends(c).length, button(c, 'resume_worker')] }
+      expect(locked()).toEqual(['unconfirmed', true, 0, null])
+      fire(button(card(again(m)), 'check-answer'))
+      await settle()
+      expect([locked(), end(card(again(m)))[0]?.[1]]).toEqual([['unconfirmed', true, 0, null], 'Answer not confirmed Could not refresh: kanban.db is unreadable. Refresh'])
+      inbox = () => inboxOf([SAVED])
+      listed([SAVED])
+      fire(button(card(again(m)), 'check-answer'))
+      await settle()
+      expect([end(card(again(m)))[0]?.[1], m.posts().length]).toEqual(['Answer saved: one Your answer is saved. This Card is still blocked. Retry resume Retries only this Card. No new answer or comment.', 1])
+    }
+  })
 
   /** Send the first choice, refused with `code`; the list keeps its old copy (its refetch failed) and `inbox` answers the
    * card's own read. */

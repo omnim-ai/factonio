@@ -312,10 +312,10 @@ let submissions = 0
 const choiceOf = (out: Posted, op: AnswerEnd['op'], label: string): string | null =>
   !out.ok && out.error.code === 'resume_pending' ? `${op === 'answer' ? 'You chose' : 'Saved answer'}: ${label}.` : null
 
-/** Post one served answer or resume of `item`; nothing while another one of it is in flight, or once the request scope it
- * was shown in (`ends`) is gone. `label`: its choice. */
-export async function submitAnswer(ctx: PluginContext, client: Client, item: InboxItemV2, action: ActionV2, label: string, ends = answerEndsFor(ctx)): Promise<void> {
-  if (answerEndsFor(ctx) !== ends || sendingOf(ctx, item) !== undefined) return
+/** Post one served answer or resume of `item`; nothing while another one of it is in flight. `label`: its choice. */
+export async function submitAnswer(ctx: PluginContext, client: Client, item: InboxItemV2, action: ActionV2, label: string): Promise<void> {
+  if (sendingOf(ctx, item) !== undefined) return
+  const ends = answerEndsFor(ctx)
   const reads = ends.readsOf(item.id)
   reads.note(item)
   if (reads.at === 0) reads.take(0, item)

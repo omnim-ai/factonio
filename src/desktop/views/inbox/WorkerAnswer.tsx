@@ -5,7 +5,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { actionId, useActionExecutor } from '../../api/actions'
 import { useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
-import { answerActions, checkAnswer, sendingOf, submitAnswer, useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
+import { answerActions, answerEndsFor, checkAnswer, sendingOf, submitAnswer, useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import type { AnswerEnd } from '../../api/workerAnswer'
 import { marked } from '../../components/Marked'
 import type { ActionV2, InboxItemV2, InterventionOptionV2, InterventionV2 } from '../../types/api.generated'
@@ -64,12 +64,14 @@ interface ActProps { ctx: PluginContext; item: InboxItemV2; action: ActionV2; la
 /** The one button of an option, or of the resume (`data-action`), each naming the choice it is about. */
 function Submit({ ctx, item, action, label, sending, describedBy, children }: ActProps & { describedBy: string; children: ReactNode }) {
   const client = useQueryClient()
-  const ends = useAnswerEnds(ctx)
+  const shownIn = useAnswerEnds(ctx)
   const locked = sending !== undefined || !action.enabled
+  // Shown for one connection or profile, it sends nothing to another.
+  const submit = () => { if (!locked && answerEndsFor(ctx) === shownIn) void submitAnswer(ctx, client, item, action, label) }
   return <button type="button" className={`fc2-btn fc2-wa-send${action.kind === 'resume_worker' ? ' fc2-btn--pri' : ''}`} data-action={action.kind}
     aria-label={`${action.label}: ${label}`} aria-describedby={describedBy} disabled={!action.enabled} aria-disabled={locked ? 'true' : undefined}
     aria-busy={sending !== undefined && actionId(sending) === actionId(action) ? 'true' : undefined}
-    onClick={() => { if (!locked) void submitAnswer(ctx, client, item, action, label, ends) }}>{children}</button>
+    onClick={submit}>{children}</button>
 }
 
 function Option({ option: o, ...act }: Omit<ActProps, 'label' | 'action'> & { option: InterventionOptionV2; action: ActionV2 | undefined }) {
