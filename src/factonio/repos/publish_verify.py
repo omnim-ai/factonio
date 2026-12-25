@@ -730,18 +730,15 @@ def local_verify_outcome(
                                                          round_id=outcome.round_id)
 
 
-def unit_proof(full_repo: str, branch: str, sha: str, base: str, workstream: str, revision: Optional[str]
-               ) -> tuple[Optional[str], dict[str, Any]]:
-    """``(why not, what proves it)``: the Unit round that passes ``branch`` at ``sha`` against the current commit of the
-    local ``base`` under the integration binding ``revision``."""
+def unit_proof(full_repo: str, branch: str, sha: str, base: str, workstream: str) -> tuple[Optional[str], dict[str, Any]]:
+    """``(why not, what proves it)``: the round that passes ``branch`` at ``sha`` as the proof the integration binding of
+    ``workstream`` asks for now (`local_verify_outcome`): against the current commit of the local ``base``."""
     outcome = local_verify_outcome(full_repo, branch, sha, base, workstream)
     row = get_decision(outcome.round_id) if outcome.refusal is None and outcome.round_id else None
     if row is None:
         return outcome.refusal or f"Not locally verified at {sha}: no Verify round is recorded for it", {}
     proof = {k: row["evidence"].get(k) for k in ("stage", "unit", "base_branch", "base_sha", "binding_revision",
                                                  "mechanical_verify_decision_id")}
-    if (proof["stage"], proof["binding_revision"]) != ("unit", revision) or not is_full_sha(proof["base_sha"]):
-        return f"Not locally verified at {sha}: Verify round {row['id']} is not a Unit round of this integration branch", {}
     return None, {"verified": True, "round_id": str(row["id"]), **proof}
 
 

@@ -79,8 +79,16 @@ def publish_unit(decision: DeliveryDecision, current: Current, *, card_id: Optio
     try:
         return _deliver(decision, current, result, finish)
     except _Stop as stop:
-        wrote = any(result[k] for k in ("base_created", "pushed", "unconfirmed"))
-        return finish("error" if wrote else "refused", stop.check, str(stop))
+        return finish("error" if _wrote(result) else "refused", stop.check, str(stop))
+    except Exception as exc:  # whatever broke, what is already on the fork must be reported
+        if not _wrote(result):
+            raise
+        result["unconfirmed"] = True
+        return finish("error", "interrupted", f"The publication stopped after its first write ({type(exc).__name__}).")
+
+
+def _wrote(result: Result) -> bool:
+    return any(result[k] for k in ("base_created", "pushed", "created", "unconfirmed"))
 
 
 def _finish(result: Result, outcome: str, reason: str, error: Optional[str], *, slug: str, card_id: Optional[str],
@@ -178,8 +186,7 @@ def _read(decision: DeliveryDecision, current: Current, result: Result) -> _Fact
     body, _, _ = local_preconditions(_stop, result, entry, cwd, title=terms["title"], body=terms["body"], body_file=None,
                                      branch=decision.change, base=base, remote=str(route.remote), sha=sha, consent=consent)
     shadow_refusal(_stop, cwd, sha)
-    refusal, proof = unit_proof(route.registered_repo, decision.change, sha, base, str(route.workstream),
-                                route.binding_revision)
+    refusal, proof = unit_proof(route.registered_repo, decision.change, sha, base, str(route.workstream))
     result["verification"] = proof or {"verified": False, "reason": refusal}
     # A Unit owes no specialist review: those judge the combined branch.
     allowed = publish_authorization(head_status="exact", local_verified=refusal is None, specialist_state="not_applicable",

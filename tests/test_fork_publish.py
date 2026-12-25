@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import sqlite3
 import subprocess
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -391,6 +392,12 @@ class TestForkPublishGuard(_Case):
             res = v.publish()
             self.assertEqual((res["check"], len(v.pushes), v.fork("integ")), ("base_disappeared", pushes, ""), res)
 
+    def test_a_unit_verified_against_an_older_base_waits_for_a_new_round(self) -> None:
+        with _fork(present=True) as v:
+            _git(v.fx.checkout, "branch", "theirs", "integ")
+            v.place("integ", v.commit("theirs", "theirs")[1])
+            self._refused(v, "base_moved")
+
     def test_a_racing_creator_wins(self) -> None:
         for name in ("same commit", "another commit"):
             with self.subTest(name), _fork() as v:
@@ -480,6 +487,20 @@ class TestForkPublishGuard(_Case):
             res = v.publish()
             self._partial(v, res, "base_unconfirmed")
             self.assertEqual((res["unconfirmed"], v.fork(v.unit[0])), (True, ""))
+
+    def test_a_crash_after_a_push_still_reports_what_is_on_the_fork(self) -> None:
+        from factonio.repos import publish_fork
+
+        with _fork() as v:
+            v.after[f"push:{v.unit[0]}"] = lambda: crash.start() and None
+            crash = mock.patch.object(publish_fork, "unit_proof", side_effect=sqlite3.OperationalError("disk I/O error"))
+            try:
+                res = v.publish()
+            finally:
+                crash.stop()
+            self._partial(v, res, "interrupted", "integ", v.unit[0])
+            self.assertEqual((res["pushed"], res["unconfirmed"], "disk" in res["error"]), (True, True, False))
+            self._published(v, v.publish())
 
     def test_what_the_trail_cannot_record_is_not_published(self) -> None:
         with _fork() as v:
