@@ -10,14 +10,16 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 from ..config.config import resolve_publish_policy
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
+from ..foundation.validators import validate_default_branch
+from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base
 from ..repos.git_ops import verify_commit
 from ..repos.specialist_gate import card_identity, round_reviewers
 from ..trail import query_decisions_in_append_order
 from ..verification.findings_ledger import build_findings_ledger
 from ..verification.retry_assessment import select_findings
 from ..verification.review_correction import (
-    FindingFacts, RetryRoute, ReviewTarget, continuation_route, render_selected_findings, replayed_route,
-    selected_findings_stamp, selection_refusal,
+    FindingFacts, RetryRoute, ReviewTarget, continuation_route, recorded_base, render_selected_findings,
+    replayed_route, selected_findings_stamp, selection_refusal,
 )
 from .guards import linked_cards, mechanical_receipts, restricted_scenario_names
 
@@ -71,13 +73,37 @@ def _require_reviewed_tip(repo: Mapping[str, Any], target: ReviewTarget) -> None
         raise selection_refusal("the reviewed local branch is missing or moved off its reviewed head; Verify its tip first")
 
 
+def _reviewed_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget) -> str:
+    """The branch ``target`` is reviewed against: a local branch's own base, else what the numbered Change's records
+    state (`recorded_base`), else the forge's live answer while the Change is still at the reviewed head."""
+    if target.base_branch is not None:
+        return target.base_branch
+    try:  # a publication or restack may be recorded outside the Workstream
+        rows = [*query_decisions_in_append_order(("spawn_build", "mechanical_verify"), workstream=facts.workstream),
+                *query_decisions_in_append_order(("publish_change", "restack_change"), workstream=None)]
+    except (sqlite3.Error, OSError, ValueError):
+        raise selection_refusal("trail.db is unreadable, so the reviewed Change's base cannot be confirmed") from None
+    base = recorded_base(facts, build, target, rows)
+    if base is not None:
+        return base
+    try:
+        live = inspect_forge_change_base(facts.repo, target.pr_number)
+        if live.head_sha == target.head_sha:
+            return validate_default_branch(live.base_branch)
+    except FORGE_ERRORS:
+        pass
+    raise selection_refusal(f"no record of Build {build['id']} states the reviewed Change's target base, and its forge did "
+                            "not confirm one at the reviewed head; restore forge access or run a fresh Verify")
+
+
 def resolve_selection(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                       ids: list[str], asked: RetryRoute, tasks: list[dict[str, Any]],
                       runs: Mapping[str, Any]) -> SelectedRetry:
     """The selected Retry of ``ids``, or ``ValueError`` for the whole request. Must run under `kanban_spawn_lock`."""
     full_repo = str(repo["repo"])
-    target, build, findings = select_findings(_facts(workstream, board, repo, unit, tasks, runs), ids)
-    route = continuation_route(target, build.get("body"), asked, default_branch=str(repo.get("default_branch") or "main"))
+    facts = _facts(workstream, board, repo, unit, tasks, runs)
+    target, build, findings = select_findings(facts, ids)
+    route = continuation_route(target, build.get("body"), asked, base=_reviewed_base(facts, build, target))
     if target.branch is not None:
         _require_reviewed_tip(repo, target)
     pushes = target.pr_number is not None and resolve_publish_policy(repo=dict(repo)) != "ask"
@@ -90,4 +116,7 @@ def replay_selection(card_id: str, workstream: str, board: Optional[str], repo: 
                      unit: Optional[str], ids: list[str]) -> SelectedRetry:
     """The route of the Card a replayed key returns, which must have been created for exactly this selection."""
     card = read_task_row(resolve_kanban_db_path(board), card_id, "id, body") or {}
-    return SelectedRetry(replayed_route(card.get("body"), ids, repo=repo, workstream=workstream, unit=unit))
+    route = replayed_route(card.get("body"), ids, repo=repo, workstream=workstream, unit=unit)
+    if route.base_branch is None:  # never the Repository's current default in its place
+        raise selection_refusal("the Card this idempotency key names records no base branch; use a new key")
+    return SelectedRetry(route)

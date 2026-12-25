@@ -837,6 +837,136 @@ class TestSelectedRetryBase(unittest.TestCase):
                 self.assertEqual(retry["base_branch"], "main")
                 self.assertIn("`acme/svc#7` is already open against `main`", case.assert_built(retry, finding))
 
+    def reviewed_change(self, case: FindingRetryCase, row: Any = None, **build: Any) -> tuple[str, str]:
+        """``(Build Card id, selectable finding id)`` of a Change built and reviewed while the default was `main`, its
+        ``spawn_build`` row recorded with the fields of ``row`` instead (an older or damaged Trail)."""
+        from factonio.trail import record_transition
+
+        changed = row or {}
+
+        def write(decision: str, **kw: Any) -> Any:
+            return record_transition(decision, **{**kw, **changed, "evidence": {**kw["evidence"], **changed.get("evidence", {})}})
+
+        with mock.patch("factonio.orchestrator.build.record_transition", side_effect=write):
+            build_id = case.build(**build)
+        cards = case.verify(build_id)
+        case.reviewed(cards, code=[CODE])
+        return build_id, f"{cards['code']}#1"
+
+    @contextlib.contextmanager
+    def forge(self, base: Any = None, head: str = HEAD) -> Iterator[mock.Mock]:
+        """The live forge read: a Change at ``head`` on ``base``, or no answer at all."""
+        from factonio.foundation.ports import ChangeBase
+
+        answer = {"side_effect": OSError("PRIVATE outage")} if base is None else {
+            "return_value": ChangeBase(base_branch=base, base_sha="c" * 40, head_sha=head)}
+        with mock.patch("factonio.orchestrator.finding_retry.inspect_forge_change_base", **answer) as read:
+            yield read
+
+    def spent(self, case: FindingRetryCase) -> tuple[Any, ...]:
+        """Every Card as stored, every recorded Build and the number of assessments."""
+        with contextlib.closing(_db()) as conn:
+            cards = [tuple(r) for r in conn.execute("SELECT id, status, body FROM tasks ORDER BY id")]
+        return cards, _rows("spawn_build"), case.state()
+
+    def assert_unspent(self, case: FindingRetryCase, needle: str, *ids: str, **extra: Any) -> None:
+        before, state = self.spent(case), case.state()
+        with mock.patch("factonio.orchestrator.build.seed_worktree_branch") as seed:
+            out = case.retry(*ids, **extra)
+        case.assert_refused(out, needle, state)
+        self.assertIn("No Build Card was created and no Retry was spent", out["error"])
+        self.assertNotIn("PRIVATE", out["error"])
+        self.assertEqual(self.spent(case), before)
+        seed.assert_not_called()
+
+    def case(self) -> FindingRetryCase:
+        case = FindingRetryCase()
+        case.setUp()
+        return case
+
+    def test_a_proven_base_needs_no_forge_and_a_contradicting_request_spends_nothing(self):
+        case = self.case()
+        with case.factory(max_retries=1), self.forge("release") as read:
+            _, finding = self.reviewed_change(case)
+            _set_repo_field("acme-svc", default_branch="release")
+            self.assert_unspent(case, "base_branch contradicts", finding, base_branch="release")
+            body = case.assert_built(case.retry(finding), finding)
+            self.assertIn("- Target base branch: `main`\n", body)
+            self.assertIn("this is Retry 1 of max_retries 1.", body)  # the refusal charged nothing
+            self.assertNotIn("gh pr create", body)
+            self.assertEqual(_rows("spawn_build")[0]["evidence"]["base_branch"], "main")
+            read.assert_not_called()
+
+    def test_an_unchanged_default_keeps_the_ordinary_route(self):
+        case = self.case()
+        for options in ({}, {"base_branch": "main"}):
+            with self.subTest(options=options), case.factory(), self.forge() as read:
+                _, finding = self.reviewed_change(case)
+                out = case.retry(finding, **options)
+                body = case.assert_built(out, finding)
+                self.assertEqual((out["base_branch"], out["is_stacked"], out["branch_seeded"]), ("main", False, False))
+                self.assertNotIn("Target base branch", body)
+                read.assert_not_called()
+
+    def test_disagreeing_or_malformed_records_are_refused_even_when_the_forge_answers(self):
+        case = self.case()
+        for value, needle in (("release", "contradict each other"), ("a b", "malformed"), ("", "malformed"), (7, "malformed")):
+            with self.subTest(value=value), case.factory(), self.forge("main") as read:
+                build, finding = self.reviewed_change(case, {"evidence": {"base_branch": value}})
+                case.edit("UPDATE task_runs SET metadata = json_set(metadata, '$.base_branch', 'main') WHERE task_id = ?", build)
+                for options in ({}, {"base_branch": "main"}, {"base_branch": "release"}):
+                    self.assert_unspent(case, needle, finding, **options)
+                read.assert_not_called()
+
+    def test_evidence_of_another_delivery_proves_nothing_without_a_live_answer(self):
+        case = self.case()
+        for name, row in {
+            "another Card": {"card_id": "t_other"}, "another Repository": {"repo_slug": "acme-other"},
+            "another Workstream": {"workstream": "other"}, "another Unit": {"evidence": {"unit": "u2"}},
+            "no base": {"evidence": {"base_branch": None}},
+        }.items():
+            with self.subTest(name), case.factory():
+                _, finding = self.reviewed_change(case, row)
+                for answer in ((None,), ("main", OTHER_HEAD), ("a b",)):
+                    with self.forge(*answer):
+                        for options in ({}, {"base_branch": "main"}):  # not even the caller naming the default
+                            self.assert_unspent(case, "did not confirm one at the reviewed head", finding, **options)
+                with self.forge("release"):
+                    self.assert_unspent(case, "base_branch contradicts", finding, base_branch="main")
+                    out = case.retry(finding)
+                self.assertEqual(out["base_branch"], "release", out)
+                self.assertIn(f"`{REPO}#7` is already open against `release`", case.assert_built(out, finding))
+
+    def test_a_replay_after_a_default_change_returns_the_same_card_and_route(self):
+        case = self.case()
+        with case.factory(), self.forge():
+            _, finding = self.reviewed_change(case)
+            out = case.retry(finding, idempotency_key="k")
+            _set_repo_field("acme-svc", default_branch="release")
+            before = _bodies()
+            for _ in range(2):
+                again = case.retry(finding, idempotency_key="k")
+                self.assertEqual((again["ok"], again["task_id"], again["base_branch"]), (True, out["task_id"], "main"), again)
+            self.assertEqual(_bodies(), before)
+
+    def test_a_replayed_build_key_does_not_rewrite_the_base_of_its_card(self):
+        case = self.case()
+        with case.factory(), self.forge():
+            build, finding = self.reviewed_change(case, idempotency_key="first")
+            _set_repo_field("acme-svc", default_branch="release")
+            again = _call_tool(case.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="B", body="Do it",
+                               unit="u1", idempotency_key="first")
+            self.assertEqual(again["task_id"], build, again)
+            self.assertEqual(case.retry(finding)["base_branch"], "main")
+
+    def test_a_replay_of_a_card_without_a_base_is_refused(self):
+        case = self.case()
+        with case.factory():
+            _, finding = self.reviewed_change(case)
+            out = case.retry(finding, idempotency_key="k")
+            case.edit("UPDATE tasks SET body = replace(body, '- Default branch: `main`', '') WHERE id = ?", out["task_id"])
+            self.assert_unspent(case, "records no base branch", finding, idempotency_key="k")
+
 
 if __name__ == "__main__":
     unittest.main()

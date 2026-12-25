@@ -453,6 +453,7 @@ def spawn_build_locked(
             "repro_linked": bool(repro_block),
             "worktrees_excluded": worktrees_excluded,
             **unit_field(clean_unit),
+            **({"replayed": True} if replay else {}),
             **overrides,
         },
         result="spawned",

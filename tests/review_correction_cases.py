@@ -516,13 +516,74 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         stacked = "## Card\n- Target base branch: `feat/p`\n- Stack parent Change: `acme/svc#5`\n"
         for target, body, want in ((change, "", ("main", None, None)), (change, stacked, ("feat/p", None, 5)),
                                    (local, "", ("dev", "feat/x", None))):
-            route = rc.continuation_route(target, body, rc.RetryRoute(None, None, None), default_branch="main")
+            route = rc.continuation_route(target, body, rc.RetryRoute(None, None, None), base=want[0])
             self.assertEqual(route, want)
-            self.assertEqual(rc.continuation_route(target, body, route, default_branch="main"), want)
+            self.assertEqual(rc.continuation_route(target, body, route, base=want[0]), want)
         for asked, name in ((("dev", None, None), "base_branch"), ((None, "x", None), "seed_branch"),
                             ((None, None, 6), "stack_parent_pr")):
             with self.assertRaisesRegex(ValueError, f"{name} contradicts"):
-                rc.continuation_route(change, stacked, rc.RetryRoute(*asked), default_branch="main")
+                rc.continuation_route(change, stacked, rc.RetryRoute(*asked), base="feat/p")
+
+    def test_review_correction_delivery_the_base_comes_only_from_agreeing_records_of_this_delivery(self):
+        def base(*rows: dict[str, Any], stamp: str = "", handoff: Any = None, rounds: Any = ()) -> Optional[str]:
+            facts = self.facts({"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD, "base_branch": handoff})
+            return rc.recorded_base(facts._replace(rounds=rounds), self.card("- Unit: `u1`", stamp), self.CHANGE, rows)
+
+        def row(decision: str, evidence: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            return {"decision": decision, "card_id": "t_1", "workstream": "w", "repo_slug": "Acme-Svc", "result": "published",
+                    "evidence": evidence, **kw}
+
+        route = {"unit": "u1", "base_branch": "dev"}
+        checked = {"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD, "base_branch": "dev"}
+        published = {"repo": "acme/svc", "change_id": 7, "head_sha": self.HEAD, "base_branch": "dev"}
+        restacked = {"change_id": 7, "new_head_sha": self.HEAD.upper(), "target_base": "dev", "retargeted": True}
+        review = {"repo_slug": "acme-svc", "evidence": {"pr_number": 7, "head_sha": self.HEAD, "specialists": {"base_branch": "dev"}}}
+        bound = {"route": row("spawn_build", route), "check": row("mechanical_verify", checked),
+                 "publication": row("publish_change", published, workstream="", card_id=""),
+                 "restack": row("restack_change", restacked, workstream="", card_id="", result="continuous")}
+        self.assertIsNone(base())
+        self.assertEqual(base(*bound.values(), stamp="- Target base branch: `dev`", handoff="dev", rounds=[review]), "dev")
+        other = row("spawn_build", {**route, "base_branch": "main"})
+        for name, found in bound.items():
+            with self.subTest(name):
+                self.assertEqual(base(found), "dev")
+                with self.assertRaisesRegex(ValueError, "contradict each other"):
+                    base(found, other)
+        for name, kw in {"stamp": {"stamp": "- Target base branch: `dev`"}, "handoff": {"handoff": "dev"},
+                         "review": {"rounds": [review]}}.items():
+            with self.subTest(name):
+                self.assertEqual(base(**kw), "dev")
+                with self.assertRaisesRegex(ValueError, "contradict each other"):
+                    base(other, **kw)
+        head = "b" * 40
+        for name, unbound in {
+            "another Card": {**bound["route"], "card_id": "t_2"}, "another Workstream": {**bound["route"], "workstream": "x"},
+            "another Unit": row("spawn_build", {**route, "unit": "u2"}), "no Unit": row("spawn_build", {"base_branch": "dev"}),
+            "a replayed key": row("spawn_build", {**route, "replayed": True}), "no base": row("spawn_build", {"unit": "u1"}),
+            "another Repository": {**bound["route"], "repo_slug": "acme-other"}, "no Repository": {**bound["route"], "repo_slug": None},
+            "a superseded row": {**bound["check"], "is_superseded": True},
+            "a check of another Change": row("mechanical_verify", {**checked, "pr_number": 8}),
+            "a check of another head": row("mechanical_verify", {**checked, "head_sha": head}),
+            "a check elsewhere": row("mechanical_verify", {**checked, "repo": "acme/other"}),
+            "a refused publication": row("publish_change", published, result="refused"),
+            "a publication of another Change": row("publish_change", {**published, "change_id": 8}),
+            "a restack that kept its base": row("restack_change", {**restacked, "retargeted": False}),
+            "a restack to another head": row("restack_change", {**restacked, "new_head_sha": head}),
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(base(unbound))
+                self.assertEqual(base(unbound, other), "main")
+        for name, change in {"another Repository": {"repo_slug": "acme-other"}, "superseded": {"is_superseded": True},
+                             "another head": {"evidence": {**review["evidence"], "head_sha": head}},
+                             "no roster": {"evidence": {**review["evidence"], "specialists": None}}}.items():
+            with self.subTest(review=name):
+                self.assertIsNone(base(rounds=[{**review, **change}]))
+        for bad in ("", " ", "dev ", "a b", "-x", "a..b", "a:b", "a\x00", 7, True, ["dev"]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "target base of the reviewed Change is malformed"):
+                base(row("spawn_build", {**route, "base_branch": bad}), bound["check"])
+        for stamp in ("- Target base branch: dev", "- Target base branch: `dev`\n- Target base branch: `dev`"):
+            with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "malformed"):
+                base(bound["route"], stamp=stamp)
 
     def test_review_correction_delivery_a_replay_answers_only_for_its_own_selection_and_scope(self):
         body = (f"## Card\n- Repository: `acme/svc` (`/x`)\n- Workstream: `w`\n- Unit: `u1`\n- Target base branch: `dev`\n"
@@ -534,6 +595,8 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         self.assertEqual(replay(body, "t_s#1", "t_c#1"), ("dev", "feat/x", 5))
         plain = "\n".join(line for line in body.splitlines() if "branch" not in line and "Stack" not in line)
         self.assertEqual(replay(plain, "t_s#1", "t_c#1"), (None, None, None))
+        self.assertEqual(replay(plain + "\n- Default branch: `old`\n", "t_s#1", "t_c#1"), ("old", None, None))
+        self.assertEqual(replay(body + "- Default branch: `old`\n", "t_s#1", "t_c#1"), ("dev", "feat/x", 5))
         for text, ids, kw in ((body, ("t_c#1",), {}), (body, ("t_c#1", "t_s#1"), {"unit": "u2"}), (None, ("t_c#1",), {}),
                               (body, ("t_c#1", "t_s#1"), {"repo": "acme/other"})):
             with self.assertRaisesRegex(ValueError, "use a new key"):
