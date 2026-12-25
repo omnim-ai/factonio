@@ -2,8 +2,9 @@
 
 After `retry_limit.record_dashboard_decision` commits, `wake_driving_session` reads the assessment Card's trusted routing
 facts read-only (its stamped creator ``session_id`` and its notify subscriptions, which `retry_limit._spawn_assessment`
-wrote through `foundation.kanban_subscribe`), lets `retry_wake_notice.wake_session_key` pick the one keyed session,
-and asks the plugin host (`summaries.inject_session_notice`: the ``register(ctx)`` context) to queue
+wrote through `foundation.kanban_subscribe`, whose `subscription_reads` reads them back), lets
+`retry_wake_notice.wake_session_key` pick the one keyed session, and asks the plugin host
+(`summaries.inject_session_notice`: the ``register(ctx)`` context) to queue
 `retry_wake_notice.wake_notice` there with the public ``PluginContext.inject_message(..., session_key=...)``. Only the
 host's acceptance (``True``) counts as notified; it never proves a Build. A missing host, target or permission
 (``plugins.entries.factonio.allow_gateway_injection``), a refusal or any exception is ``False``: the owner continues
@@ -23,6 +24,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..foundation.kanban_subscribe import subscription_reads
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
 from ..summaries import inject_session_notice
 from ..metrics import design_decision
@@ -33,16 +35,14 @@ from ..verification.retry_wake_notice import wake_notice, wake_session_key
 def _driver_key(card_id: str, board: Optional[str] = None) -> Optional[str]:
     """The Card's one driving session key (`wake_session_key`) on ``board`` (the real path of a `kanban.db`; ``None``:
     the active board), read-only; ``None`` without one."""
-    from hermes_cli import kanban_db_notify
-    from hermes_cli.profiles import current_profile_name
-
+    subscriptions, notifier_profile = subscription_reads()
     conn = open_kanban_ro(Path(board) if board else resolve_kanban_db_path(None), strict=True)
     if conn is None:
         return None
     with closing(conn):
         row = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (card_id,)).fetchone()
-        subs = kanban_db_notify.list_notify_subs(conn, card_id)
-    return None if row is None else wake_session_key(row[0], subs, current_profile_name("default"))
+        subs = subscriptions(conn, card_id)
+    return None if row is None else wake_session_key(row[0], subs, notifier_profile())
 
 
 def wake_driving_session(row: Mapping[str, Any]) -> bool:
