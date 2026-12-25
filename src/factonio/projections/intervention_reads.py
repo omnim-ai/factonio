@@ -247,6 +247,17 @@ def load_question(kconn: sqlite3.Connection, card_id: str) -> tuple[str, Optiona
     return str(task[2] or ""), question(card_id, task[1], block)
 
 
+def load_question_key(card_id: str) -> Optional[str]:
+    """The key of the question the Card waits on now, else ``None``, from fresh reads (`load_question`).
+    ``sqlite3.Error`` or ``OSError`` when a store cannot be read."""
+    kconn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
+    if kconn is None:
+        raise FileNotFoundError("kanban.db")
+    with closing(kconn), read_snapshot(kconn):
+        asked = load_question(kconn, card_id)[1]
+    return asked.key if asked else None
+
+
 def load_answer(request_key: str) -> Optional[Answer]:
     """The answer saved for ``request_key``, whatever its Card waits on now, from fresh reads: the row first, since its
     comment commits after it. ``sqlite3.Error`` or ``OSError`` when a store cannot be read."""

@@ -18,7 +18,7 @@ from typing import Optional
 from ..config.config import in_worker_context
 from ..projections import worker_answers as core
 from ..projections.guarded_resume import ResumeOutcome
-from ..projections.intervention_reads import load_answer, load_question
+from ..projections.intervention_reads import load_answer, load_question, load_question_key
 from ..trail import log_decision_once, new_decision_id
 from . import guarded_resume
 from .panel import listed_paused
@@ -95,11 +95,18 @@ def _held(pins: Mapping[str, str]) -> core.Answer:
     return answer
 
 
-def _require_released(outcome: ResumeOutcome) -> None:
+def _require_released(outcome: ResumeOutcome, card_id: str, answer: core.Answer) -> None:
+    """Return only for a release. A refused one leaves the saved answer waiting only if its question still waits: that is
+    read again, under the caller's submission lock, because another submission or client may have ended the wait."""
+    if outcome.state == "released":
+        return
     if outcome.state == "refused":
-        raise core.AnswerRefused("resume_pending", core.NOT_RESUMED)
-    if outcome.state != "released":
-        raise core.unconfirmed(core.RESUME_UNCONFIRMED)
+        try:
+            current = load_question_key(card_id)
+        except Exception:
+            raise core.unconfirmed(core.RESUME_UNCONFIRMED) from None
+        raise core.unreleased(current, answer)
+    raise core.unconfirmed(core.RESUME_UNCONFIRMED)
 
 
 def submit(card_id: str, workstream: str, pins: Mapping[str, str]) -> None:
@@ -111,6 +118,6 @@ def submit(card_id: str, workstream: str, pins: Mapping[str, str]) -> None:
             if reason is not None:
                 raise core.AnswerRefused("conflict", reason)
             answer = _save(card_id, pins) if pins["op"] == core.ANSWER_OP else _held(pins)
-            _require_released(guarded_resume.resume_saved_wait(answer.wait))
+            _require_released(guarded_resume.resume_saved_wait(answer.wait), card_id, answer)
     except guarded_resume.Refused as exc:  # before any write: the release reports its own refusals as an outcome
         raise core.not_started(pins["op"], str(exc)) from None

@@ -32,6 +32,7 @@ from .served import RUNS_MARKER, ServedLines, path_bytes, path_markers, serve_pa
 TYPES: tuple[str, ...] = tuple(code for code, _ in taxonomy.INTERVENTION_TYPES)
 
 REQUEST_DECISION = "intervention_request"
+ANSWER_DECISION = "worker_answer"
 RECHECK_DECISION = "blocker_recheck"
 ROLE_DRIFT_DECISION = "role_drift"
 BOUND_DECISIONS: tuple[str, ...] = (REQUEST_DECISION, ROLE_DRIFT_DECISION)
@@ -723,14 +724,29 @@ def _on_boundary(newest_first: Sequence[Any], anchor: Any, size: int) -> bool:
     return len(at) == 1 and at[0] % size == 0 and at[0] < len(newest_first)
 
 
+def _of_block(rows: Sequence[Mapping[str, Any]], lo: Optional[int], hi: Optional[int], block_id: Any
+              ) -> list[Mapping[str, Any]]:
+    """The rows in ``[lo, hi)``, but an owner's answer only on the block event its stored wait names, whenever it was
+    saved: two questions of one Card can be close enough to share a second."""
+    def names_block(row: Mapping[str, Any]) -> bool:
+        evidence = row.get("evidence")
+        wait = evidence.get("wait") if isinstance(evidence, Mapping) else None
+        named = wait.get("block_event_id") if isinstance(wait, Mapping) else None
+        return _int(row.get("ts_ms")) and _int(named) and named == block_id
+
+    answers = [r for r in rows if r.get("decision") == ANSWER_DECISION]
+    return [*_between([r for r in rows if r.get("decision") != ANSWER_DECISION], "ts_ms", lo, hi),
+            *(r for r in answers if names_block(r))]
+
+
 def _decisions(rows: Sequence[Mapping[str, Any]], lo: Optional[int], hi: Optional[int], block_id: Any,
                before: Optional[DecisionsCursor], markers: Sequence[str]) -> dict[str, Any]:
-    """One page of the block's decisions in ``[lo, hi)``, newest first by ``(ts_ms, id)`` (the id breaks ties), at
+    """One page of the block's decisions (`_of_block`), newest first by ``(ts_ms, id)`` (the id breaks ties), at
     most `DECISIONS_MAX` strictly older than ``before`` (when it names this block), with ``decisions_total`` and the
     ``decisions_next`` cursor of the next older page (``None`` on the last page). A ``before`` naming this block
     must sit on a page boundary of its current history (`_on_boundary`), else `CursorError`: following
     ``decisions_next`` then never repeats or skips one."""
-    later = sorted((r for r in _between(rows, "ts_ms", lo, hi) if r.get("decision") not in _DETAIL_SKIP),
+    later = sorted((r for r in _of_block(rows, lo, hi, block_id) if r.get("decision") not in _DETAIL_SKIP),
                    key=lambda r: (r["ts_ms"], str(r["id"])), reverse=True)
     at = before[1:] if before is not None and before[0] == block_id else None
     if at is not None and not _on_boundary([(r["ts_ms"], str(r["id"])) for r in later], at, DECISIONS_MAX):
@@ -766,7 +782,8 @@ def _prior(blocks: Sequence[tuple[Mapping[str, Any], Optional[Mapping[str, Any]]
     """The earlier ``blocks``, newest first: each one's interval ends where the next block starts, the newest one's
     where the current one starts (``until``); each serves one `_decisions` page (``before`` pages one block).
     shortcut: Kanban events carry second-resolution times and Trail rows milliseconds, so a decision in the very second
-    the current block started stays on the newest earlier block; bound by event id if the Trail ever gains one."""
+    the current block started stays on the newest earlier block (never a saved answer: `_of_block`); bound by event id
+    if the Trail ever gains one."""
     assignee, comments, rows = facts.get("assignee"), facts.get("comments") or (), facts.get("rows") or ()
     out = []
     for n, (event, closed) in enumerate(blocks):

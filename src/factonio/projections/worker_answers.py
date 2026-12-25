@@ -23,7 +23,7 @@ from . import interventions as iv
 from .actions import action
 from .guarded_resume import SavedWait, terms_digest
 
-ANSWER_DECISION = "worker_answer"
+ANSWER_DECISION = iv.ANSWER_DECISION
 ANSWER_SCHEMA = 1
 ANSWER_KIND, RESUME_KIND = "answer_worker", "resume_worker"
 KINDS: frozenset[str] = frozenset({ANSWER_KIND, RESUME_KIND})
@@ -247,17 +247,28 @@ def not_started(op: str, reason: str) -> AnswerRefused:
     return unconfirmed(RESUME_UNAVAILABLE) if op == RESUME_OP else not_saved(reason)
 
 
+def _already_answered(current_key: Optional[str], held: Answer) -> AnswerRefused:
+    newer = "" if current_key is None else " The worker has since asked something new, which was not touched."
+    return AnswerRefused("conflict", f"Already answered: {held.option_label}.{newer}")
+
+
+def unreleased(current_key: Optional[str], held: Answer) -> AnswerRefused:
+    """What a refused release of ``held`` leaves: its Card not resumed only while its question is still the open one
+    (``current_key``, read after the refusal)."""
+    if current_key == held.request_key:
+        return AnswerRefused("resume_pending", NOT_RESUMED)
+    return _already_answered(current_key, held)
+
+
 def refusal(current_key: Optional[str], held: Optional[Answer], pins: Mapping[str, str]) -> Optional[AnswerRefused]:
     """Why ``pins`` no longer name the open question (``current_key``) or its unanswered state; ``held`` is the answer
     saved for the question they name."""
     waiting = current_key == pins["request_key"]
     if held is not None:
-        answered = f"Already answered: {held.option_label}."
         if waiting:
             return None if pins["op"] == RESUME_OP else AnswerRefused(
-                "resume_pending", f"{answered} The Card is not resumed yet. Your choice was not sent.")
-        newer = "" if current_key is None else " The worker has since asked something new, which was not touched."
-        return AnswerRefused("conflict", answered + newer)
+                "resume_pending", f"Already answered: {held.option_label}. The Card is not resumed yet. Your choice was not sent.")
+        return _already_answered(current_key, held)
     if waiting:
         return None
     return AnswerRefused("not_found", CLOSED) if current_key is None else replaced()

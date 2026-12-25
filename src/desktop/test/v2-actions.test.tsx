@@ -10,8 +10,12 @@ import type { ActionV2 } from '../types/api.generated'
 
 // Host-runtime modules load only after ./harness has mocked react, the jsx-runtime and @hermes/plugin-sdk.
 const { ActionExecutor, actionBody, inputErrors, isSafeEndpoint, rowActions } = await import('../api/actions')
-const { answerEndsFor, checkAnswer, submitAnswer } = await import('../api/workerAnswer')
+const { answerEndsFor, checkAnswer, readInbox, submitAnswer } = await import('../api/workerAnswer')
 const { InboxItem } = await import('../views/inbox/InboxItem')
+const { InterventionCard } = await import('../views/inbox/InterventionCard')
+const { useGlobalInbox } = await import('../views/inbox/data')
+const { useRailRead, useSessionInbox } = await import('../views/rail/railData')
+const { BeaconPopover } = await import('../views/ambient/BeaconPopover')
 const { ActionControl, HOLD_MS, SHA_MISMATCH, shaPrefix } = await import('../components/ActionControl')
 
 type Rec = Record<string, unknown>
@@ -552,6 +556,7 @@ describe('worker answers', () => {
   // The card itself, while the list keeps an old copy because its refetch failed.
   const ASKED = asked() as Rec
   const NEWER = asked({ headline: 'Newer?', request_key: 'k-2' })
+  const OFF = { ...ASKED, actions: ['one', 'two'].map(o => ({ ...send(o), enabled: false, disabled_reason: 'Paused.' })) }
   const SAVED = { ...(asked({ answer: { option_id: 'one', label: 'one' } }) as Rec), actions: [action({ kind: 'resume_worker', label: 'Retry resume', consequence_label: 'Retries only this Card. No new answer or comment.',
     endpoint: `/v2/inbox/${ID}/answer`, pins: { request_key: 'k-1', op: 'resume', intent: 'r' } })] }
   const inboxOf = (items: unknown[]) => ({ scope: 'global', version: 'i', summary: { need_you_count: items.length, running_count: 0, preview: [] }, items })
@@ -646,18 +651,20 @@ describe('worker answers', () => {
     expect(said(m)).toEqual(['Answer saved: one Your answer is saved. This Card is still blocked. Retry resume Retries only this Card. No new answer or comment.', 0, true, false])
   })
 
-  test('a refusal that leaves the question open offers its choices again once it was read, and follows the list from then on', async () => {
-    const off = { ...ASKED, actions: ['one', 'two'].map(o => ({ ...send(o), enabled: false, disabled_reason: 'Paused.' })) }
-    const m = await refused(409, 'conflict', 'This Workstream is paused.', () => inboxOf([off]))
-    listed([off])
-    expect(said(m)).toEqual(['Your answer was not sent This Workstream is paused.', 0, false, false])
-    listed([ASKED])  // no longer paused: the very copy that was submitted is current again
+  test('a refusal that leaves the question open offers its choices again once a list read shows them, not when a cache does', async () => {
+    let inbox: () => unknown = () => inboxOf([OFF])
+    const m = await refused(409, 'conflict', 'This Workstream is paused.', () => inbox())
+    listed([OFF])
+    expect(said(m)).toEqual(['Your answer was not sent This Workstream is paused.', 0, false, true])
+    listed([ASKED])  // the very copy that was submitted, drawn from a cache: nothing read that the pause ended
+    expect(said(m).slice(1)).toEqual([0, false, true])
+    inbox = () => inboxOf([ASKED])
+    await env.queries.findLast(q => q.key.slice(2).join() === 'inbox,global')?.fn({} as never)  // the list's own refetch
     expect(said(m).slice(1)).toEqual([2, false, false])
   })
 
   test('choices withheld by the read after a refusal stay withheld over the older list copy until a list or Refresh is newer', async () => {
-    const off = { ...ASKED, actions: ['one', 'two'].map(o => ({ ...send(o), enabled: false, disabled_reason: 'Paused.' })) }
-    let inbox: () => unknown = () => inboxOf([off])
+    let inbox: () => unknown = () => inboxOf([OFF])
     const m = await refused(409, 'conflict', 'This Workstream is paused.', () => inbox())
     // The list still holds the enabled copy that was submitted, on every later render.
     const withheld = ['Your answer was not sent This Workstream is paused.', 0, false, true]
@@ -719,5 +726,162 @@ describe('worker answers', () => {
     expect([end(card(again(m))), sends(card(again(m))).length]).toEqual([[], 2])
     listed([ASKED])  // an older copy, from another list
     expect([end(card(again(m))), normText(get(card(again(m)), hasCls('fc2-iv-headline')))]).toEqual([[], 'Third?'])
+  })
+
+  // --- the same item in two lists, each its own cache (the global Inbox and a chat's own) ---
+
+  const HEADLINES: Readonly<Record<string, string>> = { 'k-1': 'Which?', 'k-2': 'Newer?', 'k-3': 'Third?', 'k-4': 'Fourth?' }
+  /** The question `key` as served: open, or with its answer saved and only the resume left. */
+  const served = (key: string, saved = false): Rec => {
+    const pin = (a: Rec) => ({ ...a, pins: { ...(a['pins'] as Rec), request_key: key } })
+    const { actions } = (saved ? SAVED : ASKED) as unknown as { actions: Rec[] }
+    return { ...(asked({ headline: HEADLINES[key], request_key: key, ...(saved ? { answer: { option_id: 'one', label: 'one' } } : {}) }) as Rec), actions: actions.map(pin) }
+  }
+  /** Two mounted cards under one plugin context, each drawing what its own cache holds; `read` refreshes one of them (null: the
+   * request fails, so its cache keeps the old copy). The first choice of `k-1` was refused, and its own read got `after`. */
+  const twoLists = async (code: string, after: Rec | null) => {
+    const reply: { inbox: Rec | null } = { inbox: after }
+    const { ctx, calls } = fakeCtx((_p, o) => {
+      if (o?.method === 'POST') return refusal(409, code, 'Refused.')()
+      return reply.inbox === null ? offline() : inboxOf([reply.inbox])
+    })
+    const cache: Record<string, Rec> = { global: served('k-1'), session: served('k-1') }
+    const hooks: Record<string, Hooks> = { global: new Hooks(), session: new Hooks() }
+    const draw = (list: string) => {
+      const own = hooks[list]
+      if (own === undefined) throw new Error('no such list')
+      env.hooks = own
+      const tree = expand(InterventionCard({ ctx, item: cache[list] as never }))
+      own.flush()
+      return tree
+    }
+    const read = async (list: string, item: Rec | null) => {
+      reply.inbox = item
+      await readInbox(ctx, list === 'global' ? { scope: 'global' } : { scope: 'session', session_id: 's' })
+        .then(() => { if (item !== null) cache[list] = item }, () => undefined)
+    }
+    /** `[headline, enabled Sends, whether Retry resume / Refresh is offered, text of the end]` of each card, drawn twice in either order. */
+    const views = (): (string | number | boolean | null)[][] => ['global', 'session', 'session', 'global'].map(list => {
+      const c = draw(list)
+      return [normText(get(c, hasCls('fc2-iv-headline'))), sends(c as HostNode).filter(h => h.node.props['disabled'] !== true).length, button(c as HostNode, 'resume_worker') !== null, button(c as HostNode, 'check-answer') !== null, String(end(c as HostNode)[0]?.[1] ?? '')]
+    })
+    views()
+    await submitAnswer(ctx, makeClient(), served('k-1') as never, send('one'), 'one')
+    const both = (...view: (string | number | boolean | null)[]) => { expect(views()).toEqual([view, view, view, view]) }
+    return { ctx, calls, cache, read, both }
+  }
+
+  test('two lists: a cache from before a pause never offers Send again; a read of either list that finds it over does', async () => {
+    const { read, both } = await twoLists('conflict', OFF)
+    const paused = ['Which?', 0, false, true, 'Your answer was not sent Refused.']
+    both(...paused)
+    await read('global', OFF)
+    await read('session', null)
+    both(...paused)
+    await read('session', served('k-1'))  // the very same pins as before the pause
+    both('Which?', 2, false, false, 'Your answer was not sent Refused.')
+  })
+
+  test('two lists: a replaced question never comes back from a cache, and a newer one still takes its place', async () => {
+    const { cache, read, both } = await twoLists('stale_snapshot', served('k-2'))
+    await read('session', served('k-2'))
+    both('Newer?', 2, false, false, 'Your answer was not sent Refused.')
+    await read('global', served('k-3'))
+    await read('session', null)
+    both('Third?', 2, false, false, '')
+    cache['session'] = served('k-1')
+    both('Third?', 2, false, false, '')
+    // Not even as a copy this client never saw, nor from a read that was answered late.
+    cache['session'] = { ...served('k-2'), actions: OFF.actions }
+    both('Third?', 2, false, false, '')
+    await read('session', served('k-2'))
+    both('Third?', 2, false, false, '')
+    await read('session', served('k-4'))
+    both('Fourth?', 2, false, false, '')
+  })
+
+  test('two lists: an answer saved for the question that took its place is not undone by a cache, whichever question it is', async () => {
+    const saved = (headline: string) => [headline, 0, true, false, 'Answer saved: one Refused. Retry resume Retries only this Card. No new answer or comment.']
+    const next = await twoLists('stale_snapshot', served('k-2'))
+    await next.read('session', served('k-2'))
+    await next.read('global', served('k-2', true))
+    await next.read('session', null)
+    next.both(...saved('Newer?'))
+    const own = await twoLists('resume_pending', served('k-1', true))
+    own.both(...saved('Which?'))
+    await own.read('session', null)
+    own.both(...saved('Which?'))
+    const unread = await twoLists('resume_pending', null)
+    unread.both('Which?', 0, false, true, 'Answer saved, Card not resumed Refused. You chose: one. Could not refresh: kanban.db is unreadable. Refresh')
+  })
+
+  test('reads count from when they started: one sent before the refusal, or overtaken by a newer one, changes nothing', async () => {
+    const { ctx } = fakeCtx((_p, o) => (o?.method === 'POST' ? refusal(409, 'conflict', 'Refused.')() : gates.shift()?.promise ?? inboxOf([OFF])))
+    const gates = [deferred<unknown>(), deferred<unknown>()]
+    const [early, late] = gates
+    const before = readInbox(ctx, { scope: 'global' })
+    const own = submitAnswer(ctx, makeClient(), ASKED as never, send('one'), 'one')
+    const now = () => { const e = answerEndsFor(ctx).get(ID); return [e?.settled, e?.now?.actions.map(a => a.enabled)] }
+    await tick()
+    early?.resolve(inboxOf([ASKED]))
+    await before
+    expect(now()).toEqual([false, undefined])
+    await readInbox(ctx, { scope: 'session', session_id: 's' })
+    expect(now()).toEqual([true, [false, false]])
+    late?.resolve(inboxOf([ASKED]))  // the submission's own read, overtaken
+    await own
+    expect(now()).toEqual([true, [false, false]])
+  })
+
+  test('a chat\u2019s own list leaves an item out without closing it; the global list closes it', async () => {
+    const { ctx } = await twoLists('conflict', served('k-1'))
+    const now = () => answerEndsFor(ctx).get(ID)?.now?.id
+    answerEndsFor(ctx).read(Number.MAX_SAFE_INTEGER, [], false)
+    expect(now()).toBe(ID)
+    answerEndsFor(ctx).read(Number.MAX_SAFE_INTEGER, [], true)
+    expect(now()).toBeUndefined()
+  })
+
+  test('every Inbox list reads through readInbox', async () => {
+    const { ctx } = fakeCtx(() => inboxOf([ASKED]))
+    const status = { capabilities: ['v2_inbox', 'v2_workstreams'], attention: null }
+    env.queryData = { v2: o => (o.queryKey[2] === 'status' ? { data: status } : { isLoading: true }) }
+    const lists = [() => useGlobalInbox(ctx), () => useSessionInbox(ctx, 's'), () => useRailRead(ctx, 'inbox', 'session', 's'), () => useRailRead(ctx, 'inbox', 'global', 's'), () => useRailRead(ctx, 'inbox', 'global', null),
+      () => expand(BeaconPopover({ ctx, onClose: () => undefined, onNavigate: () => undefined, popRef: { current: null } }))]
+    for (const list of lists) {
+      env.hooks = new Hooks()
+      env.queries.length = 0
+      list()
+      const at = answerEndsFor(ctx).readsOf(ID).at
+      await env.queries.find(q => q.key[2] === 'inbox')?.fn({} as never)
+      expect(answerEndsFor(ctx).readsOf(ID).at).toBeGreaterThan(at)
+    }
+  })
+
+  test('a row opened in the sidebar names the question its card asks, not the one its own list still holds', async () => {
+    const { ctx, cache } = await twoLists('stale_snapshot', served('k-2'))
+    env.hooks = new Hooks()
+    const row = expand(InboxItem({ ctx, item: cache['session'] as never, open: true, onToggle: () => undefined, taxonomy: undefined, variant: 'rail' }))
+    expect(normText(get(row, hasCls('fc2-item-title')))).toBe('Newer?')
+  })
+
+  test('a retry that lost to another one says the Card no longer waits once that is read; a Card still blocked keeps Retry resume', async () => {
+    const retry = async (code: string, items: unknown[]) => {
+      listed([SAVED])
+      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? refusal(409, code, 'Already answered: one.')() : inboxOf(items)) })
+      fire(button(card(open(m)), 'resume_worker'))
+      await settle()
+      const listing = () => { const d = detail(again(m)); return [end(d)[0]?.[1], button(d, 'resume_worker') !== null] }
+      const cached = listing()
+      listed(items)
+      return [cached, listing()]
+    }
+    const gone = 'No longer waiting This Card no longer waits on that question.'
+    for (const code of ['resume_pending', 'conflict']) {
+      expect(await retry(code, [])).toEqual([[`${gone} Refresh`, false], [gone, false]])
+      expect(await retry(code, [NEWER])).toEqual([[`Earlier question: ${gone}`, false], [`Earlier question: ${gone}`, false]])
+      const stuck = ['Answer saved: one Already answered: one. Retry resume Retries only this Card. No new answer or comment.', true]
+      expect(await retry(code, [SAVED])).toEqual([stuck, stuck])
+    }
   })
 })

@@ -5,7 +5,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { actionId, useActionExecutor } from '../../api/actions'
 import { useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
-import { answerActions, checkAnswer, sendingOf, standsIn, submitAnswer, useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
+import { answerActions, checkAnswer, sendingOf, submitAnswer, useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import type { AnswerEnd } from '../../api/workerAnswer'
 import { marked } from '../../components/Marked'
 import type { ActionV2, InboxItemV2, InterventionOptionV2, InterventionV2 } from '../../types/api.generated'
@@ -109,18 +109,19 @@ function Saved({ ctx, item, label, action, sending, end }: ActProps & { end: Ans
   </Outcome>
 }
 
-/** The current question, or its saved answer, under what the last submission still says of it. `behind`: the submission
- * whose read this stands on while the list has not caught up; if nothing can be sent, a fresh read is offered. */
-function Current({ ctx, item, iv, end, behind }: { ctx: PluginContext; item: InboxItemV2; iv: InterventionV2; end: AnswerEnd | null; behind: AnswerEnd | null }) {
+/** The current question, or its saved answer, under what the last submission still says of it. `after`: that submission, said
+ * or not; if nothing can be sent since, a fresh read is offered. */
+function Current({ ctx, item, iv, end, after }: { ctx: PluginContext; item: InboxItemV2; iv: InterventionV2; end: AnswerEnd | null; after: AnswerEnd | null }) {
   const actions = answerActions(item)
   const sending = sendingOf(ctx, item)
   const resume = actions.find(a => a.kind === 'resume_worker')
   const answer = iv.answer ?? null
-  if (resume !== undefined && answer !== null) return <Saved ctx={ctx} item={item} label={answer.label} action={resume} sending={sending} end={end} />
+  const check = after === null || actions.some(a => a.enabled) ? null : <Check key="check" ctx={ctx} end={after} />
+  if (resume !== undefined && answer !== null) return <><Saved key="saved" ctx={ctx} item={item} label={answer.label} action={resume} sending={sending} end={end} />{check}</>
   return <>
     {end === null ? null : <Ended key="end" ctx={ctx} end={end} earlier={!end.replaced && end.key !== iv.request_key} />}
     <Options key="opts" ctx={ctx} item={item} iv={iv} actions={actions} sending={sending} />
-    {behind === null || actions.some(a => a.enabled) ? null : <Check key="check" ctx={ctx} end={behind} />}
+    {check}
   </>
 }
 
@@ -134,6 +135,6 @@ const canCheck = (end: AnswerEnd): boolean => end.end === 'unconfirmed' || (end.
 export function WorkerAnswer({ ctx, item: listed }: { ctx: PluginContext; item: InboxItemV2 }) {
   useActionExecutor(ctx)
   const { end, item, seen } = useShownAfter(ctx, listed.id, listed)
-  if (item?.intervention != null) return <Current ctx={ctx} item={item} iv={item.intervention} end={end} behind={seen !== null && standsIn(seen) ? seen : null} />
+  if (item?.intervention != null) return <Current ctx={ctx} item={item} iv={item.intervention} end={end} after={seen} />
   return end === null ? null : <Ended ctx={ctx} end={end} check={canCheck(end)} />
 }

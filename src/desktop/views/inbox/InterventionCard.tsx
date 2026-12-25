@@ -220,8 +220,10 @@ function Decision({ iv, slot }: { iv: InterventionV2; slot: DecisionSlot | undef
 interface ActsProps { ctx: PluginContext; actions: readonly ActionV2[]; fill: boolean; onDone: (result: unknown) => void; compact: boolean; target: string; focus: unknown }
 
 /** The served actions (`Check again`, a gate's action); with `fill` the first is the card's one filled button;
- * `compact`: the sidebar's small buttons, each named with what it acts on; `focus` goes to the first. */
-function ServedActions({ ctx, actions, fill, onDone, compact, target, focus }: ActsProps) {
+ * `compact`: the sidebar's small buttons, each named with what it acts on; `focus` goes to the first. An answer is
+ * sent only beside its option (`WorkerAnswer`). */
+function ServedActions({ ctx, actions: served, fill, onDone, compact, target, focus }: ActsProps) {
+  const actions = served.filter(a => !ANSWER_ACTIONS.has(a.kind))
   if (actions.length === 0) return null
   return <div className="fc2-item-act" data-part="actions" data-emphasis={fill ? 'primary' : undefined}>
     {actions.map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} onDone={onDone} explain density={compact ? 'compact' : 'regular'}
@@ -431,7 +433,7 @@ function AnswerBody({ ctx, item, iv, actions, compact, onDone }: { iv: Intervent
       {iv.why === null ? null : <p key="w" data-part="why" data-by="worker">{marked(iv.why)}</p>}
     </div>
     <WorkerAnswer key="answer" ctx={ctx} item={item} />
-    <ServedActions key="acts" ctx={ctx} actions={actions.filter(a => !ANSWER_ACTIONS.has(a.kind))} fill={false} onDone={onDone} compact={compact} target={item.title} focus={undefined} />
+    <ServedActions key="acts" ctx={ctx} actions={actions} fill={false} onDone={onDone} compact={compact} target={item.title} focus={undefined} />
   </>
 }
 
@@ -482,7 +484,7 @@ const StillUpdating = ({ snap }: { snap: CardSnapshot }) =>
  * Mounting it reads the item's detail (`GET /v2/inbox/{item_id}`); key it by item so switching items resets it. Every
  * part renders from one snapshot (`useSnapshot`): the list's item, with the detail's supporting material only while
  * it is of the same request (`request_key`); a detail of another request is read again a bounded number of times.
- * After an answer, the item read since stands in for a list copy that is known to be out of date (`shownAfter`).
+ * After an answer, the item read since stands in for whatever its own list still holds (`useCurrentItem`).
  */
 export function InterventionCard({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere }: CardProps) {
   const taxonomy = useTaxonomy(ctx)

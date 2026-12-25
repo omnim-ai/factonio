@@ -24,7 +24,7 @@ from tests import test_v2_workstreams as fx
 from factonio.config.config import in_worker_context
 from factonio.orchestrator import worker_answer as shell
 from factonio.projections import guarded_resume as gc
-from factonio.projections import inbox
+from factonio.projections import inbox, interventions
 from factonio.projections import worker_answers as core
 
 REQUEST = {**gr.REQUEST, "attempts": [], "evidence": [], "schema": 1, "run_id": 7}
@@ -113,6 +113,14 @@ class _Boards(unittest.TestCase):
         self.assertTrue(self._kb("block_task", card, reason="Which cases?", kind="needs_input", expected_run_id=run))
         return card
 
+    def _other_block(self, card: str, waiting: bool = True) -> None:
+        """Another kind of block, begun and over, before the Card's next question: it keeps that one out of triage."""
+        if waiting:
+            self.assertTrue(self._kb("unblock_task", card))
+        self.assertIsNotNone(self._kb("claim_task", card))
+        self.assertTrue(self._kb("block_task", card, reason="no access", kind="capability"))
+        self.assertTrue(self._kb("unblock_task", card))
+
     def _item(self, card: str) -> Any:
         res = fx._client()[1].get(f"{fx.API}/v2/inbox")
         self.assertEqual(res.status_code, 200, res.text)
@@ -173,6 +181,25 @@ class TestRefusals(_Boards):
         self._refused(self.AGENT, "resume")
 
 
+class TestPriorAnswers(unittest.TestCase):
+    def test_an_answer_is_a_decision_only_of_the_block_its_wait_names(self):
+        def answer(row_id: str, block: Any, ts_ms: int) -> dict[str, Any]:
+            return {"id": row_id, "ts_ms": ts_ms, "decision": "worker_answer", "actor": "human", "why": row_id, "result": "recorded",
+                    "superseded": False, "evidence": {"wait": {**asdict(WAIT), "block_event_id": block}}}
+
+        def prior(*rows: dict[str, Any]) -> list[list[str]]:
+            events = [{"id": i, "run_id": i, "kind": k, "created_ms": ms, "payload": {}}
+                      for i, k, ms in ((20, "blocked", 1000), (21, "unblocked", 3000), (30, "blocked", 5000), (31, "unblocked", 5000), (40, "blocked", 5000))]
+            facts = {"assignee": "factonio", "runs": [], "comments": [], "events": events, "rows": list(rows)}
+            served = interventions.detail({"id": "x", "kind": "reply_blocked", "card_id": "t_a", "intervention": None}, facts)["prior"]
+            return [[d["id"] for d in p["decisions"]] for p in served]  # newest block (30) first
+
+        note = {**answer("note", 0, 5400), "decision": "note", "evidence": None}
+        # Every time shares the second the current block (40) started in: only the stored wait tells them apart.
+        self.assertEqual(prior(answer("a", 20, 5100), answer("b", 30, 5200), answer("current", 40, 5300), note), [["note", "b"], ["a"]])
+        self.assertEqual(prior(answer("a", 20, 2000), answer("none", None, 2000), answer("text", "20", 2000), {**note, "ts_ms": 2000}), [[], ["note", "a"]])
+
+
 class TestStores(_Boards):
     """What a failing store leaves and says, below the route's caller check: runs anywhere."""
 
@@ -222,6 +249,48 @@ class TestStores(_Boards):
         for lost in ({"side_effect": sqlite3.OperationalError("unreadable")}, {"return_value": contextlib.nullcontext(None)}):
             with self.subTest(lost=lost), mock.patch.object(intervention_reads, "open_kanban", **lost):
                 self.assertEqual([row[:2] for row in self._ledger()], [("Worker answer attempt", "unconfirmed")])
+
+    def test_the_saved_answer_of_the_current_question_is_not_in_the_history_of_the_one_before(self):
+        card = self._question()
+        shell._save(card, self._pins(card, "one"))
+        self._other_block(card)
+        self._question(card, headline="Another question?")
+        shell._save(card, self._pins(card, "two"))  # saved, not resumed: still the current question
+        res = fx._client()[1].get(f"{fx.API}/v2/inbox/{self._item(card)['id']}")
+        self.assertEqual([[d["why"] for d in p["decisions"] if d["label"] == "Worker question answered"] for p in res.json()["prior"]],
+                         [[], ["The owner chose: 1x only"]])
+        self.assertEqual(res.json()["item"]["intervention"]["answer"], {"option_id": "two", "label": "1x and 2x"})
+
+    def test_a_refused_release_is_reported_by_what_the_card_waits_on_afterwards(self):
+        card = self._question()
+        shell._save(card, self._pins(card, "one"))
+        workstream, resume = self._item(card)["workstream"], self._pins(card, "resume")
+        real = shell.guarded_resume.resume_saved_wait
+
+        def refused(then: Any = None) -> tuple[str, str]:
+            """The refusal of a resume whose release finds that ``then`` already happened."""
+            def release(wait: Any) -> Any:
+                if then is not None:
+                    then()
+                    return real(wait)
+                return gc.ResumeOutcome("refused", "rolled_back")
+
+            with mock.patch.object(shell, "in_worker_context", lambda: False), \
+                    mock.patch.object(shell.guarded_resume, "resume_saved_wait", release), self.assertRaises(core.AnswerRefused) as caught:
+                shell.submit(card, workstream, resume)
+            return caught.exception.code, caught.exception.message
+
+        self.assertEqual(refused(), ("resume_pending", core.NOT_RESUMED))  # the control: it still waits
+        self.assertEqual(list(self._actions(card)), ["resume"])
+        with mock.patch.object(shell, "load_question_key", side_effect=sqlite3.OperationalError("unreadable")):
+            self.assertEqual(refused(), ("store_unavailable", core.RESUME_UNCONFIRMED))
+        self.assertEqual(refused(lambda: self._kb("unblock_task", card)), ("conflict", "Already answered: 1x only."))
+        self._other_block(card, waiting=False)
+        before = self._read("task_events", card)
+        code, message = refused(lambda: self._question(card, headline="Another question?"))
+        self.assertEqual((code, message), ("conflict", "Already answered: 1x only. The worker has since asked something new, which was not touched."))
+        self.assertEqual([e["kind"] for e in self._read("task_events", card)[len(before):]].count("unblocked"), 0)
+        self.assertEqual(sorted(self._actions(card)), ["one", "two"])
 
     def test_an_unavailable_lock_says_a_saved_answer_is_kept_and_an_unsent_one_was_not_saved(self):
         card, fresh = self._question(), self._question()
@@ -341,6 +410,14 @@ class TestOwner(_Boards):
         self.assertEqual(self._post(retry), (200, {"ok": True}))
         self._answered(card)
 
+    def test_concurrent_retries_resume_once_and_the_others_say_it_was_answered(self):
+        card = self._question()
+        retry = self._unresumed(card)
+        with ThreadPoolExecutor(4) as pool:
+            got = list(pool.map(self._post, [retry] * 4))
+        self.assertEqual(sorted(got, key=lambda g: g[0]), [(200, {"ok": True})] + [(409, ("conflict", "Already answered: 1x only."))] * 3)
+        self._answered(card)
+
     def test_an_answer_to_an_unresumed_question_names_the_saved_one(self):
         card = self._question()
         late = self._actions(card)["two"]
@@ -354,9 +431,7 @@ class TestOwner(_Boards):
         card = self._question()
         retry = self._unresumed(card)
         self.assertEqual(self._post(retry)[0], 200)
-        self.assertIsNotNone(self._kb("claim_task", card))  # another kind of block between them keeps it out of triage
-        self.assertTrue(self._kb("block_task", card, reason="no access", kind="capability"))
-        self.assertTrue(self._kb("unblock_task", card))
+        self._other_block(card, waiting=False)
         self._question(card)
         before = self._read("task_events", card)
         status, (code, message) = self._post(retry)

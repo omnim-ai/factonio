@@ -2661,238 +2661,6 @@ function inboxItemHref(item) {
 }
 var itemHref = (item) => laneOf(item) === "handled" || item.kind === RETRY_KIND ? inboxItemHref(item) : gateHref(item.id);
 
-// src/desktop/components/ScreenState.tsx
-import { jsx as jsx2, jsxs } from "react/jsx-runtime";
-var PAUSED_NOTE = "Live updates paused · retrying";
-function ScreenState({ query, paused = false, isEmpty, empty, children }) {
-  const data = query.data;
-  if (data === undefined) {
-    if (query.isError) {
-      return /* @__PURE__ */ jsx2("div", {
-        className: "fc2-state",
-        "data-state": "error",
-        role: "alert",
-        children: /* @__PURE__ */ jsx2("p", {
-          className: "fc2-state-msg",
-          children: parseV2Error(query.error).message
-        })
-      });
-    }
-    return /* @__PURE__ */ jsx2("div", {
-      className: "fc2-state",
-      "data-state": "loading",
-      role: "status",
-      "aria-busy": "true",
-      children: "Loading…"
-    });
-  }
-  const note = query.isError || paused ? /* @__PURE__ */ jsx2("p", {
-    className: "fc2-note",
-    role: "status",
-    children: PAUSED_NOTE
-  }, "note") : null;
-  if (isEmpty?.(data) === true) {
-    return /* @__PURE__ */ jsxs("div", {
-      className: "fc2-state",
-      "data-state": "empty",
-      children: [
-        note,
-        /* @__PURE__ */ jsx2("div", {
-          className: "fc2-empty",
-          children: empty ?? "Nothing here yet"
-        }, "e")
-      ]
-    });
-  }
-  return /* @__PURE__ */ jsxs("div", {
-    className: "fc2-content",
-    "data-state": "content",
-    children: [
-      note,
-      children(data)
-    ]
-  });
-}
-
-// src/desktop/components/Capability.tsx
-import { jsx as jsx3, jsxs as jsxs2 } from "react/jsx-runtime";
-function CapabilityNotice({ surface, missing }) {
-  return /* @__PURE__ */ jsxs2("div", {
-    className: "fc2-state",
-    "data-state": "unsupported",
-    role: "status",
-    "data-missing": missing.join(" "),
-    children: [
-      /* @__PURE__ */ jsx3("p", {
-        className: "fc2-state-msg",
-        children: `${surface} needs a newer Factonio backend.`
-      }, "t"),
-      /* @__PURE__ */ jsx3("p", {
-        className: "fc2-help",
-        children: "Update Factonio, then reload Hermes. Nothing is shown until then."
-      }, "h")
-    ]
-  });
-}
-function CapabilityGate({ status, requires, surface, children }) {
-  return /* @__PURE__ */ jsx3(ScreenState, {
-    query: status,
-    children: (data) => {
-      const missing = missingCapabilities(data, requires);
-      return missing.length > 0 ? /* @__PURE__ */ jsx3(CapabilityNotice, {
-        surface,
-        missing
-      }) : children();
-    }
-  });
-}
-
-// src/desktop/components/Marked.tsx
-import { jsx as jsx4 } from "react/jsx-runtime";
-var HIDDEN_CHARS = /([\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}])/u;
-var codePoint = (ch) => `U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}`;
-var LAYOUT = new Set([`
-`, "\t"]);
-function marked(text, lines = false) {
-  const parts = text.split(HIDDEN_CHARS);
-  const shown = (p, i) => i % 2 === 0 || lines && LAYOUT.has(p);
-  if (parts.every(shown))
-    return text;
-  return parts.map((p, i) => shown(p, i) ? p : /* @__PURE__ */ jsx4("span", {
-    className: "fc2-iv-mark",
-    "data-mark": codePoint(p),
-    title: codePoint(p),
-    children: codePoint(p)
-  }, i));
-}
-
-// src/desktop/components/Spine.tsx
-import { jsx as jsx5 } from "react/jsx-runtime";
-var GATE = 3;
-var RUNNING = { glyph: "running", tone: "info", word: "running" };
-var SKIPPED = { glyph: "dash", tone: "muted", word: "skipped" };
-var ATTENTION = { glyph: "dia", tone: "warn", word: "needs attention" };
-var NEEDS_INPUT = { glyph: "dia", tone: "warn", word: "needs input" };
-var AWAITING = { glyph: "dia", tone: "warn", word: "awaiting approval" };
-var QUEUED = { glyph: "clock", tone: "muted", word: "queued" };
-var WAITING = { glyph: "clock", tone: "muted", word: "waiting" };
-var BLOCKED = { glyph: "x", tone: "bad", word: "blocked" };
-var UNKNOWN = { glyph: "ring", tone: "muted", word: "unknown" };
-var viewIn = (views, code) => typeof code === "string" && Object.hasOwn(views, code) ? views[code] : undefined;
-var capitalized = (word) => `${word.charAt(0).toUpperCase()}${word.slice(1)}`;
-var STAGE_VIEW = {
-  pending: { glyph: "ring", tone: "muted", word: "pending" },
-  running: RUNNING,
-  pass: { glyph: "check", tone: "ok", word: "passed" },
-  fail: { glyph: "x", tone: "bad", word: "rejected" },
-  warn: ATTENTION,
-  skipped: SKIPPED,
-  needs_input: NEEDS_INPUT
-};
-var UNCONFIRMED = "unconfirmed";
-var PENDING_VIEW = { waiting: WAITING, [UNCONFIRMED]: { glyph: "ring", tone: "muted", word: "unconfirmed" } };
-var NOT_STARTED = { glyph: "ring", tone: "muted", word: "not started" };
-function stageView(state, hint) {
-  if (state === "pending" && hint !== undefined)
-    return viewIn(PENDING_VIEW, hint) ?? NOT_STARTED;
-  if (state === "fail" && hint === "blocked")
-    return BLOCKED;
-  return viewIn(STAGE_VIEW, state) ?? UNKNOWN;
-}
-var stageStateWord = (state, hint) => stageView(state, hint).word;
-function hintOf(unit, stage) {
-  const hints = unit.stage_hints;
-  return typeof hints === "object" && hints !== null ? viewIn(hints, stage) ?? null : undefined;
-}
-var stageHints = (unit) => INSPECTOR_STAGES.slice(2).map((s) => hintOf(unit, s));
-function gateWord(unit, status, taxonomy) {
-  const code = unit.merge_state;
-  return typeof code !== "string" || code === "not_started" && status !== "pending" ? null : taxonomyLabel(taxonomy, "merge_states", code);
-}
-var stageOf = (unit, stage) => unit.stage_flow.find((s) => s.stage === stage);
-var IDLE2 = {
-  build: "Not started. Build begins when the unit is planned.",
-  mechanical_verification: "Not started. It runs the approved harness commands and the Formal Check when Build finishes.",
-  ai_verification: "Not started. Code Check and Behavior Check run after Mechanical Verification."
-};
-function stageIdle(unit, stage) {
-  const s = stageOf(unit, stage);
-  const status = s?.status ?? "pending";
-  const hint = hintOf(unit, stage);
-  if (status === "pending" && unit.rounds.length > 1)
-    return "Not started in this round yet.";
-  if (status === "pending" && hint !== "waiting")
-    return IDLE2[stage];
-  return `${s?.label ?? taxonomyLabel(null, "stages", stage)} ${stageStateWord(status, hint)}. No details are available.`;
-}
-var GATE_SETTLED = "Merged. The Merge Gate settled when this change landed.";
-function gateIdle(unit, taxonomy) {
-  if (unit.state === "merged")
-    return GATE_SETTLED;
-  const status = stageOf(unit, "merge_gate")?.status ?? "pending";
-  const word = unit.merge_state === "not_started" ? null : gateWord(unit, status, taxonomy);
-  if (status === "pending" && word === null)
-    return "Not started. CI, reviews and branch freshness are checked after AI Verification.";
-  return `Merge Gate ${word?.toLowerCase() ?? stageStateWord(status)}.`;
-}
-var DISPLAY_VIEW = { needs_input: NEEDS_INPUT, awaiting: AWAITING, queued: QUEUED, waiting: WAITING, blocked: BLOCKED };
-var displayView = (code) => viewIn(DISPLAY_VIEW, code) ?? null;
-var FRAMING_VIEW = {
-  pending: QUEUED,
-  running: RUNNING,
-  pass: { glyph: "check", tone: "ok", word: "done" },
-  awaiting: AWAITING,
-  warn: ATTENTION,
-  fail: BLOCKED,
-  skipped: SKIPPED,
-  needs_input: NEEDS_INPUT
-};
-var framingStepView = (status) => viewIn(FRAMING_VIEW, status) ?? UNKNOWN;
-var LEGACY_FRAMING = { done: "pass", queued: "pending", attention: "warn" };
-var legacyFramingStatus = (code) => code === null ? "pending" : viewIn(LEGACY_FRAMING, code) ?? code;
-function FramingGlyph({ status }) {
-  const v = framingStepView(status);
-  return /* @__PURE__ */ jsx5("span", {
-    className: "fc2-spine-step",
-    "data-tone": v.tone,
-    "data-state": status,
-    children: /* @__PURE__ */ jsx5(Glyph, {
-      kind: v.glyph,
-      label: null
-    })
-  });
-}
-function StateGlyph({ state, hint, label }) {
-  const v = stageView(state, hint);
-  return /* @__PURE__ */ jsx5("span", {
-    className: "fc2-spine-step",
-    "data-tone": v.tone,
-    "data-state": state,
-    children: /* @__PURE__ */ jsx5(Glyph, {
-      kind: v.glyph,
-      label: label ?? null
-    })
-  });
-}
-var unitSpine = (unit, taxonomy) => ({
-  states: unit.spine,
-  hints: stageHints(unit),
-  labels: INSPECTOR_STAGES.slice(2).map((code) => taxonomyLabel(taxonomy, "stages", code)),
-  gate: gateWord(unit, unit.spine[GATE], taxonomy)
-});
-var spineName = ({ states, labels, hints = [], gate = null }) => states.map((s, i) => `${labels[i] ?? `Stage ${i + 1}`} ${i === GATE && gate !== null ? gate.toLowerCase() : stageStateWord(s, hints[i])}`).join(", ");
-function Spine(view) {
-  return /* @__PURE__ */ jsx5("span", {
-    className: "fc2-spine",
-    role: "img",
-    "aria-label": spineName(view),
-    children: view.states.map((s, i) => /* @__PURE__ */ jsx5(StateGlyph, {
-      state: s,
-      hint: view.hints?.[i]
-    }, String(i)))
-  });
-}
-
 // src/desktop/api/locks.ts
 class Emitter {
   listeners = new Set;
@@ -3152,8 +2920,49 @@ function useActionExecutor(ctx) {
 }
 
 // src/desktop/api/workerAnswer.ts
+var keyOf = (item) => item?.intervention?.request_key ?? null;
+var isAnswered = (item) => item.intervention?.answer != null;
+var copyOf = (item) => JSON.stringify([keyOf(item), item.intervention?.answer?.option_id ?? null, answerActions(item).map((a) => [a.kind, a.enabled, a.disabled_reason, a.pins])]);
+var clock = 0;
+
+class ItemReads {
+  at = 0;
+  now = null;
+  asked = null;
+  copies = new Set;
+  replaced = new Set;
+  answered = new Set;
+  note(item) {
+    this.copies.add(copyOf(item));
+    const key = keyOf(item);
+    if (key !== null && isAnswered(item))
+      this.answered.add(key);
+  }
+  isPast(item) {
+    const key = keyOf(item);
+    return key !== null && (this.replaced.has(key) || this.answered.has(key) && !isAnswered(item));
+  }
+  isNew(item) {
+    return !this.copies.has(copyOf(item)) && !this.isPast(item);
+  }
+  take(at, item) {
+    if (at < this.at || item !== null && this.isPast(item))
+      return false;
+    this.at = at;
+    this.now = item;
+    const key = keyOf(item);
+    if (key === null || key === this.asked)
+      return true;
+    if (this.asked !== null)
+      this.replaced.add(this.asked);
+    this.asked = key;
+    return true;
+  }
+}
+
 class AnswerEnds extends Emitter {
   ends = new Map;
+  reads = new Map;
   focus = null;
   get(id) {
     return this.ends.get(id) ?? null;
@@ -3168,13 +2977,44 @@ class AnswerEnds extends Emitter {
     this.focus = focus && end !== null ? end.n : null;
     this.emit();
   }
-  keep(end, seen) {
-    if (this.ends.get(end.item.id) === end)
-      this.ends.set(end.item.id, seen);
+  readsOf(id) {
+    let reads = this.reads.get(id);
+    if (reads === undefined) {
+      reads = new ItemReads;
+      this.reads.set(id, reads);
+    }
+    return reads;
+  }
+  read(at, items, whole) {
+    const found = new Map(items.map((i) => [i.id, i]));
+    for (const item of items)
+      if (item.kind === "reply_blocked")
+        this.readsOf(item.id).note(item);
+    let told = false;
+    for (const [id, reads] of this.reads) {
+      const now = found.get(id) ?? null;
+      if ((now !== null || whole) && reads.take(at, now))
+        told = this.settle(id, at, now) || told;
+    }
+    if (told)
+      this.emit();
+  }
+  settle(id, at, now) {
+    const end = this.ends.get(id);
+    if (end === undefined || end.end === "unconfirmed" || at < end.at)
+      return false;
+    this.ends.set(id, settledOn(end, now));
+    return true;
+  }
+  drawn(id, listed, kept, seen) {
+    if (seen !== null && seen !== kept && this.get(id) === kept)
+      this.ends.set(id, seen);
+    if (listed !== null)
+      this.readsOf(id).note(listed);
   }
   forgetSettled() {
     for (const [id, end] of this.ends)
-      if (end.settled)
+      if (end.settled || end.end === "sent")
         this.ends.set(id, { ...end, over: true, left: true });
     this.emit();
   }
@@ -3189,50 +3029,42 @@ var registry2 = new WeakMap;
 var answerEndsFor = (ctx) => storeFor(registry2, ctx, "ends", () => new AnswerEnds);
 var useAnswerEnds = (ctx) => useSubscribed(answerEndsFor(ctx));
 var answerActions = (item) => item.actions.filter((a) => ANSWER_ACTIONS.has(a.kind));
-var keyOf = (item) => item?.intervention?.request_key ?? null;
-var questionOf = (item) => JSON.stringify([keyOf(item), item.intervention?.answer?.option_id ?? null]);
-var servedOf = (item) => JSON.stringify(answerActions(item).map((a) => [a.kind, a.enabled, a.disabled_reason, a.pins]));
-var isStale = (end, item) => end.stale.some((c) => c.question === questionOf(item) && (c.actions === null || c.actions === servedOf(item)));
-function staleAfterRead({ stale, item }, now) {
-  if (now === null)
-    return stale;
-  const [question, actions] = [questionOf(now), servedOf(now)];
-  return stale.map((c) => c.question === question && c.actions === null ? { question, actions: servedOf(item) } : c).filter((c) => c.question !== question || c.actions !== actions);
-}
-function settledOn(end, now, stale = end.stale.filter((c) => now === null || c.question !== questionOf(now))) {
+function settledOn(end, now) {
   const key = keyOf(now);
   const first = end.end === "sent" ? end.key : end.next === undefined ? key : end.next;
   const later = key !== null && key !== end.key && key !== first;
-  return { ...end, settled: true, unread: null, now, stale, next: key ?? end.next ?? null, over: end.over || later };
+  return { ...end, settled: true, unread: null, now, next: key ?? end.next ?? null, over: end.over || later };
 }
-function seenIn(kept, listed) {
-  if (listed !== null && listed === kept.now)
-    return kept;
-  return listed === null && kept.end === "refused" && !kept.settled ? { ...kept, next: null } : settledOn(kept, listed);
+function seenIn(kept, listed, reads) {
+  if (listed === null)
+    return kept.end === "refused" && !kept.settled ? { ...kept, next: null } : kept;
+  return reads.isNew(listed) ? settledOn(kept, listed) : kept;
 }
-var standsIn = ({ now, stale }) => now !== null && stale.some((c) => c.question === questionOf(now));
-function shownAfter(kept, listed) {
+var GONE = { title: "No longer waiting", message: "This Card no longer waits on that question." };
+var saidOf = (end) => end.stuck && end.settled && keyOf(end.now) !== end.key ? { ...end, ...GONE } : end;
+function shownAfter(kept, listed, reads) {
   if (kept === null)
     return { end: null, item: listed, seen: null };
   if (kept.end === "unconfirmed")
     return { end: kept, item: null, seen: kept };
-  const old = listed !== null && isStale(kept, listed);
-  const seen = old ? kept : seenIn(kept, listed);
-  if (seen.over && !(old && seen.now === null))
+  const seen = seenIn(kept, listed, reads);
+  if (seen.over && (listed === null || seen.now !== null))
     return { end: null, item: seen.now, seen };
-  return { end: seen, item: seen.end === "sent" ? null : seen.now, seen };
+  return { end: saidOf(seen), item: seen.end === "sent" ? null : seen.now, seen };
 }
 function useShownAfter(ctx, id, listed) {
   const ends = useAnswerEnds(ctx);
   const kept = ends.get(id);
-  const shown = shownAfter(kept, listed);
+  const shown = shownAfter(kept, listed, ends.readsOf(id));
   useEffect(() => {
-    if (kept !== null && shown.seen !== null)
-      ends.keep(kept, shown.seen);
+    ends.drawn(id, listed, kept, shown.seen);
   });
   return shown;
 }
-var useCurrentItem = (ctx, listed) => useShownAfter(ctx, listed.id, listed).item ?? listed;
+function useCurrentItem(ctx, listed) {
+  const { item, end } = useShownAfter(ctx, listed.id, listed);
+  return item ?? end?.item ?? listed;
+}
 var sendingOf = (ctx, item) => {
   const own = new Set(answerActions(item).map((a) => a.endpoint));
   return actionExecutorFor(ctx).outstanding().find((a) => ANSWER_ACTIONS.has(a.kind) && own.has(a.endpoint));
@@ -3242,28 +3074,35 @@ var RESUMED = "This Card resumed and is queued to run. No new comment was added.
 var LOST = "The reply was lost. Refresh to check before you do anything else.";
 function endOf(out, op, label) {
   if (out.ok)
-    return { end: "sent", replaced: false, title: `Answered: ${label}`, message: op === "answer" ? SENT : RESUMED };
+    return { end: "sent", replaced: false, stuck: false, title: `Answered: ${label}`, message: op === "answer" ? SENT : RESUMED };
   const { status, code, message } = out.error;
   if (status === null || status >= 500) {
-    return { end: "unconfirmed", replaced: false, title: op === "answer" ? "Answer not confirmed" : "Resume not confirmed", message: status === null ? LOST : message };
+    return { end: "unconfirmed", replaced: false, stuck: false, title: op === "answer" ? "Answer not confirmed" : "Resume not confirmed", message: status === null ? LOST : message };
   }
   if (code === "resume_pending")
-    return { end: "refused", replaced: false, title: "Answer saved, Card not resumed", message };
-  return { end: "refused", replaced: code === "stale_snapshot", title: op === "answer" ? "Your answer was not sent" : "This Card was not resumed", message };
+    return { end: "refused", replaced: false, stuck: true, title: "Answer saved, Card not resumed", message };
+  return { end: "refused", replaced: code === "stale_snapshot", stuck: op === "resume", title: op === "answer" ? "Your answer was not sent" : "This Card was not resumed", message };
 }
 function focusIsOurs() {
   const doc = globalThis.document;
   const at = doc?.activeElement ?? null;
   return at === null || at === doc?.body || at.closest('[data-part="answer-end"]') !== null;
 }
-async function readInbox(ctx, id) {
+async function readInbox(ctx, query) {
+  const at = ++clock;
+  const inbox = await getInbox(ctx, query);
+  const items = inbox?.items;
+  if (Array.isArray(items))
+    answerEndsFor(ctx).read(at, inbox.items, query.scope === "global");
+  return inbox;
+}
+async function checkInbox(ctx, id) {
   try {
-    const { items } = await getInbox(ctx, { scope: "global" });
+    const { items } = await readInbox(ctx, { scope: "global" });
     if (!Array.isArray(items))
       throw new Error("the Inbox reply is not readable.");
-    const found = items.find((i) => i.id === id);
-    const now = found === undefined ? null : { ...found };
-    return (held) => settledOn(held.end === "unconfirmed" ? { ...held, ...checkedEnd(held, now) } : held, now, staleAfterRead(held, now));
+    const { now } = answerEndsFor(ctx).readsOf(id);
+    return (held) => settledOn(held.end === "unconfirmed" ? { ...held, ...checkedEnd(held, now) } : held, now);
   } catch (err) {
     const unread = `Could not refresh: ${parseV2Error(err).message}`;
     return (held) => held.settled ? held : { ...held, unread };
@@ -3280,7 +3119,7 @@ async function reconcile(ctx, client, end, focus) {
     return;
   });
   if (end.end !== "sent") {
-    const to = await readInbox(ctx, end.item.id);
+    const to = await checkInbox(ctx, end.item.id);
     change(ctx, end, to, focus());
   }
   await lists;
@@ -3292,6 +3131,10 @@ async function submitAnswer(ctx, client, item, action, label) {
   if (sendingOf(ctx, item) !== undefined)
     return;
   const ends = answerEndsFor(ctx);
+  const reads = ends.readsOf(item.id);
+  reads.note(item);
+  if (reads.at === 0)
+    reads.take(0, item);
   const last = ends.get(item.id);
   if (last !== null)
     ends.set(item.id, { ...last, over: true }, false);
@@ -3302,6 +3145,7 @@ async function submitAnswer(ctx, client, item, action, label) {
   const end = {
     ...endOf(out, op, label),
     n: ++submissions,
+    at: ++clock,
     op,
     key: String(action.pins["request_key"]),
     item,
@@ -3309,7 +3153,6 @@ async function submitAnswer(ctx, client, item, action, label) {
     unread: null,
     settled: false,
     now: null,
-    stale: [{ question: questionOf(item), actions: null }, ...last?.stale ?? []],
     next: undefined,
     over: false,
     left: false
@@ -3320,15 +3163,247 @@ async function submitAnswer(ctx, client, item, action, label) {
 }
 function checkedEnd(end, now) {
   if (now === null)
-    return { end: "refused", replaced: false, title: "No longer waiting", message: "This Card is not waiting for an answer now." };
+    return { end: "refused", replaced: false, stuck: false, ...GONE };
   if (keyOf(now) !== end.key)
-    return { end: "refused", replaced: true, title: "The question changed", message: "The worker’s request changed. Review the current one before you send anything." };
-  if (now.intervention?.answer != null)
-    return { end: "refused", replaced: false, title: "Answer saved, Card not resumed", message: "Your answer is saved. This Card is still blocked." };
-  return { end: "refused", replaced: false, title: "Your answer was not sent", message: "It was not saved. You can choose again." };
+    return { end: "refused", replaced: true, stuck: false, title: "The question changed", message: "The worker’s request changed. Review the current one before you send anything." };
+  if (isAnswered(now))
+    return { end: "refused", replaced: false, stuck: true, title: "Answer saved, Card not resumed", message: "Your answer is saved. This Card is still blocked." };
+  return { end: "refused", replaced: false, stuck: false, title: "Your answer was not sent", message: "It was not saved. You can choose again." };
 }
 async function checkAnswer(ctx, client, end) {
   await reconcile(ctx, client, end, () => true);
+}
+
+// src/desktop/components/ScreenState.tsx
+import { jsx as jsx2, jsxs } from "react/jsx-runtime";
+var PAUSED_NOTE = "Live updates paused · retrying";
+function ScreenState({ query, paused = false, isEmpty, empty, children }) {
+  const data = query.data;
+  if (data === undefined) {
+    if (query.isError) {
+      return /* @__PURE__ */ jsx2("div", {
+        className: "fc2-state",
+        "data-state": "error",
+        role: "alert",
+        children: /* @__PURE__ */ jsx2("p", {
+          className: "fc2-state-msg",
+          children: parseV2Error(query.error).message
+        })
+      });
+    }
+    return /* @__PURE__ */ jsx2("div", {
+      className: "fc2-state",
+      "data-state": "loading",
+      role: "status",
+      "aria-busy": "true",
+      children: "Loading…"
+    });
+  }
+  const note = query.isError || paused ? /* @__PURE__ */ jsx2("p", {
+    className: "fc2-note",
+    role: "status",
+    children: PAUSED_NOTE
+  }, "note") : null;
+  if (isEmpty?.(data) === true) {
+    return /* @__PURE__ */ jsxs("div", {
+      className: "fc2-state",
+      "data-state": "empty",
+      children: [
+        note,
+        /* @__PURE__ */ jsx2("div", {
+          className: "fc2-empty",
+          children: empty ?? "Nothing here yet"
+        }, "e")
+      ]
+    });
+  }
+  return /* @__PURE__ */ jsxs("div", {
+    className: "fc2-content",
+    "data-state": "content",
+    children: [
+      note,
+      children(data)
+    ]
+  });
+}
+
+// src/desktop/components/Capability.tsx
+import { jsx as jsx3, jsxs as jsxs2 } from "react/jsx-runtime";
+function CapabilityNotice({ surface, missing }) {
+  return /* @__PURE__ */ jsxs2("div", {
+    className: "fc2-state",
+    "data-state": "unsupported",
+    role: "status",
+    "data-missing": missing.join(" "),
+    children: [
+      /* @__PURE__ */ jsx3("p", {
+        className: "fc2-state-msg",
+        children: `${surface} needs a newer Factonio backend.`
+      }, "t"),
+      /* @__PURE__ */ jsx3("p", {
+        className: "fc2-help",
+        children: "Update Factonio, then reload Hermes. Nothing is shown until then."
+      }, "h")
+    ]
+  });
+}
+function CapabilityGate({ status, requires, surface, children }) {
+  return /* @__PURE__ */ jsx3(ScreenState, {
+    query: status,
+    children: (data) => {
+      const missing = missingCapabilities(data, requires);
+      return missing.length > 0 ? /* @__PURE__ */ jsx3(CapabilityNotice, {
+        surface,
+        missing
+      }) : children();
+    }
+  });
+}
+
+// src/desktop/components/Marked.tsx
+import { jsx as jsx4 } from "react/jsx-runtime";
+var HIDDEN_CHARS = /([\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}])/u;
+var codePoint = (ch) => `U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}`;
+var LAYOUT = new Set([`
+`, "\t"]);
+function marked(text, lines = false) {
+  const parts = text.split(HIDDEN_CHARS);
+  const shown = (p, i) => i % 2 === 0 || lines && LAYOUT.has(p);
+  if (parts.every(shown))
+    return text;
+  return parts.map((p, i) => shown(p, i) ? p : /* @__PURE__ */ jsx4("span", {
+    className: "fc2-iv-mark",
+    "data-mark": codePoint(p),
+    title: codePoint(p),
+    children: codePoint(p)
+  }, i));
+}
+
+// src/desktop/components/Spine.tsx
+import { jsx as jsx5 } from "react/jsx-runtime";
+var GATE = 3;
+var RUNNING = { glyph: "running", tone: "info", word: "running" };
+var SKIPPED = { glyph: "dash", tone: "muted", word: "skipped" };
+var ATTENTION = { glyph: "dia", tone: "warn", word: "needs attention" };
+var NEEDS_INPUT = { glyph: "dia", tone: "warn", word: "needs input" };
+var AWAITING = { glyph: "dia", tone: "warn", word: "awaiting approval" };
+var QUEUED = { glyph: "clock", tone: "muted", word: "queued" };
+var WAITING = { glyph: "clock", tone: "muted", word: "waiting" };
+var BLOCKED = { glyph: "x", tone: "bad", word: "blocked" };
+var UNKNOWN = { glyph: "ring", tone: "muted", word: "unknown" };
+var viewIn = (views, code) => typeof code === "string" && Object.hasOwn(views, code) ? views[code] : undefined;
+var capitalized = (word) => `${word.charAt(0).toUpperCase()}${word.slice(1)}`;
+var STAGE_VIEW = {
+  pending: { glyph: "ring", tone: "muted", word: "pending" },
+  running: RUNNING,
+  pass: { glyph: "check", tone: "ok", word: "passed" },
+  fail: { glyph: "x", tone: "bad", word: "rejected" },
+  warn: ATTENTION,
+  skipped: SKIPPED,
+  needs_input: NEEDS_INPUT
+};
+var UNCONFIRMED = "unconfirmed";
+var PENDING_VIEW = { waiting: WAITING, [UNCONFIRMED]: { glyph: "ring", tone: "muted", word: "unconfirmed" } };
+var NOT_STARTED = { glyph: "ring", tone: "muted", word: "not started" };
+function stageView(state, hint) {
+  if (state === "pending" && hint !== undefined)
+    return viewIn(PENDING_VIEW, hint) ?? NOT_STARTED;
+  if (state === "fail" && hint === "blocked")
+    return BLOCKED;
+  return viewIn(STAGE_VIEW, state) ?? UNKNOWN;
+}
+var stageStateWord = (state, hint) => stageView(state, hint).word;
+function hintOf(unit, stage) {
+  const hints = unit.stage_hints;
+  return typeof hints === "object" && hints !== null ? viewIn(hints, stage) ?? null : undefined;
+}
+var stageHints = (unit) => INSPECTOR_STAGES.slice(2).map((s) => hintOf(unit, s));
+function gateWord(unit, status, taxonomy) {
+  const code = unit.merge_state;
+  return typeof code !== "string" || code === "not_started" && status !== "pending" ? null : taxonomyLabel(taxonomy, "merge_states", code);
+}
+var stageOf = (unit, stage) => unit.stage_flow.find((s) => s.stage === stage);
+var IDLE2 = {
+  build: "Not started. Build begins when the unit is planned.",
+  mechanical_verification: "Not started. It runs the approved harness commands and the Formal Check when Build finishes.",
+  ai_verification: "Not started. Code Check and Behavior Check run after Mechanical Verification."
+};
+function stageIdle(unit, stage) {
+  const s = stageOf(unit, stage);
+  const status = s?.status ?? "pending";
+  const hint = hintOf(unit, stage);
+  if (status === "pending" && unit.rounds.length > 1)
+    return "Not started in this round yet.";
+  if (status === "pending" && hint !== "waiting")
+    return IDLE2[stage];
+  return `${s?.label ?? taxonomyLabel(null, "stages", stage)} ${stageStateWord(status, hint)}. No details are available.`;
+}
+var GATE_SETTLED = "Merged. The Merge Gate settled when this change landed.";
+function gateIdle(unit, taxonomy) {
+  if (unit.state === "merged")
+    return GATE_SETTLED;
+  const status = stageOf(unit, "merge_gate")?.status ?? "pending";
+  const word = unit.merge_state === "not_started" ? null : gateWord(unit, status, taxonomy);
+  if (status === "pending" && word === null)
+    return "Not started. CI, reviews and branch freshness are checked after AI Verification.";
+  return `Merge Gate ${word?.toLowerCase() ?? stageStateWord(status)}.`;
+}
+var DISPLAY_VIEW = { needs_input: NEEDS_INPUT, awaiting: AWAITING, queued: QUEUED, waiting: WAITING, blocked: BLOCKED };
+var displayView = (code) => viewIn(DISPLAY_VIEW, code) ?? null;
+var FRAMING_VIEW = {
+  pending: QUEUED,
+  running: RUNNING,
+  pass: { glyph: "check", tone: "ok", word: "done" },
+  awaiting: AWAITING,
+  warn: ATTENTION,
+  fail: BLOCKED,
+  skipped: SKIPPED,
+  needs_input: NEEDS_INPUT
+};
+var framingStepView = (status) => viewIn(FRAMING_VIEW, status) ?? UNKNOWN;
+var LEGACY_FRAMING = { done: "pass", queued: "pending", attention: "warn" };
+var legacyFramingStatus = (code) => code === null ? "pending" : viewIn(LEGACY_FRAMING, code) ?? code;
+function FramingGlyph({ status }) {
+  const v = framingStepView(status);
+  return /* @__PURE__ */ jsx5("span", {
+    className: "fc2-spine-step",
+    "data-tone": v.tone,
+    "data-state": status,
+    children: /* @__PURE__ */ jsx5(Glyph, {
+      kind: v.glyph,
+      label: null
+    })
+  });
+}
+function StateGlyph({ state, hint, label }) {
+  const v = stageView(state, hint);
+  return /* @__PURE__ */ jsx5("span", {
+    className: "fc2-spine-step",
+    "data-tone": v.tone,
+    "data-state": state,
+    children: /* @__PURE__ */ jsx5(Glyph, {
+      kind: v.glyph,
+      label: label ?? null
+    })
+  });
+}
+var unitSpine = (unit, taxonomy) => ({
+  states: unit.spine,
+  hints: stageHints(unit),
+  labels: INSPECTOR_STAGES.slice(2).map((code) => taxonomyLabel(taxonomy, "stages", code)),
+  gate: gateWord(unit, unit.spine[GATE], taxonomy)
+});
+var spineName = ({ states, labels, hints = [], gate = null }) => states.map((s, i) => `${labels[i] ?? `Stage ${i + 1}`} ${i === GATE && gate !== null ? gate.toLowerCase() : stageStateWord(s, hints[i])}`).join(", ");
+function Spine(view) {
+  return /* @__PURE__ */ jsx5("span", {
+    className: "fc2-spine",
+    role: "img",
+    "aria-label": spineName(view),
+    children: view.states.map((s, i) => /* @__PURE__ */ jsx5(StateGlyph, {
+      state: s,
+      hint: view.hints?.[i]
+    }, String(i)))
+  });
 }
 
 // src/desktop/components/ActionControl.tsx
@@ -4804,19 +4879,28 @@ function Saved({ ctx, item, label, action, sending, end }) {
     ]
   });
 }
-function Current({ ctx, item, iv, end, behind }) {
+function Current({ ctx, item, iv, end, after }) {
   const actions = answerActions(item);
   const sending = sendingOf(ctx, item);
   const resume = actions.find((a) => a.kind === "resume_worker");
   const answer = iv.answer ?? null;
+  const check = after === null || actions.some((a) => a.enabled) ? null : /* @__PURE__ */ jsx12(Check, {
+    ctx,
+    end: after
+  }, "check");
   if (resume !== undefined && answer !== null)
-    return /* @__PURE__ */ jsx12(Saved, {
-      ctx,
-      item,
-      label: answer.label,
-      action: resume,
-      sending,
-      end
+    return /* @__PURE__ */ jsxs7(Fragment3, {
+      children: [
+        /* @__PURE__ */ jsx12(Saved, {
+          ctx,
+          item,
+          label: answer.label,
+          action: resume,
+          sending,
+          end
+        }, "saved"),
+        check
+      ]
     });
   return /* @__PURE__ */ jsxs7(Fragment3, {
     children: [
@@ -4832,10 +4916,7 @@ function Current({ ctx, item, iv, end, behind }) {
         actions,
         sending
       }, "opts"),
-      behind === null || actions.some((a) => a.enabled) ? null : /* @__PURE__ */ jsx12(Check, {
-        ctx,
-        end: behind
-      }, "check")
+      check
     ]
   });
 }
@@ -4849,7 +4930,7 @@ function WorkerAnswer({ ctx, item: listed }) {
       item,
       iv: item.intervention,
       end,
-      behind: seen !== null && standsIn(seen) ? seen : null
+      after: seen
     });
   return end === null ? null : /* @__PURE__ */ jsx12(Ended, {
     ctx,
@@ -5141,7 +5222,8 @@ function Decision({ iv, slot }) {
     ]
   });
 }
-function ServedActions({ ctx, actions, fill, onDone, compact, target, focus }) {
+function ServedActions({ ctx, actions: served, fill, onDone, compact, target, focus }) {
+  const actions = served.filter((a) => !ANSWER_ACTIONS.has(a.kind));
   if (actions.length === 0)
     return null;
   return /* @__PURE__ */ jsx13("div", {
@@ -5445,7 +5527,7 @@ function AnswerBody({ ctx, item, iv, actions, compact, onDone }) {
       }, "answer"),
       /* @__PURE__ */ jsx13(ServedActions, {
         ctx,
-        actions: actions.filter((a) => !ANSWER_ACTIONS.has(a.kind)),
+        actions,
         fill: false,
         onDone,
         compact,
@@ -5770,10 +5852,10 @@ function useTaxonomy2(ctx) {
 var kindLabel = (taxonomy, kind) => taxonomyLabel(taxonomy, "inbox_kinds", kind);
 var useSessionInbox = (ctx, session, enabled = true) => useV2Query(ctx, {
   queryKey: v2Key("inbox", "session", session),
-  queryFn: () => getInbox(ctx, { scope: "session", session_id: session }),
+  queryFn: () => readInbox(ctx, { scope: "session", session_id: session }),
   enabled
 });
-var fetchRead = (ctx, kind, query) => kind === "inbox" ? getInbox(ctx, query) : getWorkstreams(ctx, query);
+var fetchRead = (ctx, kind, query) => kind === "inbox" ? readInbox(ctx, query) : getWorkstreams(ctx, query);
 var globalKey = (kind) => kind === "inbox" ? v2Key("inbox", "global") : v2Key("workstreams", "global", "", "");
 function useRailRead(ctx, kind, scope, focused) {
   const marked = scope === "global" && focused !== null;
@@ -5995,7 +6077,7 @@ function MaintenanceLink({ inbox, onNavigate }) {
 }
 function PopoverContent({ ctx, total, onNavigate }) {
   const taxonomy = useTaxonomy2(ctx);
-  const { query, paused } = useV2Query(ctx, { queryKey: v2Key("inbox", "global"), queryFn: () => getInbox(ctx, { scope: "global" }) });
+  const { query, paused } = useV2Query(ctx, { queryKey: v2Key("inbox", "global"), queryFn: () => readInbox(ctx, { scope: "global" }) });
   return [
     /* @__PURE__ */ jsx16(ScreenState, {
       query,
@@ -8353,7 +8435,7 @@ var INBOX_KEY = v2Key("inbox", "global");
 function useGlobalInbox(ctx) {
   const { status } = useStatusQuery(ctx);
   const enabled = hasCapability(status.data, "v2_inbox");
-  const { query, paused } = useV2Query(ctx, { queryKey: INBOX_KEY, queryFn: () => getInbox(ctx, { scope: "global" }), enabled });
+  const { query, paused } = useV2Query(ctx, { queryKey: INBOX_KEY, queryFn: () => readInbox(ctx, { scope: "global" }), enabled });
   return { status, inbox: useKept(query), paused, enabled };
 }
 
@@ -13172,7 +13254,7 @@ function ConfirmBar({ name, lines, onKeep }) {
     ]
   });
 }
-var servedOf2 = (policy) => ({ digest: policy.policy_digest, reviewers: policy.reviewers });
+var servedOf = (policy) => ({ digest: policy.policy_digest, reviewers: policy.reviewers });
 function useEditorState(policy) {
   const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [open, setOpen] = useState(null);
@@ -13183,7 +13265,7 @@ function useEditorState(policy) {
   const rows = draftRows(policy.reviewers, draft);
   const conflict = inConflict(draft, policy.policy_digest);
   const edit = (next) => {
-    setDraft(anchored(next, servedOf2(policy)));
+    setDraft(anchored(next, servedOf(policy)));
     setConfirm(false);
     setNotice((n) => n?.kind === "saved" ? null : n);
   };
@@ -13315,7 +13397,7 @@ function ReviewersEditor(p) {
         count,
         saving,
         guarded,
-        served: servedOf2(p.policy)
+        served: servedOf(p.policy)
       }, "foot") : null
     ]
   });
@@ -14552,7 +14634,8 @@ function RowFoot({ ctx, item, rail, open, focus, onShowUnit }) {
     })
   });
 }
-function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = "page", focus, rowRef, headRef, onShowUnit }) {
+function InboxItem({ ctx, item: listed, open, onToggle, taxonomy, variant = "page", focus, rowRef, headRef, onShowUnit }) {
+  const item = useCurrentItem(ctx, listed);
   const bodyId = `fc2-ib-${domSafe(item.id)}`;
   const rail = variant === "rail";
   return /* @__PURE__ */ jsxs40("li", {
@@ -17630,9 +17713,10 @@ function stageSub(stage, hint, own = null) {
   const word = own?.toLowerCase() ?? stageStateWord(stage.status, hint);
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word;
 }
+var isDesignAct = (a) => !isOwnerGate(a) && !ANSWER_ACTIONS.has(a.kind);
 var designActs = (actions, item) => {
-  const own = actions.filter((a) => !isOwnerGate(a));
-  return own.length > 0 ? own : (item?.actions ?? []).filter((a) => !isOwnerGate(a));
+  const own = actions.filter(isDesignAct);
+  return own.length > 0 ? own : (item?.actions ?? []).filter(isDesignAct);
 };
 function DesignDecision({ ctx, ws, actions, item }) {
   const needs = item?.needs_you === true;

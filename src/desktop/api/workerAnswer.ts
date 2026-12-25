@@ -1,24 +1,73 @@
 // The owner's one-click answer to a worker's question and the resume a saved answer still owes. Every surface posts the
 // served action through the one `ActionExecutor`; how it ended is kept here per inbox item, so the card can say it after
 // the refresh that removes, replaces or updates the item. An end the server did not state stays `unconfirmed`, and
-// locks the item, until a fresh Inbox read succeeds. The lists the card is drawn from may keep an old copy (a failed
-// refetch looks like any other), so what may be sent after a submission comes from `shownAfter`: an item read since.
+// locks the item, until a fresh Inbox read succeeds. Each list the card is drawn from is its own cache and may keep an
+// old copy (a failed refetch looks like any other), so every Inbox read goes through `readInbox`, which orders them: after
+// a submission the newest read of the item, not the list drawn last, says what it asks and what may be sent.
 import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
-import type { ActionV2, InboxItemV2 } from '../types/api.generated'
+import type { ActionV2, InboxItemV2, InboxResponse } from '../types/api.generated'
 import { ANSWER_ACTIONS, actionExecutorFor } from './actions'
 import type { ActionOutcome } from './actions'
 import { Emitter, storeFor, useSubscribed } from './locks'
 import { useEffect } from './runtime'
 import { V2_KEY, getInbox, parseV2Error } from './v2'
+import type { InboxQuery } from './v2'
 
-/** Copies of an item known to be out of date: those that ask `question` (`questionOf`), or only those that also serve
- * these `actions` (`servedOf`). */
-interface StaleCopy { readonly question: string; readonly actions: string | null }
+const keyOf = (item: InboxItemV2 | null): string | null => item?.intervention?.request_key ?? null
+const isAnswered = (item: InboxItemV2): boolean => item.intervention?.answer != null
+/** What tells two copies of an item apart: its question, the answer saved for it and what it lets the owner send. */
+const copyOf = (item: InboxItemV2): string =>
+  JSON.stringify([keyOf(item), item.intervention?.answer?.option_id ?? null, answerActions(item).map(a => [a.kind, a.enabled, a.disabled_reason, a.pins])])
+
+/** Orders the Inbox reads (by their start) and the submissions (by their end) of this client. */
+let clock = 0
+
+/** What every list of this client has shown of one inbox item. A question that was replaced, or answered, never comes
+ * back; what it lets the owner send can (a pause that ends). */
+class ItemReads {
+  /** The newest read that says what the item is (null: it left the Inbox), and when that read started. */
+  at = 0
+  now: InboxItemV2 | null = null
+  private asked: string | null = null
+  private readonly copies = new Set<string>()
+  private readonly replaced = new Set<string>()
+  private readonly answered = new Set<string>()
+
+  /** Remember `item` as a copy that exists, current or not. */
+  note(item: InboxItemV2): void {
+    this.copies.add(copyOf(item))
+    const key = keyOf(item)
+    if (key !== null && isAnswered(item)) this.answered.add(key)
+  }
+
+  /** Whether `item` asks a question already replaced, or shows an answered one as open. */
+  isPast(item: InboxItemV2): boolean {
+    const key = keyOf(item)
+    return key !== null && (this.replaced.has(key) || (this.answered.has(key) && !isAnswered(item)))
+  }
+
+  /** Whether no read or list has shown this copy yet. */
+  isNew(item: InboxItemV2): boolean { return !this.copies.has(copyOf(item)) && !this.isPast(item) }
+
+  /** Take the item as read `at`; false for an older read, and for one that shows a question already past. */
+  take(at: number, item: InboxItemV2 | null): boolean {
+    if (at < this.at || (item !== null && this.isPast(item))) return false
+    this.at = at
+    this.now = item
+    const key = keyOf(item)
+    if (key === null || key === this.asked) return true
+    if (this.asked !== null) this.replaced.add(this.asked)
+    this.asked = key
+    return true
+  }
+}
 
 /** How one submission ended. */
 export interface AnswerEnd {
   /** Which submission this is: every later state of its end keeps it. */
   readonly n: number
+  /** When it ended: only an Inbox read started later says what became of it. */
+  readonly at: number
   readonly end: 'sent' | 'refused' | 'unconfirmed'
   readonly op: 'answer' | 'resume'
   /** The question it was for (`request_key`), and what the owner was looking at. */
@@ -30,13 +79,13 @@ export interface AnswerEnd {
   readonly message: string
   /** The refusal is that another question took this one's place. */
   readonly replaced: boolean
+  /** It says that the Card still waits on this question: true only while that is what was read. */
+  readonly stuck: boolean
   /** Why the Inbox could not be read again, if that failed. */
   readonly unread: string | null
   /** `now` is the item as read since the submission (null: it left the Inbox). */
   readonly settled: boolean
   readonly now: InboxItemV2 | null
-  /** The copies known to be out of date: of the item submitted, and those of the submissions before. */
-  readonly stale: readonly StaleCopy[]
   /** The question first seen since (null: none, the item was gone; undefined: not seen yet). A later one ends what this
    * says: `over`. */
   readonly next: string | null | undefined
@@ -47,6 +96,7 @@ export interface AnswerEnd {
 
 class AnswerEnds extends Emitter {
   private readonly ends = new Map<string, AnswerEnd>()
+  private readonly reads = new Map<string, ItemReads>()
   /** The end whose text should take focus once it is on screen. */
   private focus: number | null = null
   get(id: string): AnswerEnd | null { return this.ends.get(id) ?? null }
@@ -58,15 +108,42 @@ class AnswerEnds extends Emitter {
     this.focus = focus && end !== null ? end.n : null
     this.emit()
   }
-  /** Keep what a render made of `end` (`shownAfter`), unless it changed since. It changes nothing on screen, so nobody
-   * is told. */
-  keep(end: AnswerEnd, seen: AnswerEnd): void {
-    if (this.ends.get(end.item.id) === end) this.ends.set(end.item.id, seen)
+  /** What this client has read of the item `id`. */
+  readsOf(id: string): ItemReads {
+    let reads = this.reads.get(id)
+    if (reads === undefined) {
+      reads = new ItemReads()
+      this.reads.set(id, reads)
+    }
+    return reads
   }
-  /** Say nothing more of any settled end: the owner moved on. An unsettled one still locks its item, and each keeps
-   * which copies of its item are out of date. */
+  /** Take in one successful Inbox read, started `at`; `whole`: an item it leaves out left the Inbox (a chat's own list
+   * leaves out more). An older read, or one that shows a question already past, says nothing new. */
+  read(at: number, items: readonly InboxItemV2[], whole: boolean): void {
+    const found = new Map(items.map(i => [i.id, i]))
+    for (const item of items) if (item.kind === 'reply_blocked') this.readsOf(item.id).note(item)
+    let told = false
+    for (const [id, reads] of this.reads) {
+      const now = found.get(id) ?? null
+      if ((now !== null || whole) && reads.take(at, now)) told = this.settle(id, at, now) || told
+    }
+    if (told) this.emit()
+  }
+  private settle(id: string, at: number, now: InboxItemV2 | null): boolean {
+    const end = this.ends.get(id)
+    if (end === undefined || end.end === 'unconfirmed' || at < end.at) return false
+    this.ends.set(id, settledOn(end, now))
+    return true
+  }
+  /** Keep what a render made of `kept` for the `listed` copy (`shownAfter`), unless it changed since. It changes nothing
+   * on screen, so nobody is told. */
+  drawn(id: string, listed: InboxItemV2 | null, kept: AnswerEnd | null, seen: AnswerEnd | null): void {
+    if (seen !== null && seen !== kept && this.get(id) === kept) this.ends.set(id, seen)
+    if (listed !== null) this.readsOf(id).note(listed)
+  }
+  /** Say nothing more of any settled end: the owner moved on. An unsettled refusal still locks its item. */
   forgetSettled(): void {
-    for (const [id, end] of this.ends) if (end.settled) this.ends.set(id, { ...end, over: true, left: true })
+    for (const [id, end] of this.ends) if (end.settled || end.end === 'sent') this.ends.set(id, { ...end, over: true, left: true })
     this.emit()
   }
   /** Whether `end` still waits for focus; true once. */
@@ -83,43 +160,28 @@ export const useAnswerEnds = (ctx: object): AnswerEnds => useSubscribed(answerEn
 
 /** The served answer and resume actions of `item`. */
 export const answerActions = (item: InboxItemV2): ActionV2[] => item.actions.filter(a => ANSWER_ACTIONS.has(a.kind))
-const keyOf = (item: InboxItemV2 | null): string | null => item?.intervention?.request_key ?? null
 
-/** Which question `item` asks and the answer saved for it: once that moved on, it never comes back. */
-const questionOf = (item: InboxItemV2): string => JSON.stringify([keyOf(item), item.intervention?.answer?.option_id ?? null])
-/** What `item` lets the owner send; unlike its question, this can change back (a pause that ends). */
-const servedOf = (item: InboxItemV2): string => JSON.stringify(answerActions(item).map(a => [a.kind, a.enabled, a.disabled_reason, a.pins]))
-const isStale = (end: AnswerEnd, item: InboxItemV2): boolean =>
-  end.stale.some(c => c.question === questionOf(item) && (c.actions === null || c.actions === servedOf(item)))
-
-/** What is still out of date once the Inbox itself was read as `now`: if that asks the question submitted, only the copy
- * that was submitted, unless `now` serves the same. */
-function staleAfterRead({ stale, item }: AnswerEnd, now: InboxItemV2 | null): readonly StaleCopy[] {
-  if (now === null) return stale
-  const [question, actions] = [questionOf(now), servedOf(now)]
-  return stale.map(c => (c.question === question && c.actions === null ? { question, actions: servedOf(item) } : c))
-    .filter(c => c.question !== question || c.actions !== actions)
-}
-
-/** `end` once `now` was read after its submission; `stale`: the copies still out of date (by default, a list that shows
- * `now` has caught up with its question). */
-function settledOn(end: AnswerEnd, now: InboxItemV2 | null, stale: readonly StaleCopy[] = end.stale.filter(c => now === null || c.question !== questionOf(now))): AnswerEnd {
+/** `end` once `now` was read after its submission. */
+function settledOn(end: AnswerEnd, now: InboxItemV2 | null): AnswerEnd {
   const key = keyOf(now)
   const first = end.end === 'sent' ? end.key : end.next === undefined ? key : end.next
   const later = key !== null && key !== end.key && key !== first
-  return { ...end, settled: true, unread: null, now, stale, next: key ?? end.next ?? null, over: end.over || later }
+  return { ...end, settled: true, unread: null, now, next: key ?? end.next ?? null, over: end.over || later }
 }
 
-/** `kept` once a list showed `listed`, no copy known to be out of date. A card passes on the item it stands in with
- * (`kept.now`), which is no news of the list; and a list without the item may be as old as any, so it settles no refusal:
- * that waits for a read, or for a later question. */
-function seenIn(kept: AnswerEnd, listed: InboxItemV2 | null): AnswerEnd {
-  if (listed !== null && listed === kept.now) return kept
-  return listed === null && kept.end === 'refused' && !kept.settled ? { ...kept, next: null } : settledOn(kept, listed)
+/** `kept` once a list showed `listed`. Only a copy no read has shown yet moves it on; any other is a cache's. A list
+ * without the item may be as old as any, so it settles no refusal: that waits for a read, or for a later question.
+ * shortcut: a copy cached before this plugin context existed (a plugin reload) looks new until a read replaces it; seed
+ * the reads from the query cache if the plugin SDK ever exposes it. */
+function seenIn(kept: AnswerEnd, listed: InboxItemV2 | null, reads: ItemReads): AnswerEnd {
+  if (listed === null) return kept.end === 'refused' && !kept.settled ? { ...kept, next: null } : kept
+  return reads.isNew(listed) ? settledOn(kept, listed) : kept
 }
 
-/** Whether the item read since `end` still stands in for a list copy of the same question. */
-export const standsIn = ({ now, stale }: AnswerEnd): boolean => now !== null && stale.some(c => c.question === questionOf(now))
+const GONE = { title: 'No longer waiting', message: 'This Card no longer waits on that question.' } as const
+
+/** `end` as said now: that a Card is still stopped ends with the wait it was about. */
+const saidOf = (end: AnswerEnd): AnswerEnd => (end.stuck && end.settled && keyOf(end.now) !== end.key ? { ...end, ...GONE } : end)
 
 export interface Shown {
   /** The end that still says something about `item`. */
@@ -131,31 +193,33 @@ export interface Shown {
 }
 
 /**
- * What to show for the `listed` item (null: not in the list) after the submission that ended as `kept`. A copy known to
- * be out of date is never current, whatever the list query says of itself: the item read since stands in for it. An
- * unconfirmed end stays until its own check, and a sent one until the Card asks something new.
+ * What to show for the `listed` item (null: not in the list) after the submission that ended as `kept`: what was read
+ * since, whichever list is drawn. An unconfirmed end stays until its own check, and a sent one until the Card asks
+ * something new.
  */
-export function shownAfter(kept: AnswerEnd | null, listed: InboxItemV2 | null): Shown {
+function shownAfter(kept: AnswerEnd | null, listed: InboxItemV2 | null, reads: ItemReads): Shown {
   if (kept === null) return { end: null, item: listed, seen: null }
   if (kept.end === 'unconfirmed') return { end: kept, item: null, seen: kept }
-  const old = listed !== null && isStale(kept, listed)
-  const seen = old ? kept : seenIn(kept, listed)
+  const seen = seenIn(kept, listed, reads)
   // An out-of-date copy with nothing to stand in for it is explained again, never drawn.
-  if (seen.over && !(old && seen.now === null)) return { end: null, item: seen.now, seen }
-  return { end: seen, item: seen.end === 'sent' ? null : seen.now, seen }
+  if (seen.over && (listed === null || seen.now !== null)) return { end: null, item: seen.now, seen }
+  return { end: saidOf(seen), item: seen.end === 'sent' ? null : seen.now, seen }
 }
 
 /** `shownAfter` for the item `id`, live. */
 export function useShownAfter(ctx: PluginContext, id: string, listed: InboxItemV2 | null): Shown {
   const ends = useAnswerEnds(ctx)
   const kept = ends.get(id)
-  const shown = shownAfter(kept, listed)
-  useEffect(() => { if (kept !== null && shown.seen !== null) ends.keep(kept, shown.seen) })
+  const shown = shownAfter(kept, listed, ends.readsOf(id))
+  useEffect(() => { ends.drawn(id, listed, kept, shown.seen) })
   return shown
 }
 
-/** The item to draw a card from: `listed`, or the one read since an answer when that copy is out of date. */
-export const useCurrentItem = (ctx: PluginContext, listed: InboxItemV2): InboxItemV2 => useShownAfter(ctx, listed.id, listed).item ?? listed
+/** The item to draw a row or card from: `listed`, or after a submission the one read since, else the one submitted. */
+export function useCurrentItem(ctx: PluginContext, listed: InboxItemV2): InboxItemV2 {
+  const { item, end } = useShownAfter(ctx, listed.id, listed)
+  return item ?? end?.item ?? listed
+}
 
 /** The answer or resume of `item` now in flight, whichever surface sent it. */
 export const sendingOf = (ctx: PluginContext, item: InboxItemV2): ActionV2 | undefined => {
@@ -167,17 +231,17 @@ const SENT = 'Your answer was added as a comment. This Card resumed and is queue
 const RESUMED = 'This Card resumed and is queued to run. No new comment was added.'
 const LOST = 'The reply was lost. Refresh to check before you do anything else.'
 
-type Ended = Pick<AnswerEnd, 'end' | 'title' | 'message' | 'replaced'>
+type Ended = Pick<AnswerEnd, 'end' | 'title' | 'message' | 'replaced' | 'stuck'>
 type Posted = Exclude<ActionOutcome, { skipped: true }>
 
 function endOf(out: Posted, op: AnswerEnd['op'], label: string): Ended {
-  if (out.ok) return { end: 'sent', replaced: false, title: `Answered: ${label}`, message: op === 'answer' ? SENT : RESUMED }
+  if (out.ok) return { end: 'sent', replaced: false, stuck: false, title: `Answered: ${label}`, message: op === 'answer' ? SENT : RESUMED }
   const { status, code, message } = out.error
   if (status === null || status >= 500) {
-    return { end: 'unconfirmed', replaced: false, title: op === 'answer' ? 'Answer not confirmed' : 'Resume not confirmed', message: status === null ? LOST : message }
+    return { end: 'unconfirmed', replaced: false, stuck: false, title: op === 'answer' ? 'Answer not confirmed' : 'Resume not confirmed', message: status === null ? LOST : message }
   }
-  if (code === 'resume_pending') return { end: 'refused', replaced: false, title: 'Answer saved, Card not resumed', message }
-  return { end: 'refused', replaced: code === 'stale_snapshot', title: op === 'answer' ? 'Your answer was not sent' : 'This Card was not resumed', message }
+  if (code === 'resume_pending') return { end: 'refused', replaced: false, stuck: true, title: 'Answer saved, Card not resumed', message }
+  return { end: 'refused', replaced: code === 'stale_snapshot', stuck: op === 'resume', title: op === 'answer' ? 'Your answer was not sent' : 'This Card was not resumed', message }
 }
 
 /** Whether focus is on a kept end's text, or was lost with the element that held it. */
@@ -189,15 +253,23 @@ function focusIsOurs(): boolean {
 
 type Client = Pick<QueryClient, 'invalidateQueries'>
 
-/** Read the Inbox and return what that makes of an end; the read failing leaves an unsettled one locked, saying why. */
-async function readInbox(ctx: PluginContext, id: string): Promise<(held: AnswerEnd) => AnswerEnd> {
+/** `GET /v2/inbox`, for every list and check: what it says of each item is kept in the order the reads started. */
+export async function readInbox(ctx: PluginContext, query: InboxQuery): Promise<InboxResponse> {
+  const at = ++clock
+  const inbox = await getInbox(ctx, query)
+  const items: unknown = (inbox as InboxResponse | undefined)?.items
+  if (Array.isArray(items)) answerEndsFor(ctx).read(at, inbox.items, query.scope === 'global')
+  return inbox
+}
+
+/** Read the Inbox and return what that makes of the end of a submission to `id`; the read failing leaves an unsettled one
+ * locked, saying why. */
+async function checkInbox(ctx: PluginContext, id: string): Promise<(held: AnswerEnd) => AnswerEnd> {
   try {
-    const { items } = await getInbox(ctx, { scope: 'global' })
+    const { items } = await readInbox(ctx, { scope: 'global' })
     if (!Array.isArray(items)) throw new Error('the Inbox reply is not readable.')
-    const found = items.find(i => i.id === id)
-    // A copy of its own, so that it is never taken for a list's.
-    const now = found === undefined ? null : { ...found }
-    return held => settledOn(held.end === 'unconfirmed' ? { ...held, ...checkedEnd(held, now) } : held, now, staleAfterRead(held, now))
+    const { now } = answerEndsFor(ctx).readsOf(id)
+    return held => settledOn(held.end === 'unconfirmed' ? { ...held, ...checkedEnd(held, now) } : held, now)
   } catch (err) {
     const unread = `Could not refresh: ${parseV2Error(err).message}`
     return held => (held.settled ? held : { ...held, unread })
@@ -217,7 +289,7 @@ function change(ctx: PluginContext, { item: { id }, n }: AnswerEnd, to: (held: A
 async function reconcile(ctx: PluginContext, client: Client, end: AnswerEnd, focus: () => boolean): Promise<void> {
   const lists = client.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
   if (end.end !== 'sent') {
-    const to = await readInbox(ctx, end.item.id)
+    const to = await checkInbox(ctx, end.item.id)
     change(ctx, end, to, focus())
   }
   await lists
@@ -235,24 +307,26 @@ const choiceOf = (out: Posted, op: AnswerEnd['op'], label: string): string | nul
 export async function submitAnswer(ctx: PluginContext, client: Client, item: InboxItemV2, action: ActionV2, label: string): Promise<void> {
   if (sendingOf(ctx, item) !== undefined) return
   const ends = answerEndsFor(ctx)
-  // The last end has nothing more to say, but the list may still hold a copy it knows to be out of date.
+  const reads = ends.readsOf(item.id)
+  reads.note(item)
+  if (reads.at === 0) reads.take(0, item)
   const last = ends.get(item.id)
   if (last !== null) ends.set(item.id, { ...last, over: true }, false)
   const out = await actionExecutorFor(ctx).run(action, {}, null)
   if ('skipped' in out) return
   const op = action.pins['op'] === 'resume' ? 'resume' : 'answer'
-  const end: AnswerEnd = { ...endOf(out, op, label), n: ++submissions, op, key: String(action.pins['request_key']), item, choice: choiceOf(out, op, label),
-    unread: null, settled: false, now: null, stale: [{ question: questionOf(item), actions: null }, ...(last?.stale ?? [])], next: undefined, over: false, left: false }
+  const end: AnswerEnd = { ...endOf(out, op, label), n: ++submissions, at: ++clock, op, key: String(action.pins['request_key']), item, choice: choiceOf(out, op, label),
+    unread: null, settled: false, now: null, next: undefined, over: false, left: false }
   ends.set(item.id, end, true)
   if (end.end !== 'unconfirmed') await reconcile(ctx, client, end, focusIsOurs)
 }
 
 /** What a fresh Inbox read says of an unconfirmed end. */
 function checkedEnd(end: AnswerEnd, now: InboxItemV2 | null): Ended {
-  if (now === null) return { end: 'refused', replaced: false, title: 'No longer waiting', message: 'This Card is not waiting for an answer now.' }
-  if (keyOf(now) !== end.key) return { end: 'refused', replaced: true, title: 'The question changed', message: 'The worker\u2019s request changed. Review the current one before you send anything.' }
-  if (now.intervention?.answer != null) return { end: 'refused', replaced: false, title: 'Answer saved, Card not resumed', message: 'Your answer is saved. This Card is still blocked.' }
-  return { end: 'refused', replaced: false, title: 'Your answer was not sent', message: 'It was not saved. You can choose again.' }
+  if (now === null) return { end: 'refused', replaced: false, stuck: false, ...GONE }
+  if (keyOf(now) !== end.key) return { end: 'refused', replaced: true, stuck: false, title: 'The question changed', message: 'The worker\u2019s request changed. Review the current one before you send anything.' }
+  if (isAnswered(now)) return { end: 'refused', replaced: false, stuck: true, title: 'Answer saved, Card not resumed', message: 'Your answer is saved. This Card is still blocked.' }
+  return { end: 'refused', replaced: false, stuck: false, title: 'Your answer was not sent', message: 'It was not saved. You can choose again.' }
 }
 
 /** Read the Inbox again for `end`: until that succeeds, nothing can be sent and it says why. */
