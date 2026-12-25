@@ -25,7 +25,7 @@ SUBMODULES = (
     "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "retry_wake", "run_documents", "design_decision",
     "plan_review", "plan_checkpoint", "plan_choice", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
     "integration", "integration_change", "merge_only", "desktop_gates", "plan_feedback", "specialist_rerun",
-    "rerun_target", "preview_evidence", "preview_target", "previews",
+    "rerun_target", "preview_evidence", "preview_history", "preview_target", "previews",
 )
 SEAMS = {
     "run_mechanical_verify", "acceptance_file_path", "get_repo", "current_plan", "_format_impl_verification_contract",

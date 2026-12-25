@@ -19,168 +19,28 @@ from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests import _mechanical_verify
-from tests._env import write_spec
 from tests._harness_fixtures import _git, _write, approve_test_repo
-from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
-from tests._repo_fixtures import PublishGh, _complete, _set_repo_field, _trail_rows, known_workstream, seed_local_verification
-from tests.test_formal_verification import _eligible
-from tests.test_preview_host import LIVE, HostCase
+from tests._repo_fixtures import PublishGh, _complete, _set_repo_field, _trail_rows, seed_local_verification
+from tests._preview_cases import ARTIFACT, NESTED, SECURITY, WS, LifecycleCase, OutlivedCase, SuccessorCase
 
-import factonio
 from factonio import trail
 from factonio.config.config import get_repo
 from factonio.config.preview_store import PreviewStoreUnavailable, previews_dir
 from factonio.harness.approval import approve_harness
-from factonio.orchestrator import preview_target, previews, spawn_verification_pair
+from factonio.orchestrator import preview_evidence, preview_target, previews
 from factonio.orchestrator.pause_actions import pause_workstream
 from factonio.orchestrator.workstream_done import mark_workstream_done
 from factonio.projections import preview_rows
 from factonio.repos import (
-    archive_workstream, merge_freshness, preview_host as host, preview_space as space, publish_pr, publish_verify, round_scope, verify_index,
+    archive_workstream, merge_freshness, preview_host as host, preview_space as space, publish_verify, round_scope, specialist_gate,
+    verify_index,
 )
 from factonio.repos.forge import repo_identity
 from factonio.repos.publish_change import local_publish_decision
 from factonio.repos.publish_remote import base_target
-from factonio.trail.countersign import build_specialist_countersign_evidence
-from factonio.verification import preview as pv
+from factonio.verification import preview as pv, rounds
 from factonio.verification.merge_only import change_key
-
-WS = "acme-svc-w"
-ARTIFACT = 'printf "%s" "$BODY" > "$FACTONIO_PREVIEW_DATA_DIR/report.md"\n' \
-           'printf \'{"artifact":"report.md"}\' > "$FACTONIO_PREVIEW_RESULT_PATH"\n'
-NESTED = 'mkdir "$FACTONIO_PREVIEW_DATA_DIR/reports"\necho ok > "$FACTONIO_PREVIEW_DATA_DIR/reports/report.md"\n' \
-         'printf \'{"artifact":"reports/report.md"}\' > "$FACTONIO_PREVIEW_RESULT_PATH"\n'
-
-
-class LifecycleCase(HostCase):
-    """`acme/svc` with a remote whose ``main`` exists. The owner's calls are made as the owner: this suite may itself run
-    inside a worker."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.enterContext(mock.patch.object(previews, "in_worker_context", return_value=False))
-        known_workstream(WS)
-        self.cards: list[str] = []
-
-    def deliver(self, serve: str = LIVE, stop: str = "", *, branch: str = "feat/x", unit: Optional[str] = "one",
-                verified: bool = True, workstream: str = WS, hint: Any = None, **recipe: Any) -> str:
-        """A Build of ``unit`` left local on ``branch``, with its passing verification; returns its head."""
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        first = not self.cards
-        (self.repo / "revision").write_text(str(len(self.cards)), encoding="utf-8")
-        sha = self.commit(serve, stop, verify=False, **recipe).head_sha
-        _git(self.repo, "branch", "-f", branch, sha)
-        if first:
-            origin = self.home.parent / "origin.git"
-            _git(self.home.parent, "init", "-q", "--bare", str(origin))
-            _git(self.repo, "remote", "add", "origin", str(origin))
-            _git(self.repo, "push", "-q", "origin", f"{sha}:refs/heads/main")
-        known_workstream(workstream)
-        body = "- Repository: `acme/svc`\n" + (f"- Unit: `{unit}`\n" if unit else "")
-        with connect_closing() as conn:
-            card = kb.create_task(conn, title=f"[build] {unit or branch}", body=body, assignee="factonio",
-                                  tenant=workstream, skills=["factonio:build"])
-        _complete(card, None, phase="build", publish_policy="ask", repo="acme/svc", branch=branch, base_branch="main",
-                  head_sha=sha, **({"preview_hint": hint} if hint else {}))
-        self.cards.append(card)
-        if verified:
-            self.cards += seed_local_verification("acme/svc", branch, sha, workstream=workstream)
-        return sha
-
-    def open_round(self, branch: str, sha: str, unit: str) -> dict[str, Any]:
-        """A new Verify round on ``sha``, its Cards not finished."""
-        write_spec(WS)
-        start_legacy_gate_stub()
-        try:
-            return spawn_verification_pair("acme-svc", WS, branch=branch, head_sha=sha, base_branch="main", unit=unit)
-        finally:
-            stop_legacy_gate_stub()
-
-    def archive(self, *cards: str) -> None:
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        with connect_closing() as conn:
-            for card in cards:
-                self.assertTrue(kb.archive_task(conn, card))
-
-    def deliver_change(self, unit: str, number: int, verdict: str) -> None:
-        """A Build of ``unit`` that opened a Change itself, with its verification."""
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        sha = f"{number:040x}"
-        change = f"- Pull Request: `acme/svc#{number}`\n- Expected HEAD SHA: `{sha}`\n"
-        for kind, head in (("build", ""), ("verify-code", change), ("verify-behavior", change)):
-            with connect_closing() as conn:
-                card = kb.create_task(conn, title=f"[{kind}] {unit}", assignee="factonio", tenant=WS, skills=[f"factonio:{kind}"],
-                                      body=f"- Repository: `acme/svc`\n- Unit: `{unit}`\n{head}")
-            _complete(card, verdict if head else None, phase=kind, repo="acme/svc", pr_number=number, head_sha=sha)
-
-    # --- the owner ---
-
-    def rows(self, workstream: str = WS) -> list[dict[str, Any]]:
-        return [dict(r) for r in previews.list_previews(workstream)]
-
-    def row(self, **want: Any) -> dict[str, Any]:
-        found = [r for r in self.rows() if all(r[k] == v for k, v in want.items())]
-        self.assertEqual(len(found), 1, self.rows())
-        return found[0]
-
-    def offered(self, row: dict[str, Any]) -> dict[str, Optional[str]]:
-        for a in row["actions"]:
-            self.assertEqual(a["enabled"], a["disabled_reason"] is None)
-        return {a["kind"]: a["disabled_reason"] for a in row["actions"]}
-
-    def do(self, row: dict[str, Any], kind: str, **extra: Any) -> dict[str, Any]:
-        """Send exactly the served pins of ``row``'s ``kind``."""
-        action = next(a for a in row["actions"] if a["kind"] == kind)
-        return dict(previews.act(kind, **action["pins"], **extra))
-
-    def conflict(self, code: str, *args: Any, **kw: Any) -> str:
-        before = self.records()
-        with self.assertRaises(previews.PreviewError) as caught:
-            self.do(*args, **kw)
-        self.assertEqual((caught.exception.code, self.records(), self.queue), (code, before, []), str(caught.exception))
-        return str(caught.exception)
-
-    def reviewed(self, **want: Any) -> dict[str, Any]:
-        """Start the offered review and let it get ready."""
-        self.do(self.row(state="idle", **want), "start")
-        self.drain()
-        return self.row(state="ready", **want)
-
-    def records(self) -> dict[str, bytes]:
-        return {p.name: p.read_bytes() for p in previews_dir().glob("*.json")} if previews_dir().is_dir() else {}
-
-    def stored(self, preview_id: str) -> pv.Attempt:
-        return next(a for r in host.STORE.read_all() for a in r.attempts if a.preview_id == preview_id)
-
-    def cleaned(self, preview_id: str) -> bool:
-        return self.logged(f"stopped.{preview_id}") == ["x"] and preview_id not in space.residue()
-
-    # --- the delivery ---
-
-    def publish(self, sha: str, gh: Any = None, branch: str = "feat/x", **kw: Any) -> dict[str, Any]:
-        with mock.patch("factonio.repos._run_gh", gh or PublishGh(head=sha)):
-            return publish_pr("acme/svc", branch, expected_head_sha=sha, title="x", base_branch="main", **kw)
-
-    def hook(self, name: str, **kwargs: Any) -> None:
-        """Fire the preview callbacks the plugin registers for ``name``."""
-        ctx = mock.MagicMock()
-        factonio._register_preview_hooks(ctx)
-        for call in ctx.register_hook.call_args_list:
-            if call.args[0] == name:
-                call.args[1](**kwargs)
-
-    @contextlib.contextmanager
-    def missed(self) -> Iterator[None]:
-        """The event's immediate notification never arrives."""
-        with mock.patch.object(trail.decisions, "_WRITTEN_LISTENERS", []):
-            yield
+from factonio.verification.verify_facts import VerifyFacts
 
 
 class TestPreviewTargets(LifecycleCase):
@@ -240,8 +100,7 @@ class TestPreviewTargets(LifecycleCase):
 
     def test_a_held_candidate_is_shown_but_cannot_start(self) -> None:
         self.deliver(unit=None)  # a Build without a Unit stamp is known by its branch
-        _set_repo_field("acme-svc", specialist_reviewers=[
-            {"id": "security", "name": "Security", "role": "required", "brief": "Check tokens.", "model": None}])
+        _set_repo_field("acme-svc", specialist_reviewers=[SECURITY])
         self.assertIn("specialist review", self.offered(self.row())["start"] or "")
         _set_repo_field("acme-svc", specialist_reviewers=[])
         entry = get_repo("acme-svc")
@@ -560,8 +419,7 @@ class TestPreviewArtifacts(LifecycleCase):
 
     def require_specialist(self, required: bool = True) -> None:
         """A required reviewer that has not reviewed yet blocks every revision."""
-        reviewer = {"id": "security", "name": "Security", "role": "required", "brief": "Check tokens.", "model": None}
-        _set_repo_field("acme-svc", specialist_reviewers=[reviewer] if required else [])
+        _set_repo_field("acme-svc", specialist_reviewers=[SECURITY] if required else [])
 
     def artifact_refused(self, code: str, preview_id: Any) -> None:
         with self.assertRaises(previews.PreviewError) as caught:
@@ -772,101 +630,6 @@ class TestReplacement(LifecycleCase):
                 self.assertEqual(previews.list_cleanup(), [])
 
 
-class SuccessorCase(LifecycleCase):
-    """A ready review of ``feat/x`` and a newer Build that may replace it."""
-
-    def build(self, *, unit: Optional[str], policy: str = "auto", metadata: Optional[str] = None, **handoff: Any) -> str:
-        """A finished Build with exactly this ``handoff``; ``metadata`` replaces what its run recorded."""
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        body = "- Repository: `acme/svc`\n" + (f"- Unit: `{unit}`\n" if unit else "")
-        with connect_closing() as conn:
-            card = kb.create_task(conn, title="[build] next", body=body, assignee="factonio", tenant=WS,
-                                  skills=["factonio:build"])
-        _complete(card, None, phase="build", publish_policy=policy, repo="acme/svc", **handoff)
-        if metadata is not None:
-            with connect_closing() as conn:
-                conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = ?", (metadata, card))
-                conn.commit()
-        return str(card)
-
-    def verify(self, *change: int, fast: bool = False, **kw: Any) -> dict[str, Any]:
-        """Open a real Verify round; ``fast``: Mechanical Checks stand in for its Behavior Check."""
-        write_spec(WS)
-        start_legacy_gate_stub()
-        try:
-            opened = spawn_verification_pair("acme-svc", WS, *change, **({"fast_path": _eligible()} if fast else {}), **kw)
-        finally:
-            stop_legacy_gate_stub()
-        self.assertEqual(opened["verify_behavior_task_id"] is None, fast, opened)
-        return opened
-
-    def passed(self, opened: dict[str, Any], sha: str) -> None:
-        for card in opened["spawned_cards"]:
-            _complete(card, "pass", head_sha=sha)
-
-    def successor(self, how: str, sha: str, *, unit: Optional[str], branch: str = "feat/x", fast: bool = False) -> None:
-        """A verified newer Build that left ``branch`` local or opened Change 17 from it."""
-        if how == "local":
-            self.passed(self.verify(branch=branch, head_sha=sha, base_branch="main", unit=unit, fast=fast), sha)
-        else:
-            build = self.build(unit=unit, pr_number=17, branch=branch, head_sha=sha)
-            self.passed(self.verify(17, head_sha=sha, impl_card_id=build, unit=unit, fast=fast), sha)
-
-    def break_receipt(self, how: str) -> None:
-        with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
-            ((rowid, raw),) = conn.execute("SELECT rowid, evidence_json FROM decisions WHERE decision = 'spawn_verify'").fetchall()
-            ev = json.loads(raw)
-            if how == "missing":
-                del ev["mechanical_checks_receipt"]
-            elif how == "failed":
-                ev["mechanical_checks_receipt"]["ok"] = False
-            else:
-                ev["head_sha"] = "c" * 40
-            for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'decisions'").fetchall():
-                conn.execute(f"DROP TRIGGER {name}")  # the store refuses the damage this case needs
-            conn.execute("UPDATE decisions SET evidence_json = ? WHERE rowid = ?", (json.dumps(ev), rowid))
-            conn.commit()
-
-    def each(self) -> Iterator[tuple[str, str, Optional[str], str]]:
-        """``(policy, how, Unit stamp, label)``, each on boards and stores of its own names."""
-        for policy in ("ask", "auto"):
-            for how in ("local", "change"):
-                for unit in ("one", None):
-                    yield policy, how, unit, f"{policy} {how} {'stamped' if unit else 'branch only'}"
-
-    def fresh(self) -> None:
-        """Start the next case from an empty home."""
-        self.doCleanups()
-        self.setUp()
-
-    def assert_replaced(self, old: dict[str, Any]) -> None:
-        """Hidden at once, stored once with one cleanup, unchanged by a replay, and closed by the drain."""
-        before = self.records()
-        shown = self.row(preview_id=old["preview_id"])
-        self.assertEqual((shown["state"], shown["url"], shown["artifact"]), ("cleaning", None, None))
-        self.assertEqual(self.records(), before)
-        self.hook("kanban_task_completed", task_id=self.cards[0])
-        stored = self.records()
-        self.assertEqual([(r["preview_id"], r["state"]) for r in previews.list_cleanup()], [(old["preview_id"], "cleaning")])
-        previews.reconcile()
-        previews.recover()
-        self.assertEqual((self.records(), len(self.queue)), (stored, 1))
-        self.drain()
-        self.assertTrue(self.cleaned(old["preview_id"]))
-        self.assertEqual((previews.list_cleanup(), self.stored_state(old)), ([], "closed"))
-
-    def stored_state(self, old: dict[str, Any]) -> str:
-        return next((a.state for r in host.STORE.read_all() for a in r.attempts if a.preview_id == old["preview_id"]), "closed")
-
-    def assert_kept(self, old: dict[str, Any], before: dict[str, bytes]) -> None:
-        previews.reconcile()
-        previews.recover()
-        self.assertEqual((self.records(), self.queue, previews.list_cleanup()), (before, [], []))
-        self.assertEqual(self.stored_state(old), "ready")
-
-
 class TestBranchSuccessor(SuccessorCase):
     def test_a_verified_successor_on_the_same_branch_replaces_the_review_however_it_is_delivered(self) -> None:
         for policy, how, unit, label in self.each():
@@ -987,36 +750,8 @@ class TestReturnToAnEarlierRevision(SuccessorCase):
         self.assertEqual(self.row(preview_id=old["preview_id"]), old)
 
 
-class TestOutlivedRound(SuccessorCase):
+class TestOutlivedRound(OutlivedCase):
     """A Change whose later round governs now, after an earlier one verified a revision that replaced the review."""
-
-    B, C = "b" * 40, "c" * 40
-
-    def round(self, sha: str, verdict: Optional[str] = "pass", *, build: Optional[str] = None, named: bool = True,
-              **kw: Any) -> dict[str, Any]:
-        """Change 17 delivered at ``sha`` by ``build`` (default: a new one) with its Verify round; ``verdict``
-        ``None`` leaves it pending and ``named`` says whether it names its Build."""
-        build = build or self.build(unit="one", pr_number=17, branch="feat/x", head_sha=sha)
-        opened = self.verify(17, head_sha=sha, impl_card_id=build if named else None, unit="one", **kw)
-        if verdict is not None:
-            self.settle(opened, sha, verdict)
-        return {**opened, "build": build}
-
-    def settle(self, opened: dict[str, Any], sha: str, verdict: str = "pass") -> None:
-        for lane in ("code", "behavior"):
-            if opened[f"verify_{lane}_task_id"]:
-                _complete(opened[f"verify_{lane}_task_id"], verdict, head_sha=sha)
-
-    def gate(self, sha: str) -> Optional[str]:
-        """What the Merge Gate's own Verify rule answers for Change 17 at ``sha``."""
-        return publish_verify.verify_state_refusal("acme/svc", 17, head_sha=sha)
-
-    def ready(self, policy: str = "ask", **recipe: Any) -> tuple[str, dict[str, Any], dict[str, bytes]]:
-        self.fresh()
-        sha = self.deliver(**recipe)
-        old, before = self.reviewed(), self.records()
-        _set_repo_field("acme-svc", publish_policy=policy)
-        return sha, old, before
 
     def test_a_later_round_of_the_same_change_never_restores_the_review_a_verified_one_replaced(self) -> None:
         for policy in ("ask", "auto"):
@@ -1063,16 +798,6 @@ class TestOutlivedRound(SuccessorCase):
                         self.prune_events()
                     self.assert_kept(old, before)
                     self.assertEqual(bool(self.row(preview_id=old["preview_id"])["url"]), policy == "ask")
-
-    def prune_events(self, earlier: tuple[str, ...] = ()) -> None:
-        """What `hermes kanban gc` leaves; the ``earlier`` Cards finished a second before the rest."""
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        with connect_closing() as conn:
-            conn.execute("DELETE FROM task_events")
-            conn.executemany("UPDATE tasks SET created_at = created_at - 9, completed_at = completed_at - 9 WHERE id = ?",
-                             [(card,) for card in earlier])
-            conn.commit()
 
     def test_without_its_events_a_board_orders_verdict_and_round_by_the_second(self) -> None:
         sha, old, _ = self.ready()
@@ -1127,18 +852,12 @@ class TestOutlivedRound(SuccessorCase):
                     self.assert_replaced(old)
 
     def test_a_required_specialist_or_its_countersign_counts_only_before_the_next_round(self) -> None:
-        reviewer = {"id": "security", "name": "Security", "role": "required", "brief": "Check tokens.", "model": None}
-        skipped = _mechanical_verify.skipped_mechanical_verify
-
-        def on_main(*args: Any, **kw: Any) -> dict[str, Any]:
-            return {**skipped(*args, **kw), "base_branch": "main"}  # the forge names the base a Change targets
-
         for how in ("pass", "countersign"):
             for late in (False, True):
                 with self.subTest(how, late=late):
                     sha, old, before = self.ready()
-                    _set_repo_field("acme-svc", specialist_reviewers=[reviewer])
-                    with mock.patch.object(_mechanical_verify, "skipped_mechanical_verify", on_main):
+                    _set_repo_field("acme-svc", specialist_reviewers=[SECURITY])
+                    with self.on_main():
                         between = self.round(self.B)
                     if how == "countersign":
                         self.specialist(between, self.B, "reject")
@@ -1156,23 +875,280 @@ class TestOutlivedRound(SuccessorCase):
                         self.round(sha)
                         self.assert_replaced(old)
 
-    def countersign(self, opened: dict[str, Any], sha: str) -> None:
-        """The owner's signature under exactly the specialist rejection of the round ``opened``."""
-        row = next(r for r in _trail_rows("spawn_verify") if r["evidence"]["verify_code_task_id"] == opened["verify_code_task_id"])
-        entry, roster = get_repo("acme-svc"), row["evidence"]["specialists"]
-        assert entry is not None
-        (found,) = roster["reviewers"]
-        trail.log_decision("countersign_specialist", workstream=WS, repo_slug="acme-svc", phase="land", actor="human", why="x",
-                           result="countersigned", evidence=build_specialist_countersign_evidence(
-                               repo="acme/svc", forge="github", change_id=17, base_branch=roster["base_branch"],
-                               head_sha=sha, policy_revision=roster["policy_revision"], round_id=row["id"],
-                               reviewers=[{"id": "security", "card_id": found["card_id"], "verdict": "reject",
-                                           "brief_sha256": found["brief_sha256"]}]))
 
-    def specialist(self, opened: dict[str, Any], sha: str, verdict: str) -> None:
-        (card,) = opened["specialist_cards"]
-        _complete(card, verdict, reviewer_id="security", head_sha=sha, reason="checked the diff",
-                  findings=[] if verdict == "pass" else ["a token leaks"])
+class TestMissedRetirement(OutlivedCase):
+    """Nothing reconciled, ticked or read between the pass at B and what followed it."""
+
+    def replaced(self, how: str, later: Optional[str], *, returns: bool = False) -> None:
+        for policy in ("ask", "auto"):
+            for kind in ("live", "artifact"):
+                for timely in (False, True):
+                    with self.subTest(policy=policy, kind=kind, timely=timely):
+                        recipe = {"serve": "BODY=ok\n" + ARTIFACT, "kind": kind} if kind == "artifact" else {}
+                        sha, old, _ = self.ready(policy, **recipe)
+                        head = self.next(how)
+                        self.check(how, head)
+                        self.assertTrue(self.allowed(how, head))
+                        if timely:
+                            previews.reconcile()
+                        if returns:
+                            self.round(sha)
+                            self.assertTrue(self.allowed(how, sha))
+                        else:
+                            self.check(how, head, later)
+                        self.assertFalse(self.allowed(how, head))
+                        with self.assertRaises(previews.PreviewError) as caught:
+                            previews.read_artifact(old["preview_id"])
+                        self.assertEqual(caught.exception.code, "not_found")
+                        if how == "local":  # neither a start nor the consent to A is good for the blocked revision
+                            self.assertEqual([r for r in self.rows() if "start" in self.offered(r)], [])
+                            self.assertFalse(self.publish(head, branch="feat/x-2", publish_policy="ask", approved_head_sha=sha)["ok"])
+                        self.assert_replaced(old)
+
+    def test_local_b_passed_then_a_pending_round(self) -> None:
+        self.replaced("local", None)
+
+    def test_local_b_passed_then_a_rejected_round(self) -> None:
+        self.replaced("local", "reject")
+
+    def test_change_b_passed_then_a_pending_round(self) -> None:
+        self.replaced("change", None)
+
+    def test_change_b_passed_then_a_rejected_round(self) -> None:
+        self.replaced("change", "reject")
+
+    def test_change_b_passed_then_a_passed_again(self) -> None:
+        self.replaced("change", None, returns=True)
+
+    def test_cards_without_a_round_passed_then_a_pending_round(self) -> None:
+        for policy in ("ask", "auto"):
+            with self.subTest(policy):
+                _, old, _ = self.ready(policy)
+                head = self.next("local")
+                seed_local_verification("acme/svc", "feat/x-2", head, workstream=WS)
+                self.check("local", head, None)
+                self.assert_replaced(old)
+
+    def test_a_round_passed_then_a_card_without_one_rejected(self) -> None:
+        _, old, _ = self.ready()
+        head = self.next("local")
+        self.check("local", head)
+        seed_local_verification("acme/svc", "feat/x-2", head, workstream=WS, verdict="reject")
+        self.assertFalse(self.allowed("local", head))
+        self.assert_replaced(old)
+
+    def test_cards_without_a_round_made_after_one_never_replace_what_it_left_open(self) -> None:
+        """Publish counts both at that revision, so neither was verified there."""
+        for policy in ("ask", "auto"):
+            with self.subTest(policy):
+                _, old, before = self.ready(policy)
+                head = self.next("local")
+                self.check("local", head, None)
+                seed_local_verification("acme/svc", "feat/x-2", head, workstream=WS)
+                self.assertFalse(self.allowed("local", head))
+                self.assert_kept(old, before)
+
+    def test_a_local_revision_is_judged_by_its_own_rounds_whatever_is_reviewed_at_another(self) -> None:
+        _, old, _ = self.ready()
+        head = self.next("local")
+        first = self.check("local", head, None)
+        self.check("local", self.next("local"), None)
+        self.settle(first, head)
+        self.assertTrue(self.allowed("local", head))
+        self.assert_replaced(old)
+
+    def test_a_change_without_a_unit_passed_before_another_unit_shared_it(self) -> None:
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.fresh()
+                self.deliver(unit=None)
+                old, before = self.reviewed(), self.records()
+                self.build(unit=None, pr_number=17, branch="feat/x", head_sha=self.B)
+                first = self.check("change", self.B, None if late else "pass", unit=None)
+                self.check("change", self.B, None, unit="other")
+                if late:
+                    self.settle(first, self.B)
+                    self.assert_kept(old, before)
+                else:
+                    self.assert_replaced(old)
+
+    def test_a_revision_that_was_never_proven_in_time_replaces_nothing(self) -> None:
+        for policy in ("ask", "auto"):
+            for how in ("local", "change"):
+                for label in ("pending", "rejected", "late", "another unit", "checks of another unit", "older", "two bases", "mixed cards"):
+                    if how == "change" and label in ("two bases", "mixed cards"):
+                        continue
+                    with self.subTest(policy=policy, how=how, successor=label):
+                        self.unproven(policy, how, label)
+
+    def unproven(self, policy: str, how: str, label: str) -> None:
+        if label == "older":
+            self.fresh()
+            self.deliver(branch="feat/other", unit="other")
+            head = self.next(how)
+            self.deliver()
+            old, before = self.reviewed(branch="feat/x"), self.records()
+            _set_repo_field("acme-svc", publish_policy=policy)
+        else:
+            _, old, before = self.ready(policy)
+            head = self.next(how, "two" if label == "another unit" else "one")
+        if label in ("two bases", "mixed cards"):
+            for base, verdict in (("main", "pass"), ("release", "pass") if label == "two bases" else ("main", "reject")):
+                seed_local_verification("acme/svc", "feat/x-2", head, base, workstream=WS, verdict=verdict)
+        else:
+            unit = {"another unit": "two", "checks of another unit": "other"}.get(label, "one")
+            first = self.check(how, head, {"pending": None, "late": None, "rejected": "reject"}.get(label, "pass"), unit)
+        self.check(how, head, None, "two" if label == "another unit" else "one", fast=label in ("pending", "late"))
+        if label == "late":
+            self.settle(first, head)
+        self.assert_kept(old, before)
+        self.assertEqual(bool(self.row(preview_id=old["preview_id"])["url"]), policy == "ask")
+
+
+class TestRecordedPolicy(OutlivedCase):
+    """What a round required of its specialists is what it recorded, whatever the policy became."""
+
+    CHANGED = {**SECURITY, "brief": "Check every token."}
+
+    def each_policy(self) -> Iterator[tuple[str, str]]:
+        for policy in ("ask", "auto"):
+            for how in ("local", "change"):
+                yield policy, how
+
+    def reviewed_b(self, policy: str, how: str) -> tuple[str, dict[str, Any], dict[str, bytes], str, dict[str, Any]]:
+        """``(A, its review, the records, B, B's round)``: the pair passed, its required specialist has not answered."""
+        sha, old, before = self.ready(policy)
+        _set_repo_field("acme-svc", specialist_reviewers=[SECURITY])
+        head = self.next(how)
+        opened = self.check(how, head)
+        self.assertEqual(self.stored_state(old), "ready")
+        return sha, old, before, head, opened
+
+    def test_a_timely_clearance_survives_every_later_policy(self) -> None:
+        for policy, how in self.each_policy():
+            for later in ([], [self.CHANGED]):
+                for returned in (False, True) if how == "change" else (False,):
+                    with self.subTest(policy=policy, how=how, required=bool(later), returned=returned):
+                        sha, old, _, head, opened = self.reviewed_b(policy, how)
+                        self.specialist(opened, head, "pass")
+                        if returned:
+                            self.check(how, sha, None)
+                        _set_repo_field("acme-svc", specialist_reviewers=later)
+                        if how == "local":
+                            self.assertFalse(self.allowed(how, head))  # the recorded round is stale for Publish
+                        self.assert_replaced(old)
+
+    def test_a_requirement_added_later_does_not_unprove_a_round_that_recorded_none(self) -> None:
+        for policy, how in self.each_policy():
+            with self.subTest(policy=policy, how=how):
+                _, old, _ = self.ready(policy)
+                self.check(how, self.next(how))
+                _set_repo_field("acme-svc", specialist_reviewers=[SECURITY])
+                self.assert_replaced(old)
+
+    def test_no_later_policy_supplies_a_clearance_that_was_missing_or_late(self) -> None:
+        for policy, how in self.each_policy():
+            for answer in (None, "reject", "late"):
+                with self.subTest(policy=policy, how=how, specialist=answer):
+                    _, old, before, head, opened = self.reviewed_b(policy, how)
+                    if answer == "reject":
+                        self.specialist(opened, head, "reject")
+                    self.check(how, head, None, fast=True)
+                    if answer == "late":
+                        self.specialist(opened, head, "pass")
+                    _set_repo_field("acme-svc", specialist_reviewers=[])
+                    self.assert_kept(old, before)
+
+
+class TestHistoryVisits(OutlivedCase):
+    """How often one read touches each recorded round and Verify Card as one history grows."""
+
+    BUDGET = {"rounds": 240, "cards": 100}  # touches of one entry, whatever the size of the history
+
+    @contextlib.contextmanager
+    def visits(self) -> Iterator[dict[str, int]]:
+        """Every read of a field of a round or a Verify Card, in whatever shape it is held, and every place either was
+        copied to for a decision. A walk over a history reads each of its entries, so no helper hides one."""
+        seen = {"rounds": 0, "cards": 0}
+
+        class Entry(dict[str, Any]):
+            def __getitem__(self, key: str) -> Any:
+                touch(self)
+                return super().__getitem__(key)
+
+            def get(self, key: str, default: Any = None) -> Any:
+                touch(self)
+                return super().get(key, default)
+
+        def touch(entry: dict[str, Any]) -> None:
+            seen["rounds" if dict.get(entry, "decision") else "cards"] += 1
+
+        def reads(kind: str) -> Any:
+            def read(entry: Any, name: str) -> Any:
+                seen[kind] += 1
+                return object.__getattribute__(entry, name)
+            return read
+
+        def rows(real: Any) -> Any:
+            return lambda *args: [Entry(r) if r["decision"] == "spawn_verify" else r for r in real(*args)]
+
+        def held(cls: Any, **sizes: tuple[str, ...]) -> Any:
+            real = cls.__init__
+
+            def init(self: Any, *args: Any, **kw: Any) -> None:
+                real(self, *args, **kw)
+                for kind, names in sizes.items():
+                    seen[kind] += sum(len(getattr(self, n)) for n in names)
+            return mock.patch.object(cls, "__init__", init)
+
+        with mock.patch.object(preview_evidence, "rows_in_append_order_on", rows(preview_evidence.rows_in_append_order_on)), \
+                mock.patch.object(specialist_gate, "_query_rows", rows(specialist_gate._query_rows)), \
+                mock.patch.object(preview_evidence, "verify_cards_on",
+                                  lambda conn: [(Entry(t), runs) for t, runs in round_scope.verify_cards_on(conn)]), \
+                mock.patch.object(rounds.RoundRecord, "__getattribute__", reads("rounds")), \
+                mock.patch.object(rounds.SubjectCard, "__getattribute__", reads("cards")), \
+                held(round_scope.LandingHistory, rounds=("records",), cards=("checks", "subjects")), \
+                held(VerifyFacts, rounds=("rounds",), cards=("checks",)):
+            yield seen
+
+    def grow(self, how: str, *, specialist: bool = False) -> None:
+        self.ready("auto")
+        if specialist:
+            _set_repo_field("acme-svc", specialist_reviewers=[SECURITY])
+        made, counts, totals = 0, [], []
+        for size in (2, 4, 8, 16):
+            for at in range(made, size):
+                sha = self.B if how == "same head" else f"{100 + at:040x}"
+                with self.on_main():
+                    self.round(sha, "pass" if how != "never proven" else "reject")
+            made = size
+            before = self.records()
+            unique = {"rounds": len(_trail_rows("spawn_verify")), "cards": 2 * size}
+            with self.visits() as seen, TestScopedHistory.reads(self) as reads:  # type: ignore[arg-type]
+                shown = [(r["state"], r["url"]) for r in self.rows()]
+            self.assertEqual(shown, [("cleaning" if how != "never proven" and not specialist else "ready", None)])
+            self.assertEqual((self.records(), self.queue), (before, []))
+            self.assertEqual(unique["rounds"], size)
+            counts.append((len(reads["opens"]), len(reads["queries"])))
+            print(f"{how}: {size} rounds: " + ", ".join(f"{unique[k]} {k} visited {seen[k]} times" for k in unique), file=sys.stderr)
+            for kind, visited in seen.items():
+                self.assertLessEqual(visited, self.BUDGET[kind] * unique[kind], (how, size, kind))
+            totals.append(tuple(seen.values()))
+        self.assertEqual(counts[2:], counts[1:3])  # of the batched reads, some projections answer the first size from their cache
+        for first, second, third in zip(*totals[1:], strict=True):
+            self.assertEqual(third - second, 2 * (second - first))  # twice the new entries, exactly twice the visits
+
+    def test_visits_grow_with_the_distinct_revisions_of_a_change(self) -> None:
+        self.grow("distinct heads")
+
+    def test_visits_grow_with_the_rounds_of_one_revision(self) -> None:
+        self.grow("same head")
+
+    def test_visits_grow_with_rounds_that_prove_nothing(self) -> None:
+        self.grow("never proven")
+
+    def test_visits_grow_with_rounds_a_specialist_holds(self) -> None:
+        self.grow("distinct heads", specialist=True)
 
 
 class TestArchivedSuccessor(SuccessorCase):
@@ -1341,14 +1317,14 @@ class TestProofParity(SuccessorCase):
                     self.assert_kept(old, before)
                     self.assertEqual([r["branch"] for r in self.rows()], ["feat/x"])
 
-    def test_a_successor_that_a_required_specialist_holds_replaces_nothing_until_it_clears(self) -> None:
-        reviewer = {"id": "security", "name": "Security", "role": "required", "brief": "Check tokens.", "model": None}
-        for how in ("local", "change"):
-            with self.subTest(how):
-                old, sha = self.older()
+    def test_cards_without_a_round_never_prove_the_specialist_review_that_is_required(self) -> None:
+        """They recorded no requirement, so they are held to the current one."""
+        for policy in ("ask", "auto"):
+            with self.subTest(policy):
+                old, sha = self.older(policy)
                 before = self.records()
-                self.successor(how, sha if how == "local" else "b" * 40, unit="one", branch="feat/x-2")
-                _set_repo_field("acme-svc", specialist_reviewers=[reviewer])
+                _set_repo_field("acme-svc", specialist_reviewers=[SECURITY])
+                seed_local_verification("acme/svc", "feat/x-2", sha, workstream=WS)
                 self.assert_kept(old, before)
                 _set_repo_field("acme-svc", specialist_reviewers=[])
                 self.assert_replaced(old)
@@ -1466,7 +1442,7 @@ class TestScopedHistory(SuccessorCase):
             self.assertEqual([(r["state"], r["url"]) for r in rows], [("cleaning", None)] * units)
             self.assertEqual({unit for unit, _ in seen}, set(builds))
             self.assertEqual([cards for _, cards in seen], [builds[unit] for unit, _ in seen])
-            self.assertEqual(len(seen), 2 * units)  # once for each head its Change was delivered at
+            self.assertEqual(len(seen), units)  # once, however many heads its Change was delivered at
 
     def test_a_change_of_a_unit_without_an_open_review_is_not_judged(self) -> None:
         self.deliver()
@@ -1505,8 +1481,7 @@ class TestScopedHistory(SuccessorCase):
         seed_local_verification("acme/svc", "feat/0", _git(self.repo, "rev-parse", "feat/0"), workstream=WS, verdict="reject")
         self.assertEqual({r["branch"]: (r["url"], r["error"]) for r in self.rows() if r["error"]},
                          {"feat/0": (None, preview_rows.UNVERIFIED)})
-        reviewer = {"id": "security", "name": "Security", "role": "required", "brief": "Check tokens.", "model": None}
-        _set_repo_field("acme-svc", specialist_reviewers=[reviewer])
+        _set_repo_field("acme-svc", specialist_reviewers=[SECURITY])
         with self.reads() as blocked:
             self.assertEqual([(r["url"], r["error"]) for r in self.rows()], [(None, preview_rows.SPECIALIST)] * 8)
         self.assertEqual(len(blocked["opens"]), counts[0][0])

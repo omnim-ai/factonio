@@ -737,12 +737,12 @@ class TestVerifyIndex(unittest.TestCase):
 
     def test_a_published_local_round_decides_for_its_change_alone(self):
         found, decided = self.change()
-        self.assertEqual((self.ids(found.facts.rows), self.ids(t for t, _ in found.facts.checks)),
+        self.assertEqual((list(found.history.rows), self.ids(t for t, _ in found.facts.checks)),
                          (["d_1", "d_2", "d_4"], ["t_1", "t_2"]))
         self.assertEqual((decided.row["id"], decided.linked, decided.problem, self.ids(t for t, _ in decided.cards)),
                          ("d_1", True, None, ["t_1", "t_2"]))
         found, decided = self.change(2)
-        self.assertEqual((self.ids(found.facts.rows), decided.row["id"], decided.linked), (["d_3"], "d_3", False))
+        self.assertEqual((list(found.history.rows), decided.row["id"], decided.linked), (["d_3"], "d_3", False))
         self.rows[1]["evidence"]["head_sha"] = "9" * 40  # another revision of that branch was published
         self.assertIsNone(self.change()[1].row)
 

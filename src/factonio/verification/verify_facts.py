@@ -7,7 +7,7 @@ given ``facts`` they take their Cards and rounds from here instead of opening th
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -18,19 +18,21 @@ RunsByTask = dict[str, list[dict[str, Any]]]
 @dataclass(frozen=True)
 class VerifyFacts:
     """``runs``: those of every worker Card of the ``workstream``. A local revision needs ``local``, the Cards on the
-    board that verify it, by branch, and ``rounds``, the Verify rounds that name them, newest first. A Change needs the rest: ``rows``, its Verify rounds, publications and updates in append order,
-    ``merge_only``, its merge-only Build records (``None``: unreadable), ``cards``, every Build of the Units these name,
-    archived too, in creation order, and ``checks``, its Verify Cards with their runs.
-    Rounds and rows include superseded ones."""
+    board that verify it, by branch, and ``rounds``, the Verify rounds that name them, newest first (superseded ones
+    too). A Change needs the rest: ``merge_only``, its merge-only Build records (``None``: unreadable), ``cards``, every
+    Build of the Units these name, archived too, in creation order, ``checks``, its Verify Cards with their runs, and
+    ``updates``, its recorded base updates that may lead on from a head. ``merged`` keeps the heads each merge-only
+    Build admits once they were worked out, also for a copy of these facts."""
 
     workstream: str
     cards: Sequence[Row] = ()
     runs: RunsByTask = field(default_factory=dict)
     local: Mapping[str, list[Row]] = field(default_factory=dict)
     rounds: Sequence[Row] = ()
-    rows: Sequence[Row] = ()
     merge_only: Optional[Sequence[Row]] = ()
     checks: Sequence[tuple[Row, list[Row]]] = ()
+    updates: Callable[[str], Sequence[Row]] = lambda head_sha: ()
+    merged: dict[str, frozenset[str]] = field(default_factory=dict)
 
     def require(self, workstream: Optional[str]) -> None:
         """``ValueError`` for another Workstream: its Cards were not read, which must not look like none."""

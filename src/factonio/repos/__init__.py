@@ -73,7 +73,7 @@ if TYPE_CHECKING:
     )
     from .pr_gate import inspect_pr_gate, inspect_stack_gate
     from .publish_change import local_publish_decision
-    from .publish_verify import change_verification_refusal, local_round_id, local_verification_refusal
+    from .publish_verify import change_verification_refusal, local_round_id, local_verification_refusal, recorded_check_head
     from .publish_merge import inspect_change_gate, land_change, merge_pr
     from .countersign import (
         COUNTERSIGN_OWNER_ONLY_ERROR,
@@ -149,7 +149,7 @@ else:
         ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
         "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",
         ".publish_change": "local_publish_decision",
-        ".publish_verify": "change_verification_refusal local_round_id local_verification_refusal",
+        ".publish_verify": "change_verification_refusal local_round_id local_verification_refusal recorded_check_head",
         ".publish_merge": "inspect_change_gate land_change merge_pr",
         ".countersign": "COUNTERSIGN_OWNER_ONLY_ERROR CountersignConflictError CountersignForgeError "
         "CountersignOwnerOnlyError CountersignUnavailableError countersign_change countersign_specialists "
@@ -223,6 +223,7 @@ __all__ = [
     "prune_safe_worktrees",
     "publish_pr",
     "rebase_change",
+    "recorded_check_head",
     "refresh_change_gate",
     "remove_repo",
     "restack_pr",

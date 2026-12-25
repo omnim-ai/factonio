@@ -282,6 +282,12 @@ def _header_expected_head(body: Any) -> tuple[bool, Optional[str]]:
     return True, sha if is_full_sha(sha) else None
 
 
+def recorded_check_head(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """The one head a Verify Card without a round binds to (`_legacy_card_head_refusal`), ``None`` when it names none."""
+    stamped, head = _header_expected_head(task.get("body"))
+    return head if stamped else (_run_head_sha(runs) or "").lower() or None
+
+
 def _legacy_card_head_refusal(
     task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], bind: HeadBinding,
 ) -> Optional[str]:

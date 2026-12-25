@@ -56,9 +56,18 @@ def _merged_heads(owed: Admission, entry: Mapping[str, Any], facts: Optional[Ver
         if head is None:
             continue
         req = RebaseRequest(str(entry["repo"]), change_id, owed.workstream, card_id, head)
-        chain = follow_updates(head, recorded_updates(req, entry, None if facts is None else facts.rows))[1]  # newest first
+        chain = follow_updates(head, recorded_updates(req, entry, None if facts is None else facts.updates(head)))[1]  # newest first
         heads.update(chain[:chain.index(owed.old_head_sha)] if owed.old_head_sha in chain else chain)
     return heads
+
+
+def _known_heads(owed: Admission, entry: Mapping[str, Any], facts: Optional[VerifyFacts]) -> frozenset[str]:
+    """`_merged_heads`, worked out once however many rounds of a batch ask."""
+    if facts is None:
+        return frozenset(_merged_heads(owed, entry, None))
+    if owed.decision_id not in facts.merged:
+        facts.merged[owed.decision_id] = frozenset(_merged_heads(owed, entry, facts))
+    return facts.merged[owed.decision_id]
 
 
 def _completed_head(build: Mapping[str, Any], runs: Mapping[str, Any], change_id: int) -> Optional[str]:
@@ -110,6 +119,6 @@ def fresh_verify_facts(full_repo: str, change_id: int, found: LandingRound,
         return FreshVerify(
             owed, subject=None if found.subject is None else (found.subject.workstream, found.subject.unit),
             round_seq=_round_seq(row, facts),
-            round_evidence={} if row is None else row["evidence"], merged_heads=frozenset(_merged_heads(owed, entry, facts)))
+            round_evidence={} if row is None else row["evidence"], merged_heads=_known_heads(owed, entry, facts))
     except (sqlite3.Error, OSError) as exc:
         raise ValueError(f"the merge-only Build records cannot be read ({type(exc).__name__})") from None
