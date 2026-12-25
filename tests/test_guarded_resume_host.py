@@ -25,7 +25,7 @@ class TestQualifiedHost(unittest.TestCase):
                         for name in shell.QUALIFIED_HOSTS[0]}
 
     def _refused(self) -> None:
-        with self.assertRaises(shell.Refused) as caught:
+        with self.assertRaises(shell._Refused) as caught:
             shell._qualified_host()
         self.assertEqual(str(caught.exception), "host_unsupported")
 
