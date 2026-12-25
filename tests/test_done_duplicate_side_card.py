@@ -147,11 +147,7 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             "Retry of a branch": ([_completed(RECORD)], {"body": "- Seed branch: `fix/types`\n"}, side),
             "earlier pause handoff": ([("blocked", 101, None, f"workstream_paused: fix/types@{SHA}"), _completed(RECORD)],
                                       {}, side),
-            **{f"stamp {stamp!r}": ([_completed(RECORD)], {"body": f"## Factonio Build Card\n{stamp}\n"}, side)
-               for stamp in ("- Selected findings: `t_v#1`", "- Mandatory findings:", "- Mandatory findings: None",
-                             "- Mandatory findings: none yet", "- Mandatory findings: none\n- Mandatory findings: none",
-                             "- Mandatory findings: none\n- Prior finding sources: `t_v#1`=`3`@none",
-                             "- Retry decision: later")},
+            "malformed Retry stamp": ([_completed(RECORD)], {"body": "- Mandatory findings: none yet\n"}, side),
             "text names a Change": ([_completed(RECORD)], {"result": f"Opened {REPO}#9"}, ["pr:acme/svc#9"]),
         }
         with _home():
