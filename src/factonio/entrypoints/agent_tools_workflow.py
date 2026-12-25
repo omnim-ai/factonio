@@ -372,7 +372,8 @@ SPAWN_VERIFY_TOOL = ToolSpec(
             },
             "base_branch": {
                 "type": "string",
-                "description": "Local target only: base branch to diff against (default: the Repository default branch).",
+                "description": "Local target only: base branch to diff against (default: the Repository default branch). A "
+                               "Unit of a Workstream with an integration branch names that branch.",
             },
             "impl_card_id": {"type": "string", "description": "Optional parent Build Card id."},
             "head_sha": {

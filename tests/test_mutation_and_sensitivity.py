@@ -1043,7 +1043,8 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_starter_helpers"] if p.endswith("harness/structure_starter.py") else
                           ["tests.test_otlp_core"] if p.endswith("metrics/otlp.py") else
                           ["tests.test_mutation_hardening_land_gate"] if p.endswith("verification/land_gate.py") else
-                          ["tests.test_target_consent.TestTargetConsentGuardCore"]
+                          ["tests.test_target_consent.TestTargetConsentGuardCore",
+                           "tests.test_integration_verify.TestIntegrationVerifyGuardCore"]
                           if p.endswith("verification/delivery_target.py") else
                           ["tests.test_deferred_criteria"] if p.endswith("verification/deferred_criteria.py") else
                           ["tests.test_build_progress.TestBuildProgressCore"] if p.endswith("metrics/build_progress.py") else
