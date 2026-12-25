@@ -21,7 +21,7 @@ from ..projections.guarded_resume import ResumeOutcome
 from ..projections.intervention_reads import load_answer, load_question, load_question_key
 from ..trail import log_decision_once, new_decision_id
 from . import guarded_resume
-from .panel import listed_paused
+from .common import facade
 
 
 def unavailable_reasons(workstreams: Iterable[str]) -> dict[str, Optional[str]]:
@@ -31,7 +31,7 @@ def unavailable_reasons(workstreams: Iterable[str]) -> dict[str, Optional[str]]:
         return {}
     worker, host = in_worker_context(), guarded_resume.host_supported()
     return {ws: core.unavailable_reason(worker=worker, host=host, paused=paused)
-            for ws, paused in listed_paused(names).items()}
+            for ws, paused in facade().listed_paused(names).items()}
 
 
 def explain(current_key: Optional[str], pins: Mapping[str, str]) -> core.AnswerRefused:

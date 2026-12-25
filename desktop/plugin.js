@@ -3088,13 +3088,17 @@ function focusIsOurs() {
   const at = doc?.activeElement ?? null;
   return at === null || at === doc?.body || at.closest('[data-part="answer-end"]') !== null;
 }
-async function readInbox(ctx, query) {
+function readInbox(ctx, query) {
   const at = ++clock;
-  const inbox = await getInbox(ctx, query);
-  const items = inbox?.items;
-  if (Array.isArray(items))
-    answerEndsFor(ctx).read(at, inbox.items, query.scope === "global");
-  return inbox;
+  const read = Promise.resolve(getInbox(ctx, query));
+  read.then((inbox) => {
+    const items = inbox?.items;
+    if (Array.isArray(items))
+      answerEndsFor(ctx).read(at, inbox.items, query.scope === "global");
+  }, () => {
+    return;
+  });
+  return read;
 }
 async function checkInbox(ctx, id) {
   try {

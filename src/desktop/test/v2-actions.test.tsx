@@ -833,6 +833,12 @@ describe('worker answers', () => {
     expect(now()).toEqual([true, [false, false]])
   })
 
+  test('a saved answer whose resume is withheld offers Refresh, not a second answer', async () => {
+    const { actions, ...rest } = served('k-1', true) as { actions: Rec[] }
+    const { both } = await twoLists('conflict', { ...rest, actions: actions.map(a => ({ ...a, enabled: false, disabled_reason: 'Paused.' })) })
+    both('Which?', 0, true, true, 'Answer saved: one Refused. Retry resume Paused.')
+  })
+
   test('a chat\u2019s own list leaves an item out without closing it; the global list closes it', async () => {
     const { ctx } = await twoLists('conflict', served('k-1'))
     const now = () => answerEndsFor(ctx).get(ID)?.now?.id

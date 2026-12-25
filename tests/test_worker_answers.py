@@ -21,6 +21,7 @@ from unittest import mock
 from tests import test_guarded_resume as gr
 from tests import test_v2_workstreams as fx
 
+from factonio import orchestrator
 from factonio.config.config import in_worker_context
 from factonio.orchestrator import worker_answer as shell
 from factonio.projections import guarded_resume as gc
@@ -517,7 +518,7 @@ class TestOwner(_Boards):
     def test_an_unknown_pause_state_or_an_unsupported_hermes_sends_nothing(self):
         card = self._question()
         one = self._actions(card)["one"]
-        for target, name, value, reason in ((shell, "listed_paused", lambda names: dict.fromkeys(names), core.PAUSE_UNKNOWN),
+        for target, name, value, reason in ((orchestrator, "listed_paused", lambda names: dict.fromkeys(names), core.PAUSE_UNKNOWN),
                                             (shell.guarded_resume, "host_supported", lambda: False, core.HOST_UNSUPPORTED)):
             with self.subTest(name), mock.patch.object(target, name, value):
                 self.assertEqual({a["disabled_reason"] for a in self._item(card)["actions"]}, {reason})

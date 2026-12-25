@@ -253,13 +253,16 @@ function focusIsOurs(): boolean {
 
 type Client = Pick<QueryClient, 'invalidateQueries'>
 
-/** `GET /v2/inbox`, for every list and check: what it says of each item is kept in the order the reads started. */
-export async function readInbox(ctx: PluginContext, query: InboxQuery): Promise<InboxResponse> {
+/** `GET /v2/inbox`, for every list and check: what it says of each item is kept, in the order the reads started, before
+ * the caller sees the reply. */
+export function readInbox(ctx: PluginContext, query: InboxQuery): Promise<InboxResponse> {
   const at = ++clock
-  const inbox = await getInbox(ctx, query)
-  const items: unknown = (inbox as InboxResponse | undefined)?.items
-  if (Array.isArray(items)) answerEndsFor(ctx).read(at, inbox.items, query.scope === 'global')
-  return inbox
+  const read = Promise.resolve(getInbox(ctx, query))
+  read.then(inbox => {
+    const items: unknown = (inbox as InboxResponse | undefined)?.items
+    if (Array.isArray(items)) answerEndsFor(ctx).read(at, inbox.items, query.scope === 'global')
+  }, () => undefined)
+  return read
 }
 
 /** Read the Inbox and return what that makes of the end of a submission to `id`; the read failing leaves an unsettled one
