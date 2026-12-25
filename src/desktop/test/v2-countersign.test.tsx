@@ -3,7 +3,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions } from '@hermes/plugin-sdk'
 import type { HostNode } from './harness'
-import { Hooks, byAttr, deferred, env, expand, find, get, makeClient, makeEvent, normText, tick } from './harness'
+import { Hooks, byAttr, deferred, env, expand, find, get, makeClient, makeEvent, normText, patchHost, setLocation, tick } from './harness'
 import type { ActionV2 } from '../types/api.generated'
 
 const { ActionControl, HOLD_MS } = await import('../components/ActionControl')
@@ -114,6 +114,7 @@ describe('a reasoned countersign', () => {
       ...['onPointerUp', 'onPointerLeave', 'onPointerCancel', 'onLostPointerCapture', 'onBlur'].map((on): [string, () => void] => [on, () => m.on('hold', on)]),
       ['key up', () => m.on('hold', 'onKeyUp', key(' '))], ['Escape', () => m.on('hold', 'onKeyDown', key('Escape'))],
       ['a captured pointer outside', () => m.on('hold', 'onPointerMove', outside)], ['window blur', () => { globalThis.dispatchEvent(new Event('blur')) }], ['an edit', () => m.why('Fine.')],
+      ['Back', () => { globalThis.dispatchEvent(new Event('popstate')) }], ['a hash change', () => { setLocation('#/elsewhere') }],
     ]
     for (const [name, letGo] of lets) {
       m.on('hold', 'onPointerDown')
@@ -215,5 +216,106 @@ describe('every copy of an action', () => {
     expect(a.text()).toBe('Recorded; refreshing\u2026')
     await read({ items: [] })
     expect([a.text(), bodies.length]).toEqual(['Recorded.', 1])
+  })
+})
+
+describe('a held countersign and its surroundings', () => {
+  const G = globalThis as { navigation?: EventTarget; location?: { href?: string } }
+
+  test('a host route change that fires no history event cancels it; an entry for the same URL does not', () => {
+    const { ctx } = context()
+    const m = mount(ctx, () => sign())
+    const { location } = G
+    G.navigation = new EventTarget()
+    G.location = { href: 'app://a' }
+    try {
+      m.open()
+      m.why('Fine.')
+      m.on('hold', 'onPointerDown')
+      m.render()
+      G.navigation.dispatchEvent(new Event('currententrychange'))
+      expect(held.size).toBe(1)
+      G.location = { href: 'app://b' }
+      G.navigation.dispatchEvent(new Event('currententrychange'))
+      expect([held.size, get(m.render(), byAttr('name', 'why')).props['value']]).toEqual([0, 'Fine.'])
+    } finally {
+      m.unmount()
+      delete G.navigation
+      Object.assign(G, { location })
+    }
+  })
+
+  test('another connection or profile drops it with its draft, and shows no receipt of the first', async () => {
+    let profile = 'one'
+    const heard = new Set<() => void>()
+    const atom = { get: () => profile, subscribe: (l: () => void) => { heard.add(l); return () => { heard.delete(l) } } }
+    const restore = patchHost({ state: { gatewayProfile: atom } })
+    const to = (next: string) => { profile = next; for (const l of [...heard]) l() }
+    try {
+      const { ctx, bodies } = context()
+      const m = mount(ctx, () => sign())
+      m.open()
+      m.why('Fine.')
+      m.on('hold', 'onPointerDown')
+      m.render()
+      to('two')
+      expect([m.has('open-confirm'), held.size]).toEqual([true, 0])
+      m.open()
+      expect(get(m.render(), byAttr('name', 'why')).props['value']).toBe('')
+      m.why('For two.')
+      m.on('hold', 'onPointerDown')
+      m.render()
+      fireHold()
+      await settle()
+      expect([m.text(), bodies.length]).toEqual(['Recorded; refreshing\u2026', 1])
+      to('one')
+      expect(m.has('open-confirm')).toBe(true)
+      to('two')
+      expect(m.text()).toBe('Recorded; refreshing\u2026')
+      m.unmount()
+      expect(heard.size).toBe(0)
+    } finally { restore() }
+  })
+})
+
+describe('a failed form write', () => {
+  const revoke = sign('revoke_countersign', { label: 'Revoke', confirmation: 'confirm' })
+
+  for (const [name, served] of [['confirm', revoke], ['countersign', sign()]] as const) {
+    test(`${name}: every closed copy says why, a remounted one too; a missing input stays in its form`, async () => {
+      const gate = deferred<unknown>()
+      const { ctx } = context(() => gate.promise)
+      const [own, copy] = [mount(ctx, () => served), mount(ctx, () => served)]
+      const send = () => {
+        if (name === 'confirm') { own.on('confirm', 'onClick'); return }
+        own.on('hold', 'onPointerDown')
+        own.render()
+        fireHold()
+      }
+      own.open()
+      send()
+      await settle()
+      expect(own.alert()).toBe('Why is required.')
+      own.on('cancel', 'onClick')
+      expect([own.alert(), copy.alert()]).toEqual([null, null])
+      own.open()
+      own.why('Fine.')
+      send()
+      await settle()
+      own.on('cancel', 'onClick')
+      gate.reject({ status: 500, body: { detail: 'The write failed.' } })
+      await settle()
+      expect([own, copy, mount(ctx, () => served)].map(m => [m.has('open-confirm'), m.alert()])).toEqual([[true, 'The write failed.'], [true, 'The write failed.'], [true, 'The write failed.']])
+    })
+  }
+
+  test('a successful one shows only its receipt', async () => {
+    const { ctx } = context()
+    const [own, copy] = [mount(ctx, () => revoke), mount(ctx, () => revoke)]
+    own.open()
+    own.why('Fine.')
+    own.on('confirm', 'onClick')
+    await settle()
+    expect([own.text(), copy.text(), own.alert()]).toEqual(['Recorded; refreshing\u2026', 'Recorded; refreshing\u2026', null])
   })
 })

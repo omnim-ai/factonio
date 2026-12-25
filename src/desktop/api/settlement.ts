@@ -1,12 +1,15 @@
 // What happened to each recorded decision after its 2xx: `refreshing` until reads started after the write answer, then
 // `reconciled` once a read that had offered it no longer does, or `unconfirmed` while that is not known. A spent offer
 // stays spent in every surface, whatever an older read or a remount shows; only a read started after it was seen gone
-// can offer it anew. State is per plugin context, bounded, and never written into served data.
+// can offer it anew. What such a read offers (the same decision again, or its other choices) opens only once the whole
+// refresh ended: its invalidation resolved and no read started since the write is still pending. State is per plugin
+// context and request scope, bounded, and never written into served data.
 import type { ActionV2, InboxItemV2 } from '../types/api.generated'
 import { REPEATABLE_ACTIONS, actionId, decisionId } from './actionOffer'
 import type { Identity } from './actionOffer'
 import { laneOf } from './lanes'
 import type { ReadAnswer, ReadLog } from './reads'
+import { boundedSet } from './registry'
 
 /** How long after a resolved invalidation its reads may take to start. */
 export const SETTLE_GRACE_MS = 1000
@@ -22,6 +25,8 @@ interface Entry {
   readonly recordedAt: number
   /** Only reads started after this moment are evidence. */
   since: number
+  /** Its refresh: `asked`, then `answered` (its invalidation resolved), then `ended` (no read since is pending). */
+  refresh: 'asked' | 'answered' | 'ended'
   phase: Phase
   doubt: Doubt | null
   /** The queries that offered it when it was recorded. */
@@ -29,10 +34,14 @@ interface Entry {
   readonly answers: Map<string, 'gone' | Doubt>
   /** Inbox items that asked for it. */
   readonly items: ReadonlySet<string>
+  /** The chats (`chatOf`) whose own ask it was. */
+  readonly chats: ReadonlySet<string>
   /** When a read first showed it gone. */
   goneAt: number
-  /** Other choices of the same decision a fresh read offers since. */
-  readonly reopened: Set<string>
+  /** What each query's newest read since then offers on this decision, by `actionId`. */
+  readonly staged: Map<string, readonly string[]>
+  /** The other choices open again: the staged ones, once the refresh ended. */
+  reopened: ReadonlySet<string>
 }
 
 export interface Settled { readonly mine: boolean; readonly label: string; readonly receipt: string; readonly phase: Phase; readonly doubt: Doubt | null }
@@ -57,15 +66,18 @@ function offersIn(data: unknown): Identity[] {
   return out
 }
 
-type AskItem = Pick<InboxItemV2, 'id' | 'needs_you' | 'lane' | 'actions'>
+type AskItem = Pick<InboxItemV2, 'id' | 'needs_you' | 'lane' | 'actions' | 'in_session'>
 const isAskItem = (v: unknown): v is AskItem => isObj(v) && typeof v['id'] === 'string' && Array.isArray(v['actions'])
 const needsYou = (item: AskItem): boolean => laneOf(item) === 'needs_you'
 const asksIn = (data: unknown): AskItem[] => (isObj(data) && Array.isArray(data['items']) ? data['items'].filter(isAskItem).filter(needsYou) : [])
 
+const stagedOn = (e: Entry): ReadonlySet<string> => new Set([...e.staged.values()].flat())
+
+/** The chat an inbox query was asked for: the last part of its key (`inbox/session/<chat>`, `inbox/global/focus/<chat>`). */
+const chatOf = (key: string): string => String((JSON.parse(key) as unknown[]).at(-1))
+
 export class Settlements {
   private readonly entries = new Map<string, Entry>()
-  /** Entries whose invalidation resolved: they conclude with their last pending read. */
-  private readonly waited = new WeakSet<Entry>()
 
   constructor(private readonly log: ReadLog, private readonly changed: () => void) {
     log.listen(answer => this.onRead(answer))
@@ -76,16 +88,14 @@ export class Settlements {
     const id = actionId(action)
     const decision = decisionId(action)
     const reads = this.log.latest()
-    const asks = reads.flatMap(([, data]) => asksIn(data)).filter(i => i.actions.some(a => actionId(a) === id))
+    const asks = reads.flatMap(([key, data]) => asksIn(data).map(item => ({ key, item }))).filter(({ item }) => item.actions.some(a => actionId(a) === id))
     const at = this.log.mark()
-    this.entries.delete(decision)
-    this.entries.set(decision, {
-      action, receipt, recordedAt: at, since: at, phase: 'refreshing', doubt: null, answers: new Map(), goneAt: 0, reopened: new Set(),
+    boundedSet(this.entries, decision, {
+      action, receipt, recordedAt: at, since: at, refresh: 'asked', phase: 'refreshing', doubt: null, answers: new Map(), goneAt: 0, staged: new Map(), reopened: new Set<string>(),
       carriers: new Set(reads.filter(([, data]) => offersIn(data).some(a => actionId(a) === id)).map(([key]) => key)),
-      items: new Set(asks.map(i => i.id)),
-    })
-    const oldest = this.entries.size > KEPT ? this.entries.keys().next().value : undefined
-    if (oldest !== undefined) this.entries.delete(oldest)
+      items: new Set(asks.map(({ item }) => item.id)),
+      chats: new Set(asks.filter(({ item }) => item.in_session === true).map(({ key }) => chatOf(key))),
+    }, KEPT)
   }
 
   /** The recorded decision `action` belongs to, unless it is offered anew. */
@@ -96,17 +106,33 @@ export class Settlements {
     return { mine: actionId(e.action) === id, label: e.action.label, receipt: e.receipt, phase: e.phase, doubt: e.doubt }
   }
 
-  /** Whether an item's ask is recorded and no fresh read still offers it. */
+  /** Whether an item's ask is recorded and no fresh read still offers it (one only waiting for the refresh to end does). */
   handled(item: Pick<InboxItemV2, 'actions'>): boolean {
-    return item.actions.some(a => a.enabled && !REPEATABLE_ACTIONS.has(a.kind) && this.isSpent(this.of(a)))
+    return item.actions.some(a => a.enabled && !REPEATABLE_ACTIONS.has(a.kind) && !this.isStaged(a) && this.isSpent(this.of(a)))
+  }
+
+  private isStaged(action: ActionV2): boolean {
+    const e = this.entries.get(decisionId(action))
+    return e?.phase === 'reconciled' && stagedOn(e).has(actionId(action))
   }
 
   private isSpent(s: Pick<Settled, 'doubt'> | null): boolean { return s !== null && s.doubt !== 'offered' }
 
+  /** The asks recorded since `started`, which a count served then still includes. */
+  private askedSince(started: number): Entry[] {
+    return [...this.entries.values()].filter(e => e.recordedAt > started && !REPEATABLE_ACTIONS.has(e.action.kind) && this.isSpent(e))
+  }
+
   /** How many asks recorded since `statusStarted` a count served then still includes. */
   countedSince(statusStarted: number): number {
-    const spent = [...this.entries.values()].filter(e => e.recordedAt > statusStarted && !REPEATABLE_ACTIONS.has(e.action.kind) && this.isSpent(e))
-    return new Set(spent.flatMap(e => [...e.items])).size
+    return new Set(this.askedSince(statusStarted).flatMap(e => [...e.items])).size
+  }
+
+  /** `countedSince` for a chat's count of the other chats' asks: those neither in its own `items` nor marked as its own. */
+  countedOutside(started: number, key: string, items: readonly Pick<InboxItemV2, 'id'>[]): number {
+    const own = new Set(items.map(i => i.id))
+    const others = this.askedSince(started).filter(e => !e.chats.has(chatOf(key)))
+    return new Set(others.flatMap(e => [...e.items]).filter(id => !own.has(id))).size
   }
 
   /** Follow the refresh of `action`'s decision; `refresh` resolves once its reads were asked for. */
@@ -116,7 +142,9 @@ export class Settlements {
     const since = e.since
     await refresh.catch(() => undefined)
     if (e.phase === 'refreshing' && !REPEATABLE_ACTIONS.has(action.kind) && this.log.lastStart <= since) await new Promise(resolve => { setTimeout(resolve, SETTLE_GRACE_MS) })
-    if (e.since === since) this.conclude(e, true)
+    if (e.since !== since || e.refresh !== 'asked') return
+    e.refresh = 'answered'
+    this.conclude(e)
   }
 
   /** Read again: earlier answers no longer count. False unless the decision is unconfirmed. */
@@ -127,22 +155,33 @@ export class Settlements {
     e.phase = 'refreshing'
     e.doubt = null
     e.answers.clear()
-    this.waited.delete(e)
+    e.staged.clear()
+    e.refresh = 'asked'
     this.changed()
     return true
   }
 
-  private conclude(e: Entry, resolved: boolean): void {
-    if (resolved) this.waited.add(e)
-    if (e.phase !== 'refreshing' || !this.waited.has(e) || this.log.pendingSince(e.since)) return
+  /** End the refresh once nothing asked for since the write is pending: what it found opens, or stays in doubt. */
+  private conclude(e: Entry): void {
+    if (e.refresh !== 'answered' || this.log.pendingSince(e.since)) return
+    e.refresh = 'ended'
     if (REPEATABLE_ACTIONS.has(e.action.kind)) this.entries.delete(decisionId(e.action))
-    else this.doubt(e, [...e.answers.values()].includes('failed') ? 'failed' : 'unseen')
+    else if (e.phase === 'reconciled') this.open(e)
+    else if (e.phase === 'refreshing') this.doubt(e, [...e.answers.values()].includes('failed') ? 'failed' : 'unseen')
     this.changed()
+  }
+
+  /** Open what the fresh reads offer: the decision itself served again starts clean, else its other choices do. */
+  private open(e: Entry): void {
+    const offers = stagedOn(e)
+    if (offers.has(actionId(e.action))) this.entries.delete(decisionId(e.action))
+    else e.reopened = offers
   }
 
   private doubt(e: Entry, doubt: Doubt): void {
     e.phase = 'unconfirmed'
     e.doubt = doubt
+    e.reopened = new Set()
   }
 
   private onRead(answer: ReadAnswer): void {
@@ -150,39 +189,44 @@ export class Settlements {
     let moved = false
     for (const [decision, e] of [...this.entries]) {
       if (answer.started <= e.since) continue
-      if (!REPEATABLE_ACTIONS.has(e.action.kind)) moved = this.weigh(decision, e, answer, offers) || moved
-      this.conclude(e, false)
+      if (!REPEATABLE_ACTIONS.has(e.action.kind) && !this.log.superseded(answer)) {
+        moved = this.weigh(e, answer, offers.filter(a => decisionId(a) === decision).map(actionId)) || moved
+      }
+      this.conclude(e)
     }
     if (moved) this.changed()
   }
 
-  /** One read started after the write: what it says of the decision. True when that changed anything. */
-  private weigh(decision: string, e: Entry, answer: ReadAnswer, offers: readonly Identity[]): boolean {
-    const id = actionId(e.action)
-    const mine = offers.filter(a => decisionId(a) === decision).map(actionId)
+  /** One read started after the write, and what it offers on the decision. True when that changed anything. */
+  private weigh(e: Entry, answer: ReadAnswer, offers: readonly string[]): boolean {
     if (!answer.ok) {
       if (e.carriers.has(answer.key)) e.answers.set(answer.key, 'failed')
       return false
     }
-    if (mine.includes(id)) return this.stillOffered(decision, e, answer)
-    if (e.phase !== 'reconciled' && !e.carriers.has(answer.key) && !e.answers.has(answer.key)) return false
-    e.answers.set(answer.key, 'gone')
-    if ([...e.answers.values()].includes('offered')) return false
-    for (const other of mine) e.reopened.add(other)
-    if (e.phase === 'reconciled') return mine.length > 0
-    e.phase = 'reconciled'
-    e.doubt = null
-    e.goneAt = this.log.mark()
+    const again = offers.includes(actionId(e.action))
+    // An answer asked for before it was seen gone is the old offer still, its other choices too.
+    if (again && (e.phase !== 'reconciled' || answer.started < e.goneAt)) {
+      e.staged.delete(answer.key)
+      e.answers.set(answer.key, 'offered')
+      this.doubt(e, 'offered')
+      return true
+    }
+    if (offers.length > 0) e.staged.set(answer.key, offers)
+    else e.staged.delete(answer.key)
+    if (e.phase !== 'reconciled' && !this.sawGone(e, answer.key)) return false
+    if (e.refresh === 'ended') this.open(e)
     return true
   }
 
-  private stillOffered(decision: string, e: Entry, answer: ReadAnswer): boolean {
-    if (e.phase === 'reconciled' && answer.started > e.goneAt) {
-      this.entries.delete(decision)  // seen gone, then served again: a new offer
-      return true
-    }
-    e.answers.set(answer.key, 'offered')
-    this.doubt(e, 'offered')
+  /** `key` no longer offers it: reconciled, unless it never did or another query's newest read still does. */
+  private sawGone(e: Entry, key: string): boolean {
+    if (!e.carriers.has(key) && !e.answers.has(key)) return false
+    e.answers.set(key, 'gone')
+    if ([...e.answers.values()].includes('offered')) return false
+    e.phase = 'reconciled'
+    e.doubt = null
+    e.goneAt = this.log.mark()
+    if (e.refresh === 'ended') e.refresh = 'answered'  // seen only by a later refresh: it opens with that one
     return true
   }
 }

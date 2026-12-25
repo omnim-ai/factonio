@@ -1121,3 +1121,21 @@ describe('sidebar: a rejected round the owner does not accept', () => {
     expect(controls(row({ ...held, rejection_choice: null }))).toEqual([[], []])
   })
 })
+
+describe('Work tab: a gate decided here', () => {
+  for (const ok_ of [true, false]) {
+    test(ok_ ? 'leaves the badge and the heading at once, its row kept for the receipt' : 'a failed write leaves both counts', async () => {
+      const two = item({ id: 'land_change-0000000000000009', title: 'PR #43', unit_key: 'pr:43', actions: [action({ pins: { repo: 'acme/api', change_id: 43 } })] })
+      v2Env(ok(inboxOf([LAND, two])))
+      const m = mountArea('page', { rest: () => (ok_ ? { ok: true } : Promise.reject({ status: 500, body: { detail: 'No.' } })) })
+      const state = () => {
+        const tree = at(m, `#/factonio?tab=work&item=${String(LAND.id)}`)
+        return [normText(get(tree, byAttr('data-badge', 'need-you'))), gateSections(tree)[0]?.head, picks(tree).length, find(gate(tree), hasCls('fc2-receipt')) !== null]
+      }
+      expect(state()).toEqual(['2', 'Needs you \u00b7 2', 2, false])
+      fire(find(gate(m.render()), byAttr('data-action', 'run')))
+      for (let i = 0; i < 5; i++) await tick()
+      expect(state()).toEqual(ok_ ? ['1', 'Needs you \u00b7 1', 2, true] : ['2', 'Needs you \u00b7 2', 2, false])
+    })
+  }
+})

@@ -3,7 +3,8 @@ review the owner may dismiss (`rejection_dismissal`) and the summary a Countersi
 
 Only the pinned Cards, the pinned panel's non-pass lanes or the pinned required reviewers count: never a passing lane,
 an advisory reviewer or an earlier round. A failure's finding is its deciding run's own recorded text, one scrubbed line
-per finding; text that is absent, unreadable or withheld is said to be unavailable, never replaced."""
+per finding; text that is absent, unreadable or withheld is said to be unavailable, never replaced. A finding recorded
+as non-blocking failed nothing, so it is never one of them."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import HOLDOUT_REDACTED, WITHHELD_BARRIER, barrier_text, hidden_names
 from ..metrics.workstream_summary import norm_phase
+from ..verification.findings_ledger import recorded_severity
 from ..verification.panel import verdict_bucket
 from . import taxonomy
 from .served import served_text
@@ -70,9 +72,12 @@ def _statement(item: Any, behavior: bool) -> Optional[str]:
 
 
 def finding_texts(items: Any, roots: Sequence[str], *, behavior: bool = False) -> list[str]:
-    """Each recorded finding as one scrubbed line; one that states nothing readable or is withheld is left out."""
+    """Each blocking finding (`recorded_severity`) as one scrubbed line; one that states nothing readable or is withheld
+    is left out."""
     out = []
     for item in items if isinstance(items, (list, tuple)) else ():
+        if recorded_severity(item) != "blocking":
+            continue
         said = _statement(item, behavior)
         safe = barrier_text(said, hidden_names(item, ())) if said else WITHHELD_BARRIER
         line = None if safe == WITHHELD_BARRIER else served_text(safe, FINDING_MAX_CHARS, roots)
@@ -89,15 +94,17 @@ def _recorded(raw: Any) -> Any:
 
 
 def _card_findings(card: Row, facts: WorkstreamFacts) -> list[str]:
-    """The findings (else a check's disclosed limits) of the run that decided ``card``: its newest, only when it recorded
-    the Verdict the Card serves. An earlier run's are history."""
+    """The findings (else an inconclusive check's disclosed limits) of the run that decided ``card``: its newest, only
+    when it recorded the Verdict the Card serves. An earlier run's are history; a limit never explains a rejection."""
     run = (facts.runs.get(str(card.get("id"))) or ({},))[-1]
     bucket = verdict_bucket(card.get("verdict"))
     if bucket not in _FAILING or verdict_bucket(run.get("verdict")) != bucket:
         return []
     behavior = norm_phase(card) == "verify-behavior"
     found = finding_texts(_recorded(run.get("findings")), facts.host_roots, behavior=behavior)
-    return found or (finding_texts(_recorded(run.get("limits")), facts.host_roots) if not behavior else [])
+    if found or behavior or bucket != "inconclusive":
+        return found
+    return finding_texts(_recorded(run.get("limits")), facts.host_roots)
 
 
 # --- the failing set of each scope ---------------------------------------------------------------------------------

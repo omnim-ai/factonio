@@ -3,6 +3,7 @@ import { actionId, useActionExecutor, useFailedPosts } from '../api/actions'
 import { isCountersign, offered } from '../api/actionOffer'
 import { useFocusWhen } from '../api/host'
 import { useRef, useState } from '../api/runtime'
+import { useRequestScope } from '../api/scope'
 import type { ActionV2 } from '../types/api.generated'
 import { ErrorLine, InputField, ProgressLine, btn, density, domId, useActionRun, useHold } from './actionParts'
 import type { FocusRef, Focusable, Shared } from './actionParts'
@@ -67,7 +68,7 @@ function ConfirmAction(p: Shared) {
   // Closed: the opener. Open: the first field, else Confirm, so a reveal reaches the open form and keeps its values.
   const ref = useFocusWhen<Focusable>(focus, fieldFocus)
   const first = action.inputs.length > 0
-  if (!open) return <Opener p={p} {...r} error={null} inputRef={ref} onOpen={() => { setOpen(true); setFieldFocus(n => n + 1) }} />
+  if (!open) return <Opener p={p} {...r} inputRef={ref} onOpen={() => { setOpen(true); setFieldFocus(n => n + 1) }} />
   const confirm = async () => {
     if (await r.run(values)) {
       setOpen(false)
@@ -166,8 +167,10 @@ export function ActionControl({ ctx, action: served, density: d = 'regular', tar
   const handoffRef = useRef(false)
   const action = offered(served)
   const settled = useActionExecutor(ctx).settled(action)
+  const scope = useRequestScope()
   const shared: Shared = { ctx, action, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help, rootRef, handoffRef }
+  // Another connection or profile is another target: nothing typed or held for one carries over to it.
   // Once a fresh read agrees, what it serves wins: an action it disables says why again.
-  if (settled === null || (settled.phase === 'reconciled' && !action.enabled)) return <Offer {...shared} />
+  if (settled === null || (settled.phase === 'reconciled' && !action.enabled)) return <Offer key={scope} {...shared} />
   return settled.mine ? <Receipt {...shared} settled={settled} /> : <Spent {...shared} settled={settled} />
 }

@@ -1,4 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
+import { useActionExecutor } from '../../api/actions'
 import { inLane, laneOf } from '../../api/lanes'
 import { Disclosure } from '../../components/Disclosure'
 import { ScreenState } from '../../components/ScreenState'
@@ -59,10 +60,11 @@ function LaneSection({ id, section, label, note, open, items, ...rest }: ListPro
 }
 
 /**
- * "Needs you · N" (or the calm card), the collapsible "Being handled · N (nothing needed from you)" (open), then
+ * "Needs you · N" (or the calm card; a gate decided here stays listed for its receipt, no longer counted), the collapsible "Being handled · N (nothing needed from you)" (open), then
  * "Maintenance · N (nothing is waiting on these)" (closed unless the selected gate is in it); served lanes, served order.
  */
-function GateSections({ data, ...rest }: Omit<ListProps, 'items'> & { data: InboxResponse }) {
+function GateSections({ ctx, data, ...rest }: Omit<ListProps, 'items'> & { ctx: PluginContext; data: InboxResponse }) {
+  const pending = useActionExecutor(ctx).pending(data.items)
   const need = inLane(data.items, 'needs_you')
   const handled = inLane(data.items, 'handled')
   const maintenance = inLane(data.items, 'maintenance')
@@ -70,7 +72,7 @@ function GateSections({ data, ...rest }: Omit<ListProps, 'items'> & { data: Inbo
   return <>
     {need.length > 0
       ? <section key="need" className="fc2-sec" aria-labelledby="fc2-wk-need" data-section="needs-you">
-          <h3 key="h" id="fc2-wk-need" className="fc2-sec-head">{`Needs you · ${need.length}`}</h3>
+          <h3 key="h" id="fc2-wk-need" className="fc2-sec-head">{`Needs you · ${pending.length}`}</h3>
           <Picks key="l" {...rest} items={need} needs />
         </section>
       : <NothingNeedsYou key="calm" running={data.summary.running_count} />}
@@ -90,7 +92,7 @@ export function GateList({ ctx, current, onPick }: { ctx: PluginContext; current
   const taxonomy = useTaxonomy(ctx)
   return <>
     <ScreenState key="s" query={inbox} paused={paused} isEmpty={d => d.items.length === 0} empty={<NothingNeedsYou running={inbox.data?.summary.running_count ?? 0} />}>
-      {data => <GateSections data={data} current={current} onPick={onPick} taxonomy={taxonomy} />}
+      {data => <GateSections ctx={ctx} data={data} current={current} onPick={onPick} taxonomy={taxonomy} />}
     </ScreenState>
     <AuditLink key="audit" count={inbox.data?.summary.audit_count} />
   </>

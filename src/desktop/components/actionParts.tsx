@@ -4,6 +4,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, KeyboardEvent, MouseEvent, PointerEvent, RefObject } from 'react'
 import { actionId, inputErrors, useActionExecutor, useFailedPosts } from '../api/actions'
 import type { InputValues } from '../api/actions'
+import { onNavigate } from '../api/host'
 import { useEffect, useQueryClient, useRef, useState } from '../api/runtime'
 import type { ActionInputV2, ActionV2 } from '../types/api.generated'
 import { marked } from './Marked'
@@ -77,7 +78,9 @@ export function useActionRun({ ctx, action, onDone, rootRef, handoffRef }: Pick<
   }
   const own = executor.busy(action)
   const waits = executor.waits(action)
-  return { busy: own || waits, own, progress: progressOf(own, executor.refreshing(action), waits), error: failedPosts.get(actionId(action)) ?? refused, fields, check, run }
+  /** Why its last post failed, whichever copy sent it. */
+  const failed = failedPosts.get(actionId(action))
+  return { busy: own || waits, own, progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, run }
 }
 
 export const ErrorLine = ({ error, id }: { error: string | null; id?: string | undefined }) =>
@@ -112,7 +115,7 @@ const isOutside = (e: PointerEvent): boolean => {
 
 type Timer = ReturnType<typeof setTimeout>
 
-/** Drop an armed `timer` when the window loses focus, the page hides, a request starts (`busy`) or the control goes. */
+/** Drop an armed `timer` when the window loses focus, the page hides or navigates, a request starts (`busy`) or the control goes. */
 function useDisarm(timer: Timer | null, busy: boolean, onDrop: () => void) {
   const dropRef = useRef(onDrop)
   useEffect(() => { dropRef.current = onDrop })
@@ -130,15 +133,17 @@ function useDisarm(timer: Timer | null, busy: boolean, onDrop: () => void) {
     const onVisibility = () => { if (doc?.visibilityState === 'hidden') drop() }
     globalThis.addEventListener?.('blur', drop)
     doc?.addEventListener?.('visibilitychange', onVisibility)
+    const stop = onNavigate(drop)
     return () => {
       clearTimeout(timer)
       globalThis.removeEventListener?.('blur', drop)
       doc?.removeEventListener?.('visibilitychange', onVisibility)
+      stop()
     }
   }, [timer, busy])
 }
 
-/** The armed 1 s hold timer; it dies with focus: window blur, a hidden page, a request in flight and unmount all disarm
+/** The armed 1 s hold timer; it dies with focus: window blur, a hidden page, a navigation, a request in flight and unmount all disarm
  * it, as do an early release, leaving the button, a lost pointer and Escape. `ready` may refuse to arm it. */
 export function useHold(post: () => void, busy: boolean, ready: () => boolean = () => true) {
   const [timer, setTimer] = useState<Timer | null>(null)

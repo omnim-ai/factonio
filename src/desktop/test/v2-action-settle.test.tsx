@@ -3,12 +3,13 @@
 // No JSX: this module loads before the harness mocks the jsx-runtime.
 import { describe, expect, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions, QueryClient } from '@hermes/plugin-sdk'
-import { deferred, env, makeClient, tick } from './harness'
+import { deferred, env, makeClient, patchHost, tick } from './harness'
 import type { ActionV2 } from '../types/api.generated'
 
-const { ActionExecutor, receiptOf } = await import('../api/actions')
+const { ActionExecutor, actionExecutorFor, receiptOf } = await import('../api/actions')
 const { actionId, decisionId, isCompleteCountersign, offered } = await import('../api/actionOffer')
-const { readLogFor } = await import('../api/reads')
+const { ReadLog, readLogFor } = await import('../api/reads')
+const { boundedSet } = await import('../api/registry')
 const { STATUS_KEY, v2Key } = await import('../api/v2')
 
 type Rec = Record<string, unknown>
@@ -111,6 +112,7 @@ describe('a recorded decision', () => {
     gate.resolve({ ok: true })
     await sending
     expect(r.ex.settled(revise)?.mine).toBe(false)
+    r.invalidation.resolve()
     await r.read(DETAIL, { actions: [revise] })
     expect([r.phase(approve), r.phase(revise)]).toEqual([['reconciled', null], null])
   })
@@ -206,5 +208,168 @@ describe('action identity', () => {
     expect(offered({ ...sign, confirmation: 'confirm' }).disabled_reason).toContain('Countersign unavailable')
     const land = action({ confirmation: 'confirm' })
     expect(offered(land)).toBe(land)
+  })
+})
+
+describe('the other choices of a recorded decision', () => {
+  const harness = (kind: string): ActionV2 => action({ kind, label: kind, endpoint: '/repos/acme/harness/approve', pins: kind === 'revoke_harness' ? { revoke: true } : { expected_digest: 'd' } })
+  const pairs = [['Harness', harness('approve_harness'), harness('revoke_harness')], ['Design', design('approve_design', 'approve'), design('request_design_revision', 'revise')]] as const
+
+  for (const [name, first, second] of pairs) {
+    test(`${name}: stay locked until the invalidation and every read it asked for ended, whichever ends last`, async () => {
+      for (const last of ['read', 'invalidation'] as const) {
+        const r = rig()
+        const other = action()
+        for (const key of [INBOX, DETAIL]) await r.read(key, box(item('i', [first, second])))
+        await r.ex.run(first, {}, r.client)
+        const slow = deferred<unknown>()
+        const reading = r.log.track(DETAIL, () => slow.promise)
+        const asked = item('i', [second])
+        await r.read(INBOX, box(asked))
+        const locked = async () => {
+          expect([last, r.phase(first), r.ex.settled(second)?.mine, await r.ex.run(second, {}, r.client), r.posts.length]).toEqual([last, ['reconciled', null], false, { ok: false, skipped: true }, 1])
+        }
+        await locked()
+        // The fresh inbox still asks, so the ask counts although its choice waits.
+        expect(r.ex.pending([asked] as never)).toHaveLength(1)
+        const endRead = async () => { slow.resolve({ actions: [] }); await reading }
+        const endInvalidation = async () => { r.invalidation.resolve(); await tick() }
+        await (last === 'read' ? endInvalidation() : endRead())
+        await locked()
+        expect((await r.ex.run(other, {}, r.client)).ok).toBe(true)
+        await (last === 'read' ? endRead() : endInvalidation())
+        expect([r.ex.settled(second), (await r.ex.run(second, {}, r.client)).ok, r.posts.length]).toEqual([null, true, 3])
+      }
+    })
+  }
+
+  test('the same decision offered again waits for that end too, and one its query stopped offering never opens', async () => {
+    const r = rig()
+    const [, first, second] = pairs[0]
+    await r.read(INBOX, box(item('i', [first, second])))
+    await r.ex.run(first, {}, r.client)
+    const slow = deferred<unknown>()
+    const reading = r.log.track(DETAIL, () => slow.promise)
+    await r.read(INBOX, box(item('i', [second])))
+    await r.read(INBOX, box(item('i', [first])))
+    expect([r.phase(first), await r.ex.run(first, {}, r.client)]).toEqual([['reconciled', null], { ok: false, skipped: true }])
+    await r.read(INBOX, box())
+    r.invalidation.resolve()
+    slow.resolve({})
+    await reading
+    await tick()
+    expect([r.phase(first), r.ex.settled(second)?.mine]).toEqual([['reconciled', null], false])
+  })
+
+  test('a decision only a later refresh shows gone opens its other choices when that one ends', async () => {
+    const r = rig()
+    const [, first, second] = pairs[0]
+    r.invalidation.resolve()
+    await r.read(INBOX, box(item('i', [first, second])))
+    await r.ex.run(first, {}, r.client)
+    await r.read(INBOX, box(item('i', [first, second])))
+    await tick()
+    expect([r.phase(first), r.ex.settled(second)?.mine]).toEqual([['unconfirmed', 'offered'], false])
+    const slow = deferred<unknown>()
+    const reading = r.log.track(DETAIL, () => slow.promise)
+    await r.read(INBOX, box(item('i', [second])))
+    expect([r.phase(first), r.ex.settled(second)?.mine]).toEqual([['reconciled', null], false])
+    slow.resolve({})
+    await reading
+    expect(r.ex.settled(second)).toBeNull()
+  })
+
+  test('an answer overtaken by a newer one of the same query says nothing', async () => {
+    const r = rig()
+    const land = action()
+    await r.read(INBOX, box(item('i', [land])))
+    await r.ex.run(land, {}, r.client)
+    const older = deferred<unknown>()
+    const late = r.log.track(INBOX, () => older.promise)
+    await r.read(INBOX, box())
+    older.resolve(box(item('i', [land])))
+    await late
+    expect(r.phase(land)).toEqual(['reconciled', null])
+  })
+})
+
+describe('another connection or profile', () => {
+  let profile = 'one'
+  const inScopes = async (run: (to: (next: string) => void) => Promise<void>) => {
+    const atom = (get: () => string) => ({ get, subscribe: () => () => undefined })
+    const restore = patchHost({ state: { gatewayProfile: atom(() => profile), connectionId: atom(() => 'c') } })
+    profile = 'one'
+    try { await run(next => { profile = next }) } finally { restore() }
+  }
+
+  test('has its own locks, receipts and failures, and leaving one keeps what was recorded there', () => inScopes(async to => {
+    const posts: string[] = []
+    const ctx = { rest: async () => { posts.push(profile); return { ok: true } } } as unknown as PluginContext
+    const land = action()
+    const run = () => actionExecutorFor(ctx).run(land, {}, null)
+    const mine = () => actionExecutorFor(ctx).settled(land)?.mine ?? null
+    const shown = actionExecutorFor(ctx)
+    expect([(await run()).ok, await run(), mine()]).toEqual([true, { ok: false, skipped: true }, true])
+    to('two')
+    // A control still showing the first scope sends nothing to the second.
+    expect([mine(), await shown.run(action({ kind: 'publish_change' }), {}, null), posts]).toEqual([null, { ok: false, skipped: true }, ['one']])
+    expect([(await run()).ok, await run(), mine(), posts]).toEqual([true, { ok: false, skipped: true }, true, ['one', 'two']])
+    to('one')
+    expect([mine(), await run(), posts.length]).toEqual([true, { ok: false, skipped: true }, 2])
+  }))
+
+  test('a request answered after the switch settles where it was sent', () => inScopes(async to => {
+    const gates = [deferred<unknown>(), deferred<unknown>()]
+    let sent = 0
+    const ctx = { rest: () => gates[sent++]?.promise } as unknown as PluginContext
+    const [land, publish] = [action(), action({ kind: 'publish_change' })]
+    const first = actionExecutorFor(ctx)
+    const sending = [first.run(land, {}, null), first.run(publish, {}, null)]
+    to('two')
+    const second = actionExecutorFor(ctx)
+    expect([second.busy(land), second.busy(publish)]).toEqual([false, false])
+    gates[0]?.resolve({ ok: true })
+    gates[1]?.reject({ status: 500, body: { detail: 'No.' } })
+    await Promise.all(sending)
+    expect([second.settled(land), first.settled(land)?.receipt, first.busy(publish)]).toEqual([null, 'Recorded', false])
+  }))
+})
+
+describe('a chat\u2019s count of the other chats\u2019 asks', () => {
+  const chat = v2Key('inbox', 'session', 's')
+  const all = v2Key('inbox', 'global', 'focus', 's')
+
+  test('drops an ask recorded elsewhere once, until that chat is read again, and never its own', async () => {
+    const r = rig()
+    const [far, own, unseen] = [1, 2, 3].map(n => action({ pins: { change_id: n } })) as [ActionV2, ActionV2, ActionV2]
+    const mine = item('own', [own])
+    await r.read(chat, box(mine))
+    await r.read(all, box({ ...item('far', [far]), in_session: false }, { ...mine, in_session: true }, { ...item('unseen', [unseen]), in_session: true }))
+    await r.read(v2Key('inbox', 'global'), box(item('far', [far])))
+    const outside = (key = chat) => r.ex.countedOutside(key, [mine] as never)
+    for (const a of [own, unseen]) await r.ex.run(a, {}, r.client)
+    expect(outside()).toBe(0)
+    // Another chat holds neither.
+    expect(r.ex.countedOutside(v2Key('inbox', 'session', 'other'), [])).toBe(2)
+    await r.ex.run(far, {}, r.client)
+    expect(outside()).toBe(1)
+    await r.read(chat, box(mine))
+    expect(outside()).toBe(0)
+  })
+})
+
+describe('kept state', () => {
+  test('is bounded to its most recent entries, and what the host shows never replaces a read', async () => {
+    const m = new Map([['a', 1], ['b', 2]])
+    boundedSet(m, 'a', 3, 2)
+    boundedSet(m, 'c', 4, 2)
+    expect([...m]).toEqual([['a', 3], ['c', 4]])
+    const log = new ReadLog()
+    log.shown('["k"]', 'cached')
+    log.shown('["none"]', undefined)
+    expect(log.latest()).toEqual([['["k"]', 'cached']])
+    await log.track(['k'], () => 'read')
+    log.shown('["k"]', 'cached')
+    expect(log.latest()).toEqual([['["k"]', 'read']])
   })
 })

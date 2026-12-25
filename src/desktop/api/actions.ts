@@ -2,13 +2,16 @@
 // (plus `idempotency_key` only where the descriptor accepts one) to its own endpoint. Single-flight per
 // decision, across every surface and remount, until reads started after the write settle it (`settlement.ts`); the
 // idempotency key is reused while a retried body is unchanged and rotated on any edit.
-import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
-import type { ActionV2 } from '../types/api.generated'
+import type { PluginContext, QueryClient, QueryKey } from '@hermes/plugin-sdk'
+import type { ActionV2, InboxItemV2 } from '../types/api.generated'
 import { INCOMPLETE_COUNTERSIGN, REPEATABLE_ACTIONS, actionId, decisionId, offered } from './actionOffer'
 import { DESIGN_DECISION_ACTIONS, keepDesignOutcome } from './designOutcome'
 import { PendingLocks, refusalsFor, useRefusals, useSubscribed } from './locks'
 import { host } from './runtime'
+import { inLane } from './lanes'
 import { readLogFor } from './reads'
+import { getOrCreate } from './registry'
+import { scopeOf, useScopeOf } from './scope'
 import { Settlements } from './settlement'
 import type { Settled } from './settlement'
 import { STATUS_KEY, V2_KEY, parseV2Error } from './v2'
@@ -32,7 +35,8 @@ export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.
 export type ActionOutcome =
   | { readonly ok: true; readonly result: unknown }
   | { readonly ok: false; readonly error: V2ClientError; readonly fields?: Readonly<Record<string, string>> }
-  /** Refused at once: its decision already has a request in flight, or is recorded and not offered anew. */
+  /** Refused at once: its decision already has a request in flight, or is recorded and not offered anew, or the request
+   * scope it was shown in is gone. */
   | { readonly ok: false; readonly skipped: true }
 
 const valueOf = (values: InputValues, name: string): string => {
@@ -99,10 +103,10 @@ export function receiptOf(kind: string, result: unknown): string {
   return said === '' ? 'Recorded' : said
 }
 
-/** A success's notice: a Design decision keeps and announces its served outcome (`keepDesignOutcome`), a queued landing
- * says it is queued, any other action that it is done. */
-function announce(ctx: object, action: ActionV2, result: unknown, receipt: string): void {
-  if (DESIGN_DECISION_ACTIONS.has(action.kind)) keepDesignOutcome(ctx, action, result)
+/** A success's notice: a Design decision keeps (for its request scope) and announces its served outcome
+ * (`keepDesignOutcome`), a queued landing says it is queued, any other action that it is done. */
+function announce(scope: object, action: ActionV2, result: unknown, receipt: string): void {
+  if (DESIGN_DECISION_ACTIONS.has(action.kind)) keepDesignOutcome(scope, action, result)
   else host.notify({ kind: receipt.startsWith('Queued') ? 'info' : 'success', message: `${action.label} · ${receipt.startsWith('Queued') ? receipt : 'done'}` })
 }
 
@@ -110,6 +114,7 @@ function announce(ctx: object, action: ActionV2, result: unknown, receipt: strin
  *  posted: a refresh may move or disable the action while its explanation still has to be read. */
 const FAILED_POST = 'action'
 
+/** The actions of one plugin context in one request scope: a request answered after the scope changed still settles here. */
 export class ActionExecutor {
   /** One lock per decision: its other choices wait too. */
   private readonly inflight = new PendingLocks()
@@ -118,8 +123,10 @@ export class ActionExecutor {
   private readonly attempts = new Map<string, { sig: string; key: string }>()
   private readonly log: ReturnType<typeof readLogFor>
   private readonly settlements: Settlements
+  private readonly scope: object
 
   constructor(private readonly ctx: Pick<PluginContext, 'rest'>, private readonly makeKey: () => string = newIdempotencyKey) {
+    this.scope = scopeOf(ctx)
     this.log = readLogFor(ctx)
     this.settlements = new Settlements(this.log, () => this.inflight.changed())
   }
@@ -147,6 +154,16 @@ export class ActionExecutor {
   /** Whether an inbox item's ask is recorded here and no fresh read offers it still. */
   handled(item: Parameters<Settlements['handled']>[0]): boolean {
     return this.settlements.handled(item)
+  }
+
+  /** The items still waiting for the owner, in served order: every pending count and list leaves out a recorded ask. */
+  pending<T extends InboxItemV2>(items: readonly T[]): T[] {
+    return inLane(items, 'needs_you').filter(i => !this.handled(i))
+  }
+
+  /** How many recorded asks of other chats a chat's served inbox (`queryKey`) still counts outside its own `items`. */
+  countedOutside(queryKey: QueryKey, items: readonly InboxItemV2[]): number {
+    return this.settlements.countedOutside(this.log.startedAt(queryKey), JSON.stringify(queryKey), items)
   }
 
   /** How many recorded asks the served `GET /status` count still includes. */
@@ -186,7 +203,9 @@ export class ActionExecutor {
     if (!action.enabled) return refuse('disabled', action.disabled_reason ?? UNAVAILABLE)
     if (!offered(action).enabled) return refuse('disabled', INCOMPLETE_COUNTERSIGN)
     if (!isSafeEndpoint(action.endpoint)) return refuse('invalid_action', UNAVAILABLE)
-    refusalsFor(this.ctx, FAILED_POST).set(actionId(action), null)
+    // Confirmed for another connection or profile than a request made now would reach.
+    if (scopeOf(this.ctx) !== this.scope) return { ok: false, skipped: true }
+    refusalsFor(this.scope, FAILED_POST).set(actionId(action), null)
     const fields = inputErrors(action, values)
     const first = Object.values(fields)[0]
     if (first !== undefined) return { ...refuse('invalid_request', first), fields }
@@ -199,7 +218,7 @@ export class ActionExecutor {
     this.attempts.delete(actionId(action))
     const settles = !SELF_SETTLED_ACTIONS.has(action.kind)
     if (settles) this.settlements.record(action, receipt)
-    announce(this.ctx, action, result, receipt)
+    announce(this.scope, action, result, receipt)
     const refresh = refreshAll(client)
     if (settles) void this.settlements.follow(action, refresh)
   }
@@ -221,7 +240,7 @@ export class ActionExecutor {
       return { ok: true, result }
     } catch (err) {
       const error = parseV2Error(err)
-      refusalsFor(this.ctx, FAILED_POST).set(id, error.message)
+      refusalsFor(this.scope, FAILED_POST).set(id, error.message)
       if (refreshesOnStale(action, error)) refreshStale(client, error.message)
       return { ok: false, error }
     } finally {
@@ -233,18 +252,16 @@ export class ActionExecutor {
 
 const executors = new WeakMap<object, ActionExecutor>()
 
-/** The one executor of this `register(ctx)`, so single-flight spans every surface showing the action. */
-export function actionExecutorFor(ctx: Pick<PluginContext, 'rest'>): ActionExecutor {
-  let ex = executors.get(ctx)
-  if (ex === undefined) {
-    ex = new ActionExecutor(ctx)
-    executors.set(ctx, ex)
-  }
-  return ex
-}
+/** The one executor of this `register(ctx)` in the current request scope, so single-flight spans every surface showing
+ * the action, and never another connection or profile. */
+export const actionExecutorFor = (ctx: Pick<PluginContext, 'rest'>): ActionExecutor => getOrCreate(executors, scopeOf(ctx), () => new ActionExecutor(ctx))
 
 /** Why each action's last post failed (by `actionId`), whichever surface sent it, until it is tried again. */
-export const useFailedPosts = (ctx: object) => useRefusals(ctx, FAILED_POST)
+export const useFailedPosts = (ctx: object) => useRefusals(useScopeOf(ctx), FAILED_POST)
 
-/** This context's executor; the caller re-renders whenever any of its actions starts, settles or is reconciled. */
-export const useActionExecutor = (ctx: Pick<PluginContext, 'rest'>): ActionExecutor => useSubscribed(actionExecutorFor(ctx))
+/** This context's executor in the current request scope; the caller re-renders whenever that scope changes or any of its
+ * actions starts, settles or is reconciled. */
+export function useActionExecutor(ctx: Pick<PluginContext, 'rest'>): ActionExecutor {
+  useScopeOf(ctx)
+  return useSubscribed(actionExecutorFor(ctx))
+}

@@ -163,6 +163,20 @@ var ROUTE = {
     return ROUTE.listen(listener);
   }
 };
+function onNavigate(listener) {
+  const from = globalThis.location?.href;
+  const onEntry = () => {
+    if (globalThis.location?.href !== from)
+      listener();
+  };
+  const { navigation } = globalThis;
+  const stop = ROUTE.listen(listener);
+  navigation?.addEventListener("currententrychange", onEntry);
+  return () => {
+    stop();
+    navigation?.removeEventListener("currententrychange", onEntry);
+  };
+}
 function routeQueryParam(name, legacy = name) {
   try {
     const loc = globalThis.location;
@@ -1848,6 +1862,26 @@ var INCOMPLETE_COUNTERSIGN = "Countersign unavailable: this Factonio does not se
 var isCompleteCountersign = (a) => a.confirmation === "hold_or_sha" && a.accepts_idempotency_key === true && asksWhy(a.inputs) && isTarget(a.pins) && SCOPES[a.kind]?.(a.pins) === true;
 var offered = (a) => a.enabled && isCountersign(a.kind) && !isCompleteCountersign(a) ? { ...a, enabled: false, disabled_reason: INCOMPLETE_COUNTERSIGN } : a;
 
+// src/desktop/api/registry.ts
+function getOrCreate(registry, key, make) {
+  const found = registry.get(key);
+  if (found !== undefined)
+    return found;
+  const made = make();
+  registry.set(key, made);
+  return made;
+}
+function boundedSet(map, key, value, limit) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size <= limit)
+    return;
+  for (const oldest of map.keys()) {
+    map.delete(oldest);
+    return;
+  }
+}
+
 // src/desktop/api/locks.ts
 class Emitter {
   listeners = new Set;
@@ -1889,21 +1923,10 @@ class PendingLocks extends Emitter {
   }
 }
 function contextMapFor(registry, ctx) {
-  let m = registry.get(ctx);
-  if (m === undefined) {
-    m = new Map;
-    registry.set(ctx, m);
-  }
-  return m;
+  return getOrCreate(registry, ctx, () => new Map);
 }
 function storeFor(registry, ctx, kind, make) {
-  const kinds = contextMapFor(registry, ctx);
-  let store = kinds.get(kind);
-  if (store === undefined) {
-    store = make();
-    kinds.set(kind, store);
-  }
-  return store;
+  return getOrCreate(contextMapFor(registry, ctx), kind, make);
 }
 var registry = new WeakMap;
 var pendingLocksFor = (ctx, kind) => storeFor(registry, ctx, kind, () => new PendingLocks);
@@ -1938,6 +1961,25 @@ var refusals = new WeakMap;
 var refusalsFor = (ctx, kind) => storeFor(refusals, ctx, kind, () => new Refusals);
 var useRefusals = (ctx, kind) => useSubscribed(refusalsFor(ctx, kind));
 
+// src/desktop/api/scope.ts
+var scopes = new WeakMap;
+var scopeOf = (ctx) => storeFor(scopes, ctx, requestScope() ?? "", () => ({}));
+function useRequestScope() {
+  const [, setScope] = useState(requestScope);
+  useEffect(() => {
+    const update = () => {
+      setScope(requestScope());
+    };
+    update();
+    return onRequestScope(update);
+  }, []);
+  return requestScope();
+}
+function useScopeOf(ctx) {
+  useRequestScope();
+  return scopeOf(ctx);
+}
+
 // src/desktop/api/designOutcome.ts
 var DESIGN_DECISION_ACTIONS = new Set(["approve_design", "request_design_revision"]);
 var DESIGN_RECORDED = "Decision recorded. If the Workstream’s chat does not continue with it, continue there.";
@@ -1948,18 +1990,29 @@ var messageOf = (result) => {
   return r !== null && typeof r === "object" && typeof r.message === "string" && typeof r.notified === "boolean" ? { message: r.message, notified: r.notified } : null;
 };
 var pin = (action, name) => String(action.pins[name] ?? "");
-function keepDesignOutcome(ctx, action, result) {
+function keepDesignOutcome(scope, action, result) {
   const ws = pin(action, "workstream");
   const out = messageOf(result);
-  refusalsFor(ctx, CARD).set(ws, pin(action, "card_id"));
-  refusalsFor(ctx, RESULT).set(ws, out?.message ?? DESIGN_RECORDED);
+  refusalsFor(scope, CARD).set(ws, pin(action, "card_id"));
+  refusalsFor(scope, RESULT).set(ws, out?.message ?? DESIGN_RECORDED);
   host.notify(out === null ? { kind: "info", message: DESIGN_RECORDED } : { kind: out.notified ? "success" : "warning", message: out.message });
 }
 function useDesignOutcome(ctx, ws, offered) {
-  const results = useRefusals(ctx, RESULT);
-  const cards = useRefusals(ctx, CARD);
+  const scope = useScopeOf(ctx);
+  const results = useRefusals(scope, RESULT);
+  const cards = useRefusals(scope, CARD);
   return offered.every((a) => pin(a, "card_id") === cards.get(ws)) ? results.get(ws) : null;
 }
+
+// src/desktop/api/lanes.ts
+var LANES = ["needs_you", "handled", "maintenance"];
+function laneOf(item) {
+  const served = LANES.find((l) => l === item.lane);
+  if (served !== undefined)
+    return served;
+  return item.needs_you === true ? "needs_you" : "handled";
+}
+var inLane = (items, lane) => items.filter((i) => laneOf(i) === lane);
 
 // src/desktop/api/reads.ts
 var KEPT = 32;
@@ -1982,6 +2035,13 @@ class ReadLog {
   startedAt(key) {
     return this.answers.get(JSON.stringify(key))?.started ?? 0;
   }
+  superseded(answer) {
+    return (this.answers.get(answer.key)?.started ?? 0) > answer.started;
+  }
+  shown(queryKey, data) {
+    if (data !== undefined && !this.answers.has(queryKey))
+      boundedSet(this.answers, queryKey, { started: 0, data }, KEPT);
+  }
   latest() {
     return [...this.answers].map(([key, a]) => [key, a.data]);
   }
@@ -2001,38 +2061,14 @@ class ReadLog {
   }
   settle(answer) {
     this.open.delete(answer.started);
-    if (answer.ok && answer.started > (this.answers.get(answer.key)?.started ?? 0))
-      this.keep(answer);
+    if (answer.ok && !this.superseded(answer))
+      boundedSet(this.answers, answer.key, { started: answer.started, data: answer.data }, KEPT);
     for (const listener of [...this.listeners])
       listener(answer);
   }
-  keep({ key, started, data }) {
-    this.answers.delete(key);
-    this.answers.set(key, { started, data });
-    const oldest = this.answers.size > KEPT ? this.answers.keys().next().value : undefined;
-    if (oldest !== undefined)
-      this.answers.delete(oldest);
-  }
 }
 var logs = new WeakMap;
-function readLogFor(ctx) {
-  let log = logs.get(ctx);
-  if (log === undefined) {
-    log = new ReadLog;
-    logs.set(ctx, log);
-  }
-  return log;
-}
-
-// src/desktop/api/lanes.ts
-var LANES = ["needs_you", "handled", "maintenance"];
-function laneOf(item) {
-  const served = LANES.find((l) => l === item.lane);
-  if (served !== undefined)
-    return served;
-  return item.needs_you === true ? "needs_you" : "handled";
-}
-var inLane = (items, lane) => items.filter((i) => laneOf(i) === lane);
+var readLogFor = (ctx) => getOrCreate(logs, scopeOf(ctx), () => new ReadLog);
 
 // src/desktop/api/settlement.ts
 var SETTLE_GRACE_MS = 1000;
@@ -2058,12 +2094,13 @@ function offersIn(data) {
 var isAskItem = (v) => isObj(v) && typeof v["id"] === "string" && Array.isArray(v["actions"]);
 var needsYou = (item) => laneOf(item) === "needs_you";
 var asksIn = (data) => isObj(data) && Array.isArray(data["items"]) ? data["items"].filter(isAskItem).filter(needsYou) : [];
+var stagedOn = (e) => new Set([...e.staged.values()].flat());
+var chatOf = (key) => String(JSON.parse(key).at(-1));
 
 class Settlements {
   log;
   changed;
   entries = new Map;
-  waited = new WeakSet;
   constructor(log, changed) {
     this.log = log;
     this.changed = changed;
@@ -2073,25 +2110,24 @@ class Settlements {
     const id = actionId(action);
     const decision = decisionId(action);
     const reads = this.log.latest();
-    const asks = reads.flatMap(([, data]) => asksIn(data)).filter((i) => i.actions.some((a) => actionId(a) === id));
+    const asks = reads.flatMap(([key, data]) => asksIn(data).map((item) => ({ key, item }))).filter(({ item }) => item.actions.some((a) => actionId(a) === id));
     const at = this.log.mark();
-    this.entries.delete(decision);
-    this.entries.set(decision, {
+    boundedSet(this.entries, decision, {
       action,
       receipt,
       recordedAt: at,
       since: at,
+      refresh: "asked",
       phase: "refreshing",
       doubt: null,
       answers: new Map,
       goneAt: 0,
+      staged: new Map,
       reopened: new Set,
       carriers: new Set(reads.filter(([, data]) => offersIn(data).some((a) => actionId(a) === id)).map(([key]) => key)),
-      items: new Set(asks.map((i) => i.id))
-    });
-    const oldest = this.entries.size > KEPT2 ? this.entries.keys().next().value : undefined;
-    if (oldest !== undefined)
-      this.entries.delete(oldest);
+      items: new Set(asks.map(({ item }) => item.id)),
+      chats: new Set(asks.filter(({ item }) => item.in_session === true).map(({ key }) => chatOf(key)))
+    }, KEPT2);
   }
   of(action) {
     const e = this.entries.get(decisionId(action));
@@ -2101,14 +2137,25 @@ class Settlements {
     return { mine: actionId(e.action) === id, label: e.action.label, receipt: e.receipt, phase: e.phase, doubt: e.doubt };
   }
   handled(item) {
-    return item.actions.some((a) => a.enabled && !REPEATABLE_ACTIONS.has(a.kind) && this.isSpent(this.of(a)));
+    return item.actions.some((a) => a.enabled && !REPEATABLE_ACTIONS.has(a.kind) && !this.isStaged(a) && this.isSpent(this.of(a)));
+  }
+  isStaged(action) {
+    const e = this.entries.get(decisionId(action));
+    return e?.phase === "reconciled" && stagedOn(e).has(actionId(action));
   }
   isSpent(s) {
     return s !== null && s.doubt !== "offered";
   }
+  askedSince(started) {
+    return [...this.entries.values()].filter((e) => e.recordedAt > started && !REPEATABLE_ACTIONS.has(e.action.kind) && this.isSpent(e));
+  }
   countedSince(statusStarted) {
-    const spent = [...this.entries.values()].filter((e) => e.recordedAt > statusStarted && !REPEATABLE_ACTIONS.has(e.action.kind) && this.isSpent(e));
-    return new Set(spent.flatMap((e) => [...e.items])).size;
+    return new Set(this.askedSince(statusStarted).flatMap((e) => [...e.items])).size;
+  }
+  countedOutside(started, key, items) {
+    const own = new Set(items.map((i) => i.id));
+    const others = this.askedSince(started).filter((e) => !e.chats.has(chatOf(key)));
+    return new Set(others.flatMap((e) => [...e.items]).filter((id) => !own.has(id))).size;
   }
   async follow(action, refresh) {
     const e = this.entries.get(decisionId(action));
@@ -2122,8 +2169,10 @@ class Settlements {
       await new Promise((resolve) => {
         setTimeout(resolve, SETTLE_GRACE_MS);
       });
-    if (e.since === since)
-      this.conclude(e, true);
+    if (e.since !== since || e.refresh !== "asked")
+      return;
+    e.refresh = "answered";
+    this.conclude(e);
   }
   reopen(action) {
     const e = this.entries.get(decisionId(action));
@@ -2133,24 +2182,34 @@ class Settlements {
     e.phase = "refreshing";
     e.doubt = null;
     e.answers.clear();
-    this.waited.delete(e);
+    e.staged.clear();
+    e.refresh = "asked";
     this.changed();
     return true;
   }
-  conclude(e, resolved) {
-    if (resolved)
-      this.waited.add(e);
-    if (e.phase !== "refreshing" || !this.waited.has(e) || this.log.pendingSince(e.since))
+  conclude(e) {
+    if (e.refresh !== "answered" || this.log.pendingSince(e.since))
       return;
+    e.refresh = "ended";
     if (REPEATABLE_ACTIONS.has(e.action.kind))
       this.entries.delete(decisionId(e.action));
-    else
+    else if (e.phase === "reconciled")
+      this.open(e);
+    else if (e.phase === "refreshing")
       this.doubt(e, [...e.answers.values()].includes("failed") ? "failed" : "unseen");
     this.changed();
+  }
+  open(e) {
+    const offers = stagedOn(e);
+    if (offers.has(actionId(e.action)))
+      this.entries.delete(decisionId(e.action));
+    else
+      e.reopened = offers;
   }
   doubt(e, doubt) {
     e.phase = "unconfirmed";
     e.doubt = doubt;
+    e.reopened = new Set;
   }
   onRead(answer) {
     const offers = this.entries.size > 0 && answer.ok ? offersIn(answer.data) : [];
@@ -2158,44 +2217,48 @@ class Settlements {
     for (const [decision, e] of [...this.entries]) {
       if (answer.started <= e.since)
         continue;
-      if (!REPEATABLE_ACTIONS.has(e.action.kind))
-        moved = this.weigh(decision, e, answer, offers) || moved;
-      this.conclude(e, false);
+      if (!REPEATABLE_ACTIONS.has(e.action.kind) && !this.log.superseded(answer)) {
+        moved = this.weigh(e, answer, offers.filter((a) => decisionId(a) === decision).map(actionId)) || moved;
+      }
+      this.conclude(e);
     }
     if (moved)
       this.changed();
   }
-  weigh(decision, e, answer, offers) {
-    const id = actionId(e.action);
-    const mine = offers.filter((a) => decisionId(a) === decision).map(actionId);
+  weigh(e, answer, offers) {
     if (!answer.ok) {
       if (e.carriers.has(answer.key))
         e.answers.set(answer.key, "failed");
       return false;
     }
-    if (mine.includes(id))
-      return this.stillOffered(decision, e, answer);
-    if (e.phase !== "reconciled" && !e.carriers.has(answer.key) && !e.answers.has(answer.key))
+    const again = offers.includes(actionId(e.action));
+    if (again && (e.phase !== "reconciled" || answer.started < e.goneAt)) {
+      e.staged.delete(answer.key);
+      e.answers.set(answer.key, "offered");
+      this.doubt(e, "offered");
+      return true;
+    }
+    if (offers.length > 0)
+      e.staged.set(answer.key, offers);
+    else
+      e.staged.delete(answer.key);
+    if (e.phase !== "reconciled" && !this.sawGone(e, answer.key))
       return false;
-    e.answers.set(answer.key, "gone");
+    if (e.refresh === "ended")
+      this.open(e);
+    return true;
+  }
+  sawGone(e, key) {
+    if (!e.carriers.has(key) && !e.answers.has(key))
+      return false;
+    e.answers.set(key, "gone");
     if ([...e.answers.values()].includes("offered"))
       return false;
-    for (const other of mine)
-      e.reopened.add(other);
-    if (e.phase === "reconciled")
-      return mine.length > 0;
     e.phase = "reconciled";
     e.doubt = null;
     e.goneAt = this.log.mark();
-    return true;
-  }
-  stillOffered(decision, e, answer) {
-    if (e.phase === "reconciled" && answer.started > e.goneAt) {
-      this.entries.delete(decision);
-      return true;
-    }
-    e.answers.set(answer.key, "offered");
-    this.doubt(e, "offered");
+    if (e.refresh === "ended")
+      e.refresh = "answered";
     return true;
   }
 }
@@ -2438,9 +2501,9 @@ function receiptOf(kind, result) {
   const said = !DESIGN_DECISION_ACTIONS.has(kind) && typeof r.message === "string" ? r.message.trim().replace(/\.$/, "") : "";
   return said === "" ? "Recorded" : said;
 }
-function announce(ctx, action, result, receipt) {
+function announce(scope, action, result, receipt) {
   if (DESIGN_DECISION_ACTIONS.has(action.kind))
-    keepDesignOutcome(ctx, action, result);
+    keepDesignOutcome(scope, action, result);
   else
     host.notify({ kind: receipt.startsWith("Queued") ? "info" : "success", message: `${action.label} · ${receipt.startsWith("Queued") ? receipt : "done"}` });
 }
@@ -2454,9 +2517,11 @@ class ActionExecutor {
   attempts = new Map;
   log;
   settlements;
+  scope;
   constructor(ctx, makeKey = newIdempotencyKey) {
     this.ctx = ctx;
     this.makeKey = makeKey;
+    this.scope = scopeOf(ctx);
     this.log = readLogFor(ctx);
     this.settlements = new Settlements(this.log, () => this.inflight.changed());
   }
@@ -2474,6 +2539,12 @@ class ActionExecutor {
   }
   handled(item) {
     return this.settlements.handled(item);
+  }
+  pending(items) {
+    return inLane(items, "needs_you").filter((i) => !this.handled(i));
+  }
+  countedOutside(queryKey, items) {
+    return this.settlements.countedOutside(this.log.startedAt(queryKey), JSON.stringify(queryKey), items);
   }
   countedInStatus() {
     return this.settlements.countedSince(this.log.startedAt(STATUS_KEY));
@@ -2507,7 +2578,9 @@ class ActionExecutor {
       return refuse("disabled", INCOMPLETE_COUNTERSIGN);
     if (!isSafeEndpoint(action.endpoint))
       return refuse("invalid_action", UNAVAILABLE);
-    refusalsFor(this.ctx, FAILED_POST).set(actionId(action), null);
+    if (scopeOf(this.ctx) !== this.scope)
+      return { ok: false, skipped: true };
+    refusalsFor(this.scope, FAILED_POST).set(actionId(action), null);
     const fields = inputErrors(action, values);
     const first = Object.values(fields)[0];
     if (first !== undefined)
@@ -2520,7 +2593,7 @@ class ActionExecutor {
     const settles = !SELF_SETTLED_ACTIONS.has(action.kind);
     if (settles)
       this.settlements.record(action, receipt);
-    announce(this.ctx, action, result, receipt);
+    announce(this.scope, action, result, receipt);
     const refresh = refreshAll2(client);
     if (settles)
       this.settlements.follow(action, refresh);
@@ -2541,7 +2614,7 @@ class ActionExecutor {
       return { ok: true, result };
     } catch (err) {
       const error = parseV2Error(err);
-      refusalsFor(this.ctx, FAILED_POST).set(id, error.message);
+      refusalsFor(this.scope, FAILED_POST).set(id, error.message);
       if (refreshesOnStale(action, error))
         refreshStale(client, error.message);
       return { ok: false, error };
@@ -2552,16 +2625,12 @@ class ActionExecutor {
   }
 }
 var executors = new WeakMap;
-function actionExecutorFor(ctx) {
-  let ex = executors.get(ctx);
-  if (ex === undefined) {
-    ex = new ActionExecutor(ctx);
-    executors.set(ctx, ex);
-  }
-  return ex;
+var actionExecutorFor = (ctx) => getOrCreate(executors, scopeOf(ctx), () => new ActionExecutor(ctx));
+var useFailedPosts = (ctx) => useRefusals(useScopeOf(ctx), FAILED_POST);
+function useActionExecutor(ctx) {
+  useScopeOf(ctx);
+  return useSubscribed(actionExecutorFor(ctx));
 }
-var useFailedPosts = (ctx) => useRefusals(ctx, FAILED_POST);
-var useActionExecutor = (ctx) => useSubscribed(actionExecutorFor(ctx));
 
 // src/desktop/api/live.ts
 var LIVE = { state: "live" };
@@ -2782,13 +2851,21 @@ function useCounted(query, spent, counted) {
 var countStatus = (d, spent) => d.attention == null ? d : { ...d, attention: { ...d.attention, need_you_count: less(d.attention.need_you_count, spent) } };
 var useStatusCount = (ctx, query) => useCounted(query, useActionExecutor(ctx).countedInStatus(), countStatus);
 var countInbox = (d, spent) => isInbox(d) ? { ...d, summary: { ...d.summary, need_you_count: less(d.summary.need_you_count, spent) } } : d;
-var spentIn = (executor, data) => isInbox(data) ? data.items.filter((i) => laneOf(i) === "needs_you" && executor.handled(i)).length : 0;
+var countOutside = (d, spent) => isInbox(d) && typeof d.summary.outside_need_you_count === "number" ? { ...d, summary: { ...d.summary, outside_need_you_count: less(d.summary.outside_need_you_count, spent) } } : d;
+var spentIn = (executor, data) => isInbox(data) ? inLane(data.items, "needs_you").length - executor.pending(data.items).length : 0;
 function useV2Query(ctx, opts) {
   const { health } = useStatusQuery(ctx);
   const executor = useActionExecutor(ctx);
   const { queryKey, queryFn } = opts;
   const query = useQuery({ ...opts, queryFn: (context) => readLogFor(ctx).track(queryKey, () => queryFn(context)), refetchInterval: pollInterval(health) });
-  return { query: useCounted(query, spentIn(executor, query.data), countInbox), paused: health.state === "paused" };
+  const { data } = query;
+  const key = JSON.stringify(queryKey);
+  const log = readLogFor(ctx);
+  useEffect(() => {
+    log.shown(key, data);
+  }, [log, key, data]);
+  const outside = isInbox(data) ? executor.countedOutside(queryKey, data.items) : 0;
+  return { query: useCounted(useCounted(query, spentIn(executor, data), countInbox), outside, countOutside), paused: health.state === "paused" };
 }
 function useKept(query) {
   const [last, setLast] = useState(null);
@@ -3502,7 +3579,8 @@ function useActionRun({ ctx, action, onDone, rootRef, handoffRef }) {
   };
   const own = executor.busy(action);
   const waits = executor.waits(action);
-  return { busy: own || waits, own, progress: progressOf(own, executor.refreshing(action), waits), error: failedPosts.get(actionId(action)) ?? refused, fields, check, run };
+  const failed = failedPosts.get(actionId(action));
+  return { busy: own || waits, own, progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, run };
 }
 var ErrorLine = ({ error, id }) => error ? /* @__PURE__ */ jsx6("p", {
   id,
@@ -3583,10 +3661,12 @@ function useDisarm(timer, busy, onDrop) {
     };
     globalThis.addEventListener?.("blur", drop);
     doc?.addEventListener?.("visibilitychange", onVisibility);
+    const stop = onNavigate(drop);
     return () => {
       clearTimeout(timer);
       globalThis.removeEventListener?.("blur", drop);
       doc?.removeEventListener?.("visibilitychange", onVisibility);
+      stop();
     };
   }, [timer, busy]);
 }
@@ -3662,7 +3742,7 @@ function holdHandlers({ armed, start, cancel, escape }) {
 
 // src/desktop/components/Opener.tsx
 import { jsx as jsx7, jsxs as jsxs4 } from "react/jsx-runtime";
-function Opener({ p, busy, own, progress, error, inputRef, onOpen }) {
+function Opener({ p, busy, own, progress, failed, inputRef, onOpen }) {
   return /* @__PURE__ */ jsxs4("div", {
     ref: p.rootRef,
     className: "fc2-act",
@@ -3690,7 +3770,7 @@ function Opener({ p, busy, own, progress, error, inputRef, onOpen }) {
         text: progress
       }, "p"),
       /* @__PURE__ */ jsx7(ErrorLine, {
-        error
+        error: failed
       }, "e")
     ]
   });
@@ -4158,7 +4238,6 @@ function ConfirmAction(p) {
     return /* @__PURE__ */ jsx11(Opener, {
       p,
       ...r,
-      error: null,
       inputRef: ref,
       onOpen: () => {
         setOpen(true);
@@ -4366,11 +4445,12 @@ function ActionControl({ ctx, action: served, density: d = "regular", target, fo
   const handoffRef = useRef(false);
   const action = offered(served);
   const settled = useActionExecutor(ctx).settled(action);
+  const scope = useRequestScope();
   const shared = { ctx, action, compact: d === "compact", name: target ? `${action.label}: ${target}` : undefined, focus, onDone, explain, help, rootRef, handoffRef };
   if (settled === null || settled.phase === "reconciled" && !action.enabled)
     return /* @__PURE__ */ jsx11(Offer, {
       ...shared
-    });
+    }, scope);
   return settled.mine ? /* @__PURE__ */ jsx11(Receipt, {
     ...shared,
     settled
@@ -6141,7 +6221,7 @@ function Running({ ctx, taxonomy, total, onNavigate }) {
   });
 }
 function InboxRows({ ctx, inbox, taxonomy, onNavigate }) {
-  const need = inLane(inbox.items, "needs_you");
+  const need = useActionExecutor(ctx).pending(inbox.items);
   const handled = inLane(inbox.items, "handled");
   return [
     /* @__PURE__ */ jsxs13("div", {
@@ -6485,14 +6565,15 @@ function yourTurnFields(attrs) {
 var MARK_DONE_LABEL = { pending: "Mark Done", composer: "Prefilled", clipboard: "Copied", submitted: "Done" };
 function SessionItems({ ctx, session, focused }) {
   const { query, paused } = useSessionInbox(ctx, session);
+  const executor = useActionExecutor(ctx);
   return /* @__PURE__ */ jsx23(ScreenState, {
     query,
     paused,
-    isEmpty: (d) => inLane(d.items, "needs_you").length === 0,
+    isEmpty: (d) => executor.pending(d.items).length === 0,
     empty: "Nothing else needs you in this chat.",
     children: (data) => /* @__PURE__ */ jsx23("ul", {
       className: "fc2-yt-items",
-      children: inLane(data.items, "needs_you").map((i) => /* @__PURE__ */ jsx23("li", {
+      children: executor.pending(data.items).map((i) => /* @__PURE__ */ jsx23("li", {
         children: /* @__PURE__ */ jsxs17("button", {
           type: "button",
           className: "fc2-nav-row",
@@ -14918,7 +14999,8 @@ function LaneSection({ id, section, label, note, open, items, ...rest }) {
     })
   });
 }
-function GateSections({ data, ...rest }) {
+function GateSections({ ctx, data, ...rest }) {
+  const pending = useActionExecutor(ctx).pending(data.items);
   const need = inLane(data.items, "needs_you");
   const handled = inLane(data.items, "handled");
   const maintenance = inLane(data.items, "maintenance");
@@ -14933,7 +15015,7 @@ function GateSections({ data, ...rest }) {
           /* @__PURE__ */ jsx52("h3", {
             id: "fc2-wk-need",
             className: "fc2-sec-head",
-            children: `Needs you · ${need.length}`
+            children: `Needs you · ${pending.length}`
           }, "h"),
           /* @__PURE__ */ jsx52(Picks, {
             ...rest,
@@ -14978,6 +15060,7 @@ function GateList({ ctx, current, onPick }) {
           running: inbox.data?.summary.running_count ?? 0
         }),
         children: (data) => /* @__PURE__ */ jsx52(GateSections, {
+          ctx,
           data,
           current,
           onPick,

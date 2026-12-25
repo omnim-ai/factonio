@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, must, normText, patchHost, registerPlugin, Hooks, expand, tick } from './harness'
+import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, mountAreas, must, normText, patchHost, registerPlugin, Hooks, expand, tick } from './harness'
 
 const { beaconTitle } = await import('../views/ambient/Beacon')
 
@@ -488,4 +488,41 @@ describe('ambient rows act in the sidebar', () => {
       rail.unmount()
     }
   })
+})
+
+describe('an ask decided in the sidebar', () => {
+  test('leaves the popover and ::your-turn at once; another pending ask stays listed and counted', async () => {
+    const land = (n: number) => item(`land:${n}`, 'land_change', true, { actions: [{ ...LAND, pins: { ...LAND.pins, change_id: n }, confirmation: 'none', accepts_idempotency_key: false }] })
+    for (const [items, left, title] of [[[land(1)], [], 'Nothing needs you'], [[land(1), land(2)], ['land:2'], '1 needs you']] as const) {
+      const box = { ...GLOBAL_INBOX, summary: { ...GLOBAL_INBOX.summary, need_you_count: items.length }, items }
+      serve(sessionAnswers({ ...beaconAnswers(), 'inbox/global': box, [`inbox/session/${S}`]: { ...SESSION_INBOX, items } }))
+      const [rail, pill, turn] = mountAreas(['pane', 'status-pill', 'your-turn'], { focused: S, storage: makeStorage() }) as [Mounted, Mounted, Mounted]
+      fire(find(pill.render(), hasCls('fc2-beacon')))
+      const pop = () => get(pill.render(), byAttr('role', 'dialog'))
+      const ids = (tree: unknown) => revealRows(tree).map(r => r[1])
+      expect([ids(pop()), ids(turn.render())]).toEqual([items.map(i => i.id), items.map(i => i.id)])
+      fire(find(rail.render(), byAttr('data-action', 'run')))
+      await settle()
+      expect([normText(get(pop(), hasCls('fc2-pop-title'))), ids(pop()), ids(turn.render())]).toEqual([title, [...left], [...left]])
+      expect(find(rail.render(), hasCls('fc2-receipt'))).not.toBeNull()
+    }
+  })
+})
+
+describe('This chat\u2019s count of other chats', () => {
+  for (const [where, inSession, after] of [['another chat', false, null], ['this chat', true, '1 more in other chats']] as const) {
+    test(`an ask recorded under All chats from ${where} leaves ${after ?? 'none'}`, async () => {
+      const ask = item('ask:1', 'land_change', true, { in_session: inSession, actions: [{ ...LAND, pins: { ...LAND.pins, change_id: 77 }, confirmation: 'none', accepts_idempotency_key: false }] })
+      const m = mountRail({ answers: sessionAnswers({ [`workstreams/global/focus/${S}`]: { ...WORKSTREAMS, scope: 'global' }, [`inbox/global/focus/${S}`]: { ...GLOBAL_INBOX, items: [ask] },
+        [`inbox/session/${S}`]: { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, outside_need_you_count: 1 }, items: [...SESSION_INBOX.items, ...(inSession ? [ask] : [])] } }) })
+      const other = () => { const f = find(m.render(), byAttr('data-action', 'other-chats')); return f === null ? null : normText(f.node) }
+      expect(other()).toBe('1 more in other chats')
+      fire(find(m.render(), byAttr('data-value', 'global')))
+      fire(find(m.render(), byAttr('data-action', 'run')))
+      for (let i = 0; i < 5; i++) await tick()
+      expect(find(m.render(), hasCls('fc2-receipt'))).not.toBeNull()
+      fire(find(m.render(), byAttr('data-value', 'session')))
+      expect(other()).toBe(after)
+    })
+  }
 })

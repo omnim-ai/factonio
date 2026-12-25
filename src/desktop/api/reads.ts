@@ -1,7 +1,9 @@
-// The `/v2` reads of one plugin context, in the order they started: what each query last answered, and which answers came
+// The `/v2` reads of one plugin context and request scope, in the order they started: what each query last answered, and which answers came
 // from a request started after a given moment. A write is confirmed by such a read (`settlement.ts`), never by the
 // invalidation that asked for it: an invalidation can resolve before its reads do, and an older one can answer late.
 import type { PluginContext, QueryKey } from '@hermes/plugin-sdk'
+import { boundedSet, getOrCreate } from './registry'
+import { scopeOf } from './scope'
 
 /** Answers kept (the most recent): enough for every query a page and a rail mount at once. */
 const KEPT = 32
@@ -31,6 +33,14 @@ export class ReadLog {
   /** When the query's current answer was asked for (0: never answered). */
   startedAt(key: QueryKey): number { return this.answers.get(JSON.stringify(key))?.started ?? 0 }
 
+  /** Whether a read of the same query started after this one has already answered. */
+  superseded(answer: ReadAnswer): boolean { return (this.answers.get(answer.key)?.started ?? 0) > answer.started }
+
+  /** Keep what the host shows for a query no read here answered yet (its own cache outlives this log): older than any read. */
+  shown(queryKey: string, data: unknown): void {
+    if (data !== undefined && !this.answers.has(queryKey)) boundedSet(this.answers, queryKey, { started: 0, data }, KEPT)
+  }
+
   /** Each query's last good answer. */
   latest(): readonly (readonly [string, unknown])[] { return [...this.answers].map(([key, a]) => [key, a.data] as const) }
 
@@ -52,26 +62,12 @@ export class ReadLog {
 
   private settle(answer: ReadAnswer): void {
     this.open.delete(answer.started)
-    if (answer.ok && answer.started > (this.answers.get(answer.key)?.started ?? 0)) this.keep(answer)
+    if (answer.ok && !this.superseded(answer)) boundedSet(this.answers, answer.key, { started: answer.started, data: answer.data }, KEPT)
     for (const listener of [...this.listeners]) listener(answer)
-  }
-
-  private keep({ key, started, data }: ReadAnswer): void {
-    this.answers.delete(key)
-    this.answers.set(key, { started, data })
-    const oldest = this.answers.size > KEPT ? this.answers.keys().next().value : undefined
-    if (oldest !== undefined) this.answers.delete(oldest)
   }
 }
 
 const logs = new WeakMap<object, ReadLog>()
 
-/** This context's read log, created on first use. */
-export function readLogFor(ctx: Pick<PluginContext, 'rest'>): ReadLog {
-  let log = logs.get(ctx)
-  if (log === undefined) {
-    log = new ReadLog()
-    logs.set(ctx, log)
-  }
-  return log
-}
+/** This context's read log in the current request scope, created on first use. */
+export const readLogFor = (ctx: Pick<PluginContext, 'rest'>): ReadLog => getOrCreate(logs, scopeOf(ctx), () => new ReadLog())

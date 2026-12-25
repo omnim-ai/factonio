@@ -5,7 +5,7 @@
 import type { PluginContext, QueryClient, QueryKey, UseQueryOptions, UseQueryResult } from '@hermes/plugin-sdk'
 import type { ChangeEvent, EventsResponse, InboxItemV2, StatusResponse } from '../types/api.generated'
 import { useActionExecutor } from './actions'
-import { laneOf } from './lanes'
+import { inLane } from './lanes'
 import { readLogFor } from './reads'
 import { useEffect, useMemo, useQuery, useQueryClient, useState } from './runtime'
 import { STATUS_KEY, V2_KEY, getEvents, getStatus, hasCapability, parseV2Error, v2Key } from './v2'
@@ -254,7 +254,7 @@ export function useStatusQuery(ctx: PluginContext): { status: UseQueryResult<Sta
   return { status, health: enabled ? health : OFF }
 }
 
-const isInbox = (d: unknown): d is { summary: { need_you_count: number }; items: InboxItemV2[] } =>
+const isInbox = (d: unknown): d is { summary: { need_you_count: number; outside_need_you_count?: number | null }; items: InboxItemV2[] } =>
   isRecord(d) && isRecord(d['summary']) && typeof d['summary']['need_you_count'] === 'number' && Array.isArray(d['items'])
 
 /** `count` without `spent` asks; never below zero. */
@@ -276,9 +276,13 @@ const useStatusCount = (ctx: PluginContext, query: UseQueryResult<StatusResponse
 const countInbox = <T,>(d: T & {}, spent: number): T =>
   (isInbox(d) ? { ...d, summary: { ...d.summary, need_you_count: less(d.summary.need_you_count, spent) } } : d)
 
+const countOutside = <T,>(d: T & {}, spent: number): T =>
+  (isInbox(d) && typeof d.summary.outside_need_you_count === 'number'
+    ? { ...d, summary: { ...d.summary, outside_need_you_count: less(d.summary.outside_need_you_count, spent) } } : d)
+
 /** The needs-you items of an inbox answer whose ask is recorded here: still listed with their receipt, no longer counted. */
 const spentIn = (executor: ReturnType<typeof useActionExecutor>, data: unknown): number =>
-  (isInbox(data) ? data.items.filter(i => laneOf(i) === 'needs_you' && executor.handled(i)).length : 0)
+  (isInbox(data) ? inLane(data.items, 'needs_you').length - executor.pending(data.items).length : 0)
 
 /** A `/v2` query kept fresh by the feed: `paused` means show cached content with the paused note. */
 export function useV2Query<T>(ctx: PluginContext, opts: Omit<UseQueryOptions<T>, 'refetchInterval'>): { query: UseQueryResult<T>; paused: boolean } {
@@ -286,7 +290,12 @@ export function useV2Query<T>(ctx: PluginContext, opts: Omit<UseQueryOptions<T>,
   const executor = useActionExecutor(ctx)
   const { queryKey, queryFn } = opts
   const query = useQuery<T>({ ...opts, queryFn: context => readLogFor(ctx).track(queryKey, () => queryFn(context)), refetchInterval: pollInterval(health) })
-  return { query: useCounted(query, spentIn(executor, query.data), countInbox), paused: health.state === 'paused' }
+  const { data } = query
+  const key = JSON.stringify(queryKey)
+  const log = readLogFor(ctx)
+  useEffect(() => { log.shown(key, data) }, [log, key, data])
+  const outside = isInbox(data) ? executor.countedOutside(queryKey, data.items) : 0
+  return { query: useCounted(useCounted(query, spentIn(executor, data), countInbox), outside, countOutside), paused: health.state === 'paused' }
 }
 
 /**

@@ -1,5 +1,5 @@
 """The owner countersign in real Chromium, on the capture harness's `?scene=sign`: a real mouse and keyboard hold, the
-typed SHA, the receipt while slow reads answer, a refusal, and the review's layout at every sidebar width."""
+typed SHA, Back and Forward during a hold, the receipt while slow reads answer, a refusal, and the review's layout at every sidebar width."""
 
 from __future__ import annotations
 
@@ -58,6 +58,40 @@ class _Hand:
             time.sleep(0.05)
 
 
+SCOPES = ("countersign", "countersign_specialists")
+HELD = """(() => { const act = document.querySelector('.fc2-needs [data-kind="%s"]'); return [location.hash, %s.length,
+  act.querySelector('[data-action=hold]')?.dataset.holding, act.querySelector('[data-part=hold-hint]')?.innerText, act.querySelector('textarea')?.value]; })()"""
+
+
+def _navigate_while_holding(page: Any, base: str, kind: str) -> list[Any]:
+    """The state after each navigation made 150 ms into a hold and 1.1 s later, then the bodies one whole hold sends."""
+    hand, act, out = _Hand(page), f'[data-kind="{kind}"] ', []
+    page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320")
+    page.evaluate("location.hash = '#/one'; history.pushState(null, '', '#/two')")
+    hand.click(act + "[data-action=open-confirm]")
+    hand.write("Fine for now.")
+
+    def travel(step: int) -> None:
+        nav = page.send("Page.getNavigationHistory", {})
+        page.send("Page.navigateToHistoryEntry", {"entryId": nav["entries"][nav["currentIndex"] + step]["id"]})
+
+    for by, go in (("mouse", lambda: travel(-1)), ("Space", lambda: travel(1)), ("mouse", lambda: page.evaluate("history.pushState(null, '', '#/three')"))):
+        at = hand.at(act + "[data-action=hold]")
+        page.evaluate(f"document.querySelector('.fc2-needs {act}[data-action=hold]').focus()")
+        hand.mouse("mousePressed", at) if by == "mouse" else hand.key("keyDown")
+        time.sleep(0.15)
+        armed = page.evaluate(HELD % (kind, POSTS))[2]
+        go()
+        time.sleep(1.1)
+        out.append([armed, *page.evaluate(HELD % (kind, POSTS))])
+        hand.mouse("mouseReleased", at) if by == "mouse" else hand.key("keyUp")
+    at = hand.at(act + "[data-action=hold]")
+    hand.mouse("mousePressed", at)
+    time.sleep(1.3)
+    hand.mouse("mouseReleased", at)
+    return [*out, page.evaluate(POSTS)]
+
+
 def _run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
     out: dict[Any, Any] = {}
     hand = _Hand(page)
@@ -96,6 +130,8 @@ def _run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
     out["typed"] = page.evaluate(STATE)
     hand.click(SIGN + "[data-action=confirm-sha]")
     out["refused"] = hand.until("s.text.includes('Nothing was recorded')")
+    for kind in SCOPES:
+        out["navigated", kind] = _navigate_while_holding(page, base, kind)
     return out
 
 
@@ -121,6 +157,13 @@ class TestCountersignInChromium(unittest.TestCase):
         self.assertRegex(body.pop("idempotency_key"), "^ak_")
         self.assertEqual(body, {"repo": "acme/accounts", "change_id": 418, "expected_head_sha": "7be31c94d2a05f6e8b1c3d7a9f042e6b58c1d0a3",
                                 "verify_card_ids": ["t_418c", "t_418b"], "workstream": "ws-sign", "why": "Fine for now.", "confirmed": True})
+
+    def test_a_navigation_cancels_the_hold_in_a_sidebar_that_stays_and_only_a_whole_new_hold_sends(self) -> None:
+        for kind in SCOPES:
+            with self.subTest(kind=kind):
+                *moves, sent = self.got["navigated", kind]
+                self.assertEqual(moves, [["true", route, 0, "false", "Canceled. Nothing was sent.", "Fine for now."] for route in ("#/one", "#/two", "#/three")])
+                self.assertEqual([body["why"] for body in sent], ["Fine for now."])
 
     def test_the_receipt_replaces_every_offer_and_takes_the_focus_until_fresh_reads_retire_the_item(self) -> None:
         s = self.got["recorded"]

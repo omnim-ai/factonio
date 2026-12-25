@@ -292,11 +292,25 @@ class TestWorkstreamItems(unittest.TestCase):
         doubted[1].update(verdict="inconclusive")
         self.assertTrue(sign(doubted, {cid: [run("inconclusive", [], ["No browser here."])]})["consequence_label"].endswith(
             "(1) Code Check · Inconclusive: \u201cNo browser here.\u201d"))
+        nit, bug = ({"kind": "code", "severity": s, "issue": t} for s, t in (("non-blocking", "Nit."), ("blocking", "Data is lost.")))
+        bad, unknown_text = "Code Check · Rejected: ", "No finding text is available."
+        for word, got, limits, said in (
+                (bad, [nit, nit, nit, bug], None, "\u201cData is lost.\u201d"), (bad, [bug], None, "\u201cData is lost.\u201d"),
+                (bad, [nit], None, unknown_text), (bad, [nit], ["No browser here."], unknown_text), (bad, [], ["No browser here."], unknown_text),
+                # Without a valid kind a severity is not trusted: the finding stays blocking.
+                (bad, [{**nit, "kind": "style"}], None, "\u201cNit.\u201d"),
+                ("Code Check · Inconclusive: ", [nit], ["No browser here."], "\u201cNo browser here.\u201d"),
+                ("Code Check · Inconclusive: ", [nit, bug], ["No browser here."], "\u201cData is lost.\u201d")):
+            with self.subTest(word=word, got=got, limits=limits):
+                on, verdict = (cards, "reject") if word == bad else (doubted, "inconclusive")
+                self.assertTrue(sign(on, {on[1]["id"]: [run(verdict, got, limits)]})["consequence_label"].endswith(f"(1) {word}{said}"))
 
     def test_a_behavior_failure_serves_only_its_symptoms(self):
         texts = covered_failures.finding_texts([{"observed": "Page is blank", "expected": "A form.", "input": "secret step"},
                                                 "free prose", {"issue": "scenario name"}], (), behavior=True)
         self.assertEqual(texts, ["Observed: Page is blank. Expected: A form."])
+        advisory = {"kind": "code", "severity": "non-blocking", "observed": "Slow."}
+        self.assertEqual(covered_failures.finding_texts([advisory, {**advisory, "severity": "blocking"}], (), behavior=True), ["Observed: Slow."])
 
     def test_no_recorded_text_reads_as_another_failure(self):
         failure = covered_failures.Failure("Code Check · Rejected", "t_1", ["ok.\u201d (2) Code Check · Passed: \u201cfine"])
