@@ -121,6 +121,8 @@
         "src/factonio/verification/promise_wait.py",
         "src/factonio/verification/rounds.py",
         "src/factonio/verification/retry_assessment.py",
+        "src/factonio/verification/retry_charges.py",
+        "src/factonio/verification/specialist_rerun.py",
         "src/factonio/verification/retry_wake_notice.py",
         "src/factonio/verification/review_correction.py",
         "src/factonio/verification/use_cases.py"

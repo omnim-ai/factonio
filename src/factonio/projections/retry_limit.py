@@ -22,9 +22,7 @@ from ..metrics.workstream_summary import block_display
 from ..verification.findings_ledger import (
     newest_round_has_evidence, newest_round_verdicts, unfinished_verify_cards, unit_builds,
 )
-from ..verification.panel import (
-    check_unit_retry_budget, classify_phase_from_card, parse_unit_slug, summarize_unit_retries,
-)
+from ..verification.panel import classify_phase_from_card, parse_unit_slug
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
     assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, decision_effect,
@@ -32,6 +30,7 @@ from ..verification.retry_assessment import (
     parse_retry_decision_stamp, retry_allowance, retry_choice_failures,
 )
 from ..verification.rounds import board_order
+from ..verification.retry_charges import NO_RECORDS, RetryRecords, build_budget, epoch_charges, unit_retries
 from . import actions
 from .served import served_text
 from .workstream_units import Attempt, card_view, epoch_ms, round_clock, safe_card_id
@@ -93,6 +92,7 @@ class RetryInputs(NamedTuple):
     decisions: Optional[Sequence[Mapping[str, Any]]]  # ``retry_limit_decision`` rows, append order
     receipts: Optional[Sequence[Mapping[str, Any]]]  # Mechanical Verification rows, append order
     mode: Optional[str] = None  # the Workstream's resolved mode (start evidence first), as the Build guard reads it
+    records: RetryRecords = NO_RECORDS  # the merge-only Builds and specialist reruns the Decision Trail admitted
 
 
 def outcome_name(code: str, mode: Optional[str]) -> str:
@@ -322,7 +322,9 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
                               tasks=inp.tasks, runs=inp.runs) if inp.repo is not None else None
     directed = decision is not None and decision_effect(inp.mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(inp.tasks, decision, ctx.workstream, unit),
-                              budget=check_unit_retry_budget(entry, limit), runs=inp.runs, mode=inp.mode,
+                              budget=build_budget(entry, limit), runs=inp.runs, mode=inp.mode,
+                              reruns=0 if decision is None else epoch_charges(inp.records, ctx.workstream, unit,
+                                                                              str(decision["id"])),
                               newest_rejected=directed and newest_build_rejected(
                                   builds, newest_round_verdicts(inp.linked, inp.runs, unit=unit),
                                   unfinished_verify_cards(inp.tasks, unit)))
@@ -390,7 +392,7 @@ def unit_views(inp: Optional[RetryInputs], workstream: str, cards: Sequence[Card
     if inp is None or inp.decisions is None or inp.receipts is None:
         return {}
     ctx = _Ctx(inp, workstream, {str(c.get("id")): c for c in cards}, attempts, roots)
-    entries = summarize_unit_retries(inp.tasks, inp.runs, max_retries=inp.max_retries, implicit_unit=True)["by_unit"]
+    entries = unit_retries(inp.tasks, inp.runs, inp.records, max_retries=inp.max_retries, implicit_unit=True)["by_unit"]
     units = {parse_unit_slug(t.get("body")) for t in inp.tasks if classify_phase_from_card(t) == "build"}
     views = (_unit_view(ctx, unit, entries.get(unit)) for unit in sorted(units, key=lambda u: (u is not None, u or "")))
     return {v["build_id"]: v for v in views if v is not None}

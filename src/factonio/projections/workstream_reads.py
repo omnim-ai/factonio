@@ -17,11 +17,12 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
-from ..metrics.card_scope import without_replaced_attempts
+from ..metrics.card_scope import read_retry_records, without_replaced_attempts
 from ..metrics.cards import load_card_parents
 from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase_from_card
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION
+from ..verification.retry_charges import NO_RECORDS
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
@@ -142,6 +143,9 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
     shortcut: a workstream at its limit re-parses its Card headers here (the Thread Card read already cut them once);
     share that read's header memo if limit-reaching workstreams ever dominate a scope."""
     rows, bound = _retry_trail(tconn, names), _build_executions_bound(kconn, names) if names else {}
+    records = read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
+    for rerun in records.reruns or ():
+        bound[str(rerun["workstream"])] = bound.get(str(rerun["workstream"]), 0) + 1
 
     def over(name: str) -> bool:
         limit = repos.get(name, _NO_REPO)[1]
@@ -159,9 +163,8 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         kconn, "SELECT id, idempotency_key FROM tasks WHERE id IN ({placeholders}) AND idempotency_key IS NOT NULL",
         ids)} if ids and "idempotency_key" in table_columns(kconn, "tasks") else {}
     out = {}
-    merge_only = trail.merge_only_card_ids(conn=tconn) if tconn is not None else frozenset()
     for name in wanted:
-        mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(tasks.get(name, []), merge_only)]
+        mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(tasks.get(name, []), records.merge_only)]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,
             linked=mine if tconn is None else without_replaced_attempts(mine, conn=tconn),
@@ -169,5 +172,5 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
             decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
             receipts=[r for r in rows[name] if r["decision"] != RETRY_LIMIT_DECISION],
-            mode=repos.get(name, _NO_REPO)[2])
+            mode=repos.get(name, _NO_REPO)[2], records=records)
     return out
