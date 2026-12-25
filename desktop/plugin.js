@@ -3652,10 +3652,14 @@ function useActionRun({ ctx, action, onDone, rootRef, handoffRef }) {
     setRefused(Object.values(errors)[0] ?? null);
     return Object.keys(errors).length === 0;
   };
+  const amend = (name) => {
+    setFields((prev) => Object.fromEntries(Object.entries(prev).filter(([field]) => field !== name)));
+    setRefused(null);
+  };
   const own = executor.busy(action);
   const waits = executor.waits(action);
   const failed = failedPosts.get(actionId(action));
-  return { busy: own || waits, own, review: executor.reviewOf(action), progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, run };
+  return { busy: own || waits, own, review: executor.reviewOf(action), progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, amend, run };
 }
 var ErrorLine = ({ error, id }) => error ? /* @__PURE__ */ jsx6("p", {
   id,
@@ -4022,7 +4026,10 @@ function useActionForm(p) {
     },
     close: () => setOpen(false),
     clear: () => setEdits({}),
-    edit: (name, value) => setEdits((prev) => ({ ...prev, [name]: value }))
+    edit: (name, value) => {
+      run.amend(name);
+      setEdits((prev) => ({ ...prev, [name]: value }));
+    }
   };
 }
 

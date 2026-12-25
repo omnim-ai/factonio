@@ -82,11 +82,17 @@ export function useActionRun({ ctx, action, onDone, rootRef, handoffRef }: Pick<
     setRefused(Object.values(errors)[0] ?? null)
     return Object.keys(errors).length === 0
   }
+  /** `name` was edited: what an earlier attempt said of it is gone at once, not at the next press, which would move the
+   * button from under a still pointer. */
+  const amend = (name: string) => {
+    setFields(prev => Object.fromEntries(Object.entries(prev).filter(([field]) => field !== name)))
+    setRefused(null)
+  }
   const own = executor.busy(action)
   const waits = executor.waits(action)
   /** Why its last post failed, whichever copy sent it. */
   const failed = failedPosts.get(actionId(action))
-  return { busy: own || waits, own, review: executor.reviewOf(action), progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, run }
+  return { busy: own || waits, own, review: executor.reviewOf(action), progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, amend, run }
 }
 
 export const ErrorLine = ({ error, id }: { error: string | null; id?: string | undefined }) =>

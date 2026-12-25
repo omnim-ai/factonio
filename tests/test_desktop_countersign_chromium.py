@@ -1,5 +1,5 @@
 """The owner countersign in real Chromium, on the capture harness's `?scene=sign`: a real mouse and keyboard hold, the
-typed SHA, Back and Forward or an invalidation during a hold, the receipt while slow reads answer, a refusal, where focus stays when a form's
+typed SHA, a hold after a corrected reason, Back and Forward or an invalidation during a hold, the receipt while slow reads answer, a refusal, where focus stays when a form's
 write fails, and the review's layout at every sidebar width."""
 
 from __future__ import annotations
@@ -189,6 +189,42 @@ def _invalidate_while_holding(_mod: Any, page: Any, base: str) -> dict[Any, Any]
     return out
 
 
+#: The open form's field error, the bodies sent, its hold hint, and how far its hold button has moved since `WATCH`.
+CORRECTED = """(() => { const act = document.querySelector('.fc2-asks [data-kind="%s"]'); return [act.querySelector('.fc2-field .fc2-err')?.innerText ?? null, %s.map(b => b.why),
+  act.querySelector('[data-part=hold-hint]')?.innerText ?? null, window.__moved ?? null]; })()"""
+#: Follow the hold button on every frame until its request is sent.
+WATCH = """(() => { const hold = document.querySelector('.fc2-asks [data-kind="%s"] [data-action=hold]'), top = hold.getBoundingClientRect().top; window.__moved = 0;
+  const frame = () => { if (%s.length > 0 || !hold.isConnected) return; window.__moved = Math.max(window.__moved, Math.abs(hold.getBoundingClientRect().top - top)); requestAnimationFrame(frame); }; frame(); })()"""
+
+
+def _correct_a_blank_reason(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+    """Per scope and width: the form after a whole hold without a reason, once the reason is typed, and after the next
+    hold, whose pointer stays still (``leaves``: goes off the button halfway)."""
+    hand, out = _Hand(page), {}
+    for kind in SCOPES:
+        for pane, leaves in ((260, False), (320, False), (560, False), (320, True)):
+            page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane={pane}")
+            hand.review(kind)
+            hand.click(f'[data-kind="{kind}"] [data-action=open-confirm]')
+            steps = []
+            for reason in (None, "Accepted."):
+                if reason is not None:
+                    hand.write(reason)  # the refused attempt left the focus on the field
+                    time.sleep(0.1)
+                    steps.append(page.evaluate(CORRECTED % (kind, POSTS))[:2])
+                at = hand.at(f'[data-kind="{kind}"] [data-action=hold]')
+                page.evaluate(WATCH % (kind, POSTS))
+                hand.mouse("mousePressed", at)
+                if leaves and reason is not None:
+                    time.sleep(0.4)
+                    hand.mouse("mouseMoved", [at[0], at[1] + 60])
+                time.sleep(1.2)
+                hand.mouse("mouseReleased", at)
+                steps.append(page.evaluate(CORRECTED % (kind, POSTS))[: 2 if reason is None else 4])
+            out[kind, pane, leaves] = steps
+    return out
+
+
 MOCK = "/__harness/mock-data.js"
 #: The scene's reads wait `window.__readDelay` ms once set; `window.__reads` counts those not answered yet.
 SLOW_READS = (("const wait = settled - Date.now();", "const wait = Math.max(window.__readDelay ?? 0, settled - Date.now());"),
@@ -243,6 +279,16 @@ def _probe_edited(edits: tuple[tuple[str, str], ...], run: Any) -> dict[Any, Any
         js = js.replace(old, new)
     with mock.patch.dict(mod.media.VIRTUAL_ROUTES, {MOCK: (kind, js)}), mock.patch.object(rail, "_focus_module", return_value=mod):
         return _probe("real", run)
+
+
+class TestCorrectedReasonInChromium(unittest.TestCase):
+    def test_a_typed_reason_clears_its_error_so_the_next_hold_stays_under_the_pointer_and_sends_once(self) -> None:
+        got = _probe("real", _correct_a_blank_reason)
+        self.assertEqual(len(got), 8)
+        for (kind, pane, leaves), (blank, typed, held) in got.items():
+            with self.subTest(kind=kind, pane=pane, leaves=leaves):
+                sent, hint = ([], "Canceled. Nothing was sent.") if leaves else (["Accepted."], held[2])
+                self.assertEqual([blank, typed, held], [["Why is required.", []], [None, []], [None, sent, hint, 0]])
 
 
 class TestInvalidatedHoldInChromium(unittest.TestCase):

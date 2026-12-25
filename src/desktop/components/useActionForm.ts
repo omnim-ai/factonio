@@ -25,6 +25,9 @@ export function useActionForm(p: Shared) {
     show: () => { setOpen(true); toField() },
     close: () => setOpen(false),
     clear: () => setEdits({}),
-    edit: (name: string, value: string) => setEdits(prev => ({ ...prev, [name]: value })),
+    edit: (name: string, value: string) => {
+      run.amend(name)
+      setEdits(prev => ({ ...prev, [name]: value }))
+    },
   }
 }
