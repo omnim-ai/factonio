@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import sqlite3
 import sys
 import threading
 import unittest
@@ -17,8 +19,11 @@ from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio.orchestrator import current_plan  # noqa: E402
 from factonio.projections import memo  # noqa: E402
 from factonio.verification import retry_assessment as ra  # noqa: E402
+from factonio.verification.plan_pins import plan_pins  # noqa: E402
+from factonio.verification.plan_review import Producer  # noqa: E402
 from tests import test_merge_only_build as mo  # noqa: E402
 from tests import test_plan_review as pr  # noqa: E402
 from tests.test_findings_ledger import REPO, WS, _register, _seed  # noqa: E402
@@ -219,6 +224,76 @@ class TestPlanGate(_Case):
             self.assertIn(why, text)
             self.assertEqual(self.recorded(self.api.post(PLAN, body(offer, why)), 200)["revision_card_id"], card_id)
             self.assertEqual((len(fx.revisions()), len(fx.decisions()), self.offers(warm=True)), (1, 1, {}))
+
+    def test_a_request_that_no_longer_applies_can_be_made_again(self) -> None:
+        from factonio.orchestrator import plan_revision
+
+        with self.ready() as fx:
+            first = self.offers()["request-changes"]
+            with mock.patch.object(plan_revision, "_deliver", side_effect=OSError):
+                self.recorded(self.api.post(PLAN, body(first, "Add a rollback step.")))
+            self.assertIn("not delivered yet", self.api.items("plan_decision")[0]["context"])
+            fx.policy("auto")
+            self.assertEqual(self.offers(warm=True), {})
+            fx.policy("ask")
+            offers = self.offers(warm=True)
+            self.assertEqual([*offers], ["request-changes"])
+            again = offers["request-changes"]
+            self.assertEqual((again["enabled"], again["label"], again["inputs"][0]["initial"]), (True, "Request changes", None))
+            self.assertNotEqual(again["pins"]["period"], first["pins"]["period"])
+            [item] = self.api.items("plan_decision")
+            self.assertIn("no longer applies", item["context"])
+            self.assertEqual((self.api.get("/v2/inbox")["summary"]["need_you_count"],
+                              self.api.get(f"/v2/workstreams/{pr.WS}")["needs_you_count"]), (1, 1))
+            for choice in ("approve", "hold"):
+                pins = plan_pins(current_plan("acme/svc", pr.WS), choice)
+                self.refused(self.api.post(PLAN, {**again["pins"], **(pins or {}), "confirmed": True}), 409, "conflict")
+            done = self.recorded(self.api.post(PLAN, body(again, "Add two rollback steps.")))
+            self.assertEqual((done["delivery"], [card for card, _ in fx.revisions()]), ("delivered", [done["revision_card_id"]]))
+            self.assertEqual((len(fx.decisions()), self.offers(warm=True)), (2, {}))
+
+    def test_an_unreadable_document_is_unavailable_and_a_replaced_one_a_conflict(self) -> None:
+        from factonio.projections import plan_source
+
+        real = plan_source.read_confined
+        with self.ready() as fx:
+            sent = body(self.offers()["approve"])
+            for name in ("spec.md", "acceptance.md"):
+                def denied(root: Any, rel: str, limit: int, name: str = name) -> bytes:
+                    if rel.endswith(name):
+                        raise PermissionError(13, "Permission denied", f"/home/x/{rel}")
+                    return real(root, rel, limit)
+                with self.subTest(name=name):
+                    with mock.patch.object(plan_source, "read_confined", side_effect=denied):
+                        self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
+                    kept = fx.dir / f"{name}.kept"
+                    (fx.dir / name).rename(kept)
+                    self.refused(self.api.post(PLAN, sent), 409, "conflict")
+                    (fx.dir / name).symlink_to(kept)
+                    self.refused(self.api.post(PLAN, sent), 409, "conflict")
+                    (fx.dir / name).unlink()
+                    kept.rename(fx.dir / name)
+            self.assertEqual(fx.decisions(), [])
+            self.recorded(self.api.post(PLAN, sent))
+            arena = (Producer("t_j", 1, "synthesis"), "ar_1", [], (), fx.dir)
+            self.assertIn("not shown to be", str(plan_source._origin_failure(*arena)))
+            with mock.patch.object(plan_source.Path, "read_bytes", side_effect=PermissionError(13, "x")):
+                self.assertRaises(PermissionError, plan_source._origin_failure, *arena)
+
+    def test_feedback_that_cannot_be_checked_is_unavailable_and_unsafe_feedback_invalid(self) -> None:
+        from factonio.orchestrator import plan_feedback, plan_revision
+
+        with self.ready() as fx:
+            sent = body(self.offers()["request-changes"], "Add a rollback step.")
+            with mock.patch.object(plan_feedback, "scan_scenarios", side_effect=OSError("/home/x")):
+                self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
+            with mock.patch.object(plan_revision, "query_workstream_cards", return_value=("unreadable", [], {})):
+                self.refused(self.api.post(PLAN, sent), 503, "store_unavailable")
+            (fx.dir / "holdout" / "ledger-secret.md").write_text("Private steps.\n", encoding="utf-8")
+            self.assertNotIn("secret", self.refused(self.api.post(PLAN, {**sent, "why": "Run ledger-secret.md."}), 422, "invalid_request"))
+            self.assertEqual(fx.decisions(), [])
+            self.assertEqual(self.recorded(self.api.post(PLAN, sent))["delivery"], "delivered")
+            self.assertEqual((len(fx.decisions()), len(fx.revisions())), (1, 1))
 
     def test_simultaneous_confirmations_record_one_decision(self) -> None:
         with self.ready() as fx:
@@ -430,6 +505,62 @@ class TestMergeOnlyGate(_Case):
                 self.refused(self.api.post(LIMIT, body(offer, "ok")), 503, "store_unavailable")
             fx.move_base({"moved.txt": "m\n"})
             self.refused(self.post(fx, body(offer, "ok")), 409, "conflict")
+            self.assertEqual(mo._trail_rows("merge_only_choice"), [])
+
+    def test_a_board_that_cannot_be_read_is_unavailable_and_a_closed_workstream_a_conflict(self) -> None:
+        from factonio.orchestrator import guards
+
+        with self.asked() as (fx, _, _):
+            sent = [body(self.offers()[choice], "ok") for choice in ("grant", "decline")]
+            board = os.environ["HERMES_KANBAN_DB"]
+
+            def both(status: int, code: str) -> None:
+                for one in sent:
+                    self.refused(self.post(fx, one), status, code)
+            with contextlib.closing(sqlite3.connect(board, isolation_level=None)) as lock:
+                lock.execute("PRAGMA journal_mode=DELETE")
+                lock.execute("BEGIN EXCLUSIVE")
+                both(503, "store_unavailable")
+                lock.execute("ROLLBACK")
+            with open(board, "rb") as kept:
+                data = kept.read()
+            for damaged in (b"{ not a store" * 90, None):
+                os.unlink(board)
+                if damaged is not None:
+                    with open(board, "wb") as broken:
+                        broken.write(damaged)
+                both(503, "store_unavailable")
+            with open(board, "wb") as restored:
+                restored.write(data)
+            closed = {"ok": True, "closed": True, "reason": "abandoned"}
+            with mock.patch.object(guards.facade(), "_closure_snapshot", return_value=(closed, [], {})):
+                both(409, "conflict")
+            self.assertEqual(mo._trail_rows("merge_only_choice"), [])
+            self.recorded(self.post(fx, sent[0]))
+
+    def test_an_unreadable_plan_or_design_is_unavailable_and_a_waiting_one_a_conflict(self) -> None:
+        from factonio.orchestrator import plan_checkpoint, plan_design
+        from factonio.foundation.confined_fs import NotRegularFile
+        from factonio.verification.plan_review import DesignFacts, PlanRefused, PlanUnavailable
+
+        with self.asked() as (fx, _, _):
+            offer = body(self.offers()["grant"], "ok")
+            mo._set_repo_field(offer["repo"], plan_approval="ask", plan_approval_period="a" * 32)
+            plan = mock.patch.object(plan_checkpoint.facade(), "current_plan", side_effect=PlanUnavailable("Unreadable."))
+            with plan:
+                self.refused(self.post(fx, offer), 503, "store_unavailable")
+            with mock.patch.object(plan_checkpoint.facade(), "current_plan", side_effect=PlanRefused("It waits.")):
+                self.refused(self.post(fx, offer), 409, "conflict")
+            admitted = mock.patch.object(plan_design, "approved_plan", return_value=(None, None))
+            for error, status, code in ((PlanUnavailable("Unreadable."), 503, "store_unavailable"),
+                                        (PlanRefused("It waits."), 409, "conflict")):
+                with admitted, mock.patch.object(plan_design, "design_for_build", side_effect=error):
+                    self.refused(self.post(fx, offer), status, code)
+            design = DesignFacts("t_d", "done", "define", None, (), version=None, follows_define=True, key="0" * 12)
+            for failure, unknown in ((PermissionError(13, "x"), True), (FileNotFoundError(), False), (NotRegularFile(), False)):
+                with mock.patch.object(plan_design, "read_confined", side_effect=failure), self.assertRaises(PlanRefused) as got:
+                    plan_design._design_dir(WS, design)
+                self.assertEqual(isinstance(got.exception, PlanUnavailable), unknown)
             self.assertEqual(mo._trail_rows("merge_only_choice"), [])
 
 

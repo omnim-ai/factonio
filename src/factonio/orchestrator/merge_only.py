@@ -41,8 +41,10 @@ from ..verification.merge_only import (
 from .common import (
     completion_contract_for_repo, facade, phase_model_kwargs, require_unit_stamp, unit_line,
 )
-from .guards import guard_closed_workstream
-from .plan_checkpoint import ApprovedPlan, admit_replay, approved_spec_path, pin_approved_spec
+from .guards import WorkstreamClosed, guard_closed_workstream
+from .plan_checkpoint import (
+    ApprovedPlan, PlanApprovalRequired, PlanStateUnknown, admit_replay, approved_spec_path, pin_approved_spec,
+)
 from .plan_design import DESIGN_LINE, admit_build, design_files
 
 _READ_ERRORS = (sqlite3.Error, OSError, ValueError)
@@ -488,10 +490,10 @@ def _commit_choice(shown: Mapping[str, Any], choice: str, actor: str, why: str) 
             rows = _rows(req.workstream)
             try:
                 live = _eligible(_repo(req.repo), req, None, rows)
-            except MergeOnlyUnavailable as exc:
-                raise MergeOnlyUnavailable(f"{exc}. Nothing was recorded.") from None
-            except ValueError as exc:
-                raise MergeOnlyRefused(f"{exc}. Nothing was recorded.") from None
+            except ValueError as exc:  # any but a known refusal is a board, registry or setting that cannot be read
+                known = isinstance(exc, (MergeOnlyRefused, WorkstreamClosed, PlanApprovalRequired)) \
+                    and not isinstance(exc, (MergeOnlyUnavailable, PlanStateUnknown))
+                raise (MergeOnlyRefused if known else MergeOnlyUnavailable)(f"{exc}. Nothing was recorded.") from None
             if live.terms != shown["evidence"]["terms"] or _find_question(rows, str(shown["id"]))["evidence"] != shown["evidence"]:
                 raise MergeOnlyRefused(_STALE)
             return _append_choice(shown, choice, actor, why), False

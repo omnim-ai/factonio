@@ -3294,7 +3294,8 @@ function PlainAction({ ctx, action, compact, name, focus, onDone, explain, help 
 var initialValues = (action) => Object.fromEntries(action.inputs.flatMap((i) => typeof i.initial === "string" ? [[i.name, i.initial]] : []));
 function ConfirmAction({ ctx, action, compact, name, focus, onDone }) {
   const [open, setOpen] = useState(false);
-  const [values, setValues] = useState(() => initialValues(action));
+  const [edits, setEdits] = useState({});
+  const values = { ...initialValues(action), ...edits };
   const [fieldFocus, setFieldFocus] = useState(0);
   const r = useActionRun(ctx, action, onDone);
   const ref = useFocusWhen(focus, fieldFocus);
@@ -3323,7 +3324,7 @@ function ConfirmAction({ ctx, action, compact, name, focus, onDone }) {
   const confirm = async () => {
     if (await r.run(values)) {
       setOpen(false);
-      setValues(initialValues(action));
+      setEdits({});
     } else {
       setFieldFocus((n) => n + 1);
     }
@@ -3346,7 +3347,7 @@ function ConfirmAction({ ctx, action, compact, name, focus, onDone }) {
         value: values[input.name] ?? "",
         error: r.fields[input.name],
         inputRef: i === 0 ? ref : undefined,
-        onChange: (v) => setValues((prev) => ({ ...prev, [input.name]: v }))
+        onChange: (v) => setEdits((prev) => ({ ...prev, [input.name]: v }))
       }, input.name)),
       /* @__PURE__ */ jsxs3("div", {
         className: "fc2-act-row",

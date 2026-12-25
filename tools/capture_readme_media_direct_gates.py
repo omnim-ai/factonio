@@ -7,6 +7,9 @@ its own full pins, while `decision_support.desktop.owner_input` is false: a fini
 decision succeeds and is served from then on (a held Plan keeps waiting); the merge-only one always answers a simulated
 stale `409`. Submissions are in `window.__harnessRequests`: they show presentation and transport only. Not a production
 route and not a README capture.
+
+The page also shows a mock of the host's chat composer (`mountHostComposer`, labelled `Host chat composer`): `Draft a
+reply` puts its text there, where it can be edited; nothing sends it.
 """
 
 from __future__ import annotations
@@ -99,6 +102,20 @@ export function directGatesScene(scene, page = 'sidebar') {
     return sceneRoute(route, query, { list: scope => railList(scope, wss), details, inbox: scope => railInbox(scope, items), taxonomy: DG_TAXONOMY });
   };
   return { answer, page, href: '?tab=work', stored: { 'rail.disclosure': [], 'rail.filter': 'all' } };
+}
+/** `?scene=direct-gates` only: an editable stand-in for the host's chat composer above the status bar, filled by the SDK
+ * shim's `host.composer`. Like the host's, `insertText` keeps what is already typed. */
+export function mountHostComposer(scene) {
+  if (scene !== 'direct-gates') return;
+  const row = document.createElement('label');
+  row.style.cssText = 'display:flex;gap:8px;align-items:center;flex:none;padding:6px 12px;font-size:12px;color:var(--ui-text-secondary);border-top:1px solid var(--ui-stroke-tertiary)';
+  const box = document.createElement('textarea');
+  box.rows = 3;
+  box.setAttribute('aria-label', 'Host chat composer');
+  box.style.cssText = 'flex:1;resize:vertical;font:inherit;padding:6px;color:var(--ui-text-primary);background:var(--ui-bg-elevated);border:1px solid var(--ui-stroke-primary);border-radius:6px';
+  row.append('Host chat composer (mock)', box);
+  document.querySelector('.hd-statusbar').before(row);
+  window.__fcHostComposer = { insertText: (text) => { box.value = box.value ? `${box.value}\n\n${text}` : text; }, setDraft: (text) => { box.value = text; }, focus: () => box.focus() };
 }
 /** `[direct-gates <path>, [model, payload]]` of every read (validated like `V2_SCHEMAS`). */
 export const directGatesSceneFixtures = () => {

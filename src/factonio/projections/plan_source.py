@@ -6,6 +6,7 @@ shown and what is decided on can never be told apart by two readers. It writes n
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from typing import Any, Mapping, Optional, Union
 from ..arena.arena import MANIFEST_NAME, canonical_changed
 from ..arena.arena.manifests import load_manifest, runs_root
 from ..config.config import PLAN_APPROVAL_INVALID, get_root_hermes_home_path, stored_plan_approval
-from ..foundation.confined_fs import read_confined
+from ..foundation.confined_fs import observed_absent, read_confined
 from ..foundation.run_files import DOCUMENT_MAX_BYTES, document_text, scan_scenarios
 from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import (
@@ -103,19 +104,24 @@ def _origin_failure(producer: Producer, arena_id: Optional[str], runs: list[dict
             if failure is not None:
                 return failure
     if producer.kind == SYNTHESIS:
-        manifest = load_manifest(run_dir / "arena" / str(arena_id) / MANIFEST_NAME)
+        path = run_dir / "arena" / str(arena_id) / MANIFEST_NAME
+        with contextlib.suppress(FileNotFoundError):
+            path.read_bytes()  # `load_manifest` reads one that cannot be read as none
+        manifest = load_manifest(path)
         if manifest is None or not canonical_changed(run_dir / SPEC_NAME, manifest):
             return f"{SPEC_NAME} is not shown to be the Arena's synthesis"
     return None
 
 
 def _read_document(run_dir: Path, name: str) -> Union[Document, str]:
-    """The exact public document, or why it cannot be shown whole."""
+    """The exact public document, or why it cannot be shown whole; ``OSError`` when it could not be read at all."""
     try:
         raw = read_confined(run_dir.parent, f"{run_dir.name}/{name}", DOCUMENT_MAX_BYTES + 1)
     except FileNotFoundError:
         return Document(name, None)
-    except OSError:
+    except OSError as exc:
+        if not observed_absent(exc):
+            raise
         return f"{name} is not a readable regular file"
     try:
         return Document(name, document_text(raw))

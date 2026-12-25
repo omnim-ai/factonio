@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional
 
 from .plan_review import (
-    ASK, AWAITING, CHANGES_REQUESTED, CHOICE_STATES, HELD, HOLD, NotReady, OwnerChoice, Plan, Producer, choice_terms,
-    plan_state, request_due, standing_request,
+    ASK, AWAITING, CHANGES_REQUESTED, CHOICE_STATES, HELD, HOLD, REQUEST_CHANGES, NotReady, OwnerChoice, Plan, Producer,
+    choice_terms, plan_state, request_due, standing_request,
 )
 
 PIN_NAMES = ("producer_card_id", "run_id", "version", "period", "generation", "terms_digest", "choice")
@@ -46,14 +46,16 @@ def pinned_choice(plan: Plan, pins: Mapping[str, Any], why: Optional[str]) -> Op
 
 def offered_choices(plan: Plan) -> list[tuple[dict[str, Any], Optional[str]]]:
     """``(pins, disabled reason)`` of each choice Desktop offers on ``plan``: all three while it waits (Hold disabled
-    once held), only the same request again while its delivery is still due, else none."""
-    state = plan_state(plan)
+    once held); of a version closed by a request for changes only that request again while its delivery is still due,
+    or a new one once it no longer applies; else none."""
+    state, choices = plan_state(plan), tuple(CHOICE_STATES)
     if state == CHANGES_REQUESTED:
         request = standing_request(plan)
-        due = None if request is None else request_due(plan, request.row_id)
-        return [] if due is None else [(_recorded_pins(due), None)]
-    if state not in (AWAITING, HELD):
+        if request is not None:
+            due = request_due(plan, request.row_id)
+            return [] if due is None else [(_recorded_pins(due), None)]
+        choices = (REQUEST_CHANGES,)
+    elif state not in (AWAITING, HELD):
         return []
-    found = [(plan_pins(plan, choice), ALREADY_HELD if (choice, state) == (HOLD, HELD) else None)
-             for choice in CHOICE_STATES]
+    found = [(plan_pins(plan, choice), ALREADY_HELD if (choice, state) == (HOLD, HELD) else None) for choice in choices]
     return [(pins, reason) for pins, reason in found if pins is not None]

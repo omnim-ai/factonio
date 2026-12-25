@@ -27,6 +27,7 @@ _MARK_RE = re.compile(r"^\s*(?:#+|[-*](?:\s+\[[ xX]\])?)\s+")
 _PLAN_LABELS = {"approve": "Approve plan", "hold": "Hold", REQUEST_CHANGES: "Request changes"}
 _LIMIT_LABELS = {"grant": "Grant one more", "decline": "Decline"}
 _STATE_WORDS = {HELD: "on hold", CHANGES_REQUESTED: "changes requested, not delivered yet"}
+_LAPSED = "changes requested, but that request no longer applies; request them again"
 
 
 class GateInputs(NamedTuple):
@@ -72,8 +73,10 @@ def plan_gate(plan: Optional[Plan], repo_slug: Optional[str], roots: Sequence[st
             consequence=f"{effect} Plan of {where}.", feedback=choice == REQUEST_CHANGES,
             recorded=None if request is None else request.why, disabled_reason=disabled))
     excerpt = plan_excerpt(plan, roots)
-    context = f"{where}. State: {_STATE_WORDS.get(plan_state(plan), 'awaiting your approval')}."
-    return {"card_id": producer.card_id, "actions": acts, "held": plan_state(plan) == HELD,
+    state = plan_state(plan)
+    words = _LAPSED if state == CHANGES_REQUESTED and request is None else _STATE_WORDS.get(state, "awaiting your approval")
+    context = f"{where}. State: {words}."
+    return {"card_id": producer.card_id, "actions": acts, "held": state == HELD,
             "context": context if excerpt is None else f"{context} Excerpt of its goals: {excerpt}"}
 
 

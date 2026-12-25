@@ -102,6 +102,33 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
       expect(said()).toEqual([['success', 'Decision recorded.'], ['success', 'Decision recorded.'], ['success', 'Decision recorded.']])
     })
 
+    test('a request recorded but not delivered is reopened, without a remount, with its recorded feedback; an edited draft stays', async () => {
+      const recorded = 'Add a rollback step.'
+      const field = (nth = 0) => get(s.control('plan_decision', nth), n => n.type === 'textarea').props['value']
+      const deliver = { ...plan('request-changes', {}, [{ ...WHY, initial: recorded }]), label: 'Deliver request' }
+      const reserve = (actions: unknown[]) => { serve([item('plan_decision', actions)], detailOf(actions)) }
+      reserve(PLANS)
+      const s = surface(name, () => ({ ok: true, delivery: 'pending', revision_card_id: null, message: 'Recorded, not delivered yet.' }))
+      s.press('plan_decision', 'open-confirm', 2)
+      s.type('plan_decision', 'Add a', 2)
+      reserve([...PLANS])
+      expect(field(2)).toBe('Add a')
+      s.type('plan_decision', recorded, 2)
+      s.press('plan_decision', 'confirm', 2)
+      await tick()
+      await tick()
+      reserve([deliver])
+      s.press('plan_decision', 'open-confirm')
+      expect(field()).toBe(recorded)
+      s.press('plan_decision', 'confirm')
+      await tick()
+      expect(s.posts()).toEqual([1, 2].map(() => ['/v2/plan-decision', { ...deliver.pins, why: recorded, confirmed: true }]))
+      s.press('plan_decision', 'open-confirm')
+      s.type('plan_decision', 'My own words')
+      reserve([{ ...deliver, inputs: [{ ...WHY, initial: 'Other words.' }] }])
+      expect(field()).toBe('My own words')
+    })
+
     test('each gate is offered once, and none when the server serves none', () => {
       serve(ITEMS, detailOf([...PLANS, PROMISE, LIMIT]))
       const count = (kind: string) => findAll(surface(name).scope(kind), n => n.props['data-kind'] === kind && String(n.props['className'] ?? '').startsWith('fc2-act')).length

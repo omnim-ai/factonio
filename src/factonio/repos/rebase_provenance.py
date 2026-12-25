@@ -126,8 +126,10 @@ def load_provenance(req: RebaseRequest, entry: Mapping[str, Any]) -> Provenance:
     recorded this Change and ``expected_head_sha`` is its head or the end of the unbroken recorded updates from it."""
     try:
         status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(None), workstream=req.workstream)
+        if status != "ok":
+            raise RebaseRefused(f"the board cannot be read (kanban.db is {status})", blocked_by="state_unknown")
         card = next((t for t in tasks if str(t["id"]) == req.card_id), None)
-        if status != "ok" or card is None or card_phase(card) != "build":
+        if card is None or card_phase(card) != "build":
             raise RebaseRefused("card_id is not a Build Card of this Workstream on the board")
         unit = parse_unit_slug(card.get("body"))
         build = newest_completed_build(unit_builds(tasks, unit), req.card_id)

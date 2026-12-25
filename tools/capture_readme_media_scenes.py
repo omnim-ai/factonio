@@ -52,7 +52,7 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, ciFreshnessScene, directGatesScene, insightsScene, interventionScene, laneScene, qaOverflow, resourcesScene, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workDepsScene }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, ciFreshnessScene, directGatesScene, insightsScene, interventionScene, laneScene, mountHostComposer, qaOverflow, resourcesScene, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workDepsScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
@@ -102,6 +102,7 @@ DASHBOARD_HTML = f"""<!doctype html>
     if (!qs.has('tab')) history.replaceState(null, '', location.pathname + (retryLimit ? retryLimit.href : cards || qs.get('scene') === 'calm' ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
     if (deps && !qs.has('ws')) history.replaceState(null, '', `${{location.pathname}}?${{new URLSearchParams({{ ...Object.fromEntries(qs), tab: 'work', ws: deps.ws }})}}`);
     if (drafting && !new URLSearchParams(location.search).has('preset')) history.replaceState(null, '', `${{location.pathname}}${{location.search}}&preset=flagged`);
+    mountHostComposer(qs.get('scene'));
     __mount(document.getElementById('page-mount'), () => regs.page.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
     await new Promise(r => setTimeout(r, 80));
@@ -209,7 +210,7 @@ SIDEBAR_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, cardsScene, ciFreshnessScene, dependenciesScene, dependenciesQa, directGatesScene, interventionScene, laneScene, markDoneScene, qaOverflow, railFault, retryLimitScene, retryScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, cardsScene, ciFreshnessScene, dependenciesScene, dependenciesQa, directGatesScene, interventionScene, laneScene, markDoneScene, mountHostComposer, qaOverflow, railFault, retryLimitScene, retryScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     // Global reads of this scene: 4 need you across chats (3 here), with the real inbox-kind labels.
     window.__fcV2Scene = (route, query) => {{
@@ -261,6 +262,7 @@ SIDEBAR_HTML = f"""<!doctype html>
 
     const paneW = Number(qs.get('pane'));
     if ([260, 280, 320, 344, 480, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
+    mountHostComposer(qs.get('scene'));
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
     const yt = {{ do: 'Rotate the staging signing key', where: 'terminal', cmd: 'vault rotate --env staging' }};

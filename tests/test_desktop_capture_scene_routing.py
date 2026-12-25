@@ -335,5 +335,48 @@ class TestCaptureSceneRouting(unittest.TestCase):
                 self.assertEqual(changed, name == "retry-limit-owner")
 
 
+DRAFT_JS = r"""(async () => {
+  const settle = () => new Promise(r => setTimeout(r, 120));
+  const one = (selector) => document.querySelector(selector);
+  const press = async (selector) => { one(selector).click(); await settle(); };
+  const box = one('textarea[aria-label="Host chat composer"]');
+  if (!box) return null;
+  const before = box.value;
+  if (!one('[data-action="draft-response"]')) {  // the sidebar folds the question's item
+    [...document.querySelectorAll('[data-action="toggle-item"]')].find(b => b.textContent.includes('greeting name')).click();
+    await settle();
+  }
+  await press('[data-action="draft-response"]');
+  const drafted = box.value;
+  box.value += ' Edited by hand.';
+  await press('[data-kind="promise_approval"] [data-action="open-confirm"]');
+  const asked = one('[data-kind="promise_approval"] textarea') !== null;
+  await press('[data-kind="promise_approval"] [data-action="cancel"]');
+  return { before, drafted, asked, kept: box.isConnected && box.value === `${drafted} Edited by hand.`,
+    closed: one('[data-kind="promise_approval"] textarea') === null, posts: (window.__harnessRequests ?? []).filter(r => r.path.startsWith('/v2/promise')).length };
+})()"""
+ASK_ITEM = "reply_blocked-90b7e3c1a5d2f846"
+
+
+class TestDirectGatesComposer(unittest.TestCase):
+    def test_a_typed_reply_draft_survives_a_cancelled_promise_approval_and_only_that_scene_has_a_composer(self):
+        def run(mod: Any, page: Any, base: str) -> dict[str, Any]:
+            out = {}
+            for name, query in (("dashboard", f"&tab=work&item={ASK_ITEM}"), ("sidebar", "&pane=320")):
+                page.goto(f"{base}/__harness/{name}.html?scene=direct-gates{query}")
+                out[name] = page.evaluate(DRAFT_JS)
+                page.goto(f"{base}/__harness/{name}.html?scene=decision")
+                out[f"{name} other"] = page.evaluate(DRAFT_JS)
+            return out
+
+        got = _probe("real", run)
+        for name in ("dashboard", "sidebar"):
+            with self.subTest(page=name):
+                self.assertIsNone(got[f"{name} other"])
+                drafted = got[name].pop("drafted")
+                self.assertTrue(drafted.strip())
+                self.assertEqual(got[name], {"before": "", "asked": True, "kept": True, "closed": True, "posts": 0})
+
+
 if __name__ == "__main__":
     unittest.main()

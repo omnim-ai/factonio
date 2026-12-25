@@ -31,7 +31,7 @@ from ..trail import log_decision, read_workstream_rows
 from ..verification.decision_host import Caller, caller_verdict
 from ..verification.panel_parts.stamps import ARENA_TAG_RE, card_header_block
 from ..verification.plan_review import (
-    SYNTHESIS, OwnerChoice, Plan, PlanRefused, Producer, Target, request_due, revision_section,
+    SYNTHESIS, OwnerChoice, Plan, PlanRefused, PlanUnavailable, Producer, Target, request_due, revision_section,
     revision_stamp,
 )
 from .common import facade, phase_model_kwargs
@@ -76,16 +76,21 @@ def _arena_brief(plan: Plan, cards: Mapping[str, Mapping[str, Any]]) -> Optional
 
 def original_brief(plan: Plan) -> Brief:
     """What ``plan``'s Workstream was asked for: its newest Define start, else the Arena that produced the plan.
-    `PlanRefused` when neither can be read."""
+    `PlanRefused` when neither names it, `PlanUnavailable` when a store cannot be read."""
     try:
         repo_slug = str(facade().get_repo(plan.target.repository)["slug"])
         status, rows, _ = query_workstream_cards(Path(plan.target.board), workstream=plan.target.workstream)
-        cards = {str(row["id"]): row for row in rows} if status == "ok" else {}
+        if status != "ok":
+            raise sqlite3.OperationalError(f"kanban.db is {status}")
+        cards = {str(row["id"]): row for row in rows}
         starts = [row for row in read_workstream_rows(plan.target.workstream, ("start_workstream",))
                   if row["repo_slug"] == repo_slug]
         briefs = (_start_brief(row, cards) for row in reversed(starts))
         found = next((brief for brief in briefs if brief is not None), None) or _arena_brief(plan, cards)
-    except (StateUnknown, sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+    except (StateUnknown, sqlite3.Error, OSError, ValueError):
+        raise PlanUnavailable("The board, the Decision Trail or the Repository registry could not be read, so the "
+                              "Workstream's original request is unknown.") from None
+    except (KeyError, TypeError):
         found = None
     if found is None:
         raise PlanRefused("The Workstream's original request could not be read, so the plan cannot go back to Define. "
