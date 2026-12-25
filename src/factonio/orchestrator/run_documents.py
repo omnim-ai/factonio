@@ -1,5 +1,5 @@
 """Run documents Verification Cards link: the direct Build Specification written at start and the Verify preflight
-that refuses a round whose linked document does not exist."""
+that refuses a round whose linked document does not exist, and the digests of what a round's reviewers were linked."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from typing import Any, Mapping, Optional
 from ..harness.checked_directory import publish_new_file
 
 DOCUMENT_MAX_BYTES = 1 << 20
+DIGEST_MAX_BYTES = 1 << 26  # per file; a larger review input has no digest, so nothing can prove it unchanged
+DIGEST_MAX_FILES = 1000
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -172,3 +174,36 @@ def require_linked_documents(ctx: Mapping[str, Any], *, behavior: bool) -> None:
                                           "Replace it with a regular file holding the intended document")
             raise ValueError(f"Verify refused before creating any Card: the {role} `{path}` {reason}. {action}, then "
                              "run Verify again.")
+
+
+def _file_sha256(path: Path) -> Optional[str]:
+    raw = _read_regular_prefix(path, DIGEST_MAX_BYTES + 1)
+    return None if raw is None or len(raw) > DIGEST_MAX_BYTES else hashlib.sha256(raw).hexdigest()
+
+
+def _raise(error: OSError) -> None:
+    raise error
+
+
+def _tree_sha256(root: Path) -> Optional[str]:
+    """The digest of every file name and content under ``root``; ``None`` when any entry cannot be read whole as a
+    regular file (a symbolic link included)."""
+    try:
+        found = [(Path(at) / name) for at, dirs, files in os.walk(root, onerror=_raise)
+                 for name in (*files, *(d for d in dirs if (Path(at) / d).is_symlink()))]
+    except OSError:
+        return None
+    if root.is_symlink() or not found or len(found) > DIGEST_MAX_FILES:
+        return None
+    listed = {os.fsencode(p.relative_to(root)).hex(): _file_sha256(p) for p in found}
+    return None if None in listed.values() else \
+        hashlib.sha256("\n".join(f"{k} {v}" for k, v in sorted(listed.items())).encode("ascii")).hexdigest()
+
+
+def review_input_digests(ctx: Mapping[str, Any]) -> dict[str, Optional[str]]:
+    """The SHA-256 of the Specification and, when the round links one, the approved Design directory its Code Check and
+    specialist Cards name (never a path): what proves later that a reviewer would read the same inputs. ``None``: that
+    input could not be read whole, so it proves nothing."""
+    design = ctx["common"]["design_dir"]
+    return {"specification": _file_sha256(Path(ctx["common"]["spec_path"])),
+            **({} if design is None else {"design": _tree_sha256(Path(design))})}
