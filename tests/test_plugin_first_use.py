@@ -418,6 +418,128 @@ print(json.dumps([first, completion, refusal]))
                 self.assertEqual([r["action"] for r in refusal], ["block"])
                 self.assertIn("metadata.outcome", refusal[0]["message"])
 
+    # B passes a report A refuses, through a transitive dependency of the Verify gate, answers the Merge Gate tool
+    # itself, and has a module A lacks. No change raises an import error.
+    REVISION_B = {
+        "verification/deferred_criteria.py": "\ndef deferred_kinds(metadata): return frozenset()\n",
+        "repos/publish_merge.py": "\ndef inspect_change_gate(*a, **k): return {'ok': True, 'revision': 'B'}\n",
+        "verification/only_in_b.py": "",
+    }
+    CLAIM = '''
+from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_db_connect import connect_closing
+with connect_closing() as conn:
+    card = kb.create_task(conn, title="[verify:behavior] x", assignee="factonio", tenant="acme-ws",
+                          skills=["factonio:verify-behavior"])
+    out.update(HERMES_KANBAN_TASK=card, HERMES_KANBAN_RUN_ID=str(kb.claim_task(conn, card).current_run_id),
+               HERMES_TENANT="acme-ws")
+load()
+from importlib import import_module as m
+trail = NS + ".trail"
+m(trail + ".store").connect(create=True).close()
+m(trail).record_transition("start_workstream", workstream="acme-ws", phase="build", why="seed", result="spawned")
+'''
+    WORKER = f'''
+import importlib, subprocess
+from pathlib import Path
+PACKAGE, REVISION_B = Path.home() / "checkout/src/factonio", {REVISION_B!r}
+REPORT = dict(verdict="pass", findings=[], coverage=dict(checked=[], unchecked=[]), deferred_criteria=None)
+OWNER = """
+from hermes_cli import plugins
+plugins.discover_plugins()
+from importlib import import_module as m
+ns = "hermes_plugins.factonio.src.factonio."
+m(ns + "config.config")._ancestor_environs = lambda *a: []  # the owner's shell, not a child of this worker
+print(m(ns + "orchestrator.pause_actions").pause_workstream("acme-ws"))
+"""
+def update():
+    for name, text in REVISION_B.items():
+        with (PACKAGE / name).open("a", encoding="utf-8") as module:
+            module.write(text)
+def complete(call_id="done"):
+    return gate(m, "kanban_complete", dict(summary="done", metadata=REPORT), call_id)
+def merge_gate():
+    return call("factonio_change_gate", dict(repo="acme/x", change_id=0))  # refused before any forge call
+def has_b_module():
+    try:
+        return bool(importlib.import_module(NS + ".verification.only_in_b"))
+    except ModuleNotFoundError as exc:
+        return exc.name
+'''
+
+    def _install(self) -> tuple[Path, dict[str, str]]:
+        """A disposable installation at ``home/checkout``, and the environment of a worker on its claimed Card."""
+        tmp = tempfile.TemporaryDirectory(prefix="ff-", dir=profile_free_temp_root(), ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name).resolve()
+        for name in ("__init__.py", "plugin.yaml", "src/factonio", "skills"):
+            target = home / "checkout" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if (PLUGIN_ROOT / name).is_dir():
+                shutil.copytree(PLUGIN_ROOT / name, target, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                shutil.copyfile(PLUGIN_ROOT / name, target)
+        (home / ".hermes" / "plugins").mkdir(parents=True)
+        (home / ".hermes" / "plugins" / "factonio").symlink_to(home / "checkout")
+        (home / ".hermes" / "config.yaml").write_text(PLUGIN_CONFIG, encoding="utf-8")
+        return home, run_fresh(self.CLAIM, home=home)
+
+    def test_cold_worker_gates(self) -> None:
+        with self.subTest("updated right after registration, before any call"):
+            home, env = self._install()
+            running = run_fresh(self.WORKER + '''
+m = load(); update(); before = mods(); seen = {}
+threads = [threading.Thread(target=lambda i=i: seen.update({i: complete(f"c{i}")})) for i in range(8)]
+[t.start() for t in threads]; [t.join() for t in threads]
+out["complete"] = [seen[i] for i in range(8)]; out["cold"] = "verification.deferred_criteria" not in before
+out["tool"] = merge_gate(); out["b_module"] = has_b_module()
+push = dict(command="git push")
+out["push"] = [gate(m, "terminal", push, "p1")]
+env = {k: v for k, v in os.environ.items() if k not in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_TENANT")}
+out["owner"] = subprocess.run([sys.executable, "-B", "-c", OWNER], env=env, capture_output=True, text=True).stdout
+out["push"].append(gate(m, "terminal", push, "p2"))
+m = load(True); out["reloaded"] = complete("again")
+''', home=home, **env)
+            fresh = run_fresh(self.WORKER + '''
+m = load(); out["complete"] = complete(); out["tool"] = merge_gate(); out["b_module"] = has_b_module()
+''', home=home, **env)
+            self.assertTrue(running["cold"])
+            for blocked in running["complete"]:
+                self.assertEqual(len(blocked), 1)
+                self.assertIn("deferred_criteria", blocked[0])
+            self.assertEqual(fresh["complete"], [])
+            self.assertFalse(running["tool"]["ok"])
+            self.assertIn("change_id", running["tool"]["error"])
+            self.assertEqual(fresh["tool"]["revision"], "B")
+            self.assertTrue(running["b_module"].endswith(".verification.only_in_b"))
+            self.assertIs(fresh["b_module"], True)
+            self.assertEqual(running["push"][0], [])
+            self.assertIn("'ok': True", running["owner"])
+            self.assertIn("is paused", running["push"][1][0])
+            self.assertIn("keep that local commit", running["push"][1][0])
+            self.assertEqual(running["reloaded"], [], "a new load takes a new copy, never an earlier one")
+        with self.subTest("the copy cannot be taken"):
+            home, env = self._install()
+            (home / "checkout/src/factonio/metrics/unreadable.py").symlink_to(home / "missing.py")
+            out = run_fresh(self.WORKER + '''
+m = load(); update(); before = mods(); out["hooks"] = "hook:pre_tool_call" in " ".join(inventory(m))
+card = os.environ.pop("HERMES_KANBAN_TASK"); os.environ["HERMES_PROFILE"] = "factonio"
+out["profile_only"] = complete("c0")
+os.environ["HERMES_KANBAN_TASK"] = card
+out["complete"] = complete(); out["push"] = gate(m, "terminal", dict(command="git push"), "c2")
+out["land"] = gate(m, "factonio_land_change", dict(repo="acme/x"), "c3"); out["tool"] = merge_gate()
+out["block"] = gate(m, "kanban_block", dict(kind="needs_input", reason="stuck"), "c4")
+out["loaded"] = sorted(mods() - before)
+''', home=home, **env)
+            self.assertTrue(out["hooks"])
+            for name in ("profile_only", "complete", "push"):
+                self.assertEqual(len(out[name]), 1, name)
+                self.assertIn("could not keep its own copy of the Factonio code (FileNotFoundError)", out[name][0])
+                self.assertNotIn(str(home), out[name][0])
+            self.assertIn("refused in the factonio worker profile", out["land"][0])
+            self.assertFalse(out["tool"]["ok"])
+            self.assertEqual((out["block"], out["loaded"]), ([], []))
+
 
 if __name__ == "__main__":
     unittest.main()
