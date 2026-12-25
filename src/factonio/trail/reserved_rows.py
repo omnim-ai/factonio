@@ -15,11 +15,11 @@ from .audit import evidence_object
 from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry
 
 
-def retry_decided_id(conn: sqlite3.Connection, card_id: str) -> Optional[str]:
-    """The id of the ``retry_limit_decision`` row on assessment Card ``card_id`` (its once-only key) read on
-    ``conn``, else ``None``."""
-    row = conn.execute("SELECT id FROM decisions WHERE decision = 'retry_limit_decision' AND card_id = ? LIMIT 1",
-                       (card_id,)).fetchone()
+def retry_decided_id(conn: sqlite3.Connection, card_id: str, decision: str = "retry_limit_decision") -> Optional[str]:
+    """The id of the ``decision`` row on Card ``card_id`` (by default the Retry-limit decision on that assessment Card),
+    its once-only key, read on ``conn``, else ``None``."""
+    row = conn.execute("SELECT id FROM decisions WHERE decision = ? AND card_id = ? LIMIT 1",
+                       (decision, card_id)).fetchone()
     return None if row is None else str(row[0])
 
 
