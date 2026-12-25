@@ -1,13 +1,20 @@
 // The generic `ActionV2` executor: every server-served action posts `{...pins, ...inputs, confirmed: true}`
 // (plus `idempotency_key` only where the descriptor accepts one) to its own endpoint. Single-flight per
-// action; the idempotency key is reused while a retried body is unchanged and rotated on any edit.
+// decision, across every surface and remount, until reads started after the write settle it (`settlement.ts`); the
+// idempotency key is reused while a retried body is unchanged and rotated on any edit.
 import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
 import type { ActionV2 } from '../types/api.generated'
+import { INCOMPLETE_COUNTERSIGN, REPEATABLE_ACTIONS, actionId, decisionId, offered } from './actionOffer'
 import { DESIGN_DECISION_ACTIONS, keepDesignOutcome } from './designOutcome'
-import { PendingLocks, refusalsFor, useRefusals } from './locks'
-import { host, useEffect, useState } from './runtime'
-import { V2_KEY, parseV2Error } from './v2'
+import { PendingLocks, refusalsFor, useRefusals, useSubscribed } from './locks'
+import { host } from './runtime'
+import { readLogFor } from './reads'
+import { Settlements } from './settlement'
+import type { Settled } from './settlement'
+import { STATUS_KEY, V2_KEY, parseV2Error } from './v2'
 import type { V2ClientError } from './v2'
+
+export { actionId } from './actionOffer'
 
 export type InputValues = Readonly<Record<string, string>>
 
@@ -25,7 +32,7 @@ export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.
 export type ActionOutcome =
   | { readonly ok: true; readonly result: unknown }
   | { readonly ok: false; readonly error: V2ClientError; readonly fields?: Readonly<Record<string, string>> }
-  /** Refused at once: the same action already has a request in flight. */
+  /** Refused at once: its decision already has a request in flight, or is recorded and not offered anew. */
   | { readonly ok: false; readonly skipped: true }
 
 const valueOf = (values: InputValues, name: string): string => {
@@ -61,10 +68,6 @@ export function isSafeEndpoint(endpoint: unknown): endpoint is string {
   return typeof endpoint === 'string' && /^\/[^/\\\s]/.test(endpoint) && !/[\s\\]|:\/\/|(^|\/)\.\.(\/|$)/.test(endpoint)
 }
 
-/** One action's identity: the same served descriptor from two surfaces is one in-flight action. */
-export const actionId = (action: Pick<ActionV2, 'kind' | 'method' | 'endpoint' | 'pins'>): string =>
-  `${action.method} ${action.endpoint} ${action.kind} ${JSON.stringify(action.pins)}`
-
 /** A fresh per-attempt key (ASCII, no whitespace, <= 128 chars). */
 export function newIdempotencyKey(): string {
   const uuid = globalThis.crypto?.randomUUID?.()
@@ -76,18 +79,31 @@ const UNAVAILABLE = 'This action is not available right now.'
 /** A 404 or 409: the served action no longer matches the store. */
 export const isStaleState = (error: Pick<V2ClientError, 'status'>): boolean => error.status === 404 || error.status === 409
 
+/** Refetch every `/v2` query; resolves when the host says so, never rejects. */
+const refreshAll = (client: Pick<QueryClient, 'invalidateQueries'> | null): Promise<unknown> =>
+  client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined) ?? Promise.resolve()
+
 /** Refetch every `/v2` query after a stale-state refusal; the message also goes to a notice, so it stays
  *  visible when the refetch removes the row that showed it inline. */
 export function refreshStale(client: Pick<QueryClient, 'invalidateQueries'> | null, message: string): void {
   host.notify({ kind: 'error', message })
-  client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
+  void refreshAll(client)
 }
 
-/** A success's notice: a Design decision keeps and announces its served outcome (`keepDesignOutcome`), any other
- * action a generic one. */
-function announce(ctx: object, action: ActionV2, result: unknown): void {
+/** What a 2xx says happened, never more than the server served: a queued landing is not a landing. */
+export function receiptOf(kind: string, result: unknown): string {
+  const r = (typeof result === 'object' && result !== null ? result : {}) as { queued?: unknown; merged?: unknown; message?: unknown }
+  if (r.queued === true) return 'Queued, not landed yet'
+  if (kind === 'land_change' && r.merged === true) return 'Landed'
+  const said = !DESIGN_DECISION_ACTIONS.has(kind) && typeof r.message === 'string' ? r.message.trim().replace(/\.$/, '') : ''
+  return said === '' ? 'Recorded' : said
+}
+
+/** A success's notice: a Design decision keeps and announces its served outcome (`keepDesignOutcome`), a queued landing
+ * says it is queued, any other action that it is done. */
+function announce(ctx: object, action: ActionV2, result: unknown, receipt: string): void {
   if (DESIGN_DECISION_ACTIONS.has(action.kind)) keepDesignOutcome(ctx, action, result)
-  else host.notify({ kind: 'success', message: `${action.label} · done` })
+  else host.notify({ kind: receipt.startsWith('Queued') ? 'info' : 'success', message: `${action.label} · ${receipt.startsWith('Queued') ? receipt : 'done'}` })
 }
 
 /** The store kind of each action's last failed post, by `actionId` (its pins included). It outlives the control that
@@ -95,15 +111,52 @@ function announce(ctx: object, action: ActionV2, result: unknown): void {
 const FAILED_POST = 'action'
 
 export class ActionExecutor {
+  /** One lock per decision: its other choices wait too. */
   private readonly inflight = new PendingLocks()
   /** The in-flight actions by `actionId`, for surfaces that show what is outstanding beside the control. */
   private readonly running = new Map<string, ActionV2>()
   private readonly attempts = new Map<string, { sig: string; key: string }>()
+  private readonly log: ReturnType<typeof readLogFor>
+  private readonly settlements: Settlements
 
-  constructor(private readonly ctx: Pick<PluginContext, 'rest'>, private readonly makeKey: () => string = newIdempotencyKey) {}
+  constructor(private readonly ctx: Pick<PluginContext, 'rest'>, private readonly makeKey: () => string = newIdempotencyKey) {
+    this.log = readLogFor(ctx)
+    this.settlements = new Settlements(this.log, () => this.inflight.changed())
+  }
 
+  /** Whether this very action is being sent, or (a repeatable one) refreshed. */
   busy(action: ActionV2): boolean {
-    return this.inflight.has(actionId(action))
+    return this.running.has(actionId(action)) || (REPEATABLE_ACTIONS.has(action.kind) && this.settlements.of(action) !== null)
+  }
+
+  /** Whether `action` was sent and its reads are still refreshing (a repeatable one; any other shows its receipt). */
+  refreshing(action: ActionV2): boolean {
+    return this.busy(action) && !this.running.has(actionId(action))
+  }
+
+  /** Whether another choice of the same decision is being sent. */
+  waits(action: ActionV2): boolean {
+    return this.inflight.has(decisionId(action)) && !this.running.has(actionId(action))
+  }
+
+  /** What became of the recorded decision `action` belongs to; null while it may be sent. */
+  settled(action: ActionV2): Settled | null {
+    return REPEATABLE_ACTIONS.has(action.kind) ? null : this.settlements.of(action)
+  }
+
+  /** Whether an inbox item's ask is recorded here and no fresh read offers it still. */
+  handled(item: Parameters<Settlements['handled']>[0]): boolean {
+    return this.settlements.handled(item)
+  }
+
+  /** How many recorded asks the served `GET /status` count still includes. */
+  countedInStatus(): number {
+    return this.settlements.countedSince(this.log.startedAt(STATUS_KEY))
+  }
+
+  /** Read an unconfirmed decision again; it is never sent again. */
+  async recheck(action: ActionV2, client: Pick<QueryClient, 'invalidateQueries'> | null): Promise<void> {
+    if (this.settlements.reopen(action)) await this.settlements.follow(action, refreshAll(client))
   }
 
   /** The actions now in flight (whichever surface started them). */
@@ -111,7 +164,10 @@ export class ActionExecutor {
     return [...this.running.values()]
   }
 
-  /** Called whenever any action of this executor starts or settles, so a remounted control re-renders. */
+  /** Counts every change, so a consumer that subscribes after rendering detects one it missed. */
+  get version(): number { return this.inflight.version }
+
+  /** Called whenever any action of this executor starts, settles or is reconciled, so a remounted control re-renders. */
   subscribe(listener: () => void): () => void {
     return this.inflight.subscribe(listener)
   }
@@ -124,35 +180,53 @@ export class ActionExecutor {
     return key
   }
 
-  /** Validate, then post once; success notifies and invalidates every `/v2` query. Never throws. */
-  async run(action: ActionV2, values: InputValues, client: Pick<QueryClient, 'invalidateQueries'> | null): Promise<ActionOutcome> {
-    if (!action.enabled) return { ok: false, error: { status: null, code: 'disabled', message: action.disabled_reason ?? UNAVAILABLE } }
-    if (!isSafeEndpoint(action.endpoint)) return { ok: false, error: { status: null, code: 'invalid_action', message: UNAVAILABLE } }
-    const id = actionId(action)
-    const failures = refusalsFor(this.ctx, FAILED_POST)
-    failures.set(id, null)
+  /** Why `action` cannot be sent with `values` at all; null when it can. */
+  private refusal(action: ActionV2, values: InputValues): ActionOutcome | null {
+    const refuse = (code: string, message: string) => ({ ok: false, error: { status: null, code, message } }) as const
+    if (!action.enabled) return refuse('disabled', action.disabled_reason ?? UNAVAILABLE)
+    if (!offered(action).enabled) return refuse('disabled', INCOMPLETE_COUNTERSIGN)
+    if (!isSafeEndpoint(action.endpoint)) return refuse('invalid_action', UNAVAILABLE)
+    refusalsFor(this.ctx, FAILED_POST).set(actionId(action), null)
     const fields = inputErrors(action, values)
     const first = Object.values(fields)[0]
-    if (first !== undefined) return { ok: false, error: { status: null, code: 'invalid_request', message: first }, fields }
-    if (this.inflight.has(id)) return { ok: false, skipped: true }
+    if (first !== undefined) return { ...refuse('invalid_request', first), fields }
+    return this.inflight.has(decisionId(action)) || this.busy(action) || this.settled(action) !== null ? { ok: false, skipped: true } : null
+  }
+
+  /** Keep a 2xx: its receipt, its notice and the refresh that settles it. */
+  private recorded(action: ActionV2, result: unknown, client: Pick<QueryClient, 'invalidateQueries'> | null): void {
+    const receipt = receiptOf(action.kind, result)
+    this.attempts.delete(actionId(action))
+    const settles = !SELF_SETTLED_ACTIONS.has(action.kind)
+    if (settles) this.settlements.record(action, receipt)
+    announce(this.ctx, action, result, receipt)
+    const refresh = refreshAll(client)
+    if (settles) void this.settlements.follow(action, refresh)
+  }
+
+  /** Validate, then post once; success notifies and invalidates every `/v2` query. `settling` runs once it was
+   * recorded, before any surface hears so. Never throws. */
+  async run(action: ActionV2, values: InputValues, client: Pick<QueryClient, 'invalidateQueries'> | null, settling?: () => void): Promise<ActionOutcome> {
+    const refused = this.refusal(action, values)
+    if (refused !== null) return refused
+    const id = actionId(action)
+    const decision = decisionId(action)
     this.running.set(id, action)
-    this.inflight.claim(id)
-    const base = actionBody(action, values, null)
-    const key = action.accepts_idempotency_key === true ? this.keyFor(id, JSON.stringify(base)) : null
+    this.inflight.claim(decision)
+    const key = action.accepts_idempotency_key === true ? this.keyFor(id, JSON.stringify(actionBody(action, values, null))) : null
     try {
       const result = await this.ctx.rest<unknown>(action.endpoint, { method: action.method, body: actionBody(action, values, key) })
-      this.attempts.delete(id)
-      announce(this.ctx, action, result)
-      client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
+      settling?.()
+      this.recorded(action, result, client)
       return { ok: true, result }
     } catch (err) {
       const error = parseV2Error(err)
-      failures.set(id, error.message)
+      refusalsFor(this.ctx, FAILED_POST).set(id, error.message)
       if (refreshesOnStale(action, error)) refreshStale(client, error.message)
       return { ok: false, error }
     } finally {
       this.running.delete(id)
-      this.inflight.release(id)
+      this.inflight.release(decision)
     }
   }
 }
@@ -172,10 +246,5 @@ export function actionExecutorFor(ctx: Pick<PluginContext, 'rest'>): ActionExecu
 /** Why each action's last post failed (by `actionId`), whichever surface sent it, until it is tried again. */
 export const useFailedPosts = (ctx: object) => useRefusals(ctx, FAILED_POST)
 
-/** This context's executor; the caller re-renders whenever any of its actions starts or settles. */
-export function useActionExecutor(ctx: Pick<PluginContext, 'rest'>): ActionExecutor {
-  const executor = actionExecutorFor(ctx)
-  const [, setVersion] = useState(0)
-  useEffect(() => executor.subscribe(() => setVersion(v => v + 1)), [executor])
-  return executor
-}
+/** This context's executor; the caller re-renders whenever any of its actions starts, settles or is reconciled. */
+export const useActionExecutor = (ctx: Pick<PluginContext, 'rest'>): ActionExecutor => useSubscribed(actionExecutorFor(ctx))

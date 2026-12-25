@@ -29,6 +29,8 @@ export class PendingLocks extends Emitter {
     this.emit()
     return true
   }
+  /** Tell every listener that what the locks guard changed. */
+  changed(): void { this.emit() }
   release(key: string): void {
     this.pending.delete(key)
     this.emit()
@@ -62,7 +64,7 @@ const registry = new WeakMap<object, Map<string, PendingLocks>>()
 export const pendingLocksFor = (ctx: object, kind: string): PendingLocks => storeFor(registry, ctx, kind, () => new PendingLocks())
 
 /** Re-render the caller on every change of `store`, including one made between its render and its subscription. */
-export function useSubscribed<T extends Emitter>(store: T): T {
+export function useSubscribed<T extends Pick<Emitter, 'version' | 'subscribe'>>(store: T): T {
   const [, setVersion] = useState(0)
   const rendered = store.version
   useEffect(() => {

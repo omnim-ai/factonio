@@ -1,0 +1,219 @@
+// The reasoned countersign (components/ReasonedHold.tsx) and the receipt that replaces a recorded offer.
+// No JSX: this module loads before the harness mocks the jsx-runtime.
+import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { PluginContext, PluginRestOptions } from '@hermes/plugin-sdk'
+import type { HostNode } from './harness'
+import { Hooks, byAttr, deferred, env, expand, find, get, makeClient, makeEvent, normText, tick } from './harness'
+import type { ActionV2 } from '../types/api.generated'
+
+const { ActionControl, HOLD_MS } = await import('../components/ActionControl')
+const { readLogFor } = await import('../api/reads')
+const { v2Key } = await import('../api/v2')
+
+type Rec = Record<string, unknown>
+const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+const WHY: ActionV2['inputs'] = [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 20 }]
+const COVERS = 'Accepts it. Covers 1 failure of Code Check: (1) Code Check \u00b7 Rejected: \u201cLinks expire early.\u201d'
+const SCOPES: Readonly<Record<string, ActionV2['pins']>> = {
+  countersign: { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD, verify_card_ids: ['t_1'], workstream: 'w' },
+  countersign_specialists: { repo: 'acme/api', change_id: 'feat/x', expected_head_sha: HEAD, specialist_reviewer_ids: ['sec'], policy_revision: 'rev', base_branch: 'main' },
+}
+const sign = (kind = 'countersign', over: Partial<ActionV2> = {}): ActionV2 => ({
+  kind, label: 'Countersign', consequence_label: COVERS, enabled: true, disabled_reason: null, endpoint: '/countersign', method: 'POST',
+  pins: SCOPES[kind] ?? {}, inputs: WHY, confirmation: 'hold_or_sha', accepts_idempotency_key: true, ...over,
+})
+
+let held = new Map<number, () => void>()
+const real = { set: globalThis.setTimeout, clear: globalThis.clearTimeout }
+beforeEach(() => {
+  held = new Map()
+  let next = 1
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+    if (ms !== HOLD_MS) return real.set(fn, ms)
+    held.set(next, fn)
+    return next++
+  }) as typeof setTimeout
+  globalThis.clearTimeout = ((id: number) => { if (!held.delete(id)) real.clear(id) }) as typeof clearTimeout
+})
+afterEach(() => { globalThis.setTimeout = real.set; globalThis.clearTimeout = real.clear })
+
+const h = (type: unknown, props: Rec): unknown => ({ type, props, key: null })
+const settle = async () => { for (let i = 0; i < 5; i++) await tick() }
+
+function context(post: () => unknown = () => ({ ok: true })) {
+  const bodies: Rec[] = []
+  const ctx = { rest: async (_: string, opts?: PluginRestOptions) => { bodies.push(opts?.body as Rec); return post() } } as unknown as PluginContext
+  return { ctx, bodies }
+}
+
+/** One control of `served()` over `ctx`; several may share it. */
+function mount(ctx: PluginContext, served: () => ActionV2) {
+  const hooks = new Hooks()
+  afterAll(() => { hooks.unmount() })
+  const render = () => {
+    env.hooks = hooks
+    env.client = makeClient()
+    const tree = expand(h(ActionControl, { ctx, action: served() }))
+    hooks.gc()
+    hooks.flush()
+    return tree
+  }
+  const part = (act: string): HostNode => get(render(), byAttr('data-action', act), act)
+  const on = (act: string, handler: string, ev: unknown = makeEvent()) => (part(act).props[handler] as (e: unknown) => void)(ev)
+  const has = (act: string) => find(render(), byAttr('data-action', act)) !== null
+  const why = (value: string) => (get(render(), byAttr('name', 'why')).props['onChange'] as (e: unknown) => void)({ target: { value } })
+  const sha = (value: string) => on('sha', 'onChange', { target: { value } })
+  const alert = () => { const a = find(render(), byAttr('role', 'alert')); return a === null ? null : normText(a.node) }
+  return { render, part, on, has, why, sha, alert, open: () => on('open-confirm', 'onClick'), text: () => normText(render()), unmount: () => hooks.unmount() }
+}
+const fireHold = () => { for (const [id, fn] of [...held]) { held.delete(id); fn() } }
+const key = (k: string, repeat = false) => Object.assign(makeEvent(k), { repeat })
+
+describe('a reasoned countersign', () => {
+  for (const kind of Object.keys(SCOPES)) {
+    test(`${kind}: shows its full target and what failed, then a hold sends exactly the pins, the trimmed reason and a key`, async () => {
+      const { ctx, bodies } = context()
+      const m = mount(ctx, () => sign(kind))
+      m.open()
+      const text = m.text()
+      for (const said of ['acme/api', kind === 'countersign' ? '#42' : 'feat/x', HEAD, COVERS, 'Hold 1s \u00b7 Countersign']) expect(text).toContain(said)
+      expect(m.part('hold').props['onClick']).toBeUndefined()
+      m.why('  Accepted. ')
+      m.on('hold', 'onPointerDown')
+      expect([held.size, m.part('hold').props['data-holding'], bodies.length]).toEqual([1, 'true', 0])
+      m.render()
+      fireHold()
+      await settle()
+      expect(bodies).toEqual([{ ...SCOPES[kind], why: 'Accepted.', confirmed: true, idempotency_key: expect.stringMatching(/^ak_/) }])
+      expect([m.has('hold'), m.has('open-confirm'), m.text()]).toEqual([false, false, 'Recorded; refreshing\u2026'])
+    })
+  }
+
+  test('a blank or too long reason arms nothing and says why, by hold and by SHA', async () => {
+    const { ctx, bodies } = context()
+    const m = mount(ctx, () => sign())
+    m.open()
+    m.why('   ')
+    m.on('hold', 'onKeyDown', key(' '))
+    expect([held.size, m.alert()]).toEqual([0, 'Why is required.'])
+    m.why('x'.repeat(21))
+    m.on('type-sha', 'onClick')
+    m.sha(HEAD)
+    m.on('confirm-sha', 'onClick')
+    await settle()
+    expect([m.alert(), bodies.length, m.part('sha').props['value']]).toEqual(['Why must be at most 20 characters.', 0, HEAD])
+  })
+
+  test('every way to let go cancels the hold and keeps the reason', () => {
+    const { ctx, bodies } = context()
+    const m = mount(ctx, () => sign())
+    m.open()
+    m.why('Fine.')
+    const outside = { clientX: 50, clientY: 5, currentTarget: { getBoundingClientRect: () => ({ left: 0, right: 10, top: 0, bottom: 10 }) } }
+    const lets: [string, () => void][] = [
+      ...['onPointerUp', 'onPointerLeave', 'onPointerCancel', 'onLostPointerCapture', 'onBlur'].map((on): [string, () => void] => [on, () => m.on('hold', on)]),
+      ['key up', () => m.on('hold', 'onKeyUp', key(' '))], ['Escape', () => m.on('hold', 'onKeyDown', key('Escape'))],
+      ['a captured pointer outside', () => m.on('hold', 'onPointerMove', outside)], ['window blur', () => { globalThis.dispatchEvent(new Event('blur')) }], ['an edit', () => m.why('Fine.')],
+    ]
+    for (const [name, letGo] of lets) {
+      m.on('hold', 'onPointerDown')
+      m.render()
+      expect([name, held.size]).toEqual([name, 1])
+      letGo()
+      expect([name, held.size, get(m.render(), byAttr('name', 'why')).props['value'], normText(get(m.render(), byAttr('data-part', 'hold-hint')))]).toEqual([name, 0, 'Fine.', 'Canceled. Nothing was sent.'])
+    }
+    for (const ev of [{ ...makeEvent(), button: 2 }, { ...makeEvent(), isPrimary: false }]) m.on('hold', 'onPointerDown', ev)
+    m.on('hold', 'onKeyDown', key('Enter', true))
+    expect([held.size, bodies.length]).toEqual([0, 0])
+    m.on('hold', 'onPointerDown')
+    m.render()
+    m.unmount()
+    expect(held.size).toBe(0)
+  })
+
+  test('a typed SHA never sends by itself: only its Confirm does, for the prefix or the full SHA in any case', async () => {
+    for (const [typed, ok] of [['a1b2c3d', true], [` ${HEAD.toUpperCase()} `, true], ['a1b2c3', false], ['a1b2c3e', false], [HEAD.slice(0, 12), false], [`${HEAD}0`, false], ['', false]] as const) {
+      const { ctx, bodies } = context()
+      const m = mount(ctx, () => sign())
+      m.open()
+      m.why('Fine.')
+      m.on('type-sha', 'onClick')
+      m.sha(typed)
+      await settle()
+      expect([typed, bodies.length]).toEqual([typed, 0])
+      m.on('confirm-sha', 'onClick')
+      await settle()
+      expect([typed, bodies.length, m.alert()]).toEqual([typed, ok ? 1 : 0, ok ? null : 'That is not this head. Type a1b2c3d or the full SHA shown above.'])
+    }
+  })
+
+  test('a refused write keeps the reason, asks for the SHA again, and retries with the same key until edited', async () => {
+    const { ctx, bodies } = context(() => Promise.reject({ status: 422, body: { detail: 'Refused.' } }))
+    const m = mount(ctx, () => sign())
+    m.open()
+    m.on('type-sha', 'onClick')
+    const send = async (why: string) => {
+      m.why(why)
+      m.sha('a1b2c3d')
+      m.on('confirm-sha', 'onClick')
+      await settle()
+    }
+    await send('One.')
+    expect([m.alert(), get(m.render(), byAttr('name', 'why')).props['value'], m.part('sha').props['value']]).toEqual(['Refused.', 'One.', ''])
+    await send('One.')
+    await send('Two.')
+    const keys = bodies.map(b => b['idempotency_key'])
+    expect([keys[0] === keys[1], keys[1] === keys[2]]).toEqual([true, false])
+  })
+
+  test('new terms disarm the hold and clear the draft', () => {
+    for (const next of [{ consequence_label: 'Another round.' }, { pins: { ...SCOPES['countersign'], verify_card_ids: ['t_2'] } }]) {
+      const { ctx } = context()
+      let served = sign()
+      const m = mount(ctx, () => served)
+      m.open()
+      m.why('Fine.')
+      m.on('hold', 'onPointerDown')
+      m.render()
+      served = sign('countersign', next)
+      expect([m.has('open-confirm'), held.size]).toEqual([true, 0])
+      m.open()
+      expect(get(m.render(), byAttr('name', 'why')).props['value']).toBe('')
+    }
+  })
+
+  test('an older server\u2019s countersign is unavailable, never a plain confirmation', () => {
+    const m = mount(context().ctx, () => sign('countersign', { confirmation: 'confirm' }))
+    expect([m.has('open-confirm'), m.has('run')]).toEqual([false, false])
+    expect(m.text()).toContain('Countersign unavailable')
+  })
+})
+
+describe('every copy of an action', () => {
+  test('shows its progress and receipt, a closed form too, and an unconfirmed one offers only a refresh', async () => {
+    const gate = deferred<unknown>()
+    const { ctx, bodies } = context(() => gate.promise)
+    const [a, b] = [mount(ctx, () => sign()), mount(ctx, () => sign())]
+    const log = readLogFor(ctx)
+    const read = (data: unknown) => log.track(v2Key('inbox', 'global'), () => data)
+    await read({ items: [{ id: 'i', actions: [sign()] }] })
+    a.open()
+    a.why('Fine.')
+    a.on('hold', 'onPointerDown')
+    a.render()
+    fireHold()
+    await settle()
+    for (const m of [a, b]) expect(normText(get(m.render(), byAttr('data-part', 'progress')))).toBe('Sending\u2026')
+    b.on('open-confirm', 'onClick')
+    expect(b.has('hold')).toBe(false)
+    gate.resolve({ ok: true })
+    await settle()
+    expect([a.text(), b.text()]).toEqual(['Recorded; refreshing\u2026', 'Recorded; refreshing\u2026'])
+    await read({ items: [{ id: 'i', actions: [sign()] }] })
+    expect(b.text()).toBe('Recorded, but Factonio still offers this decision. It was not sent again. Refresh')
+    b.on('recheck-recorded', 'onClick')
+    expect(a.text()).toBe('Recorded; refreshing\u2026')
+    await read({ items: [] })
+    expect([a.text(), bodies.length]).toEqual(['Recorded.', 1])
+  })
+})

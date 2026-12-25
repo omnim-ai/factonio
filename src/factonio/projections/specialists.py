@@ -35,6 +35,7 @@ from ..repos.roster_index import RosterIndex, repo_spellings
 from ..repos.specialist_gate import review_applies, roster_index, specialist_reviews
 from ..verification.rounds import MAX_RERUN_WHY_CHARS
 from . import actions
+from .covered_failures import SPECIALIST_REVIEW, review_line, reviewer_failures, reviewer_rows, summary
 from .memo import MAX_ENTRIES, remember_bounded
 from .served import served_reason, served_text
 from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
@@ -153,7 +154,7 @@ def _round(round_: Optional[Mapping[str, Any]], roots: Sequence[str]) -> Optiona
             **{k: served_text(round_.get(k), 200, roots) for k in _ROUND_TEXT}}
 
 
-def review_actions(review: Mapping[str, Any], request: Mapping[str, Any], *, slug: Optional[str],
+def review_actions(review: Mapping[str, Any], request: Mapping[str, Any], *, slug: Optional[str], roots: Sequence[str] = (),
                    retry_reason: Optional[str] = None) -> list[dict[str, Any]]:
     """``countersign_specialists`` of a review the server judged countersignable (every required reviewer completed,
     at least one ``reject`` / ``inconclusive``), pinned to its exact failing set, required revision, live head and
@@ -168,10 +169,12 @@ def review_actions(review: Mapping[str, Any], request: Mapping[str, Any], *, slu
     if review["state"] != "blocked" or not review.get("countersignable") or not failing \
             or not isinstance(review.get("policy_revision"), str):
         return []
+    review_name = review_line(SPECIALIST_REVIEW, (review.get("round") or {}).get("index"))
     return [actions.countersign_specialists_action(
         repo=slug, change_id=cid, expected_head_sha=head, specialist_reviewer_ids=failing,
         policy_revision=review["policy_revision"], base_branch=request.get("target_base"),
         specialist_generation=review.get("generation"),
+        covers=summary(review_name, reviewer_failures(reviewer_rows(review, failing), roots)),
         disabled_reason=retry_reason)]
 
 
@@ -199,7 +202,7 @@ def review_view(decided: Optional[Mapping[str, Any]], *, slug: Optional[str], ro
             "reviewers": [_reviewer(r, roots) for r in review.get("reviewers") or ()],
             "history": [{**(_round(h, roots) or {}), "reviewers": [_reviewer(r, roots) for r in h.get("reviewers") or ()]}
                         for h in review.get("history") or ()],
-            "actions": [] if read_only else review_actions(review, decided, slug=slug, retry_reason=retry_reason)}
+            "actions": [] if read_only else review_actions(review, decided, slug=slug, roots=roots, retry_reason=retry_reason)}
 
 
 def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retirements = NO_RETIREMENTS

@@ -1001,6 +1001,30 @@ describe('Work tab: a rejected round the owner does not accept', () => {
     expect([handoff(g), normText(get(g, hasCls('fc2-rej-status'))), m.posts()]).toEqual([null, 'Cancelled. No decision made.', []])
   })
 
+  test('while its Countersign is sent and once it was recorded the choice waits, its open handoff closed', async () => {
+    const pins = { repo: 'acme-api', change_id: 42, expected_head_sha: 'a1b2c3d4e5'.repeat(4), verify_card_ids: ['t_code'] }
+    const sign = { ...SIGN, confirmation: 'hold_or_sha', accepts_idempotency_key: true, pins, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }
+    v2Env(ok(inboxOf([{ ...OPEN, actions: [sign] }])), { caps: REJECT_CAPS })
+    let answer: (v: unknown) => void = () => undefined
+    const m = mountArea('page', { rest: () => new Promise(r => { answer = r }) })
+    const act = (name: string) => find(show(m), byAttr('data-action', name))
+    const edit = (pred: (n: HostNode) => boolean, value: string) => (get(show(m), pred).props['onChange'] as (e: unknown) => void)({ target: { value } })
+    const state = () => { const g = show(m); return [must(trigger(g)).node.props['aria-disabled'], handoff(g), normText(get(g, hasCls('fc2-rej-status')))] }
+    fire(act('review-rejection'))
+    expect(handoff(show(m))).not.toBeNull()
+    fire(act('open-confirm'))
+    edit(byAttr('name', 'why'), 'Fine.')
+    fire(act('type-sha'))
+    edit(byAttr('data-action', 'sha'), 'a1b2c3d')
+    fire(act('confirm-sha'))
+    await tick()
+    expect([state(), m.posts().length]).toEqual([['true', null, 'Countersign is being sent for this round.'], 1])
+    fire(act('review-rejection'))
+    answer({ ok: true })
+    await tick()
+    expect(state()).toEqual(['true', null, 'Countersign was recorded for this round.'])
+  })
+
   test('a changed round closes the open handoff, so stale terms are never on show', () => {
     v2Env(ok(inboxOf([OPEN])), { caps: REJECT_CAPS })
     const m = mountArea('page')
