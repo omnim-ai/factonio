@@ -39,7 +39,7 @@ Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](
 3. **Build, parallel (`factonio:build`)** runs each Unit as a `[build]` Card in its own Worktree. It reads `spec.md` and approved `design/`, never `holdout/`, and opens a Change (PR or MR).
 4. **Verify, isolated (`factonio:verify-code` + `factonio:verify-behavior`)** has two stages.
    - **Mechanical Verification (zero-LLM)** runs the [Harness](https://factonio.omnim.ai/docs/reference/glossary/#term-harness) (Doctor, required hooks, read-only probes, Gate Loosening checks) and **Formal Check** on the exact `head_sha` in a throwaway worktree, never the prose Holdouts.
-   - `gate_verify_on_ci` sets a CI pre-gate: `auto` waits for green CI only before `rigor: high` Verification Panels (multi-vendor Code Checks plus one Behavior Check), `always` before every AI check, `never` never. The **Merge Gate** still enforces CI.
+   - `gate_verify_on_ci` sets a CI pre-gate: `auto` waits for green CI only before `rigor: high` Verification Panels (multi-vendor Code Checks plus one Behavior Check), `always` before every AI check, `never` never. Local checks run while required CI is pending, and a local failure is reported at once. Only failed CI skips them. The **Merge Gate** still enforces CI.
    - Its `head_sha`-pinned `mechanical_verify` receipt goes to the Decision Trail (the decision log). A failed or pending one spawns no AI check.
    - A passing receipt earns the fast path: Behavior Check is skipped only when zero Holdouts exist.
    - **AI Verification** runs two isolated checks in parallel that skip what Mechanical Verification proved.
