@@ -11,6 +11,7 @@ import type { Disclosure, Go, RailFocus } from '../../api/host'
 import { getOrCreate } from '../../api/registry'
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { scopeOf } from '../../api/scope'
+import { ANSWER_END } from '../../api/workerAnswer'
 import { isDone } from '../../components/DoneSection'
 import { nextAsk, placeAsks, slot } from '../../pure/cards'
 import type { Place } from '../../pure/cards'
@@ -75,22 +76,38 @@ function useConsumeReveal(at: number | null, found: boolean, absent: number | nu
   return { row, head }
 }
 
-/** What tells one control of a row from its others, whichever element shows it. */
-const nameOf = (el: Element): string => JSON.stringify([el.tagName, el.id, ...['data-action', 'name', 'aria-label', 'href'].map(a => el.getAttribute(a))])
+const readAll = (el: Element | null, names: readonly string[]) => names.map(a => el?.getAttribute(a) ?? null)
 
-/** Focus the control of `row`, one of the plugin's own elements, that `was` was, with its selection. False when the row has none. */
-function refocusAs(row: Element | null | undefined, was: HTMLElement): boolean {
-  const now = ([...row?.getElementsByTagName(was.tagName) ?? []] as HTMLElement[]).find(el => nameOf(el) === nameOf(was))
+/** What tells one control of a row from its others, whichever element shows it: its own names and those of the action or
+ * option it belongs to (every open form has a `Confirm`). */
+const nameOf = (el: Element): string => JSON.stringify([el.tagName, el.id, ...readAll(el, ['data-action', 'data-part', 'name', 'aria-label', 'aria-controls', 'href']),
+  ...readAll(el.closest('.fc2-act, [data-option]'), ['data-kind', 'data-option', 'aria-label'])])
+
+/** The one control of `row` named as `was`; null when none or several are, so a sibling is never taken for it. */
+function sameIn(row: Element | null | undefined, was: Element): HTMLElement | null {
+  const name = nameOf(was)
+  const same = [...row?.getElementsByTagName(was.tagName) ?? []].filter(el => nameOf(el) === name)
+  return same.length === 1 ? same[0] as HTMLElement : null
+}
+
+/** Focus the control of `row`, one of the plugin's own elements, that `was` was in the row `from`, with its selection.
+ * False when that is not certain or it cannot take the focus. */
+function refocusAs(row: Element | null | undefined, from: Element, was: HTMLElement): boolean {
+  const now = sameIn(from, was) === was ? sameIn(row, was) : null
   now?.focus({ preventScroll: true })
   if (now instanceof HTMLTextAreaElement || now instanceof HTMLInputElement) {
     const { selectionStart, selectionEnd, selectionDirection } = was as HTMLTextAreaElement
     now.setSelectionRange(selectionStart, selectionEnd, selectionDirection)
   }
-  return now !== undefined
+  return now !== null && now === now.ownerDocument.activeElement
 }
 
-/** A row that a refresh moved to another place while it held the focus takes it back, on the same control (else its
- * head), without scrolling; the focus of a row that left the list goes nowhere. */
+/** The result shown in `row` of the worker's answer that `was` was part of, if any. */
+const resultFor = (row: Element | null | undefined, was: Element): HTMLElement | null =>
+  (was.closest(ANSWER_END) === null ? null : [...row?.getElementsByTagName('div') ?? []].find(el => el.matches(ANSWER_END)) ?? null)
+
+/** A row that a refresh moved to another place while it held the focus takes it back, on the same control (else the
+ * result of the worker's answer it was in, else its head), without scrolling; the focus of a row that left the list goes nowhere. */
 function useKeptFocus() {
   const heldRef = useRef<{ readonly id: string; readonly row: Element; readonly el: HTMLElement } | null>(null)
   useEffect(() => {
@@ -99,7 +116,8 @@ function useKeptFocus() {
     if (held === null || held.row.isConnected || (doc.activeElement !== null && doc.activeElement !== doc.body)) return
     heldRef.current = null
     const head = doc.getElementById(headId(held.id))
-    if (!refocusAs(head?.closest('.fc2-item'), held.el)) head?.focus({ preventScroll: true })
+    const row = head?.closest('.fc2-item')
+    if (!refocusAs(row, held.row, held.el)) (resultFor(row, held.el) ?? head)?.focus({ preventScroll: true })
   })
   return (id: string | null, el: HTMLElement | null) => {
     const row = el?.closest('.fc2-item')

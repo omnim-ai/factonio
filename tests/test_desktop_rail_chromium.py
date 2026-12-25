@@ -192,6 +192,168 @@ class TestMovedReviewInChromium(unittest.TestCase):
         self.assertEqual((r["text"], r["focus"]), ("Split it in two", "next-pending"))
 
 
+# Any open review: `__review(item, forms)` opens it with those forms and all its details, `__hold(name)` focuses the control of
+# that name and `__poll(gone)` serves the list with or without its Workstreams. A control's name is its form or option, then
+# what it is.
+HELD_REVIEW_JS = r"""(() => {
+  const wait = () => new Promise(r => setTimeout(r, 150));
+  const base = window.__fcV2Scene;
+  let gone = false, id = '';
+  window.__edit = served => served;
+  window.__fcV2Scene = (route, query) => {
+    if (window.__lost && route.endsWith('/answer')) return Promise.reject({ status: 503, body: { detail: { code: 'x', message: 'Nope.' } } });
+    const served = window.__edit(base(route, query), route);
+    return gone && route === '/v2/workstreams' ? { ...served, workstreams: [] } : served;
+  };
+  const row = () => document.querySelector(`.fc2-asks > [data-id="${id}"]`);
+  const name = el => [el.closest('.fc2-act.fc2-confirm')?.getAttribute('aria-label').split(':')[0] ?? el.closest('[data-option]')?.dataset.option ?? el.dataset.response, el.dataset.action ?? el.dataset.part ?? el.name ?? '',
+    el.matches('.fc2-disc-btn, .fc2-act:not(.fc2-confirm) button') ? el.textContent.trim() : ''].filter(Boolean).join(' / ') || el.tagName;
+  const controls = () => [...row().querySelectorAll('button, a, input, textarea, [tabindex]')];
+  window.__names = () => controls().map(name);
+  window.__at = () => (row()?.contains(document.activeElement) ? name(document.activeElement) : document.activeElement.id || document.activeElement.tagName);
+  window.__hold = held => { controls().find(el => name(el) === held).focus(); return window.__at(); };
+  window.__place = () => row().parentElement.getAttribute('aria-label');
+  window.__poll = async now => { gone = now; window.__fcMock.__version++; (await import('react')).__rerender(); await wait(); return window.__at(); };
+  window.__review = async (item, forms) => {
+    id = item;
+    await window.__poll(false);
+    const head = row().querySelector('[data-action="toggle-item"]');
+    if (head.getAttribute('aria-expanded') === 'false') head.click();
+    await wait();
+    for (const label of forms) { [...row().querySelectorAll('[data-action="open-confirm"]')].find(b => b.textContent === label).click(); await wait(); }
+    for (let shut; (shut = row().querySelector('.fc2-disc-btn[aria-expanded="false"]')) !== null;) { shut.click(); await wait(); }
+    const field = row().querySelector('textarea[name="why"]');
+    if (field === null) return;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'Split it in two');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    await wait();
+  };
+})()"""
+PLAN_ID, PLAN_FORMS = "plan_decision-5c19ab20d4e1f307", ["Approve plan", "Request changes"]
+LIMIT_ID, LIMIT_FORMS = "merge_only_limit-3fa1c07be294d805", ["Grant one more", "Decline"]
+ANSWER_ID, SAVED_ID = "reply_blocked-4d1e7a90c3b25f81", "reply_blocked-9a27c5e1d04b6f38"
+HEAD = "toggle-item"
+PLAN_SENT = "window.__harnessRequests.filter(r => r.path === '/v2/plan-decision').map(r => [r.body.choice, r.body.why ?? null])"
+# The worker question's detail, with an earlier block of its Card.
+EARLIER = """(served, route) => (!route.startsWith('/v2/inbox/reply_blocked') ? served : { ...served, prior_total: 1, prior: [{ type: 'decision', headline: 'Which month?',
+  message: null, asked_ms: null, closed: null, replies: [], replies_total: 0, decisions: [], decisions_total: 0, decisions_next: null }] })"""
+ANSWERS_SENT = "window.__harnessRequests.filter(r => r.path.endsWith('/answer')).length"
+
+
+class TestMovedFocusInChromium(unittest.TestCase):
+    """A refresh that moves an open review leaves focus on the very control that had it, else on its question's row: never
+    on a sibling that only looks the same."""
+
+    def _review(self, scene: str, item: str, forms: list[str], then: Callable[[Any], Any], edit: str = "s => s") -> Any:
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            page.goto(f"{base}/__harness/sidebar.html?scene={scene}&pane=320")
+            page.evaluate(HELD_REVIEW_JS)
+            page.evaluate(f"window.__edit = {edit}")
+            page.evaluate(f"window.__review({item!r}, {json.dumps(forms)})")
+            return {"out": then(page)}
+
+        return _probe("real", run)["out"]
+
+    def test_every_control_of_an_open_review_keeps_focus_when_its_row_moves_and_moves_back(self):
+        def walk(page: Any) -> Any:
+            names, places, out = page.evaluate("window.__names()"), set(), {}
+            for name in names:
+                held = [page.evaluate(f"window.__hold({json.dumps(name)})")]
+                for gone in ("false", "true", "false"):
+                    held.append(page.evaluate(f"window.__poll({gone})"))
+                    places.add(page.evaluate("window.__place()"))
+                out[name] = held
+            return names, places, out
+
+        cases = {
+            ("direct-gates", PLAN_ID): (PLAN_FORMS, {f"{form} / {do}" for form in PLAN_FORMS for do in ("confirm", "cancel")} | {"Request changes / why"}),
+            ("direct-gates", LIMIT_ID): (LIMIT_FORMS, {f"{form} / {do}" for form in LIMIT_FORMS for do in ("confirm", "cancel")}),
+            ("cards", "land_change:omnim-ai-factonio:521"): ([], {"hold / Land #521", "type-sha / Type SHA instead"}),
+            ("sign", SIGN[1]): ([SIGN[2]], {f"Countersign / {do}" for do in ("hold", "cancel", "sha", "confirm-sha")}),
+            ("answer", ANSWER_ID): ([], {"Card details", "Comments", "What the worker tried", "Technical details", "Earlier on this card"}),
+        }
+        for (scene, item), (forms, expected) in cases.items():
+            names, places, out = self._review(scene, item, forms, walk, EARLIER)
+            with self.subTest(item=item):
+                self.assertEqual(sorted(names), sorted(set(names)))
+                self.assertLessEqual(expected, set(names))
+                self.assertEqual(len(places), 2)
+            for name, held in out.items():
+                with self.subTest(item=item, control=name):
+                    # `Show unit` is only where the Unit is listed.
+                    self.assertEqual(held, [name] * 4 if name != "show-unit" else [name, name, HEAD, HEAD])
+
+    def test_enter_after_the_move_sends_the_choice_that_was_being_confirmed(self):
+        def confirm(page: Any) -> Any:
+            page.evaluate("window.__hold('Request changes / confirm')")
+            at = page.evaluate("window.__poll(true)")
+            page.press("Enter", 400)
+            return at, page.evaluate(PLAN_SENT)
+
+        self.assertEqual(self._review("direct-gates", PLAN_ID, PLAN_FORMS, confirm), ("Request changes / confirm", [["request-changes", "Split it in two"]]))
+
+    def test_a_control_that_cannot_be_told_from_its_sibling_gives_focus_to_the_question(self):
+        same = """(served, route) => (route !== '/v2/inbox' ? served : { ...served, items: served.items.map(i => ({ ...i,
+          actions: i.actions.map(a => (a.kind === 'plan_decision' ? { ...a, label: 'Decide' } : a)) })) })"""
+
+        def confirm(page: Any) -> Any:
+            page.evaluate("document.querySelector('textarea[name=\"why\"]').closest('.fc2-act').querySelector('[data-action=\"confirm\"]').focus()")
+            at = [page.evaluate("window.__at()"), page.evaluate("window.__poll(true)")]
+            page.press("Enter", 400)
+            return at, page.evaluate(PLAN_SENT)
+
+        self.assertEqual(self._review("direct-gates", PLAN_ID, ["Decide"] * 3, confirm, same), (["Decide / confirm", HEAD], []))
+
+    def _send(self, page: Any) -> None:
+        page.evaluate("document.querySelector('.fc2-asks [data-open=\"true\"] [data-action=\"answer_worker\"]').focus()")
+        page.press("Enter", 700)
+
+    def _ended(self, item: str, button: str, lost: bool, gone: bool) -> Any:
+        """Send an answer that leaves `button`, then refresh with it focused and press Enter."""
+        def answer(page: Any) -> Any:
+            page.evaluate(f"window.__lost = {json.dumps(lost)}")
+            self._send(page)
+            at = [page.evaluate("window.__at()"), page.evaluate(f"window.__hold({button!r})"), page.evaluate(f"window.__poll({json.dumps(gone)})")]
+            sent = page.evaluate(ANSWERS_SENT)
+            page.press("Enter", 700)
+            return at, page.evaluate(ANSWERS_SENT) - sent
+
+        return self._review("answer", item, [], answer)
+
+    def test_the_button_of_a_worker_answers_result_keeps_focus_when_its_row_moves(self):
+        for item, button, lost, posts in ((SAVED_ID, "resume_worker", False, 1), (ANSWER_ID, "check-answer", True, 0)):
+            for gone in (False, True):
+                with self.subTest(button=button, gone=gone):
+                    # The submission's own result takes focus first; a refresh then never does.
+                    self.assertEqual(self._ended(item, button, lost, gone), (["answer-end", button, button], posts))
+
+    def test_a_moved_result_takes_the_focus_its_button_can_no_longer_hold(self):
+        def withheld(page: Any) -> Any:
+            self._send(page)
+            page.evaluate("window.__hold('resume_worker')")
+            page.evaluate("""window.__edit = (served, route) => (route !== '/v2/inbox' ? served
+              : { ...served, items: served.items.map(i => ({ ...i, actions: i.actions.map(a => ({ ...a, enabled: false, disabled_reason: 'Wait.' })) })) })""")
+            return page.evaluate("window.__poll(true)")
+
+        self.assertEqual(self._review("answer", SAVED_ID, [], withheld), "answer-end")
+
+    def test_a_row_that_moves_while_its_answer_is_checked_keeps_focus_until_the_check_ends(self):
+        def check(page: Any) -> Any:
+            page.evaluate("window.__lost = true")
+            self._send(page)
+            page.evaluate("window.__hold('check-answer')")
+            page.evaluate("""(() => { const held = new Promise(r => { window.__answer = r; });
+              window.__edit = (served, route) => (route === '/v2/inbox' ? held.then(() => served) : served); })()""")
+            page.press("Enter", 300)
+            page.evaluate("window.__edit = served => served")
+            at = [page.evaluate("window.__poll(true)")]
+            page.evaluate("window.__answer()")
+            page.settle(500)
+            return [*at, page.evaluate("window.__at()")]
+
+        self.assertEqual(self._review("answer", ANSWER_ID, [], check), ["check-answer", "answer-end"])
+
+
 def assert_rail_traversal(test: unittest.TestCase, rows: list[dict[str, Any]]) -> None:
     """One whole ordered pass, every control in view under the bar with a visible outline."""
     test.assertEqual([(r["index"], r["count"]) for r in rows], [(i, len(rows)) for i in range(len(rows))])

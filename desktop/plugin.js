@@ -3569,14 +3569,21 @@ class AnswerEnds extends Emitter {
         this.ends.set(id, { ...end, over: true, left: true });
     this.emit();
   }
-  askFocus(n) {
-    this.focus = Math.max(this.focus ?? 0, n);
+  askFocus(n, from = null) {
+    if ((this.focus?.n ?? 0) <= n)
+      this.focus = { n, from, row: null };
+  }
+  handFocus(n, row) {
+    const asked = this.focus;
+    if (asked === null || asked.n < n || asked.n === n && asked.row !== null)
+      this.focus = { n, from: null, row };
   }
   takeFocus(end) {
-    if (this.focus !== end.n)
+    const ask = this.focus;
+    if (ask?.n !== end.n || ask.from === end)
       return false;
     this.focus = null;
-    return focusIsOurs();
+    return ask.row?.isConnected !== false && focusIsOurs();
   }
 }
 var registry2 = new WeakMap;
@@ -3642,10 +3649,11 @@ function endOf(out, op, label) {
     return { end: "refused", replaced: false, stuck: true, title: "Answer saved, Card not resumed", message };
   return { end: "refused", replaced: code === "stale_snapshot", stuck: op === "resume", title: op === "answer" ? "Your answer was not sent" : "This Card was not resumed", message };
 }
+var ANSWER_END = '[data-part="answer-end"]';
 function focusIsOurs() {
   const doc = globalThis.document;
   const at = doc?.activeElement ?? null;
-  return at === null || at === doc?.body || at.closest('[data-part="answer-end"]') !== null;
+  return at === null || at === doc?.body || at.closest(ANSWER_END) !== null;
 }
 function readInbox(ctx, query) {
   const at = ++clock;
@@ -3736,7 +3744,7 @@ function checkedEnd(end, now) {
 }
 async function checkAnswer(ctx, client, end) {
   const ends = answerEndsFor(ctx);
-  ends.askFocus(end.n);
+  ends.askFocus(end.n, end);
   await reconcile(ctx, ends, client, end);
 }
 
@@ -5738,7 +5746,7 @@ function useHandOn(item, ends, n) {
   const ref = useMemo(() => (el) => {
     if (el === null && holdsFocus(box.current)) {
       if (n !== null)
-        ends.askFocus(n);
+        ends.handFocus(n, box.current?.closest?.(".fc2-asks > .fc2-item") ?? null);
       setTimeout(() => {
         focusPending(resultId);
       }, 0);
@@ -22574,16 +22582,28 @@ function useConsumeReveal(at, found, absent, onRevealed) {
   }, [at, found, absent]);
   return { row, head };
 }
-var nameOf2 = (el) => JSON.stringify([el.tagName, el.id, ...["data-action", "name", "aria-label", "href"].map((a) => el.getAttribute(a))]);
-function refocusAs(row, was) {
-  const now = [...row?.getElementsByTagName(was.tagName) ?? []].find((el) => nameOf2(el) === nameOf2(was));
+var readAll = (el, names) => names.map((a) => el?.getAttribute(a) ?? null);
+var nameOf2 = (el) => JSON.stringify([
+  el.tagName,
+  el.id,
+  ...readAll(el, ["data-action", "data-part", "name", "aria-label", "aria-controls", "href"]),
+  ...readAll(el.closest(".fc2-act, [data-option]"), ["data-kind", "data-option", "aria-label"])
+]);
+function sameIn(row, was) {
+  const name = nameOf2(was);
+  const same = [...row?.getElementsByTagName(was.tagName) ?? []].filter((el) => nameOf2(el) === name);
+  return same.length === 1 ? same[0] : null;
+}
+function refocusAs(row, from, was) {
+  const now = sameIn(from, was) === was ? sameIn(row, was) : null;
   now?.focus({ preventScroll: true });
   if (now instanceof HTMLTextAreaElement || now instanceof HTMLInputElement) {
     const { selectionStart, selectionEnd, selectionDirection } = was;
     now.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
   }
-  return now !== undefined;
+  return now !== null && now === now.ownerDocument.activeElement;
 }
+var resultFor = (row, was) => was.closest(ANSWER_END) === null ? null : [...row?.getElementsByTagName("div") ?? []].find((el) => el.matches(ANSWER_END)) ?? null;
 function useKeptFocus() {
   const heldRef = useRef(null);
   useEffect(() => {
@@ -22593,8 +22613,9 @@ function useKeptFocus() {
       return;
     heldRef.current = null;
     const head = doc.getElementById(headId(held.id));
-    if (!refocusAs(head?.closest(".fc2-item"), held.el))
-      head?.focus({ preventScroll: true });
+    const row = head?.closest(".fc2-item");
+    if (!refocusAs(row, held.row, held.el))
+      (resultFor(row, held.el) ?? head)?.focus({ preventScroll: true });
   });
   return (id, el) => {
     const row = el?.closest(".fc2-item");

@@ -26,14 +26,15 @@ function focusPending(resultId: string): void {
 }
 
 /** A ref for what may hold focus on `item`'s card. When it goes while it does, focus is handed on: to the end of
- * submission `n`, where it is next drawn, else to the sidebar's pending count. */
+ * submission `n`, where it is next drawn, else to the sidebar's pending count. A sidebar row that only moved gives its
+ * focus back itself (`useKeptFocus`). */
 function useHandOn(item: InboxItemV2, ends: ReturnType<typeof useAnswerEnds>, n: number | null) {
   const box = useRef<HTMLElement | null>(null)
   const resultId = domId(item, 'end')
   // React clears a ref while the element is still in the page, so what it holds is still focused.
   const ref = useMemo(() => (el: HTMLElement | null) => {
     if (el === null && holdsFocus(box.current)) {
-      if (n !== null) ends.askFocus(n)
+      if (n !== null) ends.handFocus(n, box.current?.closest?.('.fc2-asks > .fc2-item') ?? null)
       setTimeout(() => { focusPending(resultId) }, 0)
     }
     box.current = el
