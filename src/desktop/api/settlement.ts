@@ -51,26 +51,27 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object
 const isAction = (v: Record<string, unknown>): boolean =>
   typeof v['kind'] === 'string' && typeof v['endpoint'] === 'string' && typeof v['method'] === 'string' && isObj(v['pins'])
 
-/** Every enabled served action anywhere in `data`. */
-function offersIn(data: unknown): Identity[] {
-  const out: Identity[] = []
+/** Every object served anywhere in `data`, an action as a whole. */
+function* objectsIn(data: unknown): Generator<Record<string, unknown>> {
   const stack: unknown[] = [data]
   while (stack.length > 0) {
     const v = stack.pop()
     if (!isObj(v)) continue
-    if (isAction(v)) {
-      if (v['enabled'] === true) out.push(v as unknown as Identity)
-    } else {
-      stack.push(...Object.values(v))
-    }
+    yield v
+    if (!isAction(v)) stack.push(...Object.values(v))
   }
-  return out
 }
+
+/** Every enabled served action anywhere in `data`. */
+const offersIn = (data: unknown): Identity[] => [...objectsIn(data)].filter(v => isAction(v) && v['enabled'] === true) as unknown as Identity[]
 
 type AskItem = Pick<InboxItemV2, 'id' | 'needs_you' | 'lane' | 'actions' | 'in_session'>
 const isAskItem = (v: unknown): v is AskItem => isObj(v) && typeof v['id'] === 'string' && Array.isArray(v['actions'])
 const needsYou = (item: AskItem): boolean => laneOf(item) === 'needs_you'
 const asksIn = (data: unknown): AskItem[] => (isObj(data) && Array.isArray(data['items']) ? data['items'].filter(isAskItem).filter(needsYou) : [])
+
+/** Whether `data` asks for inbox item `id`: it lists the item as needing you, or serves a need (`UnitNeedRefV2`) naming it. */
+const asksFor = (data: unknown, id: string): boolean => asksIn(data).some(i => i.id === id) || [...objectsIn(data)].some(v => v['item_id'] === id)
 
 const stagedOn = (e: Entry): ReadonlySet<string> => new Set([...e.staged.values()].flat())
 
@@ -110,6 +111,12 @@ export class Settlements {
   /** Whether an item's ask is recorded and no fresh read still offers it (one only waiting for the refresh to end does). */
   handled(item: Pick<InboxItemV2, 'actions'>): boolean {
     return item.actions.some(a => a.enabled && !REPEATABLE_ACTIONS.has(a.kind) && !this.isStaged(a) && this.isSpent(this.of(a)))
+  }
+
+  /** Whether inbox item `id`'s ask is recorded and nothing read since asks for it: a need naming it is an older read's. */
+  decided(id: string): boolean {
+    return [...this.entries.values()].some(e => e.items.has(id) && !REPEATABLE_ACTIONS.has(e.action.kind) && this.isSpent(e)
+      && !this.log.since(e.recordedAt).some(data => asksFor(data, id)))
   }
 
   private isStaged(action: ActionV2): boolean {

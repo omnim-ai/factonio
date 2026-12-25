@@ -2045,6 +2045,9 @@ class ReadLog {
   latest() {
     return [...this.answers].map(([key, a]) => [key, a.data]);
   }
+  since(moment) {
+    return [...this.answers.values()].filter((a) => a.started > moment).map((a) => a.data);
+  }
   async track(queryKey, read) {
     const key = JSON.stringify(queryKey);
     const started = this.mark();
@@ -2075,25 +2078,22 @@ var SETTLE_GRACE_MS = 1000;
 var KEPT2 = 64;
 var isObj = (v) => typeof v === "object" && v !== null;
 var isAction = (v) => typeof v["kind"] === "string" && typeof v["endpoint"] === "string" && typeof v["method"] === "string" && isObj(v["pins"]);
-function offersIn(data) {
-  const out = [];
+function* objectsIn(data) {
   const stack = [data];
   while (stack.length > 0) {
     const v = stack.pop();
     if (!isObj(v))
       continue;
-    if (isAction(v)) {
-      if (v["enabled"] === true)
-        out.push(v);
-    } else {
+    yield v;
+    if (!isAction(v))
       stack.push(...Object.values(v));
-    }
   }
-  return out;
 }
+var offersIn = (data) => [...objectsIn(data)].filter((v) => isAction(v) && v["enabled"] === true);
 var isAskItem = (v) => isObj(v) && typeof v["id"] === "string" && Array.isArray(v["actions"]);
 var needsYou = (item) => laneOf(item) === "needs_you";
 var asksIn = (data) => isObj(data) && Array.isArray(data["items"]) ? data["items"].filter(isAskItem).filter(needsYou) : [];
+var asksFor = (data, id) => asksIn(data).some((i) => i.id === id) || [...objectsIn(data)].some((v) => v["item_id"] === id);
 var stagedOn = (e) => new Set([...e.staged.values()].flat());
 var chatOf = (key) => String(JSON.parse(key).at(-1));
 
@@ -2138,6 +2138,9 @@ class Settlements {
   }
   handled(item) {
     return item.actions.some((a) => a.enabled && !REPEATABLE_ACTIONS.has(a.kind) && !this.isStaged(a) && this.isSpent(this.of(a)));
+  }
+  decided(id) {
+    return [...this.entries.values()].some((e) => e.items.has(id) && !REPEATABLE_ACTIONS.has(e.action.kind) && this.isSpent(e) && !this.log.since(e.recordedAt).some((data) => asksFor(data, id)));
   }
   isStaged(action) {
     const e = this.entries.get(decisionId(action));
@@ -2557,6 +2560,12 @@ class ActionExecutor {
   }
   pending(items) {
     return inLane(items, "needs_you").filter((i) => !this.handled(i));
+  }
+  listed(items) {
+    return inLane(items, "needs_you").filter((i) => rowActions(i.actions).length > 0 || !this.handled(i));
+  }
+  decided(itemId) {
+    return this.settlements.decided(itemId);
   }
   countedOutside(queryKey, items) {
     return this.settlements.countedOutside(this.log.startedAt(queryKey), JSON.stringify(queryKey), items);
@@ -4568,13 +4577,7 @@ function cardMemory(ctx, id) {
     memories.set(ctx, all);
   }
   const kept = all.get(id) ?? blank();
-  all.delete(id);
-  all.set(id, kept);
-  for (const old of all.keys()) {
-    if (all.size <= MEMORY_MAX)
-      break;
-    all.delete(old);
-  }
+  boundedSet(all, id, kept, MEMORY_MAX);
   return kept;
 }
 var recall = (memory, listed, page) => {
@@ -15023,8 +15026,9 @@ function LaneSection({ id, section, label, note, open, items, ...rest }) {
   });
 }
 function GateSections({ ctx, data, ...rest }) {
-  const pending = useActionExecutor(ctx).pending(data.items);
-  const need = inLane(data.items, "needs_you");
+  const executor = useActionExecutor(ctx);
+  const pending = executor.pending(data.items);
+  const need = executor.listed(data.items);
   const handled = inLane(data.items, "handled");
   const maintenance = inLane(data.items, "maintenance");
   const picked = maintenance.some((i) => i.id === rest.current);
@@ -17223,8 +17227,9 @@ var strayActions = (unit, item) => {
   return rowActions(unit.actions ?? []).filter((a) => a.enabled && STAGE_ACTIONS[a.kind] === undefined && !shown.has(a.kind));
 };
 var stackItem = (item) => item !== undefined && laneOf(item) === "needs_you" ? item : undefined;
-function NeedLine({ unit, item, workstream }) {
-  if (stackItem(item) !== undefined || !unit.need)
+function NeedLine({ ctx, unit, item, workstream }) {
+  const executor = useActionExecutor(ctx);
+  if (stackItem(item) !== undefined || !unit.need || executor.decided(unit.need.item_id))
     return null;
   const href = unit.need.kind === RETRY_KIND ? inspectorHref(workstream, unit.key, RETRY_STAGE) : gateHref(unit.need.item_id);
   return /* @__PURE__ */ jsx63("p", {
@@ -17302,6 +17307,7 @@ function UnitSpine(p) {
     id: p.bodyId,
     children: [
       /* @__PURE__ */ jsx63(NeedLine, {
+        ctx: p.ctx,
         unit: p.unit,
         item: p.item,
         workstream: p.workstream
@@ -17588,8 +17594,9 @@ function ActiveRow({ active }) {
     })
   });
 }
-function NeedRow2({ need, item, taxonomy }) {
-  if (item?.needs_you === true)
+function NeedRow2({ ctx, need, item, taxonomy }) {
+  const executor = useActionExecutor(ctx);
+  if (item?.needs_you === true || executor.decided(need.item_id))
     return null;
   return /* @__PURE__ */ jsxs56("p", {
     className: "fc2-rws-need",
@@ -17613,10 +17620,11 @@ function needsOf(ws, steps) {
   }
   return out;
 }
-function FramingRows({ ws, items, taxonomy, detail, open, onOpen }) {
+function FramingRows({ ctx, ws, items, taxonomy, detail, open, onOpen }) {
   const steps = framingStepsOf(ws);
   const active = ws.framing_active ?? null;
   const needs = needsOf(ws, steps ?? []).map((n) => /* @__PURE__ */ jsx64(NeedRow2, {
+    ctx,
     need: n,
     item: items.find((i) => i.id === n.item_id),
     taxonomy
@@ -20975,7 +20983,7 @@ function Detail({ ctx, sel, route, go, onBack }) {
 }
 function useSelection2(ctx) {
   const { item, ws, unit } = useRoute();
-  const first = useGlobalInbox(ctx).inbox.data?.items.find((i) => laneOf(i) === "needs_you")?.id;
+  const first = useActionExecutor(ctx).listed(useGlobalInbox(ctx).inbox.data?.items ?? [])[0]?.id;
   if (item !== null)
     return { sel: { item }, picked: true };
   if (ws !== null)
@@ -21997,6 +22005,7 @@ function Body2(p) {
     className: "fc2-rws-body",
     children: [
       /* @__PURE__ */ jsx82(FramingRows, {
+        ctx: p.ctx,
         ws: p.ws,
         items: p.items,
         taxonomy: p.taxonomy,
@@ -22193,12 +22202,13 @@ function useUnits(ctx, data) {
 }
 function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }) {
   const units = useUnits(list.ctx, list.data);
+  const needs = useActionExecutor(list.ctx).listed(box.items);
   const open = usePersistedSet(list.ctx, "rail.items", OPEN_MAX);
   const lanes = usePersistedSet(list.ctx, "rail.lanes", 2);
   const outside = list.scope === "session" ? box.summary.outside_need_you_count ?? null : null;
   const stack = /* @__PURE__ */ jsx83(NeedsStack, {
     ctx: list.ctx,
-    items: inLane(box.items, "needs_you"),
+    items: needs,
     scope: list.scope,
     outside,
     onOtherChats,

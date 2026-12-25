@@ -60,12 +60,13 @@ function LaneSection({ id, section, label, note, open, items, ...rest }: ListPro
 }
 
 /**
- * "Needs you · N" (or the calm card; a gate decided here stays listed for its receipt, no longer counted), the collapsible "Being handled · N (nothing needed from you)" (open), then
+ * "Needs you · N" (or the calm card; a gate decided here is no longer counted, and stays listed only where it shows a receipt), the collapsible "Being handled · N (nothing needed from you)" (open), then
  * "Maintenance · N (nothing is waiting on these)" (closed unless the selected gate is in it); served lanes, served order.
  */
 function GateSections({ ctx, data, ...rest }: Omit<ListProps, 'items'> & { ctx: PluginContext; data: InboxResponse }) {
-  const pending = useActionExecutor(ctx).pending(data.items)
-  const need = inLane(data.items, 'needs_you')
+  const executor = useActionExecutor(ctx)
+  const pending = executor.pending(data.items)
+  const need = executor.listed(data.items)
   const handled = inLane(data.items, 'handled')
   const maintenance = inLane(data.items, 'maintenance')
   const picked = maintenance.some(i => i.id === rest.current)

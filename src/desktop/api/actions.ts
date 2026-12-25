@@ -162,6 +162,16 @@ export class ActionExecutor {
     return inLane(items, 'needs_you').filter(i => !this.handled(i))
   }
 
+  /** The needs-you rows to show, in served order: a recorded ask keeps its row only for the receipt its control shows there. */
+  listed<T extends InboxItemV2>(items: readonly T[]): T[] {
+    return inLane(items, 'needs_you').filter(i => rowActions(i.actions).length > 0 || !this.handled(i))
+  }
+
+  /** Whether the ask of the inbox item a served need names (`item_id`) is recorded here and no fresh read asks for it. */
+  decided(itemId: string): boolean {
+    return this.settlements.decided(itemId)
+  }
+
   /** How many recorded asks of other chats a chat's served inbox (`queryKey`) still counts outside its own `items`. */
   countedOutside(queryKey: QueryKey, items: readonly InboxItemV2[]): number {
     return this.settlements.countedOutside(this.log.startedAt(queryKey), JSON.stringify(queryKey), items)

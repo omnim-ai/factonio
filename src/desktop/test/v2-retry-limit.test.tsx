@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText, servedSpines, tick } from './harness'
+import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, mountAreas, normText, servedSpines, tick } from './harness'
 
 const { contextMapFor } = await import('../api/locks')
 
@@ -597,14 +597,15 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
       const counts = () => atLocation('#/factonio?tab=work', () => {
         const tree = again(m)
         const n = find(tree, byAttr('data-badge', 'need-you'))
-        return [n === null ? null : normText(n.node), normText(get(tree, byAttr('id', 'fc2-wk-need')))]
+        const heading = find(tree, byAttr('id', 'fc2-wk-need'))
+        return [n === null ? null : normText(n.node), heading === null ? null : normText(heading.node)]
       })
       expect(counts()).toEqual(['1', 'Needs you \u00b7 1'])
       atLocation(INSPECT, () => again(m))
       decideOn(m, 'complete_fix')
       await settle()
       if (count === 0) expect(normText(held(again(m)))).toBe('Decision recorded.')
-      expect([counts(), posts(m).length]).toEqual([[badge, `Needs you \u00b7 ${count}`], 1])
+      expect([counts(), posts(m).length]).toEqual([[badge, count === 0 ? null : `Needs you \u00b7 ${count}`], 1])
     }
   })
 
@@ -697,6 +698,120 @@ describe('Inspector decision: an answer that leaves it unknown whether it record
       await settle()
       expect(normText(held(again(m)))).toBe(message)
       expect(env.notifications.filter(n => (n as Rec)['kind'] === 'warning')).toEqual(notified ? [] : [{ kind: 'warning', message }])
+    }
+  })
+})
+
+describe('a decision recorded here leaves the pending navigation while the reads still serve it', () => {
+  const settle = async () => { for (let i = 0; i < 6; i++) await tick() }
+  const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+  const LAND = { ...choice('x'), kind: 'land_change', label: 'Land', endpoint: '/land-change', confirmation: 'none', pins: { repo: 'acme/api', change_id: 571, expected_head_sha: HEAD } }
+  const SIGN = { ...LAND, kind: 'countersign', label: 'Countersign', endpoint: '/countersign', confirmation: 'hold_or_sha', accepts_idempotency_key: true, pins: { ...LAND.pins, verify_card_ids: ['t_1'] },
+    inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }
+  const SPECIAL = { ...SIGN, kind: 'countersign_specialists', pins: { ...LAND.pins, specialist_reviewer_ids: ['sec'], policy_revision: 'r' } }
+  const gate = (id: string, kind: string, action: Rec, o: Rec = {}) => ({ ...ITEM_ROW, id, kind, title: id, sentence: id, reason: id, card_id: null, actions: [action], intervention: null, ...o })
+  const http = (code: number) => () => Promise.reject({ status: code, body: { detail: { code: 'conflict', message: 'Refused.' } } })
+  const recorded = () => ({ ok: true })
+  /** The sidebar and the page of one context; every write answers `post`, every read what `reads` says of its path. */
+  function open(post: () => unknown, reads: (path: string) => unknown = () => Promise.reject(new TypeError('offline'))) {
+    const [pane, work] = mountAreas(['pane', 'page'], { focused: S, storage: makeStorage(), rest: (path, o) => (o?.method === 'POST' ? post() : reads(path)) }) as [Mounted, Mounted]
+    return { pane, work }
+  }
+  /** Run the sidebar's read of `key` now. */
+  async function read(m: Mounted, key: string) {
+    again(m)
+    await env.queries.find(q => q.enabled && q.key.slice(2).join('/') === key)?.fn?.({} as never)
+  }
+  const stack = (tree: unknown) => findAll(find(tree, hasCls('fc2-needs'))?.node ?? null, n => n.type === 'li' && n.props['data-id'] !== undefined).map(h => h.node.props['data-id'])
+  const listed = (tree: unknown) => findAll(tree, byAttr('data-action', 'pick-item')).map(h => h.node.props['data-id'])
+  const selected = (tree: unknown) => find(tree, hasCls('fc2-work-item'))?.node.props['data-id'] ?? null
+  const WORK = '#/factonio?tab=work'
+
+  test('a Retry-limit choice: no row in the sidebar or Work, which has none to show its receipt; refused or unknown keeps it, a fresh read that still asks brings it back', async () => {
+    const asked = { ...ITEM_ROW, intervention: { ...ITEM_ROW.intervention, responses: [] } }
+    const landing = gate('land:9', 'land_change', LAND, { unit_key: 'pr:9' })
+    for (const [name, post, gone] of [['recorded', recorded, true], ['409', http(409), false], ['422', http(422), false], ['500', http(500), false], ['no answer', () => Promise.reject(new TypeError('fetch failed')), false]] as const) {
+      const items = [asked, landing]
+      serve(OWNER, items)
+      const { pane, work } = open(post, path => (path.startsWith('/v2/inbox?') ? { ...inbox(items), scope: 'session' } : Promise.reject(new TypeError('offline'))))
+      const shown = () => { const page = atLocation(WORK, () => again(work)); return [name, stack(again(pane)), listed(page), selected(page)] }
+      const both = [name, [ITEM, 'land:9'], [ITEM, 'land:9'], ITEM]
+      expect(shown()).toEqual(both)
+      atLocation(INSPECT, () => again(work))
+      decideOn(work, 'complete_fix')
+      await settle()
+      expect(shown()).toEqual(gone ? [name, ['land:9'], ['land:9'], 'land:9'] : both)
+      if (!gone) continue
+      expect(normText(held(atLocation(INSPECT, () => again(work))))).toContain('Your decision is recorded.')
+      await read(pane, `inbox/session/${S}`)
+      expect(shown()).toEqual(both)
+    }
+  })
+
+  test('a recorded Land keeps its row in both, for its receipt', async () => {
+    serve(null, [gate('land:1', 'land_change', LAND)], { need: null })
+    const { pane, work } = open(recorded)
+    await submit(pane, LAND)
+    const tree = again(pane)
+    expect([stack(tree), normText(find(tree, hasCls('fc2-needs'))?.node)]).toEqual([['land:1'], expect.stringContaining('Recorded')])
+    expect(listed(atLocation(WORK, () => again(work)))).toEqual(['land:1'])
+  })
+
+  /** Submit the sidebar's one pending gate: a click, or a countersign's reason and typed SHA. */
+  async function submit(pane: Mounted, action: Rec) {
+    const press = (act: string) => fire(find(find(again(pane), hasCls('fc2-needs'))?.node, byAttr('data-action', act)))
+    const type = (name: string, value: string) => (get(again(pane), n => n.props['name'] === name || n.props['data-action'] === name).props['onChange'] as (e: unknown) => void)({ target: { value } })
+    if (action['confirmation'] === 'none') press('run')
+    else {
+      press('open-confirm')
+      type('why', 'Accepted.')
+      press('type-sha')
+      type('sha', HEAD)
+      press('confirm-sha')
+    }
+    await settle()
+  }
+  const pointers = (m: Mounted) => findAll(again(m), n => hasCls('fc2-u-pointer')(n) || hasCls('fc2-rws-need')(n)).length
+
+  for (const [name, action] of [['Land', LAND], ['a countersign', SIGN], ['a specialist countersign', SPECIAL]] as const) {
+    test(`${name}: the inbox answering first gives the open Unit no pointer to it; an unrecorded or refused one, or a fresh read that still asks, does`, async () => {
+      const need = { item_id: 'ask:1', kind: action.kind === 'land_change' ? 'land_change' : 'review_rejection' }
+      const asked = gate(need.item_id, need.kind, action)
+      for (const [post, sends, shows] of [[recorded, true, 0], [http(409), true, 1], [http(422), true, 1], [recorded, false, 1]] as const) {
+        serve(null, [asked], { need, actions: [] })
+        const { pane } = open(post, path => (path.startsWith(`/v2/workstreams/${WS}`) ? detail(null, { need, actions: [] }) : {}))
+        again(pane)
+        toggleUnit(pane)
+        expect(pointers(pane)).toBe(0)
+        if (sends) await submit(pane, action)
+        expect([pointers(pane), pane.posts().length]).toEqual([0, sends ? 1 : 0])
+        serve(null, [], { need, actions: [] })
+        expect(pointers(pane)).toBe(shows)
+        if (shows === 1) continue
+        await read(pane, `inbox/session/${S}`)
+        expect(pointers(pane)).toBe(0)
+        await read(pane, `workstream/${WS}`)
+        expect(pointers(pane)).toBe(1)
+      }
+    })
+  }
+
+  test('a Design approval: the Workstream\u2019s own need line follows the same rule', async () => {
+    const APPROVE = { ...LAND, kind: 'approve_design', label: 'Approve', endpoint: '/trail/decisions', pins: { workstream: WS, phase: 'design', decision: 'approve' } }
+    const need = { item_id: 'design:1', kind: 'approve_design' }
+    const framed = (items: unknown[]) => {
+      serve(null, items, { need: null })
+      const v2 = env.queryData['v2'] as (q: Opts) => QueryResult
+      const list = { scope: 'session', next_cursor: null, has_more: false, total_count: 1, counts: {}, workstreams: [{ ...summary(null, { need: null }), framing_need: need }] }
+      env.queryData = { v2: (q: Opts) => (q.queryKey.slice(2).join('/') === `workstreams/session/${S}` ? ok(list) : v2(q)) }
+    }
+    for (const [post, shows] of [[recorded, 0], [http(409), 1]] as const) {
+      framed([gate(need.item_id, need.kind, APPROVE, { unit_key: null })])
+      const { pane } = open(post)
+      await submit(pane, APPROVE)
+      expect([pointers(pane), pane.posts().length]).toEqual([0, 1])
+      framed([])
+      expect(pointers(pane)).toBe(shows)
     }
   })
 })

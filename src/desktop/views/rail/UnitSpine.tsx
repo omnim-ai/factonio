@@ -8,7 +8,7 @@
 // the Inspector.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
-import { actionId, rowActions } from '../../api/actions'
+import { actionId, rowActions, useActionExecutor } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
 import { laneOf } from '../../api/lanes'
 import { RETRY_KIND, RETRY_STAGE, gateHref, inspectorHref, specialistsHref } from '../../api/routes'
@@ -331,10 +331,12 @@ const stackItem = (item: InboxItemV2 | undefined) => (item !== undefined && lane
 
 /**
  * The unit's served need when the pinned `Needs you` stack does not hold it (one action control per screen): one line,
- * `Action in dashboard ↗` to its gate; nothing without a need or while the stack holds it.
+ * `Action in dashboard ↗` to its gate; nothing without a need, while the stack holds it, or
+ * once it was decided here while this Unit's read is older.
  */
-function NeedLine({ unit, item, workstream }: Omit<NeedProps, 'ctx'> & { workstream: string }) {
-  if (stackItem(item) !== undefined || !unit.need) return null
+function NeedLine({ ctx, unit, item, workstream }: NeedProps & { workstream: string }) {
+  const executor = useActionExecutor(ctx)
+  if (stackItem(item) !== undefined || !unit.need || executor.decided(unit.need.item_id)) return null
   // A Retry-limit decision is made in its Unit's Inspector step, never at a gate.
   const href = unit.need.kind === RETRY_KIND ? inspectorHref(workstream, unit.key, RETRY_STAGE) : gateHref(unit.need.item_id)
   return <p className="fc2-u-pointer" data-id={unit.need.item_id}><NavLink href={href}>{'Action in dashboard'}</NavLink></p>
@@ -406,7 +408,7 @@ export function UnitSpine(p: SpineProps) {
   const retryRow = retry === null ? null
     : <RetryLimitStage key={RETRY_STAGE} workstream={p.workstream} unit={p.unit} retry={retry} taxonomy={p.taxonomy} {...wiring(RETRY_STAGE, retry.state)} />
   return <div className="fc2-u-body" id={p.bodyId}>
-    <NeedLine key="p" unit={p.unit} item={p.item} workstream={p.workstream} />
+    <NeedLine key="p" ctx={p.ctx} unit={p.unit} item={p.item} workstream={p.workstream} />
     <NeedStrip key="n" ctx={p.ctx} unit={p.unit} item={p.item} />
     <ol key="sp" className="fc2-sp" aria-label="Stages, oldest to newest">
       {p.unit.stage_flow.flatMap(s => [

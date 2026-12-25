@@ -44,6 +44,9 @@ export class ReadLog {
   /** Each query's last good answer. */
   latest(): readonly (readonly [string, unknown])[] { return [...this.answers].map(([key, a]) => [key, a.data] as const) }
 
+  /** Each query's last good answer, of those asked for after `moment`. */
+  since(moment: number): readonly unknown[] { return [...this.answers.values()].filter(a => a.started > moment).map(a => a.data) }
+
   /** Run one read of `queryKey`, recording its answer. */
   async track<T>(queryKey: QueryKey, read: () => T | Promise<T>): Promise<T> {
     const key = JSON.stringify(queryKey)
