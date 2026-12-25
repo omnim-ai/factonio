@@ -22,6 +22,7 @@ from tests._env import write_spec
 from tests._harness_fixtures import _git, _write, approve_test_repo
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 from tests._repo_fixtures import PublishGh, _complete, _set_repo_field, _trail_rows, known_workstream, seed_local_verification
+from tests.test_formal_verification import _eligible
 from tests.test_preview_host import LIVE, HostCase
 
 import factonio
@@ -33,7 +34,8 @@ from factonio.orchestrator import preview_target, previews, spawn_verification_p
 from factonio.orchestrator.pause_actions import pause_workstream
 from factonio.orchestrator.workstream_done import mark_workstream_done
 from factonio.projections import preview_rows
-from factonio.repos import archive_workstream, preview_host as host, preview_space as space, publish_pr
+from factonio.repos import archive_workstream, preview_host as host, preview_space as space, publish_pr, publish_verify
+from factonio.repos.publish_change import local_publish_decision
 from factonio.repos.publish_remote import base_target
 from factonio.verification import preview as pv
 
@@ -231,8 +233,10 @@ class TestPreviewTargets(LifecycleCase):
 
     def test_a_held_candidate_is_shown_but_cannot_start(self) -> None:
         self.deliver(unit=None)  # a Build without a Unit stamp is known by its branch
-        with mock.patch("factonio.projections.workstream_actions.specialist_hold", return_value=True):
-            self.assertIn("specialist review", self.offered(self.row())["start"] or "")
+        _set_repo_field("acme-svc", specialist_reviewers=[
+            {"id": "security", "name": "Security", "role": "required", "brief": "Check tokens.", "model": None}])
+        self.assertIn("specialist review", self.offered(self.row())["start"] or "")
+        _set_repo_field("acme-svc", specialist_reviewers=[])
         entry = get_repo("acme-svc")
         assert entry is not None
         trail.record_remote_base(base_target(entry, "origin", "main"), "missing", int(time.time() * 1000))
@@ -260,7 +264,13 @@ class TestPreviewTargets(LifecycleCase):
         self.deliver()
         row = self.row()
         rejected = {"verified": False, "reason": "rejected meanwhile", "lanes": []}
-        with mock.patch("factonio.repos.publish_verify.local_branch_verification_status", return_value=rejected):
+        judge = publish_verify.local_branch_verification_status
+
+        def rejected_meanwhile(*args: Any, **kw: Any) -> dict[str, Any]:
+            """The read the row is served from still passes; the check after it does not."""
+            return judge(*args, **kw) if kw.get("facts") is not None else rejected
+
+        with mock.patch.object(publish_verify, "local_branch_verification_status", rejected_meanwhile):
             self.assertIn("not locally verified", self.conflict("conflict", row, "start"))
         blocked = {"state": "blocked", "reason": "x"}
         with mock.patch("factonio.repos.publish_change.specialist_review", return_value=blocked):
@@ -371,7 +381,8 @@ class TestPreviewActions(LifecycleCase):
         self.drain()  # the fenced start first, then its cleanup
         after = self.row()
         self.assertEqual((after["state"], after["url"], self.offered(after)), ("closed", None, {"start": None}))
-        self.assertEqual([c["branch"] for c in previews.facade().load_views(only=WS)[0][1]["preview_candidates"]], ["feat/x"])
+        (unit,) = previews.facade().load_views(only=WS)[0][0]["units"]
+        self.assertEqual([a["pins"]["branch"] for a in unit["actions"] if a["kind"] == "publish_change"], ["feat/x"])
         self.assertEqual(_trail_rows("publish_change"), [])
 
     def test_an_unreadable_store_fails_closed_without_detail(self) -> None:
@@ -721,6 +732,297 @@ class TestReplacement(LifecycleCase):
                 self.assertEqual(self.do(owed, "clear", confirm=True)["state"], "closed")
                 self.drain()
                 self.assertEqual(previews.list_cleanup(), [])
+
+
+class SuccessorCase(LifecycleCase):
+    """A ready review of ``feat/x`` and a newer Build that may replace it."""
+
+    def build(self, *, unit: Optional[str], policy: str = "auto", metadata: Optional[str] = None, **handoff: Any) -> str:
+        """A finished Build with exactly this ``handoff``; ``metadata`` replaces what its run recorded."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        body = "- Repository: `acme/svc`\n" + (f"- Unit: `{unit}`\n" if unit else "")
+        with connect_closing() as conn:
+            card = kb.create_task(conn, title="[build] next", body=body, assignee="factonio", tenant=WS,
+                                  skills=["factonio:build"])
+        _complete(card, None, phase="build", publish_policy=policy, repo="acme/svc", **handoff)
+        if metadata is not None:
+            with connect_closing() as conn:
+                conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = ?", (metadata, card))
+                conn.commit()
+        return str(card)
+
+    def verify(self, *change: int, fast: bool = False, **kw: Any) -> dict[str, Any]:
+        """Open a real Verify round; ``fast``: Mechanical Checks stand in for its Behavior Check."""
+        write_spec(WS)
+        start_legacy_gate_stub()
+        try:
+            opened = spawn_verification_pair("acme-svc", WS, *change, **({"fast_path": _eligible()} if fast else {}), **kw)
+        finally:
+            stop_legacy_gate_stub()
+        self.assertEqual(opened["verify_behavior_task_id"] is None, fast, opened)
+        return opened
+
+    def passed(self, opened: dict[str, Any], sha: str) -> None:
+        for card in opened["spawned_cards"]:
+            _complete(card, "pass", head_sha=sha)
+
+    def successor(self, how: str, sha: str, *, unit: Optional[str], branch: str = "feat/x", fast: bool = False) -> None:
+        """A verified newer Build that left ``branch`` local or opened Change 17 from it."""
+        if how == "local":
+            self.passed(self.verify(branch=branch, head_sha=sha, base_branch="main", unit=unit, fast=fast), sha)
+        else:
+            build = self.build(unit=unit, pr_number=17, branch=branch, head_sha=sha)
+            self.passed(self.verify(17, head_sha=sha, impl_card_id=build, unit=unit, fast=fast), sha)
+
+    def each(self) -> Iterator[tuple[str, str, Optional[str], str]]:
+        """``(policy, how, Unit stamp, label)``, each on boards and stores of its own names."""
+        for policy in ("ask", "auto"):
+            for how in ("local", "change"):
+                for unit in ("one", None):
+                    yield policy, how, unit, f"{policy} {how} {'stamped' if unit else 'branch only'}"
+
+    def fresh(self) -> None:
+        """Start the next case from an empty home."""
+        self.doCleanups()
+        self.setUp()
+
+    def assert_replaced(self, old: dict[str, Any]) -> None:
+        """Hidden at once, stored once with one cleanup, unchanged by a replay, and closed by the drain."""
+        before = self.records()
+        shown = self.row(preview_id=old["preview_id"])
+        self.assertEqual((shown["state"], shown["url"], shown["artifact"]), ("cleaning", None, None))
+        self.assertEqual(self.records(), before)
+        self.hook("kanban_task_completed", task_id=self.cards[0])
+        stored = self.records()
+        self.assertEqual([(r["preview_id"], r["state"]) for r in previews.list_cleanup()], [(old["preview_id"], "cleaning")])
+        previews.reconcile()
+        previews.recover()
+        self.assertEqual((self.records(), len(self.queue)), (stored, 1))
+        self.drain()
+        self.assertTrue(self.cleaned(old["preview_id"]))
+        self.assertEqual((previews.list_cleanup(), self.stored_state(old)), ([], "closed"))
+
+    def stored_state(self, old: dict[str, Any]) -> str:
+        return next((a.state for r in host.STORE.read_all() for a in r.attempts if a.preview_id == old["preview_id"]), "closed")
+
+    def assert_kept(self, old: dict[str, Any], before: dict[str, bytes]) -> None:
+        previews.reconcile()
+        previews.recover()
+        self.assertEqual((self.records(), self.queue, previews.list_cleanup()), (before, [], []))
+        self.assertEqual(self.stored_state(old), "ready")
+
+
+class TestBranchSuccessor(SuccessorCase):
+    def test_a_verified_successor_on_the_same_branch_replaces_the_review_however_it_is_delivered(self) -> None:
+        for policy, how, unit, label in self.each():
+            with self.subTest(label):
+                self.fresh()
+                self.deliver(unit=unit)
+                old = self.reviewed()
+                _set_repo_field("acme-svc", publish_policy=policy)
+                if how == "local":
+                    sha = self.deliver(unit=unit, verified=False)
+                else:
+                    sha = "b" * 40
+                self.successor(how, sha, unit=unit)
+                self.assert_replaced(old)
+                starts = [r["head_sha"] for r in self.rows() if "start" in self.offered(r)]
+                self.assertEqual(starts, [sha] if (policy, how) == ("ask", "local") else [])
+
+    def test_a_change_that_is_not_the_same_unit_or_not_proven_replaces_nothing(self) -> None:
+        sha = "b" * 40
+        cases: dict[str, dict[str, Any]] = {
+            "unrelated branch": {"branch": "feat/other"}, "no branch": {}, "blank branch": {"branch": " "},
+            "unreadable handoff": {"branch": "feat/x", "metadata": "{"}, "unverified": {"branch": "feat/x"}}
+        for policy in ("ask", "auto"):
+            for label, handoff in cases.items():
+                with self.subTest(f"{policy} {label}"):
+                    self.fresh()
+                    self.deliver(unit=None)
+                    old, before = self.reviewed(), self.records()
+                    _set_repo_field("acme-svc", publish_policy=policy)
+                    build = self.build(unit=None, pr_number=17, head_sha=sha, **handoff)
+                    if label != "unverified":
+                        self.passed(self.verify(17, head_sha=sha, impl_card_id=build), sha)
+                    self.assert_kept(old, before)
+                    row = self.row(preview_id=old["preview_id"])
+                    self.assertEqual((row["state"], row["url"]), ("ready", old["url"] if policy == "ask" else None))
+
+    def test_a_late_verdict_on_an_older_change_never_replaces_a_newer_review(self) -> None:
+        sha = "b" * 40
+        self.deliver(branch="feat/old", unit="other")
+        build = self.build(unit=None, pr_number=17, branch="feat/x", head_sha=sha)
+        self.deliver(unit=None)
+        old, before = self.reviewed(branch="feat/x"), self.records()
+        self.passed(self.verify(17, head_sha=sha, impl_card_id=build), sha)
+        self.assert_kept(old, before)
+        self.assertEqual(self.row(preview_id=old["preview_id"]), old)
+
+
+class TestProofParity(SuccessorCase):
+    DEFERRED = {"deferred_criteria": [{"kind": "forge_checks", "criterion": "CI is green"}]}
+
+    def published(self, sha: str, base: str = "main") -> bool:
+        """What Publish itself answers for the successor on ``feat/x-2``."""
+        decision = local_publish_decision("acme/svc", "feat/x-2", sha, live_head=sha, target_base=base, workstream=WS,
+                                          consent={"publish_policy": "auto", "approval": "none"})[0]
+        return decision.allowed
+
+    def older(self, policy: str = "ask") -> tuple[dict[str, Any], str]:
+        """``(the ready review of feat/x, the head of a newer unverified Build on feat/x-2)``."""
+        self.fresh()
+        self.deliver()
+        old = self.reviewed()
+        _set_repo_field("acme-svc", publish_policy=policy)
+        return old, self.deliver(branch="feat/x-2", verified=False)
+
+    def test_mechanical_checks_in_place_of_a_behavior_check_replace_like_the_full_pair(self) -> None:
+        for policy in ("ask", "auto"):
+            for how in ("local", "change"):
+                for fast in (True, False):
+                    with self.subTest(policy=policy, how=how, fast=fast):
+                        old, sha = self.older(policy)
+                        self.successor(how, sha if how == "local" else "b" * 40, unit="one", branch="feat/x-2", fast=fast)
+                        if how == "local":
+                            self.assertTrue(self.published(sha))
+                        self.assert_replaced(old)
+                        starts = [r["branch"] for r in self.rows() if "start" in self.offered(r)]
+                        self.assertEqual(starts, ["feat/x-2"] if (policy, how) == ("ask", "local") else [])
+
+    def test_a_code_check_without_its_own_passing_receipt_proves_nothing(self) -> None:
+        for how in ("local", "change"):
+            for broken in ("failed", "missing", "other head"):
+                with self.subTest(how=how, receipt=broken):
+                    old, sha = self.older()
+                    before = self.records()
+                    head = sha if how == "local" else "b" * 40
+                    self.successor(how, head, unit="one", branch="feat/x-2", fast=True)
+                    self.break_receipt(broken)
+                    if how == "local":
+                        self.assertFalse(self.published(sha))
+                    self.assert_kept(old, before)
+                    self.assertEqual(self.rows(), [old])  # still in view, and the newer Build offers no start
+
+    def break_receipt(self, how: str) -> None:
+        with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
+            ((rowid, raw),) = conn.execute("SELECT rowid, evidence_json FROM decisions WHERE decision = 'spawn_verify'").fetchall()
+            ev = json.loads(raw)
+            if how == "missing":
+                del ev["mechanical_checks_receipt"]
+            elif how == "failed":
+                ev["mechanical_checks_receipt"]["ok"] = False
+            else:
+                ev["head_sha"] = "c" * 40
+            for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'decisions'").fetchall():
+                conn.execute(f"DROP TRIGGER {name}")  # the store refuses the damage this case needs
+            conn.execute("UPDATE decisions SET evidence_json = ? WHERE rowid = ?", (json.dumps(ev), rowid))
+            conn.commit()
+
+    def test_only_a_superseded_deferral_is_discounted(self) -> None:
+        cases = {"deferral": ("inconclusive", {"inconclusive_cause": "deferred_criteria", **self.DEFERRED}, True),
+                 "other cause": ("inconclusive", {"inconclusive_cause": "environment"}, False),
+                 "reject": ("reject", {}, False)}
+        for policy in ("ask", "auto"):
+            for label, (verdict, extra, proven) in cases.items():
+                with self.subTest(f"{policy} {label}"):
+                    old, sha = self.older(policy)
+                    before = self.records()
+                    first = self.verify(branch="feat/x-2", head_sha=sha, base_branch="main", unit="one")
+                    _complete(first["verify_code_task_id"], "pass", head_sha=sha)
+                    _complete(first["verify_behavior_task_id"], verdict, head_sha=sha, **extra)
+                    self.assert_kept(old, before)
+                    self.backdate(first["verify_behavior_task_id"])
+                    again = seed_local_verification("acme/svc", "feat/x-2", sha, workstream=WS) if not proven else None
+                    if again is None:
+                        opened = self.verify(branch="feat/x-2", head_sha=sha, base_branch="main", unit="one")
+                        _complete(opened["verify_code_task_id"], "pass", head_sha=sha)
+                        _complete(opened["verify_behavior_task_id"], "pass", head_sha=sha, **self.DEFERRED)
+                    self.assertEqual(self.published(sha), proven)
+                    if proven:
+                        self.assert_replaced(old)
+                    else:
+                        self.assert_kept(old, before)
+
+    def backdate(self, card: str) -> None:
+        """Only a strictly later pass supersedes, and this suite may create both in one second."""
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            conn.execute("UPDATE tasks SET created_at = created_at - 1 WHERE id = ?", (card,))
+            conn.commit()
+
+    def test_conflicting_or_other_verified_bases_prove_nothing(self) -> None:
+        for policy in ("ask", "auto"):
+            for bases in (("main", "release"), ("release",)):
+                with self.subTest(policy=policy, bases=bases):
+                    old, sha = self.older(policy)
+                    before = self.records()
+                    for base in bases:
+                        seed_local_verification("acme/svc", "feat/x-2", sha, base, workstream=WS)
+                    self.assertFalse(self.published(sha))
+                    self.assert_kept(old, before)
+                    self.assertEqual([r["branch"] for r in self.rows()], ["feat/x"])
+
+    def test_a_successor_that_a_required_specialist_holds_replaces_nothing_until_it_clears(self) -> None:
+        reviewer = {"id": "security", "name": "Security", "role": "required", "brief": "Check tokens.", "model": None}
+        for how in ("local", "change"):
+            with self.subTest(how):
+                old, sha = self.older()
+                before = self.records()
+                self.successor(how, sha if how == "local" else "b" * 40, unit="one", branch="feat/x-2")
+                _set_repo_field("acme-svc", specialist_reviewers=[reviewer])
+                self.assert_kept(old, before)
+                _set_repo_field("acme-svc", specialist_reviewers=[])
+                self.assert_replaced(old)
+
+
+class TestScopedHistory(LifecycleCase):
+    @contextlib.contextmanager
+    def reads(self) -> Iterator[dict[str, list[str]]]:
+        """Every real SQLite connection opened meanwhile and every statement it ran on the history."""
+        seen: dict[str, list[str]] = {"opens": [], "queries": []}
+        connect = sqlite3.connect
+
+        def traced(database: Any, *args: Any, **kw: Any) -> sqlite3.Connection:
+            conn = connect(database, *args, **kw)
+            seen["opens"].append(str(database))
+            conn.set_trace_callback(lambda sql: seen["queries"].append(sql) if any(
+                f" {t}" in sql for t in ("tasks", "task_runs", "decisions")) else None)
+            return conn
+
+        with mock.patch.object(sqlite3, "connect", traced):
+            yield seen
+
+    def test_history_reads_do_not_grow_with_ready_rows(self) -> None:
+        made, counts = 0, []
+        for units in (2, 4, 8):
+            for at in range(made, units):
+                for _ in range(3):  # each with a history of its own
+                    self.deliver(branch=f"feat/{at}", unit=f"u{at}")
+                self.reviewed(branch=f"feat/{at}")
+            made = units
+            before = self.records()
+            with self.reads() as listed:
+                rows = self.rows()
+            with self.reads() as reconciled:
+                previews.reconcile(WS)
+            self.assertEqual(sorted((r["branch"], r["state"], bool(r["url"]), r["error"]) for r in rows),
+                             [(f"feat/{at}", "ready", True, None) for at in range(units)])
+            self.assertEqual((self.records(), self.queue), (before, []))
+            counts.append([len(seen[k]) for seen in (listed, reconciled) for k in ("opens", "queries")])
+            self.assertTrue(all(counts[-1]), counts)
+        self.assertEqual((counts[1], counts[2]), (counts[0], counts[0]))
+
+        seed_local_verification("acme/svc", "feat/0", _git(self.repo, "rev-parse", "feat/0"), workstream=WS, verdict="reject")
+        self.assertEqual({r["branch"]: (r["url"], r["error"]) for r in self.rows() if r["error"]},
+                         {"feat/0": (None, preview_rows.UNVERIFIED)})
+        reviewer = {"id": "security", "name": "Security", "role": "required", "brief": "Check tokens.", "model": None}
+        _set_repo_field("acme-svc", specialist_reviewers=[reviewer])
+        with self.reads() as blocked:
+            self.assertEqual([(r["url"], r["error"]) for r in self.rows()], [(None, preview_rows.SPECIALIST)] * 8)
+        self.assertEqual(len(blocked["opens"]), counts[0][0])
 
 
 class TestRetirement(LifecycleCase):

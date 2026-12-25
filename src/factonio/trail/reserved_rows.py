@@ -9,7 +9,7 @@ from __future__ import annotations
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from ..foundation.vocabulary import (
     DESIGN_DECISION_CHOICES, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION,
@@ -71,6 +71,19 @@ def merge_only_rows_on(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         _MERGE_ONLY_NAMES).fetchall()
     if any(evidence_object(row["evidence_json"]) is None for row in stored):
         raise ValueError("a merge-only record on the Decision Trail is unreadable")
+    return [{**row, "seq": raw["seq"]} for row, raw in zip(enrich(conn, stored), stored, strict=True)]
+
+
+def rows_in_append_order_on(conn: sqlite3.Connection, decisions: Sequence[str]) -> list[dict[str, Any]]:
+    """`trail.query_decisions_in_append_order` of every Workstream on a lent connection, each row with its place ``seq``;
+    ``[]`` before the store has its schema."""
+    try:
+        stored = conn.execute(f"SELECT rowid AS seq, * FROM decisions WHERE decision IN ({', '.join('?' for _ in decisions)}) "
+                              "ORDER BY rowid", tuple(decisions)).fetchall()
+    except sqlite3.OperationalError as exc:
+        if _is_new_store(exc):
+            return []
+        raise
     return [{**row, "seq": raw["seq"]} for row, raw in zip(enrich(conn, stored), stored, strict=True)]
 
 

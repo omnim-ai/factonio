@@ -303,9 +303,9 @@ def _requests(facts: WorkstreamFacts, registry: Mapping[str, Any], repos: Sequen
     return requests, tuple(sorted(skipped))
 
 
-def _decide(requests: Mapping[str, Mapping[str, Mapping[str, Any]]], registry: Mapping[str, Any], *,
-            trail_conn: Optional[sqlite3.Connection], kanban_conn: Optional[sqlite3.Connection]
-            ) -> dict[str, dict[str, dict[str, Any]]]:
+def decide(requests: Mapping[str, Mapping[str, Mapping[str, Any]]], registry: Mapping[str, Any], *,
+           trail_conn: Optional[sqlite3.Connection], kanban_conn: Optional[sqlite3.Connection]
+           ) -> dict[str, dict[str, dict[str, Any]]]:
     """``{workstream: {Unit key: review}}`` of ``requests`` (same shape) in one `specialist_reviews` batch over the
     lent snapshots; nothing is read without requests. The same Unit key in two workstreams stays two requests, and a
     Card one workstream's rounds roster never blocks another's reviews when it is unreadable."""
@@ -320,11 +320,11 @@ def with_reviews(facts: Mapping[str, WorkstreamFacts], registry: Mapping[str, An
                  repos: Mapping[str, Sequence[str]], index: RosterIndex
                  ) -> dict[str, tuple[WorkstreamFacts, Reviewed]]:
     """``{workstream: (facts with specialist_reviews, what it decided)}`` for every workstream of a read: each
-    `_requests` entry plus its ``review`` (`_decide`: each Repository's history is read once, not per workstream).
+    `_requests` entry plus its ``review`` (`decide`: each Repository's history is read once, not per workstream).
     ``repos`` names every Repository each one's cards name; the skipped targets are returned so `review_versions`
     re-keys the view once one gains a roster."""
     plans = {n: _requests(f, registry, repos[n], index) for n, f in facts.items()}
-    decided = _decide({n: reqs for n, (reqs, _) in plans.items()}, registry, trail_conn=trail_conn,
+    decided = decide({n: reqs for n, (reqs, _) in plans.items()}, registry, trail_conn=trail_conn,
                       kanban_conn=kanban_conn)
     out: dict[str, tuple[WorkstreamFacts, Reviewed]] = {}
     for name, (requests, skipped) in plans.items():
@@ -353,7 +353,7 @@ def _recheck(sets: Mapping[str, Requests], registry: Mapping[str, Any], *, trail
              kanban_conn: Optional[sqlite3.Connection]) -> dict[str, str]:
     """Each name's `reviewed` digest as `specialist_reviews` decides its recorded requests now: one batched read over
     the lent snapshots, nothing read without requests."""
-    decided = _decide({n: {k: json.loads(r) for k, r in reqs} for n, reqs in sets.items()}, registry,
+    decided = decide({n: {k: json.loads(r) for k, r in reqs} for n, reqs in sets.items()}, registry,
                       trail_conn=trail_conn, kanban_conn=kanban_conn)
     return {n: _digest(reqs, decided[n]) for n, reqs in sets.items()}
 

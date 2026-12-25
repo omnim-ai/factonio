@@ -9,33 +9,34 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from contextlib import contextmanager, nullcontext
-from pathlib import Path
+from contextlib import contextmanager, nullcontext, suppress
 from types import MappingProxyType
 from typing import Any, Callable, Collection, ContextManager, Iterable, Iterator, Mapping, NamedTuple, NoReturn, Optional
 
-from ..config.config import in_worker_context
+from ..config.config import in_worker_context, list_repos
 from ..config.preview_store import PreviewStoreUnavailable
-from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, StoreChangedError, load_runs_by_task, query_workstream_cards,
-)
+from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, StoreChangedError, load_runs_by_task, read_snapshot
 from ..foundation.validators import validate_full_sha, validate_workstream_slug
+from ..projections import publish_bases
 from ..projections.preview_rows import (
     Offer, PreviewRow, Reader, attempt_row, cleanup_rows, unit_rows,
 )
 from ..projections.preview_served import ServedArtifact, serve_artifact
-from ..projections.watermark import StoreUnavailableError, host_roots, open_kanban
+from ..projections.watermark import StoreUnavailableError, host_roots, open_kanban, open_trail
 from ..repos import preview_host as host
 from ..repos.build_records import recorded_preview_hint
 from ..repos.pause_gate import forge_pause_refusal
 from ..repos.preview_files import recorded_artifact
 from ..repos.preview_recipe import committed_recipe, granted_digests, registered_checkout
+from ..repos.publish_rules import MISSING, unavailable_reason
+from ..trail import read_trail_snapshot
 from ..verification import preview
-from ..verification.preview import Candidate, Lifecycle, Review, UnitRef, Verified
+from ..verification.preview import Candidate, Lifecycle, Review, UnitRef
 from ..verification.preview_material import MaterialRefused
 from .common import facade
+from .preview_evidence import Evidence, read_evidence
 from .preview_target import (
-    UNKNOWN, live_heads, published_revisions, publishes_on_request, target_refusal, withheld,
+    BLOCKED_BY_SPECIALIST, UNKNOWN, live_heads, published_revisions, publishes_on_request, target_refusal, withheld,
 )
 
 ACTIONS = (preview.START, preview.RETRY, preview.STOP, preview.RETRY_CLEANUP, preview.CLEAR)
@@ -45,6 +46,7 @@ PAUSED = "The Workstream is paused, or its state cannot be confirmed. A current 
 INTEGRATION = "This Workstream delivers through an integration branch, which cannot be published yet."
 NOT_FOUND = "No such preview."
 _CLOSED = (preview.CLOSED,)
+READ_ATTEMPTS = 3
 
 
 class PreviewError(Exception):
@@ -74,13 +76,11 @@ def _stores() -> Iterator[None]:
 
 
 class _Scope(NamedTuple):
-    """One Workstream as the board and Trail describe it. ``known`` is ``False`` when this board has no Card of it."""
+    """One Workstream as the board and Trail describe it. ``keys``: Card id -> the served key of its Unit."""
 
-    known: bool
+    evidence: Evidence
     closed: bool
-    candidates: tuple[Mapping[str, Any], ...] = ()  # these 3: `workstream_actions.preview_facts`
-    verified: tuple[Mapping[str, Any], ...] = ()
-    builds: Mapping[str, int] = MappingProxyType({})
+    keys: Mapping[str, str] = MappingProxyType({})
 
 
 class _Unit(NamedTuple):
@@ -91,17 +91,21 @@ class _Unit(NamedTuple):
     reader: Reader
 
 
-def _scope(workstream: str) -> _Scope:
+def _evidence(workstream: str, reviews: Collection[Review]) -> Evidence:
+    """`read_evidence` in one snapshot of each store. An idle store that was checkpointed meanwhile is read again."""
+    for _ in range(READ_ATTEMPTS):
+        with suppress(StoreChangedError), open_kanban() as board, open_trail() as trail, read_snapshot(board), \
+                read_trail_snapshot(trail):
+            return read_evidence(workstream, reviews, board, trail)
+    raise StoreUnavailableError(UNAVAILABLE)
+
+
+def _scope(workstream: str, reviews: Collection[Review]) -> _Scope:
+    """``reviews`` were read before this, so a review started since is never judged by older facts."""
+    evidence = _evidence(workstream, reviews)
     for _detail, facts in facade().load_views(only=workstream):
-        return _Scope(True, facts["closed"], tuple(facts["preview_candidates"]), tuple(facts["preview_verified"]),
-                      facts["preview_builds"])
-    with open_kanban() as conn:
-        if conn is None:
-            return _Scope(False, False)
-        status, cards, _runs = query_workstream_cards(Path(), workstream=workstream, conn=conn)
-    if status != "ok":
-        raise StoreUnavailableError(UNAVAILABLE)
-    return _Scope(bool(cards), bool(cards) and all(c["status"] == "archived" for c in cards))
+        return _Scope(evidence, facts["closed"], facts["preview_units"])
+    return _Scope(evidence, evidence.archived)
 
 
 def _reader(ref: UnitRef, branches: Iterable[str] = ()) -> Reader:
@@ -110,18 +114,49 @@ def _reader(ref: UnitRef, branches: Iterable[str] = ()) -> Reader:
                   host_roots({ref.repo: facade().get_repo(ref.repo) or {}}))
 
 
-def _offer(ref: UnitRef, found: Mapping[str, Any], held: Optional[str]) -> Optional[Offer]:
+class _Request(NamedTuple):
+    """The verified branch a Unit waits to publish."""
+
+    unit_key: str
+    build: str
+    branch: str
+    head_sha: str
+    base: str
+    hold: Optional[str]  # why no review may start on it
+
+
+def _requests(scope: _Scope) -> dict[UnitRef, _Request]:
+    """What each Unit would publish now: the revision its newest finished Build left local, once that passed the
+    verification Publish asks for and its Repository waits for the owner. An older Build never stands in for it, and an
+    unconfirmed remote base holds nothing, since a preview pushes nothing."""
+    found = {}
+    bases = publish_bases.load(list_repos()) if scope.evidence.newest else None
+    for ref, delivery in scope.evidence.newest.items():
+        key, entry = scope.keys.get(delivery.build), facade().get_repo(ref.repo)
+        target = delivery.targets[0] if delivery.targets else None
+        proof = scope.evidence.proofs.get(target) if target else None
+        if key is None or bases is None or target is None or target.branch is None or not publishes_on_request(entry) \
+                or proof is None or not proof.verified or proof.base is None:
+            continue
+        missing = bases.state(target.repo, proof.base) == MISSING
+        found[ref] = _Request(key, delivery.build, target.branch, target.head_sha, proof.base,
+                              BLOCKED_BY_SPECIALIST if not proof.cleared else
+                              unavailable_reason(MISSING, proof.base, target.repo) if missing else None)
+    return found
+
+
+def _offer(ref: UnitRef, found: _Request, held: Optional[str]) -> Optional[Offer]:
     """The start ``found`` allows, ``None`` when its commit declares no valid recipe."""
     checkout = registered_checkout(ref)
     try:
-        recipe = committed_recipe(checkout[0], found["head_sha"]) if checkout is not None else None
+        recipe = committed_recipe(checkout[0], found.head_sha) if checkout is not None else None
     except ValueError:
         return None
     if recipe is None:
         return None
-    candidate = Candidate(found["unit_key"], found["build"], found["branch"], found["base"], found["head_sha"],
-                          recipe.digest, recipe.recipe["kind"])
-    return Offer(candidate, held or found["hold"])
+    candidate = Candidate(found.unit_key, found.build, found.branch, found.base, found.head_sha, recipe.digest,
+                          recipe.recipe["kind"])
+    return Offer(candidate, held or found.hold)
 
 
 def _held(workstream: str, repo: Optional[str] = None, branch: Optional[str] = None) -> Optional[str]:
@@ -132,69 +167,48 @@ def _held(workstream: str, repo: Optional[str] = None, branch: Optional[str] = N
     return INTEGRATION if refusal.get("blocked_by") == "integration_unavailable" else PAUSED
 
 
-def _candidates(workstream: str, scope: _Scope) -> dict[UnitRef, Mapping[str, Any]]:
-    """The publish candidates of Repositories whose verified branches wait for the owner."""
-    found = {}
-    for candidate in scope.candidates:
-        entry = facade().get_repo(candidate["repo"])
-        if entry is not None and publishes_on_request(entry):
-            found[UnitRef(str(entry["slug"]), workstream, candidate["unit"])] = candidate
-    return found
-
-
-def _verified(workstream: str, scope: _Scope) -> dict[UnitRef, Verified]:
-    """The newest verified revision of each Unit, also in a Repository that publishes without the owner."""
-    found = {}
-    for new in scope.verified:
-        entry = facade().get_repo(new["repo"])
-        if entry is not None:
-            found[UnitRef(str(entry["slug"]), workstream, new["unit"])] = Verified(new["build"], new["branch"], new["head_sha"])
-    return found
-
-
-def _readers(stored: Iterable[Review], found: Mapping[UnitRef, Mapping[str, Any]]) -> dict[str, Reader]:
+def _readers(stored: Iterable[Review], found: Mapping[UnitRef, _Request]) -> dict[str, Reader]:
     """One `Reader` per Repository, whatever its number of Units."""
     branches: dict[str, set[str]] = {}
     for review in stored:
         branches.setdefault(review.ref.repo, set()).update(a.candidate.branch for a in review.attempts)
     for ref, candidate in found.items():
-        branches.setdefault(ref.repo, set()).add(candidate["branch"])
+        branches.setdefault(ref.repo, set()).add(candidate.branch)
     refs = {r.repo: r for r in [*(s.ref for s in stored), *found]}
     return {repo: _reader(refs[repo], names) for repo, names in branches.items()}
 
 
-def _units(workstream: str, reviews: Collection[Review], scope: _Scope, *, offers: bool = True) -> list[_Unit]:
-    """Every Unit of ``workstream`` with a review or a publish candidate. ``reviews`` were read before ``scope``, so a
-    review started since is never judged by older facts. One Trail read and one Git call per Repository in total, plus
-    Publish's own check of each ready revision. Without ``offers`` nothing is offered or shown."""
-    stored, found = {r.ref: r for r in reviews}, _candidates(workstream, scope)
+def _units(workstream: str, reviews: Collection[Review], *, offers: bool = True) -> tuple[_Scope, list[_Unit]]:
+    """Every Unit of ``workstream`` with a review or a publish request, from one `read_evidence` and one Git call per
+    Repository, whatever their number. Without ``offers`` nothing is offered or shown."""
+    scope = _scope(workstream, reviews)
+    stored, found = {r.ref: r for r in reviews}, _requests(scope)
     if not stored and not found:
-        return []
-    published, readers, verified = published_revisions(), _readers(reviews, found), _verified(workstream, scope)
+        return scope, []
+    published, readers = published_revisions(scope.evidence.rows), _readers(reviews, found)
     held = _held(workstream) if offers and found else None
     out = []
     for ref in {**stored, **found}:
-        review, candidate = stored.get(ref) or Review(ref), found.get(ref)
-        reader = readers[ref.repo]
+        review, request = stored.get(ref) or Review(ref), found.get(ref)
+        reader, entry = readers[ref.repo], facade().get_repo(ref.repo)
         heads = reader.heads or {}
-        revision = (candidate["branch"], candidate["head_sha"]) if candidate else None
-        gone = published.get(str((facade().get_repo(ref.repo) or {}).get("repo") or "").lower(), frozenset())
-        over = preview.ended(review, Lifecycle(scope.closed, verified.get(ref), scope.builds, gone, heads))
-        current = candidate is not None and not scope.closed and revision not in gone \
-            and heads.get(candidate["branch"]) == candidate["head_sha"]
-        offer = _offer(ref, candidate, held) if offers and candidate and current else None
+        gone = published.get(str((entry or {}).get("repo") or "").lower(), frozenset())
+        over = preview.ended(review, Lifecycle(scope.closed, scope.evidence.verified.get(ref), scope.evidence.builds, gone,
+                                               heads))
+        current = request is not None and not scope.closed and (request.branch, request.head_sha) not in gone \
+            and heads.get(request.branch) == request.head_sha
+        offer = _offer(ref, request, held) if offers and request and current else None
         after = preview.reconcile(review, over, granted=reader.granted)
         ready = after.current.candidate if after.current and after.state == preview.READY else None
-        if offers and ready is not None and heads.get(ready.branch) == ready.head_sha:
-            reader = reader._replace(withheld=withheld(ref, ready, ready.head_sha))
+        if offers and ready is not None:
+            reader = reader._replace(withheld=withheld(entry, scope.evidence.proof(entry, ready)))
         out.append(_Unit(review, after, over, offer, reader))
-    return out
+    return scope, out
 
 
 def _load(workstream: str) -> tuple[_Scope, list[_Unit]]:
     reviews = [r for r in host.STORE.read_all() if r.ref.workstream == workstream]
-    scope = _scope(workstream)
-    return scope, _units(workstream, reviews, scope)
+    return _units(workstream, reviews)
 
 
 def _recorded(review: Review) -> _Unit:
@@ -219,7 +233,7 @@ def list_previews(workstream: Any) -> list[PreviewRow]:
     name = _slug(workstream)
     with _stores():
         scope, units = _load(name)
-        if not units and not scope.known:
+        if not units and not scope.evidence.known:
             raise PreviewError("not_found", "No Workstream with that name.")
         return [row for u in units for row in unit_rows(u.review, u.offer, u.reader)]
 
@@ -396,7 +410,7 @@ def reconcile(workstream: Optional[str] = None) -> None:
             reviews.setdefault(review.ref.workstream, []).append(review)
     for name, mine in reviews.items():
         try:
-            units = _units(name, mine, _scope(name), offers=False)
+            units = _units(name, mine, offers=False)[1]
         except (StoreUnavailableError, StoreChangedError, sqlite3.Error, OSError, ValueError) as exc:
             facade().logger.warning("factonio preview facts unavailable: %s", type(exc).__name__)
             units = [_recorded(r) for r in mine]

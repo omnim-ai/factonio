@@ -32,6 +32,7 @@ from .forge import entry_checkout
 from .round_scope import CardRuns as CardRuns
 from .round_scope import LandingRound, landing_claim, read_landing_round
 from ..verification.merge_only import freshness_problem
+from ..verification.verify_facts import VerifyFacts
 from ..verification.panel import (
     explicit_verify_verdict,
     load_panel_lanes,
@@ -118,10 +119,10 @@ def _card_verdict_refusal(task: Mapping[str, Any], runs: list[dict[str, Any]]) -
     return f"Verify card {task.get('id')} is {task.get('status') or 'unknown'} with verdict {verdict or 'none'}"
 
 
-def _panel_outcome(panel_id: str, evidence: Mapping[str, Any]) -> VerifyOutcome:
+def _panel_outcome(panel_id: str, evidence: Mapping[str, Any], facts: Optional[VerifyFacts] = None) -> VerifyOutcome:
     """Fail-closed consensus over the roster of the active ``spawn_verify`` row itself (never re-queried); only a
     whole roster (`panel_roster`) whose every lane is done can be a countersignable ``reject`` / ``inconclusive``."""
-    lanes = load_panel_lanes(resolve_kanban_db_path(), panel_ids=[panel_id]).get(panel_id, [])
+    lanes = load_panel_lanes(resolve_kanban_db_path(), panel_ids=[panel_id], facts=facts).get(panel_id, [])
     roster = panel_roster(evidence)
     if not roster.lane_ids:
         return VerifyOutcome(f"Verification panel {panel_id} has no recorded lane roster; consensus cannot be proven",
@@ -308,10 +309,11 @@ def _recorded_head(value: Any) -> Optional[str]:
     return value.strip().lower() if isinstance(value, str) and value.strip() else None
 
 
-def _active_round_outcome(row: Mapping[str, Any], cards: CardRuns, bind: HeadBinding) -> VerifyOutcome:
+def _active_round_outcome(row: Mapping[str, Any], cards: CardRuns, bind: HeadBinding,
+                          facts: Optional[VerifyFacts] = None) -> VerifyOutcome:
     evidence = row["evidence"]
     panel_id = evidence.get("panel_id")
-    verdict = _panel_outcome(str(panel_id), evidence) if panel_id else _standard_round_outcome(evidence, cards)
+    verdict = _panel_outcome(str(panel_id), evidence, facts) if panel_id else _standard_round_outcome(evidence, cards)
     if verdict.refusal is not None:
         return replace(verdict, round_head_sha=_recorded_head(evidence.get("head_sha")))
     head = bind(evidence.get("head_sha"))
@@ -337,13 +339,14 @@ def verify_state_refusal(
                                 cwd=cwd, base_branch=base_branch).refusal
 
 
-def _stale_merge(full_repo: str, pr_number: int, found: LandingRound, live_head: Optional[str]) -> Optional[str]:
+def _stale_merge(full_repo: str, pr_number: int, found: LandingRound, live_head: Optional[str],
+                 facts: Optional[VerifyFacts] = None) -> Optional[str]:
     """Why the governing round is not the fresh Verify a merge-only Build of this Change requires, else ``None``."""
     try:
-        facts = fresh_verify_facts(full_repo, pr_number, found)
+        fresh = fresh_verify_facts(full_repo, pr_number, found, facts)
     except ValueError:
         return "the merge-only Build records of this Change could not be read; refusing to merge"
-    return None if facts is None else freshness_problem(facts, None if live_head is None else live_head.lower())
+    return None if fresh is None else freshness_problem(fresh, None if live_head is None else live_head.lower())
 
 
 def patch_pass_carries(full_repo: str, change_id: int) -> bool:
@@ -355,6 +358,7 @@ def verify_state_outcome(
     full_repo: str, pr_number: int, *, head_sha: Optional[str] = None, allow_patch_continuity: bool = False,
     cwd: Optional[Path] = None, base_branch: Optional[str] = None,
     claim: Optional[SubjectClaim] = None, found: Optional[LandingRound] = None, pinned: bool = False,
+    facts: Optional[VerifyFacts] = None,
 ) -> VerifyOutcome:
     """Why existing Verify / Panel state for ``full_repo#pr_number`` forbids a merge, or ``None`` when there is none
     or it passes. Cards and rounds are matched by the PR identity, then narrowed to the one Unit ``claim`` names or the
@@ -369,17 +373,18 @@ def verify_state_outcome(
     carries a countersignable failing set (`VerifyOutcome`); every other refusal carries none. ``found`` is the
     `LandingRound` the caller already read (``None``: read it here). ``pinned`` also refuses a deciding
     verdict or round that records no head (positive exact-head proof, `absorption.exact_verified_head`). After a
-    merge-only Build only a fresh round of its merged head can pass (`verification.merge_only.freshness_problem`)."""
+    merge-only Build only a fresh round of its merged head can pass (`verification.merge_only.freshness_problem`).
+    ``facts`` answer for the stores when a batch already read them."""
     if found is None:
-        found = read_landing_round(full_repo, {"pr_number": pr_number}, claim)
+        found = read_landing_round(full_repo, {"pr_number": pr_number}, claim, facts)
     if not found.readable:
         return VerifyOutcome(_UNREADABLE)
     if found.refusal is not None and found.subject is None:
         return VerifyOutcome(found.refusal)
     bind = head_binding(head_sha, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch,
                         pinned=pinned or found.needs_head)
-    outcome = _unit_outcome(found, full_repo, pr_number, bind, head_sha=head_sha, base_branch=base_branch)
-    stale = _stale_merge(full_repo, pr_number, found, head_sha)
+    outcome = _unit_outcome(found, full_repo, pr_number, bind, head_sha=head_sha, base_branch=base_branch, facts=facts)
+    stale = _stale_merge(full_repo, pr_number, found, head_sha, facts)
     if stale is not None:  # a missing fresh Verify is no Verdict: no failing set, so no countersign covers it
         return VerifyOutcome("; ".join(w for w in (stale, found.refusal, outcome.refusal) if w))
     if found.refusal is not None:  # another Workstream's review: its own refusal is named, its pass never used
@@ -400,8 +405,9 @@ def _round_problem(found: LandingRound) -> Optional[str]:
 
 
 def _unit_outcome(found: LandingRound, full_repo: str, pr_number: int, bind: HeadBinding, *, head_sha: Optional[str],
-                  base_branch: Optional[str]) -> VerifyOutcome:
-    """`verify_state_outcome` of the one Unit ``found`` proves."""
+                  base_branch: Optional[str], facts: Optional[VerifyFacts] = None) -> VerifyOutcome:
+    """`verify_state_outcome` of the one Unit ``found`` proves. A batch asks only whether it passed, so over ``facts`` the
+    receipts that decide whether an owner may countersign a failure are not read."""
     mine, row = found.cards, found.row
     active = sorted(str(t["id"]) for t, _ in mine if t.get("status") not in INACTIVE_CARD_STATUSES)
     if active:
@@ -410,7 +416,9 @@ def _unit_outcome(found: LandingRound, full_repo: str, pr_number: int, bind: Hea
     if problem is not None:
         return VerifyOutcome(problem)
     if row is not None:
-        outcome = _active_round_outcome(row, mine, bind)
+        outcome = _active_round_outcome(row, mine, bind, facts)
+        if facts is not None:
+            return VerifyOutcome(outcome.refusal, round_id=str(row["id"]))
         refs = _receipt_refs(row["evidence"], [r for t, r in mine if str(t["id"]) in _round_card_ids(row["evidence"])])
         return replace(_mechanical_verify_hold(outcome, full_repo, pr_number, live_head=head_sha,
                                                base_branch=base_branch, refs=refs,
@@ -621,12 +629,13 @@ def verify_gate(
 
 def local_verification_refusal(
     full_repo: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str],
-    exclude: Collection[str] = (),
+    exclude: Collection[str] = (), facts: Optional[VerifyFacts] = None,
 ) -> tuple[Optional[str], dict[str, Any]]:
-    """``(why the exact (repo, branch, head_sha) is not locally verified against target_base or None, status)``."""
+    """``(why the exact (repo, branch, head_sha) is not locally verified against target_base or None, status)``;
+    ``facts`` answer for the stores when a batch already read them."""
     status = local_branch_verification_status(
         resolve_kanban_db_path(), repo=full_repo, branch=branch, head_sha=sha, workstream=workstream,
-        exclude=exclude,
+        exclude=exclude, facts=facts,
     )
     if status.get("verified") is not True:
         return f"Not locally verified at {sha}: {status.get('reason')}", status
@@ -796,11 +805,13 @@ def _lane_ids(status: Mapping[str, Any]) -> set[str]:
     return {str(lane.get("task_id")) for lane in status.get("lanes") or [] if isinstance(lane, Mapping)}
 
 
-def _local_round_row(lane_ids: set[str], *, branch: str, workstream: Optional[str]) -> Optional[Mapping[str, Any]]:
+def _local_round_row(lane_ids: set[str], *, branch: str, workstream: Optional[str],
+                     facts: Optional[VerifyFacts] = None) -> Optional[Mapping[str, Any]]:
     """The newest unsuperseded ``spawn_verify`` row of ``branch`` naming one of ``lane_ids`` (``None`` when there is
     none; an unreadable `trail.db` is caught by `_receipt_integrity` and reads as no round)."""
     rows = query_decisions_by_name_safe("spawn_verify", workstream=workstream or None, phase="verify",
-                                        include_superseded=False)
+                                        include_superseded=False) if facts is None else \
+        facts.spawned(workstream, include_superseded=False)
     for row in rows or []:
         ev = row.get("evidence")
         if isinstance(ev, Mapping) and ev.get("branch") == branch and _round_card_ids(ev) & lane_ids:
@@ -808,7 +819,24 @@ def _local_round_row(lane_ids: set[str], *, branch: str, workstream: Optional[st
     return None
 
 
-def local_round_id(status: Mapping[str, Any], *, branch: str, workstream: Optional[str]) -> Optional[str]:
+def local_round_id(status: Mapping[str, Any], *, branch: str, workstream: Optional[str],
+                   facts: Optional[VerifyFacts] = None) -> Optional[str]:
     """The ``spawn_verify`` round whose Cards a local verification ``status`` judged (``None``: none)."""
-    row = _local_round_row(_lane_ids(status), branch=branch, workstream=workstream)
+    row = _local_round_row(_lane_ids(status), branch=branch, workstream=workstream, facts=facts)
     return None if row is None else str(row["id"])
+
+
+def change_verification_refusal(full_repo: str, number: int, sha: str, claim: SubjectClaim,
+                                facts: VerifyFacts) -> tuple[Optional[str], LandingRound]:
+    """``(why Change number is not positively verified at exactly sha or None, its governing round)`` over ``facts``: the
+    Merge Gate's own Verify rule (`verify_state_outcome`) with every deciding Verdict naming ``sha``. What no round or
+    Card ever reviewed proves nothing here, and a Code Check stands alone only beside the passing Mechanical Checks
+    receipt its round recorded, as for a local branch. It lands nothing and reads no owner countersign."""
+    found = read_landing_round(full_repo, {"pr_number": number}, claim, facts)
+    outcome = verify_state_outcome(full_repo, number, head_sha=sha, found=found, pinned=True, facts=facts)
+    if outcome.refusal is not None or outcome.untracked:
+        return outcome.refusal or "No Verification of this Change is recorded", found
+    evidence = {} if found.row is None else found.row["evidence"]
+    if evidence.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY and not _replaces_behavior_check(evidence):
+        return "The Mechanical Checks receipt replacing the Behavior Check is missing, malformed or not passing", found
+    return None, found

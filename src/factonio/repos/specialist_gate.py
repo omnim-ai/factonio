@@ -45,7 +45,7 @@ from ..trail.store import (
 from .forge import entry_checkout, repo_forge_id
 from .git_ops import verify_commit
 from .roster_index import RosterIndex, index_rosters, repo_spellings
-from .round_scope import read_landing_round, round_matches as _round_matches
+from .round_scope import LandingRound, read_landing_round, round_matches as _round_matches
 from ..verification.land_gate import (
     SPECIALIST_ACTIONS,
     SPECIALIST_VERDICTS,
@@ -509,11 +509,10 @@ def _round_drift(target: Target, newest: Optional[tuple[dict[str, Any], Any]], v
            f"({verify_round_id or 'none'}); retry once the rounds settle"
 
 
-def _unit_gathered(gathered: Gathered, repo: str, target: Target, claim: SubjectClaim) -> Gathered:
-    """``gathered`` narrowed to the rounds of the Unit a landing's ``claim`` names, its governing round first: another
+def _unit_gathered(gathered: Gathered, found: LandingRound) -> Gathered:
+    """``gathered`` narrowed to the rounds of the Unit a landing's claim ``found``, its governing round first: another
     Unit's round neither clears nor blocks it, and an unknown Unit or round is an evidence error. So is a round of the
     Unit recorded after ``gathered`` was read: no older round is judged in its place."""
-    found = read_landing_round(repo, target, claim)
     if not found.readable:
         return "trail.db or kanban.db could not be read", True, [], {}, []
     by_id = {str(row["id"]): (row, roster) for row, roster in gathered[2]}
@@ -542,7 +541,7 @@ def specialist_review(repo_spec: str, target: Target, *, live_head: Any, target_
     if error is None and entry is not None:
         gathered = _gather(entry, target)
         if claim is not None and not gathered[1]:
-            gathered = _unit_gathered(gathered, str(entry.get("repo") or repo_spec), target, claim)
+            gathered = _unit_gathered(gathered, read_landing_round(str(entry.get("repo") or repo_spec), target, claim))
     if gathered[1] and raise_unavailable:
         raise SpecialistStoreUnavailableError(f"specialist review evidence is unavailable: {gathered[0]}")
     return _assemble(entry or {"repo": repo_spec}, target, reviewers, revision, gathered, live_head=live_head,
@@ -563,7 +562,8 @@ def rostered_claims(repo_spec: str, target: Target) -> list[Optional[SubjectClai
 
 def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapping[str, Any], *, trail_conn: Any,
                        kanban_conn: Any, scopes: Optional[Mapping[str, str]] = None) -> dict[str, dict[str, Any]]:
-    """`specialist_review` (no built-in round binding) of each request ``{repo, target, live_head, target_base}``
+    """`specialist_review` of each request ``{repo, target, live_head, target_base}`` (bound to a built-in round only by
+    its ``verify_round_id``, to one Unit only by the `LandingRound` its claim ``found``)
     over an already read ``registry`` and lent `trail.db` / `kanban.db` connections inside the caller's read
     snapshots (``None``: that store is absent): one row read and index per Repository and family, and one Card read,
     however many requests, so every review of a read describes one store state. An unreadable store blocks the
@@ -597,11 +597,9 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
                                            (*recorded[:4], index.countersigns_for(recorded[2]))):
                     out[key][SIGNED_ROUNDS] = signed
             continue
-        gathered: Gathered = (error, False, [], {}, [])
-        if error is None:
-            gathered = _request_gathered(*lent)
-        out[key] = _assemble(entry, req["target"], reviewers, revision, gathered,
-                             live_head=req["live_head"], target_base=req["target_base"])
+        gathered: Gathered = (error, False, [], {}, []) if error is not None else _request_gathered(*lent, req.get("found"))
+        out[key] = _assemble(entry, req["target"], reviewers, revision, gathered, live_head=req["live_head"],
+                             target_base=req["target_base"], verify_round_id=req.get("verify_round_id", _UNBOUND))
         if deciding := _deciding_runs(out[key], gathered[3]):
             out[key][DECIDING_RUNS] = deciding
         if signed := signed_rounds(entry, req["target"], gathered):
@@ -813,11 +811,14 @@ def _recorded_evidence(index: Optional[RepoRounds], rounds: list[tuple[dict[str,
 
 
 def _request_gathered(index: Optional[RepoRounds], rounds: list[tuple[dict[str, Any], Any]],
-                      tasks: Mapping[str, dict[str, Any]], runs: Mapping[str, Any], cards_error: Optional[str]
-                      ) -> Gathered:
-    """One valid-policy live request's `_recorded_evidence` checked like `_gather`."""
+                      tasks: Mapping[str, dict[str, Any]], runs: Mapping[str, Any], cards_error: Optional[str],
+                      found: Optional[LandingRound] = None) -> Gathered:
+    """One valid-policy live request's `_recorded_evidence` checked like `_gather`, for the Unit ``found`` when given."""
     recorded = _recorded_evidence(index, rounds, tasks, runs, cards_error)
-    return recorded if recorded[0] is not None or index is None else _gathered(index, rounds, recorded[3])
+    if recorded[0] is not None or index is None:
+        return recorded
+    gathered = _gathered(index, rounds, recorded[3])
+    return gathered if found is None else _unit_gathered(gathered, found)
 
 
 def _assemble(entry: Mapping[str, Any], target: Target, reviewers: list[dict[str, Any]], revision: Optional[str],

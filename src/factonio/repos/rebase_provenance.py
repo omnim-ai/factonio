@@ -7,7 +7,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from ..config.config import get_repo
 from ..foundation.store_kanban import query_workstream_cards, read_task_row, resolve_kanban_db_path
@@ -106,9 +106,15 @@ def _update_of(row: Mapping[str, Any], req: RebaseRequest, entry: Mapping[str, A
                       row["result"] == "continuous")
 
 
-def recorded_updates(req: RebaseRequest, entry: Mapping[str, Any]) -> list[HeadUpdate]:
-    """Every sent update of the Change recorded for ``req``'s Build, oldest first."""
-    rows = [r for name in ("restack_change", "rebase_change") for r in reversed(query_decisions_by_name(name))]
+UPDATE_DECISIONS = ("restack_change", "rebase_change")
+
+
+def recorded_updates(req: RebaseRequest, entry: Mapping[str, Any],
+                     recorded: Optional[Sequence[Mapping[str, Any]]] = None) -> list[HeadUpdate]:
+    """Every sent update of the Change recorded for ``req``'s Build, oldest first. ``recorded``: the Trail rows a batch
+    already read, in append order (``None``: read them)."""
+    rows = [r for name in UPDATE_DECISIONS for r in (
+        reversed(query_decisions_by_name(name)) if recorded is None else (x for x in recorded if x["decision"] == name))]
     found = (_update_of(r, req, entry) for r in sorted(rows, key=lambda r: str(r["ts"])))
     return [u for u in found if u is not None]
 

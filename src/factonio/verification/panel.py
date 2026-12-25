@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Collection, Mapping, Optional
+from typing import Any, Collection, Mapping, Optional, Union
 
 # `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
 # reaches the thin `store_kanban` / `trail` query shells.
@@ -67,6 +67,7 @@ from .panel_parts.refs import (
     run_spends_retry as run_spends_retry,
     task_budgeted_runs as task_budgeted_runs,
 )
+from .verify_facts import VerifyFacts
 
 
 # Orchestrator-written stamp of an unpublished local-branch verification target (spawn_verification_pair).
@@ -452,15 +453,16 @@ def load_panel_lanes(
     pr_number: Optional[int] = None,
     branch: Optional[str] = None,
     assignee: str = WORKER_PROFILE,
+    facts: Optional[VerifyFacts] = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Read panel verification cards from `kanban.db` (read-only), grouped by ``panel_id``.
 
     ``pr_number`` keeps only PR-target lanes for that PR; ``branch`` only local-branch-target lanes
-    for that branch.
+    for that branch. ``facts`` answer for the board when a batch already read it.
     """
     tasks, runs_by_task = query_panel_tasks(
         db_path, assignee=assignee, workstream=workstream, panel_ids=panel_ids, open_ro=open_kanban_ro
-    )
+    ) if facts is None else facts.panel_cards(assignee)
     grouped: dict[str, list[dict[str, Any]]] = {}
     wanted = set(panel_ids or [])
     for task in tasks:
@@ -510,7 +512,7 @@ def _apply_panel_status(
     blockers: list[dict[str, Any]],
     blocker_note: str,
     sha: str,
-    trail_db: Optional[Path],
+    trail_db: TrailSource,
 ) -> None:
     def _recency(pid: str) -> tuple[float, int]:
         return max((float(t.get("created_at") or 0), int(t.get("seq") or 0)) for t, _ in panels[pid])
@@ -542,11 +544,16 @@ def valid_mechanical_checks_receipt(receipt: Any) -> bool:
     return not contains_holdout_reference(json.dumps(receipt, sort_keys=True, default=str))
 
 
+TrailSource = Union[Path, VerifyFacts, None]  # `trail.db` (``None``: the default one), or the rounds a batch already read
+
+
 def _spawn_verify_rows(
-    workstream: Optional[str], db_path: Optional[Path], *, include_superseded: Optional[bool] = None
+    workstream: Optional[str], db_path: TrailSource, *, include_superseded: Optional[bool] = None
 ) -> Optional[list[dict[str, Any]]]:
     """Every ``spawn_verify`` row of ``workstream`` (unwindowed, so >500 newer verify rows never hide it); ``None``
     when `trail.db` is unreadable. A patched ``query_decisions`` seam keeps receiving the generic query."""
+    if isinstance(db_path, VerifyFacts):
+        return db_path.spawned(workstream, include_superseded=include_superseded)
     if query_decisions is _trail_query_decisions:
         return query_decisions_by_name_safe("spawn_verify", workstream=workstream or None, phase="verify",
                                             include_superseded=include_superseded, db_path=db_path)
@@ -561,7 +568,7 @@ def _mechanical_only_status(
     base_branch: str,
     sha: str,
     workstream: Optional[str],
-    trail_db: Optional[Path],
+    trail_db: TrailSource,
 ) -> str:
     """``pass`` / ``failed`` / ``none`` for the zero-LLM Mechanical Checks recorded on `spawn_verify` (read-only).
 
@@ -627,6 +634,7 @@ def local_branch_verification_status(
     workstream: Optional[str] = None,
     trail_db: Optional[Path] = None,
     exclude: Collection[str] = (),
+    facts: Optional[VerifyFacts] = None,
 ) -> dict[str, Any]:
     """Has the exact unpublished ``(repo, branch, head_sha)`` passed local verification? Read-only.
 
@@ -642,7 +650,7 @@ def local_branch_verification_status(
     both modes, except a deferral-only Behavior Check a later passing one supersedes (`superseded_card_ids`): it
     stays in ``lanes`` but neither blocks nor counts as a card that must pass. Returns ``{verified, mode, consensus,
     reason, panel_id, base_branch, lanes}`` (plus ``blackbox_mode`` for Mechanical Checks only); `kanban.db` is
-    opened ``mode=ro`` and never created.
+    opened ``mode=ro`` and never created. ``facts`` answer for both stores when a batch already read them.
     """
     sha = head_sha.strip().lower() if isinstance(head_sha, str) else ""
     repo_key = repo.strip().lower() if isinstance(repo, str) else ""
@@ -650,7 +658,8 @@ def local_branch_verification_status(
         return _status_result(reason="Invalid verification target: repo, branch and a full head SHA are required.")
     state, tasks, runs_by_task = query_local_verify_cards(
         Path(db_path), branch=branch, workstream=workstream, open_ro=open_kanban_ro
-    )
+    ) if facts is None else facts.local_cards(branch, workstream)
+    rounds: TrailSource = trail_db if facts is None else facts
     if state != "ok":
         return _status_result(reason=_KANBAN_UNAVAILABLE[state])
 
@@ -676,17 +685,17 @@ def local_branch_verification_status(
 
     panels = _group_panels(matched)
     if panels:
-        _apply_panel_status(out, panels, blockers=blockers, blocker_note=blocker_note, sha=sha, trail_db=trail_db)
+        _apply_panel_status(out, panels, blockers=blockers, blocker_note=blocker_note, sha=sha, trail_db=rounds)
         return out
     has_behavior_card = any(c["phase"] == "verify-behavior" for c in standard)
     mechanical_checks = "none" if has_behavior_card else _mechanical_only_status(
-        standard, branch=branch, base_branch=bases[0], sha=sha, workstream=workstream, trail_db=trail_db)
+        standard, branch=branch, base_branch=bases[0], sha=sha, workstream=workstream, trail_db=rounds)
     _apply_standard_status(out, standard, blockers=blockers, blocker_note=blocker_note, sha=sha,
                            mechanical_checks=mechanical_checks)
     return out
 
 def recorded_panel_roster(
-    panel_id: str, lanes: list[dict[str, Any]], *, db_path: Optional[Path] = None
+    panel_id: str, lanes: list[dict[str, Any]], *, db_path: TrailSource = None
 ) -> Optional[PanelRoster]:
     """The `panel_roster` of the newest ``spawn_verify`` row of ``panel_id`` in `trail.db`; ``None`` without one."""
     workstream = next((lane.get("workstream") for lane in lanes if lane.get("workstream")), None)

@@ -24,6 +24,7 @@ from ..trail import query_decisions_in_append_order
 from ..verification.panel import card_targets, parse_panel_tag, parse_unit_slug
 from ..verification.panel_parts.stamps import classify_phase
 from ..verification.pause import round_lane_ids
+from ..verification.verify_facts import VerifyFacts as VerifyFacts
 from ..verification.rounds import (
     RoundRecord, RoundSubject, RoundTarget, SubjectCard, SubjectClaim, foreign_card_ids, governing_round,
     mixed_roster, resolve_subject, subject_rounds,
@@ -34,7 +35,7 @@ Target = Mapping[str, Any]  # {"pr_number": int} or {"branch": str}
 CardRuns = list[tuple[dict[str, Any], list[dict[str, Any]]]]
 Links = Mapping[str, list[tuple[str, str]]]
 ROUND_DECISIONS = ("spawn_verify", "publish_change")
-_CARD_COLUMNS = ("id", "title", "status", "workstream", "skills", "body", "result", "created_at")
+_CARD_COLUMNS = ("id", "title", "status", "workstream", "skills", "body", "result", "created_at", "assignee")
 
 
 def landing_claim(workstream: Any = None, card_id: Any = None, panel_id: Any = None) -> SubjectClaim:
@@ -115,6 +116,17 @@ class LandingRound:
     needs_head: bool = False
 
 
+def verify_cards_on(conn: sqlite3.Connection) -> CardRuns:
+    """`read_verify_cards` on a lent connection; read errors propagate."""
+    available = table_columns(conn, "tasks", strict=True)
+    if not available:
+        return []
+    cols = select_list(_CARD_COLUMNS, available)
+    tasks = [t for t in (dict(r) for r in conn.execute(f"SELECT {cols} FROM tasks")) if classify_phase(t) in VERIFY_PHASES]
+    runs = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
+    return [(t, runs.get(t["id"], [])) for t in tasks]
+
+
 def read_verify_cards() -> Optional[CardRuns]:
     """Every Verification card on the board (never filtered by a caller-supplied workstream) with its runs; ``[]``
     without a board, ``None`` when the board cannot be read (fail closed). Strictly read-only."""
@@ -123,16 +135,9 @@ def read_verify_cards() -> Optional[CardRuns]:
         if conn is None:
             return []
         with closing(conn):
-            available = table_columns(conn, "tasks", strict=True)
-            if not available:
-                return []
-            cols = select_list(_CARD_COLUMNS, available)
-            tasks = [t for t in (dict(r) for r in conn.execute(f"SELECT {cols} FROM tasks"))
-                     if classify_phase(t) in VERIFY_PHASES]
-            runs = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
+            return verify_cards_on(conn)
     except (sqlite3.Error, OSError):
         return None
-    return [(t, runs.get(t["id"], [])) for t in tasks]
 
 
 def _read_rows() -> Optional[list[dict[str, Any]]]:
@@ -160,24 +165,26 @@ def _on_target(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], repo:
     return "pr_number" in target and found.get("number") == target["pr_number"]
 
 
-def read_landing_round(full_repo: str, target: Target, claim: Optional[SubjectClaim] = None) -> LandingRound:
-    """The `LandingRound` of ``target`` for ``claim`` (``None``: the caller claims nothing), from one read of each store."""
-    cards, rows = read_verify_cards(), _read_rows()
+def read_landing_round(full_repo: str, target: Target, claim: Optional[SubjectClaim] = None,
+                       facts: Optional[VerifyFacts] = None) -> LandingRound:
+    """The `LandingRound` of ``target`` for ``claim`` (``None``: the caller claims nothing), from one read of each store
+    or from the ``facts`` a batch already read."""
+    cards, rows = (read_verify_cards(), _read_rows()) if facts is None else (list(facts.checks), list(facts.rows))
     if cards is None or rows is None:
         return LandingRound(readable=False)
     slug = resolve_repo_slug(full_repo)
     where = RoundTarget(slug, target.get("pr_number"), target.get("branch"))
     records = round_records(rows, full_repo, slug, where.change)
     linked = frozenset(i for r in records if r.linked_change is not None for i in r.card_ids)
-    facts = [SubjectCard(str(t["id"]), task_workstream(t), parse_unit_slug(t.get("body")),
-                         _on_target(t, runs, full_repo.lower(), target, linked)) for t, runs in cards]
-    decision = resolve_subject(where, claim or SubjectClaim(), records, facts)
+    subjects = [SubjectCard(str(t["id"]), task_workstream(t), parse_unit_slug(t.get("body")),
+                            _on_target(t, runs, full_repo.lower(), target, linked)) for t, runs in cards]
+    decision = resolve_subject(where, claim or SubjectClaim(), records, subjects)
     if decision.subject is None:
         return LandingRound(refusal=decision.refusal)
-    foreign = foreign_card_ids(decision.subject, records, facts)
-    mine = {c.id for c in facts if c.on_target} - foreign
-    return _governed(decision.subject, records, facts, LandingRound(
-        refusal=decision.refusal, subject=decision.subject, foreign=foreign, on_board=frozenset(c.id for c in facts),
+    foreign = foreign_card_ids(decision.subject, records, subjects)
+    mine = {c.id for c in subjects if c.on_target} - foreign
+    return _governed(decision.subject, records, subjects, LandingRound(
+        refusal=decision.refusal, subject=decision.subject, foreign=foreign, on_board=frozenset(c.id for c in subjects),
         cards=[(t, runs) for t, runs in cards if str(t["id"]) in mine]), {str(r["id"]): r for r in rows})
 
 

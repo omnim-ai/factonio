@@ -23,6 +23,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.config import preview_store as ps  # noqa: E402
 from factonio.verification import preview as pv  # noqa: E402
+from factonio.verification.verify_facts import VerifyFacts  # noqa: E402
 
 REF = pv.UnitRef("acme/svc", "acme-svc-w", "unit-one")
 DIGEST = "d" * 64
@@ -691,6 +692,34 @@ class TestStoreSafety(StoreCase):
         with self.assertRaises(ps.PreviewStoreUnavailable):
             self.store.update(REF.key, stopped)
         self.assertEqual((self.store.read(REF.key), (self.home / "elsewhere").exists()), (review, False))
+
+
+class TestVerifyFactsCore(unittest.TestCase):
+    """What a batch already read answers exactly like the stores, and never for a Workstream it did not read."""
+
+    def setUp(self):
+        self.runs = {"t_1": [{"id": 1}], "t_2": []}
+        self.card = {"id": "t_1", "assignee": "factonio"}
+        self.active, self.old = {"id": "d_2", "is_superseded": 0}, {"id": "d_1", "is_superseded": 1}
+        self.facts = VerifyFacts("w", runs=self.runs, local={"feat/x": [self.card]}, rounds=[self.active, self.old],
+                                 checks=[(self.card, self.runs["t_1"]), ({"id": "t_2", "assignee": "other"}, [])])
+
+    def test_only_its_own_workstream_is_answered(self):
+        for ask in (self.facts.require, self.facts.spawned, lambda w: self.facts.local_cards("feat/x", w)):
+            for other in ("other", None):
+                with self.assertRaises(ValueError):
+                    ask(other)
+        self.facts.require("w")
+
+    def test_cards_are_found_by_branch_and_assignee(self):
+        self.assertEqual(self.facts.local_cards("feat/x", "w"), ("ok", [self.card], self.runs))
+        self.assertEqual(self.facts.local_cards("feat/y", "w"), ("ok", [], self.runs))
+        self.assertEqual(self.facts.panel_cards("factonio"), ([self.card], {"t_1": [{"id": 1}]}))
+
+    def test_superseded_rounds_are_left_out_only_when_asked(self):
+        self.assertEqual(self.facts.spawned("w"), [self.active, self.old])
+        self.assertEqual(self.facts.spawned("w", include_superseded=True), [self.active, self.old])
+        self.assertEqual(self.facts.spawned("w", include_superseded=False), [self.active])
 
 
 if __name__ == "__main__":
