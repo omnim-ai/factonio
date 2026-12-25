@@ -12,8 +12,8 @@ from typing import Any, Optional
 from ...foundation.ports import EnvSession
 from ..approval import require_harness_approved, resolve_approval_key
 from ..loosening_parts.committed_state import committed_text
-from ..mechanical_verify import setup_index_listing, setup_mutation_error
-from ..runtime import run_setup_steps, private_clone_setup_error, private_clone_snapshot
+from ..mechanical_verify import guarded_setup
+from ..runtime import run_setup_steps
 from ..runtime_parts.env_sessions import active_runtime, resolve_runtime_config, runtime_runner, session_command
 from ..runtime_parts.setup_approval import execution_approval_kwargs
 from ..runtime_parts.fs_primitives import facade, is_real_file_under
@@ -149,14 +149,11 @@ def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], resul
     harness or the clone's `private_clone_snapshot` (e.g. planted a ref), is recorded as an error (never as a red proof) and returns False so the command is not run at the base."""
     if plan is None or not plan["steps"]:
         return True
-    before = private_clone_snapshot(wt)
-    index_before = setup_index_listing(wt)
-    res = run_setup_steps(wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
-                          runner_session=session, approval_key=approval_key,
-                          cache_env_opt_outs=plan["cache_env_opt_outs"], slotted_cache_env=plan["slotted_cache_env"])
+    res, why = guarded_setup(wt, base_sha, ((str(wt), os.path.realpath(wt)), ()), lambda: run_setup_steps(
+        wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
+        runner_session=session, approval_key=approval_key,
+        cache_env_opt_outs=plan["cache_env_opt_outs"], slotted_cache_env=plan["slotted_cache_env"]))
     if res["ok"]:
-        why = (setup_mutation_error(wt, base_sha, index_before, ((str(wt), os.path.realpath(wt)), ()))
-               or private_clone_setup_error(wt, before))
         res = {**res, "status": "fail", "ok": False} if why else res
     else:
         why = res["error"] or ("timed out" if res["timed_out"] else f"exited with code {res['exit_code']}")
