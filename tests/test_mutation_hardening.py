@@ -650,7 +650,8 @@ class TestVocabularyHardening(unittest.TestCase):
         self.assertEqual(scrub_host_paths({"a": "/x", "b": "ok", "c": ["/y", "z", {"d": "~/e", "f": 1}]}),
                          {"b": "ok", "c": ["z", {"f": 1}]})
         self.assertEqual(scrub_host_paths(("/x", "y")), ["y"])
-        self.assertEqual(scrub_host_paths("/x"), "/x")
+        self.assertIsNone(scrub_host_paths("/x"))
+        self.assertEqual(scrub_host_paths("feat/x"), "feat/x")
 
     def test_duration_and_timeout_normalization(self):
         from factonio.foundation.vocabulary import duration_or_none, timeout_or_none

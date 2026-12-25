@@ -772,7 +772,10 @@ def is_host_path_value(value: Any) -> bool:
 
 
 def scrub_host_paths(value: Any) -> Any:
-    """``value`` with every dict entry / list element whose string value `is_host_path_value` omitted, at any depth."""
+    """``value`` with every dict entry / list element whose string value `is_host_path_value` omitted, at any depth;
+    a bare host-path string becomes ``None``."""
+    if is_host_path_value(value):
+        return None
     if isinstance(value, Mapping):
         return {k: scrub_host_paths(v) for k, v in value.items() if not is_host_path_value(v)}
     if isinstance(value, (list, tuple)):
