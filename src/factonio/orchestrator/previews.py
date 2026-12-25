@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Collection, Iterable, Iterator, Mapping, NamedTuple, NoReturn, Optional
+from typing import Any, Callable, Collection, ContextManager, Iterable, Iterator, Mapping, NamedTuple, NoReturn, Optional
 
 from ..config.config import in_worker_context
 from ..config.preview_store import PreviewStoreUnavailable
@@ -33,7 +33,9 @@ from ..verification import preview
 from ..verification.preview import Candidate, Lifecycle, Review, UnitRef
 from ..verification.preview_material import MaterialRefused
 from .common import facade
-from .preview_target import UNKNOWN, live_heads, published_revisions, publishes_on_request, target_refusal
+from .preview_target import (
+    UNKNOWN, live_heads, published_revisions, publishes_on_request, target_refusal, withheld,
+)
 
 ACTIONS = (preview.START, preview.RETRY, preview.STOP, preview.RETRY_CLEANUP, preview.CLEAR)
 OWNER_ONLY = "Publish previews are owner-only: a worker cannot change them."
@@ -149,7 +151,8 @@ def _readers(stored: Iterable[Review], found: Mapping[UnitRef, Mapping[str, Any]
 
 def _units(workstream: str, reviews: Collection[Review], scope: _Scope, *, offers: bool = True) -> list[_Unit]:
     """Every Unit of ``workstream`` with a review or a publish candidate. ``reviews`` were read before ``scope``, so a
-    review started since is never judged by older facts. One Trail read and one Git call per Repository in total."""
+    review started since is never judged by older facts. One Trail read and one Git call per Repository in total, plus
+    Publish's own check of each ready revision. Without ``offers`` nothing is offered or shown."""
     stored, found = {r.ref: r for r in reviews}, _candidates(workstream, scope)
     if not stored and not found:
         return []
@@ -158,7 +161,7 @@ def _units(workstream: str, reviews: Collection[Review], scope: _Scope, *, offer
     out = []
     for ref in {**stored, **found}:
         review, candidate = stored.get(ref) or Review(ref), found.get(ref)
-        reader = readers[ref.repo]._replace(specialist_hold=candidate is not None and candidate["specialist_hold"])
+        reader = readers[ref.repo]
         heads = reader.heads or {}
         revision = (candidate["branch"], candidate["head_sha"]) if candidate else None
         gone = published.get(str((facade().get_repo(ref.repo) or {}).get("repo") or "").lower(), frozenset())
@@ -166,7 +169,11 @@ def _units(workstream: str, reviews: Collection[Review], scope: _Scope, *, offer
         current = candidate is not None and not scope.closed and revision not in gone \
             and heads.get(candidate["branch"]) == candidate["head_sha"]
         offer = _offer(ref, candidate, held) if offers and candidate and current else None
-        out.append(_Unit(review, preview.reconcile(review, over, granted=reader.granted), over, offer, reader))
+        after = preview.reconcile(review, over, granted=reader.granted)
+        ready = after.current.candidate if after.current and after.state == preview.READY else None
+        if offers and ready is not None and heads.get(ready.branch) == ready.head_sha:
+            reader = reader._replace(withheld=withheld(ref, ready, ready.head_sha))
+        out.append(_Unit(review, after, over, offer, reader))
     return out
 
 
@@ -213,8 +220,8 @@ def list_cleanup() -> list[PreviewRow]:
 
 def read_artifact(preview_id: Any) -> ServedArtifact:
     """The current artifact of ``preview_id`` as it may be presented: revalidated against the record, the live branch,
-    a required specialist review, the grants and the accepted bytes, before and after they are read. ``not_found`` once
-    it is retired or hidden."""
+    its verification and required specialist review, the grants and the accepted bytes, before and after they are read.
+    ``not_found`` once it is retired or hidden."""
     if not isinstance(preview_id, str):
         raise PreviewError("invalid_request", "preview_id must be a string.")
     with _stores():
@@ -228,7 +235,7 @@ def read_artifact(preview_id: Any) -> ServedArtifact:
 def _shown(workstream: str, preview_id: str) -> Optional[tuple[_Unit, preview.Attempt]]:
     for unit in _load(workstream)[1]:
         attempt, reader = unit.review.find(preview_id), unit.reader
-        if attempt is None or attempt.artifact is None or reader.specialist_hold:
+        if attempt is None or attempt.artifact is None or reader.withheld is not None:
             continue
         head = (reader.heads or {}).get(attempt.candidate.branch, "")
         if preview.shown_material(unit.review, preview_id, head_sha=head, granted=reader.granted):
@@ -438,22 +445,38 @@ def recover() -> None:
             facade().logger.warning("factonio preview recovery postponed: %s", type(exc).__name__)
 
 
-_RECOVERING = threading.Lock()
+_RECOVERING = threading.Lock()  # held while a recovery thread runs
+_TICKED: dict[Optional[str], None] = {}  # the boards that ticked and wait for `recover`, oldest first
+_TICKS = threading.Lock()  # guards `_TICKED` and the end of the thread that empties it
+
+
+def _recover_ticked(scoped: Callable[[str], ContextManager[Any]]) -> None:
+    """`recover` on each waiting board, in a thread that inherits no board of its own."""
+    while True:
+        with _TICKS:
+            if not _TICKED:
+                _RECOVERING.release()
+                return
+            board = next(iter(_TICKED))
+            del _TICKED[board]
+        with scoped(board) if board else nullcontext():
+            recover()
 
 
 def on_dispatch_tick(**kwargs: Any) -> None:
-    """`on_kanban_dispatch_tick`: one `recover` at a time, off the dispatcher's thread."""
-    if kwargs.get("dry_run") or not _RECOVERING.acquire(blocking=False):
+    """`on_kanban_dispatch_tick`: `recover` on the board that ticked, off the dispatcher's thread and one at a time. A
+    board that ticks meanwhile waits for its turn."""
+    if kwargs.get("dry_run"):
         return
+    from hermes_cli.kanban_db import scoped_current_board  # here, so that a failure cannot leave the lock held
 
-    def run() -> None:
-        try:
-            recover()
-        finally:
-            _RECOVERING.release()
-
+    with _TICKS:
+        _TICKED[kwargs.get("board")] = None
+        if not _RECOVERING.acquire(blocking=False):
+            return
     try:
-        threading.Thread(target=run, name="factonio-preview-recovery", daemon=True).start()
+        threading.Thread(target=_recover_ticked, args=(scoped_current_board,), name="factonio-preview-recovery",
+                         daemon=True).start()
     except RuntimeError:  # the process is exiting
         _RECOVERING.release()
 

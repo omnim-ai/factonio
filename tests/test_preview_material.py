@@ -206,11 +206,11 @@ class TestMaterialRules(_Case):
     def test_an_accepted_path_fits_the_stored_artifact(self):
         for path in ("x" * PATH_MAX_CHARS, "a/ b /c"):
             self.assertEqual(artifact_path(path, markers=MARKERS), path)
-            Artifact(path, TEXT, 1, "0" * 64, 1, 1)
+            Artifact(path, TEXT, 1, "0" * 64, ((1, 1),))
         for path in ("x" * (PATH_MAX_CHARS + 1), " a.md", "a.md "):
             self.refused(lambda path=path: artifact_path(path, markers=MARKERS))
             with self.assertRaises(ValueError):
-                Artifact(path, TEXT, 1, "0" * 64, 1, 1)
+                Artifact(path, TEXT, 1, "0" * 64, ((1, 1),))
 
     def test_the_file_name_alone_decides_the_display(self):
         for display, names in ((TEXT, ("a.txt", "a.md", "a.markdown", "a.json", "a.diff", "a.PATCH")),

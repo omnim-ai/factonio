@@ -14,6 +14,7 @@ from ..verification.preview_material import MaterialRefused, live_url, private_m
 
 MOVED = "The branch is no longer at this revision, so its preview is hidden."
 UNCONFIRMED = "Factonio could not confirm the branch's revision, so this preview is hidden."
+UNVERIFIED = "This revision is not locally verified any more, so its preview is hidden."
 SPECIALIST = "A required specialist review blocks this revision, so its preview is hidden."
 UNSAFE = "The preview's address can no longer be shown safely."
 BLOCKED = ("Cleanup did not run because the Repository commands of this preview are not approved. Restore that approval "
@@ -63,12 +64,12 @@ class Offer(NamedTuple):
 
 class Reader(NamedTuple):
     """What a row is judged against: the ``granted`` digests, the live local ``heads`` (``None`` when Git cannot tell), the
-    private host ``roots`` and whether a required specialist review blocks the Unit's revision."""
+    private host ``roots`` and why the ready revision is ``withheld``: hidden until someone found that it is not."""
 
     granted: Collection[str]
     heads: Optional[Mapping[str, str]]
     roots: Sequence[str]
-    specialist_hold: bool = False
+    withheld: Optional[str] = UNCONFIRMED
 
 
 def _version(review: Review, attempt: Optional[Attempt], candidate: Candidate, offered: Mapping[str, Optional[str]]) -> str:
@@ -92,8 +93,8 @@ def _result(attempt: Attempt, reader: Reader) -> tuple[Optional[str], Optional[P
         return None, None, UNCONFIRMED
     if reader.heads.get(attempt.candidate.branch) != attempt.candidate.head_sha:
         return None, None, MOVED
-    if reader.specialist_hold:
-        return None, None, SPECIALIST
+    if reader.withheld is not None:
+        return None, None, reader.withheld
     if attempt.artifact is not None:
         endpoint = f"/v2/previews/{attempt.preview_id}/artifact"
         return None, {"endpoint": endpoint, "display": attempt.artifact.display,

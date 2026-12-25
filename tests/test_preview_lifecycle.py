@@ -6,16 +6,21 @@ forge CLI is faked and runs execute in this process (`HostCase.drain`).
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import sqlite3
 import subprocess
+import sys
+import threading
 import time
 import unittest
 from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 from unittest import mock
 
+from tests._env import write_spec
 from tests._harness_fixtures import _git, _write, approve_test_repo
+from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 from tests._repo_fixtures import PublishGh, _complete, _set_repo_field, _trail_rows, known_workstream, seed_local_verification
 from tests.test_preview_host import LIVE, HostCase
 
@@ -24,7 +29,7 @@ from factonio import trail
 from factonio.config.config import get_repo
 from factonio.config.preview_store import PreviewStoreUnavailable, previews_dir
 from factonio.harness.approval import approve_harness
-from factonio.orchestrator import preview_target, previews
+from factonio.orchestrator import preview_target, previews, spawn_verification_pair
 from factonio.orchestrator.pause_actions import pause_workstream
 from factonio.orchestrator.workstream_done import mark_workstream_done
 from factonio.projections import preview_rows
@@ -35,6 +40,8 @@ from factonio.verification import preview as pv
 WS = "acme-svc-w"
 ARTIFACT = 'printf "%s" "$BODY" > "$FACTONIO_PREVIEW_DATA_DIR/report.md"\n' \
            'printf \'{"artifact":"report.md"}\' > "$FACTONIO_PREVIEW_RESULT_PATH"\n'
+NESTED = 'mkdir "$FACTONIO_PREVIEW_DATA_DIR/reports"\necho ok > "$FACTONIO_PREVIEW_DATA_DIR/reports/report.md"\n' \
+         'printf \'{"artifact":"reports/report.md"}\' > "$FACTONIO_PREVIEW_RESULT_PATH"\n'
 
 
 class LifecycleCase(HostCase):
@@ -409,6 +416,103 @@ class TestPreviewArtifacts(LifecycleCase):
         with mock.patch.object(previews, "serve_artifact", blocked_meanwhile):
             self.artifact_refused("not_found", artifact["preview_id"])
 
+    def test_no_later_round_or_policy_clears_a_specialist_hold(self) -> None:
+        for after in ("policy", "pending round", "rejected round"):
+            with self.subTest(after):
+                branch = f"feat/{after.replace(' ', '-')}"
+                sha = self.deliver("BODY=ok\n" + ARTIFACT, kind="artifact", branch=branch, unit=after.split()[0])
+                live_sha = self.deliver(branch=f"{branch}-live", unit=f"{after.split()[0]}-live")
+                ready = [self.reviewed(branch=branch), self.reviewed(branch=f"{branch}-live")]
+                before = self.records()
+                self.require_specialist()
+                self.hidden(ready, preview_rows.SPECIALIST)
+                if after == "policy":
+                    _set_repo_field("acme-svc", publish_policy="auto")
+                elif after == "pending round":
+                    self.open_round(branch, sha, "pending")
+                    self.open_round(f"{branch}-live", live_sha, "pending-live")
+                else:
+                    for name, head in ((branch, sha), (f"{branch}-live", live_sha)):
+                        seed_local_verification("acme/svc", name, head, workstream=WS, verdict="reject")
+                self.hidden(ready, preview_rows.SPECIALIST)
+                previews.reconcile()
+                self.assertEqual(self.records(), before)  # held, not ended
+                self.require_specialist(False)
+                if after == "policy":  # the revision itself is still verified
+                    self.assertEqual([self.row(preview_id=r["preview_id"])["error"] for r in ready], [None, None])
+                    self.assertEqual(previews.read_artifact(ready[0]["preview_id"]).text, "ok")
+                    _set_repo_field("acme-svc", publish_policy="ask")
+                    self.assertEqual([self.row(preview_id=r["preview_id"]) for r in ready], ready)
+                for row in ready:
+                    self.do(self.row(preview_id=row["preview_id"]), "stop")
+                self.drain()
+                self.assertTrue(all(self.cleaned(r["preview_id"]) for r in ready))
+
+    def test_a_revision_that_is_no_longer_verified_is_hidden_but_not_ended(self) -> None:
+        sha = self.deliver("BODY=ok\n" + ARTIFACT, kind="artifact")
+        ready = self.reviewed()
+        before = self.records()
+        with mock.patch("factonio.repos.publish_verify.local_branch_verification_status",
+                        side_effect=sqlite3.OperationalError("disk")):
+            self.hidden([ready], preview_rows.UNCONFIRMED)
+        self.assertEqual(self.row(), ready)
+        seed_local_verification("acme/svc", "feat/x", sha, workstream=WS, verdict="reject")
+        self.hidden([ready], preview_rows.UNVERIFIED)
+        previews.reconcile()
+        self.assertEqual(self.records(), before)
+        self.do(self.row(), "stop")
+        self.drain()
+        self.assertTrue(self.cleaned(ready["preview_id"]))
+
+    def hidden(self, ready: list[dict[str, Any]], why: str) -> None:
+        for row in ready:
+            self.assertEqual(self.row(preview_id=row["preview_id"]), {**row, "url": None, "artifact": None, "error": why})
+            self.artifact_refused("not_found", row["preview_id"])
+
+    def open_round(self, branch: str, sha: str, unit: str) -> None:
+        write_spec(WS)
+        start_legacy_gate_stub()
+        try:
+            opened = spawn_verification_pair("acme-svc", WS, branch=branch, head_sha=sha, base_branch="main", unit=unit)
+        finally:
+            stop_legacy_gate_stub()
+        self.assertEqual(opened["specialists"]["reviewers"][0]["status"], "pending")
+
+    def test_an_artifact_is_refused_once_a_directory_on_its_way_was_replaced(self) -> None:
+        self.deliver(NESTED, kind="artifact")
+        row = self.reviewed()
+        data = host.material_dir(row["preview_id"])
+        code = "import sys; from factonio.orchestrator import previews; print(previews.read_artifact(sys.argv[1]).text)"
+        fresh = subprocess.run([sys.executable, "-c", code, row["preview_id"]], capture_output=True, text=True, timeout=120,
+                               env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)})
+        self.assertEqual(fresh.stdout.strip(), "ok", fresh.stderr)  # after a restart
+        for directory in (data / "reports", data):
+            with self.subTest(directory.name):
+                old = directory.with_name("old")
+                directory.rename(old)
+                directory.mkdir(mode=0o700)
+                for child in list(old.iterdir()):
+                    child.rename(directory / child.name)  # the very same file, unchanged
+                self.artifact_refused("forbidden", row["preview_id"])
+                for child in list(directory.iterdir()):
+                    child.rename(old / child.name)
+                directory.rmdir()
+                old.rename(directory)
+                self.assertEqual(previews.read_artifact(row["preview_id"]).text, "ok\n")
+
+    def test_an_older_record_without_the_directories_is_never_served(self) -> None:
+        self.deliver(NESTED, kind="artifact")
+        row = self.reviewed()
+        path = next(previews_dir().glob("*.json"))
+        record = json.loads(path.read_text(encoding="utf-8"))
+        artifact = record["current"]["artifact"]
+        artifact["device"], artifact["inode"] = artifact.pop("identity")[-1]
+        path.write_text(json.dumps(record), encoding="utf-8")
+        self.artifact_refused("forbidden", row["preview_id"])
+        self.do(self.row(), "stop")
+        self.drain()
+        self.assertTrue(self.cleaned(row["preview_id"]))
+
     def require_specialist(self, required: bool = True) -> None:
         """A required reviewer that has not reviewed yet blocks every revision."""
         reviewer = {"id": "security", "name": "Security", "role": "required", "brief": "Check tokens.", "model": None}
@@ -469,6 +573,19 @@ class TestReplacement(LifecycleCase):
         self.do(self.row(state="idle"), "start")
         self.drain()
         self.assertEqual(sorted(r["state"] for r in self.rows()), ["cleanup_failed", "ready"])
+
+    def test_a_replaced_failed_start_is_cleaned_up_with_the_pins_of_either_read(self) -> None:
+        self.deliver("exit 4\n", stop="exit 3\n")
+        self.do(self.row(state="idle"), "start")
+        self.drain()
+        self.deliver()  # nothing reconciled yet
+        owed = self.row(state="cleanup_failed")
+        self.assertEqual([dict(r) for r in previews.list_cleanup()], [owed])
+        self.assertEqual(self.do(owed, "retry-cleanup")["state"], "cleaning")
+        self.drain()
+        (owed,) = previews.list_cleanup()
+        previews.reconcile()  # the replacement is stored between the read and the action
+        self.assertEqual(self.do(dict(owed), "retry-cleanup")["state"], "cleaning")
 
 
 class TestRetirement(LifecycleCase):
@@ -654,12 +771,66 @@ class TestRetirement(LifecycleCase):
         self.queue.clear()
         self.hook("on_kanban_dispatch_tick", dry_run=True)
         self.assertEqual(self.stored(started["preview_id"]).state, "starting")
-        self.hook("on_kanban_dispatch_tick", dry_run=False)
-        self.assertTrue(previews._RECOVERING.acquire(timeout=60))
-        previews._RECOVERING.release()
+        self.tick()
         lost = self.row()
         self.assertEqual((lost["state"], lost["error"], self.offered(lost)),
                          ("cleanup_failed", pv.INTERRUPTED, {"retry-cleanup": None}))
+
+    def tick(self, **kwargs: Any) -> None:
+        self.hook("on_kanban_dispatch_tick", dry_run=False, **kwargs)
+        self.assertTrue(previews._RECOVERING.acquire(timeout=60))
+        previews._RECOVERING.release()
+
+    def test_a_tick_finds_a_missed_archive_on_the_board_it_names(self) -> None:
+        from hermes_cli import kanban_db as kb
+
+        self.enterContext(mock.patch.dict(os.environ))
+        for name in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+            os.environ.pop(name, None)
+        kb.create_board("other")
+        for board in ("default", "b2"):
+            with self.subTest(board):
+                workstream = f"acme-svc-{board}"
+                kb.create_board(board)
+                with kb.scoped_current_board(board):
+                    self.deliver(branch=f"feat/{board}", unit=board, workstream=workstream)
+                    self.do(self.rows(workstream)[0], "start")
+                    self.drain()
+                    (ready,) = self.rows(workstream)
+                    with self.missed():
+                        self.assertTrue(archive_workstream(workstream)["ok"])
+                self.tick(board="other")
+                self.assertEqual((self.stored(ready["preview_id"]).state, previews.list_cleanup()), ("ready", []))
+                self.tick(board=board)
+                self.assertEqual([(r["preview_id"], r["state"]) for r in previews.list_cleanup()],
+                                 [(ready["preview_id"], "cleaning")])
+                self.drain()
+                self.assertTrue(self.cleaned(ready["preview_id"]))
+
+    def test_a_board_that_ticks_during_another_recovery_gets_its_turn(self) -> None:
+        from factonio.foundation.store_kanban import current_board
+        from hermes_cli import kanban_db as kb
+
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("HERMES_KANBAN_BOARD", None)
+        for board in ("b2", "b3"):
+            kb.create_board(board)
+        running, go, seen = threading.Event(), threading.Event(), []
+
+        def recover() -> None:
+            seen.append(current_board())
+            running.set()
+            self.assertTrue(go.wait(60))
+
+        with mock.patch.object(previews, "recover", recover):
+            previews.on_dispatch_tick(board="default")
+            self.assertTrue(running.wait(60))
+            for board in ("b2", "b3", "b2"):
+                previews.on_dispatch_tick(board=board)
+            go.set()
+            self.assertTrue(previews._RECOVERING.acquire(timeout=60))
+            previews._RECOVERING.release()
+        self.assertEqual(seen, ["default", "b2", "b3"])
 
     def test_publish_decides_the_same_with_and_without_a_review(self) -> None:
         shas = {"feat/x": self.deliver(), "feat/y": self.deliver(branch="feat/y", unit="two")}

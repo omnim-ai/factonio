@@ -36,7 +36,7 @@ def candidate(head: str = "1", **over: Any) -> pv.Candidate:
                            "head_sha": head * 40, "approval_digest": DIGEST, "kind": "live", **over})
 
 
-ARTIFACT = pv.Artifact("out/my report.md", "text", 12, "e" * 64, 1, 2)
+ARTIFACT = pv.Artifact("out/my report.md", "text", 12, "e" * 64, ((1, 2), (1, 3), (1, 4)))
 OLD, NEW = candidate("1"), candidate("2")
 
 
@@ -254,6 +254,11 @@ class TestRecoveryCore(CoreCase):
         self.assertEqual((done.state, get(done).start_error), ("closed", None))
         other = pv.retire(started(cleaned(failed_start(), "no"), NEW, B), A, granted=GRANTED)
         self.assertEqual((get(other).state, get(other).cleanup_error, other.state), ("cleanup_failed", "no", "starting"))
+        # What the owner may do is unchanged, so are its pins.
+        stuck = cleaned(failed_start(), "no")
+        kept = pv.retire(stuck, A, granted=GRANTED)
+        self.assertEqual(get(kept), replace(get(stuck), start_error=None))
+        self.assertEqual(cleaned(pv.retry_cleanup(kept, A, version=get(stuck).version, granted=GRANTED)).state, "closed")
 
     def test_revoked_approval_blocks_without_cleaning(self):
         for review in (started(), ready(), stopped(), cleaned(stopped(), "no"), failed_start()):
@@ -373,6 +378,23 @@ class TestSchemaCore(unittest.TestCase):
         for review in self.reviews():
             self.assertEqual(pv.decode(json.loads(json.dumps(pv.encode(review)))), review)
 
+    def test_an_older_artifact_stays_readable_with_its_file_identity_alone(self):
+        raw = json.loads(json.dumps(pv.encode(self.reviews()[-1])))
+        del raw["current"]["artifact"]["identity"]
+        raw["current"]["artifact"].update(device=1, inode=4)
+        older = get(pv.decode(raw)).artifact
+        assert older is not None
+        self.assertEqual(older, replace(ARTIFACT, identity=((1, 4),)))
+        self.assertEqual(stopped(pv.decode(raw)).cleanup[0].state, "cleaning")
+        raw["current"]["artifact"]["identity"] = [[1, 4]]  # both shapes at once are neither
+        self.rejects(raw)
+
+    def test_a_malformed_artifact_identity_is_refused(self):
+        good = json.loads(json.dumps(pv.encode(self.reviews()[-1])))
+        for identity in (None, [], {}, "12", 7, [1, 2], [[1]], [[1, 2, 3]], [[1, True]], [[1, -1]], [[1, "2"]], [[1, 2], None]):
+            good["current"]["artifact"]["identity"] = identity
+            self.rejects(good)
+
     def rejects(self, raw: Any) -> None:
         with self.assertRaises(ValueError, msg=repr(raw)[:300]):
             pv.decode(raw)
@@ -426,7 +448,7 @@ class TestSchemaCore(unittest.TestCase):
                 candidate(**over)
         for over in ({"path": "/etc/passwd"}, {"path": "a/../b"}, {"path": "./a"}, {"path": "a//b"}, {"path": "a\\b"},
                      {"display": "html"}, {"size_bytes": pv.MAX_ARTIFACT_BYTES + 1}, {"size_bytes": -1},
-                     {"sha256": "x"}, {"device": -1}, {"inode": None}):
+                     {"sha256": "x"}, {"identity": ()}, {"identity": ((1, -1),)}, {"identity": [(1, 2)]}):
             with self.assertRaises(ValueError, msg=over):
                 replace(ARTIFACT, **over)
         self.assertEqual(len(candidate(unit_key="x" * 1024).unit_key), 1024)

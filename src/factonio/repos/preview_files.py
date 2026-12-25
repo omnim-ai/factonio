@@ -130,9 +130,10 @@ def read_artifact(data_dir: Path, ref: ArtifactRef, *, roots: Sequence[str]) -> 
 
 
 def recorded_artifact(data_dir: Path, stored: Artifact, *, roots: Sequence[str]) -> ArtifactRef:
-    """The accepted artifact a preview's record names, found again as exactly the same file."""
+    """The accepted artifact a preview's record names, found again as exactly the same file in the same
+    directories."""
     ref, _data = _load(data_dir, stored.path, roots)
-    if (ref.display, ref.size_bytes, ref.sha256, ref.identity[-1]) \
-            != (stored.display, stored.size_bytes, stored.sha256, (stored.device, stored.inode)):
+    if (ref.display, ref.size_bytes, ref.sha256, ref.identity) \
+            != (stored.display, stored.size_bytes, stored.sha256, stored.identity):
         raise MaterialRefused(CHANGED)
     return ref

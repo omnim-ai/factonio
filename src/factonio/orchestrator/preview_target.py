@@ -12,9 +12,11 @@ from typing import Any, Iterable, Mapping, Optional
 from ..config.config import resolve_publish_policy
 from ..foundation.git_cli import NO_LAZY_FETCH, clean_git_env, run_git_ro
 from ..foundation.validators import is_local_only_entry
+from ..projections.preview_rows import SPECIALIST, UNCONFIRMED, UNVERIFIED
 from ..repos import local_publish_decision
 from ..repos.preview_recipe import registered_checkout
 from ..trail import query_decisions_in_append_order
+from ..verification.land_gate import SPECIALIST_CLEAR_STATES, GateDecision
 from ..verification.preview import Candidate, UnitRef
 from .common import facade
 
@@ -68,6 +70,30 @@ def published_revisions() -> dict[str, frozenset[tuple[str, str]]]:
     return {repo: frozenset(revisions) for repo, revisions in found.items()}
 
 
+def _decision(repo: str, workstream: str, candidate: Candidate, live_head: Optional[str]) -> tuple[GateDecision, bool]:
+    """``(what Publish decides about candidate, whether its specialist review is clear)``. Consent is Publish's own
+    question, so it is answered away here."""
+    decision, _refusal, _status, review = local_publish_decision(
+        repo, candidate.branch, candidate.head_sha, live_head=live_head, target_base=candidate.base,
+        workstream=workstream, consent={"publish_policy": "auto", "approval": "none"})
+    return decision, review["state"] in SPECIALIST_CLEAR_STATES
+
+
+def withheld(ref: UnitRef, candidate: Candidate, live_head: str) -> Optional[str]:
+    """Why the ready result of ``candidate`` is hidden now, or ``None``. It judges that exact revision, whether or not its
+    Unit still offers it for publishing: a later Verify round or another ``publish_policy`` clears no review."""
+    try:
+        entry = facade().get_repo(ref.repo)
+        if entry is None:
+            return UNCONFIRMED
+        decision, cleared = _decision(str(entry["repo"]), ref.workstream, candidate, live_head)
+    except (sqlite3.Error, OSError, ValueError, subprocess.SubprocessError):
+        return UNCONFIRMED
+    if not cleared:
+        return SPECIALIST
+    return None if decision.allowed else UNVERIFIED
+
+
 def target_refusal(ref: UnitRef, candidate: Candidate) -> Optional[str]:
     """Why ``candidate`` may not be reviewed now, or ``None``. Asked before a start and again before its result is
     shown. `UNKNOWN` when a store or Git cannot answer."""
@@ -82,9 +108,7 @@ def target_refusal(ref: UnitRef, candidate: Candidate) -> Optional[str]:
         heads = live_heads(checkout[0] if checkout else None, [branch])
         if heads is None:
             return UNKNOWN
-        decision = local_publish_decision(  # consent is Publish's own question, so it is answered away here
-            repo, branch, sha, live_head=heads.get(branch), target_base=candidate.base, workstream=ref.workstream,
-            consent={"publish_policy": "auto", "approval": "none"})[0]
+        decision, _cleared = _decision(repo, ref.workstream, candidate, heads.get(branch))
     except (sqlite3.Error, OSError, ValueError, subprocess.SubprocessError):
         return UNKNOWN
     return None if decision.allowed else _REASONS.get(decision.check, UNKNOWN)

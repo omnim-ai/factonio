@@ -276,8 +276,7 @@ class PreviewRun:
             ref = accept_artifact(space.data_dir(self.preview_id), value, result_path=result, roots=roots)
         except MaterialRefused as exc:
             raise _Failed(str(exc)) from None
-        device, inode = ref.identity[-1]
-        return {"artifact": preview.Artifact(ref.path, ref.display, ref.size_bytes, ref.sha256, device, inode)}
+        return {"artifact": preview.Artifact(ref.path, ref.display, ref.size_bytes, ref.sha256, ref.identity)}
 
     # --- cleanup -------------------------------------------------------------------------------------------------
 

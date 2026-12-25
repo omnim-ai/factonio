@@ -108,8 +108,7 @@ def publish_targets(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts, 
 def preview_candidates(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
     """What each Unit would publish now, for its publish preview: the newest `publish_candidate` per Repository and stable
     Unit identity (its ``- Unit:`` stamp, else its branch), which outlives the projected Unit key. ``hold`` is why no
-    review may start on it, else ``None``; an unconfirmed remote base holds nothing, since a preview pushes nothing.
-    ``specialist_hold`` also hides the result of a review that is already ready."""
+    review may start on it, else ``None``; an unconfirmed remote base holds nothing, since a preview pushes nothing."""
     newest: dict[tuple[str, str], tuple[Chrono, dict[str, Any]]] = {}
     for unit in units:
         found = publish_candidate(unit, facts, panels)
@@ -117,16 +116,14 @@ def preview_candidates(units: Sequence[Mapping[str, Any]], facts: WorkstreamFact
             continue
         slug, state = unit_slug(found.card), facts.publish_bases.state(found.repo, found.base)
         identity = f"unit:{slug}" if slug else f"branch:{found.branch}"
-        blocked = specialist_hold(unit)
-        hold = "A required specialist review blocks this revision." if blocked else \
+        hold = "A required specialist review blocks this revision." if specialist_hold(unit) else \
             unavailable_reason(state, found.base, found.repo) if found.base is None or state == MISSING else None
         at, key = chrono_key(found.card), (found.repo.lower(), identity)
         if key not in newest or at > newest[key][0]:
             newest[key] = at, {
                 "unit": identity, "unit_key": served_text(unit["key"], roots=facts.host_roots) or "unit",
                 "build": str(found.card.get("id")), "repo": found.repo, "branch": found.branch,
-                "head_sha": found.head_sha, "base": found.base, "hold": hold,
-                "specialist_hold": blocked}
+                "head_sha": found.head_sha, "base": found.base, "hold": hold}
     return [candidate for _, candidate in newest.values()]
 
 

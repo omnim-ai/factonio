@@ -615,13 +615,14 @@ class TestIsolation(HostCase):
         self.assertEqual((run.STORE.read(self.ref().key), list(self.log.iterdir())), (None, []))
 
     def test_an_artifact_is_bound_to_its_file(self) -> None:
-        body = 'echo "# Report" > "$FACTONIO_PREVIEW_DATA_DIR/r.md"; ' \
-               'printf \'{"artifact":"r.md"}\' > "$FACTONIO_PREVIEW_RESULT_PATH"\n'
+        body = 'mkdir "$FACTONIO_PREVIEW_DATA_DIR/d"; echo "# Report" > "$FACTONIO_PREVIEW_DATA_DIR/d/r.md"; ' \
+               'printf \'{"artifact":"d/r.md"}\' > "$FACTONIO_PREVIEW_RESULT_PATH"\n'
         a = self.started(self.commit(body, kind="artifact"))
         assert a.artifact is not None
-        info = (space.data_dir(a.preview_id) / "r.md").stat()
-        self.assertEqual((a.state, a.url, a.artifact.path, a.artifact.display, a.artifact.size_bytes, a.artifact.inode),
-                         ("ready", None, "r.md", "text", 9, info.st_ino))
+        data = space.data_dir(a.preview_id)
+        identity = tuple((p.stat().st_dev, p.stat().st_ino) for p in (data, data / "d", data / "d/r.md"))
+        self.assertEqual((a.state, a.url, a.artifact.path, a.artifact.display, a.artifact.size_bytes, a.artifact.identity),
+                         ("ready", None, "d/r.md", "text", 9, identity))
 
     def test_the_command_watch_leaves_other_commands_alone(self) -> None:
         seen: list[int] = []

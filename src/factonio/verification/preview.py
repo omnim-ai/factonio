@@ -130,14 +130,14 @@ class Candidate:
 
 @dataclass(frozen=True)
 class Artifact:
-    """The accepted file, relative to its preview's own data directory, with the identity a reader must find again."""
+    """The accepted file, relative to its preview's own data directory. ``identity`` is the ``(device, inode)`` a reader
+    must find again of that directory, of each one below it on the way and of the file."""
 
     path: str
     display: str
     size_bytes: int
     sha256: str
-    device: int
-    inode: int
+    identity: tuple[tuple[int, int], ...]
 
     def __post_init__(self) -> None:
         _line(self.path, "artifact path")
@@ -145,8 +145,11 @@ class Artifact:
         _choice(self.display, DISPLAYS, "artifact display")
         _int(self.size_bytes, "artifact size", 0, MAX_ARTIFACT_BYTES)
         _match(_SHA256_RE, self.sha256, "artifact sha256")
-        _int(self.device, "artifact device", 0)
-        _int(self.inode, "artifact inode", 0)
+        _require(isinstance(self.identity, tuple) and bool(self.identity), "artifact identity")
+        for pair in self.identity:
+            _require(isinstance(pair, tuple) and len(pair) == 2, "artifact identity")
+            for number in pair:
+                _int(number, "artifact identity", 0)
 
 
 def _url(value: Any) -> None:
@@ -235,12 +238,23 @@ def _build(cls: Any, raw: Any, **parsed: Any) -> Any:
     return cls(**{**raw, **parsed})
 
 
+def _artifact(raw: Any) -> Artifact:
+    """An older record names only its file's ``device`` and ``inode``. That stays readable, so its preview can be stopped,
+    but it is not the whole identity, so the file is never served."""
+    if isinstance(raw, dict) and "identity" not in raw and {"device", "inode"} <= set(raw):
+        raw = {**{k: v for k, v in raw.items() if k not in ("device", "inode")}, "identity": [[raw["device"], raw["inode"]]]}
+    identity = raw.get("identity") if isinstance(raw, dict) else None
+    if isinstance(identity, list):  # JSON has no tuples
+        identity = tuple(tuple(pair) if isinstance(pair, list) else pair for pair in identity)
+    return _build(Artifact, raw, identity=identity)
+
+
 def _attempt(raw: Any) -> Attempt:
     if not isinstance(raw, dict):
         raise ValueError("preview attempt must be an object")
     artifact = raw.get("artifact")
     return _build(Attempt, raw, candidate=_build(Candidate, raw.get("candidate")),
-                  artifact=None if artifact is None else _build(Artifact, artifact))
+                  artifact=None if artifact is None else _artifact(artifact))
 
 
 def decode(raw: Any) -> Review:
@@ -433,9 +447,10 @@ def retire(review: Review, preview_id: str, *, granted: Collection[str]) -> Revi
         return _settle(review, found, start_error=None)
     if found.start_error is None:
         return review
-    # The cleanup run in progress stays valid; only the retry it would have led to is withdrawn.
+    # The cleanup run in progress stays valid; only the retry it would have led to is withdrawn. A row waiting for the
+    # owner looks the same without it, so the pins of a read that did not know of the retirement hold.
     generation = review.generation + 1
-    kept = replace(found, version=generation, start_error=None)
+    kept = replace(found, version=generation if found.state == CLEANING else found.version, start_error=None)
     return replace(review, generation=generation,
                    cleanup=tuple(kept if a.preview_id == preview_id else a for a in review.cleanup))
 
