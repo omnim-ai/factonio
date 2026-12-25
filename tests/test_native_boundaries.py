@@ -70,13 +70,11 @@ def _production(root: Path) -> dict[str, str]:
 
 
 def _text(node: ast.AST) -> str | None:
-    """The string ``node`` always evaluates to: a literal, or literals added, interpolated or joined."""
+    """The string ``node`` always evaluates to: a literal, or literals added or joined. An f-string counts as unknown."""
     parts, separator = [], ""
     if isinstance(node, ast.Constant):
         return node.value if isinstance(node.value, str) else None
-    if isinstance(node, (ast.JoinedStr, ast.FormattedValue)):
-        parts = node.values if isinstance(node, ast.JoinedStr) else [node.value]
-    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         parts = [node.left, node.right]
     elif isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "join" and len(node.args) == 1:
         parts, separator = getattr(node.args[0], "elts", []), _text(node.func.value)
@@ -344,10 +342,12 @@ OUT_OF_BOUND = (
         "sys.modules['hermes_cli.kanban_db_connect']", "list(sys.modules.values())", "sys.modules.get(name)",
         "sys.modules[name]")),
 )
-# As the Code Check reported them: both return the host's primitive, and neither spells it or its module.
+# As the Code Check reported them, and a module name formatted likewise: each returns the host's primitive unspelled.
 REPORTED = tuple(LIB + lookup + "\nprefix = 'write'\nselected = getattr(module, f'{prefix}_txn')\n" for lookup in (
     "package = 'hermes_cli'\nleaf = 'kanban_db'\nmodule = importlib.import_module(f'{package}.{leaf}')",
-    "module_name = 'hermes_cli.kanban_db'\nmodule = importlib.import_module(module_name)"))
+    "module_name = 'hermes_cli.kanban_db'\nmodule = importlib.import_module(module_name)")) + (
+    HOST + "getattr(kb, f\"{'write_txnX':.9}\")",
+    LIB + "getattr(importlib.import_module(f\"{'hermes_cliX':.10}.kanban_db\"), name)")
 # Every way to pass a lookup another module's name under the spelling of this module's own.
 SHADOWED = tuple(LIB + TABLE + form.format(own=own, read=f"getattr({lookup.format(own)}, name)")
     for own in ("__name__", "__package__") for lookup in ("importlib.import_module({})", "sys.modules[{}]", "sys.modules.get({})")
