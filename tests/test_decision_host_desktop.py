@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import functools
 import io
+import itertools
 import json
 import sqlite3
 import threading
@@ -99,6 +100,15 @@ def trail(home: Path, sql: str, *params: Any) -> None:
         for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
             conn.execute(f'DROP TRIGGER "{name}"')
         conn.execute(sql, params)
+
+
+# Stored evidence that no longer names its test, whatever damaged it.
+UNREADABLE = ("{", "", "null", "[]", "7", "{}", '{"probe_id": 7}', b"\xff")
+TOO_DEEP = "[" * 200_000
+
+
+def damage(home: Path, decision: str, stored: Any, row_id: str = "%") -> None:
+    trail(home, "UPDATE decisions SET evidence_json = ? WHERE decision = ? AND id LIKE ?", stored, decision, row_id)
 
 
 def spent_keys(home: Path) -> int:
@@ -458,6 +468,30 @@ class TestDesktopProbeCommit(unittest.TestCase):
                 if name == "superseded":
                     self.assertFalse(api.view(test["id"]).json()["request"]["can_reserve"])
 
+    def test_desktop_probe_commit_evidence_damaged_before_either_write_is_unavailable_and_spends_nothing(self):
+        api = Desktop()
+
+        def lost_choice(home: Path, stored: Any, _test: dict[str, Any]) -> None:
+            trail(home, "INSERT INTO decisions(id, ts, phase, actor, decision, evidence_json) VALUES ('d_000000000001', '', "
+                        "'decision_host', 'human', 'decision_host_choice', ?)", stored)
+
+        def opening(home: Path, stored: Any, test: dict[str, Any]) -> None:
+            damage(home, "decision_host_probe", stored, test["id"])
+        for change, stored, step in itertools.product((opening, lost_choice), (*UNREADABLE, TOO_DEEP), ("reserve_attempt", "record_choice")):
+            with self.subTest(damaged=change.__name__, stored=stored[:20], step=step), owner_home() as home:
+                test = api.test()
+                intact = json.dumps(dh.store.read_probe(test["id"])["probe"]["evidence"])
+                send = functools.partial(api.reserve, test)
+                if step == "record_choice":
+                    send = functools.partial(api.submit, test["id"], under(test, send().json()["reservation_id"]))
+                before = trail_rows(home)
+                with between_read_and_write(functools.partial(change, home, stored, test), step):
+                    self.assertEqual(code_of(send()), (503, "store_unavailable"))
+                trail(home, "DELETE FROM decisions WHERE id = 'd_000000000001'")
+                self.assertEqual((trail_rows(home), spent_keys(home)), (before, 0))
+                opening(home, intact, test)
+                self.assertEqual(send().status_code, 201, "the refusal spent nothing")
+
     def test_desktop_probe_commit_expiry_closes_the_test_at_either_step_and_never_releases_it(self):
         api, minutes = Desktop(), lambda n: datetime.now(timezone.utc) + timedelta(minutes=n)
         caller = core.Caller("desktop", False, (), True)
@@ -579,16 +613,60 @@ class TestDesktopProbeReadback(unittest.TestCase):
                 self.assertEqual(trail_rows(home), [OPENING, RESERVED, OPENING])
                 self.assertEqual(api.post(plain["id"], choice_body(plain, key="key-0003")).status_code, 201,
                                  "an ordinary probe has no reservation to read")
-        for stored in ("{", "", "null", "[]", "7", "{}", '{"probe_id": 7}', b"\xff", "[" * 200_000):
-            # damaged between the read and the write
+        for stored in (*UNREADABLE, TOO_DEEP):  # damaged between the read and the write
             with self.subTest(stored=stored[:20]), owner_home() as home:
                 test = api.test()
                 damaged = functools.partial(
                     trail, home, "INSERT INTO decisions(id, ts, phase, actor, decision, evidence_json) VALUES "
                     "('d_000000000001', '', 'decision_host', 'human', 'decision_host_reservation', ?)", stored)
                 with between_read_and_write(damaged, "reserve_attempt"):
-                    self.assertEqual(code_of(api.reserve(test)), (409, "conflict"))
+                    self.assertEqual(code_of(api.reserve(test)), (503, "store_unavailable"))
                 self.assertEqual(trail_rows(home), [OPENING, RESERVED])
+
+    def test_desktop_probe_readback_an_unreadable_choice_is_never_no_recorded_choice(self):
+        api = Desktop()
+        for stored in UNREADABLE:
+            with self.subTest(stored=stored[:20]), owner_home() as home:
+                plain, (other, other_body), (test, body) = api.open(session=None), api.reserved(key="key-other"), api.reserved()
+                receipt = api.submit(other["id"], other_body).json()["receipt"]
+                lost = api.submit(test["id"], body).json()["receipt"]["id"]
+                before = trail_rows(home)
+                with between_read_and_write(functools.partial(damage, home, "decision_host_choice", stored, lost)):
+                    self.assertEqual(code_of(api.submit(test["id"], body)), (503, "store_unavailable"), "a replay")
+                opposite = under(test, body["reservation_id"], "decline")
+                for res in (api.view(test["id"]), api.view(test["id"], "dashboard"), api.reserve(test, "key-0002"),
+                            api.submit(test["id"], body), api.submit(test["id"], opposite)):
+                    self.assertEqual(code_of(res), (503, "store_unavailable"))
+                self.assertEqual((trail_rows(home), spent_keys(home)), (before, 2))
+                self.assertEqual(api.view(other["id"]).json()["request"]["receipt"], receipt, "its own receipt still reads")
+                again = api.submit(other["id"], other_body)
+                self.assertEqual((again.status_code, again.json()["receipt"]), (200, receipt))
+                self.assertEqual(api.view(plain["id"], "dashboard").json()["request"]["state"], "open")
+
+    def test_desktop_probe_readback_an_unreadable_opening_is_never_an_unknown_test(self):
+        api = Desktop()
+        for stored in UNREADABLE:
+            with self.subTest(stored=stored[:20]), owner_home() as home:
+                (test, body), healthy = api.reserved(), api.test()
+                damage(home, "decision_host_probe", stored, test["id"])
+                for res in (api.view(test["id"]), api.reserve(test, "key-0002"), api.submit(test["id"], body)):
+                    self.assertEqual(code_of(res), (503, "store_unavailable"))
+                self.assertEqual(code_of(api.view(NO_RESERVATION)), (404, "not_found"))
+                self.assertEqual(api.reserve(healthy, "key-0002").status_code, 201, "another test stays independent")
+                self.assertEqual((trail_rows(home), spent_keys(home)), ([OPENING, RESERVED, OPENING, RESERVED], 0))
+
+    def test_desktop_probe_readback_evidence_nested_too_deeply_is_unavailable(self):
+        api = Desktop()
+        for decision in ("decision_host_probe", "decision_host_choice"):
+            with self.subTest(decision=decision), owner_home() as home:
+                test, body = api.reserved()
+                self.assertEqual(api.submit(test["id"], body).status_code, 201)
+                with between_read_and_write(functools.partial(damage, home, "decision_host_choice", TOO_DEEP)):
+                    replay = api.submit(test["id"], body)
+                damage(home, decision, TOO_DEEP)
+                for res in (replay, api.view(test["id"]), api.reserve(test, "key-0002"), api.submit(test["id"], body)):
+                    self.assertEqual(code_of(res), (503, "store_unavailable"))
+                self.assertEqual((trail_rows(home), spent_keys(home)), ([OPENING, RESERVED, CHOICE], 1))
 
     def test_desktop_probe_readback_a_superseded_or_foreign_reservation_row_releases_or_holds_nothing(self):
         api = Desktop()

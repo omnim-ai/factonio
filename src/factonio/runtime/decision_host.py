@@ -162,6 +162,7 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+_UNREADABLE_STORE = (sqlite3.Error, OSError, RecursionError)  # the last: stored evidence nested too deeply to decode
 _UNAVAILABLE = "The Decision Trail is unavailable; nothing was recorded."
 _UNVERIFIED = "The Decision Trail could not be read, so this probe and any recorded choice could not be checked."
 _INCONSISTENT = ("The stored opening, reservation or receipt of this Desktop test is inconsistent, so the test cannot be "
@@ -255,7 +256,7 @@ def _load(probe_id: str, unavailable: str = _UNAVAILABLE) -> _Probe:
     """The probe's record; ``unavailable`` is the 503 message (after a write it must not deny that write)."""
     try:
         record = store.read_probe(probe_id)
-    except (sqlite3.Error, OSError):
+    except _UNREADABLE_STORE:
         raise DecisionRefused(503, "store_unavailable", unavailable) from None
     if record is None:
         raise DecisionRefused(404, "not_found", "No such decision-host probe.")
@@ -276,10 +277,12 @@ def _continuation(probe: _Probe) -> str:
 
 
 def _consistent(probe: _Probe) -> bool:
-    """Whether a purpose-bound opening is exactly a Desktop test and any reservation or choice row is its own."""
+    """Whether a purpose-bound opening is exactly a Desktop test and any reservation or choice row is its own. A stored
+    choice that names no probe may be this test's, so the test is not shown as unanswered."""
     if probe.purpose != DESKTOP_TEST:
         return probe.purpose != INVALID
-    return attempt_consistent(probe.reservations, probe.record["choice"], [probe.terms(c, "desktop") for c in PROBE_CHOICES])
+    return not probe.record["choice_unknown"] and attempt_consistent(
+        probe.reservations, probe.record["choice"], [probe.terms(c, "desktop") for c in PROBE_CHOICES])
 
 
 def _require_consistent(probe: _Probe) -> None:
@@ -383,7 +386,7 @@ def _record(probe: _Probe, terms: Terms, key: Any, reservation_id: Optional[str]
         raise DecisionRefused(409, "conflict", str(exc)) from None
     except ValueError as exc:  # a malformed idempotency key, refused before any write
         raise DecisionRefused(422, "invalid_request", str(exc)) from None
-    except (sqlite3.Error, OSError):  # e.g. a write-lock timeout: an earlier identical submission may have committed
+    except _UNREADABLE_STORE:  # e.g. a write-lock timeout: an earlier identical submission may have committed
         raise DecisionRefused(503, "store_unavailable", _UNCHECKED) from None
 
 

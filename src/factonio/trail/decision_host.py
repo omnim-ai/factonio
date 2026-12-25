@@ -13,7 +13,6 @@ same idempotency key returns the original receipt.
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -63,30 +62,43 @@ def genuine(row: Mapping[str, Any]) -> bool:
     return row.get("phase") == PHASE and row.get("actor") in OWNER_ACTORS
 
 
+def _names_no_probe(row: Mapping[str, Any]) -> bool:
+    """Whether a row's evidence no longer says which probe it is about: it may be about any of them."""
+    return not isinstance(_probe_id(row), str)
+
+
 def _reserves(row: Mapping[str, Any], probe_id: str) -> bool:
     """Whether a reservation row holds ``probe_id``. One that no longer says which test it holds counts for each of
     them: an unreadable reservation is never an unreserved test."""
-    held = _probe_id(row)
-    return held == probe_id or not isinstance(held, str)
+    return _probe_id(row) == probe_id or _names_no_probe(row)
+
+
+def _require_named(opening: Mapping[str, Any], probe_id: str) -> None:
+    if _probe_id(opening) != probe_id:
+        raise sqlite3.DatabaseError("a stored decision-host opening is unreadable")
 
 
 def read_probe(probe_id: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
-    """``{probe, reservations, choice, continuation}`` of ``probe_id`` from one read snapshot, else ``None``: every
-    `genuine` reservation that may hold it, its first `genuine` choice and only that receipt's own notice outcome
-    (``None`` when it was lost). Read-only: a missing store is ``None``; an unreadable one raises."""
+    """``{probe, reservations, choice, choice_unknown, continuation}`` of ``probe_id`` from one read snapshot, else
+    ``None``: every `genuine` reservation that may hold it, its first `genuine` choice (``choice_unknown``: none names
+    it, but one names no probe) and only that receipt's own notice outcome (``None`` when it was lost). Read-only: a
+    missing store is ``None``; an unreadable one, or an opening that no longer names itself, raises."""
     found = [r for r in query_decisions_in_append_order(
         (PROBE_DECISION, RESERVATION_DECISION, CHOICE_DECISION, CONTINUATION_DECISION), workstream="", db_path=db_path)
         if genuine(r)]
-    rows = [r for r in found if _probe_id(r) == probe_id]
-    probes = [r for r in rows if r["decision"] == PROBE_DECISION and r["id"] == probe_id]
-    if not probes:
+    probe = next((r for r in found if r["decision"] == PROBE_DECISION and r["id"] == probe_id), None)
+    if probe is None:
         return None
+    _require_named(probe, probe_id)
+    rows = [r for r in found if _probe_id(r) == probe_id]
     choice = next((r for r in rows if r["decision"] == CHOICE_DECISION), None)
+    unknown = choice is None and any(r["decision"] == CHOICE_DECISION and _names_no_probe(r) for r in found)
     outcome = None if choice is None else next(
         (r for r in rows if r["decision"] == CONTINUATION_DECISION and r["evidence"].get("receipt_id") == choice["id"]),
         None)
     reservations = [r for r in found if r["decision"] == RESERVATION_DECISION and _reserves(r, probe_id)]
-    return {"probe": probes[0], "reservations": reservations, "choice": choice, "continuation": outcome}
+    return {"probe": probe, "reservations": reservations, "choice": choice, "choice_unknown": unknown,
+            "continuation": outcome}
 
 
 def _choice_exists(conn: sqlite3.Connection, probe_id: str) -> bool:
@@ -97,34 +109,44 @@ def _choice_exists(conn: sqlite3.Connection, probe_id: str) -> bool:
                         (CHOICE_DECISION, PHASE, *OWNER_ACTORS, probe_id)).fetchone() is not None
 
 
-def _all_reservations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """The in-transaction twin of `read_probe`'s reservations, of every test. Damaged evidence is ``{}``, which
-    `_reserves` reads as holding every test."""
+def _readable(conn: sqlite3.Connection, decision: str) -> list[dict[str, Any]]:
+    """Every probe's `genuine` ``decision`` rows inside the transaction. One that names no probe is a store failure:
+    it may be about the probe being written."""
     marks = ", ".join("?" * len(OWNER_ACTORS))
-    rows = conn.execute(f"SELECT id, evidence_json FROM decisions WHERE decision = ? AND phase = ? AND actor IN ({marks})",
-                        (RESERVATION_DECISION, PHASE, *OWNER_ACTORS)).fetchall()
-    return [{"id": row[0], "evidence": evidence_object(row[1]) or {}} for row in rows]
+    stored = conn.execute(f"SELECT id, evidence_json FROM decisions WHERE decision = ? AND phase = ? AND actor IN ({marks})",
+                          (decision, PHASE, *OWNER_ACTORS)).fetchall()
+    rows = [{"id": row[0], "evidence": evidence_object(row[1])} for row in stored]
+    if any(_names_no_probe(row) for row in rows):
+        raise sqlite3.DatabaseError(f"a stored {decision} is unreadable")
+    return rows
 
 
 def _opening(conn: sqlite3.Connection, probe_id: str) -> Optional[dict[str, Any]]:
-    """The in-transaction twin of `read_probe`'s opening, or ``None`` when it is gone or superseded."""
+    """The in-transaction twin of `read_probe`'s opening, or ``None`` when it is gone or superseded. An
+    unreadable one is a store failure."""
     row = conn.execute("SELECT phase, actor, evidence_json FROM decisions d WHERE id = ? AND decision = ? AND NOT EXISTS "
                        "(SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id)", (probe_id, PROBE_DECISION)).fetchone()
     if row is None:
         return None
-    opening = {"id": probe_id, "phase": row[0], "actor": row[1], "evidence": json.loads(row[2])}
-    return opening if genuine(opening) else None
+    opening = {"id": probe_id, "phase": row[0], "actor": row[1], "evidence": evidence_object(row[2])}
+    if not genuine(opening):
+        return None
+    _require_named(opening, probe_id)
+    return opening
 
 
 def _claim(probe_id: str, expires_at: str, now: Callable[[], datetime], still_current: Optional[OpeningCheck],
            reservation: Optional[ReservationCheck]) -> Callable[[sqlite3.Connection], None]:
     """The in-transaction once-only check: an existing choice, reservations ``reservation`` does not accept, an
-    opening ``still_current`` no longer accepts or an expired probe writes nothing."""
+    opening ``still_current`` no longer accepts or an expired probe writes nothing. With ``reservation`` (a Desktop
+    test) neither does any choice or reservation that cannot be read."""
     def existing(conn: sqlite3.Connection) -> None:
         if _choice_exists(conn, probe_id):
             raise ProbeChoiceConflict("This probe already has an owner choice.")
-        if reservation is not None and not reservation([r for r in _all_reservations(conn) if _reserves(r, probe_id)]):
-            raise ProbeChoiceConflict("This test's only attempt is not available to this request.")
+        if reservation is not None:
+            _readable(conn, CHOICE_DECISION)
+            if not reservation([r for r in _readable(conn, RESERVATION_DECISION) if _probe_id(r) == probe_id]):
+                raise ProbeChoiceConflict("This test's only attempt is not available to this request.")
         if still_current is not None:
             opening = _opening(conn, probe_id)
             if opening is None or not still_current(opening):
@@ -146,7 +168,7 @@ def reserve_attempt(probe_id: str, evidence: Mapping[str, Any], *, expires_at: s
         claim(conn)
         attempt = evidence["attempt"]
         used = conn.execute("SELECT 1 FROM decision_idempotency WHERE key_hash = ?", (attempt,)).fetchone()
-        if used is not None or any(r["evidence"].get("attempt") == attempt for r in _all_reservations(conn)):
+        if used is not None or any(r["evidence"].get("attempt") == attempt for r in _readable(conn, RESERVATION_DECISION)):
             raise ProbeChoiceConflict("This attempt key was already used.")
 
     row, _ = log_decision_once(RESERVATION_DECISION, existing=existing, actor="human", phase=PHASE,
