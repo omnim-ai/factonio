@@ -1,13 +1,26 @@
 """Symlink-confined filesystem reads (stdlib only): walk a relative path from a trusted root without following any
 symlinked component, and read one bounded regular file there. Callers keep their own invalid-file policy: every
-refusal is an `OSError` (`FileNotFoundError` when an entry is missing).
+refusal is an `OSError` (`FileNotFoundError` when an entry is missing), and `observed_absent` tells an entry that is no
+regular file from one that could not be read.
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from pathlib import Path
+
+
+class NotRegularFile(OSError):
+    """The entry was opened and is not a regular file."""
+
+
+def observed_absent(exc: OSError) -> bool:
+    """Whether ``exc`` shows that no regular file is there (missing, symlinked, another kind of entry). Any other error
+    is a failed read, which says nothing about the file."""
+    return isinstance(exc, (NotRegularFile, FileNotFoundError, NotADirectoryError)) \
+        or exc.errno in (errno.ELOOP, errno.ENXIO)
 
 
 def open_parent(root: Path, rel: str) -> tuple[int, str]:
@@ -40,5 +53,5 @@ def read_confined(root: Path, rel: str, limit: int) -> bytes:
         os.close(fd)
     with os.fdopen(file_fd, "rb") as fh:
         if not stat.S_ISREG(os.fstat(file_fd).st_mode):
-            raise OSError(f"{rel} is not a regular file")
+            raise NotRegularFile(f"{rel} is not a regular file")
         return fh.read(limit)

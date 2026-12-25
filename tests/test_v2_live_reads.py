@@ -194,7 +194,7 @@ class TestCommitsDuringReads(unittest.TestCase):
 _READER = """
 import sys
 from unittest import mock
-from factonio.orchestrator import plan_review
+from factonio.orchestrator import desktop_gates, plan_review
 from factonio.projections import events, intervention_reads, ledger, watermark
 from factonio.trail import store
 
@@ -203,6 +203,7 @@ module, seam, read = {
     "trail": (ledger, "_audit_flags", lambda: ledger.load_ledger(ledger.parse_query({}), {})),
     "card": (intervention_reads, "watermark_on", lambda: intervention_reads._card_facts("t_other", {})),
     "plan": (plan_review, "query_workstream_cards", lambda: plan_review._read_stores("acme-api-other")),
+    "promise": (desktop_gates, "query_workstreams_cards", lambda: desktop_gates._live_pins({}, "acme-api-other", "t_other")),
     "rows": (store, "workstream_rows_on_conn", lambda: store.read_workstream_rows("acme-api-other", ("approve",))),
 }[sys.argv[1]]
 query = getattr(module, seam)
@@ -228,7 +229,7 @@ with mock.patch.object(module, seam, side_effect=held):
 class TestOverlappingReads(unittest.TestCase):
     def test_a_reader_in_another_process_that_outlasts_a_detail_read_leaves_no_sidecar(self) -> None:
         for reader, end in (("events", "serves"), ("trail", "serves"), ("card", "serves"), ("plan", "serves"),
-                            ("rows", "serves"), ("card", "fails")):
+                            ("promise", "serves"), ("rows", "serves"), ("card", "fails")):
             with self.subTest(reader=reader, end=end), _home() as home, contextlib.ExitStack() as cleanup:
                 _seed_cards(home, time.time())
                 _, client = _client()
