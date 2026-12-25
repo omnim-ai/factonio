@@ -820,5 +820,23 @@ class TestFindingRetryLimits(FindingRetryCase):
             self.assertEqual((len(self.state()[0] - before[0]), self.state()[1]), (1, before[1] + 1))
 
 
+class TestSelectedRetryBase(unittest.TestCase):
+    def test_selected_retry_keeps_the_reviewed_base_after_a_default_change(self):
+        from tests import test_non_code_findings as review
+
+        case = review.FindingRetryCase()
+        case.setUp()
+        for options in ({}, {"base_branch": "main"}):
+            with self.subTest(options=options), case.factory():
+                cards = case.verify(case.build())
+                case.reviewed(cards, code=[review.CODE])
+                finding = cards["code"] + "#1"
+                review._set_repo_field("acme-svc", default_branch="release")
+                retry = case.retry(finding, **options)
+                self.assertIs(retry["ok"], True, retry)
+                self.assertEqual(retry["base_branch"], "main")
+                self.assertIn("`acme/svc#7` is already open against `main`", case.assert_built(retry, finding))
+
+
 if __name__ == "__main__":
     unittest.main()
