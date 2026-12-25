@@ -7,6 +7,7 @@ import ast
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -349,6 +350,73 @@ class TestWorkerAndOwnerInventory(_FreshHome):
             with mock.patch("factonio.orchestrator.pause.forge_refusal", return_value="paused by d_1") as gate:
                 self.assertEqual(store_kanban.forge_gate_refusal("acme-ws", "publishing"), "paused by d_1")
         gate.assert_called_once_with("acme-ws", "publishing")
+
+
+class TestWorkerRevision(unittest.TestCase):
+    def test_worker_revision_survives_checkout_advance(self) -> None:
+        # One real discovery per interpreter. Exercise only registered preflight hooks, never execute a tool.
+        worker = '''
+import json, os, sys
+from pathlib import Path
+from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_db_connect import connect_closing
+from hermes_cli.plugins import PluginManager
+
+with connect_closing() as conn:
+    card = kb.create_task(conn, title="[assess] Check", assignee="factonio", skills=["factonio:assess"])
+    claim = kb.claim_task(conn, card)
+    os.environ.update(HERMES_KANBAN_TASK=card, HERMES_KANBAN_RUN_ID=str(claim.current_run_id))
+manager = PluginManager()
+manager.discover_and_load(force=True)
+if manager.failed_loads():
+    raise RuntimeError([p.error for p in manager.failed_loads()])
+
+def check(call_id, tool, **args):
+    return manager.invoke_hook("pre_tool_call", tool_name=tool, args=args, tool_call_id=call_id)
+
+first = check("read", "read_file", path="notes.md")
+if sys.argv[1] == "advance":
+    # Model a compatible pair of changes, not a broken installation. Only B supplies and consumes the new name.
+    package = Path("checkout/src/factonio")
+    with (package / "metrics/card_scope.py").open("a", encoding="utf-8") as provider:
+        print('\\nREVISION_SIGNAL = "revision B loaded"', file=provider)
+    with (package / "orchestrator/retry_limit.py").open("a", encoding="utf-8") as consumer:
+        print("\\nfrom ..metrics.card_scope import REVISION_SIGNAL\\nprint(REVISION_SIGNAL)", file=consumer)
+valid = {"outcome": "spec_conflict", "why": "conflicting requirements", "recommendation": "amend"}
+completion = check("valid", "kanban_complete", summary="done", metadata=valid)
+refusal = check("invalid", "kanban_complete", summary="done", metadata={})
+print(json.dumps([first, completion, refusal]))
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            checkout = home / "checkout"
+            checkout.mkdir()
+            for name in ("__init__.py", "plugin.yaml"):
+                shutil.copyfile(name, checkout / name)
+            for tree in ("src/factonio", "skills"):
+                shutil.copytree(tree, checkout / tree, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            profile = home / ".hermes"
+            (profile / "plugins").mkdir(parents=True)
+            (profile / "plugins/factonio").symlink_to(checkout, target_is_directory=True)
+            (profile / "config.yaml").write_text("plugins:\n  enabled:\n    - factonio\n", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_")}
+            env.update(HOME=str(home), HERMES_HOME=str(profile),
+                       HERMES_KANBAN_DB=str(profile / "kanban.db"), HERMES_DISABLE_LAZY_INSTALLS="1")
+            results = {}
+            for mode in ("advance", "fresh"):
+                proc = subprocess.run([sys.executable, "-B", "-c", worker, mode], cwd=home, env=env,
+                                      text=True, capture_output=True, timeout=120)
+                self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+                lines = proc.stdout.splitlines()
+                first, completion, refusal = json.loads(lines[-1])
+                self.assertEqual(first, [])
+                results[mode] = (completion, "revision B loaded" in lines, refusal)
+            for mode in ("fresh", "advance"):
+                completion, loaded_b, refusal = results[mode]
+                self.assertEqual(completion, [], (mode, completion))
+                self.assertEqual(loaded_b, mode == "fresh", mode)
+                self.assertEqual([r["action"] for r in refusal], ["block"])
+                self.assertIn("metadata.outcome", refusal[0]["message"])
 
 
 if __name__ == "__main__":
