@@ -249,7 +249,8 @@ def build_target(pr: Optional[Mapping[str, Any]], local: Optional[Mapping[str, A
     """The target a done Build is verified at, ``{branch, pr_number, base_branch, repo, head_sha}``, from structured
     facts first: ``local`` (its stamped or handoff local target, with its base) and ``pr`` (`card_targets`), except
     that a branch its newest handoff names without Change metadata outranks a Change reference `card_targets` only
-    read from free text (an issue in the title is no Change). ``head_sha`` is ``None`` when none was recorded."""
+    read from the Card's own fields (a legacy issue field is no Change). ``head_sha`` is ``None`` when none was
+    recorded."""
     branch = _text(handoff.get("branch"))
     if local is None and branch is not None and not has_pr_metadata(handoff):
         pr, local = None, {"branch": branch, "base_branch": _text(handoff.get("base_branch")), "head_sha": None}

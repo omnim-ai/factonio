@@ -411,8 +411,9 @@ def _change(cards: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], roots: 
     metadata only; ``None`` when they name none or disagree."""
     found = set()
     for card in cards:
-        verify = classify_phase_from_card(card) != "build"
-        named = {"skills": card.get("skills"), "body": card_header_block(card.get("body"))} if verify else {}
+        phase = classify_phase_from_card(card)
+        verify = phase != "build"
+        named = {"phase": phase, "body": card_header_block(card.get("body"))} if verify else {}
         pr, local = card_targets(named, [])
         if pr is None and local is None:
             pr, local = card_targets(named, list(runs.get(card["id"]) or []))

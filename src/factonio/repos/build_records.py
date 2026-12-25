@@ -57,8 +57,8 @@ def recorded_target(task: Mapping[str, Any], runs: list[dict[str, Any]], *, free
                     ) -> tuple[Mapping[str, Any], Optional[dict[str, Any]], dict[str, Any]]:
     """``(newest handoff, Change reference, target)`` a Build Card recorded (`build_handoff`, `card_targets`,
     `build_target`); `TypeError` / `ValueError` when its recorded target cannot be parsed. Without ``free_text`` only
-    structured records count: a Change reference in the Card's title, body or result is never read, while its
-    header still stamps a local target."""
+    run records count: a Change the Card's own fields name (`identity_claims`) is never read, while its header still
+    stamps a local target."""
     handoff = build_handoff(run_handoffs(runs))
     pr, local = card_targets(dict(task), runs) if free_text else card_targets({}, runs, header=task.get("body"))
     return handoff, pr, build_target(pr, local, handoff)

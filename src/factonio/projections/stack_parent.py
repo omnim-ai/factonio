@@ -112,7 +112,7 @@ def _candidate(repo: Repo, target: Mapping[str, Any], gate: Mapping[str, Any]) -
 def _recorded(row: Mapping[str, Any], repo: Repo, repos: Mapping[str, Repo]) -> bool:
     """Whether a Build's own runs (``pr_runs``, newest first) record its ``pr``, a Change of ``repo``: every PR field of
     the deciding run names exactly it, an unreadable or conflicting one proves nothing. The Card's text is never read:
-    without a recorded target `panel.card_targets` falls back to a Change it names, its own stack parent included."""
+    without a recorded target `panel.card_targets` falls back to a Change the Card's own fields name."""
     number = row["pr"]["number"]
     url = change_url(repo.entry, number)
     for meta in reversed(row.get("pr_runs") or ()):

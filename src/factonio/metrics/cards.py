@@ -268,7 +268,8 @@ def _header_or_body(task: dict[str, Any], memo: Optional[CardMemo]) -> Any:
 def _snapshot_row(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo] = None
                   ) -> dict[str, Any]:
     pr, local_target = targets_once(task, runs, memo)
-    return {**task, "pr": pr, "local_target": local_target, "pr_runs": pr_runs(runs), "target_run": target_run(runs)}
+    return {**task, "header": header_once(task, memo), "pr": pr, "local_target": local_target,
+            "pr_runs": pr_runs(runs), "target_run": target_run(runs)}
 
 
 def _unit_projection(

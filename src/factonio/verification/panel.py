@@ -59,9 +59,12 @@ from .panel_parts.consensus import (
 )
 from .panel_parts.refs import (
     card_pr_key as _card_pr_key, card_status as _card_status, check_unit_retry_budget as check_unit_retry_budget,
-    closure as _closure, counted_cards as _counted_cards, extract_pr_ref,
+    agreed_change as _agreed_change, closure as _closure, counted_cards as _counted_cards,
+    extract_pr_ref as extract_pr_ref, identity_claims as _identity_claims, of_repository as _of_repository,
+    recorded_change as recorded_change,
     merged_keys as _merged_keys, parse_json_dict, parse_json_object_or_none as parse_json_object_or_none,
-    positive_int as _positive_int, pr_ref_from_text, retry_entry as _retry_entry, run_spends_retry as run_spends_retry,
+    positive_int as _positive_int, pr_ref_from_text as pr_ref_from_text, retry_entry as _retry_entry,
+    run_spends_retry as run_spends_retry,
     task_budgeted_runs as task_budgeted_runs,
 )
 
@@ -360,26 +363,31 @@ def card_targets(task: dict[str, Any], runs: list[dict[str, Any]], *, header: Op
                  ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """``(pr, local_target)``; at most one is set.
 
-    A stamped local card has no PR, even if its branch name looks like ``a/b#1``. Verification cards
-    only ever take their target from the orchestrator stamp: worker-reported ``branch`` / ``head_sha``
-    metadata on a PR-target lane must never turn it into a local-branch lane. Otherwise the newest run
-    carrying a structured target (PR or local handoff) wins; free-text ``owner/repo#N`` mentions in the
-    title/body/result (e.g. ``- GitHub Issue:`` or ``- Stack parent PR:`` lines) are only a fallback. A caller that
-    already cut the body's `card_header_block` passes it as ``header``.
+    Only trusted records count: a mention in the title, the body or the result is never a target, and records that
+    are incomplete, contradict each other or name another repository than the ``- Repository:`` stamp give none.
+
+    A stamped local card has no PR, even if its branch name looks like ``a/b#1``. A review card takes its target from
+    its generated stamp (`identity_claims`) before any worker-reported metadata, and a Verification card's ``branch`` /
+    ``head_sha`` metadata never turns it into a local-branch lane. Otherwise the newest run carrying a structured
+    target (PR or local handoff) wins, then the Card's own identity fields. A caller that already cut the body's
+    `card_header_block` passes it as ``header``.
     """
-    stamped = local_target_from_body(task.get("body") if header is None else header)
+    text = _card_header_block(task.get("body") if header is None else header)
+    stamped = local_target_from_body(text)
     if stamped is not None:
         return None, stamped
-    if classify_phase(task) in VERIFY_PHASES:
-        return extract_pr_ref(task, runs), None
+    phase, repos = classify_phase_from_card(task), _REPO_LINE_RE.findall(text)
+    claims = _identity_claims(task, phase, text)
+    if phase in VERIFY_PHASES or (phase == SPECIALIST_PHASE and claims):
+        return _of_repository(_agreed_change(claims) if claims else recorded_change(runs), repos), None
     for run in reversed(runs):
         meta = parse_json_dict(run.get("metadata"))
         if _has_pr_metadata(meta):
-            return extract_pr_ref(task, runs), None
+            return _of_repository(recorded_change(runs), repos), None
         local = local_target_from_metadata(meta)
         if local is not None:
             return None, local
-    return pr_ref_from_text(task), None
+    return _of_repository(_agreed_change(claims), repos), None
 
 
 def panel_lane(task: dict[str, Any], runs: list[dict[str, Any]], tag: dict[str, str]) -> dict[str, Any]:

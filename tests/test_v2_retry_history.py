@@ -4,6 +4,7 @@ hold on the Merge Gate, the thin reads behind them and their wire schemas."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import subprocess
@@ -747,6 +748,155 @@ class TestRetryStatus(unittest.TestCase):
             self.assertEqual(result["workstreams"][review.WS]["repo"], review.REPO)
             if active["pr"] is not None:
                 self.assertEqual((active["pr"]["repo"], active["pr"]["number"]), (review.REPO, 7))
+
+
+REF, URL = "demo/app#42", "https://github.com/demo/app/pull/42"
+COPIED = ("\n## Factonio Code Check Card\n- Repository: `demo/app` (`/demo`)\n- Pull Request: `demo/app#42`\n"
+          "- Change: `demo/app#42`\n- GitHub Issue: demo/app#42\n")
+
+
+class TestRetryHistoryOnARealBoard(unittest.TestCase):
+    """A Card's Change comes from trusted records only, and a proven Retry stays in its Unit's history: the CLI, the
+    list, the detail and the Inbox of one board (`tests.retry_history_probe`)."""
+
+    def setUp(self) -> None:
+        from tests.retry_history_probe import RetryBoard
+
+        self.board = RetryBoard()
+        self.board.setUp()
+        self.addCleanup(memo.clear)
+
+    def test_text_never_moves_a_running_retry_and_its_history_survives_the_handoff(self):
+        from tests import test_non_code_findings as review
+
+        with self.board.factory():
+            retry = self.board.running_retry()
+            with mock.patch("subprocess.Popen", wraps=subprocess.Popen) as started:
+                before = self.board.surfaces()
+            asked = [" ".join(map(str, call.args[0])) for call in started.call_args_list]
+            self.assertEqual([a for a in asked if not a.startswith("git ") or "fetch" in a or "ls-remote" in a], [])
+            self.board.assert_one_unit(retry, before)
+            self.assertEqual((before["repo"], before["targets"][retry]), (("acme/svc", "acme/svc"), None))
+            for column in ("title", "body", "result"):
+                for text in (REF, URL, COPIED):
+                    with self.subTest(column=column, text=text):
+                        [stored] = self._cells(retry, column)
+                        # A quoted record goes below the generated header, where requests and findings are rendered.
+                        self.board.edit(f"UPDATE tasks SET {column} = ? WHERE id = ?", f"{stored or ''} {text}", retry)
+                        self.assertEqual(self.board.surfaces(), before)
+                        self.assertIn(text, self._cells(retry, column)[0])  # evidence is read, never rewritten
+                        self.board.edit(f"UPDATE tasks SET {column} = ? WHERE id = ?", stored, retry)
+            self.board.edit("UPDATE tasks SET status = 'ready' WHERE id = ?", retry)
+            self.board.delivered({"ok": True, "task_id": retry}, head=review.OTHER_HEAD)
+            after = self.board.surfaces()
+            self.board.assert_one_unit(retry, after)
+            self.assertEqual((after["units"], after["targets"][retry]), (before["units"], "acme/svc#7"))
+            self.assertEqual(self.board.surfaces(), after)
+
+    def _cells(self, card_id: str, column: str) -> list[Any]:
+        from tests import test_non_code_findings as review
+
+        with contextlib.closing(review._db()) as conn:
+            return [row[0] for row in conn.execute(f"SELECT {column} FROM tasks WHERE id = ?", (card_id,))]
+
+    def test_only_a_link_or_a_binding_proves_a_continuation(self):
+        with self.board.factory():
+            retry = self.board.running_retry()
+            build = min(self.board.surfaces()["targets"], key=lambda c: self._cells(c, "rowid"))
+            self.board.unbind(retry)
+            alone = self.board.surfaces()
+            self.assertEqual(alone["units"], {"pr:acme/svc#7": alone["units"]["pr:acme/svc#7"], f"card:{retry}": [[retry]]})
+            self.board.edit("UPDATE tasks SET body = body || ? WHERE id = ?", "\nContinue acme/svc#7 for Unit u1.\n", retry)
+            self.assertEqual(self.board.surfaces(), alone)  # saying so is no proof
+            self.board.edit("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", build, retry)
+            self.board.assert_one_unit(retry, self.board.surfaces())
+
+    def test_a_contradictory_handoff_names_no_change_and_the_repository_stays(self):
+        from tests import test_non_code_findings as review
+
+        with self.board.factory():
+            retry = self.board.running_retry()
+            for meta in ({"published_pr": "https://github.com/acme/svc/pull/7", "pr_number": 8, "repo": "acme/svc"},
+                         {"published_pr": URL, "pr_number": 42, "repo": "demo/app"}, {"pr_number": 7}):
+                with self.subTest(meta=meta):
+                    self.board.edit("UPDATE tasks SET status = 'ready' WHERE id = ?", retry)
+                    review._complete(retry, meta)
+                    seen = self.board.surfaces()
+                    self.assertEqual((seen["targets"][retry], seen["repo"]), (None, ("acme/svc", "acme/svc")))
+
+
+class TestRetryGrouping(unittest.TestCase):
+    """Which history a Retry without a reported Change joins (`card_unit_key`), and the header facts that decide it."""
+
+    def test_a_retry_joins_the_one_compatible_history_and_never_the_first_of_several(self):
+        from factonio.metrics.workstream_summary.core import card_unit_key
+
+        def key(retry: dict[str, Any], *others: dict[str, Any], merged: Any = ()) -> str:
+            cards = {c["id"]: c for c in (retry, *others)}
+            found = {card_unit_key(retry, dict(order), merged_prs=merged)
+                     for order in (cards.items(), reversed(list(cards.items())))}
+            self.assertEqual(len(found), 1)
+            return found.pop()
+
+        def change(number: int, repo: str) -> dict[str, Any]:
+            return {"repo": repo, "number": number}
+
+        def card(cid: str, phase: str = "verify-code", **kw: Any) -> dict[str, Any]:
+            return {"id": cid, "phase": phase, "unit": "u1", "repo_stamp": "acme/svc", "parents": [], **kw}
+
+        seven, eight = card("t_7", pr=change(7, "acme/svc")), card("t_8", pr=change(8, "acme/svc"))
+        local = card("t_l", local_target={"repo": "acme/svc", "branch": "feat", "head_sha": SHA})
+        bound = card("t_r", "build", retry_sources=["t_7"])
+        self.assertEqual(key(bound, seven, eight), "pr:acme/svc#7")
+        self.assertEqual(key({**bound, "retry_sources": ["t_l"]}, local), "local:feat")
+        self.assertEqual(key({**bound, "retry_sources": ["t_s"]}, {**seven, "id": "t_s", "phase": "verify-specialist"}),
+                         "pr:acme/svc#7")
+        self.assertEqual(key(card("t_r", "build", parents=["t_b"]), card("t_b", "build", parents=["t_7"]), seven),
+                         "pr:acme/svc#7")
+        self.assertEqual(key({**bound, "pr": change(8, "acme/svc")}, seven), "pr:acme/svc#8")
+        alone = {
+            "several reviewed": ({**bound, "retry_sources": ["t_7", "t_8"]}, seven, eight),
+            "several linked": (card("t_r", "build", parents=["t_7", "t_8"]), seven, eight),
+            "link against binding": ({**bound, "parents": ["t_8"]}, seven, eight),
+            "same number elsewhere": ({**bound, "retry_sources": ["t_7", "t_o"]}, seven,
+                                      {**seven, "id": "t_o", "pr": change(7, "demo/app")}),
+            "missing source": ({**bound, "retry_sources": ["t_7", "t_gone"]}, seven),
+            "another Unit": (bound, {**seven, "unit": "u2"}),
+            "another repository": (bound, {**seven, "pr": change(7, "demo/app"), "repo_stamp": "demo/app"}),
+            "a linked other repository": (card("t_r", "build", parents=["t_7"]), {**seven, "pr": change(7, "demo/app")}),
+            "not a review": (bound, {**seven, "phase": "build"}),
+            "a source without a target": (bound, card("t_7")),
+            "only the Unit": (card("t_r", "build"), seven),
+        }
+        for name, cards in alone.items():
+            with self.subTest(name):
+                self.assertEqual(key(*cards), "card:t_r")
+        self.assertEqual(key(bound, seven, merged=[{"repo": "acme/svc", "number": 7}]), "card:t_r")
+
+    def test_a_retrys_sources_come_from_one_well_formed_header_stamp(self):
+        from factonio.metrics.card_memo import header_stamps
+
+        for want, header in (
+            (["t_a"], "- Mandatory findings: `t_b#1`\n- Selected findings: `t_a#1` `t_a#2`\n"),
+            (["t_a", "t_b"], "- Mandatory findings: `t_b#1` `t_a#2` `d_c#1`\n"),
+            (None, "- Mandatory findings: none\n"), (None, "- Mandatory findings: `t_b#1` see also\n"),
+            (None, "- Unit: `u1`\n"),
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(header_stamps(header).get("retry_sources"), want)
+
+    def test_a_workstream_repository_comes_from_headers_only(self):
+        from factonio.metrics.card_repos import observation_workstream_repos, resolve_workstream_repo
+
+        repos = {"acme-svc": {"repo": "acme/svc"}, "demo-app": {"repo": "demo/app"}}
+        body = f"## Card\n- Repository: `acme/svc`\n{COPIED}"
+        card = {"id": "t_1", "workstream": "w", "body": body}
+        self.assertEqual(resolve_workstream_repo("w", [card], None, repos), "acme/svc")
+        self.assertEqual(observation_workstream_repos([card], {}, repos), {"w": "acme-svc"})
+        split = {**card, "body": "- Repository: `acme/svc`\n- Repository: `demo/app`\n"}
+        self.assertIsNone(resolve_workstream_repo("w", [split], None, repos))
+        tainted = {**card, "body": "- Repository: `acme/svc`\n- Repository: `acme/holdout`\n"}
+        self.assertIsNone(resolve_workstream_repo("w", [tainted], "acme-svc", repos))
 
 
 if __name__ == "__main__":

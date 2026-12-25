@@ -8,7 +8,8 @@ import math
 import re
 from datetime import datetime
 from collections.abc import Mapping
-from typing import Any, Iterable, Optional, Sequence
+from dataclasses import dataclass
+from typing import Any, Iterable, Iterator, Optional, Sequence
 
 from ...foundation.validators import FULL_SHA_RE, validate_repo_path
 from ...foundation.vocabulary import (
@@ -24,6 +25,7 @@ from ...verification.panel_parts.stamps import BEHAVIOR_ROLE, CODE_ROLE, panel_s
 Card = Mapping[str, Any]
 
 UNIT_PHASES = frozenset({"build", "verify-code", "verify-behavior"})
+REVIEW_PHASES = frozenset({"verify-code", "verify-behavior", SPECIALIST_PHASE})
 FRAMING_PHASES = frozenset({"define", "design"})
 ATTENTION_STATUSES = frozenset({"blocked", "triage"})
 OPEN_VERDICTS = REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
@@ -303,53 +305,99 @@ def unit_is_settled(unit_key: str, unit_cards: Iterable[Card], merged_prs: Seque
     return key_is_merged(unit_key, merged_prs)
 
 
-def _accept_inherited_key(node: Card, key: str, merged_prs: Sequence[Any]) -> bool:
-    """Never ``unlinked``; a targetless Build never folds into an already-merged PR unit."""
-    if key == "unlinked":
-        return False
-    return not (norm_phase(node) == "build" and key_is_merged(key, merged_prs))
+def _target_repo(card: Card) -> str:
+    """The canonical repository key (`repo_key`) of ``card``'s own target, else of its Repository stamp."""
+    named = (t.get("repo") for t in (card.get("pr"), card.get("local_target")) if isinstance(t, Mapping))
+    return repo_key(next((r for r in named if low_text(r)), None) or card.get("repo_stamp"))
 
 
-def _exhausted_unit_key(node: Card) -> str:
-    return f"card:{node.get('id')}" if norm_phase(node) == "build" else "unlinked"
+def _same_repository(node: Card, repo: str) -> bool:
+    """``node``'s Repository stamp does not contradict the repository key ``repo`` (either may be unknown)."""
+    mine = repo_key(node.get("repo_stamp"))
+    return not mine or not repo or mine == repo
+
+
+def _retry_history(node: Card, cards_by_id: Mapping[str, Card]) -> dict[str, str]:
+    """``{unit key: repository key}`` of the Changes reviewed by the Cards whose findings the Retry Build ``node`` was
+    created to repair (``retry_sources``). Empty unless every one is a review Card of its Unit and Repository with its
+    own target."""
+    found: dict[str, str] = {}
+    for card_id in list_or_empty(node.get("retry_sources")) if norm_phase(node) == "build" else ():
+        source = cards_by_id.get(str(card_id), {})
+        key, repo = _target_unit_key(source), _target_repo(source)
+        if key is None or norm_phase(source) not in REVIEW_PHASES or unit_slug(source) != unit_slug(node) \
+                or not _same_repository(node, repo):
+            return {}
+        found[key] = repo
+    return found
+
+
+def _inheritable(node: Card, key: str, repo: str, merged_prs: Sequence[Any]) -> bool:
+    """Never another repository's history than ``node`` is stamped for; a targetless Build never folds into an
+    already-merged PR unit."""
+    return _same_repository(node, repo) and not (norm_phase(node) == "build" and key_is_merged(key, merged_prs))
+
+
+@dataclass
+class _Visit:
+    """One targetless card on the walk: the Changes its history leads to (unit key -> repository key) and the Build
+    that stands for it when they prove none."""
+
+    card: Card
+    unit: Optional[str]
+    parents: Iterator[Any]
+    targets: dict[str, str]
+    build: Optional[str] = None
+
+
+def _visit(card: Card, unit: Optional[str], cards_by_id: Mapping[str, Card]) -> _Visit:
+    return _Visit(card, unit, iter(list_or_empty(card.get("parents"))), _retry_history(card, cards_by_id))
+
+
+def _close_visit(visit: _Visit, merged_prs: Sequence[Any]) -> None:
+    visit.targets = {k: r for k, r in visit.targets.items() if _inheritable(visit.card, k, r, merged_prs)}
+    if visit.build is None and norm_phase(visit.card) == "build":
+        visit.build = f"card:{visit.card.get('id')}"
+
+
+def _history(card: Card, cards_by_id: Mapping[str, Card], merged_prs: Sequence[Any]) -> _Visit:
+    """The closed `_Visit` of a targetless ``card``: an iterative depth-first walk over ``parents`` with one shared
+    ``seen`` set (cycle-safe, no recursion limit); each hop must pass `_can_inherit_parent` against the first ``unit``
+    slug on the walk."""
+    seen = {str(card.get("id"))}
+    stack = [_visit(card, unit_slug(card), cards_by_id)]
+    while True:
+        visit = stack[-1]
+        parent = _next_unit_parent(visit.card, visit.parents, cards_by_id, seen, visit.unit)
+        if parent is None:
+            _close_visit(visit, merged_prs)
+            stack.pop()
+            if not stack:
+                return visit
+            stack[-1].targets.update(visit.targets)
+            stack[-1].build = stack[-1].build or visit.build
+        elif (key := _target_unit_key(parent)) is not None:
+            visit.targets[key] = _target_repo(parent)
+        else:
+            seen.add(str(parent.get("id")))
+            stack.append(_visit(parent, visit.unit or unit_slug(parent), cards_by_id))
 
 
 def card_unit_key(card: Card, cards_by_id: Mapping[str, Card], *, merged_prs: Iterable[Any] = ()) -> str:
-    """Delivery unit of ``card``: target key -> cycle-safe parent unit -> ``card:<id>`` (build) -> ``unlinked``.
+    """Delivery unit of ``card``: target key -> the one Change its history proves -> ``card:<id>`` (build) ->
+    ``unlinked``.
 
-    Iterative depth-first walk over ``parents`` with one shared ``seen`` set (no recursion limit); each hop must
-    pass `_can_inherit_parent` against the first ``unit`` slug on the walk. Non-unit phases get
-    ``other:<phase>`` so they never share a unit with delivery cards.
+    That history is its ``parents`` and the reviews a Retry repairs (`_retry_history`). Several different Changes prove
+    none: no order picks one. This only groups cards for display; the card itself still has no target. Non-unit phases
+    get ``other:<phase>`` so they never share a unit with delivery cards.
     """
     if norm_phase(card) not in UNIT_PHASES:
         return f"other:{card.get('phase')}"
-    merged = tuple(merged_prs) if merged_prs else ()
-    seen: set[str] = set()
-    stack: list[tuple[Card, Optional[Iterable[Any]], Optional[str]]] = [(card, None, unit_slug(card))]
-    resolved: Optional[str] = None
-    while stack:
-        node, parents, active_unit = stack[-1]
-        if parents is None:
-            resolved = _target_unit_key(node)
-            if resolved:
-                stack.pop()
-                continue
-            seen.add(str(node.get("id")))
-            raw = node.get("parents")
-            parents = iter(raw if isinstance(raw, list) else ())
-            stack[-1] = (node, parents, active_unit)
-        elif resolved is not None:
-            if _accept_inherited_key(node, resolved, merged):
-                stack.pop()
-                continue
-            resolved = None
-        parent = _next_unit_parent(node, parents, cards_by_id, seen, active_unit)
-        if parent is not None:
-            stack.append((parent, None, active_unit or unit_slug(parent)))
-            continue
-        stack.pop()
-        resolved = _exhausted_unit_key(node)
-    return resolved or "unlinked"
+    own = _target_unit_key(card)
+    if own is not None:
+        return own
+    history = _history(card, cards_by_id, tuple(merged_prs or ()))
+    return next(iter(history.targets)) if len(history.targets) == 1 else history.build or "unlinked"
 
 
 # --- Verification panels (desktop `computeWorkstreamPanels`) --------------------------------------------------
