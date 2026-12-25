@@ -78,7 +78,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "verification/deferred_criteria.py", "metrics/build_progress.py", "verification/findings_ledger.py",
     "verification/rounds.py", "verification/retry_assessment.py", "verification/review_correction.py",
     "verification/retry_wake_notice.py", "verification/merge_only.py", "verification/plan_review.py",
-    "verification/preview_material.py", "verification/preview.py",
+    "verification/preview_material.py", "verification/preview.py", "verification/verify_facts.py",
     "projections/guarded_resume.py")]
 _HARDENING_TARGETS = [*PURE_CORE_TARGETS[1:6], *(p for p in PURE_CORE_TARGETS if "/panel_parts/" in p)]
 # Dependency-rule suite (`architecture_linters` rows, Rust workspace hint), mutated against `harness/profiles*` only.
@@ -1059,6 +1059,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_merge_only_build.TestMergeOnlyCore"] if p.endswith("/merge_only.py") else
                           [f"tests.test_preview_state.Test{c}Core" for c in ("Generation", "Recovery", "Schema")]
                           if p.endswith("/preview.py") else
+                          ["tests.test_preview_state.TestVerifyFactsCore"] if p.endswith("/verify_facts.py") else
                           ["tests.test_guarded_resume.TestDecision"] if p.endswith("/guarded_resume.py") else
                           ["tests.test_retry_limit"] if p.endswith(("/retry_assessment.py", "/retry_wake_notice.py")) else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
