@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sys
@@ -55,7 +56,7 @@ class RetryBoard(review.FindingRetryCase):
         """What the owner reads now: the CLI's Repository and Change per Card, and list, detail and Inbox. A stored
         Card edited in place writes no board event, so every read starts without a remembered view."""
         memo.clear()
-        shutil.rmtree(Path.home() / ".cache" / "factonio", ignore_errors=True)  # the fixture's own fake home
+        shutil.rmtree(Path(os.environ["HOME"], ".cache", "factonio"), ignore_errors=True)  # the fixture's own fake home
         client, status = _client()[1], self.status()
         got = {}
         for name, path in (("list", "workstreams"), ("detail", f"workstreams/{review.WS}"), ("inbox", "inbox")):
