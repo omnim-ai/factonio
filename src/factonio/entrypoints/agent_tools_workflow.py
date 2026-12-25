@@ -18,9 +18,11 @@ from ..config.config import (
     strict_merge_method,
 )
 from ..foundation.vocabulary import ARENA_TARGETS, FORGE_IDS, HOOK_KINDS, WORKSTREAM_MODES
+from .agent_tools_schemas import RERUN_SPECIALIST_DESCRIPTION, RERUN_SPECIALIST_PARAMETERS
 from .agent_tools_common import (
     ALLOW_CLOSED_SCHEMA,
     GATE_VERIFY_ON_CI_HELP,
+    limit_refusal,
     MAX_RETRIES_HELP,
     MERGE_METHOD_HELP,
     MODEL_ENTRY_SCHEMA,
@@ -598,6 +600,22 @@ STATUS_TOOL = ToolSpec(
     },
     handler=tool_status,
 )
+
+
+def tool_rerun_specialist(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    from ..orchestrator.retry_limit import RetryLimitReached
+    from ..orchestrator import rerun_specialist
+
+    try:
+        return rerun_specialist(args, actor="orchestrator", plugin_ctx=kwargs.get("plugin_ctx"),
+                                session_id=kwargs.get("session_id"))
+    except RetryLimitReached as exc:
+        return limit_refusal(exc)
+
+
+RERUN_SPECIALIST_TOOL = ToolSpec(
+    name="factonio_rerun_specialist", description=RERUN_SPECIALIST_DESCRIPTION, parameters=RERUN_SPECIALIST_PARAMETERS,
+    handler=tool_rerun_specialist)
 
 
 def tool_mark_done(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:

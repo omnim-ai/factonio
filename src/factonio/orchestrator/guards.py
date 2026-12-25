@@ -264,6 +264,18 @@ def awaited_repeats(workstream: str, board: Optional[str], repo: Mapping[str, An
         workstream, board, str(repo["repo"]), unit, tasks, runs) if allowed else [])
 
 
+def require_current_build(tasks: list[dict[str, Any]], binding: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The Unit's Builds. One after the reviewed Build, or one still at work, retires the round (``ValueError``): its head
+    is about to move."""
+    unit = unit_builds(tasks, binding["unit"])
+    builds = [b for b in unit
+              if str(b["id"]) == binding["parent"] or b.get("status") not in ("archived", "cancelled")]
+    if builds and (binding["parent"] not in (None, str(builds[-1]["id"]))
+                   or builds[-1].get("status") not in ("done", "archived", "cancelled")):
+        raise ValueError(f"Build Card {builds[-1]['id']} follows this Verify round; run a fresh full Verify once it is done")
+    return unit
+
+
 def keep_wait(board: Optional[str], card: Mapping[str, Any], repeats: list[str]) -> None:
     """Record the ``repeats`` a Build waits on in a reused assessment Card created without them."""
     from hermes_cli import kanban_db

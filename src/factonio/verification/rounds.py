@@ -717,10 +717,11 @@ def _change_id(value: Any, target: Row) -> int | str:
 
 
 def build_rerun_evidence(*, binding: Row, reviewer: Row, change_id: Any, prior_attempt: Any, prior_card_id: Any,
-                         card_id: Any, budget_epoch: Any = None) -> dict[str, Any]:
+                         card_id: Any, budget_epoch: Any = None, budget: Any = None) -> dict[str, Any]:
     """The ``rerun_specialist`` evidence object; ``ValueError`` on any wrong type (never coerced). ``binding`` is
     `round_binding`, ``reviewer`` its roster row, ``prior_card_id`` ``None`` only for a reviewer that never started,
-    ``budget_epoch`` the owner decision that granted the current allowance (``None``: the first one)."""
+    ``budget_epoch`` the owner decision that granted the current allowance (``None``: the first one), ``budget`` the
+    Unit's ``{retries, max_retries}`` once this one is spent, so a replay repeats the original receipt."""
     prior = _ordinal(prior_attempt, "prior_attempt")
     before = None if prior_card_id is None else _text(prior_card_id, "prior_card_id")
     after = _text(card_id, "card_id")
@@ -738,6 +739,8 @@ def build_rerun_evidence(*, binding: Row, reviewer: Row, change_id: Any, prior_a
         "next": {"attempt": prior + 1, "card_id": after},
         "charge": RERUN_CHARGE,
         "budget_epoch": None if budget_epoch is None else _text(budget_epoch, "budget_epoch"),
+        **({} if budget is None else {"budget": {k: _ordinal(_object(budget).get(k), f"budget.{k}")
+                                                 for k in ("retries", "max_retries")}}),
     }
 
 
@@ -749,7 +752,7 @@ def _well_formed(evidence: Any) -> bool:
         built = build_rerun_evidence(
             binding=_object(ev.get("round")), reviewer=_object(ev.get("reviewer")), change_id=ev.get("change_id"),
             prior_attempt=prior.get("attempt"), prior_card_id=prior.get("card_id"), card_id=following.get("card_id"),
-            budget_epoch=ev.get("budget_epoch"))
+            budget_epoch=ev.get("budget_epoch"), budget=ev.get("budget"))
     except ValueError:
         return False
     return _canonical(built) == _canonical(evidence)
@@ -864,7 +867,8 @@ def with_controlling_cards(evidence: Row, reviewers: Optional[Iterable[Row]]) ->
         return dict(evidence)
     cards = {r["id"]: r["card_id"] for r in reviewers}
     return {**evidence, "specialists": {**roster, "reviewers": [
-        {**r, "card_id": cards.get(r["id"], r.get("card_id"))} for r in roster["reviewers"]]}}
+        {**r, **({"card_id": cards[r["id"]], "start_error": None} if cards.get(r["id"]) not in (None, r.get("card_id")) else {})}
+        for r in roster["reviewers"]]}}
 
 
 # --- What a signature covers, and what may be replaced -----------------------------------------------------------------

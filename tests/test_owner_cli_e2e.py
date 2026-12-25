@@ -243,7 +243,9 @@ class TestWorkerContextRefusal(unittest.TestCase):
         with _hermes() as h:
             before = (_tree(h.data), _tree(h.repo))
             writes = (("specialists", "set", h.slug, "sdk", "--name", "SDK", "--role", "required", "--brief", "B",
-                       "--confirm"), ("specialists", "remove", h.slug, "sdk", "--confirm"))
+                       "--confirm"), ("specialists", "remove", h.slug, "sdk", "--confirm"),
+                      ("specialists", "rerun", "acme/absent", "sdk", "--branch", "feat/x", "--workstream", "t-x",
+                       "--round-id", "d_0123456789ab", "--expected-attempt", "1", "--why", "again", "--confirm"))
             runners: list[tuple[str, Any]] = [("env marker", lambda *argv: h.run(*argv, HERMES_KANBAN_TASK="t_probe"))]
             if os.path.isdir("/proc"):  # without /proc there is no ancestry to probe (see the skips above)
                 runners.append(("ancestor marker", h.via_worker_ancestor))
@@ -348,6 +350,50 @@ class TestOwnerContextCli(unittest.TestCase):
             self.assertEqual((code, "integration_repo" in res["repo"]), (0, False), res)
             rows = trail.query_decisions(repo="acme-app", db_path=h.data / "trail.db")
             self.assertEqual([(r["decision"], r["actor"]) for r in rows], [("update_repo", "cli")] * 3)
+
+    def test_specialist_rerun_starts_once_replays_and_refuses_a_stale_attempt(self) -> None:
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        def complete(card_id: str, verdict: str) -> None:
+            with connect_closing(db_path=h.home / "kanban.db") as conn:
+                self.assertTrue(kanban_db.complete_task(conn, card_id, summary=verdict, metadata={
+                    "verdict": verdict, "reviewer_id": "sdk", "head_sha": head, "reason": "r", "findings": []}))
+
+        def reviewer() -> tuple[Any, ...]:
+            _, res = h.run("specialists", "status", h.slug, "--branch", "feat/x", "--workstream", "acme-ws")
+            [row] = res["specialist_review"]["reviewers"]
+            return row["state"], row["controlling_attempt"], res["specialist_review"]["round"]["id"]
+
+        with _hermes() as h:
+            _git(h.repo, "checkout", "-q", "-b", "feat/x")
+            (h.repo / "x.txt").write_text("x\n", encoding="utf-8")
+            head = _commit_all(h.repo, "feature")
+            _git(h.repo, "checkout", "-q", "main")
+            self.assertEqual(h.run("harness", "approve", h.slug)[0], 0)
+            self.assertEqual(h.run("specialists", "set", h.slug, "sdk", "--name", "SDK", "--role", "required", "--brief",
+                                   "Flag removed methods.", "--confirm")[0], 0)
+            spec = h.data / "runs" / "acme-ws" / "spec.md"
+            spec.parent.mkdir(parents=True)
+            spec.write_text("# Fixture\n\n## Goals and acceptance criteria\n\n- It behaves.\n", encoding="utf-8")
+            with connect_closing(db_path=h.home / "kanban.db"):  # creates the board a first `hermes kanban init` would
+                pass
+            code, res = h.run("verify", h.slug, "--workstream", "acme-ws", "--branch", "feat/x", "--head-sha", head)
+            self.assertEqual((code, res["ok"]), (0, True), res)
+            complete(res["specialists"]["reviewers"][0]["card_id"], "pass")
+            state, attempt, round_id = reviewer()
+            self.assertEqual((state, attempt), ("pass", 1))
+            rerun = ("specialists", "rerun", h.slug, "sdk", "--branch", "feat/x", "--workstream", "acme-ws", "--round-id",
+                     round_id, "--expected-attempt", "1", "--why", "look again")
+            self.assertEqual(h.run(*rerun)[0], 1, "no --confirm")
+            code, first = h.run(*rerun, "--confirm", "--idempotency-key", "k1")
+            self.assertEqual((code, first["ok"], first["attempt"], first["retries"]), (0, True, 2, 1), first)
+            self.assertEqual(reviewer()[:2], ("pending", 2))
+            complete(first["card_id"], "pass")
+            self.assertEqual(h.run(*rerun, "--confirm", "--idempotency-key", "k1"), (0, {**first, "replayed": True}))
+            code, stale = h.run(*rerun, "--confirm")
+            self.assertEqual((code, stale["ok"]), (1, False), stale)
+            self.assertEqual(reviewer()[:2], ("pass", 2))
 
     def test_specialist_policy_set_list_and_remove(self) -> None:
         with _hermes() as h:

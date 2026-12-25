@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any, Optional
 
-from ..config.config.specialists import brief_sha256
+from ..config.config.specialists import brief_sha256, parse_roster
 from ..foundation.ports import ChangeBase
 from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, check_card_creation,
                                        sqlite_problem)
@@ -17,18 +18,22 @@ from ..metrics.kpi import card_expected_head
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base, repo_identity
 from ..repos.git_ops import is_local_only_repo
 from ..repos.round_scope import ROUND_DECISIONS, round_records
-from ..trail import decision_seq, merge_only_rows, query_decisions_in_append_order, scrub_public
+from ..trail import (decision_seq, merge_only_rows, query_decisions_in_append_order, scrub_public,
+                     specialist_reruns)
 from ..verification.merge_only import admissions, change_key, of_change
 from ..verification.panel import card_targets, parse_unit_slug
 from ..verification.panel_parts.stamps import card_header_block, classify_phase, parse_panel_tag, parse_specialist_stamp
 from ..verification.review_correction import REVIEWED_BASE
 from ..verification.rounds import (ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, RoundCard,
-                                   RoundRecord, decide_round, review_key, review_pins)
+                                   RoundRecord, RoundSubject, RoundTarget, decide_round, effective_roster,
+                                   rerun_round_id, review_key, review_pins, with_controlling_cards)
+from ..verification.specialist_rerun import live_replacement
 from .common import effective_ui
 from .mechanical_verify import git_ok, mv_base_ref
 
 
-def _commit(path: str, ref: str) -> Optional[str]:
+def commit_of(path: str, ref: str) -> Optional[str]:
+    """The full commit ``ref`` names in the checkout ``path``, ``None`` when it names none there."""
     return full_sha_or_none(git_ok(path, ["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"]))
 
 
@@ -46,7 +51,7 @@ def pin_review_base(repo: Mapping[str, Any], local: Optional[dict[str, str]]) ->
         found = git_ok(path, ["for-each-ref", "--format=%(refname)", tracking])
         if found is None or tracking in found.splitlines():  # an unreadable checkout is refused below, never guessed
             ref, full = f"origin/{base}", tracking
-    commit = _commit(path, full)
+    commit = commit_of(path, full)
     if commit is None:
         raise ValueError(f"Verify created no Cards: the review base {ref!r} does not resolve to a commit in the "
                          "registered checkout. Fetch or create that branch there, then verify again.")
@@ -80,7 +85,7 @@ def review_target(ctx: Mapping[str, Any], repo: Mapping[str, Any], base_branch: 
     base_commit = review_base = None
     if local is not None:
         ref = mv_base_ref({"target_mode": info["target_mode"], "base_branch": local["base_branch"]})
-        base_commit, review_base = _commit(str(repo["path"]), ref), local["review_base"]
+        base_commit, review_base = commit_of(str(repo["path"]), ref), local["review_base"]
     elif change_base is not None:
         base_branch, base_commit = change_base.base_branch, change_base.base_sha
         review_base = change_base.diff_base_sha
@@ -152,15 +157,40 @@ def _verify_cards(conn: sqlite3.Connection, workstream: str) -> dict[str, RoundC
             if phase in VERIFY_PHASES or phase == SPECIALIST_PHASE}
 
 
-def _recorded_rounds(workstream: str, target: ReviewTarget) -> list[RoundRecord]:
+def _specialist_reruns(workstream: str) -> list[dict[str, Any]]:
+    try:
+        return specialist_reruns()
+    except (sqlite3.Error, OSError) as exc:
+        raise CardStateUnknown(f"the Decision Trail trail.db is {sqlite_problem(exc)} ({exc})", workstream) from None
+
+
+def _recorded_rounds(workstream: str, target: ReviewTarget, reruns: Sequence[Mapping[str, Any]]) -> list[RoundRecord]:
     """The Workstream's rounds in ``target``'s Repository, as the Merge Gate reads them (`round_scope.round_records`; a
-    publication link may be recorded outside the Workstream)."""
+    publication link may be recorded outside the Workstream), each with its reviewers' controlling Cards."""
     try:
         rows = query_decisions_in_append_order(ROUND_DECISIONS, workstream=None)
     except (sqlite3.Error, OSError) as exc:
         raise CardStateUnknown(f"the Decision Trail trail.db is {sqlite_problem(exc)} ({exc})", workstream) from None
     records = round_records(rows, target.repository.path, target.repository.slug, target.change)
-    return [r for r in records if r.workstream == workstream]
+    by_id = {str(row["id"]): row for row in rows}
+    return [_with_attempts(r, by_id[r.decision_id], reruns, target.repository.path) for r in records
+            if r.workstream == workstream]
+
+
+def _with_attempts(record: RoundRecord, row: Mapping[str, Any], reruns: Sequence[Mapping[str, Any]],
+                   repo: str) -> RoundRecord:
+    """``record`` naming each reviewer's controlling Card, and every attempt's among its Cards. A reviewer whose
+    attempts contradict each other has none, so its active round is never returned as whole."""
+    mine, roster = [r for r in reruns if rerun_round_id(r) == record.decision_id], parse_roster(record.evidence.get("specialists"))
+    if not mine or roster is None:
+        return record
+    found = effective_roster(row, roster, mine, repo=repo)
+    evidence = with_controlling_cards(record.evidence, found["reviewers"])
+    broken = {r["id"] for r in found["reviewers"] if r["attempts_error"] or found["attempts_error"]}
+    evidence["specialists"] = {**evidence["specialists"], "reviewers": [
+        {**r, "card_id": None, "start_error": None} if r["id"] in broken else r for r in evidence["specialists"]["reviewers"]]}
+    return replace(record, evidence=evidence, card_ids=tuple(dict.fromkeys(
+        (*record.card_ids, *(str(r["card_id"]) for r in mine)))))
 
 
 def active_round(ctx: Mapping[str, Any], conn: Any, policy: ReviewPolicy,
@@ -174,8 +204,15 @@ def active_round(ctx: Mapping[str, Any], conn: Any, policy: ReviewPolicy,
         return None
     workstream = ctx["workstream"]
     check_card_creation(conn, workstream)
-    decision = decide_round(ctx["review_target"], policy, None if plan is None else plan["policy_revision"],
-                            _recorded_rounds(workstream, ctx["review_target"]), _verify_cards(conn, workstream))
+    target: ReviewTarget = ctx["review_target"]
+    reruns, cards = _specialist_reruns(workstream), _verify_cards(conn, workstream)
+    rounds = _recorded_rounds(workstream, target, reruns)
+    waiting = live_replacement(rounds, RoundSubject(RoundTarget(target.repository.slug, target.change, target.branch),
+                                                    target.workstream, target.unit), target.head_sha,
+                               {str(r["card_id"]): rerun_round_id(r) for r in reruns}, cards)
+    if waiting is not None:
+        raise CardStateUnknown(f"no Verify Card was created: {waiting}", workstream)
+    decision = decide_round(target, policy, None if plan is None else plan["policy_revision"], rounds, cards)
     if decision.refusal is not None:
         raise CardStateUnknown(f"no Verify Card was created: {decision.refusal}", workstream)
     if decision.reuse is None:

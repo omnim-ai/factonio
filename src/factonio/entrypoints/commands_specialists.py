@@ -12,21 +12,25 @@ from ..config.config import get_repo, in_worker_context, list_repos, resolve_pha
 from ..config.config.specialists import (
     ROLES, remove_reviewer, specialist_policy_view, stored_policy, upsert_reviewer,
 )
-from ..foundation.vocabulary import REASONING_EFFORT_LEVELS
+from ..foundation.vocabulary import REASONING_EFFORT_LEVELS, RERUN_OWNER_ONLY_ERROR, StateUnknown
+from .agent_tools_common import limit_refusal
 from .commands_common import emit_error_and_exit, emit_json, exit_unless
 
-SPECIALISTS_ACTIONS: tuple[str, ...] = ("list", "status", "set", "remove")
+SPECIALISTS_ACTIONS: tuple[str, ...] = ("list", "status", "set", "remove", "rerun")
 _WRITE_ACTIONS = ("set", "remove")
+_RERUN_FLAGS = ("round_id", "expected_attempt", "why", "idempotency_key")
 _FIELD_FLAGS = ("name", "role", "brief", "brief_file", "model", "provider", "reasoning_effort", "inherit_model")
 
 
 def build_specialists_parser(p: Any) -> Any:
     p.add_argument("action", choices=SPECIALISTS_ACTIONS,
                    help="list: show the stored policy; status: show one target's required specialist review "
-                        "(both read-only); set / remove: add, edit or remove one reviewer (owner-only, --confirm).")
+                        "(both read-only); set / remove: add, edit or remove one reviewer (owner-only, --confirm); "
+                        "rerun: replace one reviewer's attempt of the deciding Verify round for one Retry of the Unit "
+                        "(owner-only, --confirm).")
     p.add_argument("repo", help="Registered Repository (slug or owner/name).")
     p.add_argument("reviewer", nargs="?", default=None,
-                   help="set / remove: the reviewer id (^[a-z][a-z0-9-]{0,39}$; never changes after creation).")
+                   help="set / remove / rerun: the reviewer id (^[a-z][a-z0-9-]{0,39}$; never changes after creation).")
     p.add_argument("--name", default=None, help="set: display name (one line, 1 to 80 characters).")
     p.add_argument("--role", choices=ROLES, default=None,
                    help="set: required (gates publication and landing) or advisory (shown, never waited for).")
@@ -42,19 +46,24 @@ def build_specialists_parser(p: Any) -> Any:
                    help="set: the chosen model's reasoning effort (with --model).")
     p.add_argument("--expected-policy-digest", default=None,
                    help="set / remove: refuse unless the stored policy still has this policy_digest (stale edit).")
-    p.add_argument("--confirm", action="store_true", help="set / remove: confirm the owner policy write.")
+    p.add_argument("--confirm", action="store_true", help="set / remove / rerun: confirm the owner write.")
     target = p.add_mutually_exclusive_group()
-    target.add_argument("--change", type=int, default=None, help="status: the Change number.")
-    target.add_argument("--branch", default=None, help="status: the local branch.")
+    target.add_argument("--change", type=int, default=None, help="status / rerun: the Change number.")
+    target.add_argument("--branch", default=None, help="status / rerun: the local branch.")
     p.add_argument("--workstream", default=None,
                    help="status: read only this Workstream's Unit on the target and the Verify round that decides it "
-                        "(default: every Unit's rounds, the newest first).")
+                        "(default: every Unit's rounds, the newest first); rerun: the Unit's Workstream (needed).")
     p.add_argument("--unit", default=None,
-                   help="status: the Unit (with --workstream); needed when the Workstream has several on the target.")
+                   help="status / rerun: the Unit (with --workstream); needed when the Workstream has several on the target.")
     p.add_argument("--head-sha", default=None,
                    help="status: the head to judge (default: the branch tip or the last Merge Gate snapshot).")
     p.add_argument("--base-branch", default=None,
                    help="status: the target base (default: the default branch or the last Merge Gate snapshot).")
+    p.add_argument("--round-id", default=None, help="rerun: the deciding Verify round `status` shows.")
+    p.add_argument("--expected-attempt", type=int, default=None, help="rerun: the attempt `status` marks as counting.")
+    p.add_argument("--why", default=None, help="rerun: the recorded reason (1 to 4000 characters).")
+    p.add_argument("--idempotency-key", default=None,
+                   help="rerun: repeating the exact request with this key returns the first receipt.")
     return p
 
 
@@ -154,6 +163,10 @@ def _valid_current(current: Any) -> Any:
     return current
 
 
+def _given(args: Any, flags: tuple[str, ...]) -> bool:
+    return any(getattr(args, k) not in (None, False) for k in flags)
+
+
 def _target_flags(args: Any) -> bool:
     return any(getattr(args, k) is not None for k in ("change", "branch", "head_sha", "base_branch", "workstream", "unit"))
 
@@ -161,8 +174,8 @@ def _target_flags(args: Any) -> bool:
 def _write(args: Any) -> dict[str, Any]:
     from ..repos.registry import write_specialist_policy
 
-    if _target_flags(args):
-        raise ValueError(f"{args.action} takes no target flags")
+    if _target_flags(args) or _given(args, _RERUN_FLAGS):
+        raise ValueError(f"{args.action} takes no target or rerun flags")
     if not args.reviewer:
         raise ValueError(f"{args.action} needs the reviewer id")
     if args.action == "remove":
@@ -213,6 +226,48 @@ def handle_specialists_write(args: Any, as_json: bool) -> None:
         _print_write(res)
 
 
+def _rerun(args: Any) -> dict[str, Any]:
+    from ..orchestrator import rerun_specialist
+
+    if _given(args, (*_FIELD_FLAGS, "expected_policy_digest", "head_sha", "base_branch")):
+        raise ValueError("rerun takes no set, remove or status flags")
+    needed = {"the reviewer id": args.reviewer, "--change or --branch": args.branch if args.change is None else args.change,
+              "--workstream": args.workstream, "--round-id": args.round_id, "--expected-attempt": args.expected_attempt,
+              "--why": args.why}
+    missing = [name for name, value in needed.items() if value is None]
+    if missing:
+        raise ValueError(f"rerun needs {', '.join(missing)}")
+    if not args.confirm:
+        raise ValueError("specialists rerun spends one Retry of the Unit: pass --confirm")
+    return rerun_specialist({
+        "repo": args.repo, "workstream": args.workstream, "unit": args.unit, "reviewer_id": args.reviewer,
+        "change_id": args.branch if args.change is None else args.change, "round_id": args.round_id,
+        "expected_attempt": args.expected_attempt, "why": args.why, "idempotency_key": args.idempotency_key}, actor="cli")
+
+
+def handle_specialists_rerun(args: Any, as_json: bool) -> None:
+    """``rerun``: the worker origin is refused before any flag is read or validated."""
+    from ..orchestrator.retry_limit import RetryLimitReached
+
+    if in_worker_context():
+        emit_error_and_exit(RERUN_OWNER_ONLY_ERROR, as_json)
+    try:
+        res = _rerun(args)
+    except RetryLimitReached as exc:
+        if not as_json:
+            emit_error_and_exit(exc, as_json)
+        emit_json(limit_refusal(exc))
+        exit_unless(False)
+    except (ValueError, StateUnknown, PermissionError) as exc:
+        emit_error_and_exit(exc, as_json)
+    if as_json:
+        emit_json(res)
+        return
+    print(f"{'Already started' if res.get('replayed') else 'Started'} Attempt {res['attempt']} of {res['reviewer_id']} in "
+          f"Verify round {res['round_id']}: Card {res['card_id']} [decision {res['decision_id']}]")
+    print(f"  Retries used: {res['retries']} of {res['max_retries']} ({res['retries_remaining']} left)")
+
+
 def handle_specialists(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..projections.specialists import redacted_review
     from ..projections.watermark import host_roots
@@ -221,10 +276,13 @@ def handle_specialists(args: Any, as_json: bool, plugin_dir: Path) -> None:
     if args.action in _WRITE_ACTIONS:
         handle_specialists_write(args, as_json)
         return
+    if args.action == "rerun":
+        handle_specialists_rerun(args, as_json)
+        return
     try:
         if args.reviewer is not None or args.confirm or args.expected_policy_digest is not None \
-                or any(getattr(args, k) for k in _FIELD_FLAGS):
-            raise ValueError(f"{args.action} is read-only and takes no reviewer id or set / remove flags")
+                or _given(args, (*_FIELD_FLAGS, *_RERUN_FLAGS)):
+            raise ValueError(f"{args.action} is read-only and takes no reviewer id or set / remove / rerun flags")
         if args.action == "status":
             res = specialist_status(args.repo, change=args.change, branch=args.branch, head_sha=args.head_sha,
                                     base_branch=args.base_branch, workstream=args.workstream, unit=args.unit)

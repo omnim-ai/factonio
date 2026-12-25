@@ -48,7 +48,7 @@ from ..trail.countersign import (
     validate_countersign_id,
     validate_countersign_why,
 )
-from ..trail.reserved_rows import specialist_reruns_on
+from ..trail import specialist_reruns_on
 from ..trail.store import query_trail_ro, resolve_db_path, trail_db_exists
 from ..verification.rounds import is_advisory_rerun, rerun_round_id
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity

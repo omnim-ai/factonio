@@ -20,15 +20,14 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import validate_idempotency_key, validate_workstream_slug
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..harness import resolve_holdout_scope
+from ..metrics.card_scope import read_retry_records
 from ..trail import log_decision_once, merge_only_card_ids, query_decisions_in_append_order, record_transition, retry_decided_id, retry_decided_locked
 from ..verification.findings_ledger import (
     GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
     newest_round_verdicts, open_advisories_only, render_findings_ledger, unfinished_verify_cards, unit_builds,
 )
 from ..verification.merge_only import repair_cards
-from ..verification.panel import (
-    card_targets, check_unit_retry_budget, classify_phase_from_card, summarize_unit_retries,
-)
+from ..verification.panel import card_targets, classify_phase_from_card
 from ..verification.retry_assessment import (
     AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, PROMISE_APPROVAL_DECISION, PROMISE_APPROVAL_SURFACE,
     RETRY_LIMIT_DECISION, advisory_only_retry, amendment_binding_failures, amendment_done, amendment_idempotency_key,
@@ -38,6 +37,7 @@ from ..verification.retry_assessment import (
     owner_reason_required, promise_approval_failures, promise_digest, render_amendment_card, render_assessment_card,
     render_fix_inventory, render_owner_direction, repeat_reason, retry_allowance, retry_choice_failures,
 )
+from ..verification.retry_charges import build_budget, epoch_charges, unit_retries
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
     awaited_repeats, closure_cards, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
@@ -103,8 +103,9 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     ``complete_fix`` Build carries. Merge-only Builds are left out throughout (`merge_only.repair_cards`): the limit,
     its assessment and the owner's decision stay on the last real repair. Must run under `kanban_spawn_lock`.
     """
-    limit, tasks = resolve_repo_max_retries(repo), repair_cards(tasks, merge_only_card_ids())
-    entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
+    limit, records = resolve_repo_max_retries(repo), read_retry_records()
+    entry = unit_retries(tasks, runs, records, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
+    tasks = repair_cards(tasks, records.merge_only)
     builds = unit_builds(tasks, unit)
     decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
                               tasks=tasks, runs=runs) if builds else None
@@ -112,7 +113,8 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     mode = resolved_mode(workstream, tasks, runs)
     directed = decision is not None and decision_effect(mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision, workstream, unit),
-                              budget=check_unit_retry_budget(entry, limit), runs=runs, mode=mode,
+                              budget=build_budget(entry, limit), runs=runs, mode=mode,
+                              reruns=0 if decision is None else epoch_charges(records, workstream, unit, decision["id"]),
                               newest_rejected=directed and newest_build_rejected(
                                   builds, newest_round_verdicts(linked_cards(board, tasks), runs, unit=unit),
                                   unfinished_verify_cards(tasks, unit)))
@@ -123,7 +125,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     payload = {"unit": unit, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit,
                "assessment_task_id": None, "decision_id": verdict["decision_id"], "awaiting": verdict["awaiting"]}
     if verdict["limit"] or repeats:
-        payload.update(_assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, mode, repeats))
+        payload.update(assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, mode, repeats))
     raise RetryLimitReached(_refusal_message(unit, repeat_reason(repeats) or verdict["reason"], payload, early=bool(repeats),
                                              directed=directed and not verdict["limit"]), payload)
 
@@ -164,7 +166,7 @@ def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any
             f"{payload['max_retries']}). No Build Card was created: {nxt}.")
 
 
-def _assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
+def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
                       payload: Mapping[str, Any], mode: Optional[str], repeats: list[str]) -> dict[str, Any]:
     """``{awaiting, assessment_task_id}``: ``verify`` with nothing to assess yet, else the one Card (one that ``repeats``
@@ -349,7 +351,7 @@ def validate_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessme
             raise ValueError(f"assessment Card {card_id} holds no recommendation to record as the why")
         clean_why = recommendation.strip()
     limit = resolve_repo_max_retries(repo)
-    entry = summarize_unit_retries(tasks, runs, max_retries=limit, implicit_unit=True)["by_unit"].get(clean_unit)
+    entry = unit_retries(tasks, runs, read_retry_records(), max_retries=limit, implicit_unit=True)["by_unit"].get(clean_unit)
     row = {"id": "pending", "decision": RETRY_LIMIT_DECISION, "repo_slug": str(repo["slug"]), "why": clean_why,
            "evidence": {"schema": 1, "workstream": workstream, "unit": clean_unit, "assessment_card_id": card_id,
                         "choice": choice, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit},
@@ -514,8 +516,7 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
         raise ValueError(f"Workstream mode {mode!r} has no Specification to amend (only {', '.join(SPEC_MODES)})")
     digest = _spec_promise(workstream, reason)
     limit = resolve_repo_max_retries(repo)
-    entry = summarize_unit_retries(repair_cards(tasks, merge_only_card_ids()), runs, max_retries=limit,
-                                   implicit_unit=True)["by_unit"].get(unit)
+    entry = unit_retries(tasks, runs, read_retry_records(), max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
     header = {
         "full_repo": repo["repo"], "repo_path": repo["path"], "workstream": workstream, "mode": mode,
         "unit_line": unit_line(unit), "spec_path": spec_file_path(workstream),

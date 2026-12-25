@@ -38,7 +38,7 @@ from ..trail.countersign import (
     covering_specialist_countersign_id,
 )
 from ..trail.gate_snapshots import read_gate_snapshot
-from ..trail.reserved_rows import specialist_reruns_on
+from ..trail import specialist_reruns_on
 from ..trail.store import (
     decode_evidence, query_trail_ro, read_trail_snapshot, resolve_db_path, row_to_dict, trail_db_exists,
 )
@@ -523,6 +523,21 @@ def _unit_gathered(gathered: Gathered, repo: str, target: Target, claim: Subject
         f"Verify round {late} was recorded while the review was read; retry once the rounds settle" if late is not None
         else _roster_error(rounds))
     return error, False, rounds, gathered[3], gathered[4]
+
+
+def recorded_subject(entry: Mapping[str, Any], target: Target, claim: SubjectClaim
+                     ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    """``(row, roster, reviewers as reviewed)`` of the round that decides for the Unit ``claim`` names on ``target``,
+    under the round's own policy; ``ValueError`` when it has none or it cannot be judged."""
+    repo = str(entry["repo"])
+    gathered = _gather(entry, target)
+    error, lost, rounds, cards, _ = gathered if gathered[1] else _unit_gathered(gathered, repo, target, claim)
+    if lost:
+        raise SpecialistStoreUnavailableError(str(error))
+    if error is not None or not rounds:
+        raise ValueError(error or "this Unit has no Verify round on this target")
+    row, roster = rounds[0]
+    return row, roster, _history(repo, [(row, roster, 1)], cards)[0]["reviewers"]
 
 
 def specialist_review(repo_spec: str, target: Target, *, live_head: Any, target_base: Any,

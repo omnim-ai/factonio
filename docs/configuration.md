@@ -255,6 +255,17 @@ One decision (`land_gate.specialist_gate`, read by `repos/specialist_gate.py`) g
 - With no policy and no roster, both gates are exactly as before. A round with an advisory-only roster is still recorded on the gate's trail row.
 - `specialists status` (JSON and text) withholds a review reason or reviewer name, reason or finding (history included) naming a host path, such as the Hermes home, as `[redacted]`, as the Dashboard API does. Ids, digests, heads and revisions are kept.
 
+### Rerunning one specialist
+
+`hermes factonio specialists rerun` (owner, `--confirm`) and `factonio_rerun_specialist` (Orchestrator) start one fresh isolated Card for one reviewer of the round `specialists status` shows. Nothing else runs again.
+
+- Any ended attempt can be replaced, whatever its result and role. A pending one cannot. `--round-id` and `--expected-attempt` must name the deciding round and its controlling attempt.
+- The new Card reads exactly what the round read. The head, base, required policy revision, Specification and Design must be unchanged. So must this reviewer's role, brief and model, and the round's own Mechanical Verification receipt must still be valid. The Change must be open, and neither landed nor queued to merge. Otherwise the request is refused and a fresh full Verify is due. A renamed reviewer or another reviewer's advisory edit does not matter.
+- Every accepted rerun spends one Retry of the Unit, once, whatever becomes of its Card. A refusal costs nothing. Builds and reruns share `max_retries`. At the limit the request starts or names the Unit's Retry-limit assessment.
+- The reason (1 to 4000 characters) is recorded with secrets, URLs and host paths withheld, and is never shown to the reviewer.
+- Repeating the exact request with the same `--idempotency-key` returns the first receipt with `replayed: true`. If a request was interrupted, repeat it: a recorded attempt then starts, and an unrecorded Card is archived.
+- While a rerun is active, a full Verify of the same target is refused with `blocked_by: state_unknown`.
+
 ### Owner countersign of failing specialist reviewers
 
 `hermes factonio countersign <repo> <change_id> --expected-head-sha <sha> --specialist <id>... --policy-revision <rev> --why <text> --confirm` (or `POST /countersign` with `specialist_reviewer_ids` and `policy_revision`) records one owner `countersign_specialist` Decision Trail row. It is a reserved system decision: no agent tool, `factonio_log_decision` or `POST /trail/decisions` can write or supersede it.
