@@ -15,6 +15,7 @@ from ..verification.formal import (
     ci_pre_gate_required,
     derive_fast_path_from_receipt,
     evaluate_ci_pre_gate,
+    has_passing_local_proof,
     mechanical_verify_blocking_reasons,
     validate_mechanical_verify_receipt,
 )
@@ -232,11 +233,13 @@ def mv_base_ref(t: dict[str, Any]) -> str:
 
 
 def mv_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[str, dict[str, Any], bool]]:
-    """``(decision_id, receipt, fresh)`` from a passing receipt on this exact target and head, else ``None``.
+    """``(decision_id, receipt, fresh)`` from the newest receipt on this exact target and head, else ``None``. ``ci`` is
+    the live CI pre-gate and never a failed one.
 
-    A receipt whose local checks passed but whose CI pre-gate was ``skipped`` / ``pending`` is re-evaluated with the
-    live CI result (``fresh``: a new receipt row must be logged) instead of re-running the local checks. A journey
-    receipt is reused only while `mv_journey_errors` finds it fresh (today, the current base commit)."""
+    A passing receipt is returned as is unless ``ci`` is pending, and so is a pending one while the public CI facts are
+    unchanged. Otherwise a receipt whose local checks passed is re-evaluated with ``ci`` (``fresh``: a new receipt row
+    must be logged) instead of re-running them. A journey receipt is reused only while `mv_journey_errors` finds it
+    fresh (today, the current base commit)."""
     row = find_mechanical_verify_receipt(
         workstream=t["workstream"], repo_slug=t["slug"], target_mode=t["target_mode"], head_sha=t["head_sha"],
         pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"], unit=t["unit"],
@@ -252,19 +255,23 @@ def mv_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[
     kw = {"target_mode": t["target_mode"], "head_sha": t["head_sha"], "pr_number": t["pr"], "branch": t["branch"],
           "base_branch": t["base_branch"]}
     # Validate the raw stored row (not its canonical view) so a stray legacy block is barrier-checked too.
-    if validate_mechanical_verify_receipt(raw, **kw, require_ci_pass=t["ci_required"])[0]:
+    waiting = ci is not None and ci["status"] == "pending"
+    if not waiting and validate_mechanical_verify_receipt(raw, **kw, require_ci_pass=t["ci_required"])[0]:
         return str(row["id"]), receipt, False
-    if ci is None or ci["status"] != "pass" or not isinstance(raw, Mapping):
-        return None
-    if mapping_or_empty(receipt.get("mechanical_checks")).get("ran") is not True:
-        return None  # a CI-blocked receipt never ran its local checks: run them now
-    local_only = {**raw, "ci_gate": {**mapping_or_empty(raw.get("ci_gate")), "status": "skipped", "ok": True}}
-    local_only.update(status="pass", ok=True)
-    if not validate_mechanical_verify_receipt(local_only, **kw)[0]:
-        return None
+    if ci is None or row.get("result") != receipt.get("status") or not has_passing_local_proof(raw, **kw):
+        return None  # failed, contradictory or never-run local checks: run them now
     stored = receipt.get("watched_file_changes")  # already escaped once: never re-escaped
     watched = [p for p in stored if isinstance(p, str)] if isinstance(stored, list) else []
-    return "", {**mv_receipt(t, ci, receipt), "watched_file_changes": watched}, True
+    # ``base_sha`` stays the commit those local checks compared, wherever the base branch is now.
+    fresh = {**mv_receipt(t, ci, receipt), "watched_file_changes": watched, "base_sha": receipt.get("base_sha")}
+    if fresh["status"] == receipt["status"] == "pending" and ci_facts(fresh) == ci_facts(receipt):
+        return str(row["id"]), receipt, False
+    return "", fresh, True
+
+
+def ci_facts(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """The receipt's public remote CI result without how long reading it took."""
+    return {k: v for k, v in mapping_or_empty(receipt.get("ci_gate")).items() if k != "duration_s"}
 
 
 def canonical_receipt(receipt: Any) -> dict[str, Any]:
@@ -397,12 +404,12 @@ def run_mechanical_verify(
 
     Resolves the target (``pr_number`` XOR ``branch`` + full ``head_sha``), the effective ``rigor`` and the
     ``gate_verify_on_ci`` CI pre-gate policy. A PR target's actual base branch always comes from live PR metadata
-    (`inspect_pr_gate`, whatever the policy); an unresolvable base fails closed. A passing ``mechanical_verify``
-    receipt for exactly this target, base branch and ``head_sha`` is reused unless ``force_rerun``. Otherwise a
-    required remote CI pre-gate (live `inspect_pr_gate`)
-    that fails or is pending is recorded and returned without running local checks; else `run_mechanical_verify_local`
-    checks the exact commit in a private alternates-backed clone. The barrier-safe receipt is logged to `trail.db`
-    (``decision="mechanical_verify"``) and, on ``pass``, the earned fast path is returned as
+    (`inspect_pr_gate`, whatever the policy); an unresolvable base fails closed. A required remote CI pre-gate that
+    fails is recorded and returned without running local checks. Otherwise passing local checks recorded for exactly
+    this target, base branch and ``head_sha`` are reused unless ``force_rerun`` (`mv_reuse`), else
+    `run_mechanical_verify_local` checks the exact commit in a private alternates-backed clone; while required CI is
+    pending, clean local checks give ``pending`` and any local failure ``fail``. The barrier-safe receipt is logged to
+    `trail.db` (``decision="mechanical_verify"``) and, on ``pass``, the earned fast path is returned as
     ``verification_mode``. ``status`` is ``pass``, ``fail``, ``pending`` or (nothing to pin and nothing to check)
     ``skipped``. ``unit`` (validated before anything runs) scopes the hidden scenarios to ``holdout/<unit>/``
     (`harness.resolve_holdout_scope`), is stamped on the receipt and returned additively, and a receipt is only reused
@@ -462,19 +469,18 @@ def mv_run(t: dict[str, Any], live: LiveCheckTracker, *, head_sha: Optional[str]
     started = time.monotonic()
     ci, base_error = mv_ci(t, live, pr_gate_fn, head_sha)
     if t["head_sha"] is None:
-        fields = mv_local(t, run_mechanical_checks_fn=run_mechanical_checks_fn, timeout=timeout, head_drift=base_error)
+        fields = {} if ci["status"] == "fail" else mv_local(
+            t, run_mechanical_checks_fn=run_mechanical_checks_fn, timeout=timeout, head_drift=base_error)
         return mv_unpinned(t, ci, fields)
     # before any receipt reuse: an unresolved PR base or a moved local branch never reuses an old pass
     drift = base_error or mv_head_drift(t)
-    may_reuse = not force_rerun and drift is None and (not t["ci_required"] or ci["status"] == "pass")
-    reused = mv_reuse(t, ci if t["ci_required"] else None) if may_reuse else None
-    if reused is not None and not reused[2]:
-        decision_id, receipt, _ = reused
-        return mv_result(t, "pass", receipt=receipt, decision_id=decision_id, reused=True,
-                          mode=mv_mode(t, receipt, has_ui, pure_core_globs))
+    may_reuse = not force_rerun and drift is None and ci["status"] != "fail"
+    reused = mv_reuse(t, ci) if may_reuse else None
+    decision_id = reused[0] if reused is not None and not reused[2] else None
+    same_decision = decision_id is not None
     if reused is not None:
         receipt = reused[1]
-    elif ci["status"] in ("fail", "pending"):
+    elif ci["status"] == "fail":
         receipt = mv_receipt(t, ci, {"mechanical_checks": MV_SKIPPED_LOCAL, "has_ui": has_ui},
                               duration_s=time.monotonic() - started)
     else:
@@ -485,10 +491,11 @@ def mv_run(t: dict[str, Any], live: LiveCheckTracker, *, head_sha: Optional[str]
         receipt = mv_receipt(t, ci, {**fields, "has_ui": has_ui,
                                       **({"pure_core_globs": pure_core_globs} if pure_core_globs else {})},
                               duration_s=time.monotonic() - started)
-    decision_id = facade()._mv_log(t, receipt, impl_card_id=impl_card_id, actor=actor)
+    if decision_id is None:
+        decision_id = facade()._mv_log(t, receipt, impl_card_id=impl_card_id, actor=actor)
     fail, waiting = mechanical_verify_blocking_reasons(receipt)
     return mv_result(t, receipt["status"], receipt=receipt, decision_id=decision_id, reasons=fail + waiting,
-                      mode=mv_mode(t, receipt, has_ui, pure_core_globs))
+                      reused=same_decision, mode=mv_mode(t, receipt, has_ui, pure_core_globs))
 
 
 def status_of_local(fields: Any) -> str:

@@ -455,13 +455,13 @@ class TestOrchestratorLifecycle(unittest.TestCase):
         from factonio.orchestrator import run_mechanical_verify
 
         def pending_gate(full_repo: str, pr: int, **kw: Any) -> dict[str, Any]:
-            return {"ok": True, "head_sha": SHA, "base_branch": "main", "head_rollup_state": "PENDING",
+            return {"ok": True, "head_sha": head, "base_branch": "main", "head_rollup_state": "PENDING",
                     "checks": {"passed": [], "failed": [], "pending": ["ci"]}, "approval_gates": []}
 
         with isolated_hermes_home() as home:
-            repo, _, _ = _feature_repo(home)
+            repo, _, head = _feature_repo(home)
             _register_repo(repo)
-            res = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=SHA, gate_verify_on_ci="always",
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, gate_verify_on_ci="always",
                                            pr_gate_fn=pending_gate)
             self.assertEqual(res["status"], "pending")
             self.assertIsInstance(res["receipt"]["ci_gate"]["duration_s"], float)
