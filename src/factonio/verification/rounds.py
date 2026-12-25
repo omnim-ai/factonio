@@ -20,7 +20,7 @@ import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from ..foundation.ports import RepoIdentity
 from ..foundation.validators import full_sha_or_none, validate_full_sha
@@ -843,6 +843,37 @@ def effective_roster(row: Row, roster: Row, records: Iterable[Row], *, repo: str
     return {**roster, "attempts_error": error, "reviewers": [
         {**r, "card_id": chains[rid][-1]["card_id"], "attempts": chains[rid], "attempts_error": errors.get(rid)}
         for rid, r in reviewers.items()]}
+
+
+class ReplacedReviewer(NamedTuple):
+    """One reviewer of one round after its accepted reruns: the Cards of its attempts, oldest first (``""``: the first
+    never started), and what each reviewed."""
+
+    repo: str
+    head_sha: str
+    reviewer_id: str
+    card_ids: tuple[str, ...]
+
+
+def replaced_reviewers(rounds: Iterable[tuple[Row, Optional[Row]]], records: Sequence[Row]) -> list[ReplacedReviewer]:
+    """Every reviewer an unbroken chain of the ``records`` (all of them, in append order) replaced in the ``rounds``:
+    ``spawn_verify`` rows with their parsed rosters (``None``: malformed). A round holding a record that contradicts it or is
+    of another Repository proves none, and neither does one whose Workstream has a record that names no round."""
+    out: list[ReplacedReviewer] = []
+    lost = {str(r.get("workstream") or "") for r in records if rerun_round_id(r) is None}
+    for row, roster in rounds:
+        mine = [r for r in records if rerun_round_id(r) == row["id"]]
+        repos = {str(_object(r["evidence"]["round"]).get("repo")) for r in mine}
+        if roster is None or len(repos) != 1 or lost & {str(row.get("workstream") or ""), ""} \
+                or {r.get("repo_slug") for r in mine} != {row.get("repo_slug")}:
+            continue
+        repo = repos.pop()
+        found = effective_roster(row, roster, mine, repo=repo)
+        if found["attempts_error"] is None:
+            head = str(_object(row.get("evidence")).get("head_sha") or "").lower()
+            out += [ReplacedReviewer(repo, head, r["id"], tuple(str(a["card_id"] or "") for a in r["attempts"]))
+                    for r in found["reviewers"] if r["attempts_error"] is None and len(r["attempts"]) > 1]
+    return out
 
 
 def pinned_roster(roster: Row, cards: Mapping[Any, Any]) -> dict[str, Any]:

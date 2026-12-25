@@ -46,7 +46,7 @@ ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "mechani
                 "published_changes_from_trail", "log_decision_once", "gate_snapshots_dir",
                 "read_trail_snapshot", "gate_snapshot_tokens", "journey_acceptances", "workstream_closure_marks_from_trail",
                 "new_decision_id", "receipt_history_from_trail", "retry_decided_id", "retry_decided_locked",
-                "design_decided", "decision_seq", "keyed_decision", "specialist_reruns", "specialist_reruns_on", "merge_only_card_ids", "merge_only_rows", "merge_only_rows_on")
+                "design_decided", "decision_seq", "keyed_decision", "rerun_rounds", "specialist_reruns", "specialist_reruns_on", "merge_only_card_ids", "merge_only_rows", "merge_only_rows_on")
 # Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
 LEGACY_MODULE_SCOPE = (
     "Any", "Callable", "ContextVar", "Counter", "Iterable", "Iterator", "Mapping", "Optional", "Path", "TypeVar",

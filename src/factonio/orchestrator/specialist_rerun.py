@@ -26,7 +26,7 @@ from ..foundation.validators import decision_request_fingerprint
 from ..foundation.vocabulary import RERUN_OWNER_ONLY_ERROR, RERUN_SPECIALIST_DECISION
 from ..repos.specialist_gate import SpecialistStoreUnavailableError, recorded_subject
 from ..trail import IdempotencyConflictError, keyed_decision, log_decision_idempotent, specialist_reruns
-from ..verification.retry_assessment import assessment_awaiting, build_assessment
+from ..verification.retry_assessment import repeat_reason
 from ..verification.rounds import (
     RERUN_ACTORS, RERUN_RESULT, SubjectClaim, build_rerun_evidence, rerun_refusal, rerun_round_id, round_binding,
 )
@@ -34,9 +34,9 @@ from ..verification.specialist_rerun import (
     RerunPins, RerunRequest, parse_request, pins_problem, rerun_allowance, reviewer_problem,
 )
 from .common import facade
-from .guards import load_unit_retry_context, require_current_build, unit_label
+from .guards import awaited_repeats, require_current_build, unit_label
 from .rerun_target import ProvenTarget, governing_receipt, prove_target, same_registration
-from .retry_limit import RetryLimitReached, assessment_state
+from .retry_limit import RetryLimitReached, assessment_state, load_unit_retry_context
 from .run_documents import review_input_digests
 from .specialists import create_specialist_card, policy_reviewers, specialist_plan
 from .verify import create_verify_card, verify_context
@@ -164,7 +164,7 @@ def _guard_limit(workstream: str, board: Optional[str], repo: Row, unit: Optiona
                  tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
     """``({retries, max_retries}, budget epoch)`` of the Unit once one more specialist rerun is spent, or
     `RetryLimitReached` (`specialist_rerun.rerun_allowance`), starting or reusing the one assessment Card when the limit
-    can be assessed. An assessment of the newest Build the owner has not decided on is waited for below the limit too.
+    can be assessed. As for a Build, only an assessment stamped with repeated blockers is waited for below the limit too.
     Must run under `kanban_spawn_lock`, after every other check: only a valid request may start an assessment."""
     limit, entry, tasks, builds, _, decision, amended, mode, reruns = load_unit_retry_context(workstream, repo, unit, tasks, runs)
     if reruns is None:
@@ -173,14 +173,12 @@ def _guard_limit(workstream: str, board: Optional[str], repo: Row, unit: Optiona
     allowance = rerun_allowance(builds, runs, limit, decision, entry=entry, amendment_done=amended, mode=mode, epoch_used=reruns)
     payload: dict[str, Any] = {"unit": unit, "retries_used": used, "max_retries": limit, "assessment_task_id": None,
                                "decision_id": decision["id"] if decision else None, "awaiting": allowance.awaiting}
-    waiting = build_assessment(tasks, unit, str(builds[-1]["id"])) if builds else None
-    if waiting is not None and (decision is None or decision["assessment_card_id"] != str(waiting["id"])):
-        payload.update(awaiting=assessment_awaiting(waiting.get("status")), assessment_task_id=str(waiting["id"]))
-    elif allowance.allowed:
+    repeats = awaited_repeats(workstream, board, repo, unit, tasks, runs, builds, decision, False)  # none is confirmed anew
+    if allowance.allowed and not repeats:
         return {"retries": used + 1, "max_retries": limit}, allowance.epoch
-    elif allowance.assess:
-        payload.update(assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, mode, []))
-    reason = allowance.reason or "the Unit waits for a Retry-limit decision"
+    if allowance.assess or repeats:
+        payload.update(assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, mode, repeats))
+    reason = repeat_reason(repeats) or allowance.reason
     card = f" on assessment Card {payload['assessment_task_id']}" if payload["assessment_task_id"] else ""
     raise RetryLimitReached(f"{unit_label(unit)}: {reason}. No specialist rerun was started (awaiting: "
                             f"{payload['awaiting']}{card}).", payload)

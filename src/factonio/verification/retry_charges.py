@@ -1,7 +1,8 @@
 """The Unit Retries that Builds and specialist reruns spend from one limit (Pure Core, zero I/O).
 
 `panel.summarize_unit_retries` counts the Builds. Every admitted ``rerun_specialist`` row is one more Retry of its Unit,
-whatever became of its Card; it is never a Build, an execution or a round.
+whatever became of its Card; it is never a Build, an execution or a round. The Builds are counted on each reviewer's
+controlling attempt (`_answered`): a rejection whose replacement had passed when the next Build was created earns no charge.
 """
 
 from __future__ import annotations
@@ -9,20 +10,24 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
+from ..foundation.vocabulary import SPECIALIST_PHASE
 from .merge_only import repair_cards
-from .panel import check_unit_retry_budget, summarize_unit_retries
-from .panel_parts.refs import retry_entry
-from .rounds import RERUN_CHARGE
+from .panel import check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries
+from .panel_parts.refs import counted_cards, retry_entry
+from .panel_parts.stamps import REPO_LINE_RE, card_header_block
+from .rounds import RERUN_CHARGE, ReplacedReviewer
 
 Row = Mapping[str, Any]
 
 
 class RetryRecords(NamedTuple):
     """What the Decision Trail says about the Retries of the Units a caller counts: the Cards of ``merge_only`` Builds
-    (no Retry) and every ``rerun_specialist`` row (one each; ``None``: unreadable, so what is left is unknown)."""
+    (no Retry), every ``rerun_specialist`` row (one each; ``None``: unreadable, so what is left is unknown) and the
+    reviewers those rows ``replaced`` (`rounds.replaced_reviewers`)."""
 
     merge_only: Collection[str] = frozenset()
     reruns: Optional[Sequence[Row]] = ()
+    replaced: Sequence[ReplacedReviewer] = ()
 
 
 NO_RECORDS = RetryRecords()
@@ -62,12 +67,62 @@ def _recounted(entry: Row, retries: int, known: bool) -> dict[str, Any]:
             "budget_exhausted": None if limit is None else retries >= limit}
 
 
+def _is_time(value: Any) -> bool:
+    return type(value) in (int, float)
+
+
+def _had_passed(reviewer: ReplacedReviewer, card: Row, runs: Mapping[Any, Any], cutoff: Any) -> bool:
+    """Whether ``card``, an attempt of ``reviewer``, was its valid pass when a Build was created at ``cutoff``. The newest
+    run begun by then decides (a complete result, as `land_gate` reads one), so nothing the Card does later changes a charge."""
+    begun = [r for r in runs.get(card["id"]) or () if not (_is_time(r.get("started_at")) and r["started_at"] > cutoff)]
+    if not begun or begun[-1].get("outcome") != "completed" or not _is_time(begun[-1].get("ended_at")) \
+            or begun[-1]["ended_at"] > cutoff:
+        return False
+    meta = parse_json_dict(begun[-1].get("metadata"))
+    reason, findings = meta.get("reason"), meta.get("findings")
+    return meta.get("verdict") == "pass" and meta.get("reviewer_id") == reviewer.reviewer_id \
+        and str(meta.get("head_sha")).lower() == reviewer.head_sha \
+        and isinstance(reason, str) and bool(reason.strip()) \
+        and isinstance(findings, list) and all(isinstance(f, str) for f in findings)
+
+
+def _answered(cards: Sequence[Row], runs: Mapping[Any, Any], replaced: Sequence[ReplacedReviewer]) -> set[str]:
+    """The specialist Cards whose rejection does not charge the next Build of their Unit: a rerun ``replaced`` each before
+    that Build, and the attempt that controlled the review when the Build was created had passed. A replacement that is
+    missing, late or anything but a pass answers nothing, so the Build stays charged."""
+    out: set[str] = set()
+    board = {str(c["id"]) for c in cards}
+    since: dict[tuple[str, Any], dict[str, Row]] = {}  # per Unit: its specialist Cards since its newest Build
+    for card in counted_cards(cards, runs) if replaced else ():
+        unit = card["unit"] if "unit" in card else parse_unit_slug(card.get("body"))
+        phase, key = classify_phase_from_card(card), (str(card.get("workstream") or ""), unit)
+        if phase == SPECIALIST_PHASE:
+            since.setdefault(key, {})[str(card["id"])] = card
+        elif phase == "build":
+            seen = since.pop(key, {})
+            for reviewer in replaced if _is_time(card.get("created_at")) else ():
+                # An attempt made after this Build is not its concern; one whose Card is gone controlled and never passed.
+                ids = [i for i in reviewer.card_ids if i in seen or i not in board]
+                last = seen.get(ids[-1]) if ids else None
+                if last is not None and _header_repo(last) == reviewer.repo \
+                        and _had_passed(reviewer, last, runs, card["created_at"]):
+                    out.update(ids[:-1])
+    return out
+
+
+def _header_repo(card: Row) -> Optional[str]:
+    named = REPO_LINE_RE.findall(card_header_block(card.get("body")))
+    return named[0].lower() if len(named) == 1 else None
+
+
 def unit_retries(tasks: Sequence[Row], runs: Any, records: RetryRecords, *, max_retries: Optional[int] = None,
                  implicit_unit: bool = False) -> dict[str, Any]:
     """`panel.summarize_unit_retries` without the merge-only Builds, plus one Retry per admitted specialist rerun on its
     Unit's entry and (when it is among ``tasks``) its Card. ``executions``, ``card_ids`` and ``run_count`` stay the
     Builds' own. A Unit with reruns and no Build gets an entry when ``tasks`` are one Workstream's."""
     cards = repair_cards(tasks, records.merge_only)
+    if isinstance(runs, Mapping):  # an answered rejection reads as a run without a Verdict; the Card and its charge stay
+        runs = {**runs, **{cid: [{}] for cid in _answered(cards, runs, records.replaced)}}
     out = summarize_unit_retries(cards, runs, max_retries=max_retries, implicit_unit=implicit_unit)
     names = {str(t.get("workstream") or "") for t in cards}
     mine = [r for r in records.reruns or () if str(r.get("workstream") or "") in names]

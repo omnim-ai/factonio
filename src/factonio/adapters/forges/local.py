@@ -473,9 +473,12 @@ class LocalForgeAdapter:
         return tuple(ChangeSummary(change_id=name, head_branch=name, base_branch=base, head_sha=oid.lower())
                      for name, oid in rows if name != base)
 
-    def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:
+    def list_changes(
+        self, repo: RepoIdentity, *, checkout: Optional[Path] = None, head_branch: Optional[str] = None,
+    ) -> tuple[ChangeSummary, ...]:
         """Local branches keep no merged / closed history: only the open ones, all same-repository."""
-        return tuple(replace(c, is_cross_repository=False) for c in self.list_open_changes(repo, checkout=checkout))
+        return tuple(replace(c, is_cross_repository=False) for c in self.list_open_changes(repo, checkout=checkout)
+                     if head_branch in (None, c.head_branch))
 
     def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
         raise ForgeError("a local branch has no forge merge record")

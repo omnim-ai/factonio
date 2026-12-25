@@ -245,6 +245,7 @@ class WorkstreamFacts:
     stacks: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # Build id -> `stack_parent.evidence`
     publish_bases: PublishBases = NO_PUBLISH_BASES  # remote base observations of the read (none: nothing publishable)
     retries: RetryRecords = NO_RECORDS  # the Decision Trail's merge-only Builds (no Retry) and specialist reruns (one each)
+    charges: Mapping[str, int] = field(default_factory=dict)  # `unit_history.implicit_charges`, by Card id
     dismissals: Sequence[Mapping[str, Any]] = ()  # `rejection_dismissals.rows_on`: the owner's, in append order
     gates: Any = None  # `owner_gates.GateInputs` (``None``: no Plan, Promise or Merge-only control)
 

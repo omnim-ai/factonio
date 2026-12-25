@@ -641,8 +641,13 @@ class GitLabForgeAdapter:
             query["target_branch"] = validate_branch_field(base_branch, "base_branch")
         return tuple(_mr_summary(mr) for mr in self._paged(repo, "/merge_requests", query))
 
-    def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:
-        return tuple(_listed_mr(mr) for mr in self._paged(repo, "/merge_requests", {"state": "all"}))
+    def list_changes(
+        self, repo: RepoIdentity, *, checkout: Optional[Path] = None, head_branch: Optional[str] = None,
+    ) -> tuple[ChangeSummary, ...]:
+        query = {"state": "all"}
+        if head_branch is not None:
+            query["source_branch"] = validate_branch_field(head_branch, "head_branch")
+        return tuple(_listed_mr(mr) for mr in self._paged(repo, "/merge_requests", query))
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
         iid = self._iid(change_id)

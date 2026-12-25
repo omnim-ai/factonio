@@ -7,8 +7,9 @@ answers, whose rules are `verification.merge_only`'s; and the specialist attempt
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Optional, TypeVar
@@ -138,6 +139,24 @@ def specialist_reruns(*, db_path: Optional[Path] = None) -> list[dict[str, Any]]
     """`specialist_reruns_on` the Trail, read-only: ``[]`` without a store; ``sqlite3.Error`` or ``OSError`` when it
     cannot be read."""
     return _read_reserved_rows(specialist_reruns_on, [], db_path)
+
+
+def rerun_rounds(reruns: Sequence[Mapping[str, Any]], *, conn: Optional[sqlite3.Connection] = None,
+                 db_path: Optional[Path] = None) -> list[dict[str, Any]]:
+    """The ``spawn_verify`` rows of the rounds the `specialist_reruns` rows ``reruns`` name, read on ``conn`` when lent;
+    ``evidence`` is ``None`` when it is not a JSON object. ``sqlite3.Error`` or ``OSError`` when they cannot be read."""
+    named = sorted({str(r["evidence"]["round"].get("round_id")) for r in reruns
+                    if r["evidence"] is not None and isinstance(r["evidence"].get("round"), dict)})
+    if not named:
+        return []
+
+    def read(on: sqlite3.Connection) -> list[dict[str, Any]]:
+        stored = on.execute("SELECT * FROM decisions WHERE decision = 'spawn_verify' AND id IN "
+                            "(SELECT value FROM json_each(?))", (json.dumps(named),)).fetchall()
+        return [{**row, "evidence": evidence_object(raw["evidence_json"])}
+                for row, raw in zip(enrich(on, stored), stored, strict=True)]
+
+    return read(conn) if conn is not None else _read_reserved_rows(read, [], db_path)
 
 
 def keyed_decision(idempotency_key: str, *, db_path: Optional[Path] = None) -> Optional[tuple[str, dict[str, Any]]]:

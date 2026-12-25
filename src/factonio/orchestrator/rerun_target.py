@@ -68,15 +68,17 @@ def _open_change(repo: Row, change: int) -> ChangeBase:
 
 
 def _require_unpublished(repo: Row, branch: str, head: str) -> None:
-    """A branch whose reviewed head became a Change is reviewed as that Change, so its closed or merged state counts."""
+    """A branch whose reviewed head became a Change is reviewed as that Change, so its closed or merged state counts. The
+    forge is asked for this branch alone, however many Changes the Repository has. A listed Change that names no branch or
+    no head may be the reviewed one, so it refuses too."""
     links = [r["evidence"].get("change_id") for r in _rows(repo, "publish_change") if r["result"] == "published"
              and r["evidence"].get("branch") == branch and str(r["evidence"].get("head_sha") or "").lower() == head]
     if not links and not is_local_only_repo(repo):
         try:
-            listed = repo_forge(repo).list_changes(repo_identity(repo), checkout=entry_checkout(repo))
+            listed = repo_forge(repo).list_changes(repo_identity(repo), checkout=entry_checkout(repo), head_branch=branch)
         except FORGE_ERRORS as exc:
             raise _unproven(f"That branch {branch} has no Change", exc) from exc
-        links = [c.change_id for c in listed if c.head_branch == branch and c.head_sha.lower() == head]
+        links = [c.change_id for c in listed if c.head_branch in (branch, "") and c.head_sha.lower() in (head, "")]
     if links:
         raise ValueError(f"branch {branch} was published as Change #{links[0]}; request the rerun through that Change")
 

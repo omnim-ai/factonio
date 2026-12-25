@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import (
-    PLUGIN_ID, WORKER_PROFILE, holdout_dir_path, in_worker_context, kanban_spawn_lock, spec_file_path,
+    PLUGIN_ID, WORKER_PROFILE, holdout_dir_path, in_worker_context, kanban_spawn_lock, resolve_repo_max_retries,
+    spec_file_path,
 )
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import (
@@ -30,16 +31,17 @@ from ..verification.panel import card_targets, classify_phase_from_card
 from ..verification.retry_assessment import (
     AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, PROMISE_APPROVAL_DECISION, PROMISE_APPROVAL_SURFACE,
     RETRY_LIMIT_DECISION, advisory_only_retry, amendment_binding_failures, amendment_idempotency_key,
-    amendment_refusal, amendment_stamp_lines, amendment_stamps, assessment_awaiting, assessment_idempotency_key,
+    amendment_done, amendment_refusal, amendment_stamp_lines, amendment_stamps, assessment_awaiting, assessment_idempotency_key,
     assessment_metadata, bound_decision, build_assessment, can_assess, change_diff_command,
     decision_binding_failures, decision_effect, ledger_open_code_ids, newest_assessment, newest_build_rejected, newest_run_id, owner_reason_failures,
     owner_reason_required, promise_approval_failures, promise_digest, render_amendment_card, render_assessment_card,
     render_fix_inventory, render_owner_direction, repeat_reason, retry_allowance, retry_choice_failures,
 )
+from ..verification.retry_charges import RetryRecords, build_budget, epoch_charges, unit_retries
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
-    awaited_repeats, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, load_unit_retry_context,
-    mechanical_receipts, resolved_mode, restricted_scenario_names, retry_decision_rows, unit_label, unit_retry_entry,
+    RetryContext, awaited_repeats, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
+    resolved_mode, restricted_scenario_names, retry_decision_rows, unit_label,
 )
 
 # The Desktop shows no assessment step below the limit, so an early wait names only these two.
@@ -63,6 +65,27 @@ class RetryLimitReached(ValueError):
     def __init__(self, message: str, retry_limit: dict[str, Any]) -> None:
         super().__init__(message)
         self.retry_limit = retry_limit
+
+
+def unit_retry_entry(repo: Mapping[str, Any], unit: Optional[str], tasks: list[dict[str, Any]], runs: Mapping[str, Any],
+                     records: RetryRecords) -> tuple[Optional[int], Optional[dict[str, Any]]]:
+    """``(Retry limit of the Repository, the Unit's `unit_retries` entry)``."""
+    limit = resolve_repo_max_retries(repo)
+    return limit, unit_retries(tasks, runs, records, max_retries=limit, implicit_unit=True)["by_unit"].get(unit)
+
+
+def load_unit_retry_context(workstream: str, repo: Mapping[str, Any], unit: Optional[str], tasks: list[dict[str, Any]],
+                            runs: Mapping[str, Any]) -> RetryContext:
+    """The `RetryContext` a Build and a specialist rerun of ``unit`` share. Must run under `kanban_spawn_lock`."""
+    records = read_retry_records()
+    limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
+    tasks = repair_cards(tasks, records.merge_only)
+    builds = unit_builds(tasks, unit)
+    decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
+                              tasks=tasks, runs=runs) if builds else None
+    reruns = epoch_charges(records, workstream, unit, None if decision is None else str(decision["id"]))
+    return RetryContext(limit, entry, tasks, builds, build_budget(entry, limit), decision,
+                        amendment_done(tasks, decision, workstream, unit), resolved_mode(workstream, tasks, runs), reruns)
 
 
 def _decision_section(decision: Mapping[str, Any], runs: Mapping[str, Any], mode: Optional[str]) -> str:
