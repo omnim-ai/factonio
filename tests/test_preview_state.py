@@ -310,6 +310,9 @@ class TestRecoveryCore(CoreCase):
         blocked = pv.reconcile(both, (B,), granted=())
         self.assertEqual({a.state for a in blocked.attempts}, {"cleanup_blocked"})
         self.assertEqual(blocked, pv.reconcile(both, (B,), granted=()))  # the same versions, so served pins hold
+        two = started(cleaned(failed_start(), "no"), NEW, B)
+        ended, cleanup = (pv.reconcile(two, over, granted=()) for over in ((B, A), ()))  # with and without the facts
+        self.assertEqual([get(ended, i).version for i in (A, B)], [get(cleanup, i).version for i in (A, B)])
 
     def test_settled_owes_and_shows_nothing(self):
         a = pv.settled(get(cleaned(failed_start(), "no")), 9)
