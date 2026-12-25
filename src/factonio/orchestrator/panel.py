@@ -267,7 +267,7 @@ def detail_pause_fields(workstream: str, board: Optional[str] = None) -> dict[st
     """`pause_fields` of the `/v2` detail's Workstream: the list's read first (`listed_paused`: like every `/v2` read it
     leaves no sidecar file), and the full read with its ``pause`` summary only when that reads paused, so list, detail
     and status agree. Reads only; never raises."""
-    paused = listed_paused([workstream], board)[workstream]
+    paused = facade().listed_paused([workstream], board)[workstream]
     return pause_fields(workstream, board) if paused else {"paused": paused, "pause": None}
 
 

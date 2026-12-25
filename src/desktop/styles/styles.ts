@@ -255,6 +255,23 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-iv-prior > :is(.fc2-iv-opt-c, .fc2-help, .fc2-iv-row) { padding-left: 19px; }
 .fc2-iv-prior > .fc2-link { align-self: flex-start; margin-left: 19px; }
 .fc2-insp-act > .fc2-iv { align-self: stretch; }
+.fc2-wa-work { display: flex; flex-direction: column; gap: 4px; color: var(--fc2-fg-1); text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-wa-work:empty { display: none; }
+.fc2-wa-work > [data-part="goal"] { color: var(--fc2-fg-0); }
+.fc2-wa { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.fc2-wa-list { border-block: 1px solid var(--fc2-line); }
+.fc2-wa-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 14px 0; }
+.fc2-wa-row + .fc2-wa-row { border-top: 1px solid var(--fc2-line); }
+.fc2-wa-copy { display: flex; flex: 1 1 200px; flex-direction: column; gap: 2px; min-width: 0; }
+.fc2-wa-row .fc2-iv-rec { color: var(--fc2-accent-text); font-weight: 500; }
+.fc2-wa-send { min-height: 36px; border-radius: 6px; }
+.fc2-wa-row .fc2-wa-send { border-color: color-mix(in srgb, var(--ui-accent, var(--fc2-line-2)) 70%, var(--fc2-line)); color: var(--fc2-accent-text); }
+.fc2-wa-icon { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+.fc2-wa-busy:empty { display: none; }
+.fc2-wa-end { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding-top: 16px; border-top: 1px solid var(--fc2-line); overflow-wrap: anywhere; }
+.fc2-wa-end strong { font-weight: 600; }
+.fc2-wa-end:focus { outline: none; }
+.fc2-wa-end:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 4px; }
 @media (forced-colors: active) { .fc2-iv-prior, .fc2-iv-mark { border-color: CanvasText; } }
 
 /* == fc2:workstreams == */

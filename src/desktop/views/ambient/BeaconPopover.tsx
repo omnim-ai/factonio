@@ -5,7 +5,8 @@ import { revealItem } from '../../api/host'
 import { inLane } from '../../api/lanes'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { gateHref, inspectorHref, itemHref, pageHref } from '../../api/routes'
-import { getInbox, getWorkstreams, v2Key } from '../../api/v2'
+import { getWorkstreams, v2Key } from '../../api/v2'
+import { readInbox } from '../../api/workerAnswer'
 import { CapabilityGate } from '../../components/Capability'
 import { Glyph } from '../../components/Glyph'
 import { marked } from '../../components/Marked'
@@ -130,7 +131,7 @@ function MaintenanceLink({ inbox, onNavigate }: { inbox: InboxResponse | undefin
 
 function PopoverContent({ ctx, total, onNavigate }: { ctx: PluginContext; total: number | null; onNavigate: () => void }) {
   const taxonomy = useTaxonomy(ctx)
-  const { query, paused } = useV2Query<InboxResponse>(ctx, { queryKey: v2Key('inbox', 'global'), queryFn: () => getInbox(ctx, { scope: 'global' }) })
+  const { query, paused } = useV2Query<InboxResponse>(ctx, { queryKey: v2Key('inbox', 'global'), queryFn: () => readInbox(ctx, { scope: 'global' }) })
   return [
     <ScreenState key="inbox" query={query} paused={paused}>{data => <InboxRows ctx={ctx} inbox={data} taxonomy={taxonomy} onNavigate={onNavigate} />}</ScreenState>,
     <Running key="run" ctx={ctx} taxonomy={taxonomy} total={total} onNavigate={onNavigate} />,

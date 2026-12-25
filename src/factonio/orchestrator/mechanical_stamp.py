@@ -7,7 +7,7 @@ from typing import Any, Mapping
 
 from ..harness.journey_acceptance import ACCEPTED_KEY
 from ..trail import scrub_public
-from .common import mapping_or_empty
+from ..verification.formal_parts.contracts import mapping
 
 MAX_INLINE_WATCHED_FILES = 50
 
@@ -35,10 +35,10 @@ def mv_proven_line(receipt: Mapping[str, Any]) -> str:
     """What the receipt proves (every declared check only when each optional hook passed), then what did not run."""
     hooks = [h for h in receipt.get("hook_results") or [] if isinstance(h, Mapping)]
     passed = sum(1 for h in hooks if h.get("ok") is True)
-    ci = mapping_or_empty(receipt.get("ci_gate")).get("status")
-    formal = mapping_or_empty(receipt.get("formal_spec")).get("status")
+    ci = mapping(receipt.get("ci_gate")).get("status")
+    formal = mapping(receipt.get("formal_spec")).get("status")
     not_run = optional_not_run(receipt)
-    all_passed = not not_run and all(mapping_or_empty(h).get("ok") is True for h in receipt.get("optional_hook_results") or [])
+    all_passed = not not_run and all(mapping(h).get("ok") is True for h in receipt.get("optional_hook_results") or [])
     return (f"- Proven on this head: {passed}/{len(hooks)} required hooks passed (unit tests, lint, type checks and "
             f"every other {'declared' if all_passed else 'required'} check), Doctor and read-only probes ok, formal specs `{formal}`, "
             f"{'only owner-accepted journey loosening' if ACCEPTED_KEY in receipt else 'no gate loosening'}, remote CI "

@@ -525,6 +525,32 @@ describe('Unit Inspector', () => {
     phase, label, status, card_count: 0, latest: null, wall_seconds: null, started_ms: null, ended_ms: null, need: null, arena_count: 0, ...over,
   })
 
+  test('a Design worker\u2019s question is answered only on its card, each Send named; the Design step keeps its own decision', () => {
+    const ID = 'reply_blocked-0000000000000001'
+    const answer = (kind: string, label: string, over: Rec) => action({ kind, label, endpoint: `/v2/inbox/${ID}/answer`, pins: { request_key: 'k1', ...over } })
+    const sends = ['one', 'two'].map(o => answer('answer_worker', 'Send', { op: 'answer', option_id: o, intent: o }))
+    const asked = (saved: boolean) => ({
+      ...INBOX.items[0], id: ID, kind: 'reply_blocked', title: '[design] Look', sentence: 'A worker asks.', unit_key: null, card_id: 't_des', actions: saved ? [answer('resume_worker', 'Retry resume', { op: 'resume', intent: 'r' })] : sends,
+      intervention: {
+        type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which layout?', why: 'W.', goal: null, answer: saved ? { option_id: 'one', label: 'Layout one' } : null, request_key: 'k1', who_can_act: 'Owner', condition: null,
+        recommendation: null, parked: null, replies_since: 0, message_clipped: false, responses: [], options: ['one', 'two'].map(id => ({ id, label: `Layout ${id}`, consequence: `Uses ${id}.`, recommended: false })) },
+    })
+    const revise = action({ kind: 'request_design_revision', label: 'Request revision', endpoint: '/trail/decisions' })
+    const show = (item: Rec, actions: unknown[]) => {
+      const framing_steps = [STEP('define', 'Define', 'pass'), STEP('design', 'Design', 'blocked', { card_count: 1, need: { item_id: item['id'], kind: item['kind'] } })]
+      v2Env({ workstream: ok(detailOf({ framing: { define: 'done', design: 'blocked' }, framing_steps, framing_cards: [card('t_des', 'design', { status: 'blocked' })], actions, units: [] })),
+        trail: ok(TRAIL), inbox: (o: Opts) => (o.queryKey[3] === 'item' ? LOADING : ok({ ...INBOX, items: [item] })) }, [...CAPS, 'v2_interventions'])
+      const tree = at(mountArea('page'), `${INSPECT}&stage=design`)
+      const inStep = findAll(stagePanel(tree), n => n.type === 'button' && (n.props['data-action'] === 'run' || /_worker$/.test(String(n.props['data-action'])))).map(h => normText(h.node))
+      return [inStep, findAll(tree, n => /_worker$/.test(String(n.props['data-action']))).map(h => h.node.props['aria-label'])]
+    }
+    const named = ['Send: Layout one', 'Send: Layout two']
+    expect(show(asked(false), [])).toEqual([[], named])
+    expect(show(asked(true), [])).toEqual([[], ['Retry resume: Layout one']])
+    expect(show(asked(false), [DESIGN, revise])).toEqual([['Approve design', 'Request revision'], named])
+    expect(show({ ...asked(false), actions: [...sends, DESIGN, revise] }, [])).toEqual([['Approve design', 'Request revision'], named])
+  })
+
   test('served framing_steps: Define and Design are two steps (a running Define never reads queued; its time ticks); each panel lists its cards and Arenas', () => {
     const anchor = NOW - 65_000
     const latest = { card_id: 't_def1', title: '[define] Spec', status: 'running', vendor: 'anthropic', model_short: 'opus', active_seconds: 10, anchor_epoch_ms: anchor }

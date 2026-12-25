@@ -4,6 +4,7 @@ import { useFocusWhen } from '../../api/host'
 import { RETRY_KIND, inboxItemHref, itemHref, pageHref } from '../../api/routes'
 import { host } from '../../api/runtime'
 import { actionId, rowActions } from '../../api/actions'
+import { useCurrentItem } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
 import type { Lane } from '../../api/lanes'
 import { taxonomyLabel } from '../../api/v2'
@@ -241,8 +242,10 @@ export interface InboxItemProps {
   onShowUnit?: ShowUnit
 }
 
-/** One inbox row: title, sentence, context, chips and its served `actions[]`; expanding shows the detail and its link. */
-export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page', focus, rowRef, headRef, onShowUnit }: InboxItemProps) {
+/** One inbox row: title, sentence, context, chips and its served `actions[]`; expanding shows the detail and its link.
+ * After an answer it is the item its card shows (`useCurrentItem`). */
+export function InboxItem({ ctx, item: listed, open, onToggle, taxonomy, variant = 'page', focus, rowRef, headRef, onShowUnit }: InboxItemProps) {
+  const item = useCurrentItem(ctx, listed)
   const bodyId = `fc2-ib-${domSafe(item.id)}`
   const rail = variant === 'rail'
   return <li ref={rowRef} className="fc2-item" data-variant={variant} data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-lane={laneOf(item)} data-open={open ? 'true' : 'false'}>
