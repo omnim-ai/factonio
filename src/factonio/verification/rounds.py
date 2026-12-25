@@ -19,7 +19,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.ports import RepoIdentity
@@ -402,12 +402,14 @@ class SubjectCard:
 @dataclass(frozen=True)
 class SubjectClaim:
     """What a caller said its landing is for. A Card or Panel names a Unit, never which of its rounds decides; ``unit``
-    is a stamped Unit named outright (a status read of its Workstream; no landing passes it)."""
+    is a Unit named outright (a status read of its Workstream or a rerun; no landing passes it). ``None`` as ``unit``
+    names no Unit, unless ``unit_named``: then it is the implicit one."""
 
     workstream: Optional[str] = None
     card_id: Optional[str] = None
     panel_id: Optional[str] = None
     unit: Optional[str] = None
+    unit_named: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -478,7 +480,7 @@ def resolve_subject(target: RoundTarget, claim: SubjectClaim, rounds: Sequence[R
                                            f"{_owner_label(owner)}, not to Workstream {claim.workstream}")
         return SubjectDecision(RoundSubject(target, *owner))
     own = [o for o in owners if (claim.workstream is None or o[0] in ("", claim.workstream))
-           and claim.unit in (None, o[1])]
+           and (o[1] == claim.unit or claim.unit is None and not claim.unit_named)]
     if len(own) == 1:
         return SubjectDecision(RoundSubject(target, *own[0]))
     listed = ", ".join(sorted(map(_owner_label, own or owners)))
@@ -487,8 +489,9 @@ def resolve_subject(target: RoundTarget, claim: SubjectClaim, rounds: Sequence[R
                                        "its Workstream and the Card id of one of its Verify Cards")
     if not owners:
         return SubjectDecision()
+    named = f"Unit {claim.unit} of " if claim.unit is not None else "The implicit Unit of " if claim.unit_named else ""
     return SubjectDecision(RoundSubject(target, *owners[0]) if len(owners) == 1 else None,
-                           f"{'' if claim.unit is None else f'Unit {claim.unit} of '}Workstream {claim.workstream} has no "
+                           f"{named}Workstream {claim.workstream} has no "
                            f"Verification of this target; {listed} reviewed it")
 
 

@@ -6,8 +6,8 @@ the ones it reviewed, and whether its Unit has a Retry left for it (`retry_charg
 - **Request** (`parse_request`): strict types, no caller-supplied actor, never coerced.
 - **Inputs** (`pins_problem`, `reviewer_problem`, `build_problem`): a replacement reads exactly what the round
   read, or a full Verify is due. `offer_problem` checks what a confirmed offer named.
-- **Allowance** (`rerun_allowance`): the last Retry may be spent once. A fresh limit follows only a Build the owner's
-  decision already allowed, and a one-Build decision buys no rerun.
+- **Allowance** (`rerun_availability`, `rerun_allowance`): the last Retry may be spent once. A fresh limit follows only a
+  Build the owner's decision already allowed, and a one-Build decision buys no rerun.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from ..foundation.validators import (
 )
 from ..foundation.vocabulary import SENSITIVE_TEXT_RE, WITHHELD_SENSITIVE
 from .panel import summarize_unit_retries
-from .retry_assessment import decision_effect, parse_retry_decision_stamp
+from .retry_assessment import decision_effect, early_wait, parse_retry_decision_stamp, repeat_reason
 from .rounds import MAX_RERUN_WHY_CHARS, RoundCard, RoundRecord, RoundSubject, subject_rounds
 
 Row = Mapping[str, Any]
@@ -36,8 +36,9 @@ FULL_VERIFY = "run a fresh full Verify"
 
 @dataclass(frozen=True)
 class RerunRequest:
-    """One request as every surface makes it. ``unit`` ``None``: the one Unit reviewed on the target. ``why`` is the
-    public reason; ``why_sha256`` tells reasons apart that read the same once their sensitive text is withheld."""
+    """One request as every surface makes it. ``unit`` ``None``: the one Unit reviewed on the target, or the implicit
+    Unit when an offer is confirmed. ``why`` is the public reason; ``why_sha256`` tells reasons apart that read the same
+    once their sensitive text is withheld."""
 
     repo: str
     workstream: str
@@ -241,3 +242,22 @@ def rerun_allowance(builds: Sequence[Row], runs: Any, max_retries: Optional[int]
         return RerunAllowance(False, reason, assess=True)
     return RerunAllowance(False, f"{reason}, and the owner's decision {decision['id']} allows no specialist rerun",
                           awaiting="none")
+
+
+class RerunAvailability(NamedTuple):
+    """The Unit's `RerunAllowance` with the repeated blockers it waits on; ``refusal``: why no rerun may start now."""
+
+    allowance: RerunAllowance
+    repeats: list[str]
+    refusal: Optional[str]
+
+
+def rerun_availability(tasks: Sequence[Row], unit: Optional[str], builds: Sequence[Row], runs: Any,
+                       max_retries: Optional[int], decision: Optional[Row], *, entry: Optional[Row], amendment_done: bool,
+                       mode: Any, epoch_used: Optional[int]) -> RerunAvailability:
+    """`rerun_allowance` over the Workstream's Cards ``tasks``, and the repeated blockers an assessment already recorded
+    (`early_wait`; a rerun confirms none anew), whose reason comes first."""
+    allowance = rerun_allowance(builds, runs, max_retries, decision, entry=entry, amendment_done=amendment_done, mode=mode,
+                                epoch_used=epoch_used)
+    repeats = early_wait(tasks, unit, str(builds[-1]["id"]), decision, []) if builds else []
+    return RerunAvailability(allowance, repeats, repeat_reason(repeats) or (None if allowance.allowed else allowance.reason))

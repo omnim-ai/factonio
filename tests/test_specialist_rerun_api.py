@@ -134,7 +134,7 @@ def _second_repository(fx: rr.Fx, max_retries: int) -> None:
     _complete(build, None, repo="acme/two", branch="feat2", head_sha=head)
 
 
-def _verify_again(fx: rr.Fx, build: str, branch: str = "feat", unit: str = rr.UNIT) -> None:
+def _verify_again(fx: rr.Fx, build: str, branch: str = "feat", unit: Optional[str] = rr.UNIT) -> None:
     """The round of ``build`` at the same head becomes the one ``fx`` settles."""
     from factonio.orchestrator import spawn_verification_pair
 
@@ -144,6 +144,14 @@ def _verify_again(fx: rr.Fx, build: str, branch: str = "feat", unit: str = rr.UN
     assert out["ok"], out
     fx.row = next(r for r in _trail_rows("spawn_verify") if r["card_id"] == build)
     fx.cards = {r["id"]: r["card_id"] for r in fx.row["evidence"]["specialists"]["reviewers"]}
+
+
+def _snapshot(fx: rr.Fx, state: str) -> None:
+    from factonio.repos.pr_gate import capture_change_gate_snapshot
+    from tests.test_mechanical_verify_dashboard import _gate_result
+
+    capture_change_gate_snapshot("acme/svc", 7, _gate_result(head_sha=fx.head, base_branch="main", repo="acme/svc", state=state),
+                                 source="change_gate")
 
 
 class TestOffer(_Case):
@@ -211,6 +219,44 @@ class TestOffer(_Case):
                 self.assertIn(field, self.refused(self.post({k: v for k, v in body.items() if k != field}), 422,
                                                   "invalid_request")["message"])
             self.assertEqual(self.post(body).status_code, 201)
+
+    def test_the_unit_an_offer_names_is_the_one_rerun_when_another_reviewed_the_same_target(self):
+        from factonio.orchestrator import spawn_build_card
+
+        for first, second, change in ((rr.UNIT, None, "feat"), (rr.UNIT, None, 7), (rr.UNIT, "u2", "feat"), (rr.UNIT, "u2", 7),
+                                      (None, rr.UNIT, "feat"), (None, None, "feat"), (None, None, 7)):
+            with self.subTest(first=first, second=second, change=change), rr.fixture(unit=first) as fx:
+                memo.clear()
+                self.change = None
+                _reviewed(fx)
+                if second != first:
+                    _verify_again(fx, spawn_build_card("acme/svc", rr.WS, "More", "body", unit=second)["task_id"], unit=second)
+                    _reviewed(fx)
+                if change == 7:
+                    fx.publish(diff_base=fx.base)
+                    _db("UPDATE task_runs SET metadata = json_set(metadata, '$.pr_number', 7) WHERE task_id = ?", fx.row["card_id"])
+                    memo.clear()
+                    self.change = 7
+                    _snapshot(fx, "OPEN")
+                body = _body(self.offer())
+                self.assertEqual((body["unit"], body["change_id"], body["round_id"]), (second, change, fx.row["id"]))
+                if second is None and first is not None:
+                    with self.costs_nothing():  # the tool and the CLI never guess an omitted Unit
+                        tool = fx.tool(change_id=change, round_id=body["round_id"], unit=None)
+                        code, out, err = _cli()("specialists", "rerun", "acme/svc", "sdk", "--change" if change == 7 else "--branch",
+                                                str(change), "--workstream", rr.WS, "--round-id", body["round_id"],
+                                                "--expected-attempt", "1", "--why", "again", "--confirm", "--json")
+                    self.assertNotEqual(code, 0)
+                    for told in (tool, json.loads(out or err)):
+                        self.assertIs(told["ok"], False)
+                        self.assertIn("cannot be determined", told["error"])
+                res = self.post(body)
+                self.assertEqual(res.status_code, 201, res.text)
+                [row] = _trail_rows("rerun_specialist")
+                self.assertEqual((row["evidence"]["round"]["unit"], row["evidence"]["round"]["round_id"]), (second, fx.row["id"]))
+                self.withheld("Attempt 2 is pending")
+                again = self.post(body)
+                self.assertEqual((again.status_code, again.json()), (200, {**res.json(), "replayed": True}))
 
     def test_a_warm_read_withdraws_the_offer_as_soon_as_its_records_stop_proving_it(self):
         from factonio.orchestrator import pause_workstream
@@ -348,13 +394,6 @@ class TestOffer(_Case):
             self.assertEqual(self.post(body).status_code, 201)
 
     def test_a_linked_change_is_offered_while_open_and_read_only_once_closed(self):
-        from factonio.repos.pr_gate import capture_change_gate_snapshot
-        from tests.test_mechanical_verify_dashboard import _gate_result
-
-        def snapshot(fx: rr.Fx, state: str) -> None:
-            capture_change_gate_snapshot("acme/svc", 7, _gate_result(head_sha=fx.head, base_branch="main", repo="acme/svc",
-                                                                     state=state), source="change_gate")
-
         with rr.fixture() as fx:
             fx.settle("sdk", "reject")
             self.offer()
@@ -363,10 +402,10 @@ class TestOffer(_Case):
             _db("UPDATE task_runs SET metadata = json_set(metadata, '$.pr_number', 7) WHERE task_id = ?", fx.build)
             memo.clear()
             self.change = 7
-            snapshot(fx, "OPEN")
+            _snapshot(fx, "OPEN")
             act = self.offer()
             self.assertEqual((act["pins"]["change_id"], act["pins"]["round_id"]), (7, fx.round_id))
-            snapshot(fx, "CLOSED")
+            _snapshot(fx, "CLOSED")
             self.withheld("closed")
             fx.forge.state = "closed"
             self.refused(self.post(_body(act)), 409, "conflict")

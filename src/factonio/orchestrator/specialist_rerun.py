@@ -28,16 +28,15 @@ from ..foundation.vocabulary import RERUN_OWNER_ONLY_ERROR, RERUN_SPECIALIST_DEC
 from ..repos.specialist_gate import SpecialistStoreUnavailableError, recorded_subject
 from ..trail import IdempotencyConflictError, keyed_decision, log_decision_idempotent, specialist_reruns
 from ..verification.findings_ledger import unit_builds
-from ..verification.retry_assessment import repeat_reason
 from ..verification.rounds import (
     RERUN_ACTORS, RERUN_RESULT, SubjectClaim, build_rerun_evidence, rerun_refusal, rerun_round_id, round_binding,
 )
 from ..verification.specialist_rerun import (
     RerunPins, RerunRequest, build_problem, deleted_build_problem, offer_problem, parse_request, pins_problem,
-    recorded_pins_of, rerun_allowance, reviewer_problem,
+    recorded_pins_of, rerun_availability, reviewer_problem,
 )
 from .common import facade
-from .guards import StoreUnreadable, awaited_repeats, unit_label
+from .guards import StoreUnreadable, unit_label
 from .rerun_target import ForgeUnproven as ForgeUnproven  # what `rerun_specialist` raises when no forge answers
 from .rerun_target import ProvenTarget, governing_receipt, prove_target, same_registration
 from .retry_limit import RetryLimitReached as RetryLimitReached  # raised at the limit, with what the Unit waits for
@@ -173,7 +172,7 @@ def _plan(repo: Row, request: RerunRequest, row: Row, roster: Row, binding: Row,
 def _guard_limit(workstream: str, board: Optional[str], repo: Row, unit: Optional[str],
                  tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
     """``({retries, max_retries}, budget epoch)`` of the limit this rerun spends from once it is spent, or
-    `RetryLimitReached` (`specialist_rerun.rerun_allowance`), starting or reusing the one assessment Card when the limit
+    `RetryLimitReached` (`specialist_rerun.rerun_availability`), starting or reusing the one assessment Card when the limit
     can be assessed. As for a Build, only an assessment stamped with repeated blockers is waited for below the limit too.
     Must run under `kanban_spawn_lock`, after every other check: only a valid request may start an assessment."""
     limit, entry, tasks, builds, _, decision, amended, mode, reruns, _ = load_unit_retry_context(
@@ -181,17 +180,16 @@ def _guard_limit(workstream: str, board: Optional[str], repo: Row, unit: Optiona
     if reruns is None:
         raise StoreUnreadable("trail.db is unreadable; the Retries this Unit used are unknown.")
     used = int((entry or {}).get("retries") or 0)
-    allowance = rerun_allowance(builds, runs, limit, decision, entry=entry, amendment_done=amended, mode=mode, epoch_used=reruns)
+    allowance, repeats, refusal = rerun_availability(tasks, unit, builds, runs, limit, decision, entry=entry,
+                                                     amendment_done=amended, mode=mode, epoch_used=reruns)
     payload: dict[str, Any] = {"unit": unit, "retries_used": used, "max_retries": limit, "assessment_task_id": None,
                                "decision_id": decision["id"] if decision else None, "awaiting": allowance.awaiting}
-    repeats = awaited_repeats(workstream, board, repo, unit, tasks, runs, builds, decision, False)  # none is confirmed anew
-    if allowance.allowed and not repeats:
+    if refusal is None:
         return {"retries": allowance.used + 1, "max_retries": limit}, allowance.epoch
     if allowance.assess or repeats:
         payload.update(assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, mode, repeats))
-    reason = repeat_reason(repeats) or allowance.reason
     card = f" on assessment Card {payload['assessment_task_id']}" if payload["assessment_task_id"] else ""
-    raise RetryLimitReached(f"{unit_label(unit)}: {reason}. No specialist rerun was started (awaiting: "
+    raise RetryLimitReached(f"{unit_label(unit)}: {refusal}. No specialist rerun was started (awaiting: "
                             f"{payload['awaiting']}{card}).", payload)
 
 
@@ -240,7 +238,8 @@ def _admit(conn: Any, repo: Row, request: RerunRequest, actor: str, session_id: 
         if record["workstream"] == workstream and rerun_round_id(record) == request.round_id:
             _release(conn, workstream, record["card_id"])
     target = {"pr_number": request.change_id} if isinstance(request.change_id, int) else {"branch": request.change_id}
-    row, roster, decided = recorded_subject(repo, target, SubjectClaim(workstream=workstream, unit=request.unit))
+    row, roster, decided = recorded_subject(repo, target, SubjectClaim(
+        workstream=workstream, unit=request.unit, unit_named=offered is not None))  # an offer's null is the implicit Unit
     if row["id"] != request.round_id:
         raise ValueError(f"Verify round {row['id']} decides this Unit now, not {request.round_id}; read its status again")
     status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(board), workstream=workstream)

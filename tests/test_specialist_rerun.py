@@ -275,6 +275,23 @@ class TestRerunCore(unittest.TestCase):
         records = rc.RetryRecords(reruns=[_row(epoch=did), _row(), _row("u2", epoch=did)])
         self.assertEqual(rc.epoch_charges(records, WS, UNIT, did), 1)
 
+    def test_a_recorded_repeated_blocker_is_waited_for_first_and_only_until_it_is_decided(self):
+        plain = _task("t_as", 3, phase="assess", body="- Previous Build Card: `t_b1` (x)\n")
+        told = {**plain, "body": ra.stamp_repeated_blockers(plain["body"], ["t_v#1"])}
+        build, decided = _task("t_b1", 1), {"id": "d_0123456789ab", "choice": "one_more", "assessment_card_id": "t_as"}
+
+        def of(card: Any, used: int, decision: Any = None, builds: Any = (build,)) -> sr.RerunAvailability:
+            return sr.rerun_availability([build, card], UNIT, builds, {}, 2, decision, entry={"retries": used},
+                                         amendment_done=False, mode="standard", epoch_used=0)
+
+        self.assertEqual(of(plain, 1), (sr.RerunAllowance(True, used=1), [], None))
+        self.assertEqual(of(plain, 2)[1:], ([], "Retry budget exhausted: 2 of 2 retries used"))
+        for used in (1, 2):
+            got = of(told, used)
+            self.assertEqual((got.allowance.allowed, got.repeats, got.refusal), (used == 1, ["t_v#1"], ra.repeat_reason(["t_v#1"])))
+        self.assertEqual(of(told, 1, decided)[1:], ([], None))
+        self.assertEqual(of(told, 1, builds=())[1:], ([], None), "no Build, nothing was repaired")
+
     def test_a_rerun_whose_epoch_cannot_be_read_counts_in_every_one(self):
         did, other = "d_0123456789ab", "d_ba9876543210"
         shape = {"round": {"unit": UNIT}}

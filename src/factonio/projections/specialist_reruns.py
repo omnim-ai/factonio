@@ -2,7 +2,7 @@
 ``rerun_disabled_reason``, and the pause that holds them back per request.
 
 No rule is decided here. The refusals are `verification.rounds.rerun_refusal`, `repos.rerun_evidence` (what the records of
-the read already say) and `verification.specialist_rerun` (`build_problem`, `rerun_allowance`), the ones the admission
+the read already say) and `verification.specialist_rerun` (`build_problem`, `rerun_availability`), the ones the admission
 asks. An offer is never a permission: `POST /specialists/rerun` proves everything again, live.
 """
 
@@ -13,10 +13,10 @@ from typing import Any, NamedTuple, Optional
 
 from ..repos.roster_index import RERUN_EVIDENCE
 from ..verification.findings_ledger import unit_builds
-from ..verification.retry_assessment import amendment_done, bound_decision, early_wait, repeat_reason
+from ..verification.retry_assessment import amendment_done, bound_decision
 from ..verification.retry_charges import epoch_charges, unit_retries
 from ..verification.rounds import board_order, rerun_refusal
-from ..verification.specialist_rerun import build_problem, rerun_allowance
+from ..verification.specialist_rerun import build_problem, rerun_availability
 from . import actions, retry_limit
 from .served import served_text
 from .workstream_units import WorkstreamFacts
@@ -82,16 +82,14 @@ def _budget_problem(facts: WorkstreamFacts, slug: str, unit: Optional[str], spen
     builds = unit_builds(inp.tasks, unit)
     decision = bound_decision(inp.decisions, repo=inp.repo, workstream=facts.workstream, unit=unit, tasks=inp.tasks,
                               runs=inp.runs) if builds else None
-    allowance = rerun_allowance(
-        builds, inp.runs, inp.max_retries, decision, entry=spent.entries.get(unit), mode=inp.mode,
+    refusal = rerun_availability(
+        inp.tasks, unit, builds, inp.runs, inp.max_retries, decision, entry=spent.entries.get(unit), mode=inp.mode,
         amendment_done=amendment_done(inp.tasks, decision, facts.workstream, unit),
-        epoch_used=epoch_charges(inp.records, facts.workstream, unit, None if decision is None else str(decision["id"])))
-    repeats = early_wait(inp.tasks, unit, str(builds[-1]["id"]), decision, []) if builds else []
-    if allowance.allowed and not repeats:
+        epoch_used=epoch_charges(inp.records, facts.workstream, unit, None if decision is None else str(decision["id"]))).refusal
+    if refusal is None:
         return None
-    reason = repeat_reason(repeats) or allowance.reason
     step = (views.get(str(builds[-1]["id"])) or {}).get("detail") if builds else None
-    return reason if step is None else f"{reason}. {step['label']}: {step['sentence']}"
+    return refusal if step is None else f"{refusal}. {step['label']}: {step['sentence']}"
 
 
 def _review_problem(decided: Row, facts: WorkstreamFacts, slug: Optional[str], spent: Budget
