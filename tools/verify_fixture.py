@@ -131,7 +131,7 @@ seeded sessions (--seed JSON, or --seed - with the JSON on stdin; at most once a
   policy), and policy edits, countersigns and Design decisions are not served here (404, nothing changes).
   capture: `python3 -B tools/capture_readme_media.py --serve-only --react real --port "$P" --seed "$S"` takes one
   read-only snapshot of a short-lived seeded session's public reads, stops it, then serves the real React sidebar
-  of that snapshot at http://127.0.0.1:$P/__harness/sidebar.html?pane=480 (its Needs you items open). It never
+  of that snapshot at http://127.0.0.1:$P/__harness/sidebar.html?pane=480 (its first pending question open). It never
   serves demo data, the session credential or a path, and forwards no action: inside the page every plugin request
   except its snapshot reads (each action and write included) answers 404, and the capture listener itself serves
   only GET (any other HTTP method answers 501 Unsupported method).

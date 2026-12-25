@@ -2,31 +2,29 @@
 // row one line (glyph, label, state word, ticking or final time); once both are passed or skipped, one compact line of
 // two controls (a served Quick workstream with both skipped shows none). Either opens one step at a time in place to its
 // cards with their models (from the workstream detail, one row from `latest` until it arrives), its Arenas and its `<Step> in dashboard ↗`
-// link; then the framing need unless the scope's `Needs you` stack holds it. An older gateway without `framing_steps`
-// keeps the stage line and the running framing card. Served fields only.
-import type { KeyboardEvent, RefObject } from 'react'
+// link. A pending question sits under its step (Define's inside the live list, Design's right after it), else a framing
+// need the inbox does not hold links to its gate. An older gateway without `framing_steps` keeps the stage line and the
+// running framing card. Served fields only.
+import type { KeyboardEvent, ReactNode, RefObject } from 'react'
 import { gateHref, inspectorHref } from '../../api/routes'
 import { useRef } from '../../api/runtime'
 import { Badge } from '../../components/Badge'
 import { Glyph } from '../../components/Glyph'
 import { FramingGlyph, capitalized, framingStepView } from '../../components/Spine'
+import { slot } from '../../pure/cards'
 import { fmtDur, plural } from '../../pure/formatters'
-import type { CardV2, FramingActiveV2, FramingStepV2, InboxItemV2, TaxonomyResponse, UnitNeedRefV2, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
+import type { CardV2, FramingActiveV2, FramingStepV2, TaxonomyResponse, UnitNeedRefV2, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { CardTime, VendorChip } from '../workstreams/Rounds'
 import { NavLink } from './NavLink'
-import { kindLabel } from './railData'
+import { PendingRows } from './PendingRows'
+import { framingStepsOf, kindLabel } from './railData'
 import { Lane, domId } from './UnitSpine'
+import type { Asks } from './usePending'
 import { FramingLine } from './WorkstreamMenu'
 
 export type FramingPhase = FramingStepV2['phase']
 
 const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
-
-/** The served framing steps, or null on an older gateway that serves none. */
-export const framingStepsOf = (ws: object): readonly FramingStepV2[] | null => {
-  const steps = (ws as { framing_steps?: unknown }).framing_steps
-  return Array.isArray(steps) && steps.length > 0 ? steps as FramingStepV2[] : null
-}
 
 /** True while Define or Design runs (served framing steps, or a served running framing card). */
 export const framingRunning = (ws: WorkstreamSummaryV2): boolean =>
@@ -80,7 +78,7 @@ function PeekBody({ ws, step, detail, taxonomy }: PeekProps) {
   ]
 }
 
-interface RowProps extends PeekProps { open: boolean; id: string; onToggle: () => void }
+interface RowProps extends PeekProps { open: boolean; id: string; onToggle: () => void; asks: ReactNode }
 
 /** Escape inside an opened step closes it and returns focus to its row. */
 function closeOnEscape(e: KeyboardEvent, row: RefObject<HTMLButtonElement | null>, onToggle: () => void) {
@@ -98,8 +96,8 @@ const Peek = ({ id, onKeyDown, ...p }: PeekProps & { id: string; onKeyDown: (e: 
   </div>
 
 /** One live Define / Design row on one line: glyph, label, state word, time and chevron; opened, its detail in place
- * (the model lives there, not on the row). */
-function StepRow({ open, id, onToggle, ...p }: RowProps) {
+ * (the model lives there, not on the row). `asks`: the step's pending questions, right under its row. */
+function StepRow({ open, id, onToggle, asks, ...p }: RowProps) {
   const row = useRef<HTMLButtonElement | null>(null)
   const s = p.step
   const onKeyDown = (e: KeyboardEvent) => closeOnEscape(e, row, onToggle)
@@ -114,6 +112,7 @@ function StepRow({ open, id, onToggle, ...p }: RowProps) {
       <span key="t" className="fc2-sp-time"><StepTime step={s} /></span>
       {CHEVRON}
     </button>
+    {asks}
     {open ? <Peek key="p" {...p} id={id} onKeyDown={onKeyDown} /> : null}
   </li>
 }
@@ -156,9 +155,10 @@ function ActiveRow({ active }: { active: FramingActiveV2 }) {
   </ul>
 }
 
-/** A framing need the scope's `Needs you` stack does not hold (it acts there): its kind and `Action in dashboard ↗`. */
-function NeedRow({ need, item, taxonomy }: { need: UnitNeedRefV2; item: InboxItemV2 | undefined; taxonomy: TaxonomyResponse | null }) {
-  if (item?.needs_you === true) return null
+/** A framing need the scope's inbox does not hold as pending (`asked`: its question is on show): its kind and `Action in
+ * dashboard ↗`. */
+function NeedRow({ need, asked, taxonomy }: { need: UnitNeedRefV2; asked: boolean; taxonomy: TaxonomyResponse | null }) {
+  if (asked) return null
   return <p className="fc2-rws-need">
     <Badge key="b" tone="warn">{kindLabel(taxonomy, need.kind)}</Badge>
     <NavLink key="l" href={gateHref(need.item_id)}>{'Action in dashboard'}</NavLink>
@@ -176,8 +176,8 @@ function needsOf(ws: WorkstreamSummaryV2, steps: readonly FramingStepV2[]): Unit
 
 export interface FramingProps {
   ws: WorkstreamSummaryV2
-  /** The inbox items in scope (a framing need points at its item by served id). */
-  items: readonly InboxItemV2[]
+  /** The scope's pending questions (a framing need points at its question by served id). */
+  asks: Asks
   taxonomy: TaxonomyResponse | null
   /** The workstream detail once read (enabled while a row is open); undefined until then. */
   detail: WorkstreamDetailResponse | undefined
@@ -186,20 +186,24 @@ export interface FramingProps {
   onOpen: (phase: FramingPhase | null) => void
 }
 
-export function FramingRows({ ws, items, taxonomy, detail, open, onOpen }: FramingProps) {
+export function FramingRows({ ws, asks, taxonomy, detail, open, onOpen }: FramingProps) {
   const steps = framingStepsOf(ws)
   const active = ws.framing_active ?? null
-  const needs = needsOf(ws, steps ?? []).map(n => <NeedRow key={`n/${n.item_id}`} need={n} item={items.find(i => i.id === n.item_id)} taxonomy={taxonomy} />)
-  if (steps === null) return [<FramingLine key="f" ws={ws} />, active === null ? null : <ActiveRow key="c" active={active} />, ...needs]
+  const define = <PendingRows key="ask-define" asks={asks} at={slot('define', ws.workstream)} label="Define" />
+  // After the steps in every state, so an open Design review stays mounted while they settle.
+  const design = <PendingRows key="ask-design" asks={asks} at={slot('design', ws.workstream)} label="Design" />
+  const needs = needsOf(ws, steps ?? []).map(n => <NeedRow key={`n/${n.item_id}`} need={n} asked={asks.pending.slots.has(n.item_id)} taxonomy={taxonomy} />)
+  if (steps === null) return [<FramingLine key="f" ws={ws} />, active === null ? null : <ActiveRow key="c" active={active} />, define, design, ...needs]
   if (framingSettled(steps)) {
     const quick = ws.mode === 'quick' && steps.every(s => s.status === 'skipped')
-    return [quick ? null : <SettledPair key="sp" ws={ws.workstream} steps={steps} detail={detail} taxonomy={taxonomy} open={open} onOpen={onOpen} />, ...needs]
+    return [quick ? null : <SettledPair key="sp" ws={ws.workstream} steps={steps} detail={detail} taxonomy={taxonomy} open={open} onOpen={onOpen} />, define, design, ...needs]
   }
   return [
     <ol key="sp" className="fc2-sp fc2-sp--framing" aria-label="Define and Design, oldest to newest">
       {steps.map(s => <StepRow key={s.phase} ws={ws.workstream} step={s} detail={detail} taxonomy={taxonomy} open={open === s.phase}
-        id={domId('fs', ws.workstream, s.phase)} onToggle={() => onOpen(open === s.phase ? null : s.phase)} />)}
+        id={domId('fs', ws.workstream, s.phase)} onToggle={() => onOpen(open === s.phase ? null : s.phase)} asks={s.phase === 'define' ? define : null} />)}
     </ol>,
+    design,
     ...needs,
   ]
 }

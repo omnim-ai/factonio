@@ -534,7 +534,7 @@ const RW_TRAIL = 'omnim-ai-factonio-trail-keyset';
 const RW_CACHE = 'omnim-ai-factonio-cache-miss-spike';
 const RW_CLARITY = 'omnim-ai-factonio-sidebar-clarity';
 const P = 'pass';
-const RAIL_LAND_ID = `land_change:${V2_REPO}:352`;
+export const RAIL_LAND_ID = `land_change:${V2_REPO}:352`;
 const RAIL_DESIGN_ID = `approve_design:${V2_REPO}:pill`;
 const RAIL_REPLY_ID = `reply_blocked:${V2_REPO}:idem`;
 const RAIL_RETRY_LINE = 'Retry 2 of 4 is queued; countersign opens when it ends.';
@@ -669,12 +669,21 @@ export const RAIL_TRAIL = { ...V2_TRAIL, total_count: 3, facets: { by_category: 
     ledgerItem({ id: 'd_railfixture001', ts_ms: V2_NOW - 86400000, canonical_code: 'approve_harness', label: 'Harness approved', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, result: 'pass', result_label: 'Approved', result_tone: 'ok', phase: 'verify', why: 'Reviewed the four harness commands before Mechanical Verification.' }),
   ] };
 export const RAIL_TRAIL_PATH = `/v2/trail?workstream=${RW_UI}&preset=human&limit=5`;
-/** `ctx.storage` `rail.disclosure` overrides that open `[workstream, unit summary]` pairs at their served activity. */
-export const railOpened = (pairs) => pairs.map(([ws, u]) => ({ id: `${ws}\u0000${u.key}`, open: true, status_at_toggle: servedUnit(u).activity ?? '' }));
-/** The sidebar scene's stored overrides: none, so every workstream, unit and stage shows its served default. */
-export const RAIL_OPEN = [];
-/** The inbox items the sidebar scene opens in its stack (`ctx.storage` `rail.items`): the worker's decision. */
-export const RAIL_ITEMS_OPEN = [RAIL_REPLY_ID];
+/** `ctx.storage` `rail.disclosure` choices that open `[workstream, unit summary]` pairs. */
+export const railOpened = (pairs) => pairs.map(([ws, u]) => ({ id: `${ws}\u0000${u.key}`, open: true }));
+/** Press what `selector` finds until nothing matches: an owner's clicks (each render may rebuild the DOM). */
+export async function pressAll(selector, settle) {
+  for (let i = 0; i < 40; i++) {
+    const el = document.querySelector(selector);
+    if (!el) return;
+    el.click();
+    await settle();
+  }
+}
+/** A question's closed row; the closed Units that move or ask; the closed stages in trouble. */
+export const closedAsk = (id) => `.fc2-asks [data-id="${id}"] [data-action="toggle-item"][aria-expanded="false"]`;
+export const CLOSED_ACTIVE_UNITS = '.fc2-u:is([data-activity="needs_you"], [data-activity="attention"], [data-activity="running"]) [data-action="toggle-unit"][aria-expanded="false"]';
+export const CLOSED_TROUBLED_STAGES = '.fc2-sp-stage:is([data-status="fail"], [data-status="warn"]):not([data-stage="retry_limit"]) [data-action="stage"][aria-expanded="false"]';
 export const RAIL_STATUS = { ...V2_STATUS, attention: { ...V2_ATTENTION, need_you_count: 4, running_count: 5, preview: RAIL_GLOBAL_INBOX.summary.preview } };
 export const V2_RAIL_SCHEMAS = {
   [`/v2/workstreams?scope=session&session_id=${RAIL_SESSION}`]: 'WorkstreamListResponse', [`/v2/inbox?scope=session&session_id=${RAIL_SESSION}`]: 'InboxResponse',

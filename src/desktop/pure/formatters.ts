@@ -72,13 +72,8 @@ export const SPARK = { W: 240, H: 56, PX: 4, PT: 6, PB: 6 }
 
 const finiteOrNull = (v: unknown): number | null => (Number.isFinite(v) ? Number(v) : null)
 
-function sparkX(i: number, n: number) {
-  return n === 1 ? SPARK.W / 2 : SPARK.PX + (i * (SPARK.W - 2 * SPARK.PX)) / (n - 1)
-}
-
-function sparkY(v: number, lo: number, hi: number) {
-  return SPARK.PT + (1 - (v - lo) / (hi - lo || 1)) * (SPARK.H - SPARK.PT - SPARK.PB)
-}
+const sparkX = (i: number, n: number) => (n === 1 ? SPARK.W / 2 : SPARK.PX + (i * (SPARK.W - 2 * SPARK.PX)) / (n - 1))
+const sparkY = (v: number, lo: number, hi: number) => SPARK.PT + (1 - (v - lo) / (hi - lo || 1)) * (SPARK.H - SPARK.PT - SPARK.PB)
 
 export type SparkPoint = [number, number]
 
@@ -107,12 +102,9 @@ export function groupBy<T, K>(list: Iterable<T>, key: (x: T) => K): Map<K, T[]> 
   const m = new Map<K, T[]>()
   for (const x of list) {
     const k = key(x)
-    let bucket = m.get(k)
-    if (!bucket) {
-      bucket = []
-      m.set(k, bucket)
-    }
-    bucket.push(x)
+    const bucket = m.get(k)
+    if (bucket) bucket.push(x)
+    else m.set(k, [x])
   }
   return m
 }

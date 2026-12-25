@@ -5,9 +5,9 @@
 import { describe, expect, jest, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions, QueryClient } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted } from './harness'
-import { byAttr, find, findAll, fire, get, makeStorage, mountAreas, normText, setLocation } from './harness'
+import { byAttr, find, findAll, fire, get, mountAreas, normText, setLocation } from './harness'
 import type { Rec } from './ciFixture'
-import { HEAD, RUNNING, S, STATUS, Server, T0, WS, ciClockPerTest, flush, hostCache, inspector, mountInspector, mountRail, passing, rail, rejected, scoped, settle, unavailable, until } from './ciFixture'
+import { RUNNING, S, STATUS, Server, T0, WS, ciClockPerTest, flush, hostCache, inspector, mountInspector, mountRail, passing, rail, rejected, scoped, settle, unavailable, unitsOpened, until } from './ciFixture'
 
 const { CiSchedule, CI_RECHECK_MS } = await import('../api/ciRefresh')
 const { utcStamp } = await import('../components/CiEvidence')
@@ -95,7 +95,7 @@ describe('CI freshness', () => {
 
   test('both panes at once: one request schedule and one announcement per Change; running, fail and pending rechecks keep disclosure, selection and focus', async () => {
     const s = new Server([rejected, passing])
-    const storage = makeStorage()
+    const storage = unitsOpened('pr:7')
     ;(globalThis as Rec)['ResizeObserver'] = class { constructor(private readonly cb: (e: unknown[]) => void) {} observe() { this.cb([{ contentRect: { width: 260 } }]) } disconnect() { /* none */ } }
     const [pane, page] = mountAreas(['pane', 'page'], { focused: S, storage, rest: s.rest }) as [Mounted, Mounted]
     hostCache(pane, page)
@@ -110,6 +110,7 @@ describe('CI freshness', () => {
         selected: get(i, byAttr('id', 'fc2-step-merge_gate')).props['aria-selected'], heralds: heralds(trees), inRail: heralds(r).length }
     }
     await settle(both)
+    const KEPT = [{ id: `${WS}\u0000pr:7`, open: true }, { id: `${WS}\u0000pr:7\u0000merge_gate`, open: true }]
     const focused = [[...pane.focusLog], [...page.focusLog]]  // what opening the Inspector focused
     fire(find(pane.render(), gateRow))  // the owner opens the rail's Merge Gate detail while CI runs (closed by default)
     let v = look(await settle(both))
@@ -124,24 +125,24 @@ describe('CI freshness', () => {
     expect([scoped(s).map(p => p.at - T0), v]).toEqual([[0, 60_000, 240_000],
       { gateOpen: 'true', gate: 'pending', unitOpen: 'true', selected: 'true', heralds: [['status', 'Cache build dependencies: CI passed · CI 1/1']], inRail: 1 }])
     expect([[pane.focusLog, page.focusLog], globalThis.location.hash, s.posts.length, storage.data['rail.disclosure']])
-      .toEqual([focused, hash, 3, [{ id: `${WS}\u0000pr:7\u0000merge_gate`, open: true, status_at_toggle: `head:${HEAD}` }]])
-    // Another revision restores the default (closed while pending) and drops the choice.
+      .toEqual([focused, hash, 3, KEPT])
+    // Another revision keeps the owner's choice too: nothing served opens or closes a detail.
     s.head = 'b'.repeat(40)
     await until(both, 440_000)
     v = look(await settle(both))
-    expect([v.gateOpen, storage.data['rail.disclosure']]).toEqual(['false', []])
+    expect([v.gateOpen, storage.data['rail.disclosure'], pane.focusLog]).toEqual(['true', KEPT, focused[0] ?? []])
     // The rail leaves: the Inspector takes the one announcement over.
     pane.unmount()
     expect(heralds(await settle(page))).toEqual([['status', 'Cache build dependencies: CI passed · CI 1/1']])
   })
 
-  test('an untouched rail Merge Gate keeps what it shows through rechecks of its revision: open while failing then passing, closed while running then failing', async () => {
+  test('an untouched rail Merge Gate stays closed whatever its rechecks say: failing then passing, running then failing', async () => {
     const status = (m: Mounted) => get(m.render(), n => n.type === 'li' && n.props['data-stage'] === 'merge_gate').props['data-status']
     const failing = new Server([passing])
     failing.phase = rejected(T0 - 170_000)  // fresh until 10 s
     const a = mountRail(failing)
-    expect([rail(await settle(a)).gateOpen, status(a)]).toEqual(['true', 'fail'])  // open by default while failing
-    expect([rail(await until(a, 60_000)).gateOpen, status(a), scoped(failing).map(p => p.at - T0)]).toEqual(['true', 'pending', [10_000]])
+    expect([rail(await settle(a)).gateOpen, status(a)]).toEqual(['false', 'fail'])
+    expect([rail(await until(a, 60_000)).gateOpen, status(a), scoped(failing).map(p => p.at - T0)]).toEqual(['false', 'pending', [10_000]])
     a.unmount()
     jest.setSystemTime(T0)
     const running = new Server([rejected])

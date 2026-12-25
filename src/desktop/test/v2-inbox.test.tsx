@@ -1075,13 +1075,15 @@ describe('sidebar: a rejected round the owner does not accept', () => {
   }
   const controls = (tree: unknown) => [findAll(tree, byAttr('data-action', 'review-rejection')).map(h => normText(h.node)), findAll(tree, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]
 
-  test('a rejected panel and a rejected specialist of one Unit: each closed row names its review and round and says what failed', () => {
+  test('a rejected panel and a rejected specialist of one Unit: each closed row says which review was rejected; opened, its control names the review and round', () => {
     const rows = [
       { ...open, reason: 'AI review rejected', rejection_choice: { ...choice('dismiss'), review: 'AI review panel vp_1 · Round 2' } },
       { ...open, id: 'sr', kind: 'specialist_rejection', reason: 'Specialist review rejected: SDK compatibility', rejection_choice: { ...choice('dismiss'), review: 'Required specialist reviews · Round 1' } },
-    ].map(it => row(it))
+    ]
+    // Closed, the row is its question and served reason alone: two of one Unit still read apart, and nothing acts.
+    expect(rows.map(it => [normText(get(row(it), byAttr('data-part', 'reason'))), controls(row(it))])).toEqual([['AI review rejected', [[], []]], ['Specialist review rejected: SDK compatibility', [[], []]]])
     const title = String(open['title'])
-    expect(rows.map(t => [get(t, byAttr('data-action', 'review-rejection')).props['aria-label'], normText(get(t, byAttr('data-part', 'reason')))])).toEqual([
+    expect(rows.map(it => row(it, true)).map(t => [get(t, byAttr('data-action', 'review-rejection')).props['aria-label'], normText(get(t, byAttr('data-part', 'reason')))])).toEqual([
       [`Don't accept this round: ${title} · AI review panel vp_1 · Round 2`, 'AI review rejected'],
       [`Don't accept this round: ${title} · Required specialist reviews · Round 1`, 'Specialist review rejected: SDK compatibility'],
     ])
@@ -1095,7 +1097,9 @@ describe('sidebar: a rejected round the owner does not accept', () => {
         for (const variant of ['rail', 'page'] as const) {
           for (const opened of [false, true]) {
             const said = normText(row(it, opened, variant))
-            expect([variant, opened, said.split(String(review)).length - 1, said.split(String(context)).length - 1]).toEqual([variant, opened, 1, 1])
+            // A closed pending question in the sidebar is compact: what failed is in its review.
+            const compact = variant === 'rail' && !opened && !('needs_you' in over)
+            expect([variant, opened, said.split(String(review)).length - 1, said.split(String(context)).length - 1]).toEqual([variant, opened, 1, compact ? 0 : 1])
           }
         }
       }
@@ -1104,12 +1108,11 @@ describe('sidebar: a rejected round the owner does not accept', () => {
     expect(findAll(row({ ...open, rejection_choice: null }), byAttr('data-part', 'review'))).toEqual([])
   })
 
-  test('closed or opened, the row holds one pair in compact buttons with the effect in view', () => {
-    for (const opened of [false, true]) {
-      const tree = row(open, opened)
-      expect([opened, ...controls(tree)]).toEqual([opened, ["Don't accept this round"], ['countersign']])
-      expect([normText(get(tree, byAttr('data-part', 'rejection-line'))), get(tree, byAttr('data-action', 'review-rejection')).props['className']]).toEqual(['Effect.', 'fc2-btn fc2-btn--sm'])
-    }
+  test('opened, the row holds one pair in compact buttons with the effect in view; closed, none', () => {
+    expect(controls(row(open))).toEqual([[], []])
+    const tree = row(open, true)
+    expect(controls(tree)).toEqual([["Don't accept this round"], ['countersign']])
+    expect([normText(get(tree, byAttr('data-part', 'rejection-line'))), get(tree, byAttr('data-action', 'review-rejection')).props['className']]).toEqual(['Effect.', 'fc2-btn fc2-btn--sm'])
   })
 
   test('a dismissed row reaches Undo dismissal without opening it; a quiet Retry row stays without controls', () => {

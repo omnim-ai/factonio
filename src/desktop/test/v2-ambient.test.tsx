@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, mountAreas, must, normText, patchHost, registerPlugin, Hooks, expand, tick } from './harness'
+import { askItem, askIds, toggleAsk, byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, mountAreas, must, normText, patchHost, registerPlugin, Hooks, expand, tick } from './harness'
 
 const { beaconTitle } = await import('../views/ambient/Beacon')
 
@@ -77,7 +77,7 @@ describe('ambient rows reveal a blocked card\'s intervention row', () => {
     expect([normText(yt), find(yt, byAttr('data-mark', 'U+202E')) !== null]).toEqual(['Pick a key U+202E store', true])
   })
 
-  // F2: a decision and a draft-less blocker past the three-row fold; each reveal opens its card.
+  // F2: a decision and a draft-less blocker; each reveal opens its card.
   const RECHECK = { ...LAND, kind: 'recheck_blocker', label: 'Check again', consequence_label: 'Reads git status. Changes nothing.', endpoint: '/v2/inbox/blk:8/recheck', pins: {}, confirmation: 'none', accepts_idempotency_key: false }
   const blk = item('blk:8', 'reply_blocked', true, { title: 'Role drift', card_id: 't_8', in_session: true, actions: [RECHECK], intervention: { ...intervention, type: 'blocker', headline: 'Role drift stopped this card',
     options: [], recommendation: null, responses: [], request_key: 'rk8', condition: { code: 'role_drift', reported_ms: Date.now(), check: 'not_checked', checked_ms: null, repo: 'acme', facts: ['AGENTS.md'], facts_withheld: 0 } } })
@@ -88,7 +88,7 @@ describe('ambient rows reveal a blocked card\'s intervention row', () => {
     request_key: (it['intervention'] as Rec)['request_key'] })
   const settled = { 'inbox/item/dec:7//': detail(dec), 'inbox/item/blk:8//': detail(blk) }
 
-  test('a reveal past the fold opens the card (one detail read) and focuses its first draft, else its action; it stays open through a refresh, a settled read and a remount', async () => {
+  test('a reveal opens the card where it sits (one detail read) and focuses its first draft, else its action; it stays open through a refresh and a settled read; a restarted sidebar selects nothing', async () => {
     const reveals = [
       ['beacon', (storage: Storage) => { fire(revealRow(openBeacon(foldedAnswers(), { focused: S, storage }).tree, 'dec:7')) }, 'dec:7', `Draft answer: Vault: ${String(dec['title'])}`],
       ['your-turn', (storage: Storage) => { fire(revealRow(renderYourTurn({ attrs: { do: 'x' }, sessionId: S }, {}, { focused: S, storage })(), 'dec:7')) }, 'dec:7', `Draft answer: Vault: ${String(dec['title'])}`],
@@ -103,7 +103,7 @@ describe('ambient rows reveal a blocked card\'s intervention row', () => {
         rail.render()
         rail.render()
         await settle()
-        const row = () => stackItem(rail.render(), id)
+        const row = () => askItem(rail.render(), id)
         const state = () => [row().props['data-open'], get(row(), byAttr('data-action', 'toggle-item')).props['aria-expanded'], find(row(), hasCls('fc2-iv')) !== null]
         expect([width, name, ...state(), rail.focusLog.at(-1), storage.data['rail.focus'], reads()]).toEqual([width, name, 'true', 'true', true, target, null, [id]])
         // A list refresh (a new answer), then the detail settles: still open, nothing else read.
@@ -113,11 +113,10 @@ describe('ambient rows reveal a blocked card\'s intervention row', () => {
         rail.render()
         await settle()
         expect([width, name, ...state(), get(row(), hasCls('fc2-iv')).props['data-read'], reads()]).toEqual([width, name, 'true', 'true', true, 'settled', [id]])
-        // A remount (a host that rebuilds the sidebar, or a list that reloads from empty) keeps it open.
+        // Another run of the plugin (nothing stored): no review is open, and none of its details is read.
         rail.unmount()
         const again = mountRail({ width, storage, answers: foldedAnswers(settled) })
-        fire(find(again.render(), byAttr('data-action', 'fold-needs')))
-        expect([width, name, stackItem(again.render(), id).props['data-open'], reads()]).toEqual([width, name, 'true', [id]])
+        expect([width, name, askItem(again.render(), id).props['data-open'], reads()]).toEqual([width, name, 'false', []])
         again.unmount()
       }
     }
@@ -175,8 +174,6 @@ const COCKPIT_INBOX = { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, n
   item('fyi:1', 'review_rejection', false, { sentence: 'Retry 2 of 3 is running.', context: 'Retry 2 of 3 is running' }),
 ] }
 const cockpit = (o: Answers = {}) => sessionAnswers({ [`inbox/session/${S}`]: COCKPIT_INBOX, ...o })
-const stackItem = (tree: unknown, id: string) => get(get(tree, hasCls('fc2-needs')), n => n.type === 'li' && n.props['data-id'] === id, `item ${id}`)
-const ids = (tree: unknown) => findAll(get(tree, hasCls('fc2-needs')), n => n.type === 'li' && n.props['data-variant'] === 'rail').map(h => h.node.props['data-id'])
 const act = (n: HostNode, handler: string, ev: unknown = {}) => (n.props[handler] as (e: unknown) => unknown)(ev)
 const settle = async () => { for (let i = 0; i < 5; i++) await tick() }
 
@@ -461,8 +458,8 @@ describe('ambient rows act in the sidebar', () => {
       rail.render()
       await settle()
       const tree = rail.render()
-      // The folded fifth item: shown, scrolled into view, its hold focused; the request written once, then consumed.
-      expect([name, ids(tree).includes('land:5'), rail.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([name, true, 'Land #45: Item land:5', 'Land #45: Item land:5'])
+      // The item: shown, scrolled into view, its hold focused; the request written once, then consumed.
+      expect([name, askIds(tree).includes('land:5'), rail.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([name, true, 'Land #45: Item land:5', 'Land #45: Item land:5'])
       expect([name, seen, storage.data['rail.scope'], segBtn(tree, 'session').node.props['aria-pressed'], env.navigations])
         .toEqual([name, [{ itemId: 'land:5', scope: 'session', at: expect.any(Number) }, null], 'session', 'true', []])
       rail.unmount()
@@ -474,15 +471,16 @@ describe('ambient rows act in the sidebar', () => {
       const storage = makeStorage()
       const rail = mountRail({ width: 320, storage, answers: answers() })
       rail.render()
-      fire(find(stackItem(rail.render(), 'land:1'), byAttr('data-action', 'type-sha')))
-      act(get(stackItem(rail.render(), 'land:1'), byAttr('data-action', 'sha')), 'onChange', { target: { value: 'abc' } })
+      toggleAsk(rail, 'land:1')
+      fire(find(askItem(rail.render(), 'land:1'), byAttr('data-action', 'type-sha')))
+      act(get(askItem(rail.render(), 'land:1'), byAttr('data-action', 'sha')), 'onChange', { target: { value: 'abc' } })
       rail.render()
       rail.focusLog.push('composer')
       withReveal(() => { click(storage, 'land:1') })
       rail.render()
       rail.render()
       await settle()
-      const row = stackItem(rail.render(), 'land:1')
+      const row = askItem(rail.render(), 'land:1')
       expect([name, rail.focusLog.at(-1), get(row, byAttr('data-action', 'sha')).props['value'], storage.data['rail.focus'], env.navigations])
         .toEqual([name, expect.stringMatching(/^fc2-act-.*-sha$/), 'abc', null, []])
       rail.unmount()
@@ -501,6 +499,7 @@ describe('an ask decided in the sidebar', () => {
       const pop = () => get(pill.render(), byAttr('role', 'dialog'))
       const ids = (tree: unknown) => revealRows(tree).map(r => r[1])
       expect([ids(pop()), ids(turn.render())]).toEqual([items.map(i => i.id), items.map(i => i.id)])
+      toggleAsk(rail, 'land:1')
       fire(find(rail.render(), byAttr('data-action', 'run')))
       await settle()
       expect([normText(get(pop(), hasCls('fc2-pop-title'))), ids(pop()), ids(turn.render())]).toEqual([title, [...left], [...left]])
@@ -518,6 +517,7 @@ describe('This chat\u2019s count of other chats', () => {
       const other = () => { const f = find(m.render(), byAttr('data-action', 'other-chats')); return f === null ? null : normText(f.node) }
       expect(other()).toBe('1 more in other chats')
       fire(find(m.render(), byAttr('data-value', 'global')))
+      toggleAsk(m, 'ask:1')
       fire(find(m.render(), byAttr('data-action', 'run')))
       for (let i = 0; i < 5; i++) await tick()
       expect(find(m.render(), hasCls('fc2-receipt'))).not.toBeNull()

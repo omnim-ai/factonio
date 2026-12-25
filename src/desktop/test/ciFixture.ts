@@ -183,9 +183,12 @@ export const inspector = (tree: unknown) => {
   }
 }
 
+/** Storage of an owner who opened these units' spines (a unit starts closed). */
+export const unitsOpened = (...keys: string[]) => makeStorage({ 'rail.disclosure': keys.map(k => ({ id: `${WS}\u0000${k}`, open: true })) })
+
 export function mountRail(s: Server): Mounted {
   ;(globalThis as Rec)['ResizeObserver'] = class { constructor(private readonly cb: (e: unknown[]) => void) {} observe() { this.cb([{ contentRect: { width: 260 } }]) } disconnect() { /* none */ } }
-  const m = mountArea('pane', { focused: S, storage: makeStorage(), rest: s.rest })
+  const m = mountArea('pane', { focused: S, storage: unitsOpened('pr:7'), rest: s.rest })
   hostCache(m)
   setLocation('')
   return m

@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText, servedSpines, tick } from './harness'
+import { askItem, atLocation, byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText, servedSpines, tick, toggleAsk } from './harness'
 
 const { contextMapFor } = await import('../api/locks')
 
@@ -63,7 +63,7 @@ const ITEM_ROW = {
   id: ITEM, kind: 'retry_limit_decision', needs_you: true, title: 'Insights 3', sentence: 'Retry limit: choose what happens next', context: 'Insights 3', workstream: WS, unit_key: 'pr:571',
   repo: 'acme/api', card_id: 't_417e5c9f', created_ms: NOW - 60_000, deep_link: '', actions: ACTIONS, lane: 'needs_you', lane_reason: null, reason: 'Retry limit: choose what happens next',
   intervention: { type: 'decision', provenance: 'structured', condition: null, parked: null, headline: 'Retry limit reached: decide what happens to this Unit', why: 'Round 2 was rejected after 9 Retries; the Retry limit is 5 Retries.',
-    who_can_act: 'The owner, in the dashboard.', options: [], recommendation: { option_id: 'complete_fix', why: 'Authorize one narrow Build.' } },
+    who_can_act: 'The owner, in the dashboard.', options: [], recommendation: { option_id: 'complete_fix', why: 'Authorize one narrow Build.' }, unavailable_reason: null, replies_since: 0, message_clipped: false, request_key: 'rk', responses: [] },
 }
 const inbox = (items: unknown[]) => ({ scope: 'global', version: 'i', summary: { need_you_count: items.length, running_count: 0, preview: [] }, items })
 const status = () => ({ ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: CAPS, attention: null })
@@ -77,7 +77,7 @@ function serve(retry: unknown, items: unknown[] = retry === undefined ? [] : [IT
     const k = q.queryKey.slice(2).join('/')
     if (Object.hasOwn(byKey, k)) return ok(byKey[k])
     const f = String(q.queryKey[2])
-    return Object.hasOwn(byFamily, f) ? ok(byFamily[f]) : LOADING
+    return q.queryKey[3] !== 'item' && Object.hasOwn(byFamily, f) ? ok(byFamily[f]) : LOADING
   } }
 }
 
@@ -136,11 +136,13 @@ describe('rail', () => {
     expect(findAll(everywhere, n => typeof n.props['data-action'] === 'string' && String(n.props['data-action']).includes('confirm')).length).toBe(0)
   })
 
-  test('the pinned Needs-you entry names its Unit and links to it and to its Inspector step', () => {
+  test('its pending question names its Unit and, opened, links to it and to its Inspector step', () => {
     serve(DECIDE)
     const m = rail()
-    const tree = again(m)
-    const entry = get(get(tree, hasCls('fc2-needs')), n => n.type === 'li' && n.props['data-id'] === ITEM)
+    again(m)
+    expect(findAll(askItem(m.render(), ITEM), n => n.type === 'a')).toEqual([])
+    toggleAsk(m, ITEM)
+    const entry = askItem(again(m), ITEM)
     expect(normText(entry)).toContain('Insights 3')
     expect(normText(entry)).toContain('Retry limit: choose what happens next')
     expect(find(entry, byAttr('data-action', 'show-unit'))).not.toBeNull()

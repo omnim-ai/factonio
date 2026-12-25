@@ -268,7 +268,7 @@ describe('a failed detail refresh keeps the last good detail', () => {
 
   for (const width of [560, 320, 260]) {
     for (const { keep, name } of CACHES) {
-      test(`sidebar at ${width} px (${name}): another blocker\u2019s re-check refreshes the list; the open decision keeps its message, open, with the error in place`, async () => {
+      test(`sidebar at ${width} px (${name}): another blocker\u2019s re-check refreshes the list; the decision, reopened (one review opens at a time), keeps its message, open, with the error in place`, async () => {
         const { state, served: s } = served()
         const { m, counts } = mount(s, keep, width)
         const row = (tree: unknown, id: string) => get(tree, n => n.type === 'li' && n.props['data-id'] === id, `row ${id}`)
@@ -285,8 +285,11 @@ describe('a failed detail refresh keeps the last good detail', () => {
         const listed = JSON.stringify(dec())
         fire(find(card(tree, B_ID), byAttr('data-action', 'run')))
         tree = await idle(m, 10_000)
-        expect([width, keep, before, JSON.stringify(dec()) === listed, counts.post, row(tree, D_ID).props['data-open'], kept(card(tree, D_ID)), checkOf(card(tree, B_ID))])
-          .toEqual([width, keep, ['settled', 'true', SHOWN, ''], true, 1, 'true', KEPT, 'present'])
+        const rechecked = [row(tree, D_ID).props['data-open'], checkOf(card(tree, B_ID))]
+        fire(find(row(tree, D_ID), byAttr('data-action', 'toggle-item')))
+        tree = await idle(m, 2000)
+        expect([width, keep, before, JSON.stringify(dec()) === listed, counts.post, rechecked[0], row(tree, B_ID).props['data-open'], kept(card(tree, D_ID)), rechecked[1]])
+          .toEqual([width, keep, ['settled', 'true', SHOWN, ''], true, 1, 'false', 'false', KEPT, 'present'])
         // Try again reads once more and, still failing, keeps it all.
         const reads = counts.detail
         fire(find(card(tree, D_ID), byAttr('data-action', 'retry-detail')))

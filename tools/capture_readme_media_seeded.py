@@ -139,7 +139,7 @@ SEEDED_SIDEBAR_HTML = f"""<!doctype html>
   <aside class="hd-right-pane"><div class="hd-pane-mount" id="pane-mount"></div></aside>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, closedAsk, pressAll }} from '/__harness/mock-data.js';
     import {{ SEEDED }} from '/__harness/seeded-snapshot.js';
 
     // Only the seeded session's own snapshot answers: the global reads it took, by exact route. Anything else (a
@@ -155,13 +155,15 @@ SEEDED_SIDEBAR_HTML = f"""<!doctype html>
       return hit === undefined ? notServed() : Promise.resolve(hit);
     }};
     window.__fcMock = {{ sessionId: null, visible: true, __version: 1 }};
-    const open = SEEDED.inbox.items.filter(i => i.needs_you).map(i => i.id);
-    const {{ regs }} = await bootPlugin(() => notServed(), {{ 'rail.items': open, 'rail.filter': 'all' }});
+    const first = SEEDED.inbox.items.find(i => i.needs_you)?.id;
+    const {{ regs }} = await bootPlugin(() => notServed(), {{ 'rail.filter': 'all' }});
     const qs = new URLSearchParams(location.search);
     const paneW = Number(qs.get('pane'));
     if ([260, 280, 320, 344, 480, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
-    await new Promise(r => setTimeout(r, 240));
+    const settle = (ms = 120) => new Promise(r => setTimeout(r, ms));
+    await settle(240);
+    if (first !== undefined) await pressAll(closedAsk(first), settle);
     window.__ready = true;
   </script>
 </body>

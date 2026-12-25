@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText, servedSpines, tick } from './harness'
+import { askItem, toggleAsk, byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText, servedSpines, tick } from './harness'
 
 const { STYLES } = await import('../styles/styles')
 const { framingSettled, stepWord } = await import('../views/rail/FramingRows')
@@ -149,7 +149,6 @@ const COCKPIT_INBOX = { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, n
   item('fyi:1', 'review_rejection', false, { sentence: 'Retry 2 of 3 is running.', context: 'Retry 2 of 3 is running' }),
 ] }
 const cockpit = (o: Answers = {}) => sessionAnswers({ [`inbox/session/${S}`]: COCKPIT_INBOX, ...o })
-const stackItem = (tree: unknown, id: string) => get(get(tree, hasCls('fc2-needs')), n => n.type === 'li' && n.props['data-id'] === id, `item ${id}`)
 const settle = async () => { for (let i = 0; i < 5; i++) await tick() }
 const row = (id: string, label: string) => ({ id, ts: new Date(NOW - 3_600_000).toISOString(), ts_ms: null, code: 'c', canonical_code: 'c', label, category: 'human', importance: 'key', kind: 'decision', result: null, result_label: 'Accepted', result_tone: 'ok', actor: 'owner', actor_kind: 'human', workstream: 'alpha', repo: 'acme', repo_registered: true, card_id: null, phase: null, why: `why ${id}`, evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [] })
 const page = (items: Rec[], next: string | null) => ({ items, next_cursor: next, has_more: next !== null, total_count: 3, facets: { by_category: {} } })
@@ -160,22 +159,21 @@ describe('unit Signal Spine', () => {
   const expanded = (tree: unknown) => findAll(tree, byAttr('data-action', 'toggle-unit')).filter(h => h.node.props['aria-expanded'] === 'true').map(h => h.node.props['data-unit'])
   const stageRow = (tree: unknown, code: string) => get(tree, n => n.props['data-action'] === 'stage' && n.props['data-stage'] === code, `stage ${code}`)
   const detailQueries = () => env.queries.filter(q => (q.key as unknown[]).join('/') === 'factonio/v2/workstream/alpha' && q.enabled).length
-  /** Opens `code`'s detail unless its served status already opened it. */
+  /** Opens `code`'s detail unless it is open. */
   const openStage = (m: Mounted, code: string) => {
     if (stageRow(m.render(), code).props['aria-expanded'] !== 'true') fire(find(m.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === code))
   }
   const peekAt = (m: Mounted, code: string) => get(m.render(), n => n.props['className'] === 'fc2-sp-peek' && n.props['data-stage'] === code, `${code} detail`)
 
-  test('a unit row opens its Signal Spine in place and never navigates; the open override survives a remount', () => {
+  test('a unit row opens its Signal Spine in place and never navigates; the choice survives a remount', () => {
     const storage = makeStorage()
     const m = mountRail({ storage })
     m.render()
     toggle(m, 'pr:1')
     toggle(m, 'pr:2')
     const tree = m.render()
-    // This fixture serves no `activity` (an older backend): closed by default, so each open is an override.
     expect([env.navigations, expanded(tree)]).toEqual([[], ['pr:1', 'pr:2']])
-    expect(storage.data['rail.disclosure']).toEqual([{ id: 'alpha\u0000pr:1', open: true, status_at_toggle: '' }, { id: 'alpha\u0000pr:2', open: true, status_at_toggle: '' }])
+    expect(storage.data['rail.disclosure']).toEqual([{ id: 'alpha\u0000pr:1', open: true }, { id: 'alpha\u0000pr:2', open: true }])
     // One workstream detail query for the open section, however many of its rows are open.
     expect(detailQueries()).toBe(1)
     const body = get(tree, byAttr('id', 'fc2-ub-alpha-pr_3a_1'))
@@ -192,12 +190,12 @@ describe('unit Signal Spine', () => {
     expect([normText(get(head('pr:1'), hasCls('fc2-rt'))), find(head('pr:2'), hasCls('fc2-rt'))]).toEqual(['Round 2', null])
     // A running or failing stage shows its live strip without a click: the CI checks that are not green.
     expect(findAll(get(body, hasCls('fc2-sp-live')), hasCls('fc2-ck')).map(h => normText(h.node))).toEqual(['e2e', 'unit 1m 15s Open the run'])
-    // Remount with the same storage: still open. A second click returns to the default and deletes the entry.
+    // Remount with the same storage: still open. A second click closes that one and keeps the choice.
     const again = mountRail({ storage })
     again.render()
     expect(expanded(again.render())).toEqual(['pr:1', 'pr:2'])
     toggle(again, 'pr:1')
-    expect([expanded(again.render()), storage.data['rail.disclosure'], env.navigations]).toEqual([['pr:2'], [{ id: 'alpha\u0000pr:2', open: true, status_at_toggle: '' }], []])
+    expect([expanded(again.render()), storage.data['rail.disclosure'], env.navigations]).toEqual([['pr:2'], [{ id: 'alpha\u0000pr:2', open: true }, { id: 'alpha\u0000pr:1', open: false }], []])
   })
 
   test('a stage row opens its flat detail under it with its served facts; details open independently; Escape closes one', () => {
@@ -272,7 +270,7 @@ describe('unit Signal Spine', () => {
     expect(withCells).toBe('squash Head abcdef123456 Checked 2m ago')
   })
 
-  test('need line: an item the stack holds has no line in the unit (one hold per screen), stray unit actions stay; Action in dashboard otherwise; foot', () => {
+  test('need line: a pending question under the unit has no line or control inside it, stray unit actions stay; Action in dashboard otherwise; foot', () => {
     const COUNTERSIGN = { ...LAND, kind: 'countersign', label: 'Countersign', confirmation: 'confirm', endpoint: '/countersign', accepts_idempotency_key: false, inputs: [{ name: 'reason', label: 'Reason', type: 'multiline', required: true, max_length: 500 }] }
     const rejected = item('rej:2', 'review_rejection', true, { unit_key: 'pr:2', sentence: 'Code Check rejected round 1.', actions: [COUNTERSIGN] })
     const list = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream !== 'alpha' ? w : { ...w, units: w.units.map(u => (u.key === 'pr:2' ? { ...u, need: { item_id: 'rej:2', kind: 'review_rejection' } } : u)) })) }
@@ -286,11 +284,13 @@ describe('unit Signal Spine', () => {
     toggle(m, 'pr:2')
     let tree = m.render()
     const body = (key: string) => get(m.render(), byAttr('id', `fc2-ub-alpha-${key.replace(':', '_3a_')}`))
-    // The stack holds both items: no pointer row in either unit, so the sidebar shows the one Land hold (in the stack).
+    // Both questions sit under their units: no pointer row, and Land is offered nowhere but in its opened review.
     expect([find(body('pr:1'), hasCls('fc2-u-pointer')), find(body('pr:2'), hasCls('fc2-u-pointer')), find(tree, byAttr('data-action', 'jump-to-need'))]).toEqual([null, null, null])
     const holds = (t: unknown) => findAll(t, hasCls('fc2-hold')).map(h => h.node.props['aria-label'])
-    expect([holds(tree), holds(get(tree, hasCls('fc2-needs'))), find(body('pr:2'), hasCls('fc2-u-need')), find(body('pr:2'), byAttr('name', 'reason'))])
-      .toEqual([['Land #41: Item land:1', 'Publish change: Land me'], ['Land #41: Item land:1'], null, null])
+    expect([holds(tree), find(body('pr:2'), hasCls('fc2-u-need')), find(body('pr:2'), byAttr('name', 'reason'))]).toEqual([['Publish change: Land me'], null, null])
+    toggleAsk(m, 'land:1')
+    tree = m.render()
+    expect([holds(tree), holds(askItem(tree, 'land:1'))]).toEqual([['Land #41: Item land:1', 'Publish change: Land me'], ['Land #41: Item land:1']])
     // The unit's enabled Publish the item does not serve stays inline; never the disabled Countersign, never a link out.
     const strip = get(body('pr:1'), hasCls('fc2-u-need'))
     expect([findAll(strip, hasCls('fc2-act')).map(h => h.node.props['data-kind']), find(strip, n => n.type === 'a')]).toEqual([['publish_change'], null])
@@ -314,14 +314,14 @@ describe('unit Signal Spine', () => {
     expect([findAll(lanes, byAttr('data-glyph', 'running')).map(h => h.node.props['aria-hidden']), findAll(lanes, byAttr('data-glyph', 'run')).length]).toEqual([['true'], 0])
   })
 
-  test('a served record_retry_decision never renders on the rail: not on the stack row, its opened item or the unit strip, also when the inbox does not hold it', () => {
+  test('a served record_retry_decision never renders on the rail: not on its pending row, its opened item or the unit strip, also when the inbox does not hold it', () => {
     const RETRY = { ...LAND, kind: 'record_retry_decision', label: 'Choose one more Build', confirmation: 'confirm', endpoint: '/retry-decision', accepts_idempotency_key: false,
       pins: { repo: 'acme', workstream: 'alpha', unit: 'u1', assessment_card_id: 't_as', choice: 'complete_fix' }, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }
     const decide = item('retry:1', 'retry_limit_decision', true, { unit_key: 'pr:1', sentence: 'Retry limit: choose what happens next', actions: [RETRY, { ...RETRY, label: 'Choose a verification fix' }] })
     const base = DETAIL(NOW - 30_000)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [RETRY, LAND] } : u)) }
     const retryKinds = (t: unknown) => findAll(t, n => n.props['data-kind'] === 'record_retry_decision' || normText(n) === 'Choose one more Build').length
-    // With the item in the stack, and with an inbox that does not hold it (the unit's own actions are then stray).
+    // With the item pending, and with an inbox that does not hold it (the unit's own actions are then stray).
     for (const held of [true, false]) {
       const items = held ? [decide, ...SESSION_INBOX.items] : SESSION_INBOX.items
       const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': detail, [`inbox/session/${S}`]: { ...SESSION_INBOX, items } }) })
@@ -411,36 +411,38 @@ describe('unit Signal Spine', () => {
     expect(cell([])).toEqual(['', ''])
   })
 
-  test('a stage override survives a remount and holds only while its served status does; a fail or warn stage opens by default', () => {
+  test('a stage starts closed at every served status; a manual choice survives a remount and every status change', () => {
     const U1 = 'alpha\u0000pr:1'
-    const storage = makeStorage({ 'rail.disclosure': [{ id: U1, open: true, status_at_toggle: '' }] })
+    const AI = `${U1}\u0000ai_verification`
     const peeks = (mm: Mounted) => findAll(mm.render(), hasCls('fc2-sp-peek')).map(h => h.node.props['data-stage'])
-    const m = mountRail({ storage })
-    expect(peeks(m)).toEqual([])
-    openStage(m, 'ai_verification')
-    expect(storage.data['rail.disclosure']).toEqual([{ id: U1, open: true, status_at_toggle: '' }, { id: `${U1}\u0000ai_verification`, open: true, status_at_toggle: 'pass' }])
-    expect(peeks(mountRail({ storage }))).toEqual(['ai_verification'])
-    // Served AI Verification turns `fail`: the `pass` entry no longer applies (fail opens by default) and is deleted.
-    const failing = (status: string) => sessionAnswers({ 'workstream/alpha': DETAIL(NOW, { units: DETAIL(NOW).units.map(u => (u.key !== 'pr:1' ? u
+    const at = (status: string) => sessionAnswers({ 'workstream/alpha': DETAIL(NOW, { units: DETAIL(NOW).units.map(u => (u.key !== 'pr:1' ? u
       : { ...u, stage_flow: u.stage_flow.map(f => (f.stage === 'ai_verification' ? { ...f, status } : f)) })) }) })
-    const f = mountRail({ storage, answers: failing('fail') })
-    expect(peeks(f)).toEqual(['ai_verification'])
-    f.render()
-    expect(storage.data['rail.disclosure']).toEqual([{ id: U1, open: true, status_at_toggle: '' }])
-    // Closed while failing: held at `fail`; a served `warn` drops it and the stage opens again.
-    fire(find(f.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'ai_verification'))
-    expect([peeks(f), (storage.data['rail.disclosure'] as unknown[]).at(-1)]).toEqual([[], { id: `${U1}\u0000ai_verification`, open: false, status_at_toggle: 'fail' }])
-    expect(peeks(mountRail({ storage, answers: failing('fail') }))).toEqual([])
-    expect(peeks(mountRail({ storage, answers: failing('warn') }))).toEqual(['ai_verification'])
-    // A defensive guard, not recency: only well-formed entries (one per id) are read, at most 500.
-    const junk = [...Array.from({ length: 600 }, (_, i) => ({ id: `w\u0000u${i}`, open: true, status_at_toggle: 'x' })), { id: '', open: true, status_at_toggle: '' },
-      { id: 'alpha\u0000pr:2', open: 'yes', status_at_toggle: '' }, 'x', [U1, true], { id: U1, open: true, status_at_toggle: '' }]
+    const STATUSES = ['pending', 'running', 'fail', 'warn', 'needs_input', 'pass']
+    for (const status of STATUSES) expect([status, peeks(mountRail({ storage: makeStorage({ 'rail.disclosure': [{ id: U1, open: true }] }), answers: at(status) }))]).toEqual([status, []])
+    const storage = makeStorage({ 'rail.disclosure': [{ id: U1, open: true }] })
+    const press = (mm: Mounted) => fire(find(mm.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'ai_verification'))
+    for (const open of [true, false]) {
+      const m = mountRail({ storage })
+      press(m)
+      const stored = [{ id: U1, open: true }, { id: AI, open }]
+      for (const status of STATUSES) {
+        serve(at(status))
+        m.render()
+        expect([open, status, peeks(m), peeks(mountRail({ storage, answers: at(status) })), storage.data['rail.disclosure']]).toEqual([open, status, open ? ['ai_verification'] : [], open ? ['ai_verification'] : [], stored])
+      }
+      expect(m.focusLog).toEqual([])
+      serve(sessionAnswers())
+    }
+    // A defensive guard, not recency: only well-formed entries (one per id) are read, at most 500. An entry an older
+    // version stored with a status is read as the same choice.
+    const junk = [...Array.from({ length: 600 }, (_, i) => ({ id: `w\u0000u${i}`, open: true })), { id: '', open: true },
+      { id: 'alpha\u0000pr:2', open: 'yes' }, 'x', [U1, true], { id: U1, open: true, status_at_toggle: 'queued' }]
     const stored = makeStorage({ 'rail.disclosure': junk })
     const g = mountRail({ storage: stored })
     expect(expanded(g.render())).toEqual(['pr:1'])
     toggle(g, 'pr:2')
     const kept = stored.data['rail.disclosure'] as { id: string }[]
-    expect([kept.length, kept.at(-2)?.id, kept.at(-1)?.id]).toEqual([500, U1, 'alpha\u0000pr:2'])
+    expect([kept.length, kept.at(-2), kept.at(-1)]).toEqual([500, { id: U1, open: true }, { id: 'alpha\u0000pr:2', open: true }] as never)
     expect(mountRail({ storage: makeStorage({ 'rail.disclosure': 'alpha' }) }).render()).toBeTruthy()
   })
 
@@ -486,9 +488,9 @@ describe('unit Signal Spine', () => {
     tree = m.render()
     // gamma (done: filtered out by Active, closed by default) is listed and opened; its unit's spine is open in place.
     expect([wsIds(tree), get(section(tree, 'gamma'), byAttr('data-action', 'toggle-ws')).props['aria-expanded'], expanded(section(tree, 'gamma'))]).toEqual([['alpha', 'beta', 'gamma'], 'true', ['m4']])
-    // Both opens are overrides at their served status (done gamma; a unit without served activity), kept like a click.
+    // Both opens are kept like a click.
     expect([storage.data['rail.disclosure'], m.focusLog.at(-1), env.scrolls.at(-1), env.navigations])
-      .toEqual([[{ id: 'gamma', open: true, status_at_toggle: 'done' }, { id: 'gamma\u0000m4', open: true, status_at_toggle: '' }], 'Unit m4', 'Unit m4', []])
+      .toEqual([[{ id: 'gamma', open: true }, { id: 'gamma\u0000m4', open: true }], 'Unit m4', 'Unit m4', []])
     expect(env.queries.filter(q => String(q.key[2]) === 'workstream' && q.enabled).map(q => q.key[3])).toEqual(['gamma'])
     // A merged unit is listed inline (no fold): it opens and takes focus directly.
     showFrom('fyi:8')
@@ -497,8 +499,8 @@ describe('unit Signal Spine', () => {
     tree = m.render()
     expect([find(section(tree, 'beta'), byAttr('data-action', 'fold-merged')), expanded(section(tree, 'beta')), m.focusLog.at(-1)]).toEqual([null, ['m2'], 'Unit m2'])
     // Needs you items that name a unit offer it too.
-    fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'toggle-item')))
-    fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'show-unit')))
+    toggleAsk(m, 'land:1')
+    fire(find(askItem(m.render(), 'land:1'), byAttr('data-action', 'show-unit')))
     m.render()
     await settle()
     expect([expanded(section(m.render(), 'alpha')), m.focusLog.at(-1)?.startsWith('Land me'), env.navigations]).toEqual([['pr:1'], true, []])
@@ -514,7 +516,7 @@ describe('unit Signal Spine', () => {
       const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': detail }), ctx: { os: { openExternal: async (u: string) => { opened.push(u); return true } } } })
       m.render()
       toggle(m, 'pr:1')
-      // Both stages are served `fail`: their details are open by default.
+      openStage(m, code)
       const tree = m.render()
       const names = (n: unknown) => findAll(n, hasCls('fc2-ck')).map(h => h.node.props['data-name'])
       const li = get(tree, n => n.type === 'li' && n.props['data-stage'] === code)
@@ -594,7 +596,8 @@ describe('unit Signal Spine', () => {
     // b2 is a finished Build card with no verdict: Done in words beside a checkmark.
     const lane = get(tree, byAttr('data-id', 'b2'))
     expect([normText(get(lane, hasCls('fc2-ln-word'))), get(lane, byAttr('data-glyph', 'check')).props['aria-hidden']]).toEqual(['Done', 'true'])
-    // No harness rows but a failed Formal outcome (a failed pin checkout): shown (open by default), never "Not started".
+    // No harness rows but a failed Formal outcome (a failed pin checkout): shown, never "Not started".
+    fire(find(body(keys[0] ?? ''), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'mechanical_verification'))
     const opened = body(keys[0] ?? '')
     expect(normText(get(opened, n => n.props['className'] === 'fc2-sp-peek' && n.props['data-stage'] === 'mechanical_verification'))).not.toContain('Not started')
     expect(findAll(opened, hasCls('fc2-ck')).map(h => h.node.props['data-name'])).toEqual(['Formal Check'])
@@ -608,7 +611,7 @@ describe('unit Signal Spine', () => {
     expect(normText(section(m.render(), 'alpha'))).toContain('That unit is not in this workstream.')
   })
 
-  test('older gateway (no framing_steps): the live Define row ticks, the design need points at the stack; closed units read no detail', async () => {
+  test('older gateway (no framing_steps): the live Define row ticks, the design need is its pending question; closed units read no detail', async () => {
     const anchor = NOW - 65_000
     const ACTIVE = { phase: 'define', label: 'Define', vendor: 'acme', model_short: 'opus', active_seconds: 10, anchor_epoch_ms: anchor }
     const framing = ws('alpha', 'in_progress', [], { framing: { define: 'running', design: null }, planned_units: null, framing_active: ACTIVE, framing_need: null })
@@ -631,7 +634,7 @@ describe('unit Signal Spine', () => {
       try { await q.fn?.({} as never) } catch { /* a stub answer is enough */ }
     }
     expect([m.rests.map(r => r.path).filter(p => /^\/v2\/workstreams\/[^?]/.test(p)), env.queries.filter(q => String(q.key[2]) === 'workstream' && q.enabled)]).toEqual([[], []])
-    // A design awaiting approval whose item sits in the stack: no line here, never a second control (it acts there).
+    // A design awaiting approval whose item is pending: its question alone, never a second control (it acts there).
     const awaiting = ws('alpha', 'needs_you', [], { framing: { define: 'done', design: 'awaiting' }, framing_need: { item_id: 'design:a', kind: 'approve_design' } })
     const box = { ...SESSION_INBOX, items: [item('design:a', 'approve_design', true, { unit_key: null, sentence: 'The design waits for you.', actions: [APPROVE, REVISE] })] }
     const d = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: { ...list, workstreams: [awaiting] }, [`inbox/session/${S}`]: box }) })
@@ -747,7 +750,7 @@ describe('Define and Design rows', () => {
     expect([stepRow(m.render(), 'design').props['aria-expanded'], keydown(stepRow(m.render(), 'design'), 'Escape').prevented]).toEqual(['false', false])
   })
 
-  test('a step need held by the stack has no line in the workstream (it acts there); otherwise Action in dashboard ↗', () => {
+  test('a step need whose question is pending has no line in the workstream (it acts there); otherwise Action in dashboard ↗', () => {
     const steps = [STEP('define', 'Define', 'pass', { card_count: 1 }), STEP('design', 'Design', 'awaiting', { card_count: 1, need: { item_id: 'design:a', kind: 'approve_design' } })]
     const box = { ...SESSION_INBOX, items: [item('design:a', 'approve_design', true, { unit_key: null, actions: [APPROVE, REVISE] })] }
     const m = mountRail({ answers: answers(framed(steps, { status: 'needs_you', framing: { define: 'done', design: 'awaiting' } }), { [`inbox/session/${S}`]: box }) })

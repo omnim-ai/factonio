@@ -12,13 +12,17 @@ import type { ScreenQuery } from '../../components/ScreenState'
 import { ScreenState } from '../../components/ScreenState'
 import { Spine, StateGlyph } from '../../components/Spine'
 import { fmtDur } from '../../pure/formatters'
-import type { ChangeV2, InboxItemV2, TaxonomyResponse, UnitDetailV2, UnitSummaryV2, WorkstreamDetailResponse } from '../../types/api.generated'
+import { slot } from '../../pure/cards'
+import type { ChangeV2, TaxonomyResponse, UnitDetailV2, UnitSummaryV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { DashLink } from './NavLink'
-import { liveSeconds, stageId, stageOpenRule } from './railData'
+import { PendingRows } from './PendingRows'
+import { liveSeconds, stageId } from './railData'
 import { RetryLine } from './RetryLine'
 import { RetryHeadLine } from './RetryStage'
 import { domId, UnitSpine } from './UnitSpine'
 import type { StageDisclosure } from './UnitSpine'
+import { asksOf } from './usePending'
+import type { Asks } from './usePending'
 
 const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
 
@@ -37,16 +41,16 @@ function UnitTime({ unit }: { unit: TimedUnit }) {
   return <span className="fc2-urow-time" title="Active time">{text}</span>
 }
 
-/** Running: double chevrons and the served live active time; a served need: a flat `◆ Needs you` (the amber head is the
- * chip); else nothing. */
-function RightSlot({ unit }: { unit: UnitSummaryV2 }) {
+/** Running: double chevrons and the served live active time; a served need with no question listed under the row
+ * (`asked`): a flat `◆ Needs you` (the amber head is the chip); else nothing. */
+function RightSlot({ unit, asked }: { unit: UnitSummaryV2; asked: boolean }) {
   if (unit.state === 'running') {
     return <span className="fc2-urow-run">
       <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="running" label="Running" /></span>
       {hasTimer(unit) ? <UnitTime key="t" unit={unit} /> : null}
     </span>
   }
-  return unit.need ? <span className="fc2-urow-need" data-tone="warn"><Glyph key="g" kind="dia" label={null} />{'Needs you'}</span> : null
+  return unit.need && !asked ? <span className="fc2-urow-need" data-tone="warn"><Glyph key="g" kind="dia" label={null} />{'Needs you'}</span> : null
 }
 
 /** The change: a forge number as `#<n> ↗` opening its served URL outside the app; a local branch by name, no link. */
@@ -122,17 +126,17 @@ export interface UnitRowProps {
   ctx: PluginContext
   workstream: string
   unit: UnitSummaryV2
-  /** The unit's rail identity (`unitId`): keys its open override and its stages' overrides. */
+  /** The unit's rail identity (`unitId`): keys its open choice and its stages' choices. */
   id: string
   /** The section's one workstream detail query (never one per row; enabled only while one of its units is open). */
   detail: ScreenQuery<WorkstreamDetailResponse>
   paused: boolean
-  /** The unit's needs-you inbox item (served `need.item_id`), when the inbox in scope serves it. */
-  item: InboxItemV2 | undefined
+  /** The scope's pending questions: this unit's sit under its summary, open or closed. */
+  asks: Asks
   taxonomy: TaxonomyResponse | null
   open: boolean
   onOpen: (open: boolean) => void
-  /** The rail's open/closed overrides (this unit's stages are keyed under `id`). */
+  /** The rail's open/closed choices (this unit's stages are keyed under `id`). */
   disclosure: Disclosure
   /** Changed and truthy (a `Show unit`): the row scrolls into view and takes focus. */
   focus: unknown
@@ -146,16 +150,11 @@ export interface UnitRowProps {
   why: WhyLink | null
 }
 
-/** Each stage's detail: open by default while its served spine status is in trouble, else as last toggled at that
- * status (`Specialist reviews`, outside the spine, at its served review state: closed by default). */
-const stageDisclosure = (d: Disclosure, id: string, unit: UnitSummaryV2): StageDisclosure => {
-  const rule = (code: string, status: string) => [stageId(id, code), ...stageOpenRule(unit, code, status)] as const
-  return {
-    isOpen: (code, status) => d.isOpen(...rule(code, status)),
-    set: (code, status, open) => d.set(...rule(code, status), open),
-    key: (code, status) => rule(code, status)[1],
-  }
-}
+/** Each stage's detail: closed until the owner opens it, then as last chosen, whatever its status becomes. */
+const stageDisclosure = (d: Disclosure, id: string): StageDisclosure => ({
+  isOpen: code => d.isOpen(stageId(id, code), false),
+  set: (code, open) => d.set(stageId(id, code), open),
+})
 
 /** The reason the badge shows inline (no `Dependencies` row to open), while shown. */
 const WhyReason = ({ why }: { why: WhyProps | null }) => (why?.shown ? <div className="fc2-dep" id={why.id}>{why.why.reason}</div> : null)
@@ -168,16 +167,18 @@ function useWhy(p: UnitRowProps): WhyProps | null {
 }
 
 /**
- * A unit disclosure row rendered from the list summary alone, with line 2 and its retry line under it (closed, the
- * served `Retry assessment` line too; open, its stage row is the step's one home): a click opens
- * or closes its Signal Spine in place and never navigates, at any width. Only the open-in-dashboard icons change the
- * main canvas; `#<n> ↗` opens the forge outside the app.
+ * A unit disclosure row rendered from the list summary alone, with line 2, its retry line and its pending questions
+ * under it, open or closed (closed, the served `Retry assessment` line too; open, its stage row is the step's one
+ * home): a click opens or closes its Signal Spine in place and never navigates, at any width. Only the
+ * open-in-dashboard icons change the main canvas; `#<n> ↗` opens the forge outside the app.
  */
 export function UnitRow(p: UnitRowProps) {
   const route = useRoute()
   const ref = useFocusWhen<HTMLButtonElement>(p.focus, p.jump)
   const card = useRevealWhen<HTMLLIElement>(p.lit, { focus: false })
   const why = useWhy(p)
+  const asks = asksOf(p.asks, p.workstream, p.unit)
+  const at = slot('unit', p.workstream, p.unit.key)
   const key = p.unit.key
   const bodyId = domId('ub', p.workstream, key)
   const shown = inInspector(route, p.workstream, key)
@@ -190,16 +191,17 @@ export function UnitRow(p: UnitRowProps) {
       aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={() => p.onOpen(!p.open)}>
       {CHEVRON}
       <span key="t" className="fc2-urow-title">{isComplete(p.unit) ? <StateGlyph key="d" state="pass" label="Completed" /> : null}{p.unit.title}</span>
-      <RightSlot key="r" unit={p.unit} />
+      <RightSlot key="r" unit={p.unit} asked={(p.asks.pending.placed.get(at) ?? []).length > 0} />
     </button>
     <Line2 key="l2" ctx={p.ctx} unit={p.unit} taxonomy={p.taxonomy} href={inspectorHref(p.workstream, key, null)} current={shown} why={why} ci={ci} />
     <WhyReason key="w" why={why} />
     {p.deps}
     <RetryLine key="rt" unit={p.unit} detail={live} />
     {p.open ? null : <RetryHeadLine key="rl" unit={p.unit} />}
+    <PendingRows key="asks" asks={p.asks} at={at} label={p.unit.title} />
     {p.open ? <ScreenState key="body" query={p.detail} paused={p.paused}>
       {() => (live === undefined ? <p className="fc2-rail-calm">{'That unit is not in this workstream.'}</p>
-        : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} item={p.item} taxonomy={p.taxonomy} stages={stageDisclosure(p.disclosure, p.id, p.unit)} bodyId={bodyId} />)}
+        : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} asks={asks} taxonomy={p.taxonomy} stages={stageDisclosure(p.disclosure, p.id)} bodyId={bodyId} />)}
     </ScreenState> : null}
     <CiHerald key="ci" ctx={p.ctx} workstream={p.workstream} unit={p.unit} view={ci} />
   </li>

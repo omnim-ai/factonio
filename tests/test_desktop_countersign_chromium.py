@@ -11,9 +11,10 @@ from typing import Any
 from tests.test_desktop_rail_chromium import _probe
 
 SIGN = '[data-kind="countersign"] '
+REVIEW = '[data-action="toggle-item"]'  # the first pending question's row
 POSTS = "window.__harnessRequests.filter(r => r.method === 'POST' && r.path === '/countersign').map(r => r.body)"
-STATE = """(() => { const act = document.querySelector('.fc2-needs [data-kind="countersign"]'); return {
-  posts: %s.length, items: document.querySelectorAll('.fc2-needs .fc2-item').length, text: act?.innerText ?? null,
+STATE = """(() => { const act = document.querySelector('.fc2-asks [data-kind="countersign"]'); return {
+  posts: %s.length, items: document.querySelectorAll('.fc2-asks .fc2-item').length, text: act?.innerText ?? null,
   holding: act?.querySelector('[data-action=hold]')?.dataset.holding ?? null, hint: act?.querySelector('[data-part=hold-hint]')?.innerText ?? null,
   why: act?.querySelector('textarea')?.value ?? null, focus: document.activeElement.classList.contains('fc2-receipt'),
   offers: document.querySelectorAll('[data-kind="countersign"] :is([data-action=hold], [data-action=open-confirm])').length,
@@ -33,7 +34,7 @@ class _Hand:
         self.page.send("Input.dispatchMouseEvent", {"type": kind, "x": at[0], "y": at[1], "button": "left", "clickCount": 1})
 
     def at(self, selector: str) -> list[float]:
-        return list(self.page.evaluate(f"""(() => {{ const e = document.querySelector({json.dumps('.fc2-needs ' + selector)}); e.scrollIntoView({{ block: 'center' }});
+        return list(self.page.evaluate(f"""(() => {{ const e = document.querySelector({json.dumps('.fc2-asks ' + selector)}); e.scrollIntoView({{ block: 'center' }});
           const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; }})()"""))
 
     def click(self, selector: str) -> None:
@@ -58,8 +59,8 @@ class _Hand:
             time.sleep(0.05)
 
 
-SCOPES = ("countersign", "countersign_specialists")
-HELD = """(() => { const act = document.querySelector('.fc2-needs [data-kind="%s"]'); return [location.hash, %s.length,
+SCOPES = {"countersign": "review_rejection", "countersign_specialists": "specialist_rejection"}  # each action's question kind
+HELD = """(() => { const act = document.querySelector('.fc2-asks [data-kind="%s"]'); return [location.hash, %s.length,
   act.querySelector('[data-action=hold]')?.dataset.holding, act.querySelector('[data-part=hold-hint]')?.innerText, act.querySelector('textarea')?.value]; })()"""
 
 
@@ -68,6 +69,7 @@ def _navigate_while_holding(page: Any, base: str, kind: str) -> list[Any]:
     hand, act, out = _Hand(page), f'[data-kind="{kind}"] ', []
     page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320")
     page.evaluate("location.hash = '#/one'; history.pushState(null, '', '#/two')")
+    hand.click(f'[data-id^="{SCOPES[kind]}"] [data-action="toggle-item"]')
     hand.click(act + "[data-action=open-confirm]")
     hand.write("Fine for now.")
 
@@ -77,7 +79,7 @@ def _navigate_while_holding(page: Any, base: str, kind: str) -> list[Any]:
 
     for by, go in (("mouse", lambda: travel(-1)), ("Space", lambda: travel(1)), ("mouse", lambda: page.evaluate("history.pushState(null, '', '#/three')"))):
         at = hand.at(act + "[data-action=hold]")
-        page.evaluate(f"document.querySelector('.fc2-needs {act}[data-action=hold]').focus()")
+        page.evaluate(f"document.querySelector('.fc2-asks {act}[data-action=hold]').focus()")
         hand.mouse("mousePressed", at) if by == "mouse" else hand.key("keyDown")
         time.sleep(0.15)
         armed = page.evaluate(HELD % (kind, POSTS))[2]
@@ -97,17 +99,19 @@ def _run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
     hand = _Hand(page)
     for pane, theme in ((260, "light"), (320, "dark"), (560, "light")):
         page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane={pane}&theme={theme}")
+        hand.click(REVIEW)
         hand.click(SIGN + "[data-action=open-confirm]")
         hand.click(SIGN + "[data-action=type-sha]")
         out["overflow", pane] = page.evaluate(OVERFLOW)
 
     page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320")
     out["start"] = page.evaluate(STATE)
+    hand.click(REVIEW)
     hand.click(SIGN + "[data-action=open-confirm]")
     hand.write("Fine for now.")  # the opened form's field has the focus
     hand.click(SIGN + "[data-action=hold]")
     out["click"] = page.evaluate(STATE)
-    page.evaluate("document.querySelector('.fc2-needs [data-action=hold]').focus()")
+    page.evaluate("document.querySelector('.fc2-asks [data-action=hold]').focus()")
     hand.key("keyDown")
     out["armed"] = hand.until("s.holding === 'true'", 2)
     hand.key("keyUp")
@@ -121,6 +125,7 @@ def _run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
     out["body"] = page.evaluate(POSTS)
 
     page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320&refuse=1")
+    hand.click(REVIEW)
     hand.click(SIGN + "[data-action=open-confirm]")
     hand.write("Fine for now.")
     hand.click(SIGN + "[data-action=type-sha]")

@@ -1,18 +1,26 @@
-/** The card fields `latestCard` orders by. */
-export interface Card {
-  id: string
-  created_at?: number | null
+// Where each pending question sits in the sidebar and which one `Next` visits (presentation only).
+import { groupBy } from './formatters'
+
+export interface Ask { readonly id: string; readonly kind: string; readonly workstream: string | null; readonly unit_key: string | null; readonly repo: string | null }
+/** A listed Workstream: its Unit keys in display order and, by question id, the stage a served step names. */
+export interface Place { readonly workstream: string; readonly units: readonly string[]; readonly stages: ReadonlyMap<string, string> }
+export const slot = (...parts: readonly string[]): string => JSON.stringify(parts)
+const slotsOf = (p: Place) => [...['define', 'design', 'workstream'].map(at => slot(at, p.workstream)), ...p.units.map(u => slot('unit', p.workstream, u))]
+function slotOf(a: Ask, place: Place | undefined): string {
+  if (a.repo && (a.kind === 'approve_harness' || !a.workstream)) return slot('repo', a.repo)
+  if (place === undefined) return a.workstream ? slot('away', a.workstream) : slot('unlinked')
+  if (a.unit_key !== null && place.units.includes(a.unit_key)) return slot('unit', place.workstream, a.unit_key)
+  return slot(place.stages.get(a.id) ?? (a.kind === 'approve_design' ? 'design' : 'workstream'), place.workstream)
 }
-
-export const posInt = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n > 0
-
-// Newest card of a phase: highest created_at, ties broken deterministically by id.
-export function latestCard(cs: readonly Card[]): Card | null {
-  let best: Card | null = null
-  for (const c of cs) {
-    if (!best) { best = c; continue }
-    const d = (c.created_at ?? 0) - (best.created_at ?? 0)
-    if (d > 0 || (d === 0 && String(c.id ?? '') > String(best.id ?? ''))) best = c
-  }
-  return best
+/** Every question once, by slot in display order (listed Workstreams, then the rest). `held`, an open review's `[id, slot]`, stays put while its slot can show. */
+export function placeAsks<T extends Ask>(asks: readonly T[], places: readonly Place[], held: readonly [string, string] | null): ReadonlyMap<string, readonly T[]> {
+  const fixed = places.flatMap(slotsOf)
+  const kept = held !== null && (fixed.includes(held[1]) || /^\["(away|repo|unlinked)"/.test(held[1])) ? held : null
+  const bySlot = groupBy(new Map(asks.map(a => [a.id, a])).values(), a => (kept !== null && kept[0] === a.id ? kept[1] : slotOf(a, places.find(p => p.workstream === a.workstream))))
+  return new Map([...fixed.map(s => [s, bySlot.get(s) ?? []] as const), ...bySlot])
+}
+/** The first question of `order` after `at` not yet `visited`, else (all visited) simply the next one, wrapping. */
+export function nextAsk(order: readonly string[], visited: ReadonlySet<string>, at: string | null): string | null {
+  const from = order.indexOf(at ?? '') + 1
+  return [...order.slice(from), ...order.slice(0, from)].find(id => !visited.has(id)) ?? order[from] ?? order[0] ?? null
 }

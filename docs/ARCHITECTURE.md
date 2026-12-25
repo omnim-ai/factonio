@@ -388,15 +388,18 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
   document, the last subscriber leaving or disposal stops it. It also picks the one
   pane that announces a Change's CI evidence. `api/locks.ts` keeps one context-wide single-flight lock and the last
   server refusal per target and mutation kind, so a row remounted by the refetch a `409` triggers keeps both.
-- The rail's open/closed choices are one status-keyed `ctx.storage` override store (`rail.disclosure`,
-  `api/host.ts` `useDisclosure`): an override applies only while the served status it was made at holds.
-  `views/rail/railData.ts` `reconcileDisclosure` observes every workstream, unit and spine stage of each served list
-  (collapsed or filtered out too) and deletes mismatched overrides. Defaults follow the served `status` / `activity`.
+- The rail's open/closed choices are one `ctx.storage` store by identity (`rail.disclosure`, `api/host.ts`
+  `useDisclosure`). Active Workstreams start open. Units, stages and `Done` start closed. No served status opens,
+  closes or forgets one.
+- Pending questions are the `needs_you` items of the scoped `/v2/inbox`, each shown once: `pure/cards.ts` places it
+  under its Unit, stage or Workstream, else in a labelled Workstream, Repository or unlinked group.
+  `views/rail/usePending.ts` keeps the one open review and what `Next` visited per scope, in memory. Only a press or a
+  reveal opens, focuses or scrolls. Asks recorded by the shared action executor leave the count and `Next`.
 - `views/` holds one directory per surface (`page/` shell, `inbox/`, `workstreams/`, `ledger/`, `insights/`,
   `repos/`, `rail/`, `ambient/` Beacon, `directives/` `::your-turn`, `settings/`). Each renders loading, error, empty
   and content states from server-projected status, labels, tones and actions.
-- `views/inbox/InterventionCard.tsx` is the one card of an inbox item in the Work tab, the Inspector and the sidebar
-  stack. It renders the served `intervention` and `actions[]` and reads `GET /v2/inbox/{item_id}` only while the card
+- `views/inbox/InterventionCard.tsx` is the one card of an inbox item in the Work tab, the Inspector and the
+  sidebar. It renders the served `intervention` and `actions[]` and reads `GET /v2/inbox/{item_id}` only while the card
   is shown, keeping that detail only while its `request_key` matches the listed item's. A draft button places the
   served `draft` in the chat composer (else the clipboard) and sends nothing.
 - `pure/` holds Pure Presentation Helpers only (durations, relative time, plurals, sparkline geometry, route query

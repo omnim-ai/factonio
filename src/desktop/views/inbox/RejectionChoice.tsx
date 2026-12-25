@@ -88,15 +88,17 @@ function Handoff({ ctx, id, choice, effect, blocked, compact, onClose }: { ctx: 
 const regionId = (itemId: string, rail: boolean) => `fc2-rej-${itemId}${rail ? '-rail' : ''}`
 const buttonId = (itemId: string, rail: boolean) => `${regionId(itemId, rail)}-b`
 
-/** Where focus goes when a refresh removed the row that held it: the lane the item moved to (its name and count), or
- * the item's own control where it is still shown (the Inspector). */
+/** The id of an item's row head in the sidebar. */
+export const headId = (itemId: string): string => `fc2-q-${itemId}`
+
+/** Where focus goes when a refresh removed the row that held it: in the sidebar the item's own question while it is
+ * pending, else the lane it moved to (its name and count); in the Inspector the item's own control. */
 function refocus(itemId: string, rail: boolean): void {
   const doc = globalThis.document
   if (typeof doc?.getElementById !== 'function' || (doc.activeElement !== null && doc.activeElement !== doc.body)) return
-  const own = doc.getElementById(buttonId(itemId, rail))
-  const lane = own?.closest('.fc2-needs') ? 'fc2-needs-h' : disclosureButtonId(HANDLED_ID)
-  const target = rail ? doc.getElementById(lane) : own
-  target?.focus?.()
+  const head = doc.getElementById(headId(itemId))
+  const target = !rail ? doc.getElementById(buttonId(itemId, rail)) : head?.closest('.fc2-asks') ? head : doc.getElementById(disclosureButtonId(HANDLED_ID))
+  target?.focus?.({ preventScroll: true })
 }
 
 /** Tracks whether focus is inside, and hands it on (`refocus`) when this control is removed while holding it. */

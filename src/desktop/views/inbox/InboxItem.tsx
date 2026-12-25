@@ -1,9 +1,10 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode, RefObject } from 'react'
 import { useFocusWhen } from '../../api/host'
+import type { Go } from '../../api/host'
 import { RETRY_KIND, inboxItemHref, itemHref, pageHref } from '../../api/routes'
 import { host } from '../../api/runtime'
-import { actionId, rowActions } from '../../api/actions'
+import { actionId, rowActions, useActionExecutor } from '../../api/actions'
 import { laneOf } from '../../api/lanes'
 import type { Lane } from '../../api/lanes'
 import { taxonomyLabel } from '../../api/v2'
@@ -12,12 +13,13 @@ import { CHEVRON } from '../../components/Disclosure'
 import { Glyph } from '../../components/Glyph'
 import type { GlyphKind } from '../../components/Glyph'
 import { marked } from '../../components/Marked'
+import { receiptLine } from '../../components/Receipt'
 import { plural } from '../../pure/formatters'
 import type { ActionV2, InboxItemV2, InterventionConditionV2, TaxonomyResponse } from '../../types/api.generated'
 import { NavLink } from '../rail/NavLink'
 import { ArchiveWorkstream } from '../rail/WorkstreamMenu'
 import { InterventionCard, presentedIntervention, revealControl, typeLabel } from './InterventionCard'
-import { RejectionChoice, besideChoice, isDismissed, rejectionChoice } from './RejectionChoice'
+import { RejectionChoice, besideChoice, headId, isDismissed, rejectionChoice } from './RejectionChoice'
 import { createdAgo } from './text'
 
 interface ItemLink { readonly label: string; readonly href: string }
@@ -54,7 +56,7 @@ export function ItemLinks({ ctx, item }: { ctx: PluginContext; item: InboxItemV2
 
 const domSafe = (id: string) => id.replace(/[^A-Za-z0-9_-]+/g, '-')
 
-interface HeadProps { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void; rail: boolean; focus: unknown; headRef: RefObject<HTMLButtonElement | null> | undefined; taxonomy: TaxonomyResponse | undefined }
+interface HeadProps { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void; rail: boolean; focus: unknown; go: Go | undefined; headRef: RefObject<HTMLButtonElement | null> | undefined; recorded: string | null; taxonomy: TaxonomyResponse | undefined }
 
 const LANE_GLYPH: Readonly<Record<Lane, { tone: string; kind: GlyphKind; label: string }>> = {
   needs_you: { tone: 'warn', kind: 'dia', label: 'Needs you' },
@@ -62,9 +64,10 @@ const LANE_GLYPH: Readonly<Record<Lane, { tone: string; kind: GlyphKind; label: 
   maintenance: { tone: 'muted', kind: 'dash', label: 'Maintenance' },
 }
 
-/** An item's lane glyph: the warn diamond for a blocker, a muted ring (being handled) or dash (maintenance). */
-export function LaneGlyph({ item }: { item: InboxItemV2 }) {
-  const g = LANE_GLYPH[laneOf(item)]
+/** An item's lane glyph: the warn diamond for a blocker (once `recorded`, a muted ring), a muted ring (being handled) or
+ * dash (maintenance). */
+export function LaneGlyph({ item, recorded = false }: { item: InboxItemV2; recorded?: boolean }) {
+  const g = recorded ? { tone: 'muted', kind: 'ring', label: 'Recorded' } as const : LANE_GLYPH[laneOf(item)]
   return <span className="fc2-tone" data-tone={g.tone}><Glyph kind={g.kind} label={g.label} /></span>
 }
 
@@ -84,9 +87,9 @@ const servedReason = (item: InboxItemV2): string | null => {
   return laneOf(item) === 'needs_you' && typeof r === 'string' && r.trim() !== '' ? r : null
 }
 
-/** The rail needs-you card's served reason, beside its actions (closed) or its opened intervention card. */
-function Reason({ item }: { item: InboxItemV2 }) {
-  const reason = servedReason(item)
+/** The rail needs-you row's served reason, under its question (closed or open); a recorded decision says that instead. */
+function Reason({ item, recorded }: { item: InboxItemV2; recorded: string | null }) {
+  const reason = recorded === null ? servedReason(item) : null
   return reason === null ? null : <p className="fc2-item-reason" data-part="reason">{reason}</p>
 }
 
@@ -96,7 +99,7 @@ const summaryType = (item: InboxItemV2, taxonomy: TaxonomyResponse | undefined):
 /**
  * A closed sidebar needs-you row's second line: what can be read before opening, from served fields only. A blocked
  * card: its type (unless its served `reason` already names it), the recommended option or the blocker's check state,
- * comments since and parked (an older backend: its served sentence); a gate keeps its title and actions (none).
+ * comments since and parked (an older backend: its served sentence); a gate its title alone (none).
  */
 export function railSummary(item: InboxItemV2, taxonomy: TaxonomyResponse | undefined): string | null {
   if (item.kind !== 'reply_blocked') return null
@@ -123,35 +126,38 @@ function headSub(item: InboxItemV2, rail: boolean, open: boolean, taxonomy: Taxo
 }
 
 /** The served context under a closed page item (the rail shows it in the expanded body); a closed rejection the owner
- * can dismiss or restore names its review and round, then what failed, in the rail too (opened, its card does). */
+ * can dismiss or restore names its review and round, then what failed, also in the rail's quiet lanes (opened, its card
+ * does; a pending rail row stays compact: its served reason, else its review alone). */
 function headCtx(item: InboxItemV2, open: boolean, rail: boolean): ReactNode {
   const review = rejectionChoice(item)?.review
-  if (open || (rail && review === undefined)) return null
+  if (open || (rail && (review === undefined || servedReason(item) !== null))) return null
   if (review === undefined) return item.context
-  return <><span key="r" className="fc2-item-review" data-part="review">{marked(review)}</span>{item.context ? <span key="f" data-part="failures">{marked(item.context)}</span> : null}</>
+  const failures = rail && laneOf(item) === 'needs_you' ? null : item.context
+  return <><span key="r" className="fc2-item-review" data-part="review">{marked(review)}</span>{failures ? <span key="f" data-part="failures">{marked(failures)}</span> : null}</>
 }
 
 /** A rail row's title: the served decision question or blocker in full (an intervention's `headline`), else the
  * item's title; a Retry-limit decision names its Unit in full (its question is decided in the dashboard). */
 const railTitle = (item: InboxItemV2) => (item.kind === RETRY_KIND ? item.title : presentedIntervention(item)?.headline ?? item.title)
 
+const HeadSub = ({ text, rail }: { text: string | null; rail: boolean }) => (text ? <span className="fc2-item-sub">{rail ? marked(text) : text}</span> : null)
+
 /** The toggle row; an opened (routed) page item scrolls into view and takes focus on its head, once per opening (or
  * per `focus`, a reveal of an item without an action control). In the
  * rail the head is the headline in full and, closed, one summary line (`headSub`); opened, its card says the rest. */
-function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef, taxonomy }: HeadProps) {
-  // In the rail an item opens by its own head (already focused) or by a reveal, whose focus goes to its card.
-  const ref = useFocusWhen<HTMLButtonElement>(open && !rail, focus)
+function ItemHead({ item, open, bodyId, onToggle, rail, focus, go, headRef, recorded, taxonomy }: HeadProps) {
+  // In the rail an item opens by its own head, by `Next` (`go`: this head) or by a reveal, whose focus goes to its card.
+  const ref = useFocusWhen<HTMLButtonElement>(open && !rail, go ?? focus)
   const attach = (el: HTMLButtonElement | null) => {
     ref.current = el
     if (headRef) headRef.current = el
   }
-  const sub = headSub(item, rail, open, taxonomy)
   const ctx = headCtx(item, open, rail)
-  return <button ref={attach} type="button" className="fc2-item-head" data-action="toggle-item" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} onClick={onToggle}>
-    <LaneGlyph key="g" item={item} />
+  return <button ref={attach} id={rail ? headId(item.id) : undefined} type="button" className="fc2-item-head" data-action="toggle-item" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} onClick={onToggle}>
+    <LaneGlyph key="g" item={item} recorded={recorded !== null} />
     <span key="t" className="fc2-item-text">
       <span key="title" className="fc2-item-title">{rail ? marked(railTitle(item)) : item.title}</span>
-      {sub ? <span key="s" className="fc2-item-sub">{rail ? marked(sub) : sub}</span> : null}
+      <HeadSub key="s" text={recorded ?? headSub(item, rail, open, taxonomy)} rail={rail} />
       {ctx ? <span key="c" className="fc2-item-ctx">{ctx}</span> : null}
     </span>
     {CHEVRON}
@@ -163,8 +169,7 @@ export type ShowUnit = (workstream: string, unitKey: string) => void
 
 /** On the page an item's served actions have one owner, its row (`ItemActions`), so its opened card offers none. */
 const onRow = (): readonly ActionV2[] => []
-/** In the rail a needs-you item's served actions sit on its closed row and, opened, in its card after the brief (one
- * owner at a time); other lanes act in `Work`. */
+/** In the rail a needs-you item's served actions sit in its opened card, after the brief; other lanes act in `Work`. */
 const railActions = (item: InboxItemV2): readonly ActionV2[] => (laneOf(item) === 'needs_you' ? rowActions(item.actions) : [])
 
 /** The rail item's expanded body: its intervention card (the rail variant: its actions after the brief, no draft
@@ -189,14 +194,11 @@ function RailLinks({ item, onShowUnit }: { item: InboxItemV2; onShowUnit: ShowUn
   </div>
 }
 
-/** A closed rail needs-you Retry-limit decision keeps its two ways out on its row (it has no rail action). */
-const linksOnRow = (item: InboxItemV2, rail: boolean, open: boolean) => rail && !open && item.kind === RETRY_KIND && laneOf(item) === 'needs_you'
-
 /** With any served action, the item has an action control to focus (draft buttons sit in the opened item). */
 const hasActionControl = (item: InboxItemV2) => rowActions(item.actions).length > 0
-/** In the rail only a closed needs-you or dismissed row shows its actions (opened, its card does; maintenance actions live in
- * `Work`). */
-const showsActions = (item: InboxItemV2, rail: boolean, open: boolean) => !rail || ((laneOf(item) === 'needs_you' || isDismissed(item)) && !open)
+/** In the rail only a closed dismissed row shows its control, the undo (a pending row is its question alone: its actions
+ * are in its opened card; maintenance actions live in `Work`). */
+const showsActions = (item: InboxItemV2, rail: boolean, open: boolean) => !rail || (isDismissed(item) && !open)
 /** A reveal focuses the first control in front: an opened rail item's card control (`revealControl`), else a row
  * action, else the head. */
 function headTakesReveal(item: InboxItemV2, rail: boolean, open: boolean): boolean {
@@ -217,9 +219,8 @@ function ItemActions({ ctx, item, rail, focus }: ActionsProps) {
   </div>
 }
 
-/** Under a row's head: its served actions where it shows them, else (a closed rail Retry-limit decision) its links. */
-function RowFoot({ ctx, item, rail, open, focus, onShowUnit }: ActionsProps & { open: boolean; onShowUnit: ShowUnit | undefined }) {
-  if (linksOnRow(item, rail, open)) return <RailLinks item={item} onShowUnit={onShowUnit} />
+/** Under a row's head: its served actions where it shows them. */
+function RowFoot({ ctx, item, rail, open, focus }: ActionsProps & { open: boolean }) {
   if (!showsActions(item, rail, open)) return null
   return <RejectionChoice ctx={ctx} item={item} compact={rail}><ItemActions ctx={ctx} item={item} rail={rail} focus={focus} /></RejectionChoice>
 }
@@ -230,10 +231,12 @@ export interface InboxItemProps {
   open: boolean
   onToggle: () => void
   taxonomy: TaxonomyResponse | undefined
-  /** `rail`: the sidebar's flat item (compact actions inline under the title; only needs-you items act). */
+  /** `rail`: the sidebar's flat item (closed, its question; only an opened needs-you item acts). */
   variant?: 'page' | 'rail'
   /** Truthy (and changed): the item's first action (else its head) scrolls into view and takes focus (a sidebar reveal). */
   focus?: unknown
+  /** Rail only: a deliberate move to this row (`Next`, a close, `Shared Harness`): its head takes focus, once. */
+  go?: Go | undefined
   /** A sidebar reveal's handles on this row and its head, to check where focus landed. */
   rowRef?: RefObject<HTMLLIElement | null>
   headRef?: RefObject<HTMLButtonElement | null>
@@ -241,18 +244,28 @@ export interface InboxItemProps {
   onShowUnit?: ShowUnit
 }
 
+/** A closed pending row whose decision was recorded (here or on another surface): its receipt until fresh reads retire
+ * it; null while it still asks. */
+function useRecorded(ctx: PluginContext, item: InboxItemV2, closed: boolean): string | null {
+  const executor = useActionExecutor(ctx)
+  if (!closed || laneOf(item) !== 'needs_you' || !executor.handled(item)) return null
+  const settled = item.actions.map(a => executor.settled(a)).find(s => s?.mine === true)
+  return settled == null ? null : receiptLine(settled)
+}
+
 /** One inbox row: title, sentence, context, chips and its served `actions[]`; expanding shows the detail and its link. */
-export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page', focus, rowRef, headRef, onShowUnit }: InboxItemProps) {
+export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page', focus, go, rowRef, headRef, onShowUnit }: InboxItemProps) {
   const bodyId = `fc2-ib-${domSafe(item.id)}`
   const rail = variant === 'rail'
+  const recorded = useRecorded(ctx, item, rail && !open)
   return <li ref={rowRef} className="fc2-item" data-variant={variant} data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-lane={laneOf(item)} data-open={open ? 'true' : 'false'}>
     <div key="main" className="fc2-item-main">
       <div key="lead" className="fc2-item-lead">
-        <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} rail={rail} focus={headTakesReveal(item, rail, open) ? focus : undefined} headRef={headRef} taxonomy={taxonomy} />
+        <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} rail={rail} focus={headTakesReveal(item, rail, open) ? focus : undefined} go={go} headRef={headRef} recorded={recorded} taxonomy={taxonomy} />
         {rail ? null : <Chips key="chips" item={item} taxonomy={taxonomy} />}
       </div>
-      {rail ? <Reason key="reason" item={item} /> : null}
-      <RowFoot key="foot" ctx={ctx} item={item} rail={rail} open={open} focus={focus} onShowUnit={onShowUnit} />
+      {rail ? <Reason key="reason" item={item} recorded={recorded} /> : null}
+      <RowFoot key="foot" ctx={ctx} item={item} rail={rail} open={open} focus={focus} />
     </div>
     {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail ctx={ctx} item={item} onShowUnit={onShowUnit} focus={focus} /> : <><InterventionCard key="card" ctx={ctx} item={item} actions={onRow} actionsElsewhere /><ItemLinks key="links" ctx={ctx} item={item} /></>}</div> : null}
   </li>
