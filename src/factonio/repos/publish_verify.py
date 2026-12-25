@@ -60,7 +60,7 @@ from .git_ops import remote_branch_commit, verify_commit, verify_patch_continuit
 from .mechanical_checks import mechanical_checks_stand_in
 from .merge_freshness import fresh_verify_facts, owes_fresh_verify
 from .verify_stage import current_stage, stage_rigor
-from ..verification.delivery_target import VerifyStage, proof_problem
+from ..verification.delivery_target import VerifyStage, proof_problem, route_problem
 from ..verification.deferred_criteria import LAND_STORES, store_loss_refusal
 from ..verification.land_gate import VerifyOutcome, held_refusal
 from ..verification.rounds import SubjectClaim
@@ -496,17 +496,22 @@ def _receipt_integrity(full_repo: str, change_id: Any, heads: Sequence[str], bas
     return None
 
 
-def _failing_receipt(full_repo: str, change_id: Any, head: str, base_branch: Optional[str]) -> Optional[str]:
+def _failing_receipt(full_repo: str, change_id: Any, head: str, base_branch: Optional[str],
+                     own: Optional[tuple[str, Any, VerifyStage]] = None) -> Optional[str]:
     """Why the latest Mechanical Verification receipts of (repo, Change) at ``head`` (one per workstream and unit)
     forbid a countersign: unreadable, superseded, or not a passing receipt for exactly that target; ``None`` when
-    every one passes or there is none."""
+    every one passes or there is none. ``own`` (a bound round's Workstream, Unit and stage) judges only the latest
+    receipt of that scope."""
     target: dict[str, Any] = {"branch": change_id} if isinstance(change_id, str) else {"pr_number": change_id}
     try:
-        rows = latest_mechanical_verify_receipts(full_repo, change_id, head)
+        rows = latest_mechanical_verify_receipts(
+            full_repo, change_id, head, only=None if own is None else lambda ev: route_problem(ev, own[2]) is None)
     except ValueError:
         rows = None
     if rows is None:
         return f"the Mechanical Verification receipts at {head} could not be read"
+    if own is not None:
+        rows = [r for r in rows if (r.get("workstream"), r["evidence"].get("unit")) == own[:2]]
     for row in rows:
         if row.get("is_superseded") is not False or not validate_mechanical_verify_receipt(
                 row["evidence"], target_mode="local" if isinstance(change_id, str) else "pr", head_sha=head,
@@ -801,7 +806,7 @@ def _bound_problem(entry: Mapping[str, Any], branch: str, sha: str, workstream: 
     if not receipt:
         return "its round records no Mechanical Verification receipt"
     return _receipt_integrity(repo, branch, [sha], stage.base_branch, [str(receipt)], [workstream], stage) \
-        or _failing_receipt(repo, branch, sha, stage.base_branch)
+        or _failing_receipt(repo, branch, sha, stage.base_branch, (workstream, evidence.get("unit"), stage))
 
 
 def _local_status_outcome(

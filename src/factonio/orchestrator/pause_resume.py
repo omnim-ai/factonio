@@ -55,6 +55,7 @@ from ..verification.pause import (
     unknown_result,
 )
 from .common import facade
+from .integration import bound_branch
 from .pause import (
     block_reason, board_errors, board_lock,
     ensure_hold,
@@ -123,7 +124,7 @@ def _build_fact(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: str) 
 def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """``(completed, rounds)`` of ``workstream``'s recorded Verification rounds (canonical or legacy evidence): the
     identity (repository, target, Unit, head) of each round whose required Cards (`round_card_ids`) are all
-    ``done``, and of every round with the Cards it names (`round_lane_ids`)."""
+    ``done``, and of every round, newest first, with its stage and the Cards it names (`round_lane_ids`)."""
     done = {str(t["id"]) for t in tasks if t["status"] == "done"}
     completed, rounds = [], []
     for row in query_decisions_by_name("spawn_verify", workstream=workstream):
@@ -131,9 +132,11 @@ def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[li
         fact = {"repo": canonical_repo(row.get("repo_slug"), repo), "branch": ev.get("branch"),
                 "pr_number": ev.get("pr_number"), "unit": ev.get("unit"), "head_sha": ev.get("head_sha")}
         ids = round_card_ids(ev)
-        if ids is not None and all(i in done for i in ids):
+        complete = ids is not None and all(i in done for i in ids)
+        if complete:
             completed.append(fact)
-        rounds.append({**fact, "card_ids": round_lane_ids(ev)})
+        rounds.append({**fact, "base_branch": ev.get("base_branch"), "stage": ev.get("stage"), "complete": complete,
+                       "card_ids": round_lane_ids(ev)})
     return completed, rounds
 
 
@@ -182,6 +185,7 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own:
         repo = repo_slug(workstream)
         facts["completed"], facts["rounds"] = _rounds(workstream, tasks, repo)
         facts.update(landed=landed_changes(repo), restacks=sent_restacks(repo), mv_results=_mv_results(workstream, repo))
+    facts["integration_branch"] = bound_branch(workstream)
     facts["pending_decisions"] = _pending_decisions(workstream, board)
     facts["builds"] = _builds(conn, tasks, repo, facts)
     return facts

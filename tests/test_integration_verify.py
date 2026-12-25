@@ -44,6 +44,19 @@ class _Verify:
         _git(self.fx.checkout, "checkout", "-q", "main")
         return branch, sha
 
+    def build(self) -> str:
+        """The Card of the built Unit."""
+        return str(next(c.id for c in self.fx.cards() if c.branch_name == self.unit[0]))
+
+    def plain(self) -> tuple[str, str, str]:
+        """``(Workstream, branch, its tip)`` of an unbound Workstream with one commit on ``plain``."""
+        ws = str(self.fx.start("Plain", integration_branch=None)["workstream"])
+        write_spec(ws)
+        _git(self.fx.checkout, "branch", "plain", "main")
+        branch, sha = self.commit("plain", "plain")
+        _git(self.fx.checkout, "update-ref", "refs/remotes/origin/main", self.fx.main)
+        return ws, branch, sha
+
     def verify(self, branch: Optional[str] = None, base: Optional[str] = "integ", *, ws: Optional[str] = None,
                **kw: Any) -> dict[str, Any]:
         from factonio.orchestrator import spawn_verification_pair
@@ -200,7 +213,7 @@ class TestIntegrationVerifyFlow(unittest.TestCase):
         from factonio.orchestrator import pause_workstream, resume_workstream
 
         with _verify(reviewers=POLICY) as v:
-            build = next(c.id for c in v.fx.cards() if c.branch_name == v.unit[0])
+            build = v.build()
             v.fx.finish(build, repo="acme/app", branch=v.unit[0], base_branch="integ", head_sha=v.unit[1])
             first = v.verify(impl_card_id=build)
             pause_workstream(v.ws, why="wait")
@@ -212,13 +225,66 @@ class TestIntegrationVerifyFlow(unittest.TestCase):
                              {**{k: first[k] for k in PROVENANCE}, "round_id": last["id"]})
             self.assertNotIn("specialists", last["evidence"])
 
+    def _resumed(self, v: _Verify, ws: str) -> dict[str, Any]:
+        """The evidence of the newest round after a pause and a resume that finished."""
+        from factonio.orchestrator import pause_workstream, resume_workstream
+
+        rounds = v.rounds()
+        pause_workstream(ws, why="wait")
+        resumed = resume_workstream(ws, why="go")
+        self.assertEqual((resumed["ok"], resumed["paused"], v.rounds()), (True, False, rounds + 1), resumed)
+        return dict(_trail_rows("spawn_verify")[0]["evidence"])
+
+    def test_a_resumed_unit_is_compared_with_the_branch_bound_now(self) -> None:
+        for name, handoff, move in (("moved", {"base_branch": "integ"}, True), ("no recorded base", {}, False)):
+            with self.subTest(name), _verify() as v:
+                v.fx.finish(v.build(), repo="acme/app", branch=v.unit[0], head_sha=v.unit[1], **handoff)
+                base, sha = "integ", v.integ
+                if move:
+                    base, sha = "integ2", v.fx.advance("fork", "integ2", "other", start="main")
+                    self.assertEqual(_run("integration-branch", v.ws, "--set", base)[0], 0)
+                got = self._resumed(v, v.ws)
+                self.assertEqual([got[k] for k in ("stage", "base_branch", "base_sha", "head_sha")],
+                                 ["unit", base, sha, v.unit[1]])
+
+    def test_a_resumed_direct_build_follows_a_branch_attached_since(self) -> None:
+        for attach, want in ((False, ["direct", "main"]), (True, ["unit", "integ"])):
+            with self.subTest(attach=attach), _verify() as v:
+                ws, branch, head = v.plain()
+                card = next(c for c in v.fx.build(ws, "p").values() if isinstance(c, str) and c.startswith("t_"))
+                v.fx.finish(card, repo="acme/app", branch=branch, base_branch="main", head_sha=head)
+                if attach:
+                    self.assertEqual(_run("integration-branch", ws, "--set", "integ")[0], 0)
+                    with self.assertRaisesRegex(ValueError, "base_branch='integ'"):  # a manual request stays strict
+                        v.verify(branch, "main", ws=ws)
+                got = self._resumed(v, ws)
+                self.assertEqual([got["stage"], got["base_branch"]], want)
+                self.assertEqual(got["base_sha"], v.integ if attach else v.fx.main)
+
+    def test_resume_names_an_interrupted_combined_round(self) -> None:
+        from factonio.orchestrator import pause_workstream, resume_workstream
+
+        def steps(v: _Verify) -> list[str]:
+            pause_workstream(v.ws, why="wait")
+            resumed = resume_workstream(v.ws, why="go")
+            self.assertTrue(resumed["ok"], resumed)
+            return [s for s in resumed["next_steps"] if "combined" in s]
+
+        with _verify() as v:
+            v.finish(v.verify("integ", "main"), only=1)
+            [step] = steps(v)
+            self.assertIn("verify 'integ' against 'main' again", step)
+            self.assertIsNotNone(v.proof("integ", "main"))
+            v.finish(v.verify("integ", "main"))
+            self.assertIsNone(v.proof("integ", "main"))
+            self.assertEqual(steps(v), [], "the newest combined round completed")
+            v.verify("integ", "main", has_ui=True)
+            self.assertEqual(_run("integration-branch", v.ws, "--clear")[0], 0)
+            self.assertEqual(steps(v), [], "no combined round is due without the binding")
+
     def test_an_unbound_workstream_keeps_its_direct_round(self) -> None:
         with _verify(reviewers=POLICY) as v:
-            ws = str(v.fx.start("Plain", integration_branch=None)["workstream"])
-            write_spec(ws)
-            _git(v.fx.checkout, "branch", "plain", "main")
-            _, head = v.commit("plain", "plain")
-            _git(v.fx.checkout, "update-ref", "refs/remotes/origin/main", v.fx.main)
+            ws, _, head = v.plain()
             res = v.verify("plain", None, ws=ws)
             evidence = _trail_rows("spawn_verify")[0]["evidence"]
             self.assertEqual([evidence[k] for k in PROVENANCE[:4]], ["direct", "unit", v.fx.main, None])
@@ -351,8 +417,6 @@ class TestIntegrationVerifyGuard(unittest.TestCase):
             self.assertIn("it proves stage direct, not unit", str(v.proof("plain", ws=ws)))
 
     def test_a_round_needs_its_own_current_passing_receipt_and_the_repository_rigor(self) -> None:
-        from factonio.trail import log_decision
-
         with _verify() as v:
             v.finish(v.verify())
             _set_repo_field(v.fx.slug, default_rigor="high")
@@ -360,9 +424,31 @@ class TestIntegrationVerifyGuard(unittest.TestCase):
             _set_repo_field(v.fx.slug, default_rigor="standard")
             self.assertIsNone(v.proof())
             row = _receipts()[0]
-            log_decision("mechanical_verify", workstream=v.ws, repo_slug=v.fx.slug, phase="verify", result="fail",
-                         evidence={**row["evidence"], "status": "fail", "ok": False}, supersedes_id=row["id"])
+            self._log_failed(v, row, supersedes_id=row["id"])
             self.assertIn("superseded or not passing", str(v.proof()))
+
+    def test_only_a_failing_receipt_of_its_own_scope_refuses_a_proven_round(self) -> None:
+        with _verify() as v:
+            second = str(v.fx.start("Second")["workstream"])
+            failed: dict[str, Any] = {"mechanical_only": True, "run_mechanical_checks_fn": _checks("fail")}
+            unit, combined = v.verify(), v.verify("integ", "main")
+            v.finish(unit)
+            v.finish(combined)
+            self.assertFalse(v.verify("integ", "main", ws=second, **failed)["ok"])
+            self.assertFalse(v.verify(unit=None, **failed)["ok"])
+            self.assertIsNone(v.proof("integ", "main"), "another Workstream's receipt")
+            self.assertIsNone(v.proof(), "a receipt of no Unit")
+            for branch, base, res in (("integ", "main", combined), (None, "integ", unit)):
+                own = next(r for r in _receipts() if r["id"] == res["mechanical_verify_decision_id"])
+                self._log_failed(v, own)
+                self.assertIn("does not pass", str(v.proof(branch, base)))
+
+    def _log_failed(self, v: _Verify, row: dict[str, Any], **kw: Any) -> None:
+        """A failing receipt of the same scope as ``row``, recorded now."""
+        from factonio.trail import log_decision
+
+        log_decision("mechanical_verify", workstream=v.ws, repo_slug=v.fx.slug, phase="verify", result="fail",
+                     evidence={**row["evidence"], "status": "fail", "ok": False}, **kw)
 
     def test_a_rejected_or_incomplete_newer_round_never_revives_the_older_pass(self) -> None:
         with _verify() as v:

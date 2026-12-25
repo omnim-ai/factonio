@@ -360,6 +360,24 @@ def mv_failed_keys(results: Sequence[Mapping[str, Any]]) -> frozenset[tuple[Any,
     return frozenset(k for k, outcome in newest.items() if outcome == "fail")
 
 
+def _due_base(build: Mapping[str, Any], facts: Mapping[str, Any]) -> Any:
+    """The base a due Build is verified against: for a local Unit of a bound Workstream the integration branch bound now
+    (it may have been bound, or changed, after the Build finished), else the one the Build recorded."""
+    bound = facts.get("integration_branch")
+    return build.get("base_branch") if bound is None or build.get("branch") in (None, bound) else bound
+
+
+def _combined_step(facts: Mapping[str, Any]) -> list[str]:
+    """The ``next_steps`` line of the bound integration branch's newest combined round when it never completed: no Build
+    names that round, so resume starts none."""
+    bound = facts.get("integration_branch")
+    newest = next((r for r in facts.get("rounds") or () if r.get("stage") == "combined" and r.get("branch") == bound), None)
+    if newest is None or newest["complete"]:
+        return []
+    return [f"The combined Verification round of integration branch {bound!r} against {newest['base_branch']!r} did not "
+            f"complete and resume starts no combined round; verify {bound!r} against {newest['base_branch']!r} again."]
+
+
 def _plan_builds(facts: Mapping[str, Any], plan: dict[str, Any]) -> None:
     completed = _round_keys(facts)
     failed = mv_failed_keys(facts.get("mv_results") or ())
@@ -374,7 +392,7 @@ def _plan_builds(facts: Mapping[str, Any], plan: dict[str, Any]) -> None:
         elif verdict == "start":
             plan["start"].append({"card_id": build["card_id"], "repo": build.get("repo"), "branch": build.get("branch"),
                                   "pr_number": build.get("pr_number"), "head_sha": value,
-                                  "base_branch": build.get("base_branch"), "unit": build.get("unit")})
+                                  "base_branch": _due_base(build, facts), "unit": build.get("unit")})
 
 
 def _superseded(facts: Mapping[str, Any], plan: Mapping[str, Any]) -> list[dict[str, str]]:
@@ -404,8 +422,8 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
     Cards); ``builds`` (`newest_builds` with ``card_id``, ``repo``, ``branch`` / ``pr_number``, ``base_branch``,
     ``unit``, ``recorded_head``, ``completed_at`` and, only when `needs_live_head`, ``live_head``); ``completed``
     (``repo``, target, ``unit``, ``head_sha`` of each round whose `round_card_ids` are all ``done``); ``rounds``
-    (every recorded round's identity and ``card_ids``) with ``done_verify`` (ids of the ``done`` Verify Cards);
-    ``landed``; ``restacks``; ``mv_results`` (every Mechanical Verification result, oldest first, `mv_failed_keys`);
+    (every recorded round's identity, ``base_branch``, ``stage``, ``complete`` and ``card_ids``, newest first) with ``done_verify`` (ids of the ``done`` Verify Cards);
+    ``integration_branch`` (the one bound now, else ``None``); ``landed``; ``restacks``; ``mv_results`` (every Mechanical Verification result, oldest first, `mv_failed_keys`);
     ``pending_decisions``. A Unit is due at its recorded head unless it landed or a completed round exists there.
     ``failed`` lists the Builds whose newest Mechanical Verification result at that identity is a failure. Resume approves nothing: pending decisions are only reported.
     """
@@ -417,6 +435,7 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
         "released": list(facts.get("held") or ()), "start": [], "failed": [], "unknown": [], "next_steps": [],
         "unblock": stopped}
     _plan_builds(facts, plan)
+    plan["next_steps"] += _combined_step(facts)
     plan["invalidated"] += _superseded(facts, plan)
     archived = {i["card_id"] for i in plan["invalidated"]}
     plan["next_steps"] += [f"Verify Card {c['card_id']} was blocked waiting for the owner ({c['block_reason']}); "
