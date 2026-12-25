@@ -827,5 +827,127 @@ class TestOwnerSurfaces(unittest.TestCase):
                 self.assertTrue("POST /retry-decision" in (PLUGIN_ROOT / doc).read_text(encoding="utf-8"))
 
 
+class TestDecidedAssessment(unittest.TestCase):
+    def test_decided_assessment_is_not_offered_for_approval(self):
+        import json
+        import sqlite3
+        from contextlib import closing
+
+        from tests import test_retry_limit as limit
+
+        session = limit.TestApprovalGatedTool()
+        self.addCleanup(session.doCleanups)
+        session.setUp()
+        args = session.args
+        card = args["assessment_card_id"]
+        # Prior owner decision in the disposable fixture, not an approval in the calling session.
+        evidence = {"schema": 1, "workstream": args["workstream"], "unit": args["unit"], "assessment_card_id": card,
+                    "choice": args["choice"], "retries_used": 1, "max_retries": 1}
+        with closing(sqlite3.connect(session.home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
+            conn.execute("INSERT INTO decisions (id, ts, workstream, repo_slug, phase, card_id, actor, decision, "
+                         "why, evidence_json, result) VALUES ('d_123456789abc', '2026-01-01T00:00:00Z', ?, "
+                         "'acme-svc', 'build', ?, 'human', 'retry_limit_decision', ?, ?, 'recorded')",
+                         (args["workstream"], card, args["why"], json.dumps(evidence)))
+        before = limit._rows("retry_limit_decision")
+        self.assertEqual([row["card_id"] for row in before], [card])
+        with session._session():
+            directive = session.hook(tool_name="factonio_record_retry_decision", args=args)
+        self.assertEqual(limit._rows("retry_limit_decision"), before)
+        self.assertEqual(directive["action"], "block")
+        self.assertNotIn("rule_key", directive)
+        self.assertIn(f"the owner already decided on assessment Card {card} (d_123456789abc); it is decided once",
+                      directive["message"])
+
+    def _proposal(self) -> tuple[Any, Any]:
+        """An eligible interactive session over a done, undecided assessment, and its `pre_tool_call` proposal."""
+        from tests import test_retry_limit as limit
+
+        session = limit.TestApprovalGatedTool()
+        self.addCleanup(session.doCleanups)
+        session.setUp()
+
+        def propose(**changed: Any) -> dict[str, Any]:
+            with session._session():
+                return session.hook(tool_name="factonio_record_retry_decision", args={**session.args, **changed})
+        return session, propose
+
+    def _decide(self, session: Any) -> str:
+        """The owner's decision on the session's assessment through another surface; its id."""
+        a = session.args
+        return retry_limit.record_retry_decision(a["repo"], a["workstream"], a["unit"], a["assessment_card_id"],
+                                                 a["choice"], "decided elsewhere", actor="cli")["decision_id"]
+
+    def assert_not_asked(self, session: Any, directive: dict[str, Any], reason: str) -> None:
+        self.assertEqual((directive["action"], "rule_key" in directive), ("block", False), directive)
+        self.assertIn(reason, directive["message"])
+        self.assertEqual((session.gate._PENDING_ESCALATIONS, session.gate._AUTHORIZED_ESCALATIONS), ({}, []))
+
+    def test_other_arguments_on_a_decided_assessment_are_not_offered_either(self):
+        session, propose = self._proposal()
+        card_id, before = session.assess_id, _rows("retry_limit_decision")
+        self.assertEqual(before, [])
+        decided = self._decide(session)
+        once = f"the owner already decided on assessment Card {card_id} ({decided}); it is decided once"
+        for changed in ({}, {"why": "another wording"}, {"choice": "different_approach"},
+                        {"assessment_card_id": f" {card_id} "}):
+            with self.subTest(changed=changed):
+                self.assert_not_asked(session, propose(**changed), once)
+        for changed, reason in (({"unit": "u2"}, "is not the newest assessment Card"),
+                                ({"choice": "maybe"}, "choice must be exactly one of")):
+            with self.subTest(changed=changed):  # a wrong binding or choice keeps its own refusal
+                self.assert_not_asked(session, propose(**changed), reason)
+        self.assertEqual([r["id"] for r in _rows("retry_limit_decision")], [decided])
+
+    def test_the_units_next_assessment_is_still_offered(self):
+        from tests import test_retry_limit as limit
+
+        session, propose = self._proposal()
+        self._decide(session)
+        limit._reject(limit._spawn(session.tools)["task_id"], "t_c3", 3)
+        following = limit._spawn(session.tools)["retry_limit"]["assessment_task_id"]
+        self.assertNotEqual(following, session.assess_id)
+        self.assert_not_asked(session, propose(assessment_card_id=following), "is not done")
+        _complete(following, _full_fix(following))
+        directive = propose(assessment_card_id=following)
+        self.assertEqual(directive["action"], "approve", directive)
+        self.assertEqual(list(session.gate._PENDING_ESCALATIONS), [f"plugin_rule:{directive['rule_key']}"])
+        self.assertEqual(len(_rows("retry_limit_decision")), 1)
+
+    def test_an_unusable_trail_is_a_store_refusal_without_a_prompt_or_a_write(self):
+        def files(root: Any) -> dict[str, Optional[bytes]]:
+            return {p.name: p.read_bytes() if p.is_file() else None for p in root.glob("trail.db*")}
+
+        for mode in ("feature", "quick"):
+            for state, problem in (("missing", "missing"), ("corrupt", "corrupt"), ("directory", "not a regular file")):
+                with self.subTest(mode=mode, state=state):
+                    session, propose = self._proposal()
+                    _mode(mode)
+                    root = session.home / "plugin-data" / "factonio"
+                    for path in root.glob("trail.db*"):
+                        path.unlink()
+                    if state == "corrupt":
+                        (root / "trail.db").write_bytes(b"not a database" * 512)
+                    elif state == "directory":
+                        (root / "trail.db").mkdir()
+                    before = files(root)
+                    directive = propose()
+                    self.assert_not_asked(session, directive, "the Decision Trail trail.db is ")
+                    self.assertIn(problem, directive["message"])
+                    self.assertEqual(files(root), before)
+
+    def test_a_decision_recorded_after_the_prompt_refuses_the_approved_one(self):
+        session, propose = self._proposal()
+        directive = propose()
+        self.assertEqual(directive["action"], "approve", directive)
+        decided = self._decide(session)
+        session.gate.post_approval_response(pattern_key=f"plugin_rule:{directive['rule_key']}", choice="once")
+        refused = session._record(session.args)
+        self.assertIs(refused["ok"], False, refused)
+        self.assertIn(f"the owner already decided on assessment Card {session.assess_id} ({decided}); it is decided once",
+                      refused["error"])
+        self.assertIn("no human approval was granted", session._record(session.args)["error"])  # the consent is spent
+        self.assertEqual([(r["id"], r["why"]) for r in _rows("retry_limit_decision")], [(decided, "decided elsewhere")])
+
+
 if __name__ == "__main__":
     unittest.main()

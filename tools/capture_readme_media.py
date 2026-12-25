@@ -496,12 +496,9 @@ def _capture_interventions(chrome: str, base: str, targets: list[str], qa_dir: P
 
 def _capture_static(chrome: str, base: str, out_dir: Path, targets: list[str], qa_dir: Path | None) -> dict[str, str | None]:
     """Static PNG screenshots plus the QA previews; returns the intervention scenes' `data-qa-overflow` (with --qa-dir)."""
-    for target, (page, width, height) in STATIC_CAPTURES.items():
-        if target in targets:
-            dest = out_dir / f"{target}.png"
-            capture_url(chrome, f"{base}/__harness/{page}", dest, width, height, scale=2)
-            print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
-    for name, page, width, height in (v for t in targets for v in PUBLISHED_EXTRA_CAPTURES.get(t, ())):
+    published = [(f"{t}.png", *capture) for t, capture in STATIC_CAPTURES.items() if t in targets]
+    published += [v for t in targets for v in PUBLISHED_EXTRA_CAPTURES.get(t, ())]
+    for name, page, width, height in published:
         dest = out_dir / name
         capture_url(chrome, f"{base}/__harness/{page}", dest, width, height, scale=2)
         print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
