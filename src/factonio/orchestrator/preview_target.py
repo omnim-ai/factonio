@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
-from ..config.config import resolve_publish_policy
+from ..config.config import list_repos, registered_entry, resolve_publish_policy
 from ..foundation.git_cli import NO_LAZY_FETCH, clean_git_env, run_git_ro
 from ..foundation.validators import is_local_only_entry
 from ..projections.preview_rows import NOT_WAITING, SPECIALIST, UNCONFIRMED, UNVERIFIED
@@ -17,7 +17,6 @@ from ..repos import local_publish_decision
 from ..repos.preview_recipe import registered_checkout
 from ..trail import query_decisions_in_append_order
 from ..verification.preview import Candidate, UnitRef
-from .common import facade
 
 NOT_ON_REQUEST = "This Repository does not wait for the owner to publish a verified branch."
 PUBLISHED = "This revision is already published."
@@ -96,7 +95,7 @@ def target_refusal(ref: UnitRef, candidate: Candidate) -> Optional[str]:
     """Why ``candidate`` may not be reviewed now, or ``None``. Asked before a start and again before its result is
     shown. `UNKNOWN` when a store or Git cannot answer."""
     try:
-        entry = facade().get_repo(ref.repo)
+        entry = registered_entry(list_repos(), ref.repo.lower())
         if entry is None or not publishes_on_request(entry):
             return NOT_ON_REQUEST
         repo, branch, sha = str(entry["repo"]), candidate.branch, candidate.head_sha
