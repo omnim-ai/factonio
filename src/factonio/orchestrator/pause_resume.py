@@ -31,7 +31,6 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, RESUME_WORKSTREAM_DECISION, StateUnknown
-from ..repos.pause_gate import recorded_workstream
 from ..trail import decision_seq, query_decisions_by_name, query_decisions_in_append_order, specialist_reruns
 from ..trail.pause import require_writable
 from ..trail.store import iso, store_errors
@@ -58,6 +57,7 @@ from ..verification.pause import (
 )
 from ..verification.rounds import controlling_evidence, rerun_round_id, unplaced_rerun_seq
 from .common import facade
+from .integration import current_binding
 from .pause import (
     block_reason, board_errors, board_lock,
     ensure_hold,
@@ -195,7 +195,7 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own:
         repo = repo_slug(workstream)
         facts["completed"], facts["rounds"] = _rounds(workstream, tasks, repo)
         facts.update(landed=landed_changes(repo), restacks=sent_restacks(repo), mv_results=_mv_results(workstream, repo))
-    facts["binding"] = recorded_workstream(workstream)[0]
+    facts["binding"] = current_binding(workstream)
     facts["pending_decisions"] = _pending_decisions(workstream, board)
     facts["builds"] = _builds(conn, tasks, repo, facts)
     return facts
