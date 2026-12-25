@@ -41,6 +41,8 @@ from .watermark import (
     has_table,
     open_kanban,
     open_trail,
+    pin_kanban,
+    pin_trail,
     read_watermark,
     store_identities,
     watermark_on,
@@ -221,10 +223,10 @@ def current_block(kconn: sqlite3.Connection, card_id: str) -> Optional[dict[str,
 
 def load_recheck(card_id: str) -> dict[str, Any]:
     """``{event, rows}`` of one card for `POST /v2/inbox/{item_id}/recheck`: its newest block event and its
-    `card_trail_rows`, each store read in one snapshot. Never called by a read route. `StoreUnavailableError` when a
-    store cannot be read."""
+    `card_trail_rows`, each store read in one snapshot that commits do not discard (`watermark.pin_kanban`). Never
+    called by a read route. `StoreUnavailableError` when a store cannot be read."""
     try:
-        with open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), read_trail_snapshot(tconn):
+        with pin_kanban() as kconn, pin_trail() as tconn, read_snapshot(kconn), read_trail_snapshot(tconn):
             found = _events(kconn, [card_id]).get(card_id) if kconn is not None and has_table(
                 kconn, "task_events") else None
             rows = card_trail_rows(tconn, card_id)
