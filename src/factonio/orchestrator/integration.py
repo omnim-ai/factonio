@@ -41,12 +41,6 @@ def checkout_path(repo: Mapping[str, Any]) -> Path:
     return Path(str(repo["path"])).expanduser()
 
 
-def bound_branch(workstream: str) -> Optional[str]:
-    """The integration branch ``workstream`` is bound to now; ``None`` when unbound or unknown (Verify refuses an unknown one)."""
-    bind, _ = recorded_workstream(workstream)
-    return bind.branch if bind.state == "bound" else None
-
-
 # --- a bound Build -----------------------------------------------------------------------------------------------------
 
 

@@ -30,6 +30,7 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, RESUME_WORKSTREAM_DECISION, StateUnknown
+from ..repos.pause_gate import recorded_workstream
 from ..trail import query_decisions_by_name, query_decisions_in_append_order
 from ..trail.pause import require_writable
 from ..trail.store import iso, store_errors
@@ -55,7 +56,6 @@ from ..verification.pause import (
     unknown_result,
 )
 from .common import facade
-from .integration import bound_branch
 from .pause import (
     block_reason, board_errors, board_lock,
     ensure_hold,
@@ -123,30 +123,32 @@ def _build_fact(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: str) 
 
 def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """``(completed, rounds)`` of ``workstream``'s recorded Verification rounds (canonical or legacy evidence): the
-    identity (repository, target, Unit, head) of each round whose required Cards (`round_card_ids`) are all
-    ``done``, and of every round, newest first, with its stage and the Cards it names (`round_lane_ids`)."""
+    identity (repository, target, Unit, head, stage and binding) of each round whose required Cards (`round_card_ids`) are all
+    ``done``, and of every round, newest first, with its base, time and the Cards it names (`round_lane_ids`)."""
     done = {str(t["id"]) for t in tasks if t["status"] == "done"}
     completed, rounds = [], []
     for row in query_decisions_by_name("spawn_verify", workstream=workstream):
         ev = row_evidence(row)
         fact = {"repo": canonical_repo(row.get("repo_slug"), repo), "branch": ev.get("branch"),
-                "pr_number": ev.get("pr_number"), "unit": ev.get("unit"), "head_sha": ev.get("head_sha")}
+                "pr_number": ev.get("pr_number"), "unit": ev.get("unit"), "head_sha": ev.get("head_sha"),
+                "stage": ev.get("stage"), "binding_revision": ev.get("binding_revision")}
         ids = round_card_ids(ev)
         complete = ids is not None and all(i in done for i in ids)
         if complete:
             completed.append(fact)
-        rounds.append({**fact, "base_branch": ev.get("base_branch"), "stage": ev.get("stage"), "complete": complete,
+        rounds.append({**fact, "base_branch": ev.get("base_branch"), "ts": row.get("ts"), "complete": complete,
                        "card_ids": round_lane_ids(ev)})
     return completed, rounds
 
 
 def _mv_results(workstream: str, repo: str) -> list[dict[str, Any]]:
     """Every Mechanical Verification result of ``workstream`` in Decision Trail append order (oldest first), with the
-    target, head and Unit it checked (`mv_failed_keys` keeps the newest per identity)."""
+    target, head, Unit, stage and binding it checked (`mv_failed_keys` keeps the newest per identity)."""
     rows = query_decisions_in_append_order((MECHANICAL_VERIFY_DECISION,), workstream=workstream)
     return [{"repo": canonical_repo(row_evidence(r).get("repo") or r.get("repo_slug"), repo),
              "branch": row_evidence(r).get("branch"), "pr_number": row_evidence(r).get("pr_number"),
-             "unit": row_evidence(r).get("unit"), "head_sha": row_evidence(r).get("head_sha"), "result": r.get("result")}
+             "unit": row_evidence(r).get("unit"), "head_sha": row_evidence(r).get("head_sha"), "result": r.get("result"),
+             "stage": row_evidence(r).get("stage"), "binding_revision": row_evidence(r).get("binding_revision")}
             for r in rows]
 
 
@@ -185,7 +187,7 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own:
         repo = repo_slug(workstream)
         facts["completed"], facts["rounds"] = _rounds(workstream, tasks, repo)
         facts.update(landed=landed_changes(repo), restacks=sent_restacks(repo), mv_results=_mv_results(workstream, repo))
-    facts["integration_branch"] = bound_branch(workstream)
+    facts["binding"] = recorded_workstream(workstream)[0]
     facts["pending_decisions"] = _pending_decisions(workstream, board)
     facts["builds"] = _builds(conn, tasks, repo, facts)
     return facts

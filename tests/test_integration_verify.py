@@ -225,15 +225,27 @@ class TestIntegrationVerifyFlow(unittest.TestCase):
                              {**{k: first[k] for k in PROVENANCE}, "round_id": last["id"]})
             self.assertNotIn("specialists", last["evidence"])
 
-    def _resumed(self, v: _Verify, ws: str) -> dict[str, Any]:
-        """The evidence of the newest round after a pause and a resume that finished."""
+    def _resume(self, v: _Verify, ws: str, started: int) -> list[str]:
+        """The ``next_steps`` of a pause and a resume that finished and started ``started`` rounds."""
         from factonio.orchestrator import pause_workstream, resume_workstream
 
         rounds = v.rounds()
         pause_workstream(ws, why="wait")
         resumed = resume_workstream(ws, why="go")
-        self.assertEqual((resumed["ok"], resumed["paused"], v.rounds()), (True, False, rounds + 1), resumed)
+        self.assertEqual((resumed["ok"], resumed["paused"], v.rounds()), (True, False, rounds + started), resumed)
+        self.assertTrue(resume_workstream(ws, why="again")["already_resumed"])
+        return list(resumed["next_steps"])
+
+    def _resumed(self, v: _Verify, ws: str) -> dict[str, Any]:
+        """The evidence of the one round a pause and a resume started."""
+        self.assertEqual(self._resume(v, ws, 1), [])
         return dict(_trail_rows("spawn_verify")[0]["evidence"])
+
+    def _move(self, v: _Verify) -> str:
+        """Bind the Workstream to another branch, ``integ2``; its tip."""
+        sha = v.fx.advance("fork", "integ2", "other", start="main")
+        self.assertEqual(_run("integration-branch", v.ws, "--set", "integ2")[0], 0)
+        return sha
 
     def test_a_resumed_unit_is_compared_with_the_branch_bound_now(self) -> None:
         for name, handoff, move in (("moved", {"base_branch": "integ"}, True), ("no recorded base", {}, False)):
@@ -241,8 +253,7 @@ class TestIntegrationVerifyFlow(unittest.TestCase):
                 v.fx.finish(v.build(), repo="acme/app", branch=v.unit[0], head_sha=v.unit[1], **handoff)
                 base, sha = "integ", v.integ
                 if move:
-                    base, sha = "integ2", v.fx.advance("fork", "integ2", "other", start="main")
-                    self.assertEqual(_run("integration-branch", v.ws, "--set", base)[0], 0)
+                    base, sha = "integ2", self._move(v)
                 got = self._resumed(v, v.ws)
                 self.assertEqual([got[k] for k in ("stage", "base_branch", "base_sha", "head_sha")],
                                  ["unit", base, sha, v.unit[1]])
@@ -261,14 +272,46 @@ class TestIntegrationVerifyFlow(unittest.TestCase):
                 self.assertEqual([got["stage"], got["base_branch"]], want)
                 self.assertEqual(got["base_sha"], v.integ if attach else v.fx.main)
 
-    def test_resume_names_an_interrupted_combined_round(self) -> None:
-        from factonio.orchestrator import pause_workstream, resume_workstream
+    def test_a_resumed_build_on_the_integration_branch_itself_is_the_combined_round(self) -> None:
+        for unit, bound, want in (("p", "plain", ["combined", "workstream", "main", None]),
+                                  (None, "plain", ["combined", "workstream", "main", None]),
+                                  ("p", "integ", ["unit", "unit", "integ", "p"])):
+            with self.subTest(unit=unit, bound=bound), _verify() as v:
+                ws, branch, head = v.plain()
+                card = next(c for c in v.fx.build(ws, unit).values() if isinstance(c, str) and c.startswith("t_"))
+                v.fx.finish(card, repo="acme/app", branch=branch, base_branch="main", head_sha=head)
+                _git(v.fx.bares["fork"], "fetch", "-q", str(v.fx.checkout), f"{branch}:refs/heads/{branch}")
+                v.fx.expected = v.fx.remotes()  # the owner pushed the finished branch to the fork
+                self.assertEqual(_run("integration-branch", ws, "--set", bound)[0], 0)
+                if bound == branch:
+                    with self.assertRaisesRegex(ValueError, "omit unit"):  # a manual request stays strict
+                        v.verify(branch, "main", ws=ws, unit="p")
+                got = self._resumed(v, ws)
+                self.assertEqual([got["stage"], got["scope"], got["base_branch"], got.get("unit")], want)
+                self.assertEqual(got["head_sha"], head)
+                v.finish({**got, "spawned_cards": [got["verify_code_task_id"], got["verify_behavior_task_id"]]})
+                self.assertIsNone(v.proof(branch, want[2], ws))
+                self.assertEqual(self._resume(v, ws, 0), [], "it is no longer due")
 
+    def test_resume_judges_a_unit_only_by_what_the_current_binding_recorded(self) -> None:
+        def failed(v: _Verify) -> None:
+            self.assertFalse(v.verify(run_mechanical_checks_fn=_checks("fail"))["ok"])
+
+        for name, record, step in (("failed checks", failed, "Mechanical Verification failed for build"),
+                                   ("completed round", lambda v: v.finish(v.verify()), None)):
+            with self.subTest(name), _verify() as v:
+                v.fx.finish(v.build(), repo="acme/app", branch=v.unit[0], base_branch="integ", head_sha=v.unit[1])
+                record(v)
+                steps = self._resume(v, v.ws, 0)
+                self.assertEqual([step in s for s in steps] if step else steps, [True] if step else [])
+                sha = self._move(v)
+                got = self._resumed(v, v.ws)
+                self.assertEqual([got[k] for k in ("stage", "base_branch", "base_sha", "head_sha")],
+                                 ["unit", "integ2", sha, v.unit[1]])
+
+    def test_resume_names_an_interrupted_combined_round(self) -> None:
         def steps(v: _Verify) -> list[str]:
-            pause_workstream(v.ws, why="wait")
-            resumed = resume_workstream(v.ws, why="go")
-            self.assertTrue(resumed["ok"], resumed)
-            return [s for s in resumed["next_steps"] if "combined" in s]
+            return self._resume(v, v.ws, 0)
 
         with _verify() as v:
             v.finish(v.verify("integ", "main"), only=1)
@@ -526,6 +569,31 @@ class TestIntegrationVerifyGuardCore(unittest.TestCase):
                 self.assertIn(why, str(dt.proof_problem({**record, **change}, now)))
         self.assertIsNone(dt.route_problem({**record, "base_sha": "b"}, now))
         self.assertIsNotNone(dt.proof_problem({**record, "base_sha": None}, self.UNIT), "no current base commit")
+
+    def test_resume_starts_one_combined_round_and_never_behind_a_newer_one(self) -> None:
+        from factonio.verification.pause import resume_plan
+
+        old, new = "a" * 40, "b" * 40
+        builds = [{"card_id": f"t_{u}", "repo": "r", "branch": "integ", "unit": u, "recorded_head": h, "completed_at": at}
+                  for u, h, at in (("q", new, "2026-01-02"), ("p", old, "2026-01-01"))]
+        combined = {"repo": "r", "branch": "integ", "unit": None, "head_sha": new, "stage": "combined", "ts": "2026-01-03",
+                    "binding_revision": "d_1", "base_branch": "main", "complete": True, "card_ids": []}
+
+        def plan(builds: list[dict[str, Any]], *rounds: dict[str, Any], bind: Any = self.BIND) -> tuple[list[Any], int]:
+            got = resume_plan({"pending_decisions": 0, "binding": bind, "builds": builds, "rounds": rounds,
+                               "completed": [r for r in rounds if r["complete"]]})
+            return [(s["card_id"], s["unit"], s["head_sha"]) for s in got["start"]], len(got["next_steps"])
+
+        self.assertEqual(plan(builds), ([("t_q", None, new)], 0), "one round for the whole Workstream")
+        self.assertEqual(plan(builds[1:], combined), ([], 0), "the branch was verified at a newer head")
+        self.assertEqual(plan(builds[1:], {**combined, "complete": False}), ([], 1), "interrupted at a newer head")
+        start = [("t_p", None, old)]
+        self.assertEqual(plan(builds[1:], {**combined, "ts": "2025-12-31"}), (start, 0), "before the Build finished")
+        self.assertEqual(plan(builds[1:], {**combined, "binding_revision": "d_0"}), (start, 0), "of an older binding")
+        self.assertEqual(plan([], {**combined, "binding_revision": "d_0"}), ([], 1), "nothing else can start it")
+        unknown = dataclasses.replace(self.BIND, state="unknown")
+        settled = {**combined, "unit": "q", "stage": "unit", "binding_revision": "d_0"}
+        self.assertEqual(plan(builds[:1], settled, bind=unknown), ([], 0), "an unknown binding compares nothing")
 
     def test_a_direct_record_keeps_counting_unless_the_binding_changed(self) -> None:
         now = dt.VerifyStage()
