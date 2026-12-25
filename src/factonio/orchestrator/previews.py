@@ -1,0 +1,466 @@
+"""Publish previews for the owner's surfaces (#473): the reads, the pinned actions, the artifact read and the reconciler that
+the CLI and the Dashboard share. Neither adapter decides a transition.
+
+A read never writes: it shows every record as the durable facts leave it (`verification.preview.reconcile`), and an
+action or `reconcile` stores exactly that before anything else. A preview is never a Verdict or publish consent.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Collection, Iterable, Iterator, Mapping, NamedTuple, NoReturn, Optional
+
+from ..config.config import in_worker_context
+from ..config.preview_store import PreviewStoreUnavailable
+from ..foundation.store_kanban import (
+    KANBAN_WORKSTREAM_COLUMN, StoreChangedError, load_runs_by_task, query_workstream_cards,
+)
+from ..foundation.validators import validate_full_sha, validate_workstream_slug
+from ..projections.preview_rows import (
+    Offer, PreviewRow, Reader, attempt_row, cleanup_rows, unit_rows,
+)
+from ..projections.preview_served import ServedArtifact, serve_artifact
+from ..projections.watermark import StoreUnavailableError, host_roots, open_kanban
+from ..repos import preview_host as host
+from ..repos.build_records import recorded_preview_hint
+from ..repos.pause_gate import forge_pause_refusal
+from ..repos.preview_files import recorded_artifact
+from ..repos.preview_recipe import committed_recipe, granted_digests, registered_checkout
+from ..verification import preview
+from ..verification.preview import Candidate, Lifecycle, Review, UnitRef
+from ..verification.preview_material import MaterialRefused
+from .common import facade
+from .preview_target import UNKNOWN, live_heads, published_revisions, publishes_on_request, target_refusal
+
+ACTIONS = (preview.START, preview.RETRY, preview.STOP, preview.RETRY_CLEANUP, preview.CLEAR)
+OWNER_ONLY = "Publish previews are owner-only: a worker cannot change them."
+UNAVAILABLE = "The preview state is unavailable."
+PAUSED = "The Workstream is paused, or its state cannot be confirmed. A current preview stays available."
+INTEGRATION = "This Workstream delivers through an integration branch, which cannot be published yet."
+NOT_FOUND = "No such preview."
+_CLOSED = (preview.CLOSED,)
+
+
+class PreviewError(Exception):
+    """A refusal both surfaces can show as is: a stable ``code`` and a message without paths or internals."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code  # forbidden, invalid_request, not_found, conflict or store_unavailable
+
+
+def _conflict(message: str = preview.REFUSALS["stale"]) -> NoReturn:
+    raise PreviewError("conflict", message)
+
+
+@contextmanager
+def _stores() -> Iterator[None]:
+    """What the core refuses is a conflict; a store or host that cannot be read or written is unavailable."""
+    try:
+        yield
+    except preview.PreviewRefused as exc:
+        raise PreviewError("conflict", str(exc)) from None
+    except (PreviewStoreUnavailable, StoreUnavailableError, StoreChangedError, sqlite3.Error, OSError, ValueError):
+        raise PreviewError("store_unavailable", UNAVAILABLE) from None
+
+
+# --- facts -------------------------------------------------------------------------------------------------------
+
+
+class _Scope(NamedTuple):
+    """One Workstream as the board and Trail describe it. ``known`` is ``False`` when this board has no Card of it."""
+
+    known: bool
+    closed: bool
+    candidates: tuple[Mapping[str, Any], ...]
+
+
+class _Unit(NamedTuple):
+    stored: Review
+    review: Review  # ``stored`` as the facts leave it: what is shown
+    over: tuple[str, ...]
+    offer: Optional[Offer]
+    reader: Reader
+
+
+def _scope(workstream: str) -> _Scope:
+    for _detail, facts in facade().load_views(only=workstream):
+        return _Scope(True, facts["closed"], tuple(facts["preview_candidates"]))
+    with open_kanban() as conn:
+        if conn is None:
+            return _Scope(False, False, ())
+        status, cards, _runs = query_workstream_cards(Path(), workstream=workstream, conn=conn)
+    if status != "ok":
+        raise StoreUnavailableError(UNAVAILABLE)
+    return _Scope(bool(cards), bool(cards) and all(c["status"] == "archived" for c in cards), ())
+
+
+def _reader(ref: UnitRef, branches: Iterable[str] = ()) -> Reader:
+    checkout = registered_checkout(ref)
+    return Reader(granted_digests(ref), live_heads(checkout[0] if checkout else None, branches),
+                  host_roots({ref.repo: facade().get_repo(ref.repo) or {}}))
+
+
+def _offer(ref: UnitRef, found: Mapping[str, Any], held: Optional[str]) -> Optional[Offer]:
+    """The start ``found`` allows, ``None`` when its commit declares no valid recipe."""
+    checkout = registered_checkout(ref)
+    try:
+        recipe = committed_recipe(checkout[0], found["head_sha"]) if checkout is not None else None
+    except ValueError:
+        return None
+    if recipe is None:
+        return None
+    candidate = Candidate(found["unit_key"], found["build"], found["branch"], found["base"], found["head_sha"],
+                          recipe.digest, recipe.recipe["kind"])
+    return Offer(candidate, held or found["hold"])
+
+
+def _held(workstream: str, repo: Optional[str] = None, branch: Optional[str] = None) -> Optional[str]:
+    """Why Publish itself would not deliver for ``workstream`` now, whatever the revision, else ``None``."""
+    refusal = forge_pause_refusal(workstream, repo, branch, "starting a preview")
+    if refusal is None:
+        return None
+    return INTEGRATION if refusal.get("blocked_by") == "integration_unavailable" else PAUSED
+
+
+def _candidates(workstream: str, scope: _Scope) -> dict[UnitRef, Mapping[str, Any]]:
+    """The publish candidates of Repositories whose verified branches wait for the owner."""
+    found = {}
+    for candidate in scope.candidates:
+        entry = facade().get_repo(candidate["repo"])
+        if entry is not None and publishes_on_request(entry):
+            found[UnitRef(str(entry["slug"]), workstream, candidate["unit"])] = candidate
+    return found
+
+
+def _readers(stored: Iterable[Review], found: Mapping[UnitRef, Mapping[str, Any]]) -> dict[str, Reader]:
+    """One `Reader` per Repository, whatever its number of Units."""
+    branches: dict[str, set[str]] = {}
+    for review in stored:
+        branches.setdefault(review.ref.repo, set()).update(a.candidate.branch for a in review.attempts)
+    for ref, candidate in found.items():
+        branches.setdefault(ref.repo, set()).add(candidate["branch"])
+    refs = {r.repo: r for r in [*(s.ref for s in stored), *found]}
+    return {repo: _reader(refs[repo], names) for repo, names in branches.items()}
+
+
+def _units(workstream: str, reviews: Collection[Review], scope: _Scope, *, offers: bool = True) -> list[_Unit]:
+    """Every Unit of ``workstream`` with a review or a publish candidate. ``reviews`` were read before ``scope``, so a
+    review started since is never judged by older facts. One Trail read and one Git call per Repository in total."""
+    stored, found = {r.ref: r for r in reviews}, _candidates(workstream, scope)
+    if not stored and not found:
+        return []
+    published, readers = published_revisions(), _readers(reviews, found)
+    held = _held(workstream) if offers and found else None
+    out = []
+    for ref in {**stored, **found}:
+        review, reader, candidate = stored.get(ref) or Review(ref), readers[ref.repo], found.get(ref)
+        revision = (candidate["branch"], candidate["head_sha"]) if candidate else None
+        gone = published.get(str((facade().get_repo(ref.repo) or {}).get("repo") or "").lower(), frozenset())
+        over = preview.ended(review, Lifecycle(scope.closed, revision, gone, reader.heads))
+        current = candidate is not None and not scope.closed and revision not in gone \
+            and reader.heads.get(candidate["branch"]) == candidate["head_sha"]
+        offer = _offer(ref, candidate, held) if offers and candidate and current else None
+        out.append(_Unit(review, preview.reconcile(review, over, granted=reader.granted), over, offer, reader))
+    return out
+
+
+def _load(workstream: str) -> tuple[_Scope, list[_Unit]]:
+    reviews = [r for r in host.STORE.read_all() if r.ref.workstream == workstream]
+    scope = _scope(workstream)
+    return scope, _units(workstream, reviews, scope)
+
+
+def _recorded(review: Review) -> _Unit:
+    """``review`` from the record and the grants alone: what recovery needs once its Workstream is gone."""
+    reader = _reader(review.ref)
+    return _Unit(review, preview.reconcile(review, (), granted=reader.granted), (), None, reader)
+
+
+# --- reads -------------------------------------------------------------------------------------------------------
+
+
+def _slug(workstream: Any) -> str:
+    try:
+        return validate_workstream_slug(workstream)
+    except ValueError:
+        raise PreviewError("invalid_request", "workstream must be a Workstream name.") from None
+
+
+def list_previews(workstream: Any) -> list[PreviewRow]:
+    """Every review of ``workstream`` and every start it offers, complete and without artifact bytes; empty when it has
+    neither. ``not_found`` for a Workstream nothing is known about. Reads only."""
+    name = _slug(workstream)
+    with _stores():
+        scope, units = _load(name)
+        if not units and not scope.known:
+            raise PreviewError("not_found", "No Workstream with that name.")
+        return [row for u in units for row in unit_rows(u.review, u.offer, u.reader)]
+
+
+def list_cleanup() -> list[PreviewRow]:
+    """Every pending, failed or blocked cleanup of every Workstream, closed and archived ones included. It needs neither
+    the board nor the Trail. Reads only."""
+    with _stores():
+        units = [_recorded(r) for r in host.STORE.read_all() if any(a.state not in _CLOSED for a in r.attempts)]
+        return [row for u in units for row in cleanup_rows(u.review, u.reader)]
+
+
+def read_artifact(preview_id: Any) -> ServedArtifact:
+    """The current artifact of ``preview_id`` as it may be presented: revalidated against the record, the live branch,
+    the grants and the accepted bytes, before and after they are read. ``not_found`` once it is retired or hidden."""
+    if not isinstance(preview_id, str):
+        raise PreviewError("invalid_request", "preview_id must be a string.")
+    with _stores():
+        workstream = next((r.ref.workstream for r in host.STORE.read_all() if r.find(preview_id)), None)
+        served = _served(workstream, preview_id) if workstream else None
+        if served is None:
+            raise PreviewError("not_found", NOT_FOUND)
+        return served
+
+
+def _shown(workstream: str, preview_id: str) -> Optional[tuple[_Unit, preview.Attempt]]:
+    for unit in _load(workstream)[1]:
+        attempt = unit.review.find(preview_id)
+        if attempt is not None and attempt.artifact is not None and preview.shown_material(
+                unit.review, preview_id, head_sha=unit.reader.heads.get(attempt.candidate.branch, ""),
+                granted=unit.reader.granted):
+            return unit, attempt
+    return None
+
+
+def _served(workstream: str, preview_id: str) -> Optional[ServedArtifact]:
+    shown = _shown(workstream, preview_id)
+    if shown is None or shown[1].artifact is None:
+        return None
+    unit, attempt = shown
+    data = host.material_dir(preview_id)
+    roots = (*unit.reader.roots, str(data.parent))
+    try:
+        served = serve_artifact(data, recorded_artifact(data, shown[1].artifact, roots=roots), roots=roots)
+    except MaterialRefused as exc:
+        if _shown(workstream, preview_id) is None:  # retired while it was read: its files are going away
+            return None
+        raise PreviewError("forbidden", str(exc)) from None
+    again = _shown(workstream, preview_id)
+    return served if again is not None and again[1] == attempt else None
+
+
+# --- actions -----------------------------------------------------------------------------------------------------
+
+
+def refuse_worker() -> None:
+    """Every mutation is the owner's. Surfaces call this before they read a request or a target; `act` does too."""
+    if in_worker_context():
+        raise PreviewError("forbidden", OWNER_ONLY)
+
+
+def _check_request(action: Any, pins: Mapping[str, Any], preview_id: Any, confirm: Any) -> None:
+    if action not in ACTIONS:
+        raise PreviewError("invalid_request", f"action must be one of {', '.join(ACTIONS)}.")
+    for name, value in pins.items():
+        if not isinstance(value, str) or not value.strip():
+            raise PreviewError("invalid_request", f"{name} must be a non-empty string.")
+    _slug(pins["workstream"])
+    try:
+        validate_full_sha(pins["expected_head_sha"], "expected_head_sha")
+    except ValueError:
+        raise PreviewError("invalid_request", "expected_head_sha must be a full commit SHA.") from None
+    if (preview_id is None) != (action == preview.START) or not isinstance(preview_id, (str, type(None))):
+        raise PreviewError("invalid_request", "preview_id names an existing preview, and a start takes none.")
+    if confirm is not (True if action == preview.CLEAR else None):
+        raise PreviewError("invalid_request", preview.REFUSALS["confirmation_required"] if action == preview.CLEAR
+                           else "Only clear takes a confirmation.")
+
+
+def act(action: str, *, workstream: str, unit_key: str, expected_head_sha: str, version: str,
+        preview_id: Optional[str], confirm: Optional[bool] = None) -> PreviewRow:
+    """Run one owner action served by a row, with exactly its pins, and return the updated row. Its work goes on in the
+    background. Spent, stale or disallowed pins are a ``conflict`` with nothing started."""
+    refuse_worker()
+    pins = {"workstream": workstream, "unit_key": unit_key, "expected_head_sha": expected_head_sha, "version": version}
+    _check_request(action, pins, preview_id, confirm)
+    starts = action in (preview.START, preview.RETRY)
+    with _stores():
+        units = _load(workstream)[1] if starts else [
+            _recorded(r) for r in host.STORE.read_all() if r.ref.workstream == workstream and r.find(preview_id)]
+        unit, number = _pinned(units, action, pins, preview_id)
+        if starts:
+            _recheck(unit)
+        host.reconcile_preview(unit.stored.ref, unit.over)  # store what the pins were read from
+        return _run(action, unit, number, preview_id)
+
+
+def _pinned(units: Iterable[_Unit], action: str, pins: Mapping[str, str], preview_id: Optional[str]) -> tuple[_Unit, int]:
+    """The Unit and the record version the served row behind ``pins`` stands for, when it still offers ``action``."""
+    known = False
+    for unit in units:
+        for row in unit_rows(unit.review, unit.offer, unit.reader):
+            if (row["unit_key"] != pins["unit_key"]) if preview_id is None else (row["preview_id"] != preview_id):
+                continue
+            known = True
+            found = next((a for a in row["actions"] if a["kind"] == action), None)
+            if found is None or found["pins"] != {**pins, "preview_id": preview_id}:
+                continue
+            if not found["enabled"]:
+                _conflict(str(found["disabled_reason"]))
+            attempt = unit.review.find(preview_id)
+            return unit, attempt.version if attempt else unit.review.slot_version
+    if known:
+        _conflict()
+    raise PreviewError("not_found", NOT_FOUND)
+
+
+def _recheck(unit: _Unit) -> None:
+    """The start's target once more, by the very checks Publish makes, beyond what the row's facts already showed."""
+    assert unit.offer is not None
+    ref, candidate = unit.stored.ref, unit.offer.candidate
+    repo = str((facade().get_repo(ref.repo) or {}).get("repo") or "")
+    held = _held(ref.workstream, repo, candidate.branch)
+    if held is not None:
+        _conflict(held)
+    refusal = target_refusal(ref, candidate)
+    if refusal == UNKNOWN:
+        raise PreviewError("store_unavailable", UNKNOWN)
+    if refusal is not None:
+        _conflict(refusal)
+
+
+def _hint(candidate: Candidate) -> Optional[str]:
+    with open_kanban() as conn:
+        runs = load_runs_by_task(conn, [candidate.build]).get(candidate.build, []) if conn is not None else []
+    return recorded_preview_hint(runs, branch=candidate.branch, head_sha=candidate.head_sha)
+
+
+def _run(action: str, unit: _Unit, number: int, preview_id: Optional[str]) -> PreviewRow:
+    ref = unit.stored.ref
+    if unit.offer is not None and action in (preview.START, preview.RETRY):
+        candidate = unit.offer.candidate
+        hint = _hint(candidate)
+        review = host.start_preview(ref, candidate, version=number, hint=hint) if preview_id is None else \
+            host.retry_preview(ref, candidate, failed_id=preview_id, version=number, hint=hint)
+        shown = review.current or review.cleanup[-1]  # its run could not be opened: recorded as interrupted
+        return attempt_row(review, shown, unit.reader, unit.offer)
+    assert preview_id is not None
+    if action == preview.STOP:
+        review = host.stop_preview(ref, preview_id, version=number)
+    elif action == preview.RETRY_CLEANUP:
+        review = host.retry_preview_cleanup(ref, preview_id, version=number)
+    else:
+        review = host.clear_preview(ref, preview_id, version=number, confirm=True)
+    after = review.find(preview_id) or unit.review.find(preview_id)
+    assert after is not None
+    if review.find(preview_id) is None:  # settled while a newer review holds the slot
+        after = preview.settled(after, review.generation)
+    return attempt_row(review, after, unit.reader)
+
+
+# --- reconciliation ----------------------------------------------------------------------------------------------
+
+
+def reconcile(workstream: Optional[str] = None) -> None:
+    """Store what the durable facts say about every open review (of one Workstream): retire what was published, replaced
+    or closed and block what lost its approval. It starts no preview. While a Workstream's facts cannot be read, only
+    its approvals are judged. `PreviewStoreUnavailable` when the records themselves cannot be read."""
+    reviews: dict[str, list[Review]] = {}
+    for review in host.STORE.read_all():
+        if workstream in (None, review.ref.workstream) and any(a.state not in _CLOSED for a in review.attempts):
+            reviews.setdefault(review.ref.workstream, []).append(review)
+    for name, mine in reviews.items():
+        try:
+            units = _units(name, mine, _scope(name), offers=False)
+        except (StoreUnavailableError, StoreChangedError, sqlite3.Error, OSError, ValueError) as exc:
+            facade().logger.warning("factonio preview facts unavailable: %s", type(exc).__name__)
+            units = [_recorded(r) for r in mine]
+        for unit in units:
+            if unit.review != unit.stored:
+                _settle(unit.stored.ref, unit.over)
+
+
+_CLOSES_WORKSTREAM = {("archive_workstream", "archived"), ("close_workstream", "done")}
+
+
+def _registered_slug(repo: Any) -> str:
+    text = str(repo or "")
+    return str((facade().get_repo(text) or {}).get("slug") or text)
+
+
+def _closes_workstream(row: Mapping[str, Any]) -> bool:
+    if (row["decision"], row["result"]) in _CLOSES_WORKSTREAM:
+        return True
+    ev = row["evidence"]  # a confirmed close that also archived its whole Workstream
+    return row["decision"] == "close_change" and ev.get("archive_workstream") is True and ev["gate"]["check"] == "closed"
+
+
+def _ends(row: Mapping[str, Any], ref: UnitRef, attempt: preview.Attempt) -> bool:
+    if row["decision"] != "publish_change":
+        return ref.workstream == row["workstream"]
+    ev = row["evidence"]  # whichever Workstream the publish named, if any
+    return attempt.candidate.branch == ev.get("branch") and ref.repo == _registered_slug(ev.get("repo"))
+
+
+def on_decision_written(row: Mapping[str, Any]) -> None:
+    """`trail` written listener: end every review a confirmed publication, an Archive or a manual Done closes and open its
+    cleanup in the background. The row is already committed, so nothing here can delay, fail or replay what it records.
+    A row missed here is found again by `reconcile`."""
+    try:
+        if not _closes_workstream(row) and (row["decision"], row["result"]) != ("publish_change", "published"):
+            return
+        for review in host.STORE.read_all():
+            over = [a.preview_id for a in review.attempts if a.state not in _CLOSED and _ends(row, review.ref, a)]
+            if over:
+                _settle(review.ref, over)
+    except Exception as exc:  # an observer never fails the decision it observed
+        facade().logger.warning("factonio preview retirement postponed: %s", type(exc).__name__)
+
+
+def _settle(ref: UnitRef, over: Collection[str]) -> None:
+    try:
+        host.reconcile_preview(ref, over)
+    except (PreviewStoreUnavailable, OSError) as exc:  # the next tick tries again; other reviews go on
+        facade().logger.warning("factonio preview retirement postponed: %s", type(exc).__name__)
+
+
+def recover() -> None:
+    """`reconcile`, then report runs that died and remove what settled previews left behind."""
+    for step in (reconcile, host.recover_previews):
+        try:
+            step()
+        except Exception as exc:  # one failing step never stops the other, nor the caller's loop
+            facade().logger.warning("factonio preview recovery postponed: %s", type(exc).__name__)
+
+
+_RECOVERING = threading.Lock()
+
+
+def on_dispatch_tick(**kwargs: Any) -> None:
+    """`on_kanban_dispatch_tick`: one `recover` at a time, off the dispatcher's thread."""
+    if kwargs.get("dry_run") or not _RECOVERING.acquire(blocking=False):
+        return
+
+    def run() -> None:
+        try:
+            recover()
+        finally:
+            _RECOVERING.release()
+
+    try:
+        threading.Thread(target=run, name="factonio-preview-recovery", daemon=True).start()
+    except RuntimeError:  # the process is exiting
+        _RECOVERING.release()
+
+
+def on_task_completed(**kwargs: Any) -> None:
+    """`kanban_task_completed`: a passing Verify may have replaced the revision under review. In line, since the worker
+    that completed the Card exits next."""
+    try:
+        with open_kanban() as conn:
+            row = None if conn is None else conn.execute(
+                f"SELECT {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE id = ?", (kwargs.get("task_id"),)).fetchone()
+        if row is not None and row[0]:
+            reconcile(str(row[0]))
+    except Exception as exc:  # a hook never breaks a Kanban transition
+        facade().logger.warning("factonio preview reconciliation postponed: %s", type(exc).__name__)

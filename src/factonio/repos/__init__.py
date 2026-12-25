@@ -72,7 +72,7 @@ if TYPE_CHECKING:
         verify_patch_continuity,
     )
     from .pr_gate import inspect_pr_gate, inspect_stack_gate
-    from .publish_change import publish_pr
+    from .publish_change import local_publish_decision, publish_pr
     from .publish_merge import inspect_change_gate, land_change, merge_pr
     from .countersign import (
         COUNTERSIGN_OWNER_ONLY_ERROR,
@@ -146,7 +146,7 @@ else:
         ".integration_fork": "integration_view resolve_integration_fork",
         ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
         "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",
-        ".publish_change": "publish_pr",
+        ".publish_change": "local_publish_decision publish_pr",
         ".publish_merge": "inspect_change_gate land_change merge_pr",
         ".countersign": "COUNTERSIGN_OWNER_ONLY_ERROR CountersignConflictError CountersignForgeError "
         "CountersignOwnerOnlyError CountersignUnavailableError countersign_change countersign_specialists "
@@ -207,6 +207,7 @@ __all__ = [
     "inspect_pr_patch_id",
     "inspect_stack_gate",
     "kick_base_refresh",
+    "local_publish_decision",
     "kick_gate_refresh_if_due",
     "land_change",
     "merge_pr",

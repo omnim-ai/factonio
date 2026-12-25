@@ -14,16 +14,16 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Collection, Optional
 
 from ..config.preview_store import new_preview_id
 from ..foundation.git_cli import minimal_subprocess_env
-from ..foundation.store_kanban import get_root_hermes_home_path
+from ..foundation.store_kanban import get_root_hermes_home_path, resolve_kanban_db_path
 from ..verification import preview
 from ..verification.preview import Attempt, Candidate, Review, UnitRef
 from . import preview_space as space
 from .preview_recipe import granted_digests
-from .preview_run import STORE
+from .preview_records import STORE
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 # Run by name: this layer cannot import the entry point, which supplies the output redaction.
@@ -33,9 +33,11 @@ _RUNNING = (preview.STARTING, preview.CLEANING)
 
 
 def _spawn(request: dict[str, Any], lock_fd: Optional[int] = None) -> None:
-    """A detached run with Factonio's home and no other variable of the caller beyond the command allowlist."""
+    """A detached run with Factonio's home, the caller's board (its verification is read again) and no other variable
+    of the caller beyond the command allowlist."""
     env = {k: v for k, v in minimal_subprocess_env().items() if not k.startswith("FACTONIO_")}
     env["HERMES_HOME"] = str(get_root_hermes_home_path())
+    env["HERMES_KANBAN_DB"] = str(resolve_kanban_db_path())
     modules = [str(_SOURCE_ROOT), *(p for p in sys.path if os.path.isabs(p))]  # Hermes may be importable only here
     proc = subprocess.Popen(
         [sys.executable, "-P", "-c", _BOOT, json.dumps(modules), json.dumps({**request, "lock_fd": lock_fd})], cwd="/",
@@ -104,10 +106,10 @@ def stop_preview(ref: UnitRef, preview_id: str, *, version: int) -> Review:
     return _act(ref, lambda r: preview.stop(r, preview_id, version=version, granted=granted))
 
 
-def retire_preview(ref: UnitRef, preview_id: str) -> Review:
-    """`stop_preview` for a lifecycle event, which has no version and may repeat."""
+def reconcile_preview(ref: UnitRef, over: Collection[str] = ()) -> Review:
+    """`preview.reconcile` against the current grants. For lifecycle events, which have no version and may repeat."""
     granted = granted_digests(ref)
-    return _act(ref, lambda r: preview.retire(r, preview_id, granted=granted))
+    return _act(ref, lambda r: preview.reconcile(r, over, granted=granted))
 
 
 def retry_preview_cleanup(ref: UnitRef, preview_id: str, *, version: int) -> Review:
@@ -121,6 +123,11 @@ def clear_preview(ref: UnitRef, preview_id: str, *, version: int, confirm: bool)
     with contextlib.suppress(OSError):  # `recover_previews` removes them later
         _spawn({"discard": preview_id})
     return review
+
+
+def material_dir(preview_id: str) -> Path:
+    """Where the accepted artifact of ``preview_id`` lies, inside the attempt's own private directory."""
+    return space.data_dir(preview_id)
 
 
 def recover_previews() -> None:

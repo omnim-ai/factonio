@@ -1,0 +1,586 @@
+"""Publish previews bound to delivery: which verified branches may be reviewed, what ends a review and how recovery finds
+what was missed. Real Repositories, boards, Trail rows, publishes and recipe commands under an isolated home; only the
+forge CLI is faked and runs execute in this process (`HostCase.drain`).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import sqlite3
+import time
+import unittest
+from types import SimpleNamespace
+from typing import Any, Iterator, Optional
+from unittest import mock
+
+from tests._harness_fixtures import _git, approve_test_repo
+from tests._repo_fixtures import PublishGh, _complete, _set_repo_field, _trail_rows, known_workstream, seed_local_verification
+from tests.test_preview_host import LIVE, HostCase
+
+import factonio
+from factonio import trail
+from factonio.config.config import get_repo
+from factonio.config.preview_store import PreviewStoreUnavailable, previews_dir
+from factonio.harness.approval import approve_harness
+from factonio.orchestrator import previews
+from factonio.orchestrator.pause_actions import pause_workstream
+from factonio.orchestrator.workstream_done import mark_workstream_done
+from factonio.repos import archive_workstream, preview_host as host, preview_space as space, publish_pr
+from factonio.repos.publish_remote import base_target
+from factonio.verification import preview as pv
+
+WS = "acme-svc-w"
+ARTIFACT = 'printf "%s" "$BODY" > "$FACTONIO_PREVIEW_DATA_DIR/report.md"\n' \
+           'printf \'{"artifact":"report.md"}\' > "$FACTONIO_PREVIEW_RESULT_PATH"\n'
+
+
+class LifecycleCase(HostCase):
+    """`acme/svc` with a remote whose ``main`` exists. The owner's calls are made as the owner: this suite may itself run
+    inside a worker."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(mock.patch.object(previews, "in_worker_context", return_value=False))
+        known_workstream(WS)
+        self.cards: list[str] = []
+
+    def deliver(self, serve: str = LIVE, stop: str = "", *, branch: str = "feat/x", unit: Optional[str] = "one",
+                verified: bool = True, workstream: str = WS, hint: Any = None, **recipe: Any) -> str:
+        """A Build of ``unit`` left local on ``branch``, with its passing verification; returns its head."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        first = not self.cards
+        (self.repo / "revision").write_text(str(len(self.cards)), encoding="utf-8")
+        sha = self.commit(serve, stop, verify=False, **recipe).head_sha
+        _git(self.repo, "branch", "-f", branch, sha)
+        if first:
+            origin = self.home.parent / "origin.git"
+            _git(self.home.parent, "init", "-q", "--bare", str(origin))
+            _git(self.repo, "remote", "add", "origin", str(origin))
+            _git(self.repo, "push", "-q", "origin", f"{sha}:refs/heads/main")
+        known_workstream(workstream)
+        body = "- Repository: `acme/svc`\n" + (f"- Unit: `{unit}`\n" if unit else "")
+        with connect_closing() as conn:
+            card = kb.create_task(conn, title=f"[build] {unit or branch}", body=body, assignee="factonio",
+                                  tenant=workstream, skills=["factonio:build"])
+        _complete(card, None, phase="build", publish_policy="ask", repo="acme/svc", branch=branch, base_branch="main",
+                  head_sha=sha, **({"preview_hint": hint} if hint else {}))
+        self.cards.append(card)
+        if verified:
+            self.cards += seed_local_verification("acme/svc", branch, sha, workstream=workstream)
+        return sha
+
+    # --- the owner ---
+
+    def rows(self, workstream: str = WS) -> list[dict[str, Any]]:
+        return [dict(r) for r in previews.list_previews(workstream)]
+
+    def row(self, **want: Any) -> dict[str, Any]:
+        found = [r for r in self.rows() if all(r[k] == v for k, v in want.items())]
+        self.assertEqual(len(found), 1, self.rows())
+        return found[0]
+
+    def offered(self, row: dict[str, Any]) -> dict[str, Optional[str]]:
+        for a in row["actions"]:
+            self.assertEqual(a["enabled"], a["disabled_reason"] is None)
+        return {a["kind"]: a["disabled_reason"] for a in row["actions"]}
+
+    def do(self, row: dict[str, Any], kind: str, **extra: Any) -> dict[str, Any]:
+        """Send exactly the served pins of ``row``'s ``kind``."""
+        action = next(a for a in row["actions"] if a["kind"] == kind)
+        return dict(previews.act(kind, **action["pins"], **extra))
+
+    def conflict(self, code: str, *args: Any, **kw: Any) -> str:
+        before = self.records()
+        with self.assertRaises(previews.PreviewError) as caught:
+            self.do(*args, **kw)
+        self.assertEqual((caught.exception.code, self.records(), self.queue), (code, before, []), str(caught.exception))
+        return str(caught.exception)
+
+    def reviewed(self, **want: Any) -> dict[str, Any]:
+        """Start the offered review and let it get ready."""
+        self.do(self.row(state="idle", **want), "start")
+        self.drain()
+        return self.row(state="ready", **want)
+
+    def records(self) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in previews_dir().glob("*.json")} if previews_dir().is_dir() else {}
+
+    def stored(self, preview_id: str) -> pv.Attempt:
+        return next(a for r in host.STORE.read_all() for a in r.attempts if a.preview_id == preview_id)
+
+    def cleaned(self, preview_id: str) -> bool:
+        return self.logged(f"stopped.{preview_id}") == ["x"] and preview_id not in space.residue()
+
+    # --- the delivery ---
+
+    def publish(self, sha: str, gh: Any = None, branch: str = "feat/x", **kw: Any) -> dict[str, Any]:
+        with mock.patch("factonio.repos._run_gh", gh or PublishGh(head=sha)):
+            return publish_pr("acme/svc", branch, expected_head_sha=sha, title="x", base_branch="main", **kw)
+
+    def hook(self, name: str, **kwargs: Any) -> None:
+        """Fire the preview callbacks the plugin registers for ``name``."""
+        ctx = mock.MagicMock()
+        factonio._register_preview_hooks(ctx)
+        for call in ctx.register_hook.call_args_list:
+            if call.args[0] == name:
+                call.args[1](**kwargs)
+
+    @contextlib.contextmanager
+    def missed(self) -> Iterator[None]:
+        """The event's immediate notification never arrives."""
+        with mock.patch.object(trail.decisions, "_WRITTEN_LISTENERS", []):
+            yield
+
+
+class TestPreviewTargets(LifecycleCase):
+    def test_a_verified_ask_branch_offers_an_explicit_start_and_verification_starts_none(self) -> None:
+        sha = self.deliver(hint="/items/42")
+        row = self.row()
+        self.assertEqual({k: row[k] for k in ("repo", "workstream", "unit_key", "branch", "head_sha", "kind", "state",
+                                              "preview_id", "error", "url", "artifact")},
+                         {"repo": "acme-svc", "workstream": WS, "unit_key": "local:feat/x", "branch": "feat/x",
+                          "head_sha": sha, "kind": "live", "state": "idle", "preview_id": None, "error": None,
+                          "url": None, "artifact": None})
+        (action,) = row["actions"]
+        self.assertEqual((action["label"], action["endpoint"], action["confirmation"], action["pins"]["preview_id"]),
+                         ("Start preview", "/v2/previews/start", "none", None))
+        previews.reconcile()
+        previews.recover()
+        self.assertEqual((previews_dir().exists(), self.queue, space.residue()), (False, [], set()))
+
+        starting = self.do(row, "start")
+        self.assertEqual((starting["state"], starting["url"], list(self.offered(starting))), ("starting", None, ["stop"]))
+        self.assertEqual(self.queue[0][0]["hint"], "/items/42")
+        self.assertIn("changed", self.conflict_after_queue(row))
+        self.drain()
+        ready = self.row()
+        self.assertEqual((ready["state"], ready["url"]),
+                         ("ready", f"http://127.0.0.1:{self.stored(ready['preview_id']).port}/"))
+
+    def conflict_after_queue(self, row: dict[str, Any]) -> str:
+        """The same pins sent twice: the second submission conflicts and opens no second run."""
+        runs = len(self.queue)
+        with self.assertRaises(previews.PreviewError) as caught:
+            self.do(row, "start")
+        self.assertEqual((caught.exception.code, len(self.queue)), ("conflict", runs))
+        return str(caught.exception)
+
+    def test_no_recipe_no_request_and_no_verification_offer_nothing(self) -> None:
+        sha = self.deliver(verified=False)
+        self.assertEqual(self.rows(), [])  # unverified
+        seed_local_verification("acme/svc", "feat/x", sha, workstream=WS)
+        self.assertEqual(len(self.rows()), 1)
+        for fields in ({"publish_policy": "auto"}, {"publish_policy": "sometimes"}, {"local_only": True}):
+            with self.subTest(fields=fields):
+                _set_repo_field("acme-svc", **{"publish_policy": "ask", "local_only": False, **fields})
+                self.assertEqual(self.rows(), [])
+        _set_repo_field("acme-svc", publish_policy="ask", local_only=False)
+        (self.repo / ".factonio/harness.json").unlink()
+        _git(self.repo, "commit", "-qam", "no recipe")
+        plain = _git(self.repo, "rev-parse", "HEAD")
+        _git(self.repo, "branch", "-f", "feat/x", plain)
+        self.assertEqual(self.rows(), [])  # the branch moved off the verified revision
+        with mock.patch.object(previews, "committed_recipe", return_value=None):
+            _git(self.repo, "branch", "-f", "feat/x", sha)
+            self.assertEqual(self.rows(), [])
+        with self.assertRaises(previews.PreviewError) as caught:
+            self.rows("nobody-knows")
+        self.assertEqual(caught.exception.code, "not_found")
+
+    def test_a_held_candidate_is_shown_but_cannot_start(self) -> None:
+        self.deliver(unit=None)  # a Build without a Unit stamp is known by its branch
+        with mock.patch("factonio.projections.workstream_actions.specialist_hold", return_value=True):
+            self.assertIn("specialist review", self.offered(self.row())["start"] or "")
+        entry = get_repo("acme-svc")
+        assert entry is not None
+        trail.record_remote_base(base_target(entry, "origin", "main"), "missing", int(time.time() * 1000))
+        row = self.row()
+        self.assertEqual(self.offered(row), {"start": "Base branch 'main' does not exist on acme/svc"})
+        self.conflict("conflict", row, "start")
+
+    def test_a_workstream_bound_to_an_integration_fork_cannot_start_what_publish_refuses(self) -> None:
+        self.deliver()
+        offered = self.row()
+        trail.log_decision(phase="orchestrate", decision="start_workstream", why="x", result="started",
+                           repo_slug="acme-svc", workstream=WS, evidence={"integration_branch": "release/x"})
+        self.assertEqual(self.offered(self.row()), {"start": previews.INTEGRATION})
+        self.conflict("conflict", offered, "start")
+
+    def test_a_start_without_approval_says_how_to_enable_it(self) -> None:
+        sha = self.deliver(approve=False)
+        reason = self.offered(self.row())["start"] or ""
+        self.assertIn(f"hermes factonio harness approve acme-svc --ref {sha}", reason)
+        self.conflict("conflict", self.row(), "start")
+        approve_test_repo(self.repo)
+        self.assertEqual(self.offered(self.row()), {"start": None})
+
+    def test_the_target_is_checked_again_when_the_owner_acts_and_before_a_result_is_shown(self) -> None:
+        self.deliver()
+        row = self.row()
+        rejected = {"verified": False, "reason": "rejected meanwhile", "lanes": []}
+        with mock.patch("factonio.repos.publish_verify.local_branch_verification_status", return_value=rejected):
+            self.assertIn("not locally verified", self.conflict("conflict", row, "start"))
+        blocked = {"state": "blocked", "reason": "x"}
+        with mock.patch("factonio.repos.publish_change.specialist_review", return_value=blocked):
+            self.assertIn("specialist review", self.conflict("conflict", row, "start"))
+        with mock.patch("factonio.orchestrator.preview_target.published_revisions", side_effect=sqlite3.OperationalError("/x")):
+            self.conflict("store_unavailable", row, "start")
+        started = self.do(row, "start")
+        with mock.patch("factonio.repos.publish_verify.local_branch_verification_status", return_value=rejected):
+            self.drain()
+        failed = self.row(preview_id=started["preview_id"])
+        self.assertEqual((failed["state"], failed["url"]), ("failed", None))
+        self.assertIn("not locally verified", failed["error"])
+        self.assertTrue(self.cleaned(started["preview_id"]))
+        again = self.do(failed, "retry")
+        self.assertNotEqual(again["preview_id"], started["preview_id"])
+        self.drain()
+        self.assertEqual(self.row()["state"], "ready")
+
+    def test_two_units_are_reviewed_independently(self) -> None:
+        self.deliver()
+        self.deliver(branch="feat/y", unit="two")
+        one, two = self.reviewed(branch="feat/x"), self.reviewed(branch="feat/y")
+        self.assertNotEqual((one["head_sha"], one["url"]), (two["head_sha"], two["url"]))
+        self.do(one, "stop")
+        self.drain()
+        self.assertEqual(self.row(branch="feat/y")["url"], two["url"])
+
+
+class TestPreviewActions(LifecycleCase):
+    def test_a_worker_is_refused_before_anything_is_read(self) -> None:
+        with mock.patch.object(previews, "in_worker_context", return_value=True), \
+                mock.patch.object(host.STORE, "read_all", side_effect=AssertionError("read")), \
+                self.assertRaises(previews.PreviewError) as caught:
+            previews.act("start", workstream="", unit_key="", expected_head_sha="", version="", preview_id=None)
+        self.assertEqual(caught.exception.code, "forbidden")
+
+    def test_invalid_requests_are_told_apart_from_unknown_and_stale_ones(self) -> None:
+        self.deliver()
+        pins = self.row()["actions"][0]["pins"]
+        for over in ({"workstream": "no/slug"}, {"unit_key": ""}, {"expected_head_sha": "abc"}, {"version": 3},
+                     {"preview_id": "x"}, {"confirm": True}):
+            with self.subTest(over=over), self.assertRaises(previews.PreviewError) as caught:
+                previews.act("start", **{**pins, **over})
+            self.assertEqual(caught.exception.code, "invalid_request")
+        for action, over, code in (("publish", {}, "invalid_request"), ("stop", {}, "invalid_request"),
+                                   ("clear", {"preview_id": "a" * 32}, "invalid_request"),
+                                   ("stop", {"preview_id": "a" * 32}, "not_found"),
+                                   ("start", {"unit_key": "local:other"}, "not_found"),
+                                   ("start", {"expected_head_sha": "f" * 40}, "conflict"),
+                                   ("start", {"version": "0" * 32}, "conflict")):
+            with self.subTest(action=action, over=over), self.assertRaises(previews.PreviewError) as caught:
+                previews.act(action, **{**pins, **over})
+            self.assertEqual(caught.exception.code, code)
+        self.assertEqual((self.records(), self.queue), ({}, []))
+
+    def test_stop_keeps_the_publish_request_and_a_late_result_never_shows(self) -> None:
+        self.deliver()
+        starting = self.do(self.row(), "start")
+        stopped = self.do(starting, "stop")
+        self.assertEqual((stopped["state"], stopped["url"], stopped["actions"]), ("cleaning", None, []))
+        self.drain()  # the fenced start first, then its cleanup
+        after = self.row()
+        self.assertEqual((after["state"], after["url"], self.offered(after)), ("closed", None, {"start": None}))
+        self.assertEqual([c["branch"] for c in previews.facade().load_views(only=WS)[0][1]["preview_candidates"]], ["feat/x"])
+        self.assertEqual(_trail_rows("publish_change"), [])
+
+    def test_an_unreadable_store_fails_closed_without_detail(self) -> None:
+        self.deliver()
+        row = self.reviewed()
+        path = next(previews_dir().glob("*.json"))
+        path.write_text("{", encoding="utf-8")
+        for call in (lambda: previews.list_previews(WS), previews.list_cleanup, lambda: self.do(row, "stop"),
+                     lambda: previews.read_artifact(row["preview_id"])):
+            with self.assertRaises(previews.PreviewError) as caught:
+                call()
+            self.assertEqual((caught.exception.code, str(caught.exception)), ("store_unavailable", previews.UNAVAILABLE))
+        with self.assertRaises(PreviewStoreUnavailable):
+            previews.reconcile()
+        previews.recover()  # the background loop survives it
+
+
+class TestPreviewArtifacts(LifecycleCase):
+    def test_a_current_artifact_is_read_redacted_and_only_while_current(self) -> None:
+        body = f"BODY='# Report\nsee {self.home}/x\nok'\n"
+        self.deliver(body + ARTIFACT, kind="artifact")
+        self.assertEqual(self.row()["actions"][0]["label"], "Prepare artifact")
+        row = self.reviewed()
+        self.assertEqual((row["url"], row["artifact"]["endpoint"], row["artifact"]["display"]),
+                         (None, f"/v2/previews/{row['preview_id']}/artifact", "text"))
+        served = previews.read_artifact(row["preview_id"])
+        self.assertTrue(served.redacted)
+        self.assertTrue((served.text or "").startswith("# Report\n") and (served.text or "").endswith("ok"), served.text)
+        self.assertNotIn(str(self.home), served.text or "")
+        path = host.material_dir(row["preview_id"]) / "report.md"
+        original = path.read_bytes()
+        path.write_bytes(original.replace(b"ok", b"no"))
+        self.artifact_refused("forbidden", row["preview_id"])
+        path.write_bytes(original)
+        self.assertEqual(previews.read_artifact(row["preview_id"]).text, served.text)
+
+        real = previews.serve_artifact
+
+        def retired_meanwhile(*args: Any, **kw: Any) -> Any:
+            found = real(*args, **kw)
+            self.do(row, "stop")
+            return found
+
+        with mock.patch.object(previews, "serve_artifact", retired_meanwhile):
+            self.artifact_refused("not_found", row["preview_id"])
+        self.artifact_refused("not_found", row["preview_id"])
+        self.artifact_refused("not_found", "../../etc/passwd")
+        self.artifact_refused("invalid_request", 7)
+
+    def artifact_refused(self, code: str, preview_id: Any) -> None:
+        with self.assertRaises(previews.PreviewError) as caught:
+            previews.read_artifact(preview_id)
+        self.assertEqual(caught.exception.code, code)
+        self.assertNotIn(str(self.home), str(caught.exception))
+
+
+class TestReplacement(LifecycleCase):
+    def test_a_moved_branch_hides_the_review_and_a_verified_one_ends_it(self) -> None:
+        old = self.deliver()
+        ready = self.reviewed()
+        new = self.deliver(verified=False)
+        before = self.records()
+        hidden = self.row()
+        self.assertEqual((hidden["head_sha"], hidden["state"], hidden["url"]), (old, "ready", None))
+        self.assertIn("no longer at this revision", hidden["error"])
+        self.assertEqual(self.offered(hidden), {"stop": None})
+        previews.reconcile()
+        self.assertEqual(self.records(), before)  # an unverified head replaces nothing
+
+        self.cards += seed_local_verification("acme/svc", "feat/x", new, workstream=WS)
+        self.assertEqual({(r["head_sha"], r["state"], r["url"]) for r in self.rows()},
+                         {(old, "cleaning", None), (new, "idle", None)})
+        self.assertEqual(self.records(), before)  # a read only shows it
+        self.hook("kanban_task_completed", task_id=self.cards[-1])
+        self.drain()
+        self.assertTrue(self.cleaned(ready["preview_id"]))
+        self.assertEqual([(r["head_sha"], r["state"], self.offered(r)) for r in self.rows()], [(new, "idle", {"start": None})])
+
+    def test_the_replacement_holds_when_the_unit_key_changes(self) -> None:
+        self.deliver()
+        ready = self.reviewed()
+        new = self.deliver(branch="feat/x-2")
+        self.assertEqual(_git(self.repo, "rev-parse", "feat/x"), ready["head_sha"])
+        row = self.row(state="idle")
+        self.assertEqual((row["unit_key"], row["head_sha"]), ("local:feat/x-2", new))
+        # Starting the new revision first stores the end of the old one, which the pins were read with.
+        self.do(row, "start")
+        self.assertEqual(self.stored(ready["preview_id"]).state, "cleaning")
+        self.drain()
+        self.assertTrue(self.cleaned(ready["preview_id"]))
+        self.assertEqual([(r["branch"], r["state"]) for r in self.rows()], [("feat/x-2", "ready")])
+
+    def test_an_older_cleanup_problem_never_blocks_the_new_revision(self) -> None:
+        self.deliver(stop="exit 3\n")
+        old = self.reviewed()
+        self.deliver()
+        previews.reconcile()
+        self.drain()
+        owed = self.row(state="cleanup_failed")
+        self.assertEqual((owed["preview_id"], self.offered(owed)), (old["preview_id"], {"retry-cleanup": None}))
+        self.assertIn("status 3", owed["error"])
+        self.do(self.row(state="idle"), "start")
+        self.drain()
+        self.assertEqual(sorted(r["state"] for r in self.rows()), ["cleanup_failed", "ready"])
+
+
+class TestRetirement(LifecycleCase):
+    def test_a_publish_without_a_workstream_ends_the_review_and_cleans_up(self) -> None:
+        self.publish_ends_the_review("github", "", None)
+
+    def test_a_failed_cleanup_never_replays_a_gitlab_publish_and_stays_recoverable(self) -> None:
+        self.publish_ends_the_review("gitlab", "exit 3\n", WS)
+
+    def publish_ends_the_review(self, forge: str, stop: str, workstream: Optional[str]) -> None:
+        sha = self.deliver(stop=stop)
+        ready = self.reviewed()
+        change = SimpleNamespace(create_change=lambda req: SimpleNamespace(
+            change_id=7, url="https://gitlab.com/acme/svc/-/merge_requests/7", draft=False, head_sha=sha, base_branch="main"))
+        with contextlib.ExitStack() as stack:
+            if forge == "gitlab":
+                stack.enter_context(mock.patch("factonio.repos.publish_change.is_github", return_value=False))
+                stack.enter_context(mock.patch("factonio.repos.publish_change.repo_forge", return_value=change))
+            res = self.publish(sha, **({"workstream": workstream} if workstream else {}))
+        self.assertTrue(res["ok"] and res["published"], res)
+        attempt = self.stored(ready["preview_id"])
+        self.assertEqual((attempt.state, attempt.url), ("cleaning", None))  # before any cleanup ran
+        self.drain()
+        self.assertEqual([r["result"] for r in _trail_rows("publish_change")], ["published"])
+        if not stop:
+            self.assertTrue(self.cleaned(ready["preview_id"]))
+            self.assertFalse([r for r in self.rows() if r["actions"]])  # published: no start is offered again
+            return
+        (owed,) = previews.list_cleanup()
+        self.assertEqual((owed["state"], owed["head_sha"], owed["unit_key"]), ("cleanup_failed", sha, "local:feat/x"))
+        self.script("stop", "exit 0\n")  # the committed command runs, not this one
+        self.do(dict(owed), "retry-cleanup")
+        self.drain()
+        self.assertEqual((previews.list_cleanup()[0]["state"], len(_trail_rows("publish_change"))), ("cleanup_failed", 1))
+
+    def test_a_publish_under_another_workstream_still_ends_the_review(self) -> None:
+        sha = self.deliver()
+        seed_local_verification("acme/svc", "feat/x", sha, workstream="acme-svc-other")  # it verified the branch too
+        ready = self.reviewed()
+        self.assertTrue(self.publish(sha, workstream="acme-svc-other")["ok"])
+        self.drain()
+        self.assertTrue(self.cleaned(ready["preview_id"]))
+        self.assertEqual([(r["state"], r["actions"]) for r in self.rows()], [("closed", [])])  # no start is offered again
+
+    def test_a_failed_publish_a_pause_and_a_hold_keep_the_review(self) -> None:
+        sha = self.deliver()
+        ready = self.reviewed()
+        self.assertFalse(self.publish(sha, PublishGh(head=sha, create_rc=1))["ok"])
+        self.assertFalse(self.publish("f" * 40)["ok"])
+        previews.reconcile()
+        self.assertEqual(self.row(), ready)
+        self.assertTrue(pause_workstream(WS, why="hold")["ok"])
+        previews.reconcile()
+        self.assertEqual(self.row(), ready)
+        self.do(ready, "stop")  # Stop and recovery stay available
+        self.drain()
+        self.assertEqual(self.offered(self.row()), {"start": previews.PAUSED})
+        self.conflict("conflict", self.row(), "start")
+
+    def test_archive_and_done_end_every_review_of_the_workstream_only(self) -> None:
+        self.deliver(stop="exit 3\n")
+        self.deliver(branch="feat/other", unit="two", workstream="acme-svc-other")
+        ready = self.reviewed()
+        other = self.do(dict(previews.list_previews("acme-svc-other")[0]), "start")
+        self.drain()
+        self.assertTrue(archive_workstream(WS)["ok"])
+        self.assertEqual(self.stored(ready["preview_id"]).state, "cleaning")
+        self.drain()
+        (owed,) = previews.list_cleanup()  # found without its Workstream
+        self.assertEqual((owed["workstream"], owed["state"], self.offered(dict(owed))),
+                         (WS, "cleanup_failed", {"retry-cleanup": None}))
+        self.assertEqual(self.stored(other["preview_id"]).state, "ready")
+
+        decided = {"action": "write", "decision_id": None, "card_ids": []}
+        with mock.patch("factonio.orchestrator.workstream_done.manual_done_decision", return_value=decided):
+            self.assertTrue(mark_workstream_done("acme-svc-other")["ok"])
+        self.assertEqual(self.stored(other["preview_id"]).state, "cleaning")
+        self.drain()
+        self.assertTrue(self.cleaned(other["preview_id"]))
+
+    def test_a_missed_publication_is_found_again_from_durable_facts(self) -> None:
+        self.event_is_found_again("publish")
+
+    def test_a_missed_archive_is_found_again_from_durable_facts(self) -> None:
+        self.event_is_found_again("archive")
+
+    def event_is_found_again(self, event: str) -> None:
+        sha = self.deliver()
+        ready = self.reviewed()
+        with self.missed():
+            self.assertTrue((self.publish(sha) if event == "publish" else archive_workstream(WS))["ok"])
+        self.assertEqual(self.stored(ready["preview_id"]).state, "ready")
+        self.assertEqual([r["url"] for r in self.rows()], [None])  # already hidden
+        with mock.patch.object(previews.facade(), "load_views", side_effect=sqlite3.OperationalError("disk")):
+            previews.reconcile()  # unreadable facts end nothing
+            self.assertEqual(self.stored(ready["preview_id"]).state, "ready")
+        previews.recover()
+        self.drain()
+        self.assertTrue(self.cleaned(ready["preview_id"]))
+        previews.recover()  # and nothing repeats
+        self.assertEqual(self.queue, [])
+
+    def test_a_store_fault_or_a_broken_cleanup_never_touches_the_publication(self) -> None:
+        sha = self.deliver()
+        ready = self.reviewed()
+        with mock.patch.object(host.STORE, "read_all", side_effect=PreviewStoreUnavailable()):
+            self.assertTrue(self.publish(sha)["published"])
+        with mock.patch.object(host, "_spawn", side_effect=OSError("no process")):
+            previews.recover()
+        (owed,) = previews.list_cleanup()
+        self.assertEqual((owed["preview_id"], owed["state"]), (ready["preview_id"], "cleanup_failed"))
+        self.do(dict(owed), "retry-cleanup")
+        self.drain()
+        self.assertTrue(self.cleaned(ready["preview_id"]))
+
+    def test_a_revoked_approval_blocks_cleanup_until_it_is_restored_or_cleared(self) -> None:
+        sha = self.deliver()
+        ready = self.reviewed()
+        approve_harness("acme-svc", revoke=True)
+        before = self.records()
+        blocked = self.row(preview_id=ready["preview_id"])
+        self.assertEqual((blocked["state"], blocked["url"]), ("cleanup_blocked", None))
+        self.assertIn("not approved", blocked["error"])
+        self.assertEqual([dict(r) for r in previews.list_cleanup()], [blocked])  # both reads agree
+        self.assertEqual(self.records(), before)
+        self.assertEqual(self.offered(blocked)["clear"], None)
+        self.assertIn("harness approve", self.offered(blocked)["retry-cleanup"] or "")
+        self.conflict("conflict", blocked, "retry-cleanup")
+        previews.reconcile()
+        self.assertEqual((self.stored(ready["preview_id"]).state, self.queue), ("cleanup_blocked", []))
+        self.assertEqual(self.row(preview_id=ready["preview_id"]), blocked)  # stored exactly as it was shown
+
+        approve_harness("acme-svc", ref=sha)
+        self.do(self.row(preview_id=ready["preview_id"]), "retry-cleanup")
+        self.drain()
+        self.assertTrue(self.cleaned(ready["preview_id"]))
+
+        second = self.do(self.row(), "start")
+        self.drain()
+        approve_harness("acme-svc", revoke=True)
+        blocked = self.row(preview_id=second["preview_id"])
+        clear = next(a for a in blocked["actions"] if a["kind"] == "clear")
+        self.assertEqual(clear["confirmation"], "manual_cleanup")
+        with self.assertRaises(previews.PreviewError) as caught:
+            self.do(blocked, "clear")
+        self.assertEqual(caught.exception.code, "invalid_request")
+        closed = self.do(blocked, "clear", confirm=True)  # never stored as blocked before
+        self.assertEqual((closed["state"], closed["preview_id"]), ("closed", second["preview_id"]))
+        self.drain()
+        self.assertEqual((self.logged(f"stopped.{second['preview_id']}"), space.residue()), ([], set()))
+        self.assertEqual(previews.list_cleanup(), [])
+
+    def test_a_lost_approval_is_judged_while_the_board_is_unreadable(self) -> None:
+        self.deliver()
+        ready = self.reviewed()
+        approve_harness("acme-svc", revoke=True)
+        with mock.patch.object(previews.facade(), "load_views", side_effect=sqlite3.OperationalError("disk")):
+            previews.reconcile()
+        self.assertEqual((self.stored(ready["preview_id"]).state, self.queue), ("cleanup_blocked", []))
+
+    def test_a_lost_run_is_reported_on_the_next_tick(self) -> None:
+        self.deliver()
+        started = self.do(self.row(), "start")
+        for _request, lock_fd in self.queue:
+            os.close(lock_fd or -1)  # the process died with its lock
+        self.queue.clear()
+        self.hook("on_kanban_dispatch_tick", dry_run=True)
+        self.assertEqual(self.stored(started["preview_id"]).state, "starting")
+        self.hook("on_kanban_dispatch_tick", dry_run=False)
+        self.assertTrue(previews._RECOVERING.acquire(timeout=60))
+        previews._RECOVERING.release()
+        lost = self.row()
+        self.assertEqual((lost["state"], lost["error"], self.offered(lost)),
+                         ("cleanup_failed", pv.INTERRUPTED, {"retry-cleanup": None}))
+
+    def test_publish_decides_the_same_with_and_without_a_review(self) -> None:
+        shas = {"feat/x": self.deliver(), "feat/y": self.deliver(branch="feat/y", unit="two")}
+        self.reviewed(branch="feat/y")
+        seen = []
+        for branch, sha in shas.items():
+            self.assertEqual(self.row(branch="feat/y")["state"], "ready")  # another branch's publish spares it
+            before = len(trail.query_decisions(limit=100))
+            refused = self.publish(sha, branch=branch, publish_policy="ask")
+            done = self.publish(sha, branch=branch, publish_policy="ask", approved_head_sha=sha)
+            rows = trail.query_decisions(limit=100)
+            seen.append((refused["check"], refused["error"].replace(sha, "SHA"), done["published"],
+                         {**done["verification"], "reason": None},
+                         [(r["decision"], r["result"], r["evidence"]["gate"]) for r in rows[:len(rows) - before]]))
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual((seen[0][0], seen[0][2]), ("publish_policy", True))
+
+
+if __name__ == "__main__":
+    unittest.main()

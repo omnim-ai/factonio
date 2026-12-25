@@ -27,6 +27,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _commit_all, _git, _write, approve_test_repo
+from tests._repo_fixtures import seed_local_verification
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -97,7 +98,7 @@ class HostCase(unittest.TestCase):
         (self.repo / "tools" / name).chmod(0o755)
 
     def commit(self, serve: str = LIVE, stop: str = "", *, manifest: Optional[dict[str, Any]] = None,
-               approve: bool = True, **recipe: Any) -> pv.Candidate:
+               approve: bool = True, verify: bool = True, **recipe: Any) -> pv.Candidate:
         """Commit the recipe and return the candidate of that revision."""
         self.script("serve", serve)
         self.script("stop", f'echo x >> "$LOG/stopped.$FACTONIO_PREVIEW_ID"\n{stop}')
@@ -112,6 +113,9 @@ class HostCase(unittest.TestCase):
             add_repo("acme/svc", local_path=str(self.repo), clone=False, inspect_remote=False)
         if approve:
             approve_test_repo(self.repo)
+        if verify:
+            _git(self.repo, "branch", "-f", "feat/x", sha)
+            seed_local_verification("acme/svc", "feat/x", sha, workstream=self.ref().workstream)
         committed = committed_recipe(self.repo, sha)
         assert committed is not None
         return pv.Candidate("local:feat/x", "t_1", "feat/x", "main", sha, committed.digest, committed.recipe["kind"])
@@ -816,10 +820,10 @@ class TestTimeout(HostCase):
         self.drain()
         self.assertEqual((self.attempt(a.preview_id), self.settled(b).state), (None, "ready"))
         self.assertGone(a.preview_id)
-        host.retire_preview(self.ref(), a.preview_id)  # a repeated event reaches nobody
+        host.reconcile_preview(self.ref(), [a.preview_id])  # a repeated event reaches nobody
         self.assertEqual(self.queue, [])
-        host.retire_preview(self.ref(), b)
-        host.retire_preview(self.ref(), b)
+        host.reconcile_preview(self.ref(), [b])
+        host.reconcile_preview(self.ref(), [b])
         self.assertEqual(len(self.queue), 1)
         self.drain()
         self.assertEqual(self.settled(b).state, "closed")

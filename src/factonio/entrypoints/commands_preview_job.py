@@ -8,6 +8,7 @@ import json
 import os
 from typing import Sequence
 
+from ..orchestrator.preview_target import target_refusal
 from ..projections.preview_served import serve_diagnostic
 from ..repos.preview_run import PreviewRun, discard_attempt
 from ..verification.preview import UnitRef
@@ -25,4 +26,4 @@ def main(argument: str) -> None:
     lock_fd = request["lock_fd"]
     os.set_inheritable(lock_fd, False)  # no command may keep this run looking alive
     PreviewRun(UnitRef(*request["ref"]), request["preview_id"], request["job"], lock_fd, hint=request["hint"],
-               diagnose=diagnose).run()
+               diagnose=diagnose, recheck=target_refusal).run()

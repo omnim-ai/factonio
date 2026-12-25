@@ -274,6 +274,34 @@ class TestRecoveryCore(CoreCase):
         after = pv.revoke(both, granted=("f" * 64,))
         self.assertEqual((after.current, get(after).state), (both.current, "cleanup_blocked"))
 
+    def test_only_durable_facts_end_a_review(self):
+        both = started(stopped(), NEW, B)  # the old revision is owed a cleanup, the new one is starting
+        old, new = ("feat/x", "1" * 40), ("feat/x", "2" * 40)
+        for facts, over in (
+                (pv.Lifecycle(), ()), (pv.Lifecycle(closed=True), (B, A)), (pv.Lifecycle(verified=new), (A,)),
+                (pv.Lifecycle(verified=("feat/y", "2" * 40)), (B, A)), (pv.Lifecycle(published={old}), (A,)),
+                (pv.Lifecycle(published={("feat/y", "1" * 40)}), ()),
+                (pv.Lifecycle(heads={"feat/x": "3" * 40}), ()),  # a moved branch alone ends nothing
+                (pv.Lifecycle(published={("feat/x", "3" * 40)}, heads={"feat/x": "3" * 40}), (B, A)),
+                (pv.Lifecycle(published={("feat/x", "3" * 40)}, heads={"feat/x": "2" * 40}), ())):
+            self.assertEqual(pv.ended(both, facts), over, facts)
+
+    def test_reconciling_twice_changes_nothing_more(self):
+        both = started(cleaned(stopped(), "no"), NEW, B)
+        self.assertIs(pv.reconcile(both, (), granted=GRANTED), both)
+        once = pv.reconcile(both, (B,), granted=GRANTED)
+        self.assertEqual((get(once).state, get(once, B).state), ("cleanup_failed", "cleaning"))
+        self.assertIs(pv.reconcile(once, (B, A), granted=GRANTED), once)
+        blocked = pv.reconcile(both, (B,), granted=())
+        self.assertEqual({a.state for a in blocked.attempts}, {"cleanup_blocked"})
+        self.assertEqual(blocked, pv.reconcile(both, (B,), granted=()))  # the same versions, so served pins hold
+
+    def test_settled_owes_and_shows_nothing(self):
+        a = pv.settled(get(cleaned(failed_start(), "no")), 9)
+        self.assertEqual((a.state, a.version, a.start_error, a.cleanup_error), ("closed", 9, None, None))
+        a = pv.settled(get(ready()), 9, start_error="boom")
+        self.assertEqual((a.state, a.url, a.start_error), ("failed", None, "boom"))
+
     def test_every_job_report_without_approval_ends_blocked(self):
         review = started()
         late = pv.complete(review, A, job=1, granted=(), url=URL)

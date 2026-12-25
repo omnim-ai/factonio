@@ -82,6 +82,20 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     register_forge_gate(_forge_refusal)
     register_design_gate(_admit_design)
 
+    def _has_previews() -> bool:
+        """Whether this home ever held a publish preview; without one nothing of them is imported."""
+        from .config.preview_store import previews_dir
+
+        return previews_dir().is_dir()
+
+    def _on_preview_decision(row: dict[str, Any]) -> None:
+        if _has_previews():
+            from .orchestrator.previews import on_decision_written as end_previews
+
+            end_previews(row)
+
+    add_written_listener(_on_preview_decision)  # wherever a decision is written: CLI, gateway, Dashboard or worker
+
     PLUGIN_DIR = Path(__file__).resolve().parents[2]
 
 SKILL_NAMES: tuple[str, ...] = (
@@ -302,6 +316,25 @@ def _register_worktree_hooks(ctx: Any) -> None:
     ctx.register_hook("on_kanban_worker_exited", worktree_hooks.on_worker_exited)
 
 
+def _register_preview_hooks(ctx: Any) -> None:
+    """Publish preview reconciliation from durable facts: missed retirements, lost approvals and dead runs."""
+
+    def _on_tick(**kwargs: Any) -> None:
+        if _has_previews():
+            from .orchestrator.previews import on_dispatch_tick
+
+            on_dispatch_tick(**kwargs)
+
+    def _on_completed(**kwargs: Any) -> None:
+        if _has_previews():
+            from .orchestrator.previews import on_task_completed as reconcile_completed
+
+            reconcile_completed(**kwargs)
+
+    ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
+    ctx.register_hook("kanban_task_completed", _on_completed)
+
+
 def _register_worker_observation(ctx: Any, observer: Any = None) -> None:
     """Best-effort worker model-call observer, all or nothing: a host without one of its public hooks leaves it off
     (rather than miscounting), never failing load."""
@@ -359,7 +392,8 @@ def _register_unsupported_platform(ctx: Any, message: str) -> None:
 
 def register(ctx: Any) -> None:
     """Register Factonio's auxiliary model slots, skills, tools, merge/publish policy gate, CLI, watchdog, summary hooks,
-    live OTLP export hooks, card-exit worktree housekeeping hooks, the worker model-call observer and blueprints."""
+    live OTLP export hooks, card-exit worktree housekeeping hooks, publish preview reconciliation, the worker
+    model-call observer and blueprints."""
     if UNSUPPORTED_PLATFORM_ERROR is not None:
         _register_unsupported_platform(ctx, UNSUPPORTED_PLATFORM_ERROR)
         return
@@ -376,5 +410,6 @@ def register(ctx: Any) -> None:
     _register_summary_hooks(ctx)
     _register_otlp_hooks(ctx)
     _register_worktree_hooks(ctx)
+    _register_preview_hooks(ctx)
     _register_worker_observation(ctx)
     _register_blueprints(ctx)

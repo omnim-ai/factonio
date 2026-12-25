@@ -12,7 +12,7 @@ import os
 import subprocess
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, TypeVar
 
-from ..config.preview_store import PreviewStore, PreviewStoreUnavailable
+from ..config.preview_store import PreviewStoreUnavailable
 from ..foundation.git_cli import capture_full_streams, minimal_subprocess_env, run_process_captured, watch_commands
 from ..foundation.ports import EnvRunnerError
 from ..foundation.registries import validate_runtime_config
@@ -28,9 +28,9 @@ from .preview_files import accept_artifact, read_result
 from .preview_recipe import (
     Authority, NotAuthorized, authorize, granted_digests, head_is, registered_checkout, restore_tracked_files,
 )
+from .preview_records import STORE
 
 T = TypeVar("T")
-STORE: PreviewStore[preview.Review] = PreviewStore(preview.decode, preview.encode)
 # shortcut: a longer output is cut to its last whole lines before it is redacted; raise it if diagnoses miss context.
 MAX_REDACTED_CHARS = 256 * 1024
 NOT_PREPARED = "The preview could not be prepared on this host."
@@ -44,6 +44,12 @@ class Diagnose(Protocol):
     this layer cannot import). ``clipped``: earlier output was already left out."""
 
     def __call__(self, output: str, *, roots: Sequence[str], limit: int, clipped: bool) -> str: ...
+
+
+class Recheck(Protocol):
+    """Why the reviewed revision may not be shown any more, or ``None`` (`orchestrator.preview_target.target_refusal`)."""
+
+    def __call__(self, ref: preview.UnitRef, candidate: preview.Candidate) -> Optional[str]: ...
 
 
 class _Fenced(Exception):
@@ -67,9 +73,9 @@ class PreviewRun:
     """``lock_fd`` is the held `space.hold_job` lock of run ``job``; it stays held until the process exits."""
 
     def __init__(self, ref: preview.UnitRef, preview_id: str, job: int, lock_fd: int, *, hint: Optional[str],
-                 diagnose: Diagnose) -> None:
+                 diagnose: Diagnose, recheck: Recheck) -> None:
         self.ref, self.preview_id, self.job, self._lock_fd = ref, preview_id, job, lock_fd
-        self._hint, self._diagnose = preview_hint(hint), diagnose
+        self._hint, self._diagnose, self._recheck = preview_hint(hint), diagnose, recheck
         self._checkout = space.checkout_dir(preview_id)
         self._recorded: Optional[int] = None
 
@@ -219,7 +225,11 @@ class PreviewRun:
         self._recipe_command(authority, "start")
         if not head_is(self._checkout, attempt.candidate.head_sha):
             raise _Failed(MOVED)
-        return self._accept(attempt.candidate.kind, port)
+        result = self._accept(attempt.candidate.kind, port)
+        refusal = self._recheck(self.ref, attempt.candidate)  # it may have been published or replaced meanwhile
+        if refusal is not None:
+            raise _Failed(refusal)
+        return result
 
     def _create_checkout(self, sha: str) -> None:
         found = registered_checkout(self.ref)

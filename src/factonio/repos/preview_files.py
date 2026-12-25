@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from ..verification.preview import Artifact
 from ..verification.preview_material import (
     BAD_PATH, RESULT_MAX_BYTES, TOO_LARGE, ArtifactRef, MaterialRefused, artifact_path, check_payload, classify,
     download_name, parse_result, private_markers, size_limit,
@@ -126,3 +127,12 @@ def read_artifact(data_dir: Path, ref: ArtifactRef, *, roots: Sequence[str]) -> 
     if now != ref:
         raise MaterialRefused(CHANGED)
     return data
+
+
+def recorded_artifact(data_dir: Path, stored: Artifact, *, roots: Sequence[str]) -> ArtifactRef:
+    """The accepted artifact a preview's record names, found again as exactly the same file."""
+    ref, _data = _load(data_dir, stored.path, roots)
+    if (ref.display, ref.size_bytes, ref.sha256, ref.identity[-1]) \
+            != (stored.display, stored.size_bytes, stored.sha256, (stored.device, stored.inode)):
+        raise MaterialRefused(CHANGED)
+    return ref

@@ -150,7 +150,7 @@ out["wired"] = [arena._SPAWN_LISTENERS is b.ARENA_SPAWN_LISTENERS, arena._EVALUA
 ''')
         self.assertTrue(out["same"])
         self.assertGreater(out["size"], 50)
-        self.assertEqual((out["listeners"], out["wired"]), ([1, 1, 1], [True, True]))
+        self.assertEqual((out["listeners"], out["wired"]), ([1, 1, 2], [True, True]))
         self.assertTrue(out["land"][0].startswith("block BLOCKED: factonio_land_change"), out["land"])
         self.assertEqual(out["tool"], {"ok": False, "error": "pass change_id or stack_change_ids"})
 

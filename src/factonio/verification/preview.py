@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, fields, replace
+from types import MappingProxyType
 from typing import Any, Collection, Mapping, NoReturn, Optional
 
 from ..foundation.validators import require_clean_str, validate_branch_field, validate_full_sha, validate_workstream_slug
@@ -351,15 +352,19 @@ def _cleaning_state(attempt: Attempt, granted: Collection[str], state: str = CLE
     return state if approved(attempt.candidate, granted) else CLEANUP_BLOCKED
 
 
+def settled(attempt: Attempt, version: int, *, start_error: Optional[str] = None) -> Attempt:
+    """``attempt`` once nothing is owed for it: closed, or failed and retryable with its ``start_error``."""
+    return replace(attempt, state=FAILED if start_error else CLOSED, version=version, url=None, artifact=None,
+                   start_error=start_error, cleanup_error=None)
+
+
 def _settle(review: Review, attempt: Attempt, *, start_error: Optional[str]) -> Review:
     """Nothing is owed for ``attempt`` any more. It takes the slot unless an active or retryable review holds it."""
     generation = review.generation + 1
-    settled = replace(attempt, state=FAILED if start_error else CLOSED, version=generation, url=None, artifact=None,
-                      start_error=start_error, cleanup_error=None)
     rest = _without(review, attempt)
     slot = review.current
     if slot is None or slot.state == CLOSED or slot.preview_id == attempt.preview_id:
-        return _with_slot(review, settled, rest)
+        return _with_slot(review, settled(attempt, generation, start_error=start_error), rest)
     return replace(review, generation=generation, cleanup=rest)
 
 
@@ -441,6 +446,36 @@ def revoke(review: Review, *, granted: Collection[str]) -> Review:
         if a.state not in (FAILED, CLOSED, CLEANUP_BLOCKED) and not approved(a.candidate, granted):
             review = _owe_cleanup(review, a, CLEANUP_BLOCKED, start_error=a.start_error)
     return review
+
+
+@dataclass(frozen=True)
+class Lifecycle:
+    """The durable facts that end a Unit's reviews. ``verified`` is the ``(branch, head_sha)`` the Unit would publish now;
+    ``None`` means nothing is known, which ends nothing. ``published`` holds every confirmed publication of the
+    Repository and ``heads`` its live local branches. ``closed``: the Workstream is archived or done."""
+
+    closed: bool = False
+    verified: Optional[tuple[str, str]] = None
+    published: Collection[tuple[str, str]] = ()
+    heads: Mapping[str, str] = MappingProxyType({})
+
+
+def ended(review: Review, facts: Lifecycle) -> tuple[str, ...]:
+    """The attempts whose review is over: its Workstream closed, its revision was published or a newly verified one
+    replaced it, also on another branch. A branch that merely moved ends nothing, unless its new head was published."""
+    def over(c: Candidate) -> bool:
+        revision = (c.branch, c.head_sha)
+        return (facts.closed or (facts.verified is not None and revision != facts.verified)
+                or revision in facts.published or (c.branch, facts.heads.get(c.branch)) in facts.published)
+    return tuple(a.preview_id for a in review.attempts if over(a.candidate))
+
+
+def reconcile(review: Review, over: Collection[str], *, granted: Collection[str]) -> Review:
+    """``review`` as the facts leave it: every attempt in ``over`` retired and every one without approval blocked. A read
+    shows this without storing it; storing it later yields the same versions, so pins taken from that read hold."""
+    for preview_id in over:
+        review = retire(review, preview_id, granted=granted)
+    return revoke(review, granted=granted)
 
 
 # --- job reports -------------------------------------------------------------------------------------------------

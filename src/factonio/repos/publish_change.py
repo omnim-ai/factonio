@@ -10,7 +10,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import get_repo, single_line
 from ..foundation.git_cli import git_err
@@ -40,7 +40,7 @@ from .pause_gate import forge_pause_refusal
 from .publish_remote import check_base
 from .publish_verify import local_round_id, local_verification_refusal
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
-from ..verification.land_gate import approval_status, publish_authorization
+from ..verification.land_gate import GateDecision, approval_status, publish_authorization
 from . import publish_rules as remote_core
 
 
@@ -226,21 +226,33 @@ def _publish_barrier_refusal(finish: _Finish, title: str, body_text: str) -> Opt
     return None
 
 
+def local_publish_decision(
+    full_repo: str, branch: str, sha: str, *, live_head: Optional[str], target_base: Optional[str],
+    workstream: Optional[str], consent: Mapping[str, Any],
+) -> tuple[GateDecision, Optional[str], dict[str, Any], dict[str, Any]]:
+    """``(decision, verification refusal, verification status, specialist review)``: `publish_authorization` over the
+    local verification of exactly ``(full_repo, branch, sha)`` against ``target_base``. Read-only."""
+    refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
+    review = specialist_review(full_repo, {"branch": branch}, live_head=live_head, target_base=target_base,
+                               verify_round_id=local_round_id(status, branch=branch, workstream=workstream))
+    decision = publish_authorization(head_status="exact" if live_head == sha else "stale",
+                                     local_verified=refusal is None, specialist_state=review["state"], **consent)
+    return decision, refusal, status, review
+
+
 def _publish_authorization_refusal(
     finish: _Finish, result: dict[str, Any], *, full_repo: str, branch: str, sha: str, target_base: str,
     workstream: Optional[str], consent: dict[str, Any],
 ) -> Optional[dict[str, Any]]:
     """Refuse unless `publish_authorization` allows: the exact ``(repo, branch, head_sha)`` passed local verification
     against ``target_base`` and the ``consent`` facts (publish policy and approval) authorize the publish."""
-    refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
+    decision, refusal, status, review = local_publish_decision(
+        full_repo, branch, sha, live_head=result.get("head_sha"), target_base=target_base, workstream=workstream,
+        consent=consent)
     result["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id",
                                                           "base_branch")}
-    review = specialist_review(full_repo, {"branch": branch}, live_head=result.get("head_sha"), target_base=target_base,
-                               verify_round_id=local_round_id(status, branch=branch, workstream=workstream))
     if review_applies(review):
         result["specialist_review"] = review
-    decision = publish_authorization(head_status="exact" if result.get("head_sha") == sha else "stale",
-                                     local_verified=refusal is None, specialist_state=review["state"], **consent)
     if decision.allowed:
         return None
     if decision.check == "local_verification" and refusal is not None:

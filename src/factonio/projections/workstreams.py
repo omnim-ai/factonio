@@ -124,6 +124,7 @@ from .workstream_actions import (
     design_actions,
     land_block_reason as land_block_reason,
     max_rounds as max_rounds,
+    preview_candidates,
     publish_targets,
     retry_reason as retry_reason,
     retry_round as retry_round,
@@ -419,7 +420,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     }, facts.spec_text, [u["cards"] for u in unit_rows], rounds)
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
-    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "rejections": {
+    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels),
+                    "preview_candidates": preview_candidates(unit_rows, facts, panels), "retry": items, "rejections": {
         _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(unit_rows, facts),
                     "stack_waits": dependencies.stack_waits(detail, [u["cards"] for u in unit_rows], rounds, facts.stacks)}
 
