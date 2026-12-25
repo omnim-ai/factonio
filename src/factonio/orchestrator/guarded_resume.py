@@ -216,19 +216,24 @@ def _board_facts(conn: sqlite3.Connection, wait: SavedWait) -> dict[str, Any]:
             "comment": dict(comment) if comment else None}
 
 
-def _read_board(wait: SavedWait, *, qualify: bool = False) -> dict[str, Any]:
-    """`_board_facts` from one read-only snapshot of the saved board file; ``qualify`` also requires a sound, supported
-    board first."""
-    _require_same_file(wait)
-    conn = open_kanban_ro(wait.board, strict=True)
+@contextmanager
+def _board_snapshot(identity: SavedWait | BoardFile, *, qualify: bool = False) -> Iterator[sqlite3.Connection]:
+    """One read-only snapshot of exactly the board file ``identity`` names, before and after the read; ``qualify`` also
+    requires a sound, supported board first."""
+    _require_same_file(identity)
+    conn = open_kanban_ro(identity.board, strict=True)
     if conn is None:
         raise Refused("board_replaced")
     with closing(conn), read_snapshot(conn):
         if qualify:
             _require_sound(conn)
-        facts = _board_facts(conn, wait)
-    _require_same_file(wait)
-    return facts
+        yield conn
+    _require_same_file(identity)
+
+
+def _read_board(wait: SavedWait, *, qualify: bool = False) -> dict[str, Any]:
+    with _board_snapshot(wait, qualify=qualify) as conn:
+        return _board_facts(conn, wait)
 
 
 def _require_trail(conn: sqlite3.Connection, wait: SavedWait) -> None:
@@ -290,12 +295,8 @@ def answer_board() -> Iterator[tuple[sqlite3.Connection, BoardFile]]:
 
     real = os.path.realpath(resolve_kanban_db_path())
     file = BoardFile(real, board_generation(real), os.lstat(real).st_dev)
-    _require_same_file(file)
-    readable = open_kanban_ro(real, strict=True)
-    if readable is None:
-        raise Refused("board_replaced")
-    with closing(readable), read_snapshot(readable):
-        _require_sound(readable)
+    with _board_snapshot(file, qualify=True):
+        pass
     with connect(db_path=Path(real)) as conn, write_txn(conn):
         _require_same_file(file)
         _require_storage(conn)

@@ -199,6 +199,12 @@ def classify(code: str, actor: Optional[str] = None, evidence: Optional[Mapping[
     return Classification(canonical, label, category, importance)
 
 
+def answer_outcome(saved: bool) -> tuple[str, str]:
+    """``(label, result)`` a ``worker_answer`` row is shown with. The row commits before the comment that makes the
+    answer count, so only a ``saved`` one (its comment is on the Card) was answered."""
+    return (classify("worker_answer").label, "recorded") if saved else ("Worker answer attempt", "unconfirmed")
+
+
 def classify_result(code: Any) -> tuple[str, str]:
     """``(label, tone)`` of a trail ``result`` (unknown -> humanized and ``muted``; empty -> ``No result``)."""
     key = code.strip().lower() if isinstance(code, str) else ""

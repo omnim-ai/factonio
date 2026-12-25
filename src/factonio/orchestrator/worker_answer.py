@@ -62,7 +62,7 @@ def _write(conn: sqlite3.Connection, board: guarded_resume.BoardFile, card_id: s
         raise core.unproven()
     log_decision_once(
         core.ANSWER_DECISION, existing=lambda _conn: None, row_id=row_id, actor="human", card_id=card_id,
-        workstream=workstream, why=f"The owner answered: {label}", result="recorded",
+        workstream=workstream, why=f"The owner chose: {label}",  # no result: only its comment proves it was saved
         evidence=core.answer_evidence(asked, pins["option_id"], core.comment_digest(core.COMMENT_AUTHOR, body), wait))
 
 
@@ -113,4 +113,4 @@ def submit(card_id: str, workstream: str, pins: Mapping[str, str]) -> None:
             answer = _save(card_id, pins) if pins["op"] == core.ANSWER_OP else _held(pins)
             _require_released(guarded_resume.resume_saved_wait(answer.wait))
     except guarded_resume.Refused as exc:  # before any write: the release reports its own refusals as an outcome
-        raise core.not_saved(str(exc)) from None
+        raise core.not_started(pins["op"], str(exc)) from None

@@ -5,7 +5,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { actionId, useActionExecutor } from '../../api/actions'
 import { useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
-import { answerActions, checkAnswer, sendingOf, submitAnswer, useAnswerEnds } from '../../api/workerAnswer'
+import { answerActions, checkAnswer, sendingOf, submitAnswer, useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import type { AnswerEnd } from '../../api/workerAnswer'
 import { marked } from '../../components/Marked'
 import type { ActionV2, InboxItemV2, InterventionOptionV2, InterventionV2 } from '../../types/api.generated'
@@ -25,7 +25,7 @@ function Outcome({ ctx, end, title, message, children }: { ctx: PluginContext; e
   </div>
 }
 
-/** The way out of an unconfirmed end: a fresh read, never another post. */
+/** The way out while nothing can be sent: a fresh read, never another post. */
 function Check({ ctx, end }: { ctx: PluginContext; end: AnswerEnd }) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
@@ -37,8 +37,15 @@ function Check({ ctx, end }: { ctx: PluginContext; end: AnswerEnd }) {
   return <button type="button" className="fc2-btn" data-action="check-answer" aria-disabled={busy ? 'true' : undefined} onClick={check}>{'Refresh'}</button>
 }
 
-const Ended = ({ ctx, end }: { ctx: PluginContext; end: AnswerEnd }) =>
-  <Outcome ctx={ctx} end={end} title={end.title} message={end.message}>{end.end === 'unconfirmed' ? <Check ctx={ctx} end={end} /> : null}</Outcome>
+/** What `end` says: an unconfirmed one only why it could not be checked, once that was tried. */
+const messageOf = (end: AnswerEnd): string => {
+  if (end.unread === null) return end.message
+  return [end.end === 'unconfirmed' ? null : end.message, end.choice, end.unread].filter(Boolean).join(' ')
+}
+
+/** `check`: nothing on screen can be sent, so a fresh read is offered. `earlier`: it stands above another question. */
+const Ended = ({ ctx, end, check = false, earlier = false }: { ctx: PluginContext; end: AnswerEnd; check?: boolean; earlier?: boolean }) =>
+  <Outcome ctx={ctx} end={end} title={earlier ? `Earlier question: ${end.title}` : end.title} message={messageOf(end)}>{check ? <Check ctx={ctx} end={end} /> : null}</Outcome>
 
 /** Once its item left the Inbox: what was asked, for which work, and how the submission ended. */
 export function AnswerReceipt({ ctx, end }: { ctx: PluginContext; end: AnswerEnd }) {
@@ -48,14 +55,8 @@ export function AnswerReceipt({ ctx, end }: { ctx: PluginContext; end: AnswerEnd
       <h2 key="q" className="fc2-iv-headline" data-by="worker">{marked(item.intervention?.headline ?? item.title)}</h2>
       <p key="m" className="fc2-iv-meta">{marked([item.title, item.repo].filter(Boolean).join(' \u00b7 '))}</p>
     </header>
-    <Ended key="end" ctx={ctx} end={end} />
+    <Ended key="end" ctx={ctx} end={end} check={end.end === 'unconfirmed'} />
   </div></article>
-}
-
-/** The end that still says something about the item shown: a sent answer says nothing of a newer question. */
-export function useShownEnd(ctx: PluginContext, item: InboxItemV2): AnswerEnd | null {
-  const end = useAnswerEnds(ctx).get(item.id)
-  return end !== null && end.end === 'sent' && end.key !== item.intervention?.request_key ? null : end
 }
 
 interface ActProps { ctx: PluginContext; item: InboxItemV2; action: ActionV2; label: string; sending: ActionV2 | undefined }
@@ -108,21 +109,29 @@ function Saved({ ctx, item, label, action, sending, end }: ActProps & { end: Ans
   </Outcome>
 }
 
-/**
- * The answer half of the card: until the list was read again after a submission, only how it ended (nothing can be sent
- * from what is shown); then that end above the current question or saved answer.
- */
-export function WorkerAnswer({ ctx, item, iv }: { ctx: PluginContext; item: InboxItemV2; iv: InterventionV2 }) {
-  useActionExecutor(ctx)
-  const end = useShownEnd(ctx, item)
-  if (end !== null && (!end.settled || end.end === 'sent')) return <Ended ctx={ctx} end={end} />
+/** The current question, or its saved answer, under what the last submission still says of it. */
+function Current({ ctx, item, iv, end }: { ctx: PluginContext; item: InboxItemV2; iv: InterventionV2; end: AnswerEnd | null }) {
   const actions = answerActions(item)
   const sending = sendingOf(ctx, item)
   const resume = actions.find(a => a.kind === 'resume_worker')
   const answer = iv.answer ?? null
   if (resume !== undefined && answer !== null) return <Saved ctx={ctx} item={item} label={answer.label} action={resume} sending={sending} end={end} />
   return <>
-    {end === null ? null : <Ended key="end" ctx={ctx} end={end} />}
+    {end === null ? null : <Ended key="end" ctx={ctx} end={end} earlier={!end.replaced && end.key !== iv.request_key} />}
     <Options key="opts" ctx={ctx} item={item} iv={iv} actions={actions} sending={sending} />
   </>
+}
+
+/** Whether to offer a read while `end` stands alone: not once sent, nor while the read after a refusal is under way. */
+const canCheck = (end: AnswerEnd): boolean => end.end === 'unconfirmed' || (end.end === 'refused' && (end.settled || end.unread !== null))
+
+/**
+ * The answer half of the card: until the Inbox was read again after a submission, only how it ended (nothing can be
+ * sent from what is shown); then that end above the current question or saved answer.
+ */
+export function WorkerAnswer({ ctx, item: listed }: { ctx: PluginContext; item: InboxItemV2 }) {
+  useActionExecutor(ctx)
+  const { end, item } = useShownAfter(ctx, listed.id, listed)
+  if (item?.intervention != null) return <Current ctx={ctx} item={item} iv={item.intervention} end={end} />
+  return end === null ? null : <Ended ctx={ctx} end={end} check={canCheck(end)} />
 }

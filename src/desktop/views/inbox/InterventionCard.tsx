@@ -8,7 +8,7 @@ import type { ReactNode } from 'react'
 import { prefillReply, useFocusWhen } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
 import { ANSWER_ACTIONS, actionId } from '../../api/actions'
-import { answerActions } from '../../api/workerAnswer'
+import { answerActions, useCurrentItem } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
 import { useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
@@ -430,7 +430,7 @@ function AnswerBody({ ctx, item, iv, actions, compact, onDone }: { iv: Intervent
       {iv.goal == null ? null : <p key="g" data-part="goal">{marked(`Goal: ${iv.goal}`)}</p>}
       {iv.why === null ? null : <p key="w" data-part="why" data-by="worker">{marked(iv.why)}</p>}
     </div>
-    <WorkerAnswer key="answer" ctx={ctx} item={item} iv={iv} />
+    <WorkerAnswer key="answer" ctx={ctx} item={item} />
     <ServedActions key="acts" ctx={ctx} actions={actions.filter(a => !ANSWER_ACTIONS.has(a.kind))} fill={false} onDone={onDone} compact={compact} target={item.title} focus={undefined} />
   </>
 }
@@ -482,9 +482,11 @@ const StillUpdating = ({ snap }: { snap: CardSnapshot }) =>
  * Mounting it reads the item's detail (`GET /v2/inbox/{item_id}`); key it by item so switching items resets it. Every
  * part renders from one snapshot (`useSnapshot`): the list's item, with the detail's supporting material only while
  * it is of the same request (`request_key`); a detail of another request is read again a bounded number of times.
+ * After an answer, the item read since stands in for a list copy that is known to be out of date (`shownAfter`).
  */
-export function InterventionCard({ ctx, item: listed, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere }: CardProps) {
+export function InterventionCard({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
+  const listed = useCurrentItem(ctx, given)
   const read = useInterventionDetail(ctx, listed)
   const snap = useSnapshot(listed, read.detail, read.busy)
   const [open, setOpen] = useOpenDiscs(ctx, listed.id)

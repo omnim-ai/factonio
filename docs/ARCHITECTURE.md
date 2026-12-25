@@ -337,8 +337,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   /v2/inbox/{item_id}/answer` (`dashboard/worker_answer.py`, mounted by `dashboard/plugin_api.py`) refuses a worker
   before it reads anything. `orchestrator/worker_answer.py` holds the board's spawn lock, so no pause slips past the
   release. It writes the comment and its reserved `worker_answer` Trail row inside one Hermes board transaction. The
-  Trail commits first, and a row counts only while the exact comment it names is on the Card. The row stores the wait
-  that `guarded_resume` releases, so a retry never rebuilds it. A lost outcome is read back, never sent again.
+  Trail commits first, and a row counts only while the exact comment it names is on the Card. Without it, `GET
+  /v2/trail` serves the row as an unconfirmed attempt. The row stores the wait that `guarded_resume` releases, so a
+  retry never rebuilds it. A lost outcome is read back, never sent again.
 - `specialists.py` serves a Unit's `specialist_review`, the `specialist_rejection` inbox item and the Repository
   policy view. It never decides a review. Its shell calls `repos/specialist_gate.specialist_reviews`, the reader the
   publication and landing gates use, over the Workstream read's lent `trail.db` / `kanban.db` snapshots. One batch

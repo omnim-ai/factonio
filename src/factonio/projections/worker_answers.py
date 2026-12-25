@@ -5,7 +5,8 @@ by `interventions.block_key`. `served` turns it into the inbox item's actions: o
 an answer is saved, only ``resume_worker``. Every action pins the question and an `intent`: a digest of its terms, the
 operation and the choice. A saved answer is one ``worker_answer`` Trail row naming the one comment it added
 (`Answer`). The row counts only while that exact comment is on the Card (`saved_answer`): both are written under one
-board transaction and the Trail commits first, so a row without its comment is an attempt that never took effect.
+board transaction and the Trail commits first, so a row without its comment is an attempt that never took effect. The
+row itself therefore claims no result: `taxonomy.answer_outcome` words it for every reader that shows Trail rows.
 `orchestrator.worker_answer` owns every read and write; which Card a wait releases is `guarded_resume`'s decision.
 """
 
@@ -41,6 +42,7 @@ UNPROVEN = ("Factonio could not prove this Card still waits on this exact questi
 NOT_SAVED = "Your answer was not saved and nothing was sent: a store is unavailable. Try again."
 SAVE_UNCONFIRMED = "Factonio cannot confirm whether your answer was saved. Refresh before you do anything else."
 UNREADABLE = "Factonio cannot read the saved answer, so it changed nothing. Refresh and try again."
+RESUME_UNAVAILABLE = "Your answer is saved, but this Card was not resumed: a store is unavailable. Try again."
 NOT_RESUMED = "Your answer is saved, but this attempt did not resume the Card."
 RESUME_UNCONFIRMED = ("Your answer is saved, but Factonio cannot confirm whether the Card resumed. Refresh before you do "
                       "anything else.")
@@ -139,9 +141,13 @@ def answer_of(row: Row) -> Optional[Answer]:
 def saved_answer(rows: Sequence[Row], comments: Mapping[int, str], request_key: Any) -> Optional[Answer]:
     """The answer saved for ``request_key`` among one Card's ``rows``: its comment (``comments``: id ->
     `comment_digest` of the comments on that Card) must be the very one it added."""
-    found = [a for r in rows if (a := answer_of(r)) is not None and a.request_key == request_key
-             and comments.get(a.wait.comment_id) == a.comment_sha256]
+    found = [a for r in rows if (a := answer_of(r)) is not None and a.request_key == request_key and is_saved(a, comments)]
     return found[-1] if found else None
+
+
+def is_saved(answer: Answer, comments: Mapping[int, str]) -> bool:
+    """Whether ``comments`` (of the answer's own Card) hold the very comment it added."""
+    return comments.get(answer.wait.comment_id) == answer.comment_sha256
 
 
 # --- the inbox item --------------------------------------------------------------------------------------------------
@@ -234,6 +240,11 @@ def not_saved(reason: str) -> AnswerRefused:
     if reason in ("host_unsupported", "storage_unsupported", "board_replaced"):
         return AnswerRefused("conflict", HOST_UNSUPPORTED)
     return AnswerRefused("store_unavailable", NOT_SAVED)
+
+
+def not_started(op: str, reason: str) -> AnswerRefused:
+    """A submission refused before it wrote anything. A ``resume`` is served only for a saved answer, which stays."""
+    return unconfirmed(RESUME_UNAVAILABLE) if op == RESUME_OP else not_saved(reason)
 
 
 def refusal(current_key: Optional[str], held: Optional[Answer], pins: Mapping[str, str]) -> Optional[AnswerRefused]:

@@ -4,7 +4,7 @@
 // alone with `Back to Work` (CSS, `data-picked`).
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useFocusWhen } from '../../api/host'
-import { answerEndsFor, useAnswerEnds } from '../../api/workerAnswer'
+import { answerEndsFor, useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
 import { navigatePage, useRoute } from '../../api/routes'
 import { parseV2Error } from '../../api/v2'
@@ -43,7 +43,7 @@ function Calm({ title, help }: { title: string; help: string }) {
 
 /** A gate that is not in the inbox: how the owner's answer to it ended, else that it closed. */
 function ClosedGate({ ctx, id }: { ctx: PluginContext; id: string }) {
-  const end = useAnswerEnds(ctx).get(id)
+  const { end } = useShownAfter(ctx, id, null)
   if (end !== null) return <AnswerReceipt ctx={ctx} end={end} />
   return <Calm title="That gate is closed" help="It was handled since this link was made." />
 }

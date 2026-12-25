@@ -10,6 +10,9 @@ Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers).
 * `long`: a legacy 1500-character worker message, with the comments since it was raised.
 * `missing`: what an item without structured context shows: `legacy`, `unavailable` (`invalid_request`,
   `unsupported_schema`, `withheld`) and an item from an older backend (no `intervention`).
+* `answer`: two similar questions of different work, each with its goal, reason, option effects and a `Send` per option.
+  `Send` on the first resumes its Card, which leaves the Inbox; on the second it saves the choice, then serves only
+  `Retry resume`, which succeeds. Nothing leaves the page: a reload starts over.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from __future__ import annotations
 import json
 
 # The scene names (`?scene=<name>`), in capture order.
-INTERVENTION_SCENES = ("decision", "recovery", "recovery-cleared", "long", "missing")
+INTERVENTION_SCENES = ("decision", "recovery", "recovery-cleared", "long", "missing", "answer")
 # `?scene=missing&tab=work&item=<id>` on the dashboard selects one of its items; the first one (legacy) is the default.
 MISSING_ITEMS = (
     ("invalid", "reply_blocked-c2e81a07b6d94f36"),
@@ -27,7 +30,7 @@ MISSING_ITEMS = (
 )
 
 INTERVENTION_SCENES_JS = f"\nconst INTERVENTION_SCENES = {json.dumps(list(INTERVENTION_SCENES))};" + r"""
-// ===== v2 fixtures: `?scene=decision|recovery|recovery-cleared|long|missing` (intervention cards) =====
+// ===== v2 fixtures: `?scene=decision|recovery|recovery-cleared|long|missing|answer` (intervention cards) =====
 // Served texts follow `projections/interventions.py`: sentences, drafts, who can act and the role-drift wording.
 const IV_EFFECT = 'Puts this draft in the chat composer. Nothing is sent or changed until you send it.';
 const IV_OWNER = 'The Repository owner.';
@@ -157,12 +160,55 @@ const IV_MISSING = IV_MISSING_ROWS.map(([id, card, title, provenance, reason, te
     runs: [ivRun(1, 'blocked', 33 + i * 7, 'Stopped on a question for the owner')], meta: { run_id: 5111 + i, request_id: provenance === 'legacy' ? null : `d_55d0a9e31b7${i}` } }) };
 });
 
-const IV_WS_TITLES = { [IV_WS]: 'Cold-start budget for the sidebar', [IV_LONG_WS]: 'Retry policy for the events consumer', [IV_MISSING_WS]: 'Ledger export',
+// --- answer: two similar questions the owner answers in place (`projections/worker_answers.py`) ---
+const IV_EXPORT_WS = 'acme-payments-api-export-budget';
+const IV_EXPORT_CARD = 't_9a27c5e1';
+const IV_EXPORT_TITLE = 'Define: time budget for the ledger export';
+const IV_EXPORT_OPTIONS = [
+  { id: 'month-only', label: 'Monthly export only', recommended: true, consequence: 'One contract, about 15 seconds per run. A slow yearly export can ship unnoticed.' },
+  { id: 'month-and-year', label: 'Monthly and yearly exports', recommended: false,
+    consequence: 'Two contracts, about 4 minutes per run. The yearly export is over budget today, so the gate fails until it is made faster.' },
+];
+const ivAction = (id, kind, label, effect, key, pins) => v2Action({ kind, label, consequence_label: effect, endpoint: `/v2/inbox/${id}/answer`, confirmation: 'none',
+  pins: { request_key: key, ...pins, intent: V2_HEAD.slice(0, 8).repeat(8) } });
+const ivAnswerable = (item, goal, options) => ({ ...item, intervention: { ...item.intervention, goal, answer: null, options },
+  actions: options.map(o => ivAction(item.id, 'answer_worker', 'Send', 'Click Send to post that answer as a comment and resume only this Card.', item.intervention.request_key, { op: 'answer', option_id: o.id })) });
+/** `item` once `option` was saved for it and its Card was not resumed. */
+const ivSaved = (item, option) => ({ ...item, intervention: { ...item.intervention, answer: { option_id: option.id, label: option.label }, responses: [] },
+  actions: [ivAction(item.id, 'resume_worker', 'Retry resume', 'Retries only this Card. No new answer or comment.', item.intervention.request_key, { op: 'resume' })] });
+const IV_ANSWER = ivAnswerable(IV_DECISION, 'Cold-start budget for the sidebar', IV_OPTIONS);
+const IV_EXPORT = ivAnswerable(ivItem('reply_blocked-9a27c5e1d04b6f38', IV_EXPORT_CARD, IV_EXPORT_TITLE, { workstream: IV_EXPORT_WS, repo: 'acme-payments-api',
+  created_ms: ivAgo(22), sentence: IV_SENTENCE.decision, context: 'Needs the owner\u2019s choice of export sizes.',
+  intervention: ivBrief({ type: 'decision', provenance: 'structured', request_key: 'k9a27c5e1d04b6f38c1b2', headline: 'Which exports must finish within 30 seconds?',
+    why: 'Finance waits for the export at month end, and the contract can only gate the sizes it names.',
+    recommendation: { option_id: 'month-only', why: 'It is the one people wait for, and it passes today.' },
+    responses: [...IV_EXPORT_OPTIONS.map(o => ({ id: o.id, label: `Draft answer: ${o.label}`, effect: IV_EFFECT, draft: `${ivHead(IV_EXPORT_CARD, IV_EXPORT_TITLE)}\nDecision: ${o.label}\n\nNotes: `,
+      generic: false })), ivGeneric(IV_EXPORT_CARD, IV_EXPORT_TITLE)] }) }), 'Month-end export that finance can wait for', IV_EXPORT_OPTIONS);
+/** The scene's items after its posts so far, and the answer to `POST .../answer` (its body: `bootPlugin`'s request log). */
+function ivAnswerState() {
+  let items = [IV_ANSWER, IV_EXPORT];
+  const post = (route) => {
+    const item = items.find(i => route === `/v2/inbox/${i.id}/answer`);
+    const body = (globalThis.__harnessRequests ?? []).at(-1)?.body;
+    const option = item?.intervention.options.find(o => o.id === body?.option_id);
+    if (item === undefined || (body?.op !== 'resume' && option === undefined)) return ivClosed();
+    if (item.id === IV_EXPORT.id && body.op === 'answer') {
+      items = items.map(i => (i === item ? ivSaved(item, option) : i));
+      return Promise.reject({ status: 409, body: { detail: { code: 'resume_pending', message: 'Your answer is saved, but this attempt did not resume the Card.' } } });
+    }
+    items = items.filter(i => i !== item);
+    return { ok: true };
+  };
+  return { read: () => [items, Object.fromEntries(items.map(i => [i.id, i.id === IV_DECISION_ID ? { ...IV_DECISION_DETAIL, item: i } : ivDetail(i)])), items.map(i => i.id)], post };
+}
+
+const IV_WS_TITLES = { [IV_WS]: 'Cold-start budget for the sidebar', [IV_LONG_WS]: 'Retry policy for the events consumer', [IV_MISSING_WS]: 'Ledger export', [IV_EXPORT_WS]: 'Month-end export that finance can wait for',
   [V2_WS]: 'UI-v2 Wave 2: thin desktop UI', [V2_WS_RATE]: 'Token-bucket rate limiting for /v1/events' };
 const IV_GATES = V2_INBOX.items.filter(i => i.kind === 'land_change' || i.kind === 'approve_design').map(i => ({ ...i, lane: 'needs_you', lane_reason: null }));
 
 /** `[items, details by item id, ids the sidebar opens]` of one scene (`check` at `checkedMs`: the recovery's re-check). */
 function ivSceneItems(scene, check, checkedMs) {
+  if (scene === 'answer') return ivAnswerState().read();
   if (scene === 'decision') return [[IV_DECISION, ...IV_GATES], { [IV_DECISION_ID]: IV_DECISION_DETAIL }, [IV_DECISION_ID]];
   if (scene === 'recovery' || scene === 'recovery-cleared') {
     const item = ivRecovery(scene === 'recovery-cleared' ? 'cleared' : check, checkedMs);
@@ -182,7 +228,7 @@ const ivWorkstreams = (scope, items) => railList(scope, [...new Set(items.map(i 
 }));
 
 /**
- * `?scene=decision|recovery|recovery-cleared|long|missing` on the sidebar or the dashboard: `{answer, stored, unfold}`
+ * `?scene=decision|recovery|recovery-cleared|long|missing|answer` on the sidebar or the dashboard: `{answer, stored, unfold}`
  * (`answer`: the scene's `__fcV2Scene`; `stored`: the sidebar's open items; `unfold`: the stack shows every item),
  * else undefined. `check` (`not_checked`, `present`, `unavailable`) is the recovery's re-check state; its `Check
  * again` (`POST .../recheck`) reads `present`.
@@ -191,7 +237,8 @@ export function interventionScene(scene, surface, check = 'not_checked') {
   if (!INTERVENTION_SCENES.includes(scene)) return undefined;
   let state = ['present', 'unavailable'].includes(check) ? check : 'not_checked';
   let checkedMs;
-  const read = () => ivSceneItems(scene, state, checkedMs);
+  const answers = scene === 'answer' ? ivAnswerState() : undefined;
+  const read = () => answers?.read() ?? ivSceneItems(scene, state, checkedMs);
   const base = surface === 'sidebar' ? RAIL_STATUS : V2_STATUS;
   const answer = (route, query = '') => {
     const [items, details] = read();
@@ -204,6 +251,7 @@ export function interventionScene(scene, surface, check = 'not_checked') {
       checkedMs = Date.now();
       return { ok: true, check: state, checked_ms: checkedMs, throttled: false };
     }
+    if (answers !== undefined && route.endsWith('/answer')) return answers.post(route);
     if (route.startsWith('/v2/inbox/')) return details[decodeURIComponent(route.slice('/v2/inbox/'.length))] ?? ivClosed();
     // Its Workstreams record no human decision yet (`human_decision_count` 0): an empty Ledger.
     if (route === '/v2/trail') return { ...V2_TRAIL, items: [], total_count: 0, facets: { by_category: {}, by_repo: {}, by_result_tone: {}, by_actor_kind: {} } };

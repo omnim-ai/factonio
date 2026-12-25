@@ -3150,23 +3150,27 @@ class AnswerEnds extends Emitter {
     return this.ends.get(id) ?? null;
   }
   latest() {
-    return [...this.ends.keys()].at(-1) ?? null;
+    return [...this.ends.values()].findLast((e) => !e.left)?.item.id ?? null;
   }
   set(id, end, focus) {
     this.ends.delete(id);
     if (end !== null)
       this.ends.set(id, end);
-    this.focus = focus ? end : null;
+    this.focus = focus && end !== null ? end.n : null;
     this.emit();
+  }
+  keep(end, seen) {
+    if (this.ends.get(end.item.id) === end)
+      this.ends.set(end.item.id, seen);
   }
   forgetSettled() {
     for (const [id, end] of this.ends)
       if (end.settled)
-        this.ends.delete(id);
+        this.ends.set(id, { ...end, over: true, left: true });
     this.emit();
   }
   takeFocus(end) {
-    if (this.focus !== end)
+    if (this.focus !== end.n)
       return false;
     this.focus = null;
     return true;
@@ -3177,6 +3181,35 @@ var answerEndsFor = (ctx) => storeFor(registry2, ctx, "ends", () => new AnswerEn
 var useAnswerEnds = (ctx) => useSubscribed(answerEndsFor(ctx));
 var answerActions = (item) => item.actions.filter((a) => ANSWER_ACTIONS.has(a.kind));
 var keyOf = (item) => item?.intervention?.request_key ?? null;
+var copyOf = (item) => JSON.stringify([keyOf(item), item.intervention?.answer?.option_id ?? null]);
+function settledOn(end, now) {
+  const key = keyOf(now);
+  const later = end.end === "sent" ? end.key : end.next === undefined ? key : end.next;
+  const stale = now === null ? end.stale : end.stale.filter((c) => c !== copyOf(now));
+  return { ...end, settled: true, unread: null, now, stale, next: key, over: end.over || key !== null && key !== later };
+}
+function shownAfter(kept, listed) {
+  if (kept === null)
+    return { end: null, item: listed, seen: null };
+  if (kept.end === "unconfirmed")
+    return { end: kept, item: null, seen: kept };
+  const old = listed !== null && kept.stale.includes(copyOf(listed));
+  const seen = old ? kept : settledOn(kept, listed);
+  if (seen.over && !(old && seen.now === null))
+    return { end: null, item: seen.now, seen };
+  return { end: seen, item: seen.end === "sent" ? null : seen.now, seen };
+}
+function useShownAfter(ctx, id, listed) {
+  const ends = useAnswerEnds(ctx);
+  const kept = ends.get(id);
+  const shown = shownAfter(kept, listed);
+  useEffect(() => {
+    if (kept !== null && shown.seen !== null)
+      ends.keep(kept, shown.seen);
+  });
+  return shown;
+}
+var useCurrentItem = (ctx, listed) => useShownAfter(ctx, listed.id, listed).item ?? listed;
 var sendingOf = (ctx, item) => {
   const own = new Set(answerActions(item).map((a) => a.endpoint));
   return actionExecutorFor(ctx).outstanding().find((a) => ANSWER_ACTIONS.has(a.kind) && own.has(a.endpoint));
@@ -3186,65 +3219,92 @@ var RESUMED = "This Card resumed and is queued to run. No new comment was added.
 var LOST = "The reply was lost. Refresh to check before you do anything else.";
 function endOf(out, op, label) {
   if (out.ok)
-    return { end: "sent", title: `Answered: ${label}`, message: op === "answer" ? SENT : RESUMED };
+    return { end: "sent", replaced: false, title: `Answered: ${label}`, message: op === "answer" ? SENT : RESUMED };
   const { status, code, message } = out.error;
   if (status === null || status >= 500) {
-    return { end: "unconfirmed", title: op === "answer" ? "Answer not confirmed" : "Resume not confirmed", message: status === null ? LOST : message };
+    return { end: "unconfirmed", replaced: false, title: op === "answer" ? "Answer not confirmed" : "Resume not confirmed", message: status === null ? LOST : message };
   }
   if (code === "resume_pending")
-    return { end: "refused", title: "Answer saved, Card not resumed", message };
-  return { end: "refused", title: op === "answer" ? "Your answer was not sent" : "This Card was not resumed", message };
+    return { end: "refused", replaced: false, title: "Answer saved, Card not resumed", message };
+  return { end: "refused", replaced: code === "stale_snapshot", title: op === "answer" ? "Your answer was not sent" : "This Card was not resumed", message };
 }
 function focusIsOurs() {
   const doc = globalThis.document;
   const at = doc?.activeElement ?? null;
   return at === null || at === doc?.body || at.closest('[data-part="answer-end"]') !== null;
 }
-async function settle(ctx, client, end) {
-  await client.invalidateQueries({ queryKey: V2_KEY }).catch(() => {
+async function readInbox(ctx, id) {
+  try {
+    const { items } = await getInbox(ctx, { scope: "global" });
+    if (!Array.isArray(items))
+      throw new Error("the Inbox reply is not readable.");
+    const now = items.find((i) => i.id === id) ?? null;
+    return (held) => settledOn(held.end === "unconfirmed" ? { ...held, ...checkedEnd(held, now) } : held, now);
+  } catch (err) {
+    const unread = `Could not refresh: ${parseV2Error(err).message}`;
+    return (held) => held.settled ? held : { ...held, unread };
+  }
+}
+function change(ctx, { item: { id }, n }, to, focus) {
+  const ends = answerEndsFor(ctx);
+  const held = ends.get(id);
+  if (held?.n === n)
+    ends.set(id, to(held), focus);
+}
+async function reconcile(ctx, client, end, focus) {
+  const lists = client.invalidateQueries({ queryKey: V2_KEY }).catch(() => {
     return;
   });
-  const ends = answerEndsFor(ctx);
-  if (ends.get(end.item.id) === end)
-    ends.set(end.item.id, { ...end, settled: true }, focusIsOurs());
+  if (end.end !== "sent") {
+    const to = await readInbox(ctx, end.item.id);
+    change(ctx, end, to, focus());
+  }
+  await lists;
+  change(ctx, end, (held) => held, focusIsOurs());
 }
+var submissions = 0;
+var choiceOf = (out, op, label) => !out.ok && out.error.code === "resume_pending" ? `${op === "answer" ? "You chose" : "Saved answer"}: ${label}.` : null;
 async function submitAnswer(ctx, client, item, action, label) {
   if (sendingOf(ctx, item) !== undefined)
     return;
   const ends = answerEndsFor(ctx);
-  ends.set(item.id, null, false);
+  const last = ends.get(item.id);
+  if (last !== null)
+    ends.set(item.id, { ...last, over: true }, false);
   const out = await actionExecutorFor(ctx).run(action, {}, null);
   if ("skipped" in out)
     return;
   const op = action.pins["op"] === "resume" ? "resume" : "answer";
-  const end = { ...endOf(out, op, label), op, key: String(action.pins["request_key"]), item, settled: false };
+  const end = {
+    ...endOf(out, op, label),
+    n: ++submissions,
+    op,
+    key: String(action.pins["request_key"]),
+    item,
+    choice: choiceOf(out, op, label),
+    unread: null,
+    settled: false,
+    now: null,
+    stale: [copyOf(item), ...last?.stale ?? []],
+    next: undefined,
+    over: false,
+    left: false
+  };
   ends.set(item.id, end, true);
   if (end.end !== "unconfirmed")
-    await settle(ctx, client, end);
+    await reconcile(ctx, client, end, focusIsOurs);
 }
-function checkedEnd(end, inbox) {
-  const now = inbox.items.find((i) => i.id === end.item.id);
-  if (now === undefined)
-    return { end: "refused", title: "No longer waiting", message: "This Card is not waiting for an answer now." };
+function checkedEnd(end, now) {
+  if (now === null)
+    return { end: "refused", replaced: false, title: "No longer waiting", message: "This Card is not waiting for an answer now." };
   if (keyOf(now) !== end.key)
-    return { end: "refused", title: "The question changed", message: "The worker’s request changed. Review the current one before you send anything." };
+    return { end: "refused", replaced: true, title: "The question changed", message: "The worker’s request changed. Review the current one before you send anything." };
   if (now.intervention?.answer != null)
-    return { end: "refused", title: "Answer saved, Card not resumed", message: "Your answer is saved. This Card is still blocked." };
-  return { end: "refused", title: "Your answer was not sent", message: "It was not saved. You can choose again." };
+    return { end: "refused", replaced: false, title: "Answer saved, Card not resumed", message: "Your answer is saved. This Card is still blocked." };
+  return { end: "refused", replaced: false, title: "Your answer was not sent", message: "It was not saved. You can choose again." };
 }
 async function checkAnswer(ctx, client, end) {
-  const ends = answerEndsFor(ctx);
-  let next;
-  try {
-    next = { ...end, ...checkedEnd(end, await getInbox(ctx, { scope: "global" })) };
-  } catch (err) {
-    next = { ...end, message: `Could not refresh: ${parseV2Error(err).message}` };
-  }
-  if (ends.get(end.item.id) !== end)
-    return;
-  ends.set(end.item.id, next, true);
-  if (next.end !== "unconfirmed")
-    await settle(ctx, client, next);
+  await reconcile(ctx, client, end, () => true);
 }
 
 // src/desktop/components/ActionControl.tsx
@@ -3833,7 +3893,7 @@ var stateOf = (detail) => {
     return detail.error === null ? "settled" : "error";
   return detail.state === "off" || detail.state === "closed" ? "idle" : detail.state;
 };
-function reconcile(item, detail) {
+function reconcile2(item, detail) {
   if (detail.state !== "ready")
     return { item, detail, state: stateOf(detail), settled: true, pair: null };
   const listed = keyOf2(item);
@@ -3849,7 +3909,7 @@ var BACKOFF_MS = [1000, 2000, 4000];
 var retryDelay = (attempt) => attempt === 0 ? 0 : BACKOFF_MS[attempt - 1] ?? null;
 function useSnapshot(item, detail, detailBusy) {
   const client = useQueryClient();
-  const snap = reconcile(item, detail);
+  const snap = reconcile2(item, detail);
   const { pair } = snap;
   const [tries, setTries] = useState({ pair: null, n: 0 });
   const attempt = tries.pair === pair ? tries.n : 0;
@@ -4543,12 +4603,17 @@ function Check({ ctx, end }) {
     children: "Refresh"
   });
 }
-var Ended = ({ ctx, end }) => /* @__PURE__ */ jsx12(Outcome, {
+var messageOf3 = (end) => {
+  if (end.unread === null)
+    return end.message;
+  return [end.end === "unconfirmed" ? null : end.message, end.choice, end.unread].filter(Boolean).join(" ");
+};
+var Ended = ({ ctx, end, check = false, earlier = false }) => /* @__PURE__ */ jsx12(Outcome, {
   ctx,
   end,
-  title: end.title,
-  message: end.message,
-  children: end.end === "unconfirmed" ? /* @__PURE__ */ jsx12(Check, {
+  title: earlier ? `Earlier question: ${end.title}` : end.title,
+  message: messageOf3(end),
+  children: check ? /* @__PURE__ */ jsx12(Check, {
     ctx,
     end
   }) : null
@@ -4578,15 +4643,12 @@ function AnswerReceipt({ ctx, end }) {
         }, "h"),
         /* @__PURE__ */ jsx12(Ended, {
           ctx,
-          end
+          end,
+          check: end.end === "unconfirmed"
         }, "end")
       ]
     })
   });
-}
-function useShownEnd(ctx, item) {
-  const end = useAnswerEnds(ctx).get(item.id);
-  return end !== null && end.end === "sent" && end.key !== item.intervention?.request_key ? null : end;
 }
 function Submit({ ctx, item, action, label, sending, describedBy, children }) {
   const client = useQueryClient();
@@ -4716,14 +4778,7 @@ function Saved({ ctx, item, label, action, sending, end }) {
     ]
   });
 }
-function WorkerAnswer({ ctx, item, iv }) {
-  useActionExecutor(ctx);
-  const end = useShownEnd(ctx, item);
-  if (end !== null && (!end.settled || end.end === "sent"))
-    return /* @__PURE__ */ jsx12(Ended, {
-      ctx,
-      end
-    });
+function Current({ ctx, item, iv, end }) {
   const actions = answerActions(item);
   const sending = sendingOf(ctx, item);
   const resume = actions.find((a) => a.kind === "resume_worker");
@@ -4741,7 +4796,8 @@ function WorkerAnswer({ ctx, item, iv }) {
     children: [
       end === null ? null : /* @__PURE__ */ jsx12(Ended, {
         ctx,
-        end
+        end,
+        earlier: !end.replaced && end.key !== iv.request_key
       }, "end"),
       /* @__PURE__ */ jsx12(Options, {
         ctx,
@@ -4751,6 +4807,23 @@ function WorkerAnswer({ ctx, item, iv }) {
         sending
       }, "opts")
     ]
+  });
+}
+var canCheck = (end) => end.end === "unconfirmed" || end.end === "refused" && (end.settled || end.unread !== null);
+function WorkerAnswer({ ctx, item: listed }) {
+  useActionExecutor(ctx);
+  const { end, item } = useShownAfter(ctx, listed.id, listed);
+  if (item?.intervention != null)
+    return /* @__PURE__ */ jsx12(Current, {
+      ctx,
+      item,
+      iv: item.intervention,
+      end
+    });
+  return end === null ? null : /* @__PURE__ */ jsx12(Ended, {
+    ctx,
+    end,
+    check: canCheck(end)
   });
 }
 
@@ -5337,8 +5410,7 @@ function AnswerBody({ ctx, item, iv, actions, compact, onDone }) {
       }, "work"),
       /* @__PURE__ */ jsx13(WorkerAnswer, {
         ctx,
-        item,
-        iv
+        item
       }, "answer"),
       /* @__PURE__ */ jsx13(ServedActions, {
         ctx,
@@ -5443,8 +5515,9 @@ var StillUpdating = ({ snap }) => snap.stillUpdating && snap.detail.state !== "c
   role: "status",
   children: "Still updating. The worker message, comments and history return once the details match this request."
 }) : null;
-function InterventionCard({ ctx, item: listed, variant = "page", actions: actionsOf = servedActions, focus, decision, actionsElsewhere }) {
+function InterventionCard({ ctx, item: given, variant = "page", actions: actionsOf = servedActions, focus, decision, actionsElsewhere }) {
   const taxonomy = useTaxonomy(ctx);
+  const listed = useCurrentItem(ctx, given);
   const read = useInterventionDetail(ctx, listed);
   const snap = useSnapshot(listed, read.detail, read.busy);
   const [open, setOpen] = useOpenDiscs(ctx, listed.id);
@@ -18405,9 +18478,9 @@ var CLOSED_NOTE = "This Retry assessment no longer takes a choice. The Unit refr
 var READ_TIMEOUT_MS = 15000;
 var cardOf = (a) => String(a.pins["assessment_card_id"] ?? "");
 var pinText = (pins, name) => String(pins[name] ?? "");
-var choiceOf = (a) => String(a.pins["choice"] ?? "");
+var choiceOf2 = (a) => String(a.pins["choice"] ?? "");
 var domSafe2 = (s) => s.replace(/[^A-Za-z0-9_-]+/g, "-");
-var availability = (acts) => new Map(acts.filter((a) => a.kind === DECISION_KIND).map((a) => [choiceOf(a), a.enabled]));
+var availability = (acts) => new Map(acts.filter((a) => a.kind === DECISION_KIND).map((a) => [choiceOf2(a), a.enabled]));
 function sameAvailability(a, b) {
   return [...a.keys(), ...b.keys()].every((k) => (a.get(k) ?? false) === (b.get(k) ?? false));
 }
@@ -18441,7 +18514,7 @@ function useDraft(ctx, card) {
 }
 function ChoiceRow({ a, recommended, locked, onOpen, focus }) {
   const ref = useFocusWhen(focus);
-  const id = `fc2-ra-${domSafe2(choiceOf(a))}`;
+  const id = `fc2-ra-${domSafe2(choiceOf2(a))}`;
   const reason = a.enabled ? null : /* @__PURE__ */ jsx65("p", {
     id: `${id}-why`,
     className: "fc2-act-reason",
@@ -18450,7 +18523,7 @@ function ChoiceRow({ a, recommended, locked, onOpen, focus }) {
   return /* @__PURE__ */ jsxs57("div", {
     className: "fc2-act fc2-ra-act",
     "data-kind": a.kind,
-    "data-choice": choiceOf(a),
+    "data-choice": choiceOf2(a),
     "data-confirmation": "confirm",
     "data-state": a.enabled ? undefined : "disabled",
     children: [
@@ -18491,7 +18564,7 @@ function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }
   return /* @__PURE__ */ jsxs57("div", {
     className: "fc2-act fc2-confirm",
     "data-kind": a.kind,
-    "data-choice": choiceOf(a),
+    "data-choice": choiceOf2(a),
     "data-confirmation": "confirm",
     role: "group",
     "aria-label": a.label,
@@ -18502,7 +18575,7 @@ function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }
         children: `${a.label}. ${a.consequence_label} ${TRAIL_NOTICE}`
       }, "c"),
       input === undefined ? null : /* @__PURE__ */ jsx65(InputField, {
-        id: `fc2-ra-${domSafe2(choiceOf(a))}-in`,
+        id: `fc2-ra-${domSafe2(choiceOf2(a))}-in`,
         input,
         value: text,
         error,
@@ -18567,7 +18640,7 @@ async function readState(ctx, w) {
     return parseV2Error(err).status === 404 ? "closed" : null;
   }
 }
-function settle2(out, card, { recorded, unknown, closed, refusals, results, setFields }, assessment) {
+function settle(out, card, { recorded, unknown, closed, refusals, results, setFields }, assessment) {
   if (out.ok) {
     recorded.claim(assessment);
     const said = messageOf2(out.result);
@@ -18634,7 +18707,7 @@ function useSubmit(ctx, snap) {
     writes.set(assessment, { card: assessment, run, workstream, unitKey, repo: a.pins["repo"], unit: a.pins["unit"], hasUnit: Object.hasOwn(a.pins, "unit") });
     let result = "refused";
     try {
-      result = settle2(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields }, assessment);
+      result = settle(await actionExecutorFor(ctx).run(a, values, client), card, { recorded, unknown, closed, refusals, results, setFields }, assessment);
       return result;
     } finally {
       if (result !== "unknown")
@@ -18713,7 +18786,7 @@ function RetryChoices({ ctx, snap }) {
     onCancel: () => cancel(a)
   }, actionId(a)) : /* @__PURE__ */ jsx65(ChoiceRow, {
     a,
-    recommended: recommended !== null && choiceOf(a) === recommended,
+    recommended: recommended !== null && choiceOf2(a) === recommended,
     locked: !offered || s.busy,
     onOpen: () => press(a),
     focus: focusFor(`back:${actionId(a)}`)
@@ -20500,7 +20573,7 @@ function Calm({ title, help }) {
   });
 }
 function ClosedGate({ ctx, id }) {
-  const end = useAnswerEnds(ctx).get(id);
+  const { end } = useShownAfter(ctx, id, null);
   if (end !== null)
     return /* @__PURE__ */ jsx72(AnswerReceipt, {
       ctx,

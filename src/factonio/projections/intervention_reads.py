@@ -32,6 +32,7 @@ from .interventions import (
     detail,
     overdue_output,
 )
+from .taxonomy import answer_outcome
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -44,7 +45,7 @@ from .watermark import (
     store_identities,
     watermark_on,
 )
-from .worker_answers import ANSWER_DECISION, Answer, Question, answer_of, comment_digest, question
+from .worker_answers import ANSWER_DECISION, Answer, Question, answer_of, comment_digest, is_saved, question
 from .workstream_units import epoch_ms
 
 BlockFacts = dict[str, dict[str, Any]]  # card id -> {reason, event, rows, replies_since, comments}
@@ -253,7 +254,28 @@ def load_answer(request_key: str) -> Optional[Answer]:
     with closing(kconn):
         comments = _answer_comments(kconn, {"": rows})
     return next((a for r in reversed(rows) if (a := answer_of(r)) is not None
-                 and comments.get(a.wait.card_id, {}).get(a.wait.comment_id) == a.comment_sha256), None)
+                 and is_saved(a, comments.get(a.wait.card_id, {}))), None)
+
+
+def saved_answer_ids(tconn: sqlite3.Connection) -> frozenset[str]:
+    """The ``worker_answer`` rows on ``tconn`` whose comment is on its Card. One whose board cannot be read is not
+    proven, so it is left out; no board is opened when there is no such row."""
+    rows = [row_to_dict(r) for r in tconn.execute("SELECT * FROM decisions WHERE decision = ?", (ANSWER_DECISION,))]
+    if not rows:
+        return frozenset()
+    try:
+        with open_kanban() as kconn:
+            return _saved_ids(kconn, rows)
+    except (sqlite3.Error, OSError, StoreUnavailableError):
+        return frozenset()
+
+
+def _saved_ids(kconn: Optional[sqlite3.Connection], rows: list[dict[str, Any]]) -> frozenset[str]:
+    if kconn is None or not has_table(kconn, "task_comments"):
+        return frozenset()
+    comments = _answer_comments(kconn, {"": rows})
+    return frozenset(a.id for r in rows if (a := answer_of(r)) is not None
+                     and is_saved(a, comments.get(a.wait.card_id, {})))
 
 
 # --- `GET /v2/inbox/{item_id}`: one card's detail facts from one read snapshot per store ---------------------------
@@ -290,8 +312,8 @@ def _card_rows(kconn: sqlite3.Connection, card_id: str) -> dict[str, Any]:
 
 def _card_decisions(tconn: Optional[sqlite3.Connection], card_id: str, registry: Mapping[str, Any]
                     ) -> list[dict[str, Any]]:
-    """Every Trail row of the card, oldest first (one card-id-indexed query): bound rows with their evidence (host
-    paths replaced by registered slugs), every other row without it."""
+    """Every Trail row of the card, oldest first (one card-id-indexed query): bound rows and answers with their evidence
+    (host paths replaced by registered slugs), every other row without it."""
     if tconn is None or not has_table(tconn, "decisions"):
         return []
     rows = tconn.execute("SELECT d.id, d.ts, d.decision, d.actor, d.why, d.result, d.evidence_json, EXISTS (SELECT 1 "
@@ -299,7 +321,7 @@ def _card_decisions(tconn: Optional[sqlite3.Connection], card_id: str, registry:
                          "ORDER BY d.rowid", (card_id,)).fetchall()
     return [{"id": row_id, "ts_ms": epoch_ms(ts), "decision": decision, "actor": actor, "why": why,
              "result": result, "superseded": bool(superseded),
-             "evidence": _evidence(decision, _json(raw), registry) if decision in BOUND_DECISIONS else None}
+             "evidence": _evidence(decision, _json(raw), registry) if decision in (*BOUND_DECISIONS, ANSWER_DECISION) else None}
             for row_id, ts, decision, actor, why, result, raw, superseded in rows]
 
 
@@ -312,7 +334,12 @@ def _card_facts(card_id: Optional[str], registry: Mapping[str, Any]) -> tuple[Op
         if card_id is None or kconn is None or not has_table(kconn, "task_events"):
             return None, mark
         facts = _card_rows(kconn, card_id)
-        facts["rows"] = _card_decisions(tconn, card_id, registry)
+        rows = _card_decisions(tconn, card_id, registry)
+        answers = [r for r in rows if r["decision"] == ANSWER_DECISION]
+        saved = _saved_ids(kconn, answers) if answers else frozenset()
+        # An answer that never took effect is no decision of its block.
+        facts["rows"] = [r if r["decision"] != ANSWER_DECISION else {**r, "result": answer_outcome(True)[1]}
+                         for r in rows if r["decision"] != ANSWER_DECISION or r["id"] in saved]
         return facts, mark
 
 

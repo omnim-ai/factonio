@@ -1,8 +1,9 @@
 """The owner's one-click answer to a worker's question and its resume (`POST /v2/inbox/{item_id}/answer`).
 
-`TestCore` covers the pure rules. `TestRefusals` runs anywhere: no worker may answer or resume. `TestOwner` needs a
-process outside Kanban worker context: it submits over HTTP to disposable boards through the real Hermes and counts
-every effect with fresh reads.
+`TestCore` covers the pure rules. `TestRefusals` (no worker or agent may answer or resume) and `TestStores` (what a
+failing store leaves and says) run anywhere. `TestOwner` needs a process outside
+Kanban worker context: it submits over HTTP to disposable boards through the real Hermes and counts every effect with
+fresh reads.
 """
 
 from __future__ import annotations
@@ -137,22 +138,113 @@ class _Boards(unittest.TestCase):
 
 
 class TestRefusals(_Boards):
-    def test_a_worker_can_neither_answer_nor_resume_whatever_it_sends(self):
+    """A Kanban worker (its Card is in the environment) and an agent of the worker profile without a Card."""
+
+    WORKER = {"HERMES_KANBAN_TASK": "t_other", "HERMES_KANBAN_RUN_ID": "1"}
+    AGENT = {"HERMES_PROFILE": "factonio"}
+
+    def _refused(self, caller: dict[str, str], op: str) -> None:
         card = self._question()
         before = self._effects(card)
-        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_other", "HERMES_KANBAN_RUN_ID": "1"}):
+        with mock.patch.dict(os.environ, caller):
             item = self._item(card)
             self.assertEqual({(a["kind"], a["enabled"], a["disabled_reason"]) for a in item["actions"]},
                              {("answer_worker", False, core.OWNER_ONLY)})
             self.assertEqual(len(item["intervention"]["responses"]), 3)  # its drafts stay
-            answer = item["actions"][0]
-            resume = {**answer, "pins": {k: v for k, v in answer["pins"].items() if k != "option_id"} | {"op": "resume"}}
-            for action in (answer, resume):
-                self.assertEqual(self._post(action), (403, ("forbidden", core.OWNER_ONLY)))
-            for url in (answer["endpoint"], "/v2/inbox/not-an-item/answer"):  # refused before the body or the item is read
+            action = item["actions"][0]
+            if op == "resume":
+                action = {**action, "pins": {k: v for k, v in action["pins"].items() if k != "option_id"} | {"op": op}}
+            self.assertEqual(self._post(action), (403, ("forbidden", core.OWNER_ONLY)))
+            for url in (action["endpoint"], "/v2/inbox/not-an-item/answer"):  # refused before the body or the item is read
                 self.assertEqual(fx._client()[1].post(f"{fx.API}{url}", content=b"{").status_code, 403)
         self.assertEqual(self._effects(card), before)
         self.assertEqual(before, ("blocked", [], [], 0))
+
+    def test_worker_answer_is_refused_403_before_the_body_is_read_and_changes_nothing(self):
+        self._refused(self.WORKER, "answer")
+
+    def test_worker_resume_is_refused_403_before_the_body_is_read_and_changes_nothing(self):
+        self._refused(self.WORKER, "resume")
+
+    def test_agent_answer_is_refused_403_before_the_body_is_read_and_changes_nothing(self):
+        self._refused(self.AGENT, "answer")
+
+    def test_agent_resume_is_refused_403_before_the_body_is_read_and_changes_nothing(self):
+        self._refused(self.AGENT, "resume")
+
+
+class TestStores(_Boards):
+    """What a failing store leaves and says, below the route's caller check: runs anywhere."""
+
+    def _pins(self, card: str, choice: str) -> dict[str, str]:
+        pins = core.pins_of({**self._actions(card)[choice]["pins"], "confirmed": True})
+        assert pins is not None
+        return pins
+
+    def _ledger(self, query: str = "") -> list[tuple[str, Any, str, str]]:
+        res = fx._client()[1].get(f"{fx.API}/v2/trail{query}")
+        self.assertEqual(res.status_code, 200, res.text)
+        return [(i["label"], i["result"], i["result_label"], i["why"]) for i in res.json()["items"] if i["code"] == "worker_answer"]
+
+    def test_a_rolled_back_answer_is_never_shown_as_answered_or_recorded(self):
+        card, real = self._question(), shell.log_decision_once
+
+        def torn(*args: Any, **kw: Any) -> Any:
+            real(*args, **kw)  # the Trail commits, then the board transaction fails
+            raise sqlite3.OperationalError("disk I/O error")
+
+        with mock.patch.object(shell, "log_decision_once", torn), self.assertRaises(core.AnswerRefused):
+            shell._save(card, self._pins(card, "one"))
+        attempt = ("Worker answer attempt", "unconfirmed", "Unconfirmed", "The owner chose: 1x only")
+        self.assertEqual(self._ledger(), [attempt])
+        shell._save(card, self._pins(card, "two"))  # it reuses the rolled-back comment id
+        saved = ("Worker question answered", "recorded", "Recorded", "The owner chose: 1x and 2x")
+        self.assertEqual(self._ledger(), [saved, attempt])
+        self.assertEqual(self._ledger("?preset=human"), [saved, attempt])
+        self.assertEqual(self._ledger("?q=recorded"), [saved])
+        from factonio import trail
+
+        self.assertEqual([r["result"] for r in trail.query_decisions(card_id=card) if r["decision"] == "worker_answer"], ["", ""])  # the row alone claims nothing
+        # The same attempt is no decision of its block in the Card's history either.
+        self.assertTrue(self._kb("unblock_task", card))
+        self._question(card, headline="Another question?")
+        res = fx._client()[1].get(f"{fx.API}/v2/inbox/{self._item(card)['id']}")
+        self.assertEqual([(d["label"], d["result"], d["why"]) for p in res.json()["prior"] for d in p["decisions"]
+                          if d["label"] != "Workstream started"],
+                         [(saved[0], saved[1], saved[3])])
+
+    def test_an_answer_whose_board_cannot_be_read_is_not_shown_as_recorded(self):
+        from factonio.projections import intervention_reads
+
+        card = self._question()
+        shell._save(card, self._pins(card, "one"))
+        self.assertEqual([row[:2] for row in self._ledger()], [("Worker question answered", "recorded")])
+        for lost in ({"side_effect": sqlite3.OperationalError("unreadable")}, {"return_value": contextlib.nullcontext(None)}):
+            with self.subTest(lost=lost), mock.patch.object(intervention_reads, "open_kanban", **lost):
+                self.assertEqual([row[:2] for row in self._ledger()], [("Worker answer attempt", "unconfirmed")])
+
+    def test_an_unavailable_lock_says_a_saved_answer_is_kept_and_an_unsent_one_was_not_saved(self):
+        card, fresh = self._question(), self._question()
+        shell._save(card, self._pins(card, "one"))
+        workstream = self._item(card)["workstream"]
+        resume, one = self._pins(card, "resume"), self._pins(fresh, "one")
+        before = [(self._effects(c), self._read("task_events", c)) for c in (card, fresh)]
+        lock = f"{self.board}.factonio-spawn.lock"
+        if os.path.exists(lock):
+            os.unlink(lock)
+        os.mkdir(lock)
+        for asked, pins, message in ((card, resume, core.RESUME_UNAVAILABLE), (fresh, one, core.NOT_SAVED)):
+            with self.subTest(op=pins["op"]), self.assertRaises(core.AnswerRefused) as caught:
+                shell.submit(asked, workstream, pins)
+            self.assertEqual((caught.exception.code, caught.exception.message), ("store_unavailable", message))
+        self.assertNotIn("not saved", core.RESUME_UNAVAILABLE)
+        self.assertEqual([(self._effects(c), self._read("task_events", c)) for c in (card, fresh)], before)
+        self.assertEqual(self._item(card)["intervention"]["answer"], {"option_id": "one", "label": "1x only"})
+        os.rmdir(lock)
+        with mock.patch.object(shell, "in_worker_context", lambda: False):  # the control: the same pins, a healthy lock
+            shell.submit(card, workstream, resume)
+        status, comments, _, rows = self._effects(card)
+        self.assertEqual((status, len(comments), rows), ("ready", 1, 1))
 
 
 class TestOwner(_Boards):
