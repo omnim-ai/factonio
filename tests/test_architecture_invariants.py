@@ -1410,7 +1410,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "fork_registration", "target_consent", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
               "rebase_only", "merge_only_build", "preview_material", "preview_state", "preview_host", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
-              "specialist_examples"),
+              "specialist_examples", "specialist_attempts"),
     **_domain("setup", "profile_and_models", "specialist_reviewers"),
     **_domain("skills", "skill_debias_behavior", "skill_debias_build_code", "skill_outcome_guidance"),
     **_domain("summaries", "summaries", "summary_api_enrichment", "summary_triggers"),

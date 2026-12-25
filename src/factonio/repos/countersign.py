@@ -48,7 +48,9 @@ from ..trail.countersign import (
     validate_countersign_id,
     validate_countersign_why,
 )
+from ..trail.reserved_rows import specialist_reruns_on
 from ..trail.store import query_trail_ro, resolve_db_path, trail_db_exists
+from ..verification.rounds import is_advisory_rerun, rerun_round_id
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo_identity
 from .round_scope import landing_claim
 from .publish_merge import VerifyOutcome, local_verify_outcome, record_land, verify_state_outcome
@@ -57,6 +59,7 @@ from .specialist_gate import SpecialistStoreUnavailableError, countersign_expect
 
 _T = TypeVar("_T")
 _REVISION_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_GENERATION_RE = re.compile(r"\Asg1_[0-9a-f]{32}\Z")
 # The caller's request inside the evidence: an idempotency key's fingerprint never covers the round's verdicts or the
 # forge's mutable ``live_state``, so the same request replays across an ``open`` -> ``merged`` transition.
 _REQUEST_EVIDENCE_KEYS = ("schema_version", "repo", "forge", "change_id", "head_sha", "verify_card_ids", "panel_id")
@@ -435,6 +438,18 @@ def _specialist_conflict(review: Mapping[str, Any], ids: list[str], revision: st
                                        f"{sorted(review['failing_reviewer_ids'])}", expected)
 
 
+def _generation(value: Any) -> str:
+    if not isinstance(value, str) or not _GENERATION_RE.fullmatch(value):
+        raise ValueError("specialist_generation must be the generation the specialist review reports")
+    return value
+
+
+def _required_reruns(conn: sqlite3.Connection) -> dict[str, Optional[str]]:
+    """``{decision id: round id}`` of the recorded reruns that may move a required attempt (any that is not plainly an
+    advisory one; ``None``: the round cannot be read)."""
+    return {str(r["id"]): rerun_round_id(r) for r in specialist_reruns_on(conn) if not is_advisory_rerun(r)}
+
+
 def _countersigned_unit(reviews: list[dict[str, Any]], ids: list[str], revision: str) -> list[dict[str, Any]]:
     """The reviews of the Units whose failing set is exactly the request; without one, the review that says why not."""
     exact = [r for r in reviews if r["countersignable"] and r["policy_revision"] == revision
@@ -444,7 +459,7 @@ def _countersigned_unit(reviews: list[dict[str, Any]], ids: list[str], revision:
 
 def countersign_specialists(
     repo: Any, change_id: Any, *, expected_head_sha: Any, specialist_reviewer_ids: Any, policy_revision: Any,
-    why: Any, actor: Any, base_branch: Any = None, idempotency_key: Any = None,
+    why: Any, actor: Any, base_branch: Any = None, specialist_generation: Any = None, idempotency_key: Any = None,
 ) -> dict[str, Any]:
     """Record one owner ``countersign_specialist`` for exactly the failing required specialist reviewers of the
     governing Verify round of one Unit of an open Change or an unlanded branch at ``expected_head_sha``: the only Unit
@@ -457,7 +472,9 @@ def countersign_specialists(
     any conflict): every required reviewer completed, at least one ``reject`` /
     ``inconclusive``, the same required revision and exactly that failing set (`CountersignConflictError` naming the
     expected set). It covers only that target: a branch countersign never covers the Change opened from it, and it
-    is neither publish approval nor a built-in countersign. A replayed ``idempotency_key`` returns ``replayed``; an
+    is neither publish approval nor a built-in countersign. Once a required reviewer of the round was rerun,
+    ``specialist_generation`` must name exactly the attempts the owner saw (the review's ``generation``), and a rerun
+    accepted before the append refuses it: no confirmation carries over to replacement evidence. A replayed ``idempotency_key`` returns ``replayed``; an
     already covering countersign returns ``already_countersigned``; neither writes.
     """
     _require_owner()
@@ -469,10 +486,13 @@ def countersign_specialists(
     base = None if base_branch is None else validate_default_branch(base_branch)
     why_text = validate_countersign_why(why)
     who = _require_actor(actor)
+    seen = None if specialist_generation is None else _generation(specialist_generation)
     key = None if idempotency_key is None else validate_idempotency_key(idempotency_key)
     full_repo = validate_repo_path(entry["repo"])
 
     _require_trail_storage()
+    nothing: dict[str, Optional[str]] = {}
+    reruns = _read_trail(_required_reruns, nothing, "the recorded specialist reruns cannot be read")
     state = _live_change(entry, cid) if "pr_number" in target else _live_branch(entry, str(cid), base)
     live_head, live_base = str(getattr(state, "head_sha", "") or "").lower(), getattr(state, "base_branch", None)
     try:
@@ -482,23 +502,33 @@ def countersign_specialists(
         raise CountersignUnavailableError(str(exc)) from exc
     review, *others = _countersigned_unit(reviews, ids, revision)
     expected = {"specialist_reviewer_ids": list(review["failing_reviewer_ids"]),
-                "policy_revision": review["policy_revision"], "head_sha": live_head or None, "base_branch": live_base}
+                "policy_revision": review["policy_revision"], "head_sha": live_head or None, "base_branch": live_base,
+                **({"specialist_generation": review["generation"]} if review["generation"] is not None else {})}
     _specialist_live(state, sha, base, expected)
     if others:
         rounds = ", ".join(f"{r['round']['workstream'] or '(no Workstream)'} round {r['round']['id']}" for r in (review, *others))
         raise CountersignConflictError(f"Several Units have exactly this failing set ({rounds}), so the one to countersign "
                                        "is unknown; resolve one Unit's findings and run Verify again for it", expected)
     _specialist_conflict(review, ids, revision, expected)
+    if seen != review["generation"]:
+        raise CountersignConflictError("A required specialist reviewer was rerun, so this request does not name the current "
+                                       "attempts; read the review again and confirm what it shows now", expected)
     evidence = countersign_expectation(entry, target, review, live_head=sha, target_base=live_base)
     if evidence is None:
         raise CountersignConflictError("The failing specialist reviews carry no usable countersign evidence", expected)
+
+    def covering(conn: sqlite3.Connection) -> Optional[str]:
+        added = _required_reruns(conn).items() - reruns.items()
+        if any(rid in (evidence["round_id"], None) for _, rid in added):
+            raise CountersignConflictError("A required specialist reviewer was rerun while this countersign was checked; "
+                                           "read the review again", expected)
+        return covering_specialist_countersign_id(specialist_countersign_rows(conn, full_repo, cid), evidence)
+
     row, status = _write(
         {"workstream": str((review["round"] or {}).get("workstream") or ""), "repo_slug": str(entry.get("slug") or ""),
          "phase": "merge", "card_id": evidence["reviewers"][0]["card_id"], "actor": who, "why": why_text,
          "evidence": evidence, "result": "countersigned", "idempotency_key": key},
-        expected, existing=lambda conn: covering_specialist_countersign_id(
-            specialist_countersign_rows(conn, full_repo, cid), evidence),
-        decision=SPECIALIST_COUNTERSIGN_DECISION)
+        expected, existing=covering, decision=SPECIALIST_COUNTERSIGN_DECISION)
     flag = {"replayed": "replayed", "existing": "already_countersigned"}.get(status)
     return {"ok": True, "countersign": row, **({flag: True} if flag else {})}
 

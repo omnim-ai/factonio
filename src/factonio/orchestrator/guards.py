@@ -161,11 +161,16 @@ def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
 
 
 def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """`card_scope.linked_cards` on ``board``; ``ValueError`` when it cannot be read."""
+    """`card_scope.linked_cards` on ``board`` without the specialist attempts a rerun replaced (an older attempt neither
+    reports nor votes); ``ValueError`` when either store cannot be read."""
     try:
-        return card_scope.linked_cards(resolve_kanban_db_path(board), tasks)
+        linked = card_scope.linked_cards(resolve_kanban_db_path(board), tasks)
     except sqlite3.Error as exc:
         raise ValueError(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
+    try:
+        return card_scope.without_replaced_attempts(linked)
+    except (sqlite3.Error, OSError):
+        raise ValueError("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
 
 
 def restricted_scenario_names(workstream: str) -> Optional[list[str]]:

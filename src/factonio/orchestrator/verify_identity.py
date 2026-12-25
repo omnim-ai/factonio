@@ -22,7 +22,7 @@ from ..verification.merge_only import admissions, change_key, of_change
 from ..verification.panel import card_targets, parse_unit_slug
 from ..verification.panel_parts.stamps import card_header_block, classify_phase, parse_panel_tag, parse_specialist_stamp
 from ..verification.rounds import (ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, RoundCard,
-                                   RoundRecord, decide_round, review_key)
+                                   RoundRecord, decide_round, review_key, review_pins)
 from .common import effective_ui
 from .mechanical_verify import git_ok, mv_base_ref
 
@@ -117,10 +117,14 @@ def review_policy(ctx: Mapping[str, Any], lanes: Sequence[Mapping[str, Any]],
                                            _model(e["model"]["resolved"])) for e in entries))
 
 
-def review_key_evidence(ctx: Mapping[str, Any], policy: ReviewPolicy) -> dict[str, str]:
-    """The additive ``spawn_verify`` evidence ``review_key`` (``{}`` for an unpinned round)."""
-    key = review_key(ctx["review_target"], policy)
-    return {} if key is None else {"review_key": key}
+def review_key_evidence(ctx: Mapping[str, Any], policy: ReviewPolicy) -> dict[str, Any]:
+    """The additive ``spawn_verify`` evidence of what the round reviewed: its opaque ``review_key`` and, readable on
+    their own, its ``review_pins`` (`rounds.review_pins`: the commits compared and the digests of
+    ``ctx["review_inputs"]``); ``{}`` for an unpinned round. Only the key decides reuse."""
+    target: ReviewTarget = ctx["review_target"]
+    key = review_key(target, policy)
+    return {} if key is None else {"review_key": key, "review_pins": review_pins(
+        base_commit=target.base_commit, diff_base_sha=target.review_base, inputs=ctx["review_inputs"])}
 
 
 def _round_card(task: Mapping[str, Any], phase: str) -> RoundCard:
