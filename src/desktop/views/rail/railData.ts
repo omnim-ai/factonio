@@ -7,7 +7,8 @@ import { useQuery } from '../../api/runtime'
 import type { Disclosure, RailScope } from '../../api/host'
 import { INSPECTOR_STAGES } from '../../api/routes'
 import { doneMix } from '../../components/DoneSection'
-import { getInbox, getWorkstream, getWorkstreams, parseV2Error, taxonomyOnce, taxonomyLabel, v2Key } from '../../api/v2'
+import { getWorkstream, getWorkstreams, parseV2Error, taxonomyOnce, taxonomyLabel, v2Key } from '../../api/v2'
+import { readInbox } from '../../api/workerAnswer'
 import type { InboxQuery, WorkstreamsQuery } from '../../api/v2'
 import type { InboxResponse, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 
@@ -100,7 +101,7 @@ export const kindLabel = (taxonomy: TaxonomyResponse | null, kind: string) => ta
 
 export const useSessionInbox = (ctx: PluginContext, session: string, enabled = true) => useV2Query<InboxResponse>(ctx, {
   queryKey: v2Key('inbox', 'session', session),
-  queryFn: () => getInbox(ctx, { scope: 'session', session_id: session }),
+  queryFn: () => readInbox(ctx, { scope: 'session', session_id: session }),
   enabled,
 })
 
@@ -108,7 +109,7 @@ type RailRead = 'workstreams' | 'inbox'
 type Answer<K extends RailRead> = K extends 'inbox' ? InboxResponse : WorkstreamListResponse
 
 const fetchRead = <K extends RailRead>(ctx: PluginContext, kind: K, query: InboxQuery & WorkstreamsQuery) =>
-  (kind === 'inbox' ? getInbox(ctx, query) : getWorkstreams(ctx, query)) as Promise<Answer<K>>
+  (kind === 'inbox' ? readInbox(ctx, query) : getWorkstreams(ctx, query)) as Promise<Answer<K>>
 
 /** The unfiltered global read's key: the same request (and cache entry) as the page's Inbox / Workstreams list. */
 const globalKey = (kind: RailRead) => (kind === 'inbox' ? v2Key('inbox', 'global') : v2Key('workstreams', 'global', '', ''))

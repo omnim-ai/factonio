@@ -27,7 +27,7 @@ PLUGIN_JS = PLUGIN_ROOT / "desktop" / "plugin.js"
 _HAS_NODE = shutil.which("node") is not None
 _IMPORT_RE = re.compile(r"^(?:import [^;]*?|\}) from ['\"]([^'\"]+)['\"]", re.M)
 _COLOR_LITERAL_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?)\(")
-IV_SHOTS = ("decision", "recovery", "recovery-present", "recovery-cleared", "long", "missing")  # intervention scene QA captures
+IV_SHOTS = ("decision", "recovery", "recovery-present", "recovery-cleared", "long", "missing", "answer")  # intervention scene QA captures
 # `bun run build:desktop` lowers module-scope `const` to `var`.
 _STYLES_OPEN_RE = re.compile(r"(?:const|var)\s+STYLES\s*=\s*`")
 
@@ -242,7 +242,7 @@ class TestCaptureHarnessReactShim(unittest.TestCase):
         log = [["number", {"method": "POST", "path": "/repos/acme/harness/audit", "body": {}}], ["number", {"method": "POST", "path": "/v2/refresh", "body": {}}]]
         self.assertEqual(_shim_probe()["restLog"], ["scene", {"summaries_kicked": True, "gate_refresh_kicked": False}, log, True])
         lanes = {p.split(" ")[0]: (v[1]["summary"]["need_you_count"], v[1]["summary"]["maintenance_count"]) for p, v in _shim_probe()["v2"].items() if p.endswith(" /v2/inbox?scope=global")}
-        self.assertEqual(lanes, {"calm/sidebar": (0, 5), "calm/dashboard": (0, 5), "blocking/sidebar": (4, 5), "blocking/dashboard": (4, 5), "iv-decision/not_checked": (3, 0), "iv-recovery/not_checked": (1, 0), "iv-recovery/present": (1, 0), "iv-recovery/unavailable": (1, 0), "iv-recovery-cleared/not_checked": (1, 0), "iv-long/not_checked": (1, 0), "iv-missing/not_checked": (5, 0)})
+        self.assertEqual(lanes, {"calm/sidebar": (0, 5), "calm/dashboard": (0, 5), "blocking/sidebar": (4, 5), "blocking/dashboard": (4, 5), "iv-decision/not_checked": (3, 0), "iv-recovery/not_checked": (1, 0), "iv-recovery/present": (1, 0), "iv-recovery/unavailable": (1, 0), "iv-recovery-cleared/not_checked": (1, 0), "iv-long/not_checked": (1, 0), "iv-missing/not_checked": (5, 0), "iv-answer/not_checked": (2, 0)})
         self.assertEqual(_shim_probe()["faults"], {"pending/": "pending|ok|ok|ok|ok", "legacy/": "ok|ok|ok|ok|ok", "error/": "err 500|ok|ok|ok|ok", "/missing": "ok|err 404|err 404|ok|ok", "/error": "ok|err 500|err 500|ok|ok", "logged": 27, "legacy": []})
 
 

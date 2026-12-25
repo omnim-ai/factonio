@@ -57,7 +57,7 @@ DASHBOARD_HTML = f"""<!doctype html>
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
     // blockers, then the same five); calm lands on the Work list with nothing selected.
-    // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards and lands on the Work tab with
+    // `?scene=decision|recovery|recovery-cleared|long|missing|answer` serves intervention cards and lands on the Work tab with
     // the first one selected (`interventionScene`; `&check=present|unavailable` on `recovery`, `&tab=work&item=<id>`).
     const qs = new URLSearchParams(location.search);
     // `?scene=dependencies|dependencies-no-plan|dependencies-stress|dependencies-legacy` serves Unit dependencies and
@@ -231,7 +231,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     // assessment step's Cases (`retryLimitScene`);
     // `?scene=dependencies|dependencies-open|dependencies-no-plan|dependencies-stress|dependencies-legacy|dependencies-ids` serves Unit
     // dependencies and Queued reasons (`dependenciesScene`; `&deps=open|closed` overrides where the row starts);
-    // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards, opened in the stack
+    // `?scene=decision|recovery|recovery-cleared|long|missing|answer` serves intervention cards, opened in the stack
     // (`interventionScene`; `&check=present|unavailable` on `recovery`);
     // `?scene=mark-done` advertises `workstream_done`: the workstream menu offers `Mark Done`, whose POST succeeds, or
     // with `&refuse=1` is refused inline (`markDoneScene`);
