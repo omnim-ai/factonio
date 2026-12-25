@@ -24,8 +24,6 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequenc
 from ..config.config import PLUGIN_ID, WORKER_PROFILE, kanban_spawn_lock
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
-    BoardUnavailable,
-    WorkstreamOnOtherBoard,
     CardStateUnknown,
     board_file,
     check_card_creation,
@@ -36,11 +34,10 @@ from ..foundation.store_kanban import (
     open_kanban_ro,
     resolve_kanban_db_path,
 )
-from ..foundation.store_kanban import board_health, guarded_ro
+from ..foundation.store_kanban import BoardUnavailable, WorkstreamOnOtherBoard, board_health, guarded_ro
 from ..foundation.validators import is_full_sha
-from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
+from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX, StateUnknown
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, RESUME_WORKSTREAM_DECISION, WORKSTREAM_BOARD_DECISION
-from ..foundation.vocabulary import StateUnknown
 from ..metrics.kpi import card_expected_head
 from ..trail import log_decision_once, query_decisions_by_name
 from ..trail.pause import (decision_row, histories_on, latest_on, origin_board_on, origin_on, pause_row, require_writable,
