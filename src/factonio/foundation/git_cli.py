@@ -77,6 +77,10 @@ GIT_LOCATION_ENV_VARS: frozenset[str] = frozenset({
 })
 
 
+# Environment of a read that must not download a partial clone's missing objects: they read as missing instead.
+NO_LAZY_FETCH: Mapping[str, str] = {"GIT_NO_LAZY_FETCH": "1"}
+
+
 def clean_git_env(base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
     """``base`` (default ``os.environ``) without any `GIT_LOCATION_ENV_VARS` entry."""
     source = os.environ if base is None else base

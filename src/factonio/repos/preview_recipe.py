@@ -63,8 +63,8 @@ def granted_digests(ref: UnitRef) -> tuple[str, ...]:
 
 def committed_recipe(repo_path: Path, head_sha: str) -> Optional[CommittedRecipe]:
     """The recipe committed at ``head_sha``, ``None`` when that commit declares none. ``ValueError`` when the commit is
-    unknown or its harness is invalid."""
-    manifest, verify_md, commit = read_harness_at_ref(repo_path, head_sha)
+    unknown, its harness is invalid or a partial clone lacks it: nothing is fetched."""
+    manifest, verify_md, commit = read_harness_at_ref(repo_path, head_sha, fetch=False)
     if commit != head_sha:
         raise ValueError("the revision does not name one commit")
     if manifest is None or not publish_preview_entry(manifest):

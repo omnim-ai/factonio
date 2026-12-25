@@ -285,6 +285,18 @@ class TestHostSlots(unittest.TestCase):
         self.addCleanup(proc.kill)
         return proc
 
+    def freeze(self, proc: subprocess.Popen[str]) -> None:
+        """Stop ``proc`` while this process holds the queue lock: stopped inside its own poll it would keep that lock, and
+        every later queue change here would wait for it forever."""
+        fd = os.open(self.data / "resource-queue", os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            proc.send_signal(signal.SIGSTOP)
+            _pid, status = os.waitpid(proc.pid, os.WUNTRACED)
+            self.assertTrue(os.WIFSTOPPED(status))
+        finally:
+            os.close(fd)
+
     def line(self, proc: subprocess.Popen[str]) -> str:
         assert proc.stdout is not None
         return proc.stdout.readline().strip()
@@ -341,7 +353,7 @@ class TestHostSlots(unittest.TestCase):
         self.assertEqual(self.line(waiter), "queued")
         small = self.enqueue(1)
         self.assertEqual(small.poll(), ())
-        waiter.send_signal(signal.SIGSTOP)  # slow is not dead
+        self.freeze(waiter)  # slow is not dead
         self.assertEqual(small.poll(), ())
         waiter.kill()
         waiter.wait(30)

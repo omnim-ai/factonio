@@ -272,6 +272,19 @@ class TestIsolationDetached(HostCase):
         self.assertEqual(self.settled(preview_id).state, "ready")
 
 
+class TestSpawnEnvironment(unittest.TestCase):
+    def test_a_run_gets_the_callers_board_as_an_absolute_path(self) -> None:
+        with isolated_hermes_home() as home:
+            (home / "boards").mkdir()
+            absolute = str(home / "boards" / ".." / "review.db")
+            for pinned, expected in (("boards/review.db", str(home / "boards" / "review.db")), (absolute, absolute)):
+                with self.subTest(pinned), contextlib.chdir(home), mock.patch.dict(os.environ, HERMES_KANBAN_DB=pinned), \
+                        mock.patch.object(host.subprocess, "Popen") as popen:
+                    host._spawn({"discard": "a" * 32})
+                self.assertEqual((popen.call_args.kwargs["cwd"], popen.call_args.kwargs["env"]["HERMES_KANBAN_DB"]),
+                                 ("/", expected))
+
+
 class TestIsolation(HostCase):
     def test_the_checkout_is_self_contained_and_the_registered_one_untouched(self) -> None:
         candidate = self.commit()

@@ -157,12 +157,14 @@ def _units(workstream: str, reviews: Collection[Review], scope: _Scope, *, offer
     held = _held(workstream) if offers and found else None
     out = []
     for ref in {**stored, **found}:
-        review, reader, candidate = stored.get(ref) or Review(ref), readers[ref.repo], found.get(ref)
+        review, candidate = stored.get(ref) or Review(ref), found.get(ref)
+        reader = readers[ref.repo]._replace(specialist_hold=candidate is not None and candidate["specialist_hold"])
+        heads = reader.heads or {}
         revision = (candidate["branch"], candidate["head_sha"]) if candidate else None
         gone = published.get(str((facade().get_repo(ref.repo) or {}).get("repo") or "").lower(), frozenset())
-        over = preview.ended(review, Lifecycle(scope.closed, revision, gone, reader.heads))
+        over = preview.ended(review, Lifecycle(scope.closed, revision, gone, heads))
         current = candidate is not None and not scope.closed and revision not in gone \
-            and reader.heads.get(candidate["branch"]) == candidate["head_sha"]
+            and heads.get(candidate["branch"]) == candidate["head_sha"]
         offer = _offer(ref, candidate, held) if offers and candidate and current else None
         out.append(_Unit(review, preview.reconcile(review, over, granted=reader.granted), over, offer, reader))
     return out
@@ -211,7 +213,8 @@ def list_cleanup() -> list[PreviewRow]:
 
 def read_artifact(preview_id: Any) -> ServedArtifact:
     """The current artifact of ``preview_id`` as it may be presented: revalidated against the record, the live branch,
-    the grants and the accepted bytes, before and after they are read. ``not_found`` once it is retired or hidden."""
+    a required specialist review, the grants and the accepted bytes, before and after they are read. ``not_found`` once
+    it is retired or hidden."""
     if not isinstance(preview_id, str):
         raise PreviewError("invalid_request", "preview_id must be a string.")
     with _stores():
@@ -224,10 +227,11 @@ def read_artifact(preview_id: Any) -> ServedArtifact:
 
 def _shown(workstream: str, preview_id: str) -> Optional[tuple[_Unit, preview.Attempt]]:
     for unit in _load(workstream)[1]:
-        attempt = unit.review.find(preview_id)
-        if attempt is not None and attempt.artifact is not None and preview.shown_material(
-                unit.review, preview_id, head_sha=unit.reader.heads.get(attempt.candidate.branch, ""),
-                granted=unit.reader.granted):
+        attempt, reader = unit.review.find(preview_id), unit.reader
+        if attempt is None or attempt.artifact is None or reader.specialist_hold:
+            continue
+        head = (reader.heads or {}).get(attempt.candidate.branch, "")
+        if preview.shown_material(unit.review, preview_id, head_sha=head, granted=reader.granted):
             return unit, attempt
     return None
 
@@ -399,7 +403,8 @@ def _ends(row: Mapping[str, Any], ref: UnitRef, attempt: preview.Attempt) -> boo
     if row["decision"] != "publish_change":
         return ref.workstream == row["workstream"]
     ev = row["evidence"]  # whichever Workstream the publish named, if any
-    return attempt.candidate.branch == ev.get("branch") and ref.repo == _registered_slug(ev.get("repo"))
+    return (attempt.candidate.branch, attempt.candidate.head_sha) == (ev.get("branch"), ev.get("head_sha")) \
+        and ref.repo == _registered_slug(ev.get("repo"))
 
 
 def on_decision_written(row: Mapping[str, Any]) -> None:

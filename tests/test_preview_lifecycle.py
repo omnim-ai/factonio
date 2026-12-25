@@ -8,13 +8,14 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import subprocess
 import time
 import unittest
 from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._harness_fixtures import _git, approve_test_repo
+from tests._harness_fixtures import _git, _write, approve_test_repo
 from tests._repo_fixtures import PublishGh, _complete, _set_repo_field, _trail_rows, known_workstream, seed_local_verification
 from tests.test_preview_host import LIVE, HostCase
 
@@ -23,9 +24,10 @@ from factonio import trail
 from factonio.config.config import get_repo
 from factonio.config.preview_store import PreviewStoreUnavailable, previews_dir
 from factonio.harness.approval import approve_harness
-from factonio.orchestrator import previews
+from factonio.orchestrator import preview_target, previews
 from factonio.orchestrator.pause_actions import pause_workstream
 from factonio.orchestrator.workstream_done import mark_workstream_done
+from factonio.projections import preview_rows
 from factonio.repos import archive_workstream, preview_host as host, preview_space as space, publish_pr
 from factonio.repos.publish_remote import base_target
 from factonio.verification import preview as pv
@@ -240,6 +242,53 @@ class TestPreviewTargets(LifecycleCase):
         self.drain()
         self.assertEqual(self.row()["state"], "ready")
 
+    def test_a_failed_branch_lookup_is_never_reported_as_a_moved_branch(self) -> None:
+        self.deliver()
+        ready = self.reviewed()
+        attempt = self.stored(ready["preview_id"])
+        ref = next(r.ref for r in host.STORE.read_all())
+        gone = self.repo.with_name("moved-away")
+        failures = {
+            "timeout": mock.patch.object(preview_target, "run_git_ro", side_effect=subprocess.TimeoutExpired("git", 30)),
+            "exit status": mock.patch.object(preview_target, "run_git_ro",
+                                             return_value=subprocess.CompletedProcess([], 128, "", "")),
+            "no registered checkout": mock.patch.object(preview_target, "registered_checkout", return_value=None)}
+        for label, failure in failures.items():
+            with self.subTest(label), failure:
+                self.assertEqual(preview_target.target_refusal(ref, attempt.candidate), preview_target.UNKNOWN)
+        for label in ("timeout", "exit status"):
+            with self.subTest(label, shown=True), failures[label]:
+                hidden = self.row()
+                self.assertEqual((hidden["state"], hidden["url"], hidden["error"]), ("ready", None, preview_rows.UNCONFIRMED))
+        self.repo.rename(gone)
+        self.assertEqual(preview_target.target_refusal(ref, attempt.candidate), preview_target.UNKNOWN)
+        gone.rename(self.repo)
+        self.assertEqual(self.row(), ready)
+        _git(self.repo, "branch", "-D", "feat/x")  # Git answers: there is no such branch
+        self.assertEqual(preview_target.target_refusal(ref, attempt.candidate), "The branch is no longer at this revision.")
+        self.assertEqual(self.row()["error"], preview_rows.MOVED)
+
+    def test_a_read_never_fetches_what_a_partial_clone_lacks(self) -> None:
+        _write(self.repo, ".factonio/verify.md", "# Verify\n")
+        sha = self.deliver()
+        origin = str(self.home.parent / "origin.git")
+        _git(self.home.parent / "origin.git", "config", "uploadpack.allowAnySHA1InWant", "true")
+        _git(self.home.parent / "origin.git", "config", "uploadpack.allowFilter", "true")
+        for key, value in (("remote.origin.url", origin), ("remote.origin.promisor", "true"),
+                           ("remote.origin.partialclonefilter", "blob:none"), ("extensions.partialClone", "origin")):
+            _git(self.repo, "config", key, value)
+        offered = self.row()
+        objects = self.repo / ".git" / "objects"
+        for rel in (".factonio/harness.json", ".factonio/verify.md"):
+            with self.subTest(rel):
+                blob = _git(self.repo, "rev-parse", f"{sha}:{rel}")
+                (objects / blob[:2] / blob[2:]).unlink()
+                before = sorted(p.relative_to(objects) for p in objects.rglob("*"))
+                self.assertEqual(self.rows(), [])
+                self.assertEqual(sorted(p.relative_to(objects) for p in objects.rglob("*")), before)
+                approve_harness("acme-svc", ref=sha)  # the owner's approval still fetches it
+                self.assertEqual(self.row(), offered)
+
     def test_two_units_are_reviewed_independently(self) -> None:
         self.deliver()
         self.deliver(branch="feat/y", unit="two")
@@ -334,6 +383,36 @@ class TestPreviewArtifacts(LifecycleCase):
         self.artifact_refused("not_found", row["preview_id"])
         self.artifact_refused("not_found", "../../etc/passwd")
         self.artifact_refused("invalid_request", 7)
+
+    def test_a_specialist_hold_hides_a_ready_result_until_it_clears(self) -> None:
+        self.deliver("BODY=ok\n" + ARTIFACT, kind="artifact")
+        self.deliver(branch="feat/y", unit="two")
+        artifact, live = self.reviewed(branch="feat/x"), self.reviewed(branch="feat/y")
+        before = self.records()
+        self.require_specialist()
+        for ready in (artifact, live):
+            self.assertEqual(self.row(preview_id=ready["preview_id"]),
+                             {**ready, "url": None, "artifact": None, "error": preview_rows.SPECIALIST})
+        self.artifact_refused("not_found", artifact["preview_id"])
+        previews.reconcile()
+        self.assertEqual(self.records(), before)  # held, not ended
+        self.require_specialist(False)
+        self.assertEqual([self.row(preview_id=r["preview_id"]) for r in (artifact, live)], [artifact, live])
+        self.assertEqual(previews.read_artifact(artifact["preview_id"]).text, "ok")
+
+        real = previews.serve_artifact
+
+        def blocked_meanwhile(*args: Any, **kw: Any) -> Any:
+            self.require_specialist()
+            return real(*args, **kw)
+
+        with mock.patch.object(previews, "serve_artifact", blocked_meanwhile):
+            self.artifact_refused("not_found", artifact["preview_id"])
+
+    def require_specialist(self, required: bool = True) -> None:
+        """A required reviewer that has not reviewed yet blocks every revision."""
+        reviewer = {"id": "security", "name": "Security", "role": "required", "brief": "Check tokens.", "model": None}
+        _set_repo_field("acme-svc", specialist_reviewers=[reviewer] if required else [])
 
     def artifact_refused(self, code: str, preview_id: Any) -> None:
         with self.assertRaises(previews.PreviewError) as caught:
@@ -433,6 +512,23 @@ class TestRetirement(LifecycleCase):
         self.drain()
         self.assertTrue(self.cleaned(ready["preview_id"]))
         self.assertEqual([(r["state"], r["actions"]) for r in self.rows()], [("closed", [])])  # no start is offered again
+
+    def test_a_publish_of_an_older_head_spares_the_review_of_a_newer_one(self) -> None:
+        old = self.deliver()
+        new = self.deliver()
+        ready = self.reviewed()
+        self.assertEqual(ready["head_sha"], new)
+        evidence = {"repo": "acme/svc", "branch": "feat/x"}
+        for head in ({"head_sha": old}, {}):  # a row without a head is left to the next tick
+            trail.log_decision(phase="publish", decision="publish_change", why="x", result="published",
+                               repo_slug="acme-svc", workstream=WS, evidence={**evidence, **head})
+            self.assertEqual((self.stored(ready["preview_id"]).state, self.queue), ("ready", []))
+        previews.reconcile()
+        self.assertEqual(self.row(), ready)
+        trail.log_decision(phase="publish", decision="publish_change", why="x", result="published",
+                           repo_slug="acme-svc", workstream=WS, evidence={**evidence, "head_sha": new})
+        self.assertEqual(self.stored(ready["preview_id"]).state, "cleaning")
+        self.drain()
 
     def test_a_failed_publish_a_pause_and_a_hold_keep_the_review(self) -> None:
         sha = self.deliver()

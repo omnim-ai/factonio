@@ -37,7 +37,7 @@ def _spawn(request: dict[str, Any], lock_fd: Optional[int] = None) -> None:
     of the caller beyond the command allowlist."""
     env = {k: v for k, v in minimal_subprocess_env().items() if not k.startswith("FACTONIO_")}
     env["HERMES_HOME"] = str(get_root_hermes_home_path())
-    env["HERMES_KANBAN_DB"] = str(resolve_kanban_db_path())
+    env["HERMES_KANBAN_DB"] = str(resolve_kanban_db_path().absolute())  # the run starts in "/"
     modules = [str(_SOURCE_ROOT), *(p for p in sys.path if os.path.isabs(p))]  # Hermes may be importable only here
     proc = subprocess.Popen(
         [sys.executable, "-P", "-c", _BOOT, json.dumps(modules), json.dumps({**request, "lock_fd": lock_fd})], cwd="/",

@@ -30,7 +30,7 @@ import threading
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Collection, Iterable, Iterator, Optional
+from typing import Any, Collection, Iterable, Iterator, Mapping, Optional
 
 try:  # POSIX cross-process advisory locking; absent on Windows.
     import fcntl
@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
     fcntl = None  # type: ignore[assignment]
 
 from ..config.config import PLUGIN_ID, get_repo, get_root_hermes_home_path, in_worker_context, list_repos
-from ..foundation.git_cli import GIT_LOCATION_ENV_VARS, clean_git_env, run_git_ro
+from ..foundation.git_cli import GIT_LOCATION_ENV_VARS, NO_LAZY_FETCH, clean_git_env, run_git_ro
 from ..foundation.registries import pack_dep_trees, token_stack_ids, validate_report_config
 from ..foundation.vocabulary import is_v3_plus_manifest
 from .markdown import effective_hooks_and_phases, split_sections
@@ -773,21 +773,31 @@ def _valid_ref(ref: Any) -> str:
     return ref
 
 
-def _show(repo_path: Path, commit: str, rel: str) -> Optional[str]:
-    proc = run_git_ro(["show", "--no-textconv", f"{commit}:{rel}"], cwd=repo_path, text=False, capture_errors=True)
-    return proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else None
+def _show(repo_path: Path, commit: str, rel: str, env: Optional[Mapping[str, str]]) -> Optional[str]:
+    proc = run_git_ro(["show", "--no-textconv", f"{commit}:{rel}"], cwd=repo_path, text=False, capture_errors=True, env=env)
+    if proc.returncode == 0:
+        return proc.stdout.decode("utf-8", errors="replace")
+    if env is not None:  # nothing was fetched: a missing object must not read as an absent file
+        listed = run_git_ro(["ls-tree", "-z", commit, "--", rel], cwd=repo_path, capture_errors=True, env=env)
+        if listed.returncode != 0 or listed.stdout:
+            raise ValueError(f"{rel} at {commit} is not available in this clone")
+    return None
 
 
-def read_harness_at_ref(repo_path: str | Path, ref: str) -> tuple[Optional[dict[str, Any]], Optional[str], str]:
-    """``(manifest, verify_md_text, commit)`` of `.factonio/` committed at ``ref``, read strictly read-only with
-    `git show` (no checkout, index or ref is touched). ``ValueError`` when ``ref`` does not name a commit."""
+def read_harness_at_ref(repo_path: str | Path, ref: str, *, fetch: bool = True
+                        ) -> tuple[Optional[dict[str, Any]], Optional[str], str]:
+    """``(manifest, verify_md_text, commit)`` of `.factonio/` committed at ``ref``, read with `git show` (no checkout,
+    index or ref is touched). ``ValueError`` when ``ref`` does not name a commit. In a partial clone Git downloads
+    missing objects; without ``fetch`` nothing is downloaded or written and a missing object is a ``ValueError``."""
     root = Path(repo_path).expanduser()
     ref = _valid_ref(ref)
-    proc = run_git_ro(["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], cwd=root, capture_errors=True)
+    env = None if fetch else {**os.environ, **NO_LAZY_FETCH}
+    proc = run_git_ro(["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], cwd=root, capture_errors=True, env=env)
     commit = proc.stdout.strip() if proc.returncode == 0 else ""
     if not commit:
         raise ValueError(f"ref {ref!r} does not resolve to a commit in {root}")
-    return _parse_manifest(_show(root, commit, _HARNESS_JSON_REL)), _show(root, commit, _VERIFY_MD_REL), commit
+    return (_parse_manifest(_show(root, commit, _HARNESS_JSON_REL, env)), _show(root, commit, _VERIFY_MD_REL, env),
+            commit)
 
 
 def _now_iso() -> str:

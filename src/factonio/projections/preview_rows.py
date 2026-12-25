@@ -13,6 +13,8 @@ from ..verification.preview import Attempt, Candidate, Review
 from ..verification.preview_material import MaterialRefused, live_url, private_markers
 
 MOVED = "The branch is no longer at this revision, so its preview is hidden."
+UNCONFIRMED = "Factonio could not confirm the branch's revision, so this preview is hidden."
+SPECIALIST = "A required specialist review blocks this revision, so its preview is hidden."
 UNSAFE = "The preview's address can no longer be shown safely."
 BLOCKED = ("Cleanup did not run because the Repository commands of this preview are not approved. Restore that approval "
            "and retry the cleanup, or clean up by hand and clear this record.")
@@ -60,11 +62,13 @@ class Offer(NamedTuple):
 
 
 class Reader(NamedTuple):
-    """What a row is judged against: the ``granted`` digests, the live local ``heads`` and the private host ``roots``."""
+    """What a row is judged against: the ``granted`` digests, the live local ``heads`` (``None`` when Git cannot tell), the
+    private host ``roots`` and whether a required specialist review blocks the Unit's revision."""
 
     granted: Collection[str]
-    heads: Mapping[str, str]
+    heads: Optional[Mapping[str, str]]
     roots: Sequence[str]
+    specialist_hold: bool = False
 
 
 def _version(review: Review, attempt: Optional[Attempt], candidate: Candidate, offered: Mapping[str, Optional[str]]) -> str:
@@ -84,8 +88,12 @@ def _disabled_reason(code: str, review: Review, candidate: Candidate) -> str:
 
 def _result(attempt: Attempt, reader: Reader) -> tuple[Optional[str], Optional[PreviewArtifact], Optional[str]]:
     """``(url, artifact, why a ready result is hidden)``."""
+    if reader.heads is None:
+        return None, None, UNCONFIRMED
     if reader.heads.get(attempt.candidate.branch) != attempt.candidate.head_sha:
         return None, None, MOVED
+    if reader.specialist_hold:
+        return None, None, SPECIALIST
     if attempt.artifact is not None:
         endpoint = f"/v2/previews/{attempt.preview_id}/artifact"
         return None, {"endpoint": endpoint, "display": attempt.artifact.display,

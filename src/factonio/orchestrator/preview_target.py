@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 from ..config.config import resolve_publish_policy
-from ..foundation.git_cli import clean_git_env, run_git_ro
+from ..foundation.git_cli import NO_LAZY_FETCH, clean_git_env, run_git_ro
 from ..foundation.validators import is_local_only_entry
 from ..repos import local_publish_decision
 from ..repos.preview_recipe import registered_checkout
@@ -38,17 +38,21 @@ def publishes_on_request(entry: Optional[Mapping[str, Any]]) -> bool:
         return False
 
 
-def live_heads(checkout: Optional[Path], branches: Iterable[str]) -> dict[str, str]:
-    """``{branch: head}`` of those local ``branches`` that exist now, from one Git call; empty when Git cannot tell."""
+def live_heads(checkout: Optional[Path], branches: Iterable[str]) -> Optional[dict[str, str]]:
+    """``{branch: head}`` of those local ``branches`` that exist now, from one Git call; ``None`` when Git cannot tell."""
     names = sorted({f"refs/heads/{b}" for b in branches})
-    if checkout is None or not names:
+    if not names:
         return {}
+    if checkout is None:
+        return None
     try:
         proc = run_git_ro(["for-each-ref", "--format=%(refname)%00%(objectname)", "--", *names], cwd=checkout,
-                          env=clean_git_env())
+                          env={**clean_git_env(), **NO_LAZY_FETCH})
     except (OSError, subprocess.SubprocessError, ValueError):
-        return {}
-    rows = [line.split("\0") for line in proc.stdout.splitlines()] if proc.returncode == 0 else []
+        return None
+    if proc.returncode != 0:
+        return None
+    rows = [line.split("\0") for line in proc.stdout.splitlines()]
     return {row[0].removeprefix("refs/heads/"): row[1] for row in rows if len(row) == 2 and row[0] in names}
 
 
@@ -75,9 +79,11 @@ def target_refusal(ref: UnitRef, candidate: Candidate) -> Optional[str]:
         if (branch, sha) in published_revisions().get(repo.lower(), ()):
             return PUBLISHED
         checkout = registered_checkout(ref)
-        head = live_heads(checkout[0] if checkout else None, [branch]).get(branch)
+        heads = live_heads(checkout[0] if checkout else None, [branch])
+        if heads is None:
+            return UNKNOWN
         decision = local_publish_decision(  # consent is Publish's own question, so it is answered away here
-            repo, branch, sha, live_head=head, target_base=candidate.base, workstream=ref.workstream,
+            repo, branch, sha, live_head=heads.get(branch), target_base=candidate.base, workstream=ref.workstream,
             consent={"publish_policy": "auto", "approval": "none"})[0]
     except (sqlite3.Error, OSError, ValueError, subprocess.SubprocessError):
         return UNKNOWN
