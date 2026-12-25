@@ -478,6 +478,11 @@ class TestForgePortHardening(unittest.TestCase):
                 with self.assertRaises(dataclasses.FrozenInstanceError):
                     res.state = "X"  # type: ignore[misc]
 
+    def test_only_an_integration_target_is_on_the_fork(self):
+        from factonio.foundation.vocabulary import on_fork
+
+        self.assertEqual([on_fork(ev) for ev in ({"target": "integration"}, {"target": "upstream"}, {})], [True, False, False])
+
     def test_forge_display_helpers_are_single_sourced_and_fail_closed(self):
         from factonio.repos import forge
         from factonio.foundation.vocabulary import FORGE_DISPLAY_NAMES, forge_display_name, format_change_ref

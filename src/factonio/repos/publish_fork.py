@@ -135,6 +135,11 @@ def _deliver(decision: DeliveryDecision, current: Current, result: Result, finis
         raise _Stop("push_unconfirmed", f"Branch {decision.change!r} is not at {sha} on {route.target_repo} after the push.")
     if facts.change is not None:
         return _reconcile(facts, sha, terms["draft"], result, finish)
+    return _open_change(decision, facts, result, finish)
+
+
+def _open_change(decision: DeliveryDecision, facts: _Facts, result: Result, finish: Callable[..., Result]) -> Result:
+    route, terms, sha = decision.route, dict(decision.terms), str(decision.head_sha)
 
     def created(outcome: str, reason: str, error: Optional[str] = None) -> Result:
         # A failed create may still have opened the Change (a timeout): only a listing without one says it did not.
