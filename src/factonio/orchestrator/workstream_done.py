@@ -15,7 +15,7 @@ from typing import Any, Callable, Mapping, Optional
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
 from ..metrics import thread_cards
-from ..metrics.workstream_closure import manual_done_decision
+from ..metrics.workstream_closure import duplicate_side_units, manual_done_decision
 from ..metrics.workstream_summary import change_lifecycle, norm_phase, workstream_projection
 from ..trail import IdempotencyConflictError, log_decision_once
 
@@ -87,8 +87,9 @@ def _decide(res: dict[str, Any], workstream: str, board: Optional[str], row: dic
         if read is None:
             raise _Settled({**res, "not_found": True, "error": f"No live Factonio workstream {workstream!r}"})
         cards, meta, inputs = read
-        units = started_units(workstream_projection(workstream, cards, meta, meta.get("governing_trail"))[1], meta)
-        verdict = manual_done_decision(inputs, units, time.time())
+        projected = workstream_projection(workstream, cards, meta, meta.get("governing_trail"))[1]
+        units, duplicates = started_units(projected, meta), duplicate_side_units(projected, inputs["cards"])
+        verdict = manual_done_decision(inputs, [u for u in units if u["key"] not in duplicates], time.time())
         if verdict["action"] == "already_done":
             raise _Settled({**res, "ok": True, "done": True, "already_done": True,
                             "decision_id": verdict["decision_id"]})
@@ -106,11 +107,11 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
     live_card_ids, open_unit_keys, error}``.
 
     Inside the one write transaction it reads the workstream once and applies `manual_done_decision`: a live card,
-    an open unit or a closure the rule would not grant refuses; an already closed workstream is ``already_done``
-    (with its Done row's id while one is in force); otherwise one ``close_workstream`` row (phase ``merge``, result
-    ``done``, evidence ``{actor, why, units, planned_units, card_ids}``) is appended. A committed ``idempotency_key``
-    replays its stored outcome. Unknown workstream: ``not_found``; an unreadable store: ``db_error``. Every outcome
-    but ``done`` writes nothing."""
+    an open unit (except a recorded duplicate, `duplicate_side_units`) or a closure the rule would not grant refuses;
+    an already closed workstream is ``already_done`` (with its Done row's id while one is in force); otherwise one
+    ``close_workstream`` row (phase ``merge``, result ``done``, evidence ``{actor, why, units,
+    planned_units, card_ids}``) is appended. A committed ``idempotency_key`` replays its stored outcome.
+    Unknown workstream: ``not_found``; an unreadable store: ``db_error``. Every outcome but ``done`` writes nothing."""
     res = _result(workstream)
     try:
         clean, clean_why = validate_workstream_slug(workstream), _clean_why(why)
