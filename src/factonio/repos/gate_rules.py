@@ -8,7 +8,7 @@ from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.ports import ChangeCheck, ChangeState
 from ..foundation.vocabulary import duration_or_none
-from .gate_query import PR_GATE_MAX_PAGES, as_dict, head_rollup
+from .gate_query import PR_GATE_MAX_PAGES, as_dict, connection, head_rollup
 
 
 _CHECK_PASS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
@@ -498,8 +498,8 @@ class RepairEvidence(NamedTuple):
     """What one gate read confirms, stricter than the blockers it reports: a landing may stop on doubt, a repair may
     not start on it. ``coherent``: every answer describes one Change at one head, base and state; ``fits_base``: no
     conflict (``None``: not known yet); ``failed``: names of the failed checks and ``threads``: ``(thread id, comment id)`` of the
-    unresolved threads, both empty when their list was not read whole; ``doubtful``: something reads as failed,
-    unresolved or cut short without being confirmed."""
+    unresolved threads that no answer contradicts, both empty when their list was not read whole; ``doubtful``: something
+    reads as failed, unresolved or cut short without being confirmed."""
 
     coherent: bool
     fits_base: Optional[bool]
@@ -537,16 +537,55 @@ def _is_failed(item: Mapping[str, Any]) -> bool:
     return bool(details) and details[0]["status"] == "fail"
 
 
-def _proven_failure(item: Mapping[str, Any], contexts: Sequence[Any]) -> bool:
-    """Whether a failed context is finished, named and current: another attempt of that name that did not fail leaves
-    it open which one counts, unless both carry the identity `latest_check_attempts` orders attempts by."""
+_CheckId = tuple[bool, str]
+
+
+def _check_id(item: Mapping[str, Any]) -> _CheckId:
+    """A check's kind (commit status or check run) and name (``""``: none)."""
     kind = _is_status_context(dict(item))
-    key = "context" if kind else "name"
-    name = item.get(key)
-    if not isinstance(name, str) or not name.strip() or not (kind or item.get("status") == "COMPLETED"):
-        return False
-    return not any(isinstance(c, dict) and c.get(key) == name and _is_status_context(c) is kind and not _is_failed(c)
-                   and None in (_attempt_key(item), _attempt_key(c)) for c in contexts)
+    name = item.get("context" if kind else "name")
+    return kind, name if isinstance(name, str) and name.strip() else ""
+
+
+def _is_failure(item: Mapping[str, Any]) -> bool:
+    """A failed check that is named and finished."""
+    kind, name = _check_id(item)
+    return _is_failed(item) and bool(name) and (kind or item.get("status") == "COMPLETED")
+
+
+def _by_check(contexts: Iterable[Any]) -> dict[_CheckId, list[dict[str, Any]]]:
+    found: dict[_CheckId, list[dict[str, Any]]] = {}
+    for item in contexts:
+        if isinstance(item, dict):
+            found.setdefault(_check_id(item), []).append(item)
+    return found
+
+
+def _contradicts(named: Sequence[Mapping[str, Any]], failure: Mapping[str, Any]) -> bool:
+    """Whether the current checks of ``failure``'s name and kind in one list show it as anything else. A check of
+    another app or workflow is a second check of that name only while the failed one is still listed beside it."""
+    key = _attempt_key(failure)
+    beside = key is not None and key in [_attempt_key(c) for c in named if _is_failure(c)]
+    return any(not _is_failure(c) and (not beside or _attempt_key(c) in (None, key)) for c in named)
+
+
+def _proven_failures(contexts: Sequence[Any], context_pages: Sequence[Mapping[str, Any]],
+                     others: Sequence[Mapping[str, Any]]) -> tuple[list[str], set[str]]:
+    """``(names of the failed checks no answer takes back, every name some answer shows as failed)``. ``contexts``
+    are the current checks of all ``context_pages``, which are one list. An answer whose own check list goes on is read
+    beside it: an attempt it shows may be superseded there. An answer that does not list a failure still takes it back
+    when its rollup stopped failing during the read."""
+    rollups = [as_dict(head_rollup(dict(answer))) for answer in (*others, *context_pages)]
+    own = [connection(rollup.get("contexts")) for rollup in rollups]
+    shown = [_by_check(contexts), *(_by_check(latest_check_attempts([*nodes, *(contexts if more else ())])[0])
+                                    for nodes, more, _ in own[:len(others)])]
+    states = [str(rollup.get("state") or "").upper() for rollup in rollups]
+    turned = [_by_check(nodes) for (nodes, _, _), state in zip(own, states, strict=True)
+              if state not in ROLLUP_FAIL and len(set(states)) > 1]
+    proven = [check[1] for check, items in shown[0].items() for c in items if _is_failure(c)
+              and not any(_contradicts(listed.get(check, ()), c) for listed in shown)
+              and all(any(map(_is_failure, own.get(check, ()))) for own in turned)]
+    return proven, {name for listed in shown for (_, name), items in listed.items() if any(map(_is_failed, items))}
 
 
 def _thread_refs(threads: Iterable[tuple[Any, Any]]) -> tuple[tuple[str, Optional[int]], ...]:
@@ -554,26 +593,25 @@ def _thread_refs(threads: Iterable[tuple[Any, Any]]) -> tuple[tuple[str, Optiona
 
 
 def github_repair_evidence(thread_pages: Sequence[Mapping[str, Any]], context_pages: Sequence[Mapping[str, Any]],
-                           *others: Mapping[str, Any], threads: Sequence[Any], contexts: Sequence[Any],
-                           failing_rollup: bool) -> RepairEvidence:
-    """`RepairEvidence` of a GitHub gate read: its raw pages and every other answer it used, all their ``threads`` and
-    the ``contexts`` that count (`latest_check_attempts`)."""
+                           *others: Mapping[str, Any], contexts: Sequence[Any], failing_rollup: bool) -> RepairEvidence:
+    """`RepairEvidence` of a GitHub gate read: its raw pages, every other answer it used and the ``contexts`` that count
+    (`latest_check_attempts` of all context pages). Every fact is compared over all answers here."""
     answers = (*thread_pages, *context_pages, *others)
     targets = [target for answer in answers for target in _answer_targets(answer)]
     rollups = [head_rollup(dict(p)) for p in context_pages]
     whole = _read_whole([p.get("reviewThreads") for p in thread_pages])
     checks_whole = rollups == [None] or _read_whole([as_dict(r).get("contexts") for r in rollups])
-    failed = [c for c in contexts if isinstance(c, dict) and _is_failed(c)]
-    names = [str(c.get("context") if _is_status_context(c) else c.get("name")) for c in failed
-             if _proven_failure(c, contexts)] if checks_whole else []
-    unresolved = [t for t in threads if isinstance(t, dict) and t.get("isResolved") is not True]
-    refs = _thread_refs((t.get("id"), normalize_thread(t)["comment_id"]) for t in unresolved
-                        if t.get("isResolved") is False) if whole else ()
+    proven, failed = _proven_failures(contexts, context_pages, (*thread_pages, *others))
+    threads = [t for a in answers for t in connection(a.get("reviewThreads"))[0] if isinstance(t, dict)]
+    unresolved = [t for t in threads if t.get("isResolved") is not True]
+    settled = {str(t.get("id")) for t in threads if t.get("isResolved") is not False}
+    refs = dict(_thread_refs((t.get("id"), normalize_thread(t)["comment_id"]) for t in unresolved
+                             if str(t.get("id")) not in settled))
     return RepairEvidence(
         coherent=all(target == targets[0] for target in targets), fits_base=_answers_fit_base(answers),
-        failed=tuple(dict.fromkeys(names)), threads=refs,
-        doubtful=not whole or not checks_whole or len(names) < len(failed) or len(refs) < len(unresolved)
-        or failing_rollup and not failed)
+        failed=tuple(dict.fromkeys(proven)) if checks_whole else (), threads=tuple(refs.items()) if whole else (),
+        doubtful=not whole or not checks_whole or not failed <= {*proven} or failing_rollup and not failed
+        or any(str(t.get("id")) not in refs for t in unresolved))
 
 
 def forge_repair_evidence(state: ChangeState, full_repo: str) -> RepairEvidence:

@@ -47,7 +47,7 @@ _NEXT_STEP: Mapping[str, str] = {
              "is now, then request again.",
     "base": "The requested `base_branch` is not the live base of {change}. Omit it, then request again.",
     "doubtful": "The Merge Gate of {change} does not confirm a failed check or an unresolved review thread: its answer is "
-                "incomplete or ambiguous. Refresh it with `factonio_change_gate`, then request again.",
+                "incomplete or ambiguous, or changed while it was read. Refresh it with `factonio_change_gate`, then request again.",
     "conflict": "{change} conflicts with its base or needs a rebase, which comes first. Integrate the base, Verify the "
                 "new head, then request again.",
     "settling": "The forge has not settled whether {change} conflicts with its base. Wait a moment, then request again.",

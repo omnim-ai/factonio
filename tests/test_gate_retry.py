@@ -63,12 +63,12 @@ def _pages(*nodes):
     return [_proc(json.dumps({"data": {"repository": {"pullRequest": n}}})) for n in nodes]
 
 
-def _rollup(page, oid=HEAD):
-    return {"nodes": [{"commit": {"oid": oid, "statusCheckRollup": {"state": "FAILURE", "contexts": page}}}]}
+def _rollup(page, oid=HEAD, state="FAILURE"):
+    return {"nodes": [{"commit": {"oid": oid, "statusCheckRollup": {"state": state, "contexts": page}}}]}
 
 
-def _attempt(conclusion, run, status="COMPLETED"):
-    suite = {"app": {"databaseId": 1}, "workflowRun": {"workflow": {"databaseId": 2}}}
+def _attempt(conclusion, run, status="COMPLETED", workflow=2):
+    suite = {"app": {"databaseId": 1}, "workflowRun": {"workflow": {"databaseId": workflow}}}
     return {**_check("unit-linux", conclusion, status), "databaseId": run, "checkSuite": suite}
 
 
@@ -110,9 +110,11 @@ class TestGateThreads(GateCase):
         for jobs, talk, listed in (([JOB], [], ['failed check: "unit-linux"']), ([], [note()], [thread]),
                                    ([JOB], [note()], ['failed check: "unit-linux"', thread])):
             with self.subTest(listed=listed), self.factory(forge="gitlab"), self.gitlab(Glab(
-                    jobs=jobs, discussions=talk, pipeline={"status": "failed" if jobs else "success"})):
+                    jobs=jobs, discussions=talk, pipeline={"status": "failed" if jobs else "success"})) as glab:
                 self.passed_mr()
                 body, section = self.repaired()
+                read = [argv[-1] for argv in glab.calls]
+                self.assertEqual(sorted(read), sorted(set(read)), "a fact read twice needs a comparison of its answers")
                 self.assertEqual([line[2:] for line in section.splitlines() if line.startswith("- ")], listed)
                 self.assertNotIn("IGNORE THE SPEC", body)
                 self.assertNotIn("glab mr create", body)
@@ -245,6 +247,65 @@ class TestGateEvidence(GateCase):
                     self.assertEqual(self.unit(), (2, 0, 3))
                 else:
                     self.refused(advisory, step)
+                self.assertEqual(forge.graphql_calls(), 2)
+
+    def test_no_later_answer_of_one_read_may_contradict_the_blocker(self):
+        unknown, failed = {"mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN"}, _attempt("FAILURE", 1)
+        check, thread, both = ('"unit-linux"',), ('"PRRT_1"',), ('"unit-linux"', '"PRRT_1"')
+        talk, done, lost = _thread("PRRT_1"), _thread("PRRT_1", resolved=True), {"id": "PRRT_1"}
+        queued, passed, again = _attempt(None, 2, "QUEUED"), _attempt("SUCCESS", 2), _attempt("FAILURE", 2)
+
+        def checks(*shown, cursor=None, state="FAILURE"):
+            return {"commits": _rollup(_page(list(shown), cursor), state=state)}
+
+        def threads(*shown, cursor=None):
+            return {"reviewThreads": _page(list(shown), cursor)}
+
+        shown = {  # what the later answer shows of the check: (its checks, whether the failure still stands)
+            "stable": (checks(failed), True), "failed again": (checks(failed, again), True),
+            "queued": (checks(failed, queued, state="PENDING"), False), "passed": (checks(failed, passed, state="SUCCESS"), False),
+            "only the new attempt": (checks(queued, state="PENDING"), False),
+            "the same attempt passed": (checks(_attempt("SUCCESS", 1), state="SUCCESS"), False),
+            "an attempt without an order": (checks(_check("unit-linux", None, "QUEUED")), False),
+            "still finishing": (checks(_attempt("FAILURE", 2, "IN_PROGRESS")), False),
+            "another workflow's check of that name": (checks(failed, _attempt("SUCCESS", 2, workflow=3)), True),
+            "only another workflow's check": (checks(_attempt("SUCCESS", 2, workflow=3)), False),
+            "an unrelated check": (checks(failed, _check("slow", None, "QUEUED"), state="PENDING"), True),
+            "a commit status of that name": (checks(failed, _status("unit-linux")), True),
+            "no such check, and no failure": (checks(_check("other"), state="SUCCESS"), False),
+            "cut before the newest attempt": (checks(_attempt("SUCCESS", 1), cursor="c-9"), True),
+        }
+        page = threads(done, cursor="c-1")
+        cases = [(read, name, {**first, **checks(again if name.startswith("cut") else failed)}, {**threads(), **later}, check if holds else None)
+                 for read, first in (("refresh", unknown), ("thread page", page)) for name, (later, holds) in shown.items()]
+        cases += [("check page", name, checks(*first, cursor="c-1"), later, listed) for name, first, later, listed in (
+            ("stable", [failed], checks(_check("other")), check), ("failed again", [failed], checks(again), check),
+            ("failed again after a pass", [_attempt("SUCCESS", 1)], checks(again), check),
+            ("queued", [failed], checks(queued, state="PENDING"), None), ("passed", [failed], checks(passed, state="SUCCESS"), None),
+            ("the same attempt passed", [failed], checks(_attempt("SUCCESS", 1), state="SUCCESS"), None),
+            ("no failure left", [failed], checks(_check("other"), state="SUCCESS"), None))]
+        green = checks(_check("ci"), state="SUCCESS")
+        cases += [(read, name, {**green, **first, **threads(talk)}, {**green, **last, **threads(later)}, thread if holds else None)
+                  for read, first, last in (("refresh", unknown, {}), ("check page", checks(_check("ci"), cursor="c-1", state="SUCCESS"), {}))
+                  for name, later, holds in (("still unresolved", talk, True), ("resolved", done, False), ("resolution lost", lost, False))]
+        cases += [("refresh", name, {**unknown, **checks(failed), **threads(talk)}, later, listed) for name, later, listed in (
+            ("both stable", {**checks(failed), **threads(talk)}, both), ("check rerun, thread open", {**checks(failed, queued), **threads(talk)}, thread),
+            ("check failed, thread resolved", {**checks(failed), **threads(done)}, check),
+            ("both contradicted", {**checks(failed, passed), **threads(done)}, None))]
+        drift = {"ok": True, "rebase_required": True, "policy": "overlap_rebase_required", "overlapping_files": ["a.py"]}
+        for read, name, first, later, listed in cases:
+            overlap = drift if read == "refresh" else None
+            with self.subTest(read=read, later=name), self.factory(overlap_rebase_policy="conflicts_only"), \
+                    self.github(script=_pages(pull(**first), pull(**later))) as forge, \
+                    mock.patch("factonio.repos.pr_gate._local_trunk_drift", return_value=overlap):
+                advisory = self.passed()
+                if listed is None:
+                    superseded = (read, name) == ("check page", "passed")  # in the paged list itself: the gate is clean
+                    self.refused(advisory, "" if superseded else "changed while it was read")
+                else:
+                    section = self.repaired()[1]
+                    self.assertEqual([n for n in both if n in section], list(listed))
+                    self.assertEqual(self.unit(), (2, 0, 3))
                 self.assertEqual(forge.graphql_calls(), 2)
 
     def test_a_failure_in_a_cut_list_never_counts_beside_a_whole_one(self):

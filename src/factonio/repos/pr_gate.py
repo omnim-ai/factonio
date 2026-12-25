@@ -698,7 +698,7 @@ def _inspect_pr_gate(
         "checks": {"passed": passed, "failed": failed, "pending": pending},
         "check_details": check_details,
         CHECK_CONCLUSIONS: [_raw_conclusion(c) for c in contexts if isinstance(c, dict)],
-        REPAIR_EVIDENCE: github_repair_evidence(*pages, merge_answer, threads=threads, contexts=contexts,
+        REPAIR_EVIDENCE: github_repair_evidence(*pages, merge_answer, contexts=contexts,
                                                 failing_rollup=head_rollup_state in _ROLLUP_FAIL
                                                 and not rollup_from_approval),
         "checks_green": checks_green,
