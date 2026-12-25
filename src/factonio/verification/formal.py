@@ -554,7 +554,9 @@ def has_passing_local_proof(receipt: Any, **target: Any) -> bool:
         return False
     ci = _mapping(receipt.get("ci_gate"))
     passed = ci.get("status") != "pending"
-    if (receipt.get("status"), receipt.get("ok"), ci.get("ok")) != ("pass" if passed else "pending", passed, passed):
+    if receipt.get("status") != ("pass" if passed else "pending"):
+        return False
+    if receipt.get("ok") is not passed or ci.get("ok") is not passed:
         return False
     settled = {**receipt, "status": "pass", "ok": True,
                "ci_gate": ci if passed else {**ci, "status": "skipped", "ok": True}}

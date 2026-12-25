@@ -136,6 +136,11 @@ class TestPrecedence(unittest.TestCase):
             "CI unknown": {**_receipt(), "ci_gate": {**PENDING_CI, "status": "odd", "ok": True}},
             "no CI result": {k: v for k, v in _receipt().items() if k != "ci_gate"},
             "malformed timing": {**waiting, "duration_s": -1},
+            "waiting with ok 0": {**waiting, "ok": 0},
+            "CI wait with ok 0": {**waiting, "ci_gate": {**waiting["ci_gate"], "ok": 0}},
+            "passed with ok 1": {**_receipt(), "ok": 1},
+            "CI skipped with ok 1": {**_receipt(), "ci_gate": {**_receipt()["ci_gate"], "ok": 1}},
+            "CI passed with ok 1": {**_receipt(ci_gate=green), "ci_gate": {**green, "ok": 1}},
         }
         for label, receipt in bad.items():
             with self.subTest(label):

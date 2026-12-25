@@ -3044,7 +3044,7 @@ class TestMechanicalVerifyReasonsHardening(unittest.TestCase):
         self.assertEqual(fv.mechanical_verify_blocking_reasons(pending_ci), ([], ["remote CI pre-gate is pending"]))
         self.assertEqual(fv.mechanical_verify_blocking_reasons({**pending_ci, "public_errors": ["e"], "formal_spec": {"status": "pending"}}), (["1 public_errors"], ["remote CI pre-gate is pending", "formal spec is pending"]))
         bad = (None, {**pending_ci, "mechanical_checks": {}}, {**pending_ci, "ok": True}, {**pending_ci, "public_errors": ["e"]}, {**pending_ci, "status": "pass", "ok": True}, {**pending_ci, "ci_gate": {"status": "pending", "ok": True}}, {**receipt, "ci_gate": {"status": "fail", "ok": True}},
-               {**receipt, "status": "pending"}, {**receipt, "harness_present": False, "mechanical_checks": {"status": "skipped", "ran": False, "ok": True}})
+               {**pending_ci, "ok": 0}, {**pending_ci, "ci_gate": {"status": "pending", "ok": 0}}, {**receipt, "ok": 1}, {**receipt, "ci_gate": {**receipt["ci_gate"], "ok": 1}}, {**receipt, "status": "pending"}, {**receipt, "harness_present": False, "mechanical_checks": {"status": "skipped", "ran": False, "ok": True}})
         self.assertEqual([fv.has_passing_local_proof(r, target_mode="pr", head_sha=MV_SHA, pr_number=7) for r in (receipt, pending_ci, *bad)], [True, True] + [False] * len(bad))
         not_ok = {**receipt, "ci_gate": {"status": "pass", "ok": 1}, "mechanical_checks": {}}
         self.assertEqual(fv.mechanical_verify_blocking_reasons(not_ok), (["remote CI pre-gate is not ok"], []))
