@@ -10,6 +10,7 @@ import { ANSWER_ACTIONS, actionExecutorFor } from './actions'
 import type { ActionOutcome } from './actions'
 import { Emitter, storeFor, useSubscribed } from './locks'
 import { useEffect } from './runtime'
+import { scopeOf, useScopeOf } from './scope'
 import { V2_KEY, getInbox, parseV2Error } from './v2'
 import type { InboxQuery } from './v2'
 
@@ -155,8 +156,12 @@ class AnswerEnds extends Emitter {
 }
 
 const registry = new WeakMap<object, Map<string, AnswerEnds>>()
-export const answerEndsFor = (ctx: object): AnswerEnds => storeFor(registry, ctx, 'ends', () => new AnswerEnds())
-export const useAnswerEnds = (ctx: object): AnswerEnds => useSubscribed(answerEndsFor(ctx))
+/** The ends and reads of this context in the current request scope: they say nothing of another connection or profile. */
+export const answerEndsFor = (ctx: object): AnswerEnds => storeFor(registry, scopeOf(ctx), 'ends', () => new AnswerEnds())
+export function useAnswerEnds(ctx: object): AnswerEnds {
+  useScopeOf(ctx)
+  return useSubscribed(answerEndsFor(ctx))
+}
 
 /** The served answer and resume actions of `item`. */
 export const answerActions = (item: InboxItemV2): ActionV2[] => item.actions.filter(a => ANSWER_ACTIONS.has(a.kind))
@@ -257,21 +262,23 @@ type Client = Pick<QueryClient, 'invalidateQueries'>
  * the caller sees the reply. */
 export function readInbox(ctx: PluginContext, query: InboxQuery): Promise<InboxResponse> {
   const at = ++clock
+  const ends = answerEndsFor(ctx)
   const read = Promise.resolve(getInbox(ctx, query))
   read.then(inbox => {
     const items: unknown = (inbox as InboxResponse | undefined)?.items
-    if (Array.isArray(items)) answerEndsFor(ctx).read(at, inbox.items, query.scope === 'global')
+    if (Array.isArray(items)) ends.read(at, inbox.items, query.scope === 'global')
   }, () => undefined)
   return read
 }
 
 /** Read the Inbox and return what that makes of the end of a submission to `id`; the read failing leaves an unsettled one
  * locked, saying why. */
-async function checkInbox(ctx: PluginContext, id: string): Promise<(held: AnswerEnd) => AnswerEnd> {
+async function checkInbox(ctx: PluginContext, ends: AnswerEnds, id: string): Promise<(held: AnswerEnd) => AnswerEnd> {
+  if (answerEndsFor(ctx) !== ends) return held => (held.settled ? held : { ...held, unread: 'Could not refresh: the connection or profile changed.' })
   try {
     const { items } = await readInbox(ctx, { scope: 'global' })
     if (!Array.isArray(items)) throw new Error('the Inbox reply is not readable.')
-    const { now } = answerEndsFor(ctx).readsOf(id)
+    const { now } = ends.readsOf(id)
     return held => settledOn(held.end === 'unconfirmed' ? { ...held, ...checkedEnd(held, now) } : held, now)
   } catch (err) {
     const unread = `Could not refresh: ${parseV2Error(err).message}`
@@ -280,8 +287,7 @@ async function checkInbox(ctx: PluginContext, id: string): Promise<(held: Answer
 }
 
 /** Change the end of submission `n`, unless another submission replaced it. */
-function change(ctx: PluginContext, { item: { id }, n }: AnswerEnd, to: (held: AnswerEnd) => AnswerEnd, focus: boolean): void {
-  const ends = answerEndsFor(ctx)
+function change(ends: AnswerEnds, { item: { id }, n }: AnswerEnd, to: (held: AnswerEnd) => AnswerEnd, focus: boolean): void {
   const held = ends.get(id)
   if (held?.n === n) ends.set(id, to(held), focus)
 }
@@ -289,14 +295,14 @@ function change(ctx: PluginContext, { item: { id }, n }: AnswerEnd, to: (held: A
 /** Refresh the lists and read the Inbox for `end` itself: a finished invalidation does not prove that a list was read. A
  * sent answer leaves nothing to send, so the lists are enough. Once they are drawn again, focus lost with the element
  * that held it returns to the end. */
-async function reconcile(ctx: PluginContext, client: Client, end: AnswerEnd, focus: () => boolean): Promise<void> {
+async function reconcile(ctx: PluginContext, ends: AnswerEnds, client: Client, end: AnswerEnd, focus: () => boolean): Promise<void> {
   const lists = client.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
   if (end.end !== 'sent') {
-    const to = await checkInbox(ctx, end.item.id)
-    change(ctx, end, to, focus())
+    const to = await checkInbox(ctx, ends, end.item.id)
+    change(ends, end, to, focus())
   }
   await lists
-  change(ctx, end, held => held, focusIsOurs())
+  change(ends, end, held => held, focusIsOurs())
 }
 
 let submissions = 0
@@ -306,10 +312,10 @@ let submissions = 0
 const choiceOf = (out: Posted, op: AnswerEnd['op'], label: string): string | null =>
   !out.ok && out.error.code === 'resume_pending' ? `${op === 'answer' ? 'You chose' : 'Saved answer'}: ${label}.` : null
 
-/** Post one served answer or resume of `item`; nothing while another one of it is in flight. `label`: its choice. */
-export async function submitAnswer(ctx: PluginContext, client: Client, item: InboxItemV2, action: ActionV2, label: string): Promise<void> {
-  if (sendingOf(ctx, item) !== undefined) return
-  const ends = answerEndsFor(ctx)
+/** Post one served answer or resume of `item`; nothing while another one of it is in flight, or once the request scope it
+ * was shown in (`ends`) is gone. `label`: its choice. */
+export async function submitAnswer(ctx: PluginContext, client: Client, item: InboxItemV2, action: ActionV2, label: string, ends = answerEndsFor(ctx)): Promise<void> {
+  if (answerEndsFor(ctx) !== ends || sendingOf(ctx, item) !== undefined) return
   const reads = ends.readsOf(item.id)
   reads.note(item)
   if (reads.at === 0) reads.take(0, item)
@@ -321,7 +327,7 @@ export async function submitAnswer(ctx: PluginContext, client: Client, item: Inb
   const end: AnswerEnd = { ...endOf(out, op, label), n: ++submissions, at: ++clock, op, key: String(action.pins['request_key']), item, choice: choiceOf(out, op, label),
     unread: null, settled: false, now: null, next: undefined, over: false, left: false }
   ends.set(item.id, end, true)
-  if (end.end !== 'unconfirmed') await reconcile(ctx, client, end, focusIsOurs)
+  if (end.end !== 'unconfirmed') await reconcile(ctx, ends, client, end, focusIsOurs)
 }
 
 /** What a fresh Inbox read says of an unconfirmed end. */
@@ -334,5 +340,5 @@ function checkedEnd(end: AnswerEnd, now: InboxItemV2 | null): Ended {
 
 /** Read the Inbox again for `end`: until that succeeds, nothing can be sent and it says why. */
 export async function checkAnswer(ctx: PluginContext, client: Client, end: AnswerEnd): Promise<void> {
-  await reconcile(ctx, client, end, () => true)
+  await reconcile(ctx, answerEndsFor(ctx), client, end, () => true)
 }

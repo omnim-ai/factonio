@@ -5,17 +5,18 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { Hooks, atLocation, byAttr, deferred, env, expand, find, findAll, fire, get, hasCls, makeClient, makeEvent, mountArea, normText, tick } from './harness'
+import { Hooks, atLocation, byAttr, deferred, env, expand, find, findAll, fire, get, hasCls, makeClient, makeEvent, mountArea, normText, patchHost, tick } from './harness'
 import type { ActionV2 } from '../types/api.generated'
 
 // Host-runtime modules load only after ./harness has mocked react, the jsx-runtime and @hermes/plugin-sdk.
-const { ActionExecutor, actionBody, inputErrors, isSafeEndpoint, rowActions } = await import('../api/actions')
+const { ActionExecutor, actionBody, actionExecutorFor, inputErrors, isSafeEndpoint, rowActions } = await import('../api/actions')
 const { answerEndsFor, checkAnswer, readInbox, submitAnswer } = await import('../api/workerAnswer')
 const { InboxItem } = await import('../views/inbox/InboxItem')
 const { InterventionCard } = await import('../views/inbox/InterventionCard')
 const { useGlobalInbox } = await import('../views/inbox/data')
 const { useRailRead, useSessionInbox } = await import('../views/rail/railData')
 const { BeaconPopover } = await import('../views/ambient/BeaconPopover')
+const { readLogFor } = await import('../api/reads')
 const { ActionControl, HOLD_MS, SHA_MISMATCH, shaPrefix } = await import('../components/ActionControl')
 
 type Rec = Record<string, unknown>
@@ -97,13 +98,14 @@ describe('ActionV2 executor', () => {
     const { ctx, calls } = fakeCtx(() => { if (failNext) throw new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unavailable."}}'); return { ok: true } })
     let n = 0
     const ex = new ActionExecutor(ctx, () => `k${++n}`)
-    const a = action({ endpoint: '/v2/trail/decisions', inputs: NOTE_INPUTS, accepts_idempotency_key: true })
+    const a = action({ kind: 'add_evidence', endpoint: '/v2/trail/decisions', inputs: NOTE_INPUTS, accepts_idempotency_key: true })
     const first = await ex.run(a, { why: 'one' }, null)
     expect(first).toEqual({ ok: false, error: { status: 503, code: 'store_unavailable', message: 'trail.db is unavailable.' } })
     await ex.run(a, { why: 'one' }, null)
     await ex.run(a, { why: 'two' }, null)
     failNext = false
     await ex.run(a, { why: 'two' }, null)
+    await tick()
     await ex.run(a, { why: 'two' }, null)
     await new ActionExecutor(ctx, () => 'never').run(action(), {}, null)
     expect(calls.map(c => ((c.opts?.body ?? {}) as Rec)['idempotency_key'] ?? null)).toEqual(['k1', 'k1', 'k2', 'k2', 'k3', null])
@@ -165,7 +167,7 @@ function mountControl(a: ActionV2 | (() => ActionV2), handler?: (path: string, o
     hooks.flush()
     return tree
   }
-  return { render, calls, client, unmount: () => hooks.unmount() }
+  return { ctx, render, calls, client, unmount: () => hooks.unmount() }
 }
 
 const button = (tree: unknown, act: string): HostNode => get(tree, byAttr('data-action', act), act)
@@ -286,11 +288,11 @@ describe('ActionControl', () => {
     await settle()
     tree = m.render()
     expect(bodies(m.calls)).toEqual([{ kind: 'note', why: 'Looks ok', confirmed: true, idempotency_key: expect.stringMatching(/^ak_/) }])
-    expect(find(tree, byAttr('data-action', 'open-confirm'))).not.toBeNull()
-    press(button(tree, 'open-confirm'), 'onClick')
-    tree = m.render()
-    press(button(tree, 'cancel'), 'onClick')
-    expect([m.calls.length, find(m.render(), byAttr('data-action', 'open-confirm')) !== null]).toEqual([1, true])
+    expect([find(tree, byAttr('data-action', 'open-confirm')), normText(get(tree, byAttr('role', 'status')))]).toEqual([null, 'Recorded; refreshing\u2026'])
+    const other = mountControl(a)
+    press(button(other.render(), 'open-confirm'), 'onClick')
+    press(button(other.render(), 'cancel'), 'onClick')
+    expect([other.calls.length, find(other.render(), byAttr('data-action', 'open-confirm')) !== null]).toEqual([0, true])
   })
 
   test('hold_or_sha: a 1 s pointer hold posts; releasing early cancels', async () => {
@@ -334,6 +336,24 @@ describe('ActionControl', () => {
     timers.fireAll()
     await settle()
     expect(m.calls).toHaveLength(1)
+  })
+
+  test('hold_or_sha without a reason: a new read of its offer disarms it, and pressed meanwhile it says why it waits', async () => {
+    timers = holdTimers()
+    const m = mountControl(action({ confirmation: 'hold_or_sha' }))
+    const reading = deferred<unknown>()
+    const shown = () => [button(m.render(), 'hold').props['data-holding'], normText(m.render()).includes('Review refreshing. Hold again.')]
+    const hold = () => { press(button(m.render(), 'hold'), 'onPointerDown') }
+    hold()
+    expect(shown()).toEqual(['true', false])
+    const read = readLogFor(m.ctx).track(['k'], () => reading.promise)
+    expect([shown(), timers.held.size]).toEqual([['false', false], 0])
+    hold()
+    expect([shown(), timers.held.size]).toEqual([['false', true], 0])
+    reading.resolve({})
+    await read
+    hold()
+    expect([shown(), timers.held.size, m.calls]).toEqual([['true', false], 1, []])
   })
 
   test('hold_or_sha: focus loss (blur, window blur, hidden page) or unmount disarms a keyboard hold; nothing posts', async () => {
@@ -386,9 +406,8 @@ describe('ActionControl', () => {
     expect([normText(get(tree, byAttr('role', 'alert'))), button(tree, 'sha').props['aria-invalid']]).toEqual([SHA_MISMATCH, 'true'])
     type(button(tree, 'sha'), ' A1B2C3D')
     await settle()
-    tree = m.render()
-    type(button(tree, 'sha'), ' A1B2C3D4')
-    await settle()
+    // Recorded: its receipt replaces the field, so nothing can be typed or sent again.
+    expect(find(m.render(), byAttr('data-action', 'sha'))).toBeNull()
     expect(m.calls.map(c => c.path)).toEqual(['/land-change'])
     expect([shaPrefix({ expected_digest: 'FEEDBEEF00' }), shaPrefix({ expected_head_sha: HEAD, expected_digest: 'feedbee' }), shaPrefix({ expected_head_sha: 'zz12345' }), shaPrefix({})])
       .toEqual(['feedbee', 'a1b2c3d', null, null])
@@ -542,6 +561,38 @@ describe('worker answers', () => {
     gate.resolve({ ok: true })
     await first
     expect([calls.length, answerEndsFor(ctx).get(ID)?.title]).toEqual([1, 'Answered: one'])
+  })
+
+  test('an answer belongs to the connection and profile it was sent in: another shows no end of it, sends nothing for it and does not check it', async () => {
+    let profile = 'one'
+    const atom = (get: () => string) => ({ get, subscribe: () => () => undefined })
+    const restore = patchHost({ state: { gatewayProfile: atom(() => profile), connectionId: atom(() => 'c') } })
+    try {
+      const [post, late] = [deferred<unknown>(), deferred<unknown>()]
+      const { ctx, calls } = fakeCtx((_p, o) => (o?.method === 'POST' ? post.promise : late.promise))
+      const one = answerEndsFor(ctx)
+      const reading = readInbox(ctx, { scope: 'global' })
+      const sending = submitAnswer(ctx, makeClient(), asked(), send('one'), 'one')
+      profile = 'two'
+      const two = answerEndsFor(ctx)
+      await submitAnswer(ctx, makeClient(), asked(), send('two'), 'two', one)
+      late.resolve({ items: [asked()] })
+      await reading
+      post.reject({ status: 409, body: { detail: { code: 'conflict', message: 'Paused.' } } })
+      await sending
+      expect([two.get(ID), two.readsOf(ID).at, one.readsOf(ID).at > 0, calls.length]).toEqual([null, 0, true, 2])
+      expect([one.get(ID)?.settled, one.get(ID)?.unread]).toEqual([false, 'Could not refresh: the connection or profile changed.'])
+    } finally { restore() }
+  })
+
+  test('a sent answer leaves the pending asks at once; one saved but not resumed still waits for the owner', async () => {
+    const pendingAfter = async (reply: () => unknown) => {
+      const { ctx } = fakeCtx((_p, o) => (o?.method === 'POST' ? reply() : { items: [asked()] }))
+      await submitAnswer(ctx, makeClient(), asked(), send('one'), 'one')
+      return actionExecutorFor(ctx).pending([asked()]).length
+    }
+    expect(await pendingAfter(() => ({ ok: true }))).toBe(0)
+    expect(await pendingAfter(() => Promise.reject({ status: 409, body: { detail: { code: 'resume_pending', message: 'Saved.' } } }))).toBe(1)
   })
 
   test('a sidebar row never carries a Send or takes focus on one; its opened card does the answering', () => {

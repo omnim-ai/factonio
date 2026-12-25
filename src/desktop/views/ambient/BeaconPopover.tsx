@@ -1,5 +1,6 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
+import { useActionExecutor } from '../../api/actions'
 import { revealItem } from '../../api/host'
 import { inLane } from '../../api/lanes'
 import { useStatusQuery, useV2Query } from '../../api/live'
@@ -103,7 +104,7 @@ function Running({ ctx, taxonomy, total, onNavigate }: { ctx: PluginContext; tax
 }
 
 function InboxRows({ ctx, inbox, taxonomy, onNavigate }: { ctx: PluginContext; inbox: InboxResponse; taxonomy: TaxonomyResponse | null; onNavigate: () => void }) {
-  const need = inLane(inbox.items, 'needs_you')
+  const need = useActionExecutor(ctx).pending(inbox.items)
   const handled = inLane(inbox.items, 'handled')
   return [
     <div key="head" className="fc2-pop-head">

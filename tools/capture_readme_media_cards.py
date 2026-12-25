@@ -30,7 +30,8 @@ const cMerged = (key, title, days) => cUnit(key, title, 'merged', ['pass', 'pass
 const cSteps = (define, design) => [frameStep('define', define, [], { wall_seconds: define === 'pass' ? 754 : null }),
   frameStep('design', design, [], { wall_seconds: design === 'pass' ? 495 : null })];
 const COUNTERSIGN_511 = v2Action({ kind: 'countersign', label: 'Countersign', consequence_label: 'Records your countersignature; the Merge Gate may proceed.',
-  endpoint: '/countersign', pins: { workstream: CW_EXPORTS, change_id: 511 }, inputs: [{ name: 'reason', label: 'Reason', type: 'multiline', required: true, max_length: 500 }] });
+  endpoint: '/countersign', confirmation: 'hold_or_sha', accepts_idempotency_key: true, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }],
+  pins: { repo: 'omnim-ai/factonio', workstream: CW_EXPORTS, change_id: 511, expected_head_sha: V2_HEAD, verify_card_ids: ['t_511c'] } });
 const CARDS_LIST = railList('session', [
   railWs(CW_BILLING, 'Billing webhooks', 'needs_you', [
     cMerged('pr:519', 'Store delivery log', 2),

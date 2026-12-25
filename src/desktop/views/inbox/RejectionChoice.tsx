@@ -4,6 +4,7 @@
 // nothing, and Desktop never posts the served action.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
+import { useActionExecutor } from '../../api/actions'
 import { copyText, useFocusWhen } from '../../api/host'
 import { laneOf } from '../../api/lanes'
 import { useStatusQuery } from '../../api/live'
@@ -107,6 +108,14 @@ function useFocusHandover(itemId: string, rail: boolean) {
   return { onFocus: () => { insideRef.current = true }, onBlur: () => { insideRef.current = false } }
 }
 
+/** Why the choice waits: this round's Countersign is being sent or was recorded, from any surface; null when it may open. */
+function useTaken(ctx: PluginContext, item: InboxItemV2): string | null {
+  const executor = useActionExecutor(ctx)
+  const signs = item.actions.filter(a => a.enabled && SIGNS.has(a.kind))
+  if (signs.some(a => executor.settled(a) !== null)) return 'Countersign was recorded for this round.'
+  return signs.some(a => executor.busy(a)) ? 'Countersign is being sent for this round.' : null
+}
+
 interface Props {
   ctx: PluginContext
   item: InboxItemV2 | undefined
@@ -127,7 +136,8 @@ function Choice({ ctx, item, choice, status, compact, children }: Props & { item
   const [cancelled, setCancelled] = useState(false)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const focus = useFocusHandover(item.id, compact)
-  const open = openFor === version
+  const taken = useTaken(ctx, item)
+  const open = openFor === version && taken === null
   const id = regionId(item.id, compact)
   const toggle = () => { setCancelled(open); setOpenFor(open ? null : version) }
   const close = () => { toggle(); triggerRef.current?.focus?.() }
@@ -135,10 +145,10 @@ function Choice({ ctx, item, choice, status, compact, children }: Props & { item
     <p key="l" id={`${id}-why`} className="fc2-help" data-part="rejection-line">{marked(lineOf(item, choice))}</p>
     <div key="r" className="fc2-rej-row">
       <button key="b" ref={triggerRef} id={buttonId(item.id, compact)} type="button" className={`fc2-btn${compact ? ' fc2-btn--sm' : ''}`} data-action="review-rejection" aria-label={`${choice.action.label}: ${item.title} · ${choice.review}`}
-        aria-describedby={`${id}-why`} aria-expanded={open ? 'true' : 'false'} aria-controls={open ? id : undefined} onClick={toggle}>{choice.action.label}</button>
+        aria-describedby={`${id}-why`} aria-expanded={open ? 'true' : 'false'} aria-controls={open ? id : undefined} aria-disabled={taken === null ? undefined : 'true'} onClick={() => { if (taken === null) toggle() }}>{choice.action.label}</button>
       {children}
     </div>
-    <p key="s" className="fc2-help fc2-rej-status" role="status">{cancelled ? 'Cancelled. No decision made.' : ''}</p>
+    <p key="s" className="fc2-help fc2-rej-status" role="status">{taken ?? (cancelled ? 'Cancelled. No decision made.' : '')}</p>
     {open ? <Handoff key="h" ctx={ctx} id={id} choice={choice} effect={isDismissed(item) ? choice.action.consequence_label : null} blocked={ownerInput(status)} compact={compact} onClose={close} /> : null}
   </div>
 }

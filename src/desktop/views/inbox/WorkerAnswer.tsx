@@ -64,11 +64,12 @@ interface ActProps { ctx: PluginContext; item: InboxItemV2; action: ActionV2; la
 /** The one button of an option, or of the resume (`data-action`), each naming the choice it is about. */
 function Submit({ ctx, item, action, label, sending, describedBy, children }: ActProps & { describedBy: string; children: ReactNode }) {
   const client = useQueryClient()
+  const ends = useAnswerEnds(ctx)
   const locked = sending !== undefined || !action.enabled
   return <button type="button" className={`fc2-btn fc2-wa-send${action.kind === 'resume_worker' ? ' fc2-btn--pri' : ''}`} data-action={action.kind}
     aria-label={`${action.label}: ${label}`} aria-describedby={describedBy} disabled={!action.enabled} aria-disabled={locked ? 'true' : undefined}
     aria-busy={sending !== undefined && actionId(sending) === actionId(action) ? 'true' : undefined}
-    onClick={() => { if (!locked) void submitAnswer(ctx, client, item, action, label) }}>{children}</button>
+    onClick={() => { if (!locked) void submitAnswer(ctx, client, item, action, label, ends) }}>{children}</button>
 }
 
 function Option({ option: o, ...act }: Omit<ActProps, 'label' | 'action'> & { option: InterventionOptionV2; action: ActionV2 | undefined }) {

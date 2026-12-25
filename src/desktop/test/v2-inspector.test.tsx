@@ -759,7 +759,7 @@ const SDK_REJECT = reviewer('sdk-compat', 'SDK compatibility', 'required', 'reje
 const MAINT_RUNNING = reviewer('maintainability', 'Maintainability', 'advisory', 'pending', 'Running', 'info', { card_id: 't_b7e2d915', model: { provider: 'openai', model: 'gpt-5.1-codex', reasoning_effort: null, source: 'specialist:maintainability' } })
 const WHY = { name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }
 const SR_PINS = { repo: 'acme-api', change_id: 42, expected_head_sha: HEAD_A, specialist_reviewer_ids: ['sdk-compat'], policy_revision: REV, base_branch: 'main' }
-const COUNTERSIGN_SR = action({ kind: 'countersign_specialists', label: 'Countersign 1 specialist review', consequence_label: 'Accepts the failing required specialist reviews (sdk-compat) of change 42.', endpoint: '/countersign', pins: SR_PINS, inputs: [WHY], confirmation: 'confirm', accepts_idempotency_key: true })
+const COUNTERSIGN_SR = action({ kind: 'countersign_specialists', label: 'Countersign 1 specialist review', consequence_label: 'Accepts the failing required specialist reviews (sdk-compat) of change 42.', endpoint: '/countersign', pins: SR_PINS, inputs: [WHY], confirmation: 'hold_or_sha', accepts_idempotency_key: true })
 const roundOf = (index: number | null, head: string | null) => ({ id: `d_r${String(index)}`, index, ts: null, head_sha: head, base_branch: 'main', policy_revision: REV, pr_number: 42, branch: null, workstream: WS, rostered: true })
 const review = (over: Rec = {}) => ({
   state: 'blocked', label: 'Blocked', tone: 'bad', reason: 'SDK compatibility rejected this Change.', policy_revision: REV, head_sha: HEAD_A, base_branch: 'main',
@@ -815,23 +815,26 @@ describe('Unit Inspector: Specialist reviews', () => {
     expect(find(must(section(tree)), hasCls('fc2-act'))).toBeNull()
   })
 
-  test('the served countersign is the one filled control: it requires Why and posts the served pins', async () => {
+  test('the served countersign is the one filled control: its review requires Why and posts the served pins once', async () => {
     envSr(review())
     const m = mountArea('page', { rest: () => ({ ok: true }) })
     let tree = open(m)
     const acts = get(must(section(tree)), hasCls('fc2-sr-acts'))
     expect([get(acts, hasCls('fc2-acts')).props['data-emphasis'], findAll(acts, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual(['primary', ['countersign_specialists']])
     fire(find(acts, byAttr('data-action', 'open-confirm')))
-    tree = open(m)
-    fire(find(must(section(tree)), byAttr('data-action', 'confirm')))
-    await tick()
+    fire(find(must(section(open(m))), byAttr('data-action', 'type-sha')))
+    const edit = (name: string, value: string) => (get(must(section(open(m))), n => n.props['name'] === name || n.props['data-action'] === name).props['onChange'] as (e: unknown) => void)({ target: { value } })
+    const confirm = async () => {
+      fire(find(must(section(open(m))), byAttr('data-action', 'confirm-sha')))
+      await tick()
+    }
+    edit('sha', HEAD_A.slice(0, 7))
+    await confirm()
     tree = open(m)
     const signs = () => m.posts().filter(p => p.path === '/countersign')
     expect([signs(), normText(get(must(section(tree)), byAttr('role', 'alert')))]).toEqual([[], 'Why is required.'])
-    ;(get(must(section(tree)), byAttr('name', 'why')).props['onChange'] as (e: unknown) => void)({ target: { value: 'Intended break.' } })
-    tree = open(m)
-    fire(find(must(section(tree)), byAttr('data-action', 'confirm')))
-    await tick()
+    edit('why', 'Intended break.')
+    await confirm()
     const sent: unknown[] = signs().map(p => [p.path, { ...(p.opts?.body as Rec), idempotency_key: 'k' }])
     expect(sent).toEqual([['/countersign', { ...SR_PINS, why: 'Intended break.', confirmed: true, idempotency_key: 'k' }]])
   })
