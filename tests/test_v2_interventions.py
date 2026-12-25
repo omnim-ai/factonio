@@ -69,7 +69,7 @@ def _brief(block: Optional[dict[str, Any]], status: str = "blocked", reason: Any
 
 
 def _validate(item: dict[str, Any]) -> None:
-    ti._schemas().InterventionV2.model_validate(item)
+    unittest.TestCase().assertEqual(ti._schemas().InterventionV2.model_validate(item).model_dump(mode="json"), item)
 
 
 # --- pure core -----------------------------------------------------------------------------------------------------

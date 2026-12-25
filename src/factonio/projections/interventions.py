@@ -331,7 +331,7 @@ def _base(type_: str, provenance: str, **kw: Any) -> dict[str, Any]:
     out: dict[str, Any] = {"type": type_, "provenance": provenance, "unavailable_reason": None, "headline": None,
                            "why": None, "who_can_act": OWNER, "options": [], "recommendation": None,
                            "condition": None, "parked": None, "replies_since": 0, "message_clipped": False,
-                           "responses": [], "request_key": None}
+                           "responses": [], "request_key": None, "goal": None, "answer": None}
     out.update(kw)
     return out
 
