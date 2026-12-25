@@ -24,14 +24,14 @@ SUBMODULES = (
     "define_guardrails", "specialists", "pause", "pause_actions", "pause_owner", "pause_resume", "workstream_done",
     "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "retry_wake", "run_documents", "design_decision",
     "plan_review", "plan_checkpoint", "plan_choice", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
-    "integration", "integration_change", "merge_only", "desktop_gates", "plan_feedback", "specialist_rerun",
+    "integration", "integration_change", "merge_only", "desktop_gates", "plan_feedback", "worker_answer", "specialist_rerun",
     "rerun_target",
 )
 SEAMS = {
     "run_mechanical_verify", "acceptance_file_path", "get_repo", "current_plan", "_format_impl_verification_contract",
     "_format_harness_section", "_closure_snapshot", "_mv_log", "render_recall_markdown", "load_panel_lanes",
     "summarize_panel", "expected_panel_lane_ids", "discover_harness", "auto_subscribe_task", "logger",
-    "spawn_verification_pair", "needs_you_total",
+    "spawn_verification_pair", "needs_you_total", "listed_paused",
 }
 # Legacy private name -> (owning submodule, public definition).
 LEGACY_PRIVATE = {
@@ -227,7 +227,8 @@ class TestSeamsGoThroughTheFacade(unittest.TestCase):
                     if name in SEAMS:
                         bound.setdefault(name, []).append(mod)
         self.assertEqual(bound, {"logger": ["common"], "run_mechanical_verify": ["mechanical_verify"],
-                                 "spawn_verification_pair": ["verify"], "current_plan": ["plan_review"]})
+                                 "spawn_verification_pair": ["verify"], "current_plan": ["plan_review"],
+                                 "listed_paused": ["panel"]})
 
     def test_facade_attributes_are_seams_and_resolve_on_the_package(self):
         from factonio import orchestrator

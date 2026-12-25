@@ -1,4 +1,4 @@
-"""The capability manifest `GET /status` advertises (data only; `dashboard/plugin_api.py` declares every route)."""
+"""The capability manifest `GET /status` advertises (data only; `dashboard/plugin_api.py` declares or mounts every route)."""
 
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_insights_performance": ("GET", "/v2/insights"),
     "v2_insights_detail": ("GET", "/v2/insights/detail"),
     "v2_interventions": ("GET", "/v2/inbox/{item_id}"),
+    "v2_inbox_answer": ("POST", "/v2/inbox/{item_id}/answer"),
     "v2_recheck_blocker": ("POST", "/v2/inbox/{item_id}/recheck"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
     "v2_policy": ("GET", "/v2/policy"),

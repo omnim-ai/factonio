@@ -39,7 +39,7 @@ __all__ = [
     "InterventionCommentV2", "InterventionClosedV2", "InterventionPriorDecisionV2", "InterventionPriorV2",
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
-    "RejectionChoiceV2", "RejectionDecisionResponse",
+    "RejectionChoiceV2", "RejectionDecisionResponse", "InterventionAnswerV2", "WorkerAnswerRequest", "WorkerAnswerResponse",
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
     "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
@@ -148,7 +148,7 @@ with open(__file__.removesuffix("schemas.py") + "schemas_actions.py", encoding="
 
 class V2ErrorDetail(_Wire):
     code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable", "busy", "not_recheckable",
-                  "stale_snapshot"]
+                  "stale_snapshot", "resume_pending", "answer_saved"]
     message: str
 
 
@@ -462,8 +462,8 @@ _UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_ga
 WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
 if TYPE_CHECKING:
-    from dashboard.schemas_history import (CardV2, CrashStopV2, DisplayStatusV2, EarlierRunV2, StageHintV2, _check_stage_hints, MechanicalRoundV2, MechanicalRunV2, RejectionChoiceV2,
-                                           RejectionDecisionResponse, RetryAssessmentV2, RetryDecisionResponseV2, RunCountsV2,
+    from dashboard.schemas_history import (CardV2, CrashStopV2, DisplayStatusV2, EarlierRunV2, StageHintV2, _check_stage_hints, InterventionAnswerV2, MechanicalRoundV2, MechanicalRunV2, RejectionChoiceV2,
+                                           RejectionDecisionResponse, RetryAssessmentV2, RetryDecisionResponseV2, RunCountsV2, WorkerAnswerRequest, WorkerAnswerResponse,
                                            RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:
@@ -864,7 +864,7 @@ class InterventionV2(_Wire):
     type: str; provenance: str; unavailable_reason: Optional[str]; headline: Optional[str]; why: Optional[str]
     who_can_act: str; options: list[InterventionOptionV2]; recommendation: Optional[InterventionRecommendationV2]
     condition: Optional[InterventionConditionV2]; parked: Optional[InterventionParkedV2]
-    replies_since: int = Field(ge=0); message_clipped: bool; responses: list[InterventionResponseV2]; request_key: Optional[str] = None  # opaque, one per request
+    replies_since: int = Field(ge=0); message_clipped: bool; responses: list[InterventionResponseV2]; request_key: Optional[str] = None; goal: Optional[str] = None; answer: Optional[InterventionAnswerV2] = None  # request_key: opaque, one per request
 
     _text = field_validator("type", "provenance", "who_can_act")(staticmethod(_non_blank_text))
 

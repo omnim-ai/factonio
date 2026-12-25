@@ -782,6 +782,7 @@
       "POST /trail/decisions",
       "POST /v2/decision-host/probes/{probe_id}/choices",
       "POST /v2/decision-host/probes/{probe_id}/reservations",
+      "POST /v2/inbox/{item_id}/answer",
       "POST /v2/inbox/{item_id}/recheck",
       "POST /v2/inbox/{item_id}/rejection",
       "POST /v2/merge-only-limit",

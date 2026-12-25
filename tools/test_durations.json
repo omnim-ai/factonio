@@ -57,6 +57,7 @@
   "tests.test_desktop_rail_chromium": 57.9,
   "tests.test_desktop_resources_chromium": 47.0,
   "tests.test_desktop_retry_limit_chromium": 20.6,
+  "tests.test_desktop_worker_answer_chromium": 12.4,
   "tests.test_direct_build_spec": 18.3,
   "tests.test_eval_outcomes": 38.7,
   "tests.test_eval_portability": 2.7,

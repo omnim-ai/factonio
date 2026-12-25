@@ -15,7 +15,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -32,6 +32,7 @@ from ..trail.store import COLUMNS, decode_evidence, read_trail_snapshot, row_to_
 from .. import trail
 from . import memo, taxonomy
 from .evidence import finding_resolution
+from .intervention_reads import saved_answer_ids
 from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_anchor, trail_max_rowid
 
 CURSOR_VERSION = 1
@@ -238,14 +239,17 @@ def classify_row(code: str, actor: str, evidence: Mapping[str, Any]) -> tuple[st
 
 
 def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], registered: Iterable[str],
-               flags: Mapping[str, Iterable[str]]) -> dict[str, Any]:
-    """One ledger item of a `row_to_dict` row (evidence host paths dropped; see `redact_host_paths` for the rest)."""
+               flags: Mapping[str, Iterable[str]], saved: Collection[str] = ()) -> dict[str, Any]:
+    """One ledger item of a `row_to_dict` row (evidence host paths dropped; see `redact_host_paths` for the rest).
+    ``saved``: `saved_answer_ids`; any other ``worker_answer`` row is served as an unconfirmed attempt."""
     code, actor = str(row.get("decision") or ""), str(row.get("actor") or "")
     raw_evidence = row.get("evidence")
     evidence: dict[str, Any] = dict(raw_evidence) if isinstance(raw_evidence, Mapping) else {}
     evidence = public_receipt(evidence) if code in MECHANICAL_VERIFY_DECISIONS else evidence
     kind, cls = classify_row(code, actor, evidence)
-    result = _opt(row.get("result"))
+    label, result = cls.label, _opt(row.get("result"))
+    if cls.canonical_code == "worker_answer":
+        label, result = taxonomy.answer_outcome(str(row["id"]) in saved)
     result_label, result_tone = taxonomy.classify_result(result)
     repo, kinds = _opt(row.get("repo_slug")), sorted(set(flags.get(str(row["id"]), ())))
     successors = list(superseded_by)
@@ -253,7 +257,7 @@ def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], register
                                     is_reserved=code.strip().lower() in trail.RESERVED_SYSTEM_DECISIONS)
     return {
         "id": str(row["id"]), "ts": str(row.get("ts") or ""), "ts_ms": ts_ms(row.get("ts")), "code": code,
-        "canonical_code": cls.canonical_code, "label": cls.label, "category": cls.category,
+        "canonical_code": cls.canonical_code, "label": label, "category": cls.category,
         "importance": cls.importance, "kind": kind, "result": result, "result_label": result_label,
         "result_tone": result_tone, "actor": actor,
         "actor_kind": "human" if actor.strip().lower() in taxonomy.HUMAN_ACTORS else "system",
@@ -455,9 +459,10 @@ def _items(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...], *, sup: 
            public: Callable[[Any], Any], preset: str = "all") -> Iterable[Keyed]:
     """Keyed public items (barrier-scrubbed, then `redactor`): filters, search and facets only ever see public text.
     Rows that provably cannot pass ``preset`` (`may_match_preset`) are dropped before redaction."""
+    saved = saved_answer_ids(conn)
     for raw in conn.execute(sql, params):
         row = row_to_dict(raw)
-        item = build_item(row, superseded_by=sup.get(str(row["id"]), []), registered=registered, flags=flags)
+        item = build_item(row, superseded_by=sup.get(str(row["id"]), []), registered=registered, flags=flags, saved=saved)
         if may_match_preset(item, preset):
             yield (item["ts"], item["id"]), dict(public(scrub_public(item)))
 
@@ -476,11 +481,11 @@ def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapp
     flags = _audit_flags(conn)
     if not flags:
         return []
-    public, slugs = redactor(path_prefixes(registered)), frozenset(registered)
+    public, slugs, saved = redactor(path_prefixes(registered)), frozenset(registered), saved_answer_ids(conn)
     out = []
     for raw in chunked_in_query(conn, "SELECT * FROM decisions WHERE id IN ({placeholders})", sorted(flags)):
         row = row_to_dict(raw)
-        item = dict(public(scrub_public(build_item(row, superseded_by=[], registered=slugs, flags=flags))))
+        item = dict(public(scrub_public(build_item(row, superseded_by=[], registered=slugs, flags=flags, saved=saved))))
         out.append({**item, "phase": _opt(row.get("phase")),
                     "is_override": is_override_row(row["decision"], row["evidence"]),
                     "is_reserved": str(row["decision"] or "").strip().lower() in trail.RESERVED_SYSTEM_DECISIONS})

@@ -19,7 +19,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from ..metrics.workstream_summary.core import dissent_lead, verdict_tone
-from . import actions, interventions, rejection_dismissal, retry_limit, taxonomy
+from . import actions, interventions, rejection_dismissal, retry_limit, taxonomy, worker_answers
 from .served import TITLE_MAX_CHARS, served_text
 
 KINDS: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_KINDS)
@@ -256,11 +256,13 @@ def reply_reason(brief: Mapping[str, Any], phase: Any) -> str:
     return f"{label} · {word}" if word else label
 
 
-def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (), **base: Any) -> list[Item]:
+def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (), *, goal: Optional[str] = None,
+                answerable: bool = False, **base: Any) -> list[Item]:
     """One ``reply_blocked`` item per `attention_facts` ``reply`` fact: the block reason as context, its
     `interventions.reply_brief`, the sentence of that brief's type, its `reply_reason` and ``actions``
-    (``recheck_blocker`` iff `interventions.recheckable`, else none); ``base`` sets ``workstream``, ``repo`` and
-    ``deep_link``."""
+    (``recheck_blocker`` iff `interventions.recheckable`; with ``answerable``, an open Workstream's question serves its
+    `worker_answers.served` actions, and a saved answer replaces the drafts). ``goal`` is the served Workstream title,
+    kept only where it says more than the item's title; ``base`` sets ``workstream``, ``repo`` and ``deep_link``."""
     out = []
     for card in replies:
         item = make_item("reply_blocked", (base.get("workstream"), card["card_id"]),
@@ -269,6 +271,12 @@ def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (),
         brief = interventions.reply_brief(card.get("status"), card["card_id"], card["title"], card.get("block"),
                                           card.get("message"), item["context"], roots)
         acts = [actions.recheck_blocker_action(item_id=item["id"])] if interventions.recheckable(brief) else []
+        answer = None
+        if answerable:
+            answer, answers = worker_answers.served(item["id"], card.get("status"), card["card_id"], card.get("block"), brief)
+            acts += answers
+        brief.update(goal=goal if goal not in (item["title"], base.get("workstream")) else None, answer=answer,
+                     responses=brief["responses"] if answer is None else [])
         out.append({**item, "sentence": interventions.sentence(brief), "intervention": brief, "actions": acts,
                     "reason": reply_reason(brief, card.get("phase")) if item["needs_you"] else None})
     return out
@@ -306,7 +314,8 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
     promises = gates["promises"]
     out = [{**i, "repo": served_text(promises[i["card_id"]]["repo"], roots=roots),
             "actions": [*i["actions"], promises[i["card_id"]]["action"]]} if i["card_id"] in promises else i
-           for i in reply_items(facts["reply"], roots, **base)]
+           for i in reply_items(facts["reply"], roots, goal=detail["title"],
+                                 answerable=facts.get("closed") is not True, **base)]
     out += gate_items(gates, detail, base, roots)
     for card in facts["designs"]:
         acts = [a for a in detail["actions"] if a["pins"].get("card_id") == card["card_id"]]
