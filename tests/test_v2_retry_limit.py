@@ -827,5 +827,37 @@ class TestOwnerSurfaces(unittest.TestCase):
                 self.assertTrue("POST /retry-decision" in (PLUGIN_ROOT / doc).read_text(encoding="utf-8"))
 
 
+class TestDecidedAssessment(unittest.TestCase):
+    def test_decided_assessment_is_not_offered_for_approval(self):
+        import json
+        import sqlite3
+        from contextlib import closing
+
+        from tests import test_retry_limit as limit
+
+        session = limit.TestApprovalGatedTool()
+        self.addCleanup(session.doCleanups)
+        session.setUp()
+        args = session.args
+        card = args["assessment_card_id"]
+        # Prior owner decision in the disposable fixture, not an approval in the calling session.
+        evidence = {"schema": 1, "workstream": args["workstream"], "unit": args["unit"], "assessment_card_id": card,
+                    "choice": args["choice"], "retries_used": 1, "max_retries": 1}
+        with closing(sqlite3.connect(session.home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
+            conn.execute("INSERT INTO decisions (id, ts, workstream, repo_slug, phase, card_id, actor, decision, "
+                         "why, evidence_json, result) VALUES ('d_123456789abc', '2026-01-01T00:00:00Z', ?, "
+                         "'acme-svc', 'build', ?, 'human', 'retry_limit_decision', ?, ?, 'recorded')",
+                         (args["workstream"], card, args["why"], json.dumps(evidence)))
+        before = limit._rows("retry_limit_decision")
+        self.assertEqual([row["card_id"] for row in before], [card])
+        with session._session():
+            directive = session.hook(tool_name="factonio_record_retry_decision", args=args)
+        self.assertEqual(limit._rows("retry_limit_decision"), before)
+        self.assertEqual(directive["action"], "block")
+        self.assertNotIn("rule_key", directive)
+        self.assertIn(f"the owner already decided on assessment Card {card} (d_123456789abc); it is decided once",
+                      directive["message"])
+
+
 if __name__ == "__main__":
     unittest.main()
