@@ -378,10 +378,14 @@ def should_retry_mergeable(
     )
 
 
+def _is_conflict(mergeable_u: str, merge_state_u: str) -> bool:
+    return mergeable_u == "CONFLICTING" or merge_state_u in {"DIRTY", "CONFLICTING"}
+
+
 def gate_conflicts(
     categories: dict[str, list[str]], mergeable_u: str, merge_state_u: str, trunk_drift: Optional[dict[str, Any]],
 ) -> None:
-    if mergeable_u == "CONFLICTING" or merge_state_u in {"DIRTY", "CONFLICTING"}:
+    if _is_conflict(mergeable_u, merge_state_u):
         categories["conflicts"].append("PR has merge conflicts")
     if trunk_drift and trunk_drift.get("ok") and trunk_drift.get("rebase_required"):
         files = trunk_drift.get("workflow_files") or trunk_drift.get("overlapping_files") or []
@@ -492,8 +496,8 @@ _THREAD_ID_RE = re.compile(r"[A-Za-z0-9_=+/.:-]{1,200}")
 
 class RepairEvidence(NamedTuple):
     """What one gate read confirms, stricter than the blockers it reports: a landing may stop on doubt, a repair may
-    not start on it. ``coherent``: every page describes this Change at one head; ``fits_base``: no conflict (``None``:
-    not known yet); ``failed``: names of the failed checks and ``threads``: ``(thread id, comment id)`` of the
+    not start on it. ``coherent``: every answer describes one Change at one head, base and state; ``fits_base``: no
+    conflict (``None``: not known yet); ``failed``: names of the failed checks and ``threads``: ``(thread id, comment id)`` of the
     unresolved threads, both empty when their list was not read whole; ``doubtful``: something reads as failed,
     unresolved or cut short without being confirmed."""
 
@@ -512,10 +516,19 @@ def _read_whole(connections: Sequence[Any]) -> bool:
         and all(isinstance(page, list) and all(isinstance(n, dict) for n in page) for page in nodes)
 
 
-def _page_heads(page: Mapping[str, Any]) -> set[Any]:
-    """The head a page names for the Change and, when it lists one, for the commit its checks ran on."""
-    commits = as_dict(page.get("commits")).get("nodes") or []
-    return {page.get("headRefOid"), *(as_dict(as_dict(n).get("commit")).get("oid") for n in commits[-1:])}
+def _answer_targets(answer: Mapping[str, Any]) -> list[tuple[Any, ...]]:
+    """What an answer describes: the Change, its base and state, at its head and at the commit its checks ran on."""
+    commits = as_dict(answer.get("commits")).get("nodes") or []
+    heads = [answer.get("headRefOid"), *(as_dict(as_dict(n).get("commit")).get("oid") for n in commits[-1:])]
+    return [(*(answer.get(k) for k in ("number", "url", "baseRefName", "state")), head) for head in heads]
+
+
+def _answers_fit_base(answers: Sequence[Mapping[str, Any]]) -> Optional[bool]:
+    """``False`` once any answer knows a conflict, ``True`` when one rules it out; an unknown contradicts neither."""
+    facts = [[str(a.get(k) or "").upper() for k in ("mergeable", "mergeStateStatus")] for a in answers]
+    if any(_is_conflict(mergeable, merge_state) for mergeable, merge_state in facts):
+        return False
+    return True if any(mergeable == "MERGEABLE" for mergeable, _ in facts) else None
 
 
 def _is_failed(item: Mapping[str, Any]) -> bool:
@@ -540,12 +553,13 @@ def _thread_refs(threads: Iterable[tuple[Any, Any]]) -> tuple[tuple[str, Optiona
     return tuple((i, comment_id(c)) for i, c in threads if isinstance(i, str) and _THREAD_ID_RE.fullmatch(i))
 
 
-def github_repair_evidence(thread_pages: Sequence[Mapping[str, Any]], context_pages: Sequence[Mapping[str, Any]], *,
-                           threads: Sequence[Any], contexts: Sequence[Any], mergeable: str, failing_rollup: bool
-                           ) -> RepairEvidence:
-    """`RepairEvidence` of a GitHub gate read: its raw pages, all their ``threads`` and the ``contexts`` that count
-    (`latest_check_attempts`)."""
-    heads = set().union(*map(_page_heads, (*thread_pages, *context_pages)))
+def github_repair_evidence(thread_pages: Sequence[Mapping[str, Any]], context_pages: Sequence[Mapping[str, Any]],
+                           *others: Mapping[str, Any], threads: Sequence[Any], contexts: Sequence[Any],
+                           failing_rollup: bool) -> RepairEvidence:
+    """`RepairEvidence` of a GitHub gate read: its raw pages and every other answer it used, all their ``threads`` and
+    the ``contexts`` that count (`latest_check_attempts`)."""
+    answers = (*thread_pages, *context_pages, *others)
+    targets = [target for answer in answers for target in _answer_targets(answer)]
     rollups = [head_rollup(dict(p)) for p in context_pages]
     whole = _read_whole([p.get("reviewThreads") for p in thread_pages])
     checks_whole = rollups == [None] or _read_whole([as_dict(r).get("contexts") for r in rollups])
@@ -556,7 +570,7 @@ def github_repair_evidence(thread_pages: Sequence[Mapping[str, Any]], context_pa
     refs = _thread_refs((t.get("id"), normalize_thread(t)["comment_id"]) for t in unresolved
                         if t.get("isResolved") is False) if whole else ()
     return RepairEvidence(
-        coherent=len(heads) == 1, fits_base={"MERGEABLE": True, "CONFLICTING": False}.get(mergeable),
+        coherent=all(target == targets[0] for target in targets), fits_base=_answers_fit_base(answers),
         failed=tuple(dict.fromkeys(names)), threads=refs,
         doubtful=not whole or not checks_whole or len(names) < len(failed) or len(refs) < len(unresolved)
         or failing_rollup and not failed)

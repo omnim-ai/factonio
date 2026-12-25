@@ -443,25 +443,21 @@ def _paginate_contexts(
 def _refresh_unknown_mergeable(
     full_repo: str,
     pr_number: int,
+    data: dict[str, Any],
     *,
     overlap_rebase_policy: str,
     trunk_drift: Optional[dict[str, Any]],
-    mergeable_u: str,
-    merge_state_u: str,
-    raw_mergeable: Any,
-    raw_merge_state: Any,
     host: Optional[str] = None,
-) -> tuple[str, str, Any, Any]:
-    """Re-query GitHub once when `conflicts_only` hits transient `mergeable=UNKNOWN` on an overlap PR."""
-    if not _should_retry_mergeable(overlap_rebase_policy, trunk_drift, mergeable_u):
-        return mergeable_u, merge_state_u, raw_mergeable, raw_merge_state
+) -> dict[str, Any]:
+    """The answer whose merge facts count: ``data``, or the one GitHub gives when it is asked once more because
+    `conflicts_only` hit transient `mergeable=UNKNOWN` on an overlap PR."""
+    if not _should_retry_mergeable(overlap_rebase_policy, trunk_drift, str(data.get("mergeable") or "").upper()):
+        return data
     _facade._graphql_sleep(_MERGEABLE_RETRY_DELAY_S)
     try:
-        refreshed = gate_graphql(full_repo, pr_number, **gh_call_kwargs(host))
+        return gate_graphql(full_repo, pr_number, **gh_call_kwargs(host))
     except (GateQueryError, OSError, subprocess.SubprocessError):
-        return mergeable_u, merge_state_u, raw_mergeable, raw_merge_state
-    new_m, new_s = refreshed.get("mergeable"), refreshed.get("mergeStateStatus")
-    return str(new_m or "").upper(), str(new_s or "").upper(), new_m, new_s
+        return data
 
 
 def _resolve_gate_overlap_policy(repo_entry: Optional[dict[str, Any]]) -> str:
@@ -624,8 +620,6 @@ def _inspect_pr_gate(
     state = data.get("state")
     state_u = str(state or "").upper()
     is_draft = bool(data.get("isDraft"))
-    mergeable_u = str(data.get("mergeable") or "").upper()
-    merge_state_u = str(data.get("mergeStateStatus") or "").upper()
     review_decision = data.get("reviewDecision") or None
     review_decision_u = str(review_decision or "").upper()
     head_sha = data.get("headRefOid")
@@ -642,12 +636,11 @@ def _inspect_pr_gate(
     )
 
     overlap_rebase_policy = _resolve_gate_overlap_policy(repo_entry)
-    mergeable_u, merge_state_u, raw_mergeable, raw_merge_state = _refresh_unknown_mergeable(
-        full_repo, int(pr_number),
-        overlap_rebase_policy=overlap_rebase_policy, trunk_drift=trunk_drift,
-        mergeable_u=mergeable_u, merge_state_u=merge_state_u,
-        raw_mergeable=data.get("mergeable"), raw_merge_state=data.get("mergeStateStatus"), host=host,
+    merge_answer = _refresh_unknown_mergeable(
+        full_repo, int(pr_number), data, overlap_rebase_policy=overlap_rebase_policy, trunk_drift=trunk_drift, host=host,
     )
+    raw_mergeable, raw_merge_state = merge_answer.get("mergeable"), merge_answer.get("mergeStateStatus")
+    mergeable_u, merge_state_u = str(raw_mergeable or "").upper(), str(raw_merge_state or "").upper()
     trunk_drift = evaluate_overlap_rebase_drift(
         trunk_drift, overlap_rebase_policy=overlap_rebase_policy, mergeable_u=mergeable_u, merge_state_u=merge_state_u,
     )
@@ -705,7 +698,7 @@ def _inspect_pr_gate(
         "checks": {"passed": passed, "failed": failed, "pending": pending},
         "check_details": check_details,
         CHECK_CONCLUSIONS: [_raw_conclusion(c) for c in contexts if isinstance(c, dict)],
-        REPAIR_EVIDENCE: github_repair_evidence(*pages, threads=threads, contexts=contexts, mergeable=mergeable_u,
+        REPAIR_EVIDENCE: github_repair_evidence(*pages, merge_answer, threads=threads, contexts=contexts,
                                                 failing_rollup=head_rollup_state in _ROLLUP_FAIL
                                                 and not rollup_from_approval),
         "checks_green": checks_green,

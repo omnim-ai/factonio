@@ -218,6 +218,35 @@ class TestGateEvidence(GateCase):
                 else:
                     self.assertIn(listed, self.repaired()[1])
 
+    def test_every_answer_of_one_read_names_the_same_open_change_without_a_conflict(self):
+        unknown = {"mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN"}
+        reads = {  # name: (first answer, what the later one adds, the repair it confirms)
+            "mergeability refresh": ({**FAILING, **unknown}, FAILING, '"unit-linux"'),
+            "later thread page": ({**GREEN, "reviewThreads": _page([_thread("PRRT_1")], "c-1")},
+                                  {**GREEN, "reviewThreads": _page([])}, '"PRRT_1"'),
+            "later check page": ({"commits": _rollup(_page([FAILED], "c-1"))}, {"commits": _rollup(_page([]))}, '"unit-linux"'),
+        }
+        doubt, rebase = "Refresh it with `factonio_change_gate`", "Integrate the base"
+        changes = {"stable": ({}, None), "another head": ({"head_sha": OTHER}, doubt), "another base": ({"base_branch": "release"}, doubt),
+                   "closed": ({"state": "CLOSED"}, doubt), "another Change": ({"number": 8}, doubt),
+                   "conflict": ({"mergeable": "CONFLICTING"}, rebase), "conflict by merge state": ({"mergeStateStatus": "DIRTY"}, rebase)}
+        cases = [(read, change, *reads[read], *changes[change]) for read in reads for change in changes]
+        cases += [(read, "mergeability unknown", *reads[read], unknown, step) for read, step in (
+            ("mergeability refresh", rebase), ("later thread page", None), ("later check page", None))]
+        drift = {"ok": True, "rebase_required": True, "policy": "overlap_rebase_required", "overlapping_files": ["a.py"]}
+        for read, change, first, later, listed, fields, step in cases:
+            overlap = drift if read == "mergeability refresh" else None
+            with self.subTest(read=read, change=change), self.factory(overlap_rebase_policy="conflicts_only"), \
+                    self.github(script=_pages(pull(**first), pull(**{**later, **fields}))) as forge, \
+                    mock.patch("factonio.repos.pr_gate._local_trunk_drift", return_value=overlap):
+                advisory = self.passed()
+                if step is None:
+                    self.assertIn(listed, self.repaired()[1])
+                    self.assertEqual(self.unit(), (2, 0, 3))
+                else:
+                    self.refused(advisory, step)
+                self.assertEqual(forge.graphql_calls(), 2)
+
     def test_a_failure_in_a_cut_list_never_counts_beside_a_whole_one(self):
         endless = pull(threads=[_thread("PRRT_1")], commits=_rollup(_page([FAILED], "c-1")))
         with self.factory(), self.github(script=_pages(*[endless] * 20)):
