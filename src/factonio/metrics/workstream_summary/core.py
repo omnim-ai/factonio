@@ -8,7 +8,6 @@ import math
 import re
 from datetime import datetime
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Optional, Sequence
 
 from ...foundation.validators import FULL_SHA_RE, validate_repo_path
@@ -323,64 +322,29 @@ def _delivers_same_unit(card: Card, node: Card, phases: frozenset[str]) -> bool:
             and _same_repository(node, _target_repo(card)))
 
 
-def _retry_history(node: Card, cards_by_id: Mapping[str, Card]) -> list[Card]:
-    """The Cards of its Unit and Repository that a Build's generated stamps say it continues: those on its
-    ``seed_branch``, and the reviews whose findings it was created to repair (``retry_sources``; none of them unless
-    every one is a review with its own target)."""
-    if norm_phase(node) != "build":
-        return []
+def _seeded(node: Card, cards_by_id: Mapping[str, Card]) -> list[Card]:
+    """The Cards of ``node``'s Unit and Repository on the local branch its generated ``seed_branch`` stamp names."""
     seed = barrier_str(node.get("seed_branch"))
-    seeds = [c for c in cards_by_id.values() if _target_unit_key(c) == f"local:{seed}"
-             and _delivers_same_unit(c, node, UNIT_PHASES)] if seed else []
-    sources = [cards_by_id.get(str(i), {}) for i in list_or_empty(node.get("retry_sources"))]
-    return seeds + (sources if all(_delivers_same_unit(c, node, REVIEW_PHASES) for c in sources) else [])
+    return [c for c in cards_by_id.values() if _target_unit_key(c) == f"local:{seed}"
+            and _delivers_same_unit(c, node, UNIT_PHASES)] if seed else []
 
 
-def _lineage(card: Card, cards_by_id: Mapping[str, Card]) -> dict[str, Card]:
-    """Every Card (by id) that ``card``'s links and generated stamps lead back to within its Unit and Repository."""
-    found: dict[str, Card] = {}
-    todo = [card]
-    while todo:
-        node = todo.pop()
-        unit = unit_slug(card) or unit_slug(node)
-        linked = (cards_by_id.get(str(i), {}) for i in list_or_empty(node.get("parents")))
-        for old in [*(c for c in linked if norm_phase(c) in UNIT_PHASES and _can_inherit_parent(node, c, unit)
-                      and _same_repository(node, _target_repo(c))), *_retry_history(node, cards_by_id)]:
-            if str(old.get("id")) not in found:
-                found[str(old.get("id"))] = old
-                todo.append(old)
-    return found
+def _without_published_branches(linked: list[Card]) -> list[Card]:
+    """``linked`` less the targetless cards and the local branches older than a linked numbered Change: work on a
+    branch before its publication is that Change's own past, not another Change."""
+    published = latest_card(c for c in linked if pr_unit_key(c))
+    return [c for c in linked if pr_unit_key(c) or (_target_unit_key(c) and (
+        published is None or chrono_key(c)[:2] > chrono_key(published)[:2]))]
 
 
-def _later_rounds(node: Card, sources: Mapping[str, Card], cards_by_id: Mapping[str, Card]) -> dict[str, Card]:
-    """The reviews ``node`` was created after that continue the local branches its ``sources`` reviewed. Only for a
-    Retry with neither a link nor a seed branch: its open findings alone can name an old round, never the current one."""
-    linked = any(norm_phase(cards_by_id.get(str(i), {})) in UNIT_PHASES for i in list_or_empty(node.get("parents")))
-    if linked or node.get("seed_branch") or any(map(pr_unit_key, sources.values())):
-        return {}
-    return {i: c for i, c in cards_by_id.items() if sources and _delivers_same_unit(c, node, REVIEW_PHASES)
-            and chrono_key(c) < chrono_key(node) and sources.keys() & _lineage(c, cards_by_id).keys()}
-
-
-def _delivery(card: Card, cards_by_id: Mapping[str, Card]) -> set[str]:
-    """The ids that stand for the round ``card`` belongs to: its own and, for a review, its linked Build's."""
-    builds = (cards_by_id.get(str(i), {}) for i in list_or_empty(card.get("parents")) if norm_phase(card) != "build")
-    return {str(c.get("id")) for c in (card, *builds) if _target_unit_key(c) == _target_unit_key(card)}
-
-
-def _current_round(found: dict[str, Card], cards_by_id: Mapping[str, Card]) -> dict[str, Card]:
-    """``found`` without the earlier rounds of one lineage: the Cards whose own history leads to every other target,
-    less those a Card of another target continues. All of ``found`` when no Card's does, or when it names two numbered
-    Changes."""
-    keys = {_target_unit_key(c) for c in found.values()}
-    if len(keys) < 2 or sum(str(key).startswith("pr:") for key in keys) > 1:
-        return found
-    past = {i: _lineage(c, cards_by_id) for i, c in found.items()}
-    heads = {i: c for i, c in found.items()
-             if keys <= {_target_unit_key(old) for old in (c, *past[i].values())}}
-    return {i: c for i, c in heads.items()
-            if not any(_delivery(c, cards_by_id) & past[j].keys() for j, other in heads.items()
-                       if _target_unit_key(other) != _target_unit_key(c))} or found
+def _of_newest_delivery(sources: list[Card], node: Card, cards_by_id: Mapping[str, Card]) -> list[Card]:
+    """The ``sources`` that reviewed the Change or branch its Unit had reviewed last when ``node`` was created: a
+    finding can stay open for rounds, so an older one alone never says which round is current."""
+    reviews = [c for c in cards_by_id.values() if _delivers_same_unit(c, node, REVIEW_PHASES)
+               and chrono_key(c)[:2] <= chrono_key(node)[:2]] if sources else []
+    last = max((chrono_key(c)[:2] for c in reviews), default=None)
+    newest = {_target_unit_key(c) for c in reviews if chrono_key(c)[:2] == last}
+    return [c for c in sources if _target_unit_key(c) in newest]
 
 
 def _inheritable(node: Card, target: Card, merged_prs: Sequence[Any]) -> bool:
@@ -390,71 +354,57 @@ def _inheritable(node: Card, target: Card, merged_prs: Sequence[Any]) -> bool:
         norm_phase(node) == "build" and key_is_merged(_target_unit_key(target), merged_prs))
 
 
-@dataclass
-class _Visit:
-    """One targetless card on the walk: the cards with a target its history leads to (by id) and the Build that stands
-    for it when they prove no one Change."""
-
-    card: Card
-    unit: Optional[str]
-    parents: Iterator[Any]
-    found: dict[str, Card]
-    build: Optional[str] = None
-
-
-def _visit(card: Card, unit: Optional[str], cards_by_id: Mapping[str, Card]) -> _Visit:
-    stamped = {str(c.get("id")): c for c in _retry_history(card, cards_by_id)}
-    return _Visit(card, unit, iter(list_or_empty(card.get("parents"))),
-                  {**stamped, **_later_rounds(card, stamped, cards_by_id)})
-
-
-def _close_visit(visit: _Visit, cards_by_id: Mapping[str, Card], merged_prs: Sequence[Any]) -> None:
-    visit.found = {i: c for i, c in _current_round(visit.found, cards_by_id).items()
-                   if _inheritable(visit.card, c, merged_prs)}
-    if visit.build is None and norm_phase(visit.card) == "build":
-        visit.build = f"card:{visit.card.get('id')}"
-
-
-def _history(card: Card, cards_by_id: Mapping[str, Card], merged_prs: Sequence[Any]) -> _Visit:
-    """The closed `_Visit` of a targetless ``card``: an iterative depth-first walk over ``parents`` with one shared
-    ``seen`` set (cycle-safe, no recursion limit); each hop must pass `_can_inherit_parent` against the first ``unit``
-    slug on the walk."""
-    seen = {str(card.get("id"))}
-    stack = [_visit(card, unit_slug(card), cards_by_id)]
-    while True:
-        visit = stack[-1]
-        parent = _next_unit_parent(visit.card, visit.parents, cards_by_id, seen, visit.unit)
-        if parent is None:
-            _close_visit(visit, cards_by_id, merged_prs)
-            stack.pop()
-            if not stack:
-                return visit
-            stack[-1].found.update(visit.found)
-            stack[-1].build = stack[-1].build or visit.build
-        elif _target_unit_key(parent) is not None:
-            visit.found[str(parent.get("id"))] = parent
-        else:
-            seen.add(str(parent.get("id")))
-            stack.append(_visit(parent, visit.unit or unit_slug(parent), cards_by_id))
+def _row_card(node: Card, linked: Iterable[Card], cards_by_id: Mapping[str, Card], merged_prs: Sequence[Any]
+              ) -> Optional[Card]:
+    """The Card whose row the targetless ``node`` is shown on, by its strongest evidence: the Cards it is ``linked``
+    to, else its seed branch, else the reviews whose findings it was created to repair (``retry_sources``; only when
+    every one is a review of its Unit and Repository). Weaker evidence never contradicts stronger, except that two
+    different numbered Changes anywhere prove none; an already merged one is no evidence for a Build. Without any
+    Change: a linked targetless Build, else a Build itself."""
+    own = node if norm_phase(node) == "build" else None
+    linked = [c for c in linked if _inheritable(node, c, merged_prs)]
+    stamped = [cards_by_id.get(str(i), {}) for i in list_or_empty(node.get("retry_sources"))] if own else []
+    stamped = [c for c in stamped if not key_is_merged(_target_unit_key(c), merged_prs)]
+    sources = [c for c in stamped if _delivers_same_unit(c, node, REVIEW_PHASES)]
+    if len({pr_unit_key(c) for c in (*linked, *sources)} - {None}) > 1:
+        return own
+    targets = (_without_published_branches(linked) or (_seeded(node, cards_by_id) if own else [])
+               or _of_newest_delivery(sources if len(sources) == len(stamped) else [], node, cards_by_id))
+    if targets:
+        return targets[0] if len({_target_unit_key(c) for c in targets}) == 1 else own
+    return next(iter(linked), own)
 
 
 def card_unit_key(card: Card, cards_by_id: Mapping[str, Card], *, merged_prs: Iterable[Any] = ()) -> str:
-    """Delivery unit of ``card``: target key -> the one Change its history proves -> ``card:<id>`` (build) ->
-    ``unlinked``.
+    """Delivery unit of ``card``: target key -> the one Change its evidence proves (`_row_card`) -> ``card:<id>``
+    (build) -> ``unlinked``.
 
-    That history is its ``parents`` and what its generated stamps continue (`_retry_history`). Earlier rounds of one
-    lineage give way to its current one (`_current_round`); several different Changes prove none, and no order picks
-    one. This only groups cards for display; the card itself still has no target. Non-unit phases get
-    ``other:<phase>`` so they never share a unit with delivery cards.
+    Iterative depth-first walk over ``parents`` with one shared ``seen`` set (cycle-safe, no recursion limit); each hop
+    must pass `_can_inherit_parent` against the first ``unit`` slug on the walk, and a link to a targetless card leads
+    to that card's own row. This only groups cards for display; the card itself still has no target. Non-unit phases
+    get ``other:<phase>`` so they never share a unit with delivery cards.
     """
     if norm_phase(card) not in UNIT_PHASES:
         return f"other:{card.get('phase')}"
-    own = _target_unit_key(card)
-    if own is not None:
-        return own
-    history = _history(card, cards_by_id, tuple(merged_prs or ()))
-    keys = {_target_unit_key(c) for c in history.found.values()}
-    return (keys.pop() if len(keys) == 1 else history.build) or "unlinked"
+    merged, row = tuple(merged_prs or ()), card if _target_unit_key(card) else None
+    seen = {str(card.get("id"))}
+    stack: list[tuple[Card, Optional[str], Iterator[Any], list[Card]]] = []
+    if row is None:
+        stack.append((card, unit_slug(card), iter(list_or_empty(card.get("parents"))), []))
+    while stack:
+        node, unit, parents, linked = stack[-1]
+        parent = _next_unit_parent(node, parents, cards_by_id, seen, unit)
+        if parent is None:
+            stack.pop()
+            row = _row_card(node, linked, cards_by_id, merged)
+            if stack and row is not None:
+                stack[-1][3].append(row)
+        elif _target_unit_key(parent) is not None:
+            linked.append(parent)
+        else:
+            seen.add(str(parent.get("id")))
+            stack.append((parent, unit or unit_slug(parent), iter(list_or_empty(parent.get("parents"))), []))
+    return "unlinked" if row is None else _target_unit_key(row) or f"card:{row.get('id')}"
 
 
 # --- Verification panels (desktop `computeWorkstreamPanels`) --------------------------------------------------

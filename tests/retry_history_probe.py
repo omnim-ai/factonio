@@ -41,11 +41,11 @@ class RetryBoard(review.FindingRetryCase):
         self.start(retry)
         return retry
 
-    def later_retry(self, home: Any, *, carried: bool = True, published: bool = False, linked: bool = True
-                    ) -> tuple[str, str]:
+    def later_retry(self, home: Any, *, carried: bool = True, published: bool = False, linked: bool = True,
+                    review_linked: bool = True) -> tuple[str, str]:
         """``(the running second Retry, the Unit key of the round it repairs)``: round 1 is local, round 2 is on a new
         local branch or, ``published``, on Change 7. ``carried``: a finding of round 1 is still open; an unlinked Retry
-        owes only that one. Use inside ``self.factory(publish_policy="ask")``."""
+        owes only that one. Not ``review_linked``: round 2 is reviewed without the optional ``impl_card_id``. Use inside ``self.factory(publish_policy="ask")``."""
         repo, head = review.TestFindingRetryBinding.local_repo(self, home)  # type: ignore[arg-type]
         first = {"branch": "feat/x", "base_branch": "main"}
         review_1 = self.rejecting_round(str(self.spawned()["task_id"]), head, first, first, ["one", "two"])
@@ -60,9 +60,10 @@ class RetryBoard(review.FindingRetryCase):
                  {"id": owed[1], "status": "open" if carried else "fixed", "evidence": "ran it"}]
         review_2 = self.rejecting_round(
             str(out["task_id"]), head, second, {"change_id": 7} if published else second, ["three"] if linked else [],
-            corrections=[{"finding_ids": owed[:1], "scope": "s", "proof": "p"}], prior_findings=prior)
+            corrections=[{"finding_ids": owed[:1], "scope": "s", "proof": "p"}], prior_findings=prior,
+            review_linked=review_linked)
         retry = str(self.spawned(**({"parents": [review_2]} if linked else {}),
-                                 **({"seed_branch": branch} if linked and not published else {}))["task_id"])
+                                 **({"seed_branch": branch} if linked and review_linked and not published else {}))["task_id"])
         self.assertEqual(owed[1] in review.parse_mandatory_findings(review._bodies()[retry]), carried)
         self.start(retry)
         return retry, UNIT_KEY if published else f"local:{branch}"
@@ -74,10 +75,10 @@ class RetryBoard(review.FindingRetryCase):
         return dict(out)
 
     def rejecting_round(self, build: str, head: str, delivered: dict[str, Any], reviewed: dict[str, Any], issues: list[str],
-                        *, corrections: Any = (), prior_findings: Any = ()) -> str:
+                        *, corrections: Any = (), prior_findings: Any = (), review_linked: bool = True) -> str:
         """Finish ``build`` on its local branch and reject it; the Code Check's id."""
         review._complete(build, {"repo": review.REPO, "head_sha": head, "corrections": list(corrections), **delivered})
-        cards = self.verify(build, head_sha=head, **reviewed)
+        cards = self.verify(build if review_linked else None, head_sha=head, **reviewed)
         self.report(cards["behavior"], head_sha=head)
         self.report(cards["code"], "reject", [{**review.CODE, "rule": i, "issue": i} for i in issues], head_sha=head,
                     prior_findings=list(prior_findings))

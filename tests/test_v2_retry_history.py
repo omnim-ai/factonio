@@ -812,13 +812,20 @@ class TestRetryHistoryOnARealBoard(unittest.TestCase):
             self.board.assert_one_unit(retry, self.board.surfaces())
 
     def test_a_later_retry_joins_the_current_round_while_it_owes_an_earlier_rounds_finding(self):
-        for kw in ({}, {"carried": False}, {"published": True}, {"published": True, "linked": False}):
+        for kw in ({"published": p, "carried": c, "review_linked": r}
+                   for p in (False, True) for c in (True, False) for r in (True, False)):
             with self.subTest(**kw), self.board.factory(publish_policy="ask") as home:
                 retry, current = self.board.later_retry(home, **kw)
                 seen = self.board.surfaces()
                 self.assertEqual([k for k, rounds in seen["units"].items() if retry in sum(rounds, [])], [current],
                                  "the Retry left the round it repairs")
                 self.assertEqual((seen["states"][current], seen["targets"][retry]), (("running", "Building"), None))
+
+    def test_a_retry_that_owes_only_an_old_rounds_finding_and_links_nothing_stands_alone(self):
+        with self.board.factory(publish_policy="ask") as home:
+            retry, current = self.board.later_retry(home, published=True, linked=False)
+            units = self.board.surfaces()["units"]
+            self.assertEqual((units[f"card:{retry}"], current in units), ([[retry]], True))
 
     def test_a_contradictory_handoff_names_no_change_and_the_repository_stays(self):
         from tests import test_non_code_findings as review
@@ -882,7 +889,7 @@ class TestRetryGrouping(unittest.TestCase):
                 self.assertEqual(key(*cards), "card:t_r")
         self.assertEqual(key(bound, seven, merged=[{"repo": "acme/svc", "number": 7}]), "card:t_r")
 
-    def test_earlier_rounds_of_one_lineage_are_history_and_unconnected_branches_are_rivals(self):
+    def test_the_strongest_evidence_decides_and_an_earlier_branch_of_the_unit_is_no_rival(self):
         from factonio.metrics.workstream_summary.core import card_unit_key
 
         def rounds(*steps: tuple[str, Any, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -904,35 +911,45 @@ class TestRetryGrouping(unittest.TestCase):
             self.assertEqual(len(found), 1)  # no order decides
             return found.pop()
 
-        one = ("one", None, {})
-        linked, seeded = ("two", None, {"parents": ["v_one"]}), ("two", None, {"seed_branch": "one"})
+        one, two = ("one", None, {}), ("two", None, {})  # nothing connects them
         both: dict[str, Any] = {"retry_sources": ["v_one", "v_two"]}
-        for second in (linked, seeded, ("two", None, {"retry_sources": ["v_one"]})):
-            with self.subTest(second=second):
-                cards = rounds(one, second)
-                self.assertEqual(key(cards, **both), "local:two")
-                self.assertEqual(key(cards, parents=["v_two"], retry_sources=["v_one"]), "local:two")
-                self.assertEqual(key(cards, seed_branch="two", retry_sources=["v_one"]), "local:two")
-                self.assertEqual(key(cards, retry_sources=["v_one"]), "local:two")
-                self.assertEqual(key(cards, parents=["v_one"]), "local:one")  # a link says which round
-        self.assertEqual(key(rounds(one, linked), retry_sources=["v_one"], created_at=0.5), "local:one")
-        # A published round, then a local repair of it reviewed as the same Change again.
-        again = rounds(("one", 7, {}), linked, ("three", 7, {"parents": ["v_two"]}))
-        self.assertEqual(key(again, retry_sources=["v_one", "v_two", "v_three"]), "pr:acme/svc#7")
-        self.assertEqual(key(again, merged=[{"repo": "acme/svc", "number": 7}], **both, parents=["v_three"]), "card:r")
+        cards = rounds(one, two)
+        for want, kw in (
+            ("local:two", {"parents": ["v_two"], "retry_sources": ["v_one"]}),
+            ("local:one", {"parents": ["v_one"], "seed_branch": "two", "retry_sources": ["v_two"]}),  # a link says which
+            ("local:one", {"parents": ["b_one", "v_one"], **both}),
+            ("local:one", {"seed_branch": "one", "retry_sources": ["v_two"]}),
+            ("local:two", both), ("local:two", {"retry_sources": ["v_two"]}),
+            ("local:two", {"seed_branch": "gone", **both}),
+            ("local:one", {"retry_sources": ["v_one"], "created_at": 0.5}),  # the newest when it was created
+        ):
+            with self.subTest(want=want, **kw):
+                self.assertEqual(key(cards, **kw), want)
+        published = rounds(one, ("two", 7, {}))
+        for kw in (both, {"parents": ["v_two"], "retry_sources": ["v_one"]}, {"parents": ["b_two", "v_two"]},
+                   {"parents": ["v_one", "v_two"]}):
+            with self.subTest("published", **kw):
+                self.assertEqual(key(published, **kw), "pr:acme/svc#7")
+        # A linked Card without a target leads to its own row.
+        crashed = {**cards, "b_x": {"id": "b_x", "phase": "build", "unit": "u1", "repo_stamp": "acme/svc", "parents": [],
+                                    "created_at": 5, "retry_sources": ["v_two"]}}
+        self.assertEqual(key(crashed, parents=["b_x"]), "local:two")
+        merged = [{"repo": "acme/svc", "number": 7}]
+        self.assertEqual(key(published, merged=merged, **both, parents=["v_two"]), "card:r")
 
-        fork = rounds(one, linked, ("three", None, {"parents": ["v_one"]}))
+        changes = rounds(("one", 7, {}), ("two", 8, {}))
         alone = {
-            "unconnected branches": (rounds(one, ("two", None, {})), both),
-            "unconnected publication": (rounds(one, ("two", 7, {})), both),
-            "two repairs of one round": (fork, {"retry_sources": ["v_two", "v_three"]}),
-            "an unlinked Retry of a forked round": (fork, {"retry_sources": ["v_one"]}),
-            "two connected Changes": (rounds(("one", 7, {}), ("two", 8, {"parents": ["v_one"]})), both),
-            "a branch of another Unit": (rounds(one, ("two", None, {"parents": ["v_one"], "unit": "u2"})), both),
-            "a branch of another repository": (
-                rounds(one, ("two", None, {"parents": ["v_one"], "repo_stamp": "demo/app", "local_target": {
-                    "repo": "demo/app", "branch": "two", "head_sha": SHA}})), both),
-            "a seed branch nobody delivered": (rounds(one), {"seed_branch": "gone"}),
+            "a finding of an older round": (cards, {"retry_sources": ["v_one"]}),
+            "two linked branches": (cards, {"parents": ["v_one", "v_two"]}),
+            "a branch after the linked Change": (rounds(("one", 7, {}), two), {"parents": ["v_one", "v_two"]}),
+            "two Changes": (changes, both),
+            "a link and a finding of two Changes": (changes, {"parents": ["v_two"], "retry_sources": ["v_one"]}),
+            "a link and a partly missing source of two Changes": (
+                changes, {"parents": ["v_two"], "retry_sources": ["v_one", "v_gone"]}),
+            "a review of another Unit": ({**cards, "v_two": {**cards["v_two"], "unit": "u2"}}, both),
+            "a review of another repository": ({**cards, "v_two": {**cards["v_two"], "repo_stamp": "demo/app", "local_target": {
+                "repo": "demo/app", "branch": "two", "head_sha": SHA}}}, both),
+            "a seed branch nobody delivered": (cards, {"seed_branch": "gone"}),
         }
         for name, (cards, kw) in alone.items():
             with self.subTest(name):
