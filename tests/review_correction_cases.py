@@ -556,6 +556,7 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
                  "specialist countersign": row("countersign_specialist", published, result="countersigned"),
                  "review": row("spawn_verify", reviewed, result="spawned"),
                  "merge-only question": row("merge_only_request", {"terms": {"change": {"change_id": 7}, "base_branch": "dev"}}),
+                 "specialist rerun": row("rerun_specialist", {"change_id": 7, "round": {"target": {"pr_number": 7}, "base_branch": "dev"}}),
                  "a check of another head": row("mechanical_verify", {**checked, "head_sha": head}, result="fail"),
                  "a superseded check": row("mechanical_verify", checked, is_superseded=True),
                  "a refused publication": row("publish_change", published, result="refused"),

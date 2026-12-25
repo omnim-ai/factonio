@@ -1073,6 +1073,7 @@ class TestSelectedRetryBase(unittest.TestCase):
             "rebase_change": {"change_id": 7, "target_base": "release", "pushed": False},
             "land_change": {"change_id": 5, "child_protection": {"children": [
                 {"change_id": 7, "outcome": "branch_kept", "base_branch": "release"}]}},
+            "rerun_specialist": {"change_id": 7, "round": {"target": {"pr_number": 7}, "base_branch": "release"}},
             "merge_only_request": {"terms": {"change": {"change_id": 7}, "base_branch": "release"}}}
         case = self.case()
         for decision in BASE_DECISIONS:

@@ -486,7 +486,8 @@ def specialist_finding(facts: FindingFacts, fid: str, reviewer: Mapping[str, Any
 
 # Every Trail decision whose row can name a numbered Change with a base branch, and the evidence fields holding one
 BASE_DECISIONS = ("spawn_build", "spawn_verify", "mechanical_verify", "publish_change", "restack_change", "rebase_change",
-                  "land_change", "countersign_rejection", "countersign_specialist", "merge_only_request")
+                  "land_change", "countersign_rejection", "countersign_specialist", "rerun_specialist",
+                  "merge_only_request")
 _BASE_FIELDS = ("base_branch", "old_base_branch", "target_base", "target_branch")
 _UNREAD: Any = object()  # the Change may be on a base the row does not name
 
@@ -502,9 +503,10 @@ def _row_bases(facts: FindingFacts, row: Mapping[str, Any], build: Mapping[str, 
     if decision == "spawn_build":
         created = (row.get("card_id"), row.get("workstream"), ev.get("unit")) == (build["id"], facts.workstream, facts.unit)
         return [ev.get("base_branch")] if created and ev.get("replayed") is not True else []
-    terms, children = _mapping(ev.get("terms")), _items(_mapping(ev.get("child_protection")).get("children"))
-    claims = [(ev, decision == "restack_change"), ({**ev, **_mapping(ev.get("specialists"))}, False),
-              ({**terms, **_mapping(terms.get("change"))}, False), *((_mapping(child), True) for child in children)]
+    nested = [_mapping(ev.get(key)) for key in ("specialists", "round", "terms")]
+    children = _items(_mapping(ev.get("child_protection")).get("children"))
+    claims = [(ev, decision == "restack_change"), *((_mapping(child), True) for child in children),
+              *(({**ev, **part, **_mapping(part.get("target")), **_mapping(part.get("change"))}, False) for part in nested)]
     said: list[Any] = []
     for claim, moves in claims:
         if target.pr_number in (claim.get("pr_number"), claim.get("change_id"), _claimed_change(claim.get("url"))[1]):
