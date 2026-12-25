@@ -23,6 +23,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
+# Detached `maintenance run --auto` children outlive their Git command and race teardown on objects/maintenance.lock.
+_NO_MAINTENANCE = {"maintenance.auto": "false", "gc.auto": "0"}
 _LINES = "".join(f"line {i}\n" for i in range(1, 11))
 
 
@@ -42,8 +44,10 @@ class StackFixture:
         self.home = home
         self.origin = home / "origin.git"
         _git(home, "init", "-q", "--bare", "-b", "main", str(self.origin))
+        for key, value in {**_NO_MAINTENANCE, "receive.autogc": "false"}.items():
+            _git(self.origin, "config", key, value)
         self.seed = home / "seed"
-        _git(home, "clone", "-q", str(self.origin), str(self.seed))
+        self._clone(self.seed)
         _git(self.seed, "symbolic-ref", "HEAD", "refs/heads/main")
         self.init_sha = _commit(self.seed, {"a.txt": _LINES, "README": "hello\n"}, "init")
         _git(self.seed, "push", "-q", "origin", "main")
@@ -57,7 +61,11 @@ class StackFixture:
         _git(self.seed, "checkout", "-q", "main")
         self.local = home / "dev" / "sample"
         self.local.parent.mkdir(parents=True, exist_ok=True)
-        _git(home, "clone", "-q", str(self.origin), str(self.local))
+        self._clone(self.local)
+
+    def _clone(self, dest: Path) -> None:
+        settings = [arg for key, value in _NO_MAINTENANCE.items() for arg in ("-c", f"{key}={value}")]
+        _git(self.home, "clone", "-q", *settings, str(self.origin), str(dest))
 
     def add_child(self, branch: str, files: dict[str, str]) -> str:
         _git(self.seed, "checkout", "-q", "-B", branch, self.parent_tip)
@@ -192,6 +200,21 @@ def _isolate_tempdir(test: unittest.TestCase) -> None:
                     mock.patch.dict(os.environ, {"TMPDIR": private.name})):
         patcher.start()
         test.addCleanup(patcher.stop)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class TestStackFixtureIsolation(unittest.TestCase):
+    def test_every_repository_disables_automatic_maintenance_in_its_own_config(self):
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            linked = home / "linked"
+            _git(fx.local, "worktree", "add", "-q", "--detach", str(linked))
+            expected = {"maintenance.auto": "local\tfalse", "gc.auto": "local\t0"}
+            for repo, settings in ((fx.origin, {**expected, "receive.autogc": "local\tfalse"}),
+                                   (fx.seed, expected), (fx.local, expected), (linked, expected)):
+                with self.subTest(repo=repo.name):
+                    effective = {key: _git(repo, "config", "--show-scope", "--get", key, check=False) for key in settings}
+                    self.assertEqual(effective, settings)
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
