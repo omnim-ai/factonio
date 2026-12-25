@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
 
+from tests._desktop_plan_cases import DesktopPlanCases
 from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
 from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
 from tests._repo_fixtures import (
@@ -209,7 +210,7 @@ def _owner() -> Iterator[_Fixture]:
         yield _Fixture(home)
 
 
-class TestPlanCore(unittest.TestCase):
+class TestPlanCore(DesktopPlanCases):
     """The pure decisions of `verification/plan_review.py` on typed facts: no store, file or command, so its mutants run
     against this class alone (`.factonio/mutation_manifest.json`)."""
 

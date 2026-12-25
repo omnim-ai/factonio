@@ -1015,6 +1015,33 @@ class TestMergeOnlyCore(unittest.TestCase):
             "old_head_sha": "a" * 40, "target_base_sha": "b" * 40, "count_used": n, "rigor_floor": "standard",
             "key_digest": core.key_digest(f"k{n}"), "binding": core.binding(self.CHANGE, req), "choice_id": None, **over}}
 
+    def test_limit_pins_and_the_questions_still_open(self):
+        def question(row_id: str, admitted: list[dict[str, Any]], change: Any = None, **over: Any) -> dict[str, Any]:
+            terms = core.request_terms(change or self.CHANGE, core.parse_request(self.call()), unit="u", head_branch="h",
+                                       base_branch="main", prior=core.admissions(admitted))
+            return {"id": row_id, "decision": "merge_only_request", "repo_slug": "a-b", "evidence": {"terms": terms}, **over}
+
+        first, second = self.admitted(1), self.admitted(2)
+        asked = question("d_q", [first, second])
+        self.assertEqual(core.limit_pins(asked, "grant"), {
+            "repo": "a-b", "workstream": "w-1", "unit": "u", "request_id": "d_q", "change_id": 7, "source_card_id": "t_b",
+            "head_sha": "a" * 40, "base_sha": "b" * 40, "count_used": 2, "cap": 2, "choice": "grant",
+            "terms_digest": core.choice_terms(asked, "grant").terms_digest})
+        self.assertEqual(core.limit_pins(asked, "decline")["choice"], "decline")
+
+        def still_open(*rows: dict[str, Any]) -> list[Any]:
+            return [q["id"] for q in core.open_questions([first, second, *rows])]
+        answered = {"id": "d_c", "decision": "merge_only_choice", "evidence": {"request_id": "d_q", "choice": "decline"}}
+        other = question("d_o", [], {**self.CHANGE, "change_id": 8})
+        self.assertEqual(still_open(asked), ["d_q"])
+        self.assertEqual(still_open(asked, other), ["d_q", "d_o"])
+        self.assertEqual(still_open(asked, other, answered), ["d_o"])
+        self.assertEqual(still_open(asked, question("d_n", [first, second])), ["d_n"], "a newer question replaces it")
+        self.assertEqual(still_open(asked, question("d_n", [first, second]), {**answered, "evidence": {"request_id": "d_n"}}), [])
+        self.assertEqual(still_open({**asked, "superseded_by": ["d_x"]}), [])
+        self.assertEqual(still_open(asked, self.admitted(3)), [], "another Build was admitted since")
+        self.assertEqual(core.open_questions([]), [])
+
     def test_admission_request_shape_is_closed(self):
         req = core.parse_request(self.call())
         self.assertEqual((req.repo, req.workstream, req.idempotency_key, req.change_id, req.card_id, req.head_sha, req.base_sha,

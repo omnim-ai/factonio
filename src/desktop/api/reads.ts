@@ -12,12 +12,18 @@ export interface ReadAnswer { readonly key: string; readonly started: number; re
 
 type Listener = (answer: ReadAnswer) => void
 
+/** The reads something shown came from: when the last of them started, and whether one has not answered yet. */
+export interface Supply { readonly started: number; readonly pending: boolean }
+
 export class ReadLog {
   /** The order of read starts and writes: a read numbered above a write started after it. */
   private clock = 0
   private readonly answers = new Map<string, { readonly started: number; readonly data: unknown }>()
   private readonly open = new Map<number, string>()
   private readonly listeners = new Set<Listener>()
+  /** When each query's last read started. */
+  private readonly starts = new Map<string, number>()
+  private readonly startListeners = new Set<() => void>()
 
   /** When the last read started. */
   lastStart = 0
@@ -26,6 +32,22 @@ export class ReadLog {
   mark(): number { return ++this.clock }
 
   listen(listener: Listener): void { this.listeners.add(listener) }
+
+  /** Call `listener` as each read starts. */
+  onStart(listener: () => void): () => void {
+    this.startListeners.add(listener)
+    return () => { this.startListeners.delete(listener) }
+  }
+
+  /** The reads of every query whose last answer `serves` finds its subject in; of every query, while none does. */
+  supply(serves: (data: unknown) => boolean): Supply {
+    const keys = new Set([...this.answers].filter(([, a]) => serves(a.data)).map(([key]) => key))
+    const supplies = (key: string): boolean => keys.size === 0 || keys.has(key)
+    return {
+      started: Math.max(0, ...[...this.starts].filter(([key]) => supplies(key)).map(([, started]) => started)),
+      pending: [...this.open.values()].some(supplies),
+    }
+  }
 
   /** Whether a read started after `moment` has not answered yet. */
   pendingSince(moment: number): boolean { return [...this.open.keys()].some(started => started > moment) }
@@ -44,12 +66,17 @@ export class ReadLog {
   /** Each query's last good answer. */
   latest(): readonly (readonly [string, unknown])[] { return [...this.answers].map(([key, a]) => [key, a.data] as const) }
 
+  /** Each query's last good answer, of those asked for after `moment`. */
+  since(moment: number): readonly unknown[] { return [...this.answers.values()].filter(a => a.started > moment).map(a => a.data) }
+
   /** Run one read of `queryKey`, recording its answer. */
   async track<T>(queryKey: QueryKey, read: () => T | Promise<T>): Promise<T> {
     const key = JSON.stringify(queryKey)
     const started = this.mark()
     this.lastStart = started
     this.open.set(started, key)
+    boundedSet(this.starts, key, started, KEPT)
+    for (const listener of [...this.startListeners]) listener()
     try {
       const data = await read()
       this.settle({ key, started, ok: true, data })

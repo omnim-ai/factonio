@@ -14,9 +14,11 @@ import re
 from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Sequence
 from urllib.parse import urlencode
 
-from ..foundation.validators import is_full_sha
+from ..foundation.validators import full_sha_or_none, is_full_sha
+from .panel import local_target_from_body
 from .panel_parts.stamps import (
-    BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, classify_phase, has_pr_metadata, panel_roster, parse_json_list, recorded_lane_ids,
+    BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, card_header_block, classify_phase, has_pr_metadata, panel_roster, parse_json_list,
+    recorded_lane_ids,
 )
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
@@ -47,6 +49,7 @@ HOLD_RELEASED_RESULT = "resumed"
 # row plus a hold Card completed with `HOLD_RELEASED_RESULT` is a finished resume.
 RESUMING_RESULT = "resuming"
 FORMAL_SKILL, FORMAL_TITLE = "factonio:verify-formal", "[verify:formal]"
+_EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
 
 
 def card_phase(task: Mapping[str, Any]) -> str:
@@ -57,6 +60,18 @@ def card_phase(task: Mapping[str, Any]) -> str:
         return phase
     formal = FORMAL_SKILL in {s.lower() for s in parse_json_list(task.get("skills"))}
     return "verify-formal" if formal or str(task.get("title") or "").lower().startswith(FORMAL_TITLE) else phase
+
+
+def card_target_head(body: Any) -> Optional[str]:
+    """The full head SHA a Verify Card was created to verify: its header's ``- Local branch target:`` head, else its
+    one ``- Expected HEAD SHA:`` stamp; missing, malformed or conflicting stamps -> ``None``."""
+    local = local_target_from_body(body)
+    if local is not None:
+        return full_sha_or_none(local["head_sha"])
+    values = {line.strip()[len(_EXPECTED_HEAD_LABEL):].strip() for line in card_header_block(body).splitlines()
+              if line.strip().startswith(_EXPECTED_HEAD_LABEL)}
+    value = values.pop() if len(values) == 1 else ""
+    return full_sha_or_none(value[1:-1]) if value[:1] == value[-1:] == "`" else None
 
 
 def invalidated_reason(pause_id: Any) -> str:

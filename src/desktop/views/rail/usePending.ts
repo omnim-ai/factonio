@@ -1,4 +1,4 @@
-// The sidebar's pending questions: every `needs_you` item of the scoped inbox in its one place (`placeAsks`), the one
+// The sidebar's pending questions: every listed `needs_you` item of the scoped inbox in its one place (`placeAsks`), the one
 // open review, `Next` and the reveal of an item from another surface. The open review and what `Next` visited are kept
 // per connection, profile and chat scope for as long as the plugin runs (never in storage), so a first view selects nothing and a remounted sidebar
 // keeps the owner's choice. Only a deliberate press or a reveal opens, scrolls or focuses.
@@ -6,7 +6,6 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { RefObject } from 'react'
 import { useActionExecutor } from '../../api/actions'
 import type { Disclosure, Go, RailFocus } from '../../api/host'
-import { inLane } from '../../api/lanes'
 import { getOrCreate } from '../../api/registry'
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { scopeOf } from '../../api/scope'
@@ -105,14 +104,15 @@ const insideOf = (slot: string | undefined): { ws: string; unit: string | null }
   return ws === undefined || at === 'away' || at === 'repo' ? null : { ws, unit: unit ?? null }
 }
 
-/** Where every pending question sits now, and the display order of those that still ask. */
-function layoutOf({ box, shown }: PendingInput, open: Cycle['open'], asking: (items: readonly InboxItemV2[]) => InboxItemV2[]) {
+/** Where every question on show sits now (a recorded one while its row has a receipt to show), and the display order of
+ * those that still ask. */
+function layoutOf({ box, shown }: PendingInput, open: Cycle['open'], executor: ReturnType<typeof useActionExecutor>) {
   const keptIn = insideOf(open?.[1])?.ws ?? null
   const places = shown(keptIn)
-  const items = inLane(box?.items ?? [], 'needs_you')
+  const items = executor.listed(box?.items ?? [])
   const placed = placeAsks(items, places.map(placeOf), open)
   return { keptIn, places, items, placed, slots: new Map([...placed].flatMap(([at, rows]) => rows.map(i => [i.id, at] as const))),
-    order: asking([...placed.values()].flat()) }
+    order: executor.pending([...placed.values()].flat()) }
 }
 
 /** The pending questions of one scope and the ways to move among them. */
@@ -121,7 +121,7 @@ export function usePending(input: PendingInput) {
   const executor = useActionExecutor(ctx)
   const [cycle, setCycle] = useCycle(ctx, input.scope)
   const [going, setGoing] = useState<(Go & { readonly id: string }) | null>(null)
-  const layout = layoutOf(input, cycle.open, items => executor.pending(items))
+  const layout = layoutOf(input, cycle.open, executor)
   const { slots, places, order } = layout
   const revealed = reveal !== null && slots.has(reveal.itemId) ? reveal : null
   const openId = revealed === null ? cycle.open?.[0] ?? null : revealed.itemId

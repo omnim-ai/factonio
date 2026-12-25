@@ -6,11 +6,13 @@ export interface Ask { readonly id: string; readonly kind: string; readonly work
 export interface Place { readonly workstream: string; readonly units: readonly string[]; readonly stages: ReadonlyMap<string, string> }
 export const slot = (...parts: readonly string[]): string => JSON.stringify(parts)
 const slotsOf = (p: Place) => [...['define', 'design', 'workstream'].map(at => slot(at, p.workstream)), ...p.units.map(u => slot('unit', p.workstream, u))]
+/** The stage a kind belongs to when no served step names its question. */
+const STAGE_OF = new Map([['plan_decision', 'define'], ['approve_design', 'design']])
 function slotOf(a: Ask, place: Place | undefined): string {
   if (a.repo && (a.kind === 'approve_harness' || !a.workstream)) return slot('repo', a.repo)
   if (place === undefined) return a.workstream ? slot('away', a.workstream) : slot('unlinked')
   if (a.unit_key !== null && place.units.includes(a.unit_key)) return slot('unit', place.workstream, a.unit_key)
-  return slot(place.stages.get(a.id) ?? (a.kind === 'approve_design' ? 'design' : 'workstream'), place.workstream)
+  return slot(place.stages.get(a.id) ?? STAGE_OF.get(a.kind) ?? 'workstream', place.workstream)
 }
 /** Every question once, by slot in display order (listed Workstreams, then the rest). `held`, an open review's `[id, slot]`, stays put while its slot can show. */
 export function placeAsks<T extends Ask>(asks: readonly T[], places: readonly Place[], held: readonly [string, string] | null): ReadonlyMap<string, readonly T[]> {

@@ -123,10 +123,9 @@ function useUnits(ctx: PluginContext, data: WorkstreamListResponse | undefined) 
 }
 
 /** In `This chat`, a quiet scope switch while other chats have pending questions; never a navigation. */
-function OtherChats({ box, scope, onOtherChats }: { box: InboxResponse; scope: RailScope; onOtherChats: () => void }) {
+function OtherChats({ box, here, scope, onOtherChats }: { box: InboxResponse; here: boolean; scope: RailScope; onOtherChats: () => void }) {
   const outside = scope === 'session' ? box.summary.outside_need_you_count ?? 0 : 0
   if (outside <= 0) return null
-  const here = inLane(box.items, 'needs_you').length > 0
   return <p className="fc2-rail-calm" data-note="needs"><button type="button" className="fc2-link" data-action="other-chats" onClick={onOtherChats}>{here ? `${outside} more in other chats` : `${outside} need you in other chats`}</button></p>
 }
 
@@ -154,7 +153,7 @@ function Cockpit({ ws, inbox, onOtherChats, ...list }: CockpitProps) {
   return <div className="fc2-rail-list">
     {box === undefined
       ? <section key="inbox" className="fc2-part" aria-label="Pending questions"><h3 key="h" className="fc2-outside-h">{'Pending questions'}</h3><ScreenState key="s" query={inbox}>{() => null}</ScreenState></section>
-      : [<OtherChats key="other" box={box} scope={scope} onOtherChats={onOtherChats} />,
+      : [<OtherChats key="other" box={box} here={asks.pending.items.length > 0} scope={scope} onOtherChats={onOtherChats} />,
         <BeingHandled key="handled" {...quiet} items={inLane(box.items, 'handled')} />,
         <Maintenance key="maintenance" {...quiet} items={inLane(box.items, 'maintenance')} />]}
     {ws.data === undefined ? <ScreenState key="ws-state" query={ws}>{() => null}</ScreenState> : idle ? <Idle key="idle" scope={scope} /> : <Workstreams key="ws" {...list} data={ws.data} />}

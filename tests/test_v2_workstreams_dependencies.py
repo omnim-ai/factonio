@@ -890,7 +890,7 @@ class TestStackParent(unittest.TestCase):
 
         def cost(children: int, history: int) -> tuple[int, int]:
             statements = 0
-            real = ws.open_kanban
+            real = ws.pin_kanban
 
             @contextlib.contextmanager
             def opened() -> Iterator[Any]:
@@ -912,7 +912,7 @@ class TestStackParent(unittest.TestCase):
                     for text in ["{"] * history:
                         self._raw_run(home, f"t_k{i}", text)
                 self._observe(568)
-                with mock.patch.object(ws, "open_kanban", opened), \
+                with mock.patch.object(ws, "pin_kanban", opened), \
                         mock.patch.object(stack_parent, "_doubt", wraps=stack_parent._doubt) as doubts:
                     response = _client()[1].get(f"{API}/v2/workstreams/ws-s")
                 self.assertEqual(response.status_code, 200)

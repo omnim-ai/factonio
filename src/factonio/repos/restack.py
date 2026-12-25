@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -37,7 +38,7 @@ from .git_ops import (
     verify_commit,
 )
 from .forge import FORGE_ERRORS, fetch_change_head, inspect_forge_change, is_github, repo_forge, repo_identity
-from .pause_gate import forge_pause_refusal
+from .pause_gate import delivery_held, forge_pause_refusal, live_source_refusal
 from .pr_gate import fetch_head_branch_quietly, inspect_pr_gate
 from .registry import registered_checkout
 
@@ -419,6 +420,7 @@ def _restack_in_worktree(
     full_repo: str,
     old_base_branch: Any,
     target_base: str,
+    refuse: Callable[[], Optional[dict[str, Any]]],
     rebuild_cmd: Optional[list[str]] = None,
     host: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -449,11 +451,12 @@ def _restack_in_worktree(
     )
     result.update(verdict_continuous=continuous, reverify_required=not continuous)
 
-    stop = _restack_publish(
-        finish, result, wt, head_branch=head_branch, old_head=old_head, new_head=new_head, remote=remote,
-        push=push, retarget=retarget, pr_number=pr_number, full_repo=full_repo,
-        old_base_branch=old_base_branch, target_base=target_base, host=host,
-    )
+    with delivery_held(refuse) as held:
+        stop = finish(refusal=held) if held is not None else _restack_publish(
+            finish, result, wt, head_branch=head_branch, old_head=old_head, new_head=new_head, remote=remote,
+            push=push, retarget=retarget, pr_number=pr_number, full_repo=full_repo,
+            old_base_branch=old_base_branch, target_base=target_base, host=host,
+        )
     if stop is not None:
         return stop
     return finish(ok=True)
@@ -538,7 +541,7 @@ def _pause_refused(result: dict[str, Any], paused: dict[str, Any], *, slug: str,
     """``result`` refused by the pause gate (`forge_pause_refusal`), with its refused ``restack_change`` row against
     the paused Workstream. A ``state_unknown`` refusal records nothing: that row would become the Workstream's Trail
     history, which its next state read would count as known."""
-    result.update(ok=False, refused=True, error=paused["error"], workstream=paused["workstream"])
+    result.update(ok=False, refused=True, error=paused["error"], workstream=paused.get("workstream"))
     if "blocked_by" in paused:
         result["blocked_by"] = paused["blocked_by"]
     else:
@@ -605,8 +608,9 @@ def restack_pr(
 
     While the Workstream (``workstream``, else each one that recorded or published the Change:
     `recording_workstreams`) is paused, or its state is unknown, it refuses before any Git or forge call
-    (``refused: True``; ``blocked_by: state_unknown`` when unknown). A truthy ``dry_run`` is refused first
-    (`_refuse_dry_run`).
+    (``refused: True``; ``blocked_by: state_unknown`` when unknown). Once the Change was read, whoever owns its live source
+    branch counts too (`live_source_refusal`), again right before the push, while no owner can change. A truthy
+    ``dry_run`` is refused first (`_refuse_dry_run`).
     """
     _refuse_dry_run(dry_run)
     pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha = _validate_restack_args(
@@ -622,7 +626,9 @@ def restack_pr(
     repo_slug = str((entry or {}).get("slug") or normalize_repo(full_repo)[1])
     result = _initial_restack_result(gate, full_repo, pr_number)
 
-    def finish(**updates: Any) -> dict[str, Any]:
+    def finish(refusal: Optional[dict[str, Any]] = None, **updates: Any) -> dict[str, Any]:
+        if refusal is not None:
+            return _pause_refused(result, refusal, slug=repo_slug, card_id=card_id, actor=actor)
         result.update(updates)
         _record_restack(result, repo_slug=repo_slug, workstream=workstream, card_id=card_id, actor=actor)
         return result
@@ -630,8 +636,10 @@ def restack_pr(
     gate_error, checkout, (head_branch, old_head, target_base) = _validate_restack_gate(
         gate, cwd, pr_number, new_base
     )
-    if gate_error is not None or checkout is None:
-        return finish(error=gate_error)
+    refuse = partial(live_source_refusal, workstream, full_repo, pr_number, "restacking", gate)
+    held = None if gate_error is not None else refuse()
+    if gate_error is not None or checkout is None or held is not None:
+        return finish(refusal=held, error=gate_error)
     try:
         rebuild_cmd = resolve_generated_rebuild_command(entry)
         host = repo_host(entry)
@@ -669,7 +677,7 @@ def restack_pr(
             finish, result, cwd, wt, old_head=old_head, old_base_commit=old_base_commit, target_ref=target_ref,
             head_branch=head_branch, remote=remote, push=push, retarget=retarget,
             pr_number=pr_number, full_repo=full_repo, old_base_branch=old_base_branch, target_base=target_base,
-            rebuild_cmd=rebuild_cmd, host=host,
+            refuse=refuse, rebuild_cmd=rebuild_cmd, host=host,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return finish(error=str(exc))

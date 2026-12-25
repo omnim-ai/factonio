@@ -3,7 +3,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions } from '@hermes/plugin-sdk'
 import type { HostNode } from './harness'
-import { Hooks, byAttr, deferred, env, expand, find, get, makeClient, makeEvent, normText, patchHost, setLocation, tick } from './harness'
+import { Hooks, attachRefs, byAttr, deferred, env, expand, find, get, makeClient, makeEvent, normText, patchHost, setLocation, tick } from './harness'
 import type { ActionV2 } from '../types/api.generated'
 
 const { ActionControl, HOLD_MS } = await import('../components/ActionControl')
@@ -12,7 +12,7 @@ const { v2Key } = await import('../api/v2')
 
 type Rec = Record<string, unknown>
 const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
-const WHY: ActionV2['inputs'] = [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 20 }]
+const WHY: ActionV2['inputs'] = [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 20, initial: null }]
 const COVERS = 'Accepts it. Covers 1 failure of Code Check: (1) Code Check \u00b7 Rejected: \u201cLinks expire early.\u201d'
 const SCOPES: Readonly<Record<string, ActionV2['pins']>> = {
   countersign: { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD, verify_card_ids: ['t_1'], workstream: 'w' },
@@ -49,11 +49,14 @@ function context(post: () => unknown = () => ({ ok: true })) {
 /** One control of `served()` over `ctx`; several may share it. */
 function mount(ctx: PluginContext, served: () => ActionV2) {
   const hooks = new Hooks()
+  const focusLog: string[] = []
+  const attached = new Set<unknown>()
   afterAll(() => { hooks.unmount() })
   const render = () => {
     env.hooks = hooks
     env.client = makeClient()
     const tree = expand(h(ActionControl, { ctx, action: served() }))
+    attachRefs(tree, focusLog, attached)
     hooks.gc()
     hooks.flush()
     return tree
@@ -64,7 +67,7 @@ function mount(ctx: PluginContext, served: () => ActionV2) {
   const why = (value: string) => (get(render(), byAttr('name', 'why')).props['onChange'] as (e: unknown) => void)({ target: { value } })
   const sha = (value: string) => on('sha', 'onChange', { target: { value } })
   const alert = () => { const a = find(render(), byAttr('role', 'alert')); return a === null ? null : normText(a.node) }
-  return { render, part, on, has, why, sha, alert, open: () => on('open-confirm', 'onClick'), text: () => normText(render()), unmount: () => hooks.unmount() }
+  return { focusLog, render, part, on, has, why, sha, alert, open: () => on('open-confirm', 'onClick'), text: () => normText(render()), unmount: () => hooks.unmount() }
 }
 const fireHold = () => { for (const [id, fn] of [...held]) { held.delete(id); fn() } }
 const key = (k: string, repeat = false) => Object.assign(makeEvent(k), { repeat })
@@ -148,6 +151,29 @@ describe('a reasoned countersign', () => {
     }
   })
 
+  for (const kind of Object.keys(SCOPES)) {
+    test(`${kind}: a typed SHA submit drops what an earlier hold said; a mismatch, which sends nothing, keeps it`, async () => {
+      const gate = deferred<unknown>()
+      const { ctx, bodies } = context(() => gate.promise)
+      const m = mount(ctx, () => sign(kind))
+      const hint = () => normText(get(m.render(), byAttr('data-part', 'hold-hint')))
+      m.open()
+      m.why('Fine.')
+      m.on('hold', 'onKeyDown', key(' '))
+      m.on('hold', 'onKeyUp', key(' '))
+      m.on('type-sha', 'onClick')
+      m.sha('a1b2c3e')
+      m.on('confirm-sha', 'onClick')
+      expect([hint(), bodies.length]).toEqual(['Canceled. Nothing was sent.', 0])
+      m.sha('a1b2c3d')
+      m.on('confirm-sha', 'onClick')
+      expect([hint(), bodies.length, normText(get(m.render(), byAttr('data-part', 'progress')))]).toEqual(['Release early to cancel.', 1, 'Sending\u2026'])
+      gate.reject({ status: 500, body: { detail: 'No.' } })
+      await settle()
+      expect([hint(), m.alert()]).toEqual(['Release early to cancel.', 'No.'])
+    })
+  }
+
   test('a refused write keeps the reason, asks for the SHA again, and retries with the same key until edited', async () => {
     const { ctx, bodies } = context(() => Promise.reject({ status: 422, body: { detail: 'Refused.' } }))
     const m = mount(ctx, () => sign())
@@ -216,6 +242,79 @@ describe('every copy of an action', () => {
     expect(a.text()).toBe('Recorded; refreshing\u2026')
     await read({ items: [] })
     expect([a.text(), bodies.length]).toEqual(['Recorded.', 1])
+  })
+
+  test('a receipt one read confirmed and another could not says so and offers a refresh, which clears it', async () => {
+    const { ctx, bodies } = context()
+    const m = mount(ctx, () => sign())
+    const log = readLogFor(ctx)
+    const keys = [v2Key('inbox', 'global'), v2Key('workstream', 'w')] as const
+    const read = (n: 0 | 1, data: unknown) => log.track(keys[n], () => data)
+    for (const n of [0, 1] as const) await read(n, { actions: [sign()] })
+    m.open()
+    m.why('Fine.')
+    m.on('hold', 'onPointerDown')
+    m.render()
+    fireHold()
+    await settle()
+    const slow = deferred<unknown>()
+    const reading = log.track(keys[1], () => slow.promise).catch(() => undefined)
+    await read(0, {})
+    expect([m.text(), m.has('recheck-recorded')]).toEqual(['Recorded.', false])
+    slow.reject(new Error('503'))
+    await reading
+    expect(m.text()).toBe('Recorded, but the refresh failed, so what is shown here may be out of date. Refresh')
+    m.on('recheck-recorded', 'onClick')
+    await read(0, {})
+    await read(1, {})
+    expect([m.text(), m.has('recheck-recorded'), bodies.length]).toEqual(['Recorded.', false, 1])
+  })
+})
+
+describe('a held countersign whose review is read again', () => {
+  const INBOX = v2Key('inbox', 'global')
+
+  for (const kind of Object.keys(SCOPES)) {
+    test(`${kind}: is canceled as the read starts and cannot be armed until it ends; the reason stays and one new hold sends`, async () => {
+      const { ctx, bodies } = context()
+      const log = readLogFor(ctx)
+      const box = { items: [{ id: 'i', actions: [sign(kind)] }] }
+      await log.track(INBOX, () => box)
+      const m = mount(ctx, () => sign(kind))
+      const shown = () => [held.size, m.part('hold').props['data-holding'], normText(get(m.render(), byAttr('data-part', 'hold-hint'))), get(m.render(), byAttr('name', 'why')).props['value']]
+      m.open()
+      m.why('Fine.')
+      m.on('hold', 'onPointerDown')
+      m.render()
+      await log.track(v2Key('repos'), () => ({}))  // it supplies nothing of the review
+      expect(shown()).toEqual([1, 'true', 'Holding. Release to cancel.', 'Fine.'])
+      const slow = deferred<unknown>()
+      const reading = log.track(INBOX, () => slow.promise)
+      expect(shown()).toEqual([0, 'false', 'Canceled. Nothing was sent.', 'Fine.'])
+      m.on('hold', 'onPointerUp')
+      m.on('hold', 'onPointerDown')
+      expect(shown()).toEqual([0, 'false', 'Review refreshing. Hold again.', 'Fine.'])
+      slow.resolve(box)
+      await reading
+      expect(bodies).toEqual([])
+      m.on('hold', 'onPointerDown')
+      m.render()
+      fireHold()
+      await settle()
+      expect(bodies.map(b => b['why'])).toEqual(['Fine.'])
+    })
+  }
+
+  test('a timer that outruns its cancellation sends nothing', async () => {
+    const { ctx, bodies } = context()
+    const m = mount(ctx, () => sign())
+    m.open()
+    m.why('Fine.')
+    m.on('hold', 'onPointerDown')  // not rendered yet, so nothing listens for the read
+    await readLogFor(ctx).track(INBOX, () => ({}))
+    fireHold()
+    await settle()
+    expect([bodies.length, m.part('hold').props['data-holding'], m.text().includes('Canceled. Nothing was sent.')]).toEqual([0, 'false', true])
   })
 })
 
@@ -308,6 +407,47 @@ describe('a failed form write', () => {
       expect([own, copy, mount(ctx, () => served)].map(m => [m.has('open-confirm'), m.alert()])).toEqual([[true, 'The write failed.'], [true, 'The write failed.'], [true, 'The write failed.']])
     })
   }
+
+  test('takes focus back to its form only from inside it; what is missing always moves there at once', async () => {
+    const doc = globalThis.document as unknown as Rec
+    const FIELD = /-in-why$/
+    try {
+      for (const [name, served] of [['confirm', revoke], ['countersign', sign()]] as const) {
+        for (const at of ['elsewhere', 'inside', 'canceled'] as const) {
+          const gate = deferred<unknown>()
+          const m = mount(context(() => gate.promise).ctx, () => served)
+          m.open()
+          const send = () => {
+            if (name === 'confirm') { m.on('confirm', 'onClick'); return }
+            m.on('hold', 'onPointerDown')
+            m.render()
+            fireHold()
+          }
+          m.render()
+          doc['activeElement'] = {}
+          let seen = m.focusLog.length
+          send()
+          await settle()
+          m.render()
+          expect([name, at, m.focusLog.slice(seen)]).toEqual([name, at, [expect.stringMatching(FIELD)]])
+          m.why('Fine.')
+          send()
+          await settle()
+          if (at === 'canceled') m.on('cancel', 'onClick')
+          const shown = m.render()
+          const el = (n: HostNode) => (n.props['ref'] as { current: Rec }).current
+          const field = at === 'canceled' ? null : el(get(shown, byAttr('name', 'why')))
+          Object.assign(el(get(shown, byAttr('data-kind', served.kind))), { contains: (other: unknown) => other === field })
+          if (at === 'inside') doc['activeElement'] = field
+          seen = m.focusLog.length
+          gate.reject({ status: 500, body: { detail: 'The write failed.' } })
+          await settle()
+          m.render()
+          expect([name, at, m.focusLog.slice(seen), m.alert()]).toEqual([name, at, name === 'confirm' && at === 'inside' ? [expect.stringMatching(FIELD)] : [], 'The write failed.'])
+        }
+      }
+    } finally { Reflect.deleteProperty(doc, 'activeElement') }
+  })
 
   test('a successful one shows only its receipt', async () => {
     const { ctx } = context()

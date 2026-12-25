@@ -29,7 +29,7 @@ except ImportError:  # non-POSIX: the in-process lock alone serializes init
     fcntl = None  # type: ignore[assignment]
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from ..foundation.store_kanban import sqlite_idle
+from ..foundation.shared_reads import sqlite_idle
 from . import core
 
 logger = logging.getLogger(__name__)

@@ -8,7 +8,7 @@
 // the Inspector.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
-import { actionId, rowActions } from '../../api/actions'
+import { actionId, isOwnerGate, rowActions, useActionExecutor } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
 import { RETRY_KIND, RETRY_STAGE, gateHref, inspectorHref, specialistsHref } from '../../api/routes'
 import { useEffect, useRef, useState } from '../../api/runtime'
@@ -326,19 +326,22 @@ const unasked = (unit: UnitDetailV2, asks: readonly InboxItemV2[]): UnitDetailV2
 
 /**
  * The unit's served need when no pending question above holds it (the inbox lacks it): one line, `Action in
- * dashboard ↗` to its gate; nothing without a need or while its question is on show.
+ * dashboard ↗` to its gate; nothing without a need, while its question is on show, or once it was decided here while
+ * this Unit's read is older.
  */
-function NeedLine({ unit, asks, workstream }: { unit: UnitDetailV2; asks: readonly InboxItemV2[]; workstream: string }) {
+function NeedLine({ ctx, unit, asks, workstream }: Pick<SpineProps, 'ctx' | 'unit' | 'asks' | 'workstream'>) {
+  const executor = useActionExecutor(ctx)
   const need = unit.need
-  if (!need || asks.some(i => i.id === need.item_id)) return null
+  if (!need || asks.some(i => i.id === need.item_id) || executor.decided(need.item_id)) return null
   // A Retry-limit decision is made in its Unit's Inspector step, never at a gate.
   const href = need.kind === RETRY_KIND ? inspectorHref(workstream, unit.key, RETRY_STAGE) : gateHref(need.item_id)
   return <p className="fc2-u-pointer" data-id={need.item_id}><NavLink href={href}>{'Action in dashboard'}</NavLink></p>
 }
 
-/** Enabled served unit actions that neither a pending question (`unasked`) nor a stage detail renders, inline. */
+/** Enabled served unit actions that neither a pending question (`unasked`) nor a stage detail renders, inline; an owner
+ * gate acts only on its own question, which shows its whole target. */
 export function NeedStrip({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
-  const stray = rowActions(unit.actions ?? []).filter(a => a.enabled && STAGE_ACTIONS[a.kind] === undefined)
+  const stray = rowActions(unit.actions ?? []).filter(a => a.enabled && !isOwnerGate(a) && STAGE_ACTIONS[a.kind] === undefined)
   if (stray.length === 0) return null
   return <div className="fc2-u-need" data-needs="true">
     <div className="fc2-item-act">{stray.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} density="compact" target={unit.title} />)}</div>
@@ -392,7 +395,7 @@ export function UnitSpine(p: SpineProps) {
   const retryRow = retry === null ? null
     : <RetryLimitStage key={RETRY_STAGE} workstream={p.workstream} unit={unit} retry={retry} taxonomy={p.taxonomy} {...wiring(RETRY_STAGE)} />
   return <div className="fc2-u-body" id={p.bodyId}>
-    <NeedLine key="p" unit={unit} asks={p.asks} workstream={p.workstream} />
+    <NeedLine key="p" ctx={p.ctx} unit={unit} asks={p.asks} workstream={p.workstream} />
     <NeedStrip key="n" ctx={p.ctx} unit={unit} />
     <ol key="sp" className="fc2-sp" aria-label="Stages, oldest to newest">
       {unit.stage_flow.flatMap(s => [

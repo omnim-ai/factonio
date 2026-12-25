@@ -52,7 +52,7 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, ciFreshnessScene, insightsScene, interventionScene, laneScene, qaOverflow, resourcesScene, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workDepsScene }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, ciFreshnessScene, directGatesScene, insightsScene, interventionScene, laneScene, mountHostComposer, qaOverflow, resourcesScene, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workDepsScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
@@ -68,10 +68,11 @@ DASHBOARD_HTML = f"""<!doctype html>
     // (`insightsScene`). Requests: `window.__harnessRequests`.
     // `?scene=retry-limit-owner|today|running|not-started|disabled|unknown|decide|older|all` opens the Retry assessment Unit in the
     // Inspector (`retryLimitScene`); the owner scene's `POST /retry-decision` succeeds once, then serves the decision.
-    const retryLimit = retryLimitScene(qs.get('scene'), 'dashboard') ?? ciFreshnessScene(qs.get('scene'), 'dashboard');
+    const retryLimit = retryLimitScene(qs.get('scene'), 'dashboard') ?? ciFreshnessScene(qs.get('scene'), 'dashboard') ?? directGatesScene(qs.get('scene'), 'dashboard');
     const deps = workDepsScene(qs.get('scene'));
     // `?scene=ci-freshness`: Unit #7's CI freshly pending; a due scoped `POST /v2/refresh` yields unavailable, the next
     // passing CI (`ciFreshnessScene`), in the Inspector at its Merge Gate.
+    // `?scene=direct-gates`: one waiting Plan, Promise and Merge-only decision (`directGatesScene`), on the Work list.
     // `?tab=resources|settings&section=policy&scene=resources-live|stale|legacy|editor|policy-error` (`resourcesScene`).
     const lanes = cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? resourcesScene(qs.get('scene')) ?? retryLimit?.answer;
     if (lanes) window.__fcV2Scene = lanes;
@@ -101,6 +102,7 @@ DASHBOARD_HTML = f"""<!doctype html>
     if (!qs.has('tab')) history.replaceState(null, '', location.pathname + (retryLimit ? retryLimit.href : cards || qs.get('scene') === 'calm' ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
     if (deps && !qs.has('ws')) history.replaceState(null, '', `${{location.pathname}}?${{new URLSearchParams({{ ...Object.fromEntries(qs), tab: 'work', ws: deps.ws }})}}`);
     if (drafting && !new URLSearchParams(location.search).has('preset')) history.replaceState(null, '', `${{location.pathname}}${{location.search}}&preset=flagged`);
+    mountHostComposer(qs.get('scene'));
     __mount(document.getElementById('page-mount'), () => regs.page.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
     await new Promise(r => setTimeout(r, 80));
@@ -208,7 +210,7 @@ SIDEBAR_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, cardsScene, ciFreshnessScene, dependenciesScene, dependenciesQa, interventionScene, laneScene, markDoneScene, pressAll, closedAsk, CLOSED_ACTIVE_UNITS, CLOSED_TROUBLED_STAGES, qaOverflow, railFault, retryLimitScene, retryScene, signScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_LAND_ID, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, cardsScene, ciFreshnessScene, dependenciesScene, dependenciesQa, directGatesScene, interventionScene, laneScene, markDoneScene, mountHostComposer, pressAll, closedAsk, CLOSED_ACTIVE_UNITS, CLOSED_TROUBLED_STAGES, qaOverflow, railFault, retryLimitScene, retryScene, signScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_LAND_ID, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     // Global reads of this scene: 4 need you across chats (3 here), with the real inbox-kind labels.
     window.__fcV2Scene = (route, query) => {{
@@ -239,8 +241,9 @@ SIDEBAR_HTML = f"""<!doctype html>
     const verify = verifyScene(qs.get('scene'));
     const cards = interventionScene(qs.get('scene'), 'sidebar', qs.get('check') ?? undefined);
     const markDone = markDoneScene(qs.get('scene'), qs.get('refuse') === '1');
+    // `?scene=direct-gates` serves one waiting Plan, Promise and Merge-only decision (`directGatesScene`).
     // `?scene=ci-freshness` expands Unit #7 with freshly pending CI that only due scoped refreshes advance (`ciFreshnessScene`).
-    const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene')) ?? ciFreshnessScene(qs.get('scene'))
+    const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene')) ?? ciFreshnessScene(qs.get('scene')) ?? directGatesScene(qs.get('scene'))
       ?? signScene(qs.get('scene'), qs.get('refuse') === '1');  // `?scene=sign`: two countersigns on one Unit, with slow writes and reads
     const deps = dependenciesScene(qs.get('scene'));
     const lanes = verify?.answer ?? cards?.answer ?? markDone?.answer ?? qaCards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'sidebar');
@@ -260,6 +263,7 @@ SIDEBAR_HTML = f"""<!doctype html>
 
     const paneW = Number(qs.get('pane'));
     if ([260, 280, 320, 344, 480, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
+    mountHostComposer(qs.get('scene'));
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
     const yt = {{ do: 'Rotate the staging signing key', where: 'terminal', cmd: 'vault rotate --env staging' }};

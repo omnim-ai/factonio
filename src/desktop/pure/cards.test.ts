@@ -16,10 +16,10 @@ describe('placeAsks', () => {
     expect(shown(got)).toEqual([[slot('unit', 'alpha', 'pr:1'), ['a1', 'a2']], [slot('unit', 'beta', 'pr:1'), ['b']]])
   })
 
-  test('a stage question sits at the stage its served step names; a Design one without a step at Design; the rest at the Workstream', () => {
-    const asks = [ask('w'), ask('missing', { unit_key: 'pr:9' }), ask('d', { kind: 'approve_design' }), ask('plan', { kind: 'reply_blocked' }), ask('u', { unit_key: 'pr:1' })]
-    expect(shown(placeAsks(asks, [place('alpha', ['pr:1'], [['plan', 'define']])], null))).toEqual([
-      [slot('define', 'alpha'), ['plan']], [slot('design', 'alpha'), ['d']], [slot('workstream', 'alpha'), ['w', 'missing']], [slot('unit', 'alpha', 'pr:1'), ['u']]])
+  test('a stage question sits at the stage its served step names; a Design or Plan one without a step at Design or Define; the rest at the Workstream', () => {
+    const asks = [ask('w'), ask('missing', { unit_key: 'pr:9' }), ask('d', { kind: 'approve_design' }), ask('named', { kind: 'reply_blocked' }), ask('plan', { kind: 'plan_decision' }), ask('u', { unit_key: 'pr:1' })]
+    expect(shown(placeAsks(asks, [place('alpha', ['pr:1'], [['named', 'define']])], null))).toEqual([
+      [slot('define', 'alpha'), ['named', 'plan']], [slot('design', 'alpha'), ['d']], [slot('workstream', 'alpha'), ['w', 'missing']], [slot('unit', 'alpha', 'pr:1'), ['u']]])
   })
 
   test('Harness is the Repository\u2019s, even beside a Workstream; what no listed Workstream holds stays in a labelled place', () => {
@@ -38,7 +38,7 @@ describe('placeAsks', () => {
     expect(shown(placeAsks([a], here, ['other', slot('unlinked')]))).toEqual([[slot('unit', 'alpha', 'pr:1'), ['a']]])
   })
 
-  const arbAsk = fc.record({ id: fc.constantFrom('a', 'b', 'c', 'd', 'e', 'f'), kind: fc.constantFrom('land_change', 'approve_design', 'approve_harness', 'reply_blocked'),
+  const arbAsk = fc.record({ id: fc.constantFrom('a', 'b', 'c', 'd', 'e', 'f'), kind: fc.constantFrom('land_change', 'approve_design', 'plan_decision', 'approve_harness', 'reply_blocked'),
     workstream: fc.constantFrom('alpha', 'beta', 'gone', null), unit_key: fc.constantFrom('pr:1', 'pr:2', 'pr:9', null), repo: fc.constantFrom('acme', 'other', null) })
   const arbPlaces = fc.shuffledSubarray([place('alpha', ['pr:1', 'pr:2'], [['a', 'define']]), place('beta', ['pr:2', 'pr:1'], [['b', 'design']])])
   const arbHeld = fc.option(fc.tuple(fc.constantFrom('a', 'b', 'zz'), fc.constantFrom(slot('away', 'alpha'), slot('unit', 'alpha', 'pr:1'), slot('unlinked'))), { nil: null })

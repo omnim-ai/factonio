@@ -150,15 +150,6 @@ def escalation_key(decision: DeliveryDecision) -> EscalationKey:
     return (tool, *decision.consent_key[1:])
 
 
-def approved_landing(decision: DeliveryDecision, key: EscalationKey) -> Optional[DeliveryDecision]:
-    """``decision`` bound to the branches the approval ``key`` names, when it approves exactly this landing. The
-    handler never asks the forge which branches are live: ``land_change`` compares the approved ones with them."""
-    named: dict[str, Any] = dict(part for part in key if isinstance(part, tuple))
-    pins = {name: named.get(name) for name in ("source_repo", "source_branch", "base_branch")}
-    bound = decision.landing(**pins)
-    return bound if escalation_key(bound) == key and not bound.needs_branches else None
-
-
 def undecided_consent(tool: str) -> dict[str, Any]:
     """The consent facts of a call no decision covers: ``ask`` with no approval, so the domain can only refuse it (and
     record why), whatever its raw arguments name."""

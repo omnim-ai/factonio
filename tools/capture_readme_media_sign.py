@@ -63,7 +63,8 @@ export function signScene(scene, refuse = false) {
     const inbox = railInbox('session', items());
     if (route === '/status') return { ...RAIL_STATUS, capabilities: [...RAIL_STATUS.capabilities, 'rejection_dismissal'], attention: { ...V2_ATTENTION, need_you_count: inbox.summary.need_you_count, running_count: 0, preview: inbox.summary.preview } };
     return sceneRoute(route, query, { list: rescoped(railList('session', [ws()])), inbox: rescoped(inbox),
-      details: { [`/v2/workstreams/${SG_WS}`]: railDetail(ws(), { [SG_UNIT]: { served: { checks: RAIL_MECH_PASS, actions: items().flatMap(i => i.actions) } } }) } });
+      details: { [`/v2/workstreams/${SG_WS}`]: railDetail(ws(), { [SG_UNIT]: { served: { checks: RAIL_MECH_PASS, actions: items().flatMap(i => i.actions) } } }),
+        ...Object.fromEntries(items().map(i => [`/v2/inbox/${i.id}`, ivDetail(servedItem(i))])) } });
   };
   const write = (body) => new Promise((resolve, reject) => setTimeout(() => {
     if (refuse) return reject({ status: 409, body: { detail: { ok: false, error: SG_REFUSAL } } });

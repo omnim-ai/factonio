@@ -29,11 +29,13 @@ from ...foundation.host_bindings import (
 )
 from ...foundation.store_kanban import (
     auto_subscribe_task,
+    board_txn,
     check_card_creation,
     create_workstream_task,
     find_idempotent_task,
     open_board,
     preflight_card_creation,
+    require_board_txn,
     require_known_state,
     resolve_calling_session_id,
     resolve_kanban_db_path,
@@ -331,8 +333,7 @@ def spawn_arena(
     if judge.get("advisory"):
         advisories.append(judge["advisory"])
 
-    from hermes_cli.kanban_db_connect import write_txn
-
+    require_board_txn()
     effective_session_id = resolve_calling_session_id(session_id)
     arena_dir: Optional[Path] = None
     committed = False
@@ -347,7 +348,7 @@ def spawn_arena(
             arena_dir = arena_dir_path(workstream, arena_id)
             manifest_path = arena_dir / MANIFEST_NAME
             candidates = prepare_candidate_slots(panel["entries"], arena_dir, canon_target)
-            with write_txn(conn):
+            with board_txn(conn):
                 judge_info = _commit_arena_spawn(
                     conn,
                     spec=spec,
@@ -571,8 +572,7 @@ def _spawn_judge_card_txn(
     session_id: Optional[str],
     board: Optional[str],
 ) -> tuple[Any, Any, bool, Optional[dict[str, Any]], Optional[AdmittedDesign]]:
-    from hermes_cli.kanban_db_connect import write_txn
-
+    require_board_txn()
     effective_session_id = resolve_calling_session_id(session_id)
     judge_key = f"arena:{aid}:judge"
     try:
@@ -588,7 +588,7 @@ def _spawn_judge_card_txn(
                 admitted = _admit_judge(manifest, repo, arena_workstream)
             # The manifest write happens inside the judge card's transaction so a failed write
             # rolls the card back: kanban.db and manifest.json must never diverge.
-            with write_txn(conn):
+            with board_txn(conn):
                 existing = conn.execute(
                     "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived' LIMIT 1", (judge_key,)
                 ).fetchone()

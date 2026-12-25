@@ -10,6 +10,7 @@ import type { ActionV2 } from '../types/api.generated'
 
 // Host-runtime modules load only after ./harness has mocked react, the jsx-runtime and @hermes/plugin-sdk.
 const { ActionExecutor, actionBody, inputErrors, isSafeEndpoint, rowActions } = await import('../api/actions')
+const { readLogFor } = await import('../api/reads')
 const { ActionControl, HOLD_MS, SHA_MISMATCH, shaPrefix } = await import('../components/ActionControl')
 
 type Rec = Record<string, unknown>
@@ -26,8 +27,8 @@ function action(over: Partial<ActionV2> = {}): ActionV2 {
 }
 
 const NOTE_INPUTS: ActionV2['inputs'] = [
-  { name: 'why', label: 'Rationale', type: 'multiline', required: true, max_length: 10 },
-  { name: 'ref', label: 'Reference', type: 'text', required: false, max_length: 5 },
+  { name: 'why', label: 'Rationale', type: 'multiline', required: true, initial: null, max_length: 10 },
+  { name: 'ref', label: 'Reference', type: 'text', required: false, initial: null, max_length: 5 },
 ]
 
 function fakeCtx(handler: (path: string, opts?: PluginRestOptions) => unknown = () => ({ ok: true })) {
@@ -160,7 +161,7 @@ function mountControl(a: ActionV2 | (() => ActionV2), handler?: (path: string, o
     hooks.flush()
     return tree
   }
-  return { render, calls, client, unmount: () => hooks.unmount() }
+  return { ctx, render, calls, client, unmount: () => hooks.unmount() }
 }
 
 const button = (tree: unknown, act: string): HostNode => get(tree, byAttr('data-action', act), act)
@@ -329,6 +330,24 @@ describe('ActionControl', () => {
     timers.fireAll()
     await settle()
     expect(m.calls).toHaveLength(1)
+  })
+
+  test('hold_or_sha without a reason: a new read of its offer disarms it, and pressed meanwhile it says why it waits', async () => {
+    timers = holdTimers()
+    const m = mountControl(action({ confirmation: 'hold_or_sha' }))
+    const reading = deferred<unknown>()
+    const shown = () => [button(m.render(), 'hold').props['data-holding'], normText(m.render()).includes('Review refreshing. Hold again.')]
+    const hold = () => { press(button(m.render(), 'hold'), 'onPointerDown') }
+    hold()
+    expect(shown()).toEqual(['true', false])
+    const read = readLogFor(m.ctx).track(['k'], () => reading.promise)
+    expect([shown(), timers.held.size]).toEqual([['false', false], 0])
+    hold()
+    expect([shown(), timers.held.size]).toEqual([['false', true], 0])
+    reading.resolve({})
+    await read
+    hold()
+    expect([shown(), timers.held.size, m.calls]).toEqual([['true', false], 1, []])
   })
 
   test('hold_or_sha: focus loss (blur, window blur, hidden page) or unmount disarms a keyboard hold; nothing posts', async () => {

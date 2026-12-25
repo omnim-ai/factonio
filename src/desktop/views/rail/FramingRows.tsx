@@ -5,7 +5,9 @@
 // link. A pending question sits under its step (Define's inside the live list, Design's right after it), else a framing
 // need the inbox does not hold links to its gate. An older gateway without `framing_steps` keeps the stage line and the
 // running framing card. Served fields only.
+import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode, RefObject } from 'react'
+import { useActionExecutor } from '../../api/actions'
 import { gateHref, inspectorHref } from '../../api/routes'
 import { useRef } from '../../api/runtime'
 import { Badge } from '../../components/Badge'
@@ -155,10 +157,11 @@ function ActiveRow({ active }: { active: FramingActiveV2 }) {
   </ul>
 }
 
-/** A framing need the scope's inbox does not hold as pending (`asked`: its question is on show): its kind and `Action in
- * dashboard ↗`. */
-function NeedRow({ need, asked, taxonomy }: { need: UnitNeedRefV2; asked: boolean; taxonomy: TaxonomyResponse | null }) {
-  if (asked) return null
+/** A framing need the scope's inbox does not hold as pending (`asked`: its question is on show), unless it was decided
+ * here since: its kind and `Action in dashboard ↗`. */
+function NeedRow({ ctx, need, asked, taxonomy }: { ctx: PluginContext; need: UnitNeedRefV2; asked: boolean; taxonomy: TaxonomyResponse | null }) {
+  const executor = useActionExecutor(ctx)
+  if (asked || executor.decided(need.item_id)) return null
   return <p className="fc2-rws-need">
     <Badge key="b" tone="warn">{kindLabel(taxonomy, need.kind)}</Badge>
     <NavLink key="l" href={gateHref(need.item_id)}>{'Action in dashboard'}</NavLink>
@@ -175,6 +178,7 @@ function needsOf(ws: WorkstreamSummaryV2, steps: readonly FramingStepV2[]): Unit
 }
 
 export interface FramingProps {
+  ctx: PluginContext
   ws: WorkstreamSummaryV2
   /** The scope's pending questions (a framing need points at its question by served id). */
   asks: Asks
@@ -186,13 +190,13 @@ export interface FramingProps {
   onOpen: (phase: FramingPhase | null) => void
 }
 
-export function FramingRows({ ws, asks, taxonomy, detail, open, onOpen }: FramingProps) {
+export function FramingRows({ ctx, ws, asks, taxonomy, detail, open, onOpen }: FramingProps) {
   const steps = framingStepsOf(ws)
   const active = ws.framing_active ?? null
   const define = <PendingRows key="ask-define" asks={asks} at={slot('define', ws.workstream)} label="Define" />
   // After the steps in every state, so an open Design review stays mounted while they settle.
   const design = <PendingRows key="ask-design" asks={asks} at={slot('design', ws.workstream)} label="Design" />
-  const needs = needsOf(ws, steps ?? []).map(n => <NeedRow key={`n/${n.item_id}`} need={n} asked={asks.pending.slots.has(n.item_id)} taxonomy={taxonomy} />)
+  const needs = needsOf(ws, steps ?? []).map(n => <NeedRow key={`n/${n.item_id}`} ctx={ctx} need={n} asked={asks.pending.slots.has(n.item_id)} taxonomy={taxonomy} />)
   if (steps === null) return [<FramingLine key="f" ws={ws} />, active === null ? null : <ActiveRow key="c" active={active} />, define, design, ...needs]
   if (framingSettled(steps)) {
     const quick = ws.mode === 'quick' && steps.every(s => s.status === 'skipped')

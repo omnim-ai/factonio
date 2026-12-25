@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import in_worker_context
+from ..foundation.shared_reads import StoreChangedError, guarded_ro
 from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, CardStateUnknown,
-                                       StoreChangedError, board_file, chunked_in_query, guarded_ro, open_kanban_ro,
+                                       board_file, chunked_in_query, open_kanban_ro,
                                        resolve_kanban_db_path, sqlite_problem)
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import (PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS,

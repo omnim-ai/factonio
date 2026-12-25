@@ -141,6 +141,49 @@ hermes factonio update acme/app --clear-integration   # also --clear-integration
 - `local` Repositories cannot have these settings.
 - A change is saved only with its `update_repo` row in `trail.db`: if that row cannot be written, the change is rolled back (CLI exit `1`, HTTP `503`).
 
+### Integration branch of a Workstream
+
+A Workstream opts in by itself: start it with `--integration-branch` (or `integration_branch` in `factonio_start`), or
+let the owner attach one later. Everything else keeps delivering directly.
+
+```bash
+hermes factonio start acme/app "Rework billing" --integration-branch billing
+hermes factonio integration-branch <workstream> --set billing   # owner-only; --clear returns to direct delivery
+```
+
+- The branch must be a plain Git branch name, different from the default branch of both the upstream and the fork.
+- Nothing is pushed. A missing local branch is created from the fork's tip or, only when the fork is confirmed not to have
+  it, from the upstream default. One already at that commit is used as it is. If the request then cannot be recorded, for
+  example on a full disk, the branches it created are removed again. One that a worktree or another Git command took over
+  since, or may have, stays and the refusal names it.
+- A local branch that is behind is never moved, checked out or not, because a `git switch` just starting would end on the
+  old files. The request is refused (`409` on the Dashboard) and names the Git command that fast-forwards the branch:
+  `git merge --ff-only` in the worktree that has it checked out, or `git fetch` in the registered checkout. Run it while
+  the checkout and all its worktrees are idle, then try again.
+- Local commits, or uncommitted work or an unfinished operation in a worktree on the branch, refuse the change and stay as
+  they are. So does another Git command at work, such as a slow checkout (or an `index.lock` it left behind): run the
+  command again once it has finished. So do a worktree added, and fork settings or a default branch changed, meanwhile.
+- Every Build of the Workstream starts from that local branch and stays local under either `publish_policy`.
+  Another base branch or a stack parent is refused. The worker of a Build created before the branch was attached is
+  blocked from pushing or opening a Change too.
+- A repeated start keeps the branch. Every owner change is recorded and gets a new `binding_revision`, also when it returns
+  to an earlier branch: earlier approvals and Verification stop counting. A Change then lands only after a newer round
+  passes for exactly its live commit: a rebased one needs its own round, even with `allow_patch_continuity`, and a
+  countersigned rejection is not a pass.
+- An approval under `ask` names the binding it was given for. After any change it authorizes nothing: approve again.
+- A Change that comes from the integration branch or a Build branch of a bound Workstream, in the fork or the upstream,
+  never lands directly, even when it was opened by hand. After the binding is cleared or changed it needs fresh
+  Verification and approval like any other Change of that Workstream. The same holds for publishing the branch it was
+  bound to, whichever Workstream is named. While that Workstream is paused, neither goes through.
+- An owner change waits while a publish (from the CLI, the Dashboard or an agent), a landing or a restack writes, and they
+  wait for it. The branch is read once more right before a merge or a restack's push, so one attached during the earlier
+  checks stops it.
+- Restacking or updating the base of a Change follows the same ownership: one that comes from a bound or paused
+  Workstream's branch is refused, whichever Workstream is named.
+- Setting the same branch again repeats every check of the local branch against the fork and records nothing.
+- Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
+  or clears it.
+
 ## Specialist reviewers
 
 A Repository owner can name extra reviewers, each with a stable `id` and its own brief. They are stored in the Repository registry under the Hermes home (`repos.json`, key `specialist_reviewers`), never in a checkout or branch. Read it with `hermes factonio specialists list <repo> --json`. Only the owner [writes it](#writing-the-policy-owner-only). Only an owner [specialist countersign](#owner-countersign-of-failing-specialist-reviewers) accepts a failing required result. Verify rounds spawn one Card per reviewer, and required reviewers gate publication and landing (below). Two [example briefs](examples/specialist-reviewers/README.md) come with an offline walkthrough.

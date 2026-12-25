@@ -28,21 +28,23 @@ from ..foundation.vocabulary import (
 from ..repos.forge import repo_identity
 from ..repos.git_ops import create_branch_at, drop_branch, merge_base
 from ..repos.merge_freshness import required_rigor
-from ..repos.rebase_core import RebaseRefused, RebaseRequest
+from ..repos.rebase_core import RebaseRefused, RebaseUnreadable, RebaseRequest
 from ..repos.rebase_provenance import Target, fetch_target, read_target
 from ..trail import log_decision_once, merge_only_rows, merge_only_rows_on, new_decision_id
 from ..verification.decision_host import Caller, caller_verdict, typed_prefix_verdict
 from ..verification.findings_ledger import unfinished_verify_cards
 from ..verification.merge_only import (
-    CAP, REASONS, Admission, MergeOnlyRefused, MergeOnlyRequest, admissions, answer, binding, change_key, choice_terms,
-    grant_problem, integration_problem, key_digest, of_change, parse_request, question_view, replayed, repo_name, request_terms,
-    standing_question,
+    CAP, REASONS, Admission, MergeOnlyNotFound, MergeOnlyRefused, MergeOnlyRequest, MergeOnlyUnavailable, admissions,
+    answer, binding, change_key, choice_terms, grant_problem, integration_problem, key_digest, limit_pins, of_change,
+    parse_request, question_view, replayed, repo_name, request_terms, standing_question,
 )
 from .common import (
     completion_contract_for_repo, facade, phase_model_kwargs, require_unit_stamp, unit_line,
 )
-from .guards import guard_closed_workstream
-from .plan_checkpoint import ApprovedPlan, admit_replay, approved_spec_path, pin_approved_spec
+from .guards import WorkstreamClosed, guard_closed_workstream
+from .plan_checkpoint import (
+    ApprovedPlan, PlanApprovalRequired, PlanStateUnknown, admit_replay, approved_spec_path, pin_approved_spec,
+)
 from .plan_design import DESIGN_LINE, admit_build, design_files
 
 _READ_ERRORS = (sqlite3.Error, OSError, ValueError)
@@ -119,9 +121,11 @@ def _live(req: MergeOnlyRequest) -> Target:
         problem = integration_problem(merge_base=merge_base(target.cwd, req.head_sha, req.base_sha), head=req.head_sha,
                                       base=req.base_sha)
     except RebaseRefused as exc:
-        raise MergeOnlyRefused(str(exc), **{k: v for k, v in exc.fields.items() if k == "blocked_by"}) from None
+        unknown = isinstance(exc, RebaseUnreadable) or exc.fields.get("blocked_by") == "state_unknown"
+        raise (MergeOnlyUnavailable if unknown else MergeOnlyRefused)(
+            str(exc), **{k: v for k, v in exc.fields.items() if k == "blocked_by"}) from None
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-        raise MergeOnlyRefused(f"the live Change could not be read ({type(exc).__name__}); try again") from None
+        raise MergeOnlyUnavailable(f"the live Change could not be read ({type(exc).__name__}); try again") from None
     if problem is not None:
         raise MergeOnlyRefused(problem)
     return target
@@ -391,7 +395,7 @@ def spawn_merge_only(args: Mapping[str, Any], *, session_id: Optional[str] = Non
 def _find_question(rows: Rows, request_id: str) -> Mapping[str, Any]:
     question = next((r for r in rows if r["decision"] == MERGE_ONLY_REQUEST and r["id"] == request_id), None)
     if question is None:
-        raise MergeOnlyRefused("There is no merge-only request with this id.")
+        raise MergeOnlyNotFound("There is no merge-only request with this id.")
     return question
 
 
@@ -404,10 +408,10 @@ def read_limit_request(request_id: str) -> tuple[Mapping[str, Any], dict[str, An
     except MergeOnlyRefused:
         raise
     except (*_READ_ERRORS, KeyError):
-        raise MergeOnlyRefused("The Decision Trail cannot be read, so the request is unknown.") from None
+        raise MergeOnlyUnavailable("The Decision Trail cannot be read, so the request is unknown.") from None
 
 
-def _append_choice(question: Mapping[str, Any], choice: str) -> str:
+def _append_choice(question: Mapping[str, Any], choice: str, actor: str = "cli", why: str = "") -> str:
     row_id, terms = new_decision_id(), choice_terms(question, choice)
 
     def unanswered(conn: sqlite3.Connection) -> Optional[str]:
@@ -421,9 +425,9 @@ def _append_choice(question: Mapping[str, Any], choice: str) -> str:
         return None
 
     row, _ = log_decision_once(
-        MERGE_ONLY_CHOICE, existing=unanswered, row_id=row_id, actor="cli", phase="build",
+        MERGE_ONLY_CHOICE, existing=unanswered, row_id=row_id, actor=actor, phase="build",
         workstream=str(question["workstream"]), repo_slug=str(question["repo_slug"]), card_id=str(question["card_id"]),
-        why=f"Owner choice on one more merge-only Build: {choice}", result=choice,
+        why=why or f"Owner choice on one more merge-only Build: {choice}", result=choice,
         evidence={"request_id": terms.request_id, "choice": choice, "generation": terms.generation,
                   "terms_digest": terms.terms_digest})
     return str(row["id"])
@@ -458,22 +462,43 @@ def record_limit_choice(shown: Mapping[str, Any], choice: str, *, typed: str, ca
     verdict = typed_prefix_verdict(typed, choice_terms(shown, choice))
     if not verdict.allowed:
         raise MergeOnlyRefused(verdict.reason)
+    return _commit_choice(shown, choice, "cli", "")[0]
+
+
+def record_desktop_limit_choice(pins: Mapping[str, Any], why: str) -> tuple[str, bool]:
+    """``(decision id, replayed)`` of the owner's one answer, confirmed in Desktop through the host-authenticated API with
+    the reason ``why`` on exactly the reviewed ``pins`` (`limit_pins`). ``PermissionError`` in a worker. The same answer
+    again returns the original and keeps its first reason."""
+    if in_worker_context():
+        raise PermissionError("the merge-only decision is owner-only and refused in the factonio worker profile and "
+                              "Kanban worker runs")
+    question, choice = read_limit_request(str(pins["request_id"]))[0], str(pins["choice"])
+    if limit_pins(question, choice) != dict(pins):
+        raise MergeOnlyRefused(_STALE)
+    return _commit_choice(question, choice, "human", why)
+
+
+def _commit_choice(shown: Mapping[str, Any], choice: str, actor: str, why: str) -> tuple[str, bool]:
+    """``(decision id, whether it already stood)``: the locked write, called only after the surface's own proof that the
+    owner chose on ``shown``."""
     req = _asked_again(shown)
     try:
         with kanban_spawn_lock(resolve_kanban_db_path(None)), plan_approval_lock():
             standing = recorded_choice(str(shown["id"]), choice)
             if standing is not None:
-                return standing
+                return standing, True
             rows = _rows(req.workstream)
             try:
                 live = _eligible(_repo(req.repo), req, None, rows)
-            except ValueError as exc:
-                raise MergeOnlyRefused(f"{exc}. Nothing was recorded.") from None
+            except ValueError as exc:  # any but a known refusal is a board, registry or setting that cannot be read
+                known = isinstance(exc, (MergeOnlyRefused, WorkstreamClosed, PlanApprovalRequired)) \
+                    and not isinstance(exc, (MergeOnlyUnavailable, PlanStateUnknown))
+                raise (MergeOnlyRefused if known else MergeOnlyUnavailable)(f"{exc}. Nothing was recorded.") from None
             if live.terms != shown["evidence"]["terms"] or _find_question(rows, str(shown["id"]))["evidence"] != shown["evidence"]:
                 raise MergeOnlyRefused(_STALE)
-            return _append_choice(shown, choice)
+            return _append_choice(shown, choice, actor, why), False
     except MergeOnlyRefused:
         raise
     except (StateUnknown, sqlite3.Error, OSError, ValueError) as exc:
-        raise MergeOnlyRefused(f"The choice could not be confirmed as recorded ({type(exc).__name__}). Check `hermes factonio "
+        raise MergeOnlyUnavailable(f"The choice could not be confirmed as recorded ({type(exc).__name__}). Check `hermes factonio "
                                f"merge-only-limit {shown['id']}` before choosing again.") from None

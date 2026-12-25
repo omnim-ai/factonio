@@ -158,7 +158,7 @@ function Body(p: SectionProps) {
   const listIds = { rest: domId('wu', p.ws.workstream), done: domId('wud', p.ws.workstream) }
   const plannedId = domId('wp', p.ws.workstream)
   return <div className="fc2-rws-body">
-    <FramingRows key="r" ws={p.ws} asks={p.asks} taxonomy={p.taxonomy} detail={query.data} open={framing} onOpen={setFraming} />
+    <FramingRows key="r" ctx={p.ctx} ws={p.ws} asks={p.asks} taxonomy={p.taxonomy} detail={query.data} open={framing} onOpen={setFraming} />
     <PendingRows key="asks" asks={p.asks} at={slot('workstream', p.ws.workstream)} label={p.ws.title} />
     <SharedHarness key="sh" asks={p.asks} named={namedNeeds(p.ws)} />
     {deps.plan === null ? null : <DependenciesRow key="dr" plan={deps.plan} open={deps.open} onToggle={deps.toggle}

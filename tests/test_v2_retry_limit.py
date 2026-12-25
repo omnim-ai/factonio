@@ -651,7 +651,7 @@ class TestNoTypedReasonAndWake(unittest.TestCase):
 class TestQuickRetryDecisionApi(unittest.TestCase):
     """A quick Workstream: only `different_approach` / `spec_conflict` serve and need the owner's typed why."""
 
-    WHY = {"name": "why", "label": "Why", "type": "multiline", "required": True, "max_length": 4000}
+    WHY = {"name": "why", "label": "Why", "type": "multiline", "required": True, "max_length": 4000, "initial": None}
 
     def _ready(self, api: _Api, tools: dict[str, Any], unit: Optional[str] = "u1") -> tuple[str, list[dict[str, Any]]]:
         _mode("quick")

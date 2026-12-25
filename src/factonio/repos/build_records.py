@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional
 
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, load_runs_by_task, open_board_ro, task_workstream
-from ..foundation.vocabulary import WORKER_PROFILE
+from ..foundation.vocabulary import VERIFY_PHASES, WORKER_PROFILE
 from ..verification.panel import card_targets, parse_json_dict, parse_json_object_or_none
 from ..verification.pause import build_handoff, build_target, card_phase
 from ..verification.preview_material import handoff_hint
@@ -34,6 +34,15 @@ def board_builds() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]
     """`worker_builds` of a Workstream: Cards whose Workstream is NULL or empty are left out."""
     builds, runs, _workstreams = worker_builds(scoped=True)
     return builds, runs
+
+
+def board_checks() -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Every Code and Behavior Check Card that is not archived, with its runs by Card id; `sqlite3.Error` /
+    `OSError` when the board cannot be read."""
+    with open_board_ro() as conn:
+        cards = [c for c in map(dict, conn.execute("SELECT * FROM tasks WHERE status != 'archived'"))
+                 if card_phase(c) in VERIFY_PHASES]
+        return cards, load_runs_by_task(conn, [c["id"] for c in cards]) if cards else {}
 
 
 def run_handoffs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:

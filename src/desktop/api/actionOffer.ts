@@ -14,15 +14,27 @@ export const actionId = (action: Identity): string => `${action.method} ${action
 
 const DESIGN: ReadonlySet<string> = new Set(['approve_design', 'request_design_revision'])
 const HARNESS: ReadonlySet<string> = new Set(['approve_harness', 'revoke_harness'])
+/** Kinds whose choices on one plan or question differ only in their `choice` and the digest of its terms. */
+const CHOICES: ReadonlySet<string> = new Set(['plan_decision', 'merge_only_limit'])
 
 /** The decision an action answers: the choices offered on one served ask share it, any other action is its own. */
 export function decisionId(action: Identity): string {
   if (DESIGN.has(action.kind)) return `design ${pinned({ ...action.pins, decision: null })}`
+  if (CHOICES.has(action.kind)) return `${action.kind} ${pinned({ ...action.pins, choice: null, terms_digest: null })}`
   return HARNESS.has(action.kind) ? `harness ${action.endpoint}` : actionId(action)
 }
 
 /** Kinds that decide nothing (a read again, one more note on a decision): usable once more as soon as their refresh ends. */
 export const REPEATABLE_ACTIONS: ReadonlySet<string> = new Set(['refresh_gate', 'recheck_panel', 'recheck_blocker', 'add_evidence'])
+
+/** Whether a recorded action leaves its item waiting for the owner: a promise approval answers no question, a held plan still waits. */
+export const keepsAsking = (action: Identity): boolean =>
+  action.kind === 'promise_approval' || (action.kind === 'plan_decision' && action.pins['choice'] === 'hold')
+
+/** Whether `action` delivers a plan request already recorded: it is served with that request's feedback filled in, under the
+ * very pins the request was offered with. */
+export const isDelivery = (action: Identity & Partial<Pick<ActionV2, 'inputs'>>): boolean =>
+  action.kind === 'plan_decision' && Array.isArray(action.inputs) && action.inputs.some(i => typeof i.initial === 'string')
 
 const text = (v: unknown): boolean => typeof v === 'string' && v.trim() !== ''
 const ids = (v: unknown): boolean => Array.isArray(v) && v.length > 0 && v.every(text)

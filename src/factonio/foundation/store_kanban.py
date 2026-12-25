@@ -2,8 +2,7 @@
 
 `resolve_kanban_db_path` and `open_kanban_ro` are the only way Factonio locates and opens the
 board: the connection is always ``mode=ro`` on a ``file:`` URI built by ``Path.as_uri()``, so
-paths containing ``?`` or ``#`` can never be misparsed as URI query/fragment parts.
-"""
+paths containing ``?`` or ``#`` can never be misparsed as URI query/fragment parts."""
 
 from __future__ import annotations
 
@@ -37,44 +36,6 @@ PathLike = Union[str, Path]
 KANBAN_WORKSTREAM_COLUMN = "tenant"
 WORKSTREAM_SELECT = f"{KANBAN_WORKSTREAM_COLUMN} AS workstream"
 DEFAULT_CHUNK_SIZE = 500  # well under SQLite's historical 999 SQLITE_MAX_VARIABLE_NUMBER
-
-
-def sqlite_idle(path: Path) -> bool:
-    """Neither ``-wal`` nor ``-shm`` sits next to the resolved SQLite ``path`` (idle and fully checkpointed): only then
-    may a reader open it ``immutable=1``, which takes no lock and never creates either sidecar, so its caller must fail
-    closed when the file changes under the read."""
-    real = path.resolve()
-    return not any(os.path.lexists(f"{real}{suffix}") for suffix in ("-wal", "-shm"))
-
-
-class StoreChangedError(sqlite3.OperationalError):
-    """An idle store read ``immutable=1`` changed before its reads finished: the result may mix revisions (retry)."""
-
-
-def _file_token(path: Path) -> Optional[tuple[int, int, int, int]]:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
-
-
-@contextmanager
-def guarded_ro(path: Path, opener: Callable[[Path, bool], Optional[sqlite3.Connection]]
-               ) -> Iterator[Optional[sqlite3.Connection]]:
-    """``opener(path, immutable)``: ``mode=ro``, plus ``immutable=1`` while the store is `sqlite_idle` so a GET leaves
-    no ``-wal`` / ``-shm`` behind. An immutable reader takes no lock, so when the file changed under it (a
-    checkpoint, a recreation) before the reads finished, `StoreChangedError` discards everything read."""
-    before = _file_token(path)
-    immutable = before is not None and sqlite_idle(path)
-    conn = opener(path, immutable)
-    try:
-        yield conn
-    finally:
-        if conn is not None:
-            conn.close()
-    if immutable and conn is not None and _file_token(path) != before:
-        raise StoreChangedError(f"{path.name} changed during an immutable read")
 
 
 def get_hermes_home_path() -> Path:
@@ -123,7 +84,7 @@ def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = Fa
     Lenient (default): anything that is not a regular file reads as absent. ``strict=True`` treats only
     a genuinely missing path as absent and raises ``sqlite3.OperationalError`` for an unstattable path,
     a dangling symlink, a non-regular file, or an open failure, so callers can fail closed.
-    ``immutable`` adds ``immutable=1`` (see `sqlite_idle`).
+    ``immutable`` adds ``immutable=1`` (see `shared_reads.sqlite_idle`).
     """
     path = Path(db_path)
     if strict:
@@ -172,11 +133,9 @@ def chunked_in_query(
     suffix_params: Sequence[Any] = (),
     chunk_size: int = DEFAULT_CHUNK_SIZE,
 ) -> list[Any]:
-    """Run ``sql_template`` (with one ``{placeholders}`` slot) per chunk of ``ids`` and concatenate rows.
-
-    Bound parameters are ``prefix_params + chunk + suffix_params``. Rows for one id never straddle
-    chunks, so per-id ``ORDER BY`` ordering inside the template is preserved.
-    """
+    """Run ``sql_template`` (with one ``{placeholders}`` slot) per chunk of ``ids`` and concatenate rows. Bound
+    parameters are ``prefix_params + chunk + suffix_params``. Rows for one id never straddle chunks, so per-id
+    ``ORDER BY`` ordering inside the template is preserved."""
     values = list(ids)
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1; got {chunk_size!r}")
@@ -190,10 +149,8 @@ def chunked_in_query(
 
 @contextmanager
 def read_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
-    """Hold one deferred read transaction on ``conn`` so every read inside sees one committed WAL revision.
-
-    Always rolled back on exit (reads only); a ``None`` connection or one already inside a transaction is a no-op.
-    """
+    """Hold one deferred read transaction on ``conn`` so every read inside sees one committed WAL revision. Always
+    rolled back on exit (reads only); a ``None`` connection or one already inside a transaction is a no-op."""
     if conn is None or conn.in_transaction:
         yield
         return
@@ -234,10 +191,8 @@ def resolve_env_workstream() -> Optional[str]:
 
 def normalize_reasoning_effort(value: object) -> Optional[str]:
     """Strict ``reasoning_effort``: ``None``/blank -> ``None`` (unset); a level string -> its ``.strip().lower()``.
-
     Anything else (unknown strings, bools, numbers, lists, mappings) raises ``ValueError`` naming the accepted levels;
-    the offending value is never echoed.
-    """
+    the offending value is never echoed."""
     if value is None:
         return None
     if not isinstance(value, str):
@@ -261,9 +216,7 @@ def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
 
 def require_reasoning_effort_support(efforts: Iterable[Any]) -> None:
     """Raise ``ValueError`` (before any Card exists) when an effort is set but Hermes's ``create_task`` cannot take it.
-
-    Multi-Card spawns call this up front so an old Hermes never leaves a partial set of Cards behind.
-    """
+    Multi-Card spawns call this up front so an old Hermes never leaves a partial set of Cards behind."""
     if all(normalize_reasoning_effort(effort) is None for effort in efforts):
         return
     from hermes_cli import kanban_db as kb
@@ -347,10 +300,7 @@ def forge_gate_refusal(workstream: str, action: str) -> Optional[str]:
 
 
 def _thread_list(store: threading.local) -> list[Any]:
-    held: Optional[list[Any]] = getattr(store, "items", None)
-    if held is None:
-        held = store.items = []
-    return held
+    return store.__dict__.setdefault("items", [])
 
 
 @contextmanager
@@ -366,6 +316,11 @@ def mark_spawn_lock_held(kanban_db: PathLike) -> Iterator[None]:
         del _thread_list(_CREATED)[created:]
 
 
+def holds_spawn_lock(kanban_db: PathLike) -> bool:
+    """Whether this thread holds `kanban_spawn_lock` for ``kanban_db``, which it must then not take again."""
+    return os.path.realpath(kanban_db) in _thread_list(_SPAWN_LOCKS)
+
+
 @contextmanager
 def owner_action(workstream: str, decision_id: str) -> Iterator[None]:
     """Mark this thread as running the owner's pause or resume of ``workstream`` under pause ``decision_id``: only
@@ -378,8 +333,7 @@ def owner_action(workstream: str, decision_id: str) -> Iterator[None]:
 
 
 def created_in_this_hold() -> frozenset[str]:
-    """The Cards this thread created under the `kanban_spawn_lock` hold it is in: one spawn's own earlier Cards,
-    which are not a Workstream's history."""
+    """The Cards this thread created under its `kanban_spawn_lock` hold: a spawn's own, not a Workstream's history."""
     return frozenset(_thread_list(_CREATED))
 
 
@@ -517,11 +471,21 @@ def open_board(board: Optional[str] = None) -> Iterator[Any]:
             _thread_list(_OPEN_BOARDS).remove(conn)
 
 
-def board_txn(conn: Any, *, allow_nested: bool = False) -> AbstractContextManager[Any]:
-    """Hermes's write transaction on ``conn``; inside an open one it raises, or joins it with ``allow_nested``."""
+def _host_txn() -> Callable[..., AbstractContextManager[Any]]:
     from hermes_cli.kanban_db_connect import write_txn
 
-    return write_txn(conn, allow_nested=allow_nested)
+    return write_txn
+
+
+def require_board_txn() -> None:
+    """``ImportError`` when Hermes has no write transaction, for a caller with side effects before its `board_txn`."""
+    _host_txn()
+
+
+def board_txn(conn: Any, *, allow_nested: bool = False) -> AbstractContextManager[Any]:
+    """Hermes's write transaction on ``conn``; inside an open one it raises, or joins it with ``allow_nested``. The
+    only place Factonio reaches it (`tests/test_native_boundaries.py`)."""
+    return _host_txn()(conn, allow_nested=allow_nested)
 
 
 @contextmanager
@@ -688,10 +652,8 @@ KnownCards = Mapping[str, tuple[Mapping[str, Any], list[dict[str, Any]]]]
 
 
 def load_runs_by_task(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[dict[str, Any]]]:
-    """``{task_id: [run, ...]}`` (oldest first) for ``task_ids``, chunked under SQLite's variable limit.
-
-    Optional ``summary`` / ``error`` columns are selected only when the board schema has them.
-    """
+    """``{task_id: [run, ...]}`` (oldest first) for ``task_ids``, chunked under SQLite's variable limit. Optional
+    ``summary`` / ``error`` columns are selected only when the board schema has them."""
     run_cols = table_columns(conn, "task_runs")
     run_extra = "".join(f", {c}" for c in ("summary", "error") if c in run_cols)
     out: dict[str, list[dict[str, Any]]] = {}
