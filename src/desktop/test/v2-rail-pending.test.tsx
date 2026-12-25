@@ -347,6 +347,27 @@ describe('a closed question still says what became of its decision', () => {
     for (let i = 0; i < 5; i++) await tick()
     expect([normText(get(askItem(m.render(), 'a'), byAttr('role', 'alert'))), statuses(m, 'a'), count(m)]).toEqual([expect.stringContaining('kanban.db is unreadable.'), [], '2 pending Next'])
   })
+
+  test('an answer sent to a worker, its review closed: Sending\u2026, then why it failed, or the question leaves', async () => {
+    const send = { kind: 'answer_worker', label: 'Send', consequence_label: 'Posts it.', enabled: true, disabled_reason: null, endpoint: '/v2/inbox/w/answer', method: 'POST',
+      pins: { request_key: 'k', op: 'answer', option_id: 'one', intent: 'i' }, inputs: [], confirmation: 'none', accepts_idempotency_key: false }
+    const intervention = { type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which one?', why: null, goal: null, answer: null, who_can_act: 'The owner.', condition: null, parked: null, replies_since: 0,
+      message_clipped: false, responses: [], recommendation: null, request_key: 'k', options: [{ id: 'one', label: 'One', consequence: 'c', recommended: false }] }
+    for (const fails of [true, false]) {
+      serve([ws('alpha', [unit('u1')])], [ask('w', { kind: 'reply_blocked', actions: [send], intervention }), ask('b')])
+      const answer = deferred<unknown>()
+      const m = mount(makeStorage(), () => answer.promise)
+      toggleAsk(m, 'w')
+      press(m, 'w', 'answer_worker')
+      toggleAsk(m, 'w')
+      expect([opened(m), statuses(m, 'w'), m.posts().length]).toEqual([[], ['Sending\u2026'], 1])
+      if (fails) answer.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'kanban.db is unreadable.' } } })
+      else answer.resolve({ ok: true })
+      for (let i = 0; i < 5; i++) await tick()
+      expect([askIds(m.render()), count(m)]).toEqual(fails ? [['w', 'b'], '2 pending Next'] : [['b'], '1 pending Next'])
+      if (fails) expect(normText(get(askItem(m.render(), 'w'), byAttr('role', 'alert')))).toContain('kanban.db is unreadable.')
+    }
+  })
 })
 
 describe('a refresh that would move an open review', () => {

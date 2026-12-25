@@ -69,7 +69,7 @@ def _brief(block: Optional[dict[str, Any]], status: str = "blocked", reason: Any
 
 
 def _validate(item: dict[str, Any]) -> None:
-    ti._schemas().InterventionV2.model_validate(item)
+    unittest.TestCase().assertEqual(ti._schemas().InterventionV2.model_validate(item).model_dump(mode="json"), item)
 
 
 # --- pure core -----------------------------------------------------------------------------------------------------
@@ -1624,7 +1624,7 @@ class TestRecheckRoute(unittest.TestCase):
             self.assertTrue(kanban_db.block_task(conn, "t_dec", reason="Which?", kind="needs_input"))
             items = _items()
             rc, dec = items["t_rc"]["id"], items["t_dec"]["id"]
-            self.assertEqual(items["t_dec"]["actions"], [])
+            self.assertEqual({a["kind"] for a in items["t_dec"]["actions"]}, {"answer_worker"})
             cases = [(rc, {"why": "x"}, 422, "invalid_request"), (rc, {"confirmed": False}, 422, "invalid_request"),
                      (rc, [1], 422, "invalid_request"), ("REPLY-x", {}, 422, "invalid_request"),
                      ("reply_blocked-0000000000000000", {}, 404, "not_found"), (dec, {}, 409, "not_recheckable")]

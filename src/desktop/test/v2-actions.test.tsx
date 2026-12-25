@@ -4,12 +4,18 @@
 // No JSX: this module loads before the harness mocks the jsx-runtime.
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions } from '@hermes/plugin-sdk'
-import type { HostNode } from './harness'
-import { Hooks, atLocation, byAttr, deferred, env, expand, find, findAll, get, makeClient, makeEvent, mountArea, normText, tick } from './harness'
+import type { HostNode, Mounted, QueryResult } from './harness'
+import { Hooks, atLocation, byAttr, deferred, env, expand, find, findAll, fire, get, hasCls, makeClient, makeEvent, mountArea, normText, patchHost, tick } from './harness'
 import type { ActionV2 } from '../types/api.generated'
 
 // Host-runtime modules load only after ./harness has mocked react, the jsx-runtime and @hermes/plugin-sdk.
-const { ActionExecutor, actionBody, inputErrors, isSafeEndpoint, rowActions } = await import('../api/actions')
+const { ActionExecutor, actionBody, actionExecutorFor, inputErrors, isSafeEndpoint, rowActions } = await import('../api/actions')
+const { answerEndsFor, checkAnswer, readInbox, submitAnswer } = await import('../api/workerAnswer')
+const { InboxItem } = await import('../views/inbox/InboxItem')
+const { InterventionCard } = await import('../views/inbox/InterventionCard')
+const { useGlobalInbox } = await import('../views/inbox/data')
+const { useRailRead, useSessionInbox } = await import('../views/rail/railData')
+const { BeaconPopover } = await import('../views/ambient/BeaconPopover')
 const { readLogFor } = await import('../api/reads')
 const { ActionControl, HOLD_MS, SHA_MISMATCH, shaPrefix } = await import('../components/ActionControl')
 
@@ -507,11 +513,545 @@ describe('a failed Publish in the Unit Inspector', () => {
 })
 
 describe('rowActions', () => {
-  test('drops only the Inspector-only record_retry_decision kind, keeping order and every other action', () => {
+  test('drops only the Inspector-only record_retry_decision and the answer kinds, keeping order and every other action', () => {
     const land = action()
     const retry = action({ kind: 'record_retry_decision', endpoint: '/retry-decision' })
     const sign = action({ kind: 'countersign' })
-    expect(rowActions([retry, land, retry, sign])).toEqual([land, sign])
+    expect(rowActions([retry, land, action({ kind: 'answer_worker' }), action({ kind: 'resume_worker' }), sign])).toEqual([land, sign])
     expect(rowActions([])).toEqual([])
+  })
+})
+
+// --- the owner's answer to a worker (`api/workerAnswer.ts`); its card is in `v2-inbox.test.tsx` --------------------
+
+describe('worker answers', () => {
+  const ID = 'reply_blocked-0000000000000aa1'
+  const send = (option: string) => action({ kind: 'answer_worker', label: 'Send', endpoint: `/v2/inbox/${ID}/answer`, pins: { request_key: 'k-1', op: 'answer', option_id: option, intent: option } })
+  const asked = (over: Rec = {}) => ({
+    id: ID, kind: 'reply_blocked', needs_you: true, title: 'Build: export', sentence: 'A worker asks.', context: null, workstream: 'w', unit_key: null, repo: 'acme-api', card_id: 't_1', created_ms: 1, deep_link: '/v2/workstreams/w',
+    actions: [send('one'), send('two')], intervention: {
+      type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which?', why: 'Because.', goal: null, answer: null, who_can_act: 'The owner.', condition: null, parked: null, replies_since: 0,
+      message_clipped: false, responses: [], recommendation: null, request_key: 'k-1', options: ['one', 'two'].map(id => ({ id, label: id, consequence: id, recommended: false })), ...over },
+  }) as never
+
+  test('an unconfirmed answer stays locked until a fresh read says whether it was saved, replaced or is no longer awaited', async () => {
+    const read = async (inbox: () => unknown) => {
+      const { ctx, calls } = fakeCtx((_p, o) => (o?.method === 'POST' ? Promise.reject({ status: 503, body: { detail: 'x' } }) : inbox()))
+      const ends = answerEndsFor(ctx)
+      await submitAnswer(ctx, makeClient(), asked(), send('one'), 'one')
+      const before = ends.get(ID)
+      if (before === null) throw new Error('no end kept')
+      expect([before.end, before.settled]).toEqual(['unconfirmed', false])
+      await checkAnswer(ctx, makeClient(), before)
+      const after = ends.get(ID)
+      return [after?.end, after?.settled, after?.title, calls.filter(c => c.opts?.method === 'POST').length]
+    }
+    expect(await read(() => ({ items: [asked()] }))).toEqual(['refused', true, 'Your answer was not sent', 1])
+    expect(await read(() => ({ items: [asked({ answer: { option_id: 'one', label: 'one' } })] }))).toEqual(['refused', true, 'Answer saved, Card not resumed', 1])
+    expect(await read(() => ({ items: [asked({ request_key: 'k-2' })] }))).toEqual(['refused', true, 'The question changed', 1])
+    expect(await read(() => ({ items: [] }))).toEqual(['refused', true, 'No longer waiting', 1])
+    expect(await read(() => Promise.reject(new Error('offline')))).toEqual(['unconfirmed', false, 'Answer not confirmed', 1])
+  })
+
+  test('while one choice is in flight no other choice of the question is posted', async () => {
+    const gate = deferred<unknown>()
+    const { ctx, calls } = fakeCtx(() => gate.promise)
+    const first = submitAnswer(ctx, makeClient(), asked(), send('one'), 'one')
+    await submitAnswer(ctx, makeClient(), asked(), send('two'), 'two')
+    gate.resolve({ ok: true })
+    await first
+    expect([calls.length, answerEndsFor(ctx).get(ID)?.title]).toEqual([1, 'Answered: one'])
+  })
+
+  test('an answer belongs to the connection and profile it was sent in: another shows no end of it, sends nothing for it and does not check it', async () => {
+    let profile = 'one'
+    const atom = (get: () => string) => ({ get, subscribe: () => () => undefined })
+    const restore = patchHost({ state: { gatewayProfile: atom(() => profile), connectionId: atom(() => 'c') } })
+    try {
+      const [post, late] = [deferred<unknown>(), deferred<unknown>()]
+      const { ctx, calls } = fakeCtx((_p, o) => (o?.method === 'POST' ? post.promise : late.promise))
+      const one = answerEndsFor(ctx)
+      const shown = expand(InboxItem({ ctx, item: asked(), open: true, onToggle: () => undefined, taxonomy: undefined, variant: 'rail' }))
+      const reading = readInbox(ctx, { scope: 'global' })
+      const sending = submitAnswer(ctx, makeClient(), asked(), send('one'), 'one')
+      profile = 'two'
+      const two = answerEndsFor(ctx)
+      fire(find(shown, byAttr('aria-label', 'Send: two')))  // still showing the first: nothing goes to the second
+      late.resolve({ items: [asked()] })
+      await reading
+      post.reject({ status: 409, body: { detail: { code: 'conflict', message: 'Paused.' } } })
+      await sending
+      expect([two.get(ID), two.readsOf(ID).at, one.readsOf(ID).at > 0, calls.map(c => c.opts?.method ?? 'GET')]).toEqual([null, 0, true, ['GET', 'POST']])
+      expect([one.get(ID)?.settled, one.get(ID)?.unread]).toEqual([false, 'Could not refresh: the connection or profile changed.'])
+    } finally { restore() }
+  })
+
+  test('a sent answer leaves the pending asks at once; one saved but not resumed still waits for the owner', async () => {
+    const pendingAfter = async (reply: () => unknown) => {
+      const { ctx } = fakeCtx((_p, o) => (o?.method === 'POST' ? reply() : { items: [asked()] }))
+      await submitAnswer(ctx, makeClient(), asked(), send('one'), 'one')
+      return actionExecutorFor(ctx).pending([asked()]).length
+    }
+    expect(await pendingAfter(() => ({ ok: true }))).toBe(0)
+    expect(await pendingAfter(() => Promise.reject({ status: 409, body: { detail: { code: 'resume_pending', message: 'Saved.' } } }))).toBe(1)
+  })
+
+  test('a sidebar row never carries a Send or takes focus on one; its opened card does the answering', () => {
+    const row = (open: boolean) => {
+      env.hooks = new Hooks()
+      return expand(InboxItem({ ctx: fakeCtx().ctx, item: asked(), open, onToggle: () => undefined, taxonomy: undefined, variant: 'rail', focus: 1 }))
+    }
+    expect(findAll(row(false), byAttr('data-kind', 'answer_worker'))).toEqual([])
+    expect([findAll(row(true), byAttr('data-action', 'answer_worker')).length, findAll(row(true), n => n.props['className'] === 'fc2-item-act').length]).toEqual([2, 0])
+  })
+
+  // The card itself, while the list keeps an old copy because its refetch failed.
+  const ASKED = asked() as Rec
+  const NEWER = asked({ headline: 'Newer?', request_key: 'k-2' })
+  const OFF = { ...ASKED, actions: ['one', 'two'].map(o => ({ ...send(o), enabled: false, disabled_reason: 'Paused.' })) }
+  const SAVED = { ...(asked({ answer: { option_id: 'one', label: 'one' } }) as Rec), actions: [action({ kind: 'resume_worker', label: 'Retry resume', consequence_label: 'Retries only this Card. No new answer or comment.',
+    endpoint: `/v2/inbox/${ID}/answer`, pins: { request_key: 'k-1', op: 'resume', intent: 'r' } })] }
+  const inboxOf = (items: unknown[]) => ({ scope: 'global', version: 'i', summary: { need_you_count: items.length, running_count: 0, preview: [] }, items })
+  const listed = (items: unknown[], failed = false) => {
+    const status = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: ['v2_inbox'], attention: null }
+    const answers: Record<string, QueryResult> = { status: { data: status }, inbox: { data: inboxOf(items), isError: failed, error: failed ? new Error('503') : null } }
+    env.queryData = { v2: o => answers[String(o.queryKey[2])] ?? { isLoading: true } }
+  }
+  const again = (m: Mounted): unknown => { m.render(); return m.render() }
+  const open = (m: Mounted): unknown => atLocation(`#/factonio?tab=work&item=${ID}`, () => again(m))
+  const detail = (tree: unknown): HostNode => get(tree, hasCls('fc2-work-detail'))
+  const card = (tree: unknown): HostNode => get(detail(tree), hasCls('fc2-iv'))
+  const end = (n: HostNode) => findAll(n, byAttr('data-part', 'answer-end')).map(h => [h.node.props['data-end'], normText(h.node)])
+  const sends = (n: HostNode) => findAll(n, byAttr('data-action', 'answer_worker'))
+  const button = (n: HostNode, name: string) => find(n, byAttr('data-action', name))
+  const refusal = (status: number, code: string, message: string) => () => Promise.reject({ status, body: { detail: { code, message } } })
+  const settle = async () => { await tick(); await tick() }
+  afterEach(() => { env.queryData = {} })
+
+  test('a withheld answer says why once and offers no Send; its drafts stay', () => {
+    const responses = ['one', 'two'].map(id => ({ id, label: `Draft answer: ${id}`, effect: 'Nothing is sent.', draft: id }))
+    listed([{ ...(asked({ responses }) as Rec), actions: OFF.actions.map(a => ({ ...a, disabled_reason: 'Only the Repository owner can answer.' })) }])
+    const c = card(open(mountArea('page')))
+    expect([sends(c), findAll(c, byAttr('data-part', 'withheld')).map(h => normText(h.node)), findAll(c, hasCls('fc2-disc-btn')).map(h => normText(h.node))])
+      .toEqual([[], ['Only the Repository owner can answer.'], ['Draft in chat instead', 'Card details']])
+  })
+
+  test('a stale choice shows what happened: answered or closed in its place, a replacement above the current question', async () => {
+    const after = async (items: unknown[], status: number, code: string, message: string) => {
+      listed([ASKED])
+      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? refusal(status, code, message)() : inboxOf(items)) })
+      fire(find(card(open(m)), byAttr('aria-label', 'Send: one')))
+      await tick()
+      listed(items)
+      await settle()
+      const tree = detail(again(m))
+      return [end(tree)[0]?.[1], findAll(tree, hasCls('fc2-iv-headline')).map(h => normText(h.node)), sends(tree).length, m.focusLog.at(-1)?.startsWith('Your answer was not sent')]
+    }
+    expect(await after([], 409, 'conflict', 'Already answered: two.')).toEqual(['Your answer was not sent Already answered: two.', ['Which?'], 0, true])
+    expect(await after([], 404, 'not_found', 'This question is closed. Nothing was sent.')).toEqual(['Your answer was not sent This question is closed. Nothing was sent.', ['Which?'], 0, true])
+    expect(await after([NEWER], 409, 'stale_snapshot', 'The worker replaced this question.')).toEqual(['Your answer was not sent The worker replaced this question.', ['Newer?'], 2, true])
+  })
+
+  test('an unconfirmed end is never a success: nothing can be sent until a fresh read succeeds', async () => {
+    for (const lost of [refusal(503, 'store_unavailable', 'Factonio cannot confirm it.'), () => Promise.reject(new Error('socket closed'))]) {
+      listed([ASKED])
+      let inbox: () => unknown = refusal(503, 'store_unavailable', 'kanban.db is unreadable.')
+      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? lost() : inbox()) })
+      fire(find(card(open(m)), byAttr('aria-label', 'Send: one')))
+      await settle()
+      const locked = () => { const c = card(again(m)); return [end(c)[0]?.[0], normText(c).includes('Answer not confirmed'), sends(c).length, button(c, 'resume_worker')] }
+      expect(locked()).toEqual(['unconfirmed', true, 0, null])
+      fire(button(card(again(m)), 'check-answer'))
+      await settle()
+      expect([locked(), end(card(again(m)))[0]?.[1]]).toEqual([['unconfirmed', true, 0, null], 'Answer not confirmed Could not refresh: kanban.db is unreadable. Refresh'])
+      inbox = () => inboxOf([SAVED])
+      listed([SAVED])
+      fire(button(card(again(m)), 'check-answer'))
+      await settle()
+      expect([end(card(again(m)))[0]?.[1], m.posts().length]).toEqual(['Answer saved: one Your answer is saved. This Card is still blocked. Retry resume Retries only this Card. No new answer or comment.', 1])
+    }
+  })
+
+  /** Send the first choice, refused with `code`; the list keeps its old copy (its refetch failed) and `inbox` answers the
+   * card's own read. */
+  const PENDING = 'Your answer is saved, but this attempt did not resume the Card.'
+  const refused = async (status: number, code: string, message: string, inbox: () => unknown) => {
+    listed([ASKED])
+    const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? refusal(status, code, message)() : inbox()) })
+    fire(find(card(open(m)), byAttr('aria-label', 'Send: one')))
+    listed([ASKED], true)
+    await settle()
+    return m
+  }
+  const leave = (m: Mounted) => { fire(button(detail(open(m)), 'back-to-work')) }
+  const offline = refusal(503, 'store_unavailable', 'kanban.db is unreadable.')
+  const said = (m: Mounted) => { const c = card(again(m)); return [end(c)[0]?.[1], sends(c).length, button(c, 'resume_worker') !== null, button(c, 'check-answer') !== null] }
+
+  test('a failed refresh after resume_pending keeps the choice and offers only Refresh; once read, only Retry resume', async () => {
+    let inbox: () => unknown = offline
+    const m = await refused(409, 'resume_pending', PENDING, () => inbox())
+    const locked = [`Answer saved, Card not resumed ${PENDING} You chose: one. Could not refresh: kanban.db is unreadable. Refresh`, 0, false, true]
+    expect(said(m)).toEqual(locked)
+    expect(m.focusLog.at(-1)).toContain('Answer saved, Card not resumed')
+    fire(button(card(again(m)), 'check-answer'))  // still failing: the same, said once
+    await settle()
+    expect(said(m)).toEqual(locked)
+    inbox = () => ({})  // an unreadable body is no read either
+    fire(button(card(again(m)), 'check-answer'))
+    await settle()
+    expect(said(m).slice(1)).toEqual([0, false, true])
+    inbox = () => inboxOf([SAVED])
+    fire(button(card(again(m)), 'check-answer'))
+    await settle()
+    // The list still holds the unanswered copy, also after the owner looks at another gate and comes back.
+    const saved = (message: string) => [`Answer saved: one ${message} Retry resume Retries only this Card. No new answer or comment.`, 0, true, false]
+    expect(said(m)).toEqual(saved(PENDING))
+    atLocation('#/factonio?tab=work', () => again(m))
+    fire(find(find(again(m), n => hasCls('fc2-pick')(n) && n.props['data-id'] === ID)?.node, n => n.type === 'button'))
+    expect(said(m)).toEqual(saved('The comment was added, but this Card is still blocked.'))
+    // A retry lost on the way never falls back to the old copy.
+    inbox = offline
+    fire(button(card(again(m)), 'resume_worker'))
+    expect(said(m).slice(1)).toEqual([0, true, false])
+    await settle()
+    expect(said(m)).toEqual([`Answer saved, Card not resumed ${PENDING} Saved answer: one. Could not refresh: kanban.db is unreadable. Refresh`, 0, false, true])
+  })
+
+  test('a failed refresh after a replaced or closed question keeps the refusal and offers only Refresh', async () => {
+    let inbox: () => unknown = offline
+    let m = await refused(409, 'stale_snapshot', 'The worker replaced this question.', () => inbox())
+    expect(said(m)).toEqual(['Your answer was not sent The worker replaced this question. Could not refresh: kanban.db is unreadable. Refresh', 0, false, true])
+    inbox = () => inboxOf([NEWER])
+    fire(button(card(again(m)), 'check-answer'))
+    await settle()
+    // The whole card is the question that was read, not the copy the list still holds.
+    expect([...said(m), normText(get(card(again(m)), hasCls('fc2-iv-headline')))]).toEqual(['Your answer was not sent The worker replaced this question.', 2, false, false, 'Newer?'])
+
+    inbox = offline
+    m = await refused(404, 'not_found', 'This question is closed. Nothing was sent.', () => inbox())
+    expect(said(m)).toEqual(['Your answer was not sent This question is closed. Nothing was sent. Could not refresh: kanban.db is unreadable. Refresh', 0, false, true])
+    inbox = () => inboxOf([])
+    fire(button(card(again(m)), 'check-answer'))
+    await settle()
+    expect(said(m)).toEqual(['Your answer was not sent This question is closed. Nothing was sent. Refresh', 0, false, true])
+  })
+
+  test('Refresh that reads the saved answer shows it although the list keeps the old question', async () => {
+    listed([ASKED])
+    const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? Promise.reject(new Error('socket closed')) : inboxOf([SAVED])) })
+    fire(find(card(open(m)), byAttr('aria-label', 'Send: one')))
+    await settle()
+    expect(said(m).slice(1)).toEqual([0, false, true])
+    fire(button(card(again(m)), 'check-answer'))
+    await settle()
+    expect(said(m)).toEqual(['Answer saved: one Your answer is saved. This Card is still blocked. Retry resume Retries only this Card. No new answer or comment.', 0, true, false])
+  })
+
+  test('a refusal that leaves the question open offers its choices again once a list read shows them, not when a cache does', async () => {
+    let inbox: () => unknown = () => inboxOf([OFF])
+    const m = await refused(409, 'conflict', 'This Workstream is paused.', () => inbox())
+    listed([OFF])
+    expect(said(m)).toEqual(['Your answer was not sent This Workstream is paused.', 0, false, true])
+    listed([ASKED])  // the very copy that was submitted, drawn from a cache: nothing read that the pause ended
+    expect(said(m).slice(1)).toEqual([0, false, true])
+    inbox = () => inboxOf([ASKED])
+    await env.queries.findLast(q => q.key.slice(2).join() === 'inbox,global')?.fn({} as never)  // the list's own refetch
+    expect(said(m).slice(1)).toEqual([2, false, false])
+  })
+
+  test('choices withheld by the read after a refusal stay withheld over the older list copy until a list or Refresh is newer', async () => {
+    let inbox: () => unknown = () => inboxOf([OFF])
+    const m = await refused(409, 'conflict', 'This Workstream is paused.', () => inbox())
+    // The list still holds the enabled copy that was submitted, on every later render.
+    const withheld = ['Your answer was not sent This Workstream is paused.', 0, false, true]
+    for (let i = 0; i < 3; i++) expect(said(m)).toEqual(withheld)
+    expect(normText(get(card(again(m)), byAttr('data-part', 'withheld')))).toBe('Paused.')
+    // Also once the owner moved on and came back; a Refresh that still reads the pause changes nothing.
+    leave(m)
+    fire(button(card(again(m)), 'check-answer'))
+    await settle()
+    expect(said(m)).toEqual([undefined, 0, false, true])
+    inbox = () => inboxOf([ASKED])  // the pause ended: the very same choices, now read
+    fire(button(card(again(m)), 'check-answer'))
+    await settle()
+    expect(said(m)).toEqual([undefined, 2, false, false])
+  })
+
+  test('a cached list without the Card settles no refusal: its receipt offers Refresh and outlives navigation', async () => {
+    let inbox: () => unknown = offline
+    const m = await refused(409, 'resume_pending', PENDING, () => inbox())
+    const receipt = () => { const d = detail(open(m)); return [end(d)[0]?.[1], button(d, 'check-answer') !== null, sends(d).length] }
+    const unread = [`Answer saved, Card not resumed ${PENDING} You chose: one. Could not refresh: kanban.db is unreadable. Refresh`, true, 0]
+    listed([], true)
+    expect(receipt()).toEqual(unread)
+    leave(m)
+    expect(receipt()).toEqual(unread)
+    listed([ASKED], true)
+    expect(said(m)).toEqual([unread[0], 0, false, true])
+    // Once read, an absence in between does not end what is said of the same question; a later question does.
+    inbox = () => inboxOf([SAVED])
+    fire(button(card(again(m)), 'check-answer'))
+    await settle()
+    listed([])
+    expect(receipt()).toEqual([`Answer saved, Card not resumed ${PENDING}`, false, 0])
+    listed([SAVED])
+    expect(said(m)).toEqual([`Answer saved: one ${PENDING} Retry resume Retries only this Card. No new answer or comment.`, 0, true, false])
+    listed([NEWER])
+    expect([end(card(again(m))), sends(card(again(m))).length]).toEqual([[], 2])
+  })
+
+  test('an old refusal is not shown over a later question; a replacement notice stays on its own question only', async () => {
+    let m = await refused(409, 'conflict', 'Already answered: 1x and 2x.', () => inboxOf([]))
+    listed([])
+    expect(end(detail(again(m)))[0]?.[1]).toBe('Your answer was not sent Already answered: 1x and 2x.')
+    listed([NEWER])
+    expect([end(card(again(m))), sends(card(again(m))).length]).toEqual([[], 2])
+    m = await refused(409, 'conflict', 'Already answered: 1x and 2x.', offline)  // the same when its own read failed
+    listed([])
+    again(m)
+    listed([NEWER])
+    expect([end(card(again(m))), sends(card(again(m))).length]).toEqual([[], 2])
+    // Read together with the newer question, it names the earlier one.
+    m = await refused(409, 'conflict', 'Already answered: 1x and 2x. The worker has since asked something new, which was not touched.', () => inboxOf([NEWER]))
+    listed([NEWER])
+    expect(said(m)).toEqual(['Earlier question: Your answer was not sent Already answered: 1x and 2x. The worker has since asked something new, which was not touched.', 2, false, false])
+    m = await refused(409, 'stale_snapshot', 'The worker replaced this question.', offline)
+    listed([NEWER])
+    expect(said(m)).toEqual(['Your answer was not sent The worker replaced this question.', 2, false, false])
+    listed([asked({ headline: 'Third?', request_key: 'k-3' })])
+    expect([end(card(again(m))), sends(card(again(m))).length]).toEqual([[], 2])
+    listed([ASKED])  // an older copy, from another list
+    expect([end(card(again(m))), normText(get(card(again(m)), hasCls('fc2-iv-headline')))]).toEqual([[], 'Third?'])
+  })
+
+  // --- the same item in two lists, each its own cache (the global Inbox and a chat's own) ---
+
+  const HEADLINES: Readonly<Record<string, string>> = { 'k-1': 'Which?', 'k-2': 'Newer?', 'k-3': 'Third?', 'k-4': 'Fourth?' }
+  /** The question `key` as served: open, or with its answer saved and only the resume left. */
+  const served = (key: string, saved = false): Rec => {
+    const pin = (a: Rec) => ({ ...a, pins: { ...(a['pins'] as Rec), request_key: key } })
+    const { actions } = (saved ? SAVED : ASKED) as unknown as { actions: Rec[] }
+    return { ...(asked({ headline: HEADLINES[key], request_key: key, ...(saved ? { answer: { option_id: 'one', label: 'one' } } : {}) }) as Rec), actions: actions.map(pin) }
+  }
+  /** Two mounted cards under one plugin context, each drawing what its own cache holds; `read` refreshes one of them (null: the
+   * request fails, so its cache keeps the old copy). The first choice of `k-1` was refused, and its own read got `after`. */
+  const twoLists = async (code: string, after: Rec | null) => {
+    const reply: { inbox: Rec | null } = { inbox: after }
+    const { ctx, calls } = fakeCtx((_p, o) => {
+      if (o?.method === 'POST') return refusal(409, code, 'Refused.')()
+      return reply.inbox === null ? offline() : inboxOf([reply.inbox])
+    })
+    const cache: Record<string, Rec> = { global: served('k-1'), session: served('k-1') }
+    const hooks: Record<string, Hooks> = { global: new Hooks(), session: new Hooks() }
+    const draw = (list: string) => {
+      const own = hooks[list]
+      if (own === undefined) throw new Error('no such list')
+      env.hooks = own
+      const tree = expand(InterventionCard({ ctx, item: cache[list] as never }))
+      own.flush()
+      return tree
+    }
+    const read = async (list: string, item: Rec | null) => {
+      reply.inbox = item
+      await readInbox(ctx, list === 'global' ? { scope: 'global' } : { scope: 'session', session_id: 's' })
+        .then(() => { if (item !== null) cache[list] = item }, () => undefined)
+    }
+    /** `[headline, enabled Sends, whether Retry resume / Refresh is offered, text of the end]` of each card, drawn twice in either order. */
+    const views = (): (string | number | boolean | null)[][] => ['global', 'session', 'session', 'global'].map(list => {
+      const c = draw(list)
+      return [normText(get(c, hasCls('fc2-iv-headline'))), sends(c as HostNode).filter(h => h.node.props['disabled'] !== true).length, button(c as HostNode, 'resume_worker') !== null, button(c as HostNode, 'check-answer') !== null, String(end(c as HostNode)[0]?.[1] ?? '')]
+    })
+    views()
+    await submitAnswer(ctx, makeClient(), served('k-1') as never, send('one'), 'one')
+    const both = (...view: (string | number | boolean | null)[]) => { expect(views()).toEqual([view, view, view, view]) }
+    return { ctx, calls, cache, read, both }
+  }
+
+  test('two lists: a cache from before a pause never offers Send again; a read of either list that finds it over does', async () => {
+    const { read, both } = await twoLists('conflict', OFF)
+    const paused = ['Which?', 0, false, true, 'Your answer was not sent Refused.']
+    both(...paused)
+    await read('global', OFF)
+    await read('session', null)
+    both(...paused)
+    await read('session', served('k-1'))  // the very same pins as before the pause
+    both('Which?', 2, false, false, 'Your answer was not sent Refused.')
+  })
+
+  test('two lists: a replaced question never comes back from a cache, and a newer one still takes its place', async () => {
+    const { cache, read, both } = await twoLists('stale_snapshot', served('k-2'))
+    await read('session', served('k-2'))
+    both('Newer?', 2, false, false, 'Your answer was not sent Refused.')
+    await read('global', served('k-3'))
+    await read('session', null)
+    both('Third?', 2, false, false, '')
+    cache['session'] = served('k-1')
+    both('Third?', 2, false, false, '')
+    // Not even as a copy this client never saw, nor from a read that was answered late.
+    cache['session'] = { ...served('k-2'), actions: OFF.actions }
+    both('Third?', 2, false, false, '')
+    await read('session', served('k-2'))
+    both('Third?', 2, false, false, '')
+    await read('session', served('k-4'))
+    both('Fourth?', 2, false, false, '')
+  })
+
+  test('two lists: an answer saved for the question that took its place is not undone by a cache, whichever question it is', async () => {
+    const saved = (headline: string) => [headline, 0, true, false, 'Answer saved: one Refused. Retry resume Retries only this Card. No new answer or comment.']
+    const next = await twoLists('stale_snapshot', served('k-2'))
+    await next.read('session', served('k-2'))
+    await next.read('global', served('k-2', true))
+    await next.read('session', null)
+    next.both(...saved('Newer?'))
+    const own = await twoLists('resume_pending', served('k-1', true))
+    own.both(...saved('Which?'))
+    await own.read('session', null)
+    own.both(...saved('Which?'))
+    const unread = await twoLists('resume_pending', null)
+    unread.both('Which?', 0, false, true, 'Answer saved, Card not resumed Refused. You chose: one. Could not refresh: kanban.db is unreadable. Refresh')
+  })
+
+  test('reads count from when they started: one sent before the refusal, or overtaken by a newer one, changes nothing', async () => {
+    const { ctx } = fakeCtx((_p, o) => (o?.method === 'POST' ? refusal(409, 'conflict', 'Refused.')() : gates.shift()?.promise ?? inboxOf([OFF])))
+    const gates = [deferred<unknown>(), deferred<unknown>()]
+    const [early, late] = gates
+    const before = readInbox(ctx, { scope: 'global' })
+    const own = submitAnswer(ctx, makeClient(), ASKED as never, send('one'), 'one')
+    const now = () => { const e = answerEndsFor(ctx).get(ID); return [e?.settled, e?.now?.actions.map(a => a.enabled)] }
+    await tick()
+    early?.resolve(inboxOf([ASKED]))
+    await before
+    expect(now()).toEqual([false, undefined])
+    await readInbox(ctx, { scope: 'session', session_id: 's' })
+    expect(now()).toEqual([true, [false, false]])
+    late?.resolve(inboxOf([ASKED]))  // the submission's own read, overtaken
+    await own
+    expect(now()).toEqual([true, [false, false]])
+  })
+
+  test('a saved answer whose resume is withheld offers Refresh, not a second answer', async () => {
+    const { actions, ...rest } = served('k-1', true) as { actions: Rec[] }
+    const { both } = await twoLists('conflict', { ...rest, actions: actions.map(a => ({ ...a, enabled: false, disabled_reason: 'Paused.' })) })
+    both('Which?', 0, true, true, 'Answer saved: one Refused. Retry resume Paused.')
+  })
+
+  test('a chat\u2019s own list leaves an item out without closing it; the global list closes it', async () => {
+    const { ctx } = await twoLists('conflict', served('k-1'))
+    const now = () => answerEndsFor(ctx).get(ID)?.now?.id
+    answerEndsFor(ctx).read(Number.MAX_SAFE_INTEGER, [], false)
+    expect(now()).toBe(ID)
+    answerEndsFor(ctx).read(Number.MAX_SAFE_INTEGER, [], true)
+    expect(now()).toBeUndefined()
+  })
+
+  test('every Inbox list reads through readInbox', async () => {
+    const { ctx } = fakeCtx(() => inboxOf([ASKED]))
+    const status = { capabilities: ['v2_inbox', 'v2_workstreams'], attention: null }
+    env.queryData = { v2: o => (o.queryKey[2] === 'status' ? { data: status } : { isLoading: true }) }
+    const lists = [() => useGlobalInbox(ctx), () => useSessionInbox(ctx, 's'), () => useRailRead(ctx, 'inbox', 'session', 's'), () => useRailRead(ctx, 'inbox', 'global', 's'), () => useRailRead(ctx, 'inbox', 'global', null),
+      () => expand(BeaconPopover({ ctx, onClose: () => undefined, onNavigate: () => undefined, popRef: { current: null } }))]
+    for (const list of lists) {
+      env.hooks = new Hooks()
+      env.queries.length = 0
+      list()
+      const at = answerEndsFor(ctx).readsOf(ID).at
+      await env.queries.find(q => q.key[2] === 'inbox')?.fn({} as never)
+      expect(answerEndsFor(ctx).readsOf(ID).at).toBeGreaterThan(at)
+    }
+  })
+
+  test('a row opened in the sidebar names the question its card asks, not the one its own list still holds', async () => {
+    const { ctx, cache } = await twoLists('stale_snapshot', served('k-2'))
+    env.hooks = new Hooks()
+    const row = expand(InboxItem({ ctx, item: cache['session'] as never, open: true, onToggle: () => undefined, taxonomy: undefined, variant: 'rail' }))
+    expect(normText(get(row, hasCls('fc2-item-title')))).toBe('Newer?')
+  })
+
+  test('a retry that lost to another one says the Card no longer waits once that is read; a Card still blocked keeps Retry resume', async () => {
+    const retry = async (code: string, items: unknown[]) => {
+      listed([SAVED])
+      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? refusal(409, code, 'Already answered: one.')() : inboxOf(items)) })
+      fire(button(card(open(m)), 'resume_worker'))
+      await settle()
+      const listing = () => { const d = detail(again(m)); return [end(d)[0]?.[1], button(d, 'resume_worker') !== null] }
+      const cached = listing()
+      listed(items)
+      return [cached, listing()]
+    }
+    const gone = 'No longer waiting This Card no longer waits on that question.'
+    for (const code of ['resume_pending', 'conflict']) {
+      expect(await retry(code, [])).toEqual([[`${gone} Refresh`, false], [gone, false]])
+      expect(await retry(code, [NEWER])).toEqual([[`Earlier question: ${gone}`, false], [`Earlier question: ${gone}`, false]])
+      const stuck = ['Answer saved: one Already answered: one. Retry resume Retries only this Card. No new answer or comment.', true]
+      expect(await retry(code, [SAVED])).toEqual([stuck, stuck])
+    }
+  })
+
+  // The replies of `projections/worker_answers.py` once this answer was saved and its release found the wait over.
+  const ENDED = 'Your answer is saved. This Card no longer waits on that question, so this attempt did not resume it.'
+  const REPLACED = 'Your answer is saved for the earlier question. The worker has since asked something new, which was not touched.'
+
+  test('an answer saved before its Card stopped waiting, or its question changed, names the saved choice and is never called unsent', async () => {
+    const overtaken = async (message: string, inbox: () => unknown) => {
+      const m = await refused(409, 'answer_saved', message, inbox)
+      return { m, cached: end(detail(again(m)))[0]?.[1] }
+    }
+    const ended = await overtaken(ENDED, () => inboxOf([]))
+    listed([])
+    expect([ended.cached, end(detail(again(ended.m))), sends(detail(again(ended.m))).length]).toEqual([`Answer saved: one ${ENDED} Refresh`, [['refused', `Answer saved: one ${ENDED}`]], 0])
+    listed([NEWER])  // a question asked after that is a new one: nothing of the old answer stands above it
+    expect([end(card(again(ended.m))), sends(card(again(ended.m))).length]).toEqual([[], 2])
+
+    const { m, cached } = await overtaken(REPLACED, () => inboxOf([NEWER]))
+    const above = `Earlier question: Answer saved: one ${REPLACED}`
+    listed([NEWER])
+    expect([cached, ...said(m)]).toEqual([above, above, 2, false, false])
+    expect(normText(get(card(again(m)), hasCls('fc2-iv-headline')))).toBe('Newer?')
+    listed([asked({ headline: 'Third?', request_key: 'k-3' })])
+    expect(said(m)).toEqual([undefined, 2, false, false])
+
+    const unread = await overtaken(ENDED, offline)  // not read yet: still saved, and nothing can be sent
+    expect(said(unread.m)).toEqual([`Answer saved: one ${ENDED} Could not refresh: kanban.db is unreadable. Refresh`, 0, false, true])
+  })
+
+  test('the result keeps focus each time the lists draw it in another place, and never takes it from where the owner moved it', async () => {
+    const doc = globalThis.document as unknown as Rec
+    const body = {}
+    const at = (name: string | undefined, part: string | null) => ({ name, closest: (s: string) => (part !== null && s.includes(part) ? {} : null) })
+    const sent = async (item: unknown, name: string, before: unknown) => {
+      listed([item])
+      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? { ok: true } : inboxOf([])) })
+      const press = find(card(open(m)), byAttr('aria-label', name))
+      m.focusLog.length = 0
+      doc['activeElement'] = before
+      fire(press)
+      await settle()
+      again(m)
+      return m
+    }
+    try {
+      doc['body'] = body
+      for (const [item, name] of [[ASKED, 'Send: one'], [SAVED, 'Retry resume: one']] as const) {
+        const m = await sent(item, name, body)
+        for (const items of [[], [item], []]) {  // it left the Inbox, an old copy came back, it left again
+          const held = m.focusLog.at(-1)
+          expect(held).toStartWith('Answered: one')
+          doc['activeElement'] = at(held, 'answer-end')
+          m.focusLog.length = 0
+          listed(items)
+          again(m)
+        }
+        expect(m.focusLog).toEqual([expect.stringMatching(/^Answered: one/)])
+        doc['activeElement'] = at('another gate', null)
+        listed([item])
+        again(m)
+        expect(m.focusLog).toHaveLength(1)
+      }
+      const moved = await sent(ASKED, 'Send: one', at('another gate', null))
+      doc['activeElement'] = body
+      listed([])
+      again(moved)
+      expect(moved.focusLog).toEqual([])
+    } finally { for (const k of ['body', 'activeElement']) Reflect.deleteProperty(doc, k) }
   })
 })

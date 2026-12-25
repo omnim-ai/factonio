@@ -32,8 +32,10 @@ export const INSPECTOR_ONLY_ACTIONS: ReadonlySet<string> = new Set(['record_retr
 export const SELF_SETTLED_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision'])
 const refreshesOnStale = (action: Pick<ActionV2, 'kind'>, error: Pick<V2ClientError, 'status'>): boolean =>
   isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind)
-/** The served actions a rail control or an inbox row may render (`INSPECTOR_ONLY_ACTIONS` dropped). */
-export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.filter(a => !INSPECTOR_ONLY_ACTIONS.has(a.kind))
+/** The owner's answer to a worker's question and its resume: drawn only beside the question (`WorkerAnswer`). */
+export const ANSWER_ACTIONS: ReadonlySet<string> = new Set(['answer_worker', 'resume_worker'])
+/** The served actions a rail control or an inbox row may render (`INSPECTOR_ONLY_ACTIONS`, `ANSWER_ACTIONS` dropped). */
+export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.filter(a => !INSPECTOR_ONLY_ACTIONS.has(a.kind) && !ANSWER_ACTIONS.has(a.kind))
 
 /** The owner decisions shown with their own inbox item, whose served context names the whole target: never repeated beside
  * another need or in the Design step. */
@@ -128,6 +130,7 @@ function announceGate(action: ActionV2, result: unknown): void {
 function announce(scope: object, action: ActionV2, result: unknown, receipt: string): void {
   if (DESIGN_DECISION_ACTIONS.has(action.kind)) keepDesignOutcome(scope, action, result)
   else if (isOwnerGate(action)) announceGate(action, result)
+  else if (ANSWER_ACTIONS.has(action.kind)) host.notify({ kind: 'success', message: 'This Card resumed with your answer' })
   else host.notify({ kind: receipt.startsWith('Queued') ? 'info' : 'success', message: `${action.label} · ${receipt.startsWith('Queued') ? receipt : 'done'}` })
 }
 

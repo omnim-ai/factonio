@@ -492,13 +492,16 @@ export function attachRefs(tree: unknown, focusLog: string[], attached: Set<unkn
     const ref = n.props['ref']
     if (ref !== undefined && ref !== null) now.push([ref, n])
   })
+  // A test that says where focus is (`document.activeElement`, by name) gets elements that know whether they hold it.
+  const models = (globalThis.document as Partial<Document> | undefined)?.activeElement !== undefined
   const live = new Set(now.map(([ref]) => ref))
   for (const ref of attached) if (!live.has(ref)) setRef(ref, null)
   attached.clear()
   for (const [ref, n] of now) {
     attached.add(ref)
     const name = n.props['role'] === 'dialog' ? 'dialog' : String(n.props['id'] ?? n.props['aria-label'] ?? text(n).trim())
-    setRef(ref, { tag: n.type, name, disabled: n.props['disabled'] === true, focus: () => { focusLog.push(name) }, scrollIntoView: () => { env.scrolls.push(name) } })
+    setRef(ref, { tag: n.type, name, disabled: n.props['disabled'] === true, focus: () => { focusLog.push(name) }, scrollIntoView: () => { env.scrolls.push(name) },
+      ...(models ? { contains: (at: { name?: string } | null) => at?.name === name } : {}) })
   }
 }
 

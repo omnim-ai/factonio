@@ -7,8 +7,9 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { prefillReply, useFocusWhen } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
-import { actionId, useActionExecutor } from '../../api/actions'
+import { ANSWER_ACTIONS, actionId, useActionExecutor } from '../../api/actions'
 import type { Settled } from '../../api/settlement'
+import { answerActions, useCurrentItem } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
 import { useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
@@ -22,6 +23,7 @@ import { itemSig, useOpenDiscs, useSnapshot } from './snapshot'
 import type { CardSnapshot, DetailState, Open } from './snapshot'
 import { RejectionChoice, isDismissed, pairOf, rejectionChoice } from './RejectionChoice'
 import { FileName, Tone, createdAgo } from './text'
+import { WorkerAnswer } from './WorkerAnswer'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
 const TYPES: ReadonlySet<string> = new Set(['decision', 'blocker', 'message', 'gate'])
@@ -219,8 +221,10 @@ function Decision({ iv, slot }: { iv: InterventionV2; slot: DecisionSlot | undef
 interface ActsProps { ctx: PluginContext; actions: readonly ActionV2[]; fill: boolean; onDone: (result: unknown) => void; compact: boolean; target: string; focus: unknown }
 
 /** The served actions (`Check again`, a gate's action); with `fill` the first is the card's one filled button;
- * `compact`: the sidebar's small buttons, each named with what it acts on; `focus` goes to the first. */
-function ServedActions({ ctx, actions, fill, onDone, compact, target, focus }: ActsProps) {
+ * `compact`: the sidebar's small buttons, each named with what it acts on; `focus` goes to the first. An answer is
+ * sent only beside its option (`WorkerAnswer`). */
+function ServedActions({ ctx, actions: served, fill, onDone, compact, target, focus }: ActsProps) {
+  const actions = served.filter(a => !ANSWER_ACTIONS.has(a.kind))
   if (actions.length === 0) return null
   return <div className="fc2-item-act" data-part="actions" data-emphasis={fill ? 'primary' : undefined}>
     {actions.map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} onDone={onDone} explain density={compact ? 'compact' : 'regular'}
@@ -393,9 +397,13 @@ const offersDrafts = (item: InboxItemV2, compact: boolean) => {
   return lane !== 'handled' && (!compact || lane === 'needs_you') && responsesOf(item).length > 0
 }
 
+/** Whether the owner answers this question in the card itself: its served answer (or resume) actions, enabled or not. */
+const answerable = (item: InboxItemV2) => ivOf(item)?.provenance === 'structured' && ivOf(item)?.type === 'decision' && answerActions(item).length > 0
+
 /** Which control of an opened card a sidebar reveal focuses: its first draft button, else its first action (else
  * none: the row's head takes it). */
 export function revealControl(item: InboxItemV2, actions: readonly ActionV2[], compact: boolean): 'draft' | 'action' | null {
+  if (answerable(item)) return null  // focus never lands on a Send
   if (offersDrafts(item, compact)) return 'draft'
   return laneOf(item) !== 'handled' && actions.length > 0 ? 'action' : null
 }
@@ -418,10 +426,44 @@ function Respond({ ctx, item, actions, compact, onDone, focus, own }: RespondPro
   return fill.cleared ? [drafts, choice, others] : [choice, others, drafts]
 }
 
+/** An answerable question: the goal it serves and why it is asked now, the answers, then any other served action. */
+function AnswerBody({ ctx, item, iv, actions, compact, onDone }: { iv: InterventionV2 } & Pick<BodyProps, 'ctx' | 'item' | 'actions' | 'compact' | 'onDone'>) {
+  return <>
+    <div key="work" className="fc2-wa-work" data-part="work">
+      {iv.goal == null ? null : <p key="g" data-part="goal">{marked(`Goal: ${iv.goal}`)}</p>}
+      {iv.why === null ? null : <p key="w" data-part="why" data-by="worker">{marked(iv.why)}</p>}
+    </div>
+    <WorkerAnswer key="answer" ctx={ctx} item={item} />
+    <ServedActions key="acts" ctx={ctx} actions={actions} fill={false} onDone={onDone} compact={compact} target={item.title} focus={undefined} />
+  </>
+}
+
+/** Under an answerable question: unsent drafts, then the rest of the Card (who can act, the worker's reason for its
+ * recommendation, its message and history). */
+function AnswerMore({ ctx, compact, ...more }: MoreProps & { ctx: PluginContext; compact: boolean }) {
+  const { item, open, toggle } = more
+  const iv = ivOf(item)
+  const disc = (k: string, name: string, body: () => ReactNode) =>
+    <Disc key={k} id={`fc2-iv-${item.id.replace(/[^A-Za-z0-9_-]+/g, '-')}-${k}`} name={name} open={open[k] ?? false} onToggle={() => toggle(k, false)}>{body}</Disc>
+  return <div className="fc2-iv-more">
+    {offersDrafts(item, compact) ? disc('drafts', 'Draft in chat instead', () => <DraftResponses ctx={ctx} item={item} compact={compact} />) : null}
+    {disc('card', 'Card details', () => <>
+      {iv === null ? null : <Sec key="who" label="Who can act"><p className="fc2-iv-text">{marked(iv.who_can_act)}</p></Sec>}
+      {iv === null ? null : <Recommendation key="rec" iv={iv} slot={undefined} by="worker" />}
+      <More key="more" {...more} />
+    </>)}
+  </div>
+}
+
+/** The supporting material under the body, by what the card asks. */
+const Supporting = ({ ctx, compact, ...more }: MoreProps & { ctx: PluginContext; compact: boolean }) =>
+  answerable(more.item) ? <AnswerMore ctx={ctx} compact={compact} {...more} /> : <More {...more} />
+
 /** The body under the header: what it says, the condition, the decision, the actions and drafts, the message start. */
 function Body({ detail, slot, ...respond }: BodyProps) {
   const { item } = respond
   const iv = ivOf(item)
+  if (iv !== null && answerable(item)) return <><QuietReason key="q" item={item} /><AnswerBody key="answer" iv={iv} {...respond} /></>
   return <>
     <Says key="says" item={item} />
     {iv?.condition == null ? null : <Condition key="cond" c={iv.condition} />}
@@ -448,10 +490,12 @@ const StillUpdating = ({ snap }: { snap: CardSnapshot }) =>
  * Mounting it reads the item's detail (`GET /v2/inbox/{item_id}`); key it by item so switching items resets it. Every
  * part renders from one snapshot (`useSnapshot`): the list's item, with the detail's supporting material only while
  * it is of the same request (`request_key`); a detail of another request is read again a bounded number of times.
+ * After an answer, the item read since stands in for whatever its own list still holds (`useCurrentItem`).
  */
-export function InterventionCard({ ctx, item: listed, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere }: CardProps) {
+export function InterventionCard({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
   const executor = useActionExecutor(ctx)
+  const listed = useCurrentItem(ctx, given)
   const read = useInterventionDetail(ctx, listed)
   const snap = useSnapshot(listed, read.detail, read.busy)
   const [open, setOpen] = useOpenDiscs(ctx, listed.id)
@@ -462,7 +506,7 @@ export function InterventionCard({ ctx, item: listed, variant = 'page', actions:
   const sig = itemSig(snap.item)
   const iv = ivOf(item)
   const closed = isClosed(detail, item.actions.map(a => executor.settled(a)))
-  const lead = closed ? null : <Lead key="lead" iv={iv} detail={detail} openComments={() => setOpen(o => ({ ...o, comments: true }))} />
+  const lead = closed ? null : <Lead key="lead" iv={iv} detail={detail} openComments={() => setOpen(o => ({ ...o, card: true, comments: true }))} />
   const label = (t: string) => (TYPES.has(t) ? taxonomyLabel(taxonomy, 'intervention_types', t) : 'Message')
   const onDone = (r: unknown) => { snap.onPosted(); setChecked(checkedOf(sig, r)) }
   return <div className="fc2-iv" data-type={iv?.type ?? 'none'} data-provenance={iv?.provenance ?? 'none'} data-variant={variant} data-settled={settled ? 'true' : 'false'} data-read={snap.state}>
@@ -471,6 +515,6 @@ export function InterventionCard({ ctx, item: listed, variant = 'page', actions:
     {closed
       ? <p key="closed" className="fc2-note" data-state="closed" role="status">{'Closed. This was handled since the list was read.'}</p>
       : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} compact={variant === 'rail'} onDone={onDone} focus={focus} slot={decision} own={!actionsElsewhere} />,
-        <More key="more" item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
+        <Supporting key="more" ctx={ctx} compact={variant === 'rail'} item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
   </div>
 }
