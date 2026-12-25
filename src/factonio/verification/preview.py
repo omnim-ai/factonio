@@ -473,25 +473,26 @@ class Verified(NamedTuple):
 
 @dataclass(frozen=True)
 class Lifecycle:
-    """The durable facts that end a Unit's reviews. ``verified`` is the Unit's newest verified revision and ``builds`` the
-    creation order of its Workstream's Builds; what is not known ends nothing. ``published`` holds every confirmed
-    publication of the Repository and ``heads`` its live local branches. ``closed``: the Workstream is archived or done."""
+    """The durable facts that end a Unit's reviews. ``verified`` holds the Unit's verified deliveries and ``builds`` the
+    creation order of the Cards on the board that was read; what is not known ends nothing. ``published`` holds every
+    confirmed publication of the Repository and ``heads`` its live local branches. ``closed``: that board's Workstream
+    is archived or done, which says nothing about a Build of another board."""
 
     closed: bool = False
-    verified: Optional[Verified] = None
+    verified: Collection[Verified] = ()
     builds: Mapping[str, int] = MappingProxyType({})
     published: Collection[tuple[str, str]] = ()
     heads: Mapping[str, str] = MappingProxyType({})
 
 
 def replaced(c: Candidate, facts: Lifecycle) -> bool:
-    """Whether ``facts.verified`` is another revision that no older Build delivered: an older branch may be the only one
-    that is verified now, and replaces nothing. The same Build names another revision only once it delivered again."""
-    new = facts.verified
-    if new is None or c.build not in facts.builds or new.build not in facts.builds:
-        return False
-    return facts.builds[new.build] >= facts.builds[c.build] and (
-        new.head_sha != c.head_sha or new.branch not in (None, c.branch))
+    """Whether any of ``facts.verified`` is another revision that no older Build delivered: an older branch may be the
+    only one that is verified now, and replaces nothing. The same Build names another revision only once it delivered
+    again. A later return to the revision of ``c`` never undoes that."""
+    at = facts.builds.get(c.build)
+    return at is not None and any(
+        facts.builds.get(new.build, -1) >= at and (new.head_sha != c.head_sha or new.branch not in (None, c.branch))
+        for new in facts.verified)
 
 
 def ended(review: Review, facts: Lifecycle) -> tuple[str, ...]:
@@ -499,7 +500,7 @@ def ended(review: Review, facts: Lifecycle) -> tuple[str, ...]:
     replaced it, also on another branch. A branch that merely moved ends nothing, unless its new head was published."""
     def over(c: Candidate) -> bool:
         revision = (c.branch, c.head_sha)
-        return (facts.closed or replaced(c, facts)
+        return (facts.closed and c.build in facts.builds or replaced(c, facts)
                 or revision in facts.published or (c.branch, facts.heads.get(c.branch)) in facts.published)
     return tuple(a.preview_id for a in review.attempts if over(a.candidate))
 

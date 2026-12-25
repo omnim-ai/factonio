@@ -36,11 +36,13 @@ from factonio.orchestrator.pause_actions import pause_workstream
 from factonio.orchestrator.workstream_done import mark_workstream_done
 from factonio.projections import preview_rows
 from factonio.repos import (
-    archive_workstream, preview_host as host, preview_space as space, publish_pr, publish_verify, round_scope, verify_index,
+    archive_workstream, merge_freshness, preview_host as host, preview_space as space, publish_pr, publish_verify, round_scope, verify_index,
 )
+from factonio.repos.forge import repo_identity
 from factonio.repos.publish_change import local_publish_decision
 from factonio.repos.publish_remote import base_target
 from factonio.verification import preview as pv
+from factonio.verification.merge_only import change_key
 
 WS = "acme-svc-w"
 ARTIFACT = 'printf "%s" "$BODY" > "$FACTONIO_PREVIEW_DATA_DIR/report.md"\n' \
@@ -910,6 +912,64 @@ class TestBranchSuccessor(SuccessorCase):
         self.assertEqual(self.row(preview_id=old["preview_id"]), old)
 
 
+class TestReturnToAnEarlierRevision(SuccessorCase):
+    """A third Build that delivers the reviewed revision again, whether or not anything noticed the one in between."""
+
+    def again(self, sha: str) -> str:
+        build = self.build(unit="one", policy="ask", branch="feat/x", base_branch="main", head_sha=sha)
+        self.cards += seed_local_verification("acme/svc", "feat/x", sha, workstream=WS)
+        return build
+
+    def test_a_return_never_restores_a_review_that_another_verified_revision_ended(self) -> None:
+        for policy in ("ask", "auto"):
+            for how in ("local", "change"):
+                for timely in (False, True):
+                    with self.subTest(policy=policy, how=how, timely=timely):
+                        self.fresh()
+                        sha = self.deliver()
+                        old = self.reviewed()
+                        _set_repo_field("acme-svc", publish_policy=policy)
+                        if how == "local":
+                            self.deliver(branch="feat/x-2")
+                        else:
+                            self.successor(how, "b" * 40, unit="one", branch="feat/x-2")
+                        if timely:
+                            previews.reconcile()
+                            self.assertEqual(self.stored_state(old), "cleaning")
+                        self.again(sha)
+                        self.again(sha)
+                        self.assert_replaced(old)
+                        if policy == "ask":  # the revision may be reviewed anew, and that review is its own
+                            self.do(self.row(), "start")
+                            self.drain()
+                            new = self.row(state="ready")
+                            previews.reconcile()
+                            self.assertEqual((self.row(preview_id=new["preview_id"]), previews.list_cleanup()), (new, []))
+
+    def test_the_same_revision_again_keeps_the_review_unless_the_one_between_was_verified(self) -> None:
+        for between in ("nothing", "unverified", "rejected"):
+            with self.subTest(between):
+                self.fresh()
+                sha = self.deliver()
+                old, before = self.reviewed(), self.records()
+                if between != "nothing":
+                    other = self.deliver(branch="feat/x-2", verified=False)
+                if between == "rejected":
+                    seed_local_verification("acme/svc", "feat/x-2", other, workstream=WS, verdict="reject")
+                self.again(sha)
+                self.assert_kept(old, before)
+                self.assertEqual(self.row(preview_id=old["preview_id"]), old)
+
+    def test_a_late_verdict_on_an_older_build_spares_the_review_of_a_returned_revision(self) -> None:
+        sha = self.deliver()
+        other = self.deliver(branch="feat/x-2", verified=False)
+        self.again(sha)
+        old, before = self.reviewed(), self.records()
+        seed_local_verification("acme/svc", "feat/x-2", other, workstream=WS)
+        self.assert_kept(old, before)
+        self.assertEqual(self.row(preview_id=old["preview_id"]), old)
+
+
 class TestArchivedSuccessor(SuccessorCase):
     """A finished Build whose Card was archived before anything noticed it."""
 
@@ -1166,6 +1226,35 @@ class TestScopedHistory(SuccessorCase):
         for card in opened["spawned_cards"]:
             _complete(card, "reject", head_sha=f"{99:040x}")
         self.assertEqual({r["branch"]: r["state"] for r in self.rows() if r["state"] != "cleaning"}, {"feat/u0": "ready"})
+
+    def merged(self, unit: str, number: int) -> set[str]:
+        """Change ``number`` of ``unit`` after a merge-only Build with its fresh Verify; returns its Builds."""
+        old, new, entry = f"{number:040x}", f"{number + 100:040x}", get_repo("acme-svc")
+        assert entry is not None
+        source = self.build(unit=unit, pr_number=number, branch=f"feat/{unit}", head_sha=old)
+        build = self.build(unit=unit, pr_number=number, branch=f"feat/{unit}", head_sha=new)
+        trail.log_decision("spawn_build", workstream=WS, card_id=build, evidence={
+            "merge_only": True, "change": change_key(repo_identity(entry), number), "unit": unit, "source_card_id": source,
+            "head_branch": f"feat/{unit}", "old_head_sha": old, "target_base_sha": "b" * 40, "count_used": 1,
+            "rigor_floor": "standard", "key_digest": f"k{number}", "binding": "x", "choice_id": None})
+        self.passed(self.verify(number, head_sha=new, impl_card_id=build, unit=unit), new)
+        return {source, build}
+
+    def test_merge_only_changes_visit_only_the_builds_of_their_own_unit(self) -> None:
+        builds: dict[str, set[str]] = {}
+        for units in (2, 4, 8):
+            for at in range(len(builds), units):
+                first = len(self.cards)
+                self.deliver(branch=f"feat/u{at}", unit=f"u{at}")
+                self.reviewed(branch=f"feat/u{at}")
+                builds[f"u{at}"] = {self.cards[first], *self.merged(f"u{at}", 17 + at)}
+            with mock.patch.object(merge_freshness, "unit_builds", wraps=merge_freshness.unit_builds) as visited:
+                rows = self.rows()
+            seen = [(call.args[1], {str(c["id"]) for c in call.args[0]}) for call in visited.call_args_list]
+            self.assertEqual([(r["state"], r["url"]) for r in rows], [("cleaning", None)] * units)
+            self.assertEqual({unit for unit, _ in seen}, set(builds))
+            self.assertEqual([cards for _, cards in seen], [builds[unit] for unit, _ in seen])
+            self.assertEqual(len(seen), 2 * units)  # once for each head its Change was delivered at
 
     def test_a_change_of_a_unit_without_an_open_review_is_not_judged(self) -> None:
         self.deliver()
@@ -1429,6 +1518,30 @@ class TestRetirement(LifecycleCase):
                                  [(ready["preview_id"], "cleaning")])
                 self.drain()
                 self.assertTrue(self.cleaned(ready["preview_id"]))
+
+    def test_an_archived_workstream_of_the_same_name_on_another_board_ends_nothing(self) -> None:
+        from hermes_cli import kanban_db as kb
+
+        self.enterContext(mock.patch.dict(os.environ))
+        for name in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+            os.environ.pop(name, None)
+        self.deliver()
+        ready, before = self.reviewed(), self.records()
+        first = len(self.cards)
+        kb.create_board("b2")
+        with kb.scoped_current_board("b2"):
+            self.deliver(branch="feat/b2", unit="two")
+            self.archive(*self.cards[first:])
+            previews.reconcile()
+        self.tick(board="b2")
+        self.assertEqual((self.records(), previews.list_cleanup(), self.row()), (before, [], ready))
+        self.archive(*self.cards[:first])
+        self.tick(board="b2")
+        self.assertEqual(self.records(), before)
+        self.tick(board="default")
+        self.assertEqual(self.stored(ready["preview_id"]).state, "cleaning")
+        self.drain()
+        self.assertTrue(self.cleaned(ready["preview_id"]))
 
     def test_a_board_that_ticks_during_another_recovery_gets_its_turn(self) -> None:
         from factonio.foundation.store_kanban import current_board

@@ -288,16 +288,22 @@ class TestRecoveryCore(CoreCase):
         both = started(stopped(ready(cand=candidate("1", build="t_2"))), candidate("2", build="t_3"), B)
         old, order = ("feat/x", "1" * 40), {"t_1": 0, "t_2": 1, "t_3": 2, "t_4": 3}
 
-        def verified(build: str, branch: Optional[str], head: str, builds: Any = order) -> pv.Lifecycle:
-            return pv.Lifecycle(verified=pv.Verified(build, branch, head * 40), builds=builds)
+        def verified(build: str, branch: Optional[str], head: str, builds: Any = order, then: Any = ()) -> pv.Lifecycle:
+            return pv.Lifecycle(verified=[pv.Verified(build, branch, head * 40), *then], builds=builds)
+
+        back = [pv.Verified("t_4", "feat/x", "2" * 40)]  # the newest Build returned to what is reviewed
 
         for facts, over in (
-                (pv.Lifecycle(), ()), (pv.Lifecycle(closed=True), (B, A)), (verified("t_3", "feat/x", "2"), (A,)),
+                (pv.Lifecycle(), ()), (pv.Lifecycle(closed=True, builds=order), (B, A)),
+                (pv.Lifecycle(closed=True), ()), (pv.Lifecycle(closed=True, builds={"t_3": 0}), (B,)),  # another board's
+                (verified("t_3", "feat/x", "2"), (A,)),
                 (verified("t_4", "feat/y", "2"), (B, A)), (verified("t_4", None, "3"), (B, A)),
                 (verified("t_4", None, "2"), (A,)),  # the same revision, delivered as a Change
                 (verified("t_3", "feat/x", "3"), (B, A)),  # the same Build delivered again
                 (verified("t_1", "feat/y", "3"), ()), (verified("t_2", "feat/x", "1"), ()),  # older than what is reviewed
                 (verified("t_4", "feat/y", "3", {}), ()), (verified("t_4", "feat/y", "3", {"t_3": 2, "t_4": 3}), (B,)),
+                (verified("t_3", "feat/y", "3", then=back), (B, A)), (verified("t_4", None, "3", then=back), (B, A)),
+                (verified("t_3", "feat/x", "2", then=back), (A,)), (verified("t_1", "feat/y", "3", then=back), (A,)),
                 (pv.Lifecycle(published={old}), (A,)),
                 (pv.Lifecycle(published={("feat/y", "1" * 40)}), ()),
                 (pv.Lifecycle(heads={"feat/x": "3" * 40}), ()),  # a moved branch alone ends nothing

@@ -14,7 +14,7 @@ from typing import Any, Optional
 from ..config.config import resolve_repo_slug
 from ..foundation.vocabulary import trail_phase_filter_values
 from ..verification.merge_only import admissions
-from ..verification.panel import local_target_from_body, parse_panel_tag
+from ..verification.panel import classify_phase_from_card, local_target_from_body, parse_panel_tag, parse_unit_slug
 from ..verification.pause import round_lane_ids
 from ..verification.rounds import RoundTarget, SubjectClaim, names_no_target
 from ..verification.verify_facts import Row, RunsByTask, VerifyFacts
@@ -139,13 +139,14 @@ class VerifyIndex:
         self._checks = [check_card(task, task_runs) for task, task_runs in checks]
         self._check_places = _places([*_card_names(c.task), c.named] for c in self._checks)
         self._merge_only = _admitted(merge_only)
+        self._builds = _places([parse_unit_slug(c.get("body"))] if classify_phase_from_card(c) == "build" else [] for c in cards)
         self._changes: dict[tuple[str, int], ChangeFacts] = {}
 
     def local(self, branch: str, head_sha: str) -> VerifyFacts:
         """What decides for exactly ``head_sha`` of the local ``branch``."""
         cards = self._local.get((branch, head_sha), [])
         rounds = _picked(self._rounds, self._round_places, [n for c in cards for n in _card_names(c)])
-        return VerifyFacts(self.workstream, self._cards, self._runs, {branch: cards}, rounds)
+        return VerifyFacts(self.workstream, runs=self._runs, local={branch: cards}, rounds=rounds)
 
     def change(self, repo: str, number: int) -> ChangeFacts:
         """What decides for Change ``number`` of ``repo``, whatever its head: its own Verify Cards and those its rounds
@@ -162,6 +163,7 @@ class VerifyIndex:
         checks = _picked(self._checks, self._check_places,
                          [Named(repo.lower(), number, None), *(n for ev in own for n in _round_names(ev))])
         admitted = None if self._merge_only is None else self._merge_only.get(number, [])
-        facts = VerifyFacts(self.workstream, self._cards, self._runs, rows=rows, merge_only=admitted,
+        builds = _picked(self._cards, self._builds, {a.unit for a in admissions(admitted or ())})
+        facts = VerifyFacts(self.workstream, builds, self._runs, rows=rows, merge_only=admitted,
                             checks=[(c.task, c.runs) for c in checks])
         return ChangeFacts(landing_history(repo, RoundTarget(slug, number, None), checks, rows), facts)

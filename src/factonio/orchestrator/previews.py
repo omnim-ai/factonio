@@ -193,7 +193,7 @@ def _units(workstream: str, reviews: Collection[Review], *, offers: bool = True)
         reader, entry = readers[ref.repo], facade().get_repo(ref.repo)
         heads = reader.heads or {}
         gone = published.get(str((entry or {}).get("repo") or "").lower(), frozenset())
-        facts = Lifecycle(scope.closed, scope.evidence.verified.get(ref), scope.evidence.builds, gone, heads)
+        facts = Lifecycle(scope.closed, scope.evidence.verified.get(ref, ()), scope.evidence.builds, gone, heads)
         over = preview.ended(review, facts)
         current = request is not None and not scope.closed and (request.branch, request.head_sha) not in gone \
             and heads.get(request.branch) == request.head_sha

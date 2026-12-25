@@ -61,14 +61,15 @@ class Delivery(NamedTuple):
 
 class Evidence(NamedTuple):
     """One Workstream. ``known``: the board has a Card of it; ``archived``: only archived ones. ``builds``: Card id -> its
-    place in creation order. ``newest``: what each Unit's last Build on the board delivered. ``verified``: the newest
-    verified delivery that may replace its open review or that offer. ``proofs``: ``None`` for what could not be judged."""
+    place in creation order. ``newest``: what each Unit's last Build on the board delivered. ``verified``: every
+    verified delivery that may replace its open review or that offer, oldest first. ``proofs``: ``None`` for what
+    could not be judged."""
 
     known: bool = False
     archived: bool = False
     builds: Mapping[str, int] = {}
     newest: Mapping[UnitRef, Delivery] = {}
-    verified: Mapping[UnitRef, Verified] = {}
+    verified: Mapping[UnitRef, tuple[Verified, ...]] = {}
     proofs: Mapping[Target, Optional[Proof]] = {}
     rows: Sequence[Mapping[str, Any]] = ()
 
@@ -100,7 +101,7 @@ def read_evidence(workstream: str, reviews: Collection[Review], board: Optional[
     wanted = list(dict.fromkeys([*pins, *(t for found in newer.values() for d in found for t in d.targets)]))
     changes = _change_facts(board, trail) if any(t.number is not None for t in wanted) else {}
     proofs = _proofs(wanted, VerifyIndex(workstream, cards, runs, recorded, **changes), registry, board, trail)
-    verified = {ref: v for ref, found in newer.items() if (v := _newest_verified(found, proofs)) is not None}
+    verified = {ref: tuple(v for d in found if (v := _verified(d, proofs)) is not None) for ref, found in newer.items()}
     return Evidence(bool(cards), bool(cards) and all(c["status"] == "archived" for c in cards), order, newest, verified,
                     proofs, rows)
 
@@ -197,12 +198,12 @@ def _since(history: list[Delivery], attempts: Iterable[Attempt], offered: Option
     return [d for d in history if order[d.build] >= min(known)] if known else []
 
 
-def _newest_verified(history: list[Delivery], proofs: Mapping[Target, Optional[Proof]]) -> Optional[Verified]:
-    for delivery in reversed(history):
-        for t in delivery.targets:
-            proof = proofs.get(t)
-            if proof is not None and proof.verified and proof.cleared:
-                return Verified(delivery.build, t.branch, t.head_sha)
+def _verified(delivery: Delivery, proofs: Mapping[Target, Optional[Proof]]) -> Optional[Verified]:
+    """The newest revision of ``delivery`` that is verified and clear."""
+    for t in delivery.targets:
+        proof = proofs.get(t)
+        if proof is not None and proof.verified and proof.cleared:
+            return Verified(delivery.build, t.branch, t.head_sha)
     return None
 
 
