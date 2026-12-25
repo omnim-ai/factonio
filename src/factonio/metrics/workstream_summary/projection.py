@@ -20,6 +20,7 @@ from .core import (
     MAX_HEADLINE_CHARS,
     MAX_NAME_CHARS,
     Panels,
+    RetryIndex,
     UNIT_PHASES,
     barrier_str,
     can_publish,
@@ -434,7 +435,8 @@ def workstream_projection(workstream: str, cards: Sequence[Card], meta: Optional
     merged_prs = list_or_empty(meta.get("merged_prs"))
     live = [c for c in cards if isinstance(c, Mapping)]
     panels = compute_panels(live, trail_rows)
-    scope = Scope(live, merged_prs, countersigned_card_ids(live, trail_rows, panels, merged_prs))
+    retries = RetryIndex(live, merged_prs)
+    scope = Scope(live, merged_prs, countersigned_card_ids(live, trail_rows, panels, merged_prs, retries), retries)
     shared, units = _partition(scope, meta, panels)
     raw_state = _ws_state(scope)
     state = initiative_state(raw_state, units)
@@ -465,7 +467,7 @@ def workstream_projection(workstream: str, cards: Sequence[Card], meta: Optional
         "state": state,
         "human_turn": human_badge is not None,
         "human_badge": human_badge,
-        "unresolved_attention": unresolved_count(scope.cards, merged_prs, scope.covered) + held_attention,
+        "unresolved_attention": unresolved_count(scope.cards, merged_prs, scope.covered, retries) + held_attention,
         "attention_subtitle": attention_subtitle(scope, state, units, meta, panels),
         "framing": _framing(scope, shared, bool(units), trail_rows),
         "shared_attention": _shared_attention(scope, shared),

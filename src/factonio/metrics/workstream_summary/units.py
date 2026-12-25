@@ -15,6 +15,7 @@ from .core import (
     Card,
     OPEN_VERDICTS,
     Panels,
+    RetryIndex,
     UNIT_PHASES,
     barrier_str,
     can_publish,
@@ -122,9 +123,11 @@ def card_needs_attention(card: Card, unit_key: str, unit_cards: Sequence[Card], 
             and not is_superseded_verdict(card, unit_cards))
 
 
-def unresolved_count(cards: Sequence[Card], merged_prs: Sequence[Any], covered: Container[str]) -> int:
+def unresolved_count(cards: Sequence[Card], merged_prs: Sequence[Any], covered: Container[str],
+                     retries: Optional[RetryIndex] = None) -> int:
     by_id = {str(c.get("id")): c for c in cards}
-    keyed = [(c, card_unit_key(c, by_id, merged_prs=merged_prs)) for c in cards]
+    retries = retries or RetryIndex(cards, merged_prs)
+    keyed = [(c, card_unit_key(c, by_id, merged_prs=merged_prs, retries=retries)) for c in cards]
     units: dict[str, list[Card]] = {}
     for card, key in keyed:
         units.setdefault(key, []).append(card)
@@ -142,21 +145,25 @@ def workstream_unresolved_attention(workstream_cards: Sequence[Card], merged_prs
     verdicts covered by an owner countersign in ``governing_rows`` (`countersigned_card_ids`) are resolved.
     Coverage is decided over ``coverage_cards`` (default ``workstream_cards``): the complete workstream when
     ``workstream_cards`` is a page, so an off-page pending / failing lane still voids the countersign."""
-    covered = countersigned_card_ids(workstream_cards if coverage_cards is None else coverage_cards,
-                                     governing_rows, None, merged_prs)
-    return unresolved_count(workstream_cards, merged_prs, covered)
+    retries = RetryIndex(workstream_cards, merged_prs)
+    covered = countersigned_card_ids(workstream_cards if coverage_cards is None else coverage_cards, governing_rows,
+                                     None, merged_prs, retries if coverage_cards is None else None)
+    return unresolved_count(workstream_cards, merged_prs, covered, retries)
 
 
 class Scope:
     """One workstream's cards with lazily resolved unit keys, merge-aware (``merged=True``) or not; ``covered`` maps
-    the card ids an owner countersign covers to that countersign (`countersigned_card_ids`)."""
+    the card ids an owner countersign covers to that countersign (`countersigned_card_ids`); ``retries`` is the
+    `RetryIndex` of the same cards and ``merged_prs`` when the caller already has one."""
 
     def __init__(self, cards: Sequence[Card], merged_prs: Sequence[Any],
-                 covered: Optional[Mapping[str, Mapping[str, Any]]] = None) -> None:
+                 covered: Optional[Mapping[str, Mapping[str, Any]]] = None,
+                 retries: Optional[RetryIndex] = None) -> None:
         self.cards = list(cards)
         self.by_id = {str(c.get("id")): c for c in self.cards}
         self.merged_prs = tuple(merged_prs)
         self.covered: Mapping[str, Mapping[str, Any]] = covered or {}
+        self.retries = retries or RetryIndex(self.cards, self.merged_prs)
         self._keys: dict[bool, dict[int, str]] = {}
         self._units: dict[bool, dict[str, list[Card]]] = {}
         self._settled: dict[str, bool] = {}  # merged unit key -> `unit_is_settled` (a pure function of this scope)
@@ -164,7 +171,7 @@ class Scope:
     def _index(self, merged: bool) -> dict[int, str]:
         if merged not in self._keys:
             prs = self.merged_prs if merged else ()
-            keys = {id(c): card_unit_key(c, self.by_id, merged_prs=prs) for c in self.cards}
+            keys = {id(c): card_unit_key(c, self.by_id, merged_prs=prs, retries=self.retries) for c in self.cards}
             units: dict[str, list[Card]] = {}
             for card in self.cards:
                 units.setdefault(keys[id(card)], []).append(card)
@@ -406,7 +413,8 @@ def countersign_target(key: str, cards: Sequence[Card], panels: Panels) -> Optio
 
 
 def countersigned_card_ids(cards: Sequence[Card], governing_rows: Optional[Sequence[Mapping[str, Any]]],
-                           panels: Optional[Panels], merged_prs: Sequence[Any] = ()) -> dict[str, Mapping[str, Any]]:
+                           panels: Optional[Panels], merged_prs: Sequence[Any] = (),
+                           retries: Optional[RetryIndex] = None) -> dict[str, Mapping[str, Any]]:
     """``{card id: countersign row}`` of every card whose reject / inconclusive an owner ``countersign_rejection``
     in ``governing_rows`` covers: per merge-aware delivery unit, the newest unsuperseded countersign pinned to the
     unit's repo, Change, head and exact current-round failing set (`_unit_countersign`). ``panels`` defaults to
@@ -416,10 +424,11 @@ def countersigned_card_ids(cards: Sequence[Card], governing_rows: Optional[Seque
         return {}
     cards = [c for c in cards if isinstance(c, Mapping)]
     by_id = {str(c.get("id")): c for c in cards}
+    retries = retries or RetryIndex(cards, merged_prs)
     units: dict[str, list[Card]] = {}
     for card in sorted(cards, key=chrono_key):
         if norm_phase(card) in UNIT_PHASES:
-            units.setdefault(card_unit_key(card, by_id, merged_prs=merged_prs), []).append(card)
+            units.setdefault(card_unit_key(card, by_id, merged_prs=merged_prs, retries=retries), []).append(card)
     panels = compute_panels(cards, governing_rows) if panels is None else panels
     out: dict[str, Mapping[str, Any]] = {}
     for key, unit in units.items():

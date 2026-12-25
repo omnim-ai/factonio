@@ -148,7 +148,6 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             "earlier pause handoff": ([("blocked", 101, None, f"workstream_paused: fix/types@{SHA}"), _completed(RECORD)],
                                       {}, side),
             "malformed Retry stamp": ([_completed(RECORD)], {"body": "- Mandatory findings: none yet\n"}, side),
-            "text names a Change": ([_completed(RECORD)], {"result": f"Opened {REPO}#9"}, ["pr:acme/svc#9"]),
         }
         with _home():
             _seed([DELIVERY, ("t_side", "[build] Check types", WS, "done", None)])
@@ -170,6 +169,18 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             self.assertNotEqual(_status(client)[0], "done")  # never closed automatically
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 200, res.text)
+
+    def test_a_change_named_only_in_text_neither_blocks_nor_counts(self) -> None:
+        with _home():
+            _seed([DELIVERY, ("t_side", "[build] Check types", WS, "done", None)])
+            _merged(5)
+            _side(_completed(RECORD), result=f"Opened {REPO}#9")
+            res = _client().post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
+            self.assertEqual(res.status_code, 200, res.text)
+            row, = _rows("close_workstream", WS)
+            self.assertEqual({u["key"]: u["state"] for u in row["evidence"]["units"]},
+                             {"pr:acme/svc#5": "merged", "card:t_side": "unknown"})
+            self.assertNotIn(f"{REPO}#9", json.dumps(row["evidence"]))
 
     def test_a_generated_retry_that_owes_a_correction_is_not_excused(self) -> None:
         with _home():

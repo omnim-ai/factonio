@@ -131,7 +131,7 @@ def review_key_evidence(ctx: Mapping[str, Any], policy: ReviewPolicy) -> dict[st
 def _round_card(task: Mapping[str, Any], phase: str) -> RoundCard:
     """``task``'s facts from its trusted header only, so no brief or prior finding can name another target."""
     header = card_header_block(task["body"])
-    pr, local = card_targets({"body": header}, [], header=header)
+    pr, local = card_targets({"phase": phase, "body": header}, [], header=header)
     target, panel, reviewer = pr or local or {}, parse_panel_tag(header), parse_specialist_stamp(header)
     return RoundCard(id=str(task["id"]), status=str(task["status"]), phase=phase, repo=target.get("repo"),
                      unit=parse_unit_slug(header), change=target.get("number"), branch=target.get("branch"),
