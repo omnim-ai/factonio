@@ -158,6 +158,19 @@ To add a decision:
 5. Render it with `ActionControl` in the Inbox, Sidebar and Inspector. TypeScript decides nothing.
 6. Test the mounted route: a worker with a malformed body, stale pins, a replay, a concurrent repeat, and the CLI before and after Desktop (`tests/test_v2_owner_gates.py`). Test each surface (`v2-owner-gates.test.tsx`) and look at it in a capture scene (`?scene=direct-gates`).
 
+### Specialist reruns
+
+[orchestrator/specialist_rerun.py](../src/factonio/orchestrator/specialist_rerun.py) admits one replacement attempt under the
+board's `kanban_spawn_lock`, the lock Build, Verify, publication and landing write under. The Card and its reserved
+`rerun_specialist` row live in two stores. So the Card is created held (`blocked`), the row is appended, then the Card is
+released. An interruption leaves an unrecorded Card that cannot run, or a recorded attempt that blocks the review until the
+request repeats. [rerun_target.py](../src/factonio/orchestrator/rerun_target.py) proves the live target.
+Then the settings and registry locks are held until the row is appended, so no edit of the policy, models or Retry limit lands
+in between.
+[verification/specialist_rerun.py](../src/factonio/verification/specialist_rerun.py) (Pure Core) owns the request, the unchanged
+inputs and the allowance. [verification/retry_charges.py](../src/factonio/verification/retry_charges.py) (Pure Core) is the one
+fold of Builds and reruns into a Unit's Retries. Every reader of a Unit's budget goes through it.
+
 ### Merge-only builds
 
 `factonio_spawn_merge_only_build` integrates a moved base into a published Change on its existing Unit. It is a separate tool

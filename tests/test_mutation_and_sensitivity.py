@@ -77,7 +77,8 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "harness/arch_starter.py", "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py", "verification/delivery_target.py",
     "verification/deferred_criteria.py", "metrics/build_progress.py", "verification/findings_ledger.py",
     "verification/rounds.py", "verification/retry_assessment.py", "verification/review_correction.py",
-    "verification/retry_wake_notice.py", "verification/merge_only.py", "verification/plan_review.py",
+    "verification/retry_wake_notice.py", "verification/merge_only.py", "verification/retry_charges.py",
+    "verification/specialist_rerun.py", "verification/plan_review.py",
     "verification/preview_material.py", "verification/preview.py",
     "projections/guarded_resume.py")]
 _HARDENING_TARGETS = [*PURE_CORE_TARGETS[1:6], *(p for p in PURE_CORE_TARGETS if "/panel_parts/" in p)]
@@ -1057,6 +1058,8 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_plan_review.TestPlanCore"] if p.endswith("/plan_review.py") else
                           ["tests.test_preview_material.TestRouting", "tests.test_preview_material.TestMaterialRules"] if p.endswith("/preview_material.py") else
                           ["tests.test_merge_only_build.TestMergeOnlyCore"] if p.endswith("/merge_only.py") else
+                          ["tests.test_specialist_rerun.TestRerunCore"]
+                          if p.endswith(("/retry_charges.py", "/specialist_rerun.py")) else
                           [f"tests.test_preview_state.Test{c}Core" for c in ("Generation", "Recovery", "Schema")]
                           if p.endswith("/preview.py") else
                           ["tests.test_guarded_resume.TestDecision"] if p.endswith("/guarded_resume.py") else
