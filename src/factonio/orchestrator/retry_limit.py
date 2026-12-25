@@ -20,7 +20,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import validate_idempotency_key, validate_workstream_slug
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..harness import resolve_holdout_scope
-from ..trail import log_decision_once, merge_only_card_ids, query_decisions_in_append_order, record_transition, retry_decided_id
+from ..trail import log_decision_once, merge_only_card_ids, query_decisions_in_append_order, record_transition, retry_decided_id, retry_decided_locked
 from ..verification.findings_ledger import (
     GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
     newest_round_verdicts, open_advisories_only, render_findings_ledger, unfinished_verify_cards, unit_builds,
@@ -285,12 +285,14 @@ def _require_decidable(tasks: list[dict[str, Any]], runs: Mapping[str, Any], uni
         raise ValueError(f"assessment Card {card_id} holds no valid outcome for {choice}: {'; '.join(failures)}")
 
 
-def _decided_id(conn: sqlite3.Connection, decision: str, card_id: str) -> Optional[str]:
-    if decision == RETRY_LIMIT_DECISION:
-        return retry_decided_id(conn, card_id)
-    row = conn.execute("SELECT id FROM decisions WHERE decision = ? AND card_id = ? LIMIT 1",
-                       (decision, card_id)).fetchone()
-    return None if row is None else str(row[0])
+def _refuse_decided(decided: Optional[str], card_id: str, what: str = "assessment Card") -> None:
+    if decided is not None:
+        raise RetryDecisionConflict(f"the owner already decided on {what} {card_id} ({decided}); it is decided once")
+
+
+def require_undecided(card_id: str) -> None:
+    """`RetryDecisionConflict` if ``card_id`` is decided, `StateUnknown` on an unreadable Trail; reserves nothing."""
+    _refuse_decided(retry_decided_locked(card_id), card_id)
 
 
 def _not_yet_decided(card_id: str, decision: str = RETRY_LIMIT_DECISION, what: str = "assessment Card", *,
@@ -298,9 +300,7 @@ def _not_yet_decided(card_id: str, decision: str = RETRY_LIMIT_DECISION, what: s
     """The once-only check `log_decision_once` runs under the Trail write lock; ``still_newest`` re-reads the board
     there too, so a pinned run that was superseded after validation is refused together with the append."""
     def existing(conn: sqlite3.Connection) -> Optional[str]:
-        decided = _decided_id(conn, decision, card_id)
-        if decided is not None:
-            raise RetryDecisionConflict(f"the owner already decided on {what} {card_id} ({decided}); it is decided once")
+        _refuse_decided(retry_decided_id(conn, card_id, decision), card_id, what)
         if still_newest is not None:
             still_newest()
         return None

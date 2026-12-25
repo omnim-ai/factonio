@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 from ..config.config import in_worker_context, is_worker_profile
-from ..foundation.vocabulary import AMENDMENT_REASONS, RETRY_OUTCOMES
+from ..foundation.vocabulary import AMENDMENT_REASONS, RETRY_OUTCOMES, StateUnknown
 from .agent_tools_common import completion_metadata, ToolSpec, UNIT_SCHEMA
 from .agent_tools_policy import approve_directive, decide_policy_gate, registered_entry
 
@@ -68,12 +68,13 @@ def _block_reason(is_worker: bool, decision: str) -> str:
 
 def _validated(args: Mapping[str, Any]) -> tuple[Optional[str], str]:
     """``(refusal, effect)``: the recorder's refusal (``None``: it would record) and the choice's effect."""
-    from ..orchestrator.retry_limit import validate_retry_decision
+    from ..orchestrator.retry_limit import require_undecided, validate_retry_decision
 
     try:
         row = validate_retry_decision(args["repo"], args["workstream"], args.get("unit"), args["assessment_card_id"],
                                       args["choice"], args["why"])
-    except ValueError as exc:
+        require_undecided(row["evidence"]["assessment_card_id"])
+    except (ValueError, StateUnknown) as exc:
         return str(exc), ""
     return None, str(row["effect"])
 
@@ -81,8 +82,8 @@ def _validated(args: Mapping[str, Any]) -> tuple[Optional[str], str]:
 def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool, interactive_human: bool,
                         register: Callable[[str, tuple[Any, ...]], None]) -> dict[str, Any]:
     """``pre_tool_call`` directive: ``block`` in workers, whenever no human can approve and for a decision that does
-    not bind to its assessment Card (`validate_retry_decision`), else ``approve`` with a non-authorizing pending
-    escalation (``register``) for exactly these arguments (the tool always asks)."""
+    not bind to its assessment Card (`validate_retry_decision`) or is already recorded (`require_undecided`), else
+    ``approve`` with a non-authorizing pending escalation (``register``) for exactly these arguments."""
     from ..orchestrator.retry_limit import OWNER_SURFACES
 
     is_worker = is_worker_profile(ctx)
