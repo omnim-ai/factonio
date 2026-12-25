@@ -21,8 +21,9 @@ from .ports import (
     StackToolkitEntry as StackToolkitEntry, is_report_bound,
 )
 from .validators import (
-    TOOLKIT_TOOL_RE, is_local_only_entry, parse_forge_repo_spec, validate_cache_env, validate_dep_tree,
-    validate_manifest_cache_env, validate_regenerable_dirs, validate_runner_rel_path,
+    TOOLKIT_TOOL_RE, is_local_only_entry, parse_forge_repo_spec, validate_cache_env,
+    validate_default_branch as validate_default_branch, validate_dep_tree, validate_manifest_cache_env,
+    validate_regenerable_dirs, validate_runner_rel_path,
 )
 # `harness_profiles` (Pure Core, one consumer) and `verification.review_correction` reach Foundation only through this
 # module, so the Stable Dependencies check keeps each at a single Foundation edge: they import these names from here.

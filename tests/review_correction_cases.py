@@ -516,13 +516,101 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         stacked = "## Card\n- Target base branch: `feat/p`\n- Stack parent Change: `acme/svc#5`\n"
         for target, body, want in ((change, "", ("main", None, None)), (change, stacked, ("feat/p", None, 5)),
                                    (local, "", ("dev", "feat/x", None))):
-            route = rc.continuation_route(target, body, rc.RetryRoute(None, None, None), default_branch="main")
+            route = rc.continuation_route(target, body, rc.RetryRoute(None, None, None), base=want[0])
             self.assertEqual(route, want)
-            self.assertEqual(rc.continuation_route(target, body, route, default_branch="main"), want)
+            self.assertEqual(rc.continuation_route(target, body, route, base=want[0]), want)
         for asked, name in ((("dev", None, None), "base_branch"), ((None, "x", None), "seed_branch"),
                             ((None, None, 6), "stack_parent_pr")):
             with self.assertRaisesRegex(ValueError, f"{name} contradicts"):
-                rc.continuation_route(change, stacked, rc.RetryRoute(*asked), default_branch="main")
+                rc.continuation_route(change, stacked, rc.RetryRoute(*asked), base="feat/p")
+        moved = rc.continuation_route(change, stacked, rc.RetryRoute("main", None, None), base="main")
+        self.assertEqual(moved, ("main", None, None))  # the stack parent goes with the branch it was stacked on
+        with self.assertRaisesRegex(ValueError, "stack_parent_pr contradicts"):
+            rc.continuation_route(change, stacked, rc.RetryRoute(None, None, 5), base="main")
+
+    def test_review_correction_delivery_only_agreeing_records_of_this_delivery_settle_the_base(self):
+        def base(*rows: dict[str, Any], stamp: str = "", handoff: Any = None) -> Optional[str]:
+            facts = self.facts({"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD, "base_branch": handoff})
+            return rc.recorded_base(facts, self.card("- Unit: `u1`", stamp), self.CHANGE, rows)
+
+        def row(decision: str, evidence: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            return {"decision": decision, "card_id": "t_1", "workstream": "w", "repo_slug": "Acme-Svc", "result": "published",
+                    "evidence": evidence, **kw}
+
+        def landed(child_base: Any, child: int = 7) -> dict[str, Any]:
+            children = [{"change_id": 9, "base_branch": "main"}, {"change_id": child, "base_branch": child_base}]
+            return {"repo": "acme/svc", "change_id": 5, "child_protection": {"children": children}}
+
+        route = {"unit": "u1", "base_branch": "dev"}
+        checked = {"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD, "base_branch": "dev"}
+        published = {"repo": "acme/svc", "change_id": 7, "head_sha": self.HEAD, "base_branch": "dev"}
+        restacked = {"change_id": 7, "old_base_branch": "dev", "target_base": "dev", "retargeted": False}
+        reviewed = {"pr_number": 7, "head_sha": self.HEAD, "base_branch": None, "specialists": {"base_branch": "dev"}}
+        head = "b" * 40
+        bound = {"route": row("spawn_build", route), "check": row("mechanical_verify", checked),
+                 "publication": row("publish_change", published, workstream="", card_id=""),
+                 "restack": row("restack_change", restacked, workstream="", card_id="", result="continuous"),
+                 "rebase": row("rebase_change", {"repo": "acme/svc", "change_id": 7, "old_head_sha": self.HEAD,
+                                                 "new_head_sha": "b" * 40, "target_base": "dev"}),
+                 "countersign": row("countersign_rejection", published, result="countersigned"),
+                 "specialist countersign": row("countersign_specialist", published, result="countersigned"),
+                 "review": row("spawn_verify", reviewed, result="spawned"),
+                 "merge-only question": row("merge_only_request", {"terms": {"change": {"change_id": 7}, "base_branch": "dev"}}),
+                 "specialist rerun": row("rerun_specialist", {"change_id": 7, "round": {"target": {"pr_number": 7}, "base_branch": "dev"}}),
+                 "a check of another head": row("mechanical_verify", {**checked, "head_sha": head}, result="fail"),
+                 "a superseded check": row("mechanical_verify", checked, is_superseded=True),
+                 "a refused publication": row("publish_change", published, result="refused"),
+                 "a rebase of another head": row("rebase_change", {"change_id": 7, "old_head_sha": head, "target_base": "dev"}),
+                 "landed parent": row("land_change", landed("dev"), workstream="", card_id="", result="merged")}
+        self.assertIsNone(base())
+        self.assertEqual(base(*bound.values(), stamp="- Target base branch: `dev`", handoff="dev"), "dev")
+        other = row("spawn_build", {**route, "base_branch": "main"})
+        for name, found in bound.items():
+            with self.subTest(name):
+                self.assertEqual(base(found), "dev")
+                self.assertIsNone(base(found, other))
+                self.assertIsNone(base(other, found))
+        for name, kw in {"stamp": {"stamp": "- Target base branch: `dev`"}, "handoff": {"handoff": "dev"}}.items():
+            with self.subTest(name):
+                self.assertEqual(base(**kw), "dev")
+                self.assertIsNone(base(other, **kw))
+        for name, unbound in {
+            "another Card": {**bound["route"], "card_id": "t_2"}, "another Workstream": {**bound["route"], "workstream": "x"},
+            "another Unit": row("spawn_build", {**route, "unit": "u2"}), "no Unit": row("spawn_build", {"base_branch": "dev"}),
+            "a replayed key": row("spawn_build", {**route, "replayed": True}), "no base": row("spawn_build", {"unit": "u1"}),
+            "another Repository": {**bound["route"], "repo_slug": "acme-other"}, "no Repository": {**bound["route"], "repo_slug": None},
+            "a check of another Change": row("mechanical_verify", {**checked, "pr_number": 8}),
+            "a check elsewhere": row("mechanical_verify", {**checked, "repo": "acme/other"}),
+            "a publication of another Change": row("publish_change", {**published, "change_id": 8}),
+            "a restack of another Change": row("restack_change", {**restacked, "change_id": 8}),
+            "a landing without this child": row("land_change", landed("dev", child=8)),
+            "a refused landing": row("land_change", {"repo": "acme/svc", "change_id": 7}, result="refused"),
+            "a check that could not read the base": row("mechanical_verify", {**checked, "base_branch": None}, result="fail"),
+            "a review of another Change": row("spawn_verify", {**reviewed, "pr_number": 8}),
+            "a review elsewhere": row("spawn_verify", reviewed, repo_slug="acme-other"),
+            "a review without specialists": row("spawn_verify", {**reviewed, "specialists": None}),
+            "a landing elsewhere": row("land_change", {**landed("dev"), "repo": "acme/other"}),
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(base(unbound))
+                self.assertEqual(base(unbound, other), "main")
+        url = {"change_id": None, "url": "https://github.com/acme/svc/pull/7", "base_branch": "dev"}
+        for name, unsettled in {  # another base counts whatever the flags; the Change may be on one the row does not name
+            "a restack from another base": row("restack_change", {**restacked, "old_base_branch": "main"}, result="conflict"),
+            "a restack onto another base": row("restack_change", {**restacked, "target_base": "main"}, result="error"),
+            "a child not read back": row("land_change", landed(None)),
+            "a restack without a base": row("restack_change", {"change_id": 7}, result="refused"),
+            "a publication that did not read back as asked": row("publish_change", published, result="error"),
+            "a publication that names the Change only by URL": row("publish_change", url, result="error"),
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(base(bound["route"], unsettled))
+        for bad in ("", " ", "dev ", "a b", "-x", "a..b", "a:b", "a\x00", 7, True, ["dev"]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "target base of the reviewed Change is malformed"):
+                base(row("spawn_build", {**route, "base_branch": bad}), bound["check"], other)
+        for stamp in ("- Target base branch: dev", "- Target base branch: `dev`\n- Target base branch: `dev`"):
+            with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "malformed"):
+                base(bound["route"], stamp=stamp)
 
     def test_review_correction_delivery_a_replay_answers_only_for_its_own_selection_and_scope(self):
         body = (f"## Card\n- Repository: `acme/svc` (`/x`)\n- Workstream: `w`\n- Unit: `u1`\n- Target base branch: `dev`\n"
@@ -534,6 +622,8 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         self.assertEqual(replay(body, "t_s#1", "t_c#1"), ("dev", "feat/x", 5))
         plain = "\n".join(line for line in body.splitlines() if "branch" not in line and "Stack" not in line)
         self.assertEqual(replay(plain, "t_s#1", "t_c#1"), (None, None, None))
+        self.assertEqual(replay(plain + "\n- Default branch: `old`\n", "t_s#1", "t_c#1"), ("old", None, None))
+        self.assertEqual(replay(body + "- Default branch: `old`\n", "t_s#1", "t_c#1"), ("dev", "feat/x", 5))
         for text, ids, kw in ((body, ("t_c#1",), {}), (body, ("t_c#1", "t_s#1"), {"unit": "u2"}), (None, ("t_c#1",), {}),
                               (body, ("t_c#1", "t_s#1"), {"repo": "acme/other"})):
             with self.assertRaisesRegex(ValueError, "use a new key"):
