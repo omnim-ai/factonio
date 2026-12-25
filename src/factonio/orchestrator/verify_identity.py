@@ -20,6 +20,7 @@ from ..repos.git_ops import is_local_only_repo
 from ..repos.round_scope import ROUND_DECISIONS, round_records
 from ..trail import (decision_seq, merge_only_rows, query_decisions_in_append_order, scrub_public,
                      specialist_reruns)
+from ..verification.delivery_target import VerifyRound
 from ..verification.merge_only import admissions, change_key, of_change
 from ..verification.panel import card_targets, parse_unit_slug
 from ..verification.panel_parts.stamps import card_header_block, classify_phase, parse_panel_tag, parse_specialist_stamp
@@ -37,15 +38,27 @@ def commit_of(path: str, ref: str) -> Optional[str]:
     return full_sha_or_none(git_ok(path, ["rev-parse", "--verify", "-q", f"{ref}^{{commit}}"]))
 
 
-def pin_review_base(repo: Mapping[str, Any], local: Optional[dict[str, str]]) -> Optional[dict[str, str]]:
+def _stage_line(provenance: Mapping[str, Optional[str]]) -> str:
+    """The header line of a bound Workstream's Verify Card: which proof its round is (`VerifyRound.provenance`)."""
+    return (f"- Verification stage: `{provenance['stage']}` (scope=`{provenance['scope']}`, base commit="
+            f"`{provenance['base_sha']}`, binding revision=`{provenance['binding_revision']}`, "
+            f"round=`{provenance['round_id']}`)\n")
+
+
+def pin_review_base(repo: Mapping[str, Any], local: Optional[dict[str, str]],
+                    verify_round: Optional[VerifyRound] = None) -> Optional[dict[str, str]]:
     """``local`` plus the one base its reviewers diff against, resolved once so the key and every Card share it:
     ``review_base_ref`` (``origin/<base>`` when the checkout has that tracking ref, else, or local-only, the local base)
     and its commit ``review_base``. Never asks the remote; ``ValueError`` when the ref resolves to no commit.
-    A Change (``None``) is diffed by its forge (`pin_change_base`)."""
+    A ``verify_round`` of a bound stage keeps the local base it resolved, and its Cards name that proof. A Change (``None``) is diffed by its forge
+    (`pin_change_base`)."""
     if local is None:
         return None
     path, base = str(repo["path"]), local["base_branch"]
     ref, full = f"refs/heads/{base}", f"refs/heads/{base}"
+    if verify_round is not None and verify_round.stage.base_sha is not None:
+        return {**local, "review_base_ref": ref, "review_base": verify_round.stage.base_sha,
+                "stage_line": _stage_line(verify_round.provenance(None))}
     if not is_local_only_repo(repo):
         tracking = f"refs/remotes/origin/{base}"
         found = git_ok(path, ["for-each-ref", "--format=%(refname)", tracking])
@@ -81,18 +94,19 @@ def review_target(ctx: Mapping[str, Any], repo: Mapping[str, Any], base_branch: 
                   change_base: Optional[ChangeBase]) -> ReviewTarget:
     """The round's target: a Change's bases are what `pin_change_base` read, a local branch's the base Mechanical
     Verification checked and the one `pin_review_base` pinned."""
-    info, local = ctx["target_info"], ctx["common"]["local"]
+    info, local, stage = ctx["target_info"], ctx["common"]["local"], ctx["verify_round"].stage
     base_commit = review_base = None
     if local is not None:
         ref = mv_base_ref({"target_mode": info["target_mode"], "base_branch": local["base_branch"]})
-        base_commit, review_base = commit_of(str(repo["path"]), ref), local["review_base"]
+        base_commit, review_base = stage.base_sha or commit_of(str(repo["path"]), ref), local["review_base"]
     elif change_base is not None:
         base_branch, base_commit = change_base.base_branch, change_base.base_sha
         review_base = change_base.diff_base_sha
     return ReviewTarget(
         repository=repo_identity(repo), workstream=ctx["workstream"], unit=ctx["unit"],
         parent=ctx["impl_card_id"] or None, change=ctx["pr"], branch=info["branch"], base_branch=base_branch,
-        base_commit=base_commit, review_base=review_base, head_sha=info["head_sha"])
+        base_commit=base_commit, review_base=review_base, head_sha=info["head_sha"],
+        binding_revision=stage.binding_revision)
 
 
 def review_checks(ctx: Mapping[str, Any], gate: Mapping[str, Any], mode: Optional[Mapping[str, Any]], *, rigor: str,

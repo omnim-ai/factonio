@@ -41,6 +41,11 @@ def checkout_path(repo: Mapping[str, Any]) -> Path:
     return Path(str(repo["path"])).expanduser()
 
 
+def current_binding(workstream: str) -> DeliveryBinding:
+    """The binding the Decision Trail records for ``workstream`` now (``unknown`` when it cannot be established)."""
+    return recorded_workstream(workstream)[0]
+
+
 # --- a bound Build -----------------------------------------------------------------------------------------------------
 
 

@@ -179,7 +179,8 @@ class ReviewTarget:
     """What a Verify round reviews: a numbered ``change`` or a local ``branch``, never both. ``base_commit`` is the
     live tip of a change's base branch on its forge, or the base Mechanical Verification checked for a local branch
     (``None``: unresolved, which never equals a known commit). ``review_base`` is the commit a local branch's reviewers
-    diff against, or the base of a change's diff where its forge stores one (else ``None``)."""
+    diff against, or the base of a change's diff where its forge stores one (else ``None``). ``binding_revision``: the
+    integration binding decision governing the round (``None``: never bound, and then no part of the key)."""
 
     repository: RepoIdentity
     workstream: str
@@ -191,6 +192,7 @@ class ReviewTarget:
     base_commit: Optional[str]
     review_base: Optional[str]
     head_sha: Optional[str]
+    binding_revision: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -237,7 +239,8 @@ def review_key(target: ReviewTarget, policy: ReviewPolicy) -> Optional[str]:
     head = full_sha_or_none(target.head_sha)
     if head is None:
         return None
-    payload = {"v": REVIEW_KEY_VERSION, "target": {**asdict(target), "head_sha": head},
+    facts = {k: v for k, v in asdict(target).items() if k != "binding_revision" or v is not None}
+    payload = {"v": REVIEW_KEY_VERSION, "target": {**facts, "head_sha": head},
                "policy": {**asdict(policy), "specialists": sorted(map(asdict, policy.specialists), key=lambda s: s["id"])}}
     text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return f"rk{REVIEW_KEY_VERSION}_{hashlib.sha256(text.encode('utf-8')).hexdigest()}"

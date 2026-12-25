@@ -129,6 +129,12 @@ and never writes to a remote. A binding that cannot be established blocks
 Build and delivery. Every publish, landing, restack and base-only update judges the binding again under the locks a change
 takes, board then registry, and holds them through its forge calls ([`repos/pause_gate.py`](../src/factonio/repos/pause_gate.py)).
 
+Verify of such a Workstream is one of two local stages ([`repos/verify_stage.py`](../src/factonio/repos/verify_stage.py)): a Unit
+branch against the local integration branch, or that branch against the default branch at the live upstream tip. Any other
+pair of branches is refused. Each round and its Mechanical Verification receipt record the stage, base commit and binding
+decision they proved, and a local landing counts a round only while all three are still current. Both stages keep the
+Repository's rigor. Only the Unit stage owes no specialist review.
+
 ### Direct owner decisions in Desktop
 
 Every new owner decision or approval ships with a direct Desktop `ActionV2` control through this boundary, unless the feature

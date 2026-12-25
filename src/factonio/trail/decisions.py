@@ -138,7 +138,7 @@ def log_decision(
     card_id: Optional[str] = None, actor: Optional[str] = None, why: Optional[str] = None,
     evidence: Optional[Mapping[str, Any]] = None, result: Optional[str] = None, supersedes_id: Optional[str] = None,
     db_path: Optional[Path] = None, reject_reserved: bool = False, idempotency_key: Optional[str] = None,
-) -> dict[str, Any]:
+    row_id: Optional[str] = None) -> dict[str, Any]:
     """Append one decision row and return it (enriched like `query_decisions`).
 
     Raises ``ValueError`` for an empty decision, non-object evidence, a ``supersedes_id`` that does not
@@ -148,12 +148,12 @@ def log_decision(
     ``idempotency_key`` see `log_decision_idempotent` (a replay returns the stored row). A Workstream's row appends
     only to an existing `trail.db` with the complete schema (only Workstream start's `bootstrap_store` creates one for
     a Workstream): a missing or damaged store is `TrailUnavailable` (``state_unknown``). A row with no Workstream (a
-    Repository-level owner write such as the specialist policy) creates a missing store, as before pause existed.
+    Repository-level owner write such as the specialist policy) creates a missing store, as before pause existed. ``row_id``: a fresh `new_decision_id`.
     """
     row, _ = _append_decision(
         decision, workstream=workstream, repo_slug=repo_slug, phase=phase, card_id=card_id, actor=actor, why=why,
         evidence=evidence, result=result, supersedes_id=supersedes_id, db_path=db_path,
-        reject_reserved=reject_reserved, idempotency_key=idempotency_key,
+        reject_reserved=reject_reserved, idempotency_key=idempotency_key, row_id=row_id,
     )
     return row
 
