@@ -11,22 +11,25 @@ import sys
 import threading
 import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from unittest import mock
 
+from tests import test_v2_owner_gates as gates
 from tests._env import isolated_hermes_home
+from tests.test_plan_review import WS, _owner
 from tests.test_summary_api_enrichment import OTHER, WORKSTREAM, _seed_cards
 from tests.test_v2_inbox import _seed_mixed
 from tests.test_v2_workstreams import API, _client, _home
 
 from factonio import metrics, trail
 from factonio.foundation.store_kanban import read_snapshot
-from factonio.orchestrator import pause, pause_owner
+from factonio.orchestrator import desktop_gates, pause, pause_owner, plan_review
 from factonio.projections import memo, watermark
 from factonio.projections.workstream_grains import VIEW
+from factonio.trail import store as trail_store
 
 
 class TestLiveReads(unittest.TestCase):
@@ -227,32 +230,72 @@ with mock.patch.object(module, seam, side_effect=held):
 
 
 class TestOverlappingReads(unittest.TestCase):
-    def test_a_reader_in_another_process_that_outlasts_a_detail_read_leaves_no_sidecar(self) -> None:
-        for reader, end in (("events", "serves"), ("trail", "serves"), ("card", "serves"), ("plan", "serves"),
-                            ("promise", "serves"), ("rows", "serves"), ("card", "fails")):
-            with self.subTest(reader=reader, end=end), _home() as home, contextlib.ExitStack() as cleanup:
-                _seed_cards(home, time.time())
-                _, client = _client()
-                files, fetch = _files(home), metrics.thread_cards
-                self.assertEqual([f for f in files if f.endswith(("-wal", "-shm"))], [])
-                others: list[subprocess.Popen[str]] = []
+    def test_a_reader_in_another_process_that_outlasts_a_detail_read_leaves_at_most_what_the_next_read_removes(self) -> None:
+        both = ("kanban.db", "trail.db")
+        for reader, end, joined, commit, then in (
+                ("events", "serves", both, None, "read"), ("trail", "serves", both, None, "read"),
+                ("card", "serves", both, None, "read"), ("plan", "serves", both, None, "read"),
+                ("promise", "serves", ("kanban.db",), None, "read"), ("rows", "serves", ("trail.db",), None, "read"),
+                ("card", "fails", both, None, "read"), ("events", "serves", both, "joined", "read"),
+                ("events", "serves", both, "first", "read"), ("events", "serves", both, "joined", "write")):
+            with self.subTest(reader=reader, end=end, commit=commit, then=then), _home() as home, \
+                    contextlib.ExitStack() as cleanup:
+                self._outlasted_by_another_process(home, cleanup, reader, end, joined, commit, then)
 
-                def start_then_fetch(*args: Any, reader: str = reader, end: str = end, fetch: Any = fetch,
-                                     others: Any = others, cleanup: Any = cleanup, **kwargs: Any) -> Any:
-                    other = cleanup.enter_context(subprocess.Popen(
-                        [sys.executable, "-B", "-c", _READER, reader, end], stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}))
-                    cleanup.callback(other.kill)
-                    self.assertEqual(other.stdout.readline(), "READY\n")
-                    others.append(other)
-                    return fetch(*args, **kwargs)
+    def _outlasted_by_another_process(self, home: Path, cleanup: contextlib.ExitStack, reader: str, end: str,
+                                      joined: tuple[str, ...], commit: Optional[str], then: str) -> None:
+        """``commit``: to both stores before the reader opens them (``first``) or once it has read them (``joined``);
+        ``then``: who closes the stores next, a quiet ``read`` or ``write``."""
+        _seed_cards(home, time.time())
+        _, client = _client()
+        route = f"{API}/v2/workstreams/{OTHER}"
+        stores = {path.name: path for path in (home / "kanban.db", trail.trail_db_path())}
+        files, fetch, data = _files(home), metrics.thread_cards, [path.read_bytes() for path in stores.values()]
+        self.assertEqual([f for f in files if f.endswith(("-wal", "-shm"))], [])
+        others: list[subprocess.Popen[str]] = []
 
-                with mock.patch.object(metrics, "thread_cards", side_effect=start_then_fetch):
-                    detail = client.get(f"{API}/v2/workstreams/{OTHER}")
-                self.assertEqual((detail.status_code, len(others)), (200, 1), detail.text)
-                out, _ = others[0].communicate("\n", timeout=30)
-                self.assertEqual((out, others[0].returncode), ("SERVED\n" if end == "serves" else "FAILED\n", 0))
-                self.assertEqual(_files(home), files)
+        def write(title: str) -> None:
+            _rename(stores["kanban.db"], f"[define] {title}")
+            trail.log_decision("note", workstream=OTHER, why=title)
+
+        def start_then_fetch(*args: Any, **kwargs: Any) -> Any:
+            if commit == "first":
+                write("Newer")
+            other = cleanup.enter_context(subprocess.Popen(
+                [sys.executable, "-B", "-c", _READER, reader, end], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}))
+            cleanup.callback(other.kill)
+            self.assertEqual(other.stdout.readline(), "READY\n")
+            others.append(other)
+            if commit == "joined":
+                write("Newer")
+            return fetch(*args, **kwargs)
+
+        with mock.patch.object(metrics, "thread_cards", side_effect=start_then_fetch):
+            detail = client.get(route)
+        self.assertEqual((detail.status_code, len(others)), (200, 1), detail.text)
+        self.assertEqual(detail.json()["title"], "Other work")
+        out, _ = others[0].communicate("\n", timeout=30)
+        self.assertEqual((out, others[0].returncode), ("SERVED\n" if end == "serves" else "FAILED\n", 0))
+        # SQLite removes the pair only on a close that may write; the other process's ``mode=ro`` one may not.
+        pairs = {str(stores[name].relative_to(home)) + suffix for name in joined for suffix in ("-wal", "-shm")}
+        self.assertLessEqual(set(files), set(_files(home)))
+        self.assertLessEqual(set(_files(home)) - set(files), pairs)
+        if then == "write":
+            write("Newest")
+            self.assertEqual(_files(home), files)
+        title = "Newest" if then == "write" else "Newer" if commit else "Other work"
+        after = client.get(route)
+        self.assertEqual((after.status_code, after.json()["title"]), (200, title), after.text)
+        self.assertEqual(_files(home), files)
+        if not commit:
+            self.assertEqual([path.read_bytes() for path in stores.values()], data)
+        notes = [why for why in ("Newer", "Newest") if commit and (why == "Newer" or then == "write")]
+        for name, sql, rows in (("kanban.db", "SELECT title FROM tasks WHERE id = 't_other'", [f"[define] {title}"]),
+                                ("trail.db", "SELECT why FROM decisions WHERE decision = 'note' ORDER BY id", notes)):
+            with closing(sqlite3.connect(f"{stores[name].as_uri()}?immutable=1", uri=True)) as conn:
+                self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertEqual([row[0] for row in conn.execute(sql)], rows)
 
     def test_a_change_feed_read_that_outlasts_a_detail_read_leaves_no_sidecar(self) -> None:
         for commit in (False, True):
@@ -335,7 +378,6 @@ class TestOverlappingReads(unittest.TestCase):
             with contextlib.ExitStack() as other:
                 with self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O"), watermark.pin_kanban() as conn, \
                         read_snapshot(conn):
-                    _rename(board, "[define] In the WAL")  # so the other read joins the WAL
                     other.enter_context(watermark.open_kanban())
                     raise sqlite3.OperationalError("disk I/O")
                 _rename(board, "[define] Newer")  # no snapshot is left to hold the checkpoint back
@@ -358,6 +400,81 @@ class TestOverlappingReads(unittest.TestCase):
                 assert after is not None
                 self.assertEqual(after.execute("SELECT title FROM tasks WHERE id = 't_other'").fetchone()[0],
                                  "[define] Newer")
+
+
+class TestCheckpointsDuringGuardedReads(unittest.TestCase):
+    """A commit and a checkpoint land after a real query of an owner's guarded read, while another connection holds the
+    store's empty WAL: the read keeps its snapshot, so an unchanged plan or promise stays available."""
+
+    @contextlib.contextmanager
+    def _checkpoint_after(self, module: Any, seam: str, store: Path, commit: Callable[[], Any],
+                          due: Callable[[], Any] = lambda: True) -> Iterator[None]:
+        """Run ``commit`` and a passive checkpoint of ``store`` after each query ``module.seam`` made once ``due``."""
+        query, checkpoints = getattr(module, seam), []
+        with closing(sqlite3.connect(store, check_same_thread=False)) as keeper:
+            keeper.execute("SELECT 1 FROM sqlite_master").fetchone()
+            self.assertEqual(os.stat(f"{store}-wal").st_size, 0)
+
+            def commit_after_query(*args: Any, **kwargs: Any) -> Any:
+                result = query(*args, **kwargs)
+                if due():
+                    commit()
+                    checkpoints.append(keeper.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()[1])
+                return result
+
+            with mock.patch.object(module, seam, side_effect=commit_after_query):
+                yield
+        self.assertTrue(checkpoints and all(checkpoints), checkpoints)  # frames of the commit were in the WAL
+
+    def _heartbeat(self, card: str) -> None:
+        with closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"], timeout=1)) as writer:
+            writer.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES (?, 'heartbeat', 1)", (card,))
+            writer.commit()
+
+    def test_plan_status_stays_available_and_a_genuine_error_does_not(self) -> None:
+        for name in ("kanban.db", "trail.db"):
+            with self.subTest(store=name), _owner() as fx:
+                card = fx.defined()
+                fx.policy("ask")
+                quiet = fx.status()
+                self.assertEqual((quiet["ok"], quiet["state"]), (True, "awaiting"), quiet)
+                module, seam, path, commit = {
+                    "kanban.db": (plan_review, "query_workstream_cards", Path(os.environ["HERMES_KANBAN_DB"]),
+                                  lambda card=card: self._heartbeat(card)),
+                    "trail.db": (trail_store, "workstream_rows_on_conn", trail.trail_db_path(),
+                                 lambda: trail.log_decision("note", workstream=WS, why="Unrelated note")),
+                }[name]
+                with self._checkpoint_after(module, seam, path, commit):
+                    self.assertEqual(fx.status(), quiet)
+                self.assertEqual(fx.status(), quiet)
+                with mock.patch.object(module, seam, side_effect=sqlite3.OperationalError("disk I/O error")):
+                    self.assertFalse(fx.status()["ok"])
+
+    def test_an_approval_is_recorded_once_and_reported_with_its_decision(self) -> None:
+        with _owner() as fx:
+            card = fx.defined()
+            fx.policy("ask")
+            version = fx.status()["version"]
+            with self._checkpoint_after(plan_review, "query_workstream_cards", Path(os.environ["HERMES_KANBAN_DB"]),
+                                        lambda: self._heartbeat(card), due=fx.decisions):
+                result = fx.choose("approve")
+            [row] = fx.decisions()
+            self.assertEqual((result["ok"], result.get("state"), result.get("version"), result.get("decision_id")),
+                             (True, "approved", version, row["id"]), result)
+            self.assertEqual(fx.status()["state"], "approved")
+
+    def test_a_valid_promise_approval_is_recorded_on_the_first_request(self) -> None:
+        case = gates.TestPromiseGate()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        with case.waiting():
+            sent = gates.body(case.offers()[""], "Approved as shown.")
+            with mock.patch.object(desktop_gates, "query_workstreams_cards", side_effect=sqlite3.OperationalError("disk I/O")):
+                case.refused(case.api.post(gates.PROMISE, sent), 503, "store_unavailable")
+            with self._checkpoint_after(desktop_gates, "query_workstreams_cards", Path(os.environ["HERMES_KANBAN_DB"]),
+                                        lambda: self._heartbeat("t_am")):
+                done = case.recorded(case.api.post(gates.PROMISE, sent))
+            self.assertEqual([row["id"] for row in gates._rows("promise_approval")], [done["decision_id"]])
 
 
 class TestPinnedStore(unittest.TestCase):
