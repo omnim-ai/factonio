@@ -8,6 +8,7 @@ import copy
 import functools
 import json
 import sys
+import threading
 import unittest
 from typing import Any, Optional
 from unittest import mock
@@ -470,6 +471,139 @@ class TestControllingAttemptGates(_Home):
                     lg._finish(card, "pass", "sdk", head=head)
                     done = act()
                     self.assertTrue(done.get("published") or done.get("merged"), done)
+
+    def _races(self, admit: Any) -> dict[str, tuple[dict[str, Any], bool]]:
+        """``{path: (result, whether its write happened)}`` of a GitHub merge, a publication and a local landing
+        whose review passed, each running ``admit(**rerun arguments)`` after its last other check."""
+        from factonio import repos
+        from factonio.repos import publish_change as pc, publish_merge as pm
+        from tests._repo_fixtures import _set_repo_field, seed_local_verification
+        from tests.test_merge_method_and_ask_defaults import _verify_card
+
+        def after(module: Any, name: str, **kw: Any) -> Any:
+            real = getattr(module, name)
+
+            def checked(*a: Any, **k: Any) -> Any:
+                out = real(*a, **k)
+                admit(**kw)
+                return out
+            return mock.patch.object(module, name, checked)
+
+        out: dict[str, tuple[dict[str, Any], bool]] = {}
+        code, behavior = _verify_card("code"), _verify_card("behavior")
+        _complete(code, "pass")
+        _complete(behavior, "pass")
+        self.round(workstream="t-m", verify_code_task_id=code, verify_behavior_task_id=behavior)
+        gh = FakeGh()
+        with mock.patch("factonio.repos._run_gh", gh), after(pm, "land_store_refusal"):
+            out["merge"] = repos.merge_pr(REPO, 21, expected_head_sha=SHA), bool(lg._merges(gh))
+        with isolated_hermes_home() as home, lg._git_env():
+            fx = lg.PublishFixture(home)
+            app = lg._local_git(home, branch="main")
+            lg._git(app, "checkout", "-q", "-b", "feat/x")
+            sha = lg._commit(app, {"y.txt": "y\n"}, "feat")
+            lg._git(app, "checkout", "-q", "main")
+            base = lg._git(app, "rev-parse", "main")
+            repos.add_repo("local/app", local_path=str(app))
+            for repo, slug, head in ((REPO, "acme-sample", fx.sha), ("local/app", "local-app", sha)):
+                _set_repo_field(slug, specialist_reviewers=TWO)
+                code, behavior = seed_local_verification(repo, "feat/x", head, "main")
+                cards = lg._round(TWO, pr=None, branch="feat/x", head=head, slug=slug, verify_code_task_id=code,
+                                  verify_behavior_task_id=behavior, repo=repo, workstream="t-pub")
+                for rid in ("sdk", "api"):
+                    lg._finish(cards[rid], "pass", rid, head=head)
+                at = {"repo": repo, "target": lg._local_lines("feat/x", head=head), "change_id": "feat/x",
+                      "of": rounds()[-1]}
+                if repo == REPO:
+                    with mock.patch("factonio.repos._run_gh", lg.PublishGh(head=head)), after(pc, "check_base", **at):
+                        res = repos.publish_pr(repo, "feat/x", expected_head_sha=head, title="t")
+                    out["publish"] = res, fx.origin_ref("feat/x") is not None
+                else:
+                    with after(pm, "land_store_refusal", **at):
+                        res = repos.land_change(slug, "feat/x", expected_head_sha=head, delete_branch=False,
+                                                workstream="t-pub")
+                    out["local"] = res, lg._git(app, "rev-parse", "main") != base
+        return out
+
+    def test_a_required_replacement_admitted_after_authorization_stops_every_write(self):
+        def passed_again(**kw: Any) -> None:
+            head = kw["of"]["evidence"]["head_sha"] if kw else SHA
+            lg._finish(rerun("sdk", **kw), "pass", "sdk", head=head)
+
+        for name, admit, needle in (("pending", functools.partial(rerun, "sdk"), "sdk is pending"),
+                                    ("passed again", passed_again, "evidence changed")):
+            for path, (res, wrote) in self._races(admit).items():
+                with self.subTest(name, path=path):
+                    self.assertEqual((wrote, res["ok"], res.get("refused"), res.get("check")),
+                                     (False, False, True, "specialist_review"), res)
+                    self.assertIn(needle, res["error"])
+                    self.assertEqual(row_of(res["specialist_review"], "sdk")["controlling_attempt"], 2)
+            self.setUp()
+
+    def test_an_advisory_replacement_or_none_never_stops_a_write(self):
+        for attempt, admit in ((2, functools.partial(rerun, "maint")), (1, lambda **_kw: None)):
+            for path, (res, wrote) in self._races(admit).items():
+                with self.subTest(path=path, attempt=attempt):
+                    self.assertTrue(wrote and res["ok"], res)
+                    self.assertEqual((res["specialist_review"]["state"],
+                                      row_of(res["specialist_review"], "maint")["controlling_attempt"]), ("pass", attempt))
+            self.setUp()
+
+    def test_no_replacement_is_admitted_while_a_write_runs(self):
+        from factonio.config.config import kanban_spawn_lock
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.repos.specialist_clearance import SpecialistClearance
+
+        self.round()
+        clearance, admitted = SpecialistClearance(), threading.Event()
+        clearance.decide(lambda: lg._review(CHANGE))
+
+        def admit() -> None:
+            with kanban_spawn_lock(resolve_kanban_db_path()):
+                admitted.set()
+
+        other = threading.Thread(target=admit)
+        with clearance.held() as moved:
+            self.assertIsNone(moved)
+            other.start()
+            self.assertFalse(admitted.wait(0.3))
+        other.join(10)
+        self.assertTrue(admitted.is_set())
+
+    def test_a_board_that_cannot_be_locked_refuses_and_a_target_without_reviewers_takes_no_lock(self):
+        from factonio.foundation.store_kanban import BoardUnavailable
+        from factonio.repos import specialist_clearance as sc
+
+        self.round()
+        none = {"state": "not_applicable", "reviewers": [], "round": None}
+        with mock.patch.object(sc, "kanban_spawn_lock", side_effect=BoardUnavailable("locked out")):
+            for read, needle in ((lambda: lg._review(CHANGE), "locked out"), (lambda: none, None)):
+                clearance = sc.SpecialistClearance()
+                clearance.decide(read)
+                with clearance.held() as moved:
+                    self.assertEqual(moved if needle is None else needle in str(moved), needle and True)
+
+    def test_a_gitlab_landing_is_held_to_the_same_review(self):
+        from types import SimpleNamespace
+
+        from factonio.repos import publish_merge as pm
+        from factonio.repos.specialist_clearance import SpecialistClearance
+
+        for reviewer, landed in (("sdk", False), ("maint", True)):
+            with self.subTest(reviewer=reviewer):
+                self.setUp()
+                self.round()
+                clearance, res = SpecialistClearance(), {"url": None, "countersigned": True, "countersign_decision_id": "d_1"}
+                clearance.decide(lambda: lg._review(CHANGE))
+                rerun(reviewer)
+                forge = mock.Mock()
+                forge.land_change.return_value = SimpleNamespace(
+                    ok=True, merged=True, state="MERGED", refused=False, landed_sha=SHA, url="u", error=None, merged_at=None,
+                    merged_base_branch="main", merge_commit_sha=SHA)
+                with mock.patch.object(pm, "repo_forge", return_value=forge), mock.patch.object(pm, "repo_identity"):
+                    done = pm._land_with_adapter(res, {"repo": REPO}, 21, SHA, "squash", "main", False, clearance)
+                self.assertEqual((done, forge.land_change.called, res.get("check"), res["countersign_decision_id"]),
+                                 (True, True, None, "d_1") if landed else (False, False, "specialist_review", None))
 
     def test_a_local_branch_and_the_change_it_became_share_the_replacement(self):
         from factonio import trail

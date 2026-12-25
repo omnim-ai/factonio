@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, open_kanban_ro
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, SPECIALIST_PHASE, WORKER_PROFILE
-from ..trail.reserved_rows import specialist_reruns
+from ..trail.reserved_rows import specialist_reruns, specialist_reruns_on
 from ..verification.panel import card_verdict, classify_phase, classify_phase_from_card
 from ..verification.rounds import replaced_card_ids
 
@@ -222,10 +222,12 @@ def linked_cards(db_path: Path, tasks: list[dict[str, Any]]) -> list[dict[str, A
     return [{**t, "parents": parents.get(str(t["id"]), [])} for t in tasks]
 
 
-def without_replaced_attempts(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def without_replaced_attempts(cards: list[dict[str, Any]], *, conn: Optional[sqlite3.Connection] = None
+                              ) -> list[dict[str, Any]]:
     """``cards`` without those of a specialist attempt an accepted rerun replaced: history that no longer reports for its
-    round. The Trail is read only when a specialist Card is among them; its read errors propagate."""
+    round. The Trail is read (on ``conn`` when lent) only when a specialist Card is among them; its read errors
+    propagate."""
     if not any(classify_phase_from_card(c) == SPECIALIST_PHASE for c in cards):
         return cards
-    replaced = replaced_card_ids(specialist_reruns())
+    replaced = replaced_card_ids(specialist_reruns() if conn is None else specialist_reruns_on(conn))
     return [c for c in cards if str(c["id"]) not in replaced]

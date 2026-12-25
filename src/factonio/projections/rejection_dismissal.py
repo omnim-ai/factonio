@@ -2,12 +2,12 @@
 `POST /v2/inbox/{item_id}/rejection` share (#639).
 
 A dismissal is bound to a canonical target: Workstream, Unit, registered Repository, typed Change, full head, rejection
-kind and the governing round with its exact failing set (Cards with the runs that decided them and their Verdicts). A
-fresh rejection is another target, so it asks again; one whose deciding run is unknown has no target, so no dismissal
-hides it. `resolve` applies it after everything that already settles a
-rejection (closure, supersession, an unconfirmed or closed Change, a pending Retry): only an otherwise actionable
-rejection can be dismissed or restored. It moves the prompt, never a gate: countersigning, publishing and landing read
-none of this.
+kind and the governing round with its exact failing set (Cards with the runs that decided them and their Verdicts; for
+specialists also every required attempt once one was replaced). A fresh rejection is another target, so it asks again;
+one whose deciding run is unknown has no target, so no dismissal hides it. `resolve` applies it after
+everything that already settles a rejection (closure, supersession, an unconfirmed or closed Change, a pending Retry):
+only an otherwise actionable rejection can be dismissed or restored. It moves the prompt, never a gate: countersigning,
+publishing and landing read none of this.
 """
 
 from __future__ import annotations
@@ -116,13 +116,14 @@ def _specialists(unit: Row, sign: Row, facts: WorkstreamFacts) -> Optional[_Reje
     round and its Cards may belong to any Workstream, so the runs come from the review's own evidence."""
     review = (facts.specialist_reviews.get(str(unit["key"])) or {}).get("review") or {}
     round_, failing = review.get("round") or {}, set(sign["pins"]["specialist_reviewer_ids"])
+    generation = sign["pins"].get("specialist_generation")  # absent before any required replacement, as in the pins
     runs = review.get(DECIDING_RUNS) or {}
     rows = sorted((r for r in review.get("reviewers") or () if r.get("id") in failing), key=lambda r: str(r["id"]))
     if not round_.get("id") or {r["id"] for r in rows} != failing or not failing <= runs.keys():
         return None
     return _Rejection({"round": {
         "id": str(round_["id"]), "base_branch": sign["pins"].get("base_branch"),
-        "policy_revision": sign["pins"]["policy_revision"],
+        "policy_revision": sign["pins"]["policy_revision"], **({} if generation is None else {"generation": generation}),
         "reviewers": [{"id": r["id"], "card_id": r.get("card_id"),
                        "run_id": runs[r["id"]], "verdict": r.get("verdict") or r.get("state")} for r in rows]}},
         "Required specialist reviews", round_.get("index"),
