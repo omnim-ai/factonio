@@ -4,7 +4,8 @@ the ones it reviewed, and whether its Unit has a Retry left for it (`retry_charg
 `verification.rounds` owns the attempts themselves (`rerun_refusal`, `build_rerun_evidence`). Here:
 
 - **Request** (`parse_request`): strict types, no caller-supplied actor, never coerced.
-- **Inputs** (`pins_problem`, `reviewer_problem`): a replacement reads exactly what the round read, or a full Verify is due.
+- **Inputs** (`pins_problem`, `reviewer_problem`, `build_problem`): a replacement reads exactly what the round
+  read, or a full Verify is due. `offer_problem` checks what a confirmed offer named.
 - **Allowance** (`rerun_allowance`): the last Retry may be spent once. A fresh limit follows only a Build the owner's
   decision already allowed, and a one-Build decision buys no rerun.
 """
@@ -129,6 +130,39 @@ def pins_problem(recorded: RerunPins, live: RerunPins) -> Optional[str]:
     if None in recorded.inputs.values() or dict(recorded.inputs) != dict(live.inputs):
         return f"the Specification or approved Design is not provably the one this round reviewed; {FULL_VERIFY}"
     return None
+
+
+def recorded_pins_of(row: Row, binding: Row) -> RerunPins:
+    """The pins the round ``row`` (`rounds.round_binding` ``binding``) recorded; an input it did not record is absent."""
+    pins = row["evidence"].get("review_pins")
+    inputs = pins.get("inputs") if isinstance(pins, Mapping) else None
+    return RerunPins(**{k: binding[k] for k, _ in _PIN_LABELS}, inputs=inputs if isinstance(inputs, Mapping) else {})
+
+
+_OFFER_LABELS = (("unit", "Unit"), *(p for p in _PIN_LABELS if p[0] in ("head_sha", "base_branch", "policy_revision")))
+
+
+def offer_problem(offered: Optional[Row], binding: Row) -> Optional[str]:
+    """Which pin of the offer a caller confirmed (``{unit, head_sha, base_branch, policy_revision}``; ``None``: a surface
+    that names only the round) is not exactly the round's own; ``None`` as a Unit names the implicit one only."""
+    wrong = [] if offered is None else [label for field, label in _OFFER_LABELS if offered[field] != binding[field]]
+    return f"the confirmed {', '.join(wrong)} is not what Verify round {binding['round_id']} recorded; read its status " \
+           "again" if wrong else None
+
+
+def build_problem(unit_builds: Sequence[Row], binding: Row) -> Optional[str]:
+    """Why the Unit's Builds (oldest first) retire the round: one after the reviewed Build, or one still at work, is about
+    to move its head."""
+    builds = [b for b in unit_builds
+              if str(b["id"]) == binding["parent"] or b.get("status") not in ("archived", "cancelled")]
+    if builds and (binding["parent"] not in (None, str(builds[-1]["id"]))
+                   or builds[-1].get("status") not in ("done", "archived", "cancelled")):
+        return f"Build Card {builds[-1]['id']} follows this Verify round; run a fresh full Verify once it is done"
+    return None
+
+
+def deleted_build_problem(parent: str) -> str:
+    return f"Build Card {parent}, which this Verify round reviewed, no longer exists; {FULL_VERIFY}"
 
 
 _MODEL_FIELDS = ("provider", "model", "reasoning_effort")

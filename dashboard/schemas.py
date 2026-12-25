@@ -26,7 +26,8 @@ __all__ = [
     "QueueParentV2", "QueueReasonV2", "DependencyNodeV2", "DependencyPlanV2", "CiFreshnessV2",
     "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
     "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
-    "CountersignV2", "EarlierRunV2", "RunCountsV2", "CrashStopV2", "MechanicalRunV2", "MechanicalRoundV2", "RetrySummaryV2", "SpecialistReviewerV2",
+    "CountersignV2", "SpecialistAttemptV2", "SpecialistRerunRequest", "SpecialistRerunResponse", "SpecialistRerunErrorDetail", "SpecialistRerunError",
+    "EarlierRunV2", "RunCountsV2", "CrashStopV2", "MechanicalRunV2", "MechanicalRoundV2", "RetrySummaryV2", "SpecialistReviewerV2",
     "SpecialistRoundV2", "SpecialistHistoryV2", "SpecialistReviewV2", "RetryV2", "UnitDetailV2", "ArenaV2",
     "PauseRunningV2", "PauseForgeOperationV2", "WorkstreamPauseV2", "WorkstreamDetailResponse", "PauseResponse",
     "ResumeInvalidatedV2", "ResumeStartedV2", "ResumeResponse", "AttentionPreviewV2",
@@ -140,7 +141,8 @@ class ActionDescriptor(_Wire):
 
 if TYPE_CHECKING:
     from dashboard.schemas_actions import (ActionInputV2, ActionV2, MergeOnlyLimitRequest, MergeOnlyLimitResponse, PlanDecisionRequest,
-                                           PlanDecisionResponse, PromiseApprovalRequest, PromiseApprovalResponse)
+                                           PlanDecisionResponse, PromiseApprovalRequest, PromiseApprovalResponse, SpecialistAttemptV2,
+                                           SpecialistRerunError, SpecialistRerunErrorDetail, SpecialistRerunRequest, SpecialistRerunResponse)
 with open(__file__.removesuffix("schemas.py") + "schemas_actions.py", encoding="utf-8") as _actions: exec(compile(_actions.read(), _actions.name, "exec"))  # by path, like schemas_history.py below
 
 
@@ -755,9 +757,13 @@ class CountersignV2(_Wire): id: str; panel_id: Optional[str]
 class SpecialistReviewerV2(_Wire):
     id: str; name: str; role: str; state: str; label: str; tone: ToneV2; verdict: Optional[str]; reason: Optional[str]; findings: list[str]
     model: Optional[SpecialistResolvedModelV2]; card_id: Optional[str]; head_sha: Optional[str]; brief_sha256: Optional[str]; action: Optional[str]
+    # Absent from an older backend. The flat fields above are the controlling attempt's; a current reviewer has an action or a reason, an earlier round neither.
+    controlling_attempt: Optional[int] = Field(default=None, ge=1); attempts: list[SpecialistAttemptV2] = Field(default_factory=list)  # oldest first
+    rerun_action: Optional[ActionV2] = None; rerun_disabled_reason: Optional[str] = None
 class SpecialistRoundV2(_Wire):
     id: str; index: Optional[int]; ts: Optional[str]; head_sha: Optional[str]; base_branch: Optional[str]; policy_revision: Optional[str]
     pr_number: Optional[int]; branch: Optional[str]; workstream: Optional[str]; rostered: bool
+    unit: Optional[str] = None; diff_base_sha: Optional[str] = None; mechanical_verify_decision_id: Optional[str] = None  # null: not recorded
 class SpecialistHistoryV2(SpecialistRoundV2): reviewers: list[SpecialistReviewerV2]  # the round's results as reviewed
 class SpecialistReviewV2(_Wire):
     state: str; label: str; tone: ToneV2; reason: str; policy_revision: Optional[str]; head_sha: Optional[str]; base_branch: Optional[str]

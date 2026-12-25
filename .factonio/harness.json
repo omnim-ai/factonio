@@ -123,6 +123,7 @@
         "src/factonio/verification/retry_assessment.py",
         "src/factonio/verification/retry_charges.py",
         "src/factonio/verification/specialist_rerun.py",
+        "src/factonio/verification/rerun_proof.py",
         "src/factonio/verification/retry_wake_notice.py",
         "src/factonio/verification/review_correction.py",
         "src/factonio/verification/use_cases.py"
@@ -777,6 +778,7 @@
       "POST /repos/{slug}/harness/approve",
       "POST /repos/{slug}/harness/audit",
       "POST /retry-decision",
+      "POST /specialists/rerun",
       "POST /trail/decisions",
       "POST /v2/decision-host/probes/{probe_id}/choices",
       "POST /v2/decision-host/probes/{probe_id}/reservations",

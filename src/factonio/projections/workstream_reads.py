@@ -130,12 +130,11 @@ _NO_REPO: RetryRepo = (None, None, None)
 
 
 def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str],
-                      repos: dict[str, RetryRepo]) -> dict[str, RetryInputs]:
+                      repos: dict[str, RetryRepo], reviewed: Sequence[str] = ()) -> dict[str, RetryInputs]:
     """The `RetryInputs` of each workstream that may serve a Retry-limit step (a recorded decision, or more Build
-    executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend more): the very rows
-    `guard_retry_limit` reads (every Card, archived too,
-    with its body, Kanban parents and idempotency key; full runs; the Trail rows), in one batch over the lent
-    connections. ``repos``: each workstream's registered Repository entry, resolved ``max_retries`` and resolved mode
+    executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend more) or a specialist rerun offer
+    (``reviewed``): the very rows `guard_retry_limit` reads (every Card, archived too, with its body, Kanban parents and
+    idempotency key; full runs; the Trail rows), in one batch over the lent connections. ``repos``: each workstream's registered Repository entry, resolved ``max_retries`` and resolved mode
     (the snapshot's, start evidence first; ``None``: unknown).
     ``sqlite3.Error`` when `kanban.db` cannot be read (the caller's 503). A `trail.db` these reads take as absent
     (`watermark.open_trail`) serves no step and no choice: unknown evidence authorizes nothing.
@@ -151,7 +150,7 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         limit = repos.get(name, _NO_REPO)[1]
         return limit is None or bound.get(name, 0) > limit
 
-    wanted = [n for n in names if rows is not None and (bool(rows[n]) or over(n))]
+    wanted = [n for n in names if rows is not None and (bool(rows[n]) or n in reviewed or over(n))]
     if not wanted:
         return {}
     status, tasks, runs = query_workstreams_cards(Path(), workstreams=wanted, conn=kconn, include_card_fields=True)

@@ -22,6 +22,7 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "rejection_dismissal": ("POST", "/v2/inbox/{item_id}/rejection"),
     "repo_settings": ("PATCH", "/repos/{slug}"),
     "retry_decision": ("POST", "/retry-decision"),
+    "rerun_specialist": ("POST", "/specialists/rerun"),
     "trail_audit": ("GET", "/trail/audit"),
     "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
     "workstream_done": ("POST", "/workstreams/{workstream}/done"),

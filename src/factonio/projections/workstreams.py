@@ -47,7 +47,7 @@ from ..verification.promise_wait import awaits_reply as awaits_reply
 from ..trail import receipt_history_from_trail, rejection_dismissals
 from ..verification.retry_charges import NO_RECORDS
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, specialists, stack_parent, store, taxonomy
-from . import unit_history
+from . import specialist_reruns, unit_history
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
 from .workstream_reads import RetryRepo, load_retry_inputs, load_runs as _runs, load_stop_events, start_whys as _start_whys
@@ -383,8 +383,9 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
                                                    {**facts.meta, UNIT_EVIDENCE: facts.evidence}, rows,
                                                    arenas=facts.arenas)
     rounds, retired = unit_round_facts(units, facts)  # one retirement decision: both countersigns, counts, items
-    reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts, retired)} for u in units]  # holds land
     views = retry_limit.unit_views(facts.retry, facts.workstream, facts.cards, facts.attempts, facts.host_roots)
+    spent = specialist_reruns.budget(facts, views)
+    reviewed = [{**u, "specialist_review": specialists.unit_review(u, facts, retired, spent)} for u in units]  # holds land
     retry = [retry_limit.view_of(views, u["cards"], lifecycle_unit(u, facts)["merged"] or change_lifecycle(
         u, facts.meta.get("change_gates")) == "closed") for u in reviewed]
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": [*unit_actions(
@@ -704,8 +705,9 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     receipts = receipt_history_from_trail(names, conn=tconn, keep=attributable(by_ws, runs))  # never others
     reasons, policies = load_blocks(kconn, tconn, cards, registry), dict[str, Policy]()
     humans, remotes, dismissals = ledger.human_counts_on(tconn, names), stack_parent.registered(registry), rejection_dismissals.rows_on(tconn, names)
-    retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
-        ws) or {}, policies) for ws in names})
+    metas = {ws: (result.get("workstreams") or {}).get(ws) or {} for ws in names}
+    retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
+        ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
     gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
     batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
     for ws in names:

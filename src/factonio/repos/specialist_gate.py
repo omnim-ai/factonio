@@ -44,7 +44,7 @@ from ..trail.store import (
 )
 from .forge import entry_checkout, repo_forge_id
 from .git_ops import verify_commit
-from .roster_index import RosterIndex, index_rosters, repo_spellings
+from .roster_index import GoverningRound, RosterIndex, index_rosters, repo_spellings
 from .round_scope import read_landing_round, round_matches as _round_matches
 from ..verification.land_gate import (
     SPECIALIST_ACTIONS,
@@ -58,7 +58,7 @@ from ..verification.pause import round_lane_ids
 from ..verification.panel_parts.stamps import REPO_LINE_RE, card_header_block, classify_phase, parse_specialist_stamp
 from ..verification.rounds import (
     UNREADABLE_RERUN, SubjectClaim, build_result_evidence, compared_pins, effective_roster, pinned_roster,
-    recorded_pins, required_attempts, rerun_round_id, review_generation, unplaced_rerun_seq,
+    recorded_pins, required_attempts, rerun_round_id, review_generation, round_binding, unplaced_rerun_seq,
 )
 
 Target = Mapping[str, Any]  # {"pr_number": int} or {"branch": str}
@@ -576,13 +576,15 @@ def rostered_claims(repo_spec: str, target: Target) -> list[Optional[SubjectClai
 
 
 def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapping[str, Any], *, trail_conn: Any,
-                       kanban_conn: Any, scopes: Optional[Mapping[str, str]] = None) -> dict[str, dict[str, Any]]:
+                       kanban_conn: Any, scopes: Optional[Mapping[str, str]] = None,
+                       governing: Optional[dict[str, GoverningRound]] = None) -> dict[str, dict[str, Any]]:
     """`specialist_review` (no built-in round binding) of each request ``{repo, target, live_head, target_base}``
     over an already read ``registry`` and lent `trail.db` / `kanban.db` connections inside the caller's read
     snapshots (``None``: that store is absent): one row read and index per Repository and family, and one Card read,
     however many requests, so every review of a read describes one store state. An unreadable store blocks the
     reviews it feeds; an unreadable Card only the requests of the ``scopes`` entry (a Workstream; default: one for
-    all) that rosters it. A request with ``landed`` gets the read-only `landed_review` of its merged target instead."""
+    all) that rosters it. A request with ``landed`` gets the read-only `landed_review` of its merged target instead;
+    ``governing`` receives the `GoverningRound` of every other one that has one."""
     policies = {}
     for spec in {str(req["repo"]) for req in requests.values()}:
         entry = get_repo(spec, dict(registry)) or {"repo": spec, "slug": ""}
@@ -599,7 +601,7 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
     for key in rounds.keys() & {k for k, req in requests.items() if req.get("landed")}:  # the landing before Cards
         rounds[key] = _pinned_rounds(rounds[key], _landing(requests[key]["target"], landings[_repo_key(plans[key][0])]))
     cards = _lent_cards(kanban_conn, {key: _card_ids(r) for key, r in rounds.items()}, scopes or {})
-    out = {}
+    out: dict[str, dict[str, Any]] = {}
     for key, (entry, error, reviewers, revision) in plans.items():
         req = requests[key]
         lent = (indexes.get(_repo_key(entry)), rounds.get(key, []), *cards.get(key, _NO_CARDS))
@@ -611,16 +613,27 @@ def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapp
                                            (*recorded[:4], index.countersigns_for(recorded[2]))):
                     out[key][SIGNED_ROUNDS] = signed
             continue
-        gathered: Gathered = (error, False, [], {}, [])
-        if error is None:
-            gathered = _request_gathered(*lent)
-        out[key] = _assemble(entry, req["target"], reviewers, revision, gathered,
-                             live_head=req["live_head"], target_base=req["target_base"])
-        if deciding := _deciding_runs(out[key], gathered[3]):
-            out[key][DECIDING_RUNS] = deciding
-        if signed := signed_rounds(entry, req["target"], gathered):
-            out[key][SIGNED_ROUNDS] = signed
+        out[key], ask = _live_review(entry, error, reviewers, revision, req, lent)
+        if governing is not None and ask is not None:
+            governing[key] = ask
     return out
+
+
+def _live_review(entry: dict[str, Any], error: Optional[str], reviewers: list[dict[str, Any]], revision: Optional[str],
+                 req: Mapping[str, Any], lent: tuple[Any, ...]) -> tuple[dict[str, Any], Optional[GoverningRound]]:
+    """One unlanded request's review with its private keys and its `GoverningRound` (``None``: no readable round with a
+    reviewer)."""
+    gathered: Gathered = _request_gathered(*lent) if error is None else (error, False, [], {}, [])
+    review = _assemble(entry, req["target"], reviewers, revision, gathered, live_head=req["live_head"],
+                       target_base=req["target_base"])
+    if deciding := _deciding_runs(review, gathered[3]):
+        review[DECIDING_RUNS] = deciding
+    if signed := signed_rounds(entry, req["target"], gathered):
+        review[SIGNED_ROUNDS] = signed
+    if gathered[0] is not None or not gathered[2] or not gathered[2][0][1]["reviewers"]:
+        return review, None
+    row, roster = gathered[2][0]
+    return review, GoverningRound(entry, reviewers, revision, req, row, roster, round_binding(row, roster, str(entry["repo"])))
 
 
 def _deciding_runs(review: Mapping[str, Any], cards: Mapping[str, Any]) -> dict[str, Any]:
