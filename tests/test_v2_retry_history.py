@@ -721,5 +721,33 @@ class TestQuietRunHistoryOnARealBoard(unittest.TestCase):
             self.assertEqual(served(client)[1]["run_counts"], _counts(4, 2, 2))
 
 
+class TestRetryStatus(unittest.TestCase):
+    def test_status_ignores_a_stored_ledger_example_on_a_running_retry(self):
+        import json
+
+        from tests import test_non_code_findings as review
+
+        case = review.FindingRetryCase()
+        case.setUp()
+        with case.factory():
+            cards = case.verify(case.build())
+            case.reviewed(cards, code=[review.CODE])
+            finding = cards["code"] + "#1"
+            retry = case.retry(finding)
+            body = case.assert_built(retry, finding)
+            self.assertIn("## Findings Ledger", body)
+            # Model a historical Card as stored, independent of today's evidence renderer.
+            case.edit("UPDATE tasks SET status='running', body=body||? WHERE id=?",
+                      "\n- Fixture: https://github.com/demo/app/pull/42 in report.\n", retry["task_id"])
+            rc, text = review._run_cli("status", "--workstream", review.WS, "--json")
+            self.assertEqual(rc, 0, text)
+            result = json.loads(text)
+            active = next(c for c in result["cards"] if c["id"] == retry["task_id"])
+            self.assertEqual(active["status"], "running")
+            self.assertEqual(result["workstreams"][review.WS]["repo"], review.REPO)
+            if active["pr"] is not None:
+                self.assertEqual((active["pr"]["repo"], active["pr"]["number"]), (review.REPO, 7))
+
+
 if __name__ == "__main__":
     unittest.main()
