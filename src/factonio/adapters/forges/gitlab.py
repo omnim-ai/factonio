@@ -75,8 +75,11 @@ _MR_STATES = {"opened": "open", "merged": "merged", "closed": "closed", "locked"
 _LISTED_MR_STATES = {"opened": "open", "merged": "merged", "closed": "closed"}
 # `detailed_merge_status` values with a definite answer; every other value (checking, ci_must_pass, ...) is unknown.
 _MERGE_STATUSES = {"mergeable": True, "conflict": False, "need_rebase": False, "broken_status": False}
-# `detailed_merge_status` values while GitLab still computes whether the merge request has conflicts.
-_UNSETTLED_MERGE_STATUSES = ("unchecked", "checking", "preparing")
+# `detailed_merge_status` values GitLab gives only once it knows whether the merge request has conflicts.
+_SETTLED_MERGE_STATUSES = frozenset({
+    "mergeable", "ci_must_pass", "ci_still_running", "discussions_not_resolved", "draft_status", "jira_association_missing",
+    "locked_lfs_files", "locked_paths", "merge_request_blocked", "merge_time", "not_approved", "requested_changes",
+    "security_policy_pipeline_check", "security_policy_violations", "status_checks_must_pass", "title_regex"})
 _JOB_STATUSES = {"success": "pass", "failed": "fail", "canceled": "fail", "skipped": "skipped"}
 # Aggregate `head_pipeline.status`es that are green; any other (failed, running, manual, ...) blocks the change.
 _GREEN_PIPELINE_STATUSES = ("success", "skipped")
@@ -226,11 +229,12 @@ def _mr_cross_project(mr: Mapping[str, Any]) -> bool:
 
 
 def _fits_base(mr: Mapping[str, Any]) -> Optional[bool]:
-    """`ChangeState.fits_base`: GitLab reports one merge status at a time, so ``has_conflicts`` is read beside it."""
+    """`ChangeState.fits_base`: GitLab reports one merge status at a time, so ``has_conflicts`` is read beside it.
+    A missing or unknown value of either proves nothing."""
     status = text_field(mr, "detailed_merge_status")
     if mr.get("has_conflicts") is True or _MERGE_STATUSES.get(status) is False:
         return False
-    return None if status in _UNSETTLED_MERGE_STATUSES else True
+    return True if mr.get("has_conflicts") is False and status in _SETTLED_MERGE_STATUSES else None
 
 
 def _source_branch_path(mr: Mapping[str, Any], iid: int) -> str:

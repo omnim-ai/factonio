@@ -564,13 +564,13 @@ def github_repair_evidence(thread_pages: Sequence[Mapping[str, Any]], context_pa
 
 def forge_repair_evidence(state: ChangeState, full_repo: str) -> RepairEvidence:
     """`RepairEvidence` of a forge-neutral `ChangeState`: its adapter reads every page or fails, and confirms each job
-    and thread itself. A Change the forge places in another Repository is not this one."""
+    and thread itself. A Change the forge does not place in this Repository is not this one."""
     unfailed = {c.name for c in state.checks if c.status != "fail"}
     failed = [c for c in state.checks if c.status == "fail"]
     names = [c.name for c in failed if c.confirmed is True and c.name.strip() and c.name not in unfailed]
     refs = _thread_refs((t.thread_id, t.comment_id) for t in state.review_threads if t.confirmed is True)
     return RepairEvidence(
-        coherent=(state.target_repo or full_repo).lower() == full_repo.lower(), fits_base=state.fits_base,
+        coherent=(state.target_repo or "").lower() == full_repo.lower(), fits_base=state.fits_base,
         failed=tuple(dict.fromkeys(names)), threads=refs,
         doubtful=len(names) < len(failed) or len(refs) < len(state.review_threads))
 
@@ -583,17 +583,19 @@ def _unconfirmed_state(gate: Mapping[str, Any], evidence: RepairEvidence) -> str
     return "pending" if waiting else "clean"
 
 
-def repair_state(gate: Mapping[str, Any], change: int, head_sha: str) -> str:
+def repair_state(gate: Mapping[str, Any], change: int, head_sha: str, base_branch: Optional[str]) -> str:
     """Pure: ``repair`` when a fresh gate read confirms a failed check or an unresolved review thread on the open
-    ``change`` at exactly ``head_sha``, with no conflict or required rebase before it; else what stands in the way:
-    ``unreadable``, ``closed``, ``moved``, ``doubtful``, ``conflict``, ``settling``, ``pending`` or ``clean``."""
+    ``change`` at exactly ``head_sha`` on ``base_branch`` (``None`` matches no base), with no conflict or required rebase
+    before it; else what stands in the way: ``unreadable``, ``closed``, ``moved``, ``doubtful``, ``conflict``,
+    ``settling``, ``pending`` or ``clean``."""
     if gate.get("ok") is not True:
         return "unreadable"
     evidence: RepairEvidence = gate[REPAIR_EVIDENCE]
     settled = (
         ("doubtful", evidence.coherent and gate["pr_number"] == change),
         ("closed", str(gate["state"]).upper() == "OPEN"),
-        ("moved", str(gate["head_sha"]).lower() == head_sha),
+        ("moved", str(gate["head_sha"]).lower() == head_sha and base_branch is not None
+         and gate["base_branch"] == base_branch),
         ("conflict", evidence.fits_base is not False and not gate["blocker_categories"]["conflicts"]),
     )
     stop = next((state for state, holds in settled if not holds), None)

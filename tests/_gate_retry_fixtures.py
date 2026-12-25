@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import subprocess
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._repo_fixtures import Gh, _check, _pr_node, _trail_rows
@@ -49,6 +49,14 @@ def note(resolved: Any = False, **fields: Any) -> dict[str, Any]:
     return {"id": "d1f00d", "notes": [raw if resolved is None else {**raw, "resolved": resolved}]}
 
 
+def _reviewed_on(live_base: Callable[[Any], str]) -> Any:
+    """Verify's live base read answers with the scripted Change's current base branch, at whatever head was asked for."""
+    from factonio.foundation.ports import ChangeBase
+
+    return mock.patch("factonio.orchestrator.verify.pin_change_base", side_effect=lambda repo, change, head, base: None
+                      if change is None else ChangeBase(base_branch=live_base(change), base_sha="c" * 40, head_sha=head))
+
+
 class GateCase(FindingRetryCase):
     """Drives the registered tools; only the forge CLI and Mechanical Verification are faked."""
 
@@ -58,13 +66,21 @@ class GateCase(FindingRetryCase):
         self.reviewed(lanes, code=[ADVICE])
         return f"{lanes['code']}#1"
 
+    def passed_again(self, build: str, advisory: str, **target: Any) -> None:
+        """One more round of ``build`` that passes with ``advisory`` still open."""
+        head = target.get("head_sha", HEAD)
+        for lane, card_id in self.verify(build, **target).items():
+            prior = [{"id": advisory, "status": "open", "evidence": "still there"}] if lane == "code" else []
+            self.report(card_id, head_sha=head, prior_findings=prior)
+
     def ask(self, **extra: Any) -> dict[str, Any]:
         return _call_tool(self.tools, "factonio_spawn_build", **{k: v for k, v in {**REQUEST, **extra}.items() if v is not None})
 
     @contextlib.contextmanager
     def github(self, *nodes: dict[str, Any], script: Optional[list[Any]] = None) -> Iterator[Gh]:
         forge = Gh({n["number"]: n for n in nodes}, script=script)
-        with mock.patch("factonio.repos._run_gh", forge), mock.patch("factonio.repos._graphql_sleep"):
+        with mock.patch("factonio.repos._run_gh", forge), mock.patch("factonio.repos._graphql_sleep"), \
+                _reviewed_on(lambda n: forge.prs[n]["baseRefName"] if n in forge.prs else "main"):
             yield forge
         self.assertEqual([c[:2] for c in forge.calls if c[:2] != ["api", "graphql"]], [], "a forge write")
 
@@ -72,7 +88,7 @@ class GateCase(FindingRetryCase):
     def gitlab(self, glab: Glab) -> Iterator[Glab]:
         from factonio.foundation.git_cli import use_runner
 
-        with use_runner(glab):
+        with use_runner(glab), _reviewed_on(lambda _: glab.mr["target_branch"]):
             yield glab
         for argv in glab.calls:
             self.assertEqual(argv[:4], ["glab", "api", "--method", "GET"], "a forge write")

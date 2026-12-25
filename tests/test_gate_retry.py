@@ -250,6 +250,7 @@ class TestGateEvidence(GateCase):
                                        "has not settled"),
             "another project": ({"jobs": [JOB], "pipeline": failed, "mr": {
                 "web_url": "https://gitlab.com/acme/other/-/merge_requests/7"}}, "incomplete or ambiguous"),
+            "no project named": ({"jobs": [JOB], "pipeline": failed, "mr": {"web_url": None}}, "incomplete or ambiguous"),
             "another merge request": ({"jobs": [JOB], "pipeline": failed, "mr": {
                 "iid": 8, "web_url": f"https://gitlab.com/{REPO}/-/merge_requests/8"}}, "incomplete or ambiguous"),
             "optional job": ({"jobs": [{**JOB, "allow_failure": True}]}, "No Build Card was created."),
@@ -271,15 +272,78 @@ class TestGateEvidence(GateCase):
                 self.assertTrue(self.refused(advisory, "", **extra).endswith("No Build Card was created."))
             self.assertEqual({a for c in forge.calls for a in c if a.startswith("number=")}, {"number=7"})
 
-    def test_a_build_and_round_that_disagree_read_no_forge(self):
+    def test_a_gitlab_change_fits_its_base_only_on_an_affirmative_answer(self):
+        absent, settling, rebase = object(), "has not settled", "Integrate the base"
+        cases = (("ci_must_pass", False, None), ("mergeable", False, None), ("discussions_not_resolved", False, None),
+                 ("ci_must_pass", None, settling), ("ci_must_pass", absent, settling), ("ci_must_pass", "false", settling),
+                 (None, False, settling), (absent, False, settling), ("", False, settling), ("brand_new", False, settling),
+                 ("brand_new", None, settling), (None, None, settling), (absent, absent, settling), (7, False, settling),
+                 ("unchecked", False, settling), ("preparing", False, settling), ("approvals_syncing", False, settling),
+                 ("conflict", False, rebase), ("need_rebase", None, rebase), (None, True, rebase), ("brand_new", True, rebase))
+        for status, conflicts, step in cases:
+            glab = Glab(jobs=[JOB], pipeline={"status": "failed"})
+            glab.mr = {k: v for k, v in {**glab.mr, "detailed_merge_status": status, "has_conflicts": conflicts}.items()
+                       if v is not absent}
+            with self.subTest(status=status, conflicts=conflicts), self.factory(forge="gitlab"), self.gitlab(glab):
+                advisory = self.passed_mr()
+                if step is None:
+                    self.repaired()
+                    self.assertEqual(self.unit(), (2, 0, 3))
+                else:
+                    self.refused(advisory, step)
+
+    def test_a_push_outside_factonio_counts_once_its_own_head_passed(self):
+        with self.factory(), self.github(pull(**FAILING)) as forge:
+            build = self.build()
+            lanes = self.verify(build)
+            self.reviewed(lanes, code=[ADVICE])
+            advisory = f"{lanes['code']}#1"
+            forge.prs[7] = pull(**FAILING, head_sha=OTHER)
+            self.assertNotIn("Build delivered", self.refused(advisory, "no longer at the head"))
+            self.passed_again(build, advisory, head_sha=OTHER)
+            forge.prs[7] = pull(**FAILING)
+            self.refused(advisory, "no longer at the head")  # the older round no longer counts
+            forge.prs[7] = pull(**FAILING, head_sha=OTHER)
+            self.assertIn(f"at its verified head `{OTHER}`", self.repaired()[1])
+            self.assertEqual(self.unit(), (2, 0, 3))
+
+    def test_a_retargeted_change_counts_once_it_passed_on_its_new_base(self):
+        with self.factory(), self.github(pull(**FAILING, base_branch="feat/parent")) as forge:
+            build = self.build(base_branch="feat/parent", stack_parent_change_id=5)
+            lanes = self.verify(build)
+            self.reviewed(lanes, code=[ADVICE])
+            advisory = f"{lanes['code']}#1"
+            forge.prs[7] = pull(**FAILING, base_branch="release")
+            for extra in ({}, {"base_branch": "release"}, {"base_branch": "feat/parent"}):
+                self.refused(advisory, "no longer at the head and base branch", **extra)
+            self.passed_again(build, advisory)
+            body, _ = self.repaired()
+            self.assertIn("- Target base branch: `release`\n", body)
+            self.assertIn("already open against `release`", body)
+            self.assertNotIn("Stack parent Change", body)
+            self.assertEqual(self.unit(), (2, 0, 3))
+
+    def test_a_round_that_recorded_no_base_proves_none(self):
+        with self.factory(), self.github(pull(**FAILING)):
+            build = self.build()
+            with mock.patch("factonio.orchestrator.verify_identity.REVIEWED_BASE", "unknown"):
+                lanes = self.verify(build)
+            self.reviewed(lanes, code=[ADVICE])
+            advisory = f"{lanes['code']}#1"
+            self.refused(advisory, "Verify it as it is now")
+            self.passed_again(build, advisory)
+            self.repaired()
+
+    def test_a_round_of_another_change_reads_no_forge(self):
         with self.factory(), self.github(pull(**FAILING), pull(8, **FAILING)) as forge:
-            for name, delivery in {"another Change": {"number": 8}, "another head": {"head": OTHER}}.items():
-                with self.subTest(name), self.factory():
-                    build = self.build(**delivery)
-                    lanes = self.verify(build)
-                    self.reviewed(lanes, code=[ADVICE])
-                    self.refused(f"{lanes['code']}#1", "was not checked")
+            build = self.build(number=8)
+            lanes = self.verify(build)
+            self.reviewed(lanes, code=[ADVICE])
+            advisory = f"{lanes['code']}#1"
+            self.refused(advisory, f"Verify Change `{REPO}#8` as it is now")
             self.assertEqual(forge.calls, [])
+            self.passed_again(build, advisory, change_id=8)
+            self.assertIn(f"`{REPO}#8` at its verified head", self.repaired()[1])
 
     def _passed_branch(self, home):
         """A local branch reviewed in the registered checkout: ``(advisory, reviewed head)``."""
@@ -309,10 +373,10 @@ class TestGateEvidence(GateCase):
         with self.factory(publish_policy="ask") as home, self.github() as forge:
             advisory, head = self._passed_branch(home)
             forge.prs[7] = pull(**FAILING, head_sha=head)
-            self.assertTrue(self.refused(advisory, "").endswith("No Build Card was created."))
+            self.refused(advisory, "no publication record links the branch head")
             for wrong in ({"head_sha": OTHER}, {"branch": "feat/y"}, {"base_branch": "release"}, {"repo": "acme/other"}):
                 self._published(head, **wrong)
-                self.assertTrue(self.refused(advisory, "").endswith("No Build Card was created."))
+                self.refused(advisory, "no publication record links the branch head")
             self.assertEqual(forge.calls, [])
             self._published(head)
             body, section = self.repaired()
@@ -320,8 +384,23 @@ class TestGateEvidence(GateCase):
             self.assertIn(f"`{REPO}#7` at its verified head `{head}`", section)
             self.assertNotIn("## Change Publication", body)
 
+    def test_a_local_head_without_a_publication_names_that_missing_link(self):
+        with self.factory(publish_policy="ask") as home, self.github() as forge:
+            advisory, head = self._passed_branch(home)
+            self._published(head)
+            forge.prs[7] = pull(**FAILING, head_sha=head)
+            repair = self.ask()
+            self.assertIs(repair["ok"], True, repair)
+            handoff = {"repo": REPO, "branch": "feat/x", "base_branch": "main", "head_sha": OTHER}
+            _complete(repair["task_id"], handoff)
+            forge.prs[7] = pull(**FAILING, head_sha=OTHER)
+            self.passed_again(repair["task_id"], advisory, head_sha=OTHER)
+            self.refused(advisory, "no publication record links the branch head")
+            _complete(repair["task_id"], {**handoff, "pr_number": 7})  # the step the refusal gives
+            self.assertIn(f"`{REPO}#7` at its verified head `{OTHER}`", self.repaired()[1])
+
     def test_a_branch_published_twice_or_onto_another_base_is_no_target(self):
-        for name, second, base, step in (("two Changes", 8, "main", "was not checked"), ("retargeted", 7, "release", "is not the live base")):
+        for name, second, base, step in (("two Changes", 8, "main", "was not checked"), ("retargeted", 7, "release", "no longer at the head and base branch")):
             with self.subTest(name), self.factory(publish_policy="ask") as home, self.github() as forge:
                 advisory, head = self._passed_branch(home)
                 forge.prs[7] = pull(**FAILING, head_sha=head, base_branch=base)
@@ -339,11 +418,8 @@ class TestGateEvidence(GateCase):
             trail.log_decision("rebase_change", repo_slug="acme-svc", workstream=WS, phase="gate", card_id=build, why="base",
                                result="reverify_required", evidence={"repo": REPO, "change_id": 7, "pushed": True,
                                                                      "old_head_sha": HEAD, "new_head_sha": OTHER})
-            self.refused(advisory, "was not checked")
-            lanes = self.verify(build, head_sha=OTHER)
-            for card_id in lanes.values():
-                self.report(card_id, head_sha=OTHER, prior_findings=[
-                    {"id": advisory, "status": "open", "evidence": "still there"}] if card_id == lanes["code"] else [])
+            self.refused(advisory, "no longer at the head")
+            self.passed_again(build, advisory, head_sha=OTHER)
             self.assertIn(f"at its verified head `{OTHER}`", self.repaired()[1])
 
     def test_the_public_gate_carries_no_repair_evidence(self):

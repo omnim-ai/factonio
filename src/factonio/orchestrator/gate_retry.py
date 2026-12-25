@@ -1,9 +1,10 @@
 """Merge Gate repairs (Thin Shell): whether the Unit's own open Change needs a repair when only optional advice is left.
 
 A passed round with open advisories owes no Build, but its Change may still fail CI or hold an unresolved review thread.
-`gate_repair` binds the Unit's newest Build and its passing round to one published Change from structured records, reads
-that Change's Merge Gate once and lets `repos.gate_rules.repair_state` decide. It writes nothing, and a confirmed repair
-is only a reason: the Retry limit, assessments and every later guard still apply."""
+`gate_repair` takes from structured records which Change the Unit's newest Build delivered, and from that Change's newest
+passing round the head and base it must still be at. It reads the Merge Gate once and lets
+`repos.gate_rules.repair_state` decide. It writes nothing, and a confirmed repair is only a reason: the Retry limit,
+assessments and every later guard still apply."""
 
 from __future__ import annotations
 
@@ -17,30 +18,34 @@ from ..foundation.validators import validate_default_branch
 from ..foundation.vocabulary import barrier_text, hidden_names
 from ..repos import inspect_pr_gate
 from ..repos.gate_rules import REPAIR_EVIDENCE, RepairEvidence, repair_state
-from ..repos.rebase_core import RebaseRequest, follow_updates
-from ..repos.rebase_provenance import recorded_updates
+from ..repos.git_ops import is_local_only_repo
 from ..trail.countersign import active_publications
 from ..verification.findings_ledger import unit_builds
 from ..verification.retry_assessment import round_reviews
 from ..verification.review_correction import (
-    FindingFacts, RetryRoute, ReviewTarget, change_refs, continuation_route, delivered_target, registered_repo,
-    repo_names, round_reviewed, round_target,
+    REVIEWED_BASE, FindingFacts, RetryRoute, ReviewTarget, change_refs, delivered_target, registered_repo,
+    repo_names, round_reviewed, round_target, stack_parent_on,
 )
-from .finding_retry import NO_ROUTE, SelectedRetry, change_publication, finding_facts
+from .finding_retry import SelectedRetry, change_publication, finding_facts
 
 _MAX_LISTED, _MAX_NAME = 20, 200
-_UNBOUND = ("Its Change was not checked for a failed check or review thread: the Unit's newest Build, its passing Verify "
-            "round and one published Change do not name the same Repository, Change and head. Verify the head that "
-            "Build delivered, or restore its publication record, then request again.")
+_UNNAMED = ("Its Change was not checked: the records of the Unit's newest Build do not name one Change of this Repository. "
+            "Set that Change's `pr_number` and `head_sha` in the Build's completion metadata (`hermes kanban edit`), then "
+            "request again.")
+_UNPUBLISHED = ("Its Change was not checked: no publication record links the branch head the Unit's newest Build delivered to "
+                "a Change. Publish that head, or if it is already on a Change, set `pr_number` and `head_sha` in the "
+                "Build's completion metadata (`hermes kanban edit`), then request again.")
+_UNREVIEWED = ("{change} was not checked: the Unit's newest Verify round is not a finished review of it for Build `{build}`. "
+               "Verify {change} as it is now with that `impl_card_id`, finish or archive the Unit's other open Verify "
+               "Cards, then request again.")
 _NEXT_STEP: Mapping[str, str] = {
     "clean": "",
     "unreadable": "The Merge Gate of {change} could not be read, so no failed check or review thread is confirmed. "
                   "Restore access to the forge (`hermes factonio doctor`), then request again.",
     "closed": "{change} is not open, so it takes no repair. Check which Change this Unit delivers.",
-    "moved": "{change} is no longer at the head this Unit's round passed. Verify its current head before requesting a "
-             "repair.",
-    "base": "The base branch this request or this Unit's publication names is not the live base of {change}. Omit "
-            "`base_branch`, or restore the Change's base, then request again.",
+    "moved": "{change} is no longer at the head and base branch this Unit's newest passing round recorded. Verify it as it "
+             "is now, then request again.",
+    "base": "The requested `base_branch` is not the live base of {change}. Omit it, then request again.",
     "doubtful": "The Merge Gate of {change} does not confirm a failed check or an unresolved review thread: its answer is "
                 "incomplete or ambiguous. Refresh it with `factonio_change_gate`, then request again.",
     "conflict": "{change} conflicts with its base or needs a rebase, which comes first. Integrate the base, Verify the "
@@ -68,39 +73,33 @@ def _published_change(facts: FindingFacts, target: ReviewTarget) -> Optional[int
     return next(iter(found), None)
 
 
-def _passed_change(facts: FindingFacts) -> tuple[Mapping[str, Any], Optional[ReviewTarget]]:
-    """``(newest Build, its published Change at the head its newest round reviewed)``; no Change for an unpublished
-    branch. ``ValueError`` unless the Build, any recorded base update since and every review of that round agree."""
+def _delivered_change(facts: FindingFacts) -> tuple[Mapping[str, Any], Optional[int]]:
+    """``(newest Build, the Change its records name)``; no Change for a branch head without a publication record."""
     builds = unit_builds(facts.tasks, facts.unit)
+    if not builds:
+        raise ValueError("no Build")
+    return builds[-1], _published_change(facts, delivered_target(facts, builds[-1]))
+
+
+def _passed_target(facts: FindingFacts, build: Mapping[str, Any], number: int) -> ReviewTarget:
+    """Change ``number`` at the head and base its newest round reviewed (base ``None``: that round recorded none);
+    ``ValueError`` unless that round is ``build``'s and every review of it finished on that target."""
     row = next((r for r in reversed(facts.rounds) if r["evidence"].get("unit") == facts.unit
                 and not r.get("is_superseded")), None)
     reviewed = None if row is None else round_target(row["evidence"])
-    if not builds or row is None or reviewed is None:
-        raise ValueError("no recorded round")
-    build = builds[-1]
-    delivered = delivered_target(facts, build)
-    number = _published_change(facts, delivered)
-    if number is None:
-        return build, None
-    source = RebaseRequest(str(facts.repo["repo"]), number, facts.workstream, str(build["id"]), delivered.head_sha)
-    head, _ = follow_updates(delivered.head_sha, recorded_updates(source, facts.repo))
-    if reviewed.head_sha != head or _published_change(facts, reviewed) != number \
-            or not round_reviewed(facts, row, builds, reviewed):
+    if row is None or reviewed is None or _published_change(facts, reviewed) != number \
+            or not round_reviewed(facts, row, [build], reviewed):
         raise ValueError("the newest round reviewed something else")
     round_reviews(facts, build, row, reviewed)
-    return build, ReviewTarget(number, None, delivered.base_branch, head)
+    return ReviewTarget(number, None, reviewed.base_branch or row["evidence"].get(REVIEWED_BASE), reviewed.head_sha)
 
 
-def _route(gate: Mapping[str, Any], build: Mapping[str, Any], target: ReviewTarget, asked: RetryRoute,
-           default_branch: str) -> RetryRoute:
-    """``asked`` on the live base of the Change; ``ValueError`` when the publication or the request names another."""
-    live = validate_default_branch(gate["base_branch"])
-    if not {target.base_branch, asked.base_branch} <= {None, live}:
+def _route(build: Mapping[str, Any], target: ReviewTarget, asked: RetryRoute) -> RetryRoute:
+    """``asked`` on the reviewed base, with the Build's stack parent while that base is the branch it was stacked on."""
+    base = validate_default_branch(target.base_branch)
+    if asked.base_branch not in (None, base):
         raise ValueError("another base branch")
-    recorded = continuation_route(target._replace(base_branch=None), build.get("body"), NO_ROUTE,
-                                  default_branch=default_branch)
-    parent = recorded.stack_parent_pr if recorded.base_branch == live else None
-    return RetryRoute(live, asked.seed_branch, asked.stack_parent_pr or parent)
+    return RetryRoute(base, asked.seed_branch, asked.stack_parent_pr or stack_parent_on(build.get("body"), base))
 
 
 def _listed(label: str, values: list[str]) -> list[str]:
@@ -129,23 +128,27 @@ def gate_repair(workstream: str, board: Optional[str], repo: Mapping[str, Any], 
     Builds, whose head is the Change's newest."""
     try:
         facts = finding_facts(workstream, board, repo, unit, tasks, runs)
-        build, target = _passed_change(facts)
+        build, number = _delivered_change(facts)
     except (sqlite3.Error, OSError, ValueError):
-        return _UNBOUND
-    if target is None or target.pr_number is None:
-        return ""
-    where = f"{repo['repo']}#{target.pr_number}"
+        return _UNNAMED
+    if number is None:
+        return "" if is_local_only_repo(repo) else _UNPUBLISHED
+    where = f"{repo['repo']}#{number}"
     try:
-        gate = inspect_pr_gate(str(repo["slug"]), target.pr_number, record_trail=False, source=None, repair_evidence=True)
+        target = _passed_target(facts, build, number)
+    except (sqlite3.Error, OSError, ValueError):
+        return _UNREVIEWED.format(change=f"Change `{where}`", build=build["id"])
+    try:
+        gate = inspect_pr_gate(str(repo["slug"]), number, record_trail=False, source=None, repair_evidence=True)
     except (OSError, ValueError, subprocess.SubprocessError):
         gate = {"ok": False}
-    state = repair_state(gate, target.pr_number, target.head_sha)
-    if state == "repair" and change_refs({"published_pr": gate["url"]}, repo) != ({registered_repo(repo)}, {target.pr_number}):
+    state = repair_state(gate, number, target.head_sha, target.base_branch)
+    if state == "repair" and change_refs({"published_pr": gate["url"]}, repo) != ({registered_repo(repo)}, {number}):
         state = "doubtful"
     if state != "repair":
         return _NEXT_STEP[state].format(change=f"Change `{where}`")
     try:
-        route = _route(gate, build, target, asked, str(repo.get("default_branch") or "main"))
+        route = _route(build, target, asked)
     except ValueError:
         return _NEXT_STEP["base"].format(change=f"Change `{where}`")
     pushes = resolve_publish_policy(repo=dict(repo)) != "ask"

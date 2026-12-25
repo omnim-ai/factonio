@@ -21,6 +21,7 @@ from ..trail import decision_seq, merge_only_rows, query_decisions_in_append_ord
 from ..verification.merge_only import admissions, change_key, of_change
 from ..verification.panel import card_targets, parse_unit_slug
 from ..verification.panel_parts.stamps import card_header_block, classify_phase, parse_panel_tag, parse_specialist_stamp
+from ..verification.review_correction import REVIEWED_BASE
 from ..verification.rounds import (ReviewLane, ReviewModel, ReviewPolicy, ReviewSpecialist, ReviewTarget, RoundCard,
                                    RoundRecord, decide_round, review_key)
 from .common import effective_ui
@@ -118,9 +119,9 @@ def review_policy(ctx: Mapping[str, Any], lanes: Sequence[Mapping[str, Any]],
 
 
 def review_key_evidence(ctx: Mapping[str, Any], policy: ReviewPolicy) -> dict[str, str]:
-    """The additive ``spawn_verify`` evidence ``review_key`` (``{}`` for an unpinned round)."""
+    """The additive ``spawn_verify`` evidence ``review_key`` and the base branch it covers (``{}`` for an unpinned round)."""
     key = review_key(ctx["review_target"], policy)
-    return {} if key is None else {"review_key": key}
+    return {} if key is None else {"review_key": key, REVIEWED_BASE: ctx["review_target"].base_branch}
 
 
 def _round_card(task: Mapping[str, Any], phase: str) -> RoundCard:
