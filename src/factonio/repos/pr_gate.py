@@ -43,12 +43,12 @@ from .gate_query import (
 )
 from .gate_rules import (
     BLOCKER_CATEGORIES, FORGE_MERGEABLE as _FORGE_MERGEABLE, FORGE_REVIEW as _FORGE_REVIEW,
-    MERGEABLE_RETRY_DELAY_S as _MERGEABLE_RETRY_DELAY_S, ROLLUP_FAIL as _ROLLUP_FAIL,
+    MERGEABLE_RETRY_DELAY_S as _MERGEABLE_RETRY_DELAY_S, REPAIR_EVIDENCE, ROLLUP_FAIL as _ROLLUP_FAIL,
     classify_contexts as _classify_contexts, comment_id as comment_id, effective_rollup_state,
     evaluate_overlap_rebase_drift, latest_check_attempts,
-    forge_check_detail as _forge_check_detail, forge_gate_categories, forge_thread as _forge_thread,
+    forge_check_detail as _forge_check_detail, forge_gate_categories, forge_repair_evidence, forge_thread as _forge_thread,
     gate_ci as _gate_ci, gate_conflicts as _gate_conflicts, gate_human_approval as _gate_human_approval,
-    gate_result as _gate_result, had_previous_passing_ci as _had_previous_passing_ci,
+    gate_result as _gate_result, github_repair_evidence, had_previous_passing_ci as _had_previous_passing_ci,
     is_merge_blocked_by_gate as _is_merge_blocked_by_gate, normalize_thread as _normalize_thread,
     only_waiting_on_ci as _only_waiting_on_ci, raw_conclusion as _raw_conclusion,
     resolve_blocker_category as resolve_blocker_category,
@@ -345,25 +345,28 @@ def inspect_pr_gate(
     merge_pinned: bool = False,
     source: Optional[str] = "change_gate",
     raw_conclusions: bool = False,
+    repair_evidence: bool = False,
 ) -> dict[str, Any]:
     """Inspect a numbered Change's (GitHub PR / GitLab MR) merge gate; with ``record_trail`` append one
     ``change_gate`` row to ``trail.db``. Only ``raw_conclusions`` (a land path) keeps the internal
-    `CHECK_CONCLUSIONS` key (each check's verbatim forge conclusion); every other result omits it.
+    `CHECK_CONCLUSIONS` key (each check's verbatim forge conclusion); every other result omits it. Likewise only
+    ``repair_evidence`` (Build admission) adds the internal `REPAIR_EVIDENCE` that `gate_rules.repair_state` reads.
 
     Internal callers (stack gate, merge, patch-id, restack) pass ``record_trail=False`` so each
     user-facing call records exactly one row. Every result (healthy or failed) is also persisted best-effort as the
     Change's Merge Gate snapshot tagged ``source`` (`capture_change_gate_snapshot`; ``None`` skips it). See
     ``_inspect_pr_gate`` for the gate semantics.
     """
-    gate = _public(_inspect_pr_gate(
+    read = _inspect_pr_gate(
         repo_spec, pr_number, verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift,
         fetch=fetch, remote=remote, merge_pinned=merge_pinned,
-    ), raw_conclusions)
+    )
+    gate = _public(read, raw_conclusions)
     if source is not None:
         capture_change_gate_snapshot(repo_spec, pr_number, gate, source=source)
     if record_trail:
         record_change_gate(repo_spec, pr_number, gate, workstream=workstream, card_id=card_id, actor=actor)
-    return gate
+    return {**gate, REPAIR_EVIDENCE: read.get(REPAIR_EVIDENCE)} if repair_evidence else gate
 
 
 def split_conclusions(gate: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
@@ -387,7 +390,9 @@ def head_repository(full_repo: str, cross: Any, attested: Any = _UNSET) -> dict[
 
 
 def _public(gate: dict[str, Any], raw_conclusions: bool) -> dict[str, Any]:
-    """``gate`` without the internal `CHECK_CONCLUSIONS` key unless a land path asked for it."""
+    """``gate`` without `REPAIR_EVIDENCE`, and without the internal `CHECK_CONCLUSIONS` key unless a land path asked for
+    it."""
+    gate = {k: v for k, v in gate.items() if k != REPAIR_EVIDENCE}
     return gate if raw_conclusions else split_conclusions(gate)[1]
 
 
@@ -407,28 +412,32 @@ def capture_change_gate_snapshot(repo_spec: str, change_id: Any, gate: dict[str,
 
 def _paginate_threads(
     full_repo: str, pr_number: int, data: dict[str, Any], host: Optional[str] = None,
-) -> tuple[list[Any], bool]:
+) -> tuple[list[Any], bool, list[dict[str, Any]]]:
+    read = [data]
     threads, threads_more, threads_cursor = _connection(data.get("reviewThreads"))
     pages = 1
     while threads_more and threads_cursor and pages < _PR_GATE_MAX_PAGES:
         page = gate_graphql(full_repo, pr_number, threadsCursor=threads_cursor, **gh_call_kwargs(host))
         nodes, threads_more, threads_cursor = _connection(page.get("reviewThreads"))
         threads.extend(nodes)
+        read.append(page)
         pages += 1
-    return threads, bool(threads_more and threads_cursor)
+    return threads, bool(threads_more and threads_cursor), read
 
 
 def _paginate_contexts(
-    full_repo: str, pr_number: int, rollup: Optional[dict[str, Any]], host: Optional[str] = None,
-) -> tuple[list[Any], bool]:
+    full_repo: str, pr_number: int, data: dict[str, Any], host: Optional[str] = None,
+) -> tuple[list[Any], bool, list[dict[str, Any]]]:
+    read, rollup = [data], _head_rollup(data)
     contexts, ctx_more, ctx_cursor = _connection((rollup or {}).get("contexts"))
     pages = 1
     while ctx_more and ctx_cursor and pages < _PR_GATE_MAX_PAGES:
         page = gate_graphql(full_repo, pr_number, contextsCursor=ctx_cursor, **gh_call_kwargs(host))
         nodes, ctx_more, ctx_cursor = _connection((_head_rollup(page) or {}).get("contexts"))
         contexts.extend(nodes)
+        read.append(page)
         pages += 1
-    return contexts, bool(ctx_more and ctx_cursor)
+    return contexts, bool(ctx_more and ctx_cursor), read
 
 
 def _refresh_unknown_mergeable(
@@ -463,21 +472,23 @@ def _resolve_gate_overlap_policy(repo_entry: Optional[dict[str, Any]]) -> str:
         return "strict"
 
 
-_GateQuery = tuple[dict[str, Any], list[Any], bool, Optional[dict[str, Any]], list[Any], bool]
+_Pages = list[dict[str, Any]]
+_GateQuery = tuple[dict[str, Any], list[Any], bool, Optional[dict[str, Any]], list[Any], bool, tuple[_Pages, _Pages]]
 
 
 def _query_gate(full_repo: str, pr_number: int, host: Optional[str]) -> _GateQuery | str:
-    """``(data, threads, threads_truncated, rollup, contexts, contexts_truncated)`` or the error message."""
+    """``(data, threads, threads_truncated, rollup, contexts, contexts_truncated, (thread pages, context
+    pages))`` or the error message."""
     try:
         data = gate_graphql(full_repo, pr_number, **gh_call_kwargs(host))
-        threads, threads_truncated = _paginate_threads(full_repo, pr_number, data, host)
-        rollup = _head_rollup(data)
-        contexts, contexts_truncated = _paginate_contexts(full_repo, pr_number, rollup, host)
+        threads, threads_truncated, thread_pages = _paginate_threads(full_repo, pr_number, data, host)
+        contexts, contexts_truncated, context_pages = _paginate_contexts(full_repo, pr_number, data, host)
     except GateQueryError as exc:
         return str(exc)
     except (OSError, subprocess.SubprocessError) as exc:
         return f"gh api graphql failed: {exc}"
-    return data, threads, threads_truncated, rollup, contexts, contexts_truncated
+    return (data, threads, threads_truncated, _head_rollup(data), contexts, contexts_truncated,
+            (thread_pages, context_pages))
 
 
 def inspect_forge_gate(
@@ -490,8 +501,7 @@ def inspect_forge_gate(
     `CHECK_CONCLUSIONS` key only with ``raw_conclusions``).
 
     With a ``source``, a numbered (non-local) Change's result is also persisted best-effort as its Merge Gate
-    snapshot (`capture_change_gate_snapshot`); `inspect_pr_gate` captures GitLab results itself, so its internal
-    call passes none."""
+    snapshot (`capture_change_gate_snapshot`); `inspect_pr_gate` captures GitLab results itself."""
     gate = _public(_inspect_forge_gate(repo_spec, entry, change_id, verified_head_sha=verified_head_sha,
                                        check_trunk_drift=check_trunk_drift, fetch=fetch, remote=remote,
                                        merge_pinned=merge_pinned), raw_conclusions)
@@ -537,6 +547,7 @@ def _inspect_forge_gate(
                    "pending": [c.name for c in state.checks if c.status == "pending"]},
         "check_details": [_forge_check_detail(c) for c in state.checks], "threads_truncated": False,
         CHECK_CONCLUSIONS: [{"name": c.name, "raw": c.raw} for c in state.checks],
+        REPAIR_EVIDENCE: forge_repair_evidence(state, full_repo),
         "checks_green": not categories["ci_failed"] and not categories["ci_pending"], "contexts_truncated": False,
         "ready_to_merge": not blockers, "blockers": blockers, "review_decision": _FORGE_REVIEW[state.approved],
         "unresolved_threads": [_forge_thread(t) for t in state.review_threads],
@@ -583,9 +594,9 @@ def _inspect_pr_gate(
     remote = validate_remote(remote)
     repo_entry = get_repo(repo_spec)
     if repo_entry is not None and repo_forge_id(repo_entry) == "gitlab":
-        return inspect_forge_gate(
+        return _inspect_forge_gate(
             repo_spec, repo_entry, pr_number, verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift,
-            fetch=fetch, remote=remote, merge_pinned=merge_pinned, raw_conclusions=True,
+            fetch=fetch, remote=remote, merge_pinned=merge_pinned,
         )
     full_repo = str(repo_entry["repo"]) if repo_entry else normalize_repo(repo_spec)[0]
     identity = repo_entry or {"repo": full_repo}
@@ -596,7 +607,7 @@ def _inspect_pr_gate(
     queried = _query_gate(full_repo, int(pr_number), host)
     if isinstance(queried, str):
         return {"ok": False, "repo": full_repo, "pr_number": int(pr_number), "error": queried}
-    data, threads, threads_truncated, rollup, contexts, contexts_truncated = queried
+    data, threads, threads_truncated, rollup, contexts, contexts_truncated, pages = queried
     contexts, superseded_checks = latest_check_attempts(contexts)
 
     unresolved_threads = [
@@ -694,6 +705,9 @@ def _inspect_pr_gate(
         "checks": {"passed": passed, "failed": failed, "pending": pending},
         "check_details": check_details,
         CHECK_CONCLUSIONS: [_raw_conclusion(c) for c in contexts if isinstance(c, dict)],
+        REPAIR_EVIDENCE: github_repair_evidence(*pages, threads=threads, contexts=contexts, mergeable=mergeable_u,
+                                                failing_rollup=head_rollup_state in _ROLLUP_FAIL
+                                                and not rollup_from_approval),
         "checks_green": checks_green,
         "contexts_truncated": contexts_truncated,
         "ready_to_merge": not blockers,

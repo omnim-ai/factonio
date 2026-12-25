@@ -75,6 +75,8 @@ _MR_STATES = {"opened": "open", "merged": "merged", "closed": "closed", "locked"
 _LISTED_MR_STATES = {"opened": "open", "merged": "merged", "closed": "closed"}
 # `detailed_merge_status` values with a definite answer; every other value (checking, ci_must_pass, ...) is unknown.
 _MERGE_STATUSES = {"mergeable": True, "conflict": False, "need_rebase": False, "broken_status": False}
+# `detailed_merge_status` values while GitLab still computes whether the merge request has conflicts.
+_UNSETTLED_MERGE_STATUSES = ("unchecked", "checking", "preparing")
 _JOB_STATUSES = {"success": "pass", "failed": "fail", "canceled": "fail", "skipped": "skipped"}
 # Aggregate `head_pipeline.status`es that are green; any other (failed, running, manual, ...) blocks the change.
 _GREEN_PIPELINE_STATUSES = ("success", "skipped")
@@ -106,7 +108,8 @@ def check_from_job(job: Mapping[str, Any], head_sha: str) -> ChangeCheck:
     if commit_id is not None and not _is_head(commit_id, head_sha):
         status = "pending"
     return ChangeCheck(name=text_field(job, "name"), status=status, url=text_field(job, "web_url") or None,
-                       optional=optional, duration_s=duration_or_none(job.get("duration")), raw=text_field(job, "status"))
+                       optional=optional, duration_s=duration_or_none(job.get("duration")), raw=text_field(job, "status"),
+                       confirmed=status == "fail")
 
 
 def pipeline_check(pipeline: Mapping[str, Any], checks: tuple[ChangeCheck, ...]) -> Optional[ChangeCheck]:
@@ -148,6 +151,7 @@ def threads_from_discussion(discussion: Mapping[str, Any]) -> list[ReviewThread]
                 body=text_field(note, "body"), path=text_field(position, "new_path") or None,
                 is_review_bot=author.get("bot") is True,
                 comment_id=note_id if isinstance(note_id, int) and not isinstance(note_id, bool) else None,
+                confirmed=note.get("resolved") is False,
             )]
     return []
 
@@ -219,6 +223,14 @@ def _mr_cross_project(mr: Mapping[str, Any]) -> bool:
     """Fail closed: cross-project (a fork) unless source and target project ids are the same positive integer."""
     source = _project_id(mr.get("source_project_id"))
     return source is None or source != _project_id(mr.get("target_project_id"))
+
+
+def _fits_base(mr: Mapping[str, Any]) -> Optional[bool]:
+    """`ChangeState.fits_base`: GitLab reports one merge status at a time, so ``has_conflicts`` is read beside it."""
+    status = text_field(mr, "detailed_merge_status")
+    if mr.get("has_conflicts") is True or _MERGE_STATUSES.get(status) is False:
+        return False
+    return None if status in _UNSETTLED_MERGE_STATUSES else True
 
 
 def _source_branch_path(mr: Mapping[str, Any], iid: int) -> str:
@@ -333,7 +345,7 @@ class GitLabForgeAdapter:
             is_cross_repository=_mr_cross_project(mr),
             source_repo=summary.source_repo or self._project_path(repo, summary.source_project_id),
             target_repo=summary.target_repo, source_project_id=summary.source_project_id,
-            target_project_id=summary.target_project_id,
+            target_project_id=summary.target_project_id, fits_base=_fits_base(mr),
         )
 
     def _project_path(self, repo: RepoIdentity, project_id: Optional[int]) -> Optional[str]:

@@ -37,7 +37,7 @@ def _require_member(value: str, allowed: tuple[str, ...], what: str) -> None:
 class ChangeCheck:
     """One CI check; ``optional`` checks never block (e.g. GitLab ``allow_failure``); adapters set ``duration_s`` only
     to a finite non-negative wall time (`vocabulary.duration_or_none`) and ``raw`` to the forge's verbatim conclusion /
-    state (``status`` normalizes it, e.g. GitHub NEUTRAL is ``pass``)."""
+    state (``status`` normalizes it, e.g. GitHub NEUTRAL is ``pass``); ``confirmed``: a job's own failure at the head."""
 
     name: str
     status: str
@@ -45,6 +45,7 @@ class ChangeCheck:
     optional: bool = False
     duration_s: Optional[float] = None
     raw: Optional[str] = None
+    confirmed: Optional[bool] = None
 
     def __post_init__(self) -> None:
         _require_member(self.status, CHECK_STATUSES, "check status")
@@ -52,7 +53,7 @@ class ChangeCheck:
 
 @dataclass(frozen=True)
 class ReviewThread:
-    """One unresolved review thread / resolvable discussion."""
+    """One unresolved review thread / resolvable discussion; ``confirmed``: the forge says so explicitly."""
 
     thread_id: str
     author: str
@@ -60,6 +61,7 @@ class ReviewThread:
     path: Optional[str] = None
     is_review_bot: bool = False
     comment_id: Optional[int] = None
+    confirmed: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +84,7 @@ class ChangeState(ChangeEndpoints):
     url: Optional[str] = None
     had_previous_passing_ci: bool = False
     is_cross_repository: Optional[bool] = None
+    fits_base: Optional[bool] = None  # no base conflict, also while a failed check hides that from `mergeable`
 
     def __post_init__(self) -> None:
         _require_member(self.state, CHANGE_STATES, "change state")

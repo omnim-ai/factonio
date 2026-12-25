@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
-from typing import Any, Mapping, Optional
+from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.ports import ChangeCheck, ChangeState
 from ..foundation.vocabulary import duration_or_none
-from .gate_query import PR_GATE_MAX_PAGES, as_dict
+from .gate_query import PR_GATE_MAX_PAGES, as_dict, head_rollup
 
 
 _CHECK_PASS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
@@ -481,3 +482,123 @@ _FORGE_DETAIL_STATUS = {"pass": "pass", "fail": "fail", "pending": "queued", "sk
 def forge_check_detail(check: ChangeCheck) -> dict[str, Any]:
     return {"name": check.name, "status": _FORGE_DETAIL_STATUS[check.status], "optional": check.optional,
             "duration_s": check.duration_s, "url": check.url}
+
+
+# --- Repair evidence: what a fresh gate read proves for a Build that would otherwise rest on advice alone ------------
+
+REPAIR_EVIDENCE = "_repair_evidence"  # internal gate key; `pr_gate` strips it from every public result
+_THREAD_ID_RE = re.compile(r"[A-Za-z0-9_=+/.:-]{1,200}")
+
+
+class RepairEvidence(NamedTuple):
+    """What one gate read confirms, stricter than the blockers it reports: a landing may stop on doubt, a repair may
+    not start on it. ``coherent``: every page describes this Change at one head; ``fits_base``: no conflict (``None``:
+    not known yet); ``failed``: names of the failed checks and ``threads``: ``(thread id, comment id)`` of the
+    unresolved threads, both empty when their list was not read whole; ``doubtful``: something reads as failed,
+    unresolved or cut short without being confirmed."""
+
+    coherent: bool
+    fits_base: Optional[bool]
+    failed: tuple[str, ...]
+    threads: tuple[tuple[str, Optional[int]], ...]
+    doubtful: bool
+
+
+def _read_whole(connections: Sequence[Any]) -> bool:
+    """Whether the pages of one connection are all there: each a list of objects, the last one saying it is the last."""
+    infos = [as_dict(as_dict(c).get("pageInfo")).get("hasNextPage") for c in connections]
+    nodes = [as_dict(c).get("nodes") for c in connections]
+    return infos == [True] * (len(infos) - 1) + [False] \
+        and all(isinstance(page, list) and all(isinstance(n, dict) for n in page) for page in nodes)
+
+
+def _page_heads(page: Mapping[str, Any]) -> set[Any]:
+    """The head a page names for the Change and, when it lists one, for the commit its checks ran on."""
+    commits = as_dict(page.get("commits")).get("nodes") or []
+    return {page.get("headRefOid"), *(as_dict(as_dict(n).get("commit")).get("oid") for n in commits[-1:])}
+
+
+def _is_failed(item: Mapping[str, Any]) -> bool:
+    details: list[dict[str, Any]] = []
+    classify_contexts([item], details)
+    return bool(details) and details[0]["status"] == "fail"
+
+
+def _proven_failure(item: Mapping[str, Any], contexts: Sequence[Any]) -> bool:
+    """Whether a failed context is finished, named and current: another attempt of that name that did not fail leaves
+    it open which one counts, unless both carry the identity `latest_check_attempts` orders attempts by."""
+    kind = _is_status_context(dict(item))
+    key = "context" if kind else "name"
+    name = item.get(key)
+    if not isinstance(name, str) or not name.strip() or not (kind or item.get("status") == "COMPLETED"):
+        return False
+    return not any(isinstance(c, dict) and c.get(key) == name and _is_status_context(c) is kind and not _is_failed(c)
+                   and None in (_attempt_key(item), _attempt_key(c)) for c in contexts)
+
+
+def _thread_refs(threads: Iterable[tuple[Any, Any]]) -> tuple[tuple[str, Optional[int]], ...]:
+    return tuple((i, comment_id(c)) for i, c in threads if isinstance(i, str) and _THREAD_ID_RE.fullmatch(i))
+
+
+def github_repair_evidence(thread_pages: Sequence[Mapping[str, Any]], context_pages: Sequence[Mapping[str, Any]], *,
+                           threads: Sequence[Any], contexts: Sequence[Any], mergeable: str, failing_rollup: bool
+                           ) -> RepairEvidence:
+    """`RepairEvidence` of a GitHub gate read: its raw pages, all their ``threads`` and the ``contexts`` that count
+    (`latest_check_attempts`)."""
+    heads = set().union(*map(_page_heads, (*thread_pages, *context_pages)))
+    rollups = [head_rollup(dict(p)) for p in context_pages]
+    whole = _read_whole([p.get("reviewThreads") for p in thread_pages])
+    checks_whole = rollups == [None] or _read_whole([as_dict(r).get("contexts") for r in rollups])
+    failed = [c for c in contexts if isinstance(c, dict) and _is_failed(c)]
+    names = [str(c.get("context") if _is_status_context(c) else c.get("name")) for c in failed
+             if _proven_failure(c, contexts)] if checks_whole else []
+    unresolved = [t for t in threads if isinstance(t, dict) and t.get("isResolved") is not True]
+    refs = _thread_refs((t.get("id"), normalize_thread(t)["comment_id"]) for t in unresolved
+                        if t.get("isResolved") is False) if whole else ()
+    return RepairEvidence(
+        coherent=len(heads) == 1, fits_base={"MERGEABLE": True, "CONFLICTING": False}.get(mergeable),
+        failed=tuple(dict.fromkeys(names)), threads=refs,
+        doubtful=not whole or not checks_whole or len(names) < len(failed) or len(refs) < len(unresolved)
+        or failing_rollup and not failed)
+
+
+def forge_repair_evidence(state: ChangeState, full_repo: str) -> RepairEvidence:
+    """`RepairEvidence` of a forge-neutral `ChangeState`: its adapter reads every page or fails, and confirms each job
+    and thread itself. A Change the forge places in another Repository is not this one."""
+    unfailed = {c.name for c in state.checks if c.status != "fail"}
+    failed = [c for c in state.checks if c.status == "fail"]
+    names = [c.name for c in failed if c.confirmed is True and c.name.strip() and c.name not in unfailed]
+    refs = _thread_refs((t.thread_id, t.comment_id) for t in state.review_threads if t.confirmed is True)
+    return RepairEvidence(
+        coherent=(state.target_repo or full_repo).lower() == full_repo.lower(), fits_base=state.fits_base,
+        failed=tuple(dict.fromkeys(names)), threads=refs,
+        doubtful=len(names) < len(failed) or len(refs) < len(state.review_threads))
+
+
+def _unconfirmed_state(gate: Mapping[str, Any], evidence: RepairEvidence) -> str:
+    """Why a coherent read of the right head confirms no repair: ``doubtful``, ``pending`` or ``clean``."""
+    if evidence.doubtful:
+        return "doubtful"
+    waiting = gate["checks"]["pending"] or gate["head_rollup_state"] in ("PENDING", "EXPECTED")
+    return "pending" if waiting else "clean"
+
+
+def repair_state(gate: Mapping[str, Any], change: int, head_sha: str) -> str:
+    """Pure: ``repair`` when a fresh gate read confirms a failed check or an unresolved review thread on the open
+    ``change`` at exactly ``head_sha``, with no conflict or required rebase before it; else what stands in the way:
+    ``unreadable``, ``closed``, ``moved``, ``doubtful``, ``conflict``, ``settling``, ``pending`` or ``clean``."""
+    if gate.get("ok") is not True:
+        return "unreadable"
+    evidence: RepairEvidence = gate[REPAIR_EVIDENCE]
+    settled = (
+        ("doubtful", evidence.coherent and gate["pr_number"] == change),
+        ("closed", str(gate["state"]).upper() == "OPEN"),
+        ("moved", str(gate["head_sha"]).lower() == head_sha),
+        ("conflict", evidence.fits_base is not False and not gate["blocker_categories"]["conflicts"]),
+    )
+    stop = next((state for state, holds in settled if not holds), None)
+    if stop is not None:
+        return stop
+    if not evidence.failed and not evidence.threads:
+        return _unconfirmed_state(gate, evidence)
+    return "repair" if evidence.fits_base else "settling"

@@ -937,6 +937,12 @@ def _current_round(facts: FindingFacts) -> tuple[Mapping[str, Any], ReviewTarget
     """``(newest Build, target, built-in lanes by Card id, rostered reviewers by Card id)`` of the Unit's current
     round, once every built-in lane and required reviewer finished on it (an unselected advisory is never waited on)."""
     build, row, target = _current_delivery(facts)
+    return build, target, *round_reviews(facts, build, row, target)
+
+
+def round_reviews(facts: FindingFacts, build: Mapping[str, Any], row: Mapping[str, Any], target: ReviewTarget
+                  ) -> tuple[dict[str, str], dict[str, Any]]:
+    """``(built-in lanes, rostered reviewers)`` by Card id of ``row``'s round, each finished on ``target``."""
     needed, roster = round_card_ids(row["evidence"]), facts.reviewers.get(str(row["id"]))
     if needed is None or roster is None:
         raise selection_refusal("the newest Verify round's record is incomplete or malformed; run a fresh Verify")
@@ -947,7 +953,7 @@ def _current_round(facts: FindingFacts) -> tuple[Mapping[str, Any], ReviewTarget
     if bad:
         raise selection_refusal(f"required review {', '.join(bad)} is unfinished or not bound to Build {build['id']}'s round; "
                           "finish it or run a fresh Verify")
-    return build, target, lanes, reviewers
+    return lanes, reviewers
 
 
 def _code_finding(facts: FindingFacts, fid: str, lane: str, item: Any) -> dict[str, Any]:

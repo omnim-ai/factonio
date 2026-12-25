@@ -57,6 +57,7 @@ from ..verification.review_correction import (
 )
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .finding_retry import NO_ROUTE, OMITTED, SelectedRetry, replay_selection, resolve_selection
+from .gate_retry import gate_repair
 from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
 from .merge_only import refuse_merge_only_key
 from .plan_checkpoint import (
@@ -182,7 +183,8 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
 
     ``finding_ids`` (a validated ``retry_finding_ids``) are resolved before the plan approval and limit guards, against
     the caller's ``asked`` route. They replace only the reason for the Retry that the non-code-only and advisory-only
-    refusals look for; a replay must also name the Card created for that same selection.
+    refusals look for; a replay must also name the Card created for that same selection. Without a selection, a repair
+    the live Merge Gate confirms on the Unit's own Change (`gate_retry.gate_repair`) replaces the advisory-only one.
     """
     refuse_merge_only_key(idempotency_key, workstream)
     existing = find_idempotent_task(resolve_kanban_db_path(board), idempotency_key)
@@ -199,7 +201,9 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
         validate_seed_branch(repo, selected.route.seed_branch, base_branch=selected.route.base_branch,
                              stack_parent_pr=selected.route.stack_parent_pr)
     approved = admit_build(repo, workstream)
-    limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs, selected=selected is not None)
+    limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs, selected=selected is not None,
+                              repair=lambda: gate_repair(workstream, board, repo, unit, tasks, runs, asked))
+    selected = selected or limit["repair"]
     ledger, sources = retry_findings_ledger(workstream, board, unit, tasks, runs,
                                             retry_number=(limit["entry"] or {}).get("executions") or 0,
                                             max_retries=resolve_repo_max_retries(repo), repository=str(repo["repo"]))

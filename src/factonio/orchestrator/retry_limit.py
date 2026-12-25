@@ -91,12 +91,15 @@ def _decision_section(decision: Mapping[str, Any], runs: Mapping[str, Any], mode
 
 
 def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-                      tasks: list[dict[str, Any]], runs: Mapping[str, Any], *, selected: bool = False) -> dict[str, Any]:
+                      tasks: list[dict[str, Any]], runs: Mapping[str, Any], *, selected: bool = False,
+                      repair: Callable[[], Any] = str) -> dict[str, Any]:
     """Allow another Build of ``unit`` or raise `RetryLimitReached` (spawning the one assessment Card).
 
     A request whose only reason would be open advisories (`advisory_only_retry`) raises ``ValueError`` first: no
     Card, assessment or Retry (``selected``: validated `retry_finding_ids` are the reason, so only that refusal is
-    skipped). Returns ``{entry, decision_id, fix_inventory}``: the Unit's retry entry, the governing
+    skipped), unless ``repair`` (called only then; `gate_retry.gate_repair`) returns the reason for one: any value but a
+    ``str``, which is the next step the refusal ends with.
+    Returns ``{entry, decision_id, decision_section, repair}``: the Unit's retry entry, the governing
     decision the Build is stamped with (``None`` under the plain budget) and the ``## Fix Inventory`` a
     ``complete_fix`` Build carries. Merge-only Builds are left out throughout (`merge_only.repair_cards`): the limit,
     its assessment and the owner's decision stay on the last real repair. Must run under `kanban_spawn_lock`.
@@ -106,8 +109,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     builds = unit_builds(tasks, unit)
     decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
                               tasks=tasks, runs=runs) if builds else None
-    if not selected:
-        _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision)
+    reason = None if selected else _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision, repair)
     mode = resolved_mode(workstream, tasks, runs)
     directed = decision is not None and decision_effect(mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(tasks, decision, workstream, unit),
@@ -117,7 +119,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                                   unfinished_verify_cards(tasks, unit)))
     repeats = awaited_repeats(workstream, board, repo, unit, tasks, runs, builds, decision, verdict["allowed"])
     if verdict["allowed"] and not repeats:
-        return {"entry": entry, "decision_id": verdict["decision_id"],
+        return {"entry": entry, "decision_id": verdict["decision_id"], "repair": reason,
                 "decision_section": _decision_section(decision, runs, mode) if decision else ""}
     payload = {"unit": unit, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit,
                "assessment_task_id": None, "decision_id": verdict["decision_id"], "awaiting": verdict["awaiting"]}
@@ -129,16 +131,18 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
 
 def _refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
                           runs: Mapping[str, Any], builds: list[dict[str, Any]],
-                          decision: Optional[Mapping[str, Any]]) -> None:
+                          decision: Optional[Mapping[str, Any]], repair: Callable[[], Any]) -> Any:
     linked = linked_cards(board, tasks)
     ids = advisory_only_retry(
         open_advisories_only(build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit)), builds,
         round_passed=newest_round_passed(linked, runs, unit=unit), unfinished=unfinished_verify_cards(tasks, unit),
         decision=decision)
-    if ids:
+    found = repair() if ids else None
+    if isinstance(found, str):
         raise ValueError(f"{unit_label(unit)}: only open advisories {', '.join(ids)} remain and no repair is owed; an "
                          "advisory is optional and never spends a Retry or starts an assessment. No Build Card was "
-                         "created.")
+                         f"created. {found}".rstrip())
+    return found
 
 
 def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any], *, early: bool = False,
