@@ -4,6 +4,7 @@ a target's review (`status`)."""
 from __future__ import annotations
 
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,11 @@ def build_specialists_parser(p: Any) -> Any:
     target = p.add_mutually_exclusive_group()
     target.add_argument("--change", type=int, default=None, help="status: the Change number.")
     target.add_argument("--branch", default=None, help="status: the local branch.")
+    p.add_argument("--workstream", default=None,
+                   help="status: read only this Workstream's Unit on the target and the Verify round that decides it "
+                        "(default: every Unit's rounds, the newest first).")
+    p.add_argument("--unit", default=None,
+                   help="status: the Unit (with --workstream); needed when the Workstream has several on the target.")
     p.add_argument("--head-sha", default=None,
                    help="status: the head to judge (default: the branch tip or the last Merge Gate snapshot).")
     p.add_argument("--base-branch", default=None,
@@ -84,9 +90,44 @@ def _print_status(res: dict[str, Any]) -> None:
     review = res["specialist_review"]
     print(f"Specialist review for {res['repo']} {res['target']}: {review['state']}")
     print(f"  {review['reason']}")
+    if review["round"] is not None:
+        _print_round(review["round"], "Verify round")
+        for pin, row in res["comparison"].items():
+            print(f"    {pin}: {row['status']} (recorded {row['recorded'] or 'none'}, "
+                  f"now {row['current'] or 'unknown' if row['status'] == 'unknown' else row['current'] or 'none'})")
+    if review["generation"] is not None:
+        print(f"  required attempts: generation {review['generation']}")
     for r in review["reviewers"]:
         action = f" -> {r['action']}" if r["action"] else ""
         print(f"  - {r['id']} ({r['role']}): {r['state']}{action}")
+        _print_attempts(r)
+    for h in review["history"]:
+        _print_round(h, "Recorded as reviewed: Verify round")
+        for r in h["reviewers"]:
+            print(f"  - {r['id']} ({r['role']}): {r['state']}")
+            _print_attempts(r)
+
+
+def _print_round(round_: dict[str, Any], title: str) -> None:
+    print(f"  {title} {round_['id']} ({round_['ts']}): Workstream {round_['workstream'] or 'none'}, "
+          f"Unit {round_['unit'] or 'none'}")
+    for pin in ("head_sha", "base_branch", "base_commit", "diff_base_sha", "policy_revision",
+                "mechanical_verify_decision_id"):
+        print(f"    {pin}: {round_[pin] or 'not recorded'}")
+
+
+def _print_attempts(reviewer: dict[str, Any]) -> None:
+    """Every recorded attempt, oldest first; exactly the one that counts is marked."""
+    if reviewer["attempts"] and reviewer["controlling_attempt"] is None:
+        print("      no attempt counts: the recorded attempts contradict each other")
+    for a in reviewer["attempts"]:
+        counts = " [counts]" if a["attempt"] == reviewer["controlling_attempt"] else ""
+        print(f"      Attempt {a['attempt']}{counts}: {a['state']}, Card {a['card_id'] or 'none'}, {a['ts']} by "
+              f"{a['actor']}; Verdict {a['verdict'] or 'none'}")
+        texts = [("why", a["why"]), ("reason", a["reason"]), *(("finding", f) for f in a["findings"])]
+        for label, text in texts:
+            if text:
+                print(textwrap.indent(f"{label}: {text}", " " * 8))
 
 
 def _reviewer_fields(args: Any) -> dict[str, Any]:
@@ -113,10 +154,14 @@ def _valid_current(current: Any) -> Any:
     return current
 
 
+def _target_flags(args: Any) -> bool:
+    return any(getattr(args, k) is not None for k in ("change", "branch", "head_sha", "base_branch", "workstream", "unit"))
+
+
 def _write(args: Any) -> dict[str, Any]:
     from ..repos.registry import write_specialist_policy
 
-    if args.change is not None or args.branch is not None or args.head_sha or args.base_branch:
+    if _target_flags(args):
         raise ValueError(f"{args.action} takes no target flags")
     if not args.reviewer:
         raise ValueError(f"{args.action} needs the reviewer id")
@@ -182,10 +227,10 @@ def handle_specialists(args: Any, as_json: bool, plugin_dir: Path) -> None:
             raise ValueError(f"{args.action} is read-only and takes no reviewer id or set / remove flags")
         if args.action == "status":
             res = specialist_status(args.repo, change=args.change, branch=args.branch, head_sha=args.head_sha,
-                                    base_branch=args.base_branch)
+                                    base_branch=args.base_branch, workstream=args.workstream, unit=args.unit)
             res = {**res, "specialist_review": redacted_review(res["specialist_review"], host_roots(list_repos()))}
         else:
-            if args.change is not None or args.branch is not None or args.head_sha or args.base_branch:
+            if _target_flags(args):
                 raise ValueError("list takes no target flags")
             res = specialist_policy_for_repo(args.repo)
     except ValueError as exc:

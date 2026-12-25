@@ -60,14 +60,14 @@ from .panel import (
     card_targets, check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_panel_tag, parse_unit_slug,
     summarize_unit_retries,
 )
-from .panel_parts.stamps import REPO_LINE_RE, card_header_block
+from .panel_parts.stamps import REPO_LINE_RE, SELECTED_FINDINGS_LABEL, card_header_block
 from .pause import round_card_ids, round_lane_ids
 from .review_correction import (
-    SEED_BRANCH_RE, WORKSTREAM_RE, FindingFacts, ReviewTarget, assessment_stamps, build_corrections, completed_run,
-    correction_failures, delivered_target, header_stamp as _one, lane_cards, reports_target, round_mismatch, round_reviewed,
-    selection_refusal, specialist_finding,
+    MANDATORY_LABEL, SEED_BRANCH_RE, WORKSTREAM_RE, FindingFacts, ReviewTarget, assessment_stamps, build_corrections,
+    completed_run, correction_failures, delivered_target, header_stamp as _one, lane_cards, mandatory_findings_stamp,
+    reports_target, round_mismatch, round_reviewed, selection_refusal, specialist_finding,
 )
-from .rounds import board_order, round_lanes
+from .rounds import PRIOR_SOURCES_LABEL, board_order, prior_sources_stamp, round_lanes
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
@@ -81,7 +81,11 @@ INVENTORY_FIELDS: tuple[str, ...] = ("location", "violation", "fix")
 FIX_INVENTORY_HEADING = "## Fix Inventory"
 OWNER_DIRECTION_HEADING = "## Owner Direction"
 _DECISION_ID = r"d_[0-9a-f]{12}"
-_RETRY_DECISION_RE = re.compile(rf"^- Retry decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
+RETRY_DECISION_LABEL = "- Retry decision:"
+_RETRY_DECISION_RE = re.compile(rf"^{RETRY_DECISION_LABEL} `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
+_RETRY_LABELS = (MANDATORY_LABEL, PRIOR_SOURCES_LABEL, SELECTED_FINDINGS_LABEL, RETRY_DECISION_LABEL)
+_DELIVERY_RE = re.compile(r"^\s*- (?:Unit|Local branch target|Target base branch|Stack parent|Seed branch|Change|"
+                          rf"{'|'.join(label[2:-1] for label in _RETRY_LABELS)})\b", re.MULTILINE)
 _AMENDMENT_RE = re.compile(rf"^- Amendment for decision: `({_DECISION_ID})`[ \t]*$", re.MULTILINE)
 _ENTRY_ID_RE = re.compile(r"^- `([^`\n]+)` \(lane `", re.MULTILINE)
 _PREVIOUS_BUILD_RE = re.compile(r"^- Previous Build Card: `([^`\n]+)`", re.MULTILINE)
@@ -114,10 +118,18 @@ def parse_amendment_stamp(body: Any) -> Optional[str]:
 
 def retry_decision_stamp_line(decision_id: str) -> str:
     """The ``- Retry decision:`` header line; ``ValueError`` unless it parses back to ``decision_id``."""
-    line = f"- Retry decision: `{decision_id}`\n"
+    line = f"{RETRY_DECISION_LABEL} `{decision_id}`\n"
     if parse_retry_decision_stamp(line) != decision_id:
         raise ValueError(f"retry decision id {decision_id!r} is not a Decision Trail id")
     return line
+
+
+def stamped_delivery_work(body: Any) -> bool:
+    """Does the header hold a delivery stamp, even malformed, besides one exact ``none`` line per findings stamp?"""
+    header = "\n" + card_header_block(body)
+    for nothing_owed in (mandatory_findings_stamp(()), prior_sources_stamp({})):
+        header = header.replace("\n" + nothing_owed, "\n", 1)
+    return _DELIVERY_RE.search(header) is not None
 
 
 def assessment_idempotency_key(workstream: str, unit: Optional[str], newest_build_id: str) -> str:
@@ -411,8 +423,9 @@ def _change(cards: Sequence[Mapping[str, Any]], runs: Mapping[str, Any], roots: 
     metadata only; ``None`` when they name none or disagree."""
     found = set()
     for card in cards:
-        verify = classify_phase_from_card(card) != "build"
-        named = {"skills": card.get("skills"), "body": card_header_block(card.get("body"))} if verify else {}
+        phase = classify_phase_from_card(card)
+        verify = phase != "build"
+        named = {"phase": phase, "body": card_header_block(card.get("body"))} if verify else {}
         pr, local = card_targets(named, [])
         if pr is None and local is None:
             pr, local = card_targets(named, list(runs.get(card["id"]) or []))
@@ -933,10 +946,10 @@ def _unrecorded_reviews(facts: FindingFacts, build: Mapping[str, Any]) -> list[s
             and str(t.get("status") or "").strip().lower() not in ("archived", "cancelled") and str(t["id"]) not in named]
 
 
-def _current_round(facts: FindingFacts) -> tuple[Mapping[str, Any], ReviewTarget, dict[str, str], dict[str, Any]]:
-    """``(newest Build, target, built-in lanes by Card id, rostered reviewers by Card id)`` of the Unit's current
-    round, once every built-in lane and required reviewer finished on it (an unselected advisory is never waited on)."""
-    build, row, target = _current_delivery(facts)
+def round_reviews(facts: FindingFacts, build: Mapping[str, Any], row: Mapping[str, Any], target: ReviewTarget
+                  ) -> tuple[dict[str, str], dict[str, Any]]:
+    """``(built-in lanes, rostered reviewers)`` by Card id of ``row``'s round, once every built-in lane and required
+    reviewer finished on ``target`` (an unselected advisory is never waited on)."""
     needed, roster = round_card_ids(row["evidence"]), facts.reviewers.get(str(row["id"]))
     if needed is None or roster is None:
         raise selection_refusal("the newest Verify round's record is incomplete or malformed; run a fresh Verify")
@@ -947,7 +960,7 @@ def _current_round(facts: FindingFacts) -> tuple[Mapping[str, Any], ReviewTarget
     if bad:
         raise selection_refusal(f"required review {', '.join(bad)} is unfinished or not bound to Build {build['id']}'s round; "
                           "finish it or run a fresh Verify")
-    return build, target, lanes, reviewers
+    return lanes, reviewers
 
 
 def _code_finding(facts: FindingFacts, fid: str, lane: str, item: Any) -> dict[str, Any]:
@@ -967,7 +980,8 @@ def select_findings(facts: FindingFacts, ids: Sequence[str]) -> tuple[ReviewTarg
     Only the Unit's newest done Build and the newest recorded round of exactly its target count: an open ``code``
     finding of a built-in lane (either severity) or a finding of any specialist's ``reject``. This permits a Retry;
     it makes nothing mandatory and changes no Verdict, gate or allowance."""
-    build, target, lanes, reviewers = _current_round(facts)
+    build, row, target = _current_delivery(facts)
+    lanes, reviewers = round_reviews(facts, build, row, target)
     cards = {str(t["id"]): t for t in facts.tasks}
     out = []
     for fid in ids:

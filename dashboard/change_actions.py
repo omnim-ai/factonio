@@ -274,9 +274,9 @@ def land_change(payload: Any) -> Any:
 
 COUNTERSIGN_FIELDS = (
     "repo", "change_id", "expected_head_sha", "verify_card_ids", "panel_id", "why", "confirmed", "workstream", "revoke",
-    "idempotency_key", "specialist_reviewer_ids", "policy_revision", "base_branch",
+    "idempotency_key", "specialist_reviewer_ids", "policy_revision", "base_branch", "specialist_generation",
 )
-_SPECIALIST_FIELDS = ("specialist_reviewer_ids", "policy_revision", "base_branch")
+_SPECIALIST_FIELDS = ("specialist_reviewer_ids", "policy_revision", "base_branch", "specialist_generation")
 
 
 def _specialist_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
@@ -301,7 +301,8 @@ def _specialist_call(body: dict[str, Any], entry: dict[str, Any], key: Optional[
     return _repos.countersign_specialists(
         str(entry["slug"]), _specialist_change_id(body, entry), expected_head_sha=sha,
         specialist_reviewer_ids=body.get("specialist_reviewer_ids"), policy_revision=body.get("policy_revision"),
-        base_branch=base, why=why, actor="human", idempotency_key=key,
+        base_branch=base, specialist_generation=body.get("specialist_generation"), why=why, actor="human",
+        idempotency_key=key,
     )
 
 

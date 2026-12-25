@@ -58,6 +58,7 @@ from ..verification.review_correction import (
 )
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .finding_retry import NO_ROUTE, OMITTED, SelectedRetry, replay_selection, resolve_selection
+from .gate_retry import gate_repair
 from .integration import (
     BuildBase, bound_build_base, require_replay_target, require_same_target, seed_bound_branch, seed_card_branch,
 )
@@ -185,7 +186,8 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
 
     ``finding_ids`` (a validated ``retry_finding_ids``) are resolved before the plan approval and limit guards, against
     the caller's ``asked`` route. They replace only the reason for the Retry that the non-code-only and advisory-only
-    refusals look for; a replay must also name the Card created for that same selection.
+    refusals look for; a replay must also name the Card created for that same selection. Without a selection, a repair
+    the live Merge Gate confirms on the Unit's own Change (`gate_retry.gate_repair`) replaces the advisory-only one.
 
     ``integration`` (a bound Workstream's base) limits a Retry to work built for that same base, and a replay to a Card
     created for the Workstream's current destination.
@@ -213,7 +215,10 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
         if route.seed_branch is not None:
             require_same_target(workstream, board, route.seed_branch, integration, runs, str(repo["repo"]))
     approved = admit_build(repo, workstream)
-    limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs, selected=selected is not None)
+    limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs, selected=selected is not None,
+                              repair=lambda: "" if integration is not None else  # its Builds never update a Change
+                              gate_repair(workstream, board, repo, unit, tasks, runs, asked))
+    selected = selected or limit["repair"]
     ledger, sources = retry_findings_ledger(workstream, board, unit, tasks, runs,
                                             retry_number=(limit["entry"] or {}).get("executions") or 0,
                                             max_retries=resolve_repo_max_retries(repo), repository=str(repo["repo"]))
@@ -326,7 +331,7 @@ def _delivery_section(repo: dict[str, Any], target_base: str, integration: Optio
     if integration is not None:
         return integration_delivery_section(target_base)
     if publish_policy == "ask":
-        return local_only_delivery_section(target_base)
+        return publication + local_only_delivery_section(target_base)
     return publication or forge_publication_section(repo, target_base)
 
 
@@ -489,6 +494,7 @@ def spawn_build_locked(
             "worktrees_excluded": worktrees_excluded,
             **unit_field(clean_unit),
             **(integration.fields if integration else {}),
+            **({"replayed": True} if replay else {}),
             **overrides,
         },
         result="spawned",

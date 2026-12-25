@@ -13,7 +13,7 @@ from ..config.config import get_repo
 from ..foundation.store_kanban import query_workstream_cards, read_task_row, resolve_kanban_db_path
 from ..foundation.validators import full_sha_or_none, validate_default_branch
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, stored_text
-from ..metrics.card_scope import linked_cards
+from ..metrics.card_scope import linked_cards, without_replaced_attempts
 from ..trail import merge_only_rows, query_decisions_by_name, query_decisions_in_append_order
 from ..trail.countersign import active_publications
 from ..verification.findings_ledger import GROUP_OPEN_CODE, build_findings_ledger, ledger_groups, unit_builds
@@ -115,7 +115,7 @@ def recorded_updates(req: RebaseRequest, entry: Mapping[str, Any]) -> list[HeadU
 
 def _open_repairs(tasks: list[dict[str, Any]], runs: Mapping[str, Any], workstream: str, unit: Optional[str]
                   ) -> tuple[str, ...]:
-    linked = linked_cards(resolve_kanban_db_path(None), tasks)
+    linked = without_replaced_attempts(linked_cards(resolve_kanban_db_path(None), tasks))
     receipts = query_decisions_in_append_order(MECHANICAL_VERIFY_DECISIONS, workstream=workstream)
     ledger = build_findings_ledger(linked, runs, receipts, unit=unit, restricted_names=None)
     return tuple(str(e["id"]) for e in ledger_groups(ledger)[GROUP_OPEN_CODE])

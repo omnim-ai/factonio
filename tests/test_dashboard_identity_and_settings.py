@@ -741,10 +741,13 @@ class TestCountersignRoute(unittest.TestCase):
                             {**good, "workstream": "t-sp"}, {**good, "change_id": "21"}, {**good, "change_id": True},
                             {**good, "specialist_reviewer_ids": []}, {**good, "specialist_reviewer_ids": ["sdk", "sdk"]},
                             {**good, "policy_revision": "x"}, {**good, "revoke": "d_1"},
+                            {**good, "specialist_generation": "x"}, {**good, "specialist_generation": 1},
                             {k: v for k, v in good.items() if k != "expected_head_sha"}):
                     with self.subTest(bad=bad):
                         self.assertEqual(post("/countersign", json=bad).status_code, 422)
                 self.assertEqual(forge.calls, 0)
+                stale = post("/countersign", json={**good, "specialist_generation": "sg1_" + "0" * 32})
+                self.assertEqual(stale.status_code, 409, stale.text)
                 conflict = post("/countersign", json={**good, "specialist_reviewer_ids": ["maint"]})
                 self.assertEqual(conflict.status_code, 409, conflict.text)
                 expected = conflict.json()["detail"]["expected"]

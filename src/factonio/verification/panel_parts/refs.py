@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 
 # A Change target keeps its complete repository path (`owner/repo` or a GitLab `group/subgroup/.../repo`); a
@@ -22,6 +22,11 @@ _PR_URL_RES: tuple[re.Pattern[str], ...] = (
 # so a PR URL embedded in another URL's path or query string never does.
 _TEXT_TOKEN_RE = re.compile(r"(?<!\S)[(<{\"'`*_~]*\[[^\]\n]*\]\(([^\s()]+)\)|\S+")
 _TOKEN_WRAPPERS = "()<>[]{}\"'`*_~.,;:!?"
+# A handoff's ``repo`` may be spelled as the forge URL of the repository.
+_REPO_URL_PARTS_RE = re.compile(r"^https?://[^/]+/|(?:\.git)?/?$")
+# The generated Card fields and review titles that name the Card's own Change (`identity_claims`).
+_CHANGE_FIELD_RE = re.compile(r"^- (Pull Request|Change|GitHub Issue):(.*)$", re.MULTILINE)
+_REVIEW_TITLE_RE = re.compile(r"\[verify:(?:code|diff|behavior|blackbox)\] (\S+)(?: \[panel:[^\]\n]*\])?")
 # Necessary substrings of any `_PR_URL_RES` match and of any `_PR_REF_RE` match: text without them holds no reference.
 _URL_HINTS: tuple[tuple[str, str], ...] = (("https://github.com/", "/pull/"), ("https://", "/-/merge_requests/"))
 _REF_HINT_RE = re.compile(r"/[A-Za-z0-9_.-]+[#!][1-9]")
@@ -61,18 +66,91 @@ def _change_url_target(text: str) -> Optional[dict[str, Any]]:
     return None
 
 
+def _repo_agrees(value: Any, repo: str) -> bool:
+    """Whether a recorded repository ``value`` can be ``repo``; a bare name (a registry slug) contradicts no path."""
+    path = _REPO_URL_PARTS_RE.sub("", value.strip()).lower() if isinstance(value, str) else ""
+    return "/" not in path or "/" not in repo or path == repo.lower()
+
+
+def _run_claim(meta: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """The Change one run's structured handoff names: ``{}`` when it names none readably, ``None`` when its fields
+    contradict each other. A number without a repository keeps ``repo`` empty: it identifies no Change alone."""
+    urls = [found for key in ("published_pr", "pr_url") if isinstance(meta.get(key), str)
+            and (found := _change_url_target(meta[key]))]
+    number, repo = meta.get("pr_number"), meta.get("repo")
+    if urls:
+        numbered = number in (None, "") or str(number).strip().lstrip("#!") == str(urls[0]["number"])
+        return agreed_change(urls) if numbered and _repo_agrees(repo, urls[0]["repo"]) else None
+    count = positive_int(number)
+    return {} if count is None else _change_target(str(repo or ""), count, None)
+
+
+def recorded_change(runs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The Change the newest run handoff that names one records, from structured metadata only. ``None`` when that
+    handoff contradicts itself, or gives only a number that no earlier complete handoff confirms."""
+    number: Optional[int] = None
+    for run in reversed(runs):
+        claim = _run_claim(parse_json_dict(run.get("metadata")))
+        if claim is None:
+            return None
+        if not claim:
+            continue
+        if number not in (None, claim["number"]):
+            return None
+        if claim["repo"]:
+            return claim
+        number = claim["number"]
+    return None
+
+
 def extract_pr_ref(task: dict[str, Any], runs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    for r in reversed(runs):
-        meta = parse_json_dict(r.get("metadata"))
-        pr_url = meta.get("published_pr") or meta.get("pr_url")
-        found = _change_url_target(pr_url) if isinstance(pr_url, str) else None
-        if found:
-            return found
-        pr_num = positive_int(meta.get("pr_number"))
-        pr_repo = meta.get("repo")
-        if pr_num is not None and pr_repo:
-            return _change_target(str(pr_repo), pr_num, None)
-    return pr_ref_from_text(task)
+    """`recorded_change`, else any reference in the text. A text mention is no Card's target (`identity_claims`)."""
+    return recorded_change(runs) or pr_ref_from_text(task)
+
+
+def agreed_change(claims: Iterable[Optional[Mapping[str, Any]]]) -> Optional[dict[str, Any]]:
+    """The one Change every claim names; ``None`` without a claim, with an unreadable one or when they disagree."""
+    found = list(claims)
+    named = {(c["repo"].lower(), c["number"]) if c else None for c in found}
+    return dict(found[0]) if len(named) == 1 and found[0] else None
+
+
+def _exact_ref(text: str) -> Optional[dict[str, Any]]:
+    m = _PR_REF_RE.fullmatch(text.strip().strip("`"))
+    return _change_target(m.group(1), int(m.group(2)), None) if m else None
+
+
+def _change_fields(task: Mapping[str, Any], phase: str) -> tuple[str, ...]:
+    """The generated header fields that name the own Change of a Card in ``phase``."""
+    if phase.startswith("verify-"):
+        return ("Pull Request", "Change")
+    if phase != "build":
+        return ()
+    legacy = str(task.get("title") or "").lower().startswith("[implement]") \
+        or "factonio:implement" in str(task.get("skills") or "").lower()
+    return ("GitHub Issue",) if legacy else ("Change",)
+
+
+def identity_claims(task: Mapping[str, Any], phase: str, header: str) -> list[Optional[dict[str, Any]]]:
+    """Each Change a Card's own identity fields name (``None``: an unreadable field), never one its prose mentions:
+    the generated ``header`` field (`_change_fields`), else a review Card's generated title or its header lines that are
+    nothing but a reference, else a Card of no phase whose whole body is one. A stack parent line names a dependency,
+    so it is no claim."""
+    stamped = [_exact_ref(m[2]) for m in _CHANGE_FIELD_RE.finditer(header) if m[1] in _change_fields(task, phase)]
+    if stamped or phase == "build":
+        return stamped
+    if not phase.startswith("verify-"):
+        named = _exact_ref(str(task.get("body") or ""))
+        return [named] if named else []
+    title = _REVIEW_TITLE_RE.fullmatch(str(task.get("title") or "").strip())
+    named = _exact_ref(title[1]) if title else None
+    lines = (_exact_ref(line) or _change_url_target(line.strip()) for line in header.splitlines())
+    return [named] if named else [ref for ref in lines if ref]
+
+
+def of_repository(target: Optional[dict[str, Any]], stamps: Iterable[str]) -> Optional[dict[str, Any]]:
+    """``target`` unless a Card's trusted Repository ``stamps`` name another repository."""
+    return target if target is not None and all(_repo_agrees(s, target["repo"]) for s in stamps) else None
 
 
 def _may_hold_url(text: str) -> bool:

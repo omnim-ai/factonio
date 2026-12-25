@@ -366,6 +366,11 @@ def mark_spawn_lock_held(kanban_db: PathLike) -> Iterator[None]:
         del _thread_list(_CREATED)[created:]
 
 
+def holds_spawn_lock(kanban_db: PathLike) -> bool:
+    """Whether this thread holds `kanban_spawn_lock` for ``kanban_db``, which it must then not take again."""
+    return os.path.realpath(kanban_db) in _thread_list(_SPAWN_LOCKS)
+
+
 @contextmanager
 def owner_action(workstream: str, decision_id: str) -> Iterator[None]:
     """Mark this thread as running the owner's pause or resume of ``workstream`` under pause ``decision_id``: only

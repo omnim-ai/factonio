@@ -31,6 +31,16 @@ def served_text(value: Any, limit: int = TEXT_MAX_CHARS, roots: Sequence[str] = 
     return clip_line(value, limit)
 
 
+def served_reason(value: Any, limit: int, roots: Sequence[str] = ()) -> Optional[str]:
+    """An owner's multi-line reason with its line breaks, each `withholds_line` line replaced by `HOLDOUT_REDACTED`, cut
+    only past ``limit`` characters; ``None`` when it is not a string or blank."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    served = served_lines(value, _served_markers(tuple(roots)), max_bytes=len(value.encode("utf-8", "replace")) * 4 + 64,
+                          host_paths=True).text
+    return served if len(value) <= limit else served[:limit]
+
+
 class ServedLines(NamedTuple):
     text: str
     truncated: bool  # the input was longer than ``max_bytes`` of UTF-8 or read incomplete

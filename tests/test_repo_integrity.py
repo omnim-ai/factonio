@@ -22,6 +22,7 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
+from tests._env import NO_GIT_MAINTENANCE
 from tests._repo_fixtures import _commit, _git, _git_env
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -1147,8 +1148,9 @@ class TestHermesSecurityScan(unittest.TestCase):
         self.repo.mkdir()
         self.seen = self.tmp / "seen.json"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        self.env.update(STUB_SEEN=str(self.seen), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-                        TMPDIR=str(self.tmp))
+        (self.tmp / "own.gitconfig").write_text(NO_GIT_MAINTENANCE)
+        self.env.update(STUB_SEEN=str(self.seen), GIT_CONFIG_GLOBAL=str(self.tmp / "own.gitconfig"),
+                        GIT_CONFIG_NOSYSTEM="1", TMPDIR=str(self.tmp))
         self.git("init", "-q")
 
     def git(self, *args: str) -> None:
