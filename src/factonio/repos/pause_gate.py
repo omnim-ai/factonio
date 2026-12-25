@@ -240,11 +240,11 @@ class ChangeSource(NamedTuple):
 
 
 class LiveChange(NamedTuple):
-    """A Change about to land: where it comes from, and why its own Verification does not pass at a head
-    (`publish_verify.verify_state_refusal`)."""
+    """A Change read from its forge: where it comes from and, when it is about to land, why its own Verification does not
+    pass at a head (`publish_verify.verify_state_refusal`)."""
 
     source: ChangeSource
-    unverified: Callable[..., Optional[str]]
+    unverified: Optional[Callable[..., Optional[str]]] = None
 
 
 def _source_owners(repo: Optional[str], change: Any, source: Optional[ChangeSource], read: _Owners
@@ -404,7 +404,8 @@ def _stale_proof(found: list[DeliveryBinding], named: Optional[str], repo: Optio
     proof = _proof(repo, change, claim, source)
     if live is None and not (proof.rounds or proof.cards or proof.branches):
         return None
-    if live is not None and isinstance(change, int) and live.unverified(repo, change, head_sha=head, claim=claim) is not None:
+    unverified = None if live is None else live.unverified
+    if unverified is not None and isinstance(change, int) and unverified(repo, change, head_sha=head, claim=claim) is not None:
         return changed[0][0]
     return next((ws for ws, decision in changed if _outdated(proof, named, repo, change, head, decision)), None)
 
@@ -446,7 +447,8 @@ def forge_pause_refusal(workstream: Optional[str], repo: Optional[str], change: 
     bound to an integration branch (``integration_unavailable``) or that branch changed since the delivered commit passed Verification
     (``verification_outdated``); else ``None``. ``head``: the commit a numbered Change is landed at, without which its
     branch's proof is not judged yet (`live_head_refusal`); a branch is judged at its current commit. ``live``: the
-    Change about to land, whose branch's integration owners count as its own, recorded or not. ``claim``: the Unit it is for."""
+    Change as its forge reports it, whose branch's integration owners count as its own, recorded or not. ``claim``: the
+    Unit it is for."""
     named = workstream.strip() if isinstance(workstream, str) and workstream.strip() else None
     try:
         for name in [named] if named else recording_workstreams(repo, change):
@@ -456,6 +458,14 @@ def forge_pause_refusal(workstream: Optional[str], repo: Optional[str], change: 
     except StateUnknown as exc:
         return {"workstream": exc.workstream or named, "error": str(exc), "blocked_by": exc.blocked_by}
     return _binding_refusal(named, repo, change, action, head, live, claim or SubjectClaim(named))
+
+
+def live_source_refusal(workstream: Optional[str], repo: str, change: int, action: str, gate: Mapping[str, Any]
+                        ) -> Optional[dict[str, Any]]:
+    """`forge_pause_refusal` of rewriting numbered ``change``, for the owners of the live branch its Merge Gate ``gate``
+    read too (``{}``: not read yet)."""
+    source = ChangeSource(gate.get("head_branch"), gate.get("head_repository"))
+    return forge_pause_refusal(workstream, repo, change, action, live=LiveChange(source))
 
 
 def consent_refusal(workstream: Optional[str], repo: Optional[str], change: Any, approved: Optional[str], check: str,

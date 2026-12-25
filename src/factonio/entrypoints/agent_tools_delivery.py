@@ -102,18 +102,12 @@ def _land(repo: Any, call: Mapping[str, Any], route: Optional[DeliveryRoute], fa
 
 
 def _publish(repo: Any, call: Mapping[str, Any], route: Optional[DeliveryRoute], facts: dict[str, Any]) -> dict[str, Any]:
-    """`publish_pr` while no integration branch can change, so what it and `consent_refusal` judge holds until the push."""
     from ..repos import publish_pr
-    from ..repos.pause_gate import consent_refusal, delivery_held
 
     raw: Callable[[str], Any] = call.get
-    with delivery_held(lambda: consent_refusal(facts["workstream"], route.registered_repo if route else None, raw("branch"),
-                                               _approved_binding(route), "publish_policy")) as stale:
-        if stale is not None:
-            return {"ok": False, "refused": True, "published": False, "pushed": False, **stale}
-        return publish_pr(repo, raw("branch"), expected_head_sha=raw("expected_head_sha"), title=raw("title"),
-                          body=raw("body"), base_branch=raw("base_branch"), draft=call.get("draft", False),
-                          remote=call.get("remote", "origin"), **facts)
+    return publish_pr(repo, raw("branch"), expected_head_sha=raw("expected_head_sha"), title=raw("title"),
+                      body=raw("body"), base_branch=raw("base_branch"), draft=call.get("draft", False),
+                      remote=call.get("remote", "origin"), approved_binding=_approved_binding(route), **facts)
 
 
 def dispatch_delivery(tool: str, args: Mapping[str, Any], decision: Optional[DeliveryDecision],

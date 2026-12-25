@@ -50,6 +50,7 @@ class _Flow:
         self.fork_default: Optional[str] = "trunk"
         self.fork_url: Optional[str] = None
         self.offline: set[str] = set()
+        self.sent: list[str] = []  # the stand-in forge writes of `_consenting`
         self.live: dict[str, Any] = {}  # where Change 21 comes from, as the Merge Gate serves it
         self.cleanup = contextlib.ExitStack()  # runs before the home is removed, a failed test included
         self.bares = {name: home / f"{name}.git" for name in ("origin", "fork")}
@@ -261,13 +262,13 @@ PLACES = ("nowhere", "main", "linked")
 
 
 def _behind(fx: _Flow, place: str) -> tuple[Path, str]:
-    """The local ``integ`` one commit behind the fork, checked out nowhere, in the main or in a linked worktree (whose path
+    """The local ``integ``, made when missing, one commit behind the fork, checked out nowhere, in the main or in a linked worktree (whose path
     holds a newline). ``(where Git fast-forwards it, the fork's tip)``."""
     where = fx.home / "linked\none" if place == "linked" else fx.checkout
-    if place == "linked":
-        _git(fx.checkout, "worktree", "add", "-q", "-b", "integ", str(where))
-    else:
-        _git(fx.checkout, *(("branch",) if place == "nowhere" else ("checkout", "-q", "-b")), "integ")
+    if not fx.ref("integ"):
+        _git(fx.checkout, "branch", "integ")
+    if place != "nowhere":
+        _git(fx.checkout, *(("worktree", "add", "-q", str(where)) if place == "linked" else ("checkout", "-q")), "integ")
     return where, fx.advance("fork", "integ", "unit")
 
 
@@ -547,9 +548,10 @@ def _run(*argv: str) -> tuple[int, Any]:
 
 
 class _RequestCase(unittest.TestCase):
-    def _request(self, fx: _Flow, surface: str, ws: str) -> tuple[bool, str]:
+    def _request(self, fx: _Flow, surface: str, ws: str, *, repeats: bool = False) -> tuple[bool, str]:
         """``(whether it was admitted, its refusal)`` of binding ``integ``: a start (``define`` or ``quick``) or the owner's
-        change of ``ws`` (``owner`` for ``--set``, or ``dashboard``). A refusal leaves no Card, start row or binding row."""
+        change of ``ws`` (``owner`` for ``--set``, or ``dashboard``). A refusal leaves no Card, start row or binding row,
+        nor does an owner's change that ``repeats`` the binding."""
         def recorded() -> list[int]:
             return [len(fx.cards()), len(_trail_rows("start_workstream")), len(_trail_rows("integration_binding"))]
 
@@ -572,7 +574,7 @@ class _RequestCase(unittest.TestCase):
                 ok = fx.start(**({"mode": "quick"} if surface == "quick" else {}))["ok"]
             except ValueError as exc:
                 ok, error = False, str(exc)
-        added = ([0, 0, 1] if surface in ("owner", "dashboard") else [1, 1, 0]) if ok else [0, 0, 0]
+        added = [0, 0, 0] if repeats or not ok else [0, 0, 1] if surface in ("owner", "dashboard") else [1, 1, 0]
         self.assertEqual([now - then for now, then in zip(recorded(), before, strict=True)], added, error)
         self.assertNotIn(str(fx.home), error)
         return ok, error
@@ -630,6 +632,20 @@ class TestIntegrationWorkflowFlow(_RequestCase):
                     after, *left = _state(fx, fx.checkout, where)
                     self.assertEqual(left, files)
                     self.assertLessEqual(set(refs.splitlines()), set(after.splitlines()), "a quick start adds its own branch")
+
+    def test_repeating_the_bound_branch_checks_the_local_branch_against_the_fork_first(self) -> None:
+        for config, surface, place in itertools.product((GITHUB, GITLAB), ("owner", "dashboard"), PLACES):
+            with self.subTest(upstream=config["upstream"], surface=surface, place=place), _flow(config) as fx:
+                ws = fx.start("Mine")["workstream"]
+                revision, cards = fx.status(ws)["binding_revision"], len(fx.cards())
+                self.assertEqual(self._request(fx, surface, ws, repeats=True), (True, ""), "at the exact tip")
+                where, command, tip = self._refused_behind(fx, surface, ws, place)
+                self.assertEqual(self._request(fx, surface, ws)[0], False, "still behind")
+                _git(where, *shlex.split(command))
+                recovered = _state(fx, fx.checkout, where)
+                self.assertEqual(self._request(fx, surface, ws, repeats=True), (True, ""))
+                self.assertEqual((fx.ref("integ"), _state(fx, fx.checkout, where)), (tip, recovered))
+                self.assertEqual((fx.status(ws)["binding_revision"], len(fx.cards())), (revision, cards))
 
     def test_a_branch_at_the_exact_tip_binds_wherever_it_is_checked_out(self) -> None:
         for surface in ("define", "owner"):
@@ -710,6 +726,18 @@ class TestIntegrationWorkflowFlow(_RequestCase):
             self.assertEqual((retry["base_branch"], retry["seed_branch"]), ("integ", first["branch_name"]))
             self.assertIn("Local-Only Delivery (integration branch)", body)
             self.assertNotIn("Change Publication", body)
+
+    def test_a_failed_gate_of_an_earlier_direct_change_never_starts_a_bound_build(self) -> None:
+        from factonio.orchestrator.finding_retry import SelectedRetry
+        from factonio.verification.review_correction import RetryRoute
+
+        repair = SelectedRetry(RetryRoute("main", None, None), "", "", "")  # of a Change its Build once delivered to `main`
+        with _flow() as fx, mock.patch("factonio.orchestrator.retry_limit.advisory_only_retry", return_value=["t_a#1"]), \
+                mock.patch("factonio.orchestrator.build.gate_repair", return_value=repair) as asked:
+            ws = fx.start()["workstream"]
+            with self.assertRaisesRegex(ValueError, "no repair is owed"):
+                fx.build(ws)
+            self.assertFalse(asked.called)
 
     def test_the_owner_attaches_changes_and_clears_from_cli_and_dashboard(self) -> None:
         with _flow() as fx:

@@ -82,7 +82,6 @@ from ..verification.land_gate import (
     verify_facts,
 )
 from .publish_change import read_confined_body_file
-from .publish_change import publish_pr as publish_pr
 from .publish_verify import (
     CardRuns as CardRuns,
     HeadBinding as HeadBinding,

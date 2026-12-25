@@ -126,7 +126,7 @@ changes, and [orchestrator/integration.py](../src/factonio/orchestrator/integrat
 Git's own locks. When the Trail row was not committed, it takes back what was just created for it, a quick start's seed
 branch too, only while the branch's reflog still holds nothing but that one creation. It never moves an existing branch
 and never writes to a remote. A binding that cannot be established blocks
-Build and delivery. A landing, and a publish through the agent tool, judges the binding again under the locks a change
+Build and delivery. Every publish, landing, restack and base-only update judges the binding again under the locks a change
 takes, board then registry, and holds them through its forge calls ([`repos/pause_gate.py`](../src/factonio/repos/pause_gate.py)).
 
 ### Merge-only builds

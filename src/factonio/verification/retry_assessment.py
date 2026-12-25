@@ -21,8 +21,7 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 - **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
   ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
   (`ledger_open_code_ids`); any other outcome's inventory, when supplied, must be well formed. The owner's
-  ``complete_fix`` needs that inventory whatever the outcome
-  (`retry_choice_failures`).
+  ``complete_fix`` needs that inventory whatever the outcome (`retry_choice_failures`).
 - **Binding** (`decision_binding_failures`): a decision authorizes only the Repository, Workstream and Unit its
   assessment Card is stamped for, and only a choice that Card's outcome backs; checked before it is recorded and
   again whenever the Build guard reads it (`bound_decision`), so a mismatched Trail row authorizes nothing.

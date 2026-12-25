@@ -14,6 +14,7 @@ from unittest import mock
 
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests._repo_fixtures import PublishGh, _commit, _complete, _git, _trail_rows
+from tests.test_fork_registration import _client
 from tests.test_integration_workflow import SAMPLE, _attach_and_clear, _bind_raw, _flow, _Flow, _round, _run, _unopenable, _verified
 from tests.test_target_consent import GITLAB
 
@@ -569,8 +570,9 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
         the Change to the Workstream, and no call names it. Both take other arguments of the tool as keywords."""
         from factonio import repos
 
-        sent, during = list[str](), list[Any]()
+        during = list[Any]()
         with _flow(SAMPLE, policy="ask") as fx, _prompting() as prompted:
+            sent = fx.sent
             ws = fx.start("Mine", integration_branch=None)["workstream"]
             _git(fx.checkout, "branch", "feat/a")
             _round(fx, ws, "feat/a", fx.main)
@@ -666,6 +668,180 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
             owner.join(timeout=30)
             self.assertEqual((res["ok"], sent, seen, len(_trail_rows("integration_binding"))),
                              (True, ["push", "create"], [0], 1), res)
+
+    def _publish(self, fx: _Flow, ws: str, surface: str, agent: Any) -> bool:
+        """Whether publishing ``feat/a`` through ``surface`` succeeds; what it sent is in ``fx.sent``."""
+        fx.sent.clear()
+        if surface == "agent":
+            return bool(agent("publish")[0]["ok"])
+        if surface == "cli":
+            return _run("publish-change", ask_suite.REPO, "feat/a", "--expected-head-sha", fx.main, "--title", "Add a",
+                        "--workstream", ws)[0] == 0
+        client, auth = _client()
+        answer = client.post("/api/plugins/factonio/publish-change", headers=auth, json={
+            "confirmed": True, "repo": ask_suite.REPO, "branch": "feat/a", "expected_head_sha": fx.main, "title": "Add a",
+            "workstream": ws})
+        self.assertIn(answer.status_code, (200, 409), answer.text)
+        return bool(answer.status_code == 200)
+
+    def test_every_publish_comes_wholly_before_or_after_an_owner_change(self) -> None:
+        """The owner's change is due right before the publish holds the binding (it wins), or once every check of the publish
+        has passed (it waits until the Change exists)."""
+        from factonio.orchestrator.integration_change import change_integration_branch
+        from factonio.repos import delivery_target, publish_change
+
+        for surface, branches in itertools.product(("cli", "dashboard", "agent"), (("integ",), ("integ", None))):
+            def change(ws: str, branches: tuple[Optional[str], ...] = branches) -> None:
+                for branch in branches:
+                    change_integration_branch(ws, branch, actor="cli")
+
+            with self.subTest(surface=surface, branches=branches, first="owner"), \
+                    self._consenting() as (fx, ws, approve, call, _):
+                held = delivery_target.delivery_held
+
+                def late(refuse: Any, ws: str = ws, held: Any = held, change: Any = change) -> Any:
+                    change(ws)
+                    return held(refuse)
+
+                approve("publish")
+                with mock.patch.object(delivery_target, "delivery_held", late):
+                    self.assertEqual((self._publish(fx, ws, surface, call), fx.sent), (False, []))
+                self.assertEqual(len(_trail_rows("integration_binding")), len(branches))
+                self.assertEqual((self._publish(fx, ws, surface, call), fx.sent), (False, []), "nor later")
+            with self.subTest(surface=surface, branches=branches, first="publish"), \
+                    self._consenting() as (fx, ws, approve, call, _):
+                push, rows = publish_change._publish_push, list[int]()
+                owner = threading.Thread(target=change, args=(ws,))
+
+                def checked(*args: Any, push: Any = push, owner: threading.Thread = owner, rows: list[int] = rows,
+                            **kw: Any) -> Any:
+                    owner.start()
+                    owner.join(timeout=1)
+                    rows.append(len(_trail_rows("integration_binding")))
+                    return push(*args, **kw)
+
+                approve("publish")
+                with mock.patch.object(publish_change, "_publish_push", checked):
+                    done = self._publish(fx, ws, surface, call)
+                sent = list(fx.sent)
+                owner.join(timeout=30)
+                self.assertEqual((done, sent, rows, len(_trail_rows("integration_binding"))),
+                                 (True, ["push", "create"], [0], len(branches)))
+                self.assertEqual((self._publish(fx, ws, surface, call), fx.sent), (False, []), "the proof is now outdated")
+
+    def test_a_publish_that_cannot_hold_the_binding_still_is_refused(self) -> None:
+        from factonio.config.config import kanban_spawn_lock, repos_store_lock_path
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+
+        with self._consenting() as (fx, ws, _, call, _):
+            board = resolve_kanban_db_path()
+            with kanban_spawn_lock(board):
+                pass
+            for lock, surface in itertools.product(
+                    (repos_store_lock_path(), board.with_name(f"{board.name}.factonio-spawn.lock")), ("cli", "dashboard")):
+                with self.subTest(lock=lock.name, surface=surface), _unopenable(lock):
+                    self.assertEqual((self._publish(fx, ws, surface, call), fx.sent), (False, []))
+            self.assertEqual((self._publish(fx, ws, "cli", call), fx.sent), (True, ["push", "create"]))
+
+    @contextlib.contextmanager
+    def _restacking(self, branch: str, **owner: Any) -> Iterator[tuple[_Flow, str, str, Any]]:
+        """``(fx, Owner, another Workstream, restack(**arguments))``: Change 21 was opened by hand from ``branch`` of the
+        upstream, whose default branch moved since. Pushes reach its bare repository; ``restack`` returns the tool's result
+        and whether the branch was rewritten."""
+        from factonio.repos.git_ops import run_git_default
+
+        with _flow(SAMPLE) as fx:
+            ws, other = fx.start("Owner", **owner)["workstream"], fx.start("Other", integration_branch=None)["workstream"]
+            head = [fx.advance("origin", branch, "work", start="origin/main")]
+            _git(fx.seed, "checkout", "-q", "main")
+            _git(fx.seed, "reset", "-q", "--hard", "origin/main")
+            fx.advance("origin", "main", "newbase")
+            fx.live = {"head_branch": branch, "head_repository": ask_suite.REPO}
+
+            class Gh(ask_suite.FakeGh):
+                def __call__(self, args: list[str], **kw: Any) -> Any:
+                    if args[:2] == ["pr", "list"]:
+                        return subprocess.CompletedProcess(args, 0, json.dumps([{"number": 21}]), "")
+                    out = super().__call__(args, **kw)
+                    return subprocess.CompletedProcess(out.args, 0, _from_live(out.stdout, fx.live).replace(ask_suite.SHA, head[0]), "")
+
+            def git(args: list[str], **kw: Any) -> Any:
+                if args[0] != "push":
+                    return fx.run_git(args, **kw)
+                return run_git_default([str(fx.bares["origin"]) if a == "origin" else a for a in args], **kw)
+
+            def restack(**asked: Any) -> tuple[dict[str, Any], bool]:
+                res = ask_suite._tool("factonio_restack_change")(
+                    {"repo": ask_suite.REPO, **({} if "from_branch" in asked else {"change_id": 21}), **asked})
+                now = _git(fx.bares["origin"], "rev-parse", f"refs/heads/{fx.live['head_branch']}")
+                moved, head[0], fx.expected = now != head[0], now, fx.remotes()
+                return res, moved
+
+            with mock.patch("factonio.repos._run_gh", Gh()), mock.patch("factonio.repos._run_git", git):
+                yield fx, ws, other, restack
+
+    def test_restacking_a_change_opened_by_hand_is_judged_by_the_owners_of_its_live_source(self) -> None:
+        from factonio.orchestrator.pause_actions import pause_workstream
+
+        for branch in ("integ", "feat/x"):
+            with self._restacking(branch) as (fx, owner, other, restack):
+                if branch == "feat/x":
+                    fx.finish(fx.build(owner)["task_id"], repo=ask_suite.REPO, branch=branch, head_sha=fx.main)
+                for state, blocked in (("bound", "integration_unavailable"), ("cleared and paused", None)):
+                    if blocked is None:
+                        self.assertEqual(_run("integration-branch", owner, "--clear")[0], 0)
+                        self.assertTrue(pause_workstream(owner, actor="cli")["paused"])
+                    for named in (None, other, owner):
+                        with self.subTest(branch=branch, state=state, named=named):
+                            asked = {} if named is None else {"workstream": named}
+                            res, moved = restack(**asked)
+                            self.assertEqual((res["ok"], res["refused"], res["pushed"], moved), (False, True, False, False), res)
+                            self.assertEqual((res["workstream"], res.get("blocked_by")), (owner, blocked), res)
+                            res, moved = restack(from_branch="feat/parent", new_base="main", **asked)
+                            self.assertEqual((res["ok"], moved), (False, False), res)
+                if branch == "integ":
+                    fx.live["head_repository"] = "someone/else"
+                    self.assertTrue(restack()[0]["ok"], "the same name in an unrelated repository")
+
+    def test_an_unrelated_change_still_restacks(self) -> None:
+        with self._restacking("feat/unrelated") as (_, _, other, restack):
+            res, moved = restack(workstream=other)
+            self.assertEqual((res["ok"], res["pushed"], moved), (True, True, True), res)
+
+    def test_an_owner_change_right_before_a_restack_push_stops_it_and_a_later_one_waits(self) -> None:
+        from factonio.orchestrator.integration_change import change_integration_branch
+        from factonio.orchestrator.pause_actions import pause_workstream
+        from factonio.repos import restack as restack_module
+
+        held, publish = restack_module.delivery_held, restack_module._restack_publish
+        for change, blocked in (("attach", "integration_unavailable"), ("pause", None)):
+            with self.subTest(change=change), self._restacking("feat/x", integration_branch=None) as (fx, owner, _, restack):
+                fx.finish(fx.build(owner)["task_id"], repo=ask_suite.REPO, branch="feat/x", head_sha=fx.main)
+
+                def late(refuse: Any, change: str = change, owner: str = owner) -> Any:
+                    if change == "attach":
+                        change_integration_branch(owner, "integ", actor="cli")
+                    else:
+                        self.assertTrue(pause_workstream(owner, actor="cli")["paused"])
+                    return held(refuse)
+
+                with mock.patch.object(restack_module, "delivery_held", late):
+                    res, moved = restack()
+                self.assertEqual((res["ok"], res["refused"], res["pushed"], moved), (False, True, False, False), res)
+                self.assertEqual((res["workstream"], res.get("blocked_by")), (owner, blocked), res)
+        with self._restacking("feat/x", integration_branch=None) as (_, owner, _, restack):
+            waiting, rows = threading.Thread(target=change_integration_branch, args=(owner, "integ"), kwargs={"actor": "cli"}), []
+
+            def pushing(*args: Any, **kw: Any) -> Any:
+                waiting.start()
+                waiting.join(timeout=1)
+                rows.append(len(_trail_rows("integration_binding")))
+                return publish(*args, **kw)
+
+            with mock.patch.object(restack_module, "_restack_publish", pushing):
+                res, moved = restack()
+            waiting.join(timeout=30)
+            self.assertEqual((res["ok"], moved, rows, len(_trail_rows("integration_binding"))), (True, True, [0], 1), res)
 
 
 if __name__ == "__main__":

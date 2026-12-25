@@ -175,8 +175,12 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
   never lands directly, even when it was opened by hand. After the binding is cleared or changed it needs fresh
   Verification and approval like any other Change of that Workstream. The same holds for publishing the branch it was
   bound to, whichever Workstream is named. While that Workstream is paused, neither goes through.
-- A landing and an owner change wait for each other, and so do an agent's publish and an owner change. The branch is read
-  once more right before the merge, so one attached while the landing was being checked stops it.
+- An owner change waits while a publish (from the CLI, the Dashboard or an agent), a landing or a restack writes, and they
+  wait for it. The branch is read once more right before a merge or a restack's push, so one attached during the earlier
+  checks stops it.
+- Restacking or updating the base of a Change follows the same ownership: one that comes from a bound or paused
+  Workstream's branch is refused, whichever Workstream is named.
+- Setting the same branch again repeats every check of the local branch against the fork and records nothing.
 - Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
   or clears it.
 

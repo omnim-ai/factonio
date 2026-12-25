@@ -12,7 +12,6 @@ takes back a branch made for it (`unrecorded_undone`). Nothing here writes to a 
 from __future__ import annotations
 
 import sqlite3
-import subprocess
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
@@ -24,7 +23,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BINDING_FORK_KEY, BINDING_KEY, INTEGRATION_BINDING_DECISION, StateUnknown
-from ..repos.git_ops import LocalCreation, verify_commit
+from ..repos.git_ops import LocalCreation
 from ..repos.integration_mirror import (
     IntegrationHead, IntegrationRefused, refresh_local_mirror, resolve_integration_head, usable_fork,
     validate_integration_branch, withdraw_local_mirror,
@@ -243,19 +242,6 @@ def _current(workstream: str) -> _Current:
                                  if card_phase(c) == "build" and c["status"] not in TERMINAL_STATUSES])
 
 
-def _settled(now: _Current, branch: Optional[str]) -> bool:
-    """Whether the binding already is ``branch``, with its local mirror in place: nothing to record or repair."""
-    bind = now.binding
-    if branch is None:
-        return bind.state == "unbound"
-    if bind.state != "bound" or bind.branch != branch:
-        return False
-    try:
-        return verify_commit(checkout_path(now.repo), f"refs/heads/{branch}") is not None
-    except (OSError, subprocess.SubprocessError):
-        return False  # `resolve_integration_head` then says why the checkout cannot be read
-
-
 def _changed(workstream: str, branch: Optional[str], revision: Optional[str], now: _Current, *, changed: bool
              ) -> dict[str, Any]:
     return {"ok": True, "workstream": workstream, BINDING_KEY: branch, "binding_revision": revision, "changed": changed,
@@ -267,7 +253,8 @@ def change_integration_branch(workstream: str, branch: Optional[str], *, actor: 
     """The owner's attach, change (``branch``) or clear (``None``) of one Workstream's integration branch. The binding
     must still be the one first read, or the one the caller names by ``binding_revision``; one append-only row records the
     change, and its id gives every later approval, publication and round a new revision to match. The current binding is
-    returned unchanged. `IntegrationRefused` (``kind``) or `StateUnknown` when nothing changed."""
+    returned unchanged, a branch only once its local mirror passed the same checks against the fork's live tip.
+    `IntegrationRefused` (``kind``) or `StateUnknown` when nothing changed."""
     if in_worker_context():
         raise IntegrationRefused("forbidden", OWNER_ONLY.format(action="integration-branch"))
     try:
@@ -278,8 +265,8 @@ def change_integration_branch(workstream: str, branch: Optional[str], *, actor: 
     name = None if branch is None else validate_integration_branch(branch, ref_check_cwd(first.repo))
     if binding_revision not in (None, first.binding.revision):
         raise _stale(workstream)
-    if _settled(first, name):
-        return _changed(workstream, name, first.binding.revision, first, changed=False)
+    if name is None and first.binding.state == "unbound":
+        return _changed(workstream, None, first.binding.revision, first, changed=False)
     head = None if name is None else resolve_integration_head(first.repo, name)
     path = resolve_kanban_db_path(None)
     with kanban_spawn_lock(path), registration_held(head):
@@ -288,7 +275,7 @@ def change_integration_branch(workstream: str, branch: Optional[str], *, actor: 
             raise _stale(workstream)
         if head is not None:
             _require_registration(first.repo, now.repo)
-            if now.binding.branch == name and now.binding.state == "bound":  # only the local mirror needs repair
+            if now.binding.branch == name and now.binding.state == "bound":  # it stays, once its local mirror is current
                 _mirror(now.repo, head)
                 return _changed(workstream, name, now.binding.revision, now, changed=False)
         _record_change(workstream, head, now, path, actor)
