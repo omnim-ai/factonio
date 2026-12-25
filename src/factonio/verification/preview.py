@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, fields, replace
 from types import MappingProxyType
-from typing import Any, Collection, Mapping, NoReturn, Optional
+from typing import Any, Collection, Mapping, NamedTuple, NoReturn, Optional
 
 from ..foundation.validators import require_clean_str, validate_branch_field, validate_full_sha, validate_workstream_slug
 
@@ -463,34 +463,55 @@ def revoke(review: Review, *, granted: Collection[str]) -> Review:
     return review
 
 
+class Verified(NamedTuple):
+    """A verified revision and the Build that delivered it; ``branch`` is ``None`` when it was delivered as a Change."""
+
+    build: str
+    branch: Optional[str]
+    head_sha: str
+
+
 @dataclass(frozen=True)
 class Lifecycle:
-    """The durable facts that end a Unit's reviews. ``verified`` is the ``(branch, head_sha)`` the Unit would publish now;
-    ``None`` means nothing is known, which ends nothing. ``published`` holds every confirmed publication of the
-    Repository and ``heads`` its live local branches. ``closed``: the Workstream is archived or done."""
+    """The durable facts that end a Unit's reviews. ``verified`` is the Unit's newest verified revision and ``builds`` the
+    creation order of its Workstream's Builds; what is not known ends nothing. ``published`` holds every confirmed
+    publication of the Repository and ``heads`` its live local branches. ``closed``: the Workstream is archived or done."""
 
     closed: bool = False
-    verified: Optional[tuple[str, str]] = None
+    verified: Optional[Verified] = None
+    builds: Mapping[str, int] = MappingProxyType({})
     published: Collection[tuple[str, str]] = ()
     heads: Mapping[str, str] = MappingProxyType({})
 
 
+def _replaced(c: Candidate, facts: Lifecycle) -> bool:
+    """Whether ``facts.verified`` is another revision that no older Build delivered: an older branch may be the only one
+    that is verified now, and replaces nothing. The same Build names another revision only once it delivered again."""
+    new = facts.verified
+    if new is None or c.build not in facts.builds or new.build not in facts.builds:
+        return False
+    return facts.builds[new.build] >= facts.builds[c.build] and (
+        new.head_sha != c.head_sha or new.branch not in (None, c.branch))
+
+
 def ended(review: Review, facts: Lifecycle) -> tuple[str, ...]:
-    """The attempts whose review is over: its Workstream closed, its revision was published or a newly verified one
+    """The attempts whose review is over: its Workstream closed, its revision was published or a newer verified one
     replaced it, also on another branch. A branch that merely moved ends nothing, unless its new head was published."""
     def over(c: Candidate) -> bool:
         revision = (c.branch, c.head_sha)
-        return (facts.closed or (facts.verified is not None and revision != facts.verified)
+        return (facts.closed or _replaced(c, facts)
                 or revision in facts.published or (c.branch, facts.heads.get(c.branch)) in facts.published)
     return tuple(a.preview_id for a in review.attempts if over(a.candidate))
 
 
 def reconcile(review: Review, over: Collection[str], *, granted: Collection[str]) -> Review:
-    """``review`` as the facts leave it: every attempt in ``over`` retired and every one without approval blocked. A read
-    shows this without storing it; storing it later yields the same versions, so pins taken from that read hold."""
+    """``review`` as the facts leave it: every one without approval blocked and every attempt in ``over`` retired. A read
+    shows this without storing it; storing it later yields the same versions, so pins taken from that read hold. Blocking
+    comes first, so a read that does not know ``over`` gives a blocked entry the same version."""
+    review = revoke(review, granted=granted)
     for preview_id in over:
         review = retire(review, preview_id, granted=granted)
-    return revoke(review, granted=granted)
+    return review
 
 
 # --- job reports -------------------------------------------------------------------------------------------------

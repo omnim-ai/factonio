@@ -11,6 +11,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Collection, ContextManager, Iterable, Iterator, Mapping, NamedTuple, NoReturn, Optional
 
 from ..config.config import in_worker_context
@@ -30,7 +31,7 @@ from ..repos.pause_gate import forge_pause_refusal
 from ..repos.preview_files import recorded_artifact
 from ..repos.preview_recipe import committed_recipe, granted_digests, registered_checkout
 from ..verification import preview
-from ..verification.preview import Candidate, Lifecycle, Review, UnitRef
+from ..verification.preview import Candidate, Lifecycle, Review, UnitRef, Verified
 from ..verification.preview_material import MaterialRefused
 from .common import facade
 from .preview_target import (
@@ -77,7 +78,9 @@ class _Scope(NamedTuple):
 
     known: bool
     closed: bool
-    candidates: tuple[Mapping[str, Any], ...]
+    candidates: tuple[Mapping[str, Any], ...] = ()  # these 3: `workstream_actions.preview_facts`
+    verified: tuple[Mapping[str, Any], ...] = ()
+    builds: Mapping[str, int] = MappingProxyType({})
 
 
 class _Unit(NamedTuple):
@@ -90,14 +93,15 @@ class _Unit(NamedTuple):
 
 def _scope(workstream: str) -> _Scope:
     for _detail, facts in facade().load_views(only=workstream):
-        return _Scope(True, facts["closed"], tuple(facts["preview_candidates"]))
+        return _Scope(True, facts["closed"], tuple(facts["preview_candidates"]), tuple(facts["preview_verified"]),
+                      facts["preview_builds"])
     with open_kanban() as conn:
         if conn is None:
-            return _Scope(False, False, ())
+            return _Scope(False, False)
         status, cards, _runs = query_workstream_cards(Path(), workstream=workstream, conn=conn)
     if status != "ok":
         raise StoreUnavailableError(UNAVAILABLE)
-    return _Scope(bool(cards), bool(cards) and all(c["status"] == "archived" for c in cards), ())
+    return _Scope(bool(cards), bool(cards) and all(c["status"] == "archived" for c in cards))
 
 
 def _reader(ref: UnitRef, branches: Iterable[str] = ()) -> Reader:
@@ -138,6 +142,16 @@ def _candidates(workstream: str, scope: _Scope) -> dict[UnitRef, Mapping[str, An
     return found
 
 
+def _verified(workstream: str, scope: _Scope) -> dict[UnitRef, Verified]:
+    """The newest verified revision of each Unit, also in a Repository that publishes without the owner."""
+    found = {}
+    for new in scope.verified:
+        entry = facade().get_repo(new["repo"])
+        if entry is not None:
+            found[UnitRef(str(entry["slug"]), workstream, new["unit"])] = Verified(new["build"], new["branch"], new["head_sha"])
+    return found
+
+
 def _readers(stored: Iterable[Review], found: Mapping[UnitRef, Mapping[str, Any]]) -> dict[str, Reader]:
     """One `Reader` per Repository, whatever its number of Units."""
     branches: dict[str, set[str]] = {}
@@ -156,7 +170,7 @@ def _units(workstream: str, reviews: Collection[Review], scope: _Scope, *, offer
     stored, found = {r.ref: r for r in reviews}, _candidates(workstream, scope)
     if not stored and not found:
         return []
-    published, readers = published_revisions(), _readers(reviews, found)
+    published, readers, verified = published_revisions(), _readers(reviews, found), _verified(workstream, scope)
     held = _held(workstream) if offers and found else None
     out = []
     for ref in {**stored, **found}:
@@ -165,7 +179,7 @@ def _units(workstream: str, reviews: Collection[Review], scope: _Scope, *, offer
         heads = reader.heads or {}
         revision = (candidate["branch"], candidate["head_sha"]) if candidate else None
         gone = published.get(str((facade().get_repo(ref.repo) or {}).get("repo") or "").lower(), frozenset())
-        over = preview.ended(review, Lifecycle(scope.closed, revision, gone, heads))
+        over = preview.ended(review, Lifecycle(scope.closed, verified.get(ref), scope.builds, gone, heads))
         current = candidate is not None and not scope.closed and revision not in gone \
             and heads.get(candidate["branch"]) == candidate["head_sha"]
         offer = _offer(ref, candidate, held) if offers and candidate and current else None

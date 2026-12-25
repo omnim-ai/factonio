@@ -81,6 +81,36 @@ class LifecycleCase(HostCase):
             self.cards += seed_local_verification("acme/svc", branch, sha, workstream=workstream)
         return sha
 
+    def open_round(self, branch: str, sha: str, unit: str) -> dict[str, Any]:
+        """A new Verify round on ``sha``, its Cards not finished."""
+        write_spec(WS)
+        start_legacy_gate_stub()
+        try:
+            return spawn_verification_pair("acme-svc", WS, branch=branch, head_sha=sha, base_branch="main", unit=unit)
+        finally:
+            stop_legacy_gate_stub()
+
+    def archive(self, *cards: str) -> None:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            for card in cards:
+                self.assertTrue(kb.archive_task(conn, card))
+
+    def deliver_change(self, unit: str, number: int, verdict: str) -> None:
+        """A Build of ``unit`` that opened a Change itself, with its verification."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        sha = f"{number:040x}"
+        change = f"- Pull Request: `acme/svc#{number}`\n- Expected HEAD SHA: `{sha}`\n"
+        for kind, head in (("build", ""), ("verify-code", change), ("verify-behavior", change)):
+            with connect_closing() as conn:
+                card = kb.create_task(conn, title=f"[{kind}] {unit}", assignee="factonio", tenant=WS, skills=[f"factonio:{kind}"],
+                                      body=f"- Repository: `acme/svc`\n- Unit: `{unit}`\n{head}")
+            _complete(card, verdict if head else None, phase=kind, repo="acme/svc", pr_number=number, head_sha=sha)
+
     # --- the owner ---
 
     def rows(self, workstream: str = WS) -> list[dict[str, Any]]:
@@ -429,8 +459,8 @@ class TestPreviewArtifacts(LifecycleCase):
                 if after == "policy":
                     _set_repo_field("acme-svc", publish_policy="auto")
                 elif after == "pending round":
-                    self.open_round(branch, sha, "pending")
-                    self.open_round(f"{branch}-live", live_sha, "pending-live")
+                    self.open_held_round(branch, sha, "pending")
+                    self.open_held_round(f"{branch}-live", live_sha, "pending-live")
                 else:
                     for name, head in ((branch, sha), (f"{branch}-live", live_sha)):
                         seed_local_verification("acme/svc", name, head, workstream=WS, verdict="reject")
@@ -438,11 +468,13 @@ class TestPreviewArtifacts(LifecycleCase):
                 previews.reconcile()
                 self.assertEqual(self.records(), before)  # held, not ended
                 self.require_specialist(False)
-                if after == "policy":  # the revision itself is still verified
-                    self.assertEqual([self.row(preview_id=r["preview_id"])["error"] for r in ready], [None, None])
-                    self.assertEqual(previews.read_artifact(ready[0]["preview_id"]).text, "ok")
+                if after == "policy":  # still verified, but no publish request waits for the owner
+                    self.hidden(ready, preview_rows.NOT_WAITING)
+                    previews.reconcile()
+                    self.assertEqual(self.records(), before)
                     _set_repo_field("acme-svc", publish_policy="ask")
                     self.assertEqual([self.row(preview_id=r["preview_id"]) for r in ready], ready)
+                    self.assertEqual(previews.read_artifact(ready[0]["preview_id"]).text, "ok")
                 for row in ready:
                     self.do(self.row(preview_id=row["preview_id"]), "stop")
                 self.drain()
@@ -469,13 +501,8 @@ class TestPreviewArtifacts(LifecycleCase):
             self.assertEqual(self.row(preview_id=row["preview_id"]), {**row, "url": None, "artifact": None, "error": why})
             self.artifact_refused("not_found", row["preview_id"])
 
-    def open_round(self, branch: str, sha: str, unit: str) -> None:
-        write_spec(WS)
-        start_legacy_gate_stub()
-        try:
-            opened = spawn_verification_pair("acme-svc", WS, branch=branch, head_sha=sha, base_branch="main", unit=unit)
-        finally:
-            stop_legacy_gate_stub()
+    def open_held_round(self, branch: str, sha: str, unit: str) -> None:
+        opened = self.open_round(branch, sha, unit)
         self.assertEqual(opened["specialists"]["reviewers"][0]["status"], "pending")
 
     def test_an_artifact_is_refused_once_a_directory_on_its_way_was_replaced(self) -> None:
@@ -561,6 +588,97 @@ class TestReplacement(LifecycleCase):
         self.assertTrue(self.cleaned(ready["preview_id"]))
         self.assertEqual([(r["branch"], r["state"]) for r in self.rows()], [("feat/x-2", "ready")])
 
+    def test_a_newer_verified_revision_replaces_the_review_under_every_policy(self) -> None:
+        for number, how in enumerate(("ask", "auto", "change"), 7):
+            with self.subTest(how):
+                self.addCleanup(_set_repo_field, "acme-svc", publish_policy="ask")
+                old = self.deliver(branch=f"feat/{how}", unit=how)
+                self.deliver(branch=f"feat/{how}-other", unit=f"{how}-other")
+                ready, other = self.reviewed(branch=f"feat/{how}"), self.reviewed(branch=f"feat/{how}-other")
+                before = self.records()
+                _set_repo_field("acme-svc", publish_policy="ask" if how == "ask" else "auto")
+                if how == "change":
+                    self.deliver_change(how, number, "reject")
+                    previews.reconcile()
+                    self.assertEqual(self.records(), before)
+                    self.deliver_change(how, number + 10, "pass")
+                else:
+                    self.deliver(branch=f"feat/{how}-2", unit=how)
+                self.assertEqual(_git(self.repo, "rev-parse", f"feat/{how}"), old)  # its own branch never moved
+                shown = self.row(preview_id=ready["preview_id"])
+                self.assertEqual((shown["state"], shown["url"]), ("cleaning", None))
+                previews.reconcile()
+                self.assertEqual([(r["preview_id"], r["state"]) for r in previews.list_cleanup()],
+                                 [(ready["preview_id"], "cleaning")])
+                self.assertEqual(self.stored(other["preview_id"]).state, "ready")  # another Unit's
+                self.drain()
+                self.assertTrue(self.cleaned(ready["preview_id"]))
+                _set_repo_field("acme-svc", publish_policy="ask")
+                self.assertEqual([r["branch"] for r in self.rows() if "start" in self.offered(r) and r["branch"].startswith(
+                    f"feat/{how}")], [f"feat/{how}-2"] if how != "change" else [])
+
+    def test_an_older_verified_branch_never_replaces_the_review_of_a_newer_one(self) -> None:
+        for event in ("pending", "rejected", "rebuilt"):
+            with self.subTest(event):
+                old, new = f"feat/{event}", f"feat/{event}-2"
+                self.deliver(branch=old, unit=event)
+                sha = self.deliver(branch=new, unit=event)
+                ready = self.reviewed(branch=new)
+                before = self.records()
+                if event == "pending":
+                    opened = self.open_round(new, sha, event)
+                elif event == "rejected":
+                    rejected = seed_local_verification("acme/svc", new, sha, workstream=WS, verdict="reject")
+                else:
+                    rebuilt = self.deliver(branch=new, unit=event, verified=False)
+                why = preview_rows.MOVED if event == "rebuilt" else preview_rows.UNVERIFIED
+                self.assertEqual([r for r in self.rows() if r["branch"] in (old, new)],
+                                 [{**ready, "url": None, "error": why}])  # and no start on the older branch
+                self.hook("kanban_task_completed", task_id=self.cards[-1])
+                previews.reconcile()
+                self.assertEqual((self.records(), self.queue, previews.list_cleanup()), (before, [], []))
+
+                if event == "rebuilt":
+                    seed_local_verification("acme/svc", new, rebuilt, workstream=WS)
+                else:
+                    if event == "pending":
+                        for card in (opened["verify_code_task_id"], opened["verify_behavior_task_id"]):
+                            _complete(card, "pass", head_sha=sha)
+                    else:  # Publish refuses a head while a rejecting Card of it is on the board
+                        self.archive(*rejected)
+                    self.assertEqual(self.row(branch=new), ready)  # it passed again
+                    previews.reconcile()
+                    self.assertEqual(self.records(), before)
+                    self.deliver(branch=new if event == "pending" else f"feat/{event}-3", unit=event)
+                previews.reconcile()
+                self.assertEqual(self.stored(ready["preview_id"]).state, "cleaning")
+                self.drain()
+                self.assertTrue(self.cleaned(ready["preview_id"]))
+
+    def test_an_older_branch_is_not_offered_while_a_newer_build_waits_for_verification(self) -> None:
+        self.deliver()
+        offered = self.row()
+        new = self.deliver(branch="feat/x-2", verified=False)
+        self.assertEqual(self.rows(), [])
+        self.conflict("not_found", offered, "start")
+        seed_local_verification("acme/svc", "feat/x-2", new, workstream=WS)
+        self.assertEqual(self.offered(self.row(branch="feat/x-2")), {"start": None})
+
+    def test_a_review_stays_in_view_when_its_newer_build_is_archived(self) -> None:
+        old = self.deliver()
+        first = len(self.cards)
+        self.deliver(branch="feat/x-2")
+        ready = self.reviewed()
+        before = self.records()
+        self.archive(*self.cards[first:])
+        previews.reconcile()
+        self.assertEqual(self.records(), before)
+        self.assertEqual(self.rows(), [{**ready, "url": None, "error": preview_rows.UNVERIFIED}])
+        self.do(self.row(), "stop")
+        self.drain()
+        self.assertTrue(self.cleaned(ready["preview_id"]))
+        self.assertEqual([(r["head_sha"], self.offered(r)) for r in self.rows()], [(old, {"start": None})])
+
     def test_an_older_cleanup_problem_never_blocks_the_new_revision(self) -> None:
         self.deliver(stop="exit 3\n")
         old = self.reviewed()
@@ -586,6 +704,23 @@ class TestReplacement(LifecycleCase):
         (owed,) = previews.list_cleanup()
         previews.reconcile()  # the replacement is stored between the read and the action
         self.assertEqual(self.do(dict(owed), "retry-cleanup")["state"], "cleaning")
+
+    def test_a_replaced_failed_start_that_lost_its_approval_is_cleared_with_the_pins_of_either_read(self) -> None:
+        for read in ("previews", "cleanup"):
+            with self.subTest(read):
+                self.deliver("exit 4\n", stop="exit 3\n", branch=f"feat/{read}", unit=read)
+                self.do(self.row(state="idle", branch=f"feat/{read}"), "start")
+                self.drain()
+                self.deliver(branch=f"feat/{read}", unit=read)
+                approve_harness("acme-svc", revoke=True)  # nothing reconciled yet
+                owed = self.row(state="cleanup_blocked")
+                self.assertEqual([dict(r) for r in previews.list_cleanup()], [owed])
+                if read == "cleanup":
+                    previews.reconcile()
+                    self.assertEqual(self.row(state="cleanup_blocked"), owed)  # stored exactly as it was shown
+                self.assertEqual(self.do(owed, "clear", confirm=True)["state"], "closed")
+                self.drain()
+                self.assertEqual(previews.list_cleanup(), [])
 
 
 class TestRetirement(LifecycleCase):

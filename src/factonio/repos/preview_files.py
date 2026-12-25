@@ -11,9 +11,9 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Sequence
+from typing import Sequence, Union
 
 from ..verification.preview import Artifact
 from ..verification.preview_material import (
@@ -120,20 +120,21 @@ def accept_artifact(data_dir: Path, rel: str, *, result_path: Path, roots: Seque
     return ref
 
 
-def read_artifact(data_dir: Path, ref: ArtifactRef, *, roots: Sequence[str]) -> bytes:
-    """The accepted bytes, read again in full and refused unless every fact ``ref`` bound still holds. Text is raw
-    here: present an artifact only through `projections.preview_served`."""
-    now, data = _load(data_dir, ref.path, roots)
-    if now != ref:
+def _load_accepted(data_dir: Path, known: Union[ArtifactRef, Artifact], roots: Sequence[str]) -> tuple[ArtifactRef, bytes]:
+    """The artifact ``known`` names, read again in full and refused unless every fact ``known`` holds is unchanged."""
+    now, data = _load(data_dir, known.path, roots)
+    if any(getattr(now, f.name) != getattr(known, f.name) for f in fields(known)):
         raise MaterialRefused(CHANGED)
-    return data
+    return now, data
+
+
+def read_artifact(data_dir: Path, ref: ArtifactRef, *, roots: Sequence[str]) -> bytes:
+    """The accepted bytes, while every fact ``ref`` bound still holds. Text is raw here: present an artifact only
+    through `projections.preview_served`."""
+    return _load_accepted(data_dir, ref, roots)[1]
 
 
 def recorded_artifact(data_dir: Path, stored: Artifact, *, roots: Sequence[str]) -> ArtifactRef:
     """The accepted artifact a preview's record names, found again as exactly the same file in the same
     directories."""
-    ref, _data = _load(data_dir, stored.path, roots)
-    if (ref.display, ref.size_bytes, ref.sha256, ref.identity) \
-            != (stored.display, stored.size_bytes, stored.sha256, stored.identity):
-        raise MaterialRefused(CHANGED)
-    return ref
+    return _load_accepted(data_dir, stored, roots)[0]

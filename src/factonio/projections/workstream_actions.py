@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Collection, Iterator, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import HOLDOUT_REDACTED
 from ..metrics.workstream_summary import (
@@ -22,7 +22,9 @@ from ..metrics.workstream_summary import (
     unit_rounds,
     verified_base,
 )
-from ..metrics.workstream_summary.core import unit_slug
+from ..metrics.workstream_summary.core import locally_verified, standard_verified, unit_slug
+from ..metrics.workstream_summary.evidence import BUILTIN_CHECKS
+from ..metrics.workstream_summary.units import verify_panel_hold
 from ..repos.publish_rules import MISSING, unavailable_reason
 from . import actions
 from .served import served_text
@@ -105,23 +107,68 @@ def publish_targets(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts, 
     return [t for c in found if c is not None and (t := facts.publish_bases.target(c.repo, c.base)) is not None]
 
 
-def preview_candidates(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
-    """What each Unit would publish now, for its publish preview: the newest `publish_candidate` per Repository and stable
-    Unit identity (its ``- Unit:`` stamp, else its branch), which outlives the projected Unit key. ``hold`` is why no
-    review may start on it, else ``None``; an unconfirmed remote base holds nothing, since a preview pushes nothing."""
+def _review_key(card: Card, repo: Any, branch: Any) -> tuple[str, str]:
+    """``(lowercase Repository, stable Unit identity)`` of a publish preview: the ``- Unit:`` stamp, else the branch. It
+    outlives the projected Unit key."""
+    slug = unit_slug(card)
+    return str(repo).lower(), f"unit:{slug}" if slug else f"branch:{branch}"
+
+
+def _verified_builds(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any
+                     ) -> Iterator[tuple[Card, str, Optional[str], str]]:
+    """``(Build, repo, branch, head_sha)`` of each revision of ``unit`` that passed verification, whether or not it can be
+    published now. A revision delivered as a Change names no ``branch``."""
+    for card in unit["cards"]:
+        target = publish_target(card)
+        if target is not None and locally_verified(card, facts.cards, panels):
+            yield card, *target
+    for rnd in unit_plan(unit) if unit["kind"] == "pr" else ():
+        checks = [c for c in rnd.active if norm_phase(c) in BUILTIN_CHECKS]
+        if rnd.build is not None and rnd.head and standard_verified(checks) and verify_panel_hold(checks, panels) is None:
+            yield rnd.build, str(unit["repo"]), None, rnd.head
+
+
+def preview_facts(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts, panels: Any) -> dict[str, Any]:
+    """What publish previews read: ``preview_candidates`` (`_preview_candidates`), ``preview_verified`` (the newest verified
+    revision of each Unit, whatever its Repository's policy: what may replace an older review) and ``preview_builds``
+    (Card id -> its place in creation order, archived Builds included)."""
+    order = {str(c.get("id")): chrono_key(c) for c in (*facts.builds, *facts.cards)}
+    verified: dict[tuple[str, str], tuple[Chrono, dict[str, Any]]] = {}
+    for unit in units:
+        for build, repo, branch, head in _verified_builds(unit, facts, panels):
+            at, key = chrono_key(build), _review_key(build, repo, branch)
+            if key not in verified or at > verified[key][0]:
+                verified[key] = at, {"unit": key[1], "repo": repo, "build": str(build.get("id")), "branch": branch,
+                                     "head_sha": head}
+    return {"preview_candidates": _preview_candidates(units, facts, panels),
+            "preview_verified": [found for _, found in verified.values()],
+            "preview_builds": {cid: place for place, cid in enumerate(sorted(order, key=order.__getitem__))}}
+
+
+def _preview_candidates(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
+    """What each Unit would publish now: the newest `publish_candidate` per `_review_key`, none while a later Build of
+    that Unit is complete, whatever its verification says. ``hold`` is why no review may start on it, else ``None``; an
+    unconfirmed remote base holds nothing, since a preview pushes nothing."""
+    built: dict[tuple[str, str], Chrono] = {}
+    for card in facts.cards:
+        target = card.get("pr") or card.get("local_target")
+        if norm_phase(card) == "build" and card.get("status") == "done" and isinstance(target, Mapping):
+            key = _review_key(card, target.get("repo"), target.get("branch"))
+            built[key] = max(built.get(key, chrono_key(card)), chrono_key(card))
     newest: dict[tuple[str, str], tuple[Chrono, dict[str, Any]]] = {}
     for unit in units:
         found = publish_candidate(unit, facts, panels)
         if found is None:
             continue
-        slug, state = unit_slug(found.card), facts.publish_bases.state(found.repo, found.base)
-        identity = f"unit:{slug}" if slug else f"branch:{found.branch}"
+        at, key = chrono_key(found.card), _review_key(found.card, found.repo, found.branch)
+        if built.get(key, at) > at:
+            continue
+        state = facts.publish_bases.state(found.repo, found.base)
         hold = "A required specialist review blocks this revision." if specialist_hold(unit) else \
             unavailable_reason(state, found.base, found.repo) if found.base is None or state == MISSING else None
-        at, key = chrono_key(found.card), (found.repo.lower(), identity)
         if key not in newest or at > newest[key][0]:
             newest[key] = at, {
-                "unit": identity, "unit_key": served_text(unit["key"], roots=facts.host_roots) or "unit",
+                "unit": key[1], "unit_key": served_text(unit["key"], roots=facts.host_roots) or "unit",
                 "build": str(found.card.get("id")), "repo": found.repo, "branch": found.branch,
                 "head_sha": found.head_sha, "base": found.base, "hold": hold}
     return [candidate for _, candidate in newest.values()]

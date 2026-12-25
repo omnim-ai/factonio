@@ -545,7 +545,7 @@ def verified_base(card: Card, cards: Sequence[Card]) -> Optional[str]:
     return base if isinstance(base, str) and base.strip() else None
 
 
-def _standard_verified(standard: Sequence[Card]) -> bool:
+def standard_verified(standard: Sequence[Card]) -> bool:
     def passed(phase: str) -> bool:
         return any(norm_phase(c) == phase and c.get("status") == "done" and verdict_tone(c.get("verdict")) == "pass"
                    for c in standard)
@@ -567,11 +567,16 @@ def _newer_build_on_branch(card: Card, repo: str, branch: str, cards: Sequence[C
 
 
 def can_publish(card: Card, cards: Sequence[Card], panels: Panels) -> bool:
-    """The newest local Build target of its ``(repo, branch)``, verified at exactly its head (standard lanes pass,
-    or its panel passed)."""
+    """The newest local Build target of its ``(repo, branch)``, `locally_verified`."""
     target = publish_target(card)
     if target is not None and _newer_build_on_branch(card, target[0], target[1], cards):
         return False
+    return locally_verified(card, cards, panels)
+
+
+def locally_verified(card: Card, cards: Sequence[Card], panels: Panels) -> bool:
+    """``card``'s unpublished local target is verified at exactly its head (standard lanes pass, or its panel passed)."""
+    target = publish_target(card)
     lanes = [c for c in cards if target is not None and _is_local_lane(c, *target)]
     if not lanes:
         return False
@@ -582,4 +587,4 @@ def can_publish(card: Card, cards: Sequence[Card], panels: Panels) -> bool:
     if panel_ids:
         newest = next((p for pid, p in panels.items() if pid in panel_ids), None)
         return newest is not None and newest["consensus"] == "pass"
-    return _standard_verified(standard)
+    return standard_verified(standard)

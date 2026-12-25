@@ -15,6 +15,7 @@ from ..verification.preview_material import MaterialRefused, live_url, private_m
 MOVED = "The branch is no longer at this revision, so its preview is hidden."
 UNCONFIRMED = "Factonio could not confirm the branch's revision, so this preview is hidden."
 UNVERIFIED = "This revision is not locally verified any more, so its preview is hidden."
+NOT_WAITING = "This Repository does not wait for the owner to publish any more, so its preview is hidden."
 SPECIALIST = "A required specialist review blocks this revision, so its preview is hidden."
 UNSAFE = "The preview's address can no longer be shown safely."
 BLOCKED = ("Cleanup did not run because the Repository commands of this preview are not approved. Restore that approval "
@@ -146,10 +147,11 @@ def cleanup_rows(review: Review, reader: Reader) -> list[PreviewRow]:
 
 
 def unit_rows(review: Review, offer: Optional[Offer], reader: Reader) -> list[PreviewRow]:
-    """The Unit's slot, then its `cleanup_rows`. The slot shows its attempt while that is of the offered revision, else
-    a fresh start; none while an older preview of that very revision still needs its cleanup first."""
+    """The Unit's slot, then its `cleanup_rows`. The slot shows its attempt while that is active or of the offered
+    revision, else a fresh start; none while an older preview of that very revision still needs its cleanup first."""
     current, rows = review.current, []
-    if current is not None and (offer is None or preview.same_revision(current.candidate, offer.candidate)):
+    if current is not None and (offer is None or current.state in (preview.STARTING, preview.READY)
+                                or preview.same_revision(current.candidate, offer.candidate)):
         rows = [_row(review, current, offer, reader)]
     elif offer is not None and not any(preview.same_revision(a.candidate, offer.candidate) for a in review.cleanup):
         rows = [_row(review, None, offer, reader)]

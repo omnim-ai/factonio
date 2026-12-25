@@ -12,7 +12,7 @@ from typing import Any, Iterable, Mapping, Optional
 from ..config.config import resolve_publish_policy
 from ..foundation.git_cli import NO_LAZY_FETCH, clean_git_env, run_git_ro
 from ..foundation.validators import is_local_only_entry
-from ..projections.preview_rows import SPECIALIST, UNCONFIRMED, UNVERIFIED
+from ..projections.preview_rows import NOT_WAITING, SPECIALIST, UNCONFIRMED, UNVERIFIED
 from ..repos import local_publish_decision
 from ..repos.preview_recipe import registered_checkout
 from ..trail import query_decisions_in_append_order
@@ -91,7 +91,9 @@ def withheld(ref: UnitRef, candidate: Candidate, live_head: str) -> Optional[str
         return UNCONFIRMED
     if not cleared:
         return SPECIALIST
-    return None if decision.allowed else UNVERIFIED
+    if not decision.allowed:
+        return UNVERIFIED
+    return None if publishes_on_request(entry) else NOT_WAITING
 
 
 def target_refusal(ref: UnitRef, candidate: Candidate) -> Optional[str]:
