@@ -1215,7 +1215,7 @@ describe('Work tab: answering a worker in the card', () => {
   test('a stale choice shows what happened: answered or closed in its place, a replacement above the current question', async () => {
     const after = async (items: unknown[], status: number, code: string, message: string) => {
       cardEnv([ASKED])
-      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? refusal(status, code, message)() : {}) })
+      const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? refusal(status, code, message)() : inboxOf(items)) })
       fire(find(card(at(m, HREF)), byAttr('aria-label', 'Send: Restart at 1x only')))
       await tick()
       cardEnv(items)

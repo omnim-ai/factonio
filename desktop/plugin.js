@@ -3181,20 +3181,34 @@ var answerEndsFor = (ctx) => storeFor(registry2, ctx, "ends", () => new AnswerEn
 var useAnswerEnds = (ctx) => useSubscribed(answerEndsFor(ctx));
 var answerActions = (item) => item.actions.filter((a) => ANSWER_ACTIONS.has(a.kind));
 var keyOf = (item) => item?.intervention?.request_key ?? null;
-var copyOf = (item) => JSON.stringify([keyOf(item), item.intervention?.answer?.option_id ?? null]);
-function settledOn(end, now) {
-  const key = keyOf(now);
-  const later = end.end === "sent" ? end.key : end.next === undefined ? key : end.next;
-  const stale = now === null ? end.stale : end.stale.filter((c) => c !== copyOf(now));
-  return { ...end, settled: true, unread: null, now, stale, next: key, over: end.over || key !== null && key !== later };
+var questionOf = (item) => JSON.stringify([keyOf(item), item.intervention?.answer?.option_id ?? null]);
+var servedOf = (item) => JSON.stringify(answerActions(item).map((a) => [a.kind, a.enabled, a.disabled_reason, a.pins]));
+var isStale = (end, item) => end.stale.some((c) => c.question === questionOf(item) && (c.actions === null || c.actions === servedOf(item)));
+function staleAfterRead({ stale, item }, now) {
+  if (now === null)
+    return stale;
+  const [question, actions] = [questionOf(now), servedOf(now)];
+  return stale.map((c) => c.question === question && c.actions === null ? { question, actions: servedOf(item) } : c).filter((c) => c.question !== question || c.actions !== actions);
 }
+function settledOn(end, now, stale = end.stale.filter((c) => now === null || c.question !== questionOf(now))) {
+  const key = keyOf(now);
+  const first = end.end === "sent" ? end.key : end.next === undefined ? key : end.next;
+  const later = key !== null && key !== end.key && key !== first;
+  return { ...end, settled: true, unread: null, now, stale, next: key ?? end.next ?? null, over: end.over || later };
+}
+function seenIn(kept, listed) {
+  if (listed !== null && listed === kept.now)
+    return kept;
+  return listed === null && kept.end === "refused" && !kept.settled ? { ...kept, next: null } : settledOn(kept, listed);
+}
+var standsIn = ({ now, stale }) => now !== null && stale.some((c) => c.question === questionOf(now));
 function shownAfter(kept, listed) {
   if (kept === null)
     return { end: null, item: listed, seen: null };
   if (kept.end === "unconfirmed")
     return { end: kept, item: null, seen: kept };
-  const old = listed !== null && kept.stale.includes(copyOf(listed));
-  const seen = old ? kept : settledOn(kept, listed);
+  const old = listed !== null && isStale(kept, listed);
+  const seen = old ? kept : seenIn(kept, listed);
   if (seen.over && !(old && seen.now === null))
     return { end: null, item: seen.now, seen };
   return { end: seen, item: seen.end === "sent" ? null : seen.now, seen };
@@ -3238,8 +3252,9 @@ async function readInbox(ctx, id) {
     const { items } = await getInbox(ctx, { scope: "global" });
     if (!Array.isArray(items))
       throw new Error("the Inbox reply is not readable.");
-    const now = items.find((i) => i.id === id) ?? null;
-    return (held) => settledOn(held.end === "unconfirmed" ? { ...held, ...checkedEnd(held, now) } : held, now);
+    const found = items.find((i) => i.id === id);
+    const now = found === undefined ? null : { ...found };
+    return (held) => settledOn(held.end === "unconfirmed" ? { ...held, ...checkedEnd(held, now) } : held, now, staleAfterRead(held, now));
   } catch (err) {
     const unread = `Could not refresh: ${parseV2Error(err).message}`;
     return (held) => held.settled ? held : { ...held, unread };
@@ -3285,7 +3300,7 @@ async function submitAnswer(ctx, client, item, action, label) {
     unread: null,
     settled: false,
     now: null,
-    stale: [copyOf(item), ...last?.stale ?? []],
+    stale: [{ question: questionOf(item), actions: null }, ...last?.stale ?? []],
     next: undefined,
     over: false,
     left: false
@@ -4644,7 +4659,7 @@ function AnswerReceipt({ ctx, end }) {
         /* @__PURE__ */ jsx12(Ended, {
           ctx,
           end,
-          check: end.end === "unconfirmed"
+          check: end.end === "unconfirmed" || end.unread !== null
         }, "end")
       ]
     })
@@ -4778,7 +4793,7 @@ function Saved({ ctx, item, label, action, sending, end }) {
     ]
   });
 }
-function Current({ ctx, item, iv, end }) {
+function Current({ ctx, item, iv, end, behind }) {
   const actions = answerActions(item);
   const sending = sendingOf(ctx, item);
   const resume = actions.find((a) => a.kind === "resume_worker");
@@ -4805,20 +4820,25 @@ function Current({ ctx, item, iv, end }) {
         iv,
         actions,
         sending
-      }, "opts")
+      }, "opts"),
+      behind === null || actions.some((a) => a.enabled) ? null : /* @__PURE__ */ jsx12(Check, {
+        ctx,
+        end: behind
+      }, "check")
     ]
   });
 }
 var canCheck = (end) => end.end === "unconfirmed" || end.end === "refused" && (end.settled || end.unread !== null);
 function WorkerAnswer({ ctx, item: listed }) {
   useActionExecutor(ctx);
-  const { end, item } = useShownAfter(ctx, listed.id, listed);
+  const { end, item, seen } = useShownAfter(ctx, listed.id, listed);
   if (item?.intervention != null)
     return /* @__PURE__ */ jsx12(Current, {
       ctx,
       item,
       iv: item.intervention,
-      end
+      end,
+      behind: seen !== null && standsIn(seen) ? seen : null
     });
   return end === null ? null : /* @__PURE__ */ jsx12(Ended, {
     ctx,
@@ -13141,7 +13161,7 @@ function ConfirmBar({ name, lines, onKeep }) {
     ]
   });
 }
-var servedOf = (policy) => ({ digest: policy.policy_digest, reviewers: policy.reviewers });
+var servedOf2 = (policy) => ({ digest: policy.policy_digest, reviewers: policy.reviewers });
 function useEditorState(policy) {
   const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [open, setOpen] = useState(null);
@@ -13152,7 +13172,7 @@ function useEditorState(policy) {
   const rows = draftRows(policy.reviewers, draft);
   const conflict = inConflict(draft, policy.policy_digest);
   const edit = (next) => {
-    setDraft(anchored(next, servedOf(policy)));
+    setDraft(anchored(next, servedOf2(policy)));
     setConfirm(false);
     setNotice((n) => n?.kind === "saved" ? null : n);
   };
@@ -13284,7 +13304,7 @@ function ReviewersEditor(p) {
         count,
         saving,
         guarded,
-        served: servedOf(p.policy)
+        served: servedOf2(p.policy)
       }, "foot") : null
     ]
   });

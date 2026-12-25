@@ -582,6 +582,7 @@ describe('worker answers', () => {
     await settle()
     return m
   }
+  const leave = (m: Mounted) => { fire(button(detail(open(m)), 'back-to-work')) }
   const offline = refusal(503, 'store_unavailable', 'kanban.db is unreadable.')
   const said = (m: Mounted) => { const c = card(again(m)); return [end(c)[0]?.[1], sends(c).length, button(c, 'resume_worker') !== null, button(c, 'check-answer') !== null] }
 
@@ -654,10 +655,57 @@ describe('worker answers', () => {
     expect(said(m).slice(1)).toEqual([2, false, false])
   })
 
+  test('choices withheld by the read after a refusal stay withheld over the older list copy until a list or Refresh is newer', async () => {
+    const off = { ...ASKED, actions: ['one', 'two'].map(o => ({ ...send(o), enabled: false, disabled_reason: 'Paused.' })) }
+    let inbox: () => unknown = () => inboxOf([off])
+    const m = await refused(409, 'conflict', 'This Workstream is paused.', () => inbox())
+    // The list still holds the enabled copy that was submitted, on every later render.
+    const withheld = ['Your answer was not sent This Workstream is paused.', 0, false, true]
+    for (let i = 0; i < 3; i++) expect(said(m)).toEqual(withheld)
+    expect(normText(get(card(again(m)), byAttr('data-part', 'withheld')))).toBe('Paused.')
+    // Also once the owner moved on and came back; a Refresh that still reads the pause changes nothing.
+    leave(m)
+    fire(button(card(again(m)), 'check-answer'))
+    await settle()
+    expect(said(m)).toEqual([undefined, 0, false, true])
+    inbox = () => inboxOf([ASKED])  // the pause ended: the very same choices, now read
+    fire(button(card(again(m)), 'check-answer'))
+    await settle()
+    expect(said(m)).toEqual([undefined, 2, false, false])
+  })
+
+  test('a cached list without the Card settles no refusal: its receipt offers Refresh and outlives navigation', async () => {
+    let inbox: () => unknown = offline
+    const m = await refused(409, 'resume_pending', PENDING, () => inbox())
+    const receipt = () => { const d = detail(open(m)); return [end(d)[0]?.[1], button(d, 'check-answer') !== null, sends(d).length] }
+    const unread = [`Answer saved, Card not resumed ${PENDING} You chose: one. Could not refresh: kanban.db is unreadable. Refresh`, true, 0]
+    listed([], true)
+    expect(receipt()).toEqual(unread)
+    leave(m)
+    expect(receipt()).toEqual(unread)
+    listed([ASKED], true)
+    expect(said(m)).toEqual([unread[0], 0, false, true])
+    // Once read, an absence in between does not end what is said of the same question; a later question does.
+    inbox = () => inboxOf([SAVED])
+    fire(button(card(again(m)), 'check-answer'))
+    await settle()
+    listed([])
+    expect(receipt()).toEqual([`Answer saved, Card not resumed ${PENDING}`, false, 0])
+    listed([SAVED])
+    expect(said(m)).toEqual([`Answer saved: one ${PENDING} Retry resume Retries only this Card. No new answer or comment.`, 0, true, false])
+    listed([NEWER])
+    expect([end(card(again(m))), sends(card(again(m))).length]).toEqual([[], 2])
+  })
+
   test('an old refusal is not shown over a later question; a replacement notice stays on its own question only', async () => {
     let m = await refused(409, 'conflict', 'Already answered: 1x and 2x.', () => inboxOf([]))
     listed([])
     expect(end(detail(again(m)))[0]?.[1]).toBe('Your answer was not sent Already answered: 1x and 2x.')
+    listed([NEWER])
+    expect([end(card(again(m))), sends(card(again(m))).length]).toEqual([[], 2])
+    m = await refused(409, 'conflict', 'Already answered: 1x and 2x.', offline)  // the same when its own read failed
+    listed([])
+    again(m)
     listed([NEWER])
     expect([end(card(again(m))), sends(card(again(m))).length]).toEqual([[], 2])
     // Read together with the newer question, it names the earlier one.

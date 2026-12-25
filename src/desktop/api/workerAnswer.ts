@@ -11,6 +11,10 @@ import { Emitter, storeFor, useSubscribed } from './locks'
 import { useEffect } from './runtime'
 import { V2_KEY, getInbox, parseV2Error } from './v2'
 
+/** Copies of an item known to be out of date: those that ask `question` (`questionOf`), or only those that also serve
+ * these `actions` (`servedOf`). */
+interface StaleCopy { readonly question: string; readonly actions: string | null }
+
 /** How one submission ended. */
 export interface AnswerEnd {
   /** Which submission this is: every later state of its end keeps it. */
@@ -31,9 +35,10 @@ export interface AnswerEnd {
   /** `now` is the item as read since the submission (null: it left the Inbox). */
   readonly settled: boolean
   readonly now: InboxItemV2 | null
-  /** Copies of the item known to be out of date (`copyOf`): the one submitted, and those of the submissions before. */
-  readonly stale: readonly string[]
-  /** The question first seen once settled (null: none; undefined: not settled). A later one ends what this says: `over`. */
+  /** The copies known to be out of date: of the item submitted, and those of the submissions before. */
+  readonly stale: readonly StaleCopy[]
+  /** The question first seen since (null: none, the item was gone; undefined: not seen yet). A later one ends what this
+   * says: `over`. */
   readonly next: string | null | undefined
   readonly over: boolean
   /** The owner moved on from it (`forgetSettled`). */
@@ -81,15 +86,40 @@ export const answerActions = (item: InboxItemV2): ActionV2[] => item.actions.fil
 const keyOf = (item: InboxItemV2 | null): string | null => item?.intervention?.request_key ?? null
 
 /** Which question `item` asks and the answer saved for it: once that moved on, it never comes back. */
-const copyOf = (item: InboxItemV2): string => JSON.stringify([keyOf(item), item.intervention?.answer?.option_id ?? null])
+const questionOf = (item: InboxItemV2): string => JSON.stringify([keyOf(item), item.intervention?.answer?.option_id ?? null])
+/** What `item` lets the owner send; unlike its question, this can change back (a pause that ends). */
+const servedOf = (item: InboxItemV2): string => JSON.stringify(answerActions(item).map(a => [a.kind, a.enabled, a.disabled_reason, a.pins]))
+const isStale = (end: AnswerEnd, item: InboxItemV2): boolean =>
+  end.stale.some(c => c.question === questionOf(item) && (c.actions === null || c.actions === servedOf(item)))
 
-/** `end` once `now` was read after its submission. */
-function settledOn(end: AnswerEnd, now: InboxItemV2 | null): AnswerEnd {
-  const key = keyOf(now)
-  const later = end.end === 'sent' ? end.key : end.next === undefined ? key : end.next
-  const stale = now === null ? end.stale : end.stale.filter(c => c !== copyOf(now))
-  return { ...end, settled: true, unread: null, now, stale, next: key, over: end.over || (key !== null && key !== later) }
+/** What is still out of date once the Inbox itself was read as `now`: if that asks the question submitted, only the copy
+ * that was submitted, unless `now` serves the same. */
+function staleAfterRead({ stale, item }: AnswerEnd, now: InboxItemV2 | null): readonly StaleCopy[] {
+  if (now === null) return stale
+  const [question, actions] = [questionOf(now), servedOf(now)]
+  return stale.map(c => (c.question === question && c.actions === null ? { question, actions: servedOf(item) } : c))
+    .filter(c => c.question !== question || c.actions !== actions)
 }
+
+/** `end` once `now` was read after its submission; `stale`: the copies still out of date (by default, a list that shows
+ * `now` has caught up with its question). */
+function settledOn(end: AnswerEnd, now: InboxItemV2 | null, stale: readonly StaleCopy[] = end.stale.filter(c => now === null || c.question !== questionOf(now))): AnswerEnd {
+  const key = keyOf(now)
+  const first = end.end === 'sent' ? end.key : end.next === undefined ? key : end.next
+  const later = key !== null && key !== end.key && key !== first
+  return { ...end, settled: true, unread: null, now, stale, next: key ?? end.next ?? null, over: end.over || later }
+}
+
+/** `kept` once a list showed `listed`, no copy known to be out of date. A card passes on the item it stands in with
+ * (`kept.now`), which is no news of the list; and a list without the item may be as old as any, so it settles no refusal:
+ * that waits for a read, or for a later question. */
+function seenIn(kept: AnswerEnd, listed: InboxItemV2 | null): AnswerEnd {
+  if (listed !== null && listed === kept.now) return kept
+  return listed === null && kept.end === 'refused' && !kept.settled ? { ...kept, next: null } : settledOn(kept, listed)
+}
+
+/** Whether the item read since `end` still stands in for a list copy of the same question. */
+export const standsIn = ({ now, stale }: AnswerEnd): boolean => now !== null && stale.some(c => c.question === questionOf(now))
 
 export interface Shown {
   /** The end that still says something about `item`. */
@@ -108,8 +138,8 @@ export interface Shown {
 export function shownAfter(kept: AnswerEnd | null, listed: InboxItemV2 | null): Shown {
   if (kept === null) return { end: null, item: listed, seen: null }
   if (kept.end === 'unconfirmed') return { end: kept, item: null, seen: kept }
-  const old = listed !== null && kept.stale.includes(copyOf(listed))
-  const seen = old ? kept : settledOn(kept, listed)
+  const old = listed !== null && isStale(kept, listed)
+  const seen = old ? kept : seenIn(kept, listed)
   // An out-of-date copy with nothing to stand in for it is explained again, never drawn.
   if (seen.over && !(old && seen.now === null)) return { end: null, item: seen.now, seen }
   return { end: seen, item: seen.end === 'sent' ? null : seen.now, seen }
@@ -164,8 +194,10 @@ async function readInbox(ctx: PluginContext, id: string): Promise<(held: AnswerE
   try {
     const { items } = await getInbox(ctx, { scope: 'global' })
     if (!Array.isArray(items)) throw new Error('the Inbox reply is not readable.')
-    const now = items.find(i => i.id === id) ?? null
-    return held => settledOn(held.end === 'unconfirmed' ? { ...held, ...checkedEnd(held, now) } : held, now)
+    const found = items.find(i => i.id === id)
+    // A copy of its own, so that it is never taken for a list's.
+    const now = found === undefined ? null : { ...found }
+    return held => settledOn(held.end === 'unconfirmed' ? { ...held, ...checkedEnd(held, now) } : held, now, staleAfterRead(held, now))
   } catch (err) {
     const unread = `Could not refresh: ${parseV2Error(err).message}`
     return held => (held.settled ? held : { ...held, unread })
@@ -210,7 +242,7 @@ export async function submitAnswer(ctx: PluginContext, client: Client, item: Inb
   if ('skipped' in out) return
   const op = action.pins['op'] === 'resume' ? 'resume' : 'answer'
   const end: AnswerEnd = { ...endOf(out, op, label), n: ++submissions, op, key: String(action.pins['request_key']), item, choice: choiceOf(out, op, label),
-    unread: null, settled: false, now: null, stale: [copyOf(item), ...(last?.stale ?? [])], next: undefined, over: false, left: false }
+    unread: null, settled: false, now: null, stale: [{ question: questionOf(item), actions: null }, ...(last?.stale ?? [])], next: undefined, over: false, left: false }
   ends.set(item.id, end, true)
   if (end.end !== 'unconfirmed') await reconcile(ctx, client, end, focusIsOurs)
 }
