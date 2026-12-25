@@ -1,14 +1,15 @@
 """The owner's recorded choice on one exact reviewed plan (Domain Operations). The rules are
 `verification.plan_review`'s; the caller rules are `verification.decision_host`'s. No lock is held while the owner reads:
 the plan, the setting and the standing choice are read again under the locks a Build admission takes
-(`plan_checkpoint`), and the row is appended only if they are still what the owner confirmed.
+(`plan_checkpoint`), and the row is appended only if they are still what the owner confirmed (`commit_choice`, the one
+write of the CLI here and of Desktop in `desktop_gates`).
 """
 
 from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import kanban_spawn_lock, plan_approval_lock
 from ..foundation.vocabulary import PLAN_DECISION, StateUnknown
@@ -17,13 +18,13 @@ from ..verification.decision_host import (
     Caller, Terms, caller_verdict, intent_digest, intent_verdict, typed_prefix_verdict,
 )
 from ..verification.plan_review import (
-    CHOICE_STATES, REQUEST_CHANGES, Plan, PlanRefused, Producer, choice_terms, choice_verdict, decision_evidence,
-    owner_choices, standing_choice,
+    CHOICE_STATES, CLI, REQUEST_CHANGES, SURFACE_ACTORS, Plan, PlanRefused, PlanUnavailable, Producer, Target,
+    choice_terms, choice_verdict, decision_evidence, owner_choices, standing_choice,
 )
 from .common import facade
-from .plan_revision import require_feedback
+from .plan_feedback import require_feedback
 
-_STALE = "The plan, its setting or its owner choice changed since it was shown; nothing was recorded. Review it again."
+STALE = "The plan, its setting or its owner choice changed since it was shown; nothing was recorded. Review it again."
 
 
 def _append_choice(plan: Plan, terms: Terms, repo_slug: str) -> str:
@@ -33,23 +34,42 @@ def _append_choice(plan: Plan, terms: Terms, repo_slug: str) -> str:
 
     def unchanged(conn: sqlite3.Connection) -> Optional[str]:
         rows = workstream_rows_on_conn(conn, plan.target.workstream, (PLAN_DECISION,))
-        found = [choice.row_id for choice in owner_choices(rows, repo_slug)]
+        found = [choice.row_id for choice in owner_choices(rows, repo_slug, plan.target)]
         if found == [*known, row_id]:  # this append's own row, when its commit is retried
             return row_id
         if found != known:
-            raise PlanRefused(_STALE)
+            raise PlanRefused(STALE)
         return None
 
     row, _ = log_decision_once(
-        PLAN_DECISION, existing=unchanged, row_id=row_id, actor="cli", phase="define",
+        PLAN_DECISION, existing=unchanged, row_id=row_id, actor=SURFACE_ACTORS[terms.audience], phase="define",
         workstream=plan.target.workstream, repo_slug=repo_slug, card_id=plan.result.card_id,
         why=f"Owner choice on the exact reviewed plan: {terms.choice}", result=CHOICE_STATES[terms.choice],
         evidence=decision_evidence(plan, terms))
     return str(row["id"])
 
 
-def _same_plan(shown: Plan, live: Plan) -> bool:
-    return (shown.version, shown.checkpoint.period) == (live.version, live.checkpoint.period)
+def commit_choice(target: Target, choice: str, why: Optional[str], surface: str,
+                  standing: Callable[[Plan], Optional[str]]) -> tuple[str, bool]:
+    """``(decision id, whether it already stood)``: the locked write, called only after ``surface``'s own proof that the
+    owner chose. ``standing(live)`` names the decision that already is this choice, refuses a ``live`` plan that is not
+    the one confirmed, or returns ``None`` to append it."""
+    try:
+        with kanban_spawn_lock(Path(target.board)), plan_approval_lock():
+            live = facade().current_plan(target.repository, target.workstream)
+            if live.target != target:
+                raise PlanRefused(STALE)
+            found = standing(live)
+            if found is not None:
+                return found, True
+            if not choice_verdict(live, choice, why).allowed:
+                raise PlanRefused(STALE)
+            slug = str(facade().get_repo(target.repository)["slug"])
+            return _append_choice(live, choice_terms(live, choice, why, surface=surface), slug), False
+    except (StateUnknown, sqlite3.Error, OSError, ValueError):  # an unreadable registry is a ValueError
+        raise PlanUnavailable("The choice could not be confirmed as recorded. Check `hermes factonio plan status "
+                              f"{target.repository} {target.workstream}` and the Decision Trail before choosing "
+                              "again.") from None
 
 
 def record_plan_choice(shown: Plan, choice: str, *, typed: str, caller: Caller,
@@ -69,21 +89,16 @@ def record_plan_choice(shown: Plan, choice: str, *, typed: str, caller: Caller,
     verdict = typed_prefix_verdict(typed, terms)
     if not verdict.allowed:
         raise PlanRefused(verdict.reason)
-    target = shown.target
-    try:
-        with kanban_spawn_lock(Path(target.board)), plan_approval_lock():
-            live = facade().current_plan(target.repository, target.workstream)
-            if not _same_plan(shown, live):
-                raise PlanRefused(_STALE)
-            standing = standing_choice(live)
-            if standing is not None and (standing.choice, standing.why) == (choice, why):
-                return live, standing.row_id
-            if not choice_verdict(live, choice, why).allowed or \
-                    not intent_verdict(intent_digest(terms), choice_terms(live, choice, why)).allowed:
-                raise PlanRefused(_STALE)
-            decision_id = _append_choice(live, terms, str(facade().get_repo(target.repository)["slug"]))
-            return facade().current_plan(target.repository, target.workstream), decision_id
-    except (StateUnknown, sqlite3.Error, OSError, ValueError):  # an unreadable registry is a ValueError
-        raise PlanRefused("The choice could not be confirmed as recorded. Check `hermes factonio plan status "
-                          f"{target.repository} {target.workstream}` and the Decision Trail before choosing "
-                          "again.") from None
+
+    def standing(live: Plan) -> Optional[str]:
+        if (shown.version, shown.checkpoint.period) != (live.version, live.checkpoint.period):
+            raise PlanRefused(STALE)
+        newest = standing_choice(live)
+        if newest is not None and (newest.choice, newest.why) == (choice, why):
+            return newest.row_id
+        if not intent_verdict(intent_digest(terms), choice_terms(live, choice, why)).allowed:
+            raise PlanRefused(STALE)
+        return None
+
+    decision_id, _ = commit_choice(shown.target, choice, why, CLI, standing)
+    return facade().current_plan(shown.target.repository, shown.target.workstream), decision_id

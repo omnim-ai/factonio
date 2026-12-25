@@ -127,9 +127,13 @@ function PlainAction({ ctx, action, compact, name, focus, onDone, explain, help 
   </div>
 }
 
+/** What a form starts with: the served `initial` of each input that has one. */
+const initialValues = (action: ActionV2): Readonly<Record<string, string>> =>
+  Object.fromEntries(action.inputs.flatMap(i => (typeof i.initial === 'string' ? [[i.name, i.initial]] : [])))
+
 function ConfirmAction({ ctx, action, compact, name, focus, onDone }: Shared) {
   const [open, setOpen] = useState(false)
-  const [values, setValues] = useState<Readonly<Record<string, string>>>({})
+  const [values, setValues] = useState<Readonly<Record<string, string>>>(() => initialValues(action))
   // Bumped when the form opens or a Confirm is refused by validation: the first field takes focus.
   const [fieldFocus, setFieldFocus] = useState(0)
   const r = useActionRun(ctx, action, onDone)
@@ -144,7 +148,7 @@ function ConfirmAction({ ctx, action, compact, name, focus, onDone }: Shared) {
   const confirm = async () => {
     if (await r.run(values)) {
       setOpen(false)
-      setValues({})
+      setValues(initialValues(action))
     } else {
       setFieldFocus(n => n + 1)
     }

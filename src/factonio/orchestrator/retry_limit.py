@@ -406,12 +406,11 @@ def record_dashboard_decision(repo_slug: str, workstream: str, unit: Optional[st
 
 
 def record_promise_approval(repo_spec: Any, workstream: Any, unit: Any, card_id: Any, why: Any, *, actor: str,
-                            board: Optional[str] = None) -> dict[str, Any]:
+                            board: Optional[str] = None, still_waiting: Optional[Callable[[], None]] = None
+                            ) -> dict[str, Any]:
     """Record the owner's one ``promise_approval`` for one digest-stamped amendment Card: it lets exactly that Card
-    hand off a changed promise (`promise_approved`) and nothing else.
-
-    Owner-only (``PermissionError`` in a worker); every refusal (``ValueError``) writes nothing.
-    """
+    hand off a changed promise (`promise_approved`) and nothing else. ``still_waiting`` (Desktop) refuses a Card that
+    left the wait shown, under the Trail write lock. ``PermissionError`` in a worker; a ``ValueError`` wrote nothing."""
     if in_worker_context():
         raise PermissionError("the promise approval is owner-only and refused in the factonio worker profile and "
                               f"Kanban worker runs; the owner uses {PROMISE_APPROVAL_SURFACE}.")
@@ -434,7 +433,8 @@ def record_promise_approval(repo_spec: Any, workstream: Any, unit: Any, card_id:
     evidence = {"schema": 1, "amendment_card_id": clean_id, "workstream": workstream, "unit": clean_unit,
                 "promise_digest": stamps.digest if stamps else None, "reason": stamps.reason if stamps else None}
     row, _ = log_decision_once(PROMISE_APPROVAL_DECISION,
-                               existing=_not_yet_decided(clean_id, PROMISE_APPROVAL_DECISION, "amendment Card"),
+                               existing=_not_yet_decided(clean_id, PROMISE_APPROVAL_DECISION, "amendment Card",
+                                                         still_newest=still_waiting),
                                workstream=workstream, repo_slug=str(repo["slug"]), phase="define", card_id=clean_id,
                                actor=actor, why=clean_why, evidence=evidence, result="recorded")
     return {"ok": True, "decision_id": row["id"], "amendment_card_id": clean_id, "workstream": workstream,

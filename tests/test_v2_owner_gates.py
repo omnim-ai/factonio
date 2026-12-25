@@ -1,0 +1,437 @@
+"""The owner's direct Desktop decisions: the Plan, Promise and Merge-only actions served by `/v2/inbox` and
+`/v2/workstreams/{workstream}` and their three POSTs, through the isolated `/api/plugins/factonio` router over real stores,
+with the CLI beside them (never a live profile)."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sys
+import threading
+import unittest
+from typing import Any, Iterator, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.projections import memo  # noqa: E402
+from factonio.verification import retry_assessment as ra  # noqa: E402
+from tests import test_merge_only_build as mo  # noqa: E402
+from tests import test_plan_review as pr  # noqa: E402
+from tests.test_findings_ledger import REPO, WS, _register, _seed  # noqa: E402
+from tests.test_retry_limit import D1, _approve, _db, _rows, amendment_card, at_limit  # noqa: E402
+from tests.test_v2_workstreams import API, _client  # noqa: E402
+
+PLAN, PROMISE, LIMIT = "/v2/plan-decision", "/v2/promise-approval", "/v2/merge-only-limit"
+KINDS = {PLAN: "plan_decision", PROMISE: "promise_approval", LIMIT: "merge_only_limit"}
+QUESTION = "May the greeting change?"
+
+
+class _Api:
+    def __init__(self) -> None:
+        _, self.client = _client()
+
+    def get(self, path: str, *, warm: bool = False) -> dict[str, Any]:
+        if not warm:
+            memo.clear()
+        res = self.client.get(f"{API}{path}")
+        assert res.status_code == 200, res.text
+        return dict(res.json())
+
+    def items(self, kind: str, **kw: Any) -> list[dict[str, Any]]:
+        return [i for i in self.get("/v2/inbox", **kw)["items"] if i["kind"] == kind]
+
+    def offered(self, path: str, workstream: str, **kw: Any) -> dict[str, dict[str, Any]]:
+        """``choice`` (``""`` for a promise) -> its action, asserted the same in the inbox, its item and the detail."""
+        kind = KINDS[path]
+        found = [(i, a) for i in self.get("/v2/inbox", **kw)["items"] for a in i["actions"] if a["kind"] == kind]
+        detail = self.get(f"/v2/workstreams/{workstream}", **kw)
+        served = [a for a in [*detail["actions"], *(a for u in detail["units"] for a in u["actions"])] if a["kind"] == kind]
+        assert [a for _, a in found] == served, (found, served)
+        for item, _ in found:
+            assert self.get(f"/v2/inbox/{item['id']}", **kw)["item"]["actions"] == item["actions"]
+        return {str(a["pins"].get("choice", "")): a for _, a in found}
+
+    def post(self, path: str, body: Any) -> Any:
+        return self.client.post(f"{API}{path}", json=body)
+
+
+def body(action: dict[str, Any], why: Optional[str] = None) -> dict[str, Any]:
+    return {**action["pins"], **({} if why is None else {"why": why}), "confirmed": True}
+
+
+class _Case(unittest.TestCase):
+    def setUp(self) -> None:
+        memo.clear()
+        self.addCleanup(memo.clear)
+        self.api = _Api()
+
+    def refused(self, res: Any, status: int, code: str) -> str:
+        self.assertEqual(res.status_code, status, res.text)
+        self.assertEqual(set(res.json()), {"detail"})
+        self.assertEqual(set(res.json()["detail"]), {"code", "message"})
+        self.assertEqual(res.json()["detail"]["code"], code)
+        self.assertNotRegex(res.text, r"/(home|tmp|dev)/|Traceback|holdout")
+        return str(res.json()["detail"]["message"])
+
+    def recorded(self, res: Any, status: int = 201) -> dict[str, Any]:
+        self.assertEqual(res.status_code, status, res.text)
+        self.assertEqual((res.json()["ok"], res.json()["replayed"]), (True, status == 200))
+        return dict(res.json())
+
+
+class TestWorkerRefusal(_Case):
+    def test_a_worker_is_refused_before_a_malformed_body_is_read(self) -> None:
+        from dashboard import v2_writes
+
+        with isolated_hermes_home(stores=True):
+            before = self.api.get("/v2/trail")
+            for origin in WORKER_ORIGINS:
+                for path in KINDS:
+                    with self.subTest(origin=origin, path=path), worker_origin(origin), \
+                            mock.patch.object(v2_writes, "json_body", side_effect=AssertionError("body read")):
+                        self.refused(self.api.client.post(f"{API}{path}", content=b"{nope"), 403, "forbidden")
+            self.assertEqual(self.api.get("/v2/trail"), before)
+
+    def test_the_recorders_refuse_a_worker_themselves(self) -> None:
+        from factonio.orchestrator.merge_only import record_desktop_limit_choice
+        from factonio.orchestrator.desktop_gates import record_desktop_choice, record_desktop_promise
+        from factonio.orchestrator.plan_revision import deliver_recorded
+
+        with isolated_hermes_home(stores=True), worker_origin("ancestor"):
+            for call in (lambda: record_desktop_choice("acme", "w", {"choice": "approve"}, None),
+                         lambda: record_desktop_promise({}, {}, "w"), lambda: record_desktop_limit_choice({}, "w"),
+                         lambda: deliver_recorded(pr.TestPlanCore.TARGET, "0" * 64, "d")):
+                self.assertRaises(PermissionError, call)
+
+    def test_status_advertises_the_three_controls(self) -> None:
+        with isolated_hermes_home(stores=True):
+            capabilities = self.api.get("/status")["capabilities"]
+        self.assertLessEqual({*KINDS.values()}, {*capabilities})
+
+
+class TestPlanGate(_Case):
+    @contextlib.contextmanager
+    def ready(self, *, design: bool = False) -> Iterator[Any]:
+        """A finished plan under ``plan_approval: ask`` with no Unit yet, after a finished ``design`` when asked."""
+        with pr._owner() as fx:
+            fx.card = fx.defined()
+            fx.designed_card = fx.designed() if design else None
+            fx.policy("ask")
+            yield fx
+
+    @staticmethod
+    def stored(fx: Any) -> dict[str, bytes]:
+        """Every file of the installed home, SQLite's own sidecars apart."""
+        return {name: data for name, (_, data) in pr._files(fx.home).items() if data and not name.endswith(("-shm", "-wal"))}
+
+    def offers(self, **kw: Any) -> dict[str, dict[str, Any]]:
+        return self.api.offered(PLAN, pr.WS, **kw)
+
+    def test_a_plan_without_units_is_one_waiting_item_with_its_whole_target(self) -> None:
+        with self.ready() as fx:
+            version, before = fx.status()["version"], self.stored(fx)
+            [item] = self.api.items("plan_decision")
+            offers, detail = self.offers(), self.api.get(f"/v2/workstreams/{pr.WS}")
+            self.assertEqual(self.stored(fx), before)
+            self.assertEqual([*offers], ["approve", "hold", "request-changes"])
+            for text in (version, fx.card, "acme/svc", pr.WS, "Rows move to the new ledger."):
+                self.assertIn(text, item["context"])
+            for choice, action in offers.items():
+                self.assertEqual((action["pins"]["version"], action["confirmation"], action["enabled"]), (version, "confirm", True))
+                self.assertEqual([i["name"] for i in action["inputs"]], ["why"] if choice == "request-changes" else [])
+                self.assertIn(version, action["consequence_label"])
+            self.assertEqual((detail["needs_you_count"], detail["units"]), (1, []))
+            self.assertEqual(self.api.get("/v2/inbox")["summary"]["need_you_count"], 1)
+
+    def test_hold_keeps_the_gate_and_approve_clears_only_the_plan(self) -> None:
+        with self.ready(design=True) as fx:
+            first = self.offers()["hold"]
+            held = self.recorded(self.api.post(PLAN, body(first)))
+            self.assertEqual(self.recorded(self.api.post(PLAN, body(first)), 200)["decision_id"], held["decision_id"])
+            self.assertEqual(fx.status()["state"], "held")
+            offers = self.offers(warm=True)
+            self.assertEqual([offers[c]["enabled"] for c in offers], [True, False, True])
+            self.assertFalse(fx.build()["ok"])
+            done = self.recorded(self.api.post(PLAN, body(offers["approve"])))
+            self.assertEqual((fx.status()["state"], self.offers(warm=True)), ("approved", {}))
+            self.assertEqual([i["card_id"] for i in self.api.items("approve_design")], [fx.designed_card])
+            self.assertFalse(fx.build()["ok"])  # the Design keeps its own approval
+            [_, row] = fx.decisions()
+            self.assertEqual((row["id"], row["actor"], row["evidence"]["surface"]), (done["decision_id"], "human", "desktop"))
+            self.refused(self.api.post(PLAN, body(first)), 409, "conflict")
+
+    def test_the_cli_and_desktop_see_and_repeat_each_others_choice(self) -> None:
+        with self.ready() as fx:
+            offer = self.offers()["approve"]
+            given = fx.choose("approve")
+            self.assertEqual(self.recorded(self.api.post(PLAN, body(offer)), 200)["decision_id"], given["decision_id"])
+            self.assertTrue(fx.build()["ok"])
+        with self.ready() as fx:
+            given = self.recorded(self.api.post(PLAN, body(self.offers()["approve"])))
+            self.assertEqual(fx.choose("approve")["decision_id"], given["decision_id"])
+            self.assertEqual(len(fx.decisions()), 1)
+            self.assertTrue(fx.build()["ok"])
+
+    def test_a_moved_plan_or_period_is_a_conflict_and_records_nothing(self) -> None:
+        with self.ready() as fx:
+            stale = self.offers()["approve"]
+            fx.policy("auto")
+            self.assertEqual(self.offers(warm=True), {})
+            fx.policy("ask")
+            self.refused(self.api.post(PLAN, body(stale)), 409, "conflict")
+            fresh = self.offers(warm=True)["approve"]
+            self.assertNotEqual(fresh["pins"]["period"], stale["pins"]["period"])
+            for name, value in (("version", "0" * 64), ("run_id", 99), ("generation", 5), ("terms_digest", "1" * 64),
+                                ("producer_card_id", "t_other")):
+                with self.subTest(pin=name):
+                    self.refused(self.api.post(PLAN, {**body(fresh), name: value}), 409, "conflict")
+            self.assertEqual(fx.decisions(), [])
+
+    def test_an_edited_document_drops_the_served_offer_on_a_warm_cache(self) -> None:
+        with self.ready() as fx:
+            self.assertTrue(self.offers())
+            (fx.dir / "acceptance.md").write_text("changed after the handoff\n", encoding="utf-8")
+            self.assertEqual(self.offers(warm=True), {})
+
+    def test_a_change_request_reaches_define_once_and_a_failed_delivery_can_be_finished(self) -> None:
+        from factonio.orchestrator import plan_revision
+
+        with self.ready() as fx:
+            why = "Add a rollback step."
+            offer = self.offers()["request-changes"]
+            with mock.patch.object(plan_revision, "_deliver", side_effect=OSError("/home/x/kanban.db")):
+                res = self.api.post(PLAN, body(offer, why))
+            pending = self.recorded(res)
+            self.assertNotIn("/home/", res.text)
+            self.assertEqual((pending["delivery"], pending["revision_card_id"], fx.revisions()), ("pending", None, []))
+            again = self.offers(warm=True)
+            self.assertEqual([*again], ["request-changes"])
+            self.assertEqual(again["request-changes"]["inputs"][0]["initial"], why)
+            self.refused(self.api.post(PLAN, body(again["request-changes"], "Something else.")), 409, "conflict")
+            done = self.recorded(self.api.post(PLAN, body(again["request-changes"], why)), 200)
+            [(card_id, text)] = fx.revisions()
+            self.assertEqual((done["decision_id"], done["delivery"], done["revision_card_id"]),
+                             (pending["decision_id"], "delivered", card_id))
+            self.assertIn(why, text)
+            self.assertEqual(self.recorded(self.api.post(PLAN, body(offer, why)), 200)["revision_card_id"], card_id)
+            self.assertEqual((len(fx.revisions()), len(fx.decisions()), self.offers(warm=True)), (1, 1, {}))
+
+    def test_simultaneous_confirmations_record_one_decision(self) -> None:
+        with self.ready() as fx:
+            sent, seen = body(self.offers()["approve"]), []
+            threads = [threading.Thread(target=lambda: seen.append(self.api.post(PLAN, sent))) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(sorted(r.status_code for r in seen), [200, 200, 200, 201], [r.text for r in seen])
+            self.assertEqual({r.json()["decision_id"] for r in seen}, {fx.decisions()[0]["id"]})
+            self.assertEqual(len(fx.decisions()), 1)
+
+    def test_a_forged_human_row_approves_nothing(self) -> None:
+        from factonio import trail
+
+        with self.ready() as fx:
+            self.recorded(self.api.post(PLAN, body(self.offers()["approve"])))
+            [row] = fx.decisions()
+            for change in ({"surface": "cli"}, {"intent": "0" * 64}, {"version": "0" * 64}, {"choice": ["approve"]}):
+                with self.subTest(change=change):
+                    trail.log_decision("plan_decision", workstream=pr.WS, repo_slug=row["repo_slug"], phase="define",
+                                       actor="human", card_id=row["card_id"], result="approved",
+                                       evidence={**row["evidence"], **change})
+                    self.assertEqual(fx.status()["state"], "awaiting")
+                    self.assertFalse(fx.build()["ok"])
+
+    def test_the_body_is_exactly_the_pins_inputs_and_true(self) -> None:
+        with self.ready() as fx:
+            offers = self.offers()
+            good, ask = body(offers["approve"]), body(offers["request-changes"], "Add it.")
+            bad = [{k: v for k, v in good.items() if k != "period"}, {**good, "actor": "human"}, {**good, "confirmed": 1},
+                   {**good, "confirmed": "true"}, {**good, "run_id": True}, {**good, "run_id": "1"},
+                   {**good, "generation": 0.0}, {**good, "version": good["version"][:12]},
+                   {**good, "version": good["version"] + "\n"}, {**good, "choice": "reject"}, {**good, "why": "x"},
+                   {**good, "why": None}, {**good, "idempotency_key": "k"}, {**good, "workstream": "../x"},
+                   {**good, "repo": " "}, {**good, "repo": "a\x00b"}, {k: v for k, v in ask.items() if k != "why"},
+                   {**ask, "why": "  \n"}, {**ask, "why": "x" * 4001}, {**ask, "why": "a\x00b"}, [], None, "x"]
+            for sent in bad:
+                with self.subTest(sent=sent):
+                    self.refused(self.api.post(PLAN, sent), 422, "invalid_request")
+            raw = json.dumps(good)
+            for text in (raw[:-1] + ', "confirmed": true}', raw.replace('"generation": 0', '"generation": NaN'), "{nope"):
+                self.refused(self.api.client.post(f"{API}{PLAN}", content=text), 422, "invalid_request")
+            self.refused(self.api.post(PLAN, {**good, "repo": "nope"}), 404, "not_found")
+            self.refused(self.api.post(PLAN, {**good, "workstream": "no-such-workstream"}), 404, "not_found")
+            self.assertEqual(fx.decisions(), [])
+
+    def test_an_unreadable_trail_is_unavailable_not_a_conflict(self) -> None:
+        with self.ready():
+            sent = body(self.offers()["approve"])
+            with mock.patch("factonio.orchestrator.plan_choice.log_decision_once", side_effect=OSError("/home/x/trail.db")):
+                self.assertIn("could not be confirmed", self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"))
+
+
+class TestPromiseGate(_Case):
+    @contextlib.contextmanager
+    def waiting(self, reason: str = "approach", **kw: Any) -> Iterator[Any]:
+        with isolated_hermes_home() as home:
+            _register(home, max_retries=1)
+            at_limit()
+            card = amendment_card(D1, reason, status="blocked", **kw)
+            card["body"] = card["body"].replace("Card\n", f"Card\n- Repository: `{REPO}`\n", 1)
+            _seed([card], {})
+            self.block(QUESTION)
+            yield home
+
+    def block(self, question: str, status: str = "blocked") -> None:
+        with contextlib.closing(_db()) as conn, conn:
+            conn.execute("UPDATE tasks SET status = ?, block_kind = 'needs_input' WHERE id = 't_am'", (status,))
+            conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES ('t_am', 'blocked', ?, 99)",
+                         (json.dumps({"reason": question, "kind": "needs_input"}),))
+
+    def offers(self, **kw: Any) -> dict[str, dict[str, Any]]:
+        return self.api.offered(PROMISE, WS, **kw)
+
+    def test_the_approval_joins_the_reply_item_and_unlocks_only_that_card(self) -> None:
+        for status in ("blocked", "triage"):
+            with self.subTest(status=status), self.waiting():
+                self.block(QUESTION, status)
+                [item] = self.api.items("reply_blocked")
+                self.assertEqual(self.api.get(f"/v2/workstreams/{WS}")["needs_you_count"],
+                                 self.api.get("/v2/inbox")["summary"]["need_you_count"])
+                offer = self.offers()[""]
+                self.assertIn(offer, item["actions"])
+                self.assertIn("e" * 64, offer["consequence_label"])
+                self.assertEqual((offer["pins"]["unit"], offer["pins"]["promise_digest"]), ("u1", "e" * 64))
+                done = self.recorded(self.api.post(PROMISE, body(offer, "The new wording is right.")))
+                [row] = _rows("promise_approval")
+                self.assertEqual((row["id"], row["actor"], row["why"]), (done["decision_id"], "human", "The new wording is right."))
+                self.assertTrue(ra.promise_approved([row], card_id="t_am", workstream=WS, unit="u1", digest="e" * 64))
+                self.assertEqual(self.offers(warm=True), {})
+                self.assertEqual(len(self.api.items("reply_blocked")), 1)  # the question still waits
+                self.refused(self.api.post(PROMISE, body(offer, "again")), 409, "conflict")
+                self.assertIn("decided once", _approve("t_am")[1])
+                self.assertEqual(len(_rows("promise_approval")), 1)
+
+    def test_a_cli_approval_settles_the_desktop_control(self) -> None:
+        with self.waiting():
+            offer = self.offers()[""]
+            self.assertEqual(_approve("t_am")[0], 0)
+            self.assertEqual(self.offers(warm=True), {})
+            self.refused(self.api.post(PROMISE, body(offer, "ok")), 409, "conflict")
+            self.assertEqual(len(_rows("promise_approval")), 1)
+
+    def test_another_wait_or_target_needs_a_fresh_confirmation(self) -> None:
+        with self.waiting():
+            offer = self.offers()[""]
+            for name, value in (("promise_digest", "f" * 64), ("reason", "scenario_fix"), ("unit", "u2"), ("unit", None)):
+                with self.subTest(pin=name, value=value):
+                    self.refused(self.api.post(PROMISE, {**body(offer, "ok"), name: value}), 409, "conflict")
+            self.refused(self.api.post(PROMISE, {**body(offer, "ok"), "amendment_card_id": "t_none"}), 404, "not_found")
+            self.block(QUESTION)  # the same words, asked again
+            self.refused(self.api.post(PROMISE, body(offer, "ok")), 409, "conflict")
+            fresh = self.offers(warm=True)[""]
+            self.assertNotEqual(fresh["pins"]["wait_digest"], offer["pins"]["wait_digest"])
+            with contextlib.closing(_db()) as conn, conn:
+                conn.execute("UPDATE tasks SET status = 'running', block_kind = NULL WHERE id = 't_am'")
+                conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_am', 'claimed', 100)")
+            self.assertEqual(self.offers(warm=True), {})
+            self.refused(self.api.post(PROMISE, body(fresh, "ok")), 409, "conflict")
+            self.assertEqual(_rows("promise_approval"), [])
+
+    def test_a_wait_that_moves_before_the_append_records_nothing(self) -> None:
+        from factonio.orchestrator import desktop_gates
+
+        with self.waiting():
+            sent, real = body(self.offers()[""], "ok"), desktop_gates.record_promise_approval
+
+            def moved(*args: Any, **kw: Any) -> Any:
+                self.block("Another question?")
+                return real(*args, **kw)
+            with mock.patch.object(desktop_gates, "record_promise_approval", side_effect=moved):
+                self.refused(self.api.post(PROMISE, sent), 409, "conflict")
+            self.assertEqual(_rows("promise_approval"), [])
+
+    def test_only_a_valid_amendment_is_offered(self) -> None:
+        with self.waiting("spec_conflict"):
+            self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
+        with self.waiting():
+            with contextlib.closing(_db()) as conn, conn:
+                conn.execute("UPDATE tasks SET body = replace(body, ?, 'short') WHERE id = 't_am'", ("e" * 64,))
+            self.assertEqual((len(self.api.items("reply_blocked")), self.offers()), (1, {}))
+
+    def test_a_reason_is_required(self) -> None:
+        with self.waiting():
+            offer = self.offers()[""]
+            for sent in (body(offer), body(offer, " "), {**body(offer, "ok"), "wait_digest": "ab"}, {**body(offer, "ok"), "actor": "cli"},
+                         {k: v for k, v in body(offer, "ok").items() if k != "unit"}):
+                self.refused(self.api.post(PROMISE, sent), 422, "invalid_request")
+
+
+class TestMergeOnlyGate(_Case):
+    @contextlib.contextmanager
+    def asked(self) -> Iterator[tuple[Any, str, str]]:
+        with mo.fixture(mo.CONFLICT) as fx:
+            source = mo.at_cap(fx)
+            yield fx, source, mo.ask(fx, "mo-3", card_id=source)["request_id"]
+
+    def offers(self, **kw: Any) -> dict[str, dict[str, Any]]:
+        return self.api.offered(LIMIT, WS, **kw)
+
+    def post(self, fx: Any, sent: Any) -> Any:
+        with mock.patch("factonio.repos._run_gh", fx.forge):
+            return self.api.post(LIMIT, sent)
+
+    def test_a_grant_admits_one_build_and_repeats_as_the_same_decision(self) -> None:
+        with self.asked() as (fx, source, request_id):
+            [item] = self.api.items("merge_only_limit")
+            offers = self.offers()
+            pins = offers["grant"]["pins"]
+            self.assertEqual([*offers], ["grant", "decline"])
+            self.assertEqual((pins["request_id"], pins["source_card_id"], pins["head_sha"], pins["base_sha"], pins["count_used"],
+                              pins["cap"], pins["change_id"], pins["unit"]),
+                             (request_id, source, fx.ref(mo.BRANCH), fx.ref("main"), 2, 2, mo.PR, "u1"))
+            for text in (request_id, source, pins["head_sha"], pins["base_sha"], f"{mo.REPO}#{mo.PR}", WS):
+                self.assertIn(text, item["context"])
+            before = (len(mo.cards()), mo.retries())
+            done = self.recorded(self.post(fx, body(offers["grant"], "One more is fine.")))
+            self.assertEqual((len(mo.cards()), mo.retries()), before)
+            self.assertEqual(self.offers(warm=True), {})
+            [row] = mo._trail_rows("merge_only_choice")
+            self.assertEqual((row["id"], row["actor"], row["why"]), (done["decision_id"], "human", "One more is fine."))
+            self.assertEqual(self.recorded(self.post(fx, body(offers["grant"], "Other words.")), 200)["decision_id"], done["decision_id"])
+            self.refused(self.post(fx, body(offers["decline"], "No.")), 409, "conflict")
+            self.assertEqual(mo.answer(request_id, "grant", fx=fx), done["decision_id"])
+            self.assertEqual(len(mo._trail_rows("merge_only_choice")), 1)
+            self.assertTrue(mo.ask(fx, "mo-3", card_id=source)["ok"])
+            self.assertFalse(mo.ask(fx, "mo-again", card_id=source)["ok"])
+
+    def test_a_decline_admits_none_and_a_cli_answer_is_repeated(self) -> None:
+        with self.asked() as (fx, source, request_id):
+            offers = self.offers()
+            given = mo.answer(request_id, "decline", fx=fx)
+            self.assertEqual(self.offers(warm=True), {})
+            self.assertEqual(self.recorded(self.post(fx, body(offers["decline"], "No.")), 200)["decision_id"], given)
+            self.assertIn("declined", mo.ask(fx, "mo-3", card_id=source)["error"])
+
+    def test_a_moved_base_or_other_pins_grant_nothing(self) -> None:
+        with self.asked() as (fx, _, _):
+            offer = self.offers()["grant"]
+            for name, value in (("count_used", 1), ("cap", 3), ("head_sha", "0" * 40), ("base_sha", "0" * 40), ("change_id", 9),
+                                ("source_card_id", "t_b1"), ("terms_digest", "0" * 64), ("unit", None)):
+                with self.subTest(pin=name):
+                    self.refused(self.post(fx, {**body(offer, "ok"), name: value}), 409, "conflict")
+            self.refused(self.post(fx, {**body(offer, "ok"), "request_id": "d_000000000000"}), 404, "not_found")
+            self.refused(self.post(fx, body(offer)), 422, "invalid_request")
+            with mock.patch("factonio.repos._run_gh", side_effect=OSError("/home/x")):
+                self.refused(self.api.post(LIMIT, body(offer, "ok")), 503, "store_unavailable")
+            fx.move_base({"moved.txt": "m\n"})
+            self.refused(self.post(fx, body(offer, "ok")), 409, "conflict")
+            self.assertEqual(mo._trail_rows("merge_only_choice"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

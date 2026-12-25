@@ -17,7 +17,7 @@ from typing import Any, Collection, Iterable, Mapping, Optional, Sequence
 from ..foundation.change_identity import RepoIdentity
 from ..foundation.registries import KNOWN_FORGE_HOSTS
 from ..foundation.validators import validate_full_sha, validate_idempotency_key, validate_workstream_slug
-from ..foundation.vocabulary import scrub_public
+from ..foundation.vocabulary import MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, scrub_public
 from .decision_host import Terms, terms_digest
 
 CAP = 2
@@ -43,6 +43,14 @@ class MergeOnlyRefused(ValueError):
     def __init__(self, message: str, **fields: Any) -> None:
         super().__init__(message)
         self.fields = fields
+
+
+class MergeOnlyNotFound(MergeOnlyRefused):
+    """There is no such request."""
+
+
+class MergeOnlyUnavailable(MergeOnlyRefused):
+    """A store or the live Change could not be read or written, so the outcome is unknown."""
 
 
 # --- request -----------------------------------------------------------------------------------------------------
@@ -217,6 +225,31 @@ def choice_terms(question: Mapping[str, Any], choice: str) -> Terms:
     terms = question["evidence"]["terms"]
     return Terms(request_id=str(question["id"]), generation=int(terms["count_used"]), terms_digest=terms_digest(terms),
                  choice=choice, inputs={}, audience="cli")
+
+
+def limit_pins(question: Mapping[str, Any], choice: str) -> dict[str, Any]:
+    """Every identity one Desktop answer to ``question`` is pinned to."""
+    terms, bound = question["evidence"]["terms"], choice_terms(question, choice)
+    return {"repo": str(question["repo_slug"]), "workstream": terms["workstream"], "unit": terms["unit"],
+            "request_id": bound.request_id, "change_id": terms["change"]["change_id"],
+            "source_card_id": terms["source_card_id"], "head_sha": terms["old_head_sha"],
+            "base_sha": terms["target_base_sha"], "count_used": bound.generation, "cap": CAP,
+            "terms_digest": bound.terms_digest, "choice": choice}
+
+
+def open_questions(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The questions among the append-ordered ``rows`` the owner can still answer: unanswered, not superseded, the
+    newest of their Change, with exactly the admissions they were asked on. ``ValueError`` when an admission cannot be
+    read."""
+    found = admissions(rows)
+    answered = {r["evidence"].get("request_id") for r in rows if r["decision"] == MERGE_ONLY_CHOICE}
+    newest: dict[str, Mapping[str, Any]] = {}
+    for row in rows:
+        if row["decision"] == MERGE_ONLY_REQUEST:
+            newest[json.dumps(row["evidence"]["terms"]["change"], sort_keys=True)] = row
+    return [q for q in newest.values() if q["id"] not in answered and not q.get("superseded_by")
+            and [a.decision_id for a in of_change(found, q["evidence"]["terms"]["change"])]
+            == q["evidence"]["terms"]["admissions"]]
 
 
 def repo_name(change: Mapping[str, Any]) -> str:
