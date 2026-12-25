@@ -585,7 +585,8 @@ def dep_cache_request(root: Path, steps: Sequence[Mapping[str, Any]], manifest: 
         regenerable = list(effective_stack_metadata(manifest)["regenerable_dirs"]) if on else []
     except ValueError:  # an invalid manifest never reaches setup; nothing is cached either way
         on, regenerable = False, []
-    runner = runtime_runner(manifest) or "invalid"
+    # The runner that really runs the steps: a host session under another runtime must not share its snapshots.
+    runner = session.runner_id if session is not None else runtime_runner(manifest) or "invalid"
 
     def run_command(argv: list[str], cwd: Path, timeout: float) -> dict[str, Any]:
         return session_command(session, argv, cwd, timeout, env, opt_outs)

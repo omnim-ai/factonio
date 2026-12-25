@@ -441,14 +441,14 @@ def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[
     construction raises instead, the run dir is removed and its owner lock released before the exception propagates."""
     run = slot_run_dir(prefix, slot_key, remove_temp_dir) if slot_key else private_run_dir(prefix, remove_temp_dir)
     try:
-        wt, effective = _build_checkout(run.path, root, common_dir, sha, base, self_contained)
+        wt, effective = build_checkout(run.path, root, common_dir, sha, base, self_contained)
     except BaseException:
         remove_private_checkout(run)
         raise
     return run, wt, effective, bool(effective)
 
 
-def _build_checkout(tmp: Path, root: Path, common_dir: Path, sha: str, base: tuple[str, str, str],
+def build_checkout(tmp: Path, root: Path, common_dir: Path, sha: str, base: tuple[str, str, str],
                     self_contained: bool) -> tuple[Path, str]:
     """``(checkout, effective_base_ref)`` of `create_private_checkout` below ``tmp``; ``""`` on a failed step."""
     base_ref, base_sha, base_sym = base

@@ -52,15 +52,18 @@ def serve_artifact(data_dir: Path, ref: ArtifactRef, *, roots: Sequence[str]) ->
     return ServedArtifact(ref, served.text, None, served.withheld_lines > 0, served.truncated)
 
 
-def serve_diagnostic(output: str | bytes, *, roots: Sequence[str], complete: bool = True) -> Diagnostic:
-    """The end of a failed command's output in at most `DIAGNOSTIC_MAX_BYTES`, `OMITTED` first when any was left out.
-    Redacted before the cut. ``complete=False`` says ``output`` is a bounded prefix: its last line is withheld."""
+def serve_diagnostic(output: str | bytes, *, roots: Sequence[str], complete: bool = True, clipped: bool = False,
+                     limit: int = DIAGNOSTIC_MAX_BYTES) -> Diagnostic:
+    """The end of a failed command's output in at most ``limit`` bytes, `OMITTED` first when any was left out.
+    Redacted before the cut. ``complete=False`` says ``output`` is a bounded prefix: its last line is withheld.
+    ``clipped`` says the caller already left out whole lines before ``output``."""
     raw = output.encode("utf-8", "replace") if isinstance(output, str) else output
     served = _redact(raw, roots, max_bytes=(len(raw) + 1) * len(HOLDOUT_REDACTED) * 2, complete=complete)
     text = served.text.rstrip("\n")
     tail = text.encode("utf-8")
-    if len(tail) <= DIAGNOSTIC_MAX_BYTES - len(OMITTED) or (complete and len(tail) <= DIAGNOSTIC_MAX_BYTES):
-        return Diagnostic(text if complete else OMITTED + text, served.withheld_lines > 0, not complete)
-    cut = tail[-(DIAGNOSTIC_MAX_BYTES - len(OMITTED)):].decode("utf-8", "ignore")
+    whole_output = complete and not clipped
+    if len(tail) <= limit - len(OMITTED) or (whole_output and len(tail) <= limit):
+        return Diagnostic(text if whole_output else OMITTED + text, served.withheld_lines > 0, not whole_output)
+    cut = tail[-(limit - len(OMITTED)):].decode("utf-8", "ignore")
     _partial, newline, whole = cut.partition("\n")
     return Diagnostic(OMITTED + (whole if newline else cut), served.withheld_lines > 0, True)
