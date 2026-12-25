@@ -137,10 +137,44 @@ def publish_full_streams(stdout: str, stderr: str) -> None:
         sink.append((stdout, stderr))
 
 
+# The callback of `watch_commands`, per thread / task context (never process-wide).
+CommandWatch = Callable[["subprocess.Popen[Any]"], bool]
+_WATCH: contextvars.ContextVar[Optional[CommandWatch]] = contextvars.ContextVar("factonio_command_watch", default=None)
+WATCH_INTERVAL_S = 0.2
+
+
+@contextlib.contextmanager
+def watch_commands(watch: CommandWatch) -> Iterator[None]:
+    """While open, ``watch`` sees the process of every `run_process_captured` call made in this context right after its
+    start and then every `WATCH_INTERVAL_S`; once it returns True, that command's process group is killed."""
+    token = _WATCH.set(watch)
+    try:
+        yield
+    finally:
+        _WATCH.reset(token)
+
+
+def _wait_output(proc: subprocess.Popen[Any], timeout: Union[int, float], mod: Any) -> tuple[Any, Any]:
+    """``proc.communicate(timeout=timeout)`` under the open `watch_commands`, if any."""
+    watch = _WATCH.get()
+    if watch is None:
+        return proc.communicate(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while not watch(proc):
+        left = deadline - time.monotonic()
+        try:
+            return proc.communicate(timeout=max(0.0, min(left, WATCH_INTERVAL_S)))
+        except mod.TimeoutExpired:
+            if left <= WATCH_INTERVAL_S:
+                raise
+    kill_process_tree(proc)
+    return proc.communicate(timeout=5)
+
+
 def _communicate(proc: subprocess.Popen[Any], timeout: Union[int, float], mod: Any) -> tuple[bytes, bytes, bool]:
     """``(stdout, stderr, timed_out)``; a timeout kills the process group and appends a note to ``stderr``."""
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, err = _wait_output(proc, timeout, mod)
         return out or b"", err or b"", False
     except mod.TimeoutExpired:
         kill_process_tree(proc)

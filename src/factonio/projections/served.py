@@ -9,8 +9,7 @@ import functools
 import re
 from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
-from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, is_host_path_value
-from ..metrics.workstream_summary.core import clip_line
+from ..foundation.vocabulary import HOLDOUT_REDACTED, clip_line, contains_holdout_reference, is_host_path_value
 
 TITLE_MAX_CHARS = 200
 TEXT_MAX_CHARS = 200

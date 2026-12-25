@@ -80,7 +80,11 @@ Factonio enforces itself count once their host prerequisites hold: review everyw
 the Dashboard's Factonio page (`/factonio?probe=<id>` in the signed-in Dashboard tab). That page reaches the API only
 through the host plugin SDK's `authedFetch`, because a browser navigation to an API route carries no host sign-in. Desktop owner input and exact-session continuation depend on how the host
 forwards or delivers them. They count only after the owner demonstrates them on a real configuration and the evidence
-is recorded in `DEMONSTRATED`. A simulated channel never does. Mobile is deferred to
+is recorded in `DEMONSTRATED`. A simulated channel never does. One exception lets the owner witness a first
+Desktop choice without enabling real ones: a Desktop caller may answer a Desktop test before that demonstration. The
+owner CLI opens it (`decision-host open --desktop`) from a fixed, sessionless template whose purpose is part of the
+digested terms. Every other prerequisite and caller check still applies, no other surface can answer it,
+and its receipt changes no support: `surface: desktop` names the audience, not a verified sender. Mobile is deferred to
 [#675](https://github.com/omnim-ai/factonio/issues/675) pending upstream Hermes support: it reports `unavailable`
 with every capability false, and Factonio registers no chat command and posts no chat message.
 
@@ -90,11 +94,18 @@ non-interactive caller before any target is read. It then requires an explicit c
 generation, terms digest, choice, inputs and surface. A self-declared actor, flag, prompt, link, typed value or agent
 approval mode grants nothing. [runtime/decision_host.py](../src/factonio/runtime/decision_host.py) gathers these facts
 and runs the disposable probe end to end. `hermes factonio decision-host` and `/v2/decision-host/probes/*` are thin
-adapters. The reserved `decision_host_probe`, `decision_host_choice` and `decision_host_continuation` rows
+adapters. The reserved `decision_host_probe`, `decision_host_reservation`, `decision_host_choice` and
+`decision_host_continuation` rows
 ([trail/decision_host.py](../src/factonio/trail/decision_host.py)) hold at most one choice per probe. A new choice
 makes one attempt to queue a fixed notice for the session key the owner named when opening the probe, through the
 host's keyed `inject_message`, never to another session. A classic CLI host routes to its own REPL, so it gets no
-attempt. A replay sends nothing. HTTP owner input checks the process chain
+attempt. A replay sends nothing. A Desktop test makes no notice attempt.
+One click in Settings → Plugins → Factonio ([desktopTest.ts](../src/desktop/api/desktopTest.ts)) makes two writes.
+`POST …/reservations` commits the test's one choice-neutral reservation. The click may then send its choice once, but
+only if its own acknowledgement arrives while that view still waits. Each write checks the caller, the opening, the terms and
+the expiry again inside its transaction. A reservation is never released or acknowledged twice, so an interruption
+leaves the test read-only until it expires. The Trail holds that lock, not Desktop storage. An unreadable reservation is a
+`503`, never an unreserved test. HTTP owner input checks the process chain
 that started the server, not the gateway's own environment, which gains agent session keys as it runs turns. A
 committed choice whose outcome was lost to a store failure reads `unknown` on every read, never resent. Host acceptance is
 recorded as accepted, never as proof that the session acted. Scope and limits: [THREAT_MODEL.md](THREAT_MODEL.md).
@@ -123,8 +134,9 @@ takes, board then registry, and holds them through its forge calls ([`repos/paus
 because Hermes and provider APIs drop or reject top-level schema alternatives, so each tool's schema states its own required fields.
 [verification/merge_only.py](../src/factonio/verification/merge_only.py) (Pure Core) owns the closed request, the cap of 2 per
 Change, the owner grant, the Retry exemption and the fresh-Verify rule.
-[orchestrator/merge_only.py](../src/factonio/orchestrator/merge_only.py) admits one: the Card and its reserved `spawn_build` row
-commit together, and the count is checked again inside the Decision Trail's write transaction, so boards cannot race.
+[orchestrator/merge_only.py](../src/factonio/orchestrator/merge_only.py) admits one: `store_kanban.board_txn` holds the
+Card in Hermes's own `kanban.db` transaction while the reserved `spawn_build` row commits to the separate Decision Trail, so a
+failed append leaves no Card. The count is checked again inside the Trail's write transaction, so boards cannot race.
 Past the cap, one reserved `merge_only_request` asks the owner. `hermes factonio merge-only-limit` records the one
 `merge_only_choice` through the owner decision boundary above, and the admission that uses a grant names it.
 Retry accounting reads Cards through `merge_only.repair_cards`, which drops only Cards the Decision Trail admitted.
@@ -148,6 +160,7 @@ before the admission. It judges the round that `round_scope` selected and never 
 | `traces/factory-traces.jsonl` (live OTLP file sink, opt-in) | `<root HERMES_HOME>/plugin-data/factonio/traces/` (`0700`, file `0600`) or the owner's `otlp_file_path` | [runtime/otlp_sinks.py](../src/factonio/runtime/otlp_sinks.py): one `flock`ed `O_APPEND` JSON line per written decision / Card run event, only when `otlp_export` is `file` or `both`; never written through a symlink | The owner's OTLP tooling |
 | Repository checkouts and Worktrees | `<repos_root>/<owner>/<name>` and its Worktrees | [`repos/`](../src/factonio/repos/__init__.py) operations and Build workers | Mechanical Verification copies at `head_sha` |
 | `work/` (throwaway checkouts) | `<root HERMES_HOME>/plugin-data/factonio/work/` (`0700`; system temp fallback unless it and `plugin-data/factonio/` are both owned, writable, real directories, `work/` with no group/other bits and `plugin-data/factonio/` with no group/other write bits) | [harness/work_root.py](../src/factonio/harness/work_root.py): one owner-`flock`ed `prove-*` run dir per `prove-red` run (and `mv-*` when no slot is usable), removed when it ends; dead owners' dirs swept on the next run; Mechanical Verification reuses a `flock`-held `mv-slots/<sha256(approval_key)[:16]>/slot-<n>/` (lowest free of 8), emptied before use and before its lock is released, never swept; [harness/storage.py](../src/factonio/harness/storage.py) `harness check` diagnostics only `lstat` it and clone one `.factonio-cow-probe-*` file into it, removed at once | That run's setup, hooks and read-only probes only; `harness check` `storage` |
+| `work/preview/` (publish preview hosts) | `<root HERMES_HOME>/plugin-data/factonio/work/preview/` (`0700`, no temp fallback; never swept by `work_root` nor listed by `cache prune`) | [`repos/preview_space.py`](../src/factonio/repos/preview_space.py): one `<preview_id>/` per attempt (self-contained checkout `wt/`, `data/`, `result.json`), port reservations and one `flock`ed lock per run. [`repos/preview_host.py`](../src/factonio/repos/preview_host.py) stores a transition and spawns a detached process ([`entrypoints/commands_preview_job.py`](../src/factonio/entrypoints/commands_preview_job.py)) that runs [`repos/preview_run.py`](../src/factonio/repos/preview_run.py): checkout, setup and start, or cleanup. A free run lock is the only proof that a run died. Removed after a successful cleanup or Clear | Its own runs; the preview readers in [`repos/preview_files.py`](../src/factonio/repos/preview_files.py) |
 | `host-locks/` | `<root HERMES_HOME>/plugin-data/factonio/host-locks/` (`0700`, files `0600`, never through a symlink) | [harness/runtime_parts/host_lock.py](../src/factonio/harness/runtime_parts/host_lock.py): `hooks.lock` (`flock` exclusive for an `exclusive` hook, else shared) behind the `hooks.turnstile`, held around scheduled hooks; never swept | Scheduled runs on the host. The owner can exclude non-exclusive Repositories via [host policy](configuration.md#exclusive-hooks). |
 | `resources.json` (host resource policy) | `<root HERMES_HOME>/plugin-data/factonio/resources.json` (one link, no group/other write bits, never through a symlink) | The host owner: `{"<pool>": <slots>}`. `PUT /v2/resources` replaces the whole list (`replace_policy` in [harness/runtime_parts/resource_slots.py](../src/factonio/harness/runtime_parts/resource_slots.py) over the pure [harness/resource_policy.py](../src/factonio/harness/resource_policy.py)): refused in any worker origin, previewed first, then saved by an atomic `0600` replace under the `resource-queue/` lock, and never lowering or removing a pool with live requests. When editing the file by hand, let running jobs finish before lowering a capacity or removing a pool. Until then requests to that pool are refused. | [harness/runtime_parts/resource_slots.py](../src/factonio/harness/runtime_parts/resource_slots.py), re-read under the queue lock at every enqueue and admission; `GET /v2/resources` |
 | `resource-queue/` | `<root HERMES_HOME>/plugin-data/factonio/resource-queue/` (`0700`, files `0600`, never through a symlink) | [harness/runtime_parts/resource_slots.py](../src/factonio/harness/runtime_parts/resource_slots.py) over the pure [harness/resource_queue.py](../src/factonio/harness/resource_queue.py): one `<pool>.<seq>` ticket per live request, `flock`ed by its owner; changes are serialized by an `flock` on the directory; unlocked tickets are removed by the next change to that pool. Never delete it while jobs run. A managed command ([managed_job.py](../src/factonio/harness/runtime_parts/managed_job.py), Linux only, refused elsewhere) runs under [job_guardian.py](../src/factonio/harness/runtime_parts/job_guardian.py): two nested child subreapers that keep the ticket locked until the kernel reports no process of the job left, even after the worker dies. Processes an outside service starts for the job (`systemd-run`, a container daemon) are not tracked, and killing both supervisors at once frees the slots early. | Every process on the host sharing the root; `hermes factonio resources` and `GET /v2/resources` (read-only). [hook_slots.py](../src/factonio/harness/runtime_parts/hook_slots.py) requests them for every hook that declares `resource`, before the host lock. |
@@ -174,8 +187,11 @@ production component, and an unmapped component fails closed.
 
 [agent_tools_sdk.py](../src/factonio/entrypoints/agent_tools_sdk.py) declares `factonio_status`, alone and beside
 `factonio_evaluate_panel` and `factonio_evaluate_arena`, through the public Hermes Python SDK. They reuse the native
-handlers and evaluators but can only read: no recording, no judge, no Arena notification. Only the offline suites
-`tests/sdk_*.py` load it. Native `register(ctx)` stays the one live registration.
+handlers and evaluators but can only read: no recording, no judge, no Arena notification.
+[agent_tools_sdk_observers.py](../src/factonio/entrypoints/agent_tools_sdk_observers.py) adds passive turn, compaction and
+completed-request hooks that feed corroborated events to the native observation rules, and informational reasoning
+discovery. Only the offline suites `tests/sdk_*.py` load these two modules. Native `register(ctx)` stays the one live
+registration.
 
 Forge adapters ([adapters/](../src/factonio/adapters/__init__.py)) are registered explicitly in code, before the
 first access to any adapter registry (`registries.defer_adapters`).

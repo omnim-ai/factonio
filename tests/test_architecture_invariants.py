@@ -882,6 +882,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "verification.review_correction": frozenset(),
     "verification.merge_only": frozenset(),
     "verification.plan_review": frozenset(),
+    "verification.preview_material": frozenset(),
     "verification.preview": frozenset(),
 }
 
@@ -1355,7 +1356,7 @@ def _domain(name: str, *files: str) -> dict[str, str]:
 TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("arena", "arena"),
     **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e", "decision_host",
-              "decision_host_page", "decision_host_dashboard", "resource_status"),
+              "decision_host_page", "decision_host_dashboard", "decision_host_desktop", "resource_status"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
               "mechanical_verify_live_progress", "v2_foundation", "v2_insights", "insights_observation",
               "insights_performance_summary", "insights_performance_detail", "insights_hook_isolation",
@@ -1408,7 +1409,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("repos", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
               "fork_registration", "target_consent", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
-              "rebase_only", "merge_only_build", "preview_state", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
+              "rebase_only", "merge_only_build", "preview_material", "preview_state", "preview_host", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
               "specialist_examples"),
     **_domain("setup", "profile_and_models", "specialist_reviewers"),
     **_domain("skills", "skill_debias_behavior", "skill_debias_build_code", "skill_outcome_guidance"),

@@ -39,6 +39,11 @@ declare module "@hermes/plugin-sdk" {
     readonly state: {
       readonly focusedStoredSessionId: ReadableAtom<string | null>;
       readonly focusedSessionId: ReadableAtom<string | null>;
+      /** Feature-detected. The agent `ctx.rest` reaches; null when the host cannot name one (then the window's own). */
+      readonly focusedSessionOwner?: ReadableAtom<{ readonly connectionId: string; readonly profile: string } | null>;
+      /** Feature-detected. The window's own connection and profile. */
+      readonly connectionId?: ReadableAtom<string | null>;
+      readonly gatewayProfile?: ReadableAtom<string>;
     };
     readonly composer: HostComposer;
     notify(input: NotifyInput): string;

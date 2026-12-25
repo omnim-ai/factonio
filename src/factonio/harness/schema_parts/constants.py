@@ -38,10 +38,20 @@ V3_MANIFEST_KEYS = frozenset({
 V4_SCHEMA_VERSION = 4
 
 
-V4_ONLY_MANIFEST_KEYS = frozenset({"toolkit", "gap_waivers", "hook_batches"})
+V4_ONLY_MANIFEST_KEYS = frozenset({"toolkit", "gap_waivers", "hook_batches", "publish_preview"})
 
 
 V4_MANIFEST_KEYS = V3_MANIFEST_KEYS | V4_ONLY_MANIFEST_KEYS
+
+
+# The schema-v4 `publish_preview` recipe: its required keys, and its optional ones with their defaults.
+PUBLISH_PREVIEW_KINDS: tuple[str, ...] = ("live", "artifact")
+
+
+PUBLISH_PREVIEW_REQUIRED_KEYS: tuple[str, ...] = ("kind", "start", "cleanup")
+
+
+PUBLISH_PREVIEW_DEFAULTS: dict[str, Any] = {"run_setup": True, "start_timeout": 300, "cleanup_timeout": 60}
 
 
 MIGRATE_HINT = "run `hermes factonio harness migrate <repo>`"

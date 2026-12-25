@@ -19,11 +19,13 @@ ACTIONS = ("status", "show", "open", "decide")
 
 
 def build_decision_host_parser(p: Any) -> Any:
-    p.add_argument("action", choices=ACTIONS, help="status | show <probe> | open [--session KEY] | decide <probe>.")
+    p.add_argument("action", choices=ACTIONS, help="status | show <probe> | open [--session KEY | --desktop] | decide <probe>.")
     p.add_argument("probe_id", nargs="?", default=None, help="The probe id (show, decide).")
     p.add_argument("--choice", choices=PROBE_CHOICES, default=None, help="The owner's choice (decide).")
     p.add_argument("--session", dest="driver_session", default=None,
                    help="Session key that receives one fixed notice after the choice (open).")
+    p.add_argument("--desktop", dest="desktop_test", action="store_true",
+                   help="Open a harmless test that only Hermes Desktop can answer; takes no session (open).")
     return p
 
 
@@ -47,6 +49,8 @@ def _print_probe(view: dict[str, Any], out: Optional[TextIO] = None) -> None:
     print(f"  Effect: {view['effect']}", file=out)
     print(f"  Terms: {view['terms_digest']}  expires {view['expires_at']}  continuation: {view['continuation']}",
           file=out)
+    if view.get("reserved") and not view["receipt"]:
+        print("  Attempt: reserved, no choice recorded. This test is read-only.", file=out)
     if view["receipt"]:
         print(f"  Receipt {view['receipt']['id']}: {view['receipt']['choice']} via {view['receipt']['surface']}",
               file=out)
@@ -96,7 +100,8 @@ def _open(args: Any, as_json: bool) -> dict[str, Any]:
 
     caller = _owner_caller(as_json)
     try:
-        return {"request": dh.open_probe(caller, driver_session=args.driver_session)}
+        return {"request": dh.open_probe(caller, driver_session=args.driver_session,
+                                         desktop_test=getattr(args, "desktop_test", False))}
     except KeyboardInterrupt:  # the probe row may already be appended
         emit_error_and_exit("Interrupted while opening; a probe may have been created (unused, it expires in 30 "
                             "minutes).", as_json)
@@ -119,7 +124,9 @@ def _print(action: str, res: dict[str, Any]) -> None:
             print(f"{surface:9} {entry['state']:11} {entry['reason'] or ''}")
         return
     _print_probe(res["request"])
-    if action == "open":
+    if action == "open" and res["request"].get("desktop_test"):
+        print(f"  Review it in Hermes Desktop: Settings > Plugins > Factonio > Desktop test, test ID {res['request']['id']}")
+    elif action == "open":
         print(f"  Review it in the Dashboard: in the tab `hermes dashboard` signed in, open "
               f"/factonio?probe={res['request']['id']}")
     if "replayed" in res:
@@ -129,6 +136,8 @@ def _print(action: str, res: dict[str, Any]) -> None:
 def handle_decision_host(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..runtime import decision_host as dh
 
+    if getattr(args, "desktop_test", False) and args.action != "open":
+        emit_error_and_exit("--desktop applies to open only; nothing was recorded.", as_json)
     try:
         res = _actions()[args.action](args, as_json)
     except dh.DecisionRefused as exc:

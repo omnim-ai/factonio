@@ -601,6 +601,21 @@ def contains_holdout_reference(text: Any) -> bool:
     return has_holdout_reference(s)
 
 
+_ASCII_CONTROLS_TO_SPACE = {cp: " " for cp in (*range(0x20), 0x7F)}
+
+
+def clip_line(value: Any, limit: int) -> Optional[str]:
+    """One collapsed line of raw text: whitespace folded, barrier-checked, ellipsized past ``limit`` code points."""
+    if not isinstance(value, str) or contains_holdout_reference(value):
+        return None
+    if value.isascii():  # every ASCII whitespace or control character is a C0 control, DEL or the space itself
+        folded = value if value.isprintable() else value.translate(_ASCII_CONTROLS_TO_SPACE)
+    else:
+        folded = "".join(" " if ch.isspace() or unicodedata.category(ch)[0] == "C" else ch for ch in value)
+    s = (re.sub(" +", " ", folded) if "  " in folded else folded).strip()
+    return f"{s[:limit - 1].rstrip()}…" if len(s) > limit else s or None
+
+
 def canonical_or_legacy(mapping: Mapping[Any, Any], key: str, legacy_key: str, default: Any = None) -> Any:
     """``mapping[key]`` when ``key`` is present (even if malformed or ``None``), else ``mapping[legacy_key]`` for a
     historical pre-rename row, else ``default``. Presence, never truthiness, picks the key, so an explicit malformed
@@ -734,14 +749,19 @@ HOST_PATH_RE = re.compile(
 # Narrower than `HOST_PATH_RE` for free-text evidence: ``...`` ellipses, ``a..b`` ranges and ``GET /cards`` survive.
 _HOST_PATH_START_RE = re.compile(r"(?:/|~/|~\\|[A-Za-z]:[\\/])")
 _HOST_PATH_MARKER_RE = re.compile(r"\.hermes|hermes_home|hermes-home|plugin-data", re.IGNORECASE)
+# The path of a URI without an authority (``sqlite:///home/...``) counts; ``https://b.example/home/x`` does not.
 _HOST_PATH_TOKEN_RE = re.compile(
-    r"(?:^|[\s\"'=(\[:,`])(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/|[A-Za-z]:\\)"
+    r"(?:^|[\s\"'=(\[:,`]|:/{2,})(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/|[A-Za-z]:\\)"
 )
+# A ``file:`` URI that names something, with or without a host; the bare scheme in prose does not count.
+_FILE_URI_RE = re.compile(r"(?<![A-Za-z0-9])file:[\\/]+[\w.~%$@+\[-]", re.IGNORECASE)
 
 
-# `_HOST_PATH_START_RE` (anchored), `_HOST_PATH_MARKER_RE` (case-insensitive) or `_HOST_PATH_TOKEN_RE`, in one scan.
+# `_HOST_PATH_START_RE` (anchored), `_HOST_PATH_MARKER_RE` and `_FILE_URI_RE` (case-insensitive) or
+# `_HOST_PATH_TOKEN_RE`, in one scan.
 _HOST_PATH_ANY_RE = re.compile(
-    rf"\A(?:{_HOST_PATH_START_RE.pattern})|(?i:{_HOST_PATH_MARKER_RE.pattern})|(?:{_HOST_PATH_TOKEN_RE.pattern})"
+    rf"\A(?:{_HOST_PATH_START_RE.pattern})|(?i:{_HOST_PATH_MARKER_RE.pattern}|{_FILE_URI_RE.pattern})"
+    rf"|(?:{_HOST_PATH_TOKEN_RE.pattern})"
 )
 
 

@@ -13,6 +13,7 @@ Verification and Merge Gate holds), `units` (unit-scoped attention, countersigns
 
 from __future__ import annotations
 
+from ...foundation.vocabulary import clip_line
 from .core import (
     Card as Card,
     EMPTY_COUNTS,
@@ -26,7 +27,6 @@ from .core import (
     can_publish,
     card_unit_key,
     chrono_key,
-    clip_line,
     compute_panels,
     dissent_lead as dissent_lead,
     key_is_merged,

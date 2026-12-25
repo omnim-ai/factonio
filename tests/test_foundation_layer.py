@@ -25,6 +25,14 @@ SHA64 = "b" * 64
 
 
 class TestVocabulary(unittest.TestCase):
+    def test_clip_line_folds_one_safe_line(self):
+        from factonio.foundation.vocabulary import clip_line
+
+        for value, limit, expected in (("a\x00 \n b", 80, "a b"), ("é\u200b\u3000 b", 80, "é b"), ("  a  ", 80, "a"),
+                                       ("abcd", 4, "abcd"), ("abcde", 4, "abc…"), ("ab cde", 4, "ab…"),
+                                       ("   ", 80, None), (3, 80, None), ("see holdout/x", 80, None)):
+            self.assertEqual(clip_line(value, limit), expected, value)
+
     def test_trail_phases_are_the_13_recordable_phases(self):
         from factonio.foundation.vocabulary import TRAIL_PHASES
 

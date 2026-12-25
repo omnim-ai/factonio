@@ -289,7 +289,7 @@ hermes factonio harness approve owner/repo
 hermes factonio harness check owner/repo --run-doctor --run-hooks --json
 ```
 
-- `harness init` writes v4. A v3 manifest stays supported without `toolkit` / `gap_waivers` / `hook_batches` / the schema-v4-only kinds.
+- `harness init` writes v4. A v3 manifest stays supported without `toolkit` / `gap_waivers` / `hook_batches` / `publish_preview` / the schema-v4-only kinds.
 - **`runtime`:** the Env Runner (`host` by default, or `mise` / `devcontainer`, see below).
 - **`setup_steps`:** argv install steps with a `cwd` (e.g. `["npm", "ci"]`). Each runs with `HUSKY=0` so a `prepare` script cannot rewrite the checkout's `core.hooksPath`, and an `env HUSKY=1 ...` argv prefix overrides it.
 - **`cache_env`:** tool caches redirected to `{cache_dir}/<name>`, one persistent per-repository root `<root HERMES_HOME>/plugin-data/factonio/caches/<sha256(approval key)[:16]>/` (mode `0700`), shared by setup, hooks, read-only probes and later runs.
@@ -899,6 +899,29 @@ A hook that cannot share the machine runs alone first ([Manual](https://factonio
 - The owner approval covers the schedule and each name's command and `optional` flag: regrouping or reordering needs `hermes factonio harness approve <repo>` again. It is not gate loosening, because every hook is still required as before.
 - `harness init --force` keeps the schedule, and refuses to write when it no longer matches the hooks. Without `hook_batches`, every hook runs even after a required failure.
 - Upgrade Factonio everywhere the Harness runs before adding the field: earlier versions reject it.
+
+### Publish preview recipe
+
+`publish_preview` (optional, schema v4 `harness.json` only) declares how the project prepares and removes a review of a verified local Change before publishing:
+
+```json
+{
+  "publish_preview": {
+    "kind": "live",
+    "start": ["tools/serve"],
+    "cleanup": ["tools/stop"],
+    "run_setup": true,
+    "start_timeout": 300,
+    "cleanup_timeout": 60
+  }
+}
+```
+
+- `kind` (`live` or `artifact`), `start` and `cleanup` are required. The commands are argv lists, never shell strings.
+- `run_setup` defaults to `true`, `start_timeout` to 300 and `cleanup_timeout` to 60 (integer seconds, 1 to 3600). `null`, an unknown key or an earlier schema version is a manifest error.
+- The owner approval covers the whole recipe as declared: adding, editing or removing it, or writing out a default, needs `hermes factonio harness approve <repo>` again. Approving it never approves its commands as hooks. A Harness without it keeps its digest.
+- `harness init --force` keeps a valid recipe verbatim and refuses to write over an invalid one.
+- This version validates and approves the recipe but does not run it yet.
 
 ### Hook resource requests
 

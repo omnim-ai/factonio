@@ -87,10 +87,10 @@ from .runtime_parts.host_lock import (
     requires_host_lock, unscheduled_hook,
 )
 from .runtime_parts.cache_env import (
-    CACHE_ROOT_WARNING, DepCacheRequest, cache_root_path, effective_cache_env_opt_outs, effective_pack_dep_trees,
-    effective_stack_metadata, hold_inuse_lock, owned_dir_chain, owned_private_dir, parallel_unsafe_cache_env_keys,
-    resolve_cache_env, revalidate_cache_root, slotted_keys, without_opt_outs, INUSE_LOCK as INUSE_LOCK,
-    snapshot_cache_env as snapshot_cache_env,
+    CACHE_ROOT_WARNING, BoundedWait, CacheRootBusy, DepCacheRequest, cache_root_path, effective_cache_env_opt_outs,
+    effective_pack_dep_trees, effective_stack_metadata, hold_inuse_lock, owned_dir_chain, owned_private_dir,
+    parallel_unsafe_cache_env_keys, resolve_cache_env, revalidate_cache_root, slotted_keys, without_opt_outs,
+    INUSE_LOCK as INUSE_LOCK, snapshot_cache_env as snapshot_cache_env,
 )
 from .runtime_parts.env_sessions import (
     CONTAINER_RUNNER, PREFLIGHT_ERROR, SESSION_FAILED_ERROR, STARTUP_MUTATION_ERROR, active_runtime, cache_env_vars,
@@ -437,18 +437,19 @@ def cache_approval_key(root: Path, approval_key: Optional[str], approval: Option
 def cache_root_scope(root: Path, cache_env: Optional[Mapping[str, str]], approval_key: Optional[str] = None,
                      approval: Optional[Mapping[str, Any]] = None, shared: Optional[str] = None, *,
                      slotted: Optional[Collection[str]] = None,
-                     dep_store: bool = False) -> Iterator[tuple[Optional[str], list[str]]]:
+                     dep_store: bool = False,
+                     wait: Optional[BoundedWait] = None) -> Iterator[tuple[Optional[str], list[str]]]:
     """``(cache root, warnings)`` shared by everything one call runs: ``(shared, [])`` when the caller already holds
     its invocation's root (setup, hooks and read-only probes of one check share ONE root, fallback included),
     ``(None, [])`` without ``cache_env`` unless the ``dep_store`` (``dep_cache`` snapshots) lives below it, else
     `persistent_cache_root` of `cache_approval_key` (validated against every ``cache_env`` path and ``slotted`` slot
-    before any consumer runs) held in use (`hold_inuse_lock`, so ``cache prune`` keeps it) until the scope exits, or a
-    throwaway fallback removed when the scope exits (warned about only with a ``cache_env``)."""
+    before any consumer runs) held in use (`hold_inuse_lock` with ``wait``, so ``cache prune`` keeps it) until the scope
+    exits, or a throwaway fallback removed when the scope exits (warned about only with a ``cache_env``)."""
     if shared is not None or not (cache_env or dep_store):
         yield shared, []
         return
     path, warning = persistent_cache_root(cache_approval_key(root, approval_key, approval), cache_env, slotted)
-    inuse = None if warning is not None else hold_inuse_lock(path)
+    inuse = None if warning is not None else hold_inuse_lock(path, wait)
     if warning is None and inuse is None:
         path, warning = tempfile.mkdtemp(prefix="factonio-cache-"), CACHE_ROOT_WARNING
     try:
@@ -465,7 +466,8 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
                     runner_session: Optional[EnvSession] = None, approval_key: Optional[str] = None,
                     approval: Optional[dict[str, Any]] = None, cache_root: Optional[str] = None,
                     cache_env_opt_outs: Optional[Collection[str]] = None,
-                    slotted_cache_env: Optional[Collection[str]] = None) -> dict[str, Any]:
+                    slotted_cache_env: Optional[Collection[str]] = None,
+                    before_spawn: Optional[Callable[[], None]] = None) -> dict[str, Any]:
     """Run validated ``steps`` once, in order, with ``shell=False`` under one ``timeout`` wall budget, stopping at the
     first failure, in the caller's ``runner_session`` (whose opener already validated, gate-checked and approved
     them; a held ``approval`` verdict is re-checked against the live manifest's steps, raw ``cache_env`` and
@@ -479,8 +481,12 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
     ``stdout`` / ``stderr`` the failed step's output tails. Every ``cache_env_opt_outs`` name (default: the
     discovered manifest's; standalone: always its own) is unset in each step (`without_opt_outs`). Setup holds a
     ``slot-<n>`` of each ``slotted_cache_env`` name exactly as a hook does (`hook_cache_vars`; standalone: always
-    the manifest's own slotted names)."""
+    the manifest's own slotted names). ``before_spawn`` (needs a ``runner_session``) is called right before every
+    command, ``dep_cache`` probes included, and while waiting for a locked cache root, a wait it also bounds by
+    ``timeout``; what it raises stops setup and propagates."""
     if runner_session is None:
+        if before_spawn is not None:
+            raise ValueError("before_spawn needs a runner_session")
         return _run_standalone_setup(Path(root), steps, timeout, (cache_env, legacy), (approval_key, approval))
     manifest = discover_harness(root)["manifest"]
     if approval is not None:
@@ -490,9 +496,13 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
             return refused_setup(str(exc), legacy, time.monotonic())
     if cache_env_opt_outs is None:
         cache_env_opt_outs = effective_cache_env_opt_outs(manifest)
-    return _run_setup_in_session(root, steps, timeout, cache_env, legacy, runner_session,
-                                 (approval_key, approval, cache_root), opt_outs=cache_env_opt_outs,
-                                 slotted=slotted_cache_env, manifest=manifest)
+    started = time.monotonic()
+    try:
+        return _run_setup_in_session(root, steps, timeout, cache_env, legacy, runner_session,
+                                     (approval_key, approval, cache_root), opt_outs=cache_env_opt_outs,
+                                     slotted=slotted_cache_env, manifest=manifest, before_spawn=before_spawn)
+    except CacheRootBusy as exc:
+        return {**refused_setup(str(exc), legacy, started), "timed_out": True}
 
 
 def _run_standalone_setup(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float,
@@ -532,7 +542,7 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
                           cache_env: Optional[Mapping[str, str]], legacy: bool,
                           runner_session: EnvSession, approval: tuple[Any, ...], *,
                           opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None,
-                          manifest: Any = None) -> dict[str, Any]:
+                          manifest: Any = None, before_spawn: Optional[Callable[[], None]] = None) -> dict[str, Any]:
     """Run ``steps`` in order in ``runner_session`` (`DepCacheRequest`: a step a ``manifest`` ``dep_cache`` tree
     matches may be served from a copy-on-write snapshot instead) and return the raw setup result with its
     ``dep_cache`` receipt field."""
@@ -540,7 +550,8 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
     out: dict[str, Any] = {"ran": True, "ok": True, "status": "pass", "exit_code": 0, "timed_out": False,
                            "label": None, "error": None, "stdout": "", "stderr": ""}
     dep_store = is_v3_plus_manifest(manifest) and manifest.get("dep_cache") is not None
-    with cache_root_scope(Path(root), cache_env, *approval, slotted=slotted, dep_store=dep_store) as (
+    wait = None if before_spawn is None else (before_spawn, started + timeout)
+    with cache_root_scope(Path(root), cache_env, *approval, slotted=slotted, dep_store=dep_store, wait=wait) as (
             cache_root, warnings), \
             tempfile.TemporaryDirectory(prefix="factonio-setup-caches-", ignore_cleanup_errors=True) as scratch:
         out["warnings"] = warnings
@@ -549,13 +560,15 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
                 env = without_opt_outs(minimal_subprocess_env({**SETUP_ENV_DEFAULTS, **cache_vars}), opt_outs)
 
                 def run_step(idx: int) -> tuple[dict[str, Any], Optional[str]]:
+                    if before_spawn is not None:
+                        before_spawn()
                     remaining = timeout - (time.monotonic() - started)
                     return setup_step(root, idx, steps[idx], remaining, env, runner_session, opt_outs)
 
                 request = dep_cache_request(Path(root), steps, manifest, (runner_session, env, opt_outs),
                                             (cache_root, {k: (cache_env or {}).get(k) for k in cache_vars}),
                                             cache_approval_key(Path(root), approval[0], approval[1]),
-                                            (started, timeout))
+                                            (started, timeout), before_spawn)
                 failed, out["dep_cache"] = facade().setup_with_dep_cache(request, run_step)
         except EnvRunnerError as exc:  # the session broke once setup started: a failed (never skipped) setup
             failed = (None, {"exit_code": None, "timed_out": False}, f"the runtime session failed: {exc}")
@@ -572,7 +585,8 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
 def dep_cache_request(root: Path, steps: Sequence[Mapping[str, Any]], manifest: Any,
                       run: tuple[Optional[EnvSession], dict[str, str], Collection[str]],
                       cache: tuple[Optional[str], dict[str, Optional[str]]], approval_key: str,
-                      budget: tuple[float, int | float]) -> DepCacheRequest:
+                      budget: tuple[float, int | float],
+                      before_spawn: Optional[Callable[[], None]] = None) -> DepCacheRequest:
     """The `DepCacheRequest` of one setup run in ``run`` (``(session, step env, opt_outs)``) under ``cache``
     (``(the run's `cache_root_scope` root, its cache names' templates)``): no store unless that root is the persistent
     `cache_root_path` of ``approval_key`` (or the run resolves no ``cache_env``)."""
@@ -585,9 +599,16 @@ def dep_cache_request(root: Path, steps: Sequence[Mapping[str, Any]], manifest: 
         regenerable = list(effective_stack_metadata(manifest)["regenerable_dirs"]) if on else []
     except ValueError:  # an invalid manifest never reaches setup; nothing is cached either way
         on, regenerable = False, []
-    runner = runtime_runner(manifest) or "invalid"
+    # The runner that really runs the steps: a host session under another runtime must not share its snapshots.
+    runner = session.runner_id if session is not None else runtime_runner(manifest) or "invalid"
 
     def run_command(argv: list[str], cwd: Path, timeout: float) -> dict[str, Any]:
+        if before_spawn is not None:
+            before_spawn()
+        started, total = budget
+        timeout = min(timeout, total - (time.monotonic() - started))  # what the check above left of it
+        if timeout <= 0:
+            return {"exit_code": None, "ok": False, "timed_out": True, "stdout": "", "stderr": ""}
         return session_command(session, argv, cwd, timeout, env, opt_outs)
 
     return DepCacheRequest(

@@ -324,6 +324,22 @@ window.__fcMock = state;
 
 const cache = new Map();
 
+// The profile `ctx.rest` reaches, like the host's atoms; `window.__fcSetProfile(name)` switches it.
+const profileListeners = new Set();
+let profile = 'default';
+window.__fcSetProfile = (name) => {
+  profile = name;
+  for (const listener of [...profileListeners]) listener(name);
+};
+const gatewayProfile = {
+  get: () => profile,
+  subscribe(listener) {
+    listener(profile);
+    profileListeners.add(listener);
+    return () => profileListeners.delete(listener);
+  }
+};
+
 export const host = {
   // Like the host: the route moves in the hash, so ROUTE readers re-render on `hashchange`.
   navigate(path) {
@@ -350,7 +366,8 @@ export const host = {
     focus() {}
   },
   state: {
-    focusedStoredSessionId: { get: () => state.sessionId }
+    focusedStoredSessionId: { get: () => state.sessionId },
+    gatewayProfile
   },
   revealPane(id) {
     state.lastReveal = id;

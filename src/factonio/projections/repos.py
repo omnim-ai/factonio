@@ -11,7 +11,6 @@ carries a checkout path, an approval key or a host path.
 from __future__ import annotations
 
 import os
-import re
 import shlex
 import threading
 import time
@@ -36,7 +35,6 @@ from ..foundation.vocabulary import (
     OVERLAP_REBASE_POLICIES,
     PUBLISH_POLICIES,
     RIGOR_LEVELS,
-    is_host_path_value,
 )
 from ..harness import approval
 from ..harness.approval import APPROVALS_FILE
@@ -44,22 +42,16 @@ from ..metrics import otlp
 from ..setup.profile_setup import run_doctor
 from . import memo, specialists
 from .actions import approve_harness_action, revoke_harness_action
+from .host_paths import checkout_path, entry_aliases, home_aliases, public_tree, redact_host_paths, registry_aliases
 from .watermark import StoreUnavailableError
 
 PRECEDENCE: tuple[str, ...] = ("repo", "global", "default")
 SOURCES: tuple[str, ...] = (*PRECEDENCE, "invalid")
 DOCTOR_TTL_S = 60.0
 DOCTOR_MEMO_MAX = 8
-REDACTED_PATH = "<path>"
 REGISTRY_IDENTITY_FIELDS: tuple[str, ...] = ("repo", "path", "slug")
 SETTINGS_UNAVAILABLE = "config.yaml or the repository registry (repos.json) is unreadable or corrupt"
 APPROVALS_UNAVAILABLE = "the Harness approval store is unreadable"
-_TOKEN_RE = re.compile(r"\S+")
-# A `file:` URI, or any URI whose path starts at a home / host directory (`vocabulary` misses ``file:///home/...``).
-_URI_HOST_PATH_RE = re.compile(
-    r"(?:^|[^\w+.-])(?:file:/|[A-Za-z][\w+.-]*:/*(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/))",
-    re.IGNORECASE,
-)
 
 Value = Optional[str | int]
 
@@ -242,33 +234,7 @@ def phase_models(models: Mapping[str, Mapping[str, Any]], profile_model: str) ->
             for phase, info in models.items()}
 
 
-# --- host-path redaction (pure) ----------------------------------------------------------------------------------
-
-
-def redact_host_paths(text: str, aliases: Iterable[str] = ()) -> str:
-    """``text`` with every alias (a Hermes home or checkout location) and every whitespace token that
-    `vocabulary.is_host_path_value` flags or that embeds a host-path URI (``file:///home/u``) replaced by
-    `REDACTED_PATH`."""
-    for alias in sorted({a.rstrip("/") for a in aliases if isinstance(a, str)}, key=len, reverse=True):
-        if len(alias) > 1:
-            text = text.replace(alias, REDACTED_PATH)
-    return _TOKEN_RE.sub(lambda m: REDACTED_PATH if _is_host_path_token(m.group(0)) else m.group(0), text)
-
-
-def _is_host_path_token(token: str) -> bool:
-    return is_host_path_value(token) or _URI_HOST_PATH_RE.search(token) is not None
-
-
-def public_tree(value: Any, aliases: Iterable[str]) -> Any:
-    """``value`` with `redact_host_paths` applied to every string at any depth (keys and shape preserved), except
-    `actions` descriptors, whose ``/v2/...`` endpoints are built from a validated slug (`actions.py`)."""
-    if isinstance(value, str):
-        return redact_host_paths(value, aliases)
-    if isinstance(value, Mapping):
-        return {k: v if k == "actions" else public_tree(v, aliases) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [public_tree(v, aliases) for v in value]
-    return value
+# --- command display (pure) ---------------------------------------------------------------------------------------
 
 
 def _public(value: Any, aliases: Iterable[str]) -> Any:
@@ -286,7 +252,10 @@ def command_text(command: Any) -> str:
 
 
 def _command_texts(commands: Iterable[Any], aliases: Iterable[str]) -> list[str]:
-    unique = {approval.command_key(c): c for c in commands}
+    """The display text of each distinct command; a structured identity is redacted value by value first, since its
+    compact JSON reads as one token that a single host path would blank out."""
+    aliases = tuple(aliases)
+    unique = {approval.command_key(c): public_tree(c, aliases) if isinstance(c, dict) else c for c in commands}
     return [redact_host_paths(command_text(c), aliases) for c in unique.values()]
 
 
@@ -497,24 +466,6 @@ def _store_token(path: Path) -> tuple[int, int, int] | None:
     return st.st_ino, st.st_size, st.st_mtime_ns
 
 
-def _checkout(entry: Mapping[str, Any]) -> Optional[Path]:
-    raw = entry.get("path")
-    return Path(raw).expanduser() if isinstance(raw, str) and raw.strip() else None
-
-
-def _home_aliases() -> tuple[str, ...]:
-    return tuple(str(p) for p in {config.get_hermes_home_path(), config.get_root_hermes_home_path()})
-
-
-def _aliases(entry: Mapping[str, Any]) -> tuple[str, ...]:
-    root = _checkout(entry)
-    return (*_home_aliases(), *((str(root), os.path.realpath(root)) if root is not None else ()))
-
-
-def _all_aliases(registry: Mapping[str, Mapping[str, Any]]) -> set[str]:
-    return {*_home_aliases(), *(a for entry in registry.values() for a in _aliases(entry))}
-
-
 def _version(registry: Mapping[str, Mapping[str, Any]]) -> tuple[Any, ...]:
     """Everything the views read, by ``os.stat`` only: `config.yaml`, `repos.json`, the approval store, the worker
     profile's config, each checkout's `.factonio/` files, and whether this process is a worker (action eligibility).
@@ -525,7 +476,7 @@ def _version(registry: Mapping[str, Mapping[str, Any]]) -> tuple[Any, ...]:
               home / "profiles" / config.WORKER_PROFILE / "config.yaml")
     checkouts = []
     for slug, entry in registry.items():
-        root = _checkout(entry)
+        root = checkout_path(entry)
         files = () if root is None else (root, root / ".factonio" / "harness.json", root / ".factonio" / "verify.md")
         checkouts.append((slug, root is not None, tuple(_stat_token(p) for p in files)))
     return tuple(_store_token(p) for p in stores), tuple(checkouts), config.in_worker_context()
@@ -545,7 +496,7 @@ def read_harness_facts(slug: str, entry: Mapping[str, Any], grants: Mapping[str,
     """Direct file reads only (`approval.read_live_harness`) plus ``repo:<slug>``'s ``grants`` of the batch's
     `read_approval_grants` (kept when the checkout is missing): no git, no subprocess, nothing written."""
     granted = tuple(grants.get(f"repo:{slug}") or ())
-    root = _checkout(entry)
+    root = checkout_path(entry)
     if root is None or not root.is_dir():
         return HarnessFacts(checkout=False, grants=granted)
     try:
@@ -571,7 +522,7 @@ def _compute_repos(settings: dict[str, Any], registry: dict[str, dict[str, Any]]
     grants = read_approval_grants()
     repos = []
     for slug, entry in registry.items():
-        aliases = _aliases(entry)
+        aliases = entry_aliases(entry)
         harness = harness_view(slug, read_harness_facts(slug, entry, grants), worker=worker, aliases=aliases)
         try:
             policy = specialists.policy_view(slug, entry, worker=worker, reads=reads)
@@ -579,11 +530,11 @@ def _compute_repos(settings: dict[str, Any], registry: dict[str, dict[str, Any]]
             raise StoreUnavailableError(SETTINGS_UNAVAILABLE) from None
         repos.append(repo_view(slug, entry, settings, models=repo_models(_models(slug, reads), global_models),
                                harness=harness, aliases=aliases, specialist_policy=policy))
-    return public_tree({"repos": repos, "defaults": _public_defaults(settings)}, _all_aliases(registry))
+    return public_tree({"repos": repos, "defaults": _public_defaults(settings)}, registry_aliases(registry))
 
 
 def _public_defaults(settings: Mapping[str, Any]) -> dict[str, Any]:
-    aliases = _home_aliases()
+    aliases = home_aliases()
     return {name: {**field, "value": _public(field["value"], aliases)}
             for name, field in resolve_defaults(settings).items()}
 
@@ -646,7 +597,7 @@ def clear_doctor_memo() -> None:
 
 
 def _compute_policy(settings: dict[str, Any]) -> dict[str, Any]:
-    aliases = _home_aliases()
+    aliases = home_aliases()
     try:
         panel = config.resolve_verify_panel()
     except (OSError, ValueError):
@@ -688,4 +639,4 @@ def load_policy(plugin_dir: Path) -> dict[str, Any]:
     version = _version(registry)
     policy = memo.get_or_compute(("v2.policy",), version, lambda: _compute_policy(settings))
     live = {"telemetry": telemetry_policy(settings, os.environ), "doctor": doctor_summary(plugin_dir)}
-    return public_tree({**policy, **live}, _all_aliases(registry))
+    return public_tree({**policy, **live}, registry_aliases(registry))

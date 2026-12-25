@@ -31,7 +31,8 @@ from ..foundation.vocabulary import (
 from .dep_policy import normalize_dep_cache_receipt, unpruned_trees
 from .schema_parts.constants import (
     EXPLICIT_NULL_META, FLAKE_META_KEYS, FORMAL_SPEC_META_KEYS, HOOK_META_KEYS, LEGACY_V1_SCHEMA_VERSION,
-    LEGACY_V2_SCHEMA_VERSION, MAX_HOOK_TIMEOUT, META_OWNERS, MIGRATE_HINT, PHASE_KEYS, SCHEMA_MIGRATION_HINT,
+    LEGACY_V2_SCHEMA_VERSION, MAX_HOOK_TIMEOUT, META_OWNERS, MIGRATE_HINT, PHASE_KEYS, PUBLISH_PREVIEW_DEFAULTS,
+    PUBLISH_PREVIEW_KINDS, PUBLISH_PREVIEW_REQUIRED_KEYS, SCHEMA_MIGRATION_HINT,
     SCHEMA_V2_RETIRED_ERROR, SUPPORTED_HARNESS_SCHEMA_VERSIONS, V1_MIGRATION_HINT, V3_MANIFEST_KEYS,
     V3_ONLY_HOOK_KEYS, V3_ONLY_MANIFEST_KEYS, V4_MANIFEST_KEYS, V4_ONLY_MANIFEST_KEYS, V4_SCHEMA_VERSION, as_dict,
     deprecated_kind_error, reject_unknown_hook_keys, schema_version_errors, str_list, validate_flake_runs_meta,
@@ -313,6 +314,40 @@ def validate_setup_steps(value: Any) -> list[dict[str, Any]]:
     return steps
 
 
+def _validate_preview_field(key: str, value: Any) -> Any:
+    """One ``publish_preview`` field; errors name the field but never echo its value (it may hold a host path)."""
+    label = f"publish_preview.{key}"
+    if key == "kind":
+        if value not in PUBLISH_PREVIEW_KINDS:
+            raise ValueError(f"{label} must be one of {', '.join(PUBLISH_PREVIEW_KINDS)}")
+        return value
+    if key == "run_setup":
+        if not isinstance(value, bool):
+            raise ValueError(f"{label} must be a boolean")
+        return value
+    argv = key in PUBLISH_PREVIEW_REQUIRED_KEYS
+    try:
+        return _validate_argv(value, label) if argv else validate_timeout(value)
+    except ValueError:
+        rule = ("a non-empty argv list of non-blank UTF-8 strings without NUL bytes (never a shell string)" if argv
+                else f"an integer from 1 to {MAX_HOOK_TIMEOUT} (seconds)")
+        raise ValueError(f"{label} must be {rule}") from None
+
+
+def validate_publish_preview(value: Any) -> dict[str, Any]:
+    """The schema-v4 ``publish_preview`` recipe with `PUBLISH_PREVIEW_DEFAULTS` filled in and its argvs verbatim;
+    ``ValueError`` (``publish_preview ...``) when it is not an object of exactly the known, well-typed keys."""
+    if not isinstance(value, dict):
+        raise ValueError("publish_preview must be an object with `kind`, `start` and `cleanup`")
+    missing = [key for key in PUBLISH_PREVIEW_REQUIRED_KEYS if key not in value]
+    if missing:
+        raise ValueError(f"publish_preview is missing {', '.join(missing)}")
+    allowed = (*PUBLISH_PREVIEW_REQUIRED_KEYS, *PUBLISH_PREVIEW_DEFAULTS)
+    if not set(value) <= set(allowed):
+        raise ValueError(f"publish_preview has unknown key(s); allowed: {', '.join(allowed)}")
+    return {**PUBLISH_PREVIEW_DEFAULTS, **{key: _validate_preview_field(key, item) for key, item in value.items()}}
+
+
 def validate_runtime(value: Any) -> dict[str, Any]:
     """The canonical ``runtime`` object of a registered runner (`registries.validate_runtime_config`): an unknown
     runner, unknown key, wrong type or invalid runner option (``null`` / non-object included) fails closed."""
@@ -446,6 +481,8 @@ def _v3_plus_key_errors(manifest: Mapping[str, Any], version: int) -> list[str]:
             try:
                 if key == "hook_batches":  # judged against its sibling hooks, not the stack
                     validate_hook_batches(manifest[key], manifest.get("hooks"))
+                elif key == "publish_preview":
+                    validate_publish_preview(manifest[key])
                 else:
                     V4_FIELD_VALIDATORS[key](manifest[key], stack_ids)
             except ValueError as exc:
