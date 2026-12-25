@@ -10,14 +10,16 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 from ..config.config import resolve_publish_policy
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
+from ..foundation.validators import validate_default_branch
+from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base
 from ..repos.git_ops import verify_commit
 from ..repos.specialist_gate import card_identity, round_reviewers
 from ..trail import query_decisions_in_append_order
 from ..verification.findings_ledger import build_findings_ledger
 from ..verification.retry_assessment import select_findings
 from ..verification.review_correction import (
-    FindingFacts, RetryRoute, ReviewTarget, continuation_route, render_selected_findings, replayed_route,
-    selected_findings_stamp, selection_refusal,
+    BASE_DECISIONS, FindingFacts, RetryRoute, ReviewTarget, continuation_route, recorded_base,
+    render_selected_findings, replayed_route, selected_findings_stamp, selection_refusal,
 )
 from ..verification.rounds import with_controlling_cards
 from .guards import linked_cards, mechanical_receipts, restricted_scenario_names
@@ -53,8 +55,13 @@ def _facts(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit:
                         identities={str(t["id"]): card_identity(t.get("body"), None) for t in linked})
 
 
-def _change_publication(full_repo: str, target: ReviewTarget, base_branch: Optional[str]) -> str:
-    """Replaces the open-a-Change instructions: the reviewed Change exists, so this Build updates it."""
+def _change_publication(full_repo: str, target: ReviewTarget, base_branch: Optional[str], *, pushes: bool) -> str:
+    """Replaces the open-a-Change instructions: the reviewed Change exists, so this Build updates it (``pushes``) or
+    leaves its repair on the local branch."""
+    if not pushes:
+        return ("## Reviewed Change\n"
+                f"`{full_repo}#{target.pr_number}` is already open against `{base_branch}`. Rebase onto and diff against "
+                f"`{base_branch}` locally. The repair belongs to that Change: no other Change is opened for it.\n\n")
     return ("## Change Publication (update the reviewed Change)\n"
             f"`{full_repo}#{target.pr_number}` is already open against `{base_branch}`. Push the repair to that Change's "
             "own head branch and open no other Change; if its live head moved past the reviewed one, keep those commits "
@@ -74,23 +81,50 @@ def _require_reviewed_tip(repo: Mapping[str, Any], target: ReviewTarget) -> None
         raise selection_refusal("the reviewed local branch is missing or moved off its reviewed head; Verify its tip first")
 
 
+def _reviewed_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget) -> str:
+    """The branch ``target`` is reviewed against: a local branch's own base, else the one all of the numbered Change's
+    records state (`recorded_base`), else the forge's live answer while the Change is still at the reviewed head."""
+    if target.base_branch is not None:
+        return target.base_branch
+    try:  # a landing, publication or restack may be recorded outside the Workstream
+        rows = query_decisions_in_append_order(BASE_DECISIONS, workstream=None)
+    except (sqlite3.Error, OSError, ValueError):
+        raise selection_refusal("trail.db is unreadable, so the reviewed Change's base cannot be confirmed") from None
+    base = recorded_base(facts, build, target, rows)
+    if base is not None:
+        return base
+    try:
+        live = inspect_forge_change_base(facts.repo, target.pr_number)
+        if live.head_sha == target.head_sha:
+            return validate_default_branch(live.base_branch)
+    except FORGE_ERRORS:
+        pass
+    raise selection_refusal(f"the records of Build {build['id']}'s Change state no target base or disagree on it, and its "
+                            "forge did not confirm one at the reviewed head (no usable answer, or another head)")
+
+
 def resolve_selection(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                       ids: list[str], asked: RetryRoute, tasks: list[dict[str, Any]],
                       runs: Mapping[str, Any]) -> SelectedRetry:
     """The selected Retry of ``ids``, or ``ValueError`` for the whole request. Must run under `kanban_spawn_lock`."""
     full_repo = str(repo["repo"])
-    target, build, findings = select_findings(_facts(workstream, board, repo, unit, tasks, runs), ids)
-    route = continuation_route(target, build.get("body"), asked, default_branch=str(repo.get("default_branch") or "main"))
+    facts = _facts(workstream, board, repo, unit, tasks, runs)
+    target, build, findings = select_findings(facts, ids)
+    route = continuation_route(target, build.get("body"), asked, base=_reviewed_base(facts, build, target))
     if target.branch is not None:
         _require_reviewed_tip(repo, target)
-    pushes = target.pr_number is not None and resolve_publish_policy(repo=dict(repo)) != "ask"
+    pushes = resolve_publish_policy(repo=dict(repo)) != "ask"
     return SelectedRetry(route, selected_findings_stamp(ids),
                          render_selected_findings(full_repo, target, str(build["id"]), findings),
-                         _change_publication(full_repo, target, route.base_branch) if pushes else "")
+                         _change_publication(full_repo, target, route.base_branch, pushes=pushes)
+                         if target.pr_number is not None else "")
 
 
 def replay_selection(card_id: str, workstream: str, board: Optional[str], repo: Mapping[str, Any],
                      unit: Optional[str], ids: list[str]) -> SelectedRetry:
     """The route of the Card a replayed key returns, which must have been created for exactly this selection."""
     card = read_task_row(resolve_kanban_db_path(board), card_id, "id, body") or {}
-    return SelectedRetry(replayed_route(card.get("body"), ids, repo=repo, workstream=workstream, unit=unit))
+    route = replayed_route(card.get("body"), ids, repo=repo, workstream=workstream, unit=unit)
+    if route.base_branch is None:  # never the Repository's current default in its place
+        raise selection_refusal("the Card this idempotency key names records no base branch; use a new key")
+    return SelectedRetry(route)
