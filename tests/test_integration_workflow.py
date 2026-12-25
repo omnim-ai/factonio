@@ -548,10 +548,11 @@ def _run(*argv: str) -> tuple[int, Any]:
 
 
 class _RequestCase(unittest.TestCase):
-    def _request(self, fx: _Flow, surface: str, ws: str, *, repeats: bool = False) -> tuple[bool, str]:
+    def _request(self, fx: _Flow, surface: str, ws: str, *, repeats: bool = False,
+                 refusal: tuple[int, str] = (409, "conflict")) -> tuple[bool, str]:
         """``(whether it was admitted, its refusal)`` of binding ``integ``: a start (``define`` or ``quick``) or the owner's
         change of ``ws`` (``owner`` for ``--set``, or ``dashboard``). A refusal leaves no Card, start row or binding row,
-        nor does an owner's change that ``repeats`` the binding."""
+        nor does an owner's change that ``repeats`` the binding. ``refusal`` is the Dashboard's status and code."""
         def recorded() -> list[int]:
             return [len(fx.cards()), len(_trail_rows("start_workstream")), len(_trail_rows("integration_binding"))]
 
@@ -566,7 +567,7 @@ class _RequestCase(unittest.TestCase):
             ok = answer.status_code == 200
             if not ok:
                 detail = answer.json()["detail"]
-                self.assertEqual((answer.status_code, detail["ok"], detail["code"]), (409, False, "conflict"), detail)
+                self.assertEqual((answer.status_code, detail["ok"], detail["code"]), (refusal[0], False, refusal[1]), detail)
                 self.assertEqual(detail["error"], detail["message"])
                 error = detail["message"]
         else:
@@ -1003,6 +1004,41 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                     self.assertEqual((ok, fx.ref("integ")), (admitted, tip if admitted else ""), error)
                     if not admitted:
                         self.assertRegex(error, "changed (meanwhile|since it was read)|integration fork cannot be used")
+
+    def test_a_fork_default_changed_after_the_remote_reads_admits_nothing(self) -> None:
+        from factonio.orchestrator import integration_change
+
+        resolve = integration_change.resolve_integration_head
+
+        def refused(fx: _Flow, surface: str, ws: str) -> None:
+            before, revision = _state(fx, fx.checkout), fx.status(ws)["binding_revision"]
+            for default, message in (("integ", "default branch changed meanwhile"), ("other", "default branch changed meanwhile"),
+                                     (None, "default branch cannot be read")):
+
+                def changed(entry: Any, branch: Any, default: Optional[str] = default) -> Any:
+                    head = resolve(entry, branch)
+                    fx.fork_default = default
+                    return head
+
+                with self.subTest(default=default), mock.patch.object(integration_change, "resolve_integration_head", changed):
+                    ok, error = self._request(fx, surface, ws,
+                                              refusal=(409, "conflict") if default else (502, "forge_unavailable"))
+                    self.assertEqual((ok, _state(fx, fx.checkout), fx.status(ws)["binding_revision"]), (False, before, revision))
+                    self.assertIn(message, error)
+                fx.fork_default = "trunk"
+
+        for config, surface, source in itertools.product((GITHUB, GITLAB), ("define", "quick", "owner", "dashboard"),
+                                                         ("fork", "upstream")):
+            with self.subTest(forge=config["origin"], surface=surface, source=source), _flow(config) as fx:
+                ws = fx.start("Mine", integration_branch=None)["workstream"]
+                tip = fx.advance("fork", "integ", "unit", start="main") if source == "fork" else fx.main
+                refused(fx, surface, ws)
+                self.assertEqual((self._request(fx, surface, ws), fx.ref("integ")), ((True, ""), tip))
+                if surface in ("owner", "dashboard"):  # repeating the binding is checked too, and clearing it needs no fork
+                    refused(fx, surface, ws)
+                    self.assertEqual(self._request(fx, surface, ws, repeats=True), (True, ""))
+                    fx.fork_default = None
+                    self.assertEqual(_run("integration-branch", ws, "--clear")[0], 0)
 
     def test_the_registration_cannot_change_while_a_binding_is_recorded(self) -> None:
         from factonio.repos import update_repo

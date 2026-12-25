@@ -50,11 +50,13 @@ class IntegrationRefused(ValueError):
 
 
 class IntegrationHead(NamedTuple):
-    """The commit the local mirror of ``branch`` must hold, already in the object store, and where it was read."""
+    """The commit the local mirror of ``branch`` must hold, already in the object store, where it was read, and the fork's
+    default branch then, which differs from ``branch``."""
 
     branch: str
     sha: str
     source: str  # "fork" | "upstream"
+    fork_default: str
 
 
 class MirrorResult(NamedTuple):
@@ -106,6 +108,13 @@ def _fork_default(entry: Mapping[str, Any]) -> str:
     return default
 
 
+def require_fork_default(entry: Mapping[str, Any], head: IntegrationHead) -> None:
+    """Refuse unless the fork of ``entry`` is usable and its live default branch can be read and is still the one ``head``
+    was read with, so that it still differs from the integration branch."""
+    if _fork_default(entry) != head.fork_default:
+        raise IntegrationRefused("conflict", "the integration fork's default branch changed meanwhile; try again")
+
+
 def _live_head(cwd: Path, remote: str, branch: str) -> Optional[str]:
     """The commit of ``branch`` on ``remote`` now; ``None`` only when the remote positively has no such branch."""
     state, sha = lookup_remote_branch(cwd, remote, branch, LOOKUP_TIMEOUT_S)
@@ -138,18 +147,19 @@ def resolve_integration_head(entry: Mapping[str, Any], branch: Any) -> Integrati
     name, default = validate_integration_branch(branch, cwd), str(entry.get("default_branch") or "main")
     if name == default:
         raise IntegrationRefused("invalid", f"integration_branch must differ from the upstream default branch {default!r}")
-    if name == _fork_default(entry):
+    fork_default = _fork_default(entry)
+    if name == fork_default:
         raise IntegrationRefused("invalid", f"integration_branch must differ from the fork's default branch {name!r}")
     remote = str(entry["integration_remote"])
     sha = _live_head(cwd, remote, name)
     if sha is not None:
         _fetch_commit(cwd, remote, name, sha)
-        return IntegrationHead(name, sha, "fork")
+        return IntegrationHead(name, sha, "fork", fork_default)
     seed = _live_head(cwd, "origin", default)
     if seed is None:
         raise IntegrationRefused("conflict", f"the upstream default branch {default!r} does not exist on origin")
     _fetch_commit(cwd, "origin", default, seed)
-    return IntegrationHead(name, seed, "upstream")
+    return IntegrationHead(name, seed, "upstream", fork_default)
 
 
 def _git_output(cwd: Path, *args: str) -> str:

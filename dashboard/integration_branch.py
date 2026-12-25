@@ -28,10 +28,8 @@ def patch_integration(workstream: str, payload: Any, served: Callable[[Any], Any
     ``served`` redacts a refusal (`control_actions.served_pause`)."""
     if _config.in_worker_context():
         raise validation.forbidden("The integration branch is owner-only: it cannot be changed from a worker.")
-    workstream = validation.validate_workstream_slug(workstream)
-    body = validation.require_json_object(payload)
-    validation.reject_unknown_keys(body, ("confirmed", "integration_branch", "binding_revision"))
-    validation.require_confirmed(body)
+    workstream, body = validation.confirmed_workstream_request(
+        workstream, payload, ("confirmed", "integration_branch", "binding_revision"))
     if "integration_branch" not in body:
         raise validation.unprocessable("integration_branch is required: a branch name, or null to clear it.")
     revision = validation.require_clean_str(body, "binding_revision", required=True)

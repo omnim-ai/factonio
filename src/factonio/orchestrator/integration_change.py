@@ -25,7 +25,7 @@ from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BINDING_FORK_KEY, BINDING_KEY, INTEGRATION_BINDING_DECISION, StateUnknown
 from ..repos.git_ops import LocalCreation
 from ..repos.integration_mirror import (
-    IntegrationHead, IntegrationRefused, refresh_local_mirror, resolve_integration_head, usable_fork,
+    IntegrationHead, IntegrationRefused, refresh_local_mirror, require_fork_default, resolve_integration_head,
     validate_integration_branch, withdraw_local_mirror,
 )
 from ..repos.pause_gate import fork_context, recorded_workstream, workstream_binding
@@ -58,12 +58,13 @@ def _registration(repo: Mapping[str, Any]) -> tuple[Any, ...]:
     return fork_context(repo), repo.get("path"), str(repo.get("default_branch") or "main")
 
 
-def _require_registration(read: Mapping[str, Any], live: Optional[Mapping[str, Any]]) -> None:
+def _require_registration(read: Mapping[str, Any], live: Optional[Mapping[str, Any]], head: IntegrationHead) -> None:
     """Refuse unless ``live`` still names the fork, checkout and default branch that the remote reads used (``read``), and
-    the fork's Git remote still reaches it. The branch then still differs from both defaults."""
+    the fork's Git remote still reaches it with the default branch that ``head`` was read with. The branch then still
+    differs from both defaults."""
     if live is None or _registration(live) != _registration(read):
         raise IntegrationRefused("conflict", f"the registration of Repository {read['slug']!r} changed meanwhile; try again")
-    usable_fork(live)
+    require_fork_default(live, head)
 
 
 # --- the local branches a row needs ------------------------------------------------------------------------------------
@@ -179,7 +180,7 @@ def admit_start(conn: sqlite3.Connection, row: PendingRow, workstream: str, aske
     _refuse_start(workstream, bind, None if head is None else head.branch, known)
     if head is None:
         return AdmittedStart({}, bound_build_base(repo, workstream) if go_direct else None, bind.decision)
-    _require_registration(repo, facade().get_repo(str(repo["slug"])))
+    _require_registration(repo, facade().get_repo(str(repo["slug"])), head)
     row.mirror(head)
     if bind.state == "bound":
         return AdmittedStart({}, bound_base(repo, bind), bind.decision)
@@ -274,7 +275,7 @@ def change_integration_branch(workstream: str, branch: Optional[str], *, actor: 
         if now.binding.revision != first.binding.revision:
             raise _stale(workstream)
         if head is not None:
-            _require_registration(first.repo, now.repo)
+            _require_registration(first.repo, now.repo, head)
             if now.binding.branch == name and now.binding.state == "bound":  # it stays, once its local mirror is current
                 _mirror(now.repo, head)
                 return _changed(workstream, name, now.binding.revision, now, changed=False)
