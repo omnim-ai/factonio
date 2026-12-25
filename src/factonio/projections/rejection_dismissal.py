@@ -18,14 +18,15 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote
 
-from ..foundation.vocabulary import DECIDING_RUNS, HOLDOUT_REDACTED
-from ..metrics.workstream_summary import change_lifecycle, norm_phase
+from ..foundation.vocabulary import DECIDING_RUNS
+from ..metrics.workstream_summary import change_lifecycle
 from ..metrics.workstream_summary.core import unit_slug
 from ..trail.rejection_dismissals import ACTOR, DECISIONS, DISMISS_DECISION, PHASE
 from ..verification.decision_host import Terms, intent_digest, terms_digest
-from ..verification.panel import verdict_bucket
-from . import actions, taxonomy
-from .served import served_text
+from . import actions
+from .covered_failures import (
+    SPECIALIST_REVIEW, Failure, covered_checks, review_line, reviewer_failures, reviewer_rows, text,
+)
 from .workstream_units import WorkstreamFacts
 
 SCHEMA_VERSION = 1
@@ -41,8 +42,6 @@ CONSEQUENCES: Mapping[str, str] = {
 }
 NOT_ACCEPTED = "Not accepted. Landing remains blocked."
 DISMISSED_REASON = "You dismissed this round. Undo the dismissal to countersign it."
-_PHASE_LABELS: Mapping[str, str] = dict(taxonomy.CARD_PHASES_LABELS)
-_VERDICT_WORDS: Mapping[str, str] = {"reject": "Rejected", "inconclusive": "Inconclusive", "pass": "Passed"}
 _BINDING_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 Row = Mapping[str, Any]
 
@@ -60,7 +59,7 @@ class _Rejection:
     target: Mapping[str, Any]
     review: str  # the review's served name
     round_index: Optional[int]
-    failures: Sequence[tuple[str, Optional[str]]]  # each failing check, lane or reviewer with its Verdict, and its Card
+    failures: Sequence[Failure]
 
 
 def _decided(card: Row, facts: WorkstreamFacts) -> dict[str, Any]:
@@ -73,41 +72,17 @@ def _run_id(card_id: Any, facts: WorkstreamFacts) -> Any:
     return runs[-1].get("id") if runs else None
 
 
-def _failure(name: Any, verdict: Any, card_id: Any, roots: Sequence[str]) -> tuple[str, str]:
-    word = _VERDICT_WORDS.get(str(verdict), taxonomy.humanize(str(verdict or "no verdict")))
-    return f"{_text(name, roots)} · {word}", _text(card_id, roots)
-
-
-def _text(value: Any, roots: Sequence[str]) -> str:
-    """One served line; a withheld value reads as the redaction marker, never as absent."""
-    return served_text(str(value), roots=roots) or HOLDOUT_REDACTED
-
-
 def _checks(unit: Row, sign: Row, facts: WorkstreamFacts, rounds: Sequence[Sequence[Row]]) -> Optional[_Rejection]:
     """The built-in checks' rejection its ``countersign`` action pins; ``None`` when a pinned Card is not here or the
     run that decided a failing one is unknown."""
-    pins, by_id = sign["pins"], {str(c.get("id")): c for c in unit["cards"]}
-    panel = pins.get("panel_id")
-    lanes = [c for c in unit["cards"] if panel is not None and c.get("panel_id") == panel]
-    if any(cid not in by_id for cid in pins["verify_card_ids"]) or (panel is not None and not lanes):
+    found = covered_checks(unit["cards"], sign["pins"], facts, rounds)
+    if found is None or any(_run_id(c.get("id"), facts) is None for c in (*found.failing, *found.against)):
         return None
-    failing = [by_id[cid] for cid in pins["verify_card_ids"]]
-    against = [c for c in lanes if verdict_bucket(c.get("verdict")) in ("reject", "inconclusive")]
-    if any(_run_id(c.get("id"), facts) is None for c in (*failing, *against)):
-        return None
-    ids = {str(c.get("id")) for c in (*failing, *lanes)}
-    index = max((i for i, rnd in enumerate(rounds, 1) if any(str(c.get("id")) in ids for c in rnd)), default=None)
-    names = {str(c.get("id")): _PHASE_LABELS.get(str(norm_phase(c)), "Check") for c in (*failing, *lanes)}
-    failures: list[tuple[str, Optional[str]]] = [
-        _failure(names[str(c.get("id"))], c.get("verdict"), c.get("id"), facts.host_roots) for c in failing]
-    failures += [_failure(f"{names[str(c.get('id'))]} ({c.get('panel_vendor') or 'panel lane'})", c.get("verdict"),
-                          c.get("id"), facts.host_roots) for c in against]
-    review = f"AI review panel {_text(panel, facts.host_roots)}" if panel is not None else \
-        " and ".join(sorted(set(names.values())))
-    failures = failures or [(f"{review} · Inconclusive", None)]  # every lane passed, yet the panel did not (one vendor)
     return _Rejection({"round": {
-        "cards": sorted((_decided(c, facts) for c in failing), key=lambda c: c["card_id"]), "panel_id": panel,
-        "lanes": sorted((_decided(c, facts) for c in lanes), key=lambda c: c["card_id"])}}, review, index, failures)
+        "cards": sorted((_decided(c, facts) for c in found.failing), key=lambda c: c["card_id"]),
+        "panel_id": sign["pins"].get("panel_id"),
+        "lanes": sorted((_decided(c, facts) for c in found.lanes), key=lambda c: c["card_id"])}},
+        found.review, found.round_index, found.failures)
 
 
 def _specialists(unit: Row, sign: Row, facts: WorkstreamFacts) -> Optional[_Rejection]:
@@ -118,7 +93,7 @@ def _specialists(unit: Row, sign: Row, facts: WorkstreamFacts) -> Optional[_Reje
     round_, failing = review.get("round") or {}, set(sign["pins"]["specialist_reviewer_ids"])
     generation = sign["pins"].get("specialist_generation")  # absent before any required replacement, as in the pins
     runs = review.get(DECIDING_RUNS) or {}
-    rows = sorted((r for r in review.get("reviewers") or () if r.get("id") in failing), key=lambda r: str(r["id"]))
+    rows = reviewer_rows(review, sign["pins"]["specialist_reviewer_ids"])
     if not round_.get("id") or {r["id"] for r in rows} != failing or not failing <= runs.keys():
         return None
     return _Rejection({"round": {
@@ -126,28 +101,26 @@ def _specialists(unit: Row, sign: Row, facts: WorkstreamFacts) -> Optional[_Reje
         "policy_revision": sign["pins"]["policy_revision"], **({} if generation is None else {"generation": generation}),
         "reviewers": [{"id": r["id"], "card_id": r.get("card_id"),
                        "run_id": runs[r["id"]], "verdict": r.get("verdict") or r.get("state")} for r in rows]}},
-        "Required specialist reviews", round_.get("index"),
-        [_failure(r.get("name") or r["id"], r.get("verdict") or r.get("state"), r.get("card_id"), facts.host_roots)
-         for r in rows])
+        SPECIALIST_REVIEW, round_.get("index"), reviewer_failures(rows, facts.host_roots))
 
 
 def _review(rejection: _Rejection) -> str:
     """The review and its round in one line; it tells one Unit's rejections apart."""
-    return rejection.review + ("" if rejection.round_index is None else f" · Round {rejection.round_index}")
+    return review_line(rejection.review, rejection.round_index)
 
 
 def _terms(unit: Row, rejection: _Rejection, target: Row, notice: Optional[str], roots: Sequence[str]) -> str:
     """The plain-text review terms the owner confirms: the scope, the round and every failure."""
     cid = target["change_id"]
     slugs = ", ".join(target["unit_stamps"])
-    title = _text(unit.get("title") or unit["key"], roots)
+    title = text(unit.get("title") or unit["key"], roots)
     return "\n".join([
-        f"Repository: {_text(target['repo'], roots)}", f"Workstream: {_text(target['workstream'], roots)}",
-        f"Unit: {title}" + (f" ({_text(slugs, roots)})" if slugs else ""),
-        f"Change: #{cid}" if type(cid) is int else f"Branch: {_text(cid, roots)}",
+        f"Repository: {text(target['repo'], roots)}", f"Workstream: {text(target['workstream'], roots)}",
+        f"Unit: {title}" + (f" ({text(slugs, roots)})" if slugs else ""),
+        f"Change: #{cid}" if type(cid) is int else f"Branch: {text(cid, roots)}",
         f"Revision: {target['head_sha']}",
         f"Review: {_review(rejection)}",
-        "Failures:", *("- " + " · ".join(filter(None, f)) for f in rejection.failures), *([notice] if notice else [])])
+        "Failures:", *("- " + " · ".join(filter(None, (f.what, f.card_id))) for f in rejection.failures), *([notice] if notice else [])])
 
 
 # --- the owner's standing choice on it -----------------------------------------------------------------------------
@@ -215,7 +188,7 @@ def _fact(unit: Row, kind: str, sign: Row, facts: WorkstreamFacts, rounds: Seque
     choice = choice_of(enabled=sign["enabled"], lifecycle=change_lifecycle(unit, facts.meta.get("change_gates")),
                        closed=closed, dismissed=was.dismissal is not None)
     terms = _terms(unit, found, target, notice, facts.host_roots)
-    return {"choice": choice, "notice": notice, "review": _review(found), "failing": "; ".join(what for what, _ in found.failures), "terms": terms, "generation": was.count, "target": target,
+    return {"choice": choice, "notice": notice, "review": _review(found), "failing": "; ".join(f.what for f in found.failures), "terms": terms, "generation": was.count, "target": target,
             "target_sha256": sha, "predecessor_id": was.last_id,
             "dismissal_id": None if was.dismissal is None else str(was.dismissal["id"]),
             "version": terms_digest({"target": sha, "choice": choice, "terms": terms, "predecessor": was.last_id})}

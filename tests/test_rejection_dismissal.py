@@ -172,6 +172,23 @@ class TestBuiltInRejection(fresh._PanelBoard):
         self.assertCountEqual(failures_of(items_of(self.client)["review_rejection"]),
                               [*rejected, f"- Behavior Check (anthropic) · Inconclusive · {doubted}"])
 
+    def test_the_countersign_names_the_same_failures_with_each_deciding_runs_findings(self) -> None:
+        code, behavior = FIRST["openai"]
+        self._panel()
+        for card, findings in ((code, [{"rule": "r", "issue": "Links expire early."}]),
+                               (behavior, [{"observed": "Invalid link", "expected": "A resend action"}])):
+            self.db.execute("UPDATE task_runs SET metadata=? WHERE task_id=?",
+                            (json.dumps({**fresh.TARGET, "verdict": "reject", "findings": findings}), card))
+        self.db.commit()
+        sign = sign_of(items_of(self.client)["review_rejection"])
+        covers = sign["consequence_label"].partition(" Covers ")[2]
+        self.assertEqual(sign["confirmation"], "hold_or_sha")
+        self.assertTrue(covers.startswith("2 failures of AI review panel vp_cef2ca580a · Round 1: (1) "), covers)
+        for line in ("Code Check (openai) · Rejected: \u201cLinks expire early.\u201d",
+                     "Behavior Check (openai) · Rejected: \u201cObserved: Invalid link. Expected: A resend action.\u201d"):
+            self.assertIn(line, covers)
+        self.assertNotIn("anthropic", covers)
+
     def test_a_loosening_word_in_the_unit_title_is_no_audit_finding_but_an_override_key_is(self) -> None:
         from factonio.trail import audit_trail_evidence
 

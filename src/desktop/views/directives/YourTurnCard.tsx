@@ -1,8 +1,8 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
+import { useActionExecutor } from '../../api/actions'
 import { focusedSessionAtom, markStepDone, revealItem } from '../../api/host'
 import type { MarkStepDoneResult } from '../../api/host'
 import { useStatusQuery } from '../../api/live'
-import { inLane } from '../../api/lanes'
 import { useState, useValue } from '../../api/runtime'
 import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
@@ -37,9 +37,10 @@ const MARK_DONE_LABEL: Readonly<Record<MarkState, string>> = { pending: 'Mark Do
  *  chat` when the card's session is the focused one, else `All chats`); the rest wait in the sidebar and in Work. */
 function SessionItems({ ctx, session, focused }: { ctx: PluginContext; session: string; focused: boolean }) {
   const { query, paused } = useSessionInbox(ctx, session)
-  return <ScreenState query={query} paused={paused} isEmpty={d => inLane(d.items, 'needs_you').length === 0} empty="Nothing else needs you in this chat.">
+  const executor = useActionExecutor(ctx)
+  return <ScreenState query={query} paused={paused} isEmpty={d => executor.pending(d.items).length === 0} empty="Nothing else needs you in this chat.">
     {data => <ul className="fc2-yt-items">
-      {inLane(data.items, 'needs_you').map(i => <li key={i.id}>
+      {executor.pending(data.items).map(i => <li key={i.id}>
         <button type="button" className="fc2-nav-row" data-action="reveal-item" data-id={i.id} onClick={() => { revealItem(ctx, i.id, focused ? 'session' : 'global') }}>
           <span key="g" className="fc2-tone" data-tone="warn"><Glyph kind="dia" label="Needs you" /></span>
           <span key="t" className="fc2-nav-title">{marked(i.title)}</span>

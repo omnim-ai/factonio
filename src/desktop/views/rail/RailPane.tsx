@@ -1,4 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
+import { useActionExecutor } from '../../api/actions'
 import { inLane } from '../../api/lanes'
 import { RAIL_SCOPES, clearRailFocus, focusedSessionAtom, onRailFocus, readRailFocus, useDisclosure, usePersistedChoice, usePersistedSet, usePinnedHeight } from '../../api/host'
 import type { Disclosure, RailFocus, RailScope } from '../../api/host'
@@ -135,10 +136,11 @@ function useUnits(ctx: PluginContext, data: WorkstreamListResponse) {
  * lane); an empty scope is the idle card. */
 function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }: CockpitProps) {
   const units = useUnits(list.ctx, list.data)
+  const needs = useActionExecutor(list.ctx).listed(box.items)
   const open = usePersistedSet(list.ctx, 'rail.items', OPEN_MAX)
   const lanes = usePersistedSet(list.ctx, 'rail.lanes', 2)
   const outside = list.scope === 'session' ? box.summary.outside_need_you_count ?? null : null
-  const stack = <NeedsStack key="needs" ctx={list.ctx} items={inLane(box.items, 'needs_you')} scope={list.scope} outside={outside} onOtherChats={onOtherChats}
+  const stack = <NeedsStack key="needs" ctx={list.ctx} items={needs} scope={list.scope} outside={outside} onOtherChats={onOtherChats}
     taxonomy={list.taxonomy} reveal={reveal} absent={absent} onRevealed={onRevealed} onShowUnit={units.show} open={open} />
   if (list.data.total_count === 0 && box.items.length === 0) {
     return <div className="fc2-rail-list">

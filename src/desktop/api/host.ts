@@ -61,6 +61,20 @@ export const ROUTE: ReadableAtom<string> & { readonly value: string; listen(list
   },
 }
 
+/** Called on any navigation inside this page: Back, Forward, a hash change and, where the browser reports it (the
+ * Navigation API), a `history.pushState` to another URL. */
+export function onNavigate(listener: () => void): () => void {
+  const from = globalThis.location?.href
+  const onEntry = () => { if (globalThis.location?.href !== from) listener() }
+  const { navigation } = globalThis as { navigation?: EventTarget }
+  const stop = ROUTE.listen(listener)
+  navigation?.addEventListener('currententrychange', onEntry)
+  return () => {
+    stop()
+    navigation?.removeEventListener('currententrychange', onEntry)
+  }
+}
+
 // `?workstream=` from the hash route (`#/factonio?workstream=…`) or the plain search string; a deep link
 // naming only the historical `legacy` key (`?tenant=`) still resolves.
 export function routeQueryParam(name: string, legacy: string = name) {

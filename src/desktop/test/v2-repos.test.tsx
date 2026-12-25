@@ -269,7 +269,7 @@ describe('read-only harness drawer', () => {
 
   test('served actions: approve pins expected_digest by typed SHA prefix; revoke confirms; a disabled action shows its reason', async () => {
     answer()
-    const m = mountRepos('&repo=acme-api&harness=1', () => ({ ok: true }))
+    let m = mountRepos('&repo=acme-api&harness=1', () => ({ ok: true }))
     let tree = m.tree()
     click(tree, btn(must(drawerOf(tree)), 'type-sha'))
     tree = m.render()
@@ -277,13 +277,18 @@ describe('read-only harness drawer', () => {
     const sha = get(must(drawerOf(tree)), byAttr('data-action', 'sha'))
     ;(sha.props['onChange'] as (e: unknown) => void)({ target: { value: DIGEST.slice(0, 7) } })
     await tick()
+    // The other choice of the recorded decision waits for a fresh read; another page still offers it.
     tree = m.render()
+    expect([findAll(tree, byAttr('data-action', 'open-confirm')).length, normText(get(tree, byAttr('data-kind', 'revoke_harness')))]).toEqual([0, 'Revoke harness approval \u201cApprove harness\u201d was recorded for this decision.'])
+    const APPROVED = restLog(m)
+    m = mountRepos('&repo=acme-api&harness=1', () => ({ ok: true }))
+    tree = m.tree()
     click(tree, btn(tree, 'open-confirm'))
     tree = m.render()
     expect(normText(get(tree, hasCls('fc2-act-consequence')))).toBe('Revokes the approval.')
     click(tree, btn(tree, 'confirm'))
     await tick()
-    expect(restLog(m)).toEqual([
+    expect([...APPROVED, ...restLog(m)]).toEqual([
       { path: '/repos/acme-api/harness/approve', method: 'POST', body: { expected_digest: DIGEST, confirmed: true } },
       { path: '/repos/acme-api/harness/approve', method: 'POST', body: { revoke: true, confirmed: true } },
     ])
@@ -376,7 +381,7 @@ describe('pending repository mutations stay single-flight across drawer, editor 
       click(tree, btn(must(drawerOf(tree)), 'type-sha'))
       ;(get(must(drawerOf(m.render())), byAttr('data-action', 'sha')).props['onChange'] as (e: unknown) => void)({ target: { value: DIGEST.slice(0, 7) } })
     }
-    const hold = () => btn(must(drawerOf(m.render())), 'hold').props['disabled']
+    const hold = () => btn(must(drawerOf(m.render())), 'hold').props['aria-disabled'] === 'true'
     typeSha(openDrawer(m))
     expect(hold()).toBe(true)
     const tree = m.render()

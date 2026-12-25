@@ -210,7 +210,7 @@ SIDEBAR_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, cardsScene, ciFreshnessScene, dependenciesScene, dependenciesQa, directGatesScene, interventionScene, laneScene, markDoneScene, mountHostComposer, qaOverflow, railFault, retryLimitScene, retryScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, cardsScene, ciFreshnessScene, dependenciesScene, dependenciesQa, directGatesScene, interventionScene, laneScene, markDoneScene, mountHostComposer, qaOverflow, railFault, retryLimitScene, retryScene, signScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     // Global reads of this scene: 4 need you across chats (3 here), with the real inbox-kind labels.
     window.__fcV2Scene = (route, query) => {{
@@ -243,7 +243,8 @@ SIDEBAR_HTML = f"""<!doctype html>
     const markDone = markDoneScene(qs.get('scene'), qs.get('refuse') === '1');
     // `?scene=direct-gates` serves one waiting Plan, Promise and Merge-only decision (`directGatesScene`).
     // `?scene=ci-freshness` expands Unit #7 with freshly pending CI that only due scoped refreshes advance (`ciFreshnessScene`).
-    const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene')) ?? ciFreshnessScene(qs.get('scene')) ?? directGatesScene(qs.get('scene'));
+    const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene')) ?? ciFreshnessScene(qs.get('scene')) ?? directGatesScene(qs.get('scene'))
+      ?? signScene(qs.get('scene'), qs.get('refuse') === '1');  // `?scene=sign`: two countersigns on one Unit, with slow writes and reads
     const deps = dependenciesScene(qs.get('scene'));
     const lanes = verify?.answer ?? cards?.answer ?? markDone?.answer ?? qaCards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'sidebar');
     if (lanes) {{
