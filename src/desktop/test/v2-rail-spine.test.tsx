@@ -276,7 +276,7 @@ describe('unit Signal Spine', () => {
     const list = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream !== 'alpha' ? w : { ...w, units: w.units.map(u => (u.key === 'pr:2' ? { ...u, need: { item_id: 'rej:2', kind: 'review_rejection' } } : u)) })) }
     const PUBLISH_UNIT = { ...LAND, kind: 'publish_change', label: 'Publish change', endpoint: '/changes/publish', pins: { expected_digest: '0123abcd99' }, accepts_idempotency_key: false }
     const base = DETAIL(NOW - 30_000)
-    const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [LAND, PUBLISH_UNIT, { ...PUBLISH_UNIT, kind: 'countersign', enabled: false }] } : u)) }
+    const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [LAND, PUBLISH_UNIT, { ...PUBLISH_UNIT, kind: 'countersign', enabled: false }, { ...PUBLISH_UNIT, kind: 'merge_only_limit' }] } : u)) }
     const m = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: list, [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [...SESSION_INBOX.items, rejected] }, 'workstream/alpha': detail }) })
     Object.assign(detail.units[1] ?? {}, { need: { item_id: 'rej:2', kind: 'review_rejection' } })
     m.render()
@@ -291,7 +291,8 @@ describe('unit Signal Spine', () => {
     toggleAsk(m, 'land:1')
     tree = m.render()
     expect([holds(tree), holds(askItem(tree, 'land:1'))]).toEqual([['Land #41: Item land:1', 'Publish change: Land me'], ['Land #41: Item land:1']])
-    // The unit's enabled Publish the item does not serve stays inline; never the disabled Countersign, never a link out.
+    // The unit's enabled Publish the item does not serve stays inline; never the disabled Countersign, an owner gate (its
+    // own question shows its whole target) or a link out.
     const strip = get(body('pr:1'), hasCls('fc2-u-need'))
     expect([findAll(strip, hasCls('fc2-act')).map(h => h.node.props['data-kind']), find(strip, n => n.type === 'a')]).toEqual([['publish_change'], null])
     // A need the scope's inbox does not hold: one `Action in dashboard ↗` line to its gate (the unit's own actions inline).

@@ -15460,9 +15460,7 @@ function slotOf(a, place) {
     return slot("repo", a.repo);
   if (place === undefined)
     return a.workstream ? slot("away", a.workstream) : slot("unlinked");
-  if (a.unit_key !== null && place.units.includes(a.unit_key))
-    return slot("unit", place.workstream, a.unit_key);
-  return slot(place.stages.get(a.id) ?? STAGE_OF.get(a.kind) ?? "workstream", place.workstream);
+  return a.unit_key !== null && place.units.includes(a.unit_key) ? slot("unit", place.workstream, a.unit_key) : slot(place.stages.get(a.id) ?? STAGE_OF.get(a.kind) ?? "workstream", place.workstream);
 }
 function placeAsks(asks, places, held) {
   const fixed = places.flatMap(slotsOf);
