@@ -205,6 +205,9 @@ def countersign_covers(
 
 SPECIALIST_COUNTERSIGN_DECISION = "countersign_specialist"
 SPECIALIST_COUNTERSIGN_SCHEMA_VERSION = 1
+# Once a required reviewer of the round was rerun, the evidence also names every required attempt (``attempts``).
+SPECIALIST_COUNTERSIGN_ATTEMPTS_VERSION = 2
+_SPECIALIST_ATTEMPT_KEYS = ("id", "attempt", "card_id")
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _SPECIALIST_REVIEWER_KEYS = ("id", "card_id", "verdict", "brief_sha256")
 _SPECIALIST_EVIDENCE_FIELDS = ("repo", "forge", "change_id", "base_branch", "head_sha", "policy_revision", "round_id",
@@ -241,19 +244,41 @@ def _specialist_reviewers(value: Any) -> list[dict[str, str]]:
     return sorted(rows, key=lambda r: r["id"])
 
 
+def _specialist_attempts(value: Any, reviewers: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """The attempt of every required reviewer, sorted by id; each failing one of ``reviewers`` with its own Card."""
+    if not isinstance(value, (list, tuple)) or not value or len(value) > MAX_COUNTERSIGN_CARD_IDS:
+        raise ValueError(f"attempts must list 1 to {MAX_COUNTERSIGN_CARD_IDS} required reviewers")
+    rows: list[dict[str, Any]] = []
+    for row in value:
+        if not isinstance(row, Mapping) or set(row) != set(_SPECIALIST_ATTEMPT_KEYS):
+            raise ValueError(f"each attempt must have exactly {', '.join(_SPECIALIST_ATTEMPT_KEYS)}")
+        if type(row["attempt"]) is not int or row["attempt"] < 1:
+            raise ValueError("attempts[].attempt must be a positive integer")
+        rows.append({"id": validate_countersign_id(row["id"], "attempts[].id"), "attempt": row["attempt"],
+                     "card_id": validate_countersign_id(row["card_id"], "attempts[].card_id")})
+    cards = {r["id"]: r["card_id"] for r in rows}
+    if len(cards) != len(rows) or any(cards.get(r["id"]) != r["card_id"] for r in reviewers):
+        raise ValueError("attempts must name each reviewer once and every failing one with its own Card")
+    return sorted(rows, key=lambda r: str(r["id"]))
+
+
 def build_specialist_countersign_evidence(
     *, repo: Any, forge: Any, change_id: Any, base_branch: Any, head_sha: Any, policy_revision: Any, round_id: Any,
-    reviewers: Any,
+    reviewers: Any, attempts: Any = None,
 ) -> dict[str, Any]:
     """The ``countersign_specialist`` evidence object; ``ValueError`` on any wrong type or grammar (never coerced).
 
     ``change_id`` is typed: an ``int`` names a numbered Change, a ``str`` a branch (so a branch countersign never
     names the Change opened from it). ``reviewers`` are exactly the failing required reviewers
     (``{id, card_id, verdict, brief_sha256}``, unique ids, ``reject`` / ``inconclusive``), stored sorted by id.
+    ``attempts`` (``None`` until a required reviewer of the round was rerun) names the attempt of every required
+    reviewer, passing ones too, and makes the evidence version `SPECIALIST_COUNTERSIGN_ATTEMPTS_VERSION`.
     """
     forge_name = str(_choice(forge, COUNTERSIGN_FORGES, "forge"))
+    failing = _specialist_reviewers(reviewers)
     return {
-        "schema_version": SPECIALIST_COUNTERSIGN_SCHEMA_VERSION,
+        "schema_version": SPECIALIST_COUNTERSIGN_SCHEMA_VERSION if attempts is None
+        else SPECIALIST_COUNTERSIGN_ATTEMPTS_VERSION,
         "repo": validate_repo_path(repo),
         "forge": forge_name,
         "change_id": _typed_change_id(change_id, forge_name),
@@ -261,30 +286,36 @@ def build_specialist_countersign_evidence(
         "head_sha": validate_full_sha(head_sha, "head_sha").lower(),
         "policy_revision": _sha256_hex(policy_revision, "policy_revision"),
         "round_id": validate_countersign_id(round_id, "round_id"),
-        "reviewers": _specialist_reviewers(reviewers),
+        "reviewers": failing,
+        **({} if attempts is None else {"attempts": _specialist_attempts(attempts, failing)}),
     }
 
 
 def _specialist_key(ev: Any) -> Optional[tuple[Any, ...]]:
     """The exact identity of specialist countersign evidence (repo case-insensitive, reviewers as a set), or
-    ``None`` when it is not valid evidence of the current schema."""
-    if not isinstance(ev, Mapping) or set(ev) != {"schema_version", *_SPECIALIST_EVIDENCE_FIELDS} \
-            or type(ev["schema_version"]) is not int or ev["schema_version"] != SPECIALIST_COUNTERSIGN_SCHEMA_VERSION:
+    ``None`` when it is not valid evidence of a current schema version."""
+    version = ev.get("schema_version") if isinstance(ev, Mapping) else None
+    named = version == SPECIALIST_COUNTERSIGN_ATTEMPTS_VERSION
+    fields = (*_SPECIALIST_EVIDENCE_FIELDS, *(("attempts",) if named else ()))
+    if not isinstance(ev, Mapping) or set(ev) != {"schema_version", *fields} or type(version) is not int \
+            or not named and version != SPECIALIST_COUNTERSIGN_SCHEMA_VERSION or named and ev["attempts"] is None:
         return None
     try:
-        built = build_specialist_countersign_evidence(**{k: ev[k] for k in _SPECIALIST_EVIDENCE_FIELDS})
+        built = build_specialist_countersign_evidence(**{k: ev[k] for k in fields})
     except (ValueError, TypeError):
         return None
     reviewers = frozenset(tuple(r[k] for k in _SPECIALIST_REVIEWER_KEYS) for r in built["reviewers"])
     return (built["repo"].lower(), built["forge"], built["change_id"], built["base_branch"], built["head_sha"],
-            built["policy_revision"], built["round_id"], reviewers)
+            built["policy_revision"], built["round_id"], reviewers,
+            tuple(tuple(a[k] for k in _SPECIALIST_ATTEMPT_KEYS) for a in built.get("attempts", ())))
 
 
 def specialist_countersign_covers(countersign: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
     """Whether one enriched trail row is an active owner ``countersign_specialist`` whose evidence equals
     ``expected`` (`build_specialist_countersign_evidence` of the target's current failing set) on every field: the
     same repo (case-insensitive), forge, typed Change or branch, base, head, required revision, round and exactly
-    the failing reviewers with their Card ids, Verdicts and brief digests. Pure and fail-closed."""
+    the failing reviewers with their Card ids, Verdicts and brief digests, and every required attempt once one of
+    them was rerun. Pure and fail-closed."""
     if not isinstance(countersign, Mapping) or countersign.get("decision") != SPECIALIST_COUNTERSIGN_DECISION \
             or countersign.get("result") != "countersigned" or countersign.get("is_superseded") is not False \
             or countersign.get("actor") not in COUNTERSIGN_ACTORS:

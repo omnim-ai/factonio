@@ -426,7 +426,8 @@ def _handle_countersign(args: Any, as_json: bool, plugin_dir: Path) -> None:
             res = countersign_specialists(
                 args.repo, args.change_id, expected_head_sha=args.expected_head_sha,
                 specialist_reviewer_ids=args.specialists, policy_revision=args.policy_revision,
-                base_branch=args.base_branch, why=args.why, actor="cli",
+                base_branch=args.base_branch, specialist_generation=args.specialist_generation, why=args.why,
+                actor="cli",
             )
         else:
             res = countersign_change(
@@ -436,9 +437,11 @@ def _handle_countersign(args: Any, as_json: bool, plugin_dir: Path) -> None:
     except CountersignConflictError as exc:
         expected = exc.expected
         if "specialist_reviewer_ids" in expected:
+            attempts = f", specialist_generation {expected['specialist_generation']!r}" \
+                if "specialist_generation" in expected else ""
             emit_error_and_exit(f"{exc} (expected specialist_reviewer_ids {expected['specialist_reviewer_ids']}, "
                                 f"policy_revision {expected.get('policy_revision')!r}, head_sha "
-                                f"{expected.get('head_sha')!r}, base_branch {expected.get('base_branch')!r})", as_json)
+                                f"{expected.get('head_sha')!r}, base_branch {expected.get('base_branch')!r}{attempts})", as_json)
         emit_error_and_exit(f"{exc} (expected verify_card_ids {expected.get('verify_card_ids')}, panel_id "
                              f"{expected.get('panel_id')!r})", as_json)
     except (CountersignOwnerOnlyError, CountersignForgeError, CountersignUnavailableError, RepoNotFoundError,

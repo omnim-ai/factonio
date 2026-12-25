@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
+from tests._env import NO_GIT_MAINTENANCE, PLUGIN_ROOT, isolated_hermes_home, write_spec
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 from tests._repo_fixtures import (
     PublishFixture, PublishGh, _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools, auto_policy_gate,
@@ -233,8 +233,8 @@ class TestManagedWorktreesExclusion(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="factonio-wt-exclude-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        (self.root / "empty.gitconfig").write_text("", encoding="utf-8")
-        env = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(self.root / "empty.gitconfig")})
+        (self.root / "own.gitconfig").write_text(NO_GIT_MAINTENANCE, encoding="utf-8")
+        env = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(self.root / "own.gitconfig")})
         for ctx in (_git_env(), env):
             ctx.__enter__()
             self.addCleanup(ctx.__exit__, None, None, None)

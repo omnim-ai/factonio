@@ -8,7 +8,7 @@ from tests._gate_retry_fixtures import ADVICE, FAILED, GateCase, Glab, note, pul
 from tests._harness_fixtures import _commit_all, _git, _write
 from tests._repo_fixtures import Gh, _check, _page, _pr_node, _proc, _status, _thread
 from tests.test_findings_ledger import REPO, WS, _bodies
-from tests.test_non_code_findings import CODE, HEAD, PANEL, FindingRetryCase
+from tests.test_non_code_findings import CODE, HEAD, PANEL, REVIEWERS, FindingRetryCase
 from tests.test_orchestrator_unit_guards import _call_tool
 from tests.test_retry_limit import _complete
 
@@ -335,6 +335,20 @@ class TestGateEvidence(GateCase):
             forge.prs[7] = pull(**FAILING, head_sha=OTHER)
             self.assertIn(f"at its verified head `{OTHER}`", self.repaired()[1])
             self.assertEqual(self.unit(), (2, 0, 3))
+
+    def test_a_repeated_specialist_attempt_counts_once_the_newest_one_passed(self):
+        from tests import test_specialist_attempts as attempts
+
+        for first in ([], ["lost timeout"]):
+            with self.subTest(first=first), self.factory(reviewers=REVIEWERS), self.github(pull(**FAILING)) as forge:
+                build = self.build()
+                lanes = self.verify(build)
+                self.reviewed(lanes, code=[ADVICE], sdk=first)
+                repeated = attempts.TestReplacedFindings._rerun(self, "sdk", lanes["sdk"], build)
+                pending = self.ask()
+                self.assertEqual((pending["ok"], forge.calls), (False, []), pending)
+                self.report(repeated, reviewer_id="sdk", reason="checked")
+                self.assertIn('"unit-linux"', self.repaired()[1])
 
     def test_a_retargeted_change_counts_once_it_passed_on_its_new_base(self):
         with self.factory(), self.github(pull(**FAILING, base_branch="feat/parent")) as forge:

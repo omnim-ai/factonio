@@ -31,6 +31,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
         set_plugin_host,
         set_plugin_llm,
     )
+    from .repos import specialist_results
     from .runtime.summary_hooks import (
         on_arena_evaluated,
         on_arena_spawned,
@@ -302,6 +303,12 @@ def _register_worktree_hooks(ctx: Any) -> None:
     ctx.register_hook("on_kanban_worker_exited", worktree_hooks.on_worker_exited)
 
 
+def _register_specialist_result_hooks(ctx: Any) -> None:
+    """The Decision Trail record of each specialist attempt's result (audit only; never breaks a transition)."""
+    ctx.register_hook("kanban_task_completed", specialist_results.on_task_completed)
+    ctx.register_hook("on_kanban_worker_exited", specialist_results.on_worker_exited)
+
+
 def _register_worker_observation(ctx: Any, observer: Any = None) -> None:
     """Best-effort worker model-call observer, all or nothing: a host without one of its public hooks leaves it off
     (rather than miscounting), never failing load."""
@@ -376,5 +383,6 @@ def register(ctx: Any) -> None:
     _register_summary_hooks(ctx)
     _register_otlp_hooks(ctx)
     _register_worktree_hooks(ctx)
+    _register_specialist_result_hooks(ctx)
     _register_worker_observation(ctx)
     _register_blueprints(ctx)

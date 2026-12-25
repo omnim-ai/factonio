@@ -19,6 +19,7 @@ from ..verification.review_correction import (
     FindingFacts, RetryRoute, ReviewTarget, continuation_route, render_selected_findings, replayed_route,
     selected_findings_stamp, selection_refusal,
 )
+from ..verification.rounds import with_controlling_cards
 from .guards import linked_cards, mechanical_receipts, restricted_scenario_names
 
 OMITTED: Any = object()  # no `retry_finding_ids`: an explicit ``None`` is a malformed selection, never an omission
@@ -42,9 +43,11 @@ def finding_facts(workstream: str, board: Optional[str], repo: Mapping[str, Any]
     linked, hidden = linked_cards(board, tasks), restricted_scenario_names(workstream)
     try:
         rounds = query_decisions_in_append_order(("spawn_verify",), workstream=workstream)
-        reviewers = round_reviewers(repo, rounds, tasks, runs)
+        reviewers = round_reviewers(repo, rounds, linked, runs)
     except (sqlite3.Error, OSError, ValueError):
         raise selection_refusal("trail.db is unreadable, so no review round can be confirmed") from None
+    # The round's current Cards: a replaced attempt's findings cannot be selected (`linked_cards` drops its Card).
+    rounds = [{**r, "evidence": with_controlling_cards(r["evidence"], reviewers[str(r["id"])])} for r in rounds]
     ledger = build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit, restricted_names=hidden)
     return FindingFacts(repo=repo, workstream=workstream, unit=unit, tasks=linked, runs=runs, rounds=rounds,
                         reviewers=reviewers, ledger=ledger, restricted_names=hidden,
