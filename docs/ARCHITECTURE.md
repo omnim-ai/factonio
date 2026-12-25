@@ -112,8 +112,9 @@ prompt only. No gate reads them.
 because Hermes and provider APIs drop or reject top-level schema alternatives, so each tool's schema states its own required fields.
 [verification/merge_only.py](../src/factonio/verification/merge_only.py) (Pure Core) owns the closed request, the cap of 2 per
 Change, the owner grant, the Retry exemption and the fresh-Verify rule.
-[orchestrator/merge_only.py](../src/factonio/orchestrator/merge_only.py) admits one: the Card and its reserved `spawn_build` row
-commit together, and the count is checked again inside the Decision Trail's write transaction, so boards cannot race.
+[orchestrator/merge_only.py](../src/factonio/orchestrator/merge_only.py) admits one: `store_kanban.board_txn` holds the
+Card in Hermes's own `kanban.db` transaction while the reserved `spawn_build` row commits to the separate Decision Trail, so a
+failed append leaves no Card. The count is checked again inside the Trail's write transaction, so boards cannot race.
 Past the cap, one reserved `merge_only_request` asks the owner. `hermes factonio merge-only-limit` records the one
 `merge_only_choice` through the owner decision boundary above, and the admission that uses a grant names it.
 Retry accounting reads Cards through `merge_only.repair_cards`, which drops only Cards the Decision Trail admitted.
