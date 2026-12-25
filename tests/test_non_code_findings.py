@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import subprocess
 import sys
 import threading
 import unittest
@@ -980,6 +981,112 @@ class TestSelectedRetryBase(unittest.TestCase):
                              "old_base_branch": "feat/parent", "target_base": "main", "verdict_continuous": True},
                             repo_slug="acme-svc", workstream=None, card_id=None, actor=None)
             self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+
+    @contextlib.contextmanager
+    def restacked(self, case: FindingRetryCase, live: Optional[str], *, conflict: bool = False,
+                  timeout: bool = False) -> Iterator[tuple[str, str, Any]]:
+        """``(finding id, reviewed head, restack_change row)`` of Change #7, built and reviewed on `feat/parent`, after the
+        production `restack_pr` onto `main` while the forge reported the base ``live`` (``None``: no restack). Only the
+        GitHub reads and edits are stubbed; with ``timeout`` the edit gives no answer."""
+        from factonio.repos.restack import restack_pr
+
+        with case.factory(forge="github", host="github.com") as home:
+            repo, origin = home / "dev" / "svc", home / "origin.git"
+            (repo / ".git").rmdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "init", "-q", "--bare", str(origin))
+            for key, value in (("user.name", "T"), ("user.email", "t@example.com")):
+                _git(repo, "config", key, value)
+            _write(repo, "a.py", "a = 1\n")
+            _commit_all(repo, "base")
+            _git(repo, "checkout", "-q", "-b", "feat/parent")
+            _write(repo, "p.py", "p = 1\n")
+            parent = _commit_all(repo, "parent")
+            _git(repo, "checkout", "-q", "-b", "feat/child")
+            _write(repo, "a.py", "a = 2\n")
+            head = _commit_all(repo, "child")
+            _git(repo, "checkout", "-q", "main")
+            _write(repo, "p.py", "p = 1\n")
+            _write(repo, "a.py", "a = 3\n" if conflict else "a = 1\n")
+            _commit_all(repo, "squash parent")
+            _git(repo, "remote", "add", "origin", str(origin))
+            _git(repo, "push", "-q", "origin", "main", "feat/parent", "feat/child")
+            cards = case.verify(case.build(head=head, base_branch="feat/parent", stack_parent_change_id=5), head_sha=head)
+            case.report(cards["code"], "reject", [CODE], head_sha=head)
+            case.report(cards["behavior"], "pass", head_sha=head)
+            row = None
+            if live is not None:
+                gate = {"ok": True, "state": "OPEN", "repo": REPO, "pr_number": 7, "head_branch": "feat/child",
+                        "head_sha": head, "base_branch": live, "default_branch": "main"}
+                edit = subprocess.TimeoutExpired("gh", 60) if timeout else [subprocess.CompletedProcess([], 0, "", "")]
+                with mock.patch("factonio.repos.restack.inspect_pr_gate", return_value=gate), \
+                        mock.patch("factonio.repos._run_gh", side_effect=edit):
+                    restack_pr(REPO, 7, old_base_sha=parent, new_base="main", workstream=WS)
+                row = _rows("restack_change")[0]
+            yield f"{cards['code']}#1", head, row
+
+    def test_a_restack_of_a_change_already_on_its_new_base_asks_the_forge(self):
+        case = self.case()
+        for conflict, result in ((True, "conflict"), (False, "continuous")):
+            with self.subTest(result), self.restacked(case, "main", conflict=conflict) as (finding, head, row):
+                ev = row["evidence"]
+                self.assertEqual((row["result"], ev["old_base_branch"], ev["retargeted"], ev["pushed"], ev["old_head_sha"]),
+                                 (result, "main", False, not conflict, head))
+                with self.forge():
+                    self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+                with self.forge("main", ev["new_head_sha"] or head) as read:
+                    if not conflict:  # the restack moved the head
+                        self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+                    else:
+                        out = case.retry(finding)
+                        self.assertEqual((out.get("base_branch"), out.get("stack_parent_pr")), ("main", None), out)
+                        body = case.assert_built(out, finding)
+                        self.assertIn(f"`{REPO}#7` is already open against `main`", body)
+                        self.assertNotIn("feat/parent", body)
+                    read.assert_called_once()
+
+    def test_a_restack_whose_retarget_was_not_confirmed_asks_the_forge(self):
+        case = self.case()
+        with self.restacked(case, "feat/parent", timeout=True) as (finding, head, row):
+            ev = row["evidence"]
+            self.assertEqual((row["result"], ev["old_base_branch"], ev["target_base"], ev["retargeted"], ev["pushed"]),
+                             ("error", "feat/parent", "main", False, True))
+            with self.forge("main", ev["new_head_sha"]) as read:
+                self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+                read.assert_called_once()
+
+    def test_a_change_that_was_never_restacked_keeps_its_stack_without_a_forge(self):
+        case = self.case()
+        with self.restacked(case, None) as (finding, _, _), self.forge("main") as read:
+            out = case.retry(finding)
+            self.assertEqual((out.get("base_branch"), out.get("stack_parent_pr")), ("feat/parent", 5), out)
+            read.assert_not_called()
+
+    def test_every_base_decision_naming_another_base_asks_the_forge_however_it_ended(self):
+        from factonio.trail import record_transition
+        from factonio.verification.review_correction import BASE_DECISIONS
+
+        change = {"pr_number": 7, "change_id": 7}
+        shapes: dict[str, dict[str, Any]] = {  # where a writer keeps the base elsewhere; any other decision names it plainly
+            "spawn_verify": {"pr_number": 7, "base_branch": None, "specialists": {"base_branch": "release"}},
+            "restack_change": {"change_id": 7, "old_base_branch": "release", "target_base": "main", "retargeted": False},
+            "rebase_change": {"change_id": 7, "target_base": "release", "pushed": False},
+            "land_change": {"change_id": 5, "child_protection": {"children": [
+                {"change_id": 7, "outcome": "branch_kept", "base_branch": "release"}]}},
+            "merge_only_request": {"terms": {"change": {"change_id": 7}, "base_branch": "release"}}}
+        case = self.case()
+        for decision in BASE_DECISIONS:
+            with self.subTest(decision), case.factory():
+                build, finding = self.reviewed_change(case)
+                own = {"workstream": WS, "card_id": build} if decision == "spawn_build" else {"workstream": "another-stream"}
+                self.assertIsNotNone(record_transition(
+                    decision, repo_slug="acme-svc", phase="gate", why="x", result="failed", **own,
+                    evidence={"unit": "u1", "head_sha": OTHER_HEAD, **shapes.get(decision, {**change, "base_branch": "release"})}))
+                with self.forge():
+                    self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+                with self.forge("main") as read:
+                    self.assertEqual(case.retry(finding).get("base_branch"), "main")
+                    read.assert_called_once()
 
     def test_an_unlanded_parent_or_an_unrelated_landing_keeps_the_stack_without_a_forge(self):
         case = self.case()

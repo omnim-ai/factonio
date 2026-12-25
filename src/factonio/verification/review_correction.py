@@ -17,8 +17,9 @@ from the ids that owe a status.
 - **Delivery** (`delivery_target`, `reports_target`, `names_other_change`): the one Change or local branch a Build's
   handoff delivered, and whether a completion's structured fields agree with it; free text never counts. Every claimed
   Repository is read as one canonical `RepoIdentity` (forge, host, path) and must equal the registered one.
-- **Base** (`recorded_base`): the branch a reviewed numbered Change targets, while every record bound to that delivery
-  agrees; otherwise the live forge decides. The Repository's default branch and the caller's request are no record.
+- **Base** (`recorded_base`): the branch a reviewed numbered Change targets, while every record naming that Change
+  agrees, however it ended; otherwise the live forge decides. The Repository's default branch and the caller's request
+  are no record.
 - **History** (`render_review_history`): one lane's fixed findings, earlier coverage limits and (Code Check only) the
   newest Build's correction claims, as inert JSON string literals after the Information Barrier, whose hidden names
   come from every source report at once (a restricted path in one entry hides its basename in all). Code Check gets
@@ -483,48 +484,41 @@ def specialist_finding(facts: FindingFacts, fid: str, reviewer: Mapping[str, Any
             "evidence": {"finding": barrier_text(item, hidden)}}
 
 
-# Trail decision -> the evidence fields naming a numbered Change, the head it was read at (``None``: the row moved the
-# Change, which holds at any head) and its target base
-_CHANGE_BASE_FIELDS = {
-    "mechanical_verify": ("pr_number", "head_sha", "base_branch"), "publish_change": ("change_id", "head_sha", "base_branch"),
-    "countersign_rejection": ("change_id", "head_sha", "base_branch"),
-    "countersign_specialist": ("change_id", "head_sha", "base_branch"),
-    "rebase_change": ("change_id", "old_head_sha", "target_base"), "restack_change": ("change_id", None, "target_base")}
-BASE_DECISIONS = ("spawn_build", "land_change", *_CHANGE_BASE_FIELDS)
-_UNREAD: Any = object()  # a landing that could not read its child's base back: the Change may have moved
+# Every Trail decision whose row can name a numbered Change with a base branch, and the evidence fields holding one
+BASE_DECISIONS = ("spawn_build", "spawn_verify", "mechanical_verify", "publish_change", "restack_change", "rebase_change",
+                  "land_change", "countersign_rejection", "countersign_specialist", "merge_only_request")
+_BASE_FIELDS = ("base_branch", "old_base_branch", "target_base", "target_branch")
+_UNREAD: Any = object()  # the Change may be on a base the row does not name
 
 
 def _row_bases(facts: FindingFacts, row: Mapping[str, Any], build: Mapping[str, Any], target: ReviewTarget) -> list[Any]:
-    """The bases one Trail ``row`` records for exactly this delivery: the route ``build`` was created on (a replayed key
-    records the caller's route, not the Card's), its Change as a landed stack parent left it, or its Change moved, or
-    read at the reviewed head."""
+    """Every base one Trail ``row`` mentions for the numbered Change ``target``. Identity is the only filter (a
+    ``spawn_build`` row must be ``build``'s own; a replayed key records its caller's route): how the row ended, its
+    head and its age never dismiss it."""
     ev, decision = _mapping(row["evidence"]), row["decision"]
-    if row.get("is_superseded") or str(row.get("repo_slug") or "").lower() not in repo_names(facts.repo) \
+    if str(row.get("repo_slug") or "").lower() not in repo_names(facts.repo) \
             or ev.get("repo") is not None and _claimed_repo(ev["repo"], facts.repo) != registered_repo(facts.repo):
         return []
     if decision == "spawn_build":
         created = (row.get("card_id"), row.get("workstream"), ev.get("unit")) == (build["id"], facts.workstream, facts.unit)
         return [ev.get("base_branch")] if created and ev.get("replayed") is not True else []
-    if decision == "land_change":
-        children = map(_mapping, _items(_mapping(ev.get("child_protection")).get("children")))
-        bases = [child.get("base_branch") for child in children if child.get("change_id") == target.pr_number]
-        return [_UNREAD if base is None else base for base in bases]
-    number, head, base = _CHANGE_BASE_FIELDS[decision]
-    happened = {"publish_change": row.get("result") == "published", "restack_change": ev.get("retargeted") is True}
-    same = ev.get(number) == target.pr_number and (head is None or _full_head(ev.get(head)) == target.head_sha)
-    return [ev.get(base)] if same and happened.get(decision, True) else []
+    terms, children = _mapping(ev.get("terms")), _items(_mapping(ev.get("child_protection")).get("children"))
+    claims = [(ev, decision == "restack_change"), ({**ev, **_mapping(ev.get("specialists"))}, False),
+              ({**terms, **_mapping(terms.get("change"))}, False), *((_mapping(child), True) for child in children)]
+    said: list[Any] = []
+    for claim, moves in claims:
+        if target.pr_number in (claim.get("pr_number"), claim.get("change_id"), _claimed_change(claim.get("url"))[1]):
+            said += [claim[f] for f in _BASE_FIELDS if claim.get(f) is not None] or [_UNREAD] * moves
+    # An opened Change that did not read back as asked: the row names only the base asked for.
+    return [*said, _UNREAD] if said and decision == "publish_change" and row.get("result") == "error" else said
 
 
 def recorded_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget,
                   rows: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    """The one base branch every record of ``build``'s numbered Change ``target`` states: its Card's stamp, its handoff,
-    the rounds that reviewed that head and the Trail ``rows`` (`BASE_DECISIONS`). ``None`` when they do not settle it
-    (none states one, two disagree or a move was not read back), whatever their order or age; ``ValueError`` when one is
-    malformed."""
+    """The one base branch every record of ``build``'s numbered Change ``target`` states: its Card's stamp, its handoff and
+    the Trail ``rows`` (`BASE_DECISIONS`). ``None`` when they do not settle it (none states one, two disagree or a move
+    was not read back), whatever their order, age or outcome; ``ValueError`` when one is malformed."""
     said = [base for row in rows for base in _row_bases(facts, row, build, target)]
-    said += [_mapping(r["evidence"].get("specialists")).get("base_branch") for r in facts.rounds
-             if not r.get("is_superseded") and round_target(r["evidence"]) == target
-             and str(r.get("repo_slug") or "").lower() in repo_names(facts.repo)]
     said.append(completed_run(facts.runs, build)[1].get("base_branch"))
     if _header_has(build.get("body"), "- Target base branch:"):
         said.append(header_stamp(_TARGET_BASE_RE, build.get("body")) or "")  # an unreadable stamp is malformed, not absent
