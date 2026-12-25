@@ -234,6 +234,14 @@ def landed_changes(repo: str) -> list[dict[str, Any]]:
     return [_change_fact(r, repo, None) for r in query_decisions_by_name("land_change") if r.get("result") == "merged"]
 
 
+def published_changes(workstream: str, repo: str) -> list[dict[str, Any]]:
+    """The Change each published local branch of ``workstream`` became, at the head it was published at (`is_landed`). A
+    publication that recorded no Workstream counts too; its Repository, branch and head still have to match."""
+    return [{**_change_fact(r, repo, row_evidence(r).get("head_sha")), "head_branch": row_evidence(r).get("branch")}
+            for r in query_decisions_by_name("publish_change")
+            if r.get("result") in FORGE_DECISIONS["publish_change"] and r.get("workstream") in (workstream, "", None)]
+
+
 def sent_restacks(repo: str) -> list[dict[str, Any]]:
     """Every sent restack or base-only update of any Workstream (the owner CLI records them unscoped), matched to its Build
     by repository and target (`recorded_head`) or, base-only, by its Card (`published_build`)."""

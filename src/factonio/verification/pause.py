@@ -293,10 +293,15 @@ def _same_change(row: Mapping[str, Any], build: Mapping[str, Any]) -> bool:
     return _target(row) == _target(build) and _repo(row) == _repo(build)
 
 
-def is_landed(build: Mapping[str, Any], landed: Sequence[Mapping[str, Any]]) -> bool:
+def is_landed(build: Mapping[str, Any], landed: Sequence[Mapping[str, Any]],
+              published: Sequence[Mapping[str, Any]] = ()) -> bool:
     """Whether a ``land_change`` row with result ``merged`` (``landed``: ``repo``, ``branch`` / ``pr_number``) names
-    the Build's target."""
-    return _target(build) is not None and any(_same_change(row, build) for row in landed)
+    the Build's target, or the Change its local branch was published as at exactly its head (``published``: ``repo``,
+    ``pr_number``, ``head_branch``, ``head_sha``). A later head of that branch is new work, which has not landed."""
+    head = _head(build.get("recorded_head")) or _head(build.get("live_head"))
+    links = [p for p in published if head is not None and _head(p.get("head_sha")) == head
+             and _target(build) == ("branch", p.get("head_branch")) and _repo(p) == _repo(build)]
+    return any(_target(own) is not None and _same_change(row, own) for own in (build, *links) for row in landed)
 
 
 def published_build(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
@@ -322,7 +327,7 @@ def recorded_head(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]
 def needs_live_head(build: Mapping[str, Any], facts: Mapping[str, Any]) -> bool:
     """Whether resume may read the Build's live branch: only a Build that recorded no head and has no land record."""
     return (recorded_head(build, facts.get("restacks") or ()) is None
-            and not is_landed(build, facts.get("landed") or ()))
+            and not is_landed(build, facts.get("landed") or (), facts.get("published") or ()))
 
 
 def _due_stage(build: Mapping[str, Any], bind: DeliveryBinding) -> VerifyStage:
@@ -378,7 +383,7 @@ def _due_verdict(build: Mapping[str, Any], facts: Mapping[str, Any]) -> tuple[st
     if _target(build) is None:
         return "unknown", (f"build {build.get('card_id')} recorded no target (branch or Change) to verify; record "
                            "its target, then resume again")
-    if is_landed(build, facts.get("landed") or ()):
+    if is_landed(build, facts.get("landed") or (), facts.get("published") or ()):
         return "skip", None
     head = recorded_head(build, facts.get("restacks") or ()) or _head(build.get("live_head"))
     if head is None:
@@ -459,7 +464,7 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
     ``unit``, ``recorded_head``, ``completed_at`` and, only when `needs_live_head`, ``live_head``); ``completed``
     (``repo``, target, ``unit``, ``head_sha`` of each round whose `round_card_ids` are all ``done``); ``rounds``
     (every recorded round's identity, ``base_branch``, ``ts``, ``complete`` and ``card_ids``, newest first) with ``done_verify`` (ids of the ``done`` Verify Cards);
-    ``binding`` (the Workstream's `DeliveryBinding` now); ``landed``; ``restacks``; ``mv_results`` (every Mechanical Verification result, oldest first, `mv_failed_keys`);
+    ``binding`` (the Workstream's `DeliveryBinding` now); ``landed`` and ``published`` (`is_landed`); ``restacks``; ``mv_results`` (every Mechanical Verification result, oldest first, `mv_failed_keys`);
     ``pending_decisions``. Rounds and results also carry the ``stage`` and ``binding_revision`` they recorded, and count
     only for the ones a Build has now. A Unit is due at its recorded head unless it landed or a completed round counts there.
     ``failed`` lists the Builds whose newest Mechanical Verification result at that identity is a failure. Resume approves nothing: pending decisions are only reported.

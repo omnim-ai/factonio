@@ -309,6 +309,85 @@ class TestIntegrationVerifyFlow(unittest.TestCase):
                 self.assertEqual([got[k] for k in ("stage", "base_branch", "base_sha", "head_sha")],
                                  ["unit", "integ2", sha, v.unit[1]])
 
+    def _landing(self, v: _Verify, ws: str, decision: str, result: str, head: str, **evidence: Any) -> None:
+        """The row publishing or landing Change 7 at ``head`` records."""
+        from factonio.trail import log_decision
+
+        log_decision(decision, workstream=ws, repo_slug=v.fx.slug, phase="merge", result=result,
+                     evidence={"repo": "acme/app", "change_id": 7, "head_sha": head, **evidence})
+
+    def _published(self, v: _Verify) -> tuple[str, str]:
+        """``(Workstream, head)`` of a direct Unit ``p``, built and verified on ``plain`` and published as Change 7."""
+        ws, branch, head = v.plain()
+        card = next(c for c in v.fx.build(ws, "p").values() if isinstance(c, str) and c.startswith("t_"))
+        v.fx.finish(card, repo="acme/app", branch=branch, base_branch="main", head_sha=head)
+        v.finish(v.verify(branch, "main", ws=ws, unit="p", impl_card_id=card))
+        self._landing(v, ws, "publish_change", "published", head, branch=branch, base_branch="main")
+        return ws, head
+
+    def test_resume_never_verifies_a_unit_again_that_landed_as_the_change_it_was_published_as(self) -> None:
+        from factonio.orchestrator import pause_workstream, resume_workstream
+
+        attach, clear = ("--set", "integ"), ("--clear",)
+        for name, edits, pruned in (("never bound", (), False), ("attached", (attach,), False),
+                                    ("attached, then cleared", (attach, clear), False),
+                                    ("attached, its commit pruned", (attach,), True)):
+            with self.subTest(name), _verify() as v:
+                ws, head = self._published(v)
+                self._landing(v, ws, "land_change", "merged", head, merged=True)
+                if pruned:
+                    _git(v.fx.checkout, "branch", "-q", "-D", "plain")
+                    _git(v.fx.checkout, "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
+                    _git(v.fx.checkout, "gc", "-q", "--prune=now")
+                    self.assertEqual(_git(v.fx.checkout, "rev-parse", "-q", "--verify", f"{head}^{{commit}}", check=False), "")
+                for edit in edits:
+                    self.assertEqual(_run("integration-branch", ws, *edit)[0], 0)
+                rounds = v.rounds()
+                pause_workstream(ws, why="wait")
+                res = resume_workstream(ws, why="go")
+                self.assertEqual((res["ok"], v.rounds() - rounds, res["invalidated"]), (True, 0, []), res)
+
+    def test_resume_still_verifies_a_published_unit_that_has_not_landed(self) -> None:
+        for name, landing in (("open", None), ("queued", "queued"), ("refused", "refused")):
+            with self.subTest(name), _verify() as v:
+                ws, head = self._published(v)
+                if landing:
+                    self._landing(v, ws, "land_change", landing, head)
+                self.assertEqual(self._resume(v, ws, 0), [], "its direct round still counts while nothing is bound")
+                self.assertEqual(_run("integration-branch", ws, "--set", "integ")[0], 0)
+                got = self._resumed(v, ws)
+                self.assertEqual([got[k] for k in ("stage", "base_branch", "base_sha", "head_sha", "unit")],
+                                 ["unit", "integ", v.integ, head, "p"])
+
+    def test_only_a_publication_of_this_workstream_or_of_none_links_its_branch(self) -> None:
+        from factonio.orchestrator.pause_owner import published_changes
+
+        with _verify() as v:
+            for ws, result in ((v.ws, "published"), ("", "published"), ("other", "published"), (v.ws, "refused")):
+                self._landing(v, ws, "publish_change", result, v.unit[1], branch=f"{ws or 'none'}-{result}")
+            links = {f["head_branch"]: (f["repo"], f["pr_number"], f["head_sha"]) for f in published_changes(v.ws, v.fx.slug)}
+            self.assertEqual(links, dict.fromkeys((f"{v.ws}-published", "none-published"), ("acme/app", 7, v.unit[1])))
+
+    def test_a_rerun_of_a_bound_round_compares_the_local_base_it_reviewed(self) -> None:
+        from factonio.orchestrator.specialist_rerun import rerun_specialist
+
+        with _verify(reviewers=POLICY) as v:
+            tip = v.fx.advance("origin", "main", "newer", start="main")
+            _git(v.fx.checkout, "fetch", "-q", str(v.fx.bares["origin"]), "main")
+            _git(v.fx.checkout, "merge", "-q", "--ff-only", tip)
+            self.assertEqual(_git(v.fx.checkout, "rev-parse", "origin/main"), v.fx.main, "the tracking ref is stale")
+            res = v.verify("integ", "main")
+            v.finish(res, "reject")
+            ask = {"repo": "acme/app", "workstream": v.ws, "change_id": "integ", "round_id": res["round_id"],
+                   "expected_attempt": 1, "why": "look again"}
+            again = rerun_specialist({**ask, "reviewer_id": "sdk"}, actor="cli")
+            first = next(r["card_id"] for r in res["specialists"]["reviewers"] if r["id"] == "sdk")
+            self.assertEqual(v.fx.card(again["card_id"]).body, v.fx.card(first).body, "the same base commit and stage")
+            self.assertIn(f"diff {tip}...{v.integ}", v.fx.card(first).body)
+            v.commit("main", "moved")
+            with self.assertRaisesRegex(ValueError, "base commit is .* now, not the reviewed"):
+                rerun_specialist({**ask, "reviewer_id": "docs"}, actor="cli")
+
     def test_resume_names_an_interrupted_combined_round(self) -> None:
         def steps(v: _Verify) -> list[str]:
             return self._resume(v, v.ws, 0)
@@ -594,6 +673,26 @@ class TestIntegrationVerifyGuardCore(unittest.TestCase):
         unknown = dataclasses.replace(self.BIND, state="unknown")
         settled = {**combined, "unit": "q", "stage": "unit", "binding_revision": "d_0"}
         self.assertEqual(plan(builds[:1], settled, bind=unknown), ([], 0), "an unknown binding compares nothing")
+
+    def test_a_local_build_landed_only_as_the_change_of_its_exact_branch_and_head(self) -> None:
+        from factonio.verification.pause import is_landed, needs_live_head, resume_plan
+
+        head, other = "a" * 40, "b" * 40
+        build: dict[str, Any] = {"card_id": "t", "repo": "acme/app", "branch": "f", "unit": "p", "recorded_head": head}
+        link = {"repo": "Acme/App", "pr_number": 7, "head_branch": "f", "head_sha": head.upper()}
+        landed = [{"repo": "acme/app", "pr_number": 7}]
+        self.assertTrue(is_landed(build, landed, [link]))
+        self.assertTrue(is_landed({**build, "recorded_head": None, "live_head": head}, landed, [link]))
+        facts = {"pending_decisions": 0, "builds": [build], "landed": landed, "published": [link]}
+        self.assertEqual((resume_plan(facts)["start"], needs_live_head(build, facts)), ([], False))
+        for change in ({"repo": "acme/web"}, {"pr_number": 8}, {"pr_number": None}, {"head_branch": "g"}, {"head_sha": other},
+                       {"head_sha": None}):
+            with self.subTest(change):
+                self.assertFalse(is_landed(build, landed, [{**link, **change}]))
+        self.assertFalse(is_landed({**build, "recorded_head": other}, landed, [link]), "later work on that branch")
+        self.assertFalse(is_landed({**build, "recorded_head": None}, landed, [{**link, "head_sha": None}]), "no known head")
+        self.assertFalse(is_landed({**build, "branch": None}, landed, [{**link, "head_branch": None}]), "no target")
+        self.assertFalse(is_landed(build, [], [link]), "published, not merged")
 
     def test_a_direct_record_keeps_counting_unless_the_binding_changed(self) -> None:
         now = dt.VerifyStage()

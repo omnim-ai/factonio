@@ -77,7 +77,7 @@ from .pause import (
 )
 from .pause_owner import (
     archived_refusal, canonical_repo, decision_why, landed_changes, pending_decisions, preflight, record_pause_once, refused,
-    repo_slug, reported_pending, row_evidence, sent_restacks, unknown_workstream,
+    published_changes, repo_slug, reported_pending, row_evidence, sent_restacks, unknown_workstream,
 )
 
 def _pending_decisions(workstream: str, board: Optional[str]) -> int:
@@ -194,7 +194,8 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own:
     with store_errors(workstream):
         repo = repo_slug(workstream)
         facts["completed"], facts["rounds"] = _rounds(workstream, tasks, repo)
-        facts.update(landed=landed_changes(repo), restacks=sent_restacks(repo), mv_results=_mv_results(workstream, repo))
+        facts.update(landed=landed_changes(repo), published=published_changes(workstream, repo),
+                     restacks=sent_restacks(repo), mv_results=_mv_results(workstream, repo))
     facts["binding"] = current_binding(workstream)
     facts["pending_decisions"] = _pending_decisions(workstream, board)
     facts["builds"] = _builds(conn, tasks, repo, facts)
