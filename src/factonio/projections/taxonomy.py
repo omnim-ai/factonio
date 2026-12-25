@@ -75,6 +75,7 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("merge_only_request", "Merge-only Build limit reached", "lifecycle", "attention"),
     DecisionType("merge_only_choice", "Merge-only Build limit decided", "human", "key"),
     DecisionType("update_repo", "Repository settings updated", "human", "key"),
+    DecisionType("integration_binding", "Integration branch changed", "human", "key"),
     DecisionType("note", "Note", "human", "routine"),
     DecisionType("correction", "Correction", "human", "key"),
     DecisionType("accept_risk", "Risk accepted", "human", "attention"),
@@ -120,6 +121,7 @@ INBOX_KINDS: tuple[tuple[str, str], ...] = (
     ("reply_blocked", "Blocked card"), ("review_rejection", "Rejected"),
     ("publish_change", "Publish change"), ("audit_finding", "Audit finding"),
     ("specialist_rejection", "Specialist rejection"), ("retry_limit_decision", "Retry-limit decision"),
+    ("plan_decision", "Plan approval"), ("merge_only_limit", "Merge-only limit"),
 )
 MERGE_STATES: tuple[tuple[str, str], ...] = (  # a unit's served ``merge_state`` (`workstream_units.merge_state`)
     ("not_started", "Not started"), ("checking", "Checking"), ("held", "Held"), ("ready", "Ready to merge"),

@@ -18,6 +18,7 @@ from ..foundation.git_cli import parse_status_z, run_git_ro
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import chunked_in_query, open_kanban_ro
 from ..foundation.validators import is_full_sha, validate_default_branch
+from ..verification.delivery_target import stamped_integration
 from .build_progress import BuildEvidence, base_ref, build_progress, card_stamps, start_reference
 
 _GIT_TIMEOUT_S = 5
@@ -55,12 +56,13 @@ def _workspace(task: Mapping[str, Any]) -> Path:
 def _base(task: Mapping[str, Any], repos: dict[str, dict[str, Any]]) -> tuple[str, str]:
     """``(base branch, base ref)`` from the Card header and the registered Repository."""
     repo, stamped_base = card_stamps(task.get("body"))
+    integration = stamped_integration(task.get("body"))  # a bound Build's base is the local integration branch
     entry = get_repo(repo or "", repos)
     if entry is None:
         raise _Unreadable("repository_unregistered")
     try:
-        forge = resolve_repo_forge_id(entry)
-        base = validate_default_branch(stamped_base or entry.get("default_branch"))
+        forge = "local" if integration else resolve_repo_forge_id(entry)
+        base = validate_default_branch(integration[0] if integration else stamped_base or entry.get("default_branch"))
     except ValueError:
         raise _Unreadable("base_unresolved") from None
     return base, base_ref(forge, base)

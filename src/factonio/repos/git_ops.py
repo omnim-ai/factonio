@@ -9,14 +9,16 @@ import fnmatch
 import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
 from ..foundation.git_cli import (
     MANAGED_WORKTREES_DIR,
     clean_git_env,
     dirty_status_entries,
     git_err,
+    held_ref_update,
     run_gh,
     run_git,
     run_git_lookup,
@@ -25,7 +27,10 @@ from ..foundation.validators import (
     DEFAULT_GITHUB_HOST,
     DEFAULT_GITLAB_HOST,
     FULL_SHA_RE,
+    PRESENT,
+    UNKNOWN,
     is_local_only_entry,
+    lookup_state,
     validate_default_branch,
     validate_forge_host,
 )
@@ -561,19 +566,28 @@ def verify_commit(cwd: Path, rev: str) -> Optional[str]:
     return sha or None
 
 
-def remote_branch_commit(cwd: Path, remote: str, branch: str) -> Optional[str]:
-    """The commit ``branch`` points to on ``remote`` right now (`git ls-remote`, read-only: no ref is updated), else
-    ``None`` (unreachable remote, missing branch, ambiguous or malformed answer)."""
+def lookup_remote_branch(cwd: Path, destination: str, branch: str, timeout: float) -> tuple[str, Optional[str]]:
+    """``(state, commit)`` of ``branch`` on ``destination`` (a remote or URL) right now (`git ls-remote`, read-only: no ref
+    is updated): `lookup_state`'s answer, ``unknown`` too when Git cannot run; the commit only if present."""
+    ref = f"refs/heads/{branch}"
     try:
-        ref = f"refs/heads/{validate_default_branch(branch)}"
-        proc = _facade._run_git(["ls-remote", "--exit-code", remote, ref], cwd=cwd, timeout=60)
+        proc = _facade._run_git(["ls-remote", "--exit-code", "--", destination, ref], cwd=cwd, timeout=timeout)
     except (ValueError, OSError, subprocess.SubprocessError):
+        return UNKNOWN, None
+    out = proc.stdout or ""
+    state = lookup_state(proc.returncode, out, ref)
+    if state != PRESENT:
+        return state, None
+    return state, next(sha for sha, name in (line.split("\t") for line in out.splitlines()) if name == ref).lower()
+
+
+def remote_branch_commit(cwd: Path, remote: str, branch: str) -> Optional[str]:
+    """The commit ``branch`` points to on ``remote`` right now, else ``None`` (unreachable remote, missing branch, ambiguous
+    or malformed answer)."""
+    try:
+        return lookup_remote_branch(cwd, remote, validate_default_branch(branch), 60)[1]
+    except ValueError:
         return None
-    if proc.returncode != 0:
-        return None
-    shas = {sha.lower() for sha, _, name in (line.partition("\t") for line in proc.stdout.splitlines()) if name == ref}
-    sha = shas.pop() if len(shas) == 1 else ""
-    return sha if FULL_SHA_RE.fullmatch(sha) else None
 
 
 def fetch_refspec(cwd: Path, remote: str, refspec: str) -> bool:
@@ -597,6 +611,41 @@ def create_branch_at(cwd: Path, branch: str, sha: str) -> None:
     proc = _facade._run_git(["branch", "--no-track", "--", branch, sha], cwd=cwd)
     if proc.returncode != 0:
         raise RuntimeError(f"git branch failed (exit {proc.returncode})")
+
+
+class LocalCreation(NamedTuple):
+    """The receipt of one creation of a local ``branch`` at ``sha``: ``marker``, its reflog message, is of no other one."""
+
+    branch: str
+    sha: str
+    marker: str
+
+    @property
+    def ref(self) -> str:
+        return f"refs/heads/{self.branch}"
+
+
+def new_creation(branch: str, sha: str) -> LocalCreation:
+    return LocalCreation(branch, sha, f"factonio:create:{uuid.uuid4().hex}")
+
+
+def seed_local_branch(cwd: Path, branch: str, source: str, created: list[LocalCreation]) -> None:
+    """Create the fresh ``branch`` at the tip of the local branch ``source`` and add its receipt to ``created``, also when
+    Git could not confirm it. ``ValueError`` when it was not, or may not have been, created."""
+    try:
+        sha = verify_commit(cwd, f"refs/heads/{source}")
+        if sha is None:
+            raise ValueError(f"local branch {source!r} is missing")
+        made = new_creation(branch, sha)
+        with held_ref_update(cwd, made.ref, sha, "0" * len(sha), message=made.marker) as commit:
+            done = False if commit is None else commit()
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Git could not be run") from None
+    if done is not False:
+        created.append(made)
+    if not done:
+        raise ValueError(f"local branch {branch!r} " + (
+            "could not be created" if done is False else "may have been created: Git could not confirm it"))
 
 
 def drop_branch(cwd: Path, branch: str) -> None:

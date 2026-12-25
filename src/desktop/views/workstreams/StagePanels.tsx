@@ -2,7 +2,7 @@
 // Verification, a served Retry assessment and Merge Gate, each rendering only served fields.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
-import { actionId } from '../../api/actions'
+import { actionId, isOwnerGate } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
 import { useDesignOutcome } from '../../api/designOutcome'
 import { RETRY_STAGE } from '../../api/routes'
@@ -48,8 +48,10 @@ export function stageSub(stage: Pick<StageV2, 'status' | 'started_ms' | 'ended_m
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word
 }
 
-const designActs = (actions: readonly ActionV2[], item: InboxItemV2 | undefined): readonly ActionV2[] =>
-  actions.length > 0 ? actions : item?.actions ?? []
+const designActs = (actions: readonly ActionV2[], item: InboxItemV2 | undefined): readonly ActionV2[] => {
+  const own = actions.filter(a => !isOwnerGate(a))
+  return own.length > 0 ? own : (item?.actions ?? []).filter(a => !isOwnerGate(a))
+}
 
 /** The design decision: the workstream's served actions (else its item's); while its item needs you, its sentence and
  * the filled first action; the kept outcome of a decision recorded from any surface (`useDesignOutcome`), as text,

@@ -12,11 +12,13 @@ import contextlib
 import contextvars
 import hashlib
 import os
+import queue
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional, Union
+from typing import IO, Any, Callable, Iterator, Mapping, Optional, Union
 
 Runner = Callable[..., Any]
 PathLike = Union[str, Path]
@@ -375,6 +377,81 @@ def run_glab(
                        capture_errors=capture_errors)
 
 
+UPDATE_REF_TIMEOUT_S = 30.0  # each answer of `git update-ref --stdin`, and its exit
+_STOP_GRACE_S = 5.0
+
+
+def _finish(proc: subprocess.Popen[Any], timeout: float) -> None:
+    """Wait for ``proc``; past ``timeout`` terminate it (Git then removes its locks), and kill it if that does not help."""
+    for limit, stop in ((timeout, proc.terminate), (_STOP_GRACE_S, proc.kill), (_STOP_GRACE_S, None)):
+        try:
+            proc.wait(timeout=limit)
+            return
+        except subprocess.TimeoutExpired:
+            if stop is not None:
+                stop()
+
+
+def _forward_lines(pipe: IO[str], lines: queue.SimpleQueue[str]) -> None:
+    with pipe:
+        for line in pipe:
+            lines.put(line)
+    lines.put("")
+
+
+def read_ref(cwd: PathLike, ref: str) -> Optional[str]:
+    """The object ``ref`` (a full name) names now: ``""`` when it does not exist, ``None`` when Git cannot tell."""
+    found = run_git_ro(["rev-parse", "--verify", "--quiet", ref], cwd=cwd, env=clean_git_env(), capture_errors=True)
+    if found.returncode != 1:
+        return found.stdout.strip() or None
+    # 1 also stands for a ref that cannot be read; 2 is only "does not exist", and 129 a Git older than 2.43.
+    exists = run_git_ro(["show-ref", "--exists", ref], cwd=cwd, env=clean_git_env(), capture_errors=True)
+    return "" if exists.returncode in (2, 129) else None
+
+
+@contextlib.contextmanager
+def held_ref_update(cwd: PathLike, ref: str, new: str, old: str, *, message: str
+                    ) -> Iterator[Optional[Callable[[], Optional[bool]]]]:
+    """Hold Git's own locks for moving ``ref`` from exactly ``old`` to ``new`` (all zeros: absent) while the caller works.
+    A creation always gets a reflog that starts with ``message``, whatever ``core.logAllRefUpdates`` says.
+    Yields the commit call, or ``None`` when Git refused. The call answers ``True`` once ``ref`` is at ``new``, ``False``
+    when it is still at ``old``, and ``None`` when neither is certain, which must never be read as unmoved. Leaving
+    without it, or dying, changes nothing: Git drops the locks.
+    A Git that does not answer within `UPDATE_REF_TIMEOUT_S` is stopped; the caller's own work has no limit."""
+    argv = ["git", "-c", f"core.hooksPath={os.devnull}", "update-ref", "--no-deref",
+            *(() if old.strip("0") else ("--create-reflog",)), "-m", message, "--stdin"]
+    proc = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, env=clean_git_env())
+    assert proc.stdin is not None and proc.stdout is not None
+    told, answers = proc.stdin, queue.SimpleQueue[str]()
+    # A thread reads the answers: a read from a stalled Git cannot be given up.
+    threading.Thread(target=_forward_lines, args=(proc.stdout, answers), daemon=True).start()
+
+    def step(verb: str, before: str = "") -> bool:
+        try:
+            told.write(f"{before}{verb}\n")
+            told.flush()
+            return answers.get(timeout=UPDATE_REF_TIMEOUT_S) == f"{verb}: ok\n"
+        except (OSError, queue.Empty):
+            proc.terminate()
+            _finish(proc, _STOP_GRACE_S)
+            return False
+
+    def commit() -> Optional[bool]:
+        if step("commit"):
+            return True
+        _finish(proc, _STOP_GRACE_S)  # without an answer it may have moved all the same, or still move until Git exits
+        now = None if proc.poll() is None else read_ref(cwd, ref)
+        return None if now is None else {new.strip("0") and new: True, old.strip("0") and old: False}.get(now)
+
+    try:
+        yield commit if step("start") and step("prepare", f"update {ref} {new} {old}\n") else None
+    finally:
+        with contextlib.suppress(OSError):
+            told.close()
+        _finish(proc, UPDATE_REF_TIMEOUT_S)
+
+
 def is_git_repo(path: PathLike, *, runner: Optional[Runner] = None) -> bool:
     proc = run_git_ro(["rev-parse", "--is-inside-work-tree"], cwd=path, capture_errors=True, runner=runner)
     return proc.returncode == 0 and proc.stdout.strip() == "true"
@@ -495,6 +572,13 @@ def parse_status_z(text: str) -> list[tuple[str, str]]:
         if "R" in code or "C" in code:
             i += 1  # the next record is the rename/copy source path
     return out
+
+
+def parse_worktrees_z(listing: str) -> list[tuple[str, Optional[str]]]:
+    """``(path, checked-out ref or None)`` of each record of ``git worktree list --porcelain -z`` output. A path may
+    hold newlines."""
+    records = [dict(field.partition(" ")[::2] for field in record.split("\0")) for record in listing.split("\0\0")]
+    return [(r["worktree"], r.get("branch")) for r in records if "worktree" in r]
 
 
 MANAGED_WORKTREES_DIR = ".worktrees"

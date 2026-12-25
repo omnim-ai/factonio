@@ -86,7 +86,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-act { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
 .fc2-confirm { gap: 10px; padding: 10px 12px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); }
 .fc2-act-row { display: flex; flex-wrap: wrap; gap: 8px; }
-.fc2-act-consequence { margin: 0; color: var(--fc2-fg-0); }
+.fc2-act-consequence { margin: 0; color: var(--fc2-fg-0); overflow-wrap: anywhere; }
 .fc2-act-reason { margin: 0; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-1); }
 /* One hover / press vocabulary: colour only, nothing moves. :not(:disabled) outranks the later per-row :hover. */
 :is(.fc2-disc-btn, .fc2-seg-btn, .fc2-rws-toggle, .fc2-rws-menu-item, .fc2-led-main, .fc2-tab) { transition: background-color var(--fc2-dur) var(--fc2-ease), color var(--fc2-dur) var(--fc2-ease); }
@@ -168,11 +168,11 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-item-text { flex: 1 1 auto; min-width: 0; }
 .fc2-item-title { display: block; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; }
 .fc2-item-sub, .fc2-item-ctx { display: block; font-size: var(--fc2-t13); line-height: 20px; color: var(--fc2-fg-1); text-wrap: pretty; }
-.fc2-item-ctx { font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); }
+.fc2-item-ctx { font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); overflow-wrap: anywhere; }
 .fc2-item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 8px 6px 37px; }
 .fc2-item-act { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 400px; padding: 6px 8px; }
 .fc2-item-body { display: flex; flex-direction: column; gap: 12px; margin: 4px 4px 0; padding: 12px 8px 8px 33px; border-top: 1px solid var(--fc2-line); font-size: var(--fc2-t13); }
-.fc2-item-context { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; }
+.fc2-item-context { margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; overflow-wrap: anywhere; }
 /* A rejection's review and round, over what failed. */
 .fc2-item-review { display: block; color: var(--fc2-fg-1); font-weight: 600; overflow-wrap: anywhere; }
 .fc2-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }

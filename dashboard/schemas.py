@@ -42,6 +42,7 @@ __all__ = [
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
     "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
+    "PlanDecisionRequest", "PlanDecisionResponse", "PromiseApprovalRequest", "PromiseApprovalResponse", "MergeOnlyLimitRequest", "MergeOnlyLimitResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -87,7 +88,7 @@ def _check_disabled_reason(enabled: bool, reason: Optional[str]) -> None:
 
 
 InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
-                      "publish_change", "audit_finding", "specialist_rejection", "retry_limit_decision"]
+                      "publish_change", "audit_finding", "specialist_rejection", "retry_limit_decision", "plan_decision", "merge_only_limit"]
 InboxLaneV2 = Literal["needs_you", "handled", "maintenance"]
 INBOX_PREVIEW_MAX: Final = 5
 
@@ -137,37 +138,10 @@ class ActionDescriptor(_Wire):
 
 # --- /v2 ---------------------------------------------------------------------------------------------------------
 
-class ActionInputV2(_Wire):
-    """A value the human supplies before posting an `ActionV2` (posted under ``name`` beside the pins)."""
-
-    name: str; label: str; type: Literal["text", "multiline"]
-    required: bool
-    max_length: int = Field(ge=1)
-
-    _text = field_validator("name", "label")(staticmethod(_non_blank_text))
-
-
-class ActionV2(_Wire):
-    """A server-decided `/v2` action: POST ``{**pins, **inputs, "confirmed": true}`` to ``endpoint``, plus an
-    ``idempotency_key`` iff ``accepts_idempotency_key``."""
-
-    kind: str  # open enum: clients ignore kinds they do not know
-    label: str; consequence_label: str; enabled: bool; disabled_reason: Optional[str]
-    endpoint: str  # relative to /api/plugins/factonio
-    method: Literal["POST", "PATCH"]; pins: dict[str, str | int | bool | list[str] | None]
-    inputs: list[ActionInputV2]; confirmation: Literal["none", "hold_or_sha", "confirm"]
-    accepts_idempotency_key: bool
-
-    _text = field_validator("kind", "label", "consequence_label")(staticmethod(_non_blank_text))
-    _relative_endpoint = field_validator("endpoint")(staticmethod(_check_endpoint))
-
-    @model_validator(mode="after")
-    def _consistent(self) -> "ActionV2":
-        _check_disabled_reason(self.enabled, self.disabled_reason)
-        names = [i.name for i in self.inputs]
-        if len(names) != len(set(names)) or set(names) & {*self.pins, "confirmed"} or "confirmed" in self.pins:
-            raise ValueError("input names must be unique and never shadow a pin or 'confirmed'")
-        return self
+if TYPE_CHECKING:
+    from dashboard.schemas_actions import (ActionInputV2, ActionV2, MergeOnlyLimitRequest, MergeOnlyLimitResponse, PlanDecisionRequest,
+                                           PlanDecisionResponse, PromiseApprovalRequest, PromiseApprovalResponse)
+with open(__file__.removesuffix("schemas.py") + "schemas_actions.py", encoding="utf-8") as _actions: exec(compile(_actions.read(), _actions.name, "exec"))  # by path, like schemas_history.py below
 
 
 class V2ErrorDetail(_Wire):

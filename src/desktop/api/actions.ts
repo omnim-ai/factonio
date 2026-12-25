@@ -24,6 +24,11 @@ export const ANSWER_ACTIONS: ReadonlySet<string> = new Set(['answer_worker', 're
 /** The served actions a rail control or an inbox row may render (`INSPECTOR_ONLY_ACTIONS`, `ANSWER_ACTIONS` dropped). */
 export const rowActions = (actions: readonly ActionV2[]): ActionV2[] => actions.filter(a => !INSPECTOR_ONLY_ACTIONS.has(a.kind) && !ANSWER_ACTIONS.has(a.kind))
 
+/** The owner decisions shown with their own inbox item, whose served context names the whole target: never repeated beside
+ * another need or in the Design step. */
+const OWNER_GATES: ReadonlySet<string> = new Set(['plan_decision', 'promise_approval', 'merge_only_limit'])
+export const isOwnerGate = (action: Pick<ActionV2, 'kind'>): boolean => OWNER_GATES.has(action.kind)
+
 export type ActionOutcome =
   | { readonly ok: true; readonly result: unknown }
   | { readonly ok: false; readonly error: V2ClientError; readonly fields?: Readonly<Record<string, string>> }
@@ -51,7 +56,8 @@ export function actionBody(action: Pick<ActionV2, 'pins' | 'inputs' | 'accepts_i
   const body: Record<string, unknown> = { ...action.pins }
   for (const input of action.inputs) {
     const v = valueOf(values, input.name)
-    if (v !== '') body[input.name] = v
+    // Served text left as it was is posted exactly: it repeats what was recorded.
+    if (v !== '') body[input.name] = values[input.name] === input.initial ? input.initial : v
   }
   body['confirmed'] = true
   if (action.accepts_idempotency_key === true && key !== null) body['idempotency_key'] = key
@@ -85,10 +91,18 @@ export function refreshStale(client: Pick<QueryClient, 'invalidateQueries'> | nu
   client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
 }
 
-/** A success's notice: a Design decision keeps and announces its served outcome (`keepDesignOutcome`), any other
- * action a generic one. */
+/** An owner gate's served outcome; a request still waiting for its Define Card is a warning. */
+function announceGate(action: ActionV2, result: unknown): void {
+  const r = (typeof result === 'object' && result !== null ? result : {}) as { message?: unknown; delivery?: unknown }
+  const message = typeof r.message === 'string' && r.message !== '' ? r.message : `${action.label} · done`
+  host.notify({ kind: r.delivery === 'pending' ? 'warning' : 'success', message })
+}
+
+/** A success's notice: a Design decision keeps and announces its served outcome (`keepDesignOutcome`), an owner gate
+ * announces its own, any other action a generic one. */
 function announce(ctx: object, action: ActionV2, result: unknown): void {
   if (DESIGN_DECISION_ACTIONS.has(action.kind)) keepDesignOutcome(ctx, action, result)
+  else if (isOwnerGate(action)) announceGate(action, result)
   else host.notify({ kind: 'success', message: ANSWER_ACTIONS.has(action.kind) ? 'This Card resumed with your answer' : `${action.label} · done` })
 }
 

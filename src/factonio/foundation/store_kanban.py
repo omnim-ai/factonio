@@ -2,8 +2,7 @@
 
 `resolve_kanban_db_path` and `open_kanban_ro` are the only way Factonio locates and opens the
 board: the connection is always ``mode=ro`` on a ``file:`` URI built by ``Path.as_uri()``, so
-paths containing ``?`` or ``#`` can never be misparsed as URI query/fragment parts.
-"""
+paths containing ``?`` or ``#`` can never be misparsed as URI query/fragment parts."""
 
 from __future__ import annotations
 
@@ -37,44 +36,6 @@ PathLike = Union[str, Path]
 KANBAN_WORKSTREAM_COLUMN = "tenant"
 WORKSTREAM_SELECT = f"{KANBAN_WORKSTREAM_COLUMN} AS workstream"
 DEFAULT_CHUNK_SIZE = 500  # well under SQLite's historical 999 SQLITE_MAX_VARIABLE_NUMBER
-
-
-def sqlite_idle(path: Path) -> bool:
-    """Neither ``-wal`` nor ``-shm`` sits next to the resolved SQLite ``path`` (idle and fully checkpointed): only then
-    may a reader open it ``immutable=1``, which takes no lock and never creates either sidecar, so its caller must fail
-    closed when the file changes under the read."""
-    real = path.resolve()
-    return not any(os.path.lexists(f"{real}{suffix}") for suffix in ("-wal", "-shm"))
-
-
-class StoreChangedError(sqlite3.OperationalError):
-    """An idle store read ``immutable=1`` changed before its reads finished: the result may mix revisions (retry)."""
-
-
-def _file_token(path: Path) -> Optional[tuple[int, int, int, int]]:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
-
-
-@contextmanager
-def guarded_ro(path: Path, opener: Callable[[Path, bool], Optional[sqlite3.Connection]]
-               ) -> Iterator[Optional[sqlite3.Connection]]:
-    """``opener(path, immutable)``: ``mode=ro``, plus ``immutable=1`` while the store is `sqlite_idle` so a GET leaves
-    no ``-wal`` / ``-shm`` behind. An immutable reader takes no lock, so when the file changed under it (a
-    checkpoint, a recreation) before the reads finished, `StoreChangedError` discards everything read."""
-    before = _file_token(path)
-    immutable = before is not None and sqlite_idle(path)
-    conn = opener(path, immutable)
-    try:
-        yield conn
-    finally:
-        if conn is not None:
-            conn.close()
-    if immutable and conn is not None and _file_token(path) != before:
-        raise StoreChangedError(f"{path.name} changed during an immutable read")
 
 
 def get_hermes_home_path() -> Path:
@@ -123,7 +84,7 @@ def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = Fa
     Lenient (default): anything that is not a regular file reads as absent. ``strict=True`` treats only
     a genuinely missing path as absent and raises ``sqlite3.OperationalError`` for an unstattable path,
     a dangling symlink, a non-regular file, or an open failure, so callers can fail closed.
-    ``immutable`` adds ``immutable=1`` (see `sqlite_idle`).
+    ``immutable`` adds ``immutable=1`` (see `shared_reads.sqlite_idle`).
     """
     path = Path(db_path)
     if strict:
@@ -347,10 +308,7 @@ def forge_gate_refusal(workstream: str, action: str) -> Optional[str]:
 
 
 def _thread_list(store: threading.local) -> list[Any]:
-    held: Optional[list[Any]] = getattr(store, "items", None)
-    if held is None:
-        held = store.items = []
-    return held
+    return store.__dict__.setdefault("items", [])
 
 
 @contextmanager
@@ -366,6 +324,11 @@ def mark_spawn_lock_held(kanban_db: PathLike) -> Iterator[None]:
         del _thread_list(_CREATED)[created:]
 
 
+def holds_spawn_lock(kanban_db: PathLike) -> bool:
+    """Whether this thread holds `kanban_spawn_lock` for ``kanban_db``, which it must then not take again."""
+    return os.path.realpath(kanban_db) in _thread_list(_SPAWN_LOCKS)
+
+
 @contextmanager
 def owner_action(workstream: str, decision_id: str) -> Iterator[None]:
     """Mark this thread as running the owner's pause or resume of ``workstream`` under pause ``decision_id``: only
@@ -378,8 +341,7 @@ def owner_action(workstream: str, decision_id: str) -> Iterator[None]:
 
 
 def created_in_this_hold() -> frozenset[str]:
-    """The Cards this thread created under the `kanban_spawn_lock` hold it is in: one spawn's own earlier Cards,
-    which are not a Workstream's history."""
+    """The Cards this thread created under its `kanban_spawn_lock` hold: a spawn's own, not a Workstream's history."""
     return frozenset(_thread_list(_CREATED))
 
 

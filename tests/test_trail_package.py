@@ -242,8 +242,8 @@ def _imports(path: Path) -> set[str]:
 class TestPackageLayering(unittest.TestCase):
     def test_submodules_import_only_layer0_config_and_lower_trail_modules(self):
         above_config = {"config.config", "foundation.hook_accounting", "foundation.vocabulary", "foundation.validators"}
-        # The store sits below config: it takes the SQLite helpers from their own module and never reads the registry.
-        store_only = {"foundation.store_kanban", "foundation.vocabulary", "foundation.validators"}
+        # The store sits below config: it takes the SQLite helpers from their own modules and never reads the registry.
+        store_only = {"foundation.shared_reads", "foundation.store_kanban", "foundation.vocabulary", "foundation.validators"}
         order = ["trail.store", "trail.live_progress", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render",
                  "trail.countersign", "trail.loosening_acceptance", "trail.pause"]
         for name in SUBMODULES:

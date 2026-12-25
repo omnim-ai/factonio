@@ -601,7 +601,8 @@ class TestControllingAttemptGates(_Home):
                     ok=True, merged=True, state="MERGED", refused=False, landed_sha=SHA, url="u", error=None, merged_at=None,
                     merged_base_branch="main", merge_commit_sha=SHA)
                 with mock.patch.object(pm, "repo_forge", return_value=forge), mock.patch.object(pm, "repo_identity"):
-                    done = pm._land_with_adapter(res, {"repo": REPO}, 21, SHA, "squash", "main", False, clearance)
+                    done = pm._land_with_adapter(res, {"repo": REPO}, 21, SHA, "squash", {"base_branch": "main"}, False, clearance,
+                                                 lambda gate: None)
                 self.assertEqual((done, forge.land_change.called, res.get("check"), res["countersign_decision_id"]),
                                  (True, True, None, "d_1") if landed else (False, False, "specialist_review", None))
 

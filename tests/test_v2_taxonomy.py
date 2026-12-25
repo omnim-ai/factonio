@@ -159,7 +159,8 @@ class TestTaxonomy(unittest.TestCase):
                                                         ("done", "Done")])
         self.assertEqual([c for c, _ in pairs("inbox_kinds")], [
             "land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection", "publish_change",
-            "audit_finding", "specialist_rejection", "retry_limit_decision"])
+            "audit_finding", "specialist_rejection", "retry_limit_decision",
+            "plan_decision", "merge_only_limit"])
         self.assertEqual(dict(pairs("inbox_kinds"))["review_rejection"], "Rejected")
         self.assertEqual(pairs("merge_states"), [("not_started", "Not started"), ("checking", "Checking"),
                                                  ("held", "Held"), ("ready", "Ready to merge"), ("merged", "Merged")])

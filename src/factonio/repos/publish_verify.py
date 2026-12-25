@@ -55,6 +55,7 @@ from ..foundation.vocabulary import (
     canonical_or_legacy,
 )
 from .git_ops import remote_branch_commit, verify_commit, verify_patch_continuity
+from .mechanical_checks import mechanical_checks_stand_in
 from .merge_freshness import fresh_verify_facts, owes_fresh_verify
 from ..verification.deferred_criteria import LAND_STORES, store_loss_refusal
 from ..verification.land_gate import VerifyOutcome, held_refusal
@@ -330,11 +331,11 @@ def head_binding(
 
 def verify_state_refusal(
     full_repo: str, pr_number: int, *, head_sha: Optional[str] = None, allow_patch_continuity: bool = False,
-    cwd: Optional[Path] = None, base_branch: Optional[str] = None,
+    cwd: Optional[Path] = None, base_branch: Optional[str] = None, claim: Optional[SubjectClaim] = None,
 ) -> Optional[str]:
     """`verify_state_outcome`'s ``refusal`` alone."""
     return verify_state_outcome(full_repo, pr_number, head_sha=head_sha, allow_patch_continuity=allow_patch_continuity,
-                                cwd=cwd, base_branch=base_branch).refusal
+                                cwd=cwd, base_branch=base_branch, claim=claim).refusal
 
 
 def _stale_merge(full_repo: str, pr_number: int, found: LandingRound, live_head: Optional[str]) -> Optional[str]:
@@ -681,20 +682,10 @@ def _first_id(evidence: Mapping[str, Any], keys: Sequence[str]) -> Optional[str]
 
 def _local_mechanical_checks_pass(code_ids: set[str], *, branch: str, base_branch: Optional[str], sha: str,
                                  workstream: Optional[str]) -> bool:
-    """Whether passing zero-LLM Mechanical Checks stand in for the Behavior Check of a local round
-    (``blackbox_mode: mechanical_only``), by the rule `local_branch_verification_status` applies: the newest
-    unsuperseded ``mechanical_only`` ``spawn_verify`` row naming one of ``code_ids`` names no Behavior Check card,
-    targets exactly (``branch``, ``base_branch``, ``sha``) and carries a `valid_mechanical_checks_receipt`. An
-    unreadable `trail.db` or no such row is ``False`` (fail closed)."""
+    """`mechanical_checks_stand_in` over the unsuperseded rounds; an unreadable `trail.db` is ``False`` (fail closed)."""
     rows = query_decisions_by_name_safe("spawn_verify", workstream=workstream or None, phase="verify",
                                         include_superseded=False)
-    for row in rows or []:
-        raw = row.get("evidence")
-        ev: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
-        if ev.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY and _first_id(ev, _LANE_KEYS["code"]) in code_ids:
-            return ((ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha)
-                    and _replaces_behavior_check(ev))
-    return False
+    return mechanical_checks_stand_in(rows or [], code_ids, branch=branch, base_branch=base_branch, sha=sha)
 
 
 def local_verify_outcome(

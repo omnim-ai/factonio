@@ -23,7 +23,7 @@ from ..projections.interventions import parse_run_id
 from ..trail import log_decision
 from .agent_tools_common import json_err, json_ok, passthrough, present, strict_int, ToolSpec
 from .agent_tools_delivery import (
-    dispatch_delivery, domain_refuses, inspected_restriction, promptable, resolve_call, ResolvedCall,
+    approved_landing, dispatch_delivery, domain_refuses, inspected_restriction, promptable, resolve_call, ResolvedCall,
 )
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
@@ -34,7 +34,6 @@ from .agent_tools_verify_handoff import verify_handoff_gate
 from .agent_tools_policy import (
     approval_message,
     approve_directive,
-    approved_landing,
     APPROVING_CHOICES,
     completion_barrier_block_message,
     COMPLETION_BARRIER_TOOLS,
@@ -523,7 +522,7 @@ def completion_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[s
     return verify_handoff_gate(args)
 
 
-# The shell and code tools whose raw text the paused-Workstream push guard reads.
+# The shell and code tools whose raw text the push guard reads.
 PAUSE_GUARDED_TOOLS = frozenset({"terminal", "execute_code", "process_manage"})
 
 
@@ -542,12 +541,14 @@ def _texts(value: Any) -> Iterator[str]:
 
 def paused_push_directive(args: Any) -> Optional[dict[str, Any]]:
     """Block a Kanban worker's shell or code call that may write to a forge (`forge_write_intent`) while its Card's
-    Workstream is paused or its pause state is unknown; ``None`` otherwise, and outside a Kanban worker. Any error
-    blocks."""
+    Workstream is paused or bound to an integration branch, or either state is unknown; ``None`` otherwise, and
+    outside a Kanban worker. Any error blocks."""
     if not (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
         return None
+    reason = "workstream_paused"
     try:
         from ..evals.barrier_argv import FORGE_CLI_READ_ONLY
+        from ..repos.pause_gate import worker_push_refusal
         from ..verification.pause import forge_write_intent
 
         workstream = resolve_env_workstream()
@@ -555,13 +556,16 @@ def paused_push_directive(args: Any) -> Optional[dict[str, Any]]:
             return None
         refusal = forge_gate_refusal(workstream, "pushing or writing to the forge")
         if refusal is None:
-            return None
+            bound = worker_push_refusal(workstream)
+            if bound is None:
+                return None
+            refusal, reason = scrub_public(bound), "integration_branch"
     except Exception as exc:
         refusal = f"the paused-workstream push guard failed closed: {scrub_public(str(exc))}."
     return {"action": "block", "message": (
         f"BLOCKED: {refusal} Commit locally, keep that local commit and do not push. Then report back: complete your "
         "Card with local-only metadata (branch, head_sha), or, when your Card requires a published Change, call "
-        'kanban_block with kind "needs_input" and reason "workstream_paused: <branch>@<sha>".')}
+        f'kanban_block with kind "needs_input" and reason "{reason}: <branch>@<sha>".')}
 
 
 def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]:

@@ -1,6 +1,6 @@
 """Factonio dashboard API routes mounted at `/api/plugins/factonio/`.
 
-Every route is declared here; the v1 route bodies live in sibling `dashboard/` modules, which this file imports as
+Every route is declared here, but the owner decisions of `dashboard/owner_gates.py`, whose router it mounts; the v1 route bodies live in sibling `dashboard/` modules, which this file imports as
 one per-checkout package (`_dashboard_root`) however it was loaded itself.
 """
 
@@ -18,7 +18,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -69,10 +69,13 @@ _report = importlib.import_module(f"{_DASHBOARD}.dashboard.report")
 _control_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.control_actions")
 _change_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.change_actions")
 _v2_writes = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_writes")
+_envelope = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_envelope")
+_owner_gates = importlib.import_module(f"{_DASHBOARD}.dashboard.owner_gates")
 _resources = importlib.import_module(f"{_DASHBOARD}.dashboard.resources")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
 _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
+_integration_branch = importlib.import_module(f"{_DASHBOARD}.dashboard.integration_branch")
 _worker_answer = importlib.import_module(f"{_DASHBOARD}.dashboard.worker_answer")
 _rejection_choice = importlib.import_module(f"{_DASHBOARD}.dashboard.rejection_choice")
 _runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
@@ -100,6 +103,7 @@ PANEL_ID_RE = _control_actions.PANEL_ID_RE
 _V2_DECISION_FIELDS = _v2_writes.V2_DECISION_FIELDS
 
 router = APIRouter(route_class=_v2_writes.DocumentedBodyRoute)
+router.include_router(_owner_gates.router)
 Range = Literal["1d", "3d", "7d", "30d", "90d", "all"]
 
 
@@ -263,10 +267,8 @@ def workstreams(
 ):
     """Workstream-first collapsed summaries of every workstream of the focused chat session (no card payloads).
 
-    ``{session_id, workstreams: [...], counts}``; a missing or blank ``session_id`` fails closed to the empty
-    payload. Opt-in names, ``fallback_name`` topics and attention subtitles are re-checked against the barrier
-    (tainted: ``null``), path keys never leave, and the whole payload goes through the public serializer. The
-    retired ``tenant`` query parameter fails closed (422).
+    ``{session_id, workstreams: [...], counts}``; a missing or blank ``session_id`` fails closed to the empty payload. Names
+    are re-checked against the barrier (tainted: ``null``) and the payload goes through the public serializer.
     """
     return _v1_reads.workstreams(session_id, tenant)
 
@@ -337,23 +339,25 @@ def archive_workstream_route(workstream: str, payload: Any = Body(None), profile
 
 @router.post("/workstreams/{workstream}/pause")
 def pause_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Pause ``workstream`` at its next transition (owner-only, ``{confirmed: true, why?}``, actor human; a repeat is
-    ``already_paused``): `orchestrator.pause_workstream`. ``409`` ``state_unknown`` / ``other_board`` when refused."""
+    """Pause ``workstream`` at its next transition (owner-only, confirmed): `control_actions._owner_pause_action`."""
     return _control_actions.pause_workstream(workstream, payload)
 
 
 @router.post("/workstreams/{workstream}/resume")
 def resume_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Resume a paused ``workstream`` from its live state (owner-only, ``{confirmed: true, why?}``, actor human; a
-    repeat is ``already_resumed``): `orchestrator.resume_workstream`. ``409`` ``state_unknown`` / ``other_board``,
-    or ``resume_incomplete`` with the full resume result when it could not finish (still paused)."""
+    """Resume a paused ``workstream`` from its live state (owner-only, confirmed): `control_actions._owner_pause_action`."""
     return _control_actions.resume_workstream(workstream, payload)
+
+
+@router.patch("/workstreams/{workstream}/integration")
+def patch_workstream_integration_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Set or clear the integration branch (owner-only, confirmed, at its current ``binding_revision``)."""
+    return _integration_branch.patch_integration(workstream, payload, _control_actions.served_pause)
 
 
 @router.post("/workstreams/{workstream}/done")
 def mark_workstream_done_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Mark ``workstream`` Done (explicit human confirmation; refuses while a card is live or a started unit's Change
-    is neither merged nor closed; a repeat is ``already_done``)."""
+    """Mark ``workstream`` Done (explicit human confirmation): `control_actions.mark_workstream_done`."""
     return _control_actions.mark_workstream_done(workstream, payload)
 
 
@@ -371,8 +375,7 @@ def get_repo_harness_approval(slug: str, profile: Optional[str] = Query(None)):
 
 @router.post("/repos/{slug}/harness/approve")
 def approve_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Approve the exact live command digest (``expected_digest`` must match it) or ``revoke`` the approval;
-    explicit human confirmation, recorded with actor ``human``. Owner-only: refused (403) from a worker origin."""
+    """Approve the exact live command digest or ``revoke`` the approval (owner-only, explicit human confirmation)."""
     return _control_actions.approve_repo_harness(slug, payload)
 
 
@@ -435,9 +438,6 @@ def doctor(profile: Optional[str] = Query(None)):
 
 
 # --- /v2 read models ------------------------------------------------------------------------------------------
-_V2_IGNORED_PARAMS = ("profile",)
-
-
 _EVENTS_WAIT_MAX_S = 25
 
 
@@ -447,29 +447,7 @@ _EVENTS_POLL_S = 0.5
 _WAIT_RE = re.compile(r"0|[1-9][0-9]?")
 
 
-def _v2_error(status: int, code: str, message: str, headers: Optional[dict[str, str]] = None) -> HTTPException:
-    """The `/v2` error envelope ``{"detail": {"code", "message"}}`` (validated through `schemas.V2Error`)."""
-    body = _schemas.V2Error.model_validate({"detail": {"code": code, "message": _validation.scrub_public(message)}})
-    return HTTPException(status_code=status, detail=body.model_dump(mode="json")["detail"], headers=headers)
-
-
-def _v2_query(request: Request, allowed: tuple[str, ...]) -> dict[str, str]:
-    """The single-valued ``allowed`` query parameters; any other (or repeated) parameter is a ``422``. Raw names and
-    values are never echoed back."""
-    params = request.query_params
-    known = (*allowed, *_V2_IGNORED_PARAMS)
-    if any(key not in known for key in params.keys()):
-        raise _v2_error(422, "invalid_request", f"Unknown query parameter; allowed: {', '.join(allowed) or 'none'}.")
-    if any(len(params.getlist(key)) > 1 for key in params.keys()):
-        raise _v2_error(422, "invalid_request", "Each query parameter may be sent at most once.")
-    return {key: params[key] for key in params.keys() if key in allowed}
-
-
-def _v2_public(model: Any, payload: Any, *, omit_unset: bool = False) -> dict[str, Any]:
-    """``payload`` validated through ``model``, barrier-scrubbed, then re-validated (a redaction never breaks shape);
-    with ``omit_unset``, optional fields the payload omits stay absent."""
-    scrubbed = _validation.scrub_public(model.model_validate(payload).model_dump(mode="json", exclude_unset=omit_unset))
-    return dict(model.model_validate(scrubbed).model_dump(mode="json", exclude_unset=omit_unset))
+_v2_error, _v2_query, _v2_public, _as_v2_error = _envelope.v2_error, _envelope.v2_query, _envelope.v2_public, _envelope.as_v2_error
 
 
 @router.get("/v2/meta/taxonomy")
@@ -596,22 +574,7 @@ def v2_trail(request: Request):
     return _v2_public(_schemas.LedgerResponse, body)
 
 
-_V2_ERROR_CODES = {403: "forbidden", 404: "not_found", 409: "conflict", 422: "invalid_request", 503: "store_unavailable"}
-
-
 _OVERRIDE_OWNER_ONLY = "Overrides are owner-only: they cannot be recorded from a Factonio worker."
-
-
-@contextlib.contextmanager
-def _as_v2_error() -> Iterator[None]:
-    """Re-raise a shared (v1) request validator's `HTTPException` in the `/v2` error envelope."""
-    try:
-        yield
-    except HTTPException as exc:
-        if isinstance(exc.detail, dict) and "code" in exc.detail:
-            raise
-        status = exc.status_code if exc.status_code in _V2_ERROR_CODES else 422
-        raise _v2_error(status, _V2_ERROR_CODES[status], str(exc.detail)) from None
 
 
 async def _v2_json_body(request: Request) -> Any:

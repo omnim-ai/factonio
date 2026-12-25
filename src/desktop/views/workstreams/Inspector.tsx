@@ -3,7 +3,7 @@
 // Retry assessment before the Merge Gate) and its panel, an investigation's report, rounds history and unit decisions.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
-import { actionId } from '../../api/actions'
+import { actionId, isOwnerGate } from '../../api/actions'
 import { useCiClock } from '../../api/ciRefresh'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { RETRY_KIND, RETRY_STAGE, useRoute } from '../../api/routes'
@@ -29,6 +29,7 @@ import { AuditLink } from '../rail/NavLink'
 import { RETRY_NAME, servedRetryDetail } from '../rail/RetryStage'
 import { WorkstreamMenu } from '../rail/WorkstreamMenu'
 import { useTaxonomy, useWorkstreamDetail } from './data'
+import { OwnerGates, isGateItem } from './OwnerGates'
 import { PauseBlock, PauseButton, PausedNote, usePausePanel } from './PauseSummary'
 import type { PausePanel } from './PauseSummary'
 import type { Go, WsRoute } from './route'
@@ -263,17 +264,23 @@ function ReviewsPointer({ ctx, item, acts, check, onReviews }: { ctx: PluginCont
 }
 
 interface UnitActionProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; item: InboxItemV2 | undefined
-  retry: InboxItemV2 | undefined; check: InboxItemV2 | undefined; onReviews: () => void }
+  retry: InboxItemV2 | undefined; check: InboxItemV2 | undefined; onReviews: () => void
+  /** An owner gate above already needs you: the block never says that nothing is needed. */
+  gated: boolean }
+
+/** A unit's served actions without its owner gates (`OwnerGates` shows those). */
+const ungated = (unit: UnitDetailV2 | null): ActionV2[] => (unit === null ? [] : unit.actions.filter(a => !isOwnerGate(a)))
 
 /** The action block of a unit (its served actions; a Retry-limit decision, served on the unit or needing you in the
  * inbox (`retry`): its own block, whatever the inbox read's state) or of a workstream (whose served actions live in
  * the Design step). */
-function UnitAction({ ctx, detail, unit, item, retry, check, onReviews }: UnitActionProps) {
+function UnitAction({ ctx, detail, unit, item, retry, check, onReviews, gated }: UnitActionProps) {
   const recorded = useRecordedResult(ctx, unit) !== null  // a decision recorded here keeps its result
+  const acts = ungated(unit)
   if (unit !== null && (recorded || retry?.needs_you === true || unit.actions.some(a => a.kind === DECISION_KIND))) {
-    return <RetryDecisionBlock ctx={ctx} item={retry} unit={unit} actions={unit.actions.filter(a => !IN_STAGE_PANEL.has(a.kind))} />
+    return <RetryDecisionBlock ctx={ctx} item={retry} unit={unit} actions={acts.filter(a => !IN_STAGE_PANEL.has(a.kind))} />
   }
-  return <ActionBlock ctx={ctx} actions={unit === null ? [] : unit.actions} item={item} tone={unit === null ? detail.tone : unit.tone} check={check} onReviews={onReviews} />
+  return <ActionBlock ctx={ctx} actions={acts} item={item} tone={gated ? 'warn' : (unit ?? detail).tone} check={check} onReviews={onReviews} />
 }
 
 /** A design awaiting approval: its decision lives in the Design step; elsewhere the block points there. */
@@ -401,9 +408,11 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
   const items = useGlobalInbox(ctx).inbox.data?.items ?? []
   const panel = usePausePanel()
   if (route.unit !== null && unit === null) return <NotHere title="That unit is not in this workstream" go={go} />
-  // The unit's served need names its item; else its first item in the served order.
-  const item = items.find(i => unit?.need != null && i.id === unit.need.item_id)
-    ?? items.find(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
+  // The unit's served need names its item; else its first item in the served order. An owner gate has its own card.
+  const here = items.filter(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
+  const gates = here.filter(isGateItem)
+  const others = [...items.filter(i => unit?.need != null && i.id === unit.need.item_id), ...here]
+  const item = others.find(i => !isGateItem(i))
   const unitItem = (kind: string) => (unit === null ? undefined : items.find(i => i.kind === kind && i.workstream === detail.workstream && i.unit_key === unit.key))
   const retry = unitItem(RETRY_KIND)
   const { framing, awaiting, designItem } = designOf(detail, unit, items, item)
@@ -414,7 +423,8 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
     <Breadcrumb key="bc" detail={detail} unit={unit} go={go} />
     <Header key="h" ctx={ctx} detail={detail} unit={unit} panel={panel} ci={ci} />
     <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} go={go} />
-    {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} retry={retry} check={unitItem('review_rejection')} onReviews={onReviews} />}
+    <OwnerGates key="gates" ctx={ctx} items={gates} actions={(unit ?? detail).actions} />
+    {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} retry={retry} check={unitItem('review_rejection')} onReviews={onReviews} gated={gates.length > 0} />}
     <Stages key="stages" ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
     {unit === null
       ? <WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} />

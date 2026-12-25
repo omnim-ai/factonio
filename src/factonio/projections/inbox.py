@@ -40,6 +40,8 @@ SENTENCES: dict[str, str] = {
     "specialist_rejection": "A required specialist reviewer rejected this unit or was inconclusive; countersign the "
                             "failing reviews to accept them.",
     "retry_limit_decision": "Retry limit: choose what happens next",
+    "plan_decision": "A finished plan waits for your approval before new Design or Build work starts.",
+    "merge_only_limit": "A Change reached its merge-only Build cap; decide whether it may have one more.",
 }
 CLOSED_REASON = "The workstream is closed."
 IDLE_HARNESS_REASON = "No workstream is waiting on this harness."
@@ -47,6 +49,8 @@ IDLE_HARNESS_REASON = "No workstream is waiting on this harness."
 PUBLISH_REASON = "Verified branch ready to publish"
 DESIGN_REASON = "Design waits for your approval"
 HARNESS_REASON = "Harness waits for your approval"
+PLAN_REASONS = {False: "Plan waits for your approval", True: "Plan on hold: waits for your approval"}
+LIMIT_REASON = "Merge-only Build cap reached"
 _TYPE_LABELS: dict[str, str] = dict(taxonomy.INTERVENTION_TYPES)
 _PHASE_LABELS: dict[str, str] = dict(taxonomy.CARD_PHASES_LABELS)
 
@@ -278,14 +282,41 @@ def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (),
     return out
 
 
+def gate_items(gates: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping[str, Any],
+               roots: Sequence[str] = ()) -> list[Item]:
+    """The plan's one item and one per open merge-only question (`owner_gates.project`), each with all its choices and
+    its own ``repo``, and its whole target as ``context``: already served text, too long for `make_item`'s one clipped
+    line."""
+    out, plan = [], gates["plan"]
+    if plan is not None:
+        item = make_item("plan_decision", (detail["workstream"], plan["card_id"]), title=detail["title"], roots=roots,
+                         card_id=plan["card_id"], created_ms=plan["created_ms"], actions_=plan["actions"],
+                         reason=PLAN_REASONS[plan["held"]], **{**base, "repo": served_text(plan["repo"], roots=roots)})
+        out.append({**item, "context": plan["context"]})
+    for limit in gates["limits"]:
+        item = make_item("merge_only_limit", (limit["request_id"],), title=limit["title"], roots=roots,
+                         card_id=limit["card_id"], created_ms=limit["created_ms"], unit_key=limit["unit_key"],
+                         actions_=limit["actions"], reason=LIMIT_REASON,
+                         **{**base, "repo": served_text(limit["repo"], roots=roots)})
+        out.append({**item, "context": limit["context"]})
+    return out
+
+
 def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[Item]:
     """Every inbox item of one workstream: replies to needs-input cards (the block reason as context), designs
-    awaiting approval (with their approve / revision actions) and the unit items; all of them
+    awaiting approval (with their approve / revision actions), the owner gates (`gate_items`; a promise approval joins
+    its Card's reply) and the unit items; all of them
     ``maintenance`` once the workstream is closed."""
     detail, facts = view
     name = detail["workstream"]
     base: dict[str, Any] = {"workstream": name, "repo": detail["repo"], "deep_link": f"/v2/workstreams/{name}"}
-    out = reply_items(facts["reply"], roots, goal=detail["title"], answerable=facts.get("closed") is not True, **base)
+    gates = facts.get("gates") or {"plan": None, "promises": {}, "limits": []}
+    promises = gates["promises"]
+    out = [{**i, "repo": served_text(promises[i["card_id"]]["repo"], roots=roots),
+            "actions": [*i["actions"], promises[i["card_id"]]["action"]]} if i["card_id"] in promises else i
+           for i in reply_items(facts["reply"], roots, goal=detail["title"],
+                                 answerable=facts.get("closed") is not True, **base)]
+    out += gate_items(gates, detail, base, roots)
     for card in facts["designs"]:
         acts = [a for a in detail["actions"] if a["pins"].get("card_id") == card["card_id"]]
         out.append(make_item("approve_design", (name, card["card_id"]), title=card["title"] or card["card_id"],
