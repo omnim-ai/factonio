@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_right
 from datetime import datetime
 from collections.abc import Mapping
+from functools import cached_property
 from typing import Any, Iterable, Iterator, Optional, Sequence
 
 from ...foundation.validators import FULL_SHA_RE, validate_repo_path
@@ -305,13 +307,14 @@ def unit_is_settled(unit_key: str, unit_cards: Iterable[Card], merged_prs: Seque
 
 
 def _target_repo(card: Card) -> str:
-    """The canonical repository key (`repo_key`) of ``card``'s own target, else of its Repository stamp."""
+    """The full repository path, lowercase, of ``card``'s own target, else of its Repository stamp (``""``: unknown).
+    Never `repo_key`, which gives two repositories one key."""
     named = (t.get("repo") for t in (card.get("pr"), card.get("local_target")) if isinstance(t, Mapping))
-    return repo_key(next((r for r in named if low_text(r)), None) or card.get("repo_stamp"))
+    return low_text(next((r for r in named if low_text(r)), None) or card.get("repo_stamp"))
 
 
 def _same_repository(node: Card, repo: str) -> bool:
-    """``node``'s own repository does not contradict the repository key ``repo`` (either may be unknown)."""
+    """``node``'s own repository does not contradict the repository ``repo`` (either may be unknown)."""
     mine = _target_repo(node)
     return not mine or not repo or mine == repo
 
@@ -322,11 +325,68 @@ def _delivers_same_unit(card: Card, node: Card, phases: frozenset[str]) -> bool:
             and _same_repository(node, _target_repo(card)))
 
 
-def _seeded(node: Card, cards_by_id: Mapping[str, Card]) -> list[Card]:
-    """The Cards of ``node``'s Unit and Repository on the local branch its generated ``seed_branch`` stamp names."""
-    seed = barrier_str(node.get("seed_branch"))
-    return [c for c in cards_by_id.values() if _target_unit_key(c) == f"local:{seed}"
-            and _delivers_same_unit(c, node, UNIT_PHASES)] if seed else []
+_Created = tuple[float, float]  # a Card's creation order without its id (`chrono_key`)
+
+
+class RetryIndex:
+    """What a targetless Retry is looked up in (`_row_card`): the local branches and the reviewed deliveries of one
+    snapshot's Units, and its merged Changes. Built on first use in one pass over ``cards`` and one over
+    ``merged_prs``; one instance serves every `card_unit_key` of that snapshot, merge-aware or not. Entries are kept per
+    repository and once under ``None`` for a Retry of unknown repository, which any repository is compatible with
+    (`_same_repository`)."""
+
+    def __init__(self, cards: Iterable[Card], merged_prs: Iterable[Any]) -> None:
+        self._cards, self._merged_prs = cards, merged_prs
+
+    @cached_property
+    def _landings(self) -> LandingIndex:
+        return LandingIndex(self._merged_prs)
+
+    def merged(self, target: Card) -> bool:
+        """`key_is_merged` of ``target``'s own Change."""
+        return pr_unit_key(target) is not None and self._landings.pr_entry(pr_unit_key(target)) is not None
+
+    @cached_property
+    def _built(self) -> tuple[dict[tuple[Any, ...], tuple[int, Card]],
+                              dict[tuple[Any, ...], tuple[list[_Created], dict[_Created, set[str]]]]]:
+        branches: dict[tuple[Any, ...], tuple[int, Card]] = {}  # (unit, repo, unit key) -> its first Card
+        reviews: dict[tuple[Any, ...], dict[_Created, set[str]]] = {}  # (unit, repo) -> time -> unit keys
+        for pos, card in enumerate({str(c.get("id")): c for c in self._cards}.values()):
+            key, phase = _target_unit_key(card), norm_phase(card)
+            if key is None:
+                continue
+            for repo in (_target_repo(card), None):
+                if phase in UNIT_PHASES and key.startswith("local:"):
+                    branches.setdefault((unit_slug(card), repo, key), (pos, card))
+                if phase in REVIEW_PHASES:
+                    times = reviews.setdefault((unit_slug(card), repo), {})
+                    times.setdefault(chrono_key(card)[:2], set()).add(key)
+        return branches, {unit: (sorted(times), times) for unit, times in reviews.items()}
+
+    @staticmethod
+    def _repos(node: Card) -> tuple[Optional[str], ...]:
+        """The entries compatible with ``node``'s repository: its own and the unknown one, or all for an unknown."""
+        repo = _target_repo(node)
+        return (repo, "") if repo else (None,)
+
+    def seeded(self, node: Card) -> list[Card]:
+        """The first Card of ``node``'s Unit and Repository on the local branch its generated ``seed_branch`` stamp
+        names; every other one there is on the same row."""
+        seed = barrier_str(node.get("seed_branch"))
+        if not seed:
+            return []
+        found = [hit for repo in self._repos(node)
+                 if (hit := self._built[0].get((unit_slug(node), repo, f"local:{seed}")))]
+        return [min(found, key=lambda hit: hit[0])[1]] if found else []
+
+    def newest_reviewed(self, node: Card) -> set[str]:
+        """The unit keys ``node``'s Unit had reviewed last when ``node`` was created."""
+        newest: dict[_Created, set[str]] = {}
+        for repo in self._repos(node):
+            order, times = self._built[1].get((unit_slug(node), repo), ([], {}))
+            if at := bisect_right(order, chrono_key(node)[:2]):
+                newest.setdefault(order[at - 1], set()).update(times[order[at - 1]])
+        return newest[max(newest)] if newest else set()
 
 
 def _without_published_branches(linked: list[Card]) -> list[Card]:
@@ -337,45 +397,33 @@ def _without_published_branches(linked: list[Card]) -> list[Card]:
         published is None or chrono_key(c)[:2] > chrono_key(published)[:2]))]
 
 
-def _of_newest_delivery(sources: list[Card], node: Card, cards_by_id: Mapping[str, Card]) -> list[Card]:
-    """The ``sources`` that reviewed the Change or branch its Unit had reviewed last when ``node`` was created: a
-    finding can stay open for rounds, so an older one alone never says which round is current."""
-    reviews = [c for c in cards_by_id.values() if _delivers_same_unit(c, node, REVIEW_PHASES)
-               and chrono_key(c)[:2] <= chrono_key(node)[:2]] if sources else []
-    last = max((chrono_key(c)[:2] for c in reviews), default=None)
-    newest = {_target_unit_key(c) for c in reviews if chrono_key(c)[:2] == last}
-    return [c for c in sources if _target_unit_key(c) in newest]
-
-
-def _inheritable(node: Card, target: Card, merged_prs: Sequence[Any]) -> bool:
-    """Never another repository's history than ``node`` is stamped for; a targetless Build never folds into an
-    already-merged PR unit."""
-    return _same_repository(node, _target_repo(target)) and not (
-        norm_phase(node) == "build" and key_is_merged(_target_unit_key(target), merged_prs))
-
-
-def _row_card(node: Card, linked: Iterable[Card], cards_by_id: Mapping[str, Card], merged_prs: Sequence[Any]
-              ) -> Optional[Card]:
+def _row_card(node: Card, linked: Iterable[Card], cards_by_id: Mapping[str, Card], retries: RetryIndex,
+              merge_aware: bool) -> Optional[Card]:
     """The Card whose row the targetless ``node`` is shown on, by its strongest evidence: the Cards it is ``linked``
     to, else its seed branch, else the reviews whose findings it was created to repair (``retry_sources``; only when
-    every one is a review of its Unit and Repository). Weaker evidence never contradicts stronger, except that two
-    different numbered Changes anywhere prove none; an already merged one is no evidence for a Build. Without any
-    Change: a linked targetless Build, else a Build itself."""
+    every one is a review of its Unit and Repository, and only those of the Unit's newest reviewed delivery: a finding
+    can stay open for rounds, so an older one alone never says which round is current). Weaker evidence never
+    contradicts stronger, except that two different numbered Changes anywhere prove none; an already merged one is no
+    evidence for a Build. Without any Change: a linked targetless Build, else a Build itself."""
     own = node if norm_phase(node) == "build" else None
-    linked = [c for c in linked if _inheritable(node, c, merged_prs)]
+    linked = [c for c in linked if _same_repository(node, _target_repo(c))]
     stamped = [cards_by_id.get(str(i), {}) for i in list_or_empty(node.get("retry_sources"))] if own else []
-    stamped = [c for c in stamped if not key_is_merged(_target_unit_key(c), merged_prs)]
+    if own and merge_aware:
+        linked, stamped = ([c for c in cards if not retries.merged(c)] for cards in (linked, stamped))
     sources = [c for c in stamped if _delivers_same_unit(c, node, REVIEW_PHASES)]
     if len({pr_unit_key(c) for c in (*linked, *sources)} - {None}) > 1:
         return own
-    targets = (_without_published_branches(linked) or (_seeded(node, cards_by_id) if own else [])
-               or _of_newest_delivery(sources if len(sources) == len(stamped) else [], node, cards_by_id))
+    targets = _without_published_branches(linked) or (retries.seeded(node) if own else [])
+    if not targets and sources and len(sources) == len(stamped):
+        newest = retries.newest_reviewed(node)
+        targets = [c for c in sources if _target_unit_key(c) in newest]
     if targets:
         return targets[0] if len({_target_unit_key(c) for c in targets}) == 1 else own
     return next(iter(linked), own)
 
 
-def card_unit_key(card: Card, cards_by_id: Mapping[str, Card], *, merged_prs: Iterable[Any] = ()) -> str:
+def card_unit_key(card: Card, cards_by_id: Mapping[str, Card], *, merged_prs: Sequence[Any] = (),
+                  retries: Optional[RetryIndex] = None) -> str:
     """Delivery unit of ``card``: target key -> the one Change its evidence proves (`_row_card`) -> ``card:<id>``
     (build) -> ``unlinked``.
 
@@ -383,20 +431,24 @@ def card_unit_key(card: Card, cards_by_id: Mapping[str, Card], *, merged_prs: It
     must pass `_can_inherit_parent` against the first ``unit`` slug on the walk, and a link to a targetless card leads
     to that card's own row. This only groups cards for display; the card itself still has no target. Non-unit phases
     get ``other:<phase>`` so they never share a unit with delivery cards.
+    A caller that keys a whole snapshot passes one `RetryIndex` of its cards and ``merged_prs`` as ``retries``; without
+    ``merged_prs`` the key is not merge-aware.
     """
     if norm_phase(card) not in UNIT_PHASES:
         return f"other:{card.get('phase')}"
-    merged, row = tuple(merged_prs or ()), card if _target_unit_key(card) else None
+    if own := _target_unit_key(card):
+        return own
+    retries = retries or RetryIndex(cards_by_id.values(), merged_prs)
+    row: Optional[Card] = None
     seen = {str(card.get("id"))}
-    stack: list[tuple[Card, Optional[str], Iterator[Any], list[Card]]] = []
-    if row is None:
-        stack.append((card, unit_slug(card), iter(list_or_empty(card.get("parents"))), []))
+    stack: list[tuple[Card, Optional[str], Iterator[Any], list[Card]]] = [
+        (card, unit_slug(card), iter(list_or_empty(card.get("parents"))), [])]
     while stack:
         node, unit, parents, linked = stack[-1]
         parent = _next_unit_parent(node, parents, cards_by_id, seen, unit)
         if parent is None:
             stack.pop()
-            row = _row_card(node, linked, cards_by_id, merged)
+            row = _row_card(node, linked, cards_by_id, retries, bool(merged_prs))
             if stack and row is not None:
                 stack[-1][3].append(row)
         elif _target_unit_key(parent) is not None:

@@ -955,6 +955,95 @@ class TestRetryGrouping(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(key(cards, **kw), "card:r")
 
+    def test_keying_a_snapshot_reads_each_card_a_fixed_number_of_times(self):
+        """Work is counted in reads of Cards and merged entries, not in time: independent Units, each with one review
+        and one Retry that only its findings or its seed branch place."""
+        from factonio.metrics.workstream_summary import units
+
+        reads = 0
+
+        class Counted(dict[str, Any]):
+            def get(self, *args: Any) -> Any:
+                nonlocal reads
+                reads += 1
+                return super().get(*args)
+
+        def snapshot(mode: str, size: int) -> list[Counted]:
+            cards = []
+            for i in range(size):
+                both = {"unit": f"u{i}", "repo_stamp": "acme/svc", "parents": [], "status": "done"}
+                target, evidence = {
+                    "findings": ({"pr": {"repo": "acme/svc", "number": i + 1}}, {"retry_sources": [f"v{i}"]}),
+                    "seed": ({"local_target": {"repo": "acme/svc", "branch": f"feat/{i}"}}, {"seed_branch": f"feat/{i}"}),
+                }[mode]
+                cards += [Counted(both, id=f"v{i}", phase="verify-code", created_at=1, **target),
+                          Counted(both, id=f"b{i}", phase="build", created_at=2, **evidence)]
+            return cards
+
+        def scope(cards: list[Counted], merge_aware: bool) -> None:
+            landed = [Counted(repo="acme/svc", number=i + 1 + len(cards)) for i in range(len(cards))]
+            keyed = units.Scope(cards, landed)
+            self.assertTrue(all(len(keyed.unit_cards(c, merge_aware)) == 2 for c in cards))  # every Retry joined
+
+        callers: dict[str, Any] = {
+            "Scope": lambda cards: scope(cards, False), "Scope, merge-aware": lambda cards: scope(cards, True),
+            "unresolved_count": lambda cards: units.unresolved_count(cards, (), ()),
+            "countersigned_card_ids": lambda cards: units.countersigned_card_ids(
+                cards, [{"decision": units.COUNTERSIGN_DECISION}], {}),
+        }
+        for mode in ("findings", "seed"):
+            for name, call in callers.items():
+                with self.subTest(mode=mode, caller=name):
+                    seen = []
+                    for size in (32, 64, 128):
+                        cards = snapshot(mode, size)
+                        reads = 0
+                        call(cards)
+                        seen.append(reads / size)
+                    self.assertGreater(seen[0], 0)
+                    self.assertLess(seen[-1], seen[0] * 1.1, f"reads per Unit grow with the snapshot: {seen}")
+
+    def test_only_the_same_full_repository_path_is_the_same_repository(self):
+        from factonio.metrics.workstream_summary.core import card_unit_key
+
+        def key(mine: Any, theirs: Any, **evidence: Any) -> str:
+            other = {"id": "v", "phase": "verify-code", "unit": "u1", "repo_stamp": theirs, "created_at": 1, "parents": [],
+                     "local_target": {"repo": theirs, "branch": "feat", "head_sha": SHA}}
+            retry = {"id": "r", "phase": "build", "unit": "u1", "repo_stamp": mine, "created_at": 2, "parents": [], **evidence}
+            return card_unit_key(retry, {"v": other, "r": retry})
+
+        for evidence in ({"parents": ["v"]}, {"seed_branch": "feat"}, {"retry_sources": ["v"]}):
+            for mine, theirs, want in (
+                ("acme/svc-one", "acme/svc_one", "card:r"), ("acme/svc_one", "acme/svc-one", "card:r"),
+                ("acme-svc/one", "acme/svc-one", "card:r"), ("Acme/Svc-One", "acme/svc-one", "local:feat"),
+                (None, "acme/svc-one", "local:feat"), ("acme/svc-one", None, "local:feat"),
+            ):
+                with self.subTest(mine=mine, theirs=theirs, **evidence):
+                    self.assertEqual(key(mine, theirs, **evidence), want)
+
+    def test_a_review_counts_as_the_newest_only_when_it_is_no_later_than_the_retry(self):
+        from factonio.metrics.workstream_summary.core import card_unit_key
+
+        def key(repo: Any, sources: list[str], *reviews: tuple[str, Any, Any]) -> str:
+            cards = {branch: {"id": branch, "phase": "verify-code", "unit": "u1", "repo_stamp": theirs, "parents": [],
+                              "local_target": {"repo": theirs, "branch": branch, "head_sha": SHA}, "created_at": at}
+                     for branch, theirs, at in reviews}
+            return card_unit_key({"id": "r", "phase": "build", "unit": "u1", "repo_stamp": repo, "parents": [],
+                                  "created_at": 5, "retry_sources": sources}, cards)
+
+        svc = "acme/svc"
+        for want, args in (
+            ("local:a", (svc, ["a"], ("a", svc, 4), ("b", svc, 6))),  # reviewed after the Retry
+            ("card:r", (svc, ["a"], ("a", svc, 4), ("b", svc, 5))),  # at the same time as the Retry
+            ("card:r", (svc, ["a", "b"], ("a", svc, 4), ("b", svc, 4))),  # two at once
+            ("card:r", (svc, ["a"], ("a", svc, 3), ("b", None, 4))),  # an unknown repository may be this one
+            ("local:a", (svc, ["a"], ("a", svc, 3), ("b", "demo/app", 4))),
+            ("card:r", (None, ["a"], ("a", svc, 3), ("b", "demo/app", 4))),
+            ("card:r", (svc, ["a"], ("a", svc, 6))),
+        ):
+            with self.subTest(want=want, args=args):
+                self.assertEqual(key(*args), want)
+
     def test_a_retrys_sources_come_from_one_well_formed_header_stamp(self):
         from factonio.metrics.card_memo import header_stamps
 
