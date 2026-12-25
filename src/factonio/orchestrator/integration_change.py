@@ -16,7 +16,7 @@ import subprocess
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
 
 from ..config.config import in_worker_context, kanban_spawn_lock, repos_store_lock
 from ..foundation.store_kanban import (
@@ -24,7 +24,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BINDING_FORK_KEY, BINDING_KEY, INTEGRATION_BINDING_DECISION, StateUnknown
-from ..repos.git_ops import drop_branch, verify_commit
+from ..repos.git_ops import LocalCreation, verify_commit
 from ..repos.integration_mirror import (
     IntegrationHead, IntegrationRefused, refresh_local_mirror, resolve_integration_head, usable_fork,
     validate_integration_branch, withdraw_local_mirror,
@@ -71,54 +71,61 @@ def _require_registration(read: Mapping[str, Any], live: Optional[Mapping[str, A
 
 
 class PendingRow(NamedTuple):
-    """The start or binding row about to be appended as ``row_id``, and the local branches made for it so far."""
+    """The start or binding row about to be appended as ``row_id``, and the receipts of the local branches made for it so
+    far: the mirror and, for a quick start, the Card's seed."""
 
     repo: Mapping[str, Any]
     row_id: str
-    mirrors: list[IntegrationHead]
-    seeds: list[str]  # fresh branches for the Card's worktree
+    created: list[LocalCreation]
 
     def mirror(self, head: IntegrationHead) -> None:
-        if _mirror(self.repo, head):
-            self.mirrors.append(head)
+        made = _mirror(self.repo, head)
+        if made is not None:
+            self.created.append(made)
 
 
 @contextmanager
-def unrecorded_undone(repo: Mapping[str, Any]) -> Iterator[PendingRow]:
-    """A `PendingRow` for the append made inside. When that raises and its row was not committed, only what this block itself
-    created is removed again, still under the caller's locks: the same request then meets no branch of its own that fell
-    behind. A mirror that has to stay is named in an `IntegrationRefused`.
+def unrecorded_undone(repo: Mapping[str, Any], starting: Optional[str] = None) -> Iterator[PendingRow]:
+    """A `PendingRow` for the append made inside (``starting``: the Workstream whose start it is). When that raises and its
+    row was not committed, only what this block itself created is removed again, still under the caller's locks: the same
+    request then meets no branch of its own that fell behind. Branches that have to stay are named in the refusal
+    (`_leftover`).
 
     shortcut: a process that dies between the creation and the commit leaves the branch, which the owner's `_behind`
     command repairs; record the intent first if that ever matters."""
-    row = PendingRow(repo, new_decision_id(), [], [])
+    row = PendingRow(repo, new_decision_id(), [])
     try:
         yield row
     except BaseException as exc:
-        if (row.mirrors or row.seeds) and not _undone(row) and isinstance(exc, Exception):
-            raise _leftover(row, exc) from exc
+        kept = _undone(row) if row.created else []
+        if kept and isinstance(exc, Exception):
+            raise _leftover(kept, exc, starting) from exc
         raise
 
 
-def _undone(row: PendingRow) -> bool:
-    """Whether no mirror made for ``row`` is left without it. The store itself says whether it was committed: a request can
-    fail after its row was stored, and a stored row keeps its branches."""
+def _undone(row: PendingRow) -> list[LocalCreation]:
+    """Take back each branch made for ``row``; those left without it. The store itself says whether it was committed: a
+    request can fail after its row was stored, and a stored row keeps its branches."""
     try:
         if get_decision(row.row_id) is not None:
-            return True
+            return []
     except (StateUnknown, sqlite3.Error, OSError, ValueError):
-        return not row.mirrors
+        return row.created
     cwd = checkout_path(row.repo)
-    for seed in row.seeds:
-        drop_branch(cwd, seed)
-    return all([withdraw_local_mirror(cwd, head.branch, head.sha) for head in row.mirrors])
+    return [made for made in row.created if not withdraw_local_mirror(cwd, made)]
 
 
-def _leftover(row: PendingRow, exc: Exception) -> IntegrationRefused:
-    kind, why = (exc.kind, f"{exc}. ") if isinstance(exc, IntegrationRefused) else ("unavailable", "")
-    return IntegrationRefused(kind, f"{why}Nothing was confirmed as recorded, but local branch {row.mirrors[0].branch!r}, created "
-                                    "for it, could not be safely removed (a worktree or another Git command may use it); "
-                                    "check it and try again")
+def _leftover(kept: Sequence[LocalCreation], exc: Exception, starting: Optional[str]) -> Exception:
+    """``exc`` with the branches ``kept``. A store failure of a start stays the ``state_unknown`` it is; the owner's change
+    leaves out its text, which can name host paths."""
+    names = ", ".join(repr(made.branch) for made in kept)
+    left = (f"Nothing was confirmed as recorded, but local branch{'es' * (len(kept) > 1)} {names}, created for it, could not be "
+            "safely removed (a worktree or another Git command may use it); check it and try again")
+    if starting is not None and isinstance(exc, (StateUnknown, sqlite3.Error, OSError)):
+        return CardStateUnknown(f"{exc}. {left}", starting)
+    if isinstance(exc, IntegrationRefused):
+        return IntegrationRefused(exc.kind, f"{exc}. {left}")
+    return IntegrationRefused("unavailable", left)
 
 
 # --- Workstream start --------------------------------------------------------------------------------------------------
@@ -182,8 +189,8 @@ def admit_start(conn: sqlite3.Connection, row: PendingRow, workstream: str, aske
                          bind.decision)
 
 
-def _mirror(repo: Mapping[str, Any], head: IntegrationHead) -> bool:
-    """Make sure of the local mirror; whether this call created it."""
+def _mirror(repo: Mapping[str, Any], head: IntegrationHead) -> Optional[LocalCreation]:
+    """Make sure of the local mirror; its receipt when this call created it."""
     done = refresh_local_mirror(checkout_path(repo), head.branch, head.sha)
     if not done.synced:
         raise IntegrationRefused("conflict", f"{done.note}. Nothing was started or recorded.")

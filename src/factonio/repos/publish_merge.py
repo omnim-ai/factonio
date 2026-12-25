@@ -909,8 +909,8 @@ def land_change(
     refused before any Git update while ``trail.db`` is unwritable, and a landing whose row then fails to record
     returns ``merged`` with ``ok: False`` and ``trail_recorded: False`` (settlement pending, never re-land).
     ``merge_policy`` / ``approved_head_sha``: the consent facts of `merge_pr`, on every forge. While the Workstream
-    (``workstream``, else each one that recorded or published the Change: `recording_workstreams`) is paused, or its
-    state is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``), and the
+    (``workstream``, else each one that recorded or published the Change: `recording_workstreams`) or another owner of
+    its work is paused, or its state is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``), and the
     same check runs again at the live head the merge is pinned to (`live_head_refusal`), with ``approved_binding``, the
     integration binding revision the human approval names (`consent_refusal`)."""
     entry = get_repo(repo_spec)

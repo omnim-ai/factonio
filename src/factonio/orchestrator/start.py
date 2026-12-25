@@ -350,7 +350,7 @@ def start_workstream(
     asked = prepare_start(repo, workstream, integration_branch)
     with board_errors(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), \
             direct_start_gate(repo, workstream, go_direct), registration_held(asked.head), open_board(board) as conn, \
-            start_bootstrap(conn, workstream), unrecorded_undone(repo) as row:
+            start_bootstrap(conn, workstream), unrecorded_undone(repo, workstream) as row:
         # Run directories and the Card body come only after the state check: a refused start creates nothing.
         bound = admit_start(conn, row, workstream, asked, go_direct=go_direct)
         base = bound.base
@@ -362,8 +362,7 @@ def start_workstream(
             publish_direct_spec(plan["spec_path"], request, title=short_title, mode=canon_mode, workstream=workstream)
         branch_kwargs: dict[str, Any] = {}
         if base is not None and go_direct:
-            branch_kwargs = {"branch_name": seed_bound_branch(repo, project_slug, base.branch)}
-            row.seeds.append(branch_kwargs["branch_name"])
+            branch_kwargs = {"branch_name": seed_bound_branch(repo, project_slug, base.branch, row.created)}
         evidence = {"mode": canon_mode, "skill": plan["skill"], "issue_number": issue_number,
                     "skip_define": bool(go_direct), "read_only": read_only, "escaped_from": escaped_from,
                     "completion_contract": plan["contract"], "publish_policy": publish_policy,

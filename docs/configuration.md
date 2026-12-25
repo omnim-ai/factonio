@@ -154,8 +154,8 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
 - The branch must be a plain Git branch name, different from the default branch of both the upstream and the fork.
 - Nothing is pushed. A missing local branch is created from the fork's tip or, only when the fork is confirmed not to have
   it, from the upstream default. One already at that commit is used as it is. If the request then cannot be recorded, for
-  example on a full disk, the branch it created is removed again. When a worktree or another Git command took that branch
-  over, it stays and the refusal says so.
+  example on a full disk, the branches it created are removed again. One that a worktree or another Git command took over
+  since, or may have, stays and the refusal names it.
 - A local branch that is behind is never moved, checked out or not, because a `git switch` just starting would end on the
   old files. The request is refused (`409` on the Dashboard) and names the Git command that fast-forwards the branch:
   `git merge --ff-only` in the worktree that has it checked out, or `git fetch` in the registered checkout. Run it while
@@ -173,7 +173,8 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
 - An approval under `ask` names the binding it was given for. After any change it authorizes nothing: approve again.
 - A Change that comes from the integration branch or a Build branch of a bound Workstream, in the fork or the upstream,
   never lands directly, even when it was opened by hand. After the binding is cleared or changed it needs fresh
-  Verification and approval like any other Change of that Workstream.
+  Verification and approval like any other Change of that Workstream. The same holds for publishing the branch it was
+  bound to, whichever Workstream is named. While that Workstream is paused, neither goes through.
 - A landing and an owner change wait for each other, and so do an agent's publish and an owner change. The branch is read
   once more right before the merge, so one attached while the landing was being checked stops it.
 - Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets

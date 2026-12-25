@@ -10,9 +10,10 @@ from typing import Any, Mapping, NamedTuple, Optional
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, open_board_ro, read_task_row, resolve_kanban_db_path,
 )
+from ..foundation.validators import validate_default_branch
 from ..foundation.vocabulary import BINDING_KEY
 from ..repos import integration_view
-from ..repos.git_ops import verify_commit
+from ..repos.git_ops import LocalCreation, seed_local_branch, verify_commit
 from ..repos.pause_gate import recorded_workstream, records_change, workstream_binding
 from ..repos.repo_fields import INTEGRATION_FIELDS
 from ..verification.delivery_target import DeliveryBinding, integration_stamp, stamped_integration
@@ -74,25 +75,34 @@ def bound_build_base(repo: Mapping[str, Any], workstream: str, *, base_branch: O
     return base
 
 
-def seed_card_branch(repo_path: str, project_slug: str, kind: str, source: str, *, refusal: Optional[str],
-                     local_only: bool = False) -> tuple[str, dict[str, Any]]:
+def _card_branch(project_slug: str, kind: str) -> str:
+    return f"{project_slug}/{kind}-{uuid.uuid4().hex[:8]}"
+
+
+def seed_card_branch(repo_path: str, project_slug: str, kind: str, source: str, *, refusal: Optional[str]
+                     ) -> tuple[str, dict[str, Any]]:
     """``(name, seed_stacked_branch result)`` of a fresh local ``kind`` branch at ``source`` for a Card's worktree. When
     nothing was seeded, ``refusal`` is raised as a ``ValueError`` with the reason; ``None`` leaves that to the caller."""
     from ..repos import seed_stacked_branch
 
-    name = f"{project_slug}/{kind}-{uuid.uuid4().hex[:8]}"
-    seed = seed_stacked_branch(repo_path, source, name, local_only=local_only)
+    name = _card_branch(project_slug, kind)
+    seed = seed_stacked_branch(repo_path, source, name)
     if refusal is not None and not seed.get("seeded"):
         raise ValueError(f"{refusal}: {seed.get('reason')}")
     return name, seed
 
 
-def seed_bound_branch(repo: Mapping[str, Any], project_slug: str, source: str) -> str:
-    """A fresh local branch at the tip of local ``source`` for a bound Build's worktree; ``ValueError`` (no Card) when it
-    cannot be made. A remote branch of the same name never stands in for the local one."""
+def seed_bound_branch(repo: Mapping[str, Any], project_slug: str, source: str,
+                      created: Optional[list[LocalCreation]] = None) -> str:
+    """A fresh local branch at the tip of local ``source`` for a bound Build's worktree, its receipt added to ``created``;
+    ``ValueError`` (no Card) when it cannot be made. A remote branch of the same name never stands in for the local one."""
     # `stack` is a prefix worktree cleanup owns (`is_factonio_worker_branch`)
-    return seed_card_branch(str(repo["path"]), project_slug, "stack", source, local_only=True,
-                            refusal=f"No Build was created: local branch {source!r} could not seed its worktree")[0]
+    name = validate_default_branch(_card_branch(project_slug, "stack"))
+    try:
+        seed_local_branch(checkout_path(repo), name, source, [] if created is None else created)
+    except ValueError as exc:
+        raise ValueError(f"No Build was created: local branch {source!r} could not seed its worktree: {exc}") from None
+    return name
 
 
 def require_same_target(workstream: str, board: Optional[str], seed_branch: str, base: BuildBase,

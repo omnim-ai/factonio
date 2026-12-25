@@ -4,6 +4,7 @@ branch still count, up to the forge call itself. ``-k IntegrationWorkflowGuard``
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import subprocess
 import threading
@@ -403,18 +404,91 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
                     _bind_raw(fx, owner, json.dumps({"integration_branch": branch, "board": board}))
                     self.assertEqual(land(workstream=None)[0].get("check"), check, (board, branch))
 
-    def test_one_decision_reads_each_owner_once_and_leaves_publishing_the_former_branch_alone(self) -> None:
+    def test_one_decision_reads_each_owner_of_a_former_integration_branch_once(self) -> None:
         from factonio.repos import pause_gate
 
         with _flow(SAMPLE) as fx:
             owner = fx.start("Owner")["workstream"]
             fx.finish(fx.build(owner)["task_id"], repo=ask_suite.REPO, branch="feat/a", pr_number=21, head_sha=fx.main)
             self.assertEqual(_run("integration-branch", owner, "--clear")[0], 0)
-            source = pause_gate.ChangeSource("integ", SAMPLE["fork_repo"])
-            with mock.patch.object(pause_gate, "workstream_binding", wraps=pause_gate.workstream_binding) as read:
-                bind = pause_gate.governing_binding(None, ask_suite.REPO, 21, source)
-            self.assertEqual((bind.workstream, read.call_count), (owner, 1))
-            self.assertIsNone(pause_gate.governing_binding(None, ask_suite.REPO, "integ").workstream)
+            landed = (21, pause_gate.ChangeSource("integ", SAMPLE["fork_repo"]))
+            for asked, governed in ((landed, owner), (("integ",), owner), (("feat/unrelated",), None)):
+                with mock.patch.object(pause_gate, "workstream_binding", wraps=pause_gate.workstream_binding) as read:
+                    bind = pause_gate.governing_binding(None, ask_suite.REPO, *asked)
+                self.assertEqual((bind.workstream, read.call_count), (governed, int(governed is not None)), asked)
+
+    def test_a_paused_owner_known_only_from_the_live_source_stops_the_landing(self) -> None:
+        from factonio.orchestrator.pause_actions import pause_workstream
+        from factonio.repos import publish_merge
+
+        for config, link in itertools.product((SAMPLE, GITLAB), ("binding", "build", "verification")):
+            with self.subTest(upstream=config["upstream"], link=link), self._landing(config) as (fx, another, _, land):
+                fork, own = config["fork_repo"], "grp/sub/app" if config is GITLAB else ask_suite.REPO
+                branch = "integ" if link == "binding" else "feat/source"
+                owner = fx.start("Owner", **({} if link == "binding" else {"integration_branch": None}))["workstream"]
+                if link == "binding":
+                    self.assertEqual(_run("integration-branch", owner, "--clear")[0], 0)
+                elif link == "build":
+                    fx.finish(fx.build(owner)["task_id"], repo=own, branch=branch, head_sha=fx.main)
+                fx.config = {**config, "upstream": own}
+                _round(fx, another if link == "build" else owner, branch, fx.main)
+
+                def landed(named: tuple[Any, ...], source: str = fork, fx: _Flow = fx, branch: str = branch,
+                           land: Any = land) -> list[Any]:
+                    fx.live = {"head_branch": branch, "head_repository": source}
+                    return [(res.get("check"), sent) for res, sent in (land(workstream=name) for name in named)]
+
+                self.assertEqual(landed((owner, None, another)), [(None, 1)] * 3)
+                last = publish_merge.land_store_refusal
+
+                def pause(*args: Any, owner: str = owner, last: Any = last) -> Any:  # after every other check of the landing
+                    self.assertTrue(pause_workstream(owner, actor="cli")["paused"])
+                    return last(*args)
+
+                with mock.patch.object(publish_merge, "land_store_refusal", pause):
+                    self.assertEqual(landed((None,)), [("workstream_paused", 0)], "paused right before the merge")
+                self.assertEqual(landed((owner, None, another)), [("workstream_paused", 0)] * 3)
+                if link == "binding":
+                    self.assertEqual(landed((None, another), "someone/else"), [(None, 1)] * 2)
+
+    def test_publishing_a_former_integration_branch_still_delivers_its_owners_work(self) -> None:
+        """``release``, never bound, verified ``integ`` and publishes it: the binding history alone links it to ``owner``."""
+        from factonio.orchestrator.pause_actions import pause_workstream
+        from factonio.repos import publish_pr
+
+        for named, change in itertools.product((True, False), ("--clear", "--set other")):
+            with self.subTest(named=named, change=change), self._consenting(True) as (fx, release, approve, call, _):
+                asked = {"branch": "integ", "title": "Release", **({"workstream": release} if named else {})}
+                owner = fx.start("Owner")["workstream"]
+                _round(fx, release, "integ", fx.main)
+                self.assertEqual(_run("integration-branch", owner, *change.split())[0], 0)
+                if change == "--set other":
+                    _round(fx, release, "integ", fx.main)
+                    res, sent = call("publish", **asked)
+                    self.assertEqual((res["ok"], sent), (False, []), res)
+                    self.assertIn(f"belongs to Workstream {owner!r}", res["error"])
+                    res = publish_pr(ask_suite.REPO, "integ", expected_head_sha=fx.main, title="Release",
+                                     workstream=release if named else None)
+                    self.assertEqual((res["pushed"], res["blocked_by"]), (False, "integration_unavailable"), res)
+                else:
+                    approve("publish", **asked)
+                    res, sent = call("publish", **asked)
+                    self.assertEqual((res["ok"], sent, res["check"]), (False, [], "verification_outdated"), res)
+                    approve("publish", **asked)
+                    _attach_and_clear(owner)
+                    _round(fx, release, "integ", fx.main)
+                    res, sent = call("publish", **asked)
+                    self.assertEqual((res["ok"], sent), (False, []), "fresh proof is no consent")
+                    self.assertIn("no matching human approval", res["error"])
+                    approve("publish", **asked)
+                    self.assertEqual(call("publish", **asked)[1], ["push", "create"])
+                    self.assertEqual(call("publish", **asked)[1], [], "one approval, one delivery")
+                    approve("publish", **asked)
+                    self.assertTrue(pause_workstream(owner, actor="cli")["paused"])
+                    res, sent = call("publish", **asked)
+                    self.assertEqual((res["ok"], sent, res["check"], res["workstream"]), (False, [], "workstream_paused", owner), res)
+                approve("publish")
+                self.assertEqual(call("publish")[1], ["push", "create"], "an unrelated branch")
 
     def test_an_approval_of_a_former_integration_branch_never_survives_a_binding_change(self) -> None:
         from types import SimpleNamespace
@@ -492,7 +566,7 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
         """``(fx, Workstream, approve(tool), call(tool), effects)`` under ``ask``: ``feat/a`` is verified and published as Change
         21, and the tools reach a stand-in forge. ``call`` returns the result and how many pushes, creations and merges it made;
         ``effects`` are functions to run inside the next push. ``by_hand``: only its source branch, which a Build recorded, links
-        the Change to the Workstream, and no call names it."""
+        the Change to the Workstream, and no call names it. Both take other arguments of the tool as keywords."""
         from factonio import repos
 
         sent, during = list[str](), list[Any]()
@@ -523,16 +597,16 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
             asked: dict[str, dict[str, Any]] = {
                 "land": {"change_id": 21, "delete_branch": False}, "publish": {"branch": "feat/a", "title": "Add a"}}
 
-            def args(operation: str) -> tuple[str, dict[str, Any]]:
+            def args(operation: str, **more: Any) -> tuple[str, dict[str, Any]]:
                 return f"factonio_{operation}_change", {"repo": ask_suite.REPO, "expected_head_sha": fx.main, **asked[operation],
-                                                        **({} if by_hand else {"workstream": ws})}
+                                                        **({} if by_hand else {"workstream": ws}), **more}
 
-            def approve(operation: str) -> None:
-                prompted(*args(operation))
+            def approve(operation: str, **more: Any) -> None:
+                prompted(*args(operation, **more))
 
-            def call(operation: str) -> tuple[dict[str, Any], list[str]]:
+            def call(operation: str, **more: Any) -> tuple[dict[str, Any], list[str]]:
                 sent.clear()
-                tool, terms = args(operation)
+                tool, terms = args(operation, **more)
                 return ask_suite._tool(tool)(terms), list(sent)
 
             with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.repos._run_git", run_git):

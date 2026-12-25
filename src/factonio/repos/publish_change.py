@@ -620,8 +620,8 @@ def publish_pr(
     ``publish_policy`` / ``approved_head_sha`` consent rules are `verification.land_gate.publish_authorization`'s
     decision (the owner CLI / Dashboard call is itself the approval: ``auto``; the policy-gated agent tool passes
     ``ask`` and the head its one-shot human approval names; any other policy refuses with ``check: publish_policy``).
-    While its Workstream (``workstream``, else each one whose Build Card recorded the branch) is paused, or its state
-    is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``).
+    While its Workstream (``workstream``, else each one whose Build Card recorded the branch) or another owner of the
+    branch is paused, or its state is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``).
     """
     result: dict[str, Any] = {
         "ok": False,

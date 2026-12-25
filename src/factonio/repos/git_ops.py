@@ -9,14 +9,16 @@ import fnmatch
 import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
 from ..foundation.git_cli import (
     MANAGED_WORKTREES_DIR,
     clean_git_env,
     dirty_status_entries,
     git_err,
+    held_ref_update,
     run_gh,
     run_git,
     run_git_lookup,
@@ -611,6 +613,41 @@ def create_branch_at(cwd: Path, branch: str, sha: str) -> None:
         raise RuntimeError(f"git branch failed (exit {proc.returncode})")
 
 
+class LocalCreation(NamedTuple):
+    """The receipt of one creation of a local ``branch`` at ``sha``: ``marker``, its reflog message, is of no other one."""
+
+    branch: str
+    sha: str
+    marker: str
+
+    @property
+    def ref(self) -> str:
+        return f"refs/heads/{self.branch}"
+
+
+def new_creation(branch: str, sha: str) -> LocalCreation:
+    return LocalCreation(branch, sha, f"factonio:create:{uuid.uuid4().hex}")
+
+
+def seed_local_branch(cwd: Path, branch: str, source: str, created: list[LocalCreation]) -> None:
+    """Create the fresh ``branch`` at the tip of the local branch ``source`` and add its receipt to ``created``, also when
+    Git could not confirm it. ``ValueError`` when it was not, or may not have been, created."""
+    try:
+        sha = verify_commit(cwd, f"refs/heads/{source}")
+        if sha is None:
+            raise ValueError(f"local branch {source!r} is missing")
+        made = new_creation(branch, sha)
+        with held_ref_update(cwd, made.ref, sha, "0" * len(sha), message=made.marker) as commit:
+            done = False if commit is None else commit()
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Git could not be run") from None
+    if done is not False:
+        created.append(made)
+    if not done:
+        raise ValueError(f"local branch {branch!r} " + (
+            "could not be created" if done is False else "may have been created: Git could not confirm it"))
+
+
 def drop_branch(cwd: Path, branch: str) -> None:
     """Best effort: remove a local ``branch`` made for a Card that was never created."""
     try:
@@ -625,11 +662,10 @@ def seed_stacked_branch(
     branch_name: str,
     *,
     remote: str = "origin",
-    local_only: bool = False,
 ) -> dict[str, Any]:
     """Create local ``branch_name`` at the tip of ``base_branch`` without touching any checkout.
 
-    Resolves ``refs/heads/<base_branch>`` then, unless ``local_only``, ``refs/remotes/<remote>/<base_branch>``. Hermes's
+    Resolves ``refs/heads/<base_branch>`` then ``refs/remotes/<remote>/<base_branch>``. Hermes's
     worktree dispatcher checks out an existing branch as-is, so a seeded branch anchors a stacked
     card's worktree on its parent. Raises ``ValueError`` only for unsafe names; every git problem
     (not a repo, base ref missing) returns ``{"ok": False, "seeded": False, "reason": ...}``.
@@ -655,7 +691,7 @@ def seed_stacked_branch(
         if existing:
             return {**out, "ok": True, "already_exists": True, "base_commit": existing,
                     "base_ref": f"refs/heads/{branch}", "reason": "branch already exists"}
-        for ref in (f"refs/heads/{base}", f"refs/remotes/{remote}/{base}")[:1 if local_only else 2]:
+        for ref in (f"refs/heads/{base}", f"refs/remotes/{remote}/{base}"):
             sha = verify_commit(cwd, ref)
             if sha:
                 made = _facade._run_git(["branch", "--no-track", "--", branch, sha], cwd=cwd)

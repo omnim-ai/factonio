@@ -6,6 +6,7 @@ Real Git histories, offline: network remotes are served from local bare reposito
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import resource
@@ -1286,10 +1287,11 @@ class TestIntegrationWorkflowGuard(_RequestCase):
         with _flow() as fx:
             ws = fx.start()["workstream"]
             self.assertEqual(_run("integration-branch", ws, "--set", "next")[0], 0)
-            self.assertEqual((blocked(), blocked("next")), (None, "integration_unavailable"))
+            self.assertEqual((blocked(), blocked("next")), ("integration_unavailable",) * 2, "the former branch is its work too")
+            self.assertIsNone(blocked("feat/unrelated"))
             _git(fx.checkout, "remote", "add", "second", "https://github.com/me/second.git")
             update_repo(fx.slug, actor="cli", integration_remote="second", integration_repo="me/second")
-            self.assertEqual((blocked(), blocked("next")), (None, "state_unknown"), "a changed fork still names one branch")
+            self.assertEqual((blocked(), blocked("next")), ("state_unknown",) * 2)
             for stored in ('{"integration_branch": 7}', "not json"):
                 with self.subTest(stored=stored):
                     _bind_raw(fx, ws, stored)
@@ -1297,7 +1299,7 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                     res = publish_pr("acme/app", "integ", expected_head_sha=fx.main, title="t")
                     self.assertEqual((res["blocked_by"], res["pushed"]), ("state_unknown", False), res)
             _bind_raw(fx, ws, '{"integration_branch": null}')
-            self.assertEqual((blocked(), blocked("next")), (None, None), "a readable clear frees the branch")
+            self.assertEqual((blocked(), blocked("next")), (None, None), "a readable clear leaves an unverified branch to the delivery gate")
 
     def test_one_reading_of_the_bindings_decides_the_whole_refusal(self) -> None:
         from factonio.repos import pause_gate
@@ -1682,8 +1684,9 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                 fx.status(ws)["binding_revision"], _git(fx.checkout, "for-each-ref"), _locks(fx)]
 
     def test_a_row_the_trail_does_not_keep_takes_its_new_local_branch_back(self) -> None:
-        for surface in ("dashboard", "owner", "define", "quick"):
-            with self.subTest(surface), _flow() as fx:
+        for surface, reflogs in itertools.product(("dashboard", "owner", "define", "quick"), ("true", "false")):
+            with self.subTest(surface, reflogs=reflogs), _flow() as fx:
+                _git(fx.checkout, "config", "core.logAllRefUpdates", reflogs)
                 ws, made = fx.start("Mine", integration_branch=None)["workstream"], list[str]()
                 first = fx.advance("fork", "integ", "first", start=fx.main)
                 before = self._recorded(fx, ws)
@@ -1710,12 +1713,15 @@ class TestIntegrationWorkflowGuard(_RequestCase):
         # what happens to the new branch, and when: before it is taken back, or before its deletion locks it
         races: dict[str, tuple[Any, str]] = {
             "adopted": (adopt, ""), "adopted during the deletion": (adopt, "before lock"), "made again": (remake, ""),
+            "made again without reflogs": (remake, ""),
+            "reflog lost": (lambda fx: _git(fx.checkout, "reflog", "expire", "--expire=all", "--all"), ""),
             "moved": (lambda fx: _git(fx.checkout, "update-ref", "refs/heads/integ", fx.main), ""),
             "Git at work": (lambda fx: (fx.checkout / ".git" / "index.lock").touch(), "")}
         take_back = integration_change.withdraw_local_mirror
         for name, (race, moment) in races.items():
             for surface in ("dashboard", "define"):
                 with self.subTest(name, surface=surface), _flow() as fx:
+                    _git(fx.checkout, "config", "core.logAllRefUpdates", str(name != "made again without reflogs").lower())
                     ws = fx.start("Mine", integration_branch=None)["workstream"]
                     tip, before = fx.advance("fork", "integ", "first"), self._recorded(fx, ws)[:4]
 
@@ -1732,6 +1738,72 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                     self.assertEqual((fx.ref("integ"), self._recorded(fx, ws)[:4]), (fx.main if name == "moved" else tip, before))
                     if race is adopt:
                         self.assertEqual(_git(fx.home / "late", "status", "--porcelain"), "")
+
+    def test_a_refused_quick_start_keeps_a_seed_branch_somebody_took_over(self) -> None:
+        from factonio.foundation.store_kanban import CardStateUnknown
+        from factonio.orchestrator import integration_change, start
+
+        def commit(fx: _Flow, seed: str) -> None:
+            _git(fx.checkout, "switch", "-q", seed)
+            _commit(fx.checkout, {"mine.txt": "m"}, "mine")
+            _git(fx.checkout, "switch", "-q", "main")
+
+        def adopt(fx: _Flow, seed: str) -> None:
+            _git(fx.checkout, "worktree", "add", "-q", str(fx.home / "late"), seed)
+
+        def remake(fx: _Flow, seed: str) -> None:
+            _git(fx.checkout, "branch", "-q", "-D", seed)
+            _git(fx.checkout, "branch", seed, "integ")
+
+        def nothing(fx: _Flow, seed: str) -> None:
+            pass
+
+        unreadable = mock.patch.object(integration_change, "get_decision", side_effect=sqlite3.OperationalError("disk I/O error"))
+        for name, race, fault, left in (
+            ("committed", commit, None, "seed"), ("adopted", adopt, None, "seed"), ("made again", remake, None, "seed"),
+            ("untouched", nothing, None, ""), ("Trail unreadable afterwards", nothing, unreadable, "both"),
+        ):
+            with self.subTest(name), _flow() as fx:
+                _git(fx.checkout, "config", "core.logAllRefUpdates", "false")
+                ws, make = fx.start("Mine", integration_branch=None)["workstream"], start.seed_bound_branch
+                before, made = self._recorded(fx, ws)[:4], list[str]()
+
+                def seeded(*args: Any, fx: _Flow = fx, make: Any = make, race: Any = race, made: list[str] = made) -> str:
+                    seed = str(make(*args))
+                    race(fx, seed)
+                    made.extend((seed, fx.ref(seed)))
+                    return seed
+
+                with _losing_row(fx, "quick"), mock.patch.object(start, "seed_bound_branch", seeded), \
+                        fault or contextlib.nullcontext(), self.assertRaises(CardStateUnknown) as caught:
+                    fx.start(mode="quick")
+                (seed, tip), error = made, str(caught.exception)
+                self.assertEqual((self._recorded(fx, ws)[:4], fx.ref(seed), fx.ref("integ")),
+                                 (before, tip if left else "", fx.main if left == "both" else ""))
+                self.assertIn({"": "", "seed": f"local branch '{seed}', created",
+                               "both": f"local branches 'integ', '{seed}', created"}[left], error)
+                self.assertEqual("could not be safely removed" in error, bool(left), error)
+                self.assertNotIn(str(fx.home), error)
+                again = fx.card(fx.start(mode="quick")["task_id"])
+                self.assertEqual((again.completion_contract, fx.ref(again.branch_name)), ("local-only", fx.main))
+
+    def test_a_seed_branch_git_does_not_confirm_is_taken_back_too(self) -> None:
+        from factonio.repos import git_ops
+
+        held, seeds = git_ops.held_ref_update, list[str]()
+
+        @contextlib.contextmanager
+        def unconfirmed(cwd: Path, ref: str, new: str, *args: Any, **kw: Any) -> Iterator[Any]:
+            seeding = "/stack-" in ref and bool(new.strip("0"))
+            with held(cwd, ref, new, *args, **kw) as commit:
+                yield (lambda: seeds.append(ref) if commit() else None) if seeding else commit
+
+        with _flow() as fx:
+            before = _git(fx.checkout, "for-each-ref")
+            with mock.patch.object(git_ops, "held_ref_update", unconfirmed), \
+                    self.assertRaisesRegex(ValueError, "No Build was created: .* may have been created"):
+                fx.start(mode="quick")
+            self.assertEqual((len(seeds), _git(fx.checkout, "for-each-ref"), fx.cards()), (1, before, []))
 
     def test_only_a_branch_made_for_a_row_that_is_missing_is_taken_back(self) -> None:
         for surface in ("owner", "define"):

@@ -1,6 +1,7 @@
 """The local mirror of a fork's integration branch: which commit it should hold (read from the fork, else the upstream
-default) and the one safe way to create ``refs/heads/<branch>`` there. It only ever reads remotes, and never moves an
-existing branch, index or file: a branch that is behind is the owner's to fast-forward with Git."""
+default) and the one safe way to create ``refs/heads/<branch>`` there, and to take back exactly that creation
+(`LocalCreation`), or that of a Card's seed branch. It only ever reads remotes, and never moves an existing branch, index
+or file: a branch that is behind is the owner's to fast-forward with Git."""
 
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from ..foundation.validators import validate_branch_field, validate_git_ref_name
 from ..foundation.vocabulary import contains_holdout_reference
 from . import publish_rules as core
 from .forge import FORGE_ERRORS, entry_checkout, repo_forge
-from .git_ops import lookup_remote_branch, repo_host, verify_commit
+from .git_ops import LocalCreation, lookup_remote_branch, new_creation, repo_host, verify_commit
 from .integration_fork import resolve_integration_fork
 from .repo_origin import forge_remote_path
 
@@ -29,7 +30,6 @@ _facade = sys.modules[__package__]
 LOOKUP_TIMEOUT_S = 30
 _GIT_ERRORS = (OSError, subprocess.SubprocessError, ValueError)
 _FETCH = ("fetch", "--no-tags", "--no-prune", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=")
-_REFLOG = "factonio: integration mirror"
 _UNFINISHED = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer")
 _CHANGED = "it or a worktree changed meanwhile; try again"
 # What a refusal says when the branch is, or may be, not where it was.
@@ -58,11 +58,12 @@ class IntegrationHead(NamedTuple):
 
 
 class MirrorResult(NamedTuple):
-    """``created``: this very call made the branch, and it counts (never for one that was there, whatever its commit)."""
+    """``created``: the receipt when this very call made the branch and it counts (``None`` for one that was there, whatever
+    its commit)."""
 
     synced: bool
     note: str
-    created: bool
+    created: Optional[LocalCreation]
 
 
 def validate_integration_branch(value: Any, cwd: Path) -> str:
@@ -277,19 +278,19 @@ def _uses(cwd: Path, git_dir: Path, ref: str) -> bool:
     return head.returncode != 1 and (head.returncode != 0 or head.stdout.strip() == ref)
 
 
-def _only_created(cwd: Path, ref: str) -> bool:
-    """Whether the reflog of ``ref`` (empty where Git keeps none) holds nothing but a creation made here: a branch that was
-    moved since, or deleted and made again, is somebody else's, even at the same commit."""
-    log = _facade._run_git_ro(["reflog", "show", "--format=%gs", ref, "--"], cwd=cwd)
-    return log.returncode == 0 and log.stdout.splitlines() in ([], [_REFLOG])
+def _only_created(cwd: Path, made: LocalCreation) -> bool:
+    """Whether the reflog of the branch holds exactly the creation ``made``. One that was moved since, or deleted and made
+    again, is somebody else's, even at the same commit; so is one whose reflog is empty, gone or unreadable."""
+    log = _facade._run_git_ro(["reflog", "show", "--format=%H %gs", made.ref, "--"], cwd=cwd)
+    return log.returncode == 0 and log.stdout.splitlines() == [f"{made.sha} {made.marker}"]
 
 
-def _take_back(cwd: Path, ref: str, new: str, known: Sequence[Path]) -> None:
-    """Delete ``ref``, created here at ``new``, unless it is no longer that creation or a worktree beyond the ``known`` ones
-    uses it. One added later cannot: Git refuses to put it on a branch that is locked or gone."""
-    with held_ref_update(cwd, ref, "0" * len(new), new, message=_REFLOG) as commit:
-        if commit is not None and _only_created(cwd, ref) \
-                and not any(_uses(cwd, git_dir, ref) for git_dir in set(_git_dirs(known[0])).difference(known)):
+def _take_back(cwd: Path, made: LocalCreation, known: Sequence[Path]) -> None:
+    """Delete the branch ``made`` here unless it is no longer that creation or a worktree beyond the ``known`` ones uses it.
+    One added later cannot: Git refuses to put it on a branch that is locked or gone."""
+    with held_ref_update(cwd, made.ref, "0" * len(made.sha), made.sha, message=made.marker) as commit:
+        if commit is not None and _only_created(cwd, made) \
+                and not any(_uses(cwd, git_dir, made.ref) for git_dir in set(_git_dirs(known[0])).difference(known)):
             commit()
 
 
@@ -301,30 +302,30 @@ def _still_absent(cwd: Path, ref: str, new: str, seen: _Worktrees) -> bool:
     return now == seen and _occupant(now, ref) is None and _git_dirs(seen.git_dirs[0]) == seen.git_dirs
 
 
-def _settle(cwd: Path, ref: str, new: str, known: Sequence[Path]) -> Optional[str]:
-    """Why the creation of ``ref`` just made does not count, ``None`` when it does."""
+def _settle(cwd: Path, made: LocalCreation, known: Sequence[Path]) -> Optional[str]:
+    """Why the creation just ``made`` does not count, ``None`` when it does."""
     added = set(_git_dirs(known[0])).difference(known)
     if added:
-        _take_back(cwd, ref, new, known)
-    now = read_ref(cwd, ref)
-    if now == new:
+        _take_back(cwd, made, known)
+    now = read_ref(cwd, made.ref)
+    if now == made.sha:
         return _ADDED if added else None
     return {None: _UNKNOWN, "": f"was not updated: {_CHANGED}"}.get(now, _OVERTAKEN)
 
 
-def _create(cwd: Path, ref: str, new: str, seen: _Worktrees) -> Optional[str]:
-    """Create ``ref``; why that does not count, else ``None``. Every index in ``seen`` is held. The branch is locked before
-    the last look at the worktrees, and the look after the commit finds one added around the commit itself."""
+def _create(cwd: Path, made: LocalCreation, seen: _Worktrees) -> Optional[str]:
+    """Create the branch as ``made``; why that does not count, else ``None``. Every index in ``seen`` is held. The branch is
+    locked before the last look at the worktrees, and the look after the commit finds one added around the commit itself."""
     with _held_indexes(seen.git_dirs):
-        with held_ref_update(cwd, ref, new, "0" * len(new), message=_REFLOG) as commit:
+        with held_ref_update(cwd, made.ref, made.sha, "0" * len(made.sha), message=made.marker) as commit:
             if commit is None:
                 return "was not updated: it appeared meanwhile, its name conflicts with another branch, or Git did not " \
                        "answer in time"
-            created = commit() if _still_absent(cwd, ref, new, seen) else False
+            created = commit() if _still_absent(cwd, made.ref, made.sha, seen) else False
             if not created:
                 return _UNKNOWN if created is None else f"was not updated: {_CHANGED}"
         try:
-            return _settle(cwd, ref, new, seen.git_dirs)
+            return _settle(cwd, made, seen.git_dirs)
         except _GIT_ERRORS:  # it was created, whatever cannot be read now
             return _UNKNOWN
 
@@ -338,21 +339,23 @@ def _behind(ref: str, sha: str, checked_out: bool) -> str:
             f"(no other Git command runs), run `{command}` in {place}, then try again")
 
 
-def _refusal(cwd: Path, ref: str, sha: str) -> tuple[Optional[str], bool]:
-    """``(why ref cannot serve as the mirror at sha, whether it was created just now)``."""
+def _refusal(cwd: Path, branch: str, sha: str) -> tuple[Optional[str], Optional[LocalCreation]]:
+    """``(why branch cannot serve as the mirror at sha, its creation when it was made just now)``."""
+    ref = f"refs/heads/{branch}"
     seen = _worktrees(cwd)
     current, unfit = _standing(cwd, ref, sha)
     if unfit is not None:
-        return unfit, False
+        return unfit, None
     worktree = _occupant(seen, ref)
     unsettled = None if worktree is None else _unsettled(worktree)
     if unsettled is not None:
-        return f"was not updated: {unsettled}", False
+        return f"was not updated: {unsettled}", None
     if current is not None:
-        return None if current == sha else _behind(ref, sha, worktree is not None), False
+        return None if current == sha else _behind(ref, sha, worktree is not None), None
     if worktree is not None:
-        return "was not updated: a worktree has it checked out without a commit", False
-    return _create(cwd, ref, sha, seen), True
+        return "was not updated: a worktree has it checked out without a commit", None
+    made = new_creation(branch, sha)
+    return _create(cwd, made, seen), made
 
 
 def refresh_local_mirror(cwd: Path, branch: str, sha: str) -> MirrorResult:
@@ -362,28 +365,27 @@ def refresh_local_mirror(cwd: Path, branch: str, sha: str) -> MirrorResult:
     command at work and concurrent movement return ``synced=False`` with the reason and leave everything as it is, except
     that a branch just created stays when a worktree added meanwhile uses it. Never waits for another command, and never
     raises for a Git failure."""
-    created = False
+    created = None
     try:
-        failure, created = _refusal(cwd, f"refs/heads/{branch}", sha)
+        failure, created = _refusal(cwd, branch, sha)
     except FileExistsError:
         failure = "was not updated: another Git command is at work in a worktree, or left its index.lock or HEAD.lock behind"
     except _GIT_ERRORS:
         failure = "was not updated: Git could not read or update it"
     return MirrorResult(failure is None, f"local branch {branch!r} {failure or ('was created' if created else 'is current')}",
-                        created and failure is None)
+                        created if failure is None else None)
 
 
-def withdraw_local_mirror(cwd: Path, branch: str, sha: str) -> bool:
-    """Take back the local ``branch`` that `refresh_local_mirror` ``created`` at ``sha`` when what it was made for was not
-    recorded; whether it is gone. It stays when a worktree has it checked out, when it was moved or made again since, and
-    while another Git command is at work. Never raises for a Git failure."""
-    ref = f"refs/heads/{branch}"
+def withdraw_local_mirror(cwd: Path, made: LocalCreation) -> bool:
+    """Take back the local branch ``made`` here, a mirror or a Card's seed, when what it was made for was not recorded;
+    whether it is gone. It stays when a worktree has it checked out, when it was moved or made again since or that cannot be
+    ruled out, and while another Git command is at work. Never raises for a Git failure."""
     try:
         seen = _worktrees(cwd)
-        if _occupant(seen, ref) is None:
+        if _occupant(seen, made.ref) is None:
             with _held_indexes(seen.git_dirs):
                 if _worktrees(cwd) == seen:
-                    _take_back(cwd, ref, sha, seen.git_dirs)
-        return read_ref(cwd, ref) == ""
+                    _take_back(cwd, made, seen.git_dirs)
+        return read_ref(cwd, made.ref) == ""
     except _GIT_ERRORS:
         return False

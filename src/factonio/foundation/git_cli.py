@@ -413,11 +413,13 @@ def read_ref(cwd: PathLike, ref: str) -> Optional[str]:
 def held_ref_update(cwd: PathLike, ref: str, new: str, old: str, *, message: str
                     ) -> Iterator[Optional[Callable[[], Optional[bool]]]]:
     """Hold Git's own locks for moving ``ref`` from exactly ``old`` to ``new`` (all zeros: absent) while the caller works.
+    A creation always gets a reflog that starts with ``message``, whatever ``core.logAllRefUpdates`` says.
     Yields the commit call, or ``None`` when Git refused. The call answers ``True`` once ``ref`` is at ``new``, ``False``
     when it is still at ``old``, and ``None`` when neither is certain, which must never be read as unmoved. Leaving
     without it, or dying, changes nothing: Git drops the locks.
     A Git that does not answer within `UPDATE_REF_TIMEOUT_S` is stopped; the caller's own work has no limit."""
-    argv = ["git", "-c", f"core.hooksPath={os.devnull}", "update-ref", "--no-deref", "-m", message, "--stdin"]
+    argv = ["git", "-c", f"core.hooksPath={os.devnull}", "update-ref", "--no-deref",
+            *(() if old.strip("0") else ("--create-reflog",)), "-m", message, "--stdin"]
     proc = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             text=True, env=clean_git_env())
     assert proc.stdin is not None and proc.stdout is not None
