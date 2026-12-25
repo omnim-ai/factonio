@@ -63,9 +63,9 @@ from .panel import (
 from .panel_parts.stamps import REPO_LINE_RE, SELECTED_FINDINGS_LABEL, card_header_block
 from .pause import round_card_ids, round_lane_ids
 from .review_correction import (
-    MANDATORY_LABEL, SEED_BRANCH_RE, WORKSTREAM_RE, FindingFacts, ReviewTarget, assessment_stamps, build_corrections,
-    completed_run, correction_failures, delivered_target, header_stamp as _one, lane_cards, mandatory_findings_stamp,
-    reports_target, round_mismatch, round_reviewed, selection_refusal, specialist_finding,
+    MANDATORY_LABEL, SEED_BRANCH_RE, WORKSTREAM_RE, FindingFacts, ReviewTarget, assessment_stamps, completed_run,
+    delivered_target, header_stamp as _one, lane_cards, mandatory_findings_stamp, repaired_ids, reports_target,
+    round_mismatch, round_reviewed, selection_refusal, specialist_finding,
 )
 from .rounds import PRIOR_SOURCES_LABEL, board_order, prior_sources_stamp, round_lanes
 from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
@@ -399,13 +399,6 @@ def assessment_awaiting(card_status: Any) -> str:
 # --- Repeated blockers -------------------------------------------------------------------------------------------
 
 
-def _repaired_ids(build: Mapping[str, Any], runs: Mapping[str, Any]) -> set[str]:
-    """The finding ids the Build's completing (newest) run reports a well-formed correction of."""
-    reported = build_corrections(str(build["id"]), list(runs.get(build["id"]) or [])[-1:]) or {"items": []}
-    return {fid for item in reported["items"] if isinstance(item, Mapping) and isinstance(item.get("finding_ids"), list)
-            and not correction_failures({"corrections": [item]}, item["finding_ids"]) for fid in item["finding_ids"]}
-
-
 def _branch_roots(builds: Sequence[Mapping[str, Any]], runs: Mapping[str, Any]) -> dict[str, str]:
     """Each unpublished Build branch -> the first branch of its Change: a local Retry continues its stamped seed."""
     roots: dict[str, str] = {}
@@ -456,7 +449,7 @@ def repeated_blockers(ledger: Mapping[str, Any], reports: Sequence[Mapping[str, 
     if not builds or str(builds[-1].get("status") or "").strip().lower() != "done":
         return []
     cards, by_card = {str(t["id"]): t for t in tasks}, {r["card_id"]: r for r in reports}
-    repaired, roots = _repaired_ids(builds[-1], runs), _branch_roots(builds, runs)
+    repaired, roots = repaired_ids(builds[-1], runs), _branch_roots(builds, runs)
     rejects = {r["card_id"] for n in range(1, len(builds) + 1) for r, lanes in round_lanes(reports, n)
                if r["lane"] in lanes and _rejects(r)}
 
