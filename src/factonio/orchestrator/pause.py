@@ -34,7 +34,8 @@ from ..foundation.store_kanban import (
     open_kanban_ro,
     resolve_kanban_db_path,
 )
-from ..foundation.store_kanban import BoardUnavailable, WorkstreamOnOtherBoard, board_health, guarded_ro
+from ..foundation.shared_reads import guarded_ro
+from ..foundation.store_kanban import BoardUnavailable, WorkstreamOnOtherBoard, board_health
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX, StateUnknown
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, RESUME_WORKSTREAM_DECISION, WORKSTREAM_BOARD_DECISION

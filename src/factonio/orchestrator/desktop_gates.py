@@ -14,9 +14,8 @@ import sqlite3
 from typing import Any, Mapping, Optional
 
 from ..config.config import in_worker_context
-from ..foundation.store_kanban import (
-    guarded_ro, open_kanban_ro, query_workstreams_cards, read_snapshot, resolve_kanban_db_path,
-)
+from ..foundation.shared_reads import guarded_ro
+from ..foundation.store_kanban import open_kanban_ro, query_workstreams_cards, read_snapshot, resolve_kanban_db_path
 from ..projections.intervention_reads import current_block
 from ..verification.plan_pins import pinned_choice, plan_pins
 from ..verification.plan_review import DESKTOP, REQUEST_CHANGES, Plan, PlanRefused

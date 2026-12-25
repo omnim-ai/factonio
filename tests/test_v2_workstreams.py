@@ -1575,7 +1575,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(memo._FLIGHTS, {})
 
     def test_one_connection_and_snapshot_per_store_under_a_concurrent_writer(self):
-        for active_wal in (True, False):  # False: an idle store read immutable=1 and re-read whole after a checkpoint
+        for active_wal in (True, False):  # False: an idle, checkpointed store the read itself must pin
             with self.subTest(active_wal=active_wal), _home() as home:
                 self._concurrent_write_during_read(home, active_wal)
 
@@ -1589,11 +1589,11 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         path = f"/v2/workstreams/{enrichment.OTHER}"
         before = self._get(client, path).json()
         memo.clear()
-        real_cards, real_connect, opened, writes = ws.metrics.thread_cards, sqlite3.connect, [], []
+        real_cards, real_connect, opened, fetches = ws.metrics.thread_cards, sqlite3.connect, [], []
 
         def write_then_read(*args: Any, **kwargs: Any) -> Any:  # a writer commits between the version and cards
-            if not writes:
-                writes.append(1)
+            fetches.append(1)
+            if len(fetches) == 1:
                 with contextlib.closing(real_connect(home / "kanban.db", timeout=5)) as conn:
                     conn.execute("UPDATE tasks SET status = 'running' WHERE id = 't_other'")
                     conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_other', 'edited', 2)")
@@ -1615,10 +1615,9 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         after = self._get(client, path).json()
         self.assertNotEqual(after["version"], before["version"])
         self.assertEqual((after["status"], after["running_count"]), ("in_progress", 1))
-        reads = 1 if active_wal else 2  # the immutable read saw the checkpoint and was discarded
-        self.assertEqual((opened.count("kanban.db"), opened.count("trail.db")), (reads, reads))
+        self.assertEqual((opened.count("kanban.db"), opened.count("trail.db"), len(fetches)), (1, 1, 1))  # no replay
         keys = ("version", "status", "running_count")
-        self.assertEqual({k: during[k] for k in keys}, {k: (before if active_wal else after)[k] for k in keys})
+        self.assertEqual({k: during[k] for k in keys}, {k: before[k] for k in keys})
 
     def test_a_get_after_a_trail_post_leaves_no_new_file(self):
         with _home() as home:
@@ -1634,13 +1633,14 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(sorted(str(p.relative_to(home)) for p in home.rglob("*")), before)
 
     def test_an_immutable_read_changed_by_every_attempt_fails_closed(self):
-        from factonio.foundation import store_kanban
+        from factonio.foundation import shared_reads
 
         with _home(fresh=True) as home:
             enrichment = _seed(home)
             _, client = _client()
-            tokens = iter(range(100))  # every stat differs: a checkpoint lands under each immutable read attempt
-            with mock.patch.object(store_kanban, "_file_token", side_effect=lambda _path: next(tokens)):
+            with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
+                conn.execute("PRAGMA journal_mode=DELETE")  # not WAL: no snapshot to pin, so read immutable=1
+            with mock.patch.object(shared_reads, "_file_token", side_effect=range(100)):  # every stat differs
                 res = self._get(client, f"/v2/workstreams/{enrichment.WORKSTREAM}")
             self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
             self.assertEqual(memo.size(), 0)

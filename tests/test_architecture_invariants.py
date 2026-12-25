@@ -1361,7 +1361,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "mechanical_verify_live_progress", "v2_foundation", "v2_insights", "insights_observation",
               "insights_performance_summary", "insights_performance_detail", "insights_hook_isolation",
               "v2_taxonomy", "v2_repos_policy", "v2_trail_ledger", "v2_workstreams", "v2_inbox", "v2_evidence_draft",
-              "v2_unit_rail", "projection_store", "v2_specialists", "v2_workstream_pause",
+              "v2_unit_rail", "projection_store", "v2_specialists", "v2_workstream_pause", "v2_live_reads",
               "v2_retry_history", "v2_retry_rounds", "v2_retry_limit", "v2_workstreams_dependencies", "ci_snapshot_freshness", "v2_ci_freshness",
               "rejection_retry", "rejection_retry_fresh", "rejection_retry_mixed", "rejection_retry_repos",
               "rejection_retry_stamps", "v2_rejection_retirement", "v2_stack_run_evidence", "rejection_dismissal",

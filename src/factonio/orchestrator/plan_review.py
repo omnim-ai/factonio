@@ -12,9 +12,8 @@ from __future__ import annotations
 import os
 import sqlite3
 
-from ..foundation.store_kanban import (
-    guarded_ro, open_kanban_ro, query_workstream_cards, read_snapshot, resolve_kanban_db_path,
-)
+from ..foundation.shared_reads import guarded_ro
+from ..foundation.store_kanban import open_kanban_ro, query_workstream_cards, read_snapshot, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import StateUnknown
 from ..projections.plan_source import PLAN_ROWS, StoreFacts, observe_plan, recorded_board

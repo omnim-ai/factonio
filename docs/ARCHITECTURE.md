@@ -178,7 +178,7 @@ before the admission. It judges the round that `round_scope` selected and never 
 
 | Store | Location | Writer | Readers |
 | --- | --- | --- | --- |
-| `kanban.db` | Hermes home | Hermes Agent (Factonio only through public Kanban APIs) | Factonio, read-only `mode=ro` via [store_kanban.py](../src/factonio/foundation/store_kanban.py) |
+| `kanban.db` | Hermes home | Hermes Agent (Factonio only through public Kanban APIs) | Factonio, read-only `mode=ro` via [store_kanban.py](../src/factonio/foundation/store_kanban.py), or a `query_only` snapshot (`projections/watermark.py`) |
 | `trail.db` (Decision Trail) | `<HERMES_HOME>/plugin-data/factonio/` | [trail/store.py](../src/factonio/trail/store.py), append-only (a parent's `land_change` may append one absorbed `land_change` per proven stacked child, linked by `parent_land_decision_id`) | CLI, Dashboard, Orchestrator |
 | `summaries.db` | `<HERMES_HOME>/plugin-data/factonio/` | [summaries/store.py](../src/factonio/summaries/store.py) (queue + cache) | Dashboard, Desktop UI via API |
 | `observations.db` (worker model-call measurements) | `<root HERMES_HOME>/plugin-data/factonio/` (file `0600`, never through a symlink) | [metrics/worker_observation.py](../src/factonio/metrics/worker_observation.py): the observer hooks of a `factonio` Kanban worker apply turn / compaction markers in memory and hand whitelisted timing / output-token scalars to one bounded, non-blocking writer thread, which proves board generation / Card / run / admitted primary-loop attribution read-only and stores them through [metrics/observation_store.py](../src/factonio/metrics/observation_store.py) (rules in [metrics/observation.py](../src/factonio/metrics/observation.py)); per-call rows expire after 30 days, compact per-run summaries stay | `card_repos.observation_run_keys` scopes board-proven runs by explicit registered Repository evidence before `observation_store.read_run_summaries` / `read_run_calls`, read-only. Complete means no detected gap, not a census: a hard exit or shutdown timeout can lose in-flight evidence. |
@@ -303,8 +303,13 @@ contract: every label, state, eligibility and change notification a `/v2` client
   post unchanged to an existing mutation route, and `accepts_idempotency_key` marks the endpoints that replay an
   `idempotency_key`.
 - `watermark.py` reads `kanban.db` / `trail.db` `mode=ro` plus `os.stat` fingerprints of `pr-gates/` with `publish-bases/`, `repos.json`,
-  `harness_approvals.json` and the root `config.yaml`. It binds each database's lineage (file identity plus the row at
-  the cursor's maximum), so a same-path recreation resets. Its opaque base64url cursor is the stateless, restart-safe
+  `harness_approvals.json` and the root `config.yaml`. The long scope read of `workstreams.load_scope` holds one
+  `query_only` WAL snapshot per store instead (`pin_kanban`, `pin_trail`), so commits neither tear it nor wait for it.
+  SQLite removes its sidecars when it closes, which the last of this process's overlapping reads does
+  (`foundation/shared_reads.py`). A read-only connection of another process that joined that WAL and closes last leaves
+  them until the store's next quiet writer or scope read closes.
+  The watermark binds each database's lineage (file identity plus the row at the cursor's maximum), so a same-path
+  recreation resets. Its opaque base64url cursor is the stateless, restart-safe
   key of `events.py` (`GET /v2/events`, ETag / `304` / long-poll) and of the bounded in-process `memo.py`.
 - `store.py` (thin shell) and `store_codec.py` (pure) persist memoized Workstream views, the open audit rows and the
   `GET /status` shares as strict-JSON files outside the Hermes home (`docs/configuration.md`, Local storage). The first

@@ -4,7 +4,7 @@ Humble Object. The pure core (`project_workstream`, `summary_of`, `page_summarie
 workstream's already-loaded live cards, `GET /cards` meta, governing trail rows, run timers and registry facts into
 the detail payload; the list summary is a slice of that same detail, so list and detail agree by construction. Unit
 states, holds, panels, countersigns, receipts and publish eligibility come from `metrics.workstream_summary` (never
-re-decided here). `load_scope` is the thin shell: ONE `mode=ro` `kanban.db` connection and ONE `trail.db`
+re-decided here). `load_scope` is the thin shell: ONE read-only `kanban.db` connection and ONE `trail.db`
 connection, each inside one read snapshot, serve the watermark, scope, versions, run timers, ``start_workstream``
 titles and the batched `thread_cards` read of the workstreams whose version is not memoized yet.
 """
@@ -58,8 +58,8 @@ from .watermark import (
     has_table,
     host_roots as host_roots,
     kanban_anchors,
-    open_kanban,
-    open_trail,
+    pin_kanban,
+    pin_trail,
     status_shares_key,
     status_version,
     store_identities,
@@ -148,7 +148,7 @@ STAGE_STATES: tuple[str, ...] = ("pending", "running", "pass", "fail", "warn", "
 SCOPES: tuple[str, ...] = ("global", "session")
 LIST_PARAMS: tuple[str, ...] = ("scope", "session_id", "limit", "before", "status", "repo", "focus_session")
 LIMIT_DEFAULT, LIMIT_MAX = 50, 200
-READ_ATTEMPTS = 3  # an idle store checkpointed under an immutable read is re-read, then fails closed (503)
+READ_ATTEMPTS = 3  # a store replaced (or, not WAL, changed) under the read is re-read, then fails closed (503)
 _CURSOR_MAX_CHARS = 512
 _LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
 _DONE_STATES = frozenset({"done", "merged", "countersigned"})
@@ -792,8 +792,8 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
     writer or a stale snapshot, and the same read the projection uses), so a live run's start, update, clear or
     expiry re-keys it at once; never the global maxima, so an unrelated workstream's change keeps this one cached.
 
-    An idle store is read ``immutable=1`` (no sidecar file is left behind); when a writer changed it before the reads
-    finished (`StoreChangedError`) the whole read is discarded and redone, up to `READ_ATTEMPTS` times.
+    Commits neither change nor restart the read (`watermark.pin_kanban`), and it leaves no sidecar file behind; when a
+    store was replaced meanwhile (`StoreChangedError`) the whole read is discarded and redone, `READ_ATTEMPTS` times.
 
     shortcut: arena manifests are not in the memo key, so they refresh with the workstream's next card / trail
     change; add them to the watermark if they must be live."""
@@ -903,7 +903,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
         identities, tokens = store_identities(), (_stat_token(Path(paths[0])), _stat_token(Path(paths[1])))
         token = tokens[1]
         with memo.Batch[str]() as batch:
-            with open_kanban() as kconn, open_trail(unreadable_trail_absent) as tconn, read_snapshot(kconn), trail.read_trail_snapshot(tconn):
+            with pin_kanban() as kconn, pin_trail(unreadable_trail_absent) as tconn, read_snapshot(kconn), trail.read_trail_snapshot(tconn):
                 mark = watermark_on(kconn, tconn, identities)
                 head = _store_header(kconn, tconn, identities)
                 restore(head)  # once per process and home: persisted entries enter the memo under their stored versions

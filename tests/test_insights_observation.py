@@ -1147,6 +1147,36 @@ class TestObservationRetention(unittest.TestCase):
         state, summary, calls = store.read_run_calls(self.ctx.key, now=self.now, db_path=self.db)
         self.assertEqual((state, summary and summary.calls, len(calls)), ("ok", 2, 2))
 
+    def test_observation_reads_survive_a_commit_and_checkpoint_under_an_empty_wal(self):
+        def summaries(db: Path) -> tuple[Any, ...]:
+            state, runs = store.read_run_summaries([self.ctx.key], db_path=db)
+            return state, runs[self.ctx.key].calls if runs else None
+
+        def calls(db: Path) -> tuple[Any, ...]:
+            state, summary, rows = store.read_run_calls(self.ctx.key, now=self.now, db_path=db)
+            return state, summary and summary.calls, len(rows)
+
+        for read, before, after in ((summaries, ("ok", 1), ("ok", 2)), (calls, ("ok", 1, 1), ("ok", 2, 2))):
+            with self.subTest(read=read.__name__):
+                db = self.home / f"{read.__name__}.db"
+                store.record_calls(self.ctx, [self._fact("first", 30)], now=self.now, db_path=db)
+                keeper = sqlite3.connect(db)
+                self.addCleanup(keeper.close)
+                keeper.execute("SELECT 1 FROM runs").fetchall()
+                self.assertEqual(Path(f"{db}-wal").stat().st_size, 0)
+                check, reading = store._check_schema, [True]
+
+                def commit_after_check(conn: Any, db: Path = db, keeper: Any = keeper, check: Any = check,
+                                       reading: list[bool] = reading) -> None:
+                    check(conn)
+                    if reading and reading.pop():  # the read's own check, not the writer's
+                        store.record_calls(self.ctx, [self._fact("second", 20)], now=self.now, db_path=db)
+                        keeper.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+
+                with mock.patch.object(store, "_check_schema", side_effect=commit_after_check):
+                    self.assertEqual(read(db), before)
+                self.assertEqual((reading, read(db)), ([], after))
+
     def test_observation_detail_states_and_hostile_rows(self):
         self.assertEqual(store.read_run_calls("k", now=self.now, db_path=self.db)[0], "unavailable")
         self.assertEqual(store.read_run_summaries(["k"], db_path=self.db), ("missing", {}))
