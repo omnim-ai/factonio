@@ -281,7 +281,8 @@ class RetryContext(NamedTuple):
     """What one more Retry of a Unit is judged on. ``limit`` / ``entry``: `unit_retry_entry`; ``tasks`` / ``builds``: the
     Workstream's Cards and the Unit's Builds without merge-only ones; ``budget``: `build_budget` of ``entry``;
     ``decision``: the owner's governing Retry-limit decision, ``amended``: its amendment is done; ``mode``:
-    `resolved_mode`; ``reruns``: what specialist reruns spent from that decision's fresh limit (``None``: unreadable)."""
+    `resolved_mode`; ``reruns``: what specialist reruns spent from that decision's fresh limit (``None``: unreadable);
+    ``answered``: the `answered_stamp_line` of a Build created now."""
 
     limit: Optional[int]
     entry: Optional[Mapping[str, Any]]
@@ -292,6 +293,7 @@ class RetryContext(NamedTuple):
     amended: bool
     mode: Optional[str]
     reruns: Optional[int]
+    answered: str
 
 
 def retry_decision_rows(workstream: str) -> list[dict[str, Any]]:

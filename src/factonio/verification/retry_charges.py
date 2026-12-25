@@ -3,10 +3,12 @@
 `panel.summarize_unit_retries` counts the Builds. Every admitted ``rerun_specialist`` row is one more Retry of its Unit,
 whatever became of its Card; it is never a Build, an execution or a round. The Builds are counted on each reviewer's
 controlling attempt (`_answered`): a rejection whose replacement had passed when the next Build was created earns no charge.
+The Build Card records that decision when it is created (`answered_stamp_line`), so nothing later changes its charge.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
@@ -33,6 +35,8 @@ class RetryRecords(NamedTuple):
 NO_RECORDS = RetryRecords()
 UNKNOWN_RETRIES = "the Retries this Unit used cannot be read"
 _UNKNOWN: Any = object()
+_ANSWERED_LABEL = "- Answered rejections:"
+_ANSWERED_RE = re.compile(rf"{_ANSWERED_LABEL} (?:none|(`[A-Za-z0-9_]+`(?: `[A-Za-z0-9_]+`)*))")
 
 
 def _round_of(record: Row) -> Mapping[str, Any]:
@@ -86,12 +90,26 @@ def _had_passed(reviewer: ReplacedReviewer, card: Row, runs: Mapping[Any, Any], 
         and isinstance(findings, list) and all(isinstance(f, str) for f in findings)
 
 
-def _answered(cards: Sequence[Row], runs: Mapping[Any, Any], replaced: Sequence[ReplacedReviewer]) -> set[str]:
-    """The specialist Cards whose rejection does not charge the next Build of their Unit: a rerun ``replaced`` each before
-    that Build, and the attempt that controlled the review when the Build was created had passed. A replacement that is
-    missing, late or anything but a pass answers nothing, so the Build stays charged."""
-    out: set[str] = set()
+def _controlled(reviewer: ReplacedReviewer, seen: Mapping[str, Row], board: Collection[str], runs: Mapping[Any, Any],
+                cutoff: Any) -> Collection[str]:
+    """The attempts of ``reviewer`` its valid pass had answered when a Build was created at ``cutoff``, from the Cards."""
+    # An attempt made after this Build is not its concern. One whose Card is gone never passed, and it controlled
+    # unless its row proves a later second (`orchestrator.specialist_rerun` never admits one in the Build's own).
+    ids = [i for i, at in zip(reviewer.card_ids, reviewer.admitted_at, strict=True)
+           if i in seen or i not in board and (at is None or at <= cutoff)]
+    last = seen.get(ids[-1]) if ids else None
+    passed = last is not None and _header_repo(last) == reviewer.repo and _had_passed(reviewer, last, runs, cutoff)
+    return ids[:-1] if passed else ()
+
+
+def _answered(cards: Sequence[Row], runs: Mapping[Any, Any], replaced: Sequence[ReplacedReviewer]) -> dict[str, set[str]]:
+    """Per Build that follows a ``replaced`` attempt, the specialist Cards whose rejection does not charge it: a rerun
+    replaced each before that Build, and the attempt that controlled the review when it was created had passed. What the
+    Build recorded then (`answered_stamp_line`) decides, whatever became of those Cards since; the Cards decide for one
+    that recorded nothing. A replacement that is missing, late or anything but a pass answers nothing."""
+    out: dict[str, set[str]] = {}
     board = {str(c["id"]) for c in cards}
+    earlier = {i for reviewer in replaced for i in reviewer.card_ids[:-1]}
     since: dict[tuple[str, Any], dict[str, Row]] = {}  # per Unit: its specialist Cards since its newest Build
     for card in counted_cards(cards, runs) if replaced else ():
         unit = card["unit"] if "unit" in card else parse_unit_slug(card.get("body"))
@@ -99,17 +117,33 @@ def _answered(cards: Sequence[Row], runs: Mapping[Any, Any], replaced: Sequence[
         if phase == SPECIALIST_PHASE:
             since.setdefault(key, {})[str(card["id"])] = card
         elif phase == "build":
-            seen = since.pop(key, {})
-            for reviewer in replaced if _is_time(card.get("created_at")) else ():
-                # An attempt made after this Build is not its concern. One whose Card is gone never passed, and it controlled
-                # unless its row proves a later second (`orchestrator.specialist_rerun` never admits one in the Build's own).
-                ids = [i for i, at in zip(reviewer.card_ids, reviewer.admitted_at, strict=True)
-                       if i in seen or i not in board and (at is None or at <= card["created_at"])]
-                last = seen.get(ids[-1]) if ids else None
-                if last is not None and _header_repo(last) == reviewer.repo \
-                        and _had_passed(reviewer, last, runs, card["created_at"]):
-                    out.update(ids[:-1])
+            seen, cutoff = since.pop(key, {}), card.get("created_at")
+            if not earlier & seen.keys():
+                continue
+            found = _recorded_answers(card.get("body"))
+            if found is None:
+                found = {i for r in replaced for i in _controlled(r, seen, board, runs, cutoff)} if _is_time(cutoff) else set()
+            out[str(card["id"])] = found & earlier & seen.keys()
     return out
+
+
+def _recorded_answers(body: Any) -> Optional[set[str]]:
+    """The Cards of a Build Card's ``- Answered rejections:`` header stamp; ``None`` without one. A repeated or malformed
+    stamp answers nothing."""
+    lines = [line for line in card_header_block(body).splitlines() if line.startswith(_ANSWERED_LABEL)]
+    if not lines:
+        return None
+    ids = _ANSWERED_RE.fullmatch(lines[0]) if len(lines) == 1 else None
+    return set(ids[1].replace("`", "").split()) if ids and ids[1] else set()
+
+
+def answered_stamp_line(cards: Sequence[Row], runs: Mapping[Any, Any], records: RetryRecords, workstream: str,
+                        unit: Optional[str], now: int) -> str:
+    """The header line that binds to a new Build of ``unit``, created with its Card, which rejections it answers for good
+    (``none``: it is charged for them); ``""`` when no rerun replaced an attempt since the Unit's newest Build."""
+    build = {"id": "", "phase": "build", "workstream": workstream, "unit": unit, "created_at": now}
+    answered = _answered([*cards, build], runs, records.replaced).get("")
+    return "" if answered is None else f"{_ANSWERED_LABEL} {' '.join(f'`{i}`' for i in sorted(answered)) or 'none'}\n"
 
 
 def _header_repo(card: Row) -> Optional[str]:
@@ -124,7 +158,8 @@ def unit_retries(tasks: Sequence[Row], runs: Any, records: RetryRecords, *, max_
     Builds' own. A Unit with reruns and no Build gets an entry when ``tasks`` are one Workstream's."""
     cards = repair_cards(tasks, records.merge_only)
     if isinstance(runs, Mapping):  # an answered rejection reads as a run without a Verdict; the Card and its charge stay
-        runs = {**runs, **{cid: [{}] for cid in _answered(cards, runs, records.replaced)}}
+        answered = _answered(cards, runs, records.replaced).values()
+        runs = {**runs, **{cid: [{}] for ids in answered for cid in ids}}
     out = summarize_unit_retries(cards, runs, max_retries=max_retries, implicit_unit=implicit_unit)
     names = {str(t.get("workstream") or "") for t in cards}
     mine = [r for r in records.reruns or () if str(r.get("workstream") or "") in names]

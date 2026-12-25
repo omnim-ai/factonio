@@ -232,7 +232,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
         **(approved.evidence if approved else {}),
         **({"retry_finding_ids": finding_ids} if finding_ids is not None else {}),
     }, None, (approved.card_line if approved else "") + \
-        (retry_decision_stamp_line(decision_id) if decision_id else "") + mandatory + \
+        (retry_decision_stamp_line(decision_id) if decision_id else "") + limit["answered"] + mandatory + \
         (selected.stamp if selected else ""), \
         limit["decision_section"] + (selected.section if selected else "") + ledger + correction_section(owed), \
         approved, selected

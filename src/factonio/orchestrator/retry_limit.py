@@ -5,6 +5,7 @@ the owner's recorded ``retry_limit_decision`` and the Define amendment Card that
 from __future__ import annotations
 
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
@@ -37,7 +38,7 @@ from ..verification.retry_assessment import (
     owner_reason_required, promise_approval_failures, promise_digest, render_amendment_card, render_assessment_card,
     render_fix_inventory, render_owner_direction, repeat_reason, retry_allowance, retry_choice_failures,
 )
-from ..verification.retry_charges import RetryRecords, build_budget, epoch_charges, unit_retries
+from ..verification.retry_charges import RetryRecords, answered_stamp_line, build_budget, epoch_charges, unit_retries
 from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
     RetryContext, awaited_repeats, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
@@ -85,7 +86,8 @@ def load_unit_retry_context(workstream: str, repo: Mapping[str, Any], unit: Opti
                               tasks=tasks, runs=runs) if builds else None
     reruns = epoch_charges(records, workstream, unit, None if decision is None else str(decision["id"]))
     return RetryContext(limit, entry, tasks, builds, build_budget(entry, limit), decision,
-                        amendment_done(tasks, decision, workstream, unit), resolved_mode(workstream, tasks, runs), reruns)
+                        amendment_done(tasks, decision, workstream, unit), resolved_mode(workstream, tasks, runs), reruns,
+                        answered_stamp_line(tasks, runs, records, workstream, unit, int(time.time())))
 
 
 def _decision_section(decision: Mapping[str, Any], runs: Mapping[str, Any], mode: Optional[str]) -> str:
@@ -103,15 +105,13 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                       repair: Callable[[], Any] = str) -> dict[str, Any]:
     """Allow another Build of ``unit`` or raise `RetryLimitReached` (spawning the one assessment Card).
 
-    A request whose only reason would be open advisories (`advisory_only_retry`) raises ``ValueError`` first: no
-    Card, assessment or Retry (``selected``: validated `retry_finding_ids` are the reason, so only that refusal is
-    skipped). ``repair`` (`gate_retry.gate_repair`) is called only then: it returns a ``str``, the refusal's next step, or
-    the reason that lifts it. Returns ``{entry, decision_id, decision_section, repair}``: the retry entry, the governing
-    decision the Build is stamped with (``None`` under the plain budget) and the ``## Fix Inventory`` a
-    ``complete_fix`` Build carries. Merge-only Builds are left out throughout (`merge_only.repair_cards`): the limit,
-    its assessment and the owner's decision stay on the last real repair. Must run under `kanban_spawn_lock`.
+    A request whose only reason would be open advisories (`advisory_only_retry`) raises ``ValueError`` first: no Card,
+    assessment or Retry (not when ``selected``: validated `retry_finding_ids` are the reason). Only then ``repair``
+    (`gate_retry.gate_repair`) returns the refusal's next step (a ``str``) or the reason that lifts it. Returns the retry
+    entry, the decision to stamp (``None``: plain budget), the `answered_stamp_line`, the ``## Fix Inventory`` and that
+    reason, all without merge-only Builds (`merge_only.repair_cards`). Must run under `kanban_spawn_lock`.
     """
-    limit, entry, tasks, builds, budget, decision, amended, mode, reruns = load_unit_retry_context(
+    limit, entry, tasks, builds, budget, decision, amended, mode, reruns, answered = load_unit_retry_context(
         workstream, repo, unit, tasks, runs)
     reason = None if selected else _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision, repair)
     directed = decision is not None and decision_effect(mode, decision["choice"]) == "directed_build"
@@ -121,7 +121,7 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                                   unfinished_verify_cards(tasks, unit)))
     repeats = awaited_repeats(workstream, board, repo, unit, tasks, runs, builds, decision, verdict["allowed"])
     if verdict["allowed"] and not repeats:
-        return {"entry": entry, "decision_id": verdict["decision_id"], "repair": reason,
+        return {"entry": entry, "decision_id": verdict["decision_id"], "repair": reason, "answered": answered,
                 "decision_section": _decision_section(decision, runs, mode) if decision else ""}
     payload = {"unit": unit, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit,
                "assessment_task_id": None, "decision_id": verdict["decision_id"], "awaiting": verdict["awaiting"]}

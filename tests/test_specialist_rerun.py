@@ -294,6 +294,40 @@ class TestRerunCore(unittest.TestCase):
 # --- The admission, on a real board, Trail and checkout -------------------------------------------------------------------
 
 
+    def test_what_a_build_recorded_about_its_rejections_is_final_and_a_broken_record_frees_nothing(self):
+        header = "- Repository: `acme/svc` (`/x`)\n" + ps.specialist_stamp_line("sdk", "required", "1" * 64, "2" * 64)
+        attempts = [_task("t_a", 3, body=header, phase="verify-specialist"), _task("t_b", 4, body=header, phase="verify-specialist")]
+        meta = {"verdict": "pass", "reviewer_id": "sdk", "head_sha": "a" * 40, "reason": "r", "findings": []}
+        runs = {"t_v": [{"outcome": "completed", "metadata": {"verdict": "pass"}}],
+                "t_a": [{"outcome": "completed", "started_at": 3, "ended_at": 3, "metadata": {**meta, "verdict": "reject"}}],
+                "t_b": [{"outcome": "completed", "started_at": 4, "ended_at": 5, "metadata": meta}]}
+        records = rc.RetryRecords(replaced=[rn.ReplacedReviewer("acme/svc", "a" * 40, "sdk", ("t_a", "t_b"), (3, 4))])
+
+        def stamp(now: int, unit: str = UNIT, cards: Any = attempts, told: rc.RetryRecords = records) -> str:
+            return rc.answered_stamp_line([_task("t_1", 1), *cards], runs, told, WS, unit, now)
+
+        def charge(body: str, cards: Any = attempts) -> int:
+            tasks = [_task("t_1", 1), _task("t_v", 2, phase="verify-code"), *cards, _task("t_2", 9, body=body)]
+            return int(rc.unit_retries(tasks, runs, records, max_retries=3)["by_card"]["t_2"])
+
+        free, charged = "- Answered rejections: `t_a`\n", "- Answered rejections: none\n"
+        for name, want, got in (("answered", free, stamp(5)), ("not yet passed", charged, stamp(4)),
+                                ("the pass is gone", charged, stamp(9, cards=attempts[:1])),
+                                ("another Unit", "", stamp(9, "u2")), ("no rerun", "", stamp(9, told=rc.NO_RECORDS)),
+                                ("a newer Build came between", "", stamp(9, cards=[*attempts, _task("t_x", 8)]))):
+            with self.subTest(name):
+                self.assertEqual(got, want)
+        for name, body, cards, want in (
+                ("recorded, the pass deleted since", free, attempts[:1], 0), ("recorded as charged, passed since", charged, attempts, 1),
+                ("nothing recorded: the Cards decide", "", attempts, 0), ("nothing recorded, the pass deleted", "", attempts[:1], 1),
+                ("twice", free + free, attempts, 1), ("malformed", "- Answered rejections: t_a\n", attempts, 1),
+                ("empty", "- Answered rejections:\n", attempts, 1), ("trailing text", free[:-1] + " x\n", attempts, 1),
+                ("a Card no rerun replaced", "- Answered rejections: `t_b`\n", attempts, 1),
+                ("in free text, not the header", "\n## Unit\n" + free, attempts[:1], 1)):
+            with self.subTest(name):
+                self.assertEqual(charge(body, cards), want)
+
+
 class _Forge:
     """A forge whose one Change #7 is ``state`` at ``live``."""
 
@@ -929,8 +963,8 @@ def _all_cards() -> list[str]:
         return [str(r[0]) for r in conn.execute("SELECT id FROM tasks")]
 
 
-def _build(unit: Optional[str] = UNIT) -> dict[str, Any]:
-    args = {"repo": "acme/svc", "workstream": WS, "title": "Again", "body": "Fix", **({} if unit is None else {"unit": unit})}
+def _build(unit: Optional[str] = UNIT, **over: Any) -> dict[str, Any]:
+    args = {"repo": "acme/svc", "workstream": WS, "title": "Again", "body": "Fix", **({} if unit is None else {"unit": unit}), **over}
     return json.loads(_tools()["factonio_spawn_build"]["handler"](args, session_id="s"))
 
 
@@ -1083,6 +1117,74 @@ class TestSharedRetries(_Case):
             build = _build()
             self.assertTrue(build["ok"], build)
             self.assertEqual(self._counted(fx, build["task_id"]), (1, 3), "a missing attempt never frees a Build")
+
+    def test_deleting_the_pass_that_freed_a_build_charges_nothing_and_still_blocks_the_review(self):
+        from tests.test_v2_retry_limit import API, _client
+
+        def shown() -> set[int]:
+            return {u["retry_summary"]["used"] for u in _client()[1].get(f"{API}/v2/workstreams/{WS}").json()["units"]}
+
+        for first, unit in (("reject", UNIT), ("reject", None), ("pass", UNIT)):
+            with self.subTest(first=first, unit=unit), fixture(max_retries=2, unit=unit) as fx:
+                self._reviewed(fx, first, "pass")
+                build = _build(unit, idempotency_key="again")["task_id"]
+                recorded, passed = _get_task(build).body, _rows()[0]["card_id"]
+                self.assertEqual((self._counted(fx, build, unit), shown()), ((0, 1), {1}))
+                _archive(passed)
+                self.assertEqual((self._counted(fx, build, unit), shown()), ((0, 1), {1}))
+                _delete(passed)
+                self.assertEqual((self._counted(fx, build, unit), shown()), ((0, 1), {1}), "one admission, one Retry")
+                self.assertEqual(_build(unit, idempotency_key="again")["task_id"], build)
+                self.assertEqual(_get_task(build).body, recorded, "a replay records nothing anew")
+                if unit is not None:
+                    self.assertEqual(_reviewer()["state"], "missing", "the review itself reads only what is there")
+                _complete(build, None, repo="acme/svc", branch="feat", head_sha=fx.head)
+                self.assertEqual((self._counted(fx, build, unit), shown()), ((0, 1), {1}))
+                following = _build(unit)
+                self.assertTrue(following["ok"], following)
+
+    def test_a_pass_deleted_before_the_build_or_reported_after_it_leaves_the_build_charged(self):
+        with self.subTest("deleted before"), fixture(max_retries=5) as fx:
+            self._reviewed(fx, "reject", "pass")
+            _archive(_rows()[0]["card_id"])
+            _delete(_rows()[0]["card_id"])
+            self.assertEqual(self._counted(fx, _build()["task_id"]), (1, 2))
+        with self.subTest("reported after"), fixture(max_retries=5) as fx:
+            self._reviewed(fx, "reject")
+            build = _build()["task_id"]
+            _archive(build)
+            fx.settle(card=fx.tool()["card_id"])
+            self.assertEqual(self._counted(fx, build), (1, 2))
+        with self.subTest("the free Build outlives every attempt after it"), fixture(max_retries=5) as fx:
+            self._reviewed(fx, "reject", "pass")
+            build = _build()["task_id"]
+            _archive(build)
+            self.assertTrue(fx.tool(expected_attempt=2)["ok"])
+            for row in _rows():
+                _archive(row["card_id"])
+                _delete(row["card_id"])
+            self.assertEqual(self._counted(fx, build), (0, 2))
+
+    def test_a_branch_that_moves_while_the_request_waits_out_the_second_is_refused(self):
+        from factonio.orchestrator import specialist_rerun as shell
+
+        with fixture() as fx:
+            self._reviewed(fx, "pass")
+            _archive(_build()["task_id"])
+            before = _task_count(), 0
+            with mock.patch.object(shell, "_outlast_second",
+                                   side_effect=lambda _builds: _git(fx.repo, "update-ref", "refs/heads/feat", fx.base)) as wait:
+                self.assert_refused(fx.tool(), "full Verify", before)
+            wait.assert_called_once()
+
+    def test_a_round_whose_build_card_was_deleted_asks_for_a_full_verify(self):
+        with fixture() as fx:
+            self._reviewed(fx, "pass")
+            _archive(fx.build)
+            self.assertTrue(fx.tool(reviewer_id="maint")["ok"], "an archived Build Card still stands")
+            _delete(fx.build)
+            self.assert_refused(fx.tool(), f"Build Card {fx.build}, which this Verify round reviewed, no longer exists; run a "
+                                           "fresh full Verify", (_task_count(), 1))
 
     def test_an_attempt_is_never_admitted_in_the_second_an_archived_later_build_was_created_in(self):
         from factonio.orchestrator import specialist_rerun as shell

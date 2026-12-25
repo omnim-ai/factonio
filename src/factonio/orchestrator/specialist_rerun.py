@@ -167,7 +167,8 @@ def _guard_limit(workstream: str, board: Optional[str], repo: Row, unit: Optiona
     `RetryLimitReached` (`specialist_rerun.rerun_allowance`), starting or reusing the one assessment Card when the limit
     can be assessed. As for a Build, only an assessment stamped with repeated blockers is waited for below the limit too.
     Must run under `kanban_spawn_lock`, after every other check: only a valid request may start an assessment."""
-    limit, entry, tasks, builds, _, decision, amended, mode, reruns = load_unit_retry_context(workstream, repo, unit, tasks, runs)
+    limit, entry, tasks, builds, _, decision, amended, mode, reruns, _ = load_unit_retry_context(
+        workstream, repo, unit, tasks, runs)
     if reruns is None:
         raise ValueError("trail.db is unreadable; the Retries this Unit used are unknown.")
     used = int((entry or {}).get("retries") or 0)
@@ -233,9 +234,12 @@ def _admit(conn: Any, repo: Row, request: RerunRequest, actor: str, session_id: 
     binding = round_binding(row, roster, str(repo["repo"]))
     if binding["workstream"] != workstream:
         raise ValueError(f"Verify round {row['id']} does not belong to Workstream {workstream}")
+    if binding["parent"] and conn.execute("SELECT 1 FROM tasks WHERE id = ?", (binding["parent"],)).fetchone() is None:
+        raise ValueError(f"Build Card {binding['parent']}, which this Verify round reviewed, no longer exists; run a fresh "
+                         "full Verify")
     builds = require_current_build(tasks, binding)
-    live = prove_target(repo, request.change_id, binding)  # may wait for a forge, so before the settings are held
     _outlast_second([b for b in builds if str(b["id"]) != binding["parent"]])
+    live = prove_target(repo, request.change_id, binding)  # may wait for a forge, so before the settings are held
     with _settings_held(repo) as repo:
         ctx, entry = _plan(repo, request, row, roster, binding, live, session_id, board)
         budget, epoch = _guard_limit(workstream, board, repo, binding["unit"], tasks, runs)
