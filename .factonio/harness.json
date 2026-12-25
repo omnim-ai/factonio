@@ -533,16 +533,16 @@
         "src/factonio/verification/formal.py",
         "src/factonio/verification/formal_parts/**"
       ],
-      "sync_commit": "41473003edde8bf733fc9ede2a641fc255db1913",
+      "sync_commit": "0c057c5c4d27b45247d094b6910715192972ba04",
       "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Mechanical Checks not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
-        "verified_commit": "41473003edde8bf733fc9ede2a641fc255db1913",
-        "verified_at": "2026-12-25T22:21:18Z",
+        "verified_commit": "0c057c5c4d27b45247d094b6910715192972ba04",
+        "verified_at": "2026-12-25T23:13:43Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/fast_path_trace.json",
-      "covered_sha256": "9559cd90c0c7059d609543d6272a3c3492b39125087035d740ea3582250db890"
+      "covered_sha256": "05bf28a16064b72453b989bff8a0b0c6d2dcf1037f4ddff4f79028e8a0e3f56c"
     },
     {
       "name": "publish-merge-formal",
