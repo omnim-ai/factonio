@@ -35,6 +35,10 @@ class RebaseRefused(ValueError):
         self.fields = fields
 
 
+class RebaseUnreadable(RebaseRefused):
+    """The live Change or its remote could not be read, so nothing is known about it."""
+
+
 # --- request -----------------------------------------------------------------------------------------------------
 
 
@@ -156,7 +160,7 @@ def require_target(gate: Mapping[str, Any], *, full_repo: str, default_branch: s
     )
     problem = next((why for ok, why in checks if not ok), None)
     if problem is not None:
-        raise RebaseRefused(problem)
+        raise (RebaseRefused if gate.get("ok") is True else RebaseUnreadable)(problem)
     return str(branch)
 
 

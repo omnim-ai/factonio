@@ -19,7 +19,7 @@ from typing import Any, Mapping, Optional
 from ..arena.arena import MANIFEST_NAME
 from ..arena.arena.manifests import load_manifest, runs_root
 from ..config.config import (
-    PLUGIN_ID, WORKER_PROFILE, kanban_spawn_lock, plan_approval_lock, resolve_publish_policy,
+    PLUGIN_ID, WORKER_PROFILE, in_worker_context, kanban_spawn_lock, plan_approval_lock, resolve_publish_policy,
 )
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, WorkstreamOnOtherBoard, board_file, check_card_creation,
@@ -31,11 +31,10 @@ from ..trail import log_decision, read_workstream_rows
 from ..verification.decision_host import Caller, caller_verdict
 from ..verification.panel_parts.stamps import ARENA_TAG_RE, card_header_block
 from ..verification.plan_review import (
-    SYNTHESIS, OwnerChoice, Plan, PlanRefused, Producer, Target, feedback_failure, request_due, revision_section,
+    SYNTHESIS, OwnerChoice, Plan, PlanRefused, PlanUnavailable, Producer, Target, request_due, revision_section,
     revision_stamp,
 )
 from .common import facade, phase_model_kwargs
-from .define_guardrails import references_scenarios, scan_scenarios
 from .pause_owner import board_slug
 from .start import define_request, start_card_plan
 
@@ -52,21 +51,6 @@ class Brief:
     mode: str
     issue_number: Optional[int] = None
     escaped_from: Optional[str] = None
-
-
-def require_feedback(workstream: str, why: Any) -> None:
-    """`PlanRefused` unless ``why`` can go to Define exactly as given and names no hidden scenario."""
-    failure = feedback_failure(why)
-    if failure is None:
-        scenarios = runs_root() / safe_workstream_dirname(workstream) / "holdout"
-        try:
-            hidden = references_scenarios(why, scenarios, scan_scenarios(scenarios))
-        except OSError:
-            raise PlanRefused("The feedback could not be checked against private verification material. Nothing was "
-                              "recorded.") from None
-        failure = "--why must not name private verification material." if hidden else None
-    if failure is not None:
-        raise PlanRefused(f"{failure} Nothing was recorded.")
 
 
 def _start_brief(row: Mapping[str, Any], cards: Mapping[str, Mapping[str, Any]]) -> Optional[Brief]:
@@ -92,16 +76,21 @@ def _arena_brief(plan: Plan, cards: Mapping[str, Mapping[str, Any]]) -> Optional
 
 def original_brief(plan: Plan) -> Brief:
     """What ``plan``'s Workstream was asked for: its newest Define start, else the Arena that produced the plan.
-    `PlanRefused` when neither can be read."""
+    `PlanRefused` when neither names it, `PlanUnavailable` when a store cannot be read."""
     try:
         repo_slug = str(facade().get_repo(plan.target.repository)["slug"])
         status, rows, _ = query_workstream_cards(Path(plan.target.board), workstream=plan.target.workstream)
-        cards = {str(row["id"]): row for row in rows} if status == "ok" else {}
+        if status != "ok":
+            raise sqlite3.OperationalError(f"kanban.db is {status}")
+        cards = {str(row["id"]): row for row in rows}
         starts = [row for row in read_workstream_rows(plan.target.workstream, ("start_workstream",))
                   if row["repo_slug"] == repo_slug]
         briefs = (_start_brief(row, cards) for row in reversed(starts))
         found = next((brief for brief in briefs if brief is not None), None) or _arena_brief(plan, cards)
-    except (StateUnknown, sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+    except (StateUnknown, sqlite3.Error, OSError, ValueError):
+        raise PlanUnavailable("The board, the Decision Trail or the Repository registry could not be read, so the "
+                              "Workstream's original request is unknown.") from None
+    except (KeyError, TypeError):
         found = None
     if found is None:
         raise PlanRefused("The Workstream's original request could not be read, so the plan cannot go back to Define. "
@@ -191,14 +180,30 @@ def _deliver(target: Target, version: str, decision_id: str) -> str:
 def deliver_revision(shown: Plan, decision_id: str, *, caller: Caller, support: Mapping[str, Mapping[str, Any]]) -> str:
     """The Define Card that delivers the owner's recorded request ``decision_id`` on the plan they were ``shown``,
     created unless it exists. `PlanRefused` says why there is none yet; the request stays recorded."""
-    verdict, target = caller_verdict(caller, support), shown.target
+    verdict = caller_verdict(caller, support)
     if not verdict.allowed:
         raise PlanRefused(verdict.reason)
-    recorded = f"Your request is recorded (decision {decision_id}), but no Define Card delivers it yet."
-    retry = "To deliver it later, repeat the same command with the same feedback."
+    card_id, reason = deliver_recorded(shown.target, str(shown.version), decision_id)
+    if card_id is None:
+        raise PlanRefused(f"Your request is recorded (decision {decision_id}), but no Define Card delivers it yet. "
+                          f"{reason} To deliver it later, repeat the same command with the same feedback.")
+    return card_id
+
+
+def require_owner_process() -> None:
+    """``PermissionError`` in a worker: no Card's run decides on a plan or delivers the owner's request."""
+    if in_worker_context():
+        raise PermissionError("the plan decision is owner-only and refused in the factonio worker profile and Kanban "
+                              "worker runs")
+
+
+def deliver_recorded(target: Target, version: str, decision_id: str) -> tuple[Optional[str], str]:
+    """``(Define Card, "")`` of the recorded request ``decision_id``, created unless it exists, else ``(None, why there
+    is none yet)``. Its caller proved the owner on its own surface; a worker is refused here too."""
+    require_owner_process()
     try:
         with kanban_spawn_lock(Path(target.board)), plan_approval_lock():
-            return _deliver(target, str(shown.version), decision_id)
+            return _deliver(target, version, decision_id), ""
     except PlanRefused as exc:
         reason = str(exc)
     except WorkstreamOnOtherBoard:
@@ -207,4 +212,4 @@ def deliver_revision(shown: Plan, decision_id: str, *, caller: Caller, support: 
         reason = str(exc)
     except (StateUnknown, sqlite3.Error, OSError, ValueError):  # their text can name host paths
         reason = "The board, the Decision Trail or a setting could not be read or written."
-    raise PlanRefused(f"{recorded} {reason} {retry}")
+    return None, reason

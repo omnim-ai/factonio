@@ -25,7 +25,7 @@ from .git_ops import fetch_branch, remote_branch_commit, verify_commit
 from .pause_gate import live_source_refusal
 from .pr_gate import inspect_pr_gate
 from .rebase_core import (
-    HeadUpdate, RebaseRefused, RebaseRequest, follow_updates, newest_completed_build, require_target,
+    HeadUpdate, RebaseRefused, RebaseRequest, RebaseUnreadable, follow_updates, newest_completed_build, require_target,
 )
 
 
@@ -126,8 +126,10 @@ def load_provenance(req: RebaseRequest, entry: Mapping[str, Any]) -> Provenance:
     recorded this Change and ``expected_head_sha`` is its head or the end of the unbroken recorded updates from it."""
     try:
         status, tasks, runs = query_workstream_cards(resolve_kanban_db_path(None), workstream=req.workstream)
+        if status != "ok":
+            raise RebaseRefused(f"the board cannot be read (kanban.db is {status})", blocked_by="state_unknown")
         card = next((t for t in tasks if str(t["id"]) == req.card_id), None)
-        if status != "ok" or card is None or card_phase(card) != "build":
+        if card is None or card_phase(card) != "build":
             raise RebaseRefused("card_id is not a Build Card of this Workstream on the board")
         unit = parse_unit_slug(card.get("body"))
         build = newest_completed_build(unit_builds(tasks, unit), req.card_id)
@@ -184,12 +186,13 @@ def read_target(req: RebaseRequest) -> Target:
         gate, full_repo=str(entry["repo"]), default_branch=base_branch, expected_head=req.expected_head_sha,
         recorded_branch=recorded))
     base_sha = remote_branch_commit(cwd, REMOTE, base_branch)
-    if base_sha is None or remote_branch_commit(cwd, REMOTE, branch) != req.expected_head_sha:
-        raise RebaseRefused("the remote's current base or Change branch could not be read at the expected head")
+    head_sha = remote_branch_commit(cwd, REMOTE, branch)
+    if base_sha is None or head_sha != req.expected_head_sha:
+        raise (RebaseUnreadable if None in (base_sha, head_sha) else RebaseRefused)("the remote's current base or Change branch could not be read at the expected head")
     return Target(entry, forge, cwd, source, branch, base_branch, base_sha)
 
 
 def fetch_target(target: Target, head: str) -> None:
     fetched = [fetch_branch(target.cwd, REMOTE, b) for b in (target.base_branch, target.branch)]
     if not all(fetched) or not all(verify_commit(target.cwd, sha) for sha in (target.base_sha, head)):
-        raise RebaseRefused("the base and the Change could not be fetched at their current commits; request again")
+        raise RebaseUnreadable("the base and the Change could not be fetched at their current commits; request again")

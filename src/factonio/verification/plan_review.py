@@ -58,6 +58,14 @@ class PlanRefused(Exception):
     """The plan cannot be inspected; the message is a fixed public sentence, safe to show anywhere."""
 
 
+class PlanNotFound(PlanRefused):
+    """The Repository or the Workstream is unknown."""
+
+
+class PlanUnavailable(PlanRefused):
+    """A store, setting or file the answer rests on could not be read or written, so the outcome is unknown."""
+
+
 @dataclass(frozen=True)
 class DefineFacts:
     """One Define-phase Card of the Workstream."""
@@ -268,16 +276,52 @@ def plan_version(target: Target, producer: Producer, documents: Sequence[Documen
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def owner_choices(rows: Iterable[Mapping[str, Any]], repo_slug: str) -> tuple[OwnerChoice, ...]:
-    """The choices the owner's CLI recorded for ``repo_slug``, in the append order of ``rows``. An owner
-    row with unreadable evidence still counts as the newest choice, so nothing older revives behind it."""
+# The surface each owner actor confirms on: a recorded choice counts only as this exact pair.
+CLI, DESKTOP = "cli", "desktop"
+OWNER_SURFACES: Mapping[str, str] = {CLI: CLI, "human": DESKTOP}
+SURFACE_ACTORS: Mapping[str, str] = {surface: actor for actor, surface in OWNER_SURFACES.items()}
+
+
+def _desktop_bound(evidence: Mapping[str, Any], target: Optional[Target]) -> bool:
+    """Whether ``evidence`` is one confirmed Desktop choice on ``target``: its recorded digests are exactly those of
+    the version, period, documents, choice and feedback it names."""
+    choice, inputs, documents = (evidence.get(key) for key in ("choice", "inputs", "documents"))
+    if target is None or evidence.get("surface") != DESKTOP or not isinstance(choice, str) or choice not in CHOICE_STATES \
+            or type(evidence.get("generation")) is not int or not isinstance(inputs, Mapping) \
+            or not isinstance(documents, Mapping):
+        return False
+    digest = _choice_digest(target, choice, evidence.get("version"), evidence.get("period"), documents)
+    terms = Terms(_request_id(target), evidence["generation"], digest, choice, inputs, DESKTOP)
+    return (evidence.get("terms_digest"), evidence.get("intent")) == (digest, intent_digest(terms))
+
+
+def _unrelated_note(actor: Any, evidence: Any) -> bool:
+    """A readable human row that claims no confirmation at all: it neither decides nor hides an earlier choice."""
+    return actor == "human" and isinstance(evidence, Mapping) and evidence.get("schema") == DECISION_SCHEMA \
+        and "surface" not in evidence and "intent" not in evidence
+
+
+def _owner_evidence(actor: str, raw: Any, target: Optional[Target]) -> Mapping[str, Any]:
+    """The evidence of one owner row, ``{}`` when it is unreadable or not bound to its actor's own surface."""
+    if not isinstance(raw, Mapping) or raw.get("schema") != DECISION_SCHEMA:
+        return {}
+    if actor == CLI:
+        return raw if raw.get("surface", CLI) == CLI else {}
+    return raw if _desktop_bound(raw, target) else {}
+
+
+def owner_choices(rows: Iterable[Mapping[str, Any]], repo_slug: str, target: Optional[Target] = None
+                  ) -> tuple[OwnerChoice, ...]:
+    """The choices the owner recorded for ``repo_slug``, in the append order of ``rows``: from the CLI, or from Desktop
+    when bound to ``target`` (`_desktop_bound`). An owner row with unreadable or unbound evidence still counts as the
+    newest choice, so nothing older revives behind it."""
     found = []
     for row in rows:
-        if (row.get("decision"), row.get("actor"), row.get("phase"), row.get("repo_slug")) != \
-                (PLAN_DECISION, "cli", "define", repo_slug):
+        actor, raw = row.get("actor"), row.get("evidence")
+        if (row.get("decision"), row.get("phase"), row.get("repo_slug")) != (PLAN_DECISION, "define", repo_slug) \
+                or actor not in OWNER_SURFACES or _unrelated_note(actor, raw):
             continue
-        raw = row.get("evidence")
-        evidence = raw if isinstance(raw, Mapping) and raw.get("schema") == DECISION_SCHEMA else {}
+        evidence = _owner_evidence(str(actor), raw, target)
         choice, version, period = (str(evidence.get(key) or "") for key in ("choice", "version", "period"))
         found.append(OwnerChoice(str(row["id"]), choice, version, period, str(row.get("card_id") or ""), evidence))
     return tuple(found)
@@ -511,16 +555,26 @@ def feedback_failure(why: Any) -> Optional[str]:
             "without a secret, a URL, an absolute host path or private verification material.")
 
 
-def choice_terms(plan: Plan, choice: str, why: Optional[str] = None, *, generation: Optional[int] = None) -> Terms:
+def _request_id(target: Target) -> str:
+    return f"plan:{target.repository}:{target.workstream}"
+
+
+def _choice_digest(target: Target, choice: str, version: Any, period: Any, documents: Mapping[str, Any]) -> str:
+    return terms_digest({"action": PLAN_DECISION, "effect": CHOICE_EFFECTS[choice], "board": target.board,
+                         "repository": target.repository, "workstream": target.workstream, "version": version,
+                         "period": period, "documents": dict(documents)})
+
+
+def choice_terms(plan: Plan, choice: str, why: Optional[str] = None, *, generation: Optional[int] = None,
+                 surface: str = CLI) -> Terms:
     """What one owner choice is bound to: the action and its effect, the target, the exact version and documents, the
-    enabling period, its feedback and how many choices came before it (``generation``; default: all recorded ones)."""
-    target, checkpoint = plan.target, plan.checkpoint
-    digest = terms_digest({"action": PLAN_DECISION, "effect": CHOICE_EFFECTS[choice], "board": target.board,
-                           "repository": target.repository, "workstream": target.workstream, "version": plan.version,
-                           "period": checkpoint.period, "documents": {d.name: d.sha256 for d in plan.documents}})
-    return Terms(f"plan:{target.repository}:{target.workstream}",
-                 len(checkpoint.choices) if generation is None else generation, digest, choice,
-                 {} if why is None else {"why": why}, "cli")
+    enabling period, its feedback, how many choices came before it (``generation``; default: all recorded ones) and the
+    ``surface`` it is confirmed on. The terms digest is the same on every surface."""
+    checkpoint = plan.checkpoint
+    digest = _choice_digest(plan.target, choice, plan.version, checkpoint.period,
+                            {d.name: d.sha256 for d in plan.documents})
+    return Terms(_request_id(plan.target), len(checkpoint.choices) if generation is None else generation, digest, choice,
+                 {} if why is None else {"why": why}, surface)
 
 
 def decision_evidence(plan: Plan, terms: Terms) -> dict[str, Any]:
@@ -539,7 +593,8 @@ def request_due(plan: Plan, decision_id: str) -> Optional[OwnerChoice]:
     if plan_state(plan) != CHANGES_REQUESTED or request is None or request.row_id != decision_id:
         return None
     assert isinstance(plan.result, Producer)
-    terms = choice_terms(plan, REQUEST_CHANGES, request.why, generation=len(plan.checkpoint.choices) - 1)
+    terms = choice_terms(plan, REQUEST_CHANGES, request.why, generation=len(plan.checkpoint.choices) - 1,
+                         surface=str(request.evidence.get("surface")))
     pinned = request.card_id == plan.result.card_id and request.evidence == decision_evidence(plan, terms)
     return request if pinned and feedback_failure(request.why) is None else None
 

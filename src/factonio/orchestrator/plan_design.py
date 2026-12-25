@@ -14,7 +14,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 from ..arena.arena.manifests import runs_root
 from ..config.config import design_dir_path, live_plan_approval, resolve_design_provider
-from ..foundation.confined_fs import read_confined
+from ..foundation.confined_fs import observed_absent, read_confined
 from ..foundation.store_kanban import RunsByTask, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.validators import safe_workstream_dirname
 from ..metrics.design_decision import effective_choices
@@ -22,11 +22,11 @@ from ..trail import governing_decisions_from_trail
 from ..verification.panel_parts.refs import parse_json_dict
 from ..verification.panel_parts.stamps import card_header_block, classify_phase
 from ..verification.plan_review import (
-    AUTO, DESIGNS_DIR, DesignFacts, Plan, PlanRefused, Producer, define_kind, design_key, due_design, linked_design,
-    newest_completed, stamped_version, ui_signal,
+    AUTO, DESIGNS_DIR, DesignFacts, Plan, PlanRefused, PlanUnavailable, Producer, define_kind, design_key, due_design,
+    linked_design, newest_completed, stamped_version, ui_signal,
 )
 from .common import has_design_artifacts
-from .plan_checkpoint import ApprovedPlan, PlanApprovalRequired, approved_plan
+from .plan_checkpoint import ApprovedPlan, PlanApprovalRequired, admission_refusal, approved_plan
 from .run_documents import DOCUMENT_MAX_BYTES
 
 DESIGN_LINE = "- Approved Design directory: `"
@@ -41,7 +41,7 @@ class _Designs(NamedTuple):
 def _designs(db_path: Path, workstream: str, define_id: str = "") -> _Designs:
     status, cards, runs = query_workstream_cards(db_path, workstream=workstream)
     if status != "ok":
-        raise PlanRefused("The board could not be read, so the state of the plan's Design is unknown.")
+        raise PlanUnavailable("The board could not be read, so the state of the plan's Design is unknown.")
     found, follows, headers = [], False, {}
     for card in cards:
         card_id = str(card["id"])
@@ -59,17 +59,20 @@ def _designs(db_path: Path, workstream: str, define_id: str = "") -> _Designs:
 def _choices(workstream: str) -> dict[str, str]:
     rows = governing_decisions_from_trail([workstream]).get(workstream)
     if rows is None:
-        raise PlanRefused("The Decision Trail could not be read, so the state of the plan's Design is unknown.")
+        raise PlanUnavailable("The Decision Trail could not be read, so the state of the plan's Design is unknown.")
     return effective_choices(rows)
 
 
 def _design_dir(workstream: str, design: DesignFacts) -> Path:
-    """The own directory of a completed ``design``; `PlanRefused` unless it holds a readable, nonblank `DESIGN.md`."""
+    """The own directory of a completed ``design``; `PlanRefused` unless it holds a nonblank `DESIGN.md`,
+    `PlanUnavailable` when that cannot be read."""
     run_dir = runs_root() / safe_workstream_dirname(workstream)
     try:
         written = design.key is not None and bool(read_confined(
             run_dir.parent, f"{run_dir.name}/{DESIGNS_DIR}/{design.key}/DESIGN.md", DOCUMENT_MAX_BYTES).strip())
-    except OSError:
+    except OSError as exc:
+        if not observed_absent(exc):
+            raise PlanUnavailable(f"The DESIGN.md of Design Card {design.card_id} could not be read.") from None
         written = False
     if not written:
         raise PlanRefused(f"Design Card {design.card_id} completed without writing its own readable DESIGN.md. Start a "
@@ -87,7 +90,7 @@ def design_for_build(repo: Mapping[str, Any], plan: Plan) -> Optional[Path]:
     try:
         settings = resolve_design_provider(repo_slug=str(repo["slug"]))
     except ValueError:
-        raise PlanRefused("The Repository's Design settings are invalid.") from None
+        raise PlanUnavailable("The Repository's Design settings are invalid.") from None
     metadata = next((run.get("metadata") for run in runs[define.card_id] if int(run["id"]) == define.run_id), None)
     enabled = settings["effective"] != "off"
     try:
@@ -95,7 +98,7 @@ def design_for_build(repo: Mapping[str, Any], plan: Plan) -> Optional[Path]:
                             approval=str(settings["approval"]))
         return None if design is None else _design_dir(workstream, design)
     except PlanRefused as exc:
-        if enabled:
+        if enabled or isinstance(exc, PlanUnavailable):
             raise
         raise PlanRefused(f"{exc} The design provider is off, so a new Design must name its `provider`.") from None
 
@@ -110,7 +113,7 @@ def admit_build(repo: Mapping[str, Any], workstream: str) -> Optional[ApprovedPl
     try:
         return replace(admitted[1], design=design_for_build(repo, admitted[0]))
     except PlanRefused as exc:
-        raise PlanApprovalRequired(f"No Build was created: the plan is approved, but its Design comes first. {exc}") from None
+        raise admission_refusal(exc)(f"No Build was created: the plan is approved, but its Design comes first. {exc}") from None
 
 
 def design_files(workstream: str, board: Optional[str]) -> Optional[Path]:

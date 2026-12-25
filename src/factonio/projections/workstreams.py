@@ -42,8 +42,9 @@ from ..metrics.workstream_summary import (
 from ..metrics.workstream_summary.core import chrono_key, norm_phase
 from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
+from ..verification.promise_wait import awaits_reply as awaits_reply
 from ..trail import merge_only_card_ids, receipt_history_from_trail, rejection_dismissals
-from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, publish_bases, rejection_dismissal, retry_limit, specialists, stack_parent, store, taxonomy
+from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, specialists, stack_parent, store, taxonomy
 from . import unit_history
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
@@ -171,18 +172,15 @@ def unit_timers(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> dict[
             "live_anchors_ms": anchors}
 
 
-def awaits_reply(card: Card) -> bool:
-    """The `/v2` reply predicate: a ``blocked`` or ``triage`` needs-input card (`needs_input` keeps the v1
-    ``blocked``-only rule of the collapsed header)."""
-    return card.get("status") in ("blocked", "triage") and card.get("block_kind") == "needs_input"
-
-
 def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], trail_rows: Any, *,
-                     closed: bool = False, snapshots: Any = None) -> dict[str, int]:
+                     closed: bool = False, snapshots: Any = None, gates: Optional[Mapping[str, Any]] = None
+                     ) -> dict[str, int]:
     """Per inbox kind, this workstream's items that need the owner (all zero once it is ``closed``): replies to
     needs-input cards outside settled units (`settled_cards`), designs awaiting approval, units with an enabled Publish or Land, and settled
     failing rounds the owner can countersign now (an enabled ``countersign``: none while a Build retry runs or a lane
-    is still open) of a Change ``snapshots`` confirm ``open`` (`change_lifecycle`)."""
+    is still open) of a Change ``snapshots`` confirm ``open`` (`change_lifecycle`); and of ``gates``
+    (`owner_gates.project`) the plan and each merge-only question, once each whatever their choices (a promise approval
+    shares its reply)."""
     if closed:
         return dict.fromkeys(NEEDS_YOU_KINDS, 0)
     settled = settled_cards(units, snapshots)
@@ -199,6 +197,8 @@ def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], 
                                     and change_lifecycle(u, snapshots) == "open"),
         "retry_limit_decision": sum(1 for u in units if any(a["enabled"] for a in u["actions"]
                                                             if a["kind"] == "record_retry_decision")),
+        "plan_decision": int(bool(gates and gates["plan"])),
+        "merge_only_limit": len(gates["limits"]) if gates else 0,
     }
 
 
@@ -211,7 +211,8 @@ def is_active(cards: Sequence[Card], closed: bool) -> bool:
 
 
 NEEDS_YOU_KINDS: tuple[str, ...] = ("reply_blocked", "approve_design", "publish_change", "land_change",
-                                    "review_rejection", "specialist_rejection", "retry_limit_decision")  # live human gates only; an audit finding is never one
+                                    "review_rejection", "specialist_rejection", "retry_limit_decision", "plan_decision",
+                                    "merge_only_limit")  # live human gates only; an audit finding is never one
 
 
 def workstream_status(summary: Mapping[str, Any], units: Sequence[Mapping[str, Any]], needs: Mapping[str, int]) -> str:
@@ -389,7 +390,11 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         for u, r, v in zip(reviewed, rounds, retry, strict=True)]
     closed = summary["closed"] is True
     unit_rows, rejections = rejection_dismissal.resolve(unit_rows, facts, rounds, closed)  # after every retirement
-    needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
+    attention = attention_facts(facts, unit_rows, rows)
+    gates, unit_of = _gates(facts, unit_rows, attention["reply"], closed)
+    unit_rows = [{**u, "actions": [*u["actions"], *owner_gates.actions_of(gates, unit_of, _unit_key(u["key"], facts.host_roots))]}
+                 for u in unit_rows]
+    needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"), gates=gates)
     status = workstream_status(summary, unit_rows, needs)
     planned = summary.get("planned_units")
     amends = retry_limit.amendment_ids(facts.retry)  # a stamped Define amendment is its Unit's, not a framing step
@@ -414,14 +419,26 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "latest_activity_ms": epoch_ms(summary["latest_activity_at"]), "created_ms": epoch_ms(summary["created_at"]),
         "version": facts.version, "paused": None, "pause": None,  # served per request (`workstream_pause.with_pause`)
         "arenas": detail_arenas,
-        "actions": design_actions(facts, rows), "human_decision_count": facts.human_decisions,
+        "actions": [*design_actions(facts, rows), *owner_gates.actions_of(gates, unit_of, None)], "human_decision_count": facts.human_decisions,
         **framing.served(summary["framing"], framing_raw, detail_arenas, facts, bool(units)),
     }, facts.spec_text, [u["cards"] for u in unit_rows], rounds)
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
-    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "rejections": {
+    return detail, {**attention, "gates": gates, "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "rejections": {
         _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(unit_rows, facts),
                     "stack_waits": dependencies.stack_waits(detail, [u["cards"] for u in unit_rows], rounds, facts.stacks)}
+
+
+def _gates(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]], replies: Sequence[Mapping[str, Any]],
+           closed: bool) -> tuple[dict[str, Any], dict[str, Optional[str]]]:
+    """The workstream's `owner_gates.project` (nothing once ``closed``) and each Unit Card's served Unit key."""
+    snapshots = facts.meta.get("change_gates")
+    unit_of = {str(c.get("id")): _unit_key(u["key"], facts.host_roots) for u in unit_rows for c in u["cards"]}
+    settled = {str(c.get("id")) for u in unit_rows if change_lifecycle(u, snapshots) in ("merged", "closed")
+               for c in u["cards"]}
+    return owner_gates.project(None if closed else facts.gates, unit_of,
+                               {str(r["card_id"]) for r in replies}, settled,
+                               {str(c.get("id")): epoch_ms(c.get("created_at")) for c in facts.cards}, facts.host_roots), unit_of
 
 
 def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:
@@ -663,12 +680,14 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                    index: specialists.RosterIndex, reads: Optional[dict[str, ReadSet]] = None,
                    shares: Optional[dict[str, metrics.StatusShare]] = None, specs: Optional[Mapping[str, Any]] = None,
                    reviewed: Optional[dict[str, specialists.Reviewed]] = None,
-                   published: PublishBases = NO_PUBLISH_BASES) -> dict[str, WorkstreamView]:
+                   published: PublishBases = NO_PUBLISH_BASES,
+                   questions: Optional[owner_gate_reads.Questions] = None) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share
     (`metrics.thread_cards` ``status_shares``), ``specs`` its `spec_inputs`, ``reviewed`` what each name's
-    `specialists.with_reviews` decided over ``index`` (`specialists.rosters`); ``published``: the read's remote bases."""
+    `specialists.with_reviews` decided over ``index`` (`specialists.rosters`); ``published``: the read's remote bases; ``questions``: its open
+    merge-only questions."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys, snapshots = dict[str, Any](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live,
@@ -685,6 +704,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     humans, remotes, dismissals = ledger.human_counts_on(tconn, names), stack_parent.registered(registry), rejection_dismissals.rows_on(tconn, names)
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
         ws) or {}, policies) for ws in names})
+    gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
     batch, merge_only = dict[str, WorkstreamFacts](), merge_only_card_ids(conn=tconn) if tconn is not None else frozenset[str]()
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -694,7 +714,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, spec_text=(specs or {}).get(ws, (None, ""))[0], stop_events=stops, publish_bases=published, merge_only=merge_only, dismissals=dismissals.get(ws, ()), stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(specs or {}).get(ws, (None, ""))[0], stop_events=stops, publish_bases=published, merge_only=merge_only, dismissals=dismissals.get(ws, ()), stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
@@ -766,7 +786,8 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
     its Publish rests on reads as now (`publish_bases.versions`: a change or expiry re-keys only those), the digest of the
     specialist reviews it decided, re-decided for its exact targets per read (`specialists.review_versions`: a
     round, rostered Card or countersign of the same target in any workstream re-keys it), the host roots, the
-    workstream's open audit rows (a correction anywhere in the trail that closes one re-keys it) and the
+    workstream's owner gates (`owner_gate_reads.gate_tokens`: its plan's files and its open merge-only questions, which
+    another workstream's admission can close), its open audit rows (a correction anywhere in the trail that closes one re-keys it) and the
     workstream's active live Mechanical Verification progress (read once per request, already filtered for a dead
     writer or a stale snapshot, and the same read the projection uses), so a live run's start, update, clear or
     expiry re-keys it at once; never the global maxima, so an unrelated workstream's change keeps this one cached.
@@ -896,9 +917,11 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 fp, lin = mark.fingerprints(), mark.lineage()
                 extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
                 live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(flagged), spec_inputs(names_all)
+                questions = owner_gate_reads.load_questions(tconn, registry)
+                gate_tokens = owner_gate_reads.gate_tokens(names_all, registry, questions)
                 bases: dict[str, Hashable] = {
                     n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
-                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1])
+                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], gate_tokens[n])
                     for n in names_all}
                 grained, published = _grain_versions(bases, grain), publish_bases.load(registry)
                 based = publish_bases.versions(grained, published)
@@ -912,7 +935,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 def compute(own: list[str]) -> dict[str, Any]:
                     names_own = [n for n in own if n != _STATUS_SHARES]
                     out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, specs, reviewed, published)) \
+                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, specs, reviewed, published, questions)) \
                         if kconn is not None and names_own else {}
                     fresh_views.update(out)
                     if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it

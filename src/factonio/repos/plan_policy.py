@@ -14,7 +14,7 @@ from ..config.config import (
 )
 from ..trail import record_transition
 from ..verification.decision_host import Caller, caller_verdict, intent_digest, intent_verdict, typed_prefix_verdict
-from ..verification.plan_review import PlanRefused, policy_command, policy_terms
+from ..verification.plan_review import PlanNotFound, PlanRefused, PlanUnavailable, policy_command, policy_terms
 
 
 def registered_repository(slug_or_full: str, lookup: Callable[[str], Any]) -> dict[str, Any]:
@@ -22,9 +22,9 @@ def registered_repository(slug_or_full: str, lookup: Callable[[str], Any]) -> di
     try:
         repo = lookup(slug_or_full)
     except Exception:  # any unreadable registry or settings file; its own text can name host paths
-        raise PlanRefused("The Repository registry could not be read.") from None
+        raise PlanUnavailable("The Repository registry could not be read.") from None
     if not isinstance(repo, dict) or not all(isinstance(repo.get(k), str) and repo[k] for k in ("slug", "repo")):
-        raise PlanRefused("That Repository is not registered with Factonio.")
+        raise PlanNotFound("That Repository is not registered with Factonio.")
     return repo
 
 

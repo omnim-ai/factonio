@@ -247,6 +247,7 @@ class WorkstreamFacts:
     publish_bases: PublishBases = NO_PUBLISH_BASES  # remote base observations of the read (none: nothing publishable)
     merge_only: frozenset[str] = frozenset()  # Cards the Decision Trail admitted as merge-only Builds
     dismissals: Sequence[Mapping[str, Any]] = ()  # `rejection_dismissals.rows_on`: the owner's, in append order
+    gates: Any = None  # `owner_gates.GateInputs` (``None``: no Plan, Promise or Merge-only control)
 
     @cached_property
     def evidence(self) -> UnitEvidence:
