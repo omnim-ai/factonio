@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import subprocess
 import sys
 import threading
 import unittest
@@ -818,6 +819,371 @@ class TestFindingRetryLimits(FindingRetryCase):
                 t.join()
             self.assertEqual(sorted(o["ok"] for o in outs), [False, True], outs)
             self.assertEqual((len(self.state()[0] - before[0]), self.state()[1]), (1, before[1] + 1))
+
+
+class TestSelectedRetryBase(unittest.TestCase):
+    def test_selected_retry_keeps_the_reviewed_base_after_a_default_change(self):
+        from tests import test_non_code_findings as review
+
+        case = review.FindingRetryCase()
+        case.setUp()
+        for options in ({}, {"base_branch": "main"}):
+            with self.subTest(options=options), case.factory():
+                cards = case.verify(case.build())
+                case.reviewed(cards, code=[review.CODE])
+                finding = cards["code"] + "#1"
+                review._set_repo_field("acme-svc", default_branch="release")
+                retry = case.retry(finding, **options)
+                self.assertIs(retry["ok"], True, retry)
+                self.assertEqual(retry["base_branch"], "main")
+                self.assertIn("`acme/svc#7` is already open against `main`", case.assert_built(retry, finding))
+
+    def reviewed_change(self, case: FindingRetryCase, row: Any = None, **build: Any) -> tuple[str, str]:
+        """``(Build Card id, selectable finding id)`` of a Change built and reviewed while the default was `main`, its
+        ``spawn_build`` row recorded with the fields of ``row`` instead (an older or damaged Trail)."""
+        from factonio.trail import record_transition
+
+        changed = row or {}
+
+        def write(decision: str, **kw: Any) -> Any:
+            return record_transition(decision, **{**kw, **changed, "evidence": {**kw["evidence"], **changed.get("evidence", {})}})
+
+        with mock.patch("factonio.orchestrator.build.record_transition", side_effect=write):
+            build_id = case.build(**build)
+        cards = case.verify(build_id)
+        case.reviewed(cards, code=[CODE])
+        return build_id, f"{cards['code']}#1"
+
+    @contextlib.contextmanager
+    def forge(self, base: Any = None, head: str = HEAD) -> Iterator[mock.Mock]:
+        """The live forge read: a Change at ``head`` on ``base``, or no answer at all."""
+        from factonio.foundation.ports import ChangeBase
+
+        answer = {"side_effect": OSError("PRIVATE outage")} if base is None else {
+            "return_value": ChangeBase(base_branch=base, base_sha="c" * 40, head_sha=head)}
+        with mock.patch("factonio.orchestrator.finding_retry.inspect_forge_change_base", **answer) as read:
+            yield read
+
+    def spent(self, case: FindingRetryCase) -> tuple[Any, ...]:
+        """Every Card as stored, every recorded Build and the number of assessments."""
+        with contextlib.closing(_db()) as conn:
+            cards = [tuple(r) for r in conn.execute("SELECT id, status, body FROM tasks ORDER BY id")]
+        return cards, _rows("spawn_build"), case.state()
+
+    def assert_unspent(self, case: FindingRetryCase, needle: str, *ids: str, **extra: Any) -> None:
+        before, state = self.spent(case), case.state()
+        with mock.patch("factonio.orchestrator.build.seed_worktree_branch") as seed:
+            out = case.retry(*ids, **extra)
+        case.assert_refused(out, needle, state)
+        self.assertIn("No Build Card was created and no Retry was spent", out["error"])
+        self.assertNotIn("PRIVATE", out["error"])
+        self.assertEqual(self.spent(case), before)
+        seed.assert_not_called()
+
+    def case(self) -> FindingRetryCase:
+        case = FindingRetryCase()
+        case.setUp()
+        return case
+
+    def test_a_proven_base_needs_no_forge_and_a_contradicting_request_spends_nothing(self):
+        case = self.case()
+        with case.factory(max_retries=1), self.forge("release") as read:
+            _, finding = self.reviewed_change(case)
+            _set_repo_field("acme-svc", default_branch="release")
+            self.assert_unspent(case, "base_branch contradicts", finding, base_branch="release")
+            body = case.assert_built(case.retry(finding), finding)
+            self.assertIn("- Target base branch: `main`\n", body)
+            self.assertIn("this is Retry 1 of max_retries 1.", body)  # the refusal charged nothing
+            self.assertNotIn("gh pr create", body)
+            self.assertEqual(_rows("spawn_build")[0]["evidence"]["base_branch"], "main")
+            read.assert_not_called()
+
+    def test_an_unchanged_default_keeps_the_ordinary_route(self):
+        case = self.case()
+        for options in ({}, {"base_branch": "main"}):
+            with self.subTest(options=options), case.factory(), self.forge() as read:
+                _, finding = self.reviewed_change(case)
+                out = case.retry(finding, **options)
+                body = case.assert_built(out, finding)
+                self.assertEqual((out["base_branch"], out["is_stacked"], out["branch_seeded"]), ("main", False, False))
+                self.assertNotIn("Target base branch", body)
+                read.assert_not_called()
+
+    def disagreeing(self, case: FindingRetryCase, value: Any) -> str:
+        """The selectable finding of a Change whose Build was created on ``value`` and handed off on `main`."""
+        build, finding = self.reviewed_change(case, {"evidence": {"base_branch": value}})
+        case.edit("UPDATE task_runs SET metadata = json_set(metadata, '$.base_branch', 'main') WHERE task_id = ?", build)
+        return finding
+
+    def test_disagreeing_records_are_settled_only_by_the_live_answer_at_the_reviewed_head(self):
+        case = self.case()
+        for live in ("main", "release", "dev"):  # whichever record it matches, or neither
+            with self.subTest(live=live), case.factory():
+                finding = self.disagreeing(case, "release")
+                for answer in ((None,), (live, OTHER_HEAD), ("a b",)):
+                    with self.forge(*answer):
+                        for options in ({}, {"base_branch": "main"}, {"base_branch": "release"}):
+                            self.assert_unspent(case, "did not confirm one at the reviewed head", finding, **options)
+                with self.forge(live):
+                    self.assert_unspent(case, "base_branch contradicts", finding, base_branch="other")
+                    out = case.retry(finding, base_branch=live)
+                self.assertEqual(out.get("base_branch"), live, out)
+                self.assertIn(f"`{REPO}#7` is already open against `{live}`", case.assert_built(out, finding))
+
+    def test_a_malformed_record_is_refused_even_when_the_forge_answers(self):
+        case = self.case()
+        for value in ("a b", "", 7):
+            with self.subTest(value=value), case.factory(), self.forge("main") as read:
+                finding = self.disagreeing(case, value)
+                for options in ({}, {"base_branch": "main"}):
+                    self.assert_unspent(case, "malformed", finding, **options)
+                read.assert_not_called()
+
+    def land_parent(self, base: Optional[str], *, repo: str = REPO, child: int = 7) -> None:
+        """Record the landing of Change #5 that left ``child`` on ``base`` (``None``: not read back)."""
+        from factonio.repos.child_protection import branch_kept
+        from factonio.repos.publish_merge import record_land
+
+        moved = {"change_id": child, "outcome": "retargeted", "base_branch": base, "reason": "confirmed"}
+        protection = {"branch_action": "kept", "reason": "x", "discovery": "complete",
+                      "children": [moved if base else branch_kept(child, "its result could not be read")]}
+        self.assertIsNotNone(record_land(
+            repo, 5, {"merged": True, "repo": repo, "head_sha": "d" * 40, "child_protection": protection},
+            expected_head_sha="d" * 40, method="squash", delete_branch=True, allow_patch_continuity=False,
+            allow_stacked_merge=False, workstream="another-stream", card_id="", actor="orchestrator"))
+
+    def test_a_landed_stack_parent_never_leaves_the_retry_on_its_branch(self):
+        case = self.case()
+        for base in ("main", None):
+            with self.subTest(base=base), case.factory():
+                _, finding = self.reviewed_change(case, base_branch="feat/parent", stack_parent_change_id=5)
+                self.land_parent(base)
+                for answer in ((None,), ("main", OTHER_HEAD)):
+                    with self.forge(*answer):
+                        self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+                with self.forge("main"):
+                    for name, old in (("base_branch", "feat/parent"), ("stack_parent_change_id", 5)):
+                        self.assert_unspent(case, "contradicts the reviewed target", finding, **{name: old})
+                    out = case.retry(finding, base_branch="main")
+                self.assertEqual((out.get("base_branch"), out.get("stack_parent_pr"), out.get("is_stacked")),
+                                 ("main", None, False), out)
+                body = case.assert_built(out, finding)
+                self.assertIn(f"`{REPO}#7` is already open against `main`", body)
+                self.assertNotIn("feat/parent", body)
+
+    def test_a_restack_after_the_review_never_leaves_the_retry_on_the_old_parent(self):
+        from factonio.repos.restack import _record_restack
+
+        case = self.case()
+        with case.factory(), self.forge("main", OTHER_HEAD):
+            _, finding = self.reviewed_change(case, base_branch="feat/parent", stack_parent_change_id=5)
+            _record_restack({"ok": True, "pr_number": 7, "old_head_sha": HEAD, "new_head_sha": OTHER_HEAD, "retargeted": True,
+                             "old_base_branch": "feat/parent", "target_base": "main", "verdict_continuous": True},
+                            repo_slug="acme-svc", workstream=None, card_id=None, actor=None)
+            self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+
+    @contextlib.contextmanager
+    def restacked(self, case: FindingRetryCase, live: Optional[str], *, conflict: bool = False,
+                  timeout: bool = False) -> Iterator[tuple[str, str, Any]]:
+        """``(finding id, reviewed head, restack_change row)`` of Change #7, built and reviewed on `feat/parent`, after the
+        production `restack_pr` onto `main` while the forge reported the base ``live`` (``None``: no restack). Only the
+        GitHub reads and edits are stubbed; with ``timeout`` the edit gives no answer."""
+        from factonio.repos.restack import restack_pr
+
+        with case.factory(forge="github", host="github.com") as home:
+            repo, origin = home / "dev" / "svc", home / "origin.git"
+            (repo / ".git").rmdir()
+            _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "init", "-q", "--bare", str(origin))
+            for key, value in (("user.name", "T"), ("user.email", "t@example.com")):
+                _git(repo, "config", key, value)
+            _write(repo, "a.py", "a = 1\n")
+            _commit_all(repo, "base")
+            _git(repo, "checkout", "-q", "-b", "feat/parent")
+            _write(repo, "p.py", "p = 1\n")
+            parent = _commit_all(repo, "parent")
+            _git(repo, "checkout", "-q", "-b", "feat/child")
+            _write(repo, "a.py", "a = 2\n")
+            head = _commit_all(repo, "child")
+            _git(repo, "checkout", "-q", "main")
+            _write(repo, "p.py", "p = 1\n")
+            _write(repo, "a.py", "a = 3\n" if conflict else "a = 1\n")
+            _commit_all(repo, "squash parent")
+            _git(repo, "remote", "add", "origin", str(origin))
+            _git(repo, "push", "-q", "origin", "main", "feat/parent", "feat/child")
+            cards = case.verify(case.build(head=head, base_branch="feat/parent", stack_parent_change_id=5), head_sha=head)
+            case.report(cards["code"], "reject", [CODE], head_sha=head)
+            case.report(cards["behavior"], "pass", head_sha=head)
+            row = None
+            if live is not None:
+                gate = {"ok": True, "state": "OPEN", "repo": REPO, "pr_number": 7, "head_branch": "feat/child",
+                        "head_sha": head, "base_branch": live, "default_branch": "main"}
+                edit = subprocess.TimeoutExpired("gh", 60) if timeout else [subprocess.CompletedProcess([], 0, "", "")]
+                with mock.patch("factonio.repos.restack.inspect_pr_gate", return_value=gate), \
+                        mock.patch("factonio.repos._run_gh", side_effect=edit):
+                    restack_pr(REPO, 7, old_base_sha=parent, new_base="main", workstream=WS)
+                row = _rows("restack_change")[0]
+            yield f"{cards['code']}#1", head, row
+
+    def test_a_restack_of_a_change_already_on_its_new_base_asks_the_forge(self):
+        case = self.case()
+        for conflict, result in ((True, "conflict"), (False, "continuous")):
+            with self.subTest(result), self.restacked(case, "main", conflict=conflict) as (finding, head, row):
+                ev = row["evidence"]
+                self.assertEqual((row["result"], ev["old_base_branch"], ev["retargeted"], ev["pushed"], ev["old_head_sha"]),
+                                 (result, "main", False, not conflict, head))
+                with self.forge():
+                    self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+                with self.forge("main", ev["new_head_sha"] or head) as read:
+                    if not conflict:  # the restack moved the head
+                        self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+                    else:
+                        out = case.retry(finding)
+                        self.assertEqual((out.get("base_branch"), out.get("stack_parent_pr")), ("main", None), out)
+                        body = case.assert_built(out, finding)
+                        self.assertIn(f"`{REPO}#7` is already open against `main`", body)
+                        self.assertNotIn("feat/parent", body)
+                    read.assert_called_once()
+
+    def test_a_restack_whose_retarget_was_not_confirmed_asks_the_forge(self):
+        case = self.case()
+        with self.restacked(case, "feat/parent", timeout=True) as (finding, head, row):
+            ev = row["evidence"]
+            self.assertEqual((row["result"], ev["old_base_branch"], ev["target_base"], ev["retargeted"], ev["pushed"]),
+                             ("error", "feat/parent", "main", False, True))
+            with self.forge("main", ev["new_head_sha"]) as read:
+                self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+                read.assert_called_once()
+
+    def test_a_change_that_was_never_restacked_keeps_its_stack_without_a_forge(self):
+        case = self.case()
+        with self.restacked(case, None) as (finding, _, _), self.forge("main") as read:
+            out = case.retry(finding)
+            self.assertEqual((out.get("base_branch"), out.get("stack_parent_pr")), ("feat/parent", 5), out)
+            read.assert_not_called()
+
+    def test_every_base_decision_naming_another_base_asks_the_forge_however_it_ended(self):
+        from factonio.trail import record_transition
+        from factonio.verification.review_correction import BASE_DECISIONS
+
+        change = {"pr_number": 7, "change_id": 7}
+        shapes: dict[str, dict[str, Any]] = {  # where a writer keeps the base elsewhere; any other decision names it plainly
+            "spawn_verify": {"pr_number": 7, "base_branch": None, "specialists": {"base_branch": "release"}},
+            "restack_change": {"change_id": 7, "old_base_branch": "release", "target_base": "main", "retargeted": False},
+            "rebase_change": {"change_id": 7, "target_base": "release", "pushed": False},
+            "land_change": {"change_id": 5, "child_protection": {"children": [
+                {"change_id": 7, "outcome": "branch_kept", "base_branch": "release"}]}},
+            "rerun_specialist": {"change_id": 7, "round": {"target": {"pr_number": 7}, "base_branch": "release"}},
+            "merge_only_request": {"terms": {"change": {"change_id": 7}, "base_branch": "release"}}}
+        case = self.case()
+        for decision in BASE_DECISIONS:
+            with self.subTest(decision), case.factory():
+                build, finding = self.reviewed_change(case)
+                own = {"workstream": WS, "card_id": build} if decision == "spawn_build" else {"workstream": "another-stream"}
+                self.assertIsNotNone(record_transition(
+                    decision, repo_slug="acme-svc", phase="gate", why="x", result="failed", **own,
+                    evidence={"unit": "u1", "head_sha": OTHER_HEAD, **shapes.get(decision, {**change, "base_branch": "release"})}))
+                with self.forge():
+                    self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+                with self.forge("main") as read:
+                    self.assertEqual(case.retry(finding).get("base_branch"), "main")
+                    read.assert_called_once()
+
+    def test_an_unlanded_parent_or_an_unrelated_landing_keeps_the_stack_without_a_forge(self):
+        case = self.case()
+        for name, landing in (("not landed", None), ("another Change's child", {"child": 8}),
+                              ("another Repository", {"repo": "acme/other"})):
+            with self.subTest(name), case.factory(), self.forge("main") as read:
+                _, finding = self.reviewed_change(case, base_branch="feat/parent", stack_parent_change_id=5)
+                if landing is not None:
+                    self.land_parent("main", **landing)
+                out = case.retry(finding)
+                self.assertEqual((out.get("base_branch"), out.get("stack_parent_pr")), ("feat/parent", 5), out)
+                self.assertIn(f"- Stack parent Change: `{REPO}#5`\n", case.assert_built(out, finding))
+                read.assert_not_called()
+
+    def test_a_change_retargeted_and_then_verified_continues_on_its_new_base(self):
+        from factonio.trail import record_transition
+
+        case, stacked = self.case(), {"base_branch": "feat/parent", "stack_parent_change_id": 5}
+        for name, build, base in (("the default moved with the Change", {}, "release"), ("the parent landed", stacked, "main")):
+            with self.subTest(name), case.factory():
+                build_id = case.build(**build)
+                _set_repo_field("acme-svc", default_branch=base)
+                record_transition("mechanical_verify", workstream=WS, repo_slug="acme-svc", phase="verify", card_id=build_id,
+                                  why="x", result="pass", evidence={"repo": REPO, "pr_number": 7, "head_sha": HEAD,
+                                                                     "base_branch": base, "unit": "u1"})
+                cards = case.verify(build_id)
+                case.reviewed(cards, code=[CODE])
+                finding = f"{cards['code']}#1"
+                with self.forge():
+                    self.assert_unspent(case, "did not confirm one at the reviewed head", finding)
+                with self.forge(base):
+                    out = case.retry(finding)
+                self.assertEqual((out.get("base_branch"), out.get("stack_parent_pr")), (base, None), out)
+                self.assertIn(f"`{REPO}#7` is already open against `{base}`", case.assert_built(out, finding))
+
+    def test_under_ask_no_brief_of_an_open_change_tells_anyone_to_open_it(self):
+        case = self.case()
+        for build, base in (({}, "main"), ({"base_branch": "feat/parent", "stack_parent_change_id": 5}, "feat/parent")):
+            with self.subTest(base=base), case.factory(publish_policy="ask"), self.forge():
+                _, finding = self.reviewed_change(case, **build)
+                _set_repo_field("acme-svc", default_branch="release")
+                body = case.assert_built(case.retry(finding), finding)
+                self.assertIn(f"- Target base branch: `{base}`\n", body)
+                self.assertIn(f"`{REPO}#7` is already open against `{base}`", body)
+                self.assertIn("## Local-Only Delivery", body)
+                self.assertNotIn("opens the Change", body)
+                self.assertNotIn("Push the repair", body)
+
+    def test_evidence_of_another_delivery_proves_nothing_without_a_live_answer(self):
+        case = self.case()
+        for name, row in {
+            "another Card": {"card_id": "t_other"}, "another Repository": {"repo_slug": "acme-other"},
+            "another Workstream": {"workstream": "other"}, "another Unit": {"evidence": {"unit": "u2"}},
+            "no base": {"evidence": {"base_branch": None}},
+        }.items():
+            with self.subTest(name), case.factory():
+                _, finding = self.reviewed_change(case, row)
+                for answer in ((None,), ("main", OTHER_HEAD), ("a b",)):
+                    with self.forge(*answer):
+                        for options in ({}, {"base_branch": "main"}):  # not even the caller naming the default
+                            self.assert_unspent(case, "did not confirm one at the reviewed head", finding, **options)
+                with self.forge("release"):
+                    self.assert_unspent(case, "base_branch contradicts", finding, base_branch="main")
+                    out = case.retry(finding)
+                self.assertEqual(out["base_branch"], "release", out)
+                self.assertIn(f"`{REPO}#7` is already open against `release`", case.assert_built(out, finding))
+
+    def test_a_replay_after_a_default_change_returns_the_same_card_and_route(self):
+        case = self.case()
+        with case.factory(), self.forge():
+            _, finding = self.reviewed_change(case)
+            out = case.retry(finding, idempotency_key="k")
+            _set_repo_field("acme-svc", default_branch="release")
+            before = _bodies()
+            for _ in range(2):
+                again = case.retry(finding, idempotency_key="k")
+                self.assertEqual((again["ok"], again["task_id"], again["base_branch"]), (True, out["task_id"], "main"), again)
+            self.assertEqual(_bodies(), before)
+
+    def test_a_replayed_build_key_does_not_rewrite_the_base_of_its_card(self):
+        case = self.case()
+        with case.factory(), self.forge():
+            build, finding = self.reviewed_change(case, idempotency_key="first")
+            _set_repo_field("acme-svc", default_branch="release")
+            again = _call_tool(case.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="B", body="Do it",
+                               unit="u1", idempotency_key="first")
+            self.assertEqual(again["task_id"], build, again)
+            self.assertEqual(case.retry(finding)["base_branch"], "main")
+
+    def test_a_replay_of_a_card_without_a_base_is_refused(self):
+        case = self.case()
+        with case.factory():
+            _, finding = self.reviewed_change(case)
+            out = case.retry(finding, idempotency_key="k")
+            case.edit("UPDATE tasks SET body = replace(body, '- Default branch: `main`', '') WHERE id = ?", out["task_id"])
+            self.assert_unspent(case, "records no base branch", finding, idempotency_key="k")
 
 
 if __name__ == "__main__":
