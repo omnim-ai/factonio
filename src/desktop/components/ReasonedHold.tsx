@@ -2,7 +2,7 @@
 // continuous 1 s hold or, without any timing, the head SHA typed beside its own Confirm. Both send the same request.
 import { useState } from '../api/runtime'
 import type { ActionV2 } from '../types/api.generated'
-import { ErrorLine, InputField, ProgressLine, btn, density, domId, useHold } from './actionParts'
+import { ErrorLine, HOLD_HINT, InputField, ProgressLine, btn, density, domId, useHold } from './actionParts'
 import type { Shared } from './actionParts'
 import { CHEVRON } from './Disclosure'
 import { marked } from './Marked'
@@ -20,8 +20,6 @@ function Target({ pins }: { pins: ActionV2['pins'] }) {
     {rows.map(([term, value]) => <div key={term}><dt key="t">{term}</dt><dd key="d" className={term === 'Head' ? 'fc2-mono' : undefined}>{marked(value ?? '')}</dd></div>)}
   </dl>
 }
-
-const HINT = { idle: 'Release early to cancel.', holding: 'Holding. Release to cancel.', canceled: 'Canceled. Nothing was sent.' } as const
 
 interface TypedProps { action: ActionV2; compact: boolean; busy: boolean; onConfirm: () => Promise<boolean> }
 
@@ -69,7 +67,7 @@ export function ReasonedHold(p: Shared) {
     await f.run(f.values)
     return true
   }
-  const hold = useHold(() => { void send() }, f.busy, complete)
+  const hold = useHold(() => { void send() }, { ...f, ready: complete })
   if (!f.open) return <Opener p={p} {...f} onOpen={f.show} />
   const hint = domId(action, 'hint')
   const edit = (input: string) => (v: string) => {
@@ -90,7 +88,7 @@ export function ReasonedHold(p: Shared) {
       </button>
       <button key="no" type="button" className={btn(compact)} data-action="cancel" onClick={() => { hold.cancel(); f.close() }}>{'Cancel'}</button>
     </div>
-    <p key="g" id={hint} className="fc2-help" role="status" data-part="hold-hint">{HINT[hold.holding ? 'holding' : hold.canceled ? 'canceled' : 'idle']}</p>
+    <p key="g" id={hint} className="fc2-help" role="status" data-part="hold-hint">{HOLD_HINT[hold.hint]}</p>
     <TypedConfirm key="s" action={action} compact={compact} busy={f.busy} onConfirm={sendTyped} />
     <ProgressLine key="p" text={f.progress} />
     <ErrorLine key="e" error={f.error} />

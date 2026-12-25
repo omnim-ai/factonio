@@ -3,7 +3,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, KeyboardEvent, MouseEvent, PointerEvent, RefObject } from 'react'
 import { actionId, inputErrors, useActionExecutor, useFailedPosts } from '../api/actions'
-import type { InputValues } from '../api/actions'
+import type { InputValues, Review } from '../api/actions'
 import { onNavigate } from '../api/host'
 import { useEffect, useQueryClient, useRef, useState } from '../api/runtime'
 import type { ActionInputV2, ActionV2 } from '../types/api.generated'
@@ -86,7 +86,7 @@ export function useActionRun({ ctx, action, onDone, rootRef, handoffRef }: Pick<
   const waits = executor.waits(action)
   /** Why its last post failed, whichever copy sent it. */
   const failed = failedPosts.get(actionId(action))
-  return { busy: own || waits, own, progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, run }
+  return { busy: own || waits, own, review: executor.reviewOf(action), progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, run }
 }
 
 export const ErrorLine = ({ error, id }: { error: string | null; id?: string | undefined }) =>
@@ -119,14 +119,18 @@ const isOutside = (e: PointerEvent): boolean => {
   return e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom
 }
 
-type Timer = ReturnType<typeof setTimeout>
+/** An armed hold: its timer, and the review it was armed on, whose last read had started at `since`. */
+interface Armed { readonly timer: ReturnType<typeof setTimeout>; readonly review: Review; readonly since: number }
+const isOutdated = (review: Review, since: number): boolean => review.supply().started !== since
 
-/** Drop an armed `timer` when the window loses focus, the page hides or navigates, a request starts (`busy`) or the control goes. */
-function useDisarm(timer: Timer | null, busy: boolean, onDrop: () => void) {
+/** Drop an `armed` hold when the window loses focus, the page hides or navigates, its review is read again (every invalidation
+ * does), a request starts (`busy`) or the control goes. */
+function useDisarm(armed: Armed | null, busy: boolean, onDrop: () => void) {
   const dropRef = useRef(onDrop)
   useEffect(() => { dropRef.current = onDrop })
   useEffect(() => {
-    if (timer === null) return undefined
+    if (armed === null) return undefined
+    const { timer, review, since } = armed
     const doc = globalThis.document as Partial<Document> | undefined
     const drop = () => {
       clearTimeout(timer)
@@ -139,46 +143,60 @@ function useDisarm(timer: Timer | null, busy: boolean, onDrop: () => void) {
     const onVisibility = () => { if (doc?.visibilityState === 'hidden') drop() }
     globalThis.addEventListener?.('blur', drop)
     doc?.addEventListener?.('visibilitychange', onVisibility)
-    const stop = onNavigate(drop)
+    const stops = [onNavigate(drop), review.onStart(() => { if (isOutdated(review, since)) drop() })]
     return () => {
       clearTimeout(timer)
       globalThis.removeEventListener?.('blur', drop)
       doc?.removeEventListener?.('visibilitychange', onVisibility)
-      stop()
+      for (const stop of stops) stop()
     }
-  }, [timer, busy])
+  }, [armed, busy])
 }
 
-/** The armed 1 s hold timer; it dies with focus: window blur, a hidden page, a navigation, a request in flight and unmount all disarm
- * it, as do an early release, leaving the button, a lost pointer and Escape. `ready` may refuse to arm it. */
-export function useHold(post: () => void, busy: boolean, ready: () => boolean = () => true) {
-  const [timer, setTimer] = useState<Timer | null>(null)
-  const [canceled, setCanceled] = useState(false)
+/** What a hold button says beside it, each on one line: a hint that changed height could move the button from under the pointer.
+ * `refreshing`: it was pressed while its review was being read. */
+export const HOLD_HINT = { idle: 'Release early to cancel.', holding: 'Holding. Release to cancel.', canceled: 'Canceled. Nothing was sent.', refreshing: 'Review refreshing. Hold again.' } as const
+
+interface HoldOn { readonly busy: boolean; readonly review: Review; readonly ready?: () => boolean }
+
+/** The armed 1 s hold timer; it dies with focus: window blur, a hidden page, a navigation, a new read of its review, a request in
+ * flight and unmount all disarm it, as do an early release, leaving the button, a lost pointer and Escape. It never arms while its
+ * review is being read, and `ready` may refuse to arm it. */
+export function useHold(post: () => void, { busy, review, ready = () => true }: HoldOn) {
+  const [armed, setArmed] = useState<Armed | null>(null)
+  const [last, setLast] = useState<'idle' | 'canceled' | 'refreshing'>('idle')
   const dropped = () => {
-    setTimer(null)
-    setCanceled(true)
+    setArmed(null)
+    setLast('canceled')
   }
-  useDisarm(timer, busy, dropped)
+  useDisarm(armed, busy, dropped)
   const start = () => {
-    if (timer !== null || busy || !ready()) return
-    setCanceled(false)
-    setTimer(setTimeout(() => {
-      setTimer(null)
+    if (armed !== null || busy || !ready()) return
+    const { started: since, pending } = review.supply()
+    setLast(pending ? 'refreshing' : 'idle')
+    if (pending) return
+    const timer = setTimeout(() => {
+      if (isOutdated(review, since)) {
+        dropped()
+        return
+      }
+      setArmed(null)
       post()
-    }, HOLD_MS))
+    }, HOLD_MS)
+    setArmed({ timer, review, since })
   }
   const cancel = () => {
-    if (timer === null) return
-    clearTimeout(timer)
+    if (armed === null) return
+    clearTimeout(armed.timer)
     dropped()
   }
   const escape = (e: KeyboardEvent) => {
-    if (timer === null || e.key !== 'Escape') return
+    if (armed === null || e.key !== 'Escape') return
     e.preventDefault()
     e.stopPropagation()
     cancel()
   }
-  return { holding: timer !== null, canceled, cancel, escape, forget: () => setCanceled(false), handlers: holdHandlers({ armed: timer !== null, start, cancel, escape }) }
+  return { holding: armed !== null, hint: armed === null ? last : 'holding' as const, cancel, escape, forget: () => setLast('idle'), handlers: holdHandlers({ armed: armed !== null, start, cancel, escape }) }
 }
 
 /** The hold button's handlers: no click, so a tap, a click or a synthetic click never submits. */

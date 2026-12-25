@@ -31,6 +31,11 @@ export const REPEATABLE_ACTIONS: ReadonlySet<string> = new Set(['refresh_gate', 
 export const keepsAsking = (action: Identity): boolean =>
   action.kind === 'promise_approval' || (action.kind === 'plan_decision' && action.pins['choice'] === 'hold')
 
+/** Whether `action` delivers a plan request already recorded: it is served with that request's feedback filled in, under the
+ * very pins the request was offered with. */
+export const isDelivery = (action: Identity & Partial<Pick<ActionV2, 'inputs'>>): boolean =>
+  action.kind === 'plan_decision' && Array.isArray(action.inputs) && action.inputs.some(i => typeof i.initial === 'string')
+
 const text = (v: unknown): boolean => typeof v === 'string' && v.trim() !== ''
 const ids = (v: unknown): boolean => Array.isArray(v) && v.length > 0 && v.every(text)
 const SPECIALIST_PINS = ['specialist_reviewer_ids', 'policy_revision', 'specialist_generation'] as const

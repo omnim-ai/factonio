@@ -1850,6 +1850,7 @@ function decisionId(action) {
 }
 var REPEATABLE_ACTIONS = new Set(["refresh_gate", "recheck_panel", "recheck_blocker", "add_evidence"]);
 var keepsAsking = (action) => action.kind === "promise_approval" || action.kind === "plan_decision" && action.pins["choice"] === "hold";
+var isDelivery = (action) => action.kind === "plan_decision" && Array.isArray(action.inputs) && action.inputs.some((i) => typeof i.initial === "string");
 var text = (v) => typeof v === "string" && v.trim() !== "";
 var ids = (v) => Array.isArray(v) && v.length > 0 && v.every(text);
 var SPECIALIST_PINS = ["specialist_reviewer_ids", "policy_revision", "specialist_generation"];
@@ -2026,12 +2027,28 @@ class ReadLog {
   answers = new Map;
   open = new Map;
   listeners = new Set;
+  starts = new Map;
+  startListeners = new Set;
   lastStart = 0;
   mark() {
     return ++this.clock;
   }
   listen(listener) {
     this.listeners.add(listener);
+  }
+  onStart(listener) {
+    this.startListeners.add(listener);
+    return () => {
+      this.startListeners.delete(listener);
+    };
+  }
+  supply(serves) {
+    const keys = new Set([...this.answers].filter(([, a]) => serves(a.data)).map(([key]) => key));
+    const supplies = (key) => keys.size === 0 || keys.has(key);
+    return {
+      started: Math.max(0, ...[...this.starts].filter(([key]) => supplies(key)).map(([, started]) => started)),
+      pending: [...this.open.values()].some(supplies)
+    };
   }
   pendingSince(moment) {
     return [...this.open.keys()].some((started) => started > moment);
@@ -2057,6 +2074,9 @@ class ReadLog {
     const started = this.mark();
     this.lastStart = started;
     this.open.set(started, key);
+    boundedSet(this.starts, key, started, KEPT);
+    for (const listener of [...this.startListeners])
+      listener();
     try {
       const data = await read();
       this.settle({ key, started, ok: true, data });
@@ -2094,10 +2114,13 @@ function* objectsIn(data) {
   }
 }
 var offersIn = (data) => [...objectsIn(data)].filter((v) => isAction(v) && v["enabled"] === true);
+var offersAction = (data, id) => offersIn(data).some((a) => actionId(a) === id);
+var offerId = (action) => `${actionId(action)}${isDelivery(action) ? " delivery" : ""}`;
 var isAskItem = (v) => isObj(v) && typeof v["id"] === "string" && Array.isArray(v["actions"]);
 var needsYou = (item) => laneOf(item) === "needs_you";
 var asksIn = (data) => isObj(data) && Array.isArray(data["items"]) ? data["items"].filter(isAskItem).filter(needsYou) : [];
 var asksFor = (data, id) => asksIn(data).some((i) => i.id === id) || [...objectsIn(data)].some((v) => v["item_id"] === id);
+var stillAsks = (e) => e.undelivered || keepsAsking(e.action);
 var stagedOn = (e) => new Set([...e.staged.values()].flat());
 var chatOf = (key) => String(JSON.parse(key).at(-1));
 
@@ -2119,7 +2142,8 @@ class Settlements {
     boundedSet(this.entries, decision, {
       action,
       receipt,
-      repeats: undelivered || REPEATABLE_ACTIONS.has(action.kind),
+      repeats: REPEATABLE_ACTIONS.has(action.kind),
+      undelivered,
       recordedAt: at,
       since: at,
       refresh: "asked",
@@ -2129,33 +2153,35 @@ class Settlements {
       goneAt: 0,
       staged: new Map,
       reopened: new Set,
-      carriers: new Set(reads.filter(([, data]) => offersIn(data).some((a) => actionId(a) === id)).map(([key]) => key)),
+      carriers: new Set(reads.filter(([, data]) => offersAction(data, id)).map(([key]) => key)),
       items: new Set(asks.map(({ item }) => item.id)),
       chats: new Set(asks.filter(({ item }) => item.in_session === true).map(({ key }) => chatOf(key)))
     }, KEPT2);
   }
   of(action) {
     const e = this.entries.get(decisionId(action));
-    const id = actionId(action);
-    if (e === undefined || e.reopened.has(id))
+    if (e === undefined || e.reopened.has(offerId(action)))
       return null;
-    return { mine: actionId(e.action) === id, repeats: e.repeats, label: e.action.label, receipt: e.receipt, phase: e.phase, doubt: e.doubt };
+    return { mine: actionId(e.action) === actionId(action), repeats: e.repeats, label: e.action.label, receipt: e.receipt, phase: e.phase, doubt: e.doubt };
   }
   handled(item) {
-    return item.actions.some((a) => a.enabled && !keepsAsking(a) && !this.isStaged(a) && this.isSpent(this.of(a)));
+    return item.actions.some((a) => {
+      const e = this.entries.get(decisionId(a));
+      return a.enabled && e !== undefined && !stillAsks(e) && !this.isStaged(a) && this.isSpent(this.of(a));
+    });
   }
   decided(id) {
-    return [...this.entries.values()].some((e) => e.items.has(id) && !keepsAsking(e.action) && this.isSpent(e) && !this.log.since(e.recordedAt).some((data) => asksFor(data, id)));
+    return [...this.entries.values()].some((e) => e.items.has(id) && !stillAsks(e) && this.isSpent(e) && !this.log.since(e.recordedAt).some((data) => asksFor(data, id)));
   }
   isStaged(action) {
     const e = this.entries.get(decisionId(action));
-    return e !== undefined && e.goneAt > 0 && stagedOn(e).has(actionId(action));
+    return e !== undefined && e.goneAt > 0 && stagedOn(e).has(offerId(action));
   }
   isSpent(s) {
     return s !== null && !s.repeats && s.doubt !== "offered";
   }
   askedSince(started) {
-    return [...this.entries.values()].filter((e) => e.recordedAt > started && !keepsAsking(e.action) && this.isSpent(e));
+    return [...this.entries.values()].filter((e) => e.recordedAt > started && !stillAsks(e) && this.isSpent(e));
   }
   countedSince(statusStarted) {
     return new Set(this.askedSince(statusStarted).flatMap((e) => [...e.items])).size;
@@ -2227,7 +2253,7 @@ class Settlements {
       if (answer.started <= e.since)
         continue;
       if (!e.repeats && !this.log.superseded(answer)) {
-        moved = this.weigh(e, answer, offers.filter((a) => decisionId(a) === decision).map(actionId)) || moved;
+        moved = this.weigh(e, answer, offers.filter((a) => decisionId(a) === decision)) || moved;
       }
       this.conclude(e);
     }
@@ -2237,7 +2263,7 @@ class Settlements {
   weigh(e, answer, offers) {
     if (!answer.ok)
       return this.sawFailure(e, answer.key);
-    if (offers.includes(actionId(e.action)) && (e.goneAt === 0 || answer.started < e.goneAt)) {
+    if (this.isStillOffered(e, answer, offers)) {
       e.staged.delete(answer.key);
       e.answers.set(answer.key, "offered");
       e.goneAt = 0;
@@ -2245,13 +2271,18 @@ class Settlements {
       return true;
     }
     if (offers.length > 0)
-      e.staged.set(answer.key, offers);
+      e.staged.set(answer.key, offers.map(offerId));
     else
       e.staged.delete(answer.key);
     this.sawGone(e, answer.key);
     if (e.phase === "reconciled")
       this.restage(e);
     return true;
+  }
+  isStillOffered(e, answer, offers) {
+    if (e.undelivered)
+      return offers.some((a) => !isDelivery(a));
+    return offers.some((a) => actionId(a) === actionId(e.action)) && (e.goneAt === 0 || answer.started < e.goneAt);
   }
   sawFailure(e, key) {
     if (!e.carriers.has(key))
@@ -2263,7 +2294,7 @@ class Settlements {
     return true;
   }
   sawGone(e, key) {
-    if (!e.carriers.has(key) && !e.answers.has(key))
+    if (!e.carriers.has(key) && !e.answers.has(key) && !(e.undelivered && e.staged.has(key)))
       return;
     e.answers.set(key, "gone");
     const answers = [...e.answers.values()];
@@ -2517,16 +2548,18 @@ function refreshStale(client, message) {
   host.notify({ kind: "error", message });
   refreshAll2(client);
 }
+var isUndelivered = (result) => typeof result === "object" && result !== null && result.delivery === "pending";
 function receiptOf(kind, result) {
   const r = typeof result === "object" && result !== null ? result : {};
   if (r.queued === true)
     return "Queued, not landed yet";
+  if (isUndelivered(result))
+    return "Recorded, not delivered yet";
   if (kind === "land_change" && r.merged === true)
     return "Landed";
   const said = !DESIGN_DECISION_ACTIONS.has(kind) && typeof r.message === "string" ? r.message.trim().replace(/\.$/, "") : "";
   return said === "" ? "Recorded" : said;
 }
-var isUndelivered = (result) => typeof result === "object" && result !== null && result.delivery === "pending";
 function announceGate(action, result) {
   const r = typeof result === "object" && result !== null ? result : {};
   const message = typeof r.message === "string" && r.message !== "" ? r.message : `${action.label} · done`;
@@ -2595,6 +2628,10 @@ class ActionExecutor {
   async recheck(action, client) {
     if (this.settlements.reopen(action))
       await this.settlements.follow(action, refreshAll2(client));
+  }
+  reviewOf(action) {
+    const id = actionId(action);
+    return { supply: () => this.log.supply((data) => offersAction(data, id)), onStart: (listener) => this.log.onStart(listener) };
   }
   outstanding() {
     return [...this.running.values()];
@@ -3623,7 +3660,7 @@ function useActionRun({ ctx, action, onDone, rootRef, handoffRef }) {
   const own = executor.busy(action);
   const waits = executor.waits(action);
   const failed = failedPosts.get(actionId(action));
-  return { busy: own || waits, own, progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, run };
+  return { busy: own || waits, own, review: executor.reviewOf(action), progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, run };
 }
 var ErrorLine = ({ error, id }) => error ? /* @__PURE__ */ jsx6("p", {
   id,
@@ -3681,14 +3718,16 @@ var isOutside = (e) => {
   const box = e.currentTarget.getBoundingClientRect();
   return e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom;
 };
-function useDisarm(timer, busy, onDrop) {
+var isOutdated = (review, since) => review.supply().started !== since;
+function useDisarm(armed, busy, onDrop) {
   const dropRef = useRef(onDrop);
   useEffect(() => {
     dropRef.current = onDrop;
   });
   useEffect(() => {
-    if (timer === null)
+    if (armed === null)
       return;
+    const { timer, review, since } = armed;
     const doc = globalThis.document;
     const drop = () => {
       clearTimeout(timer);
@@ -3704,46 +3743,59 @@ function useDisarm(timer, busy, onDrop) {
     };
     globalThis.addEventListener?.("blur", drop);
     doc?.addEventListener?.("visibilitychange", onVisibility);
-    const stop = onNavigate(drop);
+    const stops = [onNavigate(drop), review.onStart(() => {
+      if (isOutdated(review, since))
+        drop();
+    })];
     return () => {
       clearTimeout(timer);
       globalThis.removeEventListener?.("blur", drop);
       doc?.removeEventListener?.("visibilitychange", onVisibility);
-      stop();
+      for (const stop of stops)
+        stop();
     };
-  }, [timer, busy]);
+  }, [armed, busy]);
 }
-function useHold(post, busy, ready = () => true) {
-  const [timer, setTimer] = useState(null);
-  const [canceled, setCanceled] = useState(false);
+var HOLD_HINT = { idle: "Release early to cancel.", holding: "Holding. Release to cancel.", canceled: "Canceled. Nothing was sent.", refreshing: "Review refreshing. Hold again." };
+function useHold(post, { busy, review, ready = () => true }) {
+  const [armed, setArmed] = useState(null);
+  const [last, setLast] = useState("idle");
   const dropped = () => {
-    setTimer(null);
-    setCanceled(true);
+    setArmed(null);
+    setLast("canceled");
   };
-  useDisarm(timer, busy, dropped);
+  useDisarm(armed, busy, dropped);
   const start = () => {
-    if (timer !== null || busy || !ready())
+    if (armed !== null || busy || !ready())
       return;
-    setCanceled(false);
-    setTimer(setTimeout(() => {
-      setTimer(null);
+    const { started: since, pending } = review.supply();
+    setLast(pending ? "refreshing" : "idle");
+    if (pending)
+      return;
+    const timer = setTimeout(() => {
+      if (isOutdated(review, since)) {
+        dropped();
+        return;
+      }
+      setArmed(null);
       post();
-    }, HOLD_MS));
+    }, HOLD_MS);
+    setArmed({ timer, review, since });
   };
   const cancel = () => {
-    if (timer === null)
+    if (armed === null)
       return;
-    clearTimeout(timer);
+    clearTimeout(armed.timer);
     dropped();
   };
   const escape = (e) => {
-    if (timer === null || e.key !== "Escape")
+    if (armed === null || e.key !== "Escape")
       return;
     e.preventDefault();
     e.stopPropagation();
     cancel();
   };
-  return { holding: timer !== null, canceled, cancel, escape, forget: () => setCanceled(false), handlers: holdHandlers({ armed: timer !== null, start, cancel, escape }) };
+  return { holding: armed !== null, hint: armed === null ? last : "holding", cancel, escape, forget: () => setLast("idle"), handlers: holdHandlers({ armed: armed !== null, start, cancel, escape }) };
 }
 function holdHandlers({ armed, start, cancel, escape }) {
   const onKey = (act) => (e) => {
@@ -4000,7 +4052,6 @@ function Target({ pins }) {
     }, term))
   });
 }
-var HINT = { idle: "Release early to cancel.", holding: "Holding. Release to cancel.", canceled: "Canceled. Nothing was sent." };
 function TypedConfirm({ action, compact, busy, onConfirm }) {
   const [open, setOpen] = useState(false);
   const [sha, setSha] = useState("");
@@ -4109,7 +4160,7 @@ function ReasonedHold(p) {
   };
   const hold = useHold(() => {
     send();
-  }, f.busy, complete);
+  }, { ...f, ready: complete });
   if (!f.open)
     return /* @__PURE__ */ jsx10(Opener, {
       p,
@@ -4181,7 +4232,7 @@ function ReasonedHold(p) {
         className: "fc2-help",
         role: "status",
         "data-part": "hold-hint",
-        children: HINT[hold.holding ? "holding" : hold.canceled ? "canceled" : "idle"]
+        children: HOLD_HINT[hold.hint]
       }, "g"),
       /* @__PURE__ */ jsx10(TypedConfirm, {
         action,
@@ -4413,7 +4464,7 @@ function HoldAction(p) {
   const r = useActionRun(p);
   const hold = useHold(() => {
     r.run({});
-  }, r.busy);
+  }, r);
   const [typing, setTyping] = useState(false);
   const typed = shaPrefix(action.pins) !== null;
   const fieldOpen = typed && typing;
@@ -4450,10 +4501,16 @@ function HoldAction(p) {
           }, "alt") : null
         ]
       }, "row"),
-      /* @__PURE__ */ jsx11("p", {
+      /* @__PURE__ */ jsxs8("p", {
         id: help,
         className: "fc2-help",
-        children: marked(`${action.consequence_label} Press and hold for 1 second.`)
+        children: [
+          marked(`${action.consequence_label} `),
+          /* @__PURE__ */ jsx11("span", {
+            role: "status",
+            children: hold.hint === "refreshing" ? HOLD_HINT.refreshing : "Press and hold for 1 second."
+          }, "s")
+        ]
       }, "h"),
       fieldOpen ? /* @__PURE__ */ jsx11(ShaField, {
         action,

@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, deferred, env, find, findAll, fire, get, mountArea, normText, servedSpines, tick } from './harness'
+import { atLocation, byAttr, deferred, env, find, findAll, fire, get, mountArea, mountAreas, normText, servedSpines, tick } from './harness'
 
 type Rec = Record<string, unknown>
 const WS = 'acme-svc-ledger'
@@ -46,10 +46,34 @@ function serve(items: unknown[], detail: unknown = detailOf([]), over: Rec = {})
   answers = servedSpines({ status: STATUS, taxonomy: TAXONOMY, meta: TAXONOMY, repos: { defaults: {}, repos: [] }, trail: TRAIL, workstream: detail, workstreams: list, inbox: boxOf(items), ...over })
 }
 beforeEach(() => {
+  gate = Promise.resolve()
+  failing = []
   env.notifications.length = 0
   env.queryData = { v2: (o: UseQueryOptions<unknown>) => (answers[String(o.queryKey[2])] === undefined ? LOADING : ok(answers[String(o.queryKey[2])])) }
 })
 afterEach(() => { env.queryData = {} })
+
+/** What a `GET` of `path` answers: the served fixture of its query. */
+const read = (path: string): unknown => {
+  const [, name = '', id] = /^\/(?:v2\/)?(?:meta\/)?([a-z]+)(\/[^/?]+)?/.exec(path) ?? []
+  return answers[name === 'workstreams' && id !== undefined ? 'workstream' : name] ?? {}
+}
+let gate: Promise<unknown> = Promise.resolve()
+let failing: readonly string[] = []
+/** A read once `gate` opens: what is served then, or a failure for the paths in `failing`. */
+const answer = async (path: string): Promise<unknown> => {
+  await gate
+  if (failing.some(name => new RegExp(`^/(v2/)?${name}`).test(path))) throw new Error('503: down')
+  return read(path)
+}
+/** Run every query of the last render once, as an invalidation of `m`'s host client does. */
+const refetch = (): Promise<void> => {
+  const active = new Map(env.queries.filter(q => q.enabled && q.key[1] === 'v2').map(q => [JSON.stringify(q.key), q]))
+  return Promise.all([...active.values()].map(q => Promise.resolve(q.fn?.({} as never)).catch(() => undefined))).then(() => undefined)
+}
+const refetches = (m: Mounted): void => { Object.assign(m.client, { invalidateQueries: refetch }) }
+const fill = (form: unknown, value: string) => { (get(form, n => n.type === 'textarea').props['onChange'] as (e: unknown) => void)({ target: { value } }) }
+const settle = async () => { for (let i = 0; i < 5; i++) await tick() }
 
 const INBOX = '#/factonio?tab=work'
 const INSPECT = `#/factonio?tab=work&ws=${WS}`
@@ -58,7 +82,8 @@ const SURFACES = { 'the Inbox': ['page', INBOX], 'the Sidebar': ['pane', INBOX],
 /** One mounted surface: `draw` renders it, `press` a control of `label`'s action, `type` its open field. */
 function surface(name: keyof typeof SURFACES, rest: (path: string) => unknown = () => ({ ok: true })) {
   const [area, hash] = SURFACES[name]
-  const m: Mounted = mountArea(area, { focused: null, rest: (p, o) => (o?.method === 'POST' ? rest(p) : {}) })
+  const m: Mounted = mountArea(area, { focused: null, rest: (p, o) => (o?.method === 'POST' ? rest(p) : answer(p)) })
+  refetches(m)
   // The Work tab shows one selected item: the one that offers `kind`.
   const at = (kind: string) => (name === 'the Inbox' ? `${hash}&item=${kind === 'promise_approval' ? 'reply_blocked' : kind}-1` : hash)
   const draw = (kind = 'plan_decision'): unknown => atLocation(at(kind), () => { m.render(); return m.render() })
@@ -114,14 +139,19 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
       reserve([...PLANS])
       expect(field(2)).toBe('Add a')
       s.type('plan_decision', recorded, 2)
+      const slow = deferred<void>()
+      gate = slow.promise
       s.press('plan_decision', 'confirm', 2)
       await tick()
-      await tick()
+      const [approve, , request] = [0, 1, 2].map(nth => s.control('plan_decision', nth))
+      expect([normText(request), normText(approve).includes('was recorded for this decision')]).toEqual(['Recorded, not delivered yet; refreshing\u2026', true])
       reserve([deliver])
+      slow.resolve()
+      await settle()
       s.press('plan_decision', 'open-confirm')
       expect(field()).toBe(recorded)
       s.press('plan_decision', 'confirm')
-      await tick()
+      await settle()
       expect(s.posts()).toEqual([1, 2].map(() => ['/v2/plan-decision', { ...deliver.pins, why: recorded, confirmed: true }]))
       s.press('plan_decision', 'open-confirm')
       s.type('plan_decision', 'My own words')
@@ -138,6 +168,61 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
     })
   })
 }
+
+describe('a plan decision in Work and the sidebar', () => {
+  /** The Work page and the sidebar over one context, as the owner sees both; `choose` confirms the plan's `nth` choice. */
+  const both = (nth: number, result: unknown) => {
+    serve([item('plan_decision', PLANS)], detailOf(PLANS), { status: { ...STATUS, attention: { need_you_count: 1, running_count: 0, preview: [], outside_need_you_count: null } } })
+    const [page, pane] = mountAreas(['page', 'pane'], { focused: null, rest: (p, o) => (o?.method === 'POST' ? result : answer(p)) }) as [Mounted, Mounted]
+    refetches(page)
+    const slow = deferred<void>()
+    const work = () => atLocation(`${INBOX}&item=plan_decision-1`, () => { page.render(); return page.render() })
+    const control = (i: number) => findAll(work(), n => n.props['data-kind'] === 'plan_decision' && String(n.props['className'] ?? '').split(' ').includes('fc2-act'))[i]?.node
+    const press = (i: number, act: string) => { fire(find(control(i), byAttr('data-action', act))) }
+    const counts = () => {
+      pane.render()
+      const rail = pane.render()
+      const tree = work()
+      const said = (hit: ReturnType<typeof find>) => (hit === null ? null : normText(hit.node))
+      return [said(find(tree, byAttr('data-badge', 'need-you'))), said(find(tree, byAttr('id', 'fc2-wk-need'))), said(find(rail, byAttr('data-value', 'global')))]
+    }
+    const before = counts()
+    gate = slow.promise
+    press(nth, 'open-confirm')
+    if (nth === 2) fill(control(nth), 'Add a rollback step.')
+    press(nth, 'confirm')
+    const choices = () => page.posts().filter(p => p.path === '/v2/plan-decision').map(p => (p.opts?.body as Rec | undefined)?.['choice'])
+    const fail = async (...paths: string[]) => {
+      failing = paths
+      slow.resolve()
+      await settle()
+    }
+    return { control, press, counts, before, choices, fail }
+  }
+
+  test('Hold keeps the badge, the heading and All chats at one through a slow and a failed refresh; Approve lowers each', async () => {
+    for (const [nth, after] of [[1, ['1', 'Needs you \u00b7 1', 'All chats 1']], [0, [null, 'Needs you \u00b7 0', 'All chats']]] as const) {
+      const s = both(nth, { ok: true, message: 'Decision recorded.' })
+      expect(s.before).toEqual(['1', 'Needs you \u00b7 1', 'All chats 1'])
+      await settle()
+      expect([s.counts(), normText(s.control(nth))]).toEqual([[...after], 'Decision recorded; refreshing\u2026'])
+      await s.fail('inbox', 'status')
+      expect(s.counts()).toEqual([...after])
+      expect(normText(s.control(nth))).toContain('the refresh failed')
+    }
+  })
+
+  test('an undelivered request says its refresh failed, offers only Refresh and sends nothing more', async () => {
+    const s = both(2, { ok: true, delivery: 'pending', revision_card_id: null, message: 'Recorded.' })
+    await settle()
+    await s.fail('inbox')
+    const [approve, hold, request] = [0, 1, 2].map(s.control)
+    expect(normText(request)).toBe('Recorded, not delivered yet, but the refresh failed, so what is shown here may be out of date. Refresh')
+    for (const other of [approve, hold]) expect([find(other, byAttr('data-action', 'open-confirm')), find(other, byAttr('disabled', true)) !== null]).toEqual([null, true])
+    s.press(2, 'recheck-recorded')
+    expect([normText(s.control(2)), s.choices()]).toEqual(['Recorded, not delivered yet; refreshing\u2026', ['request-changes']])
+  })
+})
 
 describe('owner gate outcomes', () => {
   const open = (s: ReturnType<typeof surface>) => { s.press('plan_decision', 'open-confirm'); s.press('plan_decision', 'confirm') }

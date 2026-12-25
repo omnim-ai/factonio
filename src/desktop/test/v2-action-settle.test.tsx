@@ -190,19 +190,147 @@ describe('an owner gate', () => {
     expect(decisionId(limit('grant', 'd_2'))).not.toBe(decisionId(limit('grant')))
   })
 
-  test('a request not delivered yet holds the plan while it refreshes, stays pending, then can be sent again as served', async () => {
-    const r = rig(() => ({ delivery: 'pending', message: 'Recorded, not delivered yet.' }))
-    const [ask, approve] = [plan('request-changes'), plan('approve')]
-    const asked = item('p', [ask, approve])
+  /** The delivery of a recorded request: the request's own pins, its feedback filled in. */
+  const FEEDBACK = 'Add a rollback step.'
+  const PLAN_WHY = WHY.map(i => ({ ...i, initial: null }))
+  const ask = { ...plan('request-changes'), inputs: PLAN_WHY }
+  const deliver = { ...ask, label: 'Deliver request', inputs: PLAN_WHY.map(i => ({ ...i, initial: FEEDBACK })) }
+  const PLAN = [plan('approve'), plan('hold'), ask]
+
+  /** A plan offered by the Inbox and its Workstream, whose request for changes was recorded with `delivery`. */
+  async function requested(delivery: 'pending' | 'delivered' = 'pending') {
+    let answer = delivery
+    const r = rig(() => ({ delivery: answer, message: 'Recorded. Confirm it again.' }))
     await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })
-    await r.read(INBOX, box(asked))
-    await r.ex.run(ask, {}, r.client)
-    expect([r.ex.busy(ask), r.ex.refreshing(ask), r.ex.settled(ask), r.ex.settled(approve)?.mine, r.ex.pending([asked] as never).length, r.ex.countedInStatus()]).toEqual([true, true, null, false, 1, 0])
-    expect([await r.ex.run(ask, {}, r.client), await r.ex.run(approve, {}, r.client), r.posts.length]).toEqual([{ ok: false, skipped: true }, { ok: false, skipped: true }, 1])
-    await r.read(INBOX, box(item('p', [ask])))
+    await r.read(INBOX, box(item('p', PLAN)))
+    await r.read(DETAIL, { actions: PLAN })
+    await r.ex.run(ask, { why: FEEDBACK }, r.client)
+    /** Nothing on the plan can be sent, not even a delivery no fresh read served. */
+    const locked = async (phase: ReturnType<typeof r.phase>) => {
+      const { length } = r.posts
+      expect([r.phase(ask), PLAN.map(a => r.ex.settled(a)?.mine), r.ex.busy(ask)]).toEqual([phase, [false, false, true], false])
+      for (const a of [...PLAN, deliver]) expect(await r.ex.run(a, { why: FEEDBACK }, r.client)).toEqual({ ok: false, skipped: true })
+      expect(r.posts.length).toBe(length)
+    }
+    const fail = async (key: readonly unknown[]) => { await r.log.track(key, () => Promise.reject(new Error('503'))).catch(() => undefined) }
+    const ended = async () => { r.invalidation.resolve(); await tick() }
+    return { ...r, locked, fail, ended, answers: (next: typeof delivery) => { answer = next } }
+  }
+
+  test('an undelivered request keeps its receipt and lock until every read ended, then opens only its freshly served delivery', async () => {
+    const r = await requested()
+    const asked = item('p', PLAN)
+    expect([r.ex.settled(ask)?.receipt, r.ex.pending([asked] as never).length, r.ex.countedInStatus(), r.ex.decided('p')]).toEqual(['Recorded, not delivered yet', 1, 0, false])
+    await r.locked(['refreshing', null])
+    const slow = deferred<unknown>()
+    const reading = r.log.track(DETAIL, () => slow.promise)
+    await r.read(INBOX, box(item('p', [deliver])))
+    await r.ended()
+    await r.locked(['reconciled', null])
+    slow.resolve({ actions: [deliver] })
+    await reading
+    // The very pins of the request: only the served delivery opens, no copy still showing the plan's old choices.
+    expect([actionId(deliver) === actionId(ask), r.ex.settled(deliver), PLAN.map(a => r.ex.settled(a)?.mine), r.posts.length]).toEqual([true, null, [false, false, true], 1])
+    for (const a of PLAN) expect(await r.ex.run(a, { why: FEEDBACK }, r.client)).toEqual({ ok: false, skipped: true })
+    r.answers('delivered')
+    expect([(await r.ex.run(deliver, { why: FEEDBACK }, r.client)).ok, r.posts.map(p => p['why'])]).toEqual([true, [FEEDBACK, FEEDBACK]])
+    // Delivered: it is a decision like any other, and its own offer is spent.
+    expect(r.ex.settled(deliver)?.mine).toBe(true)
+    expect([(await r.ex.run(deliver, { why: FEEDBACK }, r.client)).ok, r.posts.length]).toEqual([false, 2])
+  })
+
+  test('a delivery that stays pending is locked again until it is served anew', async () => {
+    const r = await requested()
+    const serve = async () => { for (const key of [INBOX, DETAIL]) await r.read(key, box(item('p', [deliver]))) }
+    await serve()
+    await r.ended()
+    expect((await r.ex.run(deliver, { why: FEEDBACK }, r.client)).ok).toBe(true)
+    await r.locked(['refreshing', null])
+    await serve()
+    await new Promise(resolve => { setTimeout(resolve, 1050) })  // its invalidation resolved before any read started
+    expect([r.ex.settled(deliver), r.posts.length]).toEqual([null, 2])
+  })
+
+  for (const delivery of ['pending', 'delivered'] as const) {
+    test(`a ${delivery} request without a good refresh stays locked and in doubt: no read, a failed one, one of two`, async () => {
+      const unread = await requested(delivery)
+      await unread.ended()
+      await unread.locked(['refreshing', null])
+      await new Promise(resolve => { setTimeout(resolve, 1050) })
+      await unread.locked(['unconfirmed', 'unseen'])
+      const failed = await requested(delivery)
+      for (const key of [INBOX, DETAIL]) await failed.fail(key)
+      await failed.ended()
+      await failed.locked(['unconfirmed', 'failed'])
+      for (const order of [[INBOX, DETAIL], [DETAIL, INBOX]]) {
+        const mixed = await requested(delivery)
+        for (const key of order) await (key === INBOX ? mixed.read(INBOX, box(...(delivery === 'pending' ? [item('p', [deliver])] : []))) : mixed.fail(DETAIL))
+        await mixed.ended()
+        await mixed.locked(['unconfirmed', 'failed'])
+      }
+    })
+  }
+
+  test('a refresh after a failed one opens the delivery without sending it', async () => {
+    const r = await requested()
+    await r.read(INBOX, box(item('p', [deliver])))
+    await r.fail(DETAIL)
+    await r.ended()
+    void r.ex.recheck(ask, r.client)
+    const slow = deferred<unknown>()
+    const reading = r.log.track(DETAIL, () => slow.promise)
+    await r.read(INBOX, box(item('p', [deliver])))
+    await tick()
+    await r.locked(['reconciled', null])
+    slow.resolve({ actions: [deliver] })
+    await reading
+    expect([r.refreshes(), r.posts.length, r.ex.settled(deliver), r.ex.settled(PLAN[0] as ActionV2)?.mine]).toEqual([2, 1, null, false])
+  })
+
+  test('reads that disagree about an undelivered request leave it in doubt, whichever answers last', async () => {
+    for (const old of [PLAN, PLAN.slice(0, 2)]) {
+      for (const first of ['delivery', 'old plan'] as const) {
+        const r = await requested()
+        const reads = [() => r.read(INBOX, box(item('p', [deliver]))), () => r.read(DETAIL, { actions: old })]
+        for (const read of first === 'delivery' ? reads : reads.reverse()) await read()
+        await r.ended()
+        await r.locked(['unconfirmed', 'offered'])
+      }
+    }
+  })
+
+  test('a delivery served by a read that had not offered the plan opens too', async () => {
+    const r = rig(() => ({ delivery: 'pending' }))
+    await r.read(INBOX, box(item('p', PLAN)))
+    await r.ex.run(ask, { why: FEEDBACK }, r.client)
+    await r.read(DETAIL, { actions: [deliver] })
     r.invalidation.resolve()
     await tick()
-    expect([r.ex.busy(ask), (await r.ex.run(ask, {}, r.client)).ok, r.posts.length]).toEqual([false, true, 2])
+    expect([r.ex.settled(deliver), r.ex.settled(ask)?.mine]).toEqual([null, true])
+  })
+
+  test('a held plan offering all three choices stays counted everywhere; an approved one leaves once, a promise approval never', async () => {
+    const chat = v2Key('inbox', 'session', 's')
+    const promise = action({ kind: 'promise_approval', endpoint: '/v2/promise-approval', pins: { amendment_card_id: 't_1' } })
+    for (const [a, offers, waits] of [[PLAN[1], PLAN, 1], [PLAN[0], PLAN, 0], [promise, [promise], 1]] as const) {
+      const r = rig()
+      const asked = item('p', [...offers])
+      await r.read(STATUS_KEY, { attention: { need_you_count: 1 } })
+      await r.read(chat, box())
+      await r.read(INBOX, box(asked))
+      await r.ex.run(a as ActionV2, {}, r.client)
+      const counted = () => [r.ex.pending([asked] as never).length, 1 - r.ex.countedInStatus(), 1 - r.ex.countedOutside(chat, []), r.ex.decided('p') ? 0 : 1]
+      const all = [waits, waits, waits, waits]
+      expect(counted()).toEqual(all)
+      const slow = deferred<unknown>()
+      const reading = r.log.track(INBOX, () => slow.promise).catch(() => undefined)
+      r.invalidation.resolve()
+      await tick()
+      expect(counted()).toEqual(all)
+      slow.reject(new Error('503'))
+      await reading
+      expect([r.phase(a as ActionV2), counted()]).toEqual([['unconfirmed', 'failed'], all])
+    }
   })
 
   test('a promise approval and a held plan leave their item waiting; an approved plan does not', async () => {
@@ -524,6 +652,32 @@ describe('a chat\u2019s count of the other chats\u2019 asks', () => {
     expect(outside()).toBe(1)
     await r.read(chat, box(mine))
     expect(outside()).toBe(0)
+  })
+})
+
+describe('the reads that supply an action', () => {
+  test('are those of the queries last seen offering it, or all while none is; a start is heard before its answer', async () => {
+    const r = rig()
+    const land = action()
+    const review = r.ex.reviewOf(land)
+    const [older, slow] = [deferred<unknown>(), deferred<unknown>()]
+    const unknown = r.log.track(DETAIL, () => older.promise)
+    expect(review.supply().pending).toBe(true)
+    await r.read(INBOX, box(item('i', [land])))
+    const { started, pending } = review.supply()
+    expect(pending).toBe(false)
+    older.resolve({})
+    await unknown
+    const heard: unknown[] = []
+    const stop = review.onStart(() => { heard.push(review.supply().started > started) })
+    await r.read(DETAIL, {})
+    const reading = r.log.track(INBOX, () => slow.promise)
+    expect([heard, review.supply().pending]).toEqual([[false, true], true])
+    slow.reject(new Error('503'))
+    await reading.catch(() => undefined)
+    stop()
+    await r.read(INBOX, box())
+    expect([review.supply().pending, heard.length]).toEqual([false, 2])
   })
 })
 

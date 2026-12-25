@@ -271,6 +271,53 @@ describe('every copy of an action', () => {
   })
 })
 
+describe('a held countersign whose review is read again', () => {
+  const INBOX = v2Key('inbox', 'global')
+
+  for (const kind of Object.keys(SCOPES)) {
+    test(`${kind}: is canceled as the read starts and cannot be armed until it ends; the reason stays and one new hold sends`, async () => {
+      const { ctx, bodies } = context()
+      const log = readLogFor(ctx)
+      const box = { items: [{ id: 'i', actions: [sign(kind)] }] }
+      await log.track(INBOX, () => box)
+      const m = mount(ctx, () => sign(kind))
+      const shown = () => [held.size, m.part('hold').props['data-holding'], normText(get(m.render(), byAttr('data-part', 'hold-hint'))), get(m.render(), byAttr('name', 'why')).props['value']]
+      m.open()
+      m.why('Fine.')
+      m.on('hold', 'onPointerDown')
+      m.render()
+      await log.track(v2Key('repos'), () => ({}))  // it supplies nothing of the review
+      expect(shown()).toEqual([1, 'true', 'Holding. Release to cancel.', 'Fine.'])
+      const slow = deferred<unknown>()
+      const reading = log.track(INBOX, () => slow.promise)
+      expect(shown()).toEqual([0, 'false', 'Canceled. Nothing was sent.', 'Fine.'])
+      m.on('hold', 'onPointerUp')
+      m.on('hold', 'onPointerDown')
+      expect(shown()).toEqual([0, 'false', 'Review refreshing. Hold again.', 'Fine.'])
+      slow.resolve(box)
+      await reading
+      expect(bodies).toEqual([])
+      m.on('hold', 'onPointerDown')
+      m.render()
+      fireHold()
+      await settle()
+      expect(bodies.map(b => b['why'])).toEqual(['Fine.'])
+    })
+  }
+
+  test('a timer that outruns its cancellation sends nothing', async () => {
+    const { ctx, bodies } = context()
+    const m = mount(ctx, () => sign())
+    m.open()
+    m.why('Fine.')
+    m.on('hold', 'onPointerDown')  // not rendered yet, so nothing listens for the read
+    await readLogFor(ctx).track(INBOX, () => ({}))
+    fireHold()
+    await settle()
+    expect([bodies.length, m.part('hold').props['data-holding'], m.text().includes('Canceled. Nothing was sent.')]).toEqual([0, 'false', true])
+  })
+})
+
 describe('a held countersign and its surroundings', () => {
   const G = globalThis as { navigation?: EventTarget; location?: { href?: string } }
 

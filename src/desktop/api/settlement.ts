@@ -6,7 +6,7 @@
 // offered it failed last. A later refresh is held to the same. State is per plugin context and request scope, bounded,
 // and never written into served data.
 import type { ActionV2, InboxItemV2 } from '../types/api.generated'
-import { REPEATABLE_ACTIONS, actionId, decisionId, keepsAsking } from './actionOffer'
+import { REPEATABLE_ACTIONS, actionId, decisionId, isDelivery, keepsAsking } from './actionOffer'
 import type { Identity } from './actionOffer'
 import { laneOf } from './lanes'
 import type { ReadAnswer, ReadLog } from './reads'
@@ -23,8 +23,10 @@ export type Phase = 'refreshing' | 'reconciled' | 'unconfirmed'
 interface Entry {
   readonly action: ActionV2
   readonly receipt: string
-  /** It may be sent again once its refresh ends: a repeatable kind, or a request recorded but not delivered. */
+  /** A repeatable kind: it may be sent again once its refresh ends. */
   readonly repeats: boolean
+  /** A request recorded but not delivered: only its delivery, served by a read since, may follow it. */
+  readonly undelivered: boolean
   readonly recordedAt: number
   /** Only reads started after this moment are evidence. */
   since: number
@@ -41,7 +43,7 @@ interface Entry {
   readonly chats: ReadonlySet<string>
   /** When a read first showed it gone; 0 while none did, or an older read still offers it. */
   goneAt: number
-  /** What each query's newest read since then offers on this decision, by `actionId`. */
+  /** What each query's newest read since then offers on this decision, by `offerId`. */
   readonly staged: Map<string, readonly string[]>
   /** The other choices open again: the staged ones, once the refresh that brought them ended. */
   reopened: ReadonlySet<string>
@@ -67,6 +69,12 @@ function* objectsIn(data: unknown): Generator<Record<string, unknown>> {
 /** Every enabled served action anywhere in `data`. */
 const offersIn = (data: unknown): Identity[] => [...objectsIn(data)].filter(v => isAction(v) && v['enabled'] === true) as unknown as Identity[]
 
+/** Whether `data` offers the action `id`. */
+export const offersAction = (data: unknown, id: string): boolean => offersIn(data).some(a => actionId(a) === id)
+
+/** `actionId`, telling a request's delivery from the request itself: both are served under the same pins. */
+const offerId = (action: Identity): string => `${actionId(action)}${isDelivery(action) ? ' delivery' : ''}`
+
 type AskItem = Pick<InboxItemV2, 'id' | 'needs_you' | 'lane' | 'actions' | 'in_session'>
 const isAskItem = (v: unknown): v is AskItem => isObj(v) && typeof v['id'] === 'string' && Array.isArray(v['actions'])
 const needsYou = (item: AskItem): boolean => laneOf(item) === 'needs_you'
@@ -74,6 +82,9 @@ const asksIn = (data: unknown): AskItem[] => (isObj(data) && Array.isArray(data[
 
 /** Whether `data` asks for inbox item `id`: it lists the item as needing you, or serves a need (`UnitNeedRefV2`) naming it. */
 const asksFor = (data: unknown, id: string): boolean => asksIn(data).some(i => i.id === id) || [...objectsIn(data)].some(v => v['item_id'] === id)
+
+/** Whether a recorded decision leaves its item waiting for the owner, whatever other choices that item still shows. */
+const stillAsks = (e: Entry): boolean => e.undelivered || keepsAsking(e.action)
 
 const stagedOn = (e: Entry): ReadonlySet<string> => new Set([...e.staged.values()].flat())
 
@@ -95,8 +106,8 @@ export class Settlements {
     const asks = reads.flatMap(([key, data]) => asksIn(data).map(item => ({ key, item }))).filter(({ item }) => item.actions.some(a => actionId(a) === id))
     const at = this.log.mark()
     boundedSet(this.entries, decision, {
-      action, receipt, repeats: undelivered || REPEATABLE_ACTIONS.has(action.kind), recordedAt: at, since: at, refresh: 'asked', phase: 'refreshing', doubt: null, answers: new Map(), goneAt: 0, staged: new Map(), reopened: new Set<string>(),
-      carriers: new Set(reads.filter(([, data]) => offersIn(data).some(a => actionId(a) === id)).map(([key]) => key)),
+      action, receipt, repeats: REPEATABLE_ACTIONS.has(action.kind), undelivered, recordedAt: at, since: at, refresh: 'asked', phase: 'refreshing', doubt: null, answers: new Map(), goneAt: 0, staged: new Map(), reopened: new Set<string>(),
+      carriers: new Set(reads.filter(([, data]) => offersAction(data, id)).map(([key]) => key)),
       items: new Set(asks.map(({ item }) => item.id)),
       chats: new Set(asks.filter(({ item }) => item.in_session === true).map(({ key }) => chatOf(key))),
     }, KEPT)
@@ -105,32 +116,34 @@ export class Settlements {
   /** The recorded decision `action` belongs to, unless it is offered anew. */
   of(action: ActionV2): Settled | null {
     const e = this.entries.get(decisionId(action))
-    const id = actionId(action)
-    if (e === undefined || e.reopened.has(id)) return null
-    return { mine: actionId(e.action) === id, repeats: e.repeats, label: e.action.label, receipt: e.receipt, phase: e.phase, doubt: e.doubt }
+    if (e === undefined || e.reopened.has(offerId(action))) return null
+    return { mine: actionId(e.action) === actionId(action), repeats: e.repeats, label: e.action.label, receipt: e.receipt, phase: e.phase, doubt: e.doubt }
   }
 
   /** Whether an item's ask is recorded and no fresh read still offers it (one only waiting for the refresh to end does). */
   handled(item: Pick<InboxItemV2, 'actions'>): boolean {
-    return item.actions.some(a => a.enabled && !keepsAsking(a) && !this.isStaged(a) && this.isSpent(this.of(a)))
+    return item.actions.some(a => {
+      const e = this.entries.get(decisionId(a))
+      return a.enabled && e !== undefined && !stillAsks(e) && !this.isStaged(a) && this.isSpent(this.of(a))
+    })
   }
 
   /** Whether inbox item `id`'s ask is recorded and nothing read since asks for it: a need naming it is an older read's. */
   decided(id: string): boolean {
-    return [...this.entries.values()].some(e => e.items.has(id) && !keepsAsking(e.action) && this.isSpent(e)
+    return [...this.entries.values()].some(e => e.items.has(id) && !stillAsks(e) && this.isSpent(e)
       && !this.log.since(e.recordedAt).some(data => asksFor(data, id)))
   }
 
   private isStaged(action: ActionV2): boolean {
     const e = this.entries.get(decisionId(action))
-    return e !== undefined && e.goneAt > 0 && stagedOn(e).has(actionId(action))
+    return e !== undefined && e.goneAt > 0 && stagedOn(e).has(offerId(action))
   }
 
   private isSpent(s: Pick<Settled, 'doubt' | 'repeats'> | null): boolean { return s !== null && !s.repeats && s.doubt !== 'offered' }
 
   /** The asks recorded since `started`, which a count served then still includes. */
   private askedSince(started: number): Entry[] {
-    return [...this.entries.values()].filter(e => e.recordedAt > started && !keepsAsking(e.action) && this.isSpent(e))
+    return [...this.entries.values()].filter(e => e.recordedAt > started && !stillAsks(e) && this.isSpent(e))
   }
 
   /** How many asks recorded since `statusStarted` a count served then still includes. */
@@ -201,7 +214,7 @@ export class Settlements {
     for (const [decision, e] of [...this.entries]) {
       if (answer.started <= e.since) continue
       if (!e.repeats && !this.log.superseded(answer)) {
-        moved = this.weigh(e, answer, offers.filter(a => decisionId(a) === decision).map(actionId)) || moved
+        moved = this.weigh(e, answer, offers.filter(a => decisionId(a) === decision)) || moved
       }
       this.conclude(e)
     }
@@ -209,21 +222,27 @@ export class Settlements {
   }
 
   /** One read started after the write, and what it offers on the decision. True when that may have changed anything. */
-  private weigh(e: Entry, answer: ReadAnswer, offers: readonly string[]): boolean {
+  private weigh(e: Entry, answer: ReadAnswer, offers: readonly Identity[]): boolean {
     if (!answer.ok) return this.sawFailure(e, answer.key)
-    // An answer asked for before it was seen gone is the old offer still, its other choices too.
-    if (offers.includes(actionId(e.action)) && (e.goneAt === 0 || answer.started < e.goneAt)) {
+    if (this.isStillOffered(e, answer, offers)) {
       e.staged.delete(answer.key)
       e.answers.set(answer.key, 'offered')
       e.goneAt = 0
       this.doubt(e, 'offered')
       return true
     }
-    if (offers.length > 0) e.staged.set(answer.key, offers)
+    if (offers.length > 0) e.staged.set(answer.key, offers.map(offerId))
     else e.staged.delete(answer.key)
     this.sawGone(e, answer.key)
     if (e.phase === 'reconciled') this.restage(e)
     return true
+  }
+
+  /** Whether an answer offers the old decision still. One asked for before it was seen gone does, its other choices too; so
+   * does any choice but the delivery of a request not delivered yet: a plan that took one offers nothing else. */
+  private isStillOffered(e: Entry, answer: ReadAnswer, offers: readonly Identity[]): boolean {
+    if (e.undelivered) return offers.some(a => !isDelivery(a))
+    return offers.some(a => actionId(a) === actionId(e.action)) && (e.goneAt === 0 || answer.started < e.goneAt)
   }
 
   /** A query that had offered it could not be read. That qualifies a refresh under way; one that ended well stays confirmed. */
@@ -235,9 +254,10 @@ export class Settlements {
     return true
   }
 
-  /** `key` no longer offers it: reconciled, unless it never did, or another query's newest read still does or failed. */
+  /** `key` no longer offers it: reconciled, unless it never did (and serves no delivery of it), or another query's newest
+   * read still does or failed. */
   private sawGone(e: Entry, key: string): void {
-    if (!e.carriers.has(key) && !e.answers.has(key)) return
+    if (!e.carriers.has(key) && !e.answers.has(key) && !(e.undelivered && e.staged.has(key))) return
     e.answers.set(key, 'gone')
     const answers = [...e.answers.values()]
     if (answers.includes('offered')) return

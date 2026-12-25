@@ -1,5 +1,5 @@
 """The owner countersign in real Chromium, on the capture harness's `?scene=sign`: a real mouse and keyboard hold, the
-typed SHA, Back and Forward during a hold, the receipt while slow reads answer, a refusal, where focus stays when a form's
+typed SHA, Back and Forward or an invalidation during a hold, the receipt while slow reads answer, a refusal, where focus stays when a form's
 write fails, and the review's layout at every sidebar width."""
 
 from __future__ import annotations
@@ -138,7 +138,52 @@ def _run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
     return out
 
 
+def _invalidate_while_holding(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+    """Per scope, one hold left alone, then one whose reads are invalidated 150 ms in and answer, unchanged, long after it
+    would have sent: its state once canceled, past its deadline, pressed again before they answer, and the bodies sent by
+    one whole hold after they did."""
+    hand, out = _Hand(page), {}
+    for kind in SCOPES:
+        act = f'[data-kind="{kind}"] '
+        for invalidated in (False, True):
+            page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320")
+            page.evaluate("import('@hermes/plugin-sdk').then(sdk => { window.__client = sdk.useQueryClient(); })")
+            hand.click(act + "[data-action=open-confirm]")
+            hand.write("Fine for now.")
+            at = hand.at(act + "[data-action=hold]")
+            hand.mouse("mousePressed", at)
+            time.sleep(0.15)
+            steps = [page.evaluate(HELD % (kind, POSTS))[1:]]
+            if invalidated:
+                page.evaluate("window.__readDelay = 2500; void window.__client.invalidateQueries({ queryKey: ['factonio', 'v2'] })")
+                steps.append(page.evaluate(HELD % (kind, POSTS))[1:])
+                time.sleep(1.2)
+                steps.append(page.evaluate(HELD % (kind, POSTS))[1:])
+                hand.mouse("mouseReleased", at)
+                if steps[-1][0] != 0:  # sent although canceled: there is no hold left to press
+                    out[kind, invalidated] = [steps, []]
+                    continue
+                hand.mouse("mousePressed", at)
+                time.sleep(0.1)
+                steps.append(page.evaluate(HELD % (kind, POSTS))[1:])
+                hand.mouse("mouseReleased", at)
+                end = time.monotonic() + 8
+                while page.evaluate("window.__reads") and time.monotonic() < end:
+                    time.sleep(0.05)
+                time.sleep(0.1)
+                at = hand.at(act + "[data-action=hold]")
+                hand.mouse("mousePressed", at)
+            time.sleep(1.3)
+            hand.mouse("mouseReleased", at)
+            out[kind, invalidated] = [steps, [body["why"] for body in page.evaluate(POSTS)]]
+    return out
+
+
 MOCK = "/__harness/mock-data.js"
+#: The scene's reads wait `window.__readDelay` ms once set; `window.__reads` counts those not answered yet.
+SLOW_READS = (("const wait = settled - Date.now();", "const wait = Math.max(window.__readDelay ?? 0, settled - Date.now());"),
+              ("new Promise(resolve => setTimeout(() => resolve(servedPayload(now)), wait));",
+               "(window.__reads = (window.__reads ?? 0) + 1, new Promise(resolve => setTimeout(() => { window.__reads--; resolve(servedPayload(now)); }, wait)));"))
 #: The scene's first question as a plain confirm form whose write fails.
 FAILING_FORM = (("sgSign({ kind: 'countersign', label: 'Countersign',\n", "sgSign({ kind: 'revoke_countersign', confirmation: 'confirm', label: 'Revoke',\n"),
                 ("status: 409, body: { detail: { ok: false, error: SG_REFUSAL } }", "status: 500, body: { detail: 'The write failed.' }"))
@@ -176,15 +221,33 @@ def _fail_a_form(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
     return out
 
 
+def _probe_edited(edits: tuple[tuple[str, str], ...], run: Any) -> dict[Any, Any]:
+    """`_probe` of ``run`` over the scene's mock data with ``edits``."""
+    mod = rail._focus_module()
+    kind, js = mod.media.VIRTUAL_ROUTES[MOCK]
+    for old, new in edits:
+        if js.count(old) != 1:
+            raise AssertionError(f"the mock data no longer has exactly one: {old}")
+        js = js.replace(old, new)
+    with mock.patch.dict(mod.media.VIRTUAL_ROUTES, {MOCK: (kind, js)}), mock.patch.object(rail, "_focus_module", return_value=mod):
+        return _probe("real", run)
+
+
+class TestInvalidatedHoldInChromium(unittest.TestCase):
+    def test_invalidated_reads_cancel_the_hold_and_only_a_whole_new_one_after_they_answer_sends(self) -> None:
+        got = _probe_edited(SLOW_READS, _invalidate_while_holding)
+        why = "Fine for now."
+        armed, canceled = [0, "true", "Holding. Release to cancel.", why], [0, "false", "Canceled. Nothing was sent.", why]
+        refused = [0, "false", "Review refreshing. Hold again.", why]
+        for kind in SCOPES:
+            with self.subTest(kind=kind):
+                self.assertEqual(got[kind, False], [[armed], [why]])
+                self.assertEqual(got[kind, True], [[armed, canceled, canceled, refused], [why]])
+
+
 class TestFailedFormFocusInChromium(unittest.TestCase):
     def test_a_failed_write_leaves_focus_where_the_owner_went_and_a_missing_reason_takes_it_at_once(self) -> None:
-        mod = rail._focus_module()
-        kind, js = mod.media.VIRTUAL_ROUTES[MOCK]
-        for old, new in FAILING_FORM:
-            self.assertEqual(js.count(old), 1, old)
-            js = js.replace(old, new)
-        with mock.patch.dict(mod.media.VIRTUAL_ROUTES, {MOCK: (kind, js)}), mock.patch.object(rail, "_focus_module", return_value=mod):
-            got = _probe("real", _fail_a_form)
+        got = _probe_edited(FAILING_FORM, _fail_a_form)
         self.assertEqual(got, {
             "moved": ["countersign_specialists", "TEXTAREA", "first", "half typed", True],
             "canceled": ["countersign_specialists", "TEXTAREA", None, "half typed", True],

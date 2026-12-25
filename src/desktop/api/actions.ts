@@ -10,9 +10,10 @@ import { PendingLocks, refusalsFor, useRefusals, useSubscribed } from './locks'
 import { host } from './runtime'
 import { inLane } from './lanes'
 import { readLogFor } from './reads'
+import type { Supply } from './reads'
 import { getOrCreate } from './registry'
 import { scopeOf, useScopeOf } from './scope'
-import { Settlements } from './settlement'
+import { Settlements, offersAction } from './settlement'
 import type { Settled } from './settlement'
 import { STATUS_KEY, V2_KEY, parseV2Error } from './v2'
 import type { V2ClientError } from './v2'
@@ -101,17 +102,18 @@ export function refreshStale(client: Pick<QueryClient, 'invalidateQueries'> | nu
   void refreshAll(client)
 }
 
+/** A recorded request no Define Card delivers yet: the server offers its delivery next, under the same pins. */
+const isUndelivered = (result: unknown): boolean => typeof result === 'object' && result !== null && (result as { delivery?: unknown }).delivery === 'pending'
+
 /** What a 2xx says happened, never more than the server served: a queued landing is not a landing. */
 export function receiptOf(kind: string, result: unknown): string {
   const r = (typeof result === 'object' && result !== null ? result : {}) as { queued?: unknown; merged?: unknown; message?: unknown }
   if (r.queued === true) return 'Queued, not landed yet'
+  if (isUndelivered(result)) return 'Recorded, not delivered yet'
   if (kind === 'land_change' && r.merged === true) return 'Landed'
   const said = !DESIGN_DECISION_ACTIONS.has(kind) && typeof r.message === 'string' ? r.message.trim().replace(/\.$/, '') : ''
   return said === '' ? 'Recorded' : said
 }
-
-/** A recorded request no Define Card delivers yet: the server offers the very same action again to deliver it. */
-const isUndelivered = (result: unknown): boolean => typeof result === 'object' && result !== null && (result as { delivery?: unknown }).delivery === 'pending'
 
 /** An owner gate's served outcome; a request still waiting for its Define Card is a warning. */
 function announceGate(action: ActionV2, result: unknown): void {
@@ -127,6 +129,9 @@ function announce(scope: object, action: ActionV2, result: unknown, receipt: str
   else if (isOwnerGate(action)) announceGate(action, result)
   else host.notify({ kind: receipt.startsWith('Queued') ? 'info' : 'success', message: `${action.label} · ${receipt.startsWith('Queued') ? receipt : 'done'}` })
 }
+
+/** Where an action's terms come from: the reads that offer it, and a call as any read starts. */
+export interface Review { supply(): Supply; onStart(listener: () => void): () => void }
 
 /** The store kind of each action's last failed post, by `actionId` (its pins included). It outlives the control that
  *  posted: a refresh may move or disable the action while its explanation still has to be read. */
@@ -208,6 +213,12 @@ export class ActionExecutor {
   /** Read an unconfirmed decision again; it is never sent again. */
   async recheck(action: ActionV2, client: Pick<QueryClient, 'invalidateQueries'> | null): Promise<void> {
     if (this.settlements.reopen(action)) await this.settlements.follow(action, refreshAll(client))
+  }
+
+  /** The review `action` is confirmed on: a hold armed on it holds only while no read that supplies it starts. */
+  reviewOf(action: ActionV2): Review {
+    const id = actionId(action)
+    return { supply: () => this.log.supply(data => offersAction(data, id)), onStart: listener => this.log.onStart(listener) }
   }
 
   /** The actions now in flight (whichever surface started them). */

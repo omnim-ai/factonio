@@ -5,7 +5,7 @@ import { useFocusWhen } from '../api/host'
 import { useRef, useState } from '../api/runtime'
 import { useRequestScope } from '../api/scope'
 import type { ActionV2 } from '../types/api.generated'
-import { ErrorLine, InputField, ProgressLine, btn, density, domId, holdsFocus, useActionRun, useHold } from './actionParts'
+import { ErrorLine, HOLD_HINT, InputField, ProgressLine, btn, density, domId, holdsFocus, useActionRun, useHold } from './actionParts'
 import type { FocusRef, Focusable, Shared } from './actionParts'
 import { marked } from './Marked'
 import { Opener } from './Opener'
@@ -112,7 +112,7 @@ const pinWhat = (pins: ActionV2['pins']) => (typeof pins['expected_head_sha'] ==
 function HoldAction(p: Shared) {
   const { action, compact, name, focus } = p
   const r = useActionRun(p)
-  const hold = useHold(() => { void r.run({}) }, r.busy)
+  const hold = useHold(() => { void r.run({}) }, r)
   // The typed alternative sits behind "Type SHA instead" at every density, so the row stays one button high; the
   // opened field takes focus (and keeps it on a reveal, its typed text kept), otherwise the hold button does.
   const [typing, setTyping] = useState(false)
@@ -126,7 +126,7 @@ function HoldAction(p: Shared) {
   </button>
   return <div ref={p.rootRef} className="fc2-act" data-kind={action.kind} data-confirmation="hold_or_sha" data-density={density(compact)}>
     <div key="row" className="fc2-act-row">{holdButton}{typed && !typing ? <TypeInstead key="alt" what={what} onOpen={() => setTyping(true)} /> : null}</div>
-    <p key="h" id={help} className="fc2-help">{marked(`${action.consequence_label} Press and hold for 1 second.`)}</p>
+    <p key="h" id={help} className="fc2-help">{marked(`${action.consequence_label} `)}<span key="s" role="status">{hold.hint === 'refreshing' ? HOLD_HINT.refreshing : 'Press and hold for 1 second.'}</span></p>
     {fieldOpen ? <ShaField key="s" action={action} what={what} onMatch={() => { void r.run({}) }} inputRef={ref} /> : null}
     <ProgressLine key="p" text={r.progress} />
     <ErrorLine key="e" error={r.error} />
