@@ -19,8 +19,10 @@ from ..config.config import (
 )
 from ..foundation.store_kanban import (
     board_file,
+    board_txn,
     create_workstream_task,
     open_board,
+    require_board_txn,
     resolve_calling_session_id,
     resolve_kanban_db_path,
 )
@@ -312,8 +314,7 @@ def start_workstream(
     ``integration_branch`` binds a new Workstream to that branch on the registered fork (`integration.prepare_start`,
     `admit_start`); an existing one keeps the binding it has, and a start naming another is refused with no Card.
     """
-    from hermes_cli.kanban_db_connect import write_txn
-
+    require_board_txn()
     canon_mode = mode.strip().lower() if isinstance(mode, str) else ""
     if canon_mode not in WORKSTREAM_MODES:
         raise ValueError(f"mode must be one of {', '.join(repr(k) for k in WORKSTREAM_MODES)}, got {mode!r}")
@@ -372,7 +373,7 @@ def start_workstream(
         # Cards always follow its Trail entry and a Trail missing later is lost state, never "never paused". The row
         # claims this board inside its own append transaction (`start_board_claim`): of two starts that passed the
         # gate on different boards, the loser raises `WorkstreamOnOtherBoard` and its Card rolls back.
-        with write_txn(conn):
+        with board_txn(conn):
             task_id = create_workstream_task(
                 conn,
                 title=plan["title"],

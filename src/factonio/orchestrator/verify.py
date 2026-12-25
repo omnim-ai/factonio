@@ -12,6 +12,7 @@ from ..config.config import PLUGIN_ID, WORKER_PROFILE, resolve_rigor, resolve_ve
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..foundation.store_kanban import (
     CardStateUnknown,
+    board_txn,
     create_workstream_task,
     open_board,
     preflight_card_creation,
@@ -259,9 +260,7 @@ def staged_round(ctx: dict[str, Any], conn: Any) -> Iterator[None]:
     if ctx.get("resume_of") is not None:
         yield
         return
-    from hermes_cli.kanban_db_connect import write_txn
-
-    with write_txn(conn):
+    with board_txn(conn):
         yield
 
 
