@@ -1,0 +1,477 @@
+"""Which module may reach each native Hermes responsibility, over every production file (#770).
+
+``-k transaction``: Hermes's Kanban write transaction is reached only by `store_kanban.board_txn`. What the callers do
+through that adapter is pinned in `tests/test_native_isolation.py`. The scan reads one file at a time, runs nothing, and
+refuses what it cannot read:
+
+- Spelling the primitive, also in a string or in literals joined together.
+- Looking a module up by name (`import_module`, ``__import__``, ``sys.modules``), unless the name is literal, this
+  module's own, or an unknown root followed by the literal path of a Factonio module.
+- Any use of a Hermes module, of the adapter or of a module under an unknown root, except reading a literal attribute,
+  comparing it, or handing it to a plain name or to a function of the same file. The scan follows that name in its scope.
+- Binding a name that these rules trust (`TRUSTED`), also as a parameter or a pattern capture.
+
+`REVIEWED` lists the exact statements exempt from all but the first rule, and why.
+Not covered: code run from text or a file path (``exec``, ``importlib.util``, ``runpy``), other finders
+(``pkgutil.resolve_name``), namespaces and frames (``globals()``, ``inspect``, ``gc``), and a Hermes module outside
+`HERMES_CORE_PACKAGES`, or passed on after it arrived from another file, a call or another Hermes module's attribute."""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import hashlib
+import re
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Iterable, Iterator
+from unittest import mock
+
+from tests import test_native_isolation as pins
+from tests.test_architecture_invariants import HERMES_CORE_PACKAGES, ROOT, _parse, _walk
+
+ADAPTER = "src/factonio/foundation/store_kanban.py"
+# Only the adapter spells these: the host's primitive and the one function that imports it. The connection module may
+# be named elsewhere only to import another of its names from it, never as an object that also carries the primitive.
+TRANSACTION = re.compile(r"\b(?:write_txn|_host_txn|kanban_db_connect)\b")
+# `guarded_resume` keys its source fingerprints by module name.
+MODULE_NAME_KEYS = {"src/factonio/orchestrator/guarded_resume.py": "hermes_cli.kanban_db_connect"}
+# By the digest of their exact source: an edit is refused until it is reviewed again.
+REVIEWED = {
+    "dashboard/plugin_api.py": {"bc536aa7e7a35e42": "loop over two literal modules: imports them early and discards them"},
+    "dashboard/bootstrap.py": {
+        "0ba99da6ea69da55": "bind_package: drops the entries of a package that failed to load",
+        "021de82d96460a11": "resolve_package_name: returns only a name, of a package whose path is this checkout",
+        "56f41d5c79f8ac7c": "load_schemas: returns only the module loaded from dashboard/schemas.py"},
+    "src/factonio/foundation/lazy_exports.py": {
+        "914a5b94cee03da1": "lazy_exports: imports relative to its caller's package; `_is_facade_table` checks every caller"},
+    "src/factonio/orchestrator/guarded_resume.py": {
+        "b880ef88f8bfc640": "_runs_source: compares the code of each function and returns a bool",
+        "8dae7e5da7eecd9d": "_qualified_host: fingerprints each module; returns two functions it imports by name"},
+}
+# What looks a module up by name; `lazy_exports` is Factonio's own.
+LOOKUPS = frozenset({"import_module", "__import__", "lazy_exports"})
+TRUSTED = frozenset({"__name__", "__package__", "getattr", "globals", "hasattr", "vars"})
+PLAIN_DUNDERS = frozenset({"__file__", "__name__", "__path__", "__version__"})
+# The modules the scan follows: Hermes's, any under a root it cannot read, and, wherever they are read from, those `NAMED`
+# for holding a lookup or the adapter. A direct member of a Hermes package counts as a module, anything deeper as a value.
+UNKNOWN, AMBIGUOUS = "?", "!"
+NAMED = re.compile(r"\b(?:importlib|builtins|sys(?:\.modules)?|foundation|store_kanban(?:\.\w+)?)$")
+MODULE = re.compile(r"[?!]|importlib|builtins|sys|foundation|store_kanban|hermes_\w+|(?:hermes_cli|agent|tools|gateway)(?:\.\w+)?")
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+SCOPES = (*FUNCTIONS, ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _production(root: Path) -> dict[str, str]:
+    """``{path: source}`` of the plugin shim, the package and the Dashboard below ``root``."""
+    files = [root / "__init__.py", *(root / "src" / "factonio").rglob("*.py"), *(root / "dashboard").rglob("*.py")]
+    return {path.relative_to(root).as_posix(): path.read_text(encoding="utf-8") for path in files if path.is_file()}
+
+
+def _text(node: ast.AST) -> str | None:
+    """The string ``node`` always evaluates to: a literal, or literals added or joined. An f-string counts as unknown."""
+    parts, separator = [], ""
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        parts = [node.left, node.right]
+    elif isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "join" and len(node.args) == 1:
+        parts, separator = getattr(node.args[0], "elts", []), _text(node.func.value)
+    texts = [_text(part) for part in parts]
+    return separator.join(texts) if texts and None not in (*texts, separator) else None
+
+
+def _identifiers(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.alias):
+        return [node.name, node.asname or ""]
+    return [value for field in ("id", "attr", "name", "arg") if isinstance(value := getattr(node, field, None), str)]
+
+
+def _bound(node: ast.AST) -> str | None:
+    """The name ``node`` itself binds: a target, import, parameter, definition, handler or pattern capture."""
+    if isinstance(node, ast.alias):
+        return (node.asname or node.name).split(".")[0]
+    field = {ast.Name: "id", ast.arg: "arg", ast.MatchMapping: "rest"}.get(type(node), "name")
+    name = None if isinstance(getattr(node, "ctx", None), ast.Load) else getattr(node, field, None)
+    return name if isinstance(name, str) else None
+
+
+def _identity(dotted: str) -> str | None:
+    """What the scan calls the module or member ``dotted``, or None when it does not follow it."""
+    if named := NAMED.search(dotted):
+        return named[0]
+    root, name = dotted.split(".")[0], dotted.split(".")[-1]
+    return dotted if root in HERMES_CORE_PACKAGES | {UNKNOWN} and name not in PLAIN_DUNDERS else None
+
+
+def _is_local_module(name: ast.AST) -> bool:
+    """Whether ``name`` is ``f"{root}.<path>"`` with the literal path of a module of this repository."""
+    path = "".join(re.findall(r"^f'\{[\w.]+\}((?:\.\w+)+)'$", ast.unparse(name)))
+    base = (ROOT if path.startswith(".dashboard.") else ROOT / "src" / "factonio").joinpath(*path[1:].split("."))
+    return bool(path) and (base.with_suffix(".py").is_file() or (base / "__init__.py").is_file())
+
+
+def _is_own_name(name: ast.AST) -> bool:
+    """``__package__``, ``__name__``, or a parent of it: ``__name__.rpartition(".")[0]``."""
+    return re.fullmatch(r"__package__|__name__(\.(rpartition\('\.'\)|rsplit\('\.', \d\))\[0\])?", ast.unparse(name)) is not None
+
+
+def _is_facade_table(call: ast.Call) -> bool:
+    """Whether a `lazy_exports` call gives its own package and a literal table of relative modules."""
+    if len(call.args) != 2 or call.keywords or ast.unparse(call.args[0]) != "globals()":
+        return False
+    table = call.args[1]
+    return isinstance(table, ast.Dict) and None not in map(_text, table.values) \
+        and all(key is not None and (_text(key) or "").startswith(".") for key in table.keys)
+
+
+class _Modules:
+    """The followed modules one file holds, and what it does with them or looks up that the scan cannot read."""
+
+    def __init__(self, tree: ast.AST) -> None:
+        self.tree, self.nodes = tree, _walk(tree)
+        self.parents = {child: node for node in self.nodes for child in ast.iter_child_nodes(node)}
+        self.scopes = {tree: tree}
+        for node in self.nodes:
+            self.scopes.update({child: self.scope(child, node) for child in ast.iter_child_nodes(node)})
+        # A name that one scope may bind for another is followed as one name in the whole file.
+        self.shared = {name for node in self.nodes for name in (
+            node.names if isinstance(node, (ast.Global, ast.Nonlocal)) else
+            [node.target.id] if isinstance(node, ast.NamedExpr) else [])}
+        self.bound: dict[tuple[ast.AST, str], list[ast.AST]] = {}
+        for node in self.nodes:
+            if name := _bound(node):
+                self.bound.setdefault((tree if name in self.shared else self.scopes[node], name), []).append(node)
+        self.names = {(tree, "__builtins__"): "builtins"}
+        while any([self.bind(key, dotted) for node in self.nodes if isinstance(node, (ast.expr, ast.alias))
+                   and (dotted := self.dotted(node)) for key in self.receivers(node)]):
+            pass
+
+    def scope(self, child: ast.AST, node: ast.AST) -> ast.AST:
+        """The scope that evaluates ``child`` of ``node``."""
+        scope, value = self.scopes[node], isinstance(child, (ast.expr, ast.keyword))
+        if isinstance(node, SCOPES):  # decorators, bases and annotations run outside
+            return scope if value and isinstance(node, (*FUNCTIONS, ast.ClassDef)) else node
+        first = isinstance(node, ast.comprehension) and child is node.iter and node in getattr(scope, "generators", ())[:1]
+        return self.scopes[scope] if first or value and isinstance(node, (ast.arguments, ast.arg)) else scope
+
+    def key(self, node: ast.AST, name: str) -> tuple[ast.AST, str]:
+        """``name`` as ``node`` sees it: with the scope that binds it. A class body hides no outer name."""
+        scope = self.tree if name in self.shared else self.scopes[node]
+        while scope is not self.tree and (isinstance(scope, ast.ClassDef) or (scope, name) not in self.bound):
+            scope = self.scopes[scope]
+        return scope, name
+
+    def bind(self, key: tuple[ast.AST, str], dotted: str) -> bool:
+        """Follow a name, as a module if any of its values is one; whether that is news."""
+        known = self.names.get(key)
+        if known in (dotted, AMBIGUOUS) or known and not MODULE.fullmatch(dotted):
+            return False
+        self.names[key] = AMBIGUOUS if known and MODULE.fullmatch(known) else dotted
+        return True
+
+    def is_table(self, node: ast.AST) -> bool:
+        return isinstance(node, (ast.Attribute, ast.Call)) and self.dotted(node) == "sys.modules"
+
+    def looked_up(self, node: ast.AST | None) -> ast.AST | None:
+        """The module name that ``node`` looks up; ``node`` itself when it passes none that can be read."""
+        if isinstance(node, ast.Subscript) and self.is_table(node.value):
+            return node.slice
+        called = "".join(_identifiers(node.func)) if isinstance(node, ast.Call) else ""
+        if called in ("import_module", "__import__") or called == "get" and self.is_table(getattr(node.func, "value", node.func)):
+            return next(iter([*node.args, *(word.value for word in node.keywords if word.arg == "name")]), node)
+        return None
+
+    def dotted(self, node: ast.AST) -> str | None:
+        """The dotted name of the followed module, or of what is read from one, that ``node`` evaluates to."""
+        if isinstance(node, ast.alias):
+            origin = self.parents.get(node)
+            source = f"{'.' * origin.level}{origin.module or ''}." if isinstance(origin, ast.ImportFrom) else ""
+            return _identity(source + (node.name if source or node.asname else node.name.split(".")[0]))
+        if isinstance(node, ast.Name):
+            return self.names.get(self.key(node, node.id)) or _identity(f".{node.id}")
+        if isinstance(node, ast.NamedExpr):
+            return self.dotted(node.value)
+        if isinstance(node, ast.Attribute):
+            return _identity(f"{self.dotted(node.value)}.{node.attr}")
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "getattr" and len(node.args) > 1:
+            return _identity(f"{self.dotted(node.args[0])}.{_text(node.args[1])}")
+        name = self.looked_up(node)
+        if name is None or _is_own_name(name):
+            return "__package__" if name else None
+        dotted = _identity(_text(name) or UNKNOWN)  # `__import__` may return the parent package instead
+        return AMBIGUOUS if dotted and "__import__" in _identifiers(getattr(node, "func", node)) else dotted
+
+    def receivers(self, node: ast.AST) -> list[tuple[ast.AST, str]]:
+        """The plain names given ``node``'s value: assignment targets, or a parameter of a function of this file."""
+        parent = self.parents.get(node)
+        if isinstance(node, ast.alias) or isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = [node] if isinstance(node, ast.alias) else getattr(parent, "targets", None) or [parent.target]
+            names = [_bound(target) for target in targets]
+            plain = all(names) and not isinstance(self.scopes[node], ast.ClassDef)  # a class attribute is no plain name
+            return [self.key(target, name) for target, name in zip(targets, names, strict=True)] if plain else []
+        call, keys = self.parents.get(parent) if isinstance(parent, ast.keyword) else parent, []
+        if not isinstance(call, ast.Call) or any(isinstance(given, ast.Starred) for given in call.args):
+            return []
+        for function in self.bound.get(self.key(call, getattr(call.func, "id", "")), []):
+            if not isinstance(function, FUNCTIONS) or function.decorator_list:
+                return []
+            spec = function.args
+            given = [*zip([*spec.posonlyargs, *spec.args], call.args, strict=False),
+                     *((arg, parent) for arg in [*spec.args, *spec.kwonlyargs] if arg.arg == getattr(parent, "arg", ""))]
+            taken = [self.key(spec, arg.arg) for arg, value in given if value in (node, parent)]
+            if not taken:
+                return []
+            keys += taken
+        return keys
+
+    def is_plain_use(self, node: ast.AST, dotted: str) -> bool:
+        parent = self.parents.get(node)
+        if dotted.startswith(AMBIGUOUS) or isinstance(node, ast.alias) and dotted == "sys.modules":
+            return False
+        reads = isinstance(parent, ast.Call) and getattr(parent.func, "id", "") in ("getattr", "hasattr", "vars")
+        if isinstance(parent, ast.Attribute) or reads and node in parent.args[:1]:
+            name = _text(parent.args[min(1, len(parent.args) - 1)]) if reads else parent.attr
+            return name is not None and (not name.startswith("__") or name in PLAIN_DUNDERS | LOOKUPS)
+        return not MODULE.fullmatch(dotted) or isinstance(parent, (ast.Expr, ast.Compare)) or bool(self.receivers(node))
+
+    def is_lookup(self, node: ast.AST) -> bool:
+        """Whether ``node`` mentions a way to look a module up, called or not."""
+        named = isinstance(node, (ast.Name, ast.Attribute, ast.alias)) and not LOOKUPS.isdisjoint(_identifiers(node))
+        return named or self.is_table(node) or _text(node) in LOOKUPS
+
+    def is_plain_lookup(self, node: ast.AST) -> bool:
+        """Whether that mention only imports it, or looks up a module whose name the scan can place."""
+        parent = self.parents.get(node)
+        if isinstance(node, ast.alias):
+            return node.asname is None
+        if isinstance(parent, ast.Call) and _identifiers(node) == ["lazy_exports"]:
+            return parent.func is node and _is_facade_table(parent)
+        if self.is_table(node):
+            if isinstance(parent, ast.Compare) or isinstance(parent, ast.Subscript) and isinstance(parent.ctx, ast.Store):
+                return True
+            parent = self.parents.get(parent) if isinstance(parent, ast.Attribute) else parent
+        name = self.looked_up(parent)
+        return name is not None and not (isinstance(parent, ast.Call) and node in parent.args) and (
+            _is_local_module(name) or _is_own_name(name) or not (_text(name) or ".").startswith("."))
+
+    def hidden(self, node: ast.AST) -> str | None:
+        """What ``node`` may hide from the scan."""
+        if self.is_lookup(node) and not self.is_plain_lookup(node):
+            return "module named at run time"
+        if _bound(node) in TRUSTED:
+            return "trusted name replaced"
+        dotted = None if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)) else self.dotted(node)
+        return "host module out of sight" if dotted and not self.is_plain_use(node, dotted) else None
+
+
+def _reviewed(source: str, path: str) -> dict[str, ast.stmt]:
+    """The statements of ``source`` that `REVIEWED` lists for ``path``, by digest."""
+    lines, listed = source.splitlines(), REVIEWED.get(path, {})
+    digests = {hashlib.sha256("\n".join(lines[node.lineno - 1:node.end_lineno]).encode()).hexdigest()[:16]: node
+               for node in (_walk(_parse(source)) if listed else ()) if isinstance(node, ast.stmt)}
+    return {digest: node for digest, node in digests.items() if digest in listed}
+
+
+def _transaction_reach(tree: ast.AST, path: str = "", reviewed: Iterable[ast.stmt] = ()) -> list[str]:
+    """Every way ``tree`` reaches, or could hide reaching, Hermes's write transaction (prose in docstrings is none)."""
+    modules, found = _Modules(tree), []
+    exempt = {id(node) for statement in reviewed for node in _walk(statement)}
+    prose = {id(node.value) for node in _walk(tree) if isinstance(node, ast.Expr)}
+    for node in _walk(tree):
+        names = [name for name in _identifiers(node) if TRANSACTION.search(name)]
+        if isinstance(node, ast.ImportFrom) and str(node.module).startswith("hermes") and node.names[0].name == "*":
+            names.append("every host name")
+        text = None if id(node) in prose else _text(node)
+        if text is not None and TRANSACTION.search(text) and text != MODULE_NAME_KEYS.get(path):
+            names.append(repr(text))
+        if id(node) not in exempt and (hidden := modules.hidden(node)) is not None:
+            names.append(hidden)
+        found += [f"{getattr(node, 'lineno', 0)}: {name}" for name in names]
+    return found
+
+
+def _transaction_violations(root: Path) -> dict[str, list[str]]:
+    return {path: found for path, source in _production(root).items() if path != ADAPTER
+            and (found := _transaction_reach(_parse(source), path, _reviewed(source, path).values()))}
+
+
+HOST, LIB, TABLE = "from hermes_cli import kanban_db as kb\n", "import importlib\n", "import sys\n"
+# A lazy import as the callers had it, then the same reach renamed, qualified, disguised or looked up at run time.
+OUT_OF_BOUND = (
+    "def f(conn):\n    from hermes_cli.kanban_db_connect import write_txn\n    with write_txn(conn):\n        pass",
+    "from .foundation.lazy_exports import lazy_exports\nlazy_exports({'__name__': name}, {'.kanban_db': 'create_task'})",
+    "from importlib import import_module\nhost = import_module(name='hermes_cli.kanban_db')\ngetattr(host, name)",
+    "from .foundation.lazy_exports import lazy_exports\nlazy_exports(globals(), {name: 'create_task'})",
+    "import hermes_cli.kanban_db\nhost = getattr(hermes_cli, 'kanban_db')\ngetattr(host, name)", "__import__(name)",
+    "class Held:\n    from hermes_cli import kanban_db as kb\ngetattr(Held.kb, name)",
+    "import hermes_cli.kanban_db\nhost = hermes_cli.kanban_db\ngetattr(host, name)",
+    "from .foundation.store_kanban import board_txn\nboard_txn.__globals__[name]",
+    "from hermes_cli.kanban_db_connect import connect_closing, write_txn as txn",
+    "from .foundation import store_kanban\nstore_kanban._host_txn()(conn)", "from sys import modules\nmodules[name]",
+    "from .foundation import store_kanban\ngetattr(store_kanban, name)", "import hermes_cli.kanban_db_connect as board",
+    "import importlib as il\ngetattr(il, 'import_' + 'module')(name)", "from .foundation.store_kanban import _host_txn",
+    "import factonio.foundation.store_kanban as s\ngetattr(s, name)", "from hermes_cli.kanban_db_connect import *",
+    "EXPORTS = {'hermes_cli.kanban_db': 'create_task write_txn'}", "from hermes_cli.kanban_db import write_txn as txn",
+    "import hermes_cli\nboard = hermes_cli.kanban_db_connect", "from hermes_cli import kanban_db_connect as board",
+    "from importlib import import_module as load\nload(name)",
+    *(HOST + use for use in (
+        "def read(host, name):\n    return getattr(host, name)\nread(kb, name)", "getattr(kb, 'write_' + 'txn')(conn)",
+        "def f(host):\n    return lambda: getattr(host, name)\nf(host=kb)", "def f(kb=getattr(kb, name)):\n    pass",
+        "def f():\n    global host\n    host = kb\ngetattr(host, name)", "for host in (kb,):\n    getattr(host, name)",
+        "class C:\n    def read(host):\n        pass\nread(kb)", "class Held:\n    host = kb\ngetattr(Held.host, name)",
+        "import helper as getattr\ngetattr(kb, 'create_task')", "import operator\noperator.attrgetter(name)(kb)",
+        "getattr(kb, '_'.join(['write', 'txn']))(conn)", "getattr(kb, f'{\"write\"}_txn')(conn)", "kb.write_txn(conn)",
+        "getattr(kb, 'write_' + TAIL)(conn)", "object.__getattribute__(kb, name)", "kb.create_task.__globals__[name]",
+        "[kb for kb in getattr(kb, name)]", "getattr(kb, 'write_txn')(conn)", "host = kb\ngetattr(host, name)",
+        "read = getattr\nread(kb, name)", "getattr(kb, '__dict__')[name]", "kb.__getattribute__(name)", "use(a := kb)",
+        "getattr((a := kb), name)", "kb.__dict__[name](conn)", "vars(kb)[name](conn)")),
+    *(LIB + use for use in (
+        "host = importlib.import_module('hermes_cli.kanban_db')\ngetattr(host, 'write_' + tail)(conn)",
+        "host = importlib.import_module(f'{ROOT}.config')\ngetattr(host, name)", "importlib.import_module(name=target)",
+        "getattr(importlib.import_module('hermes_cli.kanban_db'), name)", "load = importlib.import_module\nload(name)",
+        "from other import __name__\nimportlib.import_module(__name__)", "importlib.import_module(f'{ROOT}.kanban_db')",
+        "getattr(importlib.import_module('x.store_kanban'), name)", "importlib.import_module('.kanban_db', package)",
+        "importlib.import_module('hermes_cli.kanban_db_connect')", "importlib.import_module(HOST + SUFFIX)",
+        "importlib.import_module(f'{HOST}.kanban_db_connect')", "importlib.import_module(f'{ROOT}.foundation.{leaf}')",
+        "getattr(importlib, attribute)(name)", "importlib.import_module(**target)", "importlib.import_module(*target)")),
+    *(TABLE + use for use in (
+        "host = sys.modules['hermes_cli.kanban_db']\ngetattr(host, name)", "getattr(sys.modules[__package__], name)",
+        "import gateway as m\nm = sys\nm.modules[name]", "__package__ = name\nsys.modules[__package__]",
+        "sys.modules['hermes_cli.kanban_db_connect']", "list(sys.modules.values())", "sys.modules.get(name)",
+        "sys.modules[name]")),
+)
+# As the Code Check reported them, and a module name formatted likewise: each returns the host's primitive unspelled.
+REPORTED = tuple(LIB + lookup + "\nprefix = 'write'\nselected = getattr(module, f'{prefix}_txn')\n" for lookup in (
+    "package = 'hermes_cli'\nleaf = 'kanban_db'\nmodule = importlib.import_module(f'{package}.{leaf}')",
+    "module_name = 'hermes_cli.kanban_db'\nmodule = importlib.import_module(module_name)")) + (
+    HOST + "getattr(kb, f\"{'write_txnX':.9}\")",
+    LIB + "getattr(importlib.import_module(f\"{'hermes_cliX':.10}.kanban_db\"), name)")
+# Every way to pass a lookup another module's name under the spelling of this module's own.
+SHADOWED = tuple(LIB + TABLE + form.format(own=own, read=f"getattr({lookup.format(own)}, name)")
+    for own in ("__name__", "__package__") for lookup in ("importlib.import_module({})", "sys.modules[{}]", "sys.modules.get({})")
+    for form in ("def f({own}):\n    return {read}", "async def f(*, {own}):\n    return {read}", "lambda {own}: {read}",
+                 "def f({own}):\n    return lambda: {read}", "match name:\n    case str() as {own}:\n        {read}"))
+IN_BOUND = (
+    "def f():\n    from hermes_cli import kanban_db as kb\ndef label(kb, key):\n    return getattr(kb, key)\nlabel(row, key)",
+    "from .foundation.store_kanban import board_txn, require_board_txn\nwith board_txn(conn, allow_nested=True):\n    pass",
+    "def f():\n    '''Joins the host's ``write_txn``.'''\n    from hermes_cli.kanban_db_connect import connect_closing",
+    "import hermes_cli\nversion = hermes_cli.__version__ if hasattr(hermes_cli, '__version__') else None\nuse(version)",
+    "from hermes_cli.kanban_db import DEFAULT_BOARD, create_task\nuse(create_task, DEFAULT_BOARD, kb.create_task)",
+    "from .foundation.lazy_exports import lazy_exports\nlazy_exports(globals(), {'.store': 'read alias=write'})",
+    "from factonio.foundation import store_kanban as s\ns.open_kanban_ro(path)\ngetattr(s, 'board_txn')",
+    *(HOST + use for use in (
+        "def archive(host):\n    host.archive_task(conn)\narchive(kb)\narchive(host=kb)",
+        "[getattr(kb, key) for kb in rows]\nlambda kb: getattr(kb, key)", "(host := kb).create_task(conn)",
+        "getattr(kb, 'create_task')\ngetattr(other, name)", "hasattr(kb, 'edit_task') and kb.edit_task(conn)")),
+    *(LIB + use for use in (
+        "host = importlib.import_module('hermes_cli.kanban_db')\nhost.create_task(conn)\ngetattr(host, 'create_task')",
+        "store = importlib.import_module(f'{PKG}.foundation.store_kanban')\nwith store.board_txn(conn):\n    pass",
+        "importlib.import_module('json').loads(text)\ngetattr(importlib.import_module('json'), name)",
+        "importlib.import_module(f'{PKG}.dashboard.bootstrap').PKG_NAME",
+        "importlib.import_module(f'{PKG}.foundation.store_kanban')")),
+    *(TABLE + use for use in (
+        "facade = sys.modules[__package__]\nfacade.run_git()\nuse(facade.policy)\ngetattr(sys.version_info, key)",
+        "sys.modules[__package__]\nsys.modules[__name__.rpartition('.')[0]]\nname in sys.modules")),
+)
+
+
+class TestTransactionOwner(unittest.TestCase):
+    def flagged(self, path: str, source: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source, encoding="utf-8")
+            return list(_transaction_violations(Path(tmp)))
+
+    def test_transaction_primitive_is_reached_only_by_the_kanban_adapter(self) -> None:
+        self.assertEqual(_transaction_violations(ROOT), {})
+        self.assertLessEqual({"__init__.py", ADAPTER, "src/factonio/__init__.py", "src/factonio/arena/arena/__init__.py",
+                              *MODULE_NAME_KEYS, *REVIEWED}, set(_production(ROOT)))
+
+    def test_transaction_adapter_hands_out_only_the_open_transaction(self) -> None:
+        body = _parse(_production(ROOT)[ADAPTER]).body
+        self.assertEqual([getattr(node, "name", ast.unparse(node)) for node in body if _transaction_reach(node)],
+                         ["_host_txn", "require_board_txn", "board_txn"])
+
+    def test_transaction_scan_flags_every_out_of_bound_spelling(self) -> None:
+        for source in OUT_OF_BOUND:
+            with self.subTest(source=source):
+                self.assertEqual(self.flagged("src/factonio/orchestrator/start.py", source), ["src/factonio/orchestrator/start.py"])
+
+    def test_transaction_scan_covers_the_shim_nested_packages_and_the_dashboard(self) -> None:
+        for path in ("__init__.py", "src/factonio/__init__.py", "src/factonio/arena/arena/__init__.py",
+                     "src/factonio/new/deep/store_kanban.py", *REVIEWED):
+            with self.subTest(path=path):
+                self.assertEqual(self.flagged(path, OUT_OF_BOUND[0]), [path])
+
+    def test_transaction_scan_passes_the_adapter_other_host_names_and_prose(self) -> None:
+        for source in IN_BOUND:
+            with self.subTest(source=source):
+                self.assertEqual(self.flagged("src/factonio/orchestrator/start.py", source), [])
+
+    def test_transaction_scan_flags_the_reported_lookups_in_every_file(self) -> None:
+        for path in ("src/factonio/orchestrator/start.py", *REVIEWED):
+            for source in (*REPORTED, *SHADOWED):
+                with self.subTest(path=path, source=source):
+                    self.assertEqual(self.flagged(path, source), [path])
+
+    def test_transaction_scan_exempts_only_the_exact_reviewed_statements(self) -> None:
+        moved = "src/factonio/orchestrator/start.py"
+        for path, reasons in REVIEWED.items():
+            source = _production(ROOT)[path]
+            sites, lines = _reviewed(source, path), source.splitlines()
+            self.assertEqual(set(sites), set(reasons), path)
+            changes = [("another lookup", path, source + REPORTED[1]), ("another file", moved, source)]
+            for digest, site in sites.items():
+                end = site.end_lineno or 0
+                edited = [*lines[:end - 1], lines[end - 1] + "  # edited", *lines[end:]]
+                changes.append((reasons[digest], path, "\n".join(edited)))
+            for change, target, text in changes:
+                with self.subTest(path=path, change=change):
+                    self.assertEqual(self.flagged(target, text), [target])
+
+
+class TestTransactionMissingOnTheHost(unittest.TestCase):
+    """A Hermes without the primitive is refused ahead of each caller's side effects (`require_board_txn`)."""
+
+    @contextlib.contextmanager
+    def unsupported(self) -> Iterator[mock.Mock]:
+        """Such a host; yields its board opener, which would be the first write."""
+        from hermes_cli import kanban_db_connect
+
+        opener = kanban_db_connect.connect_closing
+        with pins._no_write_primitive(), \
+                mock.patch.object(kanban_db_connect, "connect_closing", wraps=opener) as opened:
+            yield opened
+
+    def refusal(self, act: Any) -> str:
+        try:
+            return str(act())
+        except ImportError as exc:
+            return str(exc)
+
+    def test_transaction_missing_refuses_before_any_document_or_board_open(self) -> None:
+        # A deferred judge and a plan revision each open the board once, to check their request, before that point.
+        for name, opens in {"arena": 0, "deferred judge": 1, "define start": 0, "direct start": 0,
+                            "plan revision": 1}.items():
+            with self.subTest(admission=name), pins.ADMISSIONS[name][0]() as admission:
+                files = pins._run_tree()
+                with self.unsupported() as opened, \
+                        mock.patch("factonio.orchestrator.plan_revision.start_card_plan") as planned:
+                    self.assertIn("write_txn", self.refusal(admission.error))
+                planned.assert_not_called()
+                self.assertEqual((opened.call_count, pins._run_tree()), (opens, files))
+
+    def test_transaction_missing_refuses_an_intervention_before_its_board_is_looked_up(self) -> None:
+        suite = pins.TestAdmissionIntervention()
+        with suite.worker(), self.unsupported() as opened:
+            self.assertIn("write_txn", self.refusal(suite.ask))
+            with mock.patch.dict("os.environ", {"HERMES_KANBAN_DB": str(pins._db().with_name("gone.db"))}):
+                self.assertIn("write_txn", self.refusal(suite.ask))
+            opened.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -133,11 +133,9 @@ def chunked_in_query(
     suffix_params: Sequence[Any] = (),
     chunk_size: int = DEFAULT_CHUNK_SIZE,
 ) -> list[Any]:
-    """Run ``sql_template`` (with one ``{placeholders}`` slot) per chunk of ``ids`` and concatenate rows.
-
-    Bound parameters are ``prefix_params + chunk + suffix_params``. Rows for one id never straddle
-    chunks, so per-id ``ORDER BY`` ordering inside the template is preserved.
-    """
+    """Run ``sql_template`` (with one ``{placeholders}`` slot) per chunk of ``ids`` and concatenate rows. Bound
+    parameters are ``prefix_params + chunk + suffix_params``. Rows for one id never straddle chunks, so per-id
+    ``ORDER BY`` ordering inside the template is preserved."""
     values = list(ids)
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1; got {chunk_size!r}")
@@ -151,10 +149,8 @@ def chunked_in_query(
 
 @contextmanager
 def read_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
-    """Hold one deferred read transaction on ``conn`` so every read inside sees one committed WAL revision.
-
-    Always rolled back on exit (reads only); a ``None`` connection or one already inside a transaction is a no-op.
-    """
+    """Hold one deferred read transaction on ``conn`` so every read inside sees one committed WAL revision. Always
+    rolled back on exit (reads only); a ``None`` connection or one already inside a transaction is a no-op."""
     if conn is None or conn.in_transaction:
         yield
         return
@@ -195,10 +191,8 @@ def resolve_env_workstream() -> Optional[str]:
 
 def normalize_reasoning_effort(value: object) -> Optional[str]:
     """Strict ``reasoning_effort``: ``None``/blank -> ``None`` (unset); a level string -> its ``.strip().lower()``.
-
     Anything else (unknown strings, bools, numbers, lists, mappings) raises ``ValueError`` naming the accepted levels;
-    the offending value is never echoed.
-    """
+    the offending value is never echoed."""
     if value is None:
         return None
     if not isinstance(value, str):
@@ -222,9 +216,7 @@ def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
 
 def require_reasoning_effort_support(efforts: Iterable[Any]) -> None:
     """Raise ``ValueError`` (before any Card exists) when an effort is set but Hermes's ``create_task`` cannot take it.
-
-    Multi-Card spawns call this up front so an old Hermes never leaves a partial set of Cards behind.
-    """
+    Multi-Card spawns call this up front so an old Hermes never leaves a partial set of Cards behind."""
     if all(normalize_reasoning_effort(effort) is None for effort in efforts):
         return
     from hermes_cli import kanban_db as kb
@@ -479,11 +471,21 @@ def open_board(board: Optional[str] = None) -> Iterator[Any]:
             _thread_list(_OPEN_BOARDS).remove(conn)
 
 
-def board_txn(conn: Any, *, allow_nested: bool = False) -> AbstractContextManager[Any]:
-    """Hermes's write transaction on ``conn``; inside an open one it raises, or joins it with ``allow_nested``."""
+def _host_txn() -> Callable[..., AbstractContextManager[Any]]:
     from hermes_cli.kanban_db_connect import write_txn
 
-    return write_txn(conn, allow_nested=allow_nested)
+    return write_txn
+
+
+def require_board_txn() -> None:
+    """``ImportError`` when Hermes has no write transaction, for a caller with side effects before its `board_txn`."""
+    _host_txn()
+
+
+def board_txn(conn: Any, *, allow_nested: bool = False) -> AbstractContextManager[Any]:
+    """Hermes's write transaction on ``conn``; inside an open one it raises, or joins it with ``allow_nested``. The
+    only place Factonio reaches it (`tests/test_native_boundaries.py`)."""
+    return _host_txn()(conn, allow_nested=allow_nested)
 
 
 @contextmanager
@@ -650,10 +652,8 @@ KnownCards = Mapping[str, tuple[Mapping[str, Any], list[dict[str, Any]]]]
 
 
 def load_runs_by_task(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[dict[str, Any]]]:
-    """``{task_id: [run, ...]}`` (oldest first) for ``task_ids``, chunked under SQLite's variable limit.
-
-    Optional ``summary`` / ``error`` columns are selected only when the board schema has them.
-    """
+    """``{task_id: [run, ...]}`` (oldest first) for ``task_ids``, chunked under SQLite's variable limit. Optional
+    ``summary`` / ``error`` columns are selected only when the board schema has them."""
     run_cols = table_columns(conn, "task_runs")
     run_extra = "".join(f", {c}" for c in ("summary", "error") if c in run_cols)
     out: dict[str, list[dict[str, Any]]] = {}
