@@ -17,6 +17,9 @@ from the ids that owe a status.
 - **Delivery** (`delivery_target`, `reports_target`, `names_other_change`): the one Change or local branch a Build's
   handoff delivered, and whether a completion's structured fields agree with it; free text never counts. Every claimed
   Repository is read as one canonical `RepoIdentity` (forge, host, path) and must equal the registered one.
+- **Base** (`recorded_base`): the branch a reviewed numbered Change targets, while every record naming that Change
+  agrees, however it ended; otherwise the live forge decides. The Repository's default branch and the caller's request
+  are no record.
 - **History** (`render_review_history`): one lane's fixed findings, earlier coverage limits and (Code Check only) the
   newest Build's correction claims, as inert JSON string literals after the Information Barrier, whose hidden names
   come from every source report at once (a restricted path in one entry hides its basename in all). Code Check gets
@@ -34,6 +37,7 @@ from typing import Any, Mapping, NamedTuple, Optional, Sequence
 # One Foundation edge: `registries` re-exports the vocabulary names.
 from ..foundation.registries import (
     RepoIdentity, barrier_text, forge_repo_identity, hidden_names, names_any, resolve_repo_forge_id,
+    validate_default_branch,
 )
 # Other names come through the `panel` facade (one edge, a stable module).
 from .panel import FULL_SHA_RE, local_target_from_metadata, parse_json_dict, parse_unit_slug
@@ -64,6 +68,7 @@ _ROUTE_FORGES = {"pull": "github", "-/merge_requests": "gitlab"}
 WORKSTREAM_RE = re.compile(r"^- Workstream: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 SEED_BRANCH_RE = re.compile(r"^- Seed branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 _TARGET_BASE_RE = re.compile(r"^- Target base branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
+_DEFAULT_BRANCH_RE = re.compile(r"^- Default branch: `([^`\n]+)`[ \t]*$", re.MULTILINE)
 _STACK_PARENT_RE = re.compile(r"^- Stack parent Change: `[^`\n]+#([1-9][0-9]{0,17})`[ \t]*$", re.MULTILINE)
 REVIEWED_BASE = "reviewed_base_branch"  # `spawn_verify` evidence: the base a round's Change or branch was reviewed on
 _HISTORY_FIELDS = ("location", "issue", "cause", "input", "observed", "expected")
@@ -480,13 +485,57 @@ def specialist_finding(facts: FindingFacts, fid: str, reviewer: Mapping[str, Any
             "evidence": {"finding": barrier_text(item, hidden)}}
 
 
-def continuation_route(target: ReviewTarget, build_body: Any, asked: RetryRoute, *,
-                       default_branch: str) -> RetryRoute:
-    """How a Retry continues ``target``: a local branch seeds from the reviewed branch and keeps its base; a numbered
-    Change keeps the base and stack parent its Build was created on. ``ValueError`` when ``asked`` contradicts it."""
-    base = target.base_branch or header_stamp(_TARGET_BASE_RE, build_body) or default_branch
-    parent = header_stamp(_STACK_PARENT_RE, build_body)
-    route = RetryRoute(base, target.branch, int(parent) if parent else None)
+# Every Trail decision whose row can name a numbered Change with a base branch, and the evidence fields holding one
+BASE_DECISIONS = ("spawn_build", "spawn_verify", "mechanical_verify", "publish_change", "restack_change", "rebase_change",
+                  "land_change", "countersign_rejection", "countersign_specialist", "rerun_specialist",
+                  "merge_only_request")
+_BASE_FIELDS = ("base_branch", "old_base_branch", "target_base", "target_branch", REVIEWED_BASE)
+_UNREAD: Any = object()  # the Change may be on a base the row does not name
+
+
+def _row_bases(facts: FindingFacts, row: Mapping[str, Any], build: Mapping[str, Any], target: ReviewTarget) -> list[Any]:
+    """Every base one Trail ``row`` mentions for the numbered Change ``target``. Identity is the only filter (a
+    ``spawn_build`` row must be ``build``'s own; a replayed key records its caller's route): how the row ended, its
+    head and its age never dismiss it."""
+    ev, decision = _mapping(row["evidence"]), row["decision"]
+    if str(row.get("repo_slug") or "").lower() not in repo_names(facts.repo) \
+            or ev.get("repo") is not None and _claimed_repo(ev["repo"], facts.repo) != registered_repo(facts.repo):
+        return []
+    if decision == "spawn_build":
+        created = (row.get("card_id"), row.get("workstream"), ev.get("unit")) == (build["id"], facts.workstream, facts.unit)
+        return [ev.get("base_branch")] if created and ev.get("replayed") is not True else []
+    nested = [_mapping(ev.get(key)) for key in ("specialists", "round", "terms")]
+    children = _items(_mapping(ev.get("child_protection")).get("children"))
+    claims = [(ev, decision == "restack_change"), *((_mapping(child), True) for child in children),
+              *(({**ev, **part, **_mapping(part.get("target")), **_mapping(part.get("change"))}, False) for part in nested)]
+    said: list[Any] = []
+    for claim, moves in claims:
+        if target.pr_number in (claim.get("pr_number"), claim.get("change_id"), _claimed_change(claim.get("url"))[1]):
+            said += [claim[f] for f in _BASE_FIELDS if claim.get(f) is not None] or [_UNREAD] * moves
+    # An opened Change that did not read back as asked: the row names only the base asked for.
+    return [*said, _UNREAD] if said and decision == "publish_change" and row.get("result") == "error" else said
+
+
+def recorded_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget,
+                  rows: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """The one base branch every record of ``build``'s numbered Change ``target`` states: its Card's stamp, its handoff and
+    the Trail ``rows`` (`BASE_DECISIONS`). ``None`` when they do not settle it (none states one, two disagree or a move
+    was not read back), whatever their order, age or outcome; ``ValueError`` when one is malformed."""
+    said = [base for row in rows for base in _row_bases(facts, row, build, target)]
+    said.append(completed_run(facts.runs, build)[1].get("base_branch"))
+    if _header_has(build.get("body"), "- Target base branch:"):
+        said.append(header_stamp(_TARGET_BASE_RE, build.get("body")) or "")  # an unreadable stamp is malformed, not absent
+    try:
+        bases = {base if base is _UNREAD else validate_default_branch(base) for base in said if base is not None}
+    except ValueError:
+        raise selection_refusal("a recorded target base of the reviewed Change is malformed") from None
+    return bases.pop() if len(bases) == 1 and _UNREAD not in bases else None
+
+
+def continuation_route(target: ReviewTarget, build_body: Any, asked: RetryRoute, *, base: str) -> RetryRoute:
+    """How a Retry continues ``target`` on its settled ``base``: a local branch seeds from the reviewed branch; the stack
+    parent stays only while ``base`` is the branch the Build was stacked on. ``ValueError`` when ``asked`` contradicts it."""
+    route = RetryRoute(base, target.branch, stack_parent_on(build_body, base))
     conflicts = [name for name, want, got in zip(RetryRoute._fields, route, asked, strict=True)
                  if got is not None and got != want]
     if conflicts:
@@ -503,11 +552,13 @@ def stack_parent_on(build_body: Any, base: str) -> Optional[int]:
 def replayed_route(body: Any, ids: Sequence[str], *, repo: Mapping[str, Any], workstream: str,
                    unit: Optional[str]) -> RetryRoute:
     """The route of the Build Card a replayed idempotency key names; ``ValueError`` unless that Card was created for
-    exactly this Repository, Workstream, Unit and selection."""
+    exactly this Repository, Workstream, Unit and selection. A Card without a target base stamp was created on the
+    default branch its own header names, whatever the default is now."""
     if assessment_stamps(body) != (repo["repo"], workstream, unit) or selected_finding_ids(body) != set(ids):
         raise selection_refusal("the idempotency key names a Card that was not created for this selection; use a new key")
     parent = header_stamp(_STACK_PARENT_RE, body)
-    return RetryRoute(header_stamp(_TARGET_BASE_RE, body), header_stamp(SEED_BRANCH_RE, body), int(parent) if parent else None)
+    base = header_stamp(_TARGET_BASE_RE, body) or header_stamp(_DEFAULT_BRANCH_RE, body)
+    return RetryRoute(base, header_stamp(SEED_BRANCH_RE, body), int(parent) if parent else None)
 
 
 # --- Review history ----------------------------------------------------------------------------------------------

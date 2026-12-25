@@ -153,4 +153,4 @@ def gate_repair(workstream: str, board: Optional[str], repo: Mapping[str, Any], 
         return _NEXT_STEP["base"].format(change=f"Change `{where}`")
     pushes = resolve_publish_policy(repo=dict(repo)) != "ask"
     return SelectedRetry(route, "", _section(where, target.head_sha, gate[REPAIR_EVIDENCE], facts.restricted_names),
-                         change_publication(str(repo["repo"]), target, route.base_branch) if pushes else "")
+                         change_publication(str(repo["repo"]), target, route.base_branch, pushes=pushes))

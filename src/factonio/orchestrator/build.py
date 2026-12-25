@@ -365,7 +365,7 @@ def spawn_build_locked(
         if seed_branch is not None else ("", "")
     )
     if publish_policy == "ask":
-        local_section = "\n" + local_only_delivery_section(target_base)
+        local_section = "\n" + publication + local_only_delivery_section(target_base)
     else:
         local_section = "\n" + (publication or forge_publication_section(repo, target_base))
     contract_section = facade()._format_impl_verification_contract(repo_path)
@@ -457,6 +457,7 @@ def spawn_build_locked(
             "repro_linked": bool(repro_block),
             "worktrees_excluded": worktrees_excluded,
             **unit_field(clean_unit),
+            **({"replayed": True} if replay else {}),
             **overrides,
         },
         result="spawned",
