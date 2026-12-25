@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..config.config import get_repo
+from ..foundation.git_cli import git_err
 from ..foundation.validators import is_network_remote_url
 from ..trail import record_remote_base
 from . import publish_rules as core
@@ -61,6 +62,21 @@ def push_destination(entry: Mapping[str, Any], cwd: Path, remote: str) -> Option
     if is_network_remote_url(push[0]) and not remote_names_repo(push[0], repo_identity(entry)):
         return None
     return None if _urls(cwd, push[0]) or _rewritten(cwd, push[0]) else push[0]
+
+
+def push_commit(cwd: Path, destination: str, remote: str, sha: str, branch: str, *options: str
+                ) -> tuple[Optional[str], str]:
+    """``(why it failed or None, what Git printed)`` of pushing exactly ``sha`` to ``branch`` on ``destination``, which
+    the text names only as ``remote``. A failure does not say whether the commit arrived."""
+    try:
+        push = _facade._run_git(["push", *options, "--", destination, f"{sha}:refs/heads/{branch}"], cwd=cwd, timeout=120)
+    except subprocess.TimeoutExpired as exc:  # its text repeats the command, destination included
+        return f"git push failed: timed out after {exc.timeout} seconds", ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"git push failed: {exc}", ""
+    if push.returncode != 0:
+        return git_err(push, "push").replace(destination, remote), ""
+    return None, push.stdout or ""
 
 
 def check_base(entry: Mapping[str, Any], cwd: Path, remote: str, base: str) -> tuple[str, Optional[str]]:

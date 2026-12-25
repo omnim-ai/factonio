@@ -25,7 +25,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from ..config.config import get_repo
 from ..config.config.specialists import brief_sha256, parse_roster, required_policy_revision, stored_policy, validate_policy
 from ..foundation.store_kanban import chunked_in_query, load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
-from ..foundation.vocabulary import DECIDING_RUNS, MECHANICAL_VERIFY_DECISION, RERUN_SPECIALIST_DECISION
+from ..foundation.vocabulary import DECIDING_RUNS, MECHANICAL_VERIFY_DECISION, RERUN_SPECIALIST_DECISION, on_fork
 from ..foundation.validators import (
     FULL_SHA_LOWER_PATTERN, validate_branch_field, validate_full_sha, validate_pr_number, validate_unit_slug,
     validate_workstream_slug,
@@ -200,7 +200,7 @@ class RepoRounds:
                 elif pr is not None and _hashable(pr):
                     self._by_pr.setdefault(pr, []).append(at)
             elif row["decision"] == "publish_change" and row.get("result") == "published" \
-                    and isinstance(branch, str) and _hashable(ev.get("change_id")):
+                    and not on_fork(ev) and isinstance(branch, str) and _hashable(ev.get("change_id")):
                 self._links.setdefault(ev.get("change_id"), {}).setdefault(branch, []).append(
                     (str(ev.get("head_sha") or "").lower(), str(ev.get("base_branch") or "")))
             elif row["decision"] == SPECIALIST_COUNTERSIGN_DECISION:

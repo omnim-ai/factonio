@@ -118,7 +118,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 ## Integration fork (owner-only)
 
-Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. These settings only record the destination and its policies: fork delivery is not available yet. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
+Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. A Workstream with an [integration branch](#integration-branch-of-a-workstream) [publishes its Units there](#publishing-a-unit-to-the-fork). Landing them on the fork and the combined upstream Change are not available yet. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
 
 ```bash
 git -C ~/dev/app remote add fork git@github.com:me/app.git   # the remote must exist first
@@ -183,6 +183,27 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
 - Setting the same branch again repeats every check of the local branch against the fork and records nothing.
 - Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
   or clears it.
+
+### Publishing a Unit to the fork
+
+```bash
+hermes factonio publish-change acme/app <branch> --target integration --workstream <workstream> \
+  --expected-head-sha <sha> --title "Add invoices"   # or factonio_publish_change with target and workstream
+```
+
+- It needs a passing local round of that Unit at exactly this commit, against the current commit of the local integration
+  branch and under the current binding. The agent tool also follows `integration_publish_policy`. The owner's own command
+  is its approval. The destination, remote and base come from the settings, so another `--base` or `--remote` is refused.
+- The first publication creates the integration branch on the fork, at the verified base commit and only while it is
+  confirmed absent. If somebody creates it first, theirs stays and the call stops (`base_race`). A branch that cannot be read
+  is not absent (`base_check_failed`), and one that was there before is not created again (`base_disappeared`).
+- Only the verified commit is pushed, to the Unit's branch on the fork, never forced and never to `origin`. Neither branch
+  may be the fork's or the upstream's default branch.
+- It counts as published once the Change was read back on the fork with the right repositories, branches and commit, and
+  the `publish_change` row was written. Otherwise the result says what was pushed or created, `residual_refs` lists the
+  branches left on the fork, and `unconfirmed` marks an effect whose outcome is unknown. Nothing is removed.
+- Run the same command again to continue. It uses the open Change of the branch and never opens a second one. If one
+  already delivered this commit and is closed or merged, the call is refused (`change_settled`).
 
 ## Specialist reviewers
 

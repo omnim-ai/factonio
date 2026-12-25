@@ -22,7 +22,9 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, open_board_ro, resolve_kanban_db_path,
 )
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import BINDING_FORK_KEY, BINDING_KEY, INTEGRATION_BINDING_DECISION, StateUnknown
+from ..foundation.vocabulary import (
+    BINDING_FORK_KEY, BINDING_KEY, BINDING_SEED_KEY, INTEGRATION_BINDING_DECISION, StateUnknown,
+)
 from ..repos.git_ops import LocalCreation
 from ..repos.integration_mirror import (
     IntegrationHead, IntegrationRefused, refresh_local_mirror, require_fork_default, resolve_integration_head,
@@ -185,8 +187,8 @@ def admit_start(conn: sqlite3.Connection, row: PendingRow, workstream: str, aske
     if bind.state == "bound":
         return AdmittedStart({}, bound_base(repo, bind), bind.decision)
     fork = dict(asked.fork or {})
-    return AdmittedStart({BINDING_KEY: head.branch, BINDING_FORK_KEY: fork}, BuildBase(head.branch, row.row_id, fork["repo"]),
-                         bind.decision)
+    return AdmittedStart({BINDING_KEY: head.branch, BINDING_FORK_KEY: fork, BINDING_SEED_KEY: head.source},
+                         BuildBase(head.branch, row.row_id, fork["repo"]), bind.decision)
 
 
 def _mirror(repo: Mapping[str, Any], head: IntegrationHead) -> Optional[LocalCreation]:
@@ -299,6 +301,7 @@ def _record_change(workstream: str, head: Optional[IntegrationHead], now: _Curre
             result="unbound" if branch is None else "bound",
             why="The owner cleared the integration branch" if branch is None else f"The owner set integration branch {branch}",
             evidence={BINDING_KEY: branch, BINDING_FORK_KEY: None if branch is None else fork_context(now.repo),
+                      BINDING_SEED_KEY: None if head is None else head.source,
                       "previous_branch": now.binding.branch, "previous_revision": now.binding.revision,
                       "board": str(path.resolve())},
             before_commit=None if head is None else partial(row.mirror, head))

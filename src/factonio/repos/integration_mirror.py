@@ -93,7 +93,7 @@ def usable_fork(entry: Mapping[str, Any]) -> RepoIdentity:
         raise IntegrationRefused("conflict", f"the integration fork cannot be used: {why}") from None
 
 
-def _fork_default(entry: Mapping[str, Any]) -> str:
+def read_fork_default(entry: Mapping[str, Any]) -> str:
     """The fork's live default branch; its forge must still name it as the configured Repository."""
     fork = usable_fork(entry)
     try:
@@ -111,7 +111,7 @@ def _fork_default(entry: Mapping[str, Any]) -> str:
 def require_fork_default(entry: Mapping[str, Any], head: IntegrationHead) -> None:
     """Refuse unless the fork of ``entry`` is usable and its live default branch can be read and is still the one ``head``
     was read with, so that it still differs from the integration branch."""
-    if _fork_default(entry) != head.fork_default:
+    if read_fork_default(entry) != head.fork_default:
         raise IntegrationRefused("conflict", "the integration fork's default branch changed meanwhile; try again")
 
 
@@ -147,7 +147,7 @@ def resolve_integration_head(entry: Mapping[str, Any], branch: Any) -> Integrati
     name, default = validate_integration_branch(branch, cwd), str(entry.get("default_branch") or "main")
     if name == default:
         raise IntegrationRefused("invalid", f"integration_branch must differ from the upstream default branch {default!r}")
-    fork_default = _fork_default(entry)
+    fork_default = read_fork_default(entry)
     if name == fork_default:
         raise IntegrationRefused("invalid", f"integration_branch must differ from the fork's default branch {name!r}")
     remote = str(entry["integration_remote"])

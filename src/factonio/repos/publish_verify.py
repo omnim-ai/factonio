@@ -19,7 +19,7 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
     task_workstream,
 )
-from ..trail import journey_acceptances, query_decisions_by_name_safe
+from ..trail import get_decision, journey_acceptances, query_decisions_by_name_safe
 from ..trail.countersign import (
     COUNTERSIGN_VERDICTS,
     countersign_covers,
@@ -708,8 +708,8 @@ def local_verify_outcome(
     (round head ``sha``) with its countersignable failing set, held by a failing latest exact-target Mechanical
     Verification receipt. The Unit's governing round decides, in append order: a governing Panel is the only Panel
     judged, and no older pass or older failing set stands in for that round (`_local_round_problem`). An older standard
-    rejection at ``sha`` still blocks beside it. The round must also be the proof the Workstream's integration binding asks
-    for now (`_stage_problem`)."""
+    rejection at ``sha`` still blocks beside it, unless it judged another integration binding or base commit. The round
+    must also be the proof the Workstream's integration binding asks for now (`_stage_problem`)."""
     found = read_landing_round(full_repo, {"branch": branch}, claim or landing_claim(workstream))
     if not found.readable:
         return VerifyOutcome("Verification state for this branch could not be read; refusing to land")
@@ -718,7 +718,7 @@ def local_verify_outcome(
     if found.subject is not None and found.refusal is None:
         workstream = found.subject.workstream or None
     refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream,
-                                                 found.foreign | found.replaced)
+                                                 found.foreign | found.replaced | found.outdated)
     if found.refusal is not None:
         return VerifyOutcome("; ".join(w for w in (found.refusal, refusal) if w))
     outcome = _local_status_outcome(full_repo, branch, sha, target_base, workstream, refusal, status, found.row)
@@ -728,6 +728,21 @@ def local_verify_outcome(
             or _stage_problem(full_repo, branch, sha, target_base, workstream, found)
     return outcome if problem is None else VerifyOutcome(f"Not locally verified at {sha}: {problem}",
                                                          round_id=outcome.round_id)
+
+
+def unit_proof(full_repo: str, branch: str, sha: str, base: str, workstream: str, revision: Optional[str]
+               ) -> tuple[Optional[str], dict[str, Any]]:
+    """``(why not, what proves it)``: the Unit round that passes ``branch`` at ``sha`` against the current commit of the
+    local ``base`` under the integration binding ``revision``."""
+    outcome = local_verify_outcome(full_repo, branch, sha, base, workstream)
+    row = get_decision(outcome.round_id) if outcome.refusal is None and outcome.round_id else None
+    if row is None:
+        return outcome.refusal or f"Not locally verified at {sha}: no Verify round is recorded for it", {}
+    proof = {k: row["evidence"].get(k) for k in ("stage", "unit", "base_branch", "base_sha", "binding_revision",
+                                                 "mechanical_verify_decision_id")}
+    if (proof["stage"], proof["binding_revision"]) != ("unit", revision) or not is_full_sha(proof["base_sha"]):
+        return f"Not locally verified at {sha}: Verify round {row['id']} is not a Unit round of this integration branch", {}
+    return None, {"verified": True, "round_id": str(row["id"]), **proof}
 
 
 def local_verify_gate(full_repo: str, branch: str, sha: str, base: Optional[str], workstream: Optional[str],

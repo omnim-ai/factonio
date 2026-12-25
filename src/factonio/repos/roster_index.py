@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
 
+from ..foundation.vocabulary import on_fork
+
 
 def repo_spellings(entry: Mapping[str, Any]) -> tuple[str, str, str]:
     """The ``repo_slug`` values a Repository's rows may carry (its slug, ``owner/repo`` and that lowercased)."""
@@ -66,7 +68,7 @@ def index_rosters(rows: Iterable[tuple[str, Any, Any, Mapping[str, Any]]]) -> Ro
                 rostered.add((repo, ("pr", pr)))
             elif pr is None and isinstance(branch, str):
                 rostered.add((repo, ("branch", branch)))
-        elif decision == "publish_change" and result == "published" and isinstance(branch, str) \
+        elif decision == "publish_change" and result == "published" and not on_fork(ev) and isinstance(branch, str) \
                 and isinstance(ev.get("change_id"), _SCALAR):
             links.add((repo, ev["change_id"], branch))
     return RosterIndex(frozenset(rostered), frozenset(links))

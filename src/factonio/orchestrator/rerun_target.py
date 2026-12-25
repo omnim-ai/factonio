@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.ports import ChangeBase
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, on_fork
 from ..repos.forge import FORGE_ERRORS, entry_checkout, inspect_forge_change_base, repo_forge, repo_identity
 from ..repos.git_ops import is_local_only_repo, merge_base
 from ..repos.roster_index import repo_spellings
@@ -73,7 +73,8 @@ def _require_unpublished(repo: Row, branch: str, head: str) -> None:
     forge is asked for this branch alone, however many Changes the Repository has. A listed Change that names no branch or
     no head may be the reviewed one, so it refuses too."""
     links = [r["evidence"].get("change_id") for r in _rows(repo, "publish_change") if r["result"] == "published"
-             and r["evidence"].get("branch") == branch and str(r["evidence"].get("head_sha") or "").lower() == head]
+             and not on_fork(r["evidence"]) and r["evidence"].get("branch") == branch
+             and str(r["evidence"].get("head_sha") or "").lower() == head]
     if not links and not is_local_only_repo(repo):
         try:
             listed = repo_forge(repo).list_changes(repo_identity(repo), checkout=entry_checkout(repo), head_branch=branch)

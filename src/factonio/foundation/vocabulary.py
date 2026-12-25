@@ -50,6 +50,13 @@ MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 LAND_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
 # Where a Change is delivered: the owner's integration fork, or the registered Repository.
 DELIVERY_TARGETS: tuple[str, ...] = ("integration", "upstream")
+
+
+def on_fork(evidence: Mapping[str, Any]) -> bool:
+    """Whether a delivery row's Change is on the integration fork, whose Change numbers never name an upstream one."""
+    return evidence.get("target") == "integration"
+
+
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Hermes's `none` + `VALID_REASONING_EFFORTS`; `none` is a real level (thinking off), never "unset".
@@ -101,6 +108,8 @@ ORIGIN_DECISIONS: tuple[str, ...] = ("start_workstream", WORKSTREAM_BOARD_DECISI
 INTEGRATION_BINDING_DECISION = "integration_binding"
 BINDING_DECISIONS: tuple[str, ...] = ("start_workstream", INTEGRATION_BINDING_DECISION)
 BINDING_KEY, BINDING_FORK_KEY = "integration_branch", "integration_fork"
+# Where a bound branch was read from: ``fork``, or ``upstream`` when the fork positively had none yet.
+BINDING_SEED_KEY = "integration_seed"
 # The two owner choices on a Design Card, each keyed by every spelling that records it (the orchestrator's legacy
 # ``design_approved`` / ``design_revision_requested`` included): one source for `design_awaiting` and the once-only rule.
 DESIGN_DECISION_CHOICES: dict[str, str] = {

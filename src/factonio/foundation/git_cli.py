@@ -341,6 +341,7 @@ def run_gh(
     args: list[str],
     *,
     cwd: Optional[PathLike] = None,
+    input_text: Optional[str] = None,
     timeout: float = 30,
     runner: Optional[Runner] = None,
     host: Optional[str] = None,
@@ -354,7 +355,8 @@ def run_gh(
         env = {k: v for k, v in os.environ.items() if k != "GH_HOST"}
     else:
         env = None
-    return run_command(["gh", *args], cwd=cwd, timeout=timeout, runner=runner, env=env, capture_errors=capture_errors)
+    return run_command(["gh", *args], cwd=cwd, input_text=input_text, timeout=timeout, runner=runner, env=env,
+                       capture_errors=capture_errors)
 
 
 def run_glab(
