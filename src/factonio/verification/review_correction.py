@@ -235,6 +235,13 @@ def build_corrections(card_id: str, runs: Any) -> Optional[dict[str, Any]]:
     return None
 
 
+def repaired_ids(build: Mapping[str, Any], runs: Mapping[str, Any]) -> set[str]:
+    """The finding ids the Build's completing (newest) run reports a well-formed correction of."""
+    reported = build_corrections(str(build["id"]), list(runs.get(build["id"]) or [])[-1:]) or {"items": []}
+    return {fid for item in reported["items"] if isinstance(item, Mapping) and isinstance(item.get("finding_ids"), list)
+            and not correction_failures({"corrections": [item]}, item["finding_ids"]) for fid in item["finding_ids"]}
+
+
 # --- Selected findings: a Retry the Orchestrator requests for named findings ---------------------------------------
 
 
