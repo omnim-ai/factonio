@@ -722,6 +722,30 @@ class TestQuickRetryDecisionApi(unittest.TestCase):
             self.assertEqual((limit["state"], limit["decision"], limit["featured"]), ("verify", None, False))
             self.assertIn("Only a new rejection lets another Build follow it.", limit["sentence"])
 
+    def test_a_replaced_rejection_serves_the_same_step_as_the_tool(self):
+        from tests import test_land_gate_wiring as lg, test_specialist_attempts as attempts
+
+        for replaced, state in ((False, "build_allowed"), (True, "verify")):
+            with self.subTest(replaced=replaced), _home():
+                api, tools = _Api(), _tools()
+                _, acts = self._ready(api, tools)
+                self.assertEqual(api.post({**_pins(acts[1]), "why": "Stream rows."}).status_code, 201)
+                request = {"repo": REPO, "workstream": WS, "title": "Fix", "body": "Fix", "unit": "u1"}
+                build = _call_tool(tools, "factonio_spawn_build", **request)["task_id"]
+                _complete(build, {"pr_number": 7, "repo": REPO, "head_sha": lg.SHA})
+                _seed([{**card("t_c9", "code", 10), "parents": (build,)}], {"t_c9": [run("pass", [], head_sha=lg.SHA)]})
+                lines = lg._pr_lines(7, repo=REPO) + "- Unit: `u1`\n"
+                sdk = lg._specialist_card(attempts.TWO[0], lg._revision(attempts.TWO), lines, repo=REPO, workstream=WS)
+                lg._round(attempts.TWO, pr=7, repo=REPO, slug=SLUG, workstream=WS, unit="u1",
+                          ids={"sdk": sdk, "api": None, "maint": None})
+                lg._finish(sdk, "reject", "sdk", findings=["removed Client.close"])
+                if replaced:
+                    attempts.set_card(attempts.rerun("sdk", repo=REPO, target=lines, change_id=7), "archived")
+                self.assertEqual(api.unit()["retry_limit"]["state"], state)
+                out = _call_tool(tools, "factonio_spawn_build", **request)
+                self.assertEqual((out["ok"], (out.get("retry_limit") or {}).get("awaiting")),
+                                 (not replaced, "verify" if replaced else None), out)
+
     def test_quick_inconclusive_rounds_serve_the_same_step_as_the_tool(self):
         for choice, index in (("different_approach", 1), ("spec_conflict", 2)):
             with self.subTest(choice=choice), _home():

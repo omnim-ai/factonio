@@ -87,6 +87,7 @@ class RetryInputs(NamedTuple):
     repo: Optional[Mapping[str, Any]]  # the registered Repository entry (``slug``, ``repo``), else None
     max_retries: Optional[int]
     tasks: Sequence[Card]  # every Card, archived too, Kanban order, with ``body``, ``seq`` and ``parents``
+    linked: Sequence[Card]  # ``tasks`` without the specialist attempts a rerun replaced: the Cards that report Verdicts
     runs: Mapping[str, Sequence[Mapping[str, Any]]]  # card id -> full runs, oldest first
     keys: Mapping[str, str]  # card id -> its Kanban idempotency key
     decisions: Optional[Sequence[Mapping[str, Any]]]  # ``retry_limit_decision`` rows, append order
@@ -323,7 +324,7 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
     verdict = retry_allowance(builds, limit, decision, amendment_done(inp.tasks, decision, ctx.workstream, unit),
                               budget=check_unit_retry_budget(entry, limit), runs=inp.runs, mode=inp.mode,
                               newest_rejected=directed and newest_build_rejected(
-                                  builds, newest_round_verdicts(inp.tasks, inp.runs, unit=unit),
+                                  builds, newest_round_verdicts(inp.linked, inp.runs, unit=unit),
                                   unfinished_verify_cards(inp.tasks, unit)))
     if directed and verdict["awaiting"] == "verify":  # the directed Build is not rejected yet: no duplicate permission
         return "verify", decision, None
@@ -332,7 +333,7 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
     if verdict["allowed"]:
         return ("build_allowed" if decision is not None else None), decision, None
     newest = builds[-1]
-    assessable = can_assess(newest, has_evidence=newest_round_has_evidence(inp.tasks, inp.runs, inp.receipts or (),
+    assessable = can_assess(newest, has_evidence=newest_round_has_evidence(inp.linked, inp.runs, inp.receipts or (),
                                                                            unit=unit),
                             unfinished=unfinished_verify_cards(inp.tasks, unit))
     if not assessable:
