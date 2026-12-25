@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 from unittest import mock
 
+from tests import _mechanical_verify
 from tests._env import write_spec
 from tests._harness_fixtures import _git, _write, approve_test_repo
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
@@ -41,6 +42,7 @@ from factonio.repos import (
 from factonio.repos.forge import repo_identity
 from factonio.repos.publish_change import local_publish_decision
 from factonio.repos.publish_remote import base_target
+from factonio.trail.countersign import build_specialist_countersign_evidence
 from factonio.verification import preview as pv
 from factonio.verification.merge_only import change_key
 
@@ -812,6 +814,21 @@ class SuccessorCase(LifecycleCase):
             build = self.build(unit=unit, pr_number=17, branch=branch, head_sha=sha)
             self.passed(self.verify(17, head_sha=sha, impl_card_id=build, unit=unit, fast=fast), sha)
 
+    def break_receipt(self, how: str) -> None:
+        with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
+            ((rowid, raw),) = conn.execute("SELECT rowid, evidence_json FROM decisions WHERE decision = 'spawn_verify'").fetchall()
+            ev = json.loads(raw)
+            if how == "missing":
+                del ev["mechanical_checks_receipt"]
+            elif how == "failed":
+                ev["mechanical_checks_receipt"]["ok"] = False
+            else:
+                ev["head_sha"] = "c" * 40
+            for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'decisions'").fetchall():
+                conn.execute(f"DROP TRIGGER {name}")  # the store refuses the damage this case needs
+            conn.execute("UPDATE decisions SET evidence_json = ? WHERE rowid = ?", (json.dumps(ev), rowid))
+            conn.commit()
+
     def each(self) -> Iterator[tuple[str, str, Optional[str], str]]:
         """``(policy, how, Unit stamp, label)``, each on boards and stores of its own names."""
         for policy in ("ask", "auto"):
@@ -970,6 +987,194 @@ class TestReturnToAnEarlierRevision(SuccessorCase):
         self.assertEqual(self.row(preview_id=old["preview_id"]), old)
 
 
+class TestOutlivedRound(SuccessorCase):
+    """A Change whose later round governs now, after an earlier one verified a revision that replaced the review."""
+
+    B, C = "b" * 40, "c" * 40
+
+    def round(self, sha: str, verdict: Optional[str] = "pass", *, build: Optional[str] = None, named: bool = True,
+              **kw: Any) -> dict[str, Any]:
+        """Change 17 delivered at ``sha`` by ``build`` (default: a new one) with its Verify round; ``verdict``
+        ``None`` leaves it pending and ``named`` says whether it names its Build."""
+        build = build or self.build(unit="one", pr_number=17, branch="feat/x", head_sha=sha)
+        opened = self.verify(17, head_sha=sha, impl_card_id=build if named else None, unit="one", **kw)
+        if verdict is not None:
+            self.settle(opened, sha, verdict)
+        return {**opened, "build": build}
+
+    def settle(self, opened: dict[str, Any], sha: str, verdict: str = "pass") -> None:
+        for lane in ("code", "behavior"):
+            if opened[f"verify_{lane}_task_id"]:
+                _complete(opened[f"verify_{lane}_task_id"], verdict, head_sha=sha)
+
+    def gate(self, sha: str) -> Optional[str]:
+        """What the Merge Gate's own Verify rule answers for Change 17 at ``sha``."""
+        return publish_verify.verify_state_refusal("acme/svc", 17, head_sha=sha)
+
+    def ready(self, policy: str = "ask", **recipe: Any) -> tuple[str, dict[str, Any], dict[str, bytes]]:
+        self.fresh()
+        sha = self.deliver(**recipe)
+        old, before = self.reviewed(), self.records()
+        _set_repo_field("acme-svc", publish_policy=policy)
+        return sha, old, before
+
+    def test_a_later_round_of_the_same_change_never_restores_the_review_a_verified_one_replaced(self) -> None:
+        for policy in ("ask", "auto"):
+            for later in ("return", "pending", "reject", "return to a pending round", "same head pending"):
+                for timely in (False, True):
+                    with self.subTest(policy=policy, later=later, timely=timely):
+                        sha, old, _ = self.ready(policy)
+                        first = self.round(self.B)
+                        self.assertIsNone(self.gate(self.B))
+                        if timely:
+                            previews.reconcile()
+                            self.assertEqual(self.stored_state(old), "cleaning")
+                        head = {"return": sha, "return to a pending round": sha, "same head pending": self.B}.get(later, self.C)
+                        self.round(head, {"return": "pass", "reject": "reject"}.get(later),
+                                   build=first["build"] if later == "same head pending" else None)
+                        self.assertIsNotNone(self.gate(self.B))  # it may not land, and still replaced the review
+                        self.assertEqual(self.gate(head) is None, later == "return")
+                        self.assert_replaced(old)
+
+    def test_an_artifact_is_refused_at_once_however_the_change_went_on(self) -> None:
+        sha, old, before = self.ready(serve="BODY=ok\n" + ARTIFACT, kind="artifact")
+        self.assertEqual(previews.read_artifact(old["preview_id"]).text, "ok")
+        self.round(self.B)
+        self.round(sha)
+        with self.assertRaises(previews.PreviewError) as caught:
+            previews.read_artifact(old["preview_id"])
+        self.assertEqual((caught.exception.code, self.records()), ("not_found", before))
+        self.assert_replaced(old)
+
+    def test_a_change_that_never_proved_another_revision_in_time_keeps_the_review(self) -> None:
+        for policy in ("ask", "auto"):
+            for label in ("same revision only", "unverified", "rejected", "late", "late with its events pruned"):
+                with self.subTest(policy=policy, between=label):
+                    sha, old, before = self.ready(policy)
+                    if label == "same revision only":
+                        self.round(sha)
+                    else:
+                        between = self.round(self.B, "reject" if label == "rejected" else None)
+                    last = self.round(sha, None)
+                    if label.startswith("late"):
+                        self.settle(between, self.B)
+                    self.settle(last, sha)
+                    if label.endswith("pruned"):
+                        self.prune_events()
+                    self.assert_kept(old, before)
+                    self.assertEqual(bool(self.row(preview_id=old["preview_id"])["url"]), policy == "ask")
+
+    def prune_events(self, earlier: tuple[str, ...] = ()) -> None:
+        """What `hermes kanban gc` leaves; the ``earlier`` Cards finished a second before the rest."""
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            conn.execute("DELETE FROM task_events")
+            conn.executemany("UPDATE tasks SET created_at = created_at - 9, completed_at = completed_at - 9 WHERE id = ?",
+                             [(card,) for card in earlier])
+            conn.commit()
+
+    def test_without_its_events_a_board_orders_verdict_and_round_by_the_second(self) -> None:
+        sha, old, _ = self.ready()
+        between = self.round(self.B)
+        self.round(sha)
+        self.prune_events((between["verify_code_task_id"], between["verify_behavior_task_id"]))
+        self.assert_replaced(old)
+
+    def test_an_older_build_never_lends_its_proof_to_a_newer_one_of_the_same_revision(self) -> None:
+        for named in (True, False):
+            with self.subTest(round_names_its_build=named):
+                self.fresh()
+                self.deliver(branch="feat/other", unit="other")
+                self.round(self.B, named=named)
+                self.deliver()
+                old, before = self.reviewed(branch="feat/x"), self.records()
+                again = self.round(self.B, None, named=named)
+                self.assert_kept(old, before)
+                self.assertEqual(self.row(preview_id=old["preview_id"]), old)
+                self.settle(again, self.B, "pass" if named else "reject")
+                if not named:
+                    self.round(self.C, named=named)
+                self.round(self.C if named else self.B, None, named=named)
+                self.assert_replaced(old)
+
+    def test_a_merge_only_build_after_the_successor_does_not_unprove_it(self) -> None:
+        _, old, _ = self.ready()
+        source = self.round(self.B)["build"]
+        entry = get_repo("acme-svc")
+        assert entry is not None
+        build = self.build(unit="one", pr_number=17, branch="feat/x", head_sha=self.C)
+        trail.log_decision("spawn_build", workstream=WS, card_id=build, evidence={
+            "merge_only": True, "change": change_key(repo_identity(entry), 17), "unit": "one", "source_card_id": source,
+            "head_branch": "feat/x", "old_head_sha": self.B, "target_base_sha": "d" * 40, "count_used": 1,
+            "rigor_floor": "standard", "key_digest": "k", "binding": "x", "choice_id": None})
+        self.assertIn("merge-only", self.gate(self.B) or "")
+        self.assertEqual(self.row(preview_id=old["preview_id"])["state"], "cleaning")
+        self.round(self.C, None, build=build)
+        self.assert_replaced(old)
+
+    def test_mechanical_checks_count_for_an_outlived_round_only_with_their_receipt(self) -> None:
+        for broken in (None, "failed", "missing"):
+            with self.subTest(receipt=broken):
+                sha, old, before = self.ready()
+                self.round(self.B, fast=True)
+                if broken:
+                    self.break_receipt(broken)
+                self.round(sha)
+                if broken:
+                    self.assert_kept(old, before)
+                else:
+                    self.assert_replaced(old)
+
+    def test_a_required_specialist_or_its_countersign_counts_only_before_the_next_round(self) -> None:
+        reviewer = {"id": "security", "name": "Security", "role": "required", "brief": "Check tokens.", "model": None}
+        skipped = _mechanical_verify.skipped_mechanical_verify
+
+        def on_main(*args: Any, **kw: Any) -> dict[str, Any]:
+            return {**skipped(*args, **kw), "base_branch": "main"}  # the forge names the base a Change targets
+
+        for how in ("pass", "countersign"):
+            for late in (False, True):
+                with self.subTest(how, late=late):
+                    sha, old, before = self.ready()
+                    _set_repo_field("acme-svc", specialist_reviewers=[reviewer])
+                    with mock.patch.object(_mechanical_verify, "skipped_mechanical_verify", on_main):
+                        between = self.round(self.B)
+                    if how == "countersign":
+                        self.specialist(between, self.B, "reject")
+                    self.assertEqual(self.row(preview_id=old["preview_id"])["state"], "ready")
+                    if late:
+                        self.round(sha)
+                    if how == "pass":
+                        self.specialist(between, self.B, "pass")
+                    else:
+                        self.countersign(between, self.B)
+                    if late:
+                        self.assert_kept(old, before)
+                    else:
+                        self.assertEqual(self.row(preview_id=old["preview_id"])["state"], "cleaning")
+                        self.round(sha)
+                        self.assert_replaced(old)
+
+    def countersign(self, opened: dict[str, Any], sha: str) -> None:
+        """The owner's signature under exactly the specialist rejection of the round ``opened``."""
+        row = next(r for r in _trail_rows("spawn_verify") if r["evidence"]["verify_code_task_id"] == opened["verify_code_task_id"])
+        entry, roster = get_repo("acme-svc"), row["evidence"]["specialists"]
+        assert entry is not None
+        (found,) = roster["reviewers"]
+        trail.log_decision("countersign_specialist", workstream=WS, repo_slug="acme-svc", phase="land", actor="human", why="x",
+                           result="countersigned", evidence=build_specialist_countersign_evidence(
+                               repo="acme/svc", forge="github", change_id=17, base_branch=roster["base_branch"],
+                               head_sha=sha, policy_revision=roster["policy_revision"], round_id=row["id"],
+                               reviewers=[{"id": "security", "card_id": found["card_id"], "verdict": "reject",
+                                           "brief_sha256": found["brief_sha256"]}]))
+
+    def specialist(self, opened: dict[str, Any], sha: str, verdict: str) -> None:
+        (card,) = opened["specialist_cards"]
+        _complete(card, verdict, reviewer_id="security", head_sha=sha, reason="checked the diff",
+                  findings=[] if verdict == "pass" else ["a token leaks"])
+
+
 class TestArchivedSuccessor(SuccessorCase):
     """A finished Build whose Card was archived before anything noticed it."""
 
@@ -1091,21 +1296,6 @@ class TestProofParity(SuccessorCase):
                     self.assert_kept(old, before)
                     self.assertEqual(self.rows(), [old])  # still in view, and the newer Build offers no start
 
-    def break_receipt(self, how: str) -> None:
-        with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
-            ((rowid, raw),) = conn.execute("SELECT rowid, evidence_json FROM decisions WHERE decision = 'spawn_verify'").fetchall()
-            ev = json.loads(raw)
-            if how == "missing":
-                del ev["mechanical_checks_receipt"]
-            elif how == "failed":
-                ev["mechanical_checks_receipt"]["ok"] = False
-            else:
-                ev["head_sha"] = "c" * 40
-            for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'decisions'").fetchall():
-                conn.execute(f"DROP TRIGGER {name}")  # the store refuses the damage this case needs
-            conn.execute("UPDATE decisions SET evidence_json = ? WHERE rowid = ?", (json.dumps(ev), rowid))
-            conn.commit()
-
     def test_only_a_superseded_deferral_is_discounted(self) -> None:
         cases = {"deferral": ("inconclusive", {"inconclusive_cause": "deferred_criteria", **self.DEFERRED}, True),
                  "other cause": ("inconclusive", {"inconclusive_cause": "environment"}, False),
@@ -1221,11 +1411,33 @@ class TestScopedHistory(SuccessorCase):
             self.assertEqual(sorted(seen["matched"]), sorted(judged))  # none twice, none of the extra Units
             self.assertEqual((len(seen["read"]), len(set(seen["read"]))), (local + 6 * units,) * 2)
 
-        opened = self.verify(17, head_sha=f"{99:040x}", unit="u0")  # a pending round of one Change withholds only its own proof
-        self.assertEqual({r["branch"]: r["state"] for r in self.rows() if r["state"] != "cleaning"}, {"feat/u0": "ready"})
+        self.deliver(branch="feat/last", unit="last")
+        self.reviewed(branch="feat/last")
+        build = self.build(unit="last", pr_number=90, branch="feat/last", head_sha=f"{99:040x}")
+        opened = self.verify(90, head_sha=f"{99:040x}", impl_card_id=build, unit="last")  # withholds only its own proof
+        self.assertEqual({r["branch"]: r["state"] for r in self.rows() if r["state"] != "cleaning"}, {"feat/last": "ready"})
         for card in opened["spawned_cards"]:
             _complete(card, "reject", head_sha=f"{99:040x}")
-        self.assertEqual({r["branch"]: r["state"] for r in self.rows() if r["state"] != "cleaning"}, {"feat/u0": "ready"})
+        self.assertEqual({r["branch"]: r["state"] for r in self.rows() if r["state"] != "cleaning"}, {"feat/last": "ready"})
+
+    def test_history_reads_do_not_grow_with_the_rounds_or_changes_a_successor_was_proven_in(self) -> None:
+        made, counts = 0, []
+        for units in (1, 2, 4):
+            for at in range(made, units):
+                self.deliver(branch=f"feat/u{at}", unit=f"u{at}")
+                self.reviewed(branch=f"feat/u{at}")
+                for head in range(2 + 2 * at):
+                    self.change(f"u{at}", 17 + at, f"{100 * (at + 1) + head:040x}")
+                self.build(unit=f"u{at}", pr_number=17 + at, branch=f"feat/u{at}", head_sha="f" * 40)
+                self.verify(17 + at, head_sha="f" * 40, unit=f"u{at}")
+            made = units
+            before = self.records()
+            with self.reads() as seen, self.parsed() as parsed:
+                self.assertEqual([(r["state"], r["url"]) for r in self.rows()], [("cleaning", None)] * units)
+            self.assertEqual((self.records(), self.queue), (before, []))
+            self.assertEqual(len(parsed["matched"]), len(set(parsed["matched"])))
+            counts.append((len(seen["opens"]), len(seen["queries"])))
+        self.assertEqual(counts, [counts[0]] * 3)
 
     def merged(self, unit: str, number: int) -> set[str]:
         """Change ``number`` of ``unit`` after a merge-only Build with its fresh Verify; returns its Builds."""
@@ -1539,6 +1751,28 @@ class TestRetirement(LifecycleCase):
         self.tick(board="b2")
         self.assertEqual(self.records(), before)
         self.tick(board="default")
+        self.assertEqual(self.stored(ready["preview_id"]).state, "cleaning")
+        self.drain()
+        self.assertTrue(self.cleaned(ready["preview_id"]))
+
+    def test_closing_a_workstream_of_the_same_name_on_another_board_ends_nothing(self) -> None:
+        from hermes_cli import kanban_db as kb
+
+        self.enterContext(mock.patch.dict(os.environ))
+        for name in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+            os.environ.pop(name, None)
+        self.deliver()
+        ready, before = self.reviewed(), self.records()
+        kb.create_board("b2")
+        decided = {"action": "write", "decision_id": None, "card_ids": []}
+        with kb.scoped_current_board("b2"):
+            self.deliver(branch="feat/b2", unit="two")
+            with mock.patch("factonio.orchestrator.workstream_done.manual_done_decision", return_value=decided):
+                self.assertTrue(mark_workstream_done(WS)["ok"])
+            self.assertTrue(archive_workstream(WS)["ok"])
+        self.assertEqual((self.records(), previews.list_cleanup()), (before, []))
+        self.assertEqual(self.stored(ready["preview_id"]).state, "ready")
+        self.assertTrue(archive_workstream(WS)["ok"])
         self.assertEqual(self.stored(ready["preview_id"]).state, "cleaning")
         self.drain()
         self.assertTrue(self.cleaned(ready["preview_id"]))

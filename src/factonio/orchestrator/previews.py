@@ -436,9 +436,18 @@ def _closes_workstream(row: Mapping[str, Any]) -> bool:
     return row["decision"] == "close_change" and ev.get("archive_workstream") is True and ev["gate"]["check"] == "closed"
 
 
-def _ends(row: Mapping[str, Any], ref: UnitRef, attempt: preview.Attempt) -> bool:
+def _on_board(workstream: str) -> frozenset[str]:
+    """The Cards of ``workstream`` on the board in use. An Archive or Done closes it there and on no other board that
+    uses its name."""
+    with open_kanban() as conn:
+        return frozenset() if conn is None else frozenset(str(r[0]) for r in conn.execute(
+            f"SELECT id FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ?", (workstream,)))
+
+
+def _ends(row: Mapping[str, Any], ref: UnitRef, attempt: preview.Attempt, closed: Collection[str]) -> bool:
+    """``closed``: the Cards of the Workstream that ``row`` closed."""
     if row["decision"] != "publish_change":
-        return ref.workstream == row["workstream"]
+        return ref.workstream == row["workstream"] and attempt.candidate.build in closed
     ev = row["evidence"]  # whichever Workstream the publish named, if any
     return (attempt.candidate.branch, attempt.candidate.head_sha) == (ev.get("branch"), ev.get("head_sha")) \
         and ref.repo == _registered_slug(ev.get("repo"))
@@ -451,8 +460,9 @@ def on_decision_written(row: Mapping[str, Any]) -> None:
     try:
         if not _closes_workstream(row) and (row["decision"], row["result"]) != ("publish_change", "published"):
             return
+        closed = _on_board(str(row["workstream"])) if _closes_workstream(row) else frozenset()
         for review in host.STORE.read_all():
-            over = [a.preview_id for a in review.attempts if a.state not in _CLOSED and _ends(row, review.ref, a)]
+            over = [a.preview_id for a in review.attempts if a.state not in _CLOSED and _ends(row, review.ref, a, closed)]
             if over:
                 _settle(review.ref, over)
     except Exception as exc:  # an observer never fails the decision it observed

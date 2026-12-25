@@ -840,6 +840,28 @@ class TestSubjectSelection(unittest.TestCase):
                 self.assertEqual(self._governs(_rec("d_1"), raw(evidence, **kw)), "d_1")
         self.assertEqual(self._governs(_rec("d_1"), raw({"pr_number": 8, "unit": 5})), "d_1")
 
+    def test_a_round_reigns_until_the_next_active_one_of_its_unit_or_one_that_cannot_be_read(self):
+        def reigns(*rounds: r.RoundRecord, workstream: str = "w") -> list[tuple[str, int]]:
+            found = r.round_reigns(rounds, _target(), workstream)
+            for record, end in found:  # it governed right until that position
+                owner = r.RoundSubject(_target(), record.workstream, record.evidence["unit"])
+                self.assertIs(r.governing_round(rounds[:end], owner).record, record)
+                self.assertEqual(r.governing_round(rounds[:end + 1], owner).record is record, end == len(rounds))
+            return [(record.decision_id, end) for record, end in found]
+
+        one, two, three = _rec("d_1"), _rec("d_2", head_sha="x"), _rec("d_3")
+        self.assertEqual(reigns(), [])
+        self.assertEqual(reigns(one, two, three), [("d_1", 1), ("d_2", 2), ("d_3", 3)])
+        for other in (_rec("d_x", superseded=True), _rec("d_x", ("w2", "u")), _rec("d_x", slug="other"), _rec("d_x", pr_number=8),
+                      _rec("d_x", pr_number=None, branch="b")):
+            self.assertEqual(reigns(one, other, two), [("d_1", 2), ("d_2", 3)], other)
+        for unit in ("u2", None):
+            self.assertEqual(reigns(one, _rec("d_x", ("w", unit)), two), [("d_1", 2), ("d_2", 3), ("d_x", 3)])
+        self.assertEqual(reigns(_rec("d_0", pr_number=None, branch="b", linked=7), one), [("d_0", 1), ("d_1", 2)])
+        self.assertEqual(reigns(_rec("d_1", ("w2", "u")), one, workstream="w2"), [("d_1", 2)])
+        lost = dataclasses.replace(_rec("d_x"), evidence={})
+        self.assertEqual(reigns(one, _rec("d_2", ("w", "u2")), lost, three), [("d_1", 2), ("d_2", 2), ("d_3", 4)])
+
     def _resolve(self, rounds: Any = (), cards: Any = (), **claim: Any) -> Any:
         found = r.resolve_subject(_target(), r.SubjectClaim(**claim), rounds, cards)
         owner = found.subject and (found.subject.workstream, found.subject.unit)

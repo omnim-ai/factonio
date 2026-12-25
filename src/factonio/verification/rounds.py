@@ -392,6 +392,25 @@ def governing_round(rounds: Sequence[RoundRecord], subject: RoundSubject) -> Gov
     return GoverningRound()
 
 
+def round_reigns(rounds: Sequence[RoundRecord], target: RoundTarget, workstream: str) -> list[tuple[RoundRecord, int]]:
+    """Every active round of ``workstream`` on ``target``, each the `governing_round` of its Unit until the later one at
+    the position beside it took its place or left the answer unknown (``len(rounds)``: it still governs)."""
+    governing: dict[_Owner, RoundRecord] = {}
+    found: list[tuple[RoundRecord, int]] = []
+    for at, record in enumerate(rounds):
+        if record.superseded or (record.repo_slug, record.workstream) != (target.repo_slug, workstream):
+            continue
+        if _unidentified(record, target):
+            found += [(r, at) for r in governing.values()]
+            governing.clear()
+        elif _on_round_target(record, target):
+            owner = _round_owner(record)
+            if owner in governing:
+                found.append((governing[owner], at))
+            governing[owner] = record
+    return found + [(r, len(rounds)) for r in governing.values()]
+
+
 @dataclass(frozen=True)
 class SubjectCard:
     """One Code Check or Behavior Check on the board: its Workstream (``""``: none), the Unit its header stamps and

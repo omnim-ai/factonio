@@ -8,7 +8,7 @@ depend on, in the stores' order: the rules of Publish and the Merge Gate decide 
 from __future__ import annotations
 
 from collections.abc import Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 from ..config.config import resolve_repo_slug
@@ -16,7 +16,7 @@ from ..foundation.vocabulary import trail_phase_filter_values
 from ..verification.merge_only import admissions
 from ..verification.panel import classify_phase_from_card, local_target_from_body, parse_panel_tag, parse_unit_slug
 from ..verification.pause import round_lane_ids
-from ..verification.rounds import RoundTarget, SubjectClaim, names_no_target
+from ..verification.rounds import RoundRecord, RoundTarget, SubjectClaim, names_no_target, round_reigns
 from ..verification.verify_facts import Row, RunsByTask, VerifyFacts
 from .rebase_provenance import UPDATE_DECISIONS
 from .round_scope import (
@@ -65,6 +65,8 @@ def _row_names(row: Mapping[str, Any]) -> list[Hashable]:
         return [("update", n) for n in change]
     if row["decision"] == "publish_change":
         return [("published", slug, n) for n in change]
+    if row["decision"] != "spawn_verify":
+        return []
     if names_no_target(ev):
         return [("unknown", slug)]
     if ev.get("pr_number") is not None:
@@ -98,11 +100,33 @@ class TrailRows:
 class ChangeFacts:
     """One Change: its parsed ``history`` and the ``facts`` its rounds are judged over."""
 
+    repo: str
     history: LandingHistory
     facts: VerifyFacts
 
     def round_for(self, claim: SubjectClaim) -> LandingRound:
         return landing_round(self.history, claim)
+
+    def reigns(self, workstream: str) -> list[tuple[RoundRecord, int]]:
+        """`round_reigns` of ``workstream``."""
+        return round_reigns(self.history.records, self.history.where, workstream)
+
+    def under(self, record: RoundRecord, at: int) -> tuple[ChangeFacts, Optional[Mapping[str, Any]]]:
+        """The Change as recorded while ``record`` governed, until its round at ``at``: without that and any later round,
+        their Verify Cards or a merge-only Build admitted since. With it the row that ended this: that round's, or
+        that of an earlier such Build, which asks for a fresh Verify (``None``: ``record`` decides to this day).
+        Verdicts are not dated here."""
+        history, admitted = self.history, self.facts.merge_only
+        start = history.rows[record.decision_id]["seq"]
+        since = [r for r in admitted or () if r["seq"] > start and r["evidence"]["change"]["repo"] == self.repo.lower()]
+        later = {i for r in history.records[at:] for i in r.card_ids}
+        kept = [n for n, card in enumerate(history.subjects) if card.id not in later]
+        checks = [history.checks[n] for n in kept]
+        facts = replace(self.facts, checks=[(c.task, c.runs) for c in checks],
+                        merge_only=None if admitted is None else [r for r in admitted if r["seq"] < start])
+        then = replace(history, checks=checks, subjects=[history.subjects[n] for n in kept], records=history.records[:at])
+        ends = [*(history.rows[r.decision_id] for r in history.records[at:at + 1]), *since]
+        return ChangeFacts(self.repo, then, facts), min(ends, key=lambda r: r["seq"], default=None)
 
 
 def _admitted(rows: Optional[Sequence[Row]]) -> Optional[dict[int, list[Row]]]:
@@ -166,4 +190,4 @@ class VerifyIndex:
         builds = _picked(self._cards, self._builds, {a.unit for a in admissions(admitted or ())})
         facts = VerifyFacts(self.workstream, builds, self._runs, rows=rows, merge_only=admitted,
                             checks=[(c.task, c.runs) for c in checks])
-        return ChangeFacts(landing_history(repo, RoundTarget(slug, number, None), checks, rows), facts)
+        return ChangeFacts(repo, landing_history(repo, RoundTarget(slug, number, None), checks, rows), facts)
