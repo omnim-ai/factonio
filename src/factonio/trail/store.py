@@ -30,6 +30,7 @@ except ImportError:  # non-POSIX: fall back to the in-process lock plus retry
 
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
+    CardStateUnknown,
     StoreProblem,
     get_root_hermes_home_path,
     guarded_ro,
@@ -323,6 +324,10 @@ class TrailUnavailable(StateUnknown, sqlite3.OperationalError):
     """``state_unknown`` from the Trail store itself: `trail.db` is missing, unreadable (read-only, or a lock that did
     not clear) or corrupt. Still a ``sqlite3.OperationalError`` (never a ``ValueError``), so callers that map a Trail
     failure (``503``, best effort) keep doing so."""
+
+
+class WorkstreamUnrecorded(CardStateUnknown):
+    """``state_unknown``: the Workstream has Cards, none of them an open pause hold, but no Trail row."""
 
 
 def _store_failure(exc: BaseException) -> bool:

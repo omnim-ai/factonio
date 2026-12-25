@@ -11,7 +11,7 @@ from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 from ..config.config import kanban_spawn_lock
-from ..foundation.store_kanban import BoardUnavailable, resolve_kanban_db_path
+from ..foundation.store_kanban import BoardUnavailable, holds_spawn_lock, resolve_kanban_db_path
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from .specialist_gate import review_applies
 
@@ -40,13 +40,16 @@ class SpecialistClearance:
     def held(self) -> Iterator[Optional[str]]:
         """Hold off every replacement while the body writes; yields why the write must not start (``None``: it may).
         ``review`` is then the one read under the lock. Without a review that applies there is no reviewer to replace:
-        nothing is locked or read. Not re-entrant (`kanban_spawn_lock`): keep the body to the write."""
+        nothing is locked or read. A caller that already holds the board's lock (`pause_gate.delivery_held`) keeps it; the
+        body must not take it again."""
         if self._read is None or not review_applies(self.review):
             yield None
             return
         with ExitStack() as stack:
             try:
-                stack.enter_context(kanban_spawn_lock(resolve_kanban_db_path()))
+                board = resolve_kanban_db_path()
+                if not holds_spawn_lock(board):
+                    stack.enter_context(kanban_spawn_lock(board))
                 refusal = self._recheck(self._read)
             except BoardUnavailable as exc:
                 refusal = f"specialist reviews cannot be held still for this write: {exc}"

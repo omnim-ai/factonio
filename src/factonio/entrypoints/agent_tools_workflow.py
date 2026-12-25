@@ -188,6 +188,7 @@ def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         escaped_from=args.get("escaped_from"),
         session_id=kwargs.get("session_id"),
         **passthrough(args, "unit"),
+        **({"integration_branch": args["integration_branch"]} if "integration_branch" in args else {}),
     )
 
 
@@ -212,6 +213,9 @@ START_TOOL = ToolSpec(
             "escaped_from": {"type": "string", "description": "Prior verified Card id when recording an Escaped Regression."},
             "unit": {**UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build Card (mode='quick' or "
                      "skip_define=true only); stamped as `- Unit:` and recorded in trail.db."},
+            "integration_branch": {"type": "string", "description": "Bind a new Workstream to this branch of the "
+                                   "Repository's integration fork: its Builds stay local on that branch. An existing "
+                                   "Workstream keeps its binding; only the owner changes it."},
         },
         "required": ["repo", "request"],
     },

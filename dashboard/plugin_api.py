@@ -75,6 +75,7 @@ _resources = importlib.import_module(f"{_DASHBOARD}.dashboard.resources")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
 _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
+_integration_branch = importlib.import_module(f"{_DASHBOARD}.dashboard.integration_branch")
 _rejection_choice = importlib.import_module(f"{_DASHBOARD}.dashboard.rejection_choice")
 _runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
 
@@ -268,10 +269,8 @@ def workstreams(
 ):
     """Workstream-first collapsed summaries of every workstream of the focused chat session (no card payloads).
 
-    ``{session_id, workstreams: [...], counts}``; a missing or blank ``session_id`` fails closed to the empty
-    payload. Opt-in names, ``fallback_name`` topics and attention subtitles are re-checked against the barrier
-    (tainted: ``null``), path keys never leave, and the whole payload goes through the public serializer. The
-    retired ``tenant`` query parameter fails closed (422).
+    ``{session_id, workstreams: [...], counts}``; a missing or blank ``session_id`` fails closed to the empty payload. Names
+    are re-checked against the barrier (tainted: ``null``) and the payload goes through the public serializer.
     """
     return _v1_reads.workstreams(session_id, tenant)
 
@@ -342,23 +341,25 @@ def archive_workstream_route(workstream: str, payload: Any = Body(None), profile
 
 @router.post("/workstreams/{workstream}/pause")
 def pause_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Pause ``workstream`` at its next transition (owner-only, ``{confirmed: true, why?}``, actor human; a repeat is
-    ``already_paused``): `orchestrator.pause_workstream`. ``409`` ``state_unknown`` / ``other_board`` when refused."""
+    """Pause ``workstream`` at its next transition (owner-only, confirmed): `control_actions._owner_pause_action`."""
     return _control_actions.pause_workstream(workstream, payload)
 
 
 @router.post("/workstreams/{workstream}/resume")
 def resume_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Resume a paused ``workstream`` from its live state (owner-only, ``{confirmed: true, why?}``, actor human; a
-    repeat is ``already_resumed``): `orchestrator.resume_workstream`. ``409`` ``state_unknown`` / ``other_board``,
-    or ``resume_incomplete`` with the full resume result when it could not finish (still paused)."""
+    """Resume a paused ``workstream`` from its live state (owner-only, confirmed): `control_actions._owner_pause_action`."""
     return _control_actions.resume_workstream(workstream, payload)
+
+
+@router.patch("/workstreams/{workstream}/integration")
+def patch_workstream_integration_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Set or clear the integration branch (owner-only, confirmed, at its current ``binding_revision``)."""
+    return _integration_branch.patch_integration(workstream, payload, _control_actions.served_pause)
 
 
 @router.post("/workstreams/{workstream}/done")
 def mark_workstream_done_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Mark ``workstream`` Done (explicit human confirmation; refuses while a card is live or a started unit's Change
-    is neither merged nor closed; a repeat is ``already_done``)."""
+    """Mark ``workstream`` Done (explicit human confirmation): `control_actions.mark_workstream_done`."""
     return _control_actions.mark_workstream_done(workstream, payload)
 
 
@@ -376,8 +377,7 @@ def get_repo_harness_approval(slug: str, profile: Optional[str] = Query(None)):
 
 @router.post("/repos/{slug}/harness/approve")
 def approve_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Approve the exact live command digest (``expected_digest`` must match it) or ``revoke`` the approval;
-    explicit human confirmation, recorded with actor ``human``. Owner-only: refused (403) from a worker origin."""
+    """Approve the exact live command digest or ``revoke`` the approval (owner-only, explicit human confirmation)."""
     return _control_actions.approve_repo_harness(slug, payload)
 
 

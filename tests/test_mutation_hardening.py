@@ -224,6 +224,17 @@ class TestValidatorsHardening(unittest.TestCase):
                                         r"verify-blackbox, watchdog, summary\)$", msg=bad):
                 resolve_model_phase_selector(bad)
 
+    def test_a_remote_branch_lookup_is_never_guessed(self):
+        from factonio.foundation.validators import lookup_state
+
+        ref, sha = "refs/heads/main", "a" * 40
+        for want, rc, out in (("present", 0, f"{sha}\t{ref}\n"), ("missing", 2, ""), ("unknown", 0, ""),
+                              ("unknown", 0, f"{sha}\trefs/tags/main\n"), ("unknown", 0, f"{sha[:12]}\t{ref}\n"),
+                              ("unknown", 0, f"{sha}\t{ref}\n{sha}\t{ref}\n"), ("unknown", 128, ""),
+                              ("unknown", 0, f"{sha}\t{ref}\nnoise\n"), ("unknown", 2, "noise\n")):
+            with self.subTest(rc=rc, out=out):
+                self.assertEqual(lookup_state(rc, out, ref), want)
+
 
 class TestIdempotencyValidatorsHardening(unittest.TestCase):
     def test_validate_idempotency_key_boundaries_and_messages(self):

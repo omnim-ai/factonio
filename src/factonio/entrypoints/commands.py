@@ -107,6 +107,7 @@ from .commands_workstreams import (
     handle_change_gate,
     handle_close_change,
     handle_done,
+    handle_integration_branch,
     handle_pause,
     handle_restack,
     handle_resume,
@@ -483,6 +484,19 @@ def _parser_resume(sub: Any) -> Any:
         help="Owner-only: resume a paused Workstream from its current state (approves nothing).",
     )
     return build_pause_resume_parser(p, "Paused Workstream to resume.")
+
+
+def _parser_integration_branch(sub: Any) -> Any:
+    p = sub.add_parser(
+        "integration-branch",
+        help="Owner-only: set or clear the integration branch (on the Repository's fork) of one Workstream.",
+    )
+    p.add_argument("workstream", help="Workstream whose integration branch changes.")
+    change = p.add_mutually_exclusive_group(required=True)
+    change.add_argument("--set", dest="branch", metavar="BRANCH", default=None,
+                        help="Deliver the Workstream through BRANCH of the integration fork.")
+    change.add_argument("--clear", action="store_true", help="Return the Workstream to direct delivery.")
+    return p
 
 
 def _parser_done(sub: Any) -> Any:
@@ -907,6 +921,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("done", _parser_done, _handle_done),
     CommandSpec("pause", _parser_pause, handle_pause),
     CommandSpec("resume", _parser_resume, handle_resume),
+    CommandSpec("integration-branch", _parser_integration_branch, handle_integration_branch),
     CommandSpec("worktrees", _parser_worktrees, handle_worktrees),
     CommandSpec("cache", _parser_cache, handle_cache),
     CommandSpec("resources", _parser_resources, _handle_resources),
@@ -927,7 +942,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|specialists|change-gate"
     "|publish-change"
-    "|land-change|countersign|retry-decision|decision-host|plan|merge-only-limit|close-change|archive|done|pause|resume|restack-change|worktrees|cache|resources"
+    "|land-change|countersign|retry-decision|decision-host|plan|merge-only-limit|close-change|archive|done|pause|resume|integration-branch|restack-change|worktrees|cache|resources"
     "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
@@ -961,7 +976,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, plan, merge-only-limit, close-change, archive, pause, resume, restack-change, worktrees, cache, resources, "
+            "(init, add, update, models, start, status, verify, panel, specialists, change-gate, publish-change, land-change, countersign, retry-decision, decision-host, plan, merge-only-limit, close-change, archive, pause, resume, integration-branch, restack-change, worktrees, cache, resources, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, telemetry, doctor)."

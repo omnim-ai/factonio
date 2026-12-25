@@ -140,6 +140,10 @@ def build_start_parser(p: Any) -> Any:
         default=None,
         help="Unit slug stamped on the direct Build Card (only with --mode quick or --skip-define).",
     )
+    p.add_argument(
+        "--integration-branch", metavar="BRANCH", default=None,
+        help="Bind a new Workstream to BRANCH of the Repository's integration fork; its Builds stay local.",
+    )
     return p
 
 
@@ -155,7 +159,7 @@ def handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
             issue_number=args.issue_number,
             skip_define=bool(args.skip_define),
             escaped_from=args.escaped_from,
-            **({"unit": args.unit} if args.unit is not None else {}),
+            **{k: v for k, v in (("unit", args.unit), ("integration_branch", args.integration_branch)) if v is not None},
         )
     except ValueError as exc:
         emit_error_and_exit(exc, as_json)
@@ -166,6 +170,8 @@ def handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
     print(f"  Card: {res['task_id']} ({res['phase']}, skill {res['skill']})")
     if res.get("unit"):
         print(f"  Unit: {res['unit']}")
+    if res.get("integration_branch"):
+        print(f"  Integration branch: {res['integration_branch']} (local; nothing was pushed)")
     if res.get("read_only"):
         print(f"  Read-only investigation report: {res['report_path']}")
     elif res["phase"] == "define":
@@ -206,6 +212,18 @@ def _pause_lines(res: dict[str, Any]) -> list[str]:
     return [f"Warning: {res['pause_error']}"] if res.get("pause_error") else []
 
 
+def _integration_lines(res: dict[str, Any]) -> list[str]:
+    if "integration_state" not in res:
+        return []
+    if res["integration_state"] == "unknown":
+        return [f"Integration: unknown ({res['integration_error']})"]
+    if res["integration_repo"] is None and res["integration_branch"] is None:
+        return []
+    return [f"Integration: {res['integration_branch'] or 'none (direct delivery)'} | Fork: {res['integration_repo']} "
+            f"(remote {res['integration_remote']}) | Publish: {res['integration_publish_policy']} | Merge: "
+            f"{res['integration_merge_policy']} | Revision: {res['binding_revision']}"]
+
+
 def _card_line(card: dict[str, Any]) -> str:
     badge = target_badge(card)
     target = f" [{badge}]" if badge else ""
@@ -228,7 +246,7 @@ def _panel_line(panel_summary: dict[str, Any]) -> str:
 def _print_status(res: dict[str, Any]) -> None:
     c = res["counts"]
     print(f"Factonio Cards: running={c['running']} ready={c['ready']} blocked={c['blocked']} triage={c['triage']} done={c['done']}")
-    lines = [*_settings_lines(res), *_pause_lines(res), *(_card_line(card) for card in res["cards"][:20]),
+    lines = [*_settings_lines(res), *_pause_lines(res), *_integration_lines(res), *(_card_line(card) for card in res["cards"][:20]),
              *(_panel_line(panel) for panel in res.get("panels") or [])]
     for line in lines:
         print(line)
@@ -839,3 +857,24 @@ def handle_resume(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..orchestrator import resume_workstream
 
     _emit(resume_workstream(args.workstream, why=args.why, actor="cli"), as_json, _print_resume)
+
+
+def handle_integration_branch(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    from ..orchestrator.integration_change import change_integration_branch
+
+    try:
+        res = change_integration_branch(args.workstream, None if args.clear else args.branch, actor="cli")
+    except ValueError as exc:
+        emit_error_and_exit(exc, as_json)
+    if as_json:
+        emit_json(res)
+        return
+    state = f"delivers through integration branch {res['integration_branch']}" if res["integration_branch"] else \
+        "delivers directly (no integration branch)"
+    print(f"Workstream {res['workstream']} {state} (revision {res['binding_revision']}).")
+    if not res["changed"]:
+        print("  Nothing changed.")
+        return
+    print("  Earlier approvals and Verification rounds no longer count for its deliveries.")
+    if res["open_build_card_ids"]:
+        print(f"  Unfinished Build Cards keep the instructions they were created with: {', '.join(res['open_build_card_ids'])}")

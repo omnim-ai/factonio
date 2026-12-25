@@ -74,6 +74,7 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("merge_only_request", "Merge-only Build limit reached", "lifecycle", "attention"),
     DecisionType("merge_only_choice", "Merge-only Build limit decided", "human", "key"),
     DecisionType("update_repo", "Repository settings updated", "human", "key"),
+    DecisionType("integration_binding", "Integration branch changed", "human", "key"),
     DecisionType("note", "Note", "human", "routine"),
     DecisionType("correction", "Correction", "human", "key"),
     DecisionType("accept_risk", "Risk accepted", "human", "attention"),

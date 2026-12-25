@@ -125,6 +125,15 @@ def require_confirmed(payload: dict[str, Any]) -> None:
         raise unprocessable("confirmed must be the JSON boolean true for this action.")
 
 
+def confirmed_workstream_request(workstream: Any, payload: Any, allowed: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
+    """``(slug, body)`` of a confirmed action on one Workstream whose body holds only ``allowed`` keys."""
+    slug = validate_workstream_slug(workstream)
+    body = require_json_object(payload)
+    reject_unknown_keys(body, allowed)
+    require_confirmed(body)
+    return slug, body
+
+
 REGISTRY_UNAVAILABLE = "repository registry (repos.json) is unreadable or corrupt"
 
 

@@ -7,8 +7,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable, Mapping, NamedTuple, Optional
 
 from .agent_tools_policy import (
-    MERGE_FLAGS, OPERATION, consent_kwargs, delivery_decision, needs_approval, registered_entry, strict_flag,
-    undecided_consent,
+    EscalationKey, MERGE_FLAGS, OPERATION, consent_kwargs, delivery_decision, escalation_key, needs_approval,
+    registered_entry, strict_flag, undecided_consent,
 )
 
 if TYPE_CHECKING:
@@ -66,6 +66,26 @@ def promptable(decision: DeliveryDecision) -> DeliveryDecision:
         else decision
 
 
+def approved_landing(decision: DeliveryDecision, key: EscalationKey) -> Optional[DeliveryDecision]:
+    """``decision`` bound to the branches the approval ``key`` names and to the current binding of their owners, when
+    it approves exactly this landing. The handler never asks the forge which branches are live: ``land_change`` compares
+    the approved ones with them."""
+    from ..repos.pause_gate import bind_source_owners
+
+    named: dict[str, Any] = dict(part for part in key if isinstance(part, tuple))
+    pins = {name: named.get(name) for name in ("source_repo", "source_branch", "base_branch")}
+    bound = decision.landing(**pins)
+    if bound.needs_branches:
+        return None
+    bound = bind_source_owners(bound)
+    return bound if escalation_key(bound) == key else None
+
+
+def _approved_binding(route: Optional[DeliveryRoute]) -> Optional[str]:
+    """The integration binding revision a consumed approval names (``""``: never bound); ``None`` without an approval."""
+    return None if route is None or not needs_approval(route.policy) else route.binding_revision or ""
+
+
 def _land(repo: Any, call: Mapping[str, Any], route: Optional[DeliveryRoute], facts: dict[str, Any]) -> dict[str, Any]:
     from ..repos import land_change
 
@@ -77,16 +97,17 @@ def _land(repo: Any, call: Mapping[str, Any], route: Optional[DeliveryRoute], fa
         raise ValueError("change_id is required")
     return land_change(str(repo), change_id, expected_head_sha=call.get("expected_head_sha"), method=call.get("method"),
                        expected_base_branch=route.base_branch if route is not None else None,
-                       expected_source_branch=route.source_branch if route is not None else None, **flags, **facts)
+                       expected_source_branch=route.source_branch if route is not None else None,
+                       approved_binding=_approved_binding(route), **flags, **facts)
 
 
-def _publish(repo: Any, call: Mapping[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
+def _publish(repo: Any, call: Mapping[str, Any], route: Optional[DeliveryRoute], facts: dict[str, Any]) -> dict[str, Any]:
     from ..repos import publish_pr
 
     raw: Callable[[str], Any] = call.get
     return publish_pr(repo, raw("branch"), expected_head_sha=raw("expected_head_sha"), title=raw("title"),
                       body=raw("body"), base_branch=raw("base_branch"), draft=call.get("draft", False),
-                      remote=call.get("remote", "origin"), **facts)
+                      remote=call.get("remote", "origin"), approved_binding=_approved_binding(route), **facts)
 
 
 def dispatch_delivery(tool: str, args: Mapping[str, Any], decision: Optional[DeliveryDecision],
@@ -105,7 +126,7 @@ def dispatch_delivery(tool: str, args: Mapping[str, Any], decision: Optional[Del
         require_push_target(route)
         repo, call, consent = route.slug, {**args, **dict(decision.terms)}, consent_kwargs(decision)
     facts = {**trail, **consent}
-    return _land(repo, call, route, facts) if OPERATION[tool] == "land" else _publish(repo, call, facts)
+    return _land(repo, call, route, facts) if OPERATION[tool] == "land" else _publish(repo, call, route, facts)
 
 
 def inspected_restriction(args: Mapping[str, Any], workstream: Any, policy_of: PolicyOf) -> dict[str, Any]:

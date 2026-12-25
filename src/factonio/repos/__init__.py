@@ -61,7 +61,7 @@ if TYPE_CHECKING:
     from . import git_ops, pr_gate, repo_fields, worktrees
     from .close_archive import archive_workstream, close_pr
     from .base_refresh import kick_base_refresh
-    from .delivery_target import bind_live_branches, deliver_bound, require_push_target, resolve_delivery_route
+    from .delivery_target import bind_live_branches, deliver_bound, publish_pr, require_push_target, resolve_delivery_route
     from .integration_fork import integration_view, resolve_integration_fork
     from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
     from .git_ops import (
@@ -72,7 +72,6 @@ if TYPE_CHECKING:
         verify_patch_continuity,
     )
     from .pr_gate import inspect_pr_gate, inspect_stack_gate
-    from .publish_change import publish_pr
     from .publish_merge import inspect_change_gate, land_change, merge_pr
     from .countersign import (
         COUNTERSIGN_OWNER_ONLY_ERROR,
@@ -139,14 +138,14 @@ else:
         "..foundation.vocabulary": "INACTIVE_CARD_STATUSES WORKTREE_BUCKETS scrub_loosening_hints",
         ".close_archive": "archive_workstream close_pr",
         ".base_refresh": "kick_base_refresh",
-        ".delivery_target": "bind_live_branches deliver_bound require_push_target resolve_delivery_route",
+        ".delivery_target": "bind_live_branches deliver_bound publish_pr require_push_target "
+        "resolve_delivery_route",
         ".gate_refresh": "kick_gate_refresh_if_due refresh_change_gate",
         ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded seed_stacked_branch "
         "verify_patch_continuity _run_gh=run_gh_default _run_git=run_git_default _run_git_ro=run_git_ro_default",
         ".integration_fork": "integration_view resolve_integration_fork",
         ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
         "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",
-        ".publish_change": "publish_pr",
         ".publish_merge": "inspect_change_gate land_change merge_pr",
         ".countersign": "COUNTERSIGN_OWNER_ONLY_ERROR CountersignConflictError CountersignForgeError "
         "CountersignOwnerOnlyError CountersignUnavailableError countersign_change countersign_specialists "
