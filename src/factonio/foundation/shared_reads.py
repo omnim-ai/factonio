@@ -78,15 +78,16 @@ def _wal_empty(path: Path) -> bool:
 
 
 @contextmanager
-def guarded_ro(path: Path, opener: Callable[[Path, bool], Optional[sqlite3.Connection]]
-               ) -> Iterator[Optional[sqlite3.Connection]]:
-    """``opener(path, immutable)``: ``mode=ro``, plus ``immutable=1`` while the WAL is empty. An immutable reader takes
+def guarded_ro(path: Path, opener: Callable[[Path, bool], Optional[sqlite3.Connection]],
+               idle: Callable[[Path], bool] = _wal_empty) -> Iterator[Optional[sqlite3.Connection]]:
+    """``opener(path, immutable)``: ``mode=ro``, plus ``immutable=1`` while the store is ``idle`` (its WAL is empty; a
+    store no scope read opens passes the stricter `sqlite_idle` and joins an empty WAL's snapshot). An immutable reader takes
     no lock and opens neither sidecar, so it creates none and never keeps the connection that did, in whichever process,
     from removing them. When the file changed under it (a checkpoint, a recreation) before the reads finished,
     `StoreChangedError` discards everything read."""
     with overlapping_read(path):
         before = _file_token(path)
-        immutable = before is not None and _wal_empty(path)
+        immutable = before is not None and idle(path)
         conn = opener(path, immutable)
         try:
             yield conn

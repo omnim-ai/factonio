@@ -24,7 +24,7 @@ from typing import Any, Iterable, Iterator, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from ..foundation.shared_reads import guarded_ro
-from ..foundation.store_kanban import chunked_in_query, open_kanban_ro, read_snapshot
+from ..foundation.store_kanban import chunked_in_query, open_kanban_ro, read_snapshot, sqlite_idle
 from .observation import (
     RETENTION_S,
     CallFact,
@@ -284,7 +284,8 @@ def _open_ro(path: Path, *, immutable: bool) -> Optional[sqlite3.Connection]:
 
 @contextmanager
 def _reader(path: Path) -> Iterator[Optional[sqlite3.Connection]]:
-    with guarded_ro(path, lambda p, immutable: _open_ro(p, immutable=immutable)) as conn, read_snapshot(conn):
+    with guarded_ro(path, lambda p, immutable: _open_ro(p, immutable=immutable), sqlite_idle) as conn, \
+            read_snapshot(conn):
         if conn is not None:
             _check_schema(conn)
         yield conn
