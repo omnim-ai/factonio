@@ -8,7 +8,8 @@ import sqlite3
 import unittest
 from typing import Any, Optional
 
-from tests.test_orchestrator_unit_guards import _board
+from tests._env import isolated_hermes_home
+from tests.test_orchestrator_unit_guards import _board, _run_cli
 from tests.test_workstream_done import API, REPO, WS, _client, _home, _merged, _rows, _seed, _status
 
 RECORD: dict[str, Any] = {
@@ -17,7 +18,8 @@ RECORD: dict[str, Any] = {
 }
 DELIVERY = ("t_delivery", "[build] Delivery", WS, "done", {"repo": REPO, "pr_number": 5})
 SHA = "c" * 40
-Run = tuple[str, Optional[int], Any]  # outcome, ended_at, metadata
+PROSE = "Duplicate of #560, already fixed; no PR."
+Run = tuple[str, Optional[int], Any] | tuple[str, Optional[int], Any, str]  # outcome, ended_at, metadata, summary
 
 
 def _without(key: str) -> dict[str, Any]:
@@ -31,12 +33,42 @@ def _side(*runs: Run, status: str = "done", body: str = "", result: Optional[str
         conn.execute("DELETE FROM task_runs WHERE task_id = 't_side'")
         conn.executemany(
             "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, summary, metadata) "
-            "VALUES ('t_side', 'factonio', 'completed', 100, ?, ?, 'Duplicate of #560, already fixed; no PR.', ?)",
-            [(ended, outcome, meta if isinstance(meta, str) else json.dumps(meta)) for outcome, ended, meta in runs])
+            "VALUES ('t_side', 'factonio', 'completed', 100, ?, ?, ?, ?)",
+            [(ended, outcome, summary[0] if summary else PROSE, meta if isinstance(meta, str) else json.dumps(meta))
+             for outcome, ended, meta, *summary in runs])
 
 
 def _completed(meta: Any) -> Run:
     return "completed", 101, meta
+
+
+def _spawned(workstream: str, **kw: Any) -> tuple[str, str]:
+    """``(id, header)`` of a Build Card Factonio generates for a Build without a Unit slug."""
+    from factonio.orchestrator import spawn_build_card
+    from factonio.verification.panel_parts.stamps import card_header_block
+
+    card_id = spawn_build_card(REPO, workstream, "Again", "Fix it", allow_closed_workstream=True, **kw)["task_id"]
+    with contextlib.closing(sqlite3.connect(_board())) as conn:
+        (body,), = conn.execute("SELECT body FROM tasks WHERE id = ?", (card_id,))
+    return card_id, card_header_block(body)
+
+
+def _record_done(card_id: str, **meta: Any) -> None:
+    """Complete ``card_id`` with the whole duplicate record."""
+    with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (card_id,))
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) VALUES "
+                     "(?, 'factonio', 'completed', 150, 151, 'completed', ?)", (card_id, json.dumps({**RECORD, **meta})))
+
+
+def _reviewed(*findings: dict[str, Any]) -> None:
+    """The delivery Build and its Code Check, which rejected it for ``findings`` or passed it; its Change is merged."""
+    _seed([DELIVERY, ("t_v", "[verify:code] Delivery", WS, "done", {
+        "repo": REPO, "pr_number": 5, "head_sha": SHA, "verdict": "reject" if findings else "pass",
+        "findings": list(findings)})])
+    with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
+        conn.execute("UPDATE tasks SET skills = ? WHERE id = 't_v'", (json.dumps(["factonio:verify-code"]),))
+    _merged(5)
 
 
 class TestDoneDuplicateSideCard(unittest.TestCase):
@@ -62,12 +94,12 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             row, = _rows("close_workstream", WS)
             self.assertEqual(row["evidence"]["card_ids"], ["t_delivery", "t_side"])
 
-    def _refused(self, client: Any, units: list[str], live: Optional[list[str]] = None) -> None:
-        res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
+    def _refused(self, client: Any, units: list[str], live: Optional[list[str]] = None, workstream: str = WS) -> None:
+        res = client.post(f"{API}/workstreams/{workstream}/done", json={"confirmed": True})
         self.assertEqual(res.status_code, 409, res.text)
         detail = res.json()["detail"]
         self.assertEqual((detail["open_unit_keys"], detail["live_card_ids"]), (units, live or []))
-        self.assertEqual(_rows("close_workstream", WS), [])
+        self.assertEqual(_rows("close_workstream", workstream), [])
 
     def test_anything_short_of_one_complete_record_refuses(self) -> None:
         side = ["card:t_side"]
@@ -113,6 +145,13 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             "Unit stamp": ([_completed(RECORD)], {"body": "- Unit: `types`\n"}, side),
             "malformed Unit stamp": ([_completed(RECORD)], {"body": "- Unit: Bad `Unit\r\n"}, side),
             "Retry of a branch": ([_completed(RECORD)], {"body": "- Seed branch: `fix/types`\n"}, side),
+            "earlier pause handoff": ([("blocked", 101, None, f"workstream_paused: fix/types@{SHA}"), _completed(RECORD)],
+                                      {}, side),
+            **{f"stamp {stamp!r}": ([_completed(RECORD)], {"body": f"## Factonio Build Card\n{stamp}\n"}, side)
+               for stamp in ("- Selected findings: `t_v#1`", "- Mandatory findings:", "- Mandatory findings: None",
+                             "- Mandatory findings: none yet", "- Mandatory findings: none\n- Mandatory findings: none",
+                             "- Mandatory findings: none\n- Prior finding sources: `t_v#1`=`3`@none",
+                             "- Retry decision: later")},
             "text names a Change": ([_completed(RECORD)], {"result": f"Opened {REPO}#9"}, ["pr:acme/svc#9"]),
         }
         with _home():
@@ -135,6 +174,60 @@ class TestDoneDuplicateSideCard(unittest.TestCase):
             self.assertNotEqual(_status(client)[0], "done")  # never closed automatically
             res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
             self.assertEqual(res.status_code, 200, res.text)
+
+    def test_a_generated_retry_that_owes_a_correction_is_not_excused(self) -> None:
+        with _home():
+            _reviewed({"rule": "r", "kind": "code", "severity": "blocking", "issue": "i"})
+            retry, header = _spawned(WS)
+            self.assertIn("\n- Mandatory findings: `t_v#1`\n", header)
+            _record_done(retry, corrections=[{"finding_ids": ["t_v#1"], "scope": "s", "proof": "p"}])
+            self._refused(_client(), [f"card:{retry}"])
+
+    def test_a_later_generated_build_that_owes_nothing_is_excused(self) -> None:
+        with _home():
+            _reviewed()
+            later, header = _spawned(WS)
+            self.assertIn("\n- Mandatory findings: none\n", header)
+            _record_done(later)
+            res = _client().post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual(len(_rows("close_workstream", WS)), 1)
+
+    def test_every_generated_header_line_is_delivery_work_or_known_neutral(self) -> None:
+        """Each line real Builds are generated with, alone on the side Card: a new stamp must be classified here."""
+        from tests import test_findings_ledger as ledger, test_retry_limit as limit
+
+        with isolated_hermes_home() as home:
+            ledger._register(home, max_retries=1)
+            limit.at_limit(unit=None)
+            tools = limit._tools()
+            assessed = limit._call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=limit.WS, title="Again",
+                                        body="Fix")["retry_limit"]["assessment_task_id"]
+            limit._complete(assessed, limit._full_fix(assessed))
+            code, out = _run_cli("retry-decision", REPO, "--workstream", limit.WS, "--assessment", assessed,
+                                 "--choice", "complete_fix", "--why", "owner says", "--confirm", "--json")
+            self.assertEqual(code, 0, out)
+            retry, header = _spawned(limit.WS)
+            _record_done(retry)
+            _merged(7, limit.WS)
+            self._refused(_client(), [f"card:{retry}"], workstream=limit.WS)
+        with _home():
+            _seed([DELIVERY, ("t_side", "[build] Check types", WS, "done", None)])
+            _merged(5)
+            header += _spawned("acme-svc-other", unit="types", base_branch="feat/parent", stack_parent_pr=4)[1]
+            client, refused = _client(), set()
+            for line in dict.fromkeys(line for line in header.split("\n") if line.startswith("- ")):
+                _side(_completed(RECORD), body=f"## Factonio Build Card\n{line}\n")
+                res = client.post(f"{API}/workstreams/{WS}/done", json={"confirmed": True})
+                label = line[2:].partition(":")[0]
+                if res.status_code == 409:
+                    refused.add(label)
+                else:
+                    self.assertEqual(res.status_code, 200, res.text)
+                    self.assertIn(label, {"Repository", "Workstream", "Specification", "Default branch",
+                                          "Publish policy", "Max retries"})
+            self.assertEqual(refused, {"Unit", "Mandatory findings", "Prior finding sources", "Retry decision",
+                                       "Target base branch", "Stack parent Change"})
 
     def test_a_shared_fallback_unit_is_not_excused(self) -> None:
         with _home():

@@ -8,7 +8,8 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
 from ..verification.panel import evaluate_workstream_closure, extract_pr_ref, parse_json_dict
-from ..verification.panel_parts.stamps import card_header_block
+from ..verification.pause import PAUSE_BLOCK_PREFIX
+from ..verification.retry_assessment import stamped_delivery_work
 
 BETWEEN_UNITS = "between_units"
 # Change states that settle a started unit for manual Done (`ports.CHANGE_STATES` minus ``open``).
@@ -23,10 +24,6 @@ _HANDOFF_OUTCOMES = frozenset({"completed", "review_requested"})
 _REVISION = r"(?:[0-9a-fA-F]{7,40}|[0-9a-fA-F]{64})"  # recorded revisions may be abbreviated
 _REVISION_RE = re.compile(_REVISION)
 _VERIFIED_AT_RE = re.compile(rf"[!-~]+ {_REVISION}")  # `<ref> <revision>`
-# Header stamps of delivery work (a Unit, a stacked Build, a Retry or a repair of a Change), even malformed ones.
-_DELIVERY_STAMP_RE = re.compile(
-    r"^- (?:Unit|Local branch target|Target base branch|Stack parent|Seed branch|Selected findings|Change)\b",
-    re.MULTILINE)
 
 
 def planned_unit_count(planned_units: Any, quick: Any) -> Optional[int]:
@@ -104,14 +101,14 @@ def _records_duplicate(meta: Mapping[str, Any]) -> bool:
 
 def _is_duplicate_side_card(row: Mapping[str, Any]) -> bool:
     """A done, unstamped Card whose last run completed with `_records_duplicate`, every run ended and no
-    earlier run handed off or recorded anything about a Change."""
+    earlier run handed off (a pause block included) or recorded anything about a Change."""
     runs = row.get("runs") or ()
     if row.get("status") != "done" or not runs:
         return False
-    if _DELIVERY_STAMP_RE.search(card_header_block(row.get("body"))) or any(r.get("ended_at") is None for r in runs):
+    if stamped_delivery_work(row.get("body")) or any(r.get("ended_at") is None for r in runs):
         return False
     *earlier, last = runs
-    if any(r.get("outcome") in _HANDOFF_OUTCOMES
+    if any(r.get("outcome") in _HANDOFF_OUTCOMES or str(r.get("summary") or "").strip().startswith(PAUSE_BLOCK_PREFIX)
            or (_DUPLICATE_KEYS | _OWN_TARGET_KEYS) & parse_json_dict(r.get("metadata")).keys() for r in earlier):
         return False
     return last.get("outcome") == "completed" and _records_duplicate(parse_json_dict(last.get("metadata")))
