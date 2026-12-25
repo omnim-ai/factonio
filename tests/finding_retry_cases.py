@@ -75,6 +75,20 @@ def header(b: Board, cid: str, line: str) -> None:
 
 
 class TestFindingRetryCore(unittest.TestCase):
+    def test_only_the_exact_nothing_owed_lines_are_no_delivery_stamp(self):
+        head, none, no_source = "## Factonio Build Card\n", "- Mandatory findings: none\n", "- Prior finding sources: none\n"
+        for body in ("", none, head, head + none, head + none + no_source, head + "- Workstream: `ws`\n" + no_source,
+                     head + none + "## Unit\n- Unit: `u1`\n- Retry decision: `d`\n", None):
+            self.assertIs(ra.stamped_delivery_work(body), False, body)
+        for stamp in ("- Mandatory findings: `t_v#1`", "- Mandatory findings:", "- Mandatory findings: None",
+                      "- Mandatory findings: none yet", none + none, "- Prior finding sources: `t_v#1`=`3`@none",
+                      no_source + no_source, "- Selected findings: `t_v#1`", "- Selected findings: none",
+                      "- Retry decision: `d_0123456789ab`", "- Retry decision: later", "  - Retry decision", "- Unit: Bad `Unit",
+                      "- Seed branch: `b`", "- Target base branch: `b`", "- Stack parent Change: `o/r#1`",
+                      "- Change: `o/r#1`"):
+            for body in (f"{head}{stamp}\n", f"{head}{none}{no_source}{stamp}\n\n## Unit\nx\n", stamp):
+                self.assertIs(ra.stamped_delivery_work(body), True, body)
+
     def assert_refused(self, change: Callable[[Board], Any], needle: str, *ids: str, **kw: Any) -> None:
         b = board(**kw)
         change(b)
