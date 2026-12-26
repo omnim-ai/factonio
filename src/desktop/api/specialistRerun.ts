@@ -4,7 +4,7 @@
 // so a refresh never loses it and no other attempt inherits it. The server decides who may be rerun and revalidates every
 // POST; the one executor (`actions.ts`) keeps a request single and reuses its idempotency key while nothing was edited.
 import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
-import type { ActionV2, SpecialistReviewerV2 } from '../types/api.generated'
+import type { ActionV2, SpecialistReviewerV2, WorkstreamDetailResponse } from '../types/api.generated'
 import { INCOMPLETE_RERUN, actionId, isCompleteRerun } from './actionOffer'
 import { actionExecutorFor, isStaleState, refreshStale } from './actions'
 import type { ActionOutcome } from './actions'
@@ -48,8 +48,19 @@ export function seenOf(r: SpecialistReviewerV2, offer: RerunOffer, round: string
 
 /** Whether the reviewer moved on from a request confirmed on `then`: another round governs, its roster no longer names the
  * reviewer, or an attempt later than the one asked for counts. Attempts of different rounds never compare. */
-const isPast = (now: Seen, then: Seen, attempt: number | null = null): boolean =>
+const isPast = (now: Seen, then: Seen, attempt?: number | null): boolean =>
   now.round !== then.round || (attempt ?? then.attempt + 1) < now.attempt
+
+/** The reviewer of `then` as the governing roster `rows` names it; one it does not name has no current round. */
+const among = (rows: readonly Seen[], then: Seen): Seen =>
+  rows.find(r => r.reviewer === then.reviewer) ?? { reviewer: then.reviewer, round: null, evidence: '', attempt: 0 }
+
+/** The governing roster of Unit `key` in an answered read of its Workstream: never an earlier round's, nor another Unit's. */
+function rosterIn(data: unknown, key: string | undefined): Seen[] {
+  const review = (data as Partial<WorkstreamDetailResponse> | null)?.units?.find(u => u.key === key)?.specialist_review
+  const round = review?.round?.id ?? null
+  return (review?.reviewers ?? []).map(r => seenOf(r, rerunOffer(r, round, true), round))
+}
 
 export interface RerunNotice {
   readonly kind: 'started' | 'conflict' | 'changed'
@@ -68,7 +79,10 @@ export interface RerunFailure { readonly text: string; readonly field: boolean }
 interface Slot {
   readonly unit: string
   readonly name: string
+  /** As last shown. */
   readonly seen: Seen
+  /** As last read since it was opened, whether or not anything shows it. */
+  readonly read: Seen | null
   readonly open: boolean
   /** The request in flight, by identity: one a reopened confirmation let go of changes nothing any more. */
   readonly sending: object | null
@@ -94,7 +108,12 @@ export interface RerunTerms { readonly unit: string; readonly name: string; read
 export const rerunUnit = (workstream: string, unit: string): string => JSON.stringify([workstream, unit])
 const slotKey = (unit: string, reviewer: string): string => JSON.stringify([unit, reviewer])
 const keyOf = ({ unit, seen }: RerunTerms): string => slotKey(unit, seen.reviewer)
-const detailKey = (unit: string): string => JSON.stringify(v2Key('workstream', (JSON.parse(unit) as string[])[0]))
+const partsOf = (unit: string): string[] => JSON.parse(unit) as string[]
+const detailKey = (unit: string): string => JSON.stringify(v2Key('workstream', partsOf(unit)[0]))
+/** The newest evidence of `s`'s reviewer: what a request is judged by when it is answered. */
+const newest = (s: Slot): Seen => s.read ?? s.seen
+/** Whether `shown` is a view older than what was read: every view comes from a read, which is heard of first. */
+const isOlderView = (s: Slot, shown: Seen): boolean => s.read !== null && (s.read.round !== shown.round || s.read.attempt !== shown.attempt)
 const sentence = (text: string): string => (/[.!?\u2026]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`)
 
 /** What a 2xx recorded, in the server's own numbers: a replay spent nothing more, and nothing it does not say is claimed. */
@@ -178,7 +197,7 @@ export class SpecialistReruns extends Emitter {
   open(terms: RerunTerms): void {
     const { unit, name, seen } = terms
     const failure = this.slots.get(keyOf(terms))?.failure ?? null
-    boundedSet(this.slots, keyOf(terms), { unit, name, seen, open: true, sending: null, sent: '', awaiting: false, lost: false, failure, notice: null, refused: null, why: {} }, KEPT)
+    boundedSet(this.slots, keyOf(terms), { unit, name, seen, read: null, open: true, sending: null, sent: '', awaiting: false, lost: false, failure, notice: null, refused: null, why: {} }, KEPT)
     this.emit()
   }
 
@@ -196,18 +215,25 @@ export class SpecialistReruns extends Emitter {
   observe(unit: string, rows: readonly Seen[], isFree: () => boolean): void {
     for (const [key, s] of [...this.slots]) {
       if (s.unit !== unit) continue
-      const seen = rows.find(r => r.reviewer === s.seen.reviewer) ?? { ...s.seen, round: null, evidence: '' }
-      if (seen.evidence !== s.seen.evidence) this.patch(key, movedTo(s, seen, isFree()))
+      const seen = among(rows, s.seen)
+      if (seen.evidence !== s.seen.evidence && !isOlderView(s, seen)) this.patch(key, movedTo(s, seen, isFree()))
+    }
+  }
+
+  /** Every read of a Unit's Workstream tells what its reviewers are at now, shown or not. */
+  private onRead(answer: ReadAnswer): void {
+    const current = answer.ok && !this.log.superseded(answer)
+    for (const [id, s] of [...this.slots]) {
+      if (answer.key !== detailKey(s.unit)) continue
+      if (current) this.patch(id, { read: among(rosterIn(answer.data, partsOf(s.unit)[1]), s.seen) })
+      if (s.refused !== null && answer.started > s.refused.at) this.reread(id, s, answer.ok)
     }
   }
 
   /** The first read asked for after a conflict opens the offer again, or says that the view is the last good one. */
-  private onRead({ key, started, ok }: ReadAnswer): void {
-    for (const [id, s] of [...this.slots]) {
-      if (s.refused === null || started <= s.refused.at || key !== detailKey(s.unit)) continue
-      const notice = s.notice?.refresh === undefined ? s.notice : { ...s.notice, refresh: ok ? 'done' as const : 'failed' as const }
-      this.patch(id, { refused: ok ? null : s.refused, notice })
-    }
+  private reread(id: string, s: Slot, ok: boolean): void {
+    const notice = s.notice?.refresh === undefined ? s.notice : { ...s.notice, refresh: ok ? 'done' as const : 'failed' as const }
+    this.patch(id, { refused: ok ? null : s.refused, notice })
   }
 
   /** Post the confirmation once. `held`: whether its form may hand its focus on when it is answered. True when the form
@@ -238,25 +264,29 @@ export class SpecialistReruns extends Emitter {
 
   private isLate(terms: RerunTerms): boolean {
     const now = this.slots.get(keyOf(terms))
-    return now !== undefined && isPast(now.seen, terms.seen)
+    return now !== undefined && isPast(newest(now), terms.seen)
   }
 
   private settle(out: ActionOutcome, now: Slot, terms: RerunTerms, answered: Answered): void {
-    if (out.ok) this.started(now, terms, out.result)
-    else if ('skipped' in out || isPast(now.seen, terms.seen)) return
-    // A refusal of evidence no longer on show says nothing of what is.
-    else if (now.seen.evidence !== terms.seen.evidence) this.patch(keyOf(terms), { notice: { ...changed(terms.name), ...landing(now.lost) } })
-    else if (isStaleState(out.error)) this.conflict(terms, out.error, answered)
-    else this.patch(keyOf(terms), { failure: rerunFailure(out.error) })
+    if ('skipped' in out) return
+    const receipt = out.ok ? rerunReceipt(terms.name, out.result) : null
+    // An answer about another round, or an attempt older than the one that counts, says nothing, now or on the next view.
+    if (isPast(newest(now), terms.seen, receipt?.attempt)) this.patch(keyOf(terms), { open: false })
+    else if (receipt !== null) this.started(now, terms, receipt.text)
+    else if (!out.ok) this.failed(now, terms, out.error, answered)
   }
 
-  /** A receipt of another round, or older than the attempt on show, says nothing. */
-  private started(now: Slot, terms: RerunTerms, result: unknown): void {
-    const { attempt, text } = rerunReceipt(terms.name, result)
-    const late = isPast(now.seen, terms.seen, attempt)
+  private failed(now: Slot, terms: RerunTerms, error: V2ClientError, answered: Answered): void {
+    // A refusal of evidence that is no longer current says nothing of what is.
+    if (newest(now).evidence !== terms.seen.evidence) this.patch(keyOf(terms), { notice: { ...changed(terms.name), ...landing(now.lost) } })
+    else if (isStaleState(error)) this.conflict(terms, error, answered)
+    else this.patch(keyOf(terms), { failure: rerunFailure(error) })
+  }
+
+  private started(now: Slot, terms: RerunTerms, text: string): void {
     const awaiting = now.seen.evidence === terms.seen.evidence
-    this.patch(keyOf(terms), { open: false, awaiting, notice: late ? null : { kind: 'started', text, aged: !awaiting, ...landing(now.lost) } })
-    if (!late) host.notify({ kind: 'success', message: text })
+    this.patch(keyOf(terms), { open: false, awaiting, notice: { kind: 'started', text, aged: !awaiting, ...landing(now.lost) } })
+    host.notify({ kind: 'success', message: text })
   }
 
   /** The offer is spent until the Unit is read again; what was typed stays with it. */

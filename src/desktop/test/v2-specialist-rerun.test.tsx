@@ -375,14 +375,16 @@ describe('an answer that arrives after its round', () => {
   const success = { ok: true, round_id: 't_round2', attempt: 3, replayed: false }
   const refused = (status: number, code: string) => ({ status, body: { detail: { code, message: 'Said' } } })
 
-  /** Confirm a rerun of `data` in round 2 and hold its answer. */
-  async function sent() {
+  /** Confirm a rerun of `data` and hold its answer. `again`: the same Unit, for once the Inspector was closed. `detail`
+   * answers each read of a Workstream. */
+  async function sent(detail: (path: string) => unknown = () => served.detail) {
     const gate = deferred<unknown>()
-    const p = page(() => gate.promise)
+    const rest = (path: string) => (path === '/specialists/rerun' ? gate.promise : path.startsWith('/v2/workstreams/') ? detail(path) : {})
+    const [p, again] = mountAreas(['page', 'page'], { rest }).map(m => rig(m)) as [ReturnType<typeof rig>, ReturnType<typeof rig>]
     await p.open('data')
     p.type('data', 'Slow')
     await p.confirm('data')
-    return { p, gate }
+    return { p, again, gate }
   }
 
   const answersLate: [string, (gate: { resolve: (v: unknown) => void; reject: (e: unknown) => void }) => void][] = [
@@ -421,6 +423,119 @@ describe('an answer that arrives after its round', () => {
     gate.reject(refused(409, 'conflict'))
     await tick()
     expect([p.why('data').props['value'], p.disabled('data'), p.notices(), env.notifications]).toEqual(['For round 3', false, [], []])
+  })
+
+  /** The Workstream's read as another surface runs it, the Inspector open or closed. */
+  function reader(p: Pick<ReturnType<typeof rig>, 'tree'>) {
+    p.tree()
+    const q = must(env.queries.find(x => x.key[2] === 'workstream'))
+    return () => Promise.resolve((q.fn as (c: unknown) => unknown)({ queryKey: q.key }))
+  }
+  const DATA_4 = reviewer('data', 'Data integrity', 'required', [FIRST, attempt(2, 'pass'), attempt(3, 'pass'), attempt(4, 'pass')])
+
+  for (const [move, now] of moves) {
+    test.each(answersLate)(`closed before a read shows ${move}: a late %s says nothing in the host, nor once reopened`, async (_, settle) => {
+      const { p, again, gate } = await sent()
+      const read = reader(p)
+      serve(now())
+      const fresh = read()
+      p.m.unmount()
+      await fresh
+      settle(gate)
+      await tick()
+      expect([env.notifications, p.m.posts().length]).toEqual([[], 1])
+      again.tree()
+      await tick()
+      expect([again.notices(), findAll(again.section(), byAttr('role', 'alert')).length, env.notifications]).toEqual([[], 0, []])
+      // The reviewers of what governs now are asked for as ever.
+      await again.open('docs')
+      again.type('docs', 'Now')
+      expect(again.disabled('docs')).toBe(false)
+    })
+  }
+
+  test('an older read that answers last, or the older view it leaves, never brings the superseded request back', async () => {
+    for (const settle of [answersLate[0], answersLate[3]]) {
+      for (const now of [() => nextRound([DATA_NEXT, DOCS_NEXT]), () => nextRound([DOCS_NEXT]), () => review({ reviewers: [DATA_4, DOCS] })]) {
+        serve()
+        const old = deferred<unknown>()
+        const reads: unknown[] = [old.promise]
+        const { p, again, gate } = await sent(() => reads.shift() ?? served.detail)
+        const read = reader(p)
+        const before = served.detail
+        const slow = read()
+        serve(now())
+        await read()
+        p.tree()
+        old.resolve(before)
+        await slow
+        serve()
+        p.tree()
+        p.m.unmount()
+        again.tree()
+        must(settle)[1](gate)
+        await tick()
+        expect([again.notices(), env.notifications]).toEqual([[], []])
+      }
+    }
+  })
+
+  test('an older view never outdates a request confirmed on the round read since', async () => {
+    serve(nextRound([DATA_NEXT, DOCS_NEXT]))
+    const { p, gate } = await sent()
+    await p.read()
+    serve()
+    p.tree()
+    gate.resolve({ ok: true, round_id: NEXT.id, attempt: 2, replayed: false })
+    await tick()
+    expect(env.notifications).toEqual([{ kind: 'success', message: 'Data integrity · Attempt 2 started. 1 Unit Retry used.' }])
+  })
+
+  test('another Unit, another Workstream and a failed read say nothing of the request', async () => {
+    let fail = false
+    const elsewhere = detailOf(nextRound([DOCS_NEXT]))
+    const { p, again, gate } = await sent(path => (fail ? Promise.reject(new Error('503')) : path.endsWith('/elsewhere') ? elsewhere : served.detail))
+    const read = reader(p)
+    served.detail = { ...detailOf(null), units: [unit(nextRound([DOCS_NEXT]), { key: 'pr:9' }), unit(review())] }
+    await read()
+    await reader(rig(again.m, ROUTE.replace(`ws=${WS}`, 'ws=elsewhere')))()
+    fail = true
+    await read().catch(() => undefined)
+    p.m.unmount()
+    gate.resolve(success)
+    await tick()
+    expect(env.notifications).toEqual([{ kind: 'success', message: STARTED }])
+  })
+
+  test('closed while a read shows the attempt it started, or the one before: a success or replay is announced, and kept for the reopened section', async () => {
+    for (const rv of [review({ reviewers: [DATA_3, DOCS] }), review()]) {
+      for (const replayed of [false, true]) {
+        serve()
+        env.notifications.length = 0
+        const { p, again, gate } = await sent()
+        const read = reader(p)
+        serve(rv)
+        const fresh = read()
+        p.m.unmount()
+        await fresh
+        gate.resolve({ ...success, replayed })
+        await tick()
+        const said = replayed ? 'Data integrity · Attempt 3 was already started by this request. No further Retry used.' : STARTED
+        again.tree()
+        await tick()
+        expect([env.notifications, again.notices()]).toEqual([[{ kind: 'success', message: said }], [['started', said]]])
+      }
+    }
+  })
+
+  test('closed on unchanged evidence, a conflict is announced once and reads again', async () => {
+    const { p, gate } = await sent()
+    const read = reader(p)
+    p.m.unmount()
+    await read()
+    gate.reject(refused(409, 'conflict'))
+    await tick()
+    expect([env.notifications, p.m.client.invalidated.length > 0]).toEqual([[{ kind: 'error', message: 'Rerun of Data integrity refused. Said.' }], true])
   })
 
   test('the same round showing the attempt it started, or still the one before, announces it', async () => {

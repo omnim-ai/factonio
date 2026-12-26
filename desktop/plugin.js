@@ -20800,11 +20800,20 @@ function seenOf(r, offer, round) {
     evidence: JSON.stringify([round, terms, r.controlling_attempt, r.state, r.verdict, r.reason, r.findings, r.card_id, r.head_sha])
   };
 }
-var isPast = (now, then, attempt = null) => now.round !== then.round || (attempt ?? then.attempt + 1) < now.attempt;
+var isPast = (now, then, attempt) => now.round !== then.round || (attempt ?? then.attempt + 1) < now.attempt;
+var among = (rows, then) => rows.find((r) => r.reviewer === then.reviewer) ?? { reviewer: then.reviewer, round: null, evidence: "", attempt: 0 };
+function rosterIn(data, key) {
+  const review = data?.units?.find((u) => u.key === key)?.specialist_review;
+  const round = review?.round?.id ?? null;
+  return (review?.reviewers ?? []).map((r) => seenOf(r, rerunOffer(r, round, true), round));
+}
 var rerunUnit = (workstream, unit) => JSON.stringify([workstream, unit]);
 var slotKey = (unit, reviewer) => JSON.stringify([unit, reviewer]);
 var keyOf3 = ({ unit, seen }) => slotKey(unit, seen.reviewer);
-var detailKey2 = (unit) => JSON.stringify(v2Key("workstream", JSON.parse(unit)[0]));
+var partsOf = (unit) => JSON.parse(unit);
+var detailKey2 = (unit) => JSON.stringify(v2Key("workstream", partsOf(unit)[0]));
+var newest = (s) => s.read ?? s.seen;
+var isOlderView = (s, shown) => s.read !== null && (s.read.round !== shown.round || s.read.attempt !== shown.attempt);
 var sentence = (text) => /[.!?\u2026]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`;
 function rerunReceipt(name, result) {
   const r = typeof result === "object" && result !== null ? result : {};
@@ -20872,7 +20881,7 @@ class SpecialistReruns extends Emitter {
   open(terms) {
     const { unit, name, seen } = terms;
     const failure = this.slots.get(keyOf3(terms))?.failure ?? null;
-    boundedSet(this.slots, keyOf3(terms), { unit, name, seen, open: true, sending: null, sent: "", awaiting: false, lost: false, failure, notice: null, refused: null, why: {} }, KEPT4);
+    boundedSet(this.slots, keyOf3(terms), { unit, name, seen, read: null, open: true, sending: null, sent: "", awaiting: false, lost: false, failure, notice: null, refused: null, why: {} }, KEPT4);
     this.emit();
   }
   cancel(terms) {
@@ -20889,18 +20898,25 @@ class SpecialistReruns extends Emitter {
     for (const [key, s] of [...this.slots]) {
       if (s.unit !== unit)
         continue;
-      const seen = rows.find((r) => r.reviewer === s.seen.reviewer) ?? { ...s.seen, round: null, evidence: "" };
-      if (seen.evidence !== s.seen.evidence)
+      const seen = among(rows, s.seen);
+      if (seen.evidence !== s.seen.evidence && !isOlderView(s, seen))
         this.patch(key, movedTo(s, seen, isFree()));
     }
   }
-  onRead({ key, started, ok }) {
+  onRead(answer) {
+    const current = answer.ok && !this.log.superseded(answer);
     for (const [id, s] of [...this.slots]) {
-      if (s.refused === null || started <= s.refused.at || key !== detailKey2(s.unit))
+      if (answer.key !== detailKey2(s.unit))
         continue;
-      const notice = s.notice?.refresh === undefined ? s.notice : { ...s.notice, refresh: ok ? "done" : "failed" };
-      this.patch(id, { refused: ok ? null : s.refused, notice });
+      if (current)
+        this.patch(id, { read: among(rosterIn(answer.data, partsOf(s.unit)[1]), s.seen) });
+      if (s.refused !== null && answer.started > s.refused.at)
+        this.reread(id, s, answer.ok);
     }
+  }
+  reread(id, s, ok) {
+    const notice = s.notice?.refresh === undefined ? s.notice : { ...s.notice, refresh: ok ? "done" : "failed" };
+    this.patch(id, { refused: ok ? null : s.refused, notice });
   }
   async submit(ctx, terms, client, held) {
     const key = keyOf3(terms);
@@ -20928,27 +20944,31 @@ class SpecialistReruns extends Emitter {
   }
   isLate(terms) {
     const now = this.slots.get(keyOf3(terms));
-    return now !== undefined && isPast(now.seen, terms.seen);
+    return now !== undefined && isPast(newest(now), terms.seen);
   }
   settle(out, now, terms, answered) {
-    if (out.ok)
-      this.started(now, terms, out.result);
-    else if ("skipped" in out || isPast(now.seen, terms.seen))
+    if ("skipped" in out)
       return;
-    else if (now.seen.evidence !== terms.seen.evidence)
-      this.patch(keyOf3(terms), { notice: { ...changed(terms.name), ...landing2(now.lost) } });
-    else if (isStaleState(out.error))
-      this.conflict(terms, out.error, answered);
-    else
-      this.patch(keyOf3(terms), { failure: rerunFailure(out.error) });
+    const receipt = out.ok ? rerunReceipt(terms.name, out.result) : null;
+    if (isPast(newest(now), terms.seen, receipt?.attempt))
+      this.patch(keyOf3(terms), { open: false });
+    else if (receipt !== null)
+      this.started(now, terms, receipt.text);
+    else if (!out.ok)
+      this.failed(now, terms, out.error, answered);
   }
-  started(now, terms, result) {
-    const { attempt, text } = rerunReceipt(terms.name, result);
-    const late = isPast(now.seen, terms.seen, attempt);
+  failed(now, terms, error, answered) {
+    if (newest(now).evidence !== terms.seen.evidence)
+      this.patch(keyOf3(terms), { notice: { ...changed(terms.name), ...landing2(now.lost) } });
+    else if (isStaleState(error))
+      this.conflict(terms, error, answered);
+    else
+      this.patch(keyOf3(terms), { failure: rerunFailure(error) });
+  }
+  started(now, terms, text) {
     const awaiting = now.seen.evidence === terms.seen.evidence;
-    this.patch(keyOf3(terms), { open: false, awaiting, notice: late ? null : { kind: "started", text, aged: !awaiting, ...landing2(now.lost) } });
-    if (!late)
-      host.notify({ kind: "success", message: text });
+    this.patch(keyOf3(terms), { open: false, awaiting, notice: { kind: "started", text, aged: !awaiting, ...landing2(now.lost) } });
+    host.notify({ kind: "success", message: text });
   }
   conflict(terms, error, { at, held }) {
     this.patch(keyOf3(terms), {
