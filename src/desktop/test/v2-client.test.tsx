@@ -305,7 +305,7 @@ describe('live feed', () => {
   test('entity -> invalidated query prefix; unknown entity or reset refreshes every /v2 query', () => {
     expect(invalidationKeys([ev('workstream', 'ws-a'), ev('inbox'), ev('workstream', 'ws-a'), ev('status'), ev('trail'), ev('repos'), ev('policy'), ev('insights')], false)
       .map(k => k.join('/'))).toEqual([
-      'factonio/v2/workstream/ws-a', 'factonio/v2/workstreams', 'factonio/v2/inbox', 'factonio/v2/status', 'factonio/v2/trail', 'factonio/v2/repos',
+      'factonio/v2/workstream/ws-a', 'factonio/v2/workstreams', 'factonio/v2/work', 'factonio/v2/inbox', 'factonio/v2/status', 'factonio/v2/trail', 'factonio/v2/repos',
       'factonio/v2/policy', 'factonio/v2/insights',
     ])
     expect(invalidationKeys([ev('inbox'), ev('arena')], false)).toEqual([['factonio', 'v2']])
@@ -325,7 +325,7 @@ describe('live feed', () => {
       ['/v2/events?since=c3&wait=20', { timeoutMs: 30000 }],
       ['/v2/events?since=c4&wait=20', { timeoutMs: 30000 }],
     ])
-    expect(f.invalidated).toEqual(['factonio/v2/workstream/ws-a', 'factonio/v2/workstreams', 'factonio/v2/inbox', 'factonio/v2', 'factonio/v2'])
+    expect(f.invalidated).toEqual(['factonio/v2/workstream/ws-a', 'factonio/v2/workstreams', 'factonio/v2/work', 'factonio/v2/inbox', 'factonio/v2', 'factonio/v2'])
     expect(f.health).toEqual([{ state: 'live' }])
   })
 
@@ -362,7 +362,7 @@ describe('live feed', () => {
     const open = ['factonio', 'v2', 'workstream', 'ws-open']
     for (const id of ['*', '']) {
       const keys = invalidationKeys([ev('workstream', id)], false)
-      expect(keys.map(k => k.join('/'))).toEqual(['factonio/v2/workstream', 'factonio/v2/workstreams'])
+      expect(keys.map(k => k.join('/'))).toEqual(['factonio/v2/workstream', 'factonio/v2/workstreams', 'factonio/v2/work'])
       expect(keys.some(k => matches(k, open))).toBe(true)
     }
     const exact = invalidationKeys([ev('workstream', 'ws-a')], false)

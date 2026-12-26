@@ -211,6 +211,11 @@ export class ActionExecutor {
     return this.settlements.decided(itemId)
   }
 
+  /** `Settlements.left` for an inbox item the last answer of `queryKey` names. */
+  left(itemId: string, queryKey: QueryKey): ReturnType<Settlements['left']> {
+    return this.settlements.left(itemId, this.log.startedAt(queryKey))
+  }
+
   /** How many recorded asks of other chats a chat's served inbox (`queryKey`) still counts outside its own `items`. */
   countedOutside(queryKey: QueryKey, items: readonly InboxItemV2[]): number {
     return this.settlements.countedOutside(this.log.startedAt(queryKey), JSON.stringify(queryKey), items)

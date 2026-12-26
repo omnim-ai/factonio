@@ -5,7 +5,7 @@ import type { ReactNode } from 'react'
 import { KeyValue } from '../../components/KeyValue'
 import { shortSha } from '../../pure/formatters'
 import type { RetrySummaryV2, SpecialistReviewV2, SpecialistRoundV2, UnitDetailV2 } from '../../types/api.generated'
-import { useRepoOptions } from './data'
+import { useRepos } from './data'
 import { NOT_RECORDED } from './SpecialistAttempts'
 
 const isCount = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) >= 0
@@ -22,7 +22,7 @@ export function retriesText(served: RetrySummaryV2 | null | undefined, policyLim
 
 /** The Unit's Retries; its Repository's served maximum while it used none (`retry_summary` is null then). */
 function Retries({ ctx, unit, repo }: { ctx: PluginContext; unit: UnitDetailV2; repo: string | null }) {
-  const policy = useRepoOptions(ctx).find(r => repo !== null && (r.slug === repo || r.repo === repo))
+  const policy = useRepos(ctx).data?.repos.find(r => repo !== null && (r.slug === repo || r.repo === repo))
   const limit = (policy?.max_retries as { effective?: unknown } | undefined)?.effective
   return <span className="fc2-help fc2-sr-retries">{`Unit Retries: ${retriesText(unit.retry_summary, limit)}`}</span>
 }

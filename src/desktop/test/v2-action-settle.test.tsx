@@ -90,6 +90,37 @@ describe('a recorded decision', () => {
     expect(alone.phase(land)).toEqual(['unconfirmed', 'unseen'])
   })
 
+  test('an index naming an item the Inbox dropped is out of date until it is read after that; while a read still offers it, unsure', async () => {
+    const r = rig()
+    const land = action()
+    const index = v2Key('work', 'active', '')
+    const left = () => r.ex.left('i', index)
+    await r.read(INBOX, box(item('i', [land])))
+    await r.read(DETAIL, { actions: [land] })
+    await r.read(index, {})
+    expect(left()).toBeNull()
+    await r.ex.run(land, {}, r.client)
+    expect([left(), r.ex.left('other', index)]).toEqual(['spent', null])
+    const racing = deferred<unknown>()
+    const reading = r.log.track(index, () => racing.promise)
+    await r.read(DETAIL, { actions: [land] })
+    await r.read(INBOX, box())
+    expect(left()).toBe('unsure')
+    await r.read(DETAIL, { actions: [] })
+    racing.resolve({})
+    await reading
+    expect(left()).toBe('spent')
+    await r.read(index, {})
+    expect(left()).toBeNull()
+    // What decides nothing, or leaves the question open, takes nothing out.
+    for (const over of [{ kind: 'recheck_panel' }, { kind: 'promise_approval' }]) {
+      const other = rig()
+      await other.read(INBOX, box(item('i', [action(over)])))
+      await other.ex.run(action(over), {}, other.client)
+      expect([over.kind, other.ex.left('i', index)]).toEqual([over.kind, null])
+    }
+  })
+
   test('an answer without the offer from a query that never carried it settles nothing', async () => {
     const r = rig()
     const land = action()

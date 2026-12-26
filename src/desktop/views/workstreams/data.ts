@@ -14,11 +14,11 @@ export function useTaxonomy(ctx: PluginContext): TaxonomyResponse | undefined {
   return useQuery<TaxonomyResponse>({ queryKey: v2Key('taxonomy'), queryFn: () => taxonomyOnce(ctx), staleTime: Number.POSITIVE_INFINITY, enabled }).data
 }
 
-/** Registered repositories for the repo select (`GET /v2/repos`); none when `v2_repos` is missing. */
-export function useRepoOptions(ctx: PluginContext): ReposResponse['repos'] {
+/** Registered repositories for the repo select (`GET /v2/repos`), asked for only when `v2_repos` is advertised. */
+export function useRepos(ctx: PluginContext) {
   const { status } = useStatusQuery(ctx)
   const enabled = hasCapability(status.data, 'v2_repos')
-  return useV2Query<ReposResponse>(ctx, { queryKey: v2Key('repos'), queryFn: () => getRepos(ctx), enabled }).query.data?.repos ?? []
+  return useV2Query<ReposResponse>(ctx, { queryKey: v2Key('repos'), queryFn: () => getRepos(ctx), enabled }).query
 }
 
 export interface ListFilters { readonly status: string | null; readonly repo: string | null }

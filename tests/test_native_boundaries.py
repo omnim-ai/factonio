@@ -1,8 +1,11 @@
 """Which module may reach each native Hermes responsibility, over every production file (#770).
 
 ``-k transaction``: Hermes's Kanban write transaction is reached only by `store_kanban.board_txn`. What the callers do
-through that adapter is pinned in `tests/test_native_isolation.py`. The scan reads one file at a time, runs nothing, and
-refuses what it cannot read:
+through that adapter is pinned in `tests/test_native_isolation.py`. ``-k host_import``: the adapter, the specialist rerun
+and the worker answer import exactly the host names reviewed in `tools/sdk_advisory_baseline.json`, which counts every
+import statement, lazy ones included; `tests/check_kanban_sdk.py` measures the whole package with Hermes's own validator.
+
+The transaction scan reads one file at a time, runs nothing, and refuses what it cannot read:
 
 - Spelling the primitive, also in a string or in literals joined together.
 - Looking a module up by name (`import_module`, ``__import__``, ``sys.modules``), unless the name is literal, this
@@ -21,9 +24,11 @@ from __future__ import annotations
 import ast
 import contextlib
 import hashlib
+import json
 import re
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 from unittest import mock
@@ -431,6 +436,51 @@ class TestTransactionOwner(unittest.TestCase):
             for change, target, text in changes:
                 with self.subTest(path=path, change=change):
                     self.assertEqual(self.flagged(target, text), [target])
+
+
+RERUN, ANSWER = "src/factonio/orchestrator/specialist_rerun.py", "src/factonio/orchestrator/worker_answer.py"
+
+
+def _host_imports(source: str) -> Counter[str]:
+    """How often ``source`` imports each Hermes name, as the reviewed findings spell it; a literal lookup counts too."""
+    tree, found = _parse(source), Counter[str]()
+    modules = _Modules(tree)
+    for node in _walk(tree):
+        names = [_text(looked) if (looked := modules.looked_up(node)) else None]
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            names = [f"{node.module}.{alias.name}" for alias in node.names]
+        found.update(name for name in names if name and name.split(".")[0] in HERMES_CORE_PACKAGES)
+    return found
+
+
+def _reviewed_imports(path: str) -> Counter[str]:
+    findings = json.loads((ROOT / "tools" / "sdk_advisory_baseline.json").read_text(encoding="utf-8"))["sdk_findings"]
+    rows = [(*key.partition(":")[0].split(" "), count) for key, count in findings.items() if key.startswith(f"{path} ")]
+    return Counter({name: count for _, name, count in rows})
+
+
+class TestHostImports(unittest.TestCase):
+    def test_host_import_counts_are_the_reviewed_ones(self) -> None:
+        for path in (ADAPTER, RERUN, ANSWER):
+            with self.subTest(path=path):
+                self.assertEqual(_host_imports(_production(ROOT)[path]), _reviewed_imports(path))
+        self.assertEqual(_reviewed_imports(ADAPTER)["hermes_cli.kanban_db"], 2, "the reviewed list is read")
+
+    def test_host_import_scan_counts_every_spelling_and_repetition(self) -> None:
+        module, member = "hermes_cli.kanban_db", "hermes_cli.kanban_db.add_comment"
+        for line, name in (("from hermes_cli import kanban_db", module), ("from hermes_cli import kanban_db as board", module),
+                           ("import hermes_cli.kanban_db as board", module), ("import hermes_cli.kanban_db", module),
+                           ("from hermes_cli.kanban_db import add_comment as post", member),
+                           ("import importlib; importlib.import_module('hermes_cli.kanban_db')", module),
+                           ("__import__('hermes_cli.' + 'kanban_db')", module)):
+            for path in (ADAPTER, RERUN, ANSWER):
+                with self.subTest(line=line, path=path):
+                    source = _production(ROOT)[path]
+                    extra = f"\n\ndef late():\n    def nested():\n        {line}\n        {line}\n"
+                    self.assertEqual(_host_imports(source + extra) - _host_imports(source), Counter({name: 2}))
+        self.assertEqual(_host_imports("from ..foundation.store_kanban import open_board\nimport sqlite3\n"), Counter())
 
 
 class TestTransactionMissingOnTheHost(unittest.TestCase):
