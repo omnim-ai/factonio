@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import HTTPException, Request
+from pydantic import BaseModel, ValidationError
 
 from . import bootstrap
 
@@ -123,6 +124,19 @@ def validate_workstream_slug(value: Any, field: str = "workstream") -> str:
 def require_confirmed(payload: dict[str, Any]) -> None:
     if payload.get("confirmed") is not True:
         raise unprocessable("confirmed must be the JSON boolean true for this action.")
+
+
+def validate_action_body(model: type[BaseModel], body: dict[str, Any], takes: str, *, why_max: int = 4000) -> Optional[str]:
+    """The ``why`` of a confirmed action's ``body``, strictly validated by its wire ``model``; ``422`` says what the body
+    ``takes`` and names fields, never values. Nothing is coerced."""
+    try:
+        model.model_validate(body)
+    except ValidationError as exc:
+        known = dict.fromkeys(str(e["loc"][0]) for e in exc.errors() if e["loc"] and e["loc"][0] in model.model_fields)
+        fields = f" Check: {', '.join(known)}." if known else ""
+        raise unprocessable(f"The body takes exactly {takes}.{fields}") from None
+    require_confirmed(body)  # the wire model's ``Literal[True]`` also equals the number 1
+    return require_clean_str(body, "why", max_len=why_max, multiline=True)
 
 
 def confirmed_workstream_request(workstream: Any, payload: Any, allowed: tuple[str, ...]) -> tuple[str, dict[str, Any]]:

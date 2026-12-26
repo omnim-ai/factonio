@@ -27,6 +27,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.adapters.forges.github import GitHubForgeAdapter
 from factonio.foundation.ports import ChangeBase, ForgeError
+from factonio.verification import rerun_proof as rp
 from factonio.verification import retry_assessment as ra
 from factonio.verification import retry_charges as rc
 from factonio.verification import rounds as rn
@@ -108,6 +109,68 @@ class TestRerunCore(unittest.TestCase):
             self.assertIn(f"the reviewer's {name} changed", str(sr.reviewer_problem(now, {**now, **over})))
         self.assertIn("no longer", str(sr.reviewer_problem(now, None)))
         self.assertIn("did not record", str(sr.reviewer_problem({**now, "model": None}, now)))
+
+    def test_an_offer_is_confirmed_only_for_exactly_the_recorded_round(self):
+        binding = {"round_id": "d_1", "unit": None, "head_sha": "a" * 40, "base_branch": "main", "policy_revision": None}
+        offered = {k: binding[k] for k in ("unit", "head_sha", "base_branch", "policy_revision")}
+        self.assertIsNone(sr.offer_problem(None, binding), "the CLI and the tool name only the round")
+        self.assertIsNone(sr.offer_problem(offered, binding))
+        for field, value, label in (("unit", "u1", "Unit"), ("head_sha", "b" * 40, "head"), ("base_branch", "dev", "base branch"),
+                                    ("policy_revision", "1" * 64, "policy")):
+            for told, recorded in (({**offered, field: value}, binding), (offered, {**binding, field: value})):
+                problem = str(sr.offer_problem(told, recorded))
+                self.assertIn(label, problem)
+                self.assertIn("round d_1", problem)
+
+    def test_only_a_newer_or_unfinished_build_retires_a_round(self):
+        def build(cid: str, status: str = "done") -> dict[str, Any]:
+            return {"id": cid, "status": status}
+
+        for name, builds, parent, named in (
+                ("the reviewed one", [build("t_1")], "t_1", None), ("none recorded", [build("t_1")], None, None), ("none", [], None, None),
+                ("a newer one", [build("t_1"), build("t_2")], "t_1", "t_2"),
+                ("a newer one that was cancelled", [build("t_1"), build("t_2", "cancelled")], "t_1", None),
+                ("a newer one that was archived", [build("t_1"), build("t_2", "archived")], "t_1", None),
+                ("the reviewed one, archived", [build("t_1", "archived")], "t_1", None),
+                ("the reviewed one, at work again", [build("t_1", "running")], "t_1", "t_1"),
+                ("one at work, none recorded", [build("t_1", "ready")], None, "t_1")):
+            with self.subTest(name):
+                problem = sr.build_problem(builds, {"parent": parent})
+                self.assertEqual(problem and problem.split()[2], named)
+        self.assertIn(sr.FULL_VERIFY, sr.deleted_build_problem("t_1"))
+
+    def test_recorded_rows_prove_the_target_or_name_what_took_it_further(self):
+        head = "a" * 40
+
+        def row(decision: str, result: str, **evidence: Any) -> dict[str, Any]:
+            return {"id": "d_9", "decision": decision, "result": result, "is_superseded": False, "evidence": {"head_sha": head, **evidence}}
+
+        for result, change, at, want in (("merged", 7, head, "landed"), ("queued", 7, head.upper(), "queued to merge"),
+                                         ("merged", "feat", head, "landed"), ("refused", 7, head, None), ("merged", 8, head, None),
+                                         ("merged", True, head, None), ("merged", 7, "b" * 40, None), ("merged", 7, None, None)):
+            with self.subTest(result=result, change=change, at=at):
+                problem = rp.landing_problem([row("land_change", result, change_id=change, head_sha=at)], [7, 1, "feat"], head)
+                self.assertEqual(problem is None, want is None)
+                self.assertIn(want or "", problem or "")
+        published = row("publish_change", "published", branch="feat", change_id=7)
+        self.assertEqual(rp.published_as([published], "feat", head), [7])
+        for other in ({**published, "result": "refused"},
+                      row("publish_change", "published", branch="feat", change_id=7, target="integration"), row("publish_change", "published", branch="dev", change_id=7),
+                      row("publish_change", "published", branch="feat", change_id=7, head_sha="b" * 40)):
+            self.assertEqual(rp.published_as([other], "feat", head), [])
+        self.assertIn("Change #7", rp.published_problem("feat", 7))
+        binding = {"target": {"branch": "feat"}, "head_sha": head, "base_branch": "main", "unit": UNIT}
+        receipt = row("mechanical_verify", "pass", unit=UNIT)
+        with mock.patch.object(rp, "validate_mechanical_verify_receipt", return_value=(True, "")) as valid:
+            self.assertIsNone(rp.receipt_problem("d_9", receipt, binding))
+            self.assertEqual(valid.call_args.kwargs, {"target_mode": "local", "head_sha": head, "base_branch": "main",
+                                                      "pr_number": None, "branch": "feat"})
+            for did, bad in ((None, receipt), ("d_9", None), ("d_9", {**receipt, "is_superseded": True}),
+                             ("d_9", {**receipt, "decision": "land_change"}), ("d_9", row("mechanical_verify", "pass", unit="u2"))):
+                self.assertIn(sr.FULL_VERIFY, str(rp.receipt_problem(did, bad, binding)))
+            valid.return_value = (False, "bad")
+            self.assertIn(sr.FULL_VERIFY, str(rp.receipt_problem("d_9", receipt, {**binding, "target": {"pr_number": 7}})))
+            self.assertEqual((valid.call_args.kwargs["target_mode"], valid.call_args.kwargs["pr_number"]), ("pr", 7))
 
     def test_each_rerun_is_one_retry_of_its_unit_and_never_a_build(self):
         tasks = [_task("t_b1", 1), _task("t_o", 2, "u2"), _task("t_r1", 3, phase="verify-specialist")]
@@ -212,6 +275,23 @@ class TestRerunCore(unittest.TestCase):
                     self.assertTrue(got.allowed or got.reason)
         records = rc.RetryRecords(reruns=[_row(epoch=did), _row(), _row("u2", epoch=did)])
         self.assertEqual(rc.epoch_charges(records, WS, UNIT, did), 1)
+
+    def test_a_recorded_repeated_blocker_is_waited_for_first_and_only_until_it_is_decided(self):
+        plain = _task("t_as", 3, phase="assess", body="- Previous Build Card: `t_b1` (x)\n")
+        told = {**plain, "body": ra.stamp_repeated_blockers(plain["body"], ["t_v#1"])}
+        build, decided = _task("t_b1", 1), {"id": "d_0123456789ab", "choice": "one_more", "assessment_card_id": "t_as"}
+
+        def of(card: Any, used: int, decision: Any = None, builds: Any = (build,)) -> sr.RerunAvailability:
+            return sr.rerun_availability([build, card], UNIT, builds, {}, 2, decision, entry={"retries": used},
+                                         amendment_done=False, mode="standard", epoch_used=0)
+
+        self.assertEqual(of(plain, 1), (sr.RerunAllowance(True, used=1), [], None))
+        self.assertEqual(of(plain, 2)[1:], ([], "Retry budget exhausted: 2 of 2 retries used"))
+        for used in (1, 2):
+            got = of(told, used)
+            self.assertEqual((got.allowance.allowed, got.repeats, got.refusal), (used == 1, ["t_v#1"], ra.repeat_reason(["t_v#1"])))
+        self.assertEqual(of(told, 1, decided)[1:], ([], None))
+        self.assertEqual(of(told, 1, builds=())[1:], ([], None), "no Build, nothing was repaired")
 
     def test_a_rerun_whose_epoch_cannot_be_read_counts_in_every_one(self):
         did, other = "d_0123456789ab", "d_ba9876543210"

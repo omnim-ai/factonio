@@ -61,6 +61,7 @@
     {"path": "src/factonio/verification/merge_only.py", "tests": ["tests.test_merge_only_build.TestMergeOnlyCore"]},
     {"path": "src/factonio/verification/retry_charges.py", "tests": ["tests.test_specialist_rerun.TestRerunCore"]},
     {"path": "src/factonio/verification/specialist_rerun.py", "tests": ["tests.test_specialist_rerun.TestRerunCore"]},
+    {"path": "src/factonio/verification/rerun_proof.py", "tests": ["tests.test_specialist_rerun.TestRerunCore"]},
     {"path": "src/factonio/verification/plan_review.py", "tests": ["tests.test_plan_review.TestPlanCore"]},
     {"path": "src/factonio/verification/preview_material.py", "tests": ["tests.test_preview_material.TestRouting", "tests.test_preview_material.TestMaterialRules"]},
     {"path": "src/factonio/verification/preview.py", "tests": ["tests.test_preview_state.TestGenerationCore", "tests.test_preview_state.TestRecoveryCore", "tests.test_preview_state.TestSchemaCore"]},

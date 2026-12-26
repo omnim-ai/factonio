@@ -176,8 +176,15 @@ request repeats. [rerun_target.py](../src/factonio/orchestrator/rerun_target.py)
 Then the settings and registry locks are held until the row is appended, so no edit of the policy, models or Retry limit lands
 in between.
 [verification/specialist_rerun.py](../src/factonio/verification/specialist_rerun.py) (Pure Core) owns the request, the unchanged
-inputs and the allowance. [verification/retry_charges.py](../src/factonio/verification/retry_charges.py) (Pure Core) is the one
+inputs and the allowance. [verification/rerun_proof.py](../src/factonio/verification/rerun_proof.py) (Pure Core) says what the
+recorded receipt, landing and publication rows prove. [verification/retry_charges.py](../src/factonio/verification/retry_charges.py) (Pure Core) is the one
 fold of Builds and reruns into a Unit's Retries. Every reader of a Unit's budget goes through it.
+
+`GET /v2/workstreams/{workstream}` offers a rerun per current reviewer. The pure
+[specialist_reruns.py](../src/factonio/projections/specialist_reruns.py) asks the same core rules of what
+[rerun_evidence.py](../src/factonio/repos/rerun_evidence.py) read from the lent snapshots. An offer is never a permission.
+`POST /specialists/rerun` ([dashboard/specialist_actions.py](../dashboard/specialist_actions.py)) passes the confirmed pins to
+the one admission above, which proves them again, live.
 
 ### Merge-only builds
 
