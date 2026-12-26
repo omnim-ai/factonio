@@ -1,17 +1,19 @@
-// The `Work` tab (`?tab=work`, aliases `inbox` and `workstreams`): the list (Needs you, Being handled, workstreams with
-// status and repository filters) beside the selected gate (`item`) or the Inspector (`ws` [+ `unit`, `stage`]). From a
-// 1100 px container the two sit side by side; below it the list shows alone until something is picked, then the detail
-// alone with `Back to Work` (CSS, `data-picked`).
+// The `Work` tab (`?tab=work`, aliases `inbox` and `workstreams`): Active (what needs the owner and what is moving) or, with
+// a `status`, All (the whole history), under one Repository filter, beside the selected gate (`item`) or the Inspector
+// (`ws` [+ `unit`, `stage`]). From a 1100 px container the two sit side by side, each scrolling on its own; below it the
+// list shows alone until something is picked, then the detail alone with `Back to Work` (CSS, `data-picked`).
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useActionExecutor } from '../../api/actions'
-import { useFocusWhen } from '../../api/host'
+import { useStatusQuery } from '../../api/live'
 import { answerEndsFor, useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
 import { navigatePage, useRoute } from '../../api/routes'
+import { useEffect, useState } from '../../api/runtime'
 import { parseV2Error } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
-import type { InboxItemV2 } from '../../types/api.generated'
+import { Seg } from '../../components/Seg'
+import type { InboxItemV2, WorkRowV2 } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
 import { ItemLinks } from '../inbox/InboxItem'
 import { InterventionCard } from '../inbox/InterventionCard'
@@ -20,7 +22,15 @@ import { AnswerReceipt } from '../inbox/WorkerAnswer'
 import { Inspector } from '../workstreams/Inspector'
 import { useWorkstreamsRoute } from '../workstreams/route'
 import type { Go, WsRoute } from '../workstreams/route'
-import { WorkstreamsList } from '../workstreams/WorkstreamsList'
+import { RepoSelect, WorkstreamsList } from '../workstreams/WorkstreamsList'
+import { ActiveList } from './ActiveList'
+import type { Folds } from './ActiveList'
+import { useActiveIndex, useWorkActive } from './data'
+import type { ActiveIndex } from './data'
+import { usePanes } from './panes'
+
+/** The `status` of All without a status filter; no `status` is Active. */
+const ANY_STATUS = 'all'
 
 type Selection = { readonly item: string } | { readonly ws: string; readonly unit: string | null } | null
 
@@ -49,16 +59,11 @@ function ClosedGate({ ctx, id }: { ctx: PluginContext; id: string }) {
   return <Calm title="That gate is closed" help="It was handled since this link was made." />
 }
 
-/**
- * The routed (or default) gate from the global inbox; a link to a gate that has since closed says so. `Back to Work`
- * sits outside the capability and load states, so a failing fetch never strands a narrow page on the detail.
- */
-function SelectedGate({ ctx, id, onBack }: { ctx: PluginContext; id: string; onBack: () => void }) {
+/** The routed (or default) gate from the global inbox; a link to a gate that has since closed says so. */
+function SelectedGate({ ctx, id }: { ctx: PluginContext; id: string }) {
   const { status, inbox, paused } = useGlobalInbox(ctx)
-  return [
-    <BackToWork key="back" onBack={onBack} />,
-    <CapabilityGate key="gate" status={status} requires={['v2_inbox']} surface="This gate">
-      {() => <ScreenState query={inbox} paused={paused}>
+  return <CapabilityGate status={status} requires={['v2_inbox']} surface="This gate">
+      {() => <ScreenState query={inbox} paused={paused} onRetry={() => { void inbox.refetch() }}>
         {data => {
           const item = data.items.find(i => i.id === id)
           // Keyed by gate: switching gates resets gate-local state (open disclosures, a draft's status, the detail page).
@@ -67,47 +72,130 @@ function SelectedGate({ ctx, id, onBack }: { ctx: PluginContext; id: string; onB
             <GateDetail key={item.id} ctx={ctx} item={item} />]
         }}
       </ScreenState>}
-    </CapabilityGate>,
-  ]
+    </CapabilityGate>
 }
 
+/** `Back to Work` sits outside every load state, so a failing read never strands a narrow page on the detail. */
 function Detail({ ctx, sel, route, go, onBack }: { ctx: PluginContext; sel: Selection; route: WsRoute; go: Go; onBack: () => void }) {
   if (sel === null) return <Calm title="Nothing is selected" help="Pick a gate or a workstream on the left." />
-  if ('item' in sel) return <SelectedGate ctx={ctx} id={sel.item} onBack={onBack} />
-  return <Inspector ctx={ctx} ws={sel.ws} route={route} go={go} />
+  return <>
+    <BackToWork key="back" onBack={onBack} />
+    {'item' in sel ? <SelectedGate key="d" ctx={ctx} id={sel.item} /> : <Inspector key="d" ctx={ctx} ws={sel.ws} route={route} go={go} />}
+  </>
 }
 
-/** `item`, else `ws` [+ `unit`]; with neither, the gate just answered (its receipt), else the first listed needs-you gate is
- * the default detail (wide layouts only). */
-function useSelection(ctx: PluginContext): { sel: Selection; picked: boolean } {
-  const { item, ws, unit } = useRoute()
-  const needs = useActionExecutor(ctx).listed(useGlobalInbox(ctx).inbox.data?.items ?? [])[0]?.id
-  const first = useAnswerEnds(ctx).latest() ?? needs
-  if (item !== null) return { sel: { item }, picked: true }
-  if (ws !== null) return { sel: { ws, unit }, picked: true }
-  return { sel: first === undefined ? null : { item: first }, picked: false }
+const targetOf = (row: WorkRowV2): { readonly item: string } | { readonly ws: string; readonly unit: null } =>
+  (row.workstream === null ? { item: row.id } : { ws: row.workstream, unit: null })
+
+/** The row shown by default: the first that needs the owner, kept while it still does, so a newer one never takes the
+ * place of what is being read or typed. */
+function useHeldRow(rows: readonly WorkRowV2[]): WorkRowV2 | undefined {
+  const [held, setHeld] = useState<string | null>(null)
+  const row = rows.find(r => r.id === held) ?? rows[0]
+  const id = row?.id ?? null
+  useEffect(() => { setHeld(id) }, [id])
+  return row
 }
+
+type View = 'active' | 'all' | 'limited'
+
+const gateTarget = (item: string | null | undefined): Selection => (item == null ? null : { item })
+
+/** What was just answered, on its Workstream when the list has rows for those. */
+function useAnswered(ctx: PluginContext, view: View): Selection {
+  const ends = useAnswerEnds(ctx)
+  const id = ends.latest()
+  const ws = id === null || view === 'limited' ? null : ends.get(id)?.item.workstream ?? null
+  return ws === null ? gateTarget(id) : { ws, unit: null }
+}
+
+/** Shown with nothing picked: what was just answered (its receipt), else the first that needs the owner; All has none. */
+function useDefault(ctx: PluginContext, view: View, index: ActiveIndex | null): Selection {
+  const answered = useAnswered(ctx, view)
+  const row = useHeldRow(index?.group('needs_you').rows ?? [])
+  const gates = useActionExecutor(ctx).listed(useGlobalInbox(ctx).inbox.data?.items ?? [])
+  if (answered !== null) return answered
+  if (view === 'limited') return gateTarget(gates[0]?.id)
+  return view === 'all' || row === undefined ? null : targetOf(row)
+}
+
+/** `item`, else `ws` [+ `unit`], else the default detail (wide layouts only). */
+function useSelection(ctx: PluginContext, view: View, index: ActiveIndex | null): { sel: Selection; picked: boolean } {
+  const { item, ws, unit } = useRoute()
+  const shown = useDefault(ctx, view, index)
+  if (item !== null) return { sel: { item }, picked: true }
+  return ws !== null ? { sel: { ws, unit }, picked: true } : { sel: shown, picked: false }
+}
+
+const SECTIONS = ['needs_you', 'in_progress', 'finished', 'idle', 'maintenance'] as const
+
+/** The row a selection belongs to: its Workstream's, else the one holding the selected item. */
+function rowOf(sel: Selection, index: ActiveIndex | null): string | null {
+  if (sel === null || index === null) return null
+  const rows = [...SECTIONS.flatMap(kind => index.group(kind).rows), ...index.outside.rows]
+  return rows.find(r => ('ws' in sel ? r.workstream === sel.ws : r.items.some(i => i.id === sel.item)))?.id ?? null
+}
+
+/** All: the history and its status filter, whose route says `all` where the list says none. */
+function History({ ctx, route, go, current }: { ctx: PluginContext; route: WsRoute; go: Go; current: { ws: string | null; unit: string | null } }) {
+  const toAll: Go = next => go('status' in next ? { ...next, status: next.status ?? ANY_STATUS } : next)
+  return <WorkstreamsList ctx={ctx} route={{ ...route, status: route.status === ANY_STATUS ? null : route.status }} go={toAll} current={current} shared />
+}
+
+/** A backend without the Work index: both lists as they were, said plainly. */
+function Limited({ ctx, sel, route, go, onPick }: { ctx: PluginContext; sel: Selection; route: WsRoute; go: Go; onPick: (item: string) => void }) {
+  const { status } = useStatusQuery(ctx)
+  return <>
+    {status.data === undefined ? null : <p key="n" className="fc2-help" role="status" data-part="limited">{'The Active view needs a newer Factonio backend. Every gate and Workstream is listed instead.'}</p>}
+    <CapabilityGate key="gates" status={status} requires={['v2_inbox']} surface="Needs you">
+      {() => <GateList ctx={ctx} current={sel !== null && 'item' in sel ? sel.item : null} onPick={onPick} />}
+    </CapabilityGate>
+    <WorkstreamsList key="ws" ctx={ctx} route={{ ...route, status: route.status === ANY_STATUS ? null : route.status }} go={go} current={currentOf(sel)} />
+  </>
+}
+
+const currentOf = (sel: Selection) => (sel !== null && 'ws' in sel ? sel : { ws: null, unit: null })
+
+interface ToolbarProps { ctx: PluginContext; view: View; index: ActiveIndex | null; repo: string | null; onView: (view: string) => void; onRepo: (repo: string | null) => void }
+
+const Toolbar = ({ ctx, view, index, repo, onView, onRepo }: ToolbarProps) => <div className="fc2-filters fc2-work-bar">
+  <Seg key="v" label="View" value={view} onChange={onView} options={[{ value: 'active', label: 'Active', count: index?.active ?? null }, { value: 'all', label: 'All', count: index?.all ?? null }]} />
+  <RepoSelect key="r" ctx={ctx} value={repo} onChange={onRepo} />
+</div>
 
 export function WorkView({ ctx }: { ctx: PluginContext }) {
   const [route, goTo] = useWorkstreamsRoute()
-  const { status } = useGlobalInbox(ctx)
-  const { sel, picked } = useSelection(ctx)
+  const { item } = useRoute()
+  const { query, paused, served } = useWorkActive(ctx, route.repo)
+  const index = useActiveIndex(ctx, query.data)
+  const view: View = !served ? 'limited' : route.status === null ? 'active' : 'all'
+  const { sel, picked } = useSelection(ctx, view, index)
+  const [folds, setFolds] = useState<Folds>({})
+  const [history, setHistory] = useState(ANY_STATUS)
   const filters = { status: route.status, repo: route.repo }
+  const row = rowOf(sel, index)
+  const panes = usePanes(sel === null ? null : JSON.stringify(sel), row, picked)
   const leave = (to: Parameters<typeof navigatePage>[0]) => { answerEndsFor(ctx).forgetSettled(); navigatePage(to) }
   const go: Go = next => { answerEndsFor(ctx).forgetSettled(); goTo(next) }
-  const pick = (item: string) => leave({ tab: 'work', ...filters, item })
-  const back = () => leave({ tab: 'work', ...filters })
-  // A pick moves focus to the detail (on a narrow page the list it was made in is hidden).
-  const detail = useFocusWhen<HTMLDivElement>(picked ? JSON.stringify(sel) : null)
-  return <div className="fc2-work" data-picked={picked ? 'true' : 'false'}>
-    <div key="list" className="fc2-work-list">
-      <CapabilityGate key="gates" status={status} requires={['v2_inbox']} surface="Needs you">
-        {() => <GateList ctx={ctx} current={sel !== null && 'item' in sel ? sel.item : null} onPick={pick} />}
-      </CapabilityGate>
-      <WorkstreamsList key="ws" ctx={ctx} route={route} go={go} current={sel !== null && 'ws' in sel ? sel : { ws: null, unit: null }} />
+  // The view and the Repository change what is listed, never what is selected.
+  const relist = (next: Partial<typeof filters>) => leave({ tab: 'work', ...route, item, ...next })
+  const onView = (next: string) => {
+    if (next === view) return
+    if (route.status !== null) setHistory(route.status)
+    relist({ status: next === 'all' ? history : null })
+  }
+  const onRepo = (repo: string | null) => relist({ repo })
+  return <div className="fc2-work" data-picked={picked ? 'true' : 'false'} data-view={view}>
+    <div key="list" ref={panes.listRef} className="fc2-work-list" tabIndex={-1} role="region" aria-label="Work list" onScroll={panes.onScroll}>
+      {view === 'limited' ? <Limited key="limited" ctx={ctx} sel={sel} route={route} go={go} onPick={id => leave({ tab: 'work', ...filters, item: id })} />
+        : <Toolbar key="bar" ctx={ctx} view={view} index={index} repo={route.repo} onView={onView} onRepo={onRepo} />}
+      {view === 'all' ? <History key="all" ctx={ctx} route={route} go={go} current={currentOf(sel)} /> : null}
+      {view === 'active' ? <ActiveList key="active" ctx={ctx} query={query} paused={paused} index={index} repo={route.repo} current={row} picked={picked}
+        folds={folds} onFold={(kind, open) => setFolds({ ...folds, [kind]: open })} onAll={() => onRepo(null)}
+        onPick={r => leave({ tab: 'work', ...filters, ...targetOf(r) })} /> : null}
     </div>
-    <div key="detail" ref={detail} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work">
-      <Detail ctx={ctx} sel={sel} route={route} go={go} onBack={back} />
+    <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work">
+      <Detail ctx={ctx} sel={sel} route={route} go={go} onBack={() => leave({ tab: 'work', ...filters })} />
     </div>
   </div>
 }

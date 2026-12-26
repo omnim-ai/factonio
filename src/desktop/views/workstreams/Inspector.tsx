@@ -29,6 +29,9 @@ import { framingStepsOf } from '../rail/railData'
 import { AuditLink } from '../rail/NavLink'
 import { RETRY_NAME, servedRetryDetail } from '../rail/RetryStage'
 import { WorkstreamMenu } from '../rail/WorkstreamMenu'
+import { useStatusLabel } from '../work/data'
+import { PendingDecisions, QuietItems, useWorkstreamAsks } from '../work/PendingDecisions'
+import type { WorkstreamAsks } from '../work/PendingDecisions'
 import { useTaxonomy, useWorkstreamDetail } from './data'
 import { OwnerGates, isGateItem } from './OwnerGates'
 import { PauseBlock, PauseButton, PausedNote, usePausePanel } from './PauseSummary'
@@ -266,7 +269,7 @@ function ReviewsPointer({ ctx, item, acts, check, onReviews }: { ctx: PluginCont
 
 interface UnitActionProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; item: InboxItemV2 | undefined
   retry: InboxItemV2 | undefined; check: InboxItemV2 | undefined; onReviews: () => void
-  /** An owner gate above already needs you: the block never says that nothing is needed. */
+  /** An owner gate above already needs you, or what does is not read: the block never says that nothing is needed. */
   gated: boolean }
 
 /** A unit's served actions without its owner gates (`OwnerGates` shows those). */
@@ -323,11 +326,12 @@ function ChangeState({ unit }: { unit: UnitDetailV2 }) {
  * `merged` / `closed` state), repo. Workstream header: badge, repo, audit link, `Pause` and the workstream menu. */
 function Header({ ctx, detail, unit, panel, ci }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; panel: PausePanel; ci: CiView | null }) {
   const repo = <span key="r" className="fc2-help">{detail.repo ?? 'No repository'}</span>
+  const label = useStatusLabel(ctx, detail)
   return <header className="fc2-view-head fc2-insp-head">
     <h2 key="t" className="fc2-view-title">{unit?.title ?? detail.title}</h2>
     {unit === null
       ? <div key="m" className="fc2-insp-meta">
-        <Badge key="b" tone={detail.tone} glyph={pausedGlyph(detail.paused)}>{detail.status_label}</Badge>
+        <Badge key="b" tone={detail.tone} glyph={pausedGlyph(detail.paused)}>{label}</Badge>
         {repo}
         <AuditLink key="a" count={detail.audit_count} workstream={detail.workstream} />
         <PauseButton key="p" ctx={ctx} detail={detail} panel={panel} />
@@ -399,6 +403,32 @@ function designOf(detail: WorkstreamDetailResponse, unit: UnitDetailV2 | null, i
   return { framing, awaiting, designItem }
 }
 
+interface AskProps extends Omit<UnitActionProps, 'gated'> {
+  asks: WorkstreamAsks; gates: readonly InboxItemV2[]; awaiting: boolean; designItem: InboxItemV2 | undefined; stage: string; go: Go }
+
+/** What is asked of the owner: on a workstream every decision it waits for, whichever Unit it is on (a design's stays in
+ * the Design step); else its owner gates and its one action block. */
+function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }: AskProps) {
+  const { ctx, detail, unit } = act
+  const { inbox, enabled } = useGlobalInbox(ctx)
+  const pointer = awaiting ? <DesignPointer key="design" item={designItem} stage={stage} go={go} /> : null
+  const listed = asks.listed.filter(i => !(awaiting && i.kind === 'approve_design' && i === designItem))
+  if (unit === null && listed.length + asks.ends.length > 0) {
+    const unlisted = detail.actions.filter(a => !gates.some(g => g.actions.some(b => actionId(b) === actionId(a))))
+    return <>
+      <PendingDecisions key="asks" ctx={ctx} detail={detail} asks={{ ...asks, listed }} go={go} />
+      <OwnerGates key="gates" ctx={ctx} items={[]} actions={unlisted} />
+      {pointer}
+    </>
+  }
+  const unread = unit === null && enabled && inbox.data === undefined
+  return <>
+    {unread ? <ScreenState key="unread" query={inbox} onRetry={() => { void inbox.refetch() }}>{() => null}</ScreenState> : null}
+    <OwnerGates key="gates" ctx={ctx} items={gates} actions={(unit ?? detail).actions} />
+    {pointer ?? <UnitAction key="act" {...act} gated={unread || gates.length > 0} />}
+  </>
+}
+
 function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { clock: CiClock }) {
   const unit = detail.units.find(u => u.key === route.unit) ?? null
   useServedGates(ctx, detail.workstream, detail.units)
@@ -408,6 +438,7 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
   const [jump, setJump] = useState(0)
   const items = useGlobalInbox(ctx).inbox.data?.items ?? []
   const panel = usePausePanel()
+  const asks = useWorkstreamAsks(ctx, detail.workstream)
   if (route.unit !== null && unit === null) return <NotHere title="That unit is not in this workstream" go={go} />
   // The unit's served need names its item; else its first item in the served order. An owner gate has its own card.
   const here = items.filter(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
@@ -415,20 +446,18 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
   const others = [...items.filter(i => unit?.need != null && i.id === unit.need.item_id), ...here]
   const item = others.find(i => !isGateItem(i))
   const unitItem = (kind: string) => (unit === null ? undefined : items.find(i => i.kind === kind && i.workstream === detail.workstream && i.unit_key === unit.key))
-  const retry = unitItem(RETRY_KIND)
   const { framing, awaiting, designItem } = designOf(detail, unit, items, item)
   const steps = stepsOf(framing, unit, ci, taxonomy)
   const stage = selectedStage(steps, route.stage, featuredOf(unit))
-  const onReviews = () => setJump(n => n + 1)
   return <>
     <Breadcrumb key="bc" detail={detail} unit={unit} go={go} />
     <Header key="h" ctx={ctx} detail={detail} unit={unit} panel={panel} ci={ci} />
     <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} go={go} />
-    <OwnerGates key="gates" ctx={ctx} items={gates} actions={(unit ?? detail).actions} />
-    {awaiting ? <DesignPointer key="act" item={designItem} stage={stage} go={go} /> : <UnitAction key="act" ctx={ctx} detail={detail} unit={unit} item={item} retry={retry} check={unitItem('review_rejection')} onReviews={onReviews} gated={gates.length > 0} />}
+    <AskArea key="act" ctx={ctx} detail={detail} unit={unit} asks={asks} gates={gates} item={item} retry={unitItem(RETRY_KIND)} check={unitItem('review_rejection')}
+      onReviews={() => setJump(n => n + 1)} awaiting={awaiting} designItem={designItem} stage={stage} go={go} />
     <Stages key="stages" ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
     {unit === null
-      ? <WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} />
+      ? <><QuietItems key="quiet" items={asks.quiet.filter(i => i !== item)} route={route} /><WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} /></>
       : <UnitSections key="unit" ctx={ctx} detail={detail} unit={unit} jump={jump} rejection={unitItem(SPECIALIST_KIND)} />}
   </>
 }
@@ -444,7 +473,7 @@ function InspectorBody({ ctx, ws, route, go }: { ctx: PluginContext; ws: string;
   const shown = units.filter(u => u.key === route.unit)
   const clock = useCiClock(ctx, statusData, ws, shown.length > 0 ? shown : units, true)
   if (query.data === undefined && query.isError && parseV2Error(query.error).status === 404) return <NotHere title="That workstream is not here" go={go} />
-  return <ScreenState query={query} paused={paused}>
+  return <ScreenState query={query} paused={paused} onRetry={() => { void query.refetch() }}>
     {detail => <InspectorContent key={`${detail.workstream}\u0000${route.unit ?? ''}`} ctx={ctx} detail={detail} route={route} go={go} clock={clock} />}
   </ScreenState>
 }

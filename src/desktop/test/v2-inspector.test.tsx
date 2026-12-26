@@ -268,7 +268,7 @@ describe('Workstreams list', () => {
     expect([normText(get(filtered, hasCls('fc2-calm-title'))), env.navigations.at(-1)]).toEqual(['No workstreams match', '/factonio?tab=work'])
     expect(get(view({}), hasCls('fc2-state')).props['data-state']).toBe('loading')
     const err = { data: undefined, isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'store_unavailable', message: 'trail.db is unreadable.' } } } } as QueryResult
-    expect(normText(get(view({ workstreams: err }), byAttr('data-state', 'error')))).toBe('trail.db is unreadable.')
+    expect(normText(get(view({ workstreams: err }), byAttr('data-state', 'error')))).toBe('trail.db is unreadable. Retry')
     expect(normText(get(view({ workstreams: ok(listOf([])) }, undefined, ['v2_inbox']), byAttr('data-state', 'unsupported')))).toStartWith('Workstreams needs a newer Factonio backend.')
   })
 })

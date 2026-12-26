@@ -36,6 +36,9 @@ const ENTITY_FAMILY: Readonly<Record<string, string>> = {
   inbox: 'inbox', status: 'status', trail: 'trail', repos: 'repos', policy: 'policy', insights: 'insights',
 }
 
+/** The entities the Work index is made of; its own family, for no event names it. */
+const WORK_ENTITIES: ReadonlySet<string> = new Set(['workstream', 'inbox', 'trail', 'repos'])
+
 /** The query prefixes one events page invalidates: `reset` or any unknown entity means every `/v2` query. */
 export function invalidationKeys(events: readonly ChangeEvent[], reset: boolean): QueryKey[] {
   if (reset) return [V2_KEY]
@@ -51,6 +54,7 @@ export function invalidationKeys(events: readonly ChangeEvent[], reset: boolean)
     } else {
       return [V2_KEY]
     }
+    if (WORK_ENTITIES.has(e.entity)) add(v2Key('work'))
   }
   return [...keys.values()]
 }
