@@ -248,8 +248,7 @@ def claimed_board(trail_conn: sqlite3.Connection, workstream: str, here: Optiona
     a board other than ``here`` (nothing is appended and the caller's Card rolls back), else the id of the origin or
     pause row that already records the Workstream (``None`` when there is none)."""
     row = latest_on(trail_conn, [workstream]).get(workstream)
-    origin_board, has_origin = origin_board_on(trail_conn, workstream)
-    board = recorded_board(row, origin_board, has_origin)
+    board = recorded_board(row, *origin_board_on(trail_conn, workstream))
     if board is not None and board != here:
         raise WorkstreamOnOtherBoard(workstream, board, here, action)
     found = origin_on(trail_conn, workstream) or row
