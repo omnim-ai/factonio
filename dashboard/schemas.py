@@ -467,7 +467,7 @@ _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", 
 if TYPE_CHECKING:
     from dashboard.schemas_history import (CardV2, CrashStopV2, DisplayStatusV2, EarlierRunV2, StageHintV2, _check_stage_hints, InterventionAnswerV2, MechanicalRoundV2, MechanicalRunV2, RejectionChoiceV2,
                                            RejectionDecisionResponse, RetryAssessmentV2, RetryDecisionResponseV2, RunCountsV2, WorkerAnswerRequest, WorkerAnswerResponse,
-                                           RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
+                                           RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetryOutcomeV2 as RetryOutcomeV2, RetrySummaryV2, RoundV2, _ensure as _ensure)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:
     from dashboard.schemas_dependencies import DependencyNodeV2, DependencyPlanV2, QueueParentV2 as QueueParentV2, QueueReasonV2, _check_dependencies

@@ -424,7 +424,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   A Retry choice and the built-in review it was assessed on share a question only when `proven_pair` matches their
   Repository, Change, full revision, Build and deciding runs. Everything else stays its own question. It changes no
   item, action or total and grants nothing. Only a `done` or `review` Design is offered its two decisions: a `blocked` or
-  `triage` one carries prose, which proves no hand-off. That status alone does not
+  `triage` one carries prose, which proves no hand-off. The status alone does not
   prove there is something to review. On each Inbox read, `design_review.py` checks the newest run. It must name a
   preview and `DESIGN.md` in the Card's own directory. Both must still be there, unchanged since. A Design question
   says so in `design_review` (`reviewable`, `missing`, `stale` or `unknown`). The offered actions do not depend on it.

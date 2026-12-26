@@ -11,8 +11,7 @@ from typing import TYPE_CHECKING, Literal, Optional
 from pydantic import Field, model_validator
 
 if TYPE_CHECKING:
-    from dashboard.schemas import _UNIT_STAGES, ActionV2, UnitStageV2, _Wire
-    from dashboard.schemas_history import RetryOutcomeV2, _ensure
+    from dashboard.schemas import _UNIT_STAGES, ActionV2, RetryOutcomeV2, UnitStageV2, _ensure, _Wire
 
 
 SidebarStageStatusV2 = Literal["pending", "running", "pass", "fail", "warn", "skipped", "needs_input", "unknown"]
