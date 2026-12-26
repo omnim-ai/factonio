@@ -28,6 +28,7 @@ from ..foundation.store_kanban import (
     WorkstreamOnOtherBoard,
     chunked_in_query,
     open_kanban_ro,
+    real_board_path,
     resolve_kanban_db_path,
     select_list,
     table_columns,
@@ -528,9 +529,9 @@ def _record_archive(res: dict[str, Any], *, result: str, why: Optional[str], act
 
 
 def _board_refusal(workstream: str, here: str) -> dict[str, Any]:
-    """The result fields refusing to archive ``workstream`` on board ``here`` (real path of the `kanban.db` to write),
-    ``{}`` when it lives there or a healthy Trail names no board for it. An unreadable Trail is ``state_unknown``,
-    never "no board". Neither refusal records a Trail row."""
+    """The result fields refusing to archive (or close with Archive) ``workstream`` on board ``here`` (real path of
+    the `kanban.db` to write), ``{}`` when it lives there or a healthy Trail names no board for it. An unreadable
+    Trail is ``state_unknown``, never "no board". Neither refusal records a Trail row."""
     try:
         require_archive_board(workstream, here)
     except WorkstreamOnOtherBoard as exc:
@@ -655,6 +656,7 @@ class _CloseRun:
     def __init__(self, res: dict[str, Any], *, why: Optional[str], actor: str, record_trail: bool) -> None:
         self.res, self.why, self.actor, self.record_trail = res, why, actor, record_trail
         self.scope: dict[str, Any] = {}
+        self.path = Path()  # the real `kanban.db` `_plan_close` checked: the one archived and swept
         self.head: tuple[str, bool] = ("", False)  # (head branch, provably same-repository) once read back CLOSED
 
     def finish(self, outcome: str, check: str, error: Optional[str] = None) -> dict[str, Any]:
@@ -852,10 +854,13 @@ def _settle_forge_close(run: _CloseRun, number: int, out: CloseChangeResult) -> 
 
 
 def _plan_close(run: _CloseRun, path: Path, clean: dict[str, Any], full_repo: str) -> Optional[dict[str, Any]]:
-    """Strict read-only pre-check (before any ``gh`` call); a returned dict is the finished refusal."""
+    """Strict read-only pre-check (before any ``gh`` call); a returned dict is the finished refusal. With
+    ``archive_workstream`` the resolved Workstream passes direct Archive's board gate first (`_board_refusal`, which
+    records no Trail row), running Cards or not."""
     res = run.res
     try:
-        cards = _read_worker_cards(path, workstream=None)
+        run.path = real_board_path(path)
+        cards = _read_worker_cards(run.path, workstream=None)
     except _DB_ERRORS as exc:
         res["db_error"] = True
         return run.finish("refused", "kanban_unreadable", f"kanban.db is unreadable: {exc}")
@@ -863,20 +868,26 @@ def _plan_close(run: _CloseRun, path: Path, clean: dict[str, Any], full_repo: st
         full_repo, clean["pr_number"], cards or [], workstream=clean["workstream"],
         archive_workstream=clean["archive_workstream"], card_id=clean["card_id"],
     )
-    res.update(workstream=plan["workstream"], card_id=plan["card_id"], running_card_ids=plan["running_card_ids"])
+    res.update(workstream=plan["workstream"], card_id=plan["card_id"])
+    if clean["archive_workstream"] and plan["workstream"]:
+        refusal = _board_refusal(plan["workstream"], str(run.path))
+        if refusal:
+            res.update(refusal)
+            return res
+    res["running_card_ids"] = plan["running_card_ids"]
     if plan["refused"]:
         return run.finish("refused", "no_running_cards" if plan["running_card_ids"] else "scope", plan["error"])
     run.scope = plan
     return None
 
 
-def _archive_scope(run: _CloseRun, path: Path, clean: dict[str, Any]) -> Optional[dict[str, Any]]:
+def _archive_scope(run: _CloseRun, clean: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Archive the planned cards; a returned dict is the finished refusal / error."""
     res, plan = run.res, run.scope
     ws = clean["archive_workstream"]
     if not (plan["archivable_card_ids"] or ws):
         return None
-    outcome = _archive_outcome(path, workstream=plan["workstream"], card_workstreams=None if ws else plan["archivable_card_workstreams"])
+    outcome = _archive_outcome(run.path, workstream=plan["workstream"], card_workstreams=None if ws else plan["archivable_card_workstreams"])
     res.update(archived_card_ids=outcome["archived_card_ids"], archived_count=len(outcome["archived_card_ids"]))
     if outcome["db_error"]:
         res["db_error"] = True
@@ -923,9 +934,10 @@ def close_pr(
 ) -> dict[str, Any]:
     """Close (``abandoned``) or supersede a Factonio PR and archive its Kanban cards, fail closed.
 
-    Order: validate inputs; strictly read ``kanban.db`` (a corrupt board, an unresolvable workstream for
-    ``archive_workstream``, or any ``running`` card in scope refuses with zero ``gh`` calls and zero
-    writes); read the live PR (``MERGED`` refuses, ``CLOSED`` is idempotent once a requested ``delete_branch`` has
+    Order: validate inputs; strictly read ``kanban.db`` (a corrupt board, for ``archive_workstream`` an unresolvable
+    workstream or one that lives on another board (``blocked_by: other_board``) or whose board the Trail cannot tell
+    (``db_error``, ``blocked_by: state_unknown``), or any ``running`` card in scope refuses with zero ``gh`` calls and
+    zero writes); read the live PR (``MERGED`` refuses, ``CLOSED`` is idempotent once a requested ``delete_branch`` has
     removed (or confirmed absent) its head branch, ``OPEN`` is closed via
     ``gh pr close`` and must read back ``CLOSED``); then archive the scoped cards (a mid-archive failure reports the cards archived so far). Sibling PR
     cards stay untouched unless ``archive_workstream``. Once closed and archived, owned worktrees and the worker branch
@@ -949,8 +961,7 @@ def close_pr(
     host, stop = _forge_host(run, clean["repo_spec"], full_repo)
     if stop is not None:
         return stop
-    path = _db_path(db_path, board)
-    stop = _plan_close(run, path, clean, full_repo)
+    stop = _plan_close(run, _db_path(db_path, board), clean, full_repo)
     if stop is not None:
         return stop
     entry = get_repo(clean["repo_spec"])
@@ -960,8 +971,8 @@ def close_pr(
         stop = _close_live_pr(run, full_repo, clean["pr_number"], clean["delete_branch"], host)
     if stop is not None:
         return stop
-    stop = _archive_scope(run, path, clean)
+    stop = _archive_scope(run, clean)
     if stop is not None:
         return stop
-    res["worktree_cleanup"] = _isolated_cleanup(lambda: _close_cleanup(run, entry or get_repo(full_repo), path, board))
+    res["worktree_cleanup"] = _isolated_cleanup(lambda: _close_cleanup(run, entry or get_repo(full_repo), run.path, board))
     return run.finish(clean["reason"], "closed")

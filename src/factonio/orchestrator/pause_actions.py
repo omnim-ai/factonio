@@ -57,14 +57,20 @@ def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", bo
         return _locked_pause(conn, workstream, clean_why, actor)
 
 
-def require_archive_board(workstream: str, here: str) -> None:
-    """The board gate of Workstream Archive (`register_archive_gate`): `WorkstreamOnOtherBoard` unless ``here`` (the
-    real path of the `kanban.db` it writes) is the board the Workstream lives on, any board while a healthy Trail names
-    none; `StateUnknown` when the Trail cannot be read. Archive stays allowed while paused. Reads only."""
+def require_archive_board(workstream: str, here: str, action: str = "archiving it",
+                          trail: Optional[sqlite3.Connection] = None) -> None:
+    """The board gate of Workstream Archive, Close with Archive (both through `register_archive_gate`) and manual Done:
+    `WorkstreamOnOtherBoard` (naming the refused ``action``) unless ``here`` (the real path of the `kanban.db` used) is
+    the board the Workstream lives on, any board while a healthy Trail names none; `StateUnknown` when the Trail cannot
+    be read. All three stay allowed while paused. ``trail``: check on this open write transaction instead of a new
+    snapshot. Reads only."""
+    if trail is not None:
+        claimed_board(trail, workstream, here, action)
+        return
     row, _, origin_board, has_origin = pause_row(workstream)
     board = recorded_board(row, origin_board, has_origin)
     if board is not None and board != here:
-        raise WorkstreamOnOtherBoard(workstream, board, here, "archiving it")
+        raise WorkstreamOnOtherBoard(workstream, board, here, action)
 
 
 def _pause_evidence(workstream: str, board: Optional[str], active_pause: Optional[str], *, strict: bool = True
