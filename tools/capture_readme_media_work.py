@@ -7,8 +7,8 @@ Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers).
   Workstream carries its quiet group as the fixture-only `work_group`, and nothing here reads evidence.
 - `?scene=work-active`: 150 invented Workstreams in three invented Repositories. Signal Orchard is paused and waits for a
   Retry decision and a rejection on one Unit and a question to the Workstream itself; a question belongs to no
-  Workstream; the rest is moving, paused, uncertain, finished, idle or Done. A countersign or a Retry decision sent here
-  is simulated and served as recorded. Synthetic: no live store, Repository or person.
+  Workstream; the rest is moving, paused, uncertain, finished, idle or Done. A countersign, a Retry decision, a
+  Pause or a Resume sent here is simulated and served as recorded. Synthetic: no live store, Repository or person.
 """
 
 from __future__ import annotations
@@ -131,9 +131,11 @@ const waServed = ({ work_group: _group, work_doubt: _doubt, ...w }) => w;
 export function workActiveScene(scene) {
   if (scene !== 'work-active') return undefined;
   const settled = new Set();
+  const paused = new Map();  // slug -> what a Pause or Resume sent here left
   const orchard = () => [waRetry().item, WA_REJECTION, WA_ASK].filter(i => !settled.has(i.kind));
   const items = () => [...orchard(), waPlan(waSlug(1)), WA_LEGEND, WA_HARNESS];
-  const all = () => Array.from({ length: 150 }, (_, i) => waWorkstream(i, orchard()));
+  const all = () => Array.from({ length: 150 }, (_, i) => { const w = waWorkstream(i, orchard()); const now = paused.get(w.workstream);
+    return now === undefined ? w : { ...w, paused: now, status_label: now ? 'Paused' : RAIL_LABEL[w.status], tone: now ? 'muted' : RAIL_TONE[w.status] }; });
   const detail = (w) => { const c = waRetry(); const open = w.workstream === WA_WS ? orchard() : [];
     const retry = open.some(i => i.kind === 'retry_limit_decision');
     return railDetail(waServed(w), w.workstream !== WA_WS ? {} : { [WA_UNIT]: { served: { rounds: c.rounds, checks: RAIL_MECH_PASS, retry_limit: retry ? c.step : null,
@@ -147,9 +149,16 @@ export function workActiveScene(scene) {
   const record = (kind, answer) => { settled.add(kind); return answer; };
   const answer = (route, query = '') => {
     const inbox = railInbox('global', items());
+    const [, slug, verb] = /^\/workstreams\/([^/]+)\/(pause|resume)$/.exec(route) ?? [];
+    if (slug !== undefined) {
+      paused.set(slug, verb === 'pause');
+      const said = { ok: true, workstream: slug, paused: verb === 'pause', decision_id: 'd_synthetic', pending_decisions: items().filter(i => i.workstream === slug && wkLane(i) === 'needs_you').length };
+      return verb === 'pause' ? { ...said, already_paused: false, running: [], held: [], forge_operations: [] }
+        : { ...said, already_resumed: false, resume_incomplete: false, released: [], unblocked: [], invalidated: [], started: [], incomplete: [], next_steps: [], warnings: [] };
+    }
     if (route === '/countersign') return record('review_rejection', { ok: true, countersign: { id: 'd_synthetic' }, reconciled: null });
     if (route === '/retry-decision') return record('retry_limit_decision', { ok: true, decision_id: 'd_synthetic', choice: 'complete_fix', assessment_card_id: RL_ASSESS, workstream: WA_WS, unit: 'collect-readings', notified: true, message: 'Decision recorded.' });
-    if (route === '/status') return { ...V2_STATUS, attention: { ...V2_ATTENTION, need_you_count: inbox.summary.need_you_count, running_count: 7, audit_count: 0, maintenance_count: 1, preview: inbox.summary.preview } };
+    if (route === '/status') return { ...V2_STATUS, capabilities: [...V2_CAPABILITIES, 'workstream_pause', 'workstream_resume'], attention: { ...V2_ATTENTION, need_you_count: inbox.summary.need_you_count, running_count: 7, audit_count: 0, maintenance_count: 1, preview: inbox.summary.preview } };
     if (route === '/v2/repos') return { ...V2_REPOS, repos: WA_REPOS.map((slug, i) => ({ ...V2_REPOS.repos[i % V2_REPOS.repos.length], slug, repo: `synthetic/${slug}` })) };
     if (route === '/v2/workstreams') return page(new URLSearchParams(query));
     if (route === '/v2/inbox') return inbox;

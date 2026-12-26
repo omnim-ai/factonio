@@ -34,7 +34,7 @@ import { PendingDecisions, QuietItems, useWorkstreamAsks } from '../work/Pending
 import type { WorkstreamAsks } from '../work/PendingDecisions'
 import { useTaxonomy, useWorkstreamDetail } from './data'
 import { OwnerGates, isGateItem } from './OwnerGates'
-import { PauseBlock, PauseButton, PausedNote, usePausePanel } from './PauseSummary'
+import { PauseBlock, PauseButton, PauseDetails, PausedNote, usePausePanel } from './PauseSummary'
 import type { PausePanel } from './PauseSummary'
 import type { Go, WsRoute } from './route'
 import { DECISION_KIND, RetryDecisionBlock, useRecordedResult } from './RetryDecision'
@@ -455,6 +455,7 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
     <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} go={go} />
     <AskArea key="act" ctx={ctx} detail={detail} unit={unit} asks={asks} gates={gates} item={item} retry={unitItem(RETRY_KIND)} check={unitItem('review_rejection')}
       onReviews={() => setJump(n => n + 1)} awaiting={awaiting} designItem={designItem} stage={stage} go={go} />
+    {unit === null ? <PauseDetails key="held" ctx={ctx} detail={detail} taxonomy={taxonomy} /> : null}
     <Stages key="stages" ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
     {unit === null
       ? <><QuietItems key="quiet" items={asks.quiet.filter(i => i !== item)} route={route} /><WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} /></>

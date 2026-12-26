@@ -359,6 +359,18 @@ STATE_JS = r"""(() => { const q = s => document.querySelector(s), l = q('.fc2-wo
     head: q('.fc2-insp-head')?.textContent ?? null, heights: [...new Set([...document.querySelectorAll('.fc2-wrow:not([data-one])')].map(e => e.getBoundingClientRect().height))],
     moves: [...document.querySelectorAll('.fc2-work *')].flatMap(e => [null, '::before', '::after'].map(x => getComputedStyle(e, x)))
       .filter(s => s.animationName !== 'none' || !(s.transitionDuration === '0s' || s.transitionProperty === 'none')).length }; })()"""
+# Whether the view switch and the Repository filter are what is painted there, inside the list pane.
+BAR_JS = r"""(() => { const l = document.querySelector('.fc2-work-list'), p = l.getBoundingClientRect();
+  return [l.scrollTop, ...[...l.querySelectorAll('.fc2-work-bar :is(button, select)')].map(e => { const r = e.getBoundingClientRect();
+    return r.top >= p.top && r.bottom <= p.bottom && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('button, select') === e; })]; })()"""
+# The focused list control: its name, the list's scroll and whether its top and bottom edges are painted, not covered.
+EDGES_JS = r"""(() => { const a = document.activeElement, r = a.getBoundingClientRect(), l = a.closest('.fc2-work-list');
+  return { name: a.dataset.row ?? a.dataset.filter ?? a.textContent, scroll: l?.scrollTop ?? null, bar: a.closest('.fc2-work-bar') !== null,
+    seen: [r.top + 1, r.bottom - 1].every(y => a.contains(document.elementFromPoint(r.left + r.width / 2, y))) }; })()"""
+# The detail's blocks from top to bottom, by where they are painted.
+ORDER_JS = r"""(() => { const d = document.querySelector('.fc2-work-detail'), at = { title: '.fc2-insp-head h2', badge: '.fc2-insp-head .fc2-badge', resume: ':is([data-action=resume], [data-action=confirm-resume])',
+  decisions: '[data-section=decisions-needed]', details: '.fc2-pause-groups', stages: '.fc2-stepper' };
+  return Object.entries(at).map(([name, s]) => [name, d.querySelector(s)?.getBoundingClientRect().top ?? -1]).sort((a, b) => a[1] - b[1]).map(([name]) => name); })()"""
 OPEN_JS = "document.querySelector('[data-section=finished] .fc2-disc-btn').click()"
 FOCUS_JS = "[...document.querySelectorAll('[data-section=finished] .fc2-wrow')][30].focus()"
 
@@ -380,6 +392,12 @@ class TestPanesInChromium(unittest.TestCase):
         page.goto(url)
         page.settle(500)
         out: dict[str, Any] = {"first": page.evaluate(STATE_JS), "outlines": []}
+        if width > 1000:
+            out["order"] = [page.evaluate(ORDER_JS)]
+            for action in ("resume", "cancel-resume"):
+                page.evaluate(f"document.querySelector('.fc2-work-detail [data-action={action}]').click()")
+                page.settle(100)
+                out["order"].append(page.evaluate(ORDER_JS))
         page.evaluate("document.querySelector('.fc2-tab[aria-selected=true]').focus()")
         for _ in range(60):
             page.press("Tab", 10)
@@ -398,6 +416,18 @@ class TestPanesInChromium(unittest.TestCase):
         page.evaluate("history.back()" if width > 1000 else "document.querySelector('[data-action=back-to-work]').click()")
         page.settle(400)
         out["back"] = page.evaluate(STATE_JS)
+        if width > 1000:
+            top = "document.querySelector('.fc2-work-list').scrollTop"
+            out["bar"] = [page.evaluate(f"{top} = {y}; {BAR_JS}") for y in (0, 30, 700, 99_999)]
+            page.evaluate("[...document.querySelectorAll('.fc2-work-list .fc2-wrow')].at(-1).focus()")
+            out["back_tab"] = []
+            for _ in range(120):
+                out["back_tab"].append(page.evaluate(EDGES_JS))
+                if out["back_tab"][-1]["bar"]:
+                    break
+                for kind in ("rawKeyDown", "keyUp"):  # Shift+Tab
+                    page.send("Input.dispatchKeyEvent", {"type": kind, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "modifiers": 8})
+                page.settle(10)
         return out
 
     def test_panes_scroll_apart_the_page_never_does_and_nothing_moves_by_itself(self):
@@ -419,6 +449,22 @@ class TestPanesInChromium(unittest.TestCase):
                 self.assertIn("Finished", picked["head"])
                 self.assertNotIn("Waiting", picked["head"])
                 self.assertEqual((back["list"], back["row"]), (before["list"], before["row"]))
+
+    def test_the_view_and_repository_stay_in_view_and_never_cover_a_focused_row(self):
+        for theme in ("dark", "light"):
+            with self.subTest(theme=theme):
+                seen = self.seen[(1440, theme)]
+                self.assertEqual([at[1:] for at in seen["bar"]], [[True] * 3] * 4)
+                self.assertGreater(seen["bar"][-1][0], 1_000)
+                *rows, last = seen["back_tab"]
+                self.assertGreater(len(rows), 60)
+                self.assertEqual([r["name"] for r in seen["back_tab"] if not r["seen"]], [])
+                self.assertEqual((last["name"], last["bar"]), ("repo", True))
+
+    def test_a_paused_workstreams_decisions_come_before_its_pause_details(self):
+        for theme in ("dark", "light"):
+            with self.subTest(theme=theme):  # as opened, while Resume asks for its confirmation, and after Cancel
+                self.assertEqual(self.seen[(1440, theme)]["order"], [["title", "badge", "resume", "decisions", "details", "stages"]] * 3)
 
     def test_one_column_shows_the_detail_then_returns_to_the_row(self):
         for theme in ("dark", "light"):

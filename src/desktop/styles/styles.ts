@@ -500,6 +500,13 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
   .fc2-work { grid-template-columns: minmax(320px, 400px) minmax(0, 1fr); gap: 28px; }
   .fc2-work-back { display: none; }
   .fc2-work-detail:has([data-empty="not-found"]) > .fc2-work-back { display: inline-flex; }
+  /* The view and the Repository stay on one line at the top of the list, and whatever is revealed lands below them; a very
+     short window, where the page scrolls, releases them. */
+  @media not (max-height: 500px) {
+    .fc2-work-list:has(> .fc2-work-bar) { padding-top: 0; }
+    .fc2-work-list > .fc2-work-bar { position: sticky; top: 0; z-index: 1; flex-wrap: nowrap; margin: 0 -4px; padding: 14px 4px 8px; background: var(--ui-chat-surface-background); }
+    .fc2-work-bar ~ *, .fc2-work-bar ~ * * { scroll-margin-top: 60px; }
+  }
 }
 @container (max-width: 1099.98px) {
   .fc2-work[data-picked="true"] > .fc2-work-list { display: none; }
@@ -1321,7 +1328,7 @@ ${IDLE}::after {
 .fc2-rws-confirm > .fc2-kv dd { color: var(--fc2-fg-0); font-variant-numeric: tabular-nums; }
 /* Lists inside an outcome or a result (out-of-date reasons, next steps). */
 .fc2-pause-list { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0 0 0 16px; color: var(--fc2-fg-1); overflow-wrap: anywhere; }
-/* Dashboard: the pause summary and the resume result, under the Workstream header, above the owner action block. */
+/* Dashboard: the pause and the resume result above the owner action block, the pause details below it. */
 .fc2-pause { display: flex; flex-direction: column; gap: 12px; margin: 0 0 12px; padding: 12px 16px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); font-size: var(--fc2-t13); }
 .fc2-pause > p { margin: 0; text-wrap: pretty; }
 /* Short helper lines break evenly, so no line ends in one stray word. */
