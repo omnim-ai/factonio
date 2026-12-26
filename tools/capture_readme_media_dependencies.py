@@ -95,7 +95,7 @@ const DEP_LISTS = {
 export function dependenciesScene(scene) {
   if (!Object.hasOwn(DEP_LISTS, scene)) return undefined;
   const list = railList('session', DEP_LISTS[scene]());
-  const details = Object.fromEntries(list.workstreams.map(w => [`/v2/workstreams/${w.workstream}`, railDetail(w)]));
+  const details = Object.fromEntries(list.workstreams.map(w => [`/v2/workstreams/${w.workstream}`, { ...railDetail(w), ...(scene === 'dependencies-legacy' ? { work_view: null } : {}) }]));
   const inbox = railInbox('session', []);
   const answer = (route, query = '') => sceneRoute(route, query, { list: rescoped(list), details, inbox: rescoped(inbox), trail: RAIL_TRAIL });
   return { answer, stored: { 'rail.disclosure': [], 'rail.filter': 'all' }, open: scene === 'dependencies-open' || scene === 'dependencies-stress' };

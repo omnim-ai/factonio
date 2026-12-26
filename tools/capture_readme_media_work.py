@@ -1,4 +1,4 @@
-"""README capture harness: the Work index of every scene, and the dashboard's `?scene=work-active`.
+"""README capture harness: the Work index and `work_view` of every scene, and the dashboard's `?scene=work-active|work-detail`.
 
 Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers).
 
@@ -9,6 +9,10 @@ Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers).
   Retry decision and a rejection on one Unit and a question to the Workstream itself; a question belongs to no
   Workstream; the rest is moving, paused, uncertain, finished, idle or Done. A countersign, a Retry decision, a
   Pause or a Resume sent here is simulated and served as recorded. Synthetic: no live store, Repository or person.
+- `withWorkView(route, detail)` adds the `work_view` that `projections/work_detail.py` serves to a scene's detail; a scene of
+  an older backend serves `work_view: null` and keeps it.
+- `?scene=work-detail`: the same page, where Signal Orchard has a plan: open Units (two of one title), a queued one, one
+  outside the plan, two planned entries, 18 settled Units, and a Unit at its Retry limit with rounds and an assessment.
 """
 
 from __future__ import annotations
@@ -61,7 +65,23 @@ function workActive(query) {
     outside: { ...wkSection(outside), decision_count: wkDecisions(outside) }, partial: false };
 }
 
-// ===== v2 fixtures: `?scene=work-active` =====
+const wkSlug = (title) => title.toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '');
+/** `detail` (one served by `route`) with its `work_view`, from the inbox this page serves; an older backend's stays as it is. */
+export function withWorkView(route, detail) {
+  if (!/^\/v2\/workstreams\/[^/]+$/u.test(route) || !Array.isArray(detail?.units) || detail.work_view === null) return detail;
+  const items = (v2Fixture('/v2/inbox?scope=global')?.items ?? []).filter(i => i.workstream === detail.workstream);
+  const keys = new Set(detail.units.map(u => u.key));
+  const entry = (u) => { const mine = items.filter(i => i.unit_key === u.key); const ask = mine.find(i => wkLane(i) === 'needs_you'); const limit = u.retry_limit;
+    return { done: ['merged', 'closed'].includes(u.activity) && ask === undefined, ref: { key: u.key, status_label: u.status_line, item_ids: mine.map(i => i.id),
+      blocked_reason: limit?.featured ? `Retry limit reached. ${limit.sentence}` : ask?.reason ?? null } }; };
+  const entries = detail.units.map(entry);
+  const { uncertain_note: note = null, ...served } = detail;
+  return { ...served, work_view: { open: entries.filter(e => !e.done).map(e => e.ref), done: entries.filter(e => e.done).map(e => e.ref),
+    planned: (detail.dependency_plan?.nodes ?? []).filter(n => n.unit_key === null).map(n => ({ number: n.number, slug: wkSlug(n.title), title: n.title })),
+    item_ids: items.filter(i => !keys.has(i.unit_key)).map(i => i.id), uncertain: note } };
+}
+
+// ===== v2 fixtures: `?scene=work-active` and `?scene=work-detail` =====
 const WA_WS = 'signal-orchard';
 const WA_UNIT = 'pr:8200';
 const WA_REPOS = ['orchard', 'atlas', 'harbor'];
@@ -110,11 +130,24 @@ const waOrchardUnits = (open) => { const c = waRetry();
   return [open.some(i => i.kind === 'retry_limit_decision') ? { ...first, retry_limit: rlSummaryOf(c.step) } : first, waMoving(9200, 'Publish charts', 1),
     ...Array.from({ length: 18 }, (_, k) => waMerged(7100 + k, `${WA_VERBS[k % 10]} orchard rows ${k + 1}`))]; };
 
-function waWorkstream(i, open) {
+/** Signal Orchard in `work-detail`: its plan, and the Units that plan does not name in a row of settled ones. */
+const waQueued = (n, title, on) => railUnit(`pr:${n}`, title, 'queued', ['pass', 'pending', 'pending', 'pending'], { change: waChange(n, 'open'), badge: 'Queued', tone: 'muted',
+  queue_reason: { kind: 'upstream_unit', sentence: 'Waiting for this Unit to finish its Build:', on: [on], parent: null } });
+const waDetailUnits = (open) => { const [first, moving, ...settled] = waOrchardUnits(open);
+  return [first, moving, waQueued(9300, 'Label the rows', moving.key), waMoving(9301, 'Label the rows', 0), waMoving(9400, 'Repair one broken label', 0), ...settled]; };
+const waNode = (number, title, unit_key, depends_on = []) => ({ number, title, unit_key, depends_on });
+const waDetailPlan = (units) => { const settled = units.slice(5);
+  return { nodes: [...settled.map((u, k) => waNode(k + 1, u.title, u.key, k ? [k] : [])), waNode(19, 'Collect readings', WA_UNIT, [18]), waNode(20, 'Publish charts', units[1].key, [18]),
+    waNode(21, 'Label the rows', units[2].key, [20]), waNode(22, 'Label the rows', units[3].key, [18]), waNode(23, 'Print the season summary', null, [19, 21]), waNode(24, 'Archive the season', null, [23])],
+  outside_unit_keys: [units[4].key] }; };
+
+function waWorkstream(i, open, rich = false) {
   const o = { repo: waRepo(i), created_ms: waAt(i), latest_activity_ms: waAt(i) + WA_HOUR / 2, framing: { define: 'done', design: 'skipped' } };
   const asked = (items) => ({ needs_you_count: items.length, needs: items.map(x => ({ item_id: x.id, kind: x.kind, title: x.title, unit_key: x.unit_key })) });
   const ws = (status, units, extra = {}) => railWs(waSlug(i), waTitle(i), status, units, { ...o, ...extra });
   const n = 3000 + i * 10;
+  if (i === 0 && rich) { const units = waDetailUnits(open.filter(x => x.unit_key === WA_UNIT));
+    return ws(open.length ? 'needs_you' : 'waiting', units, { paused: true, status_label: 'Paused', tone: 'muted', planned_units: 24, dependency_plan: waDetailPlan(units), ...asked(open) }); }
   if (i === 0) return ws(open.length ? 'needs_you' : 'waiting', waOrchardUnits(open.filter(x => x.unit_key === WA_UNIT)), { paused: true, status_label: 'Paused', tone: 'muted', planned_units: 22, ...asked(open) });
   if (i === 1) return ws('needs_you', [], { planned_units: null, ...asked([waPlan(waSlug(1))]) });
   if (i === 4) return ws('waiting', [waMerged(n, 'Read the gauges'), waMoving(n + 1, 'Rebuild the tables', 0)], { paused: true, status_label: 'Paused', tone: 'muted', planned_units: 3 });
@@ -125,20 +158,21 @@ function waWorkstream(i, open) {
   if (i < 90) return ws('waiting', [waMerged(n, 'Read the sources')], { planned_units: 3, work_group: 'idle', status_reason: 'Between units' });
   return ws('done', [waMerged(n, 'Read the sources'), waMerged(n + 1, 'Write the result')]);
 }
-const waServed = ({ work_group: group, work_doubt: _doubt, ...w }) => ({ ...w, finished: group === 'finished' && !w.paused && w.needs_you_count === 0 });
+const waServed = ({ work_group: group, work_doubt: _doubt, ...w }) => ({ dependency_plan: null, ...w, finished: group === 'finished' && !w.paused && w.needs_you_count === 0 });
 
-/** `?scene=work-active` on the dashboard: `{answer}` (its `__fcV2Scene`), else undefined. */
+/** `?scene=work-active|work-detail` on the dashboard: `{answer}` (its `__fcV2Scene`), else undefined. */
 export function workActiveScene(scene) {
-  if (scene !== 'work-active') return undefined;
+  if (!['work-active', 'work-detail'].includes(scene)) return undefined;
+  const rich = scene === 'work-detail';
   const settled = new Set();
   const paused = new Map();  // slug -> what a Pause or Resume sent here left
   const orchard = () => [waRetry().item, WA_REJECTION, WA_ASK].filter(i => !settled.has(i.kind));
   const items = () => [...orchard(), waPlan(waSlug(1)), WA_LEGEND, WA_HARNESS];
-  const all = () => Array.from({ length: 150 }, (_, i) => { const w = waWorkstream(i, orchard()); const now = paused.get(w.workstream);
+  const all = () => Array.from({ length: 150 }, (_, i) => { const w = waWorkstream(i, orchard(), rich); const now = paused.get(w.workstream);
     return now === undefined ? w : { ...w, paused: now, status_label: now ? 'Paused' : RAIL_LABEL[w.status], tone: now ? 'muted' : RAIL_TONE[w.status] }; });
   const detail = (w) => { const c = waRetry(); const open = w.workstream === WA_WS ? orchard() : [];
     const retry = open.some(i => i.kind === 'retry_limit_decision');
-    return railDetail(waServed(w), w.workstream !== WA_WS ? {} : { [WA_UNIT]: { served: { rounds: c.rounds, checks: RAIL_MECH_PASS, retry_limit: retry ? c.step : null,
+    return railDetail({ ...waServed(w), ...(w.work_doubt ? { uncertain_note: w.work_doubt } : {}) }, w.workstream !== WA_WS ? {} : { [WA_UNIT]: { served: { rounds: c.rounds, checks: RAIL_MECH_PASS, retry_limit: retry ? c.step : null,
       actions: [...(retry ? c.actions : []), ...(settled.has('review_rejection') ? [] : WA_REJECTION.actions)] } } }, { actions: w.workstream === waSlug(1) ? waPlan(w.workstream).actions : [],
     ...(w.paused ? { pause: { decision_id: 'd_wa_pause', paused_at_ms: V2_NOW - WA_HOUR / 2, actor: 'owner', why: 'Waiting for the sensor audit.', running: [], held: [], pending_decisions: open.length, forge_operations: [],
       review_href: `/factonio?tab=ledger&workstream=${w.workstream}` } } : {}) }); };
@@ -171,15 +205,15 @@ export function workActiveScene(scene) {
   };
   return { answer: Object.assign(answer, { wkAll: all }) };
 }
-/** `[work-active <path>, [model, payload]]` of its reads (validated like `V2_SCHEMAS`). */
-export const workActiveSceneFixtures = () => {
+/** `[<scene> <path>, [model, payload]]` of its reads (validated like `V2_SCHEMAS`). */
+export const workActiveSceneFixtures = () => ['work-active', 'work-detail'].flatMap(scene => {
   const before = globalThis.__fcV2Scene;
-  const { answer } = workActiveScene('work-active');
+  const { answer } = workActiveScene(scene);
   globalThis.__fcV2Scene = answer;
   try {
     return [['/status', 'StatusResponse'], ['/v2/work/active', 'WorkActiveResponse'], ['/v2/work/active?repo=orchard', 'WorkActiveResponse'], ['/v2/inbox?scope=global', 'InboxResponse'],
       ['/v2/workstreams?scope=global', 'WorkstreamListResponse'], ['/v2/repos', 'ReposResponse'], [`/v2/workstreams/${WA_WS}`, 'WorkstreamDetailResponse'], [`/v2/workstreams/${waSlug(20)}`, 'WorkstreamDetailResponse']]
-      .map(([path, model]) => [`work-active ${path}`, [model, v2Fixture(path)]]);
+      .map(([path, model]) => [`${scene} ${path}`, [model, v2Fixture(path)]]);
   } finally { globalThis.__fcV2Scene = before; }
-};
+});
 """

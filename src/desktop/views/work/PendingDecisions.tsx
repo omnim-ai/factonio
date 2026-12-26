@@ -1,34 +1,40 @@
 // Every decision a Workstream waits for, at once: its needs-you inbox items by Unit (one group per real Unit, then the
 // questions to the Workstream itself), each on its own card, with the receipts of the answers just sent.
 import type { PluginContext } from '@hermes/plugin-sdk'
+import type { ReactNode } from 'react'
 import { useActionExecutor } from '../../api/actions'
 import { laneOf } from '../../api/lanes'
 import { RETRY_KIND, navigatePage } from '../../api/routes'
+import { useState } from '../../api/runtime'
 import { useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import type { AnswerEnd } from '../../api/workerAnswer'
 import { groupBy, plural } from '../../pure/formatters'
-import type { InboxItemV2, WorkstreamDetailResponse } from '../../types/api.generated'
+import type { InboxItemV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
 import { LaneGlyph } from '../inbox/InboxItem'
-import { InterventionCard } from '../inbox/InterventionCard'
+import { InterventionCard, typeLabel } from '../inbox/InterventionCard'
 import { AnswerReceipt } from '../inbox/WorkerAnswer'
+import { useTaxonomy } from '../workstreams/data'
 import { OwnerGates, isGateItem } from '../workstreams/OwnerGates'
 import { DECISION_KIND, RetryDecisionBlock } from '../workstreams/RetryDecision'
 import type { Go, WsRoute } from '../workstreams/route'
+import { byUnitKey } from '../workstreams/UnitRow'
 
 export interface WorkstreamAsks { readonly listed: readonly InboxItemV2[]; readonly pending: number; readonly ends: readonly AnswerEnd[]; readonly quiet: readonly InboxItemV2[] }
 
-/** What the inbox holds for `ws`: its needs-you items as listed, how many still wait, answers whose item left, the rest. */
-export function useWorkstreamAsks(ctx: PluginContext, ws: string): WorkstreamAsks {
+/** What the inbox holds for `ws`, or for its Unit `unit` alone: its needs-you items as listed, how many still wait, answers
+ * whose item left, the rest. */
+export function useWorkstreamAsks(ctx: PluginContext, ws: string, unit: string | null = null): WorkstreamAsks {
   const executor = useActionExecutor(ctx)
-  const own = (useGlobalInbox(ctx).inbox.data?.items ?? []).filter(i => i.workstream === ws)
-  const ends = useAnswerEnds(ctx).keptOf(ws).filter(e => !own.some(i => i.id === e.item.id))
+  const isOwn = (i: InboxItemV2) => i.workstream === ws && (unit === null || i.unit_key === unit)
+  const own = (useGlobalInbox(ctx).inbox.data?.items ?? []).filter(isOwn)
+  const ids = new Set(own.map(i => i.id))
+  const ends = useAnswerEnds(ctx).keptOf(ws).filter(e => isOwn(e.item) && !ids.has(e.item.id))
   return { listed: executor.listed(own), pending: executor.pending(own).length, ends, quiet: own.filter(i => laneOf(i) !== 'needs_you') }
 }
 
-function Ask({ ctx, item, detail }: { ctx: PluginContext; item: InboxItemV2; detail: WorkstreamDetailResponse }) {
-  const unit = item.kind === RETRY_KIND ? detail.units.find(u => u.key === item.unit_key) : undefined
-  if (unit !== undefined) return <RetryDecisionBlock ctx={ctx} item={item} unit={unit} actions={unit.actions.filter(a => a.kind === DECISION_KIND)} />
+function Ask({ ctx, item, unit }: { ctx: PluginContext; item: InboxItemV2; unit: UnitDetailV2 | undefined }) {
+  if (item.kind === RETRY_KIND && unit !== undefined) return <RetryDecisionBlock ctx={ctx} item={item} unit={unit} actions={unit.actions.filter(a => a.kind === DECISION_KIND)} />
   if (isGateItem(item)) return <OwnerGates ctx={ctx} items={[item]} actions={[]} />
   return <article className="fc2-work-item" data-needs="true" data-lane="needs_you" data-id={item.id} data-kind={item.kind}><InterventionCard ctx={ctx} item={item} /></article>
 }
@@ -38,16 +44,59 @@ function Receipt({ ctx, id }: { ctx: PluginContext; id: string }) {
   return end === null ? null : <AnswerReceipt ctx={ctx} end={end} />
 }
 
-export function PendingDecisions({ ctx, detail, asks, go }: { ctx: PluginContext; detail: WorkstreamDetailResponse; asks: WorkstreamAsks; go: Go }) {
+const askDomId = (id: string): string => `fc2-ask-${encodeURIComponent(id)}`
+const toAsk = (id: string): void => {
+  const el = globalThis.document?.getElementById?.(askDomId(id))
+  try {
+    el?.scrollIntoView?.({ block: 'start' })
+    el?.focus?.({ preventScroll: true })
+  } catch { /* focus is best-effort */ }
+}
+
+/** One link per decision, in the order they are shown, and `Next` through them. */
+function Jumps({ ctx, items }: { ctx: PluginContext; items: readonly InboxItemV2[] }) {
+  const taxonomy = useTaxonomy(ctx)
+  const [at, setAt] = useState(0)
+  const go = (n: number) => { setAt(n); const item = items[n]; if (item !== undefined) toAsk(item.id) }
+  return <nav className="fc2-asked-jumps" aria-label="Pending decisions">
+    {items.map((i, n) => <button key={i.id} type="button" className="fc2-link" data-action="goto-ask" data-ask={i.id} title={i.title} onClick={() => go(n)}>{typeLabel(i, taxonomy)}</button>)}
+    {items.length > 1 ? <button key="next" type="button" className="fc2-link" data-action="next-ask" onClick={() => go((at + 1) % items.length)}>{'Next'}</button> : null}
+  </nav>
+}
+
+/** The Unit a group of decisions is on: its title opens it. One this read does not serve is named as such, never by its key. */
+function GroupHead({ id, unit, go }: { id: string | null; unit: UnitDetailV2 | undefined; go: Go }) {
+  if (id === null) return <h4 className="fc2-stage-sub">{'This Workstream'}</h4>
+  if (unit === undefined) return <h4 className="fc2-stage-sub">{'A Unit this read does not show'}</h4>
+  const change = unit.change?.change_id
+  return <h4 className="fc2-stage-sub">
+    {'Unit'}
+    <button key="u" id={`fc2-asked-${encodeURIComponent(id)}`} type="button" className="fc2-link" data-action="open-unit" onClick={() => go({ unit: id, stage: null })}>{unit.title}</button>
+    {typeof change === 'number' ? <span key="c" className="fc2-sec-note">{`Change #${String(change)}`}</span> : null}
+  </h4>
+}
+
+interface PendingProps {
+  readonly ctx: PluginContext; readonly detail: WorkstreamDetailResponse; readonly asks: WorkstreamAsks; readonly go: Go
+  /** Shown inside one Unit: its groups need no heading. */
+  readonly within?: boolean
+  /** An item shown another way than on its card. */
+  readonly instead?: (item: InboxItemV2) => ReactNode
+}
+
+export function PendingDecisions({ ctx, detail, asks, go, within = false, instead = () => null }: PendingProps) {
   const groups = [...groupBy(asks.listed, i => i.unit_key ?? null)]
-  const nameOf = (key: string) => detail.units.find(u => u.key === key)?.title
+  const units = byUnitKey(detail.units)
+  const unitOf = (key: string | null) => (key === null ? undefined : units.get(key))
   return <section className="fc2-asked" aria-labelledby="fc2-asked-h" data-section="decisions-needed">
-    <h3 key="h" id="fc2-asked-h" className="fc2-sec-head">{asks.pending === 1 ? '1 decision needs you' : `${plural(asks.pending, 'decision', 'decisions')} need you`}</h3>
+    <div key="h" className="fc2-asked-head">
+      <h3 key="h" id="fc2-asked-h" className="fc2-sec-head">{asks.pending === 1 ? '1 decision needs you' : `${plural(asks.pending, 'decision', 'decisions')} need you`}</h3>
+      {asks.listed.length === 0 ? null : <Jumps key="j" ctx={ctx} items={groups.flatMap(([, items]) => items)} />}
+    </div>
     {asks.ends.map(e => <Receipt key={e.item.id} ctx={ctx} id={e.item.id} />)}
     {groups.map(([key, items]) => <section key={key ?? ''} className="fc2-asked-unit" data-unit={key ?? undefined}>
-      <h4 key="h" className="fc2-stage-sub">{key === null ? 'This Workstream'
-        : ['Unit', <button key="u" type="button" className="fc2-link" data-action="open-unit" onClick={() => go({ unit: key, stage: null })}>{nameOf(key) ?? key}</button>]}</h4>
-      {items.map(i => <Ask key={i.id} ctx={ctx} item={i} detail={detail} />)}
+      {within ? null : <GroupHead key="h" id={key} unit={unitOf(key)} go={go} />}
+      {items.map(i => <div key={i.id} id={askDomId(i.id)} className="fc2-ask" tabIndex={-1} role="group" aria-label={i.title}>{instead(i) ?? <Ask ctx={ctx} item={i} unit={unitOf(i.unit_key ?? null)} />}</div>)}
     </section>)}
   </section>
 }

@@ -1,7 +1,8 @@
 // What the owner opened or typed in a sidebar control, kept in memory under the control's exact terms. A refresh that moves the
 // control mounts it anew in another place, in the render that removes the old one: the new one starts from what the old one
 // had, and a change made by either reaches whichever is mounted. It goes with its last control, except typed text (a draft)
-// while an inbox read still offers its very terms: a fold, another question or a failed post never lose it.
+// while an inbox read still offers its very terms: a fold, another question or a failed post never lose it. On the page the
+// same holds between its own controls, apart from the sidebar's, for as long as `Work` is on show (`useKeptForms`).
 import type { ActionV2, InboxItemV2 } from '../types/api.generated'
 import { actionId } from './actionOffer'
 import { boundedSet, getOrCreate } from './registry'
@@ -19,14 +20,23 @@ export const termsKey = (action: Terms, part: string): string => JSON.stringify(
 type Copy = (value: never) => void
 interface Kept { value: unknown; readonly copies: Set<Copy> }
 
-const isBlank = (draft: unknown): boolean => Object.values(draft as Readonly<Record<string, string>>).every(v => v === '')
+const isBlank = (draft: unknown): boolean => draft === null || Object.values(draft as Readonly<Record<string, string>>).every(v => v === '')
+const PAGE = 'page '
+/** `key` for a control on the page: never shared with the sidebar's copy. */
+export const onPage = (key: string): string => `${PAGE}${key}`
+/** Whether a page control left something to come back to: an open form, or typed text. */
+const isInUse = (key: string, value: unknown): boolean => (key.endsWith(`,"${DRAFT}"]`) ? !isBlank(value) : value !== null && value !== false && value !== '')
 
 class Carried {
   private readonly kept = new Map<string, Kept>()
   /** The drafts each inbox (by chat scope) offers the terms of, as last read. */
   private readonly asked = new Map<string, Set<string>>()
+  /** How many views keep page forms whose control is off show. */
+  private keepers = 0
 
   get(key: string): Kept | undefined { return this.kept.get(key) }
+  /** What a new control starts from; one on the page only where page forms are kept. */
+  start(key: string): Kept | undefined { return key.startsWith(PAGE) && this.keepers === 0 ? undefined : this.kept.get(key) }
 
   /** `copy` is mounted with `value`; the answer lets go of it. */
   hold(key: string, value: unknown, copy: Copy): () => void {
@@ -36,18 +46,29 @@ class Carried {
     return () => {
       entry.copies.delete(copy)
       if (entry.copies.size > 0) return
-      if ([...this.asked.values()].some(keys => keys.has(key)) && !isBlank(entry.value)) boundedSet(this.kept, key, entry, KEPT)
+      const asked = [...this.asked.values()].some(keys => keys.has(key)) && !isBlank(entry.value)
+      if (asked || (this.keepers > 0 && key.startsWith(PAGE) && isInUse(key, entry.value))) boundedSet(this.kept, key, entry, KEPT)
       else this.kept.delete(key)
     }
   }
 
-  /** `value`, at once in every mounted copy. */
+  /** `value`, at once in every mounted copy; the page's copies each keep their own while shown. */
   put(key: string, value: unknown): void {
     const entry = this.kept.get(key)
     if (entry === undefined) return
     entry.value = value
-    for (const copy of entry.copies) copy(value as never)
+    if (!key.startsWith(PAGE)) for (const copy of entry.copies) copy(value as never)
     if (entry.copies.size === 0 && isBlank(value)) this.kept.delete(key)
+  }
+
+  /** Keep page forms while the caller is on show; the answer lets the ones off show go. */
+  keepPage(): () => void {
+    this.keepers += 1
+    return () => {
+      this.keepers -= 1
+      if (this.keepers > 0) return
+      for (const [key, entry] of [...this.kept]) if (key.startsWith(PAGE) && entry.copies.size === 0) this.kept.delete(key)
+    }
   }
 
   /** What `scope`'s inbox offers now; a draft whose terms it no longer does is forgotten, unless its form is on show. */
@@ -68,7 +89,7 @@ const storeOf = (scope: object): Carried => getOrCreate(stores, scope, () => new
 export function useCarried<T extends string | boolean | object | null>(ctx: object, key: string | null, init: T) {
   const store = storeOf(scopeOf(ctx))
   const [value, setValue] = useState<T>(() => {
-    const entry = key === null ? undefined : store.get(key)
+    const entry = key === null ? undefined : store.start(key)
     return entry === undefined ? init : entry.value as T
   })
   // The old control's cleanup runs before the new one's effect, and after the new one read the value above.
@@ -77,18 +98,26 @@ export function useCarried<T extends string | boolean | object | null>(ctx: obje
   const set = (next: T | ((prev: T) => T)) => {
     const entry = key === null ? undefined : store.get(key)
     const to = entry !== undefined && typeof next === 'function' ? next(entry.value as T) : next
-    setValue(to)
+    setValue(key?.startsWith(PAGE) === true ? next : to)
     if (key !== null) store.put(key, to)
   }
   return [value, set] as const
 }
 
-/** What was typed for `action`, under its exact terms (`key` null: on the page, where nothing moves). */
-export const useDraft = (ctx: object, action: Terms, keep: boolean) =>
-  useCarried<Readonly<Record<string, string>>>(ctx, keep ? termsKey(action, DRAFT) : null, {})
+/** What was typed for `action`, under its exact terms (`rail`: in the sidebar, else on the page). */
+export const useDraft = (ctx: object, action: Terms, rail: boolean) =>
+  useCarried<Readonly<Record<string, string>>>(ctx, rail ? termsKey(action, DRAFT) : onPage(termsKey(action, DRAFT)), {})
+
+/** While mounted, a page form that goes off show (another Unit is opened) is as it was when it is shown again. */
+export function useKeptForms(ctx: object): void {
+  const store = storeOf(scopeOf(ctx))
+  useEffect(() => store.keepPage(), [store])
+}
 
 /** Once `action` was recorded in request scope `scope`, nothing typed for it comes back. */
-export const forgetDraft = (scope: object, action: Terms): void => { storeOf(scope).put(termsKey(action, DRAFT), {}) }
+export const forgetDraft = (scope: object, action: Terms): void => {
+  for (const key of [termsKey(action, DRAFT), onPage(termsKey(action, DRAFT))]) storeOf(scope).put(key, {})
+}
 
 /** Keep drafts while the inbox of chat scope `scope` offers their terms; `items` undefined: not read, so nothing changes. */
 export function useAskedDrafts(ctx: object, scope: string, items: readonly InboxItemV2[] | undefined): void {

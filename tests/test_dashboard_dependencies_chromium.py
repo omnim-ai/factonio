@@ -4,7 +4,8 @@
 Depends-on chip with visible focus, and Enter or Space focuses its plan row in view without navigating or fetching.
 A stacked reason's link is a separate Tab stop beside its row's own button, which still covers the rest of the row.
 Refreshes that change a focused row's reason under real React keep that very button focused and the whole row clickable.
-The legacy scene renders today's list without a table or reason line."""
+The detail lists the Units in the served `work_view` order, each with its plan number and chips; the legacy scene, whose
+backend serves no `work_view`, renders the earlier detail without a table or reason line."""
 
 from __future__ import annotations
 
@@ -30,28 +31,29 @@ MEASURE_JS = r"""(() => {
   const ratio = el => { const bg = backdrop(el), fg = over(parse(getComputedStyle(el).color), bg); const [a, b] = [lum(fg), lum(bg)].sort((x, y) => y - x); return (a + 0.05) / (b + 0.05); };
   const work = [...document.querySelectorAll('.fc2-work-list, .fc2-work-detail')];
   const all = sel => work.flatMap(r => [...r.querySelectorAll(sel)]);
-  const text = all('.fc2-unit-reason, .fc2-unit-ref, .fc2-parent-ref, .fc2-deps th, .fc2-dep-num, .fc2-dep-open, .fc2-dep-plain, .fc2-dep-state, .fc2-dep-none, .fc2-dep-chip, .fc2-dep-outside');
+  const text = all('.fc2-unit-reason, .fc2-unit-ref, .fc2-parent-ref, .fc2-wunit-open, .fc2-wunit-plain, .fc2-wunit-sub, .fc2-wunit-deps, .fc2-dep-chip');
   const shown = all('.fc2-parent-ref').filter(e => e.getClientRects().length > 0); // the list pane is hidden at 1024 px
-  const controls = [...shown, ...all('.fc2-dep-chip, .fc2-dep-open, .fc2-deps [data-action="open-change"]')];
-  const box = el => el.getBoundingClientRect();
+  const controls = [...shown, ...all('.fc2-dep-chip, .fc2-wunit-open, .fc2-wunit [data-action="open-change"]')];
+  const box = el => (el.matches('.fc2-wunit-open') ? el.closest('.fc2-wunit') : el).getBoundingClientRect(); // its button covers the row
   return {
     overflow: document.body.dataset.qaOverflow ?? null,
     scroll_x: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-    table: document.querySelectorAll('.fc2-work-detail .fc2-deps').length, rows: all('.fc2-dep-row').length,
-    outside: all('.fc2-dep-outside').map(e => e.textContent), reasons: all('.fc2-unit-reason').length,
+    planned: all('.fc2-wunit[data-dep]').length, rows: all('.fc2-wunit').length,
+    outside: all('.fc2-wunit-sub').filter(e => e.textContent.endsWith('Outside the plan')).length, reasons: all('.fc2-unit-reason').length,
     parents: all('.fc2-parent-ref').map(e => [e.textContent, e.href, e.closest('button') === null]),
     shown_parents: shown.length,
     contrast: Math.min(99, ...text.map(ratio)), low: text.filter(e => ratio(e) < 4.5).map(e => `${e.className}:${ratio(e).toFixed(2)}`),
-    changes: all('.fc2-deps [data-action="open-change"]').map(e => [e.textContent, Number(ratio(e).toFixed(2))]),
+    changes: all('.fc2-wunit [data-action="open-change"]').map(e => [e.textContent, Number(ratio(e).toFixed(2))]),
     small: controls.filter(e => box(e).width < 24 || box(e).height < 24).map(e => `${e.className}:${box(e).width}x${box(e).height}`),
     short: controls.filter(e => e.dataset.action !== 'focus-dep' && e.textContent.length <= 2).map(e => [e.dataset.action, e.textContent, box(e).width, box(e).height]),
-    clipped: all('.fc2-deps td, .fc2-deps td *, .fc2-unit-reason, .fc2-unit-reason *').filter(e => e.clientWidth > 0 && e.scrollWidth > e.clientWidth + 1).map(e => e.className || e.tagName),
-    outside_table: all('.fc2-deps').filter(t => box(t).right > box(t.closest('.fc2-work-detail')).right + 0.5).length,
+    clipped: all('.fc2-wunit, .fc2-wunit *, .fc2-unit-reason, .fc2-unit-reason *').filter(e => e.clientWidth > 0 && e.scrollWidth > e.clientWidth + 1).map(e => e.className || e.tagName),
+    outside_pane: all('.fc2-wunit').filter(t => box(t).right > box(t.closest('.fc2-work-detail')).right + 0.5).length,
   };
 })()"""
 
-# Focus row 4's Change link, Tab to its first chip, then activate it (`key`).
-CHIP_JS = r"""(() => { document.querySelector('.fc2-dep-row[data-dep="4"] [data-action="open-change"]').focus(); window.__fcProbeHref = location.href; })()"""
+# Focus row 4's title, Tab to its first chip, then activate it (`key`).
+OPEN_DONE_JS = "document.querySelector('.fc2-work-detail [data-section=done-units] .fc2-disc-btn[aria-expanded=false]')?.click()"
+CHIP_JS = r"""(() => { document.querySelector('.fc2-dep-row[data-dep="4"] [data-action="open-unit"]').focus(); window.__fcProbeHref = location.href; })()"""
 ROW_JS = r"""(() => { const a = document.activeElement, r = a.getBoundingClientRect();
   return { id: a.id, tag: a.tagName, href_same: location.href === window.__fcProbeHref, in_view: r.top >= 0 && r.bottom <= innerHeight,
     outline: getComputedStyle(a).outlineStyle }; })()"""
@@ -121,6 +123,8 @@ def _run(mod: Any, page: Any, base: str) -> dict[str, Any]:
                 page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 1100, "deviceScaleFactor": 1, "mobile": False})
                 page.goto(f"{base}/__harness/dashboard.html?scene={scene}&status=all&theme={theme}")
                 page.settle(300)
+                page.evaluate(OPEN_DONE_JS)
+                page.settle(100)
                 out[f"{scene} {width} {theme}"] = page.evaluate(MEASURE_JS)
     page.goto(f"{base}/__harness/dashboard.html?scene=dependencies-stacked-no-plan&status=all")
     page.settle(300)
@@ -151,7 +155,7 @@ class TestWorkDependenciesInChromium(unittest.TestCase):
             if " chip " in name:
                 continue
             with self.subTest(scene=name):
-                self.assertEqual((r["overflow"], r["scroll_x"], r["clipped"], r["outside_table"]), ("", False, [], 0), json.dumps(r))
+                self.assertEqual((r["overflow"], r["scroll_x"], r["clipped"], r["outside_pane"]), ("", False, [], 0), json.dumps(r))
 
     def test_new_text_reads_at_4_5_to_1_and_new_controls_are_24_px(self):
         for name, r in self.rows.items():
@@ -161,7 +165,7 @@ class TestWorkDependenciesInChromium(unittest.TestCase):
                 self.assertEqual((r["low"], r["small"]), ([], []))
                 self.assertGreaterEqual(r["contrast"], 4.5)
 
-    def test_plan_table_change_links_read_at_4_5_to_1_in_both_themes(self):
+    def test_plan_row_change_links_read_at_4_5_to_1_in_both_themes(self):
         for (react, rows), scene, width, theme in itertools.product(self.runs.items(), ("dependencies", "dependencies-stress"), WIDTHS, ("dark", "light")):
             changes = rows[f"{scene} {width} {theme}"]["changes"]
             with self.subTest(react=react, scene=scene, width=width, theme=theme):
@@ -178,12 +182,12 @@ class TestWorkDependenciesInChromium(unittest.TestCase):
 
     def test_each_scene_renders_its_served_fields_only(self):
         for (react, rows), width, theme in itertools.product(self.runs.items(), WIDTHS, ("dark", "light")):
-            got = {s: tuple(rows[f"{s} {width} {theme}"][k] for k in ("table", "rows", "outside", "reasons")) for s in SCENES}
+            got = {s: tuple(rows[f"{s} {width} {theme}"][k] for k in ("planned", "rows", "outside", "reasons")) for s in SCENES}
             with self.subTest(react=react, width=width, theme=theme):
-                # Reasons: the detail and the list each show every served one (2 Queued Units; 5 under stress).
-                self.assertEqual(got, {"dependencies": (1, 5, ["Outside the plan"], 4), "dependencies-no-plan": (0, 0, [], 4),
-                                       "dependencies-stress": (1, 12, ["Outside the plan"], 10), "dependencies-legacy": (0, 0, [], 0),
-                                       "dependencies-stacked": (1, 5, ["Outside the plan"], 6), "dependencies-stacked-no-plan": (0, 0, [], 6)})
+                # Rows with a plan number, all rows, those outside the plan. Reasons: the detail and the list each show every
+                # served one (2 Queued Units; 5 under stress).
+                self.assertEqual(got, {"dependencies": (5, 6, 1, 4), "dependencies-no-plan": (0, 5, 0, 4), "dependencies-stress": (12, 14, 2, 10),
+                                       "dependencies-legacy": (0, 0, 0, 0), "dependencies-stacked": (5, 6, 1, 6), "dependencies-stacked-no-plan": (0, 5, 0, 6)})
 
     def test_a_stacked_reason_links_only_its_reference_outside_every_button(self):
         for name, r in self.rows.items():
@@ -219,7 +223,7 @@ class TestWorkDependenciesInChromium(unittest.TestCase):
                 r = self.runs[react][f"chip {key}"]
                 self.assertEqual((r["chip"]["action"], r["chip"]["label"], r["chip"]["focus_visible"]), ("focus-dep", "Go to Unit 2", True))
                 self.assertNotEqual(r["chip"]["outline"].split()[0], "none")
-                self.assertEqual(r["row"], {"id": f"fc2-dep-{WS}-2", "tag": "TR", "href_same": True, "in_view": True, "outline": "solid"})
+                self.assertEqual(r["row"], {"id": f"fc2-dep-{WS}-2", "tag": "LI", "href_same": True, "in_view": True, "outline": "solid"})
                 self.assertEqual(r["after"]["rest_calls"], r["chip"]["rest_calls"])  # no fetch on dependency navigation
 
 

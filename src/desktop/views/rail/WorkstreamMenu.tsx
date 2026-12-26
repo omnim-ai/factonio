@@ -1,6 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
 import { isStaleState, refreshStale } from '../../api/actions'
+import { onPage, useCarried } from '../../api/carried'
 import { usePendingLocks, useRefusals } from '../../api/locks'
 import { inspectorHref } from '../../api/routes'
 import { host, useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
@@ -153,7 +154,7 @@ const Confirm = ({ action, ws, eligible, onAnswer, onDone, onCancel }: InlinePro
   : <ActionConfirm action={action} ws={ws} onDone={onDone} onCancel={onCancel} eligible={eligible} />)
 
 function Menu({ ctx, ws, inWorkstreams = false, onPause }: MenuProps) {
-  const [menu, setMenu] = useState<MenuState>('closed')
+  const [menu, setMenu] = useCarried<MenuState>(ctx, onPause === undefined ? null : onPage(`menu ${ws.workstream}`), 'closed')
   const [outcome, setOutcome] = useState<PauseAnswer | null>(null)
   const { offered, inline } = useMenuActions(ctx, ws, onPause !== undefined)
   const button = useRef<HTMLButtonElement | null>(null)

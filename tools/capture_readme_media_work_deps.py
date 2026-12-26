@@ -93,7 +93,7 @@ export function workDepsScene(scene) {
   const main = railWs(WD_WS, stress ? 'Twelve-Unit platform rollout' : 'Insights performance plots', 'in_progress', units,
     { framing: { define: 'done', design: 'skipped' }, planned_units: stress ? 12 : 5, dependency_plan: scene.endsWith('-no-plan') ? null : stress ? WD_STRESS_PLAN : WD_PLAN });
   const list = railList('global', [main, WD_HOUSE_WS].map(w => (scene === 'dependencies-legacy' ? wdLegacy(w) : w)));
-  const details = Object.fromEntries(list.workstreams.map(w => [`/v2/workstreams/${w.workstream}`, railDetail(w)]));
+  const details = Object.fromEntries(list.workstreams.map(w => [`/v2/workstreams/${w.workstream}`, { ...railDetail(w), ...(scene === 'dependencies-legacy' ? { work_view: null } : {}) }]));
   const answer = (route, query = '') => sceneRoute(route, query, { list: () => list, details });
   return { answer, ws: WD_WS };
 }

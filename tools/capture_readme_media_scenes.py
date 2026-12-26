@@ -74,7 +74,7 @@ DASHBOARD_HTML = f"""<!doctype html>
     // passing CI (`ciFreshnessScene`), in the Inspector at its Merge Gate.
     // `?scene=direct-gates`: one waiting Plan, Promise and Merge-only decision (`directGatesScene`), on the Work list.
     // `?tab=resources|settings&section=policy&scene=resources-live|stale|legacy|editor|policy-error` (`resourcesScene`).
-    // `?tab=work&scene=work-active`: a long Work tab of invented Workstreams (`workActiveScene`).
+    // `?tab=work&scene=work-active|work-detail`: a long Work tab of invented Workstreams (`workActiveScene`).
     const lanes = workActiveScene(qs.get('scene'))?.answer ?? cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? resourcesScene(qs.get('scene')) ?? retryLimit?.answer;
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
