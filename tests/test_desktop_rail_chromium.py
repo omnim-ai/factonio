@@ -1,9 +1,9 @@
-"""The Desktop rail laid out by headless Chromium with the host's real React reconciler. The pinned `Needs you` stack
-sticks right under the dynamically sized top bar while the pane scrolls, is capped at half the pane with every action
-still reachable inside it, and `Show unit` lands below the whole pinned area, at a narrow and a wide pane. Real key
-presses: Escape closes an open stage's detail from its row or its detail, and a control Tab focuses inside the capped
-stack stays in its visible box through a re-render, under both renderers. A live Define row is one line; its model shows
-once the step is opened. Checks sharing one served name stay one row each across polls."""
+"""The Desktop rail laid out by headless Chromium with the host's real React reconciler. Pending questions sit in their
+own context: `Next` opens, scrolls to and focuses each one once under the dynamically sized top bar, `Show unit` lands
+there too, nothing ever widens the pane, and late work never moves focus or the scroll offset. Real key presses: Escape
+closes an open stage's detail from its row or its detail, and every control Tab reaches is in view with a visible
+outline. A live Define row is one line; its model shows once the step is opened. Checks sharing one served name stay
+one row each across polls."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ from typing import Any
 
 from tests._env import PLUGIN_ROOT
 
-PANES = (260, 560)
-HEIGHT = 550  # px: the reviewed short pane, so both stacks below sit in a scrolling rail
+PANES = (260, 320, 560)
+HEIGHT = 550  # px: the reviewed short pane, so every question below sits in a scrolling rail
 
 
 def _focus_module() -> Any:
@@ -47,68 +47,416 @@ def _probe(react: str, run: Callable[[Any, Any, str], dict[Any, Any]]) -> dict[A
         httpd.server_close()
 
 
-def _pinned_rows() -> dict[tuple[str, int], dict[str, Any]]:
-    def run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
-        rows: dict[tuple[str, int], dict[str, Any]] = {}
-        for pane in PANES:
-            # verify-failure serves one 78px card; the default sidebar serves three, past half the pane even shut.
-            rows[("short", pane)] = mod.run_pinned(page, base, "verify-failure", pane, HEIGHT)
-            rows[("oversized", pane)] = mod.run_pinned(page, base, "", pane, HEIGHT)
-            rows[("oversized-open", pane)] = mod.run_pinned(page, base, "", pane, HEIGHT, grow=True)
-        return rows
-
-    return _probe("real", run)
-
-
-class TestPinnedNeedsStackInChromium(unittest.TestCase):
+class TestPendingQuestionsInChromium(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.rows = _pinned_rows()
+        def run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            return {(scene, pane, theme): mod.run_pending(page, base, scene, pane, HEIGHT, theme)
+                    for scene in ("", "sign") for pane in PANES for theme in ("dark", "light")}
 
-    def test_the_stack_sticks_right_under_the_top_bar_however_tall_the_bar_wraps(self):
-        for (kind, pane), r in self.rows.items():
-            with self.subTest(kind=kind, pane=pane):
-                top, end = r["top"], r["end"]
-                self.assertEqual((top["position"], top["rail"]["height"]), ("sticky", HEIGHT))
-                self.assertGreater(end["scroll"], 0)  # the rail really scrolled under it
-                self.assertEqual(end["head"], top["head"])
-                self.assertEqual(end["needs"]["top"], end["head"]["bottom"])
-                self.assertEqual(end["needs"]["height"], top["needs"]["height"])
-        # The bar wraps taller at the narrow pane, and the stack's offset follows it.
-        self.assertGreater(self.rows[("short", 260)]["end"]["head"]["height"], self.rows[("short", 560)]["end"]["head"]["height"])
+        cls.rows = _probe("real", run)
 
-    def test_a_short_stack_keeps_its_full_height_without_scrolling_inside(self):
-        for pane in PANES:
+    def test_nothing_is_open_focused_or_scrolled_on_the_first_view(self):
+        for case, r in self.rows.items():
+            with self.subTest(case=case):
+                f = r["first"]
+                self.assertEqual((f["open"], f["focus"], f["units"], f["scroll"]), ([], None, 0, 0))
+                self.assertGreaterEqual(len(r["rows"]), 2)
+
+    def test_next_opens_and_focuses_each_question_once_in_order_then_wraps_and_opens_no_unit(self):
+        for case, r in self.rows.items():
+            with self.subTest(case=case):
+                self.assertEqual([v["open"] for v in r["visits"]], [[i] for i in [*r["rows"], r["rows"][0]]])
+                self.assertEqual([(v["focus"], v["action"], v["units"], v["hash"]) for v in r["visits"]],
+                                 [(v["open"][0], "toggle-item", 0, r["first"]["hash"]) for v in r["visits"]])
+
+    def test_next_lands_the_question_right_under_the_top_bar_however_tall_it_wraps(self):
+        for case, r in self.rows.items():
+            for i, v in enumerate(r["visits"]):
+                with self.subTest(case=case, visit=i):
+                    self.assertGreaterEqual(v["box"]["top"], v["head"]["bottom"])
+                    self.assertLessEqual(v["box"]["bottom"], v["rail"]["bottom"])
+                    if 0 < v["scroll"] < v["max"] - 1:  # neither end of the list
+                        self.assertLessEqual(v["box"]["top"], v["head"]["bottom"] + 12)
+        self.assertGreater(self.rows[("", 260, "dark")]["first"]["head"]["height"], self.rows[("", 560, "dark")]["first"]["head"]["height"])
+
+    def test_the_pane_never_scrolls_sideways_with_any_review_open(self):
+        for case, r in self.rows.items():
+            with self.subTest(case=case):
+                self.assertEqual({v["wide"] for v in [r["first"], *r["visits"], r["closed"]]}, {0})
+
+    def test_show_unit_lands_its_unit_under_the_top_bar_and_closing_returns_focus_to_the_question(self):
+        for case, r in self.rows.items():
+            with self.subTest(case=case):
+                shown, closed = r["shown"], r["closed"]
+                self.assertEqual((shown["action"], shown["units"]), ("toggle-unit", 1))
+                self.assertGreaterEqual(shown["box"]["top"], shown["head"]["bottom"])
+                self.assertLessEqual(shown["box"]["bottom"], shown["rail"]["bottom"])
+                self.assertEqual((closed["open"], closed["focus"], closed["action"]), ([], r["rows"][0], "toggle-item"))
+
+
+class TestLateWorkInChromium(unittest.TestCase):
+    def test_a_new_question_and_failing_units_move_neither_focus_nor_scroll_and_open_nothing(self):
+        for pane, r in _probe("real", lambda mod, page, base: {p: mod.run_late_work(page, base, p, HEIGHT) for p in PANES}).items():
             with self.subTest(pane=pane):
-                r = self.rows[("short", pane)]
-                self.assertLess(r["top"]["needs"]["height"], HEIGHT / 2)
-                self.assertEqual(r["end"]["inner"][0], r["end"]["inner"][1])
-
-    def test_an_oversized_stack_is_capped_at_half_the_pane_and_scrolls_inside_with_every_action_reachable(self):
-        for kind in ("oversized", "oversized-open"):
-            for pane in PANES:
-                with self.subTest(kind=kind, pane=pane):
-                    r = self.rows[(kind, pane)]
-                    end, last = r["end"], r["last"]
-                    self.assertLessEqual(end["needs"]["height"], HEIGHT / 2 + 0.5)
-                    self.assertGreater(end["inner"][0], end["inner"][1])
-                    self.assertGreaterEqual(end["rail"]["bottom"] - end["needs"]["bottom"], HEIGHT / 4)  # workstreams stay usable
-                    self.assertTrue(last["focused"])
-                    self.assertGreaterEqual(last["box"]["top"], last["needs"]["top"])
-                    self.assertLessEqual(last["box"]["bottom"], last["needs"]["bottom"])
-
-    def test_show_unit_lands_the_focused_unit_below_the_pinned_area(self):
-        for kind in ("oversized", "oversized-open"):
-            for pane in PANES:
-                with self.subTest(kind=kind, pane=pane):
-                    shown = self.rows[(kind, pane)]["shown"]
-                    self.assertIsNotNone(shown)
-                    self.assertEqual(shown["action"], "toggle-unit")
-                    self.assertGreaterEqual(shown["box"]["top"], shown["needs"]["bottom"])
-                    self.assertLessEqual(shown["box"]["bottom"], shown["rail"]["bottom"])
+                before, after = r["before"], r["after"]
+                self.assertEqual(before["scroll"], 120)
+                self.assertEqual(after["rows"], before["rows"] + 1)
+                self.assertGreater(after["failing"], before["failing"])
+                self.assertEqual({k: after[k] for k in ("focus", "scroll", "open")}, {k: before[k] for k in ("focus", "scroll", "open")})
 
 
-# AI Verification rejected (open by default) and waiting (closed by default), at the reviewed narrow pane.
+# An open review with its form open, its text half selected and focused, then what each poll of `__serve(change)` leaves of
+# it. `change` edits the served list; `form` is the control that opens the form.
+MOVED_REVIEW_JS = r"""(async (item, form) => {
+  const wait = () => new Promise(r => setTimeout(r, 150));
+  const row = () => document.querySelector(`.fc2-asks > [data-id="${item}"]`);
+  const base = window.__fcV2Scene;
+  let change = w => w;
+  window.__fcV2Scene = (route, query) => {
+    const served = base(route, query);
+    return route === '/v2/workstreams' ? { ...served, workstreams: served.workstreams.flatMap(w => change(w)) } : served;
+  };
+  window.__serve = async next => {
+    change = next;
+    window.__fcMock.__version++;
+    (await import('react')).__rerender();
+    await wait();
+    const at = document.activeElement, field = row()?.querySelector('textarea[name="why"]');
+    return { text: field?.value ?? null, focus: at === field ? 'field' : at?.dataset?.action ?? at?.tagName, selection: [field?.selectionStart, field?.selectionEnd],
+      unit: row()?.closest('.fc2-u')?.dataset.activity ?? null, place: row()?.parentElement.getAttribute('aria-label') ?? null, scroll: document.querySelector('.fc2-rail').scrollTop };
+  };
+  window.__step = (ws, design) => w => (w.workstream !== ws ? w : { ...w, framing_steps: ['define', 'design'].map(phase => ({ phase, label: phase === 'define' ? 'Define' : 'Design',
+    status: phase === 'define' ? 'pass' : design, card_count: 1, latest: null, wall_seconds: null, started_ms: null, ended_ms: null, need: null, arena_count: 0 })) });
+  window.__without = ws => w => (w.workstream === ws ? [] : [w]);
+  window.__done = ws => w => (w.workstream !== ws ? w : { ...w, units: w.units.map(u => ({ ...u, state: 'merged' })) });
+  window.__open = async (first) => {
+    await window.__serve(first);
+    row().querySelector('[data-action="toggle-item"]').click();
+    await wait();
+    [...row().querySelectorAll('[data-action="open-confirm"]')].find(b => b.textContent === form).click();
+    await wait();
+    const field = row().querySelector('textarea[name="why"]');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'Split it in two');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    await wait();
+    field.focus();
+    field.setSelectionRange(2, 5);
+  };
+})"""
+PLAN = ("direct-gates", "plan_decision-5c19ab20d4e1f307", "Request changes")
+SIGN = ("sign", "review_rejection-acme-accounts-418", "Countersign")
+PLAN_WS = "omnim-ai-factonio-export-ledger"
+
+
+class TestMovedReviewInChromium(unittest.TestCase):
+    """A refresh that changes where an open review belongs keeps its form, text, selection and focus."""
+
+    def _after(self, target: tuple[str, str, str], first: str, then: str, leave: bool = False) -> dict[str, Any]:
+        scene, item, form = target
+
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            page.goto(f"{base}/__harness/sidebar.html?scene={scene}&pane=320")
+            page.evaluate(f"{MOVED_REVIEW_JS}({item!r}, {form!r})")
+            page.evaluate(f"window.__open({first})")
+            if leave:
+                page.evaluate("document.querySelector('[data-action=\"next-pending\"]').focus()")
+            return dict(page.evaluate(f"window.__serve({then})"))
+
+        return _probe("real", run)
+
+    def _kept(self, r: dict[str, Any]) -> None:
+        self.assertEqual((r["text"], r["focus"], r["selection"]), ("Split it in two", "field", [2, 5]))
+
+    def test_every_design_status_change_keeps_the_open_plan_form(self):
+        for old, new in (("running", "pass"), ("awaiting", "pass"), ("pending", "skipped"), ("pass", "running"), ("running", "awaiting")):
+            with self.subTest(old=old, new=new):
+                r = self._after(PLAN, f"window.__step({PLAN_WS!r}, {old!r})", f"window.__step({PLAN_WS!r}, {new!r})")
+                self._kept(r)
+                self.assertEqual(r["place"], "Pending: Define")
+
+    def test_a_workstream_off_the_served_page_keeps_the_form_in_its_labelled_group(self):
+        for target, ws in ((PLAN, PLAN_WS), (SIGN, "ws-sign")):
+            with self.subTest(ws=ws):
+                r = self._after(target, "w => w", f"window.__without({ws!r})")
+                self._kept(r)
+                self.assertEqual(r["place"], f"Pending: {ws}")
+
+    def test_a_unit_that_finishes_keeps_the_form(self):
+        r = self._after(SIGN, "w => w", "window.__done('ws-sign')")
+        self._kept(r)
+        self.assertEqual(r["unit"], "merged")
+
+    def test_a_moved_form_never_takes_back_focus_the_owner_moved_elsewhere(self):
+        r = self._after(PLAN, "w => w", f"window.__without({PLAN_WS!r})", leave=True)
+        self.assertEqual((r["text"], r["focus"]), ("Split it in two", "next-pending"))
+
+
+# Any open review: `__review(item, forms)` opens it with those forms and all its details, `__hold(name)` focuses the control of
+# that name and `__poll(gone)` serves the list with or without its Workstreams. A control's name is its form or option, then
+# what it is.
+HELD_REVIEW_JS = r"""(() => {
+  const wait = () => new Promise(r => setTimeout(r, 150));
+  const base = window.__fcV2Scene;
+  let gone = false, id = '';
+  window.__edit = served => served;
+  window.__fcV2Scene = (route, query) => {
+    if (window.__lost && route.endsWith('/answer')) return Promise.reject({ status: 503, body: { detail: { code: 'x', message: 'Nope.' } } });
+    const served = window.__edit(base(route, query), route);
+    return gone && route === '/v2/workstreams' ? { ...served, workstreams: [] } : served;
+  };
+  const row = () => document.querySelector(`.fc2-asks > [data-id="${id}"]`);
+  const name = el => [el.closest('.fc2-act.fc2-confirm')?.getAttribute('aria-label').split(':')[0] ?? el.closest('[data-option]')?.dataset.option ?? el.dataset.response, el.dataset.action ?? el.dataset.part ?? el.name ?? '',
+    el.matches('.fc2-disc-btn, .fc2-act:not(.fc2-confirm) button') ? el.textContent.trim() : ''].filter(Boolean).join(' / ') || el.tagName;
+  const controls = () => [...row().querySelectorAll('button, a, input, textarea, [tabindex]')];
+  window.__names = () => controls().map(name);
+  window.__at = () => (row()?.contains(document.activeElement) ? name(document.activeElement) : document.activeElement.id || document.activeElement.tagName);
+  window.__hold = held => { controls().find(el => name(el) === held).focus(); return window.__at(); };
+  window.__place = () => row().parentElement.getAttribute('aria-label');
+  window.__poll = async now => { gone = now; window.__fcMock.__version++; (await import('react')).__rerender(); await wait(); return window.__at(); };
+  window.__review = async (item, forms) => {
+    id = item;
+    await window.__poll(false);
+    const head = row().querySelector('[data-action="toggle-item"]');
+    if (head.getAttribute('aria-expanded') === 'false') head.click();
+    await wait();
+    for (const label of forms) { [...row().querySelectorAll('[data-action="open-confirm"]')].find(b => b.textContent === label).click(); await wait(); }
+    for (let shut; (shut = row().querySelector('.fc2-disc-btn[aria-expanded="false"]')) !== null;) { shut.click(); await wait(); }
+    const field = row().querySelector('textarea[name="why"]');
+    if (field === null) return;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'Split it in two');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    await wait();
+  };
+})()"""
+PLAN_ID, PLAN_FORMS = "plan_decision-5c19ab20d4e1f307", ["Approve plan", "Request changes"]
+LIMIT_ID, LIMIT_FORMS = "merge_only_limit-3fa1c07be294d805", ["Grant one more", "Decline"]
+ANSWER_ID, SAVED_ID = "reply_blocked-4d1e7a90c3b25f81", "reply_blocked-9a27c5e1d04b6f38"
+HEAD = "toggle-item"
+PLAN_SENT = "window.__harnessRequests.filter(r => r.path === '/v2/plan-decision').map(r => [r.body.choice, r.body.why ?? null])"
+# The worker question's detail, with an earlier block of its Card.
+EARLIER = """(served, route) => (!route.startsWith('/v2/inbox/reply_blocked') ? served : { ...served, prior_total: 1, prior: [{ type: 'decision', headline: 'Which month?',
+  message: null, asked_ms: null, closed: null, replies: [], replies_total: 0, decisions: [], decisions_total: 0, decisions_next: null }] })"""
+ANSWERS_SENT = "window.__harnessRequests.filter(r => r.path.endsWith('/answer')).length"
+
+
+class TestMovedFocusInChromium(unittest.TestCase):
+    """A refresh that moves an open review leaves focus on the very control that had it, else on its question's row: never
+    on a sibling that only looks the same."""
+
+    def _review(self, scene: str, item: str, forms: list[str], then: Callable[[Any], Any], edit: str = "s => s") -> Any:
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            page.goto(f"{base}/__harness/sidebar.html?scene={scene}&pane=320")
+            page.evaluate(HELD_REVIEW_JS)
+            page.evaluate(f"window.__edit = {edit}")
+            page.evaluate(f"window.__review({item!r}, {json.dumps(forms)})")
+            return {"out": then(page)}
+
+        return _probe("real", run)["out"]
+
+    def test_every_control_of_an_open_review_keeps_focus_when_its_row_moves_and_moves_back(self):
+        def walk(page: Any) -> Any:
+            names, places, out = page.evaluate("window.__names()"), set(), {}
+            for name in names:
+                held = [page.evaluate(f"window.__hold({json.dumps(name)})")]
+                for gone in ("false", "true", "false"):
+                    held.append(page.evaluate(f"window.__poll({gone})"))
+                    places.add(page.evaluate("window.__place()"))
+                out[name] = held
+            return names, places, out
+
+        cases = {
+            ("direct-gates", PLAN_ID): (PLAN_FORMS, {f"{form} / {do}" for form in PLAN_FORMS for do in ("confirm", "cancel")} | {"Request changes / why"}),
+            ("direct-gates", LIMIT_ID): (LIMIT_FORMS, {f"{form} / {do}" for form in LIMIT_FORMS for do in ("confirm", "cancel")}),
+            ("cards", "land_change:omnim-ai-factonio:521"): ([], {"hold / Land #521", "type-sha / Type SHA instead"}),
+            ("sign", SIGN[1]): ([SIGN[2]], {f"Countersign / {do}" for do in ("hold", "cancel", "sha", "confirm-sha")}),
+            ("answer", ANSWER_ID): ([], {"Card details", "Comments", "What the worker tried", "Technical details", "Earlier on this card"}),
+        }
+        for (scene, item), (forms, expected) in cases.items():
+            names, places, out = self._review(scene, item, forms, walk, EARLIER)
+            with self.subTest(item=item):
+                self.assertEqual(sorted(names), sorted(set(names)))
+                self.assertLessEqual(expected, set(names))
+                self.assertEqual(len(places), 2)
+            for name, held in out.items():
+                with self.subTest(item=item, control=name):
+                    # `Show unit` is only where the Unit is listed.
+                    self.assertEqual(held, [name] * 4 if name != "show-unit" else [name, name, HEAD, HEAD])
+
+    def test_enter_after_the_move_sends_the_choice_that_was_being_confirmed(self):
+        def confirm(page: Any) -> Any:
+            page.evaluate("window.__hold('Request changes / confirm')")
+            at = page.evaluate("window.__poll(true)")
+            page.press("Enter", 400)
+            return at, page.evaluate(PLAN_SENT)
+
+        self.assertEqual(self._review("direct-gates", PLAN_ID, PLAN_FORMS, confirm), ("Request changes / confirm", [["request-changes", "Split it in two"]]))
+
+    def test_a_control_that_cannot_be_told_from_its_sibling_gives_focus_to_the_question(self):
+        same = """(served, route) => (route !== '/v2/inbox' ? served : { ...served, items: served.items.map(i => ({ ...i,
+          actions: i.actions.map(a => (a.kind === 'plan_decision' ? { ...a, label: 'Decide' } : a)) })) })"""
+
+        def confirm(page: Any) -> Any:
+            page.evaluate("document.querySelector('textarea[name=\"why\"]').closest('.fc2-act').querySelector('[data-action=\"confirm\"]').focus()")
+            at = [page.evaluate("window.__at()"), page.evaluate("window.__poll(true)")]
+            page.press("Enter", 400)
+            return at, page.evaluate(PLAN_SENT)
+
+        self.assertEqual(self._review("direct-gates", PLAN_ID, ["Decide"] * 3, confirm, same), (["Decide / confirm", HEAD], []))
+
+    def _send(self, page: Any) -> None:
+        page.evaluate("document.querySelector('.fc2-asks [data-open=\"true\"] [data-action=\"answer_worker\"]').focus()")
+        page.press("Enter", 700)
+
+    def _ended(self, item: str, button: str, lost: bool, gone: bool) -> Any:
+        """Send an answer that leaves `button`, then refresh with it focused and press Enter."""
+        def answer(page: Any) -> Any:
+            page.evaluate(f"window.__lost = {json.dumps(lost)}")
+            self._send(page)
+            at = [page.evaluate("window.__at()"), page.evaluate(f"window.__hold({button!r})"), page.evaluate(f"window.__poll({json.dumps(gone)})")]
+            sent = page.evaluate(ANSWERS_SENT)
+            page.press("Enter", 700)
+            return at, page.evaluate(ANSWERS_SENT) - sent
+
+        return self._review("answer", item, [], answer)
+
+    def test_the_button_of_a_worker_answers_result_keeps_focus_when_its_row_moves(self):
+        for item, button, lost, posts in ((SAVED_ID, "resume_worker", False, 1), (ANSWER_ID, "check-answer", True, 0)):
+            for gone in (False, True):
+                with self.subTest(button=button, gone=gone):
+                    # The submission's own result takes focus first; a refresh then never does.
+                    self.assertEqual(self._ended(item, button, lost, gone), (["answer-end", button, button], posts))
+
+    def test_a_moved_result_takes_the_focus_its_button_can_no_longer_hold(self):
+        def withheld(page: Any) -> Any:
+            self._send(page)
+            page.evaluate("window.__hold('resume_worker')")
+            page.evaluate("""window.__edit = (served, route) => (route !== '/v2/inbox' ? served
+              : { ...served, items: served.items.map(i => ({ ...i, actions: i.actions.map(a => ({ ...a, enabled: false, disabled_reason: 'Wait.' })) })) })""")
+            return page.evaluate("window.__poll(true)")
+
+        self.assertEqual(self._review("answer", SAVED_ID, [], withheld), "answer-end")
+
+    def test_a_row_that_moves_while_its_answer_is_checked_keeps_focus_until_the_check_ends(self):
+        def check(page: Any) -> Any:
+            page.evaluate("window.__lost = true")
+            self._send(page)
+            page.evaluate("window.__hold('check-answer')")
+            page.evaluate("""(() => { const held = new Promise(r => { window.__answer = r; });
+              window.__edit = (served, route) => (route === '/v2/inbox' ? held.then(() => served) : served); })()""")
+            page.press("Enter", 300)
+            page.evaluate("window.__edit = served => served")
+            at = [page.evaluate("window.__poll(true)")]
+            page.evaluate("window.__answer()")
+            page.settle(500)
+            return [*at, page.evaluate("window.__at()")]
+
+        self.assertEqual(self._review("answer", ANSWER_ID, [], check), ["check-answer", "answer-end"])
+
+
+def assert_rail_traversal(test: unittest.TestCase, rows: list[dict[str, Any]]) -> None:
+    """One whole ordered pass, every control in view under the bar with a visible outline."""
+    test.assertEqual([(r["index"], r["count"]) for r in rows], [(i, len(rows)) for i in range(len(rows))])
+    test.assertGreaterEqual(len(rows), 20)
+    test.assertLessEqual({"toggle-item", "hold", "type-sha", "toggle-unit", "toggle-ws"}, {r["action"] for r in rows})
+    test.assertEqual([r["label"] for r in rows if not (r["inside"] and r["top"] >= r["head"] - 0.5 and r["bottom"] <= r["end"] + 0.5)], [])
+    test.assertEqual([r["label"] for r in rows if not (r["outline"].startswith("solid") and float(r["outline"].split()[1][:-2]) >= 2)], [])
+
+
+class TestRailTabOrderInChromium(unittest.TestCase):
+    def test_every_control_is_reached_once_in_order_in_view_under_the_bar_with_a_visible_outline(self):
+        for react in ("shim", "real"):
+            rows = _probe(react, lambda mod, page, base: {"rows": mod.run_rail_tab(page, base, 320, HEIGHT)})["rows"]
+            with self.subTest(react=react):
+                assert_rail_traversal(self, rows)
+
+
+class _ScriptedPage:
+    """Stands in for `CdpPipe` under `run_rail_tab`: each Tab moves focus to the script's next step, then "out". A step is
+    "out" (a control outside the list), "body" (focus dropped to the page) or a control's index[, still inside once settled]."""
+
+    def __init__(self, mod: Any, script: list[Any], count: int) -> None:
+        self.mod, self.script, self.count, self.tabs = mod, script, count, 0
+
+    def _step(self) -> Any:
+        return self.script[self.tabs - 1] if 0 < self.tabs <= len(self.script) else "out"
+
+    def send(self, method: str, params: Any = None) -> dict[str, Any]:
+        return {}
+
+    def goto(self, url: str) -> None:
+        pass
+
+    def settle(self, ms: int) -> None:
+        pass
+
+    def press(self, name: str, settle_ms: int = 150) -> None:
+        assert name == "Tab"
+        self.tabs += 1
+
+    def focus(self) -> dict[str, Any]:
+        return {"tag": "BODY" if self._step() == "body" else "BUTTON"}
+
+    def evaluate(self, expr: str) -> Any:
+        step = self._step()
+        if expr != self.mod.RAIL_TAB_JS or isinstance(step, str):
+            return None
+        index, inside = step if isinstance(step, tuple) else (step, True)
+        return {"label": f"control {index}", "action": ("toggle-item", "hold", "type-sha", "toggle-unit", "toggle-ws")[index % 5], "inside": inside,
+                "index": index, "count": self.count, "top": 40, "bottom": 60, "head": 20, "end": 200, "outline": "solid 2px"}
+
+
+class TestRailTabTraversalProbe(unittest.TestCase):
+    """`run_rail_tab` keeps exactly one whole Tab pass through the list and fails clearly on a broken one, though every
+    control it did reach is in view and outlined."""
+
+    COUNT = 25  # controls in the scripted list
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = _focus_module()
+
+    def run_script(self, script: list[Any], limit: int = 90) -> list[dict[str, Any]]:
+        return list(self.mod.run_rail_tab(_ScriptedPage(self.mod, script, self.COUNT), "http://probe", 320, HEIGHT, limit=limit))
+
+    def test_one_whole_ordered_pass_is_kept_whatever_focus_does_before_and_after_it(self):
+        whole = list(range(self.COUNT))
+        for script in (whole, ["out", *whole, "out", "body", *whole[:3]]):
+            rows = self.run_script(script)
+            assert_rail_traversal(self, rows)
+            self.assertEqual([r["label"] for r in rows], [f"control {i}" for i in whole])
+
+    def test_a_broken_traversal_fails_clearly(self):
+        whole = list(range(self.COUNT))
+        cases: dict[str, tuple[list[Any], int]] = {
+            "never entered": ([], 90),
+            "never left": (whole, self.COUNT),
+            "expected control 0, focus went to 1 of 25": (whole[1:], 90),
+            "expected control 20, focus went to 21 of 25": ([i for i in whole if i != 20], 90),
+            "expected control 20, focus went to 19 of 25": ([*whole[:20], 19, *whole[20:]], 90),
+            "expected control 25, focus went to 0 of 25": ([*whole, 0], 90),
+            "left the list after 24 of its 25 controls": (whole[:-1], 90),
+            "focus dropped to the page after 21": ([*whole[:21], "body", *whole[21:]], 90),
+            "settled inside the list: False": ([*whole[:5], (5, False), *whole[6:]], 90),
+        }
+        for message, (script, limit) in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(self.mod.RailTabError, message):
+                self.run_script(script, limit)
+
+    def test_a_short_unordered_hidden_or_unoutlined_pass_fails_the_traversal_assertions(self):
+        whole = self.run_script(list(range(self.COUNT)))
+        broken = {
+            "short": whole[:-1],
+            "unordered": [whole[1], whole[0], *whole[2:]],
+            "hidden": [{**r, "top": 0} if i == 5 else r for i, r in enumerate(whole)],
+            "unoutlined": [{**r, "outline": "none 0px"} if i == 5 else r for i, r in enumerate(whole)],
+        }
+        for kind, rows in broken.items():
+            with self.subTest(kind), self.assertRaises(AssertionError):
+                assert_rail_traversal(self, rows)
+
+
+# AI Verification rejected (the scene presses it open) and waiting (closed), at the reviewed narrow pane.
 ESCAPE_SCENES = ("verify-failure", "verify-pending")
 
 
@@ -134,116 +482,6 @@ class TestStageEscapeInChromium(unittest.TestCase):
                 r = self.rows[scene]["closed"]
                 self.assertEqual((r["was"]["expanded"], r["focus"]["expanded"]), ("false", "false"))
                 self.assertEqual(r["after"], {**r["before"], "host": r["before"]["host"] + 1})
-
-
-class TestCappedStackFocusInChromium(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.rows = {react: _probe(react, lambda mod, page, base: {"rows": mod.run_stack_tab(page, base, 320, HEIGHT)})["rows"] for react in ("shim", "real")}
-
-    def test_a_tab_focused_control_stays_inside_the_capped_stacks_visible_box_through_a_re_render(self):
-        for react, rows in self.rows.items():
-            with self.subTest(react=react):
-                assert_capped_stack_traversal(self, rows)
-
-
-def assert_capped_stack_traversal(test: unittest.TestCase, rows: list[dict[str, Any]]) -> None:
-    test.assertGreaterEqual(len(rows), 10)  # every opened card's controls were traversed
-    test.assertTrue(all(r["capped"] for r in rows))
-    test.assertGreater(rows[-1]["scroll"], 0)  # the stack really scrolled inside itself
-    hidden = [r["label"] for r in rows if not (r["inside"] and r["box"]["top"] >= r["needs"]["top"] - 0.5 and r["box"]["bottom"] <= r["needs"]["bottom"] + 0.5)]
-    test.assertEqual(hidden, [])
-
-
-# One scripted focus per Tab: "out" (a control outside the stack), "body" (focus dropped to the page) or a stack control
-# (index, count, scroll[, still inside once settled]).
-Step = str | tuple[Any, ...]
-
-
-class _ScriptedPage:
-    """Stands in for `CdpPipe` under `run_stack_tab`: each Tab moves focus to the script's next step, then "out"."""
-
-    def __init__(self, mod: Any, script: list[Step]) -> None:
-        self.mod, self.script, self.tabs = mod, script, 0
-
-    def _step(self) -> Step:
-        return self.script[self.tabs - 1] if 0 < self.tabs <= len(self.script) else "out"
-
-    def send(self, method: str, params: Any = None) -> dict[str, Any]:
-        return {}
-
-    def goto(self, url: str) -> None:
-        pass
-
-    def press(self, name: str, settle_ms: int = 150) -> None:
-        assert name == "Tab"
-        self.tabs += 1
-
-    def focus(self) -> dict[str, Any]:
-        return {"tag": "BODY" if self._step() == "body" else "BUTTON"}
-
-    def evaluate(self, expr: str) -> Any:
-        step = self._step()
-        if expr != self.mod.STACK_TAB_JS or isinstance(step, str):
-            return None
-        index, count, scroll, *settled = step
-        row = {"label": f"control {index}", "inside": True, "box": {"top": 40, "bottom": 60}, "needs": {"top": 20, "bottom": 200},
-               "scroll": scroll, "capped": True, "index": index, "count": count}
-        return [row, {**row, "inside": settled[0] if settled else True}]
-
-
-def _pass(count: int, scroll: int = 40, start: int = 0, stop: int | None = None) -> list[Step]:
-    """Tabs to stack controls `start`..`stop` of `count`, each scrolled `scroll` px further than the one before."""
-    return [(i, count, i * scroll) for i in range(start, count if stop is None else stop)]
-
-
-class TestCappedStackTraversalProbe(unittest.TestCase):
-    """`run_stack_tab` keeps exactly one Tab pass through the stack, whatever focus does after it, and fails clearly
-    rather than measuring a broken one."""
-
-    COUNT = 7  # controls in the scripted stack
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.mod = _focus_module()
-
-    def run_script(self, script: list[Step], limit: int = 60) -> list[dict[str, Any]]:
-        return list(self.mod.run_stack_tab(_ScriptedPage(self.mod, script), "http://probe", 320, HEIGHT, limit=limit))
-
-    def test_a_focus_drop_and_re_entry_after_the_exit_leave_the_one_traversal_intact(self):
-        # A clock tick after the exit drops focus to the page; further Tabs re-enter the stack from the top, unscrolled.
-        script = ["out", "out", *_pass(self.COUNT), "out", "out", "body", "out", *_pass(self.COUNT, scroll=0, stop=3)]
-        rows = self.run_script(script)
-        assert_capped_stack_traversal(self, rows)
-        self.assertEqual([r["label"] for r in rows[::2]], [f"control {i}" for i in range(self.COUNT)])
-
-    def test_a_broken_traversal_fails_clearly(self):
-        n = self.COUNT
-        cases = {
-            "never entered": (["out"] * 70, 60),
-            "never left": (["out", *_pass(n)], 1 + n),
-            "after 3 of its 7 controls": (["out", *_pass(n, stop=3), "out"], 60),
-            "expected Needs you control 2, focus went to 3": (["out", *_pass(n, stop=2), (3, n, 120)], 60),
-            "expected Needs you control 3, focus went to 0": (["out", *_pass(n, stop=3), (0, n, 0)], 60),
-            "settled inside the stack: False": (["out", *_pass(n, stop=2), (2, n, 80, False)], 60),
-            "focus dropped to the page after 4": (["out", *_pass(n, stop=4), "body"], 60),
-        }
-        for message, (script, limit) in cases.items():
-            with self.subTest(message), self.assertRaisesRegex(self.mod.StackTabError, message):
-                self.run_script(script, limit)
-
-    def test_an_unscrolled_uncapped_short_or_hidden_pass_still_fails_the_traversal_assertions(self):
-        whole = self.run_script(["out", *_pass(self.COUNT)])
-        broken = {
-            "unscrolled": self.run_script(["out", *_pass(self.COUNT, scroll=0)]),
-            "uncapped": [{**r, "capped": False} if i == 3 else r for i, r in enumerate(whole)],
-            "short": self.run_script(["out", *_pass(4)]),
-            "hidden": [{**r, "box": {"top": 0, "bottom": 18}} if i == 5 else r for i, r in enumerate(whole)],
-        }
-        assert_capped_stack_traversal(self, whole)
-        for kind, rows in broken.items():
-            with self.subTest(kind), self.assertRaises(AssertionError):
-                assert_capped_stack_traversal(self, rows)
 
 
 # `?scene=cards`' Workstream with Define running (served model metadata) and Design queued: its closed rows' boxes, the

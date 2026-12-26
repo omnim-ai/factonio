@@ -371,7 +371,7 @@ def capture_url(chrome: str, url: str, dest: Path, width: int, height: int, scal
 STATIC_CAPTURES = {
     "dashboard": ("dashboard.html", 1440, 1160),
     "inbox": ("dashboard.html?scene=decision", 1440, 1160),
-    "sidebar": ("sidebar.html", 1100, 1760),
+    "sidebar": ("sidebar.html?open=1", 1100, 1760),
     "settings": ("settings.html", 980, 1660),
 }
 # target -> further committed captures (file name, harness page, viewport) written to docs/images beside `<target>.png`.

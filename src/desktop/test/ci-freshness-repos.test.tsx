@@ -5,9 +5,9 @@
 import { describe, expect, test } from 'bun:test'
 import type { PluginRestOptions } from '@hermes/plugin-sdk'
 import type { Mounted } from './harness'
-import { find, fire, makeStorage, mountAreas, normText, setLocation } from './harness'
+import { find, fire, mountAreas, normText, setLocation } from './harness'
 import type { Rec } from './ciFixture'
-import { HEAD, REFRESH_GATE, RUNNING, S, Server, WS, ciClockPerTest, hostCache, inspector, settle, unitOf, wsOf } from './ciFixture'
+import { HEAD, REFRESH_GATE, RUNNING, S, Server, WS, ciClockPerTest, hostCache, inspector, settle, unitOf, unitsOpened, wsOf } from './ciFixture'
 
 const { gateOwners, refreshesGate } = await import('../components/CiEvidence')
 const { V2_KEY } = await import('../api/v2')
@@ -54,7 +54,7 @@ class TwoRepos {
 /** The rail and the Inspector (showing `shown`) mounted together on one plugin context and host cache. */
 async function mountBoth(s: TwoRepos, shown: string) {
   ;(globalThis as Rec)['ResizeObserver'] = class { constructor(private readonly cb: (e: unknown[]) => void) {} observe() { this.cb([{ contentRect: { width: 260 } }]) } disconnect() { /* none */ } }
-  const [pane, page] = mountAreas(['pane', 'page'], { focused: S, storage: makeStorage(), rest: s.rest }) as [Mounted, Mounted]
+  const [pane, page] = mountAreas(['pane', 'page'], { focused: S, storage: unitsOpened(A, B), rest: s.rest }) as [Mounted, Mounted]
   hostCache(pane, page)
   setLocation(`#/factonio?tab=work&ws=${WS}&unit=${encodeURIComponent(shown)}&stage=merge_gate`)
   const both = { render: () => [pane.render(), page.render()] } as unknown as Mounted

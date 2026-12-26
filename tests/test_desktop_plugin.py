@@ -157,7 +157,7 @@ class TestCaptureStaticTargets(unittest.TestCase):
 
     def test_static_targets_capture_their_own_page_and_viewport(self):
         self.assertEqual(self._run(["dashboard", "settings", "sidebar"]), [("http://h/__harness/dashboard.html", "dashboard.png", 1440, 1160, 2),
-                         ("http://h/__harness/sidebar.html", "sidebar.png", 1100, 1760, 2), ("http://h/__harness/settings.html", "settings.png", 980, 1660, 2), ("http://h/__harness/dashboard.html?tab=insights", "insights.png", 1440, 1160, 2), *((f"http://h/__harness/dashboard.html?tab=insights&inspect={m}&open=1", f"insights-{n}.png", 1440, 1160, 2) for n, m in (("output", "output_tokens_per_call"), ("slow-hook", "mechanical_seconds")))])
+                         ("http://h/__harness/sidebar.html?open=1", "sidebar.png", 1100, 1760, 2), ("http://h/__harness/settings.html", "settings.png", 980, 1660, 2), ("http://h/__harness/dashboard.html?tab=insights", "insights.png", 1440, 1160, 2), *((f"http://h/__harness/dashboard.html?tab=insights&inspect={m}&open=1", f"insights-{n}.png", 1440, 1160, 2) for n, m in (("output", "output_tokens_per_call"), ("slow-hook", "mechanical_seconds")))])
 
     def test_sidebar_and_workflow_scenes_render_the_v2_rail_without_v1_card_fixtures(self):
         mod = _capture_module("capture_readme_media_rail")

@@ -10,7 +10,6 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
 import { actionId, isOwnerGate, rowActions, useActionExecutor } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
-import { laneOf } from '../../api/lanes'
 import { RETRY_KIND, RETRY_STAGE, gateHref, inspectorHref, specialistsHref } from '../../api/routes'
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { ActionControl } from '../../components/ActionControl'
@@ -21,7 +20,7 @@ import { CopyCommand } from '../../components/CopyCommand'
 import { GATE_SETTLED, StateGlyph, UNCONFIRMED, capitalized, gateIdle, hintOf, stageIdle, stageStateWord, stageView } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
 import type { StageHint } from '../../components/Spine'
-import type { ActionV2, CheckV2, InboxItemV2, MergeGateV2, RetryLimitDetailV2, SpecialistReviewV2, StageV2, UnitDetailV2 } from '../../types/api.generated'
+import type { CheckV2, InboxItemV2, MergeGateV2, RetryLimitDetailV2, SpecialistReviewV2, StageV2, UnitDetailV2 } from '../../types/api.generated'
 import { DashLink, NavLink } from './NavLink'
 import { RETRY_NAME, RetryDetail, RetryLive, RetryMark, retryView, servedRetryDetail } from './RetryStage'
 import { SPECIALISTS, SPECIALISTS_LABEL, SpecialistHistory, SpecialistRows, hasNonGreen, specialistView } from './Specialists'
@@ -318,34 +317,31 @@ function RetryLimitStage({ workstream, unit, retry, taxonomy, ...p }: RetryProps
     detail={<RetryDetail unit={unit} retry={retry} taxonomy={taxonomy} />} />
 }
 
-/** Enabled served unit actions that neither the need item nor a stage detail already renders (an owner gate acts on its
- * own item in the pinned stack). */
-const strayActions = (unit: UnitDetailV2, item: InboxItemV2 | undefined): ActionV2[] => {
-  const shown = new Set((item?.actions ?? []).map(a => a.kind))
-  return rowActions(unit.actions ?? []).filter(a => a.enabled && !isOwnerGate(a) && STAGE_ACTIONS[a.kind] === undefined && !shown.has(a.kind))
+/** The unit without the actions its pending questions already offer (`asks`, every one of them), compared by action
+ * identity: a genuinely different action of the same kind stays. */
+const unasked = (unit: UnitDetailV2, asks: readonly InboxItemV2[]): UnitDetailV2 => {
+  const offered = new Set(asks.flatMap(i => i.actions).map(actionId))
+  return { ...unit, actions: (unit.actions ?? []).filter(a => !offered.has(actionId(a))) }
 }
-
-interface NeedProps { ctx: PluginContext; unit: UnitDetailV2; item: InboxItemV2 | undefined }
-
-/** The unit's need item when the scope's inbox holds it as needing you (its actions live in the pinned stack). */
-const stackItem = (item: InboxItemV2 | undefined) => (item !== undefined && laneOf(item) === 'needs_you' ? item : undefined)
 
 /**
- * The unit's served need when the pinned `Needs you` stack does not hold it (one action control per screen): one line,
- * `Action in dashboard ↗` to its gate; nothing without a need, while the stack holds it, or
- * once it was decided here while this Unit's read is older.
+ * The unit's served need when no pending question above holds it (the inbox lacks it): one line, `Action in
+ * dashboard ↗` to its gate; nothing without a need, while its question is on show, or once it was decided here while
+ * this Unit's read is older.
  */
-function NeedLine({ ctx, unit, item, workstream }: NeedProps & { workstream: string }) {
+function NeedLine({ ctx, unit, asks, workstream }: Pick<SpineProps, 'ctx' | 'unit' | 'asks' | 'workstream'>) {
   const executor = useActionExecutor(ctx)
-  if (stackItem(item) !== undefined || !unit.need || executor.decided(unit.need.item_id)) return null
+  const need = unit.need
+  if (!need || asks.some(i => i.id === need.item_id) || executor.decided(need.item_id)) return null
   // A Retry-limit decision is made in its Unit's Inspector step, never at a gate.
-  const href = unit.need.kind === RETRY_KIND ? inspectorHref(workstream, unit.key, RETRY_STAGE) : gateHref(unit.need.item_id)
-  return <p className="fc2-u-pointer" data-id={unit.need.item_id}><NavLink href={href}>{'Action in dashboard'}</NavLink></p>
+  const href = need.kind === RETRY_KIND ? inspectorHref(workstream, unit.key, RETRY_STAGE) : gateHref(need.item_id)
+  return <p className="fc2-u-pointer" data-id={need.item_id}><NavLink href={href}>{'Action in dashboard'}</NavLink></p>
 }
 
-/** Enabled served unit actions that neither the need item nor a stage detail renders, inline. */
-export function NeedStrip({ ctx, unit, item }: NeedProps) {
-  const stray = strayActions(unit, stackItem(item))
+/** Enabled served unit actions that neither a pending question (`unasked`) nor a stage detail renders, inline; an owner
+ * gate acts only on its own question, which shows its whole target. */
+export function NeedStrip({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
+  const stray = rowActions(unit.actions ?? []).filter(a => a.enabled && !isOwnerGate(a) && STAGE_ACTIONS[a.kind] === undefined)
   if (stray.length === 0) return null
   return <div className="fc2-u-need" data-needs="true">
     <div className="fc2-item-act">{stray.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} density="compact" target={unit.title} />)}</div>
@@ -356,20 +352,19 @@ export interface SpineProps {
   ctx: PluginContext
   workstream: string
   unit: UnitDetailV2
-  item: InboxItemV2 | undefined
+  /** The unit's pending questions, shown under its summary: their actions are never repeated here. */
+  asks: readonly InboxItemV2[]
   taxonomy: Tax
-  /** Each stage detail's open state (served-status default plus the rail's override). */
+  /** Each stage detail's open state (closed until chosen). */
   stages: StageDisclosure
   bodyId: string
 }
 
-/** Whether each stage's detail (`code`: a built-in stage or `specialist_reviews`) is open at its served `status`, and
- * a choice to open or close it. */
+/** Whether each stage's detail (`code`: a built-in stage, `specialist_reviews` or `retry_limit`) is open, and a choice
+ * to open or close it. */
 export interface StageDisclosure {
-  isOpen(code: string, status: string): boolean
-  set(code: string, status: string, open: boolean): void
-  /** The key the choice is stored under (the Merge Gate's: its served revision, else the status). */
-  key(code: string, status: string): string
+  isOpen(code: string): boolean
+  set(code: string, open: boolean): void
 }
 
 /** The served review, when this backend serves the field and the unit has one. */
@@ -382,40 +377,31 @@ export function UnitSpine(p: SpineProps) {
   // Escape hands focus back to the closed stage's row after the commit, so a host that rebuilds the row still focuses it.
   const [refocus, setRefocus] = useState<{ code: string } | null>(null)
   useEffect(() => { if (refocus !== null) rows.current[refocus.code]?.focus() }, [refocus])
-  // Each stage's shown state at its override key while mounted: a served status change under the same key (a Merge Gate
-  // recheck of one revision) keeps what is shown, even where only the default would flip.
-  const shown = useRef(new Map<string, { key: string; open: boolean }>())
-  const wiring = (code: string, status: string): Wiring => {
-    const key = p.stages.key(code, status)
-    const kept = shown.current.get(code)
-    const open = kept !== undefined && kept.key === key ? kept.open : p.stages.isOpen(code, status)
-    shown.current.set(code, { key, open })
-    const choose = (next: boolean) => {
-      shown.current.set(code, { key, open: next })
-      p.stages.set(code, status, next)
-    }
+  const wiring = (code: string): Wiring => {
+    const open = p.stages.isOpen(code)
     const onClose = () => {
       setRefocus({ code })
-      choose(false)
+      p.stages.set(code, false)
     }
-    return { open, controls: `${p.bodyId}-${code}`, rowRef: el => { rows.current[code] = el }, onToggle: () => choose(!open), onClose }
+    return { open, controls: `${p.bodyId}-${code}`, rowRef: el => { rows.current[code] = el }, onToggle: () => p.stages.set(code, !open), onClose }
   }
-  const review = reviewOf(p.unit)
+  const unit = unasked(p.unit, p.asks)
+  const review = reviewOf(unit)
   const specialists = review === null ? null
-    : <SpecialistStage key={SPECIALISTS} workstream={p.workstream} unit={p.unit} review={review} {...wiring(SPECIALISTS, review.state)} />
-  const ci = useCiView(p.ctx, p.workstream, p.unit, false)
-  const common = { ctx: p.ctx, unit: p.unit, taxonomy: p.taxonomy, workstream: p.workstream, ci }
-  const retry = servedRetryDetail(p.unit)
+    : <SpecialistStage key={SPECIALISTS} workstream={p.workstream} unit={unit} review={review} {...wiring(SPECIALISTS)} />
+  const ci = useCiView(p.ctx, p.workstream, unit, false)
+  const common = { ctx: p.ctx, unit, taxonomy: p.taxonomy, workstream: p.workstream, ci }
+  const retry = servedRetryDetail(unit)
   const retryRow = retry === null ? null
-    : <RetryLimitStage key={RETRY_STAGE} workstream={p.workstream} unit={p.unit} retry={retry} taxonomy={p.taxonomy} {...wiring(RETRY_STAGE, retry.state)} />
+    : <RetryLimitStage key={RETRY_STAGE} workstream={p.workstream} unit={unit} retry={retry} taxonomy={p.taxonomy} {...wiring(RETRY_STAGE)} />
   return <div className="fc2-u-body" id={p.bodyId}>
-    <NeedLine key="p" ctx={p.ctx} unit={p.unit} item={p.item} workstream={p.workstream} />
-    <NeedStrip key="n" ctx={p.ctx} unit={p.unit} item={p.item} />
+    <NeedLine key="p" ctx={p.ctx} unit={unit} asks={p.asks} workstream={p.workstream} />
+    <NeedStrip key="n" ctx={p.ctx} unit={unit} />
     <ol key="sp" className="fc2-sp" aria-label="Stages, oldest to newest">
-      {p.unit.stage_flow.flatMap(s => [
+      {unit.stage_flow.flatMap(s => [
         s.stage === 'merge_gate' ? specialists : null,
         s.stage === 'merge_gate' ? retryRow : null,
-        <StageRow key={s.stage} {...common} stage={s} {...wiring(s.stage, s.status)} />,
+        <StageRow key={s.stage} {...common} stage={s} {...wiring(s.stage)} />,
       ])}
     </ol>
   </div>

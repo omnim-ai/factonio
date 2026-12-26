@@ -74,7 +74,7 @@ function serve(units: Rec[], listed?: Rec[]) {
     return (Object.hasOwn(answers, k) ? { data: answers[k], isLoading: false, isError: false } : { data: undefined, isLoading: true, isError: false }) as QueryResult
   } }
 }
-const OPENED = (open: boolean) => ({ 'rail.disclosure': [{ id: 'ws\u0000pr:41', open, status_at_toggle: 'running' }] })
+const OPENED = (open: boolean) => ({ 'rail.disclosure': [{ id: 'ws\u0000pr:41', open }] })
 function mount(u: Rec, { open = true, listed }: { open?: boolean; listed?: Rec[] } = {}): Mounted {
   serve([u], listed)
   const m = mountArea('pane', { focused: S, storage: makeStorage(OPENED(open)), rest: () => ({ ok: true }) })
@@ -87,7 +87,8 @@ const stageLi = (m: Mounted, c: string) => get(li(m), n => n.type === 'li' && n.
 const stageBtn = (m: Mounted, c: string) => get(stageLi(m, c), byAttr('data-action', 'stage'))
 const openStage = (m: Mounted, c: string) => { if (stageBtn(m, c).props['aria-expanded'] !== 'true') fire(find(stageLi(m, c), byAttr('data-action', 'stage'))) }
 const rows = (n: HostNode) => findAll(n, n2 => n2.type === 'li' && (n2.props['className'] === 'fc2-ln')).map(h => normText(h.node))
-const peek = (m: Mounted, c: string) => get(stageLi(m, c), hasCls('fc2-sp-peek'))
+/** The stage's detail, opened by the owner (every stage starts closed). */
+const peek = (m: Mounted, c: string) => { openStage(m, c); return get(stageLi(m, c), hasCls('fc2-sp-peek')) }
 const live = (m: Mounted, c: string) => get(stageLi(m, c), hasCls('fc2-sp-live'))
 const table = (n: HostNode) => findAll(get(n, n2 => n2.type === 'table'), n2 => n2.type === 'tr').map(h => findAll(h.node, c => c.type === 'th' || c.type === 'td').map(c => normText(c.node)))
 const detailReads = () => env.queries.filter(q => String(q.key[2]) === 'workstream' && q.enabled).length

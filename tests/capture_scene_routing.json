@@ -2105,7 +2105,7 @@
   "/v2/workstreams?scope=global": "value ws=global:2 794f8b49b404",
   "/v2/workstreams?scope=session": "value ws=session:2 07e6a3409ba3",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 842bec144fcb"
+  ":scene": "value 538b87f4d2b1"
  },
  "direct interventions:answer/dashboard/not_checked act": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck": "rejected 404 792386b3691e",
@@ -2143,7 +2143,7 @@
   "/v2/workstreams?scope=global": "value ws=global:2 794f8b49b404",
   "/v2/workstreams?scope=session": "value ws=session:2 07e6a3409ba3",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 842bec144fcb"
+  ":scene": "value 538b87f4d2b1"
  },
  "direct interventions:answer/sidebar/not_checked act": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck": "rejected 404 792386b3691e",
@@ -2189,7 +2189,7 @@
   "/v2/workstreams?scope=global": "value ws=global:3 42ba27a9e423",
   "/v2/workstreams?scope=session": "value ws=session:3 a3a2a1722969",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 6b9a9ae4898c"
+  ":scene": "value 1b43d347f03e"
  },
  "direct interventions:decision/dashboard/not_checked act": {
   "/v2/inbox/approve_design-2c5f8e0a91b4d736/recheck": "rejected 404 792386b3691e",
@@ -2233,7 +2233,7 @@
   "/v2/workstreams?scope=global": "value ws=global:3 42ba27a9e423",
   "/v2/workstreams?scope=session": "value ws=session:3 a3a2a1722969",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 6b9a9ae4898c"
+  ":scene": "value 1b43d347f03e"
  },
  "direct interventions:decision/sidebar/not_checked act": {
   "/v2/inbox/approve_design-2c5f8e0a91b4d736/recheck": "rejected 404 792386b3691e",
@@ -2273,7 +2273,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 6dfe01a027d1",
   "/v2/workstreams?scope=session": "value ws=session:1 928c754b9637",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 9a0acc73fbb3"
+  ":scene": "value 4d2bcd26ee0f"
  },
  "direct interventions:long/dashboard/not_checked act": {
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18/recheck": "rejected 404 792386b3691e",
@@ -2305,7 +2305,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 6dfe01a027d1",
   "/v2/workstreams?scope=session": "value ws=session:1 928c754b9637",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 9a0acc73fbb3"
+  ":scene": "value 4d2bcd26ee0f"
  },
  "direct interventions:long/sidebar/not_checked act": {
   "/v2/inbox/reply_blocked-51c0d7e2a94b3f18/recheck": "rejected 404 792386b3691e",
@@ -2341,7 +2341,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 4a7f8dce0c43",
   "/v2/workstreams?scope=session": "value ws=session:1 131e03b937fb",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 37716fb14490"
+  ":scene": "value 9b55f8947ace"
  },
  "direct interventions:missing/dashboard/not_checked act": {
   "/v2/inbox/reply_blocked-c2e81a07b6d94f35/recheck": "rejected 404 792386b3691e",
@@ -2389,7 +2389,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 4a7f8dce0c43",
   "/v2/workstreams?scope=session": "value ws=session:1 131e03b937fb",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 37716fb14490"
+  ":scene": "value 9b55f8947ace"
  },
  "direct interventions:missing/sidebar/not_checked act": {
   "/v2/inbox/reply_blocked-c2e81a07b6d94f35/recheck": "rejected 404 792386b3691e",
@@ -2445,7 +2445,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 a9a070444424",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 6b9a9ae4898c"
+  ":scene": "value 1b43d347f03e"
  },
  "direct interventions:recovery-cleared/dashboard/not_checked act": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck": "rejected 404 792386b3691e",
@@ -2477,7 +2477,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 a9a070444424",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 6b9a9ae4898c"
+  ":scene": "value 1b43d347f03e"
  },
  "direct interventions:recovery-cleared/sidebar/not_checked act": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck": "rejected 404 792386b3691e",
@@ -2509,7 +2509,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 a9a070444424",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 6b9a9ae4898c"
+  ":scene": "value 1b43d347f03e"
  },
  "direct interventions:recovery/dashboard/not_checked act": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck": "value 5349519eb1b4",
@@ -2549,7 +2549,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 a9a070444424",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 6b9a9ae4898c"
+  ":scene": "value 1b43d347f03e"
  },
  "direct interventions:recovery/dashboard/present act": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck": "value 5349519eb1b4",
@@ -2589,7 +2589,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 a9a070444424",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 6b9a9ae4898c"
+  ":scene": "value 1b43d347f03e"
  },
  "direct interventions:recovery/dashboard/unavailable act": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck": "value 5349519eb1b4",
@@ -2629,7 +2629,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 a9a070444424",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 6b9a9ae4898c"
+  ":scene": "value 1b43d347f03e"
  },
  "direct interventions:recovery/sidebar/not_checked act": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck": "value 5349519eb1b4",
@@ -2669,7 +2669,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 a9a070444424",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 6b9a9ae4898c"
+  ":scene": "value 1b43d347f03e"
  },
  "direct interventions:recovery/sidebar/present act": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck": "value 5349519eb1b4",
@@ -2709,7 +2709,7 @@
   "/v2/workstreams?scope=global": "value ws=global:1 a9a070444424",
   "/v2/workstreams?scope=session": "value ws=session:1 ec350c6594a5",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 6b9a9ae4898c"
+  ":scene": "value 1b43d347f03e"
  },
  "direct interventions:recovery/sidebar/unavailable act": {
   "/v2/inbox/reply_blocked-4d1e7a90c3b25f81/recheck": "value 5349519eb1b4",
@@ -3263,7 +3263,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 0fd51ce5dd67",
   "/v2/workstreams?scope=session": "value ws=session:1 0fd51ce5dd67",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 688b8b9ace6f"
+  ":scene": "value 4bc40c4b6f1d"
  },
  "direct verify:verify-disagreement": {
   "/status": "undefined 64a56855c1f0",
@@ -3278,7 +3278,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 d44a9217c51b",
   "/v2/workstreams?scope=session": "value ws=session:1 d44a9217c51b",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 688b8b9ace6f"
+  ":scene": "value 4bc40c4b6f1d"
  },
  "direct verify:verify-failure": {
   "/status": "undefined 64a56855c1f0",
@@ -3294,7 +3294,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 e17b64e4ee62",
   "/v2/workstreams?scope=session": "value ws=session:1 e17b64e4ee62",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 34f584a7e00d"
+  ":scene": "value 4bc40c4b6f1d"
  },
  "direct verify:verify-fastpath": {
   "/status": "undefined 64a56855c1f0",
@@ -3309,7 +3309,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 a3a01c894c2b",
   "/v2/workstreams?scope=session": "value ws=session:1 a3a01c894c2b",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value ff0de0354e65"
+  ":scene": "value 4bc40c4b6f1d"
  },
  "direct verify:verify-legacy": {
   "/status": "undefined 64a56855c1f0",
@@ -3324,7 +3324,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 62e35a119516",
   "/v2/workstreams?scope=session": "value ws=session:1 62e35a119516",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 591130f59c3c"
+  ":scene": "value 4bc40c4b6f1d"
  },
  "direct verify:verify-local": {
   "/status": "undefined 64a56855c1f0",
@@ -3339,7 +3339,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 bd0c48759531",
   "/v2/workstreams?scope=session": "value ws=session:1 bd0c48759531",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 8bdbb1d4fea6"
+  ":scene": "value 7578677672c4"
  },
  "direct verify:verify-missing": {
   "/status": "undefined 64a56855c1f0",
@@ -3354,7 +3354,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 bd70f536fa32",
   "/v2/workstreams?scope=session": "value ws=session:1 bd70f536fa32",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 688b8b9ace6f"
+  ":scene": "value 4bc40c4b6f1d"
  },
  "direct verify:verify-pass": {
   "/status": "undefined 64a56855c1f0",
@@ -3369,7 +3369,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 a16e255f624b",
   "/v2/workstreams?scope=session": "value ws=session:1 a16e255f624b",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value ff0de0354e65"
+  ":scene": "value 4bc40c4b6f1d"
  },
  "direct verify:verify-pending": {
   "/status": "undefined 64a56855c1f0",
@@ -3384,7 +3384,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 81a83dfb05d2",
   "/v2/workstreams?scope=session": "value ws=session:1 81a83dfb05d2",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 033fabe6df19"
+  ":scene": "value 4bc40c4b6f1d"
  },
  "direct verify:verify-pending-nope": {
   ":scene": "undefined 64a56855c1f0"
@@ -3402,7 +3402,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 78041ff3c8cf",
   "/v2/workstreams?scope=session": "value ws=session:1 78041ff3c8cf",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 033fabe6df19"
+  ":scene": "value 4bc40c4b6f1d"
  },
  "direct verify:verify-running": {
   "/status": "undefined 64a56855c1f0",
@@ -3417,7 +3417,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 87a36cfb6792",
   "/v2/workstreams?scope=session": "value ws=session:1 87a36cfb6792",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 033fabe6df19"
+  ":scene": "value 4bc40c4b6f1d"
  },
  "direct verify:verify-stale": {
   "/status": "undefined 64a56855c1f0",
@@ -3432,7 +3432,7 @@
   "/v2/workstreams?scope=global": "value ws=session:1 bd7409f9d3ae",
   "/v2/workstreams?scope=session": "value ws=session:1 bd7409f9d3ae",
   "/v2/workstreams?status=": "value ws=global:0 ec5b482912a6",
-  ":scene": "value 033fabe6df19"
+  ":scene": "value 4bc40c4b6f1d"
  },
  "direct work-deps:": {
   ":scene": "undefined 64a56855c1f0"
@@ -3903,10 +3903,10 @@
   "1797681600000 GET /v2/meta/taxonomy null",
   "1797681600000 GET /v2/events null",
   "1797681600000 POST /v2/refresh {}",
+  "1797681600000 GET /v2/events?since=c1&wait=20 null",
   "1797681600000 GET /v2/workstreams/omnim-ai-factonio-billing-webhooks null",
   "1797681600000 GET /v2/workstreams/omnim-ai-factonio-report-exports null",
   "1797681600000 GET /v2/workstreams/omnim-ai-factonio-retry-failed-uploads null",
-  "1797681600000 GET /v2/events?since=c1&wait=20 null",
   "1797681600000 GET /v2/trail?limit=5&preset=human&workstream=omnim-ai-factonio-billing-webhooks null"
  ],
  "trace sidebar decision": [
@@ -3916,8 +3916,8 @@
   "1797681600000 GET /v2/meta/taxonomy null",
   "1797681600000 GET /v2/events null",
   "1797681600000 POST /v2/refresh {}",
-  "1797681600000 GET /v2/inbox/reply_blocked-4d1e7a90c3b25f81 null",
-  "1797681600000 GET /v2/events?since=c1&wait=20 null"
+  "1797681600000 GET /v2/events?since=c1&wait=20 null",
+  "1797681600000 GET /v2/inbox/reply_blocked-4d1e7a90c3b25f81 null"
  ],
  "trace sidebar dependencies": [
   "1797681600000 GET /status null",
@@ -3926,9 +3926,9 @@
   "1797681600000 GET /v2/meta/taxonomy null",
   "1797681600000 GET /v2/events null",
   "1797681600000 POST /v2/refresh {}",
+  "1797681600000 GET /v2/events?since=c1&wait=20 null",
   "1797681600000 GET /v2/workstreams/omnim-ai-factonio-insights-performance-plots null",
-  "1797681600000 GET /v2/workstreams/omnim-ai-factonio-repository-housekeeping null",
-  "1797681600000 GET /v2/events?since=c1&wait=20 null"
+  "1797681600000 GET /v2/workstreams/omnim-ai-factonio-repository-housekeeping null"
  ],
  "trace sidebar retry-all": [
   "1797681600000 GET /status null",
@@ -3937,9 +3937,9 @@
   "1797681600000 GET /v2/meta/taxonomy null",
   "1797681600000 GET /v2/events null",
   "1797681600000 POST /v2/refresh {}",
+  "1797681600000 GET /v2/events?since=c1&wait=20 null",
   "1797681600000 GET /v2/workstreams/omnim-ai-factonio-landing-copy null",
-  "1797681600000 GET /v2/workstreams/omnim-ai-factonio-retry-limits null",
-  "1797681600000 GET /v2/events?since=c1&wait=20 null"
+  "1797681600000 GET /v2/workstreams/omnim-ai-factonio-retry-limits null"
  ],
  "trace sidebar retry-limit-all": [
   "1797681600000 GET /status null",
@@ -3948,9 +3948,9 @@
   "1797681600000 GET /v2/meta/taxonomy null",
   "1797681600000 GET /v2/events null",
   "1797681600000 POST /v2/refresh {}",
+  "1797681600000 GET /v2/events?since=c1&wait=20 null",
   "1797681600000 GET /v2/workstreams/omnim-ai-factonio-insights-performance-plo null",
-  "1797681600000 GET /v2/workstreams/omnim-ai-factonio-retry-limit-decisions null",
-  "1797681600000 GET /v2/events?since=c1&wait=20 null"
+  "1797681600000 GET /v2/workstreams/omnim-ai-factonio-retry-limit-decisions null"
  ],
  "trace sidebar verify-pass": [
   "1797681600000 GET /status null",

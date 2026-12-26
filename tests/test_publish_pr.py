@@ -1813,7 +1813,9 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
             return trail.log_decision("publish_change", workstream=workstream, why="p", evidence=ev, result="published")
 
         def view(client: Any) -> tuple[dict[str, Any], Any, list[tuple[str, str]]]:
-            cards = {c["id"]: c for c in self._cards(client, fx.WS)}
+            # A live refresh of this fictional Change could settle as unavailable before the Workstreams read.
+            with mock.patch("factonio.repos.kick_gate_refresh_if_due", return_value=None):
+                cards = {c["id"]: c for c in self._cards(client, fx.WS)}
             units, badge = fx._units(client)
             return cards, badge, [(u["key"], u["badge"]) for u in units]
 

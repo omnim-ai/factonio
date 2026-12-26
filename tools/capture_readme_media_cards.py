@@ -1,8 +1,8 @@
 """README capture harness: the QA-only `?scene=cards` sidebar scene of the Workstream and Unit cards.
 
 Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers). One served session list covering what
-the default sidebar never shows together: an amber Unit with its inline need panel (its need is not in the pinned
-stack), a `needs_you` `Ready to merge` Unit served with an informational tone, a `needs_you` Unit with the red
+the default sidebar never shows together: an amber Unit with its inline need panel (its need is not in the
+inbox), a `needs_you` `Ready to merge` Unit served with an informational tone, a `needs_you` Unit with the red
 `Rejected` word, a running `Held` Unit (amber word, paper head, live timer), a passed / skipped Define and Design pair,
 a Quick Workstream with both skipped, live Define and Design rows, and every served Workstream status. Not a
 production route and not a README capture.
