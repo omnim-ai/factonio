@@ -35,6 +35,7 @@ from .forge import (
     repo_forge,
     repo_forge_id,
 )
+from .change_diff import github_diff, measure_diff
 from .registry import registered_checkout
 from .gate_query import (
     GRAPHQL_RETRY as GRAPHQL_RETRY, GateQueryError, GraphQLRetryPolicy as GraphQLRetryPolicy,
@@ -539,6 +540,7 @@ def _inspect_forge_gate(
         "state": state_u, "is_draft": state.draft, "head_branch": state.head_branch, "head_sha": state.head_sha,
         **head_repository(full_repo, state.is_cross_repository, state.source_repo and {"nameWithOwner": state.source_repo}),
         "base_branch": state.base_branch, "mergeable": _FORGE_MERGEABLE[state.mergeable], "merge_state_status": None,
+        "diff": measure_diff(cwd, state.diff_base_sha, state.head_sha),
         "checks": {"passed": [c.name for c in state.checks if c.status in ("pass", "skipped")],
                    "failed": [c.name for c in state.checks if c.status == "fail"],
                    "pending": [c.name for c in state.checks if c.status == "pending"]},
@@ -694,6 +696,7 @@ def _inspect_pr_gate(
         **head_repository(full_repo, data.get("isCrossRepository"), data.get("headRepository", _UNSET)),
         "head_sha": head_sha,
         "base_branch": base_branch,
+        "diff": github_diff(data, cwd),
         "mergeable": raw_mergeable,
         "merge_state_status": raw_merge_state,
         "checks": {"passed": passed, "failed": failed, "pending": pending},

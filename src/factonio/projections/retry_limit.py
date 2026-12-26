@@ -34,7 +34,7 @@ from ..verification.rounds import board_order
 from ..verification.retry_charges import NO_RECORDS, RetryRecords, build_budget, epoch_charges, unit_retries
 from . import actions
 from .served import served_text
-from .workstream_units import Attempt, card_view, epoch_ms, round_clock, safe_card_id
+from .workstream_units import Attempt, card_stage, card_view, epoch_ms, round_clock, safe_card_id
 
 Card = Mapping[str, Any]
 
@@ -162,6 +162,24 @@ def _after_round(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> Optional[int]
     key = ctx.inp.keys.get(str(card.get("id"))) or ""
     build_id = key.rsplit(":", 1)[-1] if key.startswith("retry-assessment:") else None
     return next((n for n, b in enumerate(builds, start=1) if str(b["id"]) == build_id), None)
+
+
+def assessments_after(inp: Optional[RetryInputs]) -> dict[str, list[tuple[str, str]]]:
+    """``{Build id: [(assessment Card id, its stage status), ...]}`` in board order: every live assessment under the
+    Build it was created for (its idempotency key), repeated ones included; one that finished without a usable result
+    reads ``warn``."""
+    out: dict[str, list[tuple[str, str]]] = {}
+    if inp is None:
+        return out
+    for card in board_order([t for t in inp.tasks if classify_phase_from_card(t) == ASSESS_PHASE and _status(t) != "archived"]):
+        cid = str(card.get("id"))
+        key, status = inp.keys.get(cid) or "", card_stage(card)
+        if status == "pass" and assessment_handoff_failures(assessment_metadata(inp.runs.get(cid)),
+                                                            ledger_open_code_ids(card.get("body"))):
+            status = "warn"
+        if key.startswith("retry-assessment:"):
+            out.setdefault(key.rsplit(":", 1)[-1], []).append((cid, status))
+    return out
 
 
 def _inventory(items: Sequence[Any], roots: Sequence[str]) -> tuple[list[dict[str, Any]], bool]:

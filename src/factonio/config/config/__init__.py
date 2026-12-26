@@ -60,6 +60,7 @@ from .models import (
     resolve_effort_chain,
 )
 from .panel import (
+    active_config_reader as active_config_reader,  # re-export: the approval gate reads through it
     coerce_panel_list,
     normalize_panel_entry as normalize_panel_entry,
     read_aux_panel,
@@ -126,7 +127,7 @@ def load_settings(*, use_root: bool = False) -> dict[str, Any]:
     ``use_root=True`` (or fall back automatically) so workers see the orchestrator's
     registered repositories and defaults stored in the root profile's config.yaml.
     """
-    from hermes_cli.config import load_config_readonly
+    read_active = active_config_reader()  # outside the try: a host without it is an error, not an empty config
 
     raw_settings: dict[str, Any] = {}
     if use_root:
@@ -134,7 +135,7 @@ def load_settings(*, use_root: bool = False) -> dict[str, Any]:
         raw_settings = _read_plugin_settings_from_file(root_cfg_path)
     else:
         try:
-            cfg = load_config_readonly() or {}
+            cfg = read_active() or {}
             entry = ((cfg.get("plugins") or {}).get("entries") or {}).get(PLUGIN_ID) or {}
             settings = entry.get("settings")
             if isinstance(settings, dict):
@@ -484,9 +485,7 @@ def _read_aux_slot(task_key: str, reads: Optional[ConfigReads] = None) -> tuple[
     The active config slot wins when it sets any of the three, else the root YAML slot.
     """
     try:
-        from hermes_cli.config import load_config_readonly
-
-        aux = (read_once(reads, ("active_config",), load_config_readonly) or {}).get("auxiliary")
+        aux = (read_once(reads, ("active_config",), active_config_reader()) or {}).get("auxiliary")
         slot = aux.get(task_key) if isinstance(aux, dict) else None
         found = normalize_aux_slot(slot) if isinstance(slot, dict) else ("", "", None)
         if found[0] or found[1] or effort_is_set(found[2]):

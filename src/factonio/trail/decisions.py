@@ -96,12 +96,12 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Bound to a Card's current block by run id (`projections.interventions`): only Factonio's own request tool and
     # the read-only blocker re-check write them, so no note can forge or supersede an owner-facing intervention.
     "intervention_request", "blocker_recheck",
-    # Owner-only: written by `hermes factonio pause` / `resume` (`orchestrator.pause`); the newest decides the pause.
-    *WORKSTREAM_PAUSE_DECISIONS,
+    # Owner-only: written by `hermes factonio pause` / `resume` (`orchestrator.pause`); the newest decides the pause. What followed a Retry-limit decision (`trail.retry_continuations`).
+    *WORKSTREAM_PAUSE_DECISIONS, "retry_continuation",
     # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
     WORKSTREAM_BOARD_DECISION,
-    # Owner-opened disposable probes, their one owner choice and its continuation outcome (`trail.decision_host`); the owner's plan and binding choices; merge-only cap questions and answers; the owner's answer to a worker's question; what followed a Retry-limit decision (`trail.retry_continuations`).
-    "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", PLAN_DECISION, INTEGRATION_BINDING_DECISION, *MERGE_ONLY_DECISIONS, "worker_answer", "retry_continuation",
+    # Owner-opened disposable probes, their one owner choice and its continuation outcome (`trail.decision_host`); the owner's plan and binding choices; merge-only cap questions and answers; the owner's answer to a worker's question.
+    "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", PLAN_DECISION, INTEGRATION_BINDING_DECISION, *MERGE_ONLY_DECISIONS, "worker_answer",
 })
 
 

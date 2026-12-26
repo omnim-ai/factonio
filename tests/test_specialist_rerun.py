@@ -58,6 +58,15 @@ def _task(cid: str, at: int, unit: Optional[str] = UNIT, *, body: str = "", phas
 class TestRerunCore(unittest.TestCase):
     """The request, the pins, the charge and the allowance, without I/O."""
 
+    def test_a_units_rerun_rows_are_the_ones_charged_to_it_and_unreadable_rows_stay_unknown(self):
+        from factonio.verification.retry_charges import RetryRecords, unit_reruns
+
+        rows = [{"id": i, "workstream": ws, "evidence": {"round": {"unit": unit}}}
+                for i, ws, unit in (("d_1", WS, UNIT), ("d_2", WS, "u9"), ("d_3", "other", UNIT), ("d_4", WS, UNIT))]
+        self.assertEqual([r["id"] for r in unit_reruns(RetryRecords(reruns=rows), WS, UNIT) or ()], ["d_1", "d_4"])
+        self.assertEqual(unit_reruns(RetryRecords(reruns=()), WS, UNIT), [])
+        self.assertIsNone(unit_reruns(RetryRecords(reruns=None), WS, UNIT))
+
     def test_a_request_is_strict_and_never_coerced(self):
         ok = sr.parse_request({**REQUEST, "why": "  look again \n", "idempotency_key": "k" * 128})
         self.assertEqual((ok.why, ok.change_id, ok.unit), ("look again", 7, UNIT))
