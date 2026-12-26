@@ -66,9 +66,8 @@ class ReviewThread:
 
 @dataclass(frozen=True)
 class ChangeState(ChangeEndpoints):
-    """Live, read-only state of one Change. ``mergeable`` / ``approved`` are ``None`` when the forge cannot tell;
-    ``had_previous_passing_ci`` is whether an earlier commit of the Change had passing CI (a flake signal).
-    ``is_cross_repository`` is ``None`` when the forge cannot tell; callers treat that as a fork."""
+    """Live, read-only state of one Change; ``None`` where the forge cannot tell (callers treat an unknown
+    ``is_cross_repository`` as a fork). ``had_previous_passing_ci``: an earlier commit had passing CI (a flake signal)."""
 
     forge: str
     change_id: ChangeId
@@ -85,6 +84,7 @@ class ChangeState(ChangeEndpoints):
     had_previous_passing_ci: bool = False
     is_cross_repository: Optional[bool] = None
     fits_base: Optional[bool] = None  # no base conflict, also while a failed check hides that from `mergeable`
+    diff_base_sha: Optional[str] = None  # `ChangeBase.diff_base_sha`, once the forge's stored diff is at ``head_sha``
 
     def __post_init__(self) -> None:
         _require_member(self.state, CHANGE_STATES, "change state")

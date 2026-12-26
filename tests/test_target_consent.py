@@ -186,7 +186,7 @@ class TestTargetConsentFlow(unittest.TestCase):
                             self.assertIn(term, message)
                         approved = fx.gate._resolved(tool, fx.args(args)).decision
                         self.assertEqual(fx.run(tool, args), {"ok": True})
-                        self.assertEqual(fx.calls.pop(), ("deliver_bound", (approved,), {}))
+                        self.assertEqual(fx.calls.pop(), ("deliver_bound", (approved,), {"card_id": None, "actor": "orchestrator"}))
                         self.assertEqual(fx.calls, [])
 
     def test_auto_drops_only_its_own_prompt_in_an_unattended_driver_turn(self) -> None:
@@ -695,7 +695,7 @@ class TestTargetConsentGuard(unittest.TestCase):
 
             with mock.patch.object(fx.gate, "consume_authorized_escalation", consume_then_rebind):
                 fx.run(PUBLISH, UNIT)
-            self.assertEqual(fx.calls, [("deliver_bound", (approved,), {})])
+            self.assertEqual(fx.calls, [("deliver_bound", (approved,), {"card_id": None, "actor": "orchestrator"})])
 
     def test_auto_never_gives_a_worker_authority(self) -> None:
         with _delivery(publish_policy="auto", merge_policy="auto") as fx:
@@ -818,16 +818,19 @@ class TestTargetConsentGuard(unittest.TestCase):
                         self.assertEqual((res["ok"], res["refused"], res["blocked_by"], res["workstream"]),
                                          (False, True, UNAVAILABLE, WS), res)
 
-    def test_a_consented_bound_delivery_is_refused_at_dispatch_and_spends_its_approval(self) -> None:
+    def test_a_consented_bound_delivery_without_an_implementation_is_refused_and_spends_its_approval(self) -> None:
         fail = mock.Mock(side_effect=AssertionError("no Git or forge call is allowed"))
         with _delivery() as fx:
-            fx.approve(PUBLISH, UNIT)
-            with mock.patch("factonio.repos._run_gh", fail), mock.patch("factonio.repos._run_git", fail):
-                res = ask_suite._tool(PUBLISH)(fx.args(UNIT))
-            self.assertEqual((res["ok"], res["refused"], res["check"]), (False, True, UNAVAILABLE))
-            self.assertEqual([res[k] for k in ("target", "target_repo", "base_branch", "head_sha", "binding_revision")],
-                             ["integration", "me/app", "integ", SHA, fx.revision])
-            self.assertIn("one-shot", ask_suite._tool(PUBLISH)(fx.args(UNIT))["error"])
+            for tool, args, facts in ((PUBLISH, RELEASE, ["upstream", "acme/app", "main", SHA, fx.revision]),
+                                      (LAND, LAND_UNIT, ["integration", "me/app", "integ", SHA, fx.revision])):
+                with self.subTest(tool=tool):
+                    fx.approve(tool, args)
+                    with mock.patch("factonio.repos._run_gh", fail), mock.patch("factonio.repos._run_git", fail):
+                        res = ask_suite._tool(tool)(fx.args(args))
+                    self.assertEqual((res["ok"], res["refused"], res["check"]), (False, True, UNAVAILABLE))
+                    self.assertEqual([res[k] for k in ("target", "target_repo", "base_branch", "head_sha", "binding_revision")],
+                                     facts)
+                    self.assertIn("one-shot", ask_suite._tool(tool)(fx.args(args))["error"])
 
 
 REG = DeliveryRegistration("acme-app", "acme/app", "github", "github.com", "main", upstream_policy="auto",

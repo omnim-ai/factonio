@@ -248,6 +248,14 @@ def settled_gate_snapshot(unit: Mapping[str, Any], snapshots: Any) -> Optional[d
     return {"snapshot": snap, "head_sha": head, "stale": False, "ci": _ci_state(snap)}
 
 
+def change_snapshot(unit: Mapping[str, Any], snapshots: Any) -> Optional[Mapping[str, Any]]:
+    """The newest usable stored Merge Gate snapshot of the Unit's numbered remote Change at any head, merged or not:
+    what the forge last said of the Change itself (its draft mark and size), never evidence for the current head."""
+    if unit["kind"] != "pr" or unit["number"] is None or _unit_forge(unit["cards"]) == "local":
+        return None
+    return _pick_snapshot(snapshots, unit["number"], unit["repo"], None)
+
+
 def change_lifecycle(unit: Mapping[str, Any], snapshots: Any) -> str:
     """``open`` / ``merged`` / ``closed`` / ``unknown``: a Unit's Change as last confirmed. A landed Unit (trail
     ``merged``) is ``merged``; an unlanded local branch (or local-forge Change) is ``open``; a remote Change reads the

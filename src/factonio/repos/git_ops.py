@@ -367,7 +367,7 @@ def _isolated_attr_env(home: str, objects_dir: str) -> dict[str, str]:
     return env
 
 
-def _resolve_attr_source(cwd: Path, ref: str) -> Optional[tuple[str, str]]:
+def resolve_attr_source(cwd: Path, ref: str) -> Optional[tuple[str, str]]:
     """``(commit_sha, absolute_objects_dir)`` for ``ref`` in the repo at ``cwd``, or ``None``."""
     sha = run_git(["--no-optional-locks", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
                   cwd=cwd, capture_errors=True)
@@ -433,7 +433,7 @@ def classify_generated_paths(cwd: Path, source_ref: str, paths: Iterable[bytes])
         ref = validate_git_ref(source_ref, "source_ref")
     except ValueError:
         return set(), False
-    source = _resolve_attr_source(cwd, ref)
+    source = resolve_attr_source(cwd, ref)
     if source is None:
         return set(), False
     try:

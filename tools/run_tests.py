@@ -77,6 +77,7 @@ _EXPAND_MODULES: frozenset[str] = frozenset({
     "tests.test_absorbed_stack",
     "tests.test_absorbed_stack_readback",
     "tests.test_absorbed_publication",
+    "tests.test_fork_publish",
     "tests.test_owner_cli_e2e",
 })
 # shortcut: listed and timed before PR #624 adds the module, so main's plan applies to #624's merge ref;
@@ -87,6 +88,7 @@ _EXPAND_CLASSES: frozenset[str] = frozenset({
     "tests.test_absorbed_stack.TestAttribution",
     # Only one method launches Chromium; the affected-base filter skips it and keeps the static checks.
     "tests.test_desktop_plugin.TestCaptureStaticTargets",
+    "tests.test_fork_publish.TestForkPublishGuard",
 })
 
 # Keep proposal, strict-bound, codec and restart checks in everyday discovery.
