@@ -38,7 +38,7 @@ Rules: **Idempotency** (check before creating); **Minimize Reader Load** (result
 
 ### 2. Build and Verify Locally
 
-New behavior has tests that fail without it; the full suite passes at the head.
+New behavior has tests that fail without it, and the tests covering the change and its callers pass at the head. When the published Change's CI runs the Repository's test suite, leave the whole-suite run to CI. Otherwise (local-only delivery, no such CI) the whole suite passes at the head.
 
 **Smallest complete change:** make the smallest complete change, and add nothing that wasn't asked for.
 
@@ -56,7 +56,7 @@ New behavior has tests that fail without it; the full suite passes at the head.
 - **Journey contracts:** never edit one, its `probe` or `fixtures` (no Specification authorizes it); block `needs_input` instead.
 - **`MUST KILL` surprise comments:** replace `IMPORTANT` / `do not remove` comments with a structural guard (type, assertion, or test), then delete them.
 - **Executable guards over prose:** prefer executable guards (types, lints, AST/architecture checks, tests) over adding or growing agent-facing prose; delete prose superseded by new checks; keep remaining agent-facing text to concise, irreducible judgment calls.
-- **Local `.factonio/` pre-flight (when present):** validate-only `hermes factonio harness check . --json` and `hermes factonio harness audit . --json` are clean and declared hooks and Repository tests pass at the head before the PR; fix every failure and `gate_loosening` finding. Never `harness approve` (owner-only).
+- **Local `.factonio/` pre-flight (when present):** validate-only `hermes factonio harness check . --json` and `hermes factonio harness audit . --json` are clean and declared hooks and the tests §2 requires pass at the head before the PR; fix every failure and `gate_loosening` finding. Never `harness approve` (owner-only).
 - **Formal Check awareness:** rerun a `formal_spec` hook after editing its `covers`.
 
 **5-point fail-closed diff:** the diff holds each point:
