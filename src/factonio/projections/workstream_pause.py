@@ -26,8 +26,11 @@ RESUME_RESULT_KEYS: tuple[str, ...] = ("ok", "workstream", "paused", "already_re
 def with_pause(view: Mapping[str, Any], paused: Optional[bool], pause: Any = _ABSENT) -> dict[str, Any]:
     """``view`` (a list summary or a detail) with ``paused`` and, for a detail, ``pause`` (``None`` unless paused).
     While paused, ``Paused`` replaces the status label and tone and clears ``status_reason``, ahead of ``Needs you``
-    and every other state; the 5-state ``status`` code (its filters and counts) and the served needs are unchanged."""
+    and every other state; the 5-state ``status`` code (its filters and counts) and the served needs are unchanged.
+    A served ``finished`` holds only while the Workstream is known not to be paused."""
     out = {**view, "paused": paused}
+    if "finished" in view:
+        out["finished"] = view["finished"] is True and paused is False
     if pause is not _ABSENT:
         out["pause"] = pause if paused else None
     if paused:

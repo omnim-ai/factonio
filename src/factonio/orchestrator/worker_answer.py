@@ -46,8 +46,7 @@ def explain(current_key: Optional[str], pins: Mapping[str, str]) -> core.AnswerR
 def _write(conn: sqlite3.Connection, board: guarded_resume.BoardFile, card_id: str, pins: Mapping[str, str],
            row_id: str) -> None:
     """The comment and its Trail row on the locked board, or `core.AnswerRefused` with nothing kept."""
-    from hermes_cli.kanban_db import add_comment
-
+    add_comment = guarded_resume.host_add_comment()
     workstream, asked = load_question(conn, card_id)
     refusal = core.refusal(asked.key if asked else None, load_answer(pins["request_key"]), pins)
     if refusal is not None:

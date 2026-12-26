@@ -238,6 +238,7 @@ class WorkstreamFacts:
     human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no trail store)
     specialist_reviews: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `specialists.with_reviews`
     spec_text: Optional[str] = None  # the workstream's own `spec.md` (`workstream_grains.spec_input`); None: absent
+    spec_readable: bool = True  # False: that `spec.md` exists but could not be read, so ``spec_text`` proves nothing
     runs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)  # card id -> kanban runs, oldest first
     stop_events: Mapping[str, Sequence[tuple[str, Mapping[str, Any]]]] = field(default_factory=dict)  # `load_stop_events`
     receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it

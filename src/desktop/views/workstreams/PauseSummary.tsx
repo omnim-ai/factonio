@@ -1,6 +1,6 @@
-// The Dashboard Workstream view's pause (#476): the pause confirmation under the header, the served pause summary (who
-// and when, Still running, Held, Waiting for your decision, Already sent to the forge, the full review link, Resume)
-// and the resume result until `Close`. Every list and count is served; card titles are only looked up in the cards
+// The Dashboard Workstream view's pause (#476): under the header the pause confirmation, that it is paused (who and when,
+// Resume) and the resume result until `Close`; after the pending decisions the served details (Still running, Held,
+// Waiting for your decision, Already sent to the forge, the full review link). Every list and count is served; card titles are only looked up in the cards
 // the detail already serves, and an id it does not hold is counted, never printed.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
@@ -121,10 +121,10 @@ function PauseGroups({ ctx, pause, titles, taxonomy }: GroupsProps) {
   </div>
 }
 
-interface SummaryProps { ctx: PluginContext; detail: WorkstreamDetailResponse; pause: WorkstreamPauseV2; panel: PausePanel; offered: PauseKind | null; taxonomy: TaxonomyResponse | undefined }
+interface SummaryProps { ctx: PluginContext; detail: WorkstreamDetailResponse; pause: WorkstreamPauseV2; panel: PausePanel; offered: PauseKind | null }
 
-/** The served pause summary; `Resume` (when offered) opens its confirmation inside, and hides while it is open. */
-function Summary({ ctx, detail, pause, panel, offered, taxonomy }: SummaryProps) {
+/** That it is paused, by whom and since when; `Resume` (when offered) opens its confirmation inside, and hides while it is open. */
+function Summary({ ctx, detail, pause, panel, offered }: SummaryProps) {
   const resume = usePauseAction(ctx, detail.workstream, 'resume')
   const head = useRef<HTMLHeadingElement | null>(null)
   const button = useRef<HTMLButtonElement | null>(null)
@@ -138,6 +138,15 @@ function Summary({ ctx, detail, pause, panel, offered, taxonomy }: SummaryProps)
         ? <button key="r" ref={button} type="button" className="fc2-btn fc2-btn--sm" data-action="resume" onClick={() => panel.open('resume', () => focusOn(button.current))}>{'Resume'}</button> : null}
     </div>
     {panel.confirm === 'resume' ? <PauseConfirm key="c" action={resume} title={detail.title} eligible={offered === 'resume'} onDone={panel.done} onCancel={panel.cancel} /> : null}
+  </section>
+}
+
+/** What the pause holds, after the decisions it does not stop; nothing while the Workstream is not paused. */
+export function PauseDetails({ ctx, detail, taxonomy }: { ctx: PluginContext; detail: WorkstreamDetailResponse; taxonomy: TaxonomyResponse | undefined }) {
+  const pause = detail.paused === true ? detail.pause : null
+  if (pause === null) return null
+  return <section className="fc2-pause" data-state="paused-details" aria-labelledby="fc2-pause-d">
+    <h3 key="h" id="fc2-pause-d" className="fc2-stage-title">{'While paused'}</h3>
     <p key="s">{'No new card starts, and Factonio publishes and lands nothing, until you resume.'}</p>
     <PauseGroups key="g" ctx={ctx} pause={pause} titles={cardTitles(detail)} taxonomy={taxonomy} />
     <div key="f" className="fc2-pause-foot"><NavLink href={pause.review_href}>{'Open the full review'}</NavLink></div>
@@ -193,13 +202,13 @@ function PauseConfirmBox({ ctx, detail, panel, offered }: { ctx: PluginContext; 
   </div>
 }
 
-/** Under the Workstream header: the pause confirmation, the served pause summary, then any resume result. */
+/** Under the Workstream header: the pause confirmation, that it is paused, then any resume result. */
 export function PauseBlock({ ctx, detail, panel, taxonomy }: { ctx: PluginContext; detail: WorkstreamDetailResponse; panel: PausePanel; taxonomy: TaxonomyResponse | undefined }) {
   const offered = pauseOffered(detail.paused, useStatusQuery(ctx).status.data)
   const pause = detail.paused === true ? detail.pause : null
   return <>
     {panel.confirm === 'pause' ? <PauseConfirmBox key="c" ctx={ctx} detail={detail} panel={panel} offered={offered} /> : null}
-    {pause === null ? null : <Summary key="s" ctx={ctx} detail={detail} pause={pause} panel={panel} offered={offered} taxonomy={taxonomy} />}
+    {pause === null ? null : <Summary key="s" ctx={ctx} detail={detail} pause={pause} panel={panel} offered={offered} />}
     {panel.answer === null ? null : <ResumeResult key="r" detail={detail} r={panel.answer} taxonomy={taxonomy} onClose={panel.closeResult} />}
   </>
 }

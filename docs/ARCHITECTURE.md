@@ -362,6 +362,15 @@ contract: every label, state, eligibility and change notification a `/v2` client
   slice of the memoized detail (keyed by each
   [Workstream](https://factonio.omnim.ai/docs/reference/glossary/#term-workstream)'s watermark version), so list and
   detail always agree.
+- `work.py` (`GET /v2/work/active`) groups every Workstream of that read, once, for the Work tab: needs you, in progress,
+  finished but not Done, idle for 14 days, maintenance. It joins the global inbox items by Workstream, and a pending item
+  wins over every other fact. `work_facts.py` keeps the typed evidence (live Cards, confirmed Change states, how the plan
+  was read) beside the memoized detail. It also decides `latest_activity_ms` for both reads: the newest Card, run, block,
+  receipt, landing or decision time that read holds. Quiet work folds as idle only when nothing undated can be newer.
+  Anything unread stays in progress with the doubt named. A plan that
+  only does not match the started Units is named too, but quiet work still folds as idle. `dashboard/work.py` mounts the
+  route and reads pause states and the clock per request. The list and the detail serve `finished` by the same rule
+  (`work_facts.is_finished`) from their own read, so no label rests on another read.
 - `ci_freshness.py` (pure) serves each Unit's optional `ci_freshness` (`state`, `last_ok_ms`, `refresh_at_ms`) on
   both reads. Clock-free facts (stored Merge Gate snapshot, automatic refresh target, lifecycle) are memoized with the
   view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.
@@ -493,7 +502,9 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
   under its Unit, stage or Workstream, else in a labelled Workstream, Repository or unlinked group.
   `views/rail/usePending.ts` keeps the one open review and what `Next` visited per scope, in memory. Only a press or a
   reveal opens, focuses or scrolls. Asks recorded by the shared action executor leave the count and `Next`.
-- `views/` holds one directory per surface (`page/` shell, `inbox/`, `workstreams/`, `ledger/`, `insights/`,
+- `views/work/` is the Work tab: Active (`ActiveList.tsx`) renders the served groups and only takes out decisions recorded
+  here. All is the Workstream list. `panes.ts` owns where focus and scroll go between list and detail.
+- `views/` holds one directory per surface (`page/` shell, `work/`, `inbox/`, `workstreams/`, `ledger/`, `insights/`,
   `repos/`, `rail/`, `ambient/` Beacon, `directives/` `::your-turn`, `settings/`). Each renders loading, error, empty
   and content states from server-projected status, labels, tones and actions.
 - `views/inbox/InterventionCard.tsx` is the one card of an inbox item in the Work tab, the Inspector and the
@@ -519,7 +530,7 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 | [validators.py](../src/factonio/foundation/validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`, runner paths, `mise` tool specs and `TOOLKIT_TOOL_RE` toolkit tool ids) | Coerce invalid input in an adapter |
 | [git_cli.py](../src/factonio/foundation/git_cli.py) | Every `git` / `gh` / `glab` subprocess call, the captured target-command runner (`run_process_captured`: process-group timeouts, raw-byte output digests) and Git location env scrubbing (`clean_git_env`) | Shell strings or ad hoc `subprocess` calls |
 | [confined_fs.py](../src/factonio/foundation/confined_fs.py) | Symlink-confined reads: the no-follow directory walk from a trusted root (`open_parent`) and the bounded regular-file read (`read_confined`) shared by hook reports and Workstream `spec.md` input | Open a confined input path that follows a symlinked component |
-| [store_kanban.py](../src/factonio/foundation/store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation; Hermes's write transaction (`board_txn`, or `require_board_txn` ahead of earlier side effects) | Raw Kanban DML from Factonio, or Hermes's `write_txn` anywhere else |
+| [store_kanban.py](../src/factonio/foundation/store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation; Hermes's write transaction (`board_txn`, or `require_board_txn` ahead of earlier side effects); the one lazy host import behind `unblock_task_lookup` and `archive_task_lookup` (specialist rerun) and `host_add_comment` (worker answer), whose callers keep their own connection, checks and transaction | Raw Kanban DML from Factonio, Hermes's `write_txn` anywhere else, or a Hermes import in those callers |
 | [ports.py](../src/factonio/foundation/ports.py) + [registries.py](../src/factonio/foundation/registries.py) | Forge Adapter (Change source and target repositories: [change_identity.py](../src/factonio/foundation/change_identity.py); including `inspect_merge`, the forge-attested `ChangeMerge` that [absorbed_stack.py](../src/factonio/repos/absorbed_stack.py) reads when a verified parent lands to settle a stacked child already merged into its branch, `inspect_change_base`, the live base a Change's `review_key` binds, `source_branch_exists`, which [land_children.py](../src/factonio/repos/land_children.py) reads after a confirmed landing only to report whether the source branch is still there: true, false or not known, and `source_branch_protected`, which it reads before a GitHub merge: children move only on a definite no), Env Runner, Report Parser and Formal Backend protocols, `StackPack` (with its `StackToolkitEntry` toolkit) / `EnvRunnerConfig` / `ReportConfig` (with its `RequiredEvent` and `QuarantinedTest` entries) / `ReportSummary` (with its `EventPresence` tallies) / `FileLineCoverage` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
 | [workstream_closure.py](../src/factonio/metrics/workstream_closure.py) | The one Workstream closure rule: done only when the planned unit count (quick: 1) is merged or a standing manual Done (`close_workstream` Trail row) holds, shared by the `/v2` status and the spawn guard (`orchestrator/guards.py`); manual Done over one snapshot (`manual_done_decision`: eligibility, where a recorded duplicate side Build owes no Change (`duplicate_side_units`), then this rule as is and with the candidate Done row), recorded only by [orchestrator/workstream_done.py](../src/factonio/orchestrator/workstream_done.py) for CLI `done`, `POST /workstreams/{ws}/done` and the owner / orchestrator tool `factonio_mark_done` | Infer `done` from merged Changes elsewhere or write a Done row outside `workstream_done.py` |
 | `registries.validate_report_config` / `validate_formal_config` | Turning a hook `report` object or a formal trace config into its immutable, registry-validated config | Validate report or formal configs anywhere else |

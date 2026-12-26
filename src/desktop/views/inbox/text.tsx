@@ -8,6 +8,14 @@ import { fmtAgo } from '../../pure/formatters'
 /** A served `created_ms` as an age (`5m ago`); none when unknown. */
 export const createdAgo = (ms: number | null | undefined): string | null => (ms == null ? null : fmtAgo(new Date(ms).toISOString()))
 
+/** A served time as its age in the largest whole unit: `now`, `5m`, `3h`, `12d`. */
+export function shortAge(ms: number): string {
+  const m = Math.floor((Date.now() - ms) / 60000)
+  if (m < 1) return 'now'
+  if (m < 60) return `${m}m`
+  return m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`
+}
+
 /** One state glyph in its tone (`warn`, `ok`, `muted`); decorative unless `label` names it. */
 export const Tone = ({ tone, kind, label }: { tone: string; kind: GlyphKind; label?: string }) =>
   <span className="fc2-tone" data-tone={tone}><Glyph kind={kind} label={label} /></span>
