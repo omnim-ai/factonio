@@ -46,7 +46,7 @@ export function PendingDecisions({ ctx, detail, asks, go }: { ctx: PluginContext
     {asks.ends.map(e => <Receipt key={e.item.id} ctx={ctx} id={e.item.id} />)}
     {groups.map(([key, items]) => <section key={key ?? ''} className="fc2-asked-unit" data-unit={key ?? undefined}>
       <h4 key="h" className="fc2-stage-sub">{key === null ? 'This Workstream'
-        : ['Unit: ', <button key="u" type="button" className="fc2-link" data-action="open-unit" onClick={() => go({ unit: key, stage: null })}>{nameOf(key) ?? key}</button>]}</h4>
+        : ['Unit', <button key="u" type="button" className="fc2-link" data-action="open-unit" onClick={() => go({ unit: key, stage: null })}>{nameOf(key) ?? key}</button>]}</h4>
       {items.map(i => <Ask key={i.id} ctx={ctx} item={i} detail={detail} />)}
     </section>)}
   </section>

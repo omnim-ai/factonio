@@ -191,7 +191,7 @@ export function WorkView({ ctx }: { ctx: PluginContext }) {
         : <Toolbar key="bar" ctx={ctx} view={view} index={index} repo={route.repo} onView={onView} onRepo={onRepo} />}
       {view === 'all' ? <History key="all" ctx={ctx} route={route} go={go} current={currentOf(sel)} /> : null}
       {view === 'active' ? <ActiveList key="active" ctx={ctx} query={query} paused={paused} index={index} repo={route.repo} current={row} picked={picked}
-        folds={folds} onFold={(kind, open) => setFolds({ ...folds, [kind]: open })} onAll={() => onRepo(null)}
+        folds={folds} onFold={(kind, open) => setFolds(f => ({ ...f, [kind]: open }))} onAll={() => onRepo(null)}
         onPick={r => leave({ tab: 'work', ...filters, ...targetOf(r) })} /> : null}
     </div>
     <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work">

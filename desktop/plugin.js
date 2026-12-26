@@ -939,10 +939,11 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-asked { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }
 .fc2-asked > .fc2-sec-head { margin: 0; }
 .fc2-asked-unit { display: flex; flex-direction: column; gap: 8px; }
-.fc2-asked-unit > .fc2-stage-sub { margin: 0; }
+.fc2-asked-unit > .fc2-stage-sub { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; margin: 0; }
 .fc2-work-list > .fc2-content > .fc2-audit-link { margin-top: 12px; }
 .fc2-work-list .fc2-filters { gap: 8px; }
-.fc2-work-list .fc2-filters > .fc2-seg { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.fc2-work-list .fc2-filters > .fc2-seg { flex-wrap: wrap; max-width: 100%; }
+.fc2-work-list .fc2-seg-btn { flex: none; }
 .fc2-work-list .fc2-filters > .fc2-in { flex: 1 1 140px; min-width: 0; }
 /* In the narrow list column the card header wraps; its menu stays at the end of the last line. */
 .fc2-work-list .fc2-ws-head > .fc2-rws-menu-wrap { margin-left: auto; }
@@ -20028,7 +20029,7 @@ function PendingDecisions({ ctx, detail, asks, go }) {
         children: [
           /* @__PURE__ */ jsx70("h4", {
             className: "fc2-stage-sub",
-            children: key === null ? "This Workstream" : ["Unit: ", /* @__PURE__ */ jsx70("button", {
+            children: key === null ? "This Workstream" : ["Unit", /* @__PURE__ */ jsx70("button", {
               type: "button",
               className: "fc2-link",
               "data-action": "open-unit",
@@ -22262,6 +22263,55 @@ function WorkstreamsList(p) {
   });
 }
 
+// src/desktop/views/work/panes.ts
+var active = () => globalThis.document?.activeElement ?? null;
+var holds = (el) => typeof el?.contains === "function" && el.contains(active());
+var isShown = (el) => typeof el?.getClientRects === "function" && el.getClientRects().length > 0;
+function focusOn2(el) {
+  try {
+    el?.scrollIntoView?.({ block: "nearest" });
+    el?.focus?.({ preventScroll: true });
+  } catch {}
+}
+var rowDomId2 = (id) => `fc2-wrow-${encodeURIComponent(id)}`;
+var rowOn = (id) => id === null ? null : globalThis.document?.getElementById?.(rowDomId2(id)) ?? null;
+function usePanes(selected, row, picked) {
+  const listRef = useRef(null);
+  const detailRef = useRef(null);
+  const fromRef = useRef(null);
+  const topRef = useRef(0);
+  const rowRef = useRef(row);
+  useEffect(() => {
+    rowRef.current = row;
+  }, [row]);
+  useEffect(() => {
+    const [list, detail] = [listRef.current, detailRef.current];
+    if (detail !== null)
+      detail.scrollTop = 0;
+    if (!picked || selected === null)
+      return;
+    const inList = holds(list);
+    fromRef.current = { opener: inList ? active() : fromRef.current?.opener ?? null, row: rowRef.current };
+    if (!(inList && isShown(list)))
+      focusOn2(detail);
+  }, [selected, picked]);
+  useEffect(() => {
+    const [list, was] = [listRef.current, fromRef.current];
+    if (picked || was === null)
+      return;
+    fromRef.current = null;
+    if (list === null || holds(list) && isShown(list))
+      return;
+    list.scrollTop = topRef.current;
+    focusOn2(was.opener?.isConnected === true ? was.opener : rowOn(was.row) ?? list);
+  }, [picked]);
+  const onScroll = () => {
+    if (isShown(listRef.current))
+      topRef.current = listRef.current?.scrollTop ?? 0;
+  };
+  return { listRef, detailRef, onScroll };
+}
+
 // src/desktop/views/work/ActiveList.tsx
 import { jsx as jsx79, jsxs as jsxs72, Fragment as Fragment21 } from "react/jsx-runtime";
 var FOLDS = [["finished", "Finished, not marked Done"], ["idle", "No activity for 14 days"], ["maintenance", "Maintenance"]];
@@ -22271,9 +22321,11 @@ var LOOKS = {
   attention: { tone: "bad", kind: "x" },
   done: { tone: "muted", kind: "check" }
 };
-function lookOf(row) {
+function lookOf(row, one) {
   if (row.decision_count > 0)
     return { tone: "warn", kind: "dia" };
+  if (one)
+    return { tone: "muted", kind: "check" };
   if (row.paused === true)
     return { tone: "muted", kind: "pause" };
   return LOOKS[row.status ?? ""] ?? QUIET4;
@@ -22298,11 +22350,13 @@ var Progress = ({ of }) => of === null ? null : /* @__PURE__ */ jsxs72("span", {
     })
   ]
 });
+var repoName2 = (repo) => repo?.split("/").at(-1) || "No Repository";
 function Row5({ row, current, onPick, one }) {
-  const look = lookOf(row);
+  const look = lookOf(row, one);
   return /* @__PURE__ */ jsx79("li", {
     children: /* @__PURE__ */ jsxs72("button", {
       type: "button",
+      id: rowDomId2(row.id),
       className: "fc2-wrow",
       "data-action": "pick-row",
       "data-row": row.id,
@@ -22329,7 +22383,7 @@ function Row5({ row, current, onPick, one }) {
         }, "a"),
         one ? null : /* @__PURE__ */ jsx79("span", {
           className: "fc2-wrow-sub",
-          children: [row.repo || "No Repository", row.summary].join(" · ")
+          children: [repoName2(row.repo), row.summary].join(" · ")
         }, "s"),
         one ? null : /* @__PURE__ */ jsx79(Progress, {
           of: row.progress
@@ -22532,54 +22586,6 @@ function ActiveList({ ctx, query, paused, index, onAll, ...rest }) {
       }, "audit")
     ]
   });
-}
-
-// src/desktop/views/work/panes.ts
-var active = () => globalThis.document?.activeElement ?? null;
-var holds = (el) => typeof el?.contains === "function" && el.contains(active());
-var isShown = (el) => typeof el?.getClientRects === "function" && el.getClientRects().length > 0;
-function focusOn2(el) {
-  try {
-    el?.scrollIntoView?.({ block: "nearest" });
-    el?.focus?.({ preventScroll: true });
-  } catch {}
-}
-var rowIn = (list, id) => id === null || typeof list?.querySelectorAll !== "function" ? null : [...list.querySelectorAll("[data-row]")].find((el) => el.dataset["row"] === id) ?? null;
-function usePanes(selected, row, picked) {
-  const listRef = useRef(null);
-  const detailRef = useRef(null);
-  const fromRef = useRef(null);
-  const topRef = useRef(0);
-  const rowRef = useRef(row);
-  useEffect(() => {
-    rowRef.current = row;
-  }, [row]);
-  useEffect(() => {
-    const [list, detail] = [listRef.current, detailRef.current];
-    if (detail !== null)
-      detail.scrollTop = 0;
-    if (!picked || selected === null)
-      return;
-    const inList = holds(list);
-    fromRef.current = { opener: inList ? active() : fromRef.current?.opener ?? null, row: rowRef.current };
-    if (!(inList && isShown(list)))
-      focusOn2(detail);
-  }, [selected, picked]);
-  useEffect(() => {
-    const [list, was] = [listRef.current, fromRef.current];
-    if (picked || was === null)
-      return;
-    fromRef.current = null;
-    if (list === null || holds(list) && isShown(list))
-      return;
-    list.scrollTop = topRef.current;
-    focusOn2(was.opener?.isConnected === true ? was.opener : rowIn(list, was.row) ?? list);
-  }, [picked]);
-  const onScroll = () => {
-    if (isShown(listRef.current))
-      topRef.current = listRef.current?.scrollTop ?? 0;
-  };
-  return { listRef, detailRef, onScroll };
 }
 
 // src/desktop/views/work/WorkView.tsx
@@ -22866,7 +22872,7 @@ function WorkView({ ctx }) {
             current: row,
             picked,
             folds,
-            onFold: (kind, open) => setFolds({ ...folds, [kind]: open }),
+            onFold: (kind, open) => setFolds((f) => ({ ...f, [kind]: open })),
             onAll: () => onRepo(null),
             onPick: (r) => leave({ tab: "work", ...filters, ...targetOf(r) })
           }, "active") : null

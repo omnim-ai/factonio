@@ -52,7 +52,7 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, ciFreshnessScene, directGatesScene, insightsScene, interventionScene, laneScene, mountHostComposer, qaOverflow, resourcesScene, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workDepsScene }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, ciFreshnessScene, directGatesScene, insightsScene, interventionScene, laneScene, mountHostComposer, qaOverflow, resourcesScene, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workActiveScene, workDepsScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
@@ -74,7 +74,8 @@ DASHBOARD_HTML = f"""<!doctype html>
     // passing CI (`ciFreshnessScene`), in the Inspector at its Merge Gate.
     // `?scene=direct-gates`: one waiting Plan, Promise and Merge-only decision (`directGatesScene`), on the Work list.
     // `?tab=resources|settings&section=policy&scene=resources-live|stale|legacy|editor|policy-error` (`resourcesScene`).
-    const lanes = cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? resourcesScene(qs.get('scene')) ?? retryLimit?.answer;
+    // `?tab=work&scene=work-active`: a long Work tab of invented Workstreams (`workActiveScene`).
+    const lanes = workActiveScene(qs.get('scene'))?.answer ?? cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? resourcesScene(qs.get('scene')) ?? retryLimit?.answer;
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
     // drafts it (`ready` with a model, `partial` the model timed out, `unconfigured` no evidence model).

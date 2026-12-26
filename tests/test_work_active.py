@@ -22,6 +22,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.projections import memo, work  # noqa: E402
 from factonio.projections.work_facts import plan_state, work_facts  # noqa: E402
 from tests import test_v2_inbox as inbox_fx  # noqa: E402
+from tests.test_desktop_rail_chromium import _probe  # noqa: E402
 from tests.test_v2_workstreams import API, _client, _gate  # noqa: E402
 
 REPO = "acme/api"
@@ -335,6 +336,103 @@ class TestRoute(unittest.TestCase):
             with ThreadPoolExecutor(6) as pool:
                 bodies = list(pool.map(lambda _: self._get(client).json(), range(12)))
             self.assertTrue(all(b == bodies[0] for b in bodies))
+
+
+# What the focused control's outline covers: another text (or its own, for an inset one) under the ring, or a clip.
+OUTLINE_JS = r"""(() => { const a = document.activeElement, pane = a.closest('.fc2-work-list, .fc2-work-detail'); if (!pane) return null;
+  const cs = getComputedStyle(a), o = parseFloat(cs.outlineOffset), w = parseFloat(cs.outlineWidth), r = a.getBoundingClientRect();
+  if (cs.outlineStyle === 'none') return { name: a.dataset.action, covered: [], clipped: null };  // a list Unit's row draws its ring
+  const grow = d => ({ l: r.left - d, t: r.top - d, r: r.right + d, b: r.bottom + d }), outer = grow(o + w), inner = grow(o), covered = [];
+  const texts = document.createTreeWalker(pane, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) { const n = texts.currentNode, box = document.createRange(); box.selectNodeContents(n);
+    if (!n.data.trim() || n.parentElement.closest('.fc2-sr-only, .fc2-work-bar .fc2-label, option, [hidden]')) continue;
+    for (const q of box.getClientRects()) { const pad = Math.max(0, (q.height - 13) / 2), cut = n.parentElement.closest('.fc2-wrow-title, .fc2-wrow-sub')?.getBoundingClientRect();
+      const t = { l: q.left, r: Math.min(q.right, cut?.right ?? q.right), t: q.top + pad, b: q.bottom - pad };
+      const touches = t.l < outer.r && t.r > outer.l && t.t < outer.b && t.b > outer.t, inside = t.l >= inner.l - .5 && t.r <= inner.r + .5 && t.t >= inner.t - .5 && t.b <= inner.b + .5;
+      if (touches && !inside) covered.push(n.data.slice(0, 40)); } }
+  const clip = [...(function* () { for (let e = a.parentElement; e; e = e.parentElement) yield e; })()].find(e => { const s = getComputedStyle(e), x = e.getBoundingClientRect();
+    return !(s.overflowX === 'visible' && s.overflowY === 'visible') && (outer.l < x.left - .5 || outer.r > x.left + e.clientLeft + e.clientWidth + .5 || outer.t < x.top - .5 || outer.b > x.bottom + .5); });
+  return { name: a.dataset.action ?? a.className, covered, clipped: clip?.className ?? null }; })()"""
+STATE_JS = r"""(() => { const q = s => document.querySelector(s), l = q('.fc2-work-list'), d = q('.fc2-work-detail'), p = q('.fc2-page'), a = document.activeElement;
+  return { list: l.scrollTop, detail: d.scrollTop, row: a.dataset?.row ?? null, focus: a.className, shown: [l, d].map(e => e.getClientRects().length > 0),
+    scrolls: [l, d].map(e => e.scrollHeight > e.clientHeight), page: [p.scrollHeight > p.clientHeight, p.scrollWidth > p.clientWidth, document.documentElement.scrollWidth > innerWidth],
+    head: q('.fc2-insp-head')?.textContent ?? null, heights: [...new Set([...document.querySelectorAll('.fc2-wrow:not([data-one])')].map(e => e.getBoundingClientRect().height))],
+    moves: [...document.querySelectorAll('.fc2-work *')].flatMap(e => [null, '::before', '::after'].map(x => getComputedStyle(e, x)))
+      .filter(s => s.animationName !== 'none' || !(s.transitionDuration === '0s' || s.transitionProperty === 'none')).length }; })()"""
+OPEN_JS = "document.querySelector('[data-section=finished] .fc2-disc-btn').click()"
+FOCUS_JS = "[...document.querySelectorAll('[data-section=finished] .fc2-wrow')][30].focus()"
+
+
+class TestPanesInChromium(unittest.TestCase):
+    """The `work-active` scene under the host's real React."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            return {(w, theme): cls._visit(page, f"{base}/__harness/dashboard.html?tab=work&scene=work-active&theme={theme}", w, h)
+                    for w, h, theme in ((1440, 900, "dark"), (1440, 900, "light"), (650, 850, "dark"), (650, 850, "light"))}
+
+        cls.seen = _probe("real", run)
+
+    @staticmethod
+    def _visit(page: Any, url: str, width: int, height: int) -> dict[str, Any]:
+        page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+        page.goto(url)
+        page.settle(500)
+        out: dict[str, Any] = {"first": page.evaluate(STATE_JS), "outlines": []}
+        page.evaluate("document.querySelector('.fc2-tab[aria-selected=true]').focus()")
+        for _ in range(60):
+            page.press("Tab", 10)
+            ring = page.evaluate(OUTLINE_JS)
+            if ring is None:
+                break
+            out["outlines"].append(ring)
+        page.evaluate("document.querySelector('.fc2-work-detail').scrollTop = 400")
+        page.evaluate(OPEN_JS)
+        page.settle(100)
+        page.evaluate(FOCUS_JS)
+        page.settle(100)
+        out["before"] = page.evaluate(STATE_JS)
+        page.press("Enter", 400)
+        out["picked"] = page.evaluate(STATE_JS)
+        page.evaluate("history.back()" if width > 1000 else "document.querySelector('[data-action=back-to-work]').click()")
+        page.settle(400)
+        out["back"] = page.evaluate(STATE_JS)
+        return out
+
+    def test_panes_scroll_apart_the_page_never_does_and_nothing_moves_by_itself(self):
+        for at, seen in self.seen.items():
+            with self.subTest(at=at):
+                first = seen["first"]
+                self.assertEqual((first["page"], first["moves"], first["heights"]), ([False, False, False], 0, [49]))
+                self.assertEqual((first["row"], first["shown"]), (None, [True, at[0] == 1440]))
+                if at[0] == 1440:
+                    self.assertEqual(first["scrolls"], [True, True])
+
+    def test_a_picked_row_keeps_list_place_and_focus_beside_the_detail(self):
+        for theme in ("dark", "light"):
+            with self.subTest(theme=theme):
+                before, picked, back = (self.seen[(1440, theme)][k] for k in ("before", "picked", "back"))
+                self.assertGreater(before["list"], 0)
+                self.assertGreater(before["detail"], 0)
+                self.assertEqual((picked["list"], picked["row"], picked["detail"]), (before["list"], before["row"], 0))
+                self.assertIn("Finished", picked["head"])
+                self.assertNotIn("Waiting", picked["head"])
+                self.assertEqual((back["list"], back["row"]), (before["list"], before["row"]))
+
+    def test_one_column_shows_the_detail_then_returns_to_the_row(self):
+        for theme in ("dark", "light"):
+            with self.subTest(theme=theme):
+                before, picked, back = (self.seen[(650, theme)][k] for k in ("before", "picked", "back"))
+                self.assertEqual((picked["shown"], picked["focus"]), ([False, True], "fc2-work-detail"))
+                self.assertGreater(before["list"], 0)
+                self.assertEqual((back["shown"], back["list"], back["row"]), ([True, False], before["list"], before["row"]))
+
+    def test_no_focus_outline_covers_or_loses_text(self):
+        for at, seen in self.seen.items():
+            with self.subTest(at=at):
+                self.assertGreater(len(seen["outlines"]), 12)
+                self.assertEqual([o for o in seen["outlines"] if o["covered"] or o["clipped"]], [])
 
 
 if __name__ == "__main__":

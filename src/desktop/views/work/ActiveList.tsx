@@ -11,6 +11,7 @@ import { useGlobalInbox } from '../inbox/data'
 import { Tone, shortAge } from '../inbox/text'
 import { AuditLink } from '../rail/NavLink'
 import type { ActiveIndex, Section } from './data'
+import { rowDomId } from './panes'
 
 /** The folds the owner opened or closed; one never touched is open only while it holds the picked row. */
 export type Folds = Readonly<Record<string, boolean>>
@@ -23,8 +24,9 @@ const LOOKS: Readonly<Record<string, Look>> = {
   in_progress: { tone: 'info', kind: 'running' }, attention: { tone: 'bad', kind: 'x' }, done: { tone: 'muted', kind: 'check' },
 }
 
-function lookOf(row: WorkRowV2): Look {
+function lookOf(row: WorkRowV2, one: boolean): Look {
   if (row.decision_count > 0) return { tone: 'warn', kind: 'dia' }
+  if (one) return { tone: 'muted', kind: 'check' }
   if (row.paused === true) return { tone: 'muted', kind: 'pause' }
   return LOOKS[row.status ?? ''] ?? QUIET
 }
@@ -37,18 +39,21 @@ const Age = ({ ms }: { ms: number | null }) => <span className="fc2-wrow-n">
 const Progress = ({ of }: { of: WorkRowV2['progress'] }) => (of === null ? null
   : <span className="fc2-wrow-n">{`${of.done}/${of.total}`}<span className="fc2-sr-only">{' Units settled'}</span></span>)
 
+/** The Repository's own name; the detail and the filter show its owner too. */
+const repoName = (repo: string | null): string => repo?.split('/').at(-1) || 'No Repository'
+
 interface RowsProps { readonly current: string | null; readonly onPick: (row: WorkRowV2) => void }
 
 function Row({ row, current, onPick, one }: RowsProps & { row: WorkRowV2; one: boolean }) {
-  const look = lookOf(row)
+  const look = lookOf(row, one)
   return <li>
-    <button type="button" className="fc2-wrow" data-action="pick-row" data-row={row.id} data-one={one ? 'true' : undefined} title={row.title}
+    <button type="button" id={rowDomId(row.id)} className="fc2-wrow" data-action="pick-row" data-row={row.id} data-one={one ? 'true' : undefined} title={row.title}
       aria-current={current === row.id ? 'true' : undefined} onClick={() => onPick(row)}>
       <Tone key="g" tone={look.tone} kind={look.kind} label={row.status_label} />
       <span key="t" className="fc2-wrow-title">{row.title}</span>
       {one ? <span key="s" className="fc2-wrow-sub">{row.summary}</span> : null}
       <Age key="a" ms={row.created_ms} />
-      {one ? null : <span key="s" className="fc2-wrow-sub">{[row.repo || 'No Repository', row.summary].join(' \u00b7 ')}</span>}
+      {one ? null : <span key="s" className="fc2-wrow-sub">{[repoName(row.repo), row.summary].join(' \u00b7 ')}</span>}
       {one ? null : <Progress key="p" of={row.progress} />}
     </button>
   </li>

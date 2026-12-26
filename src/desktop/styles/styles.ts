@@ -469,10 +469,11 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-asked { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }
 .fc2-asked > .fc2-sec-head { margin: 0; }
 .fc2-asked-unit { display: flex; flex-direction: column; gap: 8px; }
-.fc2-asked-unit > .fc2-stage-sub { margin: 0; }
+.fc2-asked-unit > .fc2-stage-sub { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; margin: 0; }
 .fc2-work-list > .fc2-content > .fc2-audit-link { margin-top: 12px; }
 .fc2-work-list .fc2-filters { gap: 8px; }
-.fc2-work-list .fc2-filters > .fc2-seg { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.fc2-work-list .fc2-filters > .fc2-seg { flex-wrap: wrap; max-width: 100%; }
+.fc2-work-list .fc2-seg-btn { flex: none; }
 .fc2-work-list .fc2-filters > .fc2-in { flex: 1 1 140px; min-width: 0; }
 /* In the narrow list column the card header wraps; its menu stays at the end of the last line. */
 .fc2-work-list .fc2-ws-head > .fc2-rws-menu-wrap { margin-left: auto; }

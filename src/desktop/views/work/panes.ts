@@ -14,8 +14,9 @@ function focusOn(el: HTMLElement | null): void {
   } catch { /* focus is best-effort */ }
 }
 
-const rowIn = (list: HTMLElement | null, id: string | null): HTMLElement | null =>
-  (id === null || typeof list?.querySelectorAll !== 'function' ? null : [...list.querySelectorAll<HTMLElement>('[data-row]')].find(el => el.dataset['row'] === id) ?? null)
+/** The DOM id of the list row `id`. */
+export const rowDomId = (id: string): string => `fc2-wrow-${encodeURIComponent(id)}`
+const rowOn = (id: string | null): HTMLElement | null => (id === null ? null : globalThis.document?.getElementById?.(rowDomId(id)) ?? null)
 
 /** `selected`: what the detail shows; `row`: the list row it belongs to; `picked`: the owner chose it. */
 export function usePanes(selected: string | null, row: string | null, picked: boolean) {
@@ -40,7 +41,7 @@ export function usePanes(selected: string | null, row: string | null, picked: bo
     fromRef.current = null
     if (list === null || (holds(list) && isShown(list))) return
     list.scrollTop = topRef.current
-    focusOn(was.opener?.isConnected === true ? was.opener : rowIn(list, was.row) ?? list)
+    focusOn(was.opener?.isConnected === true ? was.opener : rowOn(was.row) ?? list)
   }, [picked])
   const onScroll = () => { if (isShown(listRef.current)) topRef.current = listRef.current?.scrollTop ?? 0 }
   return { listRef, detailRef, onScroll }
