@@ -240,7 +240,8 @@ def _reached(unit: UnitInput, now: _Current, scope: _Scope) -> list[dict[str, An
     ``unknown`` for a stage a later one proves was reached but nothing records. A merge skips no stage by itself."""
     row, facts, landed = now.row, scope.facts, (unit.detail["change"] or {}).get("merged_ms")
     read = unit_gate_snapshot(row, facts.meta.get("change_gates"))
-    older = read is not None and predates(now.build, read["snapshot"].get("checked_at"), facts.evidence.receipts)
+    asked = now.last.build if now.kept else now.build  # evidence a merge-only Build keeps is as old as the round it is of
+    older = read is not None and predates(asked, read["snapshot"].get("checked_at"), facts.evidence.receipts)
     first, checks, ai, gate = unit.detail["stage_flow"] if row is unit.row and not older else \
         stage_flow(row, {**read, "stale": True} if read is not None and older else read, facts.attempts)
     build = _not_reached(first) if now.amended else stage_row(first["stage"], first["label"], *build_stage(now.build, facts.attempts))
