@@ -107,6 +107,8 @@ class AnswerEnds extends Emitter {
   get(id: string): AnswerEnd | null { return this.ends.get(id) ?? null }
   /** The item of the newest end still kept. */
   latest(): string | null { return [...this.ends.values()].findLast(e => !e.left)?.item.id ?? null }
+  /** The ends still kept for a Workstream's items, oldest first. */
+  keptOf(workstream: string): AnswerEnd[] { return [...this.ends.values()].filter(e => !e.left && e.item.workstream === workstream) }
   set(id: string, end: AnswerEnd): void {
     this.ends.delete(id)
     this.ends.set(id, end)

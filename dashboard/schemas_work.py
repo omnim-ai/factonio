@@ -1,0 +1,85 @@
+# The `/v2/work/*` wire models of `dashboard/schemas.py` (stdlib + Pydantic only, like it): the Work index.
+#
+# Never imported: `dashboard/schemas.py` runs this file in its own namespace after the models these use, so these models
+# are that module's own (its ``__module__``, ``__all__`` and OpenAPI). No module docstring: it would replace that
+# module's ``__doc__``. The TYPE_CHECKING import is for mypy only.
+
+from typing import TYPE_CHECKING, Final, Literal, Optional
+
+from pydantic import Field, model_validator
+
+if TYPE_CHECKING:
+    from dashboard.schemas import InboxLaneV2, WorkstreamStatusV2, _Wire
+
+
+WorkGroupKindV2 = Literal["needs_you", "in_progress", "finished", "idle", "maintenance"]
+_WORK_GROUPS: Final = ("needs_you", "in_progress", "finished", "idle", "maintenance")
+
+
+class WorkItemRefV2(_Wire):  # one `GET /v2/inbox` item of a row; unit_key null: a question to the Workstream itself
+    id: str = Field(min_length=1); unit_key: Optional[str]; lane: InboxLaneV2; label: str = Field(min_length=1)
+
+
+class WorkProgressV2(_Wire):  # settled Units of every known one
+    done: int = Field(ge=0); total: int = Field(ge=1)
+
+
+class WorkRowV2(_Wire):
+    """One Workstream, or (``workstream`` null) one inbox item no Workstream owns; ``id`` is its slug, or
+    ``item:`` and the item's id (no slug holds a ``:``), so no two rows share one."""
+
+    id: str = Field(min_length=1)
+    workstream: Optional[str]
+    title: str = Field(min_length=1)
+    repo: Optional[str]
+    status: Optional[WorkstreamStatusV2]  # the served status, unchanged by the group; null: a loose item
+    status_label: str = Field(min_length=1)  # what the row reads: ``Finished`` in that group, ``Paused`` while paused
+    summary: str = Field(min_length=1)
+    created_ms: Optional[int] = Field(ge=0)
+    latest_activity_ms: Optional[int] = Field(ge=0)
+    progress: Optional[WorkProgressV2]
+    paused: Optional[bool]  # null: unknown, or a loose item
+    uncertain: Optional[str]  # what is unknown about an open Workstream, in words
+    decision_count: int = Field(ge=0)  # pending questions, never their options
+    items: list[WorkItemRefV2]
+
+    @model_validator(mode="after")
+    def _row(self) -> "WorkRowV2":
+        ids = [i.id for i in self.items]
+        if len(set(ids)) != len(ids) or self.decision_count != sum(1 for i in self.items if i.lane == "needs_you"):
+            raise ValueError("items are distinct and decision_count is how many of them need the owner")
+        if self.id != self.workstream and (self.workstream is not None or [f"item:{i}" for i in ids] != [self.id]):
+            raise ValueError("a row is one Workstream or exactly one loose item")
+        return self
+
+
+class WorkGroupV2(_Wire):
+    kind: WorkGroupKindV2; count: int; rows: list[WorkRowV2]
+
+
+class WorkOutsideV2(_Wire):  # pending decisions a Repository filter cannot place; never part of the filtered totals
+    count: int; decision_count: int; rows: list[WorkRowV2]
+
+
+class WorkActiveResponse(_Wire):
+    """`GET /v2/work/active`: every group whole (never clipped), each row once."""
+
+    groups: list[WorkGroupV2]
+    active_count: int  # rows of the first two groups
+    all_count: int = Field(ge=0)  # matching Workstreams, history included; loose items excluded
+    decision_count: int  # pending questions in ``needs_you``
+    outside: WorkOutsideV2
+    partial: bool  # a pause state or a plan could not be read
+
+    @model_validator(mode="after")
+    def _counts(self) -> "WorkActiveResponse":
+        sections: list[WorkGroupV2 | WorkOutsideV2] = [*self.groups, self.outside]
+        ids = [r.id for s in sections for r in s.rows]
+        if tuple(g.kind for g in self.groups) != _WORK_GROUPS or len(set(ids)) != len(ids):
+            raise ValueError("groups are the five kinds in order and no row appears twice")
+        if any(s.count != len(s.rows) for s in sections) or self.active_count != sum(g.count for g in self.groups[:2]):
+            raise ValueError("every count covers its whole group")
+        pending = [sum(r.decision_count for r in s.rows) for s in sections]
+        if pending != [self.decision_count, 0, 0, 0, 0, self.outside.decision_count]:
+            raise ValueError("every pending question is counted, in needs_you or outside")
+        return self

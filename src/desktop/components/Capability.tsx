@@ -16,8 +16,10 @@ export function CapabilityNotice({ surface, missing }: { surface: string; missin
  * Renders `children` only when the loaded `GET /status` advertises every `requires` capability; otherwise the
  * per-surface notice (no v1 fallback, no route probing). Status loading / failure render as ScreenState.
  */
-export function CapabilityGate({ status, requires, surface, children }: { status: ScreenQuery<StatusResponse>; requires: readonly string[]; surface: string; children: () => ReactNode }) {
-  return <ScreenState query={status}>
+export function CapabilityGate({ status, requires, surface, onRetry, children }: {
+  status: ScreenQuery<StatusResponse>; requires: readonly string[]; surface: string; onRetry?: () => void; children: () => ReactNode
+}) {
+  return <ScreenState query={status} onRetry={onRetry}>
     {data => {
       const missing = missingCapabilities(data, requires)
       return missing.length > 0 ? <CapabilityNotice surface={surface} missing={missing} /> : children()

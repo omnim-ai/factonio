@@ -40,6 +40,7 @@ from ..foundation.store_kanban import (
     read_snapshot,
     resolve_kanban_db_path,
 )
+from ..foundation.store_kanban import host_add_comment as host_add_comment  # what `worker_answer` writes on `answer_board`
 from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS
 from ..projections.guarded_resume import (
     Grant,

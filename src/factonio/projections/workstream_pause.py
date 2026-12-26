@@ -26,8 +26,11 @@ RESUME_RESULT_KEYS: tuple[str, ...] = ("ok", "workstream", "paused", "already_re
 def with_pause(view: Mapping[str, Any], paused: Optional[bool], pause: Any = _ABSENT) -> dict[str, Any]:
     """``view`` (a list summary or a detail) with ``paused`` and, for a detail, ``pause`` (``None`` unless paused).
     While paused, ``Paused`` replaces the status label and tone and clears ``status_reason``, ahead of ``Needs you``
-    and every other state; the 5-state ``status`` code (its filters and counts) and the served needs are unchanged."""
+    and every other state; the 5-state ``status`` code (its filters and counts) and the served needs are unchanged.
+    A served ``finished`` holds only while the Workstream is known not to be paused."""
     out = {**view, "paused": paused}
+    if "finished" in view:
+        out["finished"] = view["finished"] is True and paused is False
     if pause is not _ABSENT:
         out["pause"] = pause if paused else None
     if paused:
@@ -73,7 +76,7 @@ def refusal_status(res: Mapping[str, Any]) -> tuple[int, Optional[str]]:
 
 
 def other_board_error(workstream: str, verb: str, recorded: str, here: str) -> str:
-    """The public ``other_board`` refusal of a pause or resume, naming both boards as `pause_owner.board_label` does
-    (never by path)."""
+    """The public ``other_board`` refusal of a pause, resume or archive, naming both boards as
+    `pause_owner.board_label` does (never by path)."""
     return (f"Workstream {workstream!r} lives on {recorded}, which its start or pause entry recorded: the {verb} on "
             f"{here} is refused; run it on {recorded}.")

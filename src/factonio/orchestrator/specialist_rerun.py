@@ -20,8 +20,8 @@ from typing import Any, Optional
 from ..config.config import in_worker_context, kanban_spawn_lock, repos_store_lock, resolve_repo_slug, settings_lock
 from ..config.config.specialists import reviewer_facts
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, check_card_creation, find_idempotent_task, open_board,
-    query_workstream_cards, resolve_kanban_db_path, state_unknown_boundary,
+    KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, archive_task_lookup, check_card_creation, find_idempotent_task, open_board,
+    query_workstream_cards, resolve_kanban_db_path, state_unknown_boundary, unblock_task_lookup,
 )
 from ..foundation.validators import decision_request_fingerprint
 from ..foundation.vocabulary import RERUN_OWNER_ONLY_ERROR, RERUN_SPECIALIST_DECISION
@@ -129,24 +129,22 @@ def _replayed(conn: Any, repo: Row, request: RerunRequest, actor: str, offered: 
 
 def _release(conn: Any, workstream: str, card_id: str) -> None:
     """Let the held Card of a recorded attempt run; one that already ran, ended or is gone is left alone."""
-    from hermes_cli import kanban_db
-
+    unblock_task = unblock_task_lookup()
     held = conn.execute("SELECT 1 FROM tasks t WHERE id = ? AND status = 'blocked' AND NOT EXISTS "
                         "(SELECT 1 FROM task_runs r WHERE r.task_id = t.id)", (card_id,)).fetchone()
     if held is None:
         return
     check_card_creation(conn, workstream)  # a pause recorded since keeps it held
-    if not kanban_db.unblock_task(conn, card_id):
+    if not unblock_task()(conn, card_id):
         raise CardStateUnknown(f"rerun Card {card_id} is recorded but still held; repeat the request", workstream)
 
 
 def _discard(conn: Any, card_id: str) -> None:
     """Archive a held Card no row records. When that cannot be told it stays held: it never runs unrecorded."""
-    from hermes_cli import kanban_db
-
+    archive_task = archive_task_lookup()
     try:
         if all(r["card_id"] != card_id for r in specialist_reruns()):
-            kanban_db.archive_task(conn, card_id)
+            archive_task()(conn, card_id)
     except (sqlite3.Error, OSError):
         facade().logger.warning("factonio rerun: held Card %s could not be archived", card_id)
 

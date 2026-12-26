@@ -55,6 +55,7 @@
   "tests.test_desktop_insights_chromium": 44.4,
   "tests.test_desktop_plugin": 53.4,
   "tests.test_desktop_rail_chromium": 57.9,
+  "tests.test_desktop_rerun_chromium": 11.0,
   "tests.test_desktop_resources_chromium": 47.0,
   "tests.test_desktop_retry_limit_chromium": 20.6,
   "tests.test_desktop_worker_answer_chromium": 12.4,

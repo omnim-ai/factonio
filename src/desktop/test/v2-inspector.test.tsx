@@ -268,7 +268,7 @@ describe('Workstreams list', () => {
     expect([normText(get(filtered, hasCls('fc2-calm-title'))), env.navigations.at(-1)]).toEqual(['No workstreams match', '/factonio?tab=work'])
     expect(get(view({}), hasCls('fc2-state')).props['data-state']).toBe('loading')
     const err = { data: undefined, isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'store_unavailable', message: 'trail.db is unreadable.' } } } } as QueryResult
-    expect(normText(get(view({ workstreams: err }), byAttr('data-state', 'error')))).toBe('trail.db is unreadable.')
+    expect(normText(get(view({ workstreams: err }), byAttr('data-state', 'error')))).toBe('trail.db is unreadable. Retry')
     expect(normText(get(view({ workstreams: ok(listOf([])) }, undefined, ['v2_inbox']), byAttr('data-state', 'unsupported')))).toStartWith('Workstreams needs a newer Factonio backend.')
   })
 })
@@ -850,7 +850,11 @@ describe('Unit Inspector: Specialist reviews', () => {
   test('a late result sits under the round and head it reviewed, never among the current rows; no round reads No round', () => {
     const late = reviewer('maintainability', 'Maintainability', 'advisory', 'reject', 'Rejected', 'bad', { verdict: 'reject', reason: 'The retry loop is duplicated.' })
     envSr(review({ round: roundOf(3, HEAD_B), head_sha: HEAD_B, actions: [], reviewers: [{ ...MAINT_RUNNING, head_sha: HEAD_B }], history: [{ ...roundOf(2, HEAD_A), reviewers: [late] }] }))
-    const sec = must(section(open()))
+    const m = mountArea('page')
+    const closed = must(section(open(m)))
+    expect(find(closed, hasCls('fc2-sr-round'))).toBeNull()
+    fire(find(get(closed, hasCls('fc2-sr-earlier')), hasCls('fc2-disc-btn')))
+    const sec = must(section(open(m)))
     expect(rows(get(sec, hasCls('fc2-sr-list'))).map(head)).toEqual(['Running Maintainability advisory openai · gpt-5.1-codex'])
     const past = get(sec, hasCls('fc2-sr-round'))
     expect([normText(get(past, n => n.type === 'h4')), rows(past).map(r => normText(get(r, hasCls('fc2-sr-reason'))))]).toEqual(['Earlier round 2 · head 4c1d9e27a0b3 · not the current head', ['The retry loop is duplicated.']])
@@ -923,6 +927,7 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
   const head = (m: Mounted) => get(at(m, INSPECT), hasCls('fc2-insp-head'))
   const act = (tree: unknown, action: string) => find(tree, byAttr('data-action', action))
   const summaryOf = (tree: unknown) => get(tree, byAttr('data-state', 'paused'), 'pause summary')
+  const detailsOf = (tree: unknown) => get(tree, byAttr('data-state', 'paused-details'), 'pause details')
   const RESUMED = { ok: true, workstream: WS, paused: false, already_resumed: false, resume_incomplete: false, decision_id: 'd_r1',
     released: ['t_code1', 't_gone1'], unblocked: [], invalidated: [{ card_id: 't_build1', reason: 'The branch head moved from abcdef0 to 9f8e7d6.' }],
     started: [{ card_id: 't_new', phase: 'verify-code' }], incomplete: [], pending_decisions: 2, next_steps: ['Land change 42 when its checks pass.'], warnings: [] }
@@ -974,8 +979,10 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
     const tree = at(m, INSPECT)
     const badge = get(head(m), hasCls('fc2-badge'))
     expect([normText(badge), find(badge, n => n.type === 'svg') === null, act(head(m), 'pause')]).toEqual(['Paused', false, null])
-    const sum = summaryOf(tree)
-    expect([sum.type, sum.props['aria-labelledby'], normText(get(sum, hasCls('fc2-pause-head')))]).toEqual(['section', 'fc2-pause-h', 'Paused tozes · 12m ago Resume'])
+    const top = summaryOf(tree)
+    expect([top.type, top.props['aria-labelledby'], normText(top)]).toEqual(['section', 'fc2-pause-h', 'Paused tozes · 12m ago Resume'])
+    const sum = detailsOf(tree)
+    expect([sum.type, sum.props['aria-labelledby'], normText(get(sum, n => n.type === 'h3'))]).toEqual(['section', 'fc2-pause-d', 'While paused'])
     expect(findAll(sum, n => n.type === 'h4').map(h => normText(h.node))).toEqual(['Still running · 1', 'Held · 3', 'Waiting for your decision · 2', 'Already sent to the forge · 2'])
     const groups = findAll(sum, hasCls('fc2-stage-group')).map(h => normText(h.node))
     expect(groups).toEqual([
@@ -998,11 +1005,11 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
 
   test('paused with nothing to report: every group stays and says so; an unread decision count shows no number', () => {
     envP({ ...PAUSED, pause: { ...PAUSE, running: [], held: [], pending_decisions: 0, forge_operations: [] } })
-    const sum = summaryOf(at(mountArea('page'), INSPECT))
+    const sum = detailsOf(at(mountArea('page'), INSPECT))
     expect(findAll(sum, hasCls('fc2-stage-group')).map(h => normText(h.node))).toEqual(['Still running · 0 Nothing is running.', 'Held · 0 Nothing is held.',
       'Waiting for your decision · 0 Nothing is waiting for you.', 'Already sent to the forge · 0 Nothing was sent to the forge before the pause.'])
     envP({ ...PAUSED, pause: { ...PAUSE, held: ['t_gone1'], pending_decisions: null } })
-    const unread = summaryOf(at(mountArea('page'), INSPECT))
+    const unread = detailsOf(at(mountArea('page'), INSPECT))
     expect(findAll(unread, n => n.type === 'h4').map(h => normText(h.node)).slice(1, 3)).toEqual(['Held · 1', 'Waiting for your decision'])
     expect(normText(get(unread, hasCls('fc2-cards')))).toContain('Build round 2')
     expect(normText(findAll(unread, hasCls('fc2-stage-group'))[1]?.node)).toContain('1 card')

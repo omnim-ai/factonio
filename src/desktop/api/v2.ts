@@ -5,7 +5,7 @@ import type { PluginContext, PluginRestOptions, QueryKey } from '@hermes/plugin-
 import type {
   EventsResponse, EvidenceDraftResponse, InboxResponse, InsightsContributorResponse, InsightsDetailResponse, InsightsPerformanceResponse, InsightsResponse, InterventionDetailResponse, InterventionMessageV2, LedgerResponse, PolicyResponse, RepoDetailV2, RepoHarnessV2, ReposResponse,
   ResourceConfirmRequest, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse,
-  StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkstreamDetailResponse, WorkstreamListResponse,
+  StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkActiveResponse, WorkstreamDetailResponse, WorkstreamListResponse,
 } from '../types/api.generated'
 
 // --- query keys --------------------------------------------------------------------------------
@@ -108,6 +108,7 @@ export interface EventsQuery { since?: string; wait?: number }
 export const QUERY_PARAMS = {
   events: ['since', 'wait'],
   workstreams: ['scope', 'session_id', 'focus_session', 'limit', 'before', 'status', 'repo'],
+  workActive: ['repo'],
   inbox: ['scope', 'session_id', 'focus_session'],
   inboxItem: ['prior_before', 'decisions_before'],
   trail: ['limit', 'before', 'preset', 'since', 'until', 'repo', 'repo_scope', 'workstream', 'unit', 'q'],
@@ -144,6 +145,7 @@ export const getEvents = (ctx: Rest, query?: EventsQuery, opts?: PluginRestOptio
   ctx.rest<EventsResponse>(withQuery('/v2/events', QUERY_PARAMS.events, query), opts)
 export const getWorkstreams = (ctx: Rest, query?: WorkstreamsQuery) =>
   ctx.rest<WorkstreamListResponse>(withQuery('/v2/workstreams', QUERY_PARAMS.workstreams, query))
+export const getWorkActive = (ctx: Rest, query?: { repo?: string }) => ctx.rest<WorkActiveResponse>(withQuery('/v2/work/active', QUERY_PARAMS.workActive, query))
 export const getWorkstream = (ctx: Rest, workstream: string, opts?: PluginRestOptions) =>
   ctx.rest<WorkstreamDetailResponse>(`/v2/workstreams/${seg(workstream)}`, opts)
 export const getInbox = (ctx: Rest, query?: InboxQuery) => ctx.rest<InboxResponse>(withQuery('/v2/inbox', QUERY_PARAMS.inbox, query))

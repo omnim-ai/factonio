@@ -343,7 +343,7 @@ def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str
     (`workstream_needs`), ``units`` (unit key -> its first item, needs-you first: `workstreams.with_attention`) and
     ``framing_need`` (``{item_id, kind}`` of the first needs-you item outside every unit, else ``None``) and
     ``framing_items`` (``{item_id, kind, card_id}`` of every needs-you item outside every unit, in order:
-    `workstreams.with_attention`)."""
+    `workstreams.with_attention`) and ``lanes`` (every item's lane)."""
     items = order_items(workstream_items(view, roots))
     needs = [i for i in items if i["lane"] == "needs_you"]
     units: dict[str, Item] = {}
@@ -356,7 +356,8 @@ def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str
                       for i in needs[:NEEDS_MAX]],
             "units": units, "framing_need": None if framing is None else {"item_id": framing["id"],
                                                                            "kind": framing["kind"]},
-            "framing_items": [{"item_id": i["id"], "kind": i["kind"], "card_id": i["card_id"]} for i in loose]}
+            "framing_items": [{"item_id": i["id"], "kind": i["kind"], "card_id": i["card_id"]} for i in loose],
+            "lanes": frozenset(i["lane"] for i in items)}
 
 
 def _repo_names(repo: Mapping[str, Any]) -> set[str]:
