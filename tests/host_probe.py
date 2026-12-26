@@ -29,7 +29,8 @@ def discovered(manager: Any) -> dict[str, Any]:
     for item in manager._registration_order:
         if item.plugin_key == PLUGIN and item.active:
             ledger.setdefault(item.kind, []).append(item.key)
-    entries = {name: registry.get_entry(name) for name in registry.get_all_tool_names() if name.startswith(f"{PLUGIN}_")}
+    names = {*ledger.get("tool", []), *(name for name in registry.get_all_tool_names() if name.startswith(f"{PLUGIN}_"))}
+    entries = {name: entry for name in sorted(names) if (entry := registry.get_entry(name))}
     return {"plugins": {key: {"source": plugin.manifest.source, "enabled": plugin.enabled, "error": plugin.error}
                         for key, plugin in manager._plugins.items() if plugin.manifest.source != "bundled"},
             "ledger": ledger,

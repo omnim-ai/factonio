@@ -55,6 +55,14 @@ NOTES = "trial-notes.jsonl"
 EvidenceError = advisory.EvidenceError
 
 
+class WrongSource(EvidenceError):
+    """Code came from another place than the examined one."""
+
+
+class Refused(Exception):
+    """The examined code could not be loaded. That is an outcome, with its reason, and not missing evidence."""
+
+
 # --- decisions (pure) -------------------------------------------------------------------------------------------------
 
 
@@ -73,6 +81,8 @@ def case(section: str, name: str, given: str, expected: Any, observe: Callable[[
     """One observation against its fixed expectation. What cannot be observed is no evidence, whatever was expected."""
     try:
         observed = observe()
+    except Refused as exc:
+        return Case(section, name, given, expected, str(exc), UNEXPECTED)
     except EvidenceError as exc:
         return Case(section, name, given, expected, "; ".join(map(str, exc.args)), NO_EVIDENCE)
     same = json.dumps(observed, sort_keys=True) == json.dumps(expected, sort_keys=True)  # 1, 1.0 and true differ
@@ -97,7 +107,14 @@ def from_roots(place: str, origins: dict[str, Any], roots: dict[str, Path]) -> N
     """Refuse a module that was imported from anywhere but the root of its top-level name."""
     for name, path in origins.items():
         if not path or not Path(path).resolve().is_relative_to(roots[name.partition(".")[0]].resolve()):
-            raise EvidenceError(f"wrong source: {place} imported {name.partition('.')[0]} from another place")
+            raise WrongSource(f"wrong source: {place} imported {name.partition('.')[0]} from another place")
+
+
+def accepted(probe: dict[str, Any]) -> None:
+    """Pass on why Hermes did not load the plugin that it was given."""
+    plugin = probe["plugins"].get("factonio")
+    if not plugin or plugin["error"] or not plugin["enabled"]:
+        raise Refused(f"Hermes did not load the plugin: {plugin['error'] or 'not enabled' if plugin else 'not discovered'}")
 
 
 def relation(mode: str, probe: dict[str, Any], notes: list[dict[str, Any]], roots: dict[str, Path]) -> dict[str, Any]:
@@ -120,13 +137,22 @@ def relation(mode: str, probe: dict[str, Any], notes: list[dict[str, Any]], root
 
 
 def registered(probe: dict[str, Any]) -> dict[str, Any]:
-    """The registered inventory in the shape of ``sdk_contract.CONTRACT``."""
+    """The registered inventory in the shape of ``sdk_contract.CONTRACT``. Hermes keeps no record of some declarations,
+    such as redaction patterns, so this alone never shows that there is nothing else: see `declared`."""
     ledger = probe["ledger"]
     if sorted(ledger.get("tool", [])) != sorted(probe["tools"]):
         raise EvidenceError("the tool registry and the plugin's own registrations differ")
     other = set(ledger) - {"tool", "hook", "middleware", "tool_override_policy", "on_unload"}  # Hermes adds the last two
     return {"hooks": sorted(ledger.get("hook", [])), "middleware": sorted(ledger.get("middleware", [])),
             "other": sorted(other), "tools": probe["tools"]}
+
+
+def declared(notes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Everything the exported plugin declares, in the same shape, as its own process read it."""
+    found = [note["declared"] for note in notes if note["event"] == "loaded" and "declared" in note]
+    if len(found) != 1:
+        raise EvidenceError("the plugin process did not say what the plugin declares")
+    return dict(found[0])
 
 
 def repeatable(probe: dict[str, Any], notes: list[dict[str, Any]]) -> Any:
@@ -136,12 +162,41 @@ def repeatable(probe: dict[str, Any], notes: list[dict[str, Any]]) -> Any:
     return [{key: value for key, value in item.items() if key not in varies} for item in (probe, *notes)], modules
 
 
-def validated(ordinary: Any, strict: Any, reviewed: dict[str, Any], package: str) -> dict[str, Any]:
-    """Both validations by the advisory's rules, the findings compared with the reviewed ones in both directions."""
-    plain = advisory.ordinary_section(ordinary, reviewed)
-    sdk = advisory.sdk_section(strict, ordinary, reviewed, package)
-    return {"ordinary": {"exit": ordinary.exit, "state": plain.state, "checks": len(advisory.checks_of(ordinary, "ordinary"))},
-            "strict": {"exit": strict.exit, "reviewed": len(sdk.known), "new": list(sdk.new), "gone": list(sdk.gone)}}
+def _answered(run: Any, package: str) -> list[dict[str, Any]]:
+    """The checks of a validation that finished, or why there are none."""
+    try:
+        return list(advisory.checks_of(run, "validation"))
+    except EvidenceError as exc:
+        said = (run.stderr.strip().splitlines() or ["nothing on stderr"])[-1].replace(package, "<package>")
+        raise EvidenceError(f"{exc.args[0].partition('; see ')[0]}: {said[:200]}") from exc
+
+
+def _failures(rows: list[dict[str, Any]], package: str) -> list[str]:
+    """The failed checks other than SDK findings, unless none of them decided anything."""
+    failed = [row for row in rows if not row["ok"] and row["name"] != advisory.SDK_CHECK]
+    if all(row["detail"].startswith(advisory.NO_OUTCOME) for row in failed):
+        return []
+    return [f"{row['name']}: {row['detail']}".replace(package, "<package>") for row in failed]
+
+
+def ordinary_result(run: Any, reviewed: dict[str, Any], package: str) -> dict[str, Any]:
+    """The ordinary validation by the advisory's rules."""
+    rows = _answered(run, package)
+    state = advisory.ordinary_section(run, reviewed).state
+    return {"exit": run.exit, "state": state, "checks": len(rows), "failed": _failures(rows, package)}
+
+
+def strict_result(strict: Any, ordinary: Any, reviewed: dict[str, Any], package: str) -> dict[str, Any]:
+    """The strict validation by the advisory's rules, its findings compared with the reviewed ones in both directions.
+
+    What it measured to be different counts by itself. Only a result without a difference also needs an inspection of the
+    whole package and an ordinary validation that agrees."""
+    failed = _failures(_answered(strict, package), package)
+    sdk = advisory.section(advisory.sdk_section, strict, strict, reviewed, package)
+    if not (failed or sdk.new or sdk.gone):
+        sdk = advisory.sdk_section(strict, ordinary, reviewed, package)
+    return {"exit": strict.exit, "failed": failed, "reviewed": len(sdk.known), "new": list(sdk.new), "gone": list(sdk.gone),
+            **({"findings not compared": sdk.detail} if sdk.state == "no_evidence" else {})}
 
 
 # --- fixtures ---------------------------------------------------------------------------------------------------------
@@ -166,9 +221,20 @@ from factonio.entrypoints.agent_tools_sdk import trial
 from factonio.metrics.worker_observation import Observer
 plugin = trial(Observer(write=lambda *_, **__: None), lambda hook, outcome: _note("delivered", hook=hook, outcome=outcome))
 """
+# Every public property of the declaration counts, so one that this file does not know is reported and not missed.
 TAIL = """
-_note("loaded", origins={"plugin": __file__, **{name: getattr(module, "__file__", None) for name, module in list(sys.modules.items())
-                         if name in ("hermes_cli", "hermes_sdk") or name.partition(".")[0] == "factonio"}})
+def _declared():
+    kinds = {name for name in dir(type(plugin)) if isinstance(getattr(type(plugin), name), property) and getattr(plugin, name)}
+    options = [f"{tool.name}.{name}" for tool in plugin.tools for name in ("summary", "emoji", "requires_env", "default_platforms")
+               if getattr(tool, name)]
+    return {"hooks": sorted(item.hook.name for item in plugin.subscriptions),
+            "middleware": sorted(item.target.name for item in plugin.wrappers),
+            "other": sorted(kinds - {"tools", "subscriptions", "wrappers"}) + options,
+            "tools": {tool.name: {"toolset": tool.toolset, **tool.schema} for tool in plugin.tools}}
+
+_note("loaded", declared=_declared(), origins={"plugin": __file__, **{
+    name: getattr(module, "__file__", None) for name, module in list(sys.modules.items())
+    if name in ("hermes_cli", "hermes_sdk") or name.partition(".")[0] == "factonio"}})
 """
 MANIFEST = "name: factonio\nversion: 0.0.0\ndescription: Disposable SDK trial\nauthor: Test\n"
 
@@ -249,15 +315,22 @@ class Fixture:
             raise EvidenceError(f"unreadable result from Hermes: {type(exc).__name__}") from exc
         if probe["network"] or any(note["event"] == "network" for note in notes):
             raise EvidenceError("something tried to use the network")
-        return {**probe, "plugin_root": str(plugin)}, notes
+        for found in probe["plugins"].values():
+            found["error"] = found["error"] and found["error"].replace(str(self.scratch), "<scratch>")
+        probe["plugin_root"] = str(plugin)
+        from_roots("Hermes", probe["origins"], self.roots(probe))
+        return probe, notes
 
     def roots(self, probe: dict[str, Any]) -> dict[str, Path]:
         return {"hermes_cli": self.hermes, "hermes_sdk": self.hermes, "factonio": self.package / "src",
                 "plugin": Path(probe["plugin_root"])}
 
     def trial(self, directory: Path, mode: str, source: Optional[Path] = None) -> tuple[Any, Any, dict[str, Any]]:
-        """`discover` for a facade, with its proven process."""
-        probe, notes = self.discover(directory, mode, source)
+        """`discover` for a facade that Hermes loads, with its proven process."""
+        return self.identified(mode, *self.discover(directory, mode, source))
+
+    def identified(self, mode: str, probe: dict[str, Any], notes: list[dict[str, Any]]) -> tuple[Any, Any, dict[str, Any]]:
+        accepted(probe)
         return probe, notes, relation(mode, probe, notes, self.roots(probe))
 
 
@@ -267,15 +340,23 @@ EXPORT = "__init__.py export plugin = hermes_sdk.Plugin() instead of legacy regi
 NATIVE = "Export a module-level hermes_sdk.Plugin as 'plugin' instead of register(ctx)"
 # Declarations of `sdk_contract` that are wrong although a manifest generated from them matches.
 CONTROLS = {"extra": "WRONG", "extra hook": "WRONG", "recording by default": "RELAXED", "a judge allowed": "RELAXED"}
+# More that a trial must not declare, added to the right declaration. Then the differences from the fixed contract that the
+# plugin's own declaration shows, and those that Hermes's registrations show.
+EXTRAS = {
+    "setup": ("\n@plugin.setup\ndef started(ctx):\n    _note('setup')\n", ["other"], []),
+    "redaction": ("plugin.redaction_patterns(['synthtok-[a-z]{10}'])\n", ["other"], []),
+    "another tool name": ("\ndef other_tool(call: ToolCall) -> str:\n    'Synthetic.'\n    return ''\n\nkeep(other_tool)\n",
+                          ["tools.other_tool"], ["tools.other_tool"])}
 STALE = {"nothing declared": "tools, provides_hooks", "a tool missing": "tools", "a tool added": "tools", "a hook missing": "hooks"}
 ALONE = {"factonio": {"source": "user", "enabled": True, "error": None}}
 BASELINE_PLAN = Counter([
     *((mode, name) for mode in MODES for name in (
-        "process identity", "discovery", "declaration", "neutral turn", "repeat", "wrong source", "native discovery",
-        *(f"regenerated: {name}" for name in CONTROLS))),
+        "discovery", "process identity", "declaration", "registration", "neutral turn", "repeat", "wrong source", "native discovery",
+        *(f"regenerated: {name}" for name in (*CONTROLS, *EXTRAS)))),
     *((PACKAGE, name) for name in (
-        "generated", *(f"stale: {name}" for name in STALE), *(f"regenerated: {name}" for name in CONTROLS),
-        "trial validation", "trial scope", "shipping validation", "shipping manifest"))])
+        "trial import", "generated", *(f"stale: {name}" for name in STALE),
+        *(f"regenerated: {name}" for name in (*CONTROLS, *EXTRAS)), "trial ordinary validation", "trial strict validation",
+        "trial scope", "shipping ordinary validation", "shipping strict validation", "shipping manifest"))])
 BASELINE_UNMEASURED = (
     "tool availability and dispatch, worker refusals and effects",
     "attribution, stored counts, vetoes, NaN, bytes and null inputs and reasoning on a real host: only their native controls "
@@ -286,7 +367,27 @@ BASELINE_UNMEASURED = (
     "whether the environment of the Hermes checkout still equals its lock file, and ignored files in either checkout")
 
 
-def _manifest_cases(fixture: Fixture, contract: Any, trial: Path, wrong: dict[str, Path]) -> Iterator[Case]:
+@dataclass(frozen=True)
+class Wrong:
+    """A wrong declaration whose own regenerated manifest matches it."""
+
+    facade: Path
+    reviewed_names: bool  # whether that manifest still lists what the trial's does
+    differences: dict[str, list[str]]
+
+
+def _wrong(fixture: Fixture, contract: Any) -> dict[str, Wrong]:
+    made = {}
+    for name, group in CONTROLS.items():
+        source, found = getattr(contract, group)[name]
+        made[name] = Wrong(fixture.facade(name, contract.VARIANT + source), group == "RELAXED", {"declared": found, "registered": found})
+    for name, (source, told, held) in EXTRAS.items():
+        facade = fixture.facade(name, contract.VARIANT + contract.KEEP + source)
+        made[name] = Wrong(facade, not held, {"declared": told, "registered": held})
+    return made
+
+
+def _manifest_cases(fixture: Fixture, contract: Any, trial: Path, wrong: dict[str, Wrong]) -> Iterator[Case]:
     names, hooks = contract.NAMES, contract.HOOKS
     matches = {"exit": 0, "said": "plugin.yaml matches the SDK declarations", "written": False}
     stale = {"nothing declared": ([], []), "a tool missing": (names[1:], hooks),
@@ -301,16 +402,18 @@ def _manifest_cases(fixture: Fixture, contract: Any, trial: Path, wrong: dict[st
     def generated(directory: Path) -> dict[str, Any]:
         (directory / "plugin.yaml").write_text(MANIFEST, encoding="utf-8")
         made = fixture.manifest(directory)
+        if made["exit"] != 0 or not made["written"]:
+            return {"generated": False, "said": made["said"]}
         listed = (directory / "plugin.yaml").read_text(encoding="utf-8").removeprefix(MANIFEST)
-        return {"generated": made["exit"] == 0 and made["written"], "check": fixture.manifest(directory, "--check"),
+        return {"generated": True, "check": fixture.manifest(directory, "--check"),
                 "the reviewed names": " ".join(listed.split()) == contract._listed(names, hooks)}
 
     yield case(PACKAGE, "generated", "manifest, then manifest --check, on the trial",
                {"generated": True, "check": matches, "the reviewed names": True}, lambda: generated(trial))
-    for name, directory in wrong.items():
+    for name, control in wrong.items():
         yield case(PACKAGE, f"regenerated: {name}", "the same on a wrong declaration, which Hermes alone accepts",
-                   {"generated": True, "check": matches, "the reviewed names": CONTROLS[name] == "RELAXED"},
-                   partial(generated, directory))
+                   {"generated": True, "check": matches, "the reviewed names": control.reviewed_names},
+                   partial(generated, control.facade))
 
 
 @dataclass
@@ -321,24 +424,35 @@ class _Mode:
     contract: Any
     mode: str
     facade: Path
+    found: Optional[tuple[dict[str, Any], list[dict[str, Any]]]] = None
     run: Optional[tuple[Any, Any, dict[str, Any]]] = None
+    missing: str = "the trial was not identified"
 
     def first(self) -> tuple[Any, Any, dict[str, Any]]:
         if self.run is None:
-            raise EvidenceError("the trial was not identified")
+            raise EvidenceError(self.missing)
         return self.run
 
+    def discovery(self) -> Any:
+        self.found = self.fixture.discover(self.facade, self.mode)
+        return self.found[0]["plugins"]
+
     def identity(self) -> Any:
-        self.run = self.fixture.trial(self.facade, self.mode)
+        if self.found is None:
+            raise EvidenceError(self.missing)
+        try:
+            self.run = self.fixture.identified(self.mode, *self.found)
+        except Refused as exc:  # the outcome of the discovery; the rest has nothing to look at
+            self.missing = str(exc)
+            raise EvidenceError(self.missing) from exc
         return self.run[2]["relation"]
 
-    def drift(self, probe: dict[str, Any]) -> list[str]:
-        return list(self.contract._drift(registered(probe), self.contract.CONTRACT))
+    def drift(self, inventory: dict[str, Any]) -> list[str]:
+        return list(self.contract._drift(inventory, self.contract.CONTRACT))
 
-    def declaration(self) -> dict[str, Any]:
-        probe = self.first()[0]
-        found = registered(probe)
-        return {"tools": sorted(found["tools"]), "hooks": found["hooks"], "differences": self.drift(probe)}
+    def compared(self, inventory: dict[str, Any]) -> dict[str, Any]:
+        return {"tools": sorted(inventory["tools"]), "hooks": inventory["hooks"], "other": inventory["other"],
+                "differences": self.drift(inventory)}
 
     def neutral(self) -> dict[str, Any]:
         probe, notes, _ = self.first()
@@ -351,45 +465,48 @@ class _Mode:
             raise EvidenceError("not a new process")
         return bool(repeatable(*before[:2]) == repeatable(*again[:2]))
 
-    def regenerated(self, directory: Path) -> list[str]:
-        return self.drift(self.fixture.trial(directory, self.mode)[0])
+    def regenerated(self, directory: Path) -> dict[str, list[str]]:
+        probe, notes, _ = self.fixture.trial(directory, self.mode)
+        return {"declared": self.drift(declared(notes)), "registered": self.drift(registered(probe))}
 
     def misled(self) -> str:
         try:
             self.fixture.trial(self.facade, self.mode, self.fixture.scratch / "decoy")
-        except EvidenceError as exc:
-            return str(exc.args[0])
+        except WrongSource as exc:
+            return str(exc)
         return "accepted"
 
     def native(self) -> dict[str, Any]:
         probe, _ = self.fixture.discover(self.fixture.package, self.mode)
-        from_roots("Hermes", probe["origins"], self.fixture.roots(probe))
         found = registered(probe)
         return {"plugins": probe["plugins"], "tools": sorted(found["tools"]), "hooks": sorted(set(found["hooks"])),
                 "imported by Hermes itself": probe["plugin_imported_here"], "plugin host": probe["plugin_host_pid"] is not None}
 
 
-def _mode_cases(fixture: Fixture, contract: Any, mode: str, trial: Path, wrong: dict[str, Path],
+def _mode_cases(fixture: Fixture, contract: Any, mode: str, trial: Path, wrong: dict[str, Wrong],
                 processes: dict[str, Any]) -> Iterator[Case]:
     import hermes_yaml  # Hermes's own reader
 
     seen = _Mode(fixture, contract, mode, trial)
+    yield case(mode, "discovery", "the plugins that Hermes did not bring itself", ALONE, seen.discovery)
     yield case(mode, "process identity", "the trial, loaded and called by Hermes", RELATIONS[mode], seen.identity)
     processes[mode] = seen.run[2] if seen.run else None
-    yield case(mode, "discovery", "the plugins that Hermes did not bring itself", ALONE, lambda: seen.first()[0]["plugins"])
-    yield case(mode, "declaration", "what is registered, and how names, schemas and hooks differ from the fixed contract",
-               {"tools": contract.NAMES, "hooks": contract.HOOKS, "differences": []}, seen.declaration)
+    reviewed = {"tools": contract.NAMES, "hooks": contract.HOOKS, "other": [], "differences": []}
+    yield case(mode, "declaration", "all that the exported plugin declares, and how it differs from the fixed contract", reviewed,
+               lambda: seen.compared(declared(seen.first()[1])))
+    yield case(mode, "registration", "what Hermes registered for it, and how that differs from the fixed contract", reviewed,
+               lambda: seen.compared(registered(seen.first()[0])))
     yield case(mode, "neutral turn", "one turn start with text history, outside any worker",
                {"directives": [], "reports": [["pre_llm_call", "no SDK worker evidence"]]}, seen.neutral)
     yield case(mode, "repeat", "the same in a new home: equal but for process IDs and paths", True, seen.repeated)
-    for name, directory in wrong.items():
+    for name, control in wrong.items():
         yield case(mode, f"regenerated: {name}", "a wrong declaration with its own manifest: differences from the fixed contract",
-                   getattr(contract, CONTROLS[name])[name][1], partial(seen.regenerated, directory))
+                   control.differences, partial(seen.regenerated, control.facade))
     yield case(mode, "wrong source", "the trial with an equal copy of the adapter from another directory",
                "wrong source: the plugin process imported factonio from another place", seen.misled)
-    declared = hermes_yaml.safe_load((fixture.package / "plugin.yaml").read_text(encoding="utf-8"))
+    native = hermes_yaml.safe_load((fixture.package / "plugin.yaml").read_text(encoding="utf-8"))
     yield case(mode, "native discovery", "the unmodified package alone, against its own plugin.yaml", {
-        "plugins": ALONE, "tools": sorted(declared["provides_tools"]), "hooks": sorted(declared["provides_hooks"]),
+        "plugins": ALONE, "tools": sorted(native["provides_tools"]), "hooks": sorted(native["provides_hooks"]),
         "imported by Hermes itself": mode == "in_process", "plugin host": mode == "host"}, seen.native)
 
 
@@ -398,44 +515,66 @@ def _package_cases(fixture: Fixture, trial: Path) -> Iterator[Case]:
     facade = {"checks": [name for name in reviewed["checks"] if name != "desktop surface"], "sdk_findings": {EXPORT: 1}}
     total = sum(reviewed["sdk_findings"].values())
 
-    def scope() -> dict[str, Any]:
+    def scope(strict: Any) -> dict[str, Any]:
+        named = {row["detail"].partition(":")[0].partition(" ")[0] for row in _answered(strict, str(trial))
+                 if row["name"] == advisory.SDK_CHECK and not row["ok"]}
         _, notes, _ = fixture.trial(trial, "in_process")
         source = fixture.package.resolve()
         origins = next(note["origins"] for note in notes if note["event"] == "loaded")
         outside = {Path(path).resolve().relative_to(source).as_posix() for name, path in origins.items()
                    if name.partition(".")[0] == "factonio"}
         hidden = [finding for finding in reviewed["sdk_findings"] if finding.partition(" ")[0] in outside]
-        return {"inspected": sorted(advisory.python_files(trial)), "loads Factonio modules from outside": bool(outside),
-                "some with reviewed findings": bool(hidden)}
+        return {"Python files in the package": sorted(advisory.python_files(trial)), "files named by its strict findings": sorted(named),
+                "loads Factonio modules from outside": bool(outside), "some with reviewed findings": bool(hidden)}
 
-    def accepts(package: dict[str, Any], findings: int) -> dict[str, Any]:
-        return {"ordinary": {"exit": 0, "state": "pass", "checks": len(package["checks"])},
-                "strict": {"exit": 1, "reviewed": findings, "new": [], "gone": []}}
+    def validations(name: str, package: Path, rules: dict[str, Any], blocks: str) -> Iterator[Case]:
+        """Both, each with its own result, whatever happens to the other."""
+        ordinary, strict = fixture.validate(package)
+        strictly[name] = strict
+        yield case(PACKAGE, f"{name} ordinary validation", f"validate --json on {given[name]}",
+                   {"exit": 0, "state": "pass", "checks": len(rules["checks"]), "failed": []},
+                   lambda: ordinary_result(ordinary, rules, str(package)))
+        yield case(PACKAGE, f"{name} strict validation", f"validate --json --require-sdk on {given[name]}",
+                   {"exit": 1, "failed": [], "reviewed": sum(rules["sdk_findings"].values()), "new": [], "gone": []},
+                   lambda: strict_result(strict, ordinary, rules, str(package)), blocks)
 
-    given = "validate --json, without and with --require-sdk"
-    yield case(PACKAGE, "trial validation", f"{given}, on the trial with its generated manifest", accepts(facade, 1),
-               lambda: validated(*fixture.validate(trial), facade, str(trial)),
-               "Hermes's static check does not take `plugin = trial(...)` for an SDK export, although Hermes loads it")
-    yield case(PACKAGE, "trial scope", "the files that validation reads, and the modules that the trial loads",
-               {"inspected": ["__init__.py"], "loads Factonio modules from outside": True, "some with reviewed findings": True}, scope,
-               "validating the trial covers its one file, not the Factonio modules it loads, which still use native Hermes")
-    yield case(PACKAGE, "shipping validation", f"{given}, on the unmodified package", accepts(reviewed, total),
-               lambda: validated(*fixture.validate(fixture.package), reviewed, str(fixture.package)),
-               f"the shipping package is not SDK compliant: exactly the {total} reviewed findings")
+    strictly: dict[str, Any] = {}
+    given = {"trial": "the trial with its generated manifest", "shipping": "the unmodified package"}
+    yield from validations("trial", trial, facade,
+                           "Hermes's static check does not take `plugin = trial(...)` for an SDK export, although Hermes loads it")
+    yield case(PACKAGE, "trial scope", "the files in the validated package, those that its strict findings name, and the modules it loads",
+               {"Python files in the package": ["__init__.py"], "files named by its strict findings": ["__init__.py"],
+                "loads Factonio modules from outside": True, "some with reviewed findings": True},
+               lambda: scope(strictly["trial"]),
+               "validating the trial reports nothing about the Factonio modules it loads, which still use native Hermes")
+    yield from validations("shipping", fixture.package, reviewed,
+                           f"the shipping package is not SDK compliant: exactly the {total} reviewed findings")
     yield case(PACKAGE, "shipping manifest", "manifest --check on the unmodified package",
                {"exit": 1, "said": f"Plugin manifest: {NATIVE}", "written": False},
                lambda: fixture.manifest(fixture.package, "--check"),
                "the shipping package registers natively, so Hermes has no SDK declaration to compare its manifest with")
 
 
+def _imported() -> str:
+    try:
+        from factonio.entrypoints import agent_tools_sdk
+    except Exception as exc:
+        raise Refused(f"{type(exc).__name__}: {exc}") from exc
+    return agent_tools_sdk.__name__
+
+
 def baseline(fixture: Fixture, processes: dict[str, Any]) -> Iterator[Case]:
+    imported = case(PACKAGE, "trial import", "the module that declares the trial, with this Hermes", ADAPTER, _imported)
+    yield imported
+    if imported.result != EXPECTED:
+        return  # the fixed contract imports it too, so there is nothing to compare with
     from tests import sdk_contract as contract  # needs the SDK
 
     if contract.HERMES != fixture.hermes:
         raise EvidenceError("the contract was read with another Hermes")
     shutil.copytree(fixture.package / "src", fixture.scratch / "decoy")
     trial = fixture.facade("trial", TRIAL)
-    wrong = {name: fixture.facade(name, contract.VARIANT + getattr(contract, group)[name][0]) for name, group in CONTROLS.items()}
+    wrong = _wrong(fixture, contract)
     yield from _manifest_cases(fixture, contract, trial, wrong)
     for mode in MODES:
         yield from _mode_cases(fixture, contract, mode, trial, wrong, processes)
@@ -470,25 +609,36 @@ def identify(hermes: Path, scratch: Path) -> tuple[dict[str, Any], dict[str, Any
     return candidate, host, problems
 
 
+def _broke(exc: Exception) -> str:
+    return f"the check itself broke: {type(exc).__name__}: {exc}"
+
+
 def measure(suite: Suite, hermes: Path, scratch: Path) -> dict[str, Any]:
     candidate, host, problems = identify(hermes, scratch)
     cases: list[Case] = []
     processes: dict[str, Any] = {}
+    broken = []
     if not problems:
         package = scratch / "package"
-        advisory.bench_discovery.export_revision(candidate["revision"], package)
-        sys.path.insert(0, str(hermes))
-        cases.extend(suite.cases(Fixture(hermes, scratch, package), processes))
+        try:
+            advisory.bench_discovery.export_revision(candidate["revision"], package)
+            sys.path.insert(0, str(hermes))
+            for done in suite.cases(Fixture(hermes, scratch, package), processes):
+                cases.append(done)  # one by one: what was measured stays when a later case breaks
+        except Exception as exc:
+            broken = [_broke(exc)]
         problems = [f"{name}: changed during the run" for name, before, root in (("Factonio", candidate, ROOT), ("Hermes", host, hermes))
                     if advisory.checkout(root, untracked="normal") != {"revision": before["revision"], "problem": ""}]
     evidence, diagnostics = verdict(cases, suite.plan, problems)
+    if broken and evidence != "failed":
+        evidence = "no_result"
     shown = {section: {c.name: {"given": c.given, "expected": c.expected, "observed": c.observed, "result": c.result}
                        for c in cases if c.section == section} for section in (*MODES, PACKAGE)}
     return {"evidence": evidence, "factonio": {"revision": candidate["revision"]},
             "hermes": {"revision": host["revision"], "release": RELEASES.get(host["revision"]), "sdk_version": host.get("sdk_version")},
             **{mode: {"process": processes.get(mode), "cases": shown[mode]} for mode in MODES}, PACKAGE: {"cases": shown[PACKAGE]},
             "blockers": [f"{c.section} / {c.name}: {c.blocks}" for c in cases if c.blocks],
-            "not_measured": list(suite.unmeasured), "diagnostics": diagnostics}
+            "not_measured": list(suite.unmeasured), "diagnostics": [*broken, *diagnostics]}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -501,7 +651,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         found = measure(SUITES[args.suite], hermes, scratch)
     except Exception as exc:  # a broken run is no evidence, and says so in the same form
-        found = {"evidence": "no_result", "diagnostics": [f"the check itself broke: {type(exc).__name__}: {exc}"]}
+        found = {"evidence": "no_result", "diagnostics": [_broke(exc)]}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     command = shlex.join([str(hermes / ".venv/bin/python"), "-B", "tests/check_sdk_host.py", "--hermes", str(hermes),

@@ -16,12 +16,13 @@ import tempfile
 import time
 import unittest
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from tests import check_sdk_host as check
+from tests import host_probe
 from tests.test_sdk_advisory import _commit
 
 ROOTS = {"hermes_cli": Path("/h"), "hermes_sdk": Path("/h"), "factonio": Path("/p/src"), "plugin": Path("/home/plugins/factonio")}
@@ -81,6 +82,89 @@ class TestProcessEvidence(unittest.TestCase):
                 check.registered({**probe, "tools": tools})
 
 
+class _Runs:
+    """Stands in for real discoveries: each gives the next prepared result."""
+
+    scratch = Path("/s")
+
+    def __init__(self, *results: Any) -> None:
+        self.results = list(results)
+
+    def discover(self, *_: Any) -> Any:
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def roots(self, _: Any) -> dict[str, Path]:
+        return ROOTS
+
+    trial, identified = check.Fixture.trial, check.Fixture.identified
+
+
+class TestModeOutcomes(unittest.TestCase):
+    EMPTY: dict[str, Any] = {"hooks": [], "middleware": [], "other": [], "tools": {}}
+
+    def outcomes(self, mode: str, first: Any, *more: Any) -> dict[str, check.Case]:
+        contract = mock.Mock(CONTRACT=self.EMPTY, _drift=lambda one, other: [key for key in other if one[key] != other[key]])
+        seen = check._Mode(_Runs(first, *more), contract, mode, Path("/f"))  # type: ignore[arg-type]
+        steps: list[tuple[str, Any, Callable[[], Any]]] = [
+            ("discovery", check.ALONE, seen.discovery), ("identity", check.RELATIONS[mode], seen.identity),
+            ("declaration", [], lambda: seen.drift(check.declared(seen.first()[1]))),
+            ("registration", [], lambda: seen.drift(check.registered(seen.first()[0])))]
+        if more:
+            steps.append(("wrong source", "", seen.misled))
+        return {name: check.case(mode, name, "", expected, observe) for name, expected, observe in steps}
+
+    def sound(self, mode: str, **changes: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        probe, notes = copy.deepcopy(_observed(mode))
+        notes[0]["declared"] = {**self.EMPTY, **changes}
+        return {**probe, "plugins": copy.deepcopy(check.ALONE), "ledger": {}, "tools": {}}, notes
+
+    def test_what_only_the_plugin_itself_declares_is_a_difference(self) -> None:
+        for mode in check.MODES:
+            with self.subTest(mode):
+                self.assertEqual({c.result for c in self.outcomes(mode, self.sound(mode)).values()}, {check.EXPECTED})
+                found = self.outcomes(mode, self.sound(mode, other=["surfaces"]))
+                self.assertEqual((found["declaration"].result, found["declaration"].observed), (check.UNEXPECTED, ["other"]))
+                self.assertEqual(found["registration"].result, check.EXPECTED)
+                probe, notes = self.sound(mode)
+                del notes[0]["declared"]
+                self.assertEqual(self.outcomes(mode, (probe, notes))["declaration"].result, check.NO_EVIDENCE)
+
+    def test_a_refusal_is_an_outcome_with_its_reason_and_a_missing_result_is_not(self) -> None:
+        for mode in check.MODES:
+            for loaded in (False, True):  # refused before or after its own code ran to the end
+                with self.subTest(mode=mode, loaded=loaded):
+                    probe, notes = self.sound(mode)
+                    probe["plugins"]["factonio"].update(enabled=False, error="REASON")
+                    found = self.outcomes(mode, (probe, notes if loaded else []))
+                    discovery = found["discovery"]
+                    self.assertEqual((discovery.result, discovery.observed["factonio"]["error"]), (check.UNEXPECTED, "REASON"))
+                    self.assertEqual({(c.result, c.observed) for name, c in found.items() if name != "discovery"},
+                                     {(check.NO_EVIDENCE, "Hermes did not load the plugin: REASON")})
+            with self.subTest(mode=mode, probe="missing"):
+                missing = self.outcomes(mode, check.EvidenceError("no result from Hermes"))
+                self.assertEqual({c.result for c in missing.values()}, {check.NO_EVIDENCE})
+
+    def test_only_a_wrong_source_counts_in_its_control(self) -> None:
+        for given, result in ((check.WrongSource(""), check.EXPECTED), (check.WrongSource("Hermes"), check.UNEXPECTED),
+                              (check.EvidenceError("stopped"), check.NO_EVIDENCE), (self.sound("host"), check.UNEXPECTED)):
+            with self.subTest(given=given):
+                self.assertEqual(self.outcomes("host", self.sound("host"), given)["wrong source"].result, result)
+
+    def test_the_probe_reads_a_registered_tool_whatever_its_name(self) -> None:
+        held = ("factonio_a", "other_tool", "foreign")
+        registry = mock.Mock(get_all_tool_names=lambda: list(held),
+                             get_entry=lambda name: mock.Mock(toolset="t", schema={}) if name in held else None)
+        order = [mock.Mock(plugin_key="factonio", active=True, kind="tool", key=key) for key in ("factonio_a", "other_tool", "gone")]
+        with mock.patch.dict(sys.modules, {"tools": mock.Mock(), "tools.registry": mock.Mock(registry=registry)}):
+            found = host_probe.discovered(mock.Mock(_registration_order=order, _plugins={}))
+        self.assertEqual(sorted(found["tools"]), ["factonio_a", "other_tool"])
+        with self.assertRaisesRegex(check.EvidenceError, "differ"):  # `gone` is registered and not held
+            check.registered(found)
+
+
 class TestVerdict(unittest.TestCase):
     PLAN = Counter([("host", "a"), ("package", "b")])
 
@@ -125,7 +209,9 @@ class TestValidation(unittest.TestCase):
         return check.advisory.Run(changes.get("exit", int(bool(findings))), json.dumps({"ok": not findings, "checks": rows}), "")
 
     def strict(self, findings: dict[str, int]) -> Any:
-        return check.validated(self.run_of({}), self.run_of(findings), REVIEWED, "/p")["strict"]
+        found = check.strict_result(self.run_of(findings), self.run_of({}), REVIEWED, "/p")
+        self.assertEqual(found.pop("failed"), [])
+        return found
 
     def test_findings_are_compared_by_identity_and_count_in_both_directions(self) -> None:
         for findings, reviewed, new, gone in (
@@ -144,7 +230,40 @@ class TestValidation(unittest.TestCase):
                 ("no ordinary result", check.advisory.Run(1, "", "boom"), whole),
                 ("uninspected", self.run_of({}), self.run_of({**REVIEWED["sdk_findings"], f"{check.advisory.UNINSPECTED}: x": 1}))):
             with self.subTest(name), self.assertRaises(check.EvidenceError):
-                check.validated(ordinary, strict, REVIEWED, "/p")
+                check.strict_result(strict, ordinary, REVIEWED, "/p")
+
+    def failing(self, detail: str = "dangerous call in /p/a.py", findings: tuple[str, ...] = ()) -> Any:
+        """A validation whose last ordinary check fails."""
+        payload = json.loads(self.run_of({name: 1 for name in findings}).stdout)
+        payload["checks"][1].update(ok=False, detail=detail)
+        return check.advisory.Run(1, json.dumps({**payload, "ok": False}), "")
+
+    def both(self, ordinary: Any, strict: Any) -> tuple[str, list[check.Case]]:
+        expected = {"exit": 1, "failed": [], "reviewed": 3, "new": [], "gone": []}
+        cases = [check.case("package", "ordinary", "", {"exit": 0, "state": "pass", "checks": 2, "failed": []},
+                            lambda: check.ordinary_result(ordinary, REVIEWED, "/p")),
+                 check.case("package", "strict", "", expected, lambda: check.strict_result(strict, ordinary, REVIEWED, "/p"))]
+        return check.verdict(cases, Counter([("package", "ordinary"), ("package", "strict")]), [])[0], cases
+
+    def test_each_validation_keeps_its_own_result(self) -> None:
+        sound, whole = self.run_of({}), self.run_of(REVIEWED["sdk_findings"])
+        stopped = check.advisory.Run(None, "", "stopped after 600 s")
+        good, bad, none = check.EXPECTED, check.UNEXPECTED, check.NO_EVIDENCE
+        for name, ordinary, strict, state, results in (
+                ("both sound", sound, whole, "complete", [good, good]),
+                ("ordinary failed, strict stopped", self.failing(), stopped, "failed", [bad, none]),
+                ("ordinary passed, strict stopped", sound, stopped, "no_result", [good, none]),
+                ("ordinary stopped, strict as reviewed", stopped, whole, "no_result", [none, none]),
+                ("ordinary stopped, a new finding", stopped, self.run_of({**REVIEWED["sdk_findings"], "c.py z": 1}), "failed", [none, bad]),
+                ("ordinary stopped, a check failed beside findings", stopped, self.failing(findings=("a.py x",)), "failed", [none, bad]),
+                ("ordinary stopped, a failure without findings", stopped, self.failing(), "failed", [none, bad]),
+                ("a check without an outcome", self.failing(check.advisory.NO_OUTCOME[0]), stopped, "no_result", [none, none])):
+            with self.subTest(name):
+                found, cases = self.both(ordinary, strict)
+                self.assertEqual((found, [c.result for c in cases]), (state, results))
+        cases = self.both(self.failing(), stopped)[1]
+        self.assertEqual(cases[0].observed["failed"], ["capability probe: dangerous call in <package>/a.py"])
+        self.assertEqual(cases[1].observed, "no JSON result (exit None): stopped after 600 s")
 
 
 class TestFixture(unittest.TestCase):
@@ -162,6 +281,27 @@ class TestFixture(unittest.TestCase):
         for key in ("HOME", "HERMES_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_WORKSPACES_ROOT", "TMPDIR", "XDG_CACHE_HOME"):
             self.assertTrue(Path(one[key]).is_relative_to(self.root), key)
             self.assertNotEqual(one[key], two[key])
+
+    def test_a_facade_notes_every_kind_of_declaration(self) -> None:
+        body = """
+from types import SimpleNamespace as Item
+class Plugin:
+    tools = property(lambda _: (Item(name="t", toolset="s", schema={"description": "d"}, summary="", emoji="", requires_env=("KEY",),
+                                     default_platforms=()),))
+    subscriptions = property(lambda _: (Item(hook=Item(name="b")), Item(hook=Item(name="a")), Item(hook=Item(name="a"))))
+    wrappers = property(lambda _: (Item(target=Item(name="m")),))
+    initializer = property(lambda _: print)
+    a_later_kind = property(lambda _: (1,))
+    unused = property(lambda _: ())
+plugin = Plugin()
+"""
+        env = self.fixture.environment()
+        run = check.execute([sys.executable, "-B", str(self.fixture.facade("kinds", body) / "__init__.py")], self.root, env)
+        self.assertEqual((run.exit, run.stderr), (0, ""))
+        notes = [json.loads(line) for line in (Path(env["HERMES_HOME"]) / check.NOTES).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(check.declared(notes), {
+            "hooks": ["a", "a", "b"], "middleware": ["m"], "other": ["a_later_kind", "initializer", "t.requires_env"],
+            "tools": {"t": {"toolset": "s", "description": "d"}}})
 
     def test_a_probe_without_a_whole_result_is_no_evidence(self) -> None:
         facade = self.fixture.facade("trial", "")
@@ -230,6 +370,32 @@ class TestCommand(unittest.TestCase):
         self.assertEqual(found["moved"]["diagnostics"], ["Factonio: changed during the run", "Hermes: changed during the run"])
         with mock.patch.object(check, "measure", side_effect=KeyError("x")):
             self.assertIn("the check itself broke: KeyError", self.report(Path("/h"))["diagnostics"][0])
+
+    def broken(self, *cases: check.Case, by: Exception) -> dict[str, Any]:
+        def run(*_: Any) -> Iterator[check.Case]:
+            yield from cases
+            raise by
+
+        clean = {"revision": "r", "problem": ""}
+        with (mock.patch.object(check, "identify", return_value=(clean, clean, [])),
+              mock.patch.object(check.advisory.bench_discovery, "export_revision"), mock.patch.object(sys, "path", [*sys.path]),
+              mock.patch.object(check.advisory, "checkout", return_value=clean)):
+            return check.measure(check.Suite(run, Counter([("host", "a")]), ()), Path("/h"), Path("/s"))
+
+    def test_a_run_that_breaks_keeps_its_revisions_and_what_it_measured(self) -> None:
+        for name, observed, evidence in (("good", 1, "no_result"), ("unexpected", 2, "failed")):
+            with self.subTest(name):
+                report = self.broken(check.case("host", "a", "", 1, lambda: observed), by=KeyError("x"))  # noqa: B023
+                self.assertEqual((report["evidence"], report["factonio"]["revision"], report["hermes"]["revision"]), (evidence, "r", "r"))
+                self.assertEqual(report["host"]["cases"]["a"]["observed"], observed)
+                self.assertIn("the check itself broke: KeyError", report["diagnostics"][0])
+
+    def test_a_trial_that_does_not_import_is_an_unexpected_outcome(self) -> None:
+        with mock.patch.dict(sys.modules, {check.ADAPTER: None}):
+            imported, = check.baseline(mock.Mock(), {})
+        self.assertEqual((imported.name, imported.result), ("trial import", check.UNEXPECTED))
+        self.assertIn("ModuleNotFoundError: ", imported.observed)
+        self.assertEqual(check.verdict([imported], check.BASELINE_PLAN, [])[0], "failed")
 
 
 if __name__ == "__main__":
