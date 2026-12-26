@@ -409,22 +409,22 @@ def _mechanical_checks_receipt_reasons(local: Mapping[str, Any], harness_present
 def mechanical_verify_blocking_reasons(receipt: Mapping[str, Any]) -> tuple[list[str], list[str]]:
     """``(fail_reasons, pending_reasons)`` of a Mechanical Verification receipt; both empty means it passes.
 
-    A failing or pending remote CI pre-gate short-circuits the local checks (Mechanical Checks never ran). Otherwise
-    Mechanical Checks, the formal spec, gate loosening and the public error list (plus a historical receipt's legacy
-    ``scenario_symptom_errors``) must all be clean.
+    A failing remote CI pre-gate short-circuits the local checks (Mechanical Checks never ran). Otherwise Mechanical
+    Checks, the formal spec, gate loosening and the public error list (plus a historical receipt's legacy
+    ``scenario_symptom_errors``) must all be clean, and a pending one only adds its own wait to theirs.
     """
     ci = _mapping(receipt.get("ci_gate"))
-    fail, waiting = _sub_status_reasons(ci, "remote CI pre-gate")
-    if not fail and not waiting and ci.get("ok") is not True:
-        fail.append("remote CI pre-gate is not ok")
-    if fail or waiting:
-        return fail, waiting
-    formal_fail, waiting = _formal_reasons(_mapping(receipt.get("formal_spec")))
+    ci_fail, ci_waiting = _sub_status_reasons(ci, "remote CI pre-gate")
+    if not ci_fail and not ci_waiting and ci.get("ok") is not True:
+        ci_fail.append("remote CI pre-gate is not ok")
+    if ci_fail:
+        return ci_fail, []
+    formal_fail, formal_waiting = _formal_reasons(_mapping(receipt.get("formal_spec")))
     local = _mapping(_receipt_mechanical_checks(receipt))
     fail = _mechanical_checks_receipt_reasons(local, receipt.get("harness_present")) + formal_fail
     if _mapping(receipt.get("gate_loosening")).get("loosened") is not False:
         fail.append("gate loosening detected against the base ref")
-    return fail + _hook_entry_errors(receipt) + _error_list_reasons(receipt), waiting
+    return fail + _hook_entry_errors(receipt) + _error_list_reasons(receipt), ci_waiting + formal_waiting
 
 
 def _barrier_clean(value: Any) -> bool:
@@ -544,6 +544,23 @@ def validate_mechanical_verify_receipt(
     if not _barrier_clean(receipt):
         errors.append("receipt is not barrier-safe (hidden-scenario reference or unserializable value)")
     return not errors, errors
+
+
+def has_passing_local_proof(receipt: Any, **target: Any) -> bool:
+    """Whether a stored receipt's local checks ran and passed for exactly this ``target`` (the keywords of
+    `validate_mechanical_verify_receipt`), so they may be combined with a newer remote CI result. Its recorded status
+    must be the one its own evidence implies: only a remote CI wait is set aside, never a contradiction or a failure."""
+    if not isinstance(receipt, Mapping) or _mapping(_receipt_mechanical_checks(receipt)).get("ran") is not True:
+        return False
+    ci = _mapping(receipt.get("ci_gate"))
+    passed = ci.get("status") != "pending"
+    if receipt.get("status") != ("pass" if passed else "pending"):
+        return False
+    if receipt.get("ok") is not passed or ci.get("ok") is not passed:
+        return False
+    settled = {**receipt, "status": "pass", "ok": True,
+               "ci_gate": ci if passed else {**ci, "status": "skipped", "ok": True}}
+    return validate_mechanical_verify_receipt(settled, **target)[0]
 
 
 def derive_fast_path_from_receipt(receipt: Mapping[str, Any], *, rigor: str, has_ui: Optional[bool] = None,

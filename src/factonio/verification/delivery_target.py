@@ -372,3 +372,90 @@ def merge_restriction(route: DeliveryRoute) -> dict[str, Any]:
     """What governs landing the inspected Change. ``authorized`` is always false: reading a gate is not consent."""
     return {"target": route.target, "target_repo": route.target_repo, "policy_field": route.policy_field,
             "policy": route.policy, "approval_required": needs_approval(route.policy), "authorized": False}
+
+
+# --- what one Verify round proves ---------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VerifyStage:
+    """Which proof a Verify round is: ``unit`` (a fork Unit against the local integration branch), ``combined`` (that
+    branch against the upstream default) or ``direct`` (any other round: an unbound Workstream's, or a numbered Change).
+    ``base_branch`` and its local commit ``base_sha`` are set for the first two only."""
+
+    stage: str = "direct"
+    binding_revision: Optional[str] = None
+    base_branch: Optional[str] = None
+    base_sha: Optional[str] = None
+
+    @property
+    def bound(self) -> bool:
+        return self.stage != "direct"
+
+
+@dataclass(frozen=True)
+class VerifyRound:
+    """One Verify request: its stage and the id its ``spawn_verify`` row gets (``None``: it can start no round)."""
+
+    stage: VerifyStage
+    round_id: Optional[str] = None
+
+    def provenance(self, base_sha: Optional[str]) -> dict[str, Optional[str]]:
+        """What the round and its Mechanical Verification receipt record; ``base_sha`` is a direct round's base commit."""
+        now = self.stage
+        return {"stage": now.stage, "scope": "workstream" if now.stage == "combined" else "unit",
+                "base_sha": now.base_sha or base_sha, "binding_revision": now.binding_revision, "round_id": self.round_id}
+
+
+def _check_verify_tuple(bind: DeliveryBinding, *, default_branch: str, branch: str, base_branch: str,
+                        unit: Optional[str]) -> str:
+    """The stage of a bound Workstream's exact ``(branch, base_branch)``; ``ValueError`` for any other pair."""
+    if bind.branch in (None, default_branch):
+        raise ValueError("the recorded integration branch is unusable or is the default branch; the owner must change it")
+    if branch == bind.branch:
+        if base_branch != default_branch:
+            raise ValueError(f"integration branch {branch!r} is verified only against the default branch {default_branch!r}")
+        if unit is not None:
+            raise ValueError(f"verifying integration branch {branch!r} covers the whole Workstream; omit unit")
+        return "combined"
+    if branch == default_branch or base_branch != bind.branch:
+        raise ValueError(f"Workstream {bind.workstream!r} delivers through integration branch {bind.branch!r}: verify a Unit "
+                         f"branch with base_branch={bind.branch!r}, or {bind.branch!r} itself against {default_branch!r}")
+    return "unit"
+
+
+def verify_stage(bind: DeliveryBinding, *, workstream: str, repo_slug: str, default_branch: str, branch: Optional[str],
+                 base_branch: Optional[str], unit: Optional[str]) -> VerifyStage:
+    """The stage of a request under ``bind``, the established binding governing its work, still without its base commit.
+    ``branch`` is ``None`` for a numbered Change. ``ValueError`` when a bound Workstream's request is neither stage: it
+    never falls back to a direct round."""
+    if bind.state == "unbound" or (branch is None and bind.workstream == workstream):
+        return VerifyStage(binding_revision=bind.consent_revision)
+    if bind.workstream != workstream:
+        raise ValueError(f"this work belongs to Workstream {bind.workstream!r}, which delivers through an integration "
+                         "branch; pass that workstream")
+    if bind.repo_slug != repo_slug:
+        raise ValueError(f"the integration branch of Workstream {workstream!r} was recorded for another Repository")
+    stage = _check_verify_tuple(bind, default_branch=default_branch, branch=str(branch), base_branch=str(base_branch),
+                                unit=unit)
+    return VerifyStage(stage, bind.revision, base_branch)
+
+
+def route_problem(recorded: Mapping[str, Any], now: VerifyStage) -> Optional[str]:
+    """Why a round or receipt that ``recorded`` its provenance is not of stage ``now`` under the current binding. One from
+    before provenance was recorded can only be direct."""
+    if recorded.get("stage") is None and not now.bound:
+        return None
+    if recorded.get("stage") != now.stage:
+        return f"it proves stage {recorded.get('stage') or 'direct'}, not {now.stage}"
+    if recorded.get("binding_revision") != now.binding_revision:
+        return "the Workstream's integration branch changed since"
+    return None
+
+
+def proof_problem(recorded: Mapping[str, Any], now: VerifyStage) -> Optional[str]:
+    """`route_problem`, or for a bound stage why it compared another base commit than the current one."""
+    problem = route_problem(recorded, now)
+    if problem is None and now.bound and (now.base_sha is None or recorded.get("base_sha") != now.base_sha):
+        return f"base branch {now.base_branch!r} is no longer at the commit it compared"
+    return problem

@@ -117,7 +117,7 @@ class TestActions(unittest.TestCase):
     def _sample_pins(model: str) -> dict[str, Any]:
         """A value for every served pin of ``model``, the implicit Unit's explicit ``None`` included."""
         return {name: None if name == "unit" else "x" for name in getattr(_schemas(), model).model_fields
-                if name not in ("why", "confirmed")}
+                if name not in ("why", "confirmed", "idempotency_key")}
 
     def test_every_builder_validates_and_targets_a_route_accepting_its_body(self):
         api, _ = _client()
@@ -131,13 +131,14 @@ class TestActions(unittest.TestCase):
                    "/retry-decision": (*api._v2_writes.RETRY_DECISION_FIELDS, *api._v2_writes.RETRY_DECISION_OPTIONAL),
                    **{path: tuple(getattr(_schemas(), model).model_fields) for path, model in (
                        ("/v2/plan-decision", "PlanDecisionRequest"), ("/v2/promise-approval", "PromiseApprovalRequest"),
-                       ("/v2/merge-only-limit", "MergeOnlyLimitRequest"))}}
+                       ("/v2/merge-only-limit", "MergeOnlyLimitRequest"), ("/specialists/rerun", "SpecialistRerunRequest"))}}
         built = [*_all_actions(), actions.recheck_blocker_action(item_id=ITEM), actions.record_retry_decision_action(
             repo="acme", workstream="ws-a", unit=None, assessment_card_id="t_as", expected_run_id=4, choice="complete_fix",
             label="L", consequence="C"),
             actions.plan_decision_action(pins=self._sample_pins("PlanDecisionRequest"), label="L", consequence="C", feedback=True),
             actions.promise_approval_action(pins=self._sample_pins("PromiseApprovalRequest"), label="L", consequence="C"),
-            actions.merge_only_limit_action(pins=self._sample_pins("MergeOnlyLimitRequest"), label="L", consequence="C")]
+            actions.merge_only_limit_action(pins=self._sample_pins("MergeOnlyLimitRequest"), label="L", consequence="C"),
+            actions.rerun_specialist_action(pins=self._sample_pins("SpecialistRerunRequest"), name="SDK", required=True)]
         retry = next(a for a in built if a["kind"] == "record_retry_decision")
         self.assertEqual([a["kind"] for a in built], list(actions.ACTION_KINDS))
         for act in built:
@@ -152,6 +153,8 @@ class TestActions(unittest.TestCase):
                 self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
                 if act["kind"] in ("plan_decision", "promise_approval", "merge_only_limit"):  # every pin is posted, null too
                     self.assertEqual(set(body), set(allowed[act["endpoint"]]))
+                if act["kind"] == "rerun_specialist":  # the client adds only its key
+                    self.assertEqual({*body, "idempotency_key"}, set(allowed[act["endpoint"]]))
                 self.assertIs(act["accepts_idempotency_key"], "idempotency_key" in allowed[act["endpoint"]])
         directed = actions.record_retry_decision_action(
             repo="acme", workstream="ws-a", unit="u1", assessment_card_id="t_as", expected_run_id=4,
@@ -164,8 +167,9 @@ class TestActions(unittest.TestCase):
             self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],
                          [False, False, True, True, True, True, False, False, True, False, False, True, False, False,
-                          False, False, False])
-        self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions"})
+                          False, False, False, True])
+        self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions",
+                                                        "/specialists/rerun"})
         for endpoint, accepts in (("/trail/decisions", True), ("/countersign", True), ("/v2/trail/decisions", True),
                                   ("/land-change", False), ("/publish-change", False), ("/trail/decisions/x", False),
                                   ("/v2/trail", False), ("/repos/acme/harness/audit", False), ("/countersign/", False)):

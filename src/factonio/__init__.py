@@ -22,6 +22,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     from .entrypoints.commands import register_cli
     from .config.config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
     from .entrypoints.agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
+    from .entrypoints.agent_tools_revision import pin_worker_revision
     from .foundation.host_bindings import (
         ARENA_EVALUATE_LISTENERS,
         ARENA_SPAWN_LISTENERS,
@@ -370,6 +371,8 @@ def register(ctx: Any) -> None:
     if UNSUPPORTED_PLATFORM_ERROR is not None:
         _register_unsupported_platform(ctx, UNSUPPORTED_PLATFORM_ERROR)
         return
+    if is_worker_profile(ctx):
+        pin_worker_revision()
     _register_auxiliary_tasks(ctx)
     set_plugin_llm(getattr(ctx, "llm", None))
     set_plugin_host(ctx)

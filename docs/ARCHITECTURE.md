@@ -67,7 +67,7 @@ flowchart TB
 | Dashboard FastAPI router ([dashboard/plugin_api.py](../dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `GET /cards?workstream=` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh; `POST /workstreams/{ws}/done` records the owner's confirmed manual Done and `POST /workstreams/{ws}/pause` / `/resume` run the owner's pause and resume (`dashboard/control_actions.py`, `409` with `blocked_by` when refused); the owner's Plan, Promise and Merge-only decisions (`dashboard/owner_gates.py`, a mounted sub-router); additive `/v2/*` read-model routes are thin shells over [projections/](../src/factonio/projections/__init__.py) (see below) |
 | Desktop UI ([src/desktop/index.tsx](../src/desktop/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Thin Presentation Adapter over the `GET /status` + `/v2` projections of `dashboard/plugin_api.py`: zero-build bundle on public `@hermes/plugin-sdk` surfaces; one long-poll change feed, server-served `ActionV2` mutations; never renders HTML, never mirrors domain logic |
 | Owner CLI ([commands.py](../src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change`, `land-change`, `countersign`, `retry-decision` (the owner's Retry-limit decision), `plan review` (the owner reads the current Define result, `orchestrator/plan_review.py` over the Pure Core `verification/plan_review.py`; with `--choice` the owner approves it, holds it or returns it to Define, `orchestrator/plan_choice.py` and `orchestrator/plan_revision.py`, and every new Design and Build passes `orchestrator/plan_checkpoint.py` (a Build also `orchestrator/plan_design.py`) under the board's spawn lock and `plan_approval_lock`), `plan policy --set` (`repos/plan_policy.py`) and `done` (manual Workstream Done, both refused inside a worker) |
-| Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check, Formal Check and the Retry assessment, and source and diffs from Behavior Check; its best-effort observer (public `pre_llm_call` / `post_compaction` / `post_api_request` hooks) records the run's own primary-loop model-call timings to `observations.db` |
+| Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check, Formal Check and the Retry assessment, and source and diffs from Behavior Check; its best-effort observer (public `pre_llm_call` / `post_compaction` / `post_api_request` hooks) records the run's own primary-loop model-call timings to `observations.db`; at registration it copies the installed package into memory ([agent_tools_revision.py](../src/factonio/entrypoints/agent_tools_revision.py)) and every later Factonio import of the run reads that copy, so an installation updated in place reaches only new workers; when the copy cannot be taken, further imports are refused and the gates fail closed |
 
 ### Owner decision trust boundary
 
@@ -129,6 +129,12 @@ and never writes to a remote. A binding that cannot be established blocks
 Build and delivery. Every publish, landing, restack and base-only update judges the binding again under the locks a change
 takes, board then registry, and holds them through its forge calls ([`repos/pause_gate.py`](../src/factonio/repos/pause_gate.py)).
 
+Verify of such a Workstream is one of two local stages ([`repos/verify_stage.py`](../src/factonio/repos/verify_stage.py)): a Unit
+branch against the local integration branch, or that branch against the default branch at the live upstream tip. Any other
+pair of branches is refused. Each round and its Mechanical Verification receipt record the stage, base commit and binding
+decision they proved, and a local landing counts a round only while all three are still current. Both stages keep the
+Repository's rigor. Only the Unit stage owes no specialist review.
+
 ### Direct owner decisions in Desktop
 
 Every new owner decision or approval ships with a direct Desktop `ActionV2` control through this boundary, unless the feature
@@ -157,6 +163,26 @@ To add a decision:
 4. Add the literal route, its strict models, its capability and the Harness route inventory. Regenerate the TypeScript types.
 5. Render it with `ActionControl` in the Inbox, Sidebar and Inspector. TypeScript decides nothing.
 6. Test the mounted route: a worker with a malformed body, stale pins, a replay, a concurrent repeat, and the CLI before and after Desktop (`tests/test_v2_owner_gates.py`). Test each surface (`v2-owner-gates.test.tsx`) and look at it in a capture scene (`?scene=direct-gates`).
+
+### Specialist reruns
+
+[orchestrator/specialist_rerun.py](../src/factonio/orchestrator/specialist_rerun.py) admits one replacement attempt under the
+board's `kanban_spawn_lock`, the lock Build, Verify, publication and landing write under. The Card and its reserved
+`rerun_specialist` row live in two stores. So the Card is created held (`blocked`), the row is appended, then the Card is
+released. An interruption leaves an unrecorded Card that cannot run, or a recorded attempt that blocks the review until the
+request repeats. [rerun_target.py](../src/factonio/orchestrator/rerun_target.py) proves the live target.
+Then the settings and registry locks are held until the row is appended, so no edit of the policy, models or Retry limit lands
+in between.
+[verification/specialist_rerun.py](../src/factonio/verification/specialist_rerun.py) (Pure Core) owns the request, the unchanged
+inputs and the allowance. [verification/rerun_proof.py](../src/factonio/verification/rerun_proof.py) (Pure Core) says what the
+recorded receipt, landing and publication rows prove. [verification/retry_charges.py](../src/factonio/verification/retry_charges.py) (Pure Core) is the one
+fold of Builds and reruns into a Unit's Retries. Every reader of a Unit's budget goes through it.
+
+`GET /v2/workstreams/{workstream}` offers a rerun per current reviewer. The pure
+[specialist_reruns.py](../src/factonio/projections/specialist_reruns.py) asks the same core rules of what
+[rerun_evidence.py](../src/factonio/repos/rerun_evidence.py) read from the lent snapshots. An offer is never a permission.
+`POST /specialists/rerun` ([dashboard/specialist_actions.py](../dashboard/specialist_actions.py)) passes the confirmed pins to
+the one admission above, which proves them again, live.
 
 ### Merge-only builds
 
@@ -303,8 +329,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   post unchanged to an existing mutation route, and `accepts_idempotency_key` marks the endpoints that replay an
   `idempotency_key`.
 - `watermark.py` reads `kanban.db` / `trail.db` `mode=ro` plus `os.stat` fingerprints of `pr-gates/` with `publish-bases/`, `repos.json`,
-  `harness_approvals.json` and the root `config.yaml`. The long scope read of `workstreams.load_scope` holds one
-  `query_only` WAL snapshot per store instead (`pin_kanban`, `pin_trail`), so commits neither tear it nor wait for it.
+  `harness_approvals.json` and the root `config.yaml`. The long scope read of `workstreams.load_scope` and the
+  target read of `intervention_reads.load_recheck` hold one `query_only` WAL snapshot per store instead (`pin_kanban`,
+  `pin_trail`), so commits neither tear them nor wait for them.
   SQLite removes its sidecars when it closes, which the last of this process's overlapping reads does
   (`foundation/shared_reads.py`). A read-only connection of another process that joined that WAL and closes last leaves
   them until the store's next quiet writer or scope read closes.
@@ -335,6 +362,15 @@ contract: every label, state, eligibility and change notification a `/v2` client
   slice of the memoized detail (keyed by each
   [Workstream](https://factonio.omnim.ai/docs/reference/glossary/#term-workstream)'s watermark version), so list and
   detail always agree.
+- `work.py` (`GET /v2/work/active`) groups every Workstream of that read, once, for the Work tab: needs you, in progress,
+  finished but not Done, idle for 14 days, maintenance. It joins the global inbox items by Workstream, and a pending item
+  wins over every other fact. `work_facts.py` keeps the typed evidence (live Cards, confirmed Change states, how the plan
+  was read) beside the memoized detail. It also decides `latest_activity_ms` for both reads: the newest Card, run, block,
+  receipt, landing or decision time that read holds. Quiet work folds as idle only when nothing undated can be newer.
+  Anything unread stays in progress with the doubt named. A plan that
+  only does not match the started Units is named too, but quiet work still folds as idle. `dashboard/work.py` mounts the
+  route and reads pause states and the clock per request. The list and the detail serve `finished` by the same rule
+  (`work_facts.is_finished`) from their own read, so no label rests on another read.
 - `ci_freshness.py` (pure) serves each Unit's optional `ci_freshness` (`state`, `last_ok_ms`, `refresh_at_ms`) on
   both reads. Clock-free facts (stored Merge Gate snapshot, automatic refresh target, lifecycle) are memoized with the
   view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.
@@ -377,7 +413,17 @@ contract: every label, state, eligibility and change notification a `/v2` client
 - `guarded_resume.py` (pure) decides whether a saved answer still addresses the exact worker wait it was given for.
   `orchestrator/guarded_resume.py` releases that wait at most once through Hermes's `unblock_task`, on a single-use
   connection whose TEMP trigger vetoes any update the decision does not prove inside the same transaction. It supports
-  only the complete Hermes source sets and the board schema it pins. It is internal: no CLI, API, tool or UI calls it.
+  only the complete Hermes source sets and the board schema it pins. Only `orchestrator/worker_answer.py` calls it.
+- `worker_answers.py` (pure) decides whether the owner can answer a worker's question from its inbox item, serves one
+  action per option (or, once an answer is saved, only its resume) and words every refusal. `POST
+  /v2/inbox/{item_id}/answer` (`dashboard/worker_answer.py`, mounted by `dashboard/plugin_api.py`) refuses a worker
+  before it reads anything. `orchestrator/worker_answer.py` holds the board's spawn lock, so no pause slips past the
+  release. It writes the comment and its reserved `worker_answer` Trail row inside one Hermes board transaction. The
+  Trail commits first, and a row counts only while the exact comment it names is on the Card. Without it, `GET
+  /v2/trail` serves the row as an unconfirmed attempt. The row stores the wait that `guarded_resume` releases, so a
+  retry never rebuilds it. A lost outcome is read back, never sent again. A refused release is read again too: the Card
+  is reported as not resumed only while that question still waits. In the Desktop every Inbox read goes through
+  `api/workerAnswer.ts:readInbox`, so the newest read, not the list drawn last, says what an answered Card shows.
 - `specialists.py` serves a Unit's `specialist_review`, the `specialist_rejection` inbox item and the Repository
   policy view. It never decides a review. Its shell calls `repos/specialist_gate.specialist_reviews`, the reader the
   publication and landing gates use, over the Workstream read's lent `trail.db` / `kanban.db` snapshots. One batch
@@ -434,15 +480,20 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
   document, the last subscriber leaving or disposal stops it. It also picks the one
   pane that announces a Change's CI evidence. `api/locks.ts` keeps one context-wide single-flight lock and the last
   server refusal per target and mutation kind, so a row remounted by the refetch a `409` triggers keeps both.
-- The rail's open/closed choices are one status-keyed `ctx.storage` override store (`rail.disclosure`,
-  `api/host.ts` `useDisclosure`): an override applies only while the served status it was made at holds.
-  `views/rail/railData.ts` `reconcileDisclosure` observes every workstream, unit and spine stage of each served list
-  (collapsed or filtered out too) and deletes mismatched overrides. Defaults follow the served `status` / `activity`.
-- `views/` holds one directory per surface (`page/` shell, `inbox/`, `workstreams/`, `ledger/`, `insights/`,
+- The rail's open/closed choices are one `ctx.storage` store by identity (`rail.disclosure`, `api/host.ts`
+  `useDisclosure`). Active Workstreams start open. Units, stages and `Done` start closed. No served status opens,
+  closes or forgets one.
+- Pending questions are the `needs_you` items of the scoped `/v2/inbox`, each shown once: `pure/cards.ts` places it
+  under its Unit, stage or Workstream, else in a labelled Workstream, Repository or unlinked group.
+  `views/rail/usePending.ts` keeps the one open review and what `Next` visited per scope, in memory. Only a press or a
+  reveal opens, focuses or scrolls. Asks recorded by the shared action executor leave the count and `Next`.
+- `views/work/` is the Work tab: Active (`ActiveList.tsx`) renders the served groups and only takes out decisions recorded
+  here. All is the Workstream list. `panes.ts` owns where focus and scroll go between list and detail.
+- `views/` holds one directory per surface (`page/` shell, `work/`, `inbox/`, `workstreams/`, `ledger/`, `insights/`,
   `repos/`, `rail/`, `ambient/` Beacon, `directives/` `::your-turn`, `settings/`). Each renders loading, error, empty
   and content states from server-projected status, labels, tones and actions.
-- `views/inbox/InterventionCard.tsx` is the one card of an inbox item in the Work tab, the Inspector and the sidebar
-  stack. It renders the served `intervention` and `actions[]` and reads `GET /v2/inbox/{item_id}` only while the card
+- `views/inbox/InterventionCard.tsx` is the one card of an inbox item in the Work tab, the Inspector and the
+  sidebar. It renders the served `intervention` and `actions[]` and reads `GET /v2/inbox/{item_id}` only while the card
   is shown, keeping that detail only while its `request_key` matches the listed item's. A draft button places the
   served `draft` in the chat composer (else the clipboard) and sends nothing.
 - `pure/` holds Pure Presentation Helpers only (durations, relative time, plurals, sparkline geometry, route query
@@ -464,7 +515,7 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 | [validators.py](../src/factonio/foundation/validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`, runner paths, `mise` tool specs and `TOOLKIT_TOOL_RE` toolkit tool ids) | Coerce invalid input in an adapter |
 | [git_cli.py](../src/factonio/foundation/git_cli.py) | Every `git` / `gh` / `glab` subprocess call, the captured target-command runner (`run_process_captured`: process-group timeouts, raw-byte output digests) and Git location env scrubbing (`clean_git_env`) | Shell strings or ad hoc `subprocess` calls |
 | [confined_fs.py](../src/factonio/foundation/confined_fs.py) | Symlink-confined reads: the no-follow directory walk from a trusted root (`open_parent`) and the bounded regular-file read (`read_confined`) shared by hook reports and Workstream `spec.md` input | Open a confined input path that follows a symlinked component |
-| [store_kanban.py](../src/factonio/foundation/store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation; Hermes's write transaction (`board_txn`, or `require_board_txn` ahead of earlier side effects) | Raw Kanban DML from Factonio, or Hermes's `write_txn` anywhere else |
+| [store_kanban.py](../src/factonio/foundation/store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation; Hermes's write transaction (`board_txn`, or `require_board_txn` ahead of earlier side effects); the one lazy host import behind `unblock_task_lookup` and `archive_task_lookup` (specialist rerun) and `host_add_comment` (worker answer), whose callers keep their own connection, checks and transaction | Raw Kanban DML from Factonio, Hermes's `write_txn` anywhere else, or a Hermes import in those callers |
 | [kanban_subscribe.py](../src/factonio/foundation/kanban_subscribe.py) | Hermes's session context, notifier profile and Card subscriptions as routing facts: who a new Card notifies (`auto_subscribe_task`), who is calling (`resolve_calling_session_id`, `calling_session_identity`), and the read-back for the post-decision wake (`subscription_reads`) | Decide who may be woken (`retry_wake_notice.wake_session_key`), treat a fact as consent or delivery, or read these host calls elsewhere, except the reviewed readers in `tests/test_native_boundaries.py` |
 | [ports.py](../src/factonio/foundation/ports.py) + [registries.py](../src/factonio/foundation/registries.py) | Forge Adapter (Change source and target repositories: [change_identity.py](../src/factonio/foundation/change_identity.py); including `inspect_merge`, the forge-attested `ChangeMerge` that [absorbed_stack.py](../src/factonio/repos/absorbed_stack.py) reads when a verified parent lands to settle a stacked child already merged into its branch, `inspect_change_base`, the live base a Change's `review_key` binds, `source_branch_exists`, which [land_children.py](../src/factonio/repos/land_children.py) reads after a confirmed landing only to report whether the source branch is still there: true, false or not known, and `source_branch_protected`, which it reads before a GitHub merge: children move only on a definite no), Env Runner, Report Parser and Formal Backend protocols, `StackPack` (with its `StackToolkitEntry` toolkit) / `EnvRunnerConfig` / `ReportConfig` (with its `RequiredEvent` and `QuarantinedTest` entries) / `ReportSummary` (with its `EventPresence` tallies) / `FileLineCoverage` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
 | [workstream_closure.py](../src/factonio/metrics/workstream_closure.py) | The one Workstream closure rule: done only when the planned unit count (quick: 1) is merged or a standing manual Done (`close_workstream` Trail row) holds, shared by the `/v2` status and the spawn guard (`orchestrator/guards.py`); manual Done over one snapshot (`manual_done_decision`: eligibility, where a recorded duplicate side Build owes no Change (`duplicate_side_units`), then this rule as is and with the candidate Done row), recorded only by [orchestrator/workstream_done.py](../src/factonio/orchestrator/workstream_done.py) for CLI `done`, `POST /workstreams/{ws}/done` and the owner / orchestrator tool `factonio_mark_done` | Infer `done` from merged Changes elsewhere or write a Done row outside `workstream_done.py` |

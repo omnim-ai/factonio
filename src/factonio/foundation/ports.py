@@ -319,9 +319,9 @@ class ForgeAdapter(Protocol):
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, base_branch: Optional[str] = None,
     ) -> tuple[ChangeSummary, ...]: ...
 
-    def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:
-        """Every Change in any state (open, merged, closed) with its ``state`` and ``is_cross_repository``."""
-        ...
+    def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None,
+                     head_branch: Optional[str] = None) -> tuple[ChangeSummary, ...]:
+        """Every Change in any state (asked only for ``head_branch``'s when given), with ``state`` and ``is_cross_repository``."""
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]: ...
 

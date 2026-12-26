@@ -151,6 +151,7 @@ if TYPE_CHECKING:
     )
     from .plan_review import current_plan
     from .mechanical_verify import run_mechanical_verify
+    from .specialist_rerun import ForgeUnproven, RerunTargetUnknown, RetryLimitReached, rerun_specialist
     from .start import RECALL_SECTION_MAX_CHARS, start_workstream
     from .verify import spawn_verification_pair
 
@@ -221,6 +222,7 @@ else:
         ".merge_only": "read_limit_request record_desktop_limit_choice record_limit_choice recorded_choice",
         ".plan_review": "current_plan",
         ".mechanical_verify": "run_mechanical_verify run_mechanical_verification=run_mechanical_verify _mv_log=mv_log",
+        ".specialist_rerun": "ForgeUnproven RerunTargetUnknown RetryLimitReached rerun_specialist",
         ".start": "RECALL_SECTION_MAX_CHARS start_workstream _build_define_card=build_define_card",
         ".verify": "spawn_verification_pair",
         ".verify_cards": "_format_harness_section=format_harness_section _FAST_PATH_KEYS=FAST_PATH_KEYS "
@@ -232,8 +234,11 @@ __all__ = [
     "BENCHMARK_MEASUREMENT_MANTRAS",
     "BENCHMARK_PRE_OPT_QUESTIONS",
     "FormalContractEntry",
+    "ForgeUnproven",
     "IMPL_PREFLIGHT_COMMANDS",
     "RECALL_SECTION_MAX_CHARS",
+    "RerunTargetUnknown",
+    "RetryLimitReached",
     "current_plan",
     "read_limit_request",
     "record_desktop_limit_choice",
@@ -252,6 +257,7 @@ __all__ = [
     "run_mechanical_verify",
     "spawn_design_card",
     "spawn_build_card",
+    "rerun_specialist",
     "spawn_verification_pair",
     "start_workstream",
     "verification_gap_section",

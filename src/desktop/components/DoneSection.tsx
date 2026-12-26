@@ -26,12 +26,14 @@ interface DoneSectionProps {
   defaultOpen?: boolean
   open?: boolean
   onToggle?: () => void
+  /** What the closed group hides that still asks for the owner. */
+  cue?: ReactNode
   children: ReactNode
 }
 
 /** The trailing `Done · N` disclosure over a list's done unit rows (rendered only while open). */
-export function DoneSection({ count, children, ...disclosure }: DoneSectionProps) {
+export function DoneSection({ count, cue = null, children, ...disclosure }: DoneSectionProps) {
   return <div className="fc2-done" data-section="done">
-    <Disclosure {...disclosure} summary={<span className="fc2-done-label">{`Done \u00b7 ${count}`}</span>}>{children}</Disclosure>
+    <Disclosure {...disclosure} summary={<><span key="l" className="fc2-done-label">{`Done \u00b7 ${count}`}</span>{cue}</>}>{children}</Disclosure>
   </div>
 }

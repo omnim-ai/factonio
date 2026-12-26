@@ -121,6 +121,9 @@
         "src/factonio/verification/promise_wait.py",
         "src/factonio/verification/rounds.py",
         "src/factonio/verification/retry_assessment.py",
+        "src/factonio/verification/retry_charges.py",
+        "src/factonio/verification/specialist_rerun.py",
+        "src/factonio/verification/rerun_proof.py",
         "src/factonio/verification/retry_wake_notice.py",
         "src/factonio/verification/review_correction.py",
         "src/factonio/verification/use_cases.py"
@@ -531,16 +534,16 @@
         "src/factonio/verification/formal.py",
         "src/factonio/verification/formal_parts/**"
       ],
-      "sync_commit": "f519a917d7abb2e3febea3e077b864553d27ab79",
+      "sync_commit": "0c057c5c4d27b45247d094b6910715192972ba04",
       "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Mechanical Checks not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
-        "verified_commit": "f519a917d7abb2e3febea3e077b864553d27ab79",
-        "verified_at": "2026-12-16T07:35:20Z",
+        "verified_commit": "0c057c5c4d27b45247d094b6910715192972ba04",
+        "verified_at": "2026-12-25T23:13:43Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/fast_path_trace.json",
-      "covered_sha256": "d71e2f98c5ac7470100e48b8370da71195aea3f99e2003b9e3d1069328872cf8"
+      "covered_sha256": "05bf28a16064b72453b989bff8a0b0c6d2dcf1037f4ddff4f79028e8a0e3f56c"
     },
     {
       "name": "publish-merge-formal",
@@ -760,6 +763,7 @@
       "GET /v2/repos/{slug}/harness",
       "GET /v2/resources",
       "GET /v2/trail",
+      "GET /v2/work/active",
       "GET /v2/workstreams",
       "GET /v2/workstreams/{workstream}",
       "GET /workstreams",
@@ -775,9 +779,11 @@
       "POST /repos/{slug}/harness/approve",
       "POST /repos/{slug}/harness/audit",
       "POST /retry-decision",
+      "POST /specialists/rerun",
       "POST /trail/decisions",
       "POST /v2/decision-host/probes/{probe_id}/choices",
       "POST /v2/decision-host/probes/{probe_id}/reservations",
+      "POST /v2/inbox/{item_id}/answer",
       "POST /v2/inbox/{item_id}/recheck",
       "POST /v2/inbox/{item_id}/rejection",
       "POST /v2/merge-only-limit",

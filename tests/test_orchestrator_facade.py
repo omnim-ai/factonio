@@ -24,13 +24,14 @@ SUBMODULES = (
     "define_guardrails", "specialists", "pause", "pause_actions", "pause_owner", "pause_resume", "workstream_done",
     "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "retry_wake", "run_documents", "design_decision",
     "plan_review", "plan_checkpoint", "plan_choice", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
-    "integration", "integration_change", "merge_only", "desktop_gates", "plan_feedback",
+    "integration", "integration_change", "merge_only", "desktop_gates", "plan_feedback", "mechanical_stamp", "worker_answer",
+    "specialist_rerun", "rerun_target",
 )
 SEAMS = {
     "run_mechanical_verify", "acceptance_file_path", "get_repo", "current_plan", "_format_impl_verification_contract",
     "_format_harness_section", "_closure_snapshot", "_mv_log", "render_recall_markdown", "load_panel_lanes",
     "summarize_panel", "expected_panel_lane_ids", "discover_harness", "auto_subscribe_task", "logger",
-    "spawn_verification_pair", "needs_you_total",
+    "spawn_verification_pair", "needs_you_total", "listed_paused",
 }
 # Legacy private name -> (owning submodule, public definition).
 LEGACY_PRIVATE = {
@@ -64,6 +65,8 @@ PUBLIC = {
     "listed_paused": "panel", "detail_pause_fields": "panel", "current_plan": "plan_review",
     "read_limit_request": "merge_only", "record_desktop_limit_choice": "merge_only", "record_limit_choice": "merge_only",
     "recorded_choice": "merge_only",
+    "rerun_specialist": "specialist_rerun", "ForgeUnproven": "specialist_rerun", "RerunTargetUnknown": "specialist_rerun",
+    "RetryLimitReached": "specialist_rerun",
 }
 # Names the former ``orchestrator.py`` imported from other factonio modules; still importable from the facade.
 LEGACY_REEXPORTS = {
@@ -137,12 +140,12 @@ class TestFacadeSurface(unittest.TestCase):
         from factonio import orchestrator
 
         reexports = {name for names in LEGACY_REEXPORTS.values() for name in names}
-        self.assertEqual(len(PUBLIC), 28)
+        self.assertEqual(len(PUBLIC), 32)
         self.assertEqual(len(reexports), 89)
         self.assertEqual(len(orchestrator.__all__), len(set(orchestrator.__all__)))
         # The former ``orchestrator.py`` had no ``__all__``: ``import *`` exported every public module name.
         self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports | set(LEGACY_STDLIB) | {"annotations"})
-        self.assertEqual(len(orchestrator.__all__), 133)
+        self.assertEqual(len(orchestrator.__all__), 137)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             target = "run_mechanical_verify" if name == "run_mechanical_verification" else name
@@ -224,7 +227,8 @@ class TestSeamsGoThroughTheFacade(unittest.TestCase):
                     if name in SEAMS:
                         bound.setdefault(name, []).append(mod)
         self.assertEqual(bound, {"logger": ["common"], "run_mechanical_verify": ["mechanical_verify"],
-                                 "spawn_verification_pair": ["verify"], "current_plan": ["plan_review"]})
+                                 "spawn_verification_pair": ["verify"], "current_plan": ["plan_review"],
+                                 "listed_paused": ["panel"]})
 
     def test_facade_attributes_are_seams_and_resolve_on_the_package(self):
         from factonio import orchestrator

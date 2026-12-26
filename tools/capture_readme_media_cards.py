@@ -1,8 +1,8 @@
 """README capture harness: the QA-only `?scene=cards` sidebar scene of the Workstream and Unit cards.
 
 Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers). One served session list covering what
-the default sidebar never shows together: an amber Unit with its inline need panel (its need is not in the pinned
-stack), a `needs_you` `Ready to merge` Unit served with an informational tone, a `needs_you` Unit with the red
+the default sidebar never shows together: an amber Unit with its inline need panel (its need is not in the
+inbox), a `needs_you` `Ready to merge` Unit served with an informational tone, a `needs_you` Unit with the red
 `Rejected` word, a running `Held` Unit (amber word, paper head, live timer), a passed / skipped Define and Design pair,
 a Quick Workstream with both skipped, live Define and Design rows, and every served Workstream status. Not a
 production route and not a README capture.
@@ -30,7 +30,8 @@ const cMerged = (key, title, days) => cUnit(key, title, 'merged', ['pass', 'pass
 const cSteps = (define, design) => [frameStep('define', define, [], { wall_seconds: define === 'pass' ? 754 : null }),
   frameStep('design', design, [], { wall_seconds: design === 'pass' ? 495 : null })];
 const COUNTERSIGN_511 = v2Action({ kind: 'countersign', label: 'Countersign', consequence_label: 'Records your countersignature; the Merge Gate may proceed.',
-  endpoint: '/countersign', pins: { workstream: CW_EXPORTS, change_id: 511 }, inputs: [{ name: 'reason', label: 'Reason', type: 'multiline', required: true, max_length: 500 }] });
+  endpoint: '/countersign', confirmation: 'hold_or_sha', accepts_idempotency_key: true, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }],
+  pins: { repo: 'omnim-ai/factonio', workstream: CW_EXPORTS, change_id: 511, expected_head_sha: V2_HEAD, verify_card_ids: ['t_511c'] } });
 const CARDS_LIST = railList('session', [
   railWs(CW_BILLING, 'Billing webhooks', 'needs_you', [
     cMerged('pr:519', 'Store delivery log', 2),

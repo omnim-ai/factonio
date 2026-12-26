@@ -20,6 +20,7 @@ import sqlite3
 from typing import Any, Iterable, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, kanban_spawn_lock
+from ..config.config.specialists import parse_roster
 from ..foundation.store_kanban import (
     CardStateUnknown,
     board_file,
@@ -30,7 +31,7 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, RESUME_WORKSTREAM_DECISION, StateUnknown
-from ..trail import query_decisions_by_name, query_decisions_in_append_order
+from ..trail import decision_seq, query_decisions_by_name, query_decisions_in_append_order, specialist_reruns
 from ..trail.pause import require_writable
 from ..trail.store import iso, store_errors
 from ..verification.panel import card_targets, parse_json_dict, parse_unit_slug
@@ -54,7 +55,9 @@ from ..verification.pause import (
     round_lane_ids,
     unknown_result,
 )
+from ..verification.rounds import controlling_evidence, rerun_round_id, unplaced_rerun_seq
 from .common import facade
+from .integration import current_binding
 from .pause import (
     block_reason, board_errors, board_lock,
     ensure_hold,
@@ -74,7 +77,7 @@ from .pause import (
 )
 from .pause_owner import (
     archived_refusal, canonical_repo, decision_why, landed_changes, pending_decisions, preflight, record_pause_once, refused,
-    repo_slug, reported_pending, row_evidence, sent_restacks, unknown_workstream,
+    published_changes, repo_slug, reported_pending, row_evidence, sent_restacks, unknown_workstream,
 )
 
 def _pending_decisions(workstream: str, board: Optional[str]) -> int:
@@ -122,28 +125,38 @@ def _build_fact(task: Mapping[str, Any], runs: list[dict[str, Any]], repo: str) 
 
 def _rounds(workstream: str, tasks: list[dict[str, Any]], repo: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """``(completed, rounds)`` of ``workstream``'s recorded Verification rounds (canonical or legacy evidence): the
-    identity (repository, target, Unit, head) of each round whose required Cards (`round_card_ids`) are all
-    ``done``, and of every round with the Cards it names (`round_lane_ids`)."""
+    identity (repository, target, Unit, head, stage and binding) of each round whose required Cards (`round_card_ids`) are all
+    ``done``, and of every round, newest first, with its base, time and the Cards it names (`round_lane_ids`). A
+    reviewer's Card is its controlling attempt's: a round whose required replacement is unfinished, or whose attempts
+    cannot be told, is not completed."""
     done = {str(t["id"]) for t in tasks if t["status"] == "done"}
-    completed, rounds = [], []
+    completed, rounds, reruns = [], [], specialist_reruns()
+    lost = unplaced_rerun_seq(reruns, workstream)
     for row in query_decisions_by_name("spawn_verify", workstream=workstream):
         ev = row_evidence(row)
         fact = {"repo": canonical_repo(row.get("repo_slug"), repo), "branch": ev.get("branch"),
-                "pr_number": ev.get("pr_number"), "unit": ev.get("unit"), "head_sha": ev.get("head_sha")}
-        ids = round_card_ids(ev)
-        if ids is not None and all(i in done for i in ids):
+                "pr_number": ev.get("pr_number"), "unit": ev.get("unit"), "head_sha": ev.get("head_sha"),
+                "stage": ev.get("stage"), "binding_revision": ev.get("binding_revision")}
+        roster, mine = parse_roster(ev.get("specialists")), [r for r in reruns if rerun_round_id(r) == row["id"]]
+        ids = round_card_ids(controlling_evidence(row, roster, mine, repo=str(fact["repo"])))
+        # A rerun naming no round may be of any earlier one, as the specialist gate reads it.
+        known = not (lost and roster and roster["reviewers"] and (decision_seq(row["id"]) or 0) < lost)
+        complete = known and ids is not None and all(i in done for i in ids)
+        if complete:
             completed.append(fact)
-        rounds.append({**fact, "card_ids": round_lane_ids(ev)})
+        rounds.append({**fact, "base_branch": ev.get("base_branch"), "ts": row.get("ts"), "complete": complete,
+                       "card_ids": list(dict.fromkeys((*round_lane_ids(ev), *(str(r["card_id"]) for r in mine))))})
     return completed, rounds
 
 
 def _mv_results(workstream: str, repo: str) -> list[dict[str, Any]]:
     """Every Mechanical Verification result of ``workstream`` in Decision Trail append order (oldest first), with the
-    target, head and Unit it checked (`mv_failed_keys` keeps the newest per identity)."""
+    target, head, Unit, stage and binding it checked (`mv_failed_keys` keeps the newest per identity)."""
     rows = query_decisions_in_append_order((MECHANICAL_VERIFY_DECISION,), workstream=workstream)
     return [{"repo": canonical_repo(row_evidence(r).get("repo") or r.get("repo_slug"), repo),
              "branch": row_evidence(r).get("branch"), "pr_number": row_evidence(r).get("pr_number"),
-             "unit": row_evidence(r).get("unit"), "head_sha": row_evidence(r).get("head_sha"), "result": r.get("result")}
+             "unit": row_evidence(r).get("unit"), "head_sha": row_evidence(r).get("head_sha"), "result": r.get("result"),
+             "stage": row_evidence(r).get("stage"), "binding_revision": row_evidence(r).get("binding_revision")}
             for r in rows]
 
 
@@ -181,7 +194,9 @@ def _resume_facts(conn: sqlite3.Connection, workstream: str, pause_id: str, own:
     with store_errors(workstream):
         repo = repo_slug(workstream)
         facts["completed"], facts["rounds"] = _rounds(workstream, tasks, repo)
-        facts.update(landed=landed_changes(repo), restacks=sent_restacks(repo), mv_results=_mv_results(workstream, repo))
+        facts.update(landed=landed_changes(repo), published=published_changes(workstream, repo),
+                     restacks=sent_restacks(repo), mv_results=_mv_results(workstream, repo))
+    facts["binding"] = current_binding(workstream)
     facts["pending_decisions"] = _pending_decisions(workstream, board)
     facts["builds"] = _builds(conn, tasks, repo, facts)
     return facts

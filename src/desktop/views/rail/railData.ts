@@ -4,91 +4,29 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useV2Query } from '../../api/live'
 import { useQuery } from '../../api/runtime'
-import type { Disclosure, RailScope } from '../../api/host'
-import { INSPECTOR_STAGES } from '../../api/routes'
-import { doneMix } from '../../components/DoneSection'
-import { getInbox, getWorkstream, getWorkstreams, parseV2Error, taxonomyOnce, taxonomyLabel, v2Key } from '../../api/v2'
+import type { RailScope } from '../../api/host'
+import { getWorkstream, getWorkstreams, parseV2Error, taxonomyOnce, taxonomyLabel, v2Key } from '../../api/v2'
+import { readInbox } from '../../api/workerAnswer'
 import type { InboxQuery, WorkstreamsQuery } from '../../api/v2'
-import type { InboxResponse, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
+import type { FramingStepV2, InboxResponse, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamListResponse } from '../../types/api.generated'
 
-/** The rail's `Active` filter, and the workstreams open by default: the served statuses not yet `done`. */
+/** The rail's `Active` filter, and the workstreams that start open: the served statuses not yet `done`. */
 export const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['needs_you', 'attention', 'in_progress', 'waiting'])
-/** Units open by default: served `activity` that needs you or is moving (a backend without it: closed). */
-export const OPEN_ACTIVITIES: ReadonlySet<string> = new Set(['needs_you', 'attention', 'running'])
-/** Stage details open by default inside an open unit: served stage `status` in trouble. */
-export const OPEN_STAGE_STATUSES: ReadonlySet<string> = new Set(['fail', 'needs_input', 'warn'])
-/** Manual open/closed overrides of workstreams, units and stages (`useDisclosure`). */
+/** Manual open/closed choices of workstreams, Done groups, units and stages (`useDisclosure`). */
 export const DISCLOSURE_KEY = 'rail.disclosure'
 export const DISCLOSURE_MAX = 500
-/** A served status code as stored with an override; a missing field (older backend) is the empty code. */
-export const servedCode = (v: unknown): string => (typeof v === 'string' ? v : '')
-
-/** `[override key status, default open]` of a workstream (served `status`) and of a unit (served `activity`). */
-export const workstreamOpenRule = (ws: Pick<WorkstreamSummaryV2, 'status'>) => {
-  const status = servedCode(ws.status)
-  return [status, ACTIVE_STATUSES.has(status)] as const
-}
-export const unitOpenRule = (u: Pick<UnitSummaryV2, 'activity'>) => {
-  const status = servedCode(u.activity)
-  return [status, OPEN_ACTIVITIES.has(status)] as const
-}
 
 /** A workstream's `Done · N` identity: the leading control character keeps it apart from workstream, unit and stage ids. */
 export const doneId = (workstream: string) => `\u0001done\u0000${workstream}`
-/** `[override key status, default open]` of a workstream's Done group: its mix (`none`, `mixed`, `all`), never N or
- * the workstream status, so a choice holds while the mix does and a mix change restores the new default. */
-export const doneOpenRule = (ws: Pick<WorkstreamSummaryV2, 'units'>) => {
-  const mix = doneMix(ws.units)
-  return [mix, mix === 'all'] as const
-}
-
-/** The four unit stages in served `spine` order (Build … Merge Gate). */
-const SPINE_STAGES: readonly string[] = INSPECTOR_STAGES.slice(2)
 
 /** A unit's identity across workstreams (unit keys repeat between workstreams), and one of its stages'. */
 export const unitId = (workstream: string, unitKey: string) => `${workstream}\u0000${unitKey}`
 export const stageId = (unit: string, stage: string) => `${unit}\u0000${stage}`
 
-/** A spine stage's served list status; `undefined` when the list does not serve it (an older backend). */
-const spineStatus = (u: Pick<UnitSummaryV2, 'spine'>, stage: string): string | undefined => {
-  const i = SPINE_STAGES.indexOf(stage)
-  return Array.isArray(u.spine) && i >= 0 && i < u.spine.length ? servedCode(u.spine[i]) : undefined
-}
-
-type StageUnit = Pick<UnitSummaryV2, 'spine' | 'change'>
-
-/** A stage override's key: its served status, but the Merge Gate's served Change revision (`head:<sha>`) when there
- * is one, so a choice holds through routine CI rechecks of that revision (running, pending, fail, pass) and a new
- * revision restores the default. */
-const stageKey = (u: StageUnit, stage: string, status: string): string => {
-  const head = stage === 'merge_gate' ? u.change?.head_sha : null
-  return typeof head === 'string' && head !== '' ? `head:${head}` : status
-}
-
-/** `[override key, default open]` of a stage detail: the default from its served list `spine` status (the same status
- * the list reconciles against), else the detail's own; the key per `stageKey`. */
-export const stageOpenRule = (u: StageUnit, stage: string, detailStatus: unknown) => {
-  const status = spineStatus(u, stage) ?? servedCode(detailStatus)
-  return [stageKey(u, stage, status), OPEN_STAGE_STATUSES.has(status)] as const
-}
-
-/**
- * The one reconciliation of every override against a served list: each workstream (`status`), its Done group (mix),
- * unit (`activity`) and spine stage, whether it renders, is collapsed or is filtered out (no detail read). Runs on every list render.
- */
-export function reconcileDisclosure(open: Pick<Disclosure, 'observe'>, data: WorkstreamListResponse): void {
-  for (const ws of data.workstreams) {
-    open.observe(ws.workstream, workstreamOpenRule(ws)[0])
-    open.observe(doneId(ws.workstream), doneOpenRule(ws)[0])
-    for (const u of ws.units) {
-      const id = unitId(ws.workstream, u.key)
-      open.observe(id, unitOpenRule(u)[0])
-      for (const code of SPINE_STAGES) {
-        const status = spineStatus(u, code)
-        if (status !== undefined) open.observe(stageId(id, code), stageKey(u, code, status))
-      }
-    }
-  }
+/** The served framing steps, or null on an older gateway that serves none. */
+export const framingStepsOf = (ws: object): readonly FramingStepV2[] | null => {
+  const steps = (ws as { framing_steps?: unknown }).framing_steps
+  return Array.isArray(steps) && steps.length > 0 ? steps as FramingStepV2[] : null
 }
 
 export function useTaxonomy(ctx: PluginContext): TaxonomyResponse | null {
@@ -100,7 +38,7 @@ export const kindLabel = (taxonomy: TaxonomyResponse | null, kind: string) => ta
 
 export const useSessionInbox = (ctx: PluginContext, session: string, enabled = true) => useV2Query<InboxResponse>(ctx, {
   queryKey: v2Key('inbox', 'session', session),
-  queryFn: () => getInbox(ctx, { scope: 'session', session_id: session }),
+  queryFn: () => readInbox(ctx, { scope: 'session', session_id: session }),
   enabled,
 })
 
@@ -108,7 +46,7 @@ type RailRead = 'workstreams' | 'inbox'
 type Answer<K extends RailRead> = K extends 'inbox' ? InboxResponse : WorkstreamListResponse
 
 const fetchRead = <K extends RailRead>(ctx: PluginContext, kind: K, query: InboxQuery & WorkstreamsQuery) =>
-  (kind === 'inbox' ? getInbox(ctx, query) : getWorkstreams(ctx, query)) as Promise<Answer<K>>
+  (kind === 'inbox' ? readInbox(ctx, query) : getWorkstreams(ctx, query)) as Promise<Answer<K>>
 
 /** The unfiltered global read's key: the same request (and cache entry) as the page's Inbox / Workstreams list. */
 const globalKey = (kind: RailRead) => (kind === 'inbox' ? v2Key('inbox', 'global') : v2Key('workstreams', 'global', '', ''))

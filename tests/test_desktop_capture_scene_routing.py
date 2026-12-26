@@ -44,7 +44,7 @@ SCENES: dict[str, tuple[str, ...]] = {
     "retry": tuple(f"retry-{n}" for n in ("1", "2", "3", "4", "5", "6", "7", "all", "fallback", "reruns")),
     "retry-limit": tuple(f"retry-limit-{n}" for n in ("all", "owner", "today", "running", "not-started", "disabled", "unknown",
                                                        "decide", "older")),
-    "interventions": ("decision", "recovery", "recovery-cleared", "long", "missing"),
+    "interventions": ("decision", "recovery", "recovery-cleared", "long", "missing", "answer"),
 }
 # The page each family's scenes boot on (`retry-limit` and `interventions` serve both).
 PAGES = {"dependencies": ("sidebar",), "work-deps": ("dashboard",), "cards": ("sidebar",), "verify": ("sidebar",),
@@ -297,9 +297,9 @@ class TestCaptureSceneRouting(unittest.TestCase):
 
     def test_fixture_entries_are_pinned_without_collisions(self):
         first = self.runs["direct"][0]
-        self.assertEqual((first["fixtures"], first["distinct"]), (209, 209))
+        self.assertEqual((first["fixtures"], first["distinct"]), (217, 217))
         fixtures = {k: v for k, v in self.cases.items() if k.startswith("fixtures ")}
-        self.assertEqual(len(fixtures), 209)
+        self.assertEqual(len(fixtures), 217)
         self.assertEqual([k for k, v in fixtures.items() if v.startswith(("undefined", "rejected", "pending"))], [])
 
     def test_a_status_query_answers_the_empty_global_list_in_every_family(self):

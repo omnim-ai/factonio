@@ -214,14 +214,39 @@ def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _host_operation(name: str) -> Callable[[], Callable[..., Any]]:
+    """Import Hermes's Kanban module now; the returned lookup reads its public function ``name`` when it is called. One
+    import serves every caller, so the package reaches Hermes no more often than was reviewed
+    (`tests/test_native_boundaries.py`)."""
+    from hermes_cli import kanban_db as kb
+
+    lookups: dict[str, Callable[[], Callable[..., Any]]] = {
+        "create_task": lambda: kb.create_task, "add_comment": lambda: kb.add_comment,
+        "archive_task": lambda: kb.archive_task, "unblock_task": lambda: kb.unblock_task}
+    return lookups[name]
+
+
+def host_add_comment() -> Callable[..., Any]:
+    """Hermes's ``add_comment``, looked up now: a host without it fails before the caller reads or writes anything."""
+    return _host_operation("add_comment")()
+
+
+def archive_task_lookup() -> Callable[[], Callable[..., Any]]:
+    """Hermes's module imported now, its ``archive_task`` looked up when the result is called."""
+    return _host_operation("archive_task")
+
+
+def unblock_task_lookup() -> Callable[[], Callable[..., Any]]:
+    """Hermes's module imported now, its ``unblock_task`` looked up when the result is called."""
+    return _host_operation("unblock_task")
+
+
 def require_reasoning_effort_support(efforts: Iterable[Any]) -> None:
     """Raise ``ValueError`` (before any Card exists) when an effort is set but Hermes's ``create_task`` cannot take it.
     Multi-Card spawns call this up front so an old Hermes never leaves a partial set of Cards behind."""
     if all(normalize_reasoning_effort(effort) is None for effort in efforts):
         return
-    from hermes_cli import kanban_db as kb
-
-    if not _accepts_kwarg(kb.create_task, "reasoning_effort"):
+    if not _accepts_kwarg(_host_operation("create_task")(), "reasoning_effort"):
         raise ValueError("the installed Hermes kanban_db.create_task does not accept reasoning_effort; "
                          "upgrade Hermes or unset reasoning_effort")
 

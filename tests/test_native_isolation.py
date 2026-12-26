@@ -3,13 +3,14 @@
 Every case drives a registered tool, the CLI, the Dashboard or a public resolver over real disposable stores and real
 host calls. Faults and recorders sit on the host's own module attributes, `trail.db` itself or the human's answer,
 never on the place Factonio imports Hermes from, so the same bytes hold wherever that is; only the forge, Mechanical
-Verification and the `/proc` ancestry of this test run are stubbed inside Factonio. ``-k admission``, ``-k routing``,
-``-k settings`` and ``-k authority`` select the four families."""
+Verification and the `/proc` ancestry of this test run are stubbed inside Factonio. ``-k admission``, ``-k card_operation``,
+``-k routing``, ``-k settings`` and ``-k authority`` select the five families."""
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
+import fcntl
 import io
 import json
 import os
@@ -25,6 +26,8 @@ from unittest import mock
 from tests import test_arena as arena_suite
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests import test_plan_review as plan_suite
+from tests import test_specialist_rerun as rerun_suite
+from tests import test_worker_answers as answer_suite
 from tests import test_workstream_pause as pause_suite
 from tests import test_workstream_pause_resume as resume_suite
 from tests._env import BEHAVIOR_PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home
@@ -776,6 +779,296 @@ class TestRoutingWake(unittest.TestCase):
                 self.assertEqual(_trail("retry_limit_decision"), ["retry_limit_decision"])
 
 
+# --- one Card's release, archive and comment --------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _host_without(name: Optional[str] = None) -> Iterator[None]:
+    """A host whose Kanban module lacks the public function ``name``, or that has no Kanban module at all."""
+    import hermes_cli
+    from hermes_cli import kanban_db
+
+    owner, attr = (hermes_cli, "kanban_db") if name is None else (kanban_db, name)
+    real = getattr(owner, attr)
+    delattr(owner, attr)
+    try:
+        with mock.patch.dict(sys.modules, {"hermes_cli.kanban_db": None} if name is None else {}):
+            yield
+    finally:
+        setattr(owner, attr, real)
+
+
+def _spawn_locked() -> bool:
+    with open(f"{_db()}.factonio-spawn.lock", "r+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
+@contextlib.contextmanager
+def _host_calls(name: str, act: Optional[Callable[..., Any]] = None) -> Iterator[list[dict[str, Any]]]:
+    """Every call of the host's ``name``, with what held at that moment; ``act(real, *args)`` replaces it."""
+    from hermes_cli import kanban_db
+
+    from factonio.foundation.store_kanban import board_file
+
+    real, calls = getattr(kanban_db, name), list[dict[str, Any]]()
+
+    def called(conn: Any, *args: Any, **kw: Any) -> Any:
+        calls.append({"conn": conn, "args": args, "kw": kw, "board": board_file(conn), "txn": conn.in_transaction,
+                      "locked": _spawn_locked(), "reruns": len(_trail("rerun_specialist"))})
+        return real(conn, *args, **kw) if act is None else act(real, conn, *args, **kw)
+
+    with mock.patch.object(kanban_db, name, called):
+        yield calls
+
+
+def _raise(exc: BaseException) -> Callable[..., Any]:
+    def act(*_args: Any, **_kw: Any) -> Any:
+        raise exc
+    return act
+
+
+class TestCardOperationRerun(unittest.TestCase):
+    """The release of a recorded specialist attempt and the archive of an unrecorded one."""
+
+    @contextlib.contextmanager
+    def round(self) -> Iterator[Any]:
+        with rerun_suite.fixture() as fx:
+            fx.settle()
+            yield fx
+
+    def rerun(self, fx: Any, **over: Any) -> dict[str, Any]:
+        from factonio.orchestrator import specialist_rerun as shell
+
+        return shell.rerun_specialist({**fx.request(), "idempotency_key": "k1", **over}, actor="orchestrator")
+
+    def attempt(self, *, status: str, unblocked: int) -> str:
+        """The one recorded attempt's Card, charged one Retry, with this status and this many releases."""
+        [row] = rerun_suite._rows()
+        self.assertEqual(row["evidence"]["budget"]["retries"], 1)
+        [(found,)] = _query("SELECT status FROM tasks WHERE id = ?", row["card_id"])
+        [(events,)] = _query("SELECT count(*) FROM task_events WHERE task_id = ? AND kind = 'unblocked'", row["card_id"])
+        self.assertEqual((found, events), (status, unblocked))
+        return str(row["card_id"])
+
+    def held(self, fx: Any) -> str:
+        """A recorded attempt whose release never happened."""
+        from factonio.foundation.store_kanban import CardStateUnknown
+
+        with _host_calls("unblock_task", lambda *_: False), self.assertRaisesRegex(CardStateUnknown, "still held"):
+            self.rerun(fx)
+        return self.attempt(status="blocked", unblocked=0)
+
+    def test_card_operation_release_runs_on_the_locked_board_after_the_record(self) -> None:
+        from factonio.orchestrator import specialist_rerun as shell
+
+        opened, real = [], shell._admit
+
+        def admit(conn: Any, *args: Any) -> Any:
+            opened.append(conn)
+            return real(conn, *args)
+
+        with self.round() as fx, mock.patch.object(shell, "_admit", admit), _host_calls("unblock_task") as calls:
+            receipt = self.rerun(fx)
+            [call] = calls
+            self.assertIs(call.pop("conn"), opened[0])
+            self.assertEqual(call, {"args": (receipt["card_id"],), "kw": {}, "board": os.path.realpath(_db()), "txn": False,
+                                    "locked": True, "reruns": 1})
+            self.assertEqual(self.attempt(status="ready", unblocked=1), receipt["card_id"])
+            self.assertEqual(self.rerun(fx), {**receipt, "replayed": True})
+            self.assertEqual(len(calls), 1, "a Card that left its hold is not released again")
+
+    def test_card_operation_false_release_keeps_the_hold_and_its_one_charge(self) -> None:
+        with self.round() as fx:
+            card = self.held(fx)
+            self.assertEqual(self.held(fx), card, "repeating it starts and charges nothing")
+            receipt = self.rerun(fx)
+            self.assertEqual((receipt["card_id"], receipt["retries"], receipt["replayed"]), (card, 1, True))
+            self.assertEqual(self.attempt(status="ready", unblocked=1), card)
+
+    def test_card_operation_release_is_looked_up_only_after_the_pause_check(self) -> None:
+        from factonio.foundation.store_kanban import CardCreationRefused
+        from factonio.orchestrator import pause_workstream
+
+        with self.round() as fx:
+            self.held(fx)
+            with _host_without("unblock_task"), self.assertRaises(AttributeError):
+                self.rerun(fx)
+            pause_workstream(rerun_suite.WS, why="hold")
+            with _host_without("unblock_task"), self.assertRaises(CardCreationRefused):
+                self.rerun(fx)
+            self.attempt(status="blocked", unblocked=0)
+        with self.round() as fx:
+            self.rerun(fx)
+            with _host_without("unblock_task"):
+                self.assertTrue(self.rerun(fx)["replayed"], "nothing is left to release")
+
+    def test_card_operation_without_the_host_module_stops_before_any_read(self) -> None:
+        from factonio.orchestrator import specialist_rerun as shell
+
+        conn = mock.Mock()
+        with mock.patch.object(shell, "specialist_reruns") as recorded, _host_without():
+            for act in (lambda: shell._release(conn, "ws", "t_a"), lambda: shell._discard(conn, "t_a")):
+                with self.assertRaises(ImportError):
+                    act()
+        self.assertEqual((conn.mock_calls, recorded.mock_calls), ([], []))
+
+    def test_card_operation_archive_takes_only_a_card_proven_unrecorded(self) -> None:
+        from factonio.foundation.store_kanban import CardStateUnknown
+        from factonio.orchestrator import specialist_rerun as shell
+
+        with self.round() as fx, _host_calls("archive_task") as archived:
+            before = set(_cards())
+            with _trail_refuses("rerun_specialist"), self.assertRaises(CardStateUnknown):
+                self.rerun(fx)
+            [card] = set(_cards()) - before
+            [call] = archived
+            call.pop("conn")
+            self.assertEqual(call, {"args": (card,), "kw": {}, "board": os.path.realpath(_db()), "txn": False, "locked": True,
+                                    "reruns": 0})
+            self.assertEqual(_query("SELECT status FROM tasks WHERE id = ?", card), [("archived",)])
+
+            append = shell.log_decision_idempotent
+
+            def lost(*args: Any, **kw: Any) -> Any:
+                append(*args, **kw)
+                raise sqlite3.OperationalError("reply lost")
+
+            with mock.patch.object(shell, "log_decision_idempotent", lost), self.assertRaises(CardStateUnknown):
+                self.rerun(fx)
+            recorded = self.attempt(status="blocked", unblocked=0)
+            self.assertEqual(self.rerun(fx)["card_id"], recorded)
+            self.attempt(status="ready", unblocked=1)
+            self.assertEqual(len(archived), 1, "a recorded attempt is never archived")
+
+    def test_card_operation_archive_that_cannot_be_told_leaves_the_card_held(self) -> None:
+        from factonio.foundation.store_kanban import CardStateUnknown
+        from factonio.orchestrator import specialist_rerun as shell
+
+        storage, host = sqlite3.OperationalError("disk I/O error"), RuntimeError("host")
+        unreadable = [[], sqlite3.OperationalError("unreadable")]  # the admission's own read, then the archive's
+        cases: dict[str, tuple[Any, type[BaseException], int, int]] = {  # (fault, what is raised, archive calls, warnings)
+            "storage": (lambda: _host_calls("archive_task", _raise(storage)), CardStateUnknown, 1, 1),
+            "refused": (lambda: _host_calls("archive_task", lambda *_: False), CardStateUnknown, 1, 0),
+            "host error": (lambda: _host_calls("archive_task", _raise(host)), RuntimeError, 1, 0),
+            "missing": (lambda: _host_without("archive_task"), AttributeError, 0, 0),
+            "unknown record": (lambda: _host_calls("archive_task"), CardStateUnknown, 0, 1)}
+        for name, (fault, raised, asked, warned) in cases.items():
+            with self.subTest(name), self.round() as fx:
+                before = set(_cards())
+                reads = mock.patch.object(shell, "specialist_reruns", side_effect=unreadable) if name == "unknown record" \
+                    else contextlib.nullcontext()
+                with _trail_refuses("rerun_specialist"), reads, fault() as calls, \
+                        mock.patch("factonio.orchestrator.logger.warning") as warning, self.assertRaises(raised) as caught:
+                    self.rerun(fx)
+                self.assertEqual((len(calls or ()), warning.call_count), (asked, warned))
+                self.assertIs(caught.exception is host, name == "host error")
+                [card] = set(_cards()) - before
+                self.assertEqual(_query("SELECT status FROM tasks WHERE id = ?", card), [("blocked",)])
+                self.assertEqual(rerun_suite._rows(), [])
+                receipt = self.rerun(fx)  # the next request removes it and spends the one Retry
+                self.assertEqual(self.attempt(status="ready", unblocked=1), receipt["card_id"])
+                self.assertEqual(_query("SELECT status FROM tasks WHERE id = ?", card), [("archived",)])
+
+
+class TestCardOperationAnswer(answer_suite._Boards):
+    """The one comment of a saved answer, below the route's caller check. A changed host is refused as unsupported before
+    the board opens, so each fault begins only once the board's transaction is open."""
+
+    _pins = answer_suite.TestStores._pins
+
+    @contextlib.contextmanager
+    def once_open(self, fault: Callable[[], Any]) -> Iterator[list[Any]]:
+        """``fault`` around each real write on the open board; yields the connections written on."""
+        shell, conns = answer_suite.shell, list[Any]()
+        write = shell._write
+
+        def writing(conn: Any, *args: Any) -> None:
+            conns.append(conn)
+            with fault():
+                write(conn, *args)
+
+        with mock.patch.object(shell, "_write", writing):
+            yield conns
+
+    def save(self, card: str, choice: str = "one") -> Any:
+        return answer_suite.shell._save(card, self._pins(card, choice))
+
+    def refused(self, act: Callable[[], Any], message: str) -> None:
+        with self.assertRaises(answer_suite.core.AnswerRefused) as caught:
+            act()
+        self.assertEqual(caught.exception.message, message)
+
+    def test_card_operation_comment_joins_the_open_transaction_and_its_id_is_the_saved_one(self) -> None:
+        shell, ids, seen = answer_suite.shell, list[int](), list[dict[str, Any]]()
+        card = self._question()
+
+        def keep(real: Any, conn: Any, *args: Any) -> int:
+            self.assertEqual(_query("SELECT count(*) FROM task_comments"), [(0,)])
+            ids.append(real(conn, *args))
+            self.assertEqual(_query("SELECT count(*) FROM task_comments"), [(0,)], "nobody else sees it yet")
+            return int(ids[0])
+
+        @contextlib.contextmanager
+        def watched() -> Iterator[None]:
+            with _host_calls("add_comment", keep) as calls:
+                yield
+            seen.extend(calls)
+
+        pins = self._pins(card, "one")
+        with mock.patch.object(shell, "in_worker_context", lambda: False), self.once_open(watched) as opened:
+            shell.submit(card, self._item(card)["workstream"], pins)
+        [call] = seen
+        self.assertIs(call.pop("conn"), opened[0])
+        self.assertEqual({k: call[k] for k in ("kw", "board", "txn", "locked")},
+                         {"kw": {}, "board": os.path.realpath(_db()), "txn": True, "locked": True})
+        status, comments, events, rows = self._effects(card)
+        self.assertEqual(call["args"], (card, "owner", comments[0]))
+        self.assertEqual((status, len(comments), events, rows), ("ready", 1, ["commented", "unblocked"], 1))
+        self.assertEqual(_query("SELECT id FROM task_comments"), [(ids[0],)])
+        from factonio import trail
+
+        [row] = [r for r in trail.query_decisions(card_id=card) if r["decision"] == "worker_answer"]
+        self.assertEqual(row["evidence"]["wait"]["comment_id"], ids[0])
+
+    def test_card_operation_comment_that_fails_or_is_not_its_own_saves_nothing(self) -> None:
+        core = answer_suite.core
+
+        def after(real: Any, *args: Any) -> int:
+            real(*args)
+            raise sqlite3.OperationalError("disk I/O error")
+
+        cases: dict[str, tuple[Callable[..., Any], str]] = {
+            "before its write": (_raise(sqlite3.OperationalError("locked")), core.NOT_SAVED),
+            "after its write": (after, core.NOT_SAVED), "refused by the host": (_raise(ValueError("no")), core.NOT_SAVED),
+            "another id": (lambda real, *args: real(*args) + 1000, core.unproven().message)}
+        card = self._question()
+        for name, (act, message) in cases.items():
+            with self.subTest(name), self.once_open(lambda act=act: _host_calls("add_comment", act)) as opened:
+                self.refused(lambda: self.save(card), message)
+                self.assertEqual((len(opened), self._effects(card)), (1, ("blocked", [], [], 0)))
+        self.save(card)
+        status, comments, events, rows = self._effects(card)
+        self.assertEqual((status, len(comments), events, rows), ("blocked", 1, ["commented"], 1))
+
+    def test_card_operation_comment_is_looked_up_before_the_question_and_used_only_for_a_current_one(self) -> None:
+        shell, core = answer_suite.shell, answer_suite.core
+        card = self._question()
+        stale, run = self._pins(card, "one"), int(self._read("task_runs", card)[-1]["id"])
+        with self.once_open(lambda: _host_without("add_comment")), mock.patch.object(shell, "load_question") as question:
+            self.refused(lambda: self.save(card), core.NOT_SAVED)
+            question.assert_not_called()
+        self.assertTrue(self._ask(card, run, headline="Another question?")["ok"])
+        with self.once_open(lambda: _host_calls("add_comment", _raise(AssertionError("commented")))):
+            self.refused(lambda: shell._save(card, stale), core.REPLACED)
+        self.assertEqual(self._effects(card), ("blocked", [], [], 0))
+        self.save(card)
+        self.assertEqual(len(self._effects(card)[1]), 1)
+
+
 # --- settings ---------------------------------------------------------------------------------------------------------
 
 
@@ -993,7 +1286,7 @@ class TestAuthorityDiscovery(unittest.TestCase):
         self.assertEqual(seen[False], seen[True])
         linked = seen[False]
         self.assertEqual([k[5:] for k in linked["inventory"] if k.startswith("hook:")], HOOK_ORDER)
-        self.assertEqual((len(linked["schemas"]), len(linked["skills"]), linked["cli"]), (22, 10, ["factonio"]))
+        self.assertEqual((len(linked["schemas"]), len(linked["skills"]), linked["cli"]), (23, 10, ["factonio"]))
         self.assertGreater(linked["prompt"], 100)
         self.assertEqual(linked["offline_trial"], [], "the SDK trial stays out of a live load")
 
@@ -1020,7 +1313,7 @@ out["gate"] = gate(m, "factonio_land_change", {"repo": "acme/svc", "change_id": 
                     self.assertIn("refused in the factonio worker profile", out["gate"][0])
                     self.assertEqual(_trail(), [])
                 else:
-                    self.assertEqual((len(out["tools"]), out["start"]["ok"], len(_cards())), (22, True, 1), out)
+                    self.assertEqual((len(out["tools"]), out["start"]["ok"], len(_cards())), (23, True, 1), out)
                     self.assertEqual(out["gate"], [], "an auto policy is not vetoed for the owner")
 
     def test_authority_completion_vetoes_apply_in_order(self) -> None:

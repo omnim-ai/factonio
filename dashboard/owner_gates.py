@@ -13,18 +13,16 @@ import importlib
 from typing import Any, Callable, NoReturn, Optional
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from . import bootstrap, validation
-from .v2_envelope import as_v2_error, v2_error, v2_public, v2_query
+from .v2_envelope import as_v2_error, refusal_text, v2_error, v2_public, v2_query
 from .v2_writes import DocumentedBodyRoute, documents_body, json_body
 
 _PKG = bootstrap.PKG_NAME
 _schemas = bootstrap.schemas
 _config = importlib.import_module(f"{_PKG}.config.config")
 _validators = importlib.import_module(f"{_PKG}.foundation.validators")
-_served = importlib.import_module(f"{_PKG}.projections.served")
-_watermark = importlib.import_module(f"{_PKG}.projections.watermark")
 _orchestrator = importlib.import_module(f"{_PKG}.orchestrator")
 _plan_feedback = importlib.import_module(f"{_PKG}.orchestrator.plan_feedback")
 _gates = importlib.import_module(f"{_PKG}.orchestrator.desktop_gates")
@@ -39,7 +37,6 @@ UNCONFIRMED = ("Factonio's stores could not be read or written, so this decision
                "Check the Decision Trail before deciding again.")
 CHANGED = "What you reviewed changed or was already decided; nothing was recorded. Review it again."
 UNKNOWN = "There is no such Repository, Workstream or request."
-_MESSAGE_MAX = 500
 
 
 def refuse_worker() -> None:
@@ -60,19 +57,11 @@ def _decision(model: type[BaseModel], payload: Any) -> tuple[dict[str, Any], Opt
     values. Nothing is coerced."""
     with as_v2_error():
         body = validation.require_json_object(payload)
-        try:
-            model.model_validate(body)
-        except ValidationError as exc:
-            known = [str(e["loc"][0]) for e in exc.errors() if e["loc"] and e["loc"][0] in model.model_fields]
-            fields = f" Check: {', '.join(dict.fromkeys(known))}." if known else ""
-            raise validation.unprocessable("The body takes exactly the reviewed action's pins, its inputs and "
-                                           f"confirmed: true.{fields}") from None
+        why = validation.validate_action_body(model, body, "the reviewed action's pins, its inputs and confirmed: true")
         try:
             _validators.validate_workstream_slug(body["workstream"])
         except ValueError:
             raise validation.unprocessable("workstream is not a Workstream name.") from None
-        validation.require_confirmed(body)  # the wire model's ``Literal[True]`` also equals the number 1
-        why = validation.require_clean_str(body, "why", max_len=4000, multiline=True)
     return {k: v for k, v in body.items() if k not in ("why", "confirmed")}, why
 
 
@@ -85,13 +74,8 @@ def _repo(slug: str) -> dict[str, Any]:
 
 
 def _refused(status: int, exc: Exception, fallback: str) -> NoReturn:
-    """The domain's own refusal when every line of it may be served, else ``fallback``."""
     code = {404: "not_found", 409: "conflict", 422: "invalid_request", 503: "store_unavailable"}[status]
-    try:
-        roots = _watermark.host_roots(_config.list_repos())
-    except (ValueError, OSError):
-        raise v2_error(status, code, fallback) from None
-    raise v2_error(status, code, _served.served_text(str(exc), _MESSAGE_MAX, roots) or fallback) from None
+    raise v2_error(status, code, refusal_text(exc, fallback)) from None
 
 
 _ERRORS: dict[int | str, dict[str, Any]] = {code: {"model": _schemas.V2Error} for code in (403, 404, 409, 422, 503)}

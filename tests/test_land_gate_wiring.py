@@ -934,7 +934,7 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
         import subprocess
         from tests._repo_fixtures import _cli
 
-        with mock.patch("factonio.repos.specialist_gate.verify_commit") as git:
+        with mock.patch("factonio.repos.specialist_gate.local_tip") as git:
             for argv in (("--branch", "main"), ("--branch", "feat/a", "--base-branch", "feat/a")):
                 code, out, _ = _cli()("specialists", "status", REPO, *argv, "--json")
                 res = json.loads(out)
@@ -943,7 +943,7 @@ class TestGatesObeyTheSpecialistReview(unittest.TestCase):
             git.assert_not_called()
         for exc in (OSError("gone"), subprocess.TimeoutExpired("git", 5)):
             with mock.patch("factonio.repos.specialist_gate.entry_checkout", return_value=Path("/nonexistent")), \
-                    mock.patch("factonio.repos.specialist_gate.verify_commit", side_effect=exc):
+                    mock.patch("factonio.repos.specialist_gate.local_tip", side_effect=exc):
                 code, out, _ = _cli()("specialists", "status", REPO, "--branch", "feat/a", "--json")
             res = json.loads(out)
             self.assertEqual((code, res["ok"]), (1, False), exc)

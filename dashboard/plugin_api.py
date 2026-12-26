@@ -48,6 +48,7 @@ _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
 _projection_events = importlib.import_module(f"{_PKG_NAME}.projections.events")
 _projection_inbox = importlib.import_module(f"{_PKG_NAME}.projections.inbox")
+_projection_work_facts = importlib.import_module(f"{_PKG_NAME}.projections.work_facts")
 _projection_intervention_reads = importlib.import_module(f"{_PKG_NAME}.projections.intervention_reads")
 _projection_interventions = importlib.import_module(f"{_PKG_NAME}.projections.interventions")
 _projection_ledger = importlib.import_module(f"{_PKG_NAME}.projections.ledger")
@@ -59,6 +60,7 @@ _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.waterm
 _projection_workstreams = importlib.import_module(f"{_PKG_NAME}.projections.workstreams")
 _projection_workstream_pause = importlib.import_module(f"{_PKG_NAME}.projections.workstream_pause")
 _projection_status_shares = importlib.import_module(f"{_PKG_NAME}.projections.status_shares")
+_projection_specialist_reruns = importlib.import_module(f"{_PKG_NAME}.projections.specialist_reruns")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
 _validators = importlib.import_module(f"{_PKG_NAME}.foundation.validators")
@@ -71,11 +73,14 @@ _change_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.change_action
 _v2_writes = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_writes")
 _envelope = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_envelope")
 _owner_gates = importlib.import_module(f"{_DASHBOARD}.dashboard.owner_gates")
+_specialist_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.specialist_actions")
 _resources = importlib.import_module(f"{_DASHBOARD}.dashboard.resources")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
 _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
 _integration_branch = importlib.import_module(f"{_DASHBOARD}.dashboard.integration_branch")
+_worker_answer = importlib.import_module(f"{_DASHBOARD}.dashboard.worker_answer")
+_work = importlib.import_module(f"{_DASHBOARD}.dashboard.work")
 _rejection_choice = importlib.import_module(f"{_DASHBOARD}.dashboard.rejection_choice")
 _runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
 
@@ -93,13 +98,10 @@ _kanban_db = _validation.kanban_db
 _serialize_repo = _repo_views.serialize_repo
 _repo_defaults = _repo_views.repo_defaults
 _safe_overlap_rebase_policy = _repo_views.safe_overlap_rebase_policy
-_kick_summary_drainer = _v1_reads.kick_summary_drainer
-_kick_gate_refresh = _v1_reads.kick_gate_refresh
+_kick_summary_drainer, _kick_gate_refresh = _v1_reads.kick_summary_drainer, _v1_reads.kick_gate_refresh
 _HUMAN_DECISION_FIELDS = _change_actions.HUMAN_DECISION_FIELDS
-_PUBLISH_FIELDS = _change_actions.PUBLISH_FIELDS
-_LAND_FIELDS = _change_actions.LAND_FIELDS
-_REFRESH_GATE_FIELDS = _change_actions.REFRESH_GATE_FIELDS
-_COUNTERSIGN_FIELDS = _change_actions.COUNTERSIGN_FIELDS
+_PUBLISH_FIELDS, _LAND_FIELDS = _change_actions.PUBLISH_FIELDS, _change_actions.LAND_FIELDS
+_REFRESH_GATE_FIELDS, _COUNTERSIGN_FIELDS = _change_actions.REFRESH_GATE_FIELDS, _change_actions.COUNTERSIGN_FIELDS
 _PANEL_EVALUATE_FIELDS = _control_actions.PANEL_EVALUATE_FIELDS
 PANEL_ID_RE = _control_actions.PANEL_ID_RE
 _V2_DECISION_FIELDS = _v2_writes.V2_DECISION_FIELDS
@@ -738,7 +740,8 @@ def _v2_openapi(model: Any, ok: int = 200, errors: tuple[int, ...] = (404, 422, 
 def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
     """``(detail with unit needs and status lines, inbox refs)`` of one `workstreams.project_view` pair."""
     refs = _projection_inbox.workstream_refs(view, roots)
-    return _projection_workstreams.with_attention(view[0], refs["units"], refs["framing_items"]), refs
+    detail = _projection_workstreams.with_attention(view[0], refs["units"], refs["framing_items"])
+    return {**detail, "finished": _projection_work_facts.finished_unless_paused(view, refs["lanes"])}, refs
 
 
 @router.get("/v2/workstreams", responses=_v2_openapi(_schemas.WorkstreamListResponse))
@@ -803,7 +806,13 @@ def v2_inbox(request: Request):
 
 
 def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) -> dict[str, Any]:
-    return _inbox_read(session_id, focus_session)[1]
+    return dict(_worker_answer.serve(_inbox_read(session_id, focus_session)[1]))
+
+
+def _load_item(wanted: str) -> Optional[dict[str, Any]]:
+    if not _projection_inbox.is_item_id(wanted):
+        raise _v2_error(422, "invalid_request", "item_id must be an inbox item id returned by GET /v2/inbox.")
+    return next((i for i in _load_inbox(None)["items"] if i.get("id") == wanted), None)
 
 
 def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) -> tuple[Any, dict[str, Any]]:
@@ -867,19 +876,18 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
     throttled}``; ``403`` worker context, ``404`` unknown or closed item, ``409 not_recheckable``, ``422`` malformed
     id or any body key but ``confirmed``, ``503`` unreadable store."""
     _v2_query(request, ())
-    if not _projection_inbox.is_item_id(item_id):
-        raise _v2_error(422, "invalid_request", "item_id must be an inbox item id returned by GET /v2/inbox.")
     registry = _v2_store(_projection_repos.read_registry)
-
-    def load_item(wanted: str) -> Optional[dict[str, Any]]:
-        return next((i for i in _load_inbox(None)["items"] if i.get("id") == wanted), None)
-
     try:
         with _as_v2_error():
-            body = _v2_store(lambda: _control_actions.recheck_blocker(item_id, payload, load_item, registry))
+            body = _v2_store(lambda: _control_actions.recheck_blocker(item_id, payload, _load_item, registry))
     except _control_actions.RecheckRefused as exc:
         raise _v2_error(exc.status, exc.code, exc.message) from None
     return _v2_public(_schemas.InterventionRecheckResponse, body)
+
+
+_worker_answer.mount(router, lambda wanted: _v2_store(lambda: _load_item(wanted)), _as_v2_error, _v2_query, _v2_error)
+_work.mount(router, _work.Reads(lambda: _v2_store(lambda: _inbox_read(None)), _v2_registry, _projection_workstreams.registered_full_name,
+                                _projection_workstreams.host_roots, _v2_attention_view))
 
 
 def _refuse_rejection_caller(request: Request) -> None:
@@ -940,6 +948,18 @@ def retry_decision_route(request: Request, payload: Any = Depends(_v2_json_body)
     return model.model_dump(mode="json", exclude_unset=True)
 
 
+@router.post("/specialists/rerun", status_code=201, dependencies=[Depends(_specialist_actions.refuse_worker)], responses={
+    **{code: {"model": _schemas.SpecialistRerunResponse} for code in (200, 201)},
+    **{code: {"model": _schemas.SpecialistRerunError} for code in (403, 404, 409, 422, 502, 503)}})
+@_v2_writes.documents_body(_schemas.SpecialistRerunRequest)
+def specialist_rerun_route(request: Request, response: Response, payload: Any = Depends(_v2_unique_json_body)):
+    """One fresh attempt of one specialist reviewer for one Unit Retry (`specialist_actions.rerun`, actor ``human``):
+    ``201``, ``200`` replay; ``403`` worker (checked first); refusals start and charge nothing."""
+    _v2_query(request, ())
+    response.status_code, body = _specialist_actions.rerun(request, payload)
+    return _v2_public(_schemas.SpecialistRerunResponse, body, omit_unset=True)
+
+
 @router.get("/v2/workstreams/{workstream}", responses=_v2_openapi(_schemas.WorkstreamDetailResponse))
 def v2_workstream_detail(workstream: str, request: Request):
     """One workstream's summary fields plus every unit's stage flow, checks, Merge Gate, rounds, panel, countersign
@@ -958,5 +978,6 @@ def v2_workstream_detail(workstream: str, request: Request):
     now = ci.now_ms()  # one clock per read
     detail = ci.apply(stacks.apply(_v2_attention_view(found[0], roots)[0], stacks.at(found, now)), ci.at(found[0], now))
     pause = _orchestrator.detail_pause_fields(workstream)  # owner status's answer, per request
+    paused = pause.get("paused")
     return _v2_public(_schemas.WorkstreamDetailResponse, _projection_workstream_pause.with_pause(
-        detail, pause.get("paused"), _control_actions.served_pause(pause.get("pause"))))
+        _projection_specialist_reruns.with_pause_held(detail, paused), paused, _control_actions.served_pause(pause.get("pause"))))

@@ -83,10 +83,25 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .fc2-cmd { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 2px 2px 2px 8px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--ui-chat-surface-background); }
 .fc2-cmd code { overflow-x: auto; white-space: nowrap; }
-.fc2-act { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
+.fc2-act { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; }
+.fc2-act .fc2-btn { max-width: 100%; white-space: normal; text-align: left; }
 .fc2-confirm { gap: 10px; padding: 10px 12px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); }
 .fc2-act-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .fc2-act-consequence { margin: 0; color: var(--fc2-fg-0); overflow-wrap: anywhere; }
+/* A countersign's review: its full target, then the untimed typed alternative under the hold. */
+.fc2-act-target { display: flex; flex-direction: column; gap: 4px; margin: 0; font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-act-target > div { display: flex; flex-wrap: wrap; gap: 0 8px; }
+.fc2-act-target dt { flex: 0 0 72px; color: var(--fc2-fg-2); }
+.fc2-act-target dd { flex: 1 1 140px; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.fc2-act-typed { min-width: 0; font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-act-typed-body { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding-top: 6px; }
+.fc2-confirm .fc2-field { align-self: stretch; }
+.fc2-confirm .fc2-hold { -webkit-user-select: none; -webkit-touch-callout: none; }
+/* A recorded decision in place of its offer; focusable by script only, when its own control held the focus. */
+.fc2-receipt { border-radius: var(--fc2-r1); }
+.fc2-receipt:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
+.fc2-receipt-line { margin: 0; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-1); overflow-wrap: anywhere; }
+.fc2-receipt-line[data-tone="warn"] { color: var(--fc2-fg-0); font-weight: 500; }
 .fc2-act-reason { margin: 0; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-1); }
 /* One hover / press vocabulary: colour only, nothing moves. :not(:disabled) outranks the later per-row :hover. */
 :is(.fc2-disc-btn, .fc2-seg-btn, .fc2-rws-toggle, .fc2-rws-menu-item, .fc2-led-main, .fc2-tab) { transition: background-color var(--fc2-dur) var(--fc2-ease), color var(--fc2-dur) var(--fc2-ease); }
@@ -240,6 +255,23 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-iv-prior > :is(.fc2-iv-opt-c, .fc2-help, .fc2-iv-row) { padding-left: 19px; }
 .fc2-iv-prior > .fc2-link { align-self: flex-start; margin-left: 19px; }
 .fc2-insp-act > .fc2-iv { align-self: stretch; }
+.fc2-wa-work { display: flex; flex-direction: column; gap: 4px; color: var(--fc2-fg-1); text-wrap: pretty; overflow-wrap: anywhere; }
+.fc2-wa-work:empty { display: none; }
+.fc2-wa-work > [data-part="goal"] { color: var(--fc2-fg-0); }
+.fc2-wa { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.fc2-wa-list { border-block: 1px solid var(--fc2-line); }
+.fc2-wa-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 14px 0; }
+.fc2-wa-row + .fc2-wa-row { border-top: 1px solid var(--fc2-line); }
+.fc2-wa-copy { display: flex; flex: 1 1 200px; flex-direction: column; gap: 2px; min-width: 0; }
+.fc2-wa-row .fc2-iv-rec { color: var(--fc2-accent-text); font-weight: 500; }
+.fc2-wa-send { min-height: 36px; border-radius: 6px; }
+.fc2-wa-row .fc2-wa-send { border-color: color-mix(in srgb, var(--ui-accent, var(--fc2-line-2)) 70%, var(--fc2-line)); color: var(--fc2-accent-text); }
+.fc2-wa-icon { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+.fc2-wa-busy:empty { display: none; }
+.fc2-wa-end { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding-top: 16px; border-top: 1px solid var(--fc2-line); overflow-wrap: anywhere; }
+.fc2-wa-end strong { font-weight: 600; }
+.fc2-wa-end:focus { outline: none; }
+.fc2-wa-end:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 4px; }
 @media (forced-colors: active) { .fc2-iv-prior, .fc2-iv-mark { border-color: CanvasText; } }
 
 /* == fc2:workstreams == */
@@ -390,12 +422,63 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 }
 
 /* == fc2:work == The Work tab: list (gates, workstreams) beside the selected gate or the Inspector from 1100 px. */
-.fc2-work { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; }
-.fc2-work-list, .fc2-work-detail { min-width: 0; }
-.fc2-work-detail:focus { outline: none; }
-.fc2-work-list > .fc2-content > .fc2-audit-link { margin-top: 12px; }
+/* Work fills the page's height and each pane scrolls on its own; on a very short window the page scrolls instead. */
+.fc2-wrap[data-tab="work"] { box-sizing: border-box; display: flex; flex-direction: column; height: 100%; padding-bottom: 0; }
+.fc2-wrap[data-tab="work"] > .fc2-page-head { flex: none; margin-bottom: 0; }
+.fc2-panel[data-tab="work"] { flex: 1 1 auto; min-height: 0; padding-top: 0; }
+.fc2-work { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: 100%; }
+/* The padding holds the focus outline of whatever sits at a pane's edge, the margin the pane's own, outside its scrolled
+   text; the scroll padding keeps both clear on reveal. */
+.fc2-work-list, .fc2-work-detail { box-sizing: border-box; min-width: 0; margin: 2px -4px; padding: 12px 4px 30px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-padding: 8px 0; }
+:is(.fc2-work-list, .fc2-work-detail):focus { outline: none; }
+:is(.fc2-work-list, .fc2-work-detail):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 0; }
+@media (max-height: 500px) {
+  .fc2-wrap[data-tab="work"] { height: auto; min-height: 100%; }
+  .fc2-work { height: auto; }
+  .fc2-work-list, .fc2-work-detail { overflow: visible; }
+}
+/* Nothing in Work moves by itself or eases; only a held confirmation fills (below). */
+.fc2-work :is(*, *::before, *::after):not(.fc2-hold) { transition: none !important; animation: none !important; }
+.fc2-work .fc2-hold { transition: none !important; }
+.fc2-read-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; overflow-wrap: anywhere; }
+.fc2-read-note > .fc2-state-msg { margin: 0; }
+.fc2-read-note[data-state="error"] > .fc2-state-msg { color: color-mix(in srgb, var(--fc2-bad) 72%, var(--fc2-fg-0)); }
+.fc2-work-bar { margin-bottom: 4px; }
+.fc2-work-bar > .fc2-field { flex: 1 1 140px; min-width: 0; }
+.fc2-work-bar > .fc2-field > .fc2-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.fc2-work-bar .fc2-in { width: 100%; min-width: 0; }
+.fc2-work-list :is(.fc2-seg-btn, .fc2-disc-btn, .fc2-in):focus-visible { outline-offset: -2px; }
+.fc2-wgroup-head { margin: 12px 0 4px; padding: 0 8px; font-size: var(--fc2-t12); font-weight: 600; line-height: 20px; }
+.fc2-wrows { margin: 0; padding: 0; list-style: none; }
+.fc2-wrow { box-sizing: border-box; display: grid; grid-template-columns: 11px minmax(0, 1fr) auto; align-items: center; gap: 0 10px; width: 100%; min-height: 32px; padding: 6px 8px; border: 0; border-radius: var(--fc2-r2); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.fc2-wrow:hover { background: var(--fc2-bg-2); }
+.fc2-wrow:active { background: var(--fc2-sel); }
+.fc2-wrow[aria-current="true"] { background: var(--fc2-sel); box-shadow: inset 3px 0 0 var(--fc2-focus); }
+.fc2-wrow:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+.fc2-wrow-title, .fc2-wrow-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc2-wrow-title { font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; }
+.fc2-wrow-sub { grid-column: 2; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 17px; }
+.fc2-wrow-n { color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; line-height: 17px; text-align: right; }
+.fc2-wrow[data-one="true"] { grid-template-columns: 11px minmax(0, 1fr) auto auto; padding-block: 4px; }
+.fc2-wrow[data-one="true"] > .fc2-wrow-title { font-weight: 400; }
+.fc2-wrow[data-one="true"] > .fc2-wrow-sub { grid-column: auto; }
+.fc2-wfolds:not(:empty) { margin-top: 16px; padding-top: 8px; border-top: 1px solid var(--fc2-line); }
+.fc2-wfold .fc2-disc-btn { box-sizing: border-box; width: 100%; min-height: 32px; padding: 0 8px; gap: 8px; text-align: left; }
+.fc2-wfold .fc2-disc-body { padding: 0; }
+.fc2-wfold-title { flex: 1 1 auto; font-weight: 600; }
+.fc2-wfold-why { margin: 0; padding: 4px 8px; }
+.fc2-work-list > .fc2-content > .fc2-calm { margin-top: 8px; }
+.fc2-work-list .fc2-state > * + * { margin-top: 8px; }
+/* A missing workstream or unit offers its own way back. */
+.fc2-work-detail:has(.fc2-inspector [data-empty="not-found"]) > .fc2-work-back { display: none !important; }
+.fc2-asked { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }
+.fc2-asked > .fc2-sec-head { margin: 0; }
+.fc2-asked-unit { display: flex; flex-direction: column; gap: 8px; }
+.fc2-asked-unit > .fc2-stage-sub { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; margin: 0; }
+.fc2-work-list > .fc2-audit-link { margin: 12px 8px 0; }
 .fc2-work-list .fc2-filters { gap: 8px; }
-.fc2-work-list .fc2-filters > .fc2-seg { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.fc2-work-list .fc2-filters > .fc2-seg { flex-wrap: wrap; max-width: 100%; }
+.fc2-work-list .fc2-seg-btn { flex: none; }
 .fc2-work-list .fc2-filters > .fc2-in { flex: 1 1 140px; min-width: 0; }
 /* In the narrow list column the card header wraps; its menu stays at the end of the last line. */
 .fc2-work-list .fc2-ws-head > .fc2-rws-menu-wrap { margin-left: auto; }
@@ -419,18 +502,28 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-report { max-height: 420px; margin: 0; padding: 12px 16px; overflow: auto; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); color: var(--fc2-fg-0); font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .fc2-report:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
 @container (min-width: 1100px) {
-  .fc2-work { grid-template-columns: minmax(320px, 400px) minmax(0, 1fr); gap: 24px 28px; align-items: start; }
+  .fc2-work { grid-template-columns: minmax(320px, 400px) minmax(0, 1fr); gap: 28px; }
   .fc2-work-back { display: none; }
+  .fc2-work [data-twice] { display: none; }
+  .fc2-work-detail:has([data-empty="not-found"]) > .fc2-work-back { display: inline-flex; }
+  /* The view and the Repository stay on one line at the top of the list, and whatever is revealed lands below them; a very
+     short window, where the page scrolls, releases them. */
+  @media not (max-height: 500px) {
+    .fc2-work-list:has(> .fc2-work-bar) { padding-top: 0; }
+    .fc2-work-list > .fc2-work-bar { position: sticky; top: 0; z-index: 1; flex-wrap: nowrap; margin: 0 -4px; padding: 12px 4px 8px; background: var(--ui-chat-surface-background); }
+    .fc2-work-bar ~ *, .fc2-work-bar ~ * * { scroll-margin-top: 60px; }
+  }
 }
 @container (max-width: 1099.98px) {
   .fc2-work[data-picked="true"] > .fc2-work-list { display: none; }
   .fc2-work[data-picked="false"] > .fc2-work-detail { display: none; }
+  .fc2-work[data-picked="false"] .fc2-wrow[aria-current="true"]:not(:hover) { background: none; box-shadow: none; }
   /* Stacked: the default selection has no detail on screen, so no row reads as current. */
   .fc2-work[data-picked="false"] :is(.fc2-pick[aria-current="true"], .fc2-unit-row[data-current="true"]):not(:hover) { background: none; }
 }
 @media (forced-colors: active) {
   .fc2-picks, .fc2-work-item, .fc2-report { border-color: CanvasText; }
-  .fc2-pick[aria-current="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
+  :is(.fc2-pick, .fc2-wrow)[aria-current="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
 }
 
 /* == fc2:ledger == */
@@ -805,6 +898,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-nav-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :is(.fc2-rail, .fc2-pop, .fc2-yt) a.fc2-btn { text-decoration: none; align-self: flex-start; }
 :is(.fc2-nav-link, .fc2-nav-row, .fc2-urow, .fc2-rws-toggle, .fc2-rws-menu-item):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+.fc2-work .fc2-nav-link:focus-visible { outline-offset: 2px; }
 /* The gutter is reserved, so opening or closing a block never moves the header controls when the rail starts or stops
    scrolling. */
 .fc2-rail { height: 100%; overflow: auto; scrollbar-gutter: stable; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
@@ -827,11 +921,14 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rail-calm[data-note="needs"] { margin-bottom: 4px; padding: 2px 12px; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-rail-more { margin: 4px 8px; }
 .fc2-rail .fc2-state { padding: 24px 12px; }
-/* Pinned, it masks what scrolls under it: a 7px rail-coloured ring, its rounded corners squared off by four sideways
-   copies so no card outline or head peeks out under its corners. */
-.fc2-needs { position: sticky; top: var(--fc2-head-h, 0px); z-index: 1; max-height: calc(var(--fc2-rail-h, 100vh) / 2); overflow-y: auto; overscroll-behavior: contain; margin: 0 0 7px; padding: 4px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r3); background: color-mix(in srgb, var(--fc2-warn) 8%, var(--fc2-rail-bg)); box-shadow: 0 0 0 7px var(--fc2-rail-bg), -9px 0 0 7px var(--fc2-rail-bg), 9px 0 0 7px var(--fc2-rail-bg), -15px 0 0 7px var(--fc2-rail-bg), 15px 0 0 7px var(--fc2-rail-bg); }
-.fc2-rail-list :not(.fc2-needs, .fc2-needs *) { scroll-margin-top: calc(var(--fc2-head-h, 0px) + var(--fc2-needs-h, 0px) + 7px); }
-.fc2-needs-h { margin: 0; padding: 4px 8px 2px; color: color-mix(in srgb, var(--fc2-warn) 48%, var(--fc2-fg-0)); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
+/* Whatever a deliberate move brings to the top lands under the sticky bar, however tall it wraps. */
+.fc2-rail-list * { scroll-margin-top: calc(var(--fc2-head-h, 0px) + 7px); }
+/* The pending count and Next, at the end of the bar (on a line of its own where the bar has no room). */
+.fc2-rail-pending { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.fc2-rail-head:has(> .fc2-rail-pending) > .fc2-nav-link { margin-left: 0; }
+.fc2-cue { display: inline-flex; align-items: center; gap: 4px; flex: none; color: color-mix(in srgb, var(--fc2-warn) 40%, var(--fc2-fg-0)); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; font-variant-numeric: tabular-nums; }
+.fc2-cue > .fc2-g { width: 9px; height: 9px; }
+.fc2-done .fc2-disc-btn > .fc2-cue { margin-left: auto; }
 .fc2-rail-head > .fc2-nav-link { margin-left: auto; flex: none; }
 .fc2-rail-scope { display: flex; min-width: 0; }
 .fc2-rail-scope > .fc2-seg { border-color: transparent; background: none; }
@@ -841,9 +938,20 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-seg-n[data-need="true"] { display: inline-flex; align-items: center; gap: 3px; color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); }
 .fc2-rail-hint { flex: 1 0 100%; margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-rail-group { margin: 0; padding: 8px 8px 2px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; list-style: none; }
-.fc2-needs .fc2-rail-group { padding: 6px 8px 0; font-weight: 500; }
-/* The shared inbox item, variant="rail": flat inside the Needs you stack; ActionControl density="compact". */
-.fc2-needs .fc2-items { gap: 6px; }
+/* Pending questions under what they are about: one amber row each (diamond, question, chevron), its review in place. */
+.fc2-asks { gap: 0; margin: 2px 0 4px; border-block: 1px solid var(--fc2-hair); background: color-mix(in srgb, var(--fc2-warn) 6%, var(--fc2-rail-bg)); }
+.fc2-u > .fc2-asks { margin: 3px 0 -2px; border-bottom: 0; border-radius: 0 0 5px 5px; }
+.fc2-u[data-open="true"] > .fc2-asks { margin-bottom: 0; border-radius: 0; }
+.fc2-asks > .fc2-item + .fc2-item { border-top: 1px solid var(--fc2-hair); }
+.fc2-asks > .fc2-item > .fc2-item-main .fc2-item-title { color: color-mix(in srgb, var(--fc2-warn) 40%, var(--fc2-fg-0)); }
+.fc2-shared { margin: 4px 0 2px 26px; }
+/* Questions outside the workstreams on show: one card per workstream or repository, named like one. */
+.fc2-outside { margin: 14px -4px 0; border: 1px solid var(--fc2-ws-edge); border-radius: var(--fc2-r3); overflow: clip; }
+.fc2-outside-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; margin: 0; padding: 6px 9px; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; overflow-wrap: anywhere; }
+.fc2-outside-h > span { min-width: 0; }
+.fc2-outside-note { color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 400; line-height: 16px; }
+.fc2-outside > .fc2-asks { margin: 0; border-bottom: 0; }
+/* The shared inbox item, variant="rail": flat in its list; ActionControl density="compact". */
 .fc2-item[data-variant="rail"] { min-width: 0; padding: 0; border: 0; border-radius: var(--fc2-r2); background: none; }
 .fc2-item[data-variant="rail"] .fc2-item-main { grid-template-columns: minmax(0, 1fr); }
 .fc2-item[data-variant="rail"] .fc2-item-head { gap: 8px; min-height: 28px; padding: 4px 8px; }
@@ -879,6 +987,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rej-path textarea.fc2-in { width: 100%; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); overflow-wrap: anywhere; resize: vertical; }
 .fc2-item[data-variant="rail"] .fc2-item-main > :is(.fc2-rej, .fc2-rej-na) { padding: 2px 8px 6px 27px; }
 /* An open item reads as one block, as an open unit does: the same tint, nothing else. */
+.fc2-asks > .fc2-item[data-variant="rail"][data-open="true"] { margin: 0; border-radius: 0; }
 .fc2-item[data-variant="rail"][data-open="true"] { margin: 2px 0 6px; background: color-mix(in srgb, var(--fc2-bg-2) 62%, transparent); }
 .fc2-item[data-variant="rail"] .fc2-iv-more .fc2-disc-body:not([hidden]) { padding: 2px 0 8px; }
 .fc2-item[data-variant="rail"] .fc2-report--prose { padding: 8px 10px; font-size: var(--fc2-t12); line-height: 16px; }
@@ -892,8 +1001,6 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-act[data-density="compact"] textarea.fc2-in { min-height: 56px; }
 .fc2-act-alt { align-self: flex-start; font-size: var(--fc2-t12); font-weight: 400; }
 .fc2-rail .fc2-btn[aria-busy="true"] { cursor: progress; }
-.fc2-needs-fold { display: flex; flex-direction: column; align-items: flex-start; gap: 0; padding: 2px 8px 2px 27px; list-style: none; }
-.fc2-needs-fold .fc2-link { font-size: var(--fc2-t12); }
 .fc2-handled { margin: 0 0 4px; padding: 0 4px; }
 .fc2-handled .fc2-disc-btn { color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 600; }
 .fc2-handled .fc2-disc-body { padding: 2px 0 4px; }
@@ -952,8 +1059,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
    the right) and its retry line under it. */
 .fc2-rail { container: fc2rail / inline-size; }
 .fc2-u { margin-top: 7px; padding: 2px 0; border: 1px solid var(--fc2-edge); border-radius: var(--fc2-r2); background: var(--fc2-rail-bg); }
-/* A unit head (title row and line 2) carries its served activity (never its tone): needs_you amber (the Needs you
-   stack's fill), attention red, merged a quiet green; light / dark. The tray paints paper over the rest. */
+/* A unit head (title row and line 2) carries its served activity (never its tone): needs_you amber (a pending
+   question's hue), attention red, merged a quiet green; light / dark. The tray paints paper over the rest. */
 .fc2-u[data-activity="needs_you"] { background: color-mix(in srgb, var(--fc2-warn) 8%, var(--fc2-rail-bg)); }
 .fc2-u[data-activity="attention"] { background: light-dark(color-mix(in srgb, var(--fc2-bad) 5%, var(--fc2-rail-bg)), color-mix(in srgb, var(--fc2-bad) 8%, var(--fc2-rail-bg))); }
 .fc2-u[data-activity="merged"] { background: light-dark(color-mix(in srgb, var(--fc2-ok) 4%, var(--fc2-rail-bg)), color-mix(in srgb, var(--fc2-ok) 5%, var(--fc2-rail-bg))); }
@@ -1093,7 +1200,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-ck-x .fc2-link { min-height: 20px; font-size: var(--fc2-t12); }
 .fc2-sp-peek .fc2-cmd { align-self: flex-start; }
 .fc2-rws-need { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin: 0; padding: 0 8px 6px 30px; }
-/* A need the pinned stack does not hold: one "Action in dashboard" line, never a second control. First child of the
+/* A need the inbox does not hold: one "Action in dashboard" line, never a second control. First child of the
    unit body. */
 .fc2-u-pointer { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; min-height: 24px; margin: 0 2px; padding: 0 8px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-u-pointer .fc2-link { min-height: 24px; font-size: var(--fc2-t12); }
@@ -1227,7 +1334,7 @@ ${IDLE}::after {
 .fc2-rws-confirm > .fc2-kv dd { color: var(--fc2-fg-0); font-variant-numeric: tabular-nums; }
 /* Lists inside an outcome or a result (out-of-date reasons, next steps). */
 .fc2-pause-list { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0 0 0 16px; color: var(--fc2-fg-1); overflow-wrap: anywhere; }
-/* Dashboard: the pause summary and the resume result, under the Workstream header, above the owner action block. */
+/* Dashboard: the pause and the resume result above the owner action block, the pause details below it. */
 .fc2-pause { display: flex; flex-direction: column; gap: 12px; margin: 0 0 12px; padding: 12px 16px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); font-size: var(--fc2-t13); }
 .fc2-pause > p { margin: 0; text-wrap: pretty; }
 /* Short helper lines break evenly, so no line ends in one stray word. */
@@ -1260,7 +1367,6 @@ ${IDLE}::after {
    reads primary, never a status colour; a closed row's hidden dashboard icon takes no width and, from a 300 px rail,
    name and state keep one 24 px line, a state too long for it cut with an ellipsis; narrower, it wraps under the name), the closed Unit's 18 px head line
    and the opened row's blocks; the Inspector panel, History entry and the owner's decision rows (232 px buttons). */
-.fc2-item[data-variant="rail"] .fc2-item-main > .fc2-links { padding: 0 8px 4px 27px; }
 .fc2-sp-stage[data-tone="said"] .fc2-sp-name, .fc2-sp-stage:is([data-tone="said"], [data-tone="live"]) .fc2-sp-state { color: var(--fc2-fg-0); font-weight: 500; }
 .fc2-sp-stage[data-stage="retry_limit"] .fc2-sp-state { white-space: normal; text-align: right; overflow-wrap: anywhere; }
 .fc2-sp-stage[data-stage="retry_limit"][data-open="false"] > .fc2-sp-hd:not(:hover, :focus-within) > .fc2-dash-ic { display: none; }

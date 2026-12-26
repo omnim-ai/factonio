@@ -15,7 +15,7 @@ PANES = (260, 320, 560)
 THEMES = ("light", "dark")
 STATES = ("not_started", "assessment", "owner_decision", "build_allowed", "amendment", "stopped", "verify")
 
-# A live or needs-you Unit opens by default: close every Unit so each shows its head line.
+# The scene presses its live and needs-you Units open: close every Unit so each shows its head line.
 CLOSE_UNITS_JS = r"""(() => { for (const b of document.querySelectorAll('[data-action="toggle-unit"][aria-expanded="true"]')) b.click(); })()"""
 
 HEAD_LINES_JS = r"""(() => [...document.querySelectorAll('.fc2-rl[data-part="retry-limit"]')].map(p => {

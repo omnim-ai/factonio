@@ -1,4 +1,4 @@
-"""The capability manifest `GET /status` advertises (data only; `dashboard/plugin_api.py` declares every route)."""
+"""The capability manifest `GET /status` advertises (data only; `dashboard/plugin_api.py` declares or mounts every route)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "rejection_dismissal": ("POST", "/v2/inbox/{item_id}/rejection"),
     "repo_settings": ("PATCH", "/repos/{slug}"),
     "retry_decision": ("POST", "/retry-decision"),
+    "rerun_specialist": ("POST", "/specialists/rerun"),
     "trail_audit": ("GET", "/trail/audit"),
     "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
     "workstream_done": ("POST", "/workstreams/{workstream}/done"),
@@ -36,6 +37,7 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_insights_performance": ("GET", "/v2/insights"),
     "v2_insights_detail": ("GET", "/v2/insights/detail"),
     "v2_interventions": ("GET", "/v2/inbox/{item_id}"),
+    "v2_inbox_answer": ("POST", "/v2/inbox/{item_id}/answer"),
     "v2_recheck_blocker": ("POST", "/v2/inbox/{item_id}/recheck"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
     "v2_policy": ("GET", "/v2/policy"),
@@ -45,6 +47,7 @@ CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_resources_write": ("PUT", "/v2/resources"),
     "v2_trail": ("GET", "/v2/trail"),
     "v2_trail_decisions": ("POST", "/v2/trail/decisions"),
+    "v2_work_active": ("GET", "/v2/work/active"),
     "v2_workstreams": ("GET", "/v2/workstreams"),
     "specialist_reviewers": ("PATCH", "/repos/{slug}"),
 }

@@ -19,7 +19,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
 from ..config.config import get_repo, resolve_phase_model
@@ -31,16 +31,22 @@ from ..metrics.workstream_summary import (
 )
 from ..metrics.workstream_summary.core import local_round_current
 from ..repos.registry import SPECIALIST_POLICY_OWNER_ONLY_ERROR
-from ..repos.roster_index import RosterIndex, repo_spellings
+from ..repos.rerun_evidence import rerun_evidence
+from ..repos.roster_index import RERUN_EVIDENCE, GoverningRound, RosterIndex, repo_spellings
 from ..repos.specialist_gate import review_applies, roster_index, specialist_reviews
 from ..verification.rounds import MAX_RERUN_WHY_CHARS
-from . import actions
+from . import actions, specialist_reruns
+from .covered_failures import SPECIALIST_REVIEW, review_line, reviewer_failures, reviewer_rows, summary
 from .memo import MAX_ENTRIES, remember_bounded
 from .served import served_reason, served_text
+from .specialist_reruns import Budget, Offer
 from .workstream_actions import NO_RETIREMENTS, Retirements, WorkstreamFacts, retry_reason, retry_round, unit_policy
 from .workstream_units import lifecycle_unit, safe_card_id
 
 TEXT_MAX = 2000
+NO_OFFER = Offer(None, None)
+NO_OFFERS: Mapping[str, Offer] = {}
+NO_BUDGET = Budget()
 # Served ``(label, tone)`` of each review / reviewer state; an unknown state reads as blocking (fail closed).
 REVIEW_LABELS: dict[str, tuple[str, str]] = {
     "blocked": ("Blocked", "bad"), "pass": ("Passed", "ok"), "countersigned": ("Countersigned", "info"),
@@ -52,7 +58,7 @@ REVIEWER_LABELS: dict[str, tuple[str, str]] = {
     "pass": ("Passed", "ok"), "reject": ("Rejected", "bad"), "inconclusive": ("Inconclusive", "warn"),
 }
 _MODEL_KEYS = ("provider", "model", "reasoning_effort", "source")
-_ROUND_TEXT = ("ts", "base_branch", "branch", "workstream")
+_ROUND_TEXT = ("ts", "base_branch", "branch", "workstream", "unit")
 
 
 # --- Unit reviews (pure) -------------------------------------------------------------------------------------------
@@ -110,10 +116,21 @@ def _model(value: Any, roots: Sequence[str]) -> Optional[dict[str, Optional[str]
     return {k: served_text(value.get(k), 200, roots) for k in _MODEL_KEYS}
 
 
-def _reviewer(row: Mapping[str, Any], roots: Sequence[str]) -> dict[str, Any]:
+def _attempt(attempt: Mapping[str, Any], roots: Sequence[str]) -> dict[str, Any]:
+    """One recorded attempt, as `redacted_review` prints it for the CLI."""
+    return {"attempt": attempt["attempt"], "card_id": safe_card_id(attempt.get("card_id")), "state": str(attempt["state"]),
+            **{k: v if isinstance(v := attempt.get(k), str) else None for k in ("ts", "actor", "verdict")},
+            "why": served_reason(attempt.get("why"), MAX_RERUN_WHY_CHARS, roots), "reason": _text(attempt.get("reason"), roots),
+            "findings": [_text(f, roots) or HOLDOUT_REDACTED for f in attempt.get("findings") or ()]}
+
+
+def _reviewer(row: Mapping[str, Any], roots: Sequence[str], offer: Offer = NO_OFFER) -> dict[str, Any]:
     label, tone = REVIEWER_LABELS.get(str(row.get("state")), REVIEWER_LABELS["malformed"])
     act = row.get("action")
     return {"id": str(row.get("id")), "name": _text(row.get("name"), roots, 80) or str(row.get("id")),
+            "controlling_attempt": row.get("controlling_attempt"),
+            "attempts": [_attempt(a, roots) for a in row.get("attempts") or ()],
+            "rerun_action": offer.action, "rerun_disabled_reason": offer.disabled_reason,
             "role": str(row.get("role")), "state": str(row.get("state")), "label": label, "tone": tone,
             "verdict": row.get("verdict") if isinstance(row.get("verdict"), str) else None,
             "reason": _text(row.get("reason"), roots),
@@ -149,11 +166,12 @@ def _round(round_: Optional[Mapping[str, Any]], roots: Sequence[str]) -> Optiona
     return {"id": str(round_["id"]), "index": round_.get("index"), "head_sha": _full_sha(round_.get("head_sha")),
             "policy_revision": round_.get("policy_revision"),
             "pr_number": round_["pr_number"] if type(round_.get("pr_number")) is int else None,
-            "rostered": round_.get("rostered") is True,
+            "rostered": round_.get("rostered") is True, "diff_base_sha": round_.get("diff_base_sha"),
+            "mechanical_verify_decision_id": round_.get("mechanical_verify_decision_id"),
             **{k: served_text(round_.get(k), 200, roots) for k in _ROUND_TEXT}}
 
 
-def review_actions(review: Mapping[str, Any], request: Mapping[str, Any], *, slug: Optional[str],
+def review_actions(review: Mapping[str, Any], request: Mapping[str, Any], *, slug: Optional[str], roots: Sequence[str] = (),
                    retry_reason: Optional[str] = None) -> list[dict[str, Any]]:
     """``countersign_specialists`` of a review the server judged countersignable (every required reviewer completed,
     at least one ``reject`` / ``inconclusive``), pinned to its exact failing set, required revision, live head and
@@ -168,19 +186,22 @@ def review_actions(review: Mapping[str, Any], request: Mapping[str, Any], *, slu
     if review["state"] != "blocked" or not review.get("countersignable") or not failing \
             or not isinstance(review.get("policy_revision"), str):
         return []
+    review_name = review_line(SPECIALIST_REVIEW, (review.get("round") or {}).get("index"))
     return [actions.countersign_specialists_action(
         repo=slug, change_id=cid, expected_head_sha=head, specialist_reviewer_ids=failing,
         policy_revision=review["policy_revision"], base_branch=request.get("target_base"),
         specialist_generation=review.get("generation"),
+        covers=summary(review_name, reviewer_failures(reviewer_rows(review, failing), roots)),
         disabled_reason=retry_reason)]
 
 
 def review_view(decided: Optional[Mapping[str, Any]], *, slug: Optional[str], roots: Sequence[str] = (),
-                retry_reason: Optional[str] = None) -> Optional[dict[str, Any]]:
+                retry_reason: Optional[str] = None, offers: Mapping[str, Offer] = NO_OFFERS) -> Optional[dict[str, Any]]:
     """The served ``specialist_review`` of one decided review (``decided``: `unit_request` plus ``review``), or
     ``None`` when nothing applies (no policy and no roster, `specialist_gate.review_applies`). A ``landed`` review is
     read-only: pinned to its landed round's head and base, with no action; so is a closed Change's (the countersign
-    route refuses it), pinned to its live head and base."""
+    route refuses it), pinned to its live head and base. ``offers`` (`specialist_reruns.offers`) go to the current
+    reviewers only: an earlier round never has one."""
     review = decided.get("review") if decided is not None else None
     landed = decided is not None and decided.get("landed") is True
     if decided is None or review is None or not (review_applies(review) or landed and review["history"]):
@@ -196,18 +217,18 @@ def review_view(decided: Optional[Mapping[str, Any]], *, slug: Optional[str], ro
             "round": _round(review.get("round"), roots), "countersignable": review.get("countersignable") is True,
             "failing_reviewer_ids": list(review.get("failing_reviewer_ids") or ()),
             "countersign_id": review.get("countersign_id"),
-            "reviewers": [_reviewer(r, roots) for r in review.get("reviewers") or ()],
+            "reviewers": [_reviewer(r, roots, offers.get(str(r.get("id")), NO_OFFER)) for r in review.get("reviewers") or ()],
             "history": [{**(_round(h, roots) or {}), "reviewers": [_reviewer(r, roots) for r in h.get("reviewers") or ()]}
                         for h in review.get("history") or ()],
-            "actions": [] if read_only else review_actions(review, decided, slug=slug, retry_reason=retry_reason)}
+            "actions": [] if read_only else review_actions(review, decided, slug=slug, roots=roots, retry_reason=retry_reason)}
 
 
-def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retirements = NO_RETIREMENTS
-                ) -> Optional[dict[str, Any]]:
+def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retirements = NO_RETIREMENTS,
+                spent: Budget = NO_BUDGET) -> Optional[dict[str, Any]]:
     """The served ``specialist_review`` of one Unit row of `workstreams.project_view` (``None`` when nothing applies),
     its countersign pinned to the registered slug of the Change's Repository, disabled while a Build retry runs
     (also a newer one of the same Unit in any group: ``retired``, `workstream_actions.Retirements`) and withdrawn
-    once a Build newer than its roster round superseded it."""
+    once a Build newer than its roster round superseded it, and each reviewer's rerun offer."""
     decided = facts.specialist_reviews.get(str(unit["key"]))
     if decided is None:
         return None
@@ -216,7 +237,8 @@ def unit_review(unit: Mapping[str, Any], facts: WorkstreamFacts, retired: Retire
     done, reason = (True, retry_reason(retry, facts.meta.get("max_retries"))) if retry is not None else \
         retired.retirement(key, retired.round_start(_roster_cards(decided.get("review"))),
                            facts.meta.get("max_retries"))
-    view = review_view(decided, slug=slug, roots=facts.host_roots, retry_reason=reason)
+    view = review_view(decided, slug=slug, roots=facts.host_roots, retry_reason=reason,
+                       offers=specialist_reruns.offers(decided, facts, slug=slug, spent=spent))
     if view is not None and reason is None and done:
         view["actions"] = [a for a in view["actions"] if a["kind"] != "countersign_specialists"]
     return view
@@ -260,6 +282,11 @@ def _applies(registry: Mapping[str, Any], index: RosterIndex, repo: Any, target:
     return index.covers(keys, target) if target is not None else not index.slugs.isdisjoint(k for k in keys if k)
 
 
+def may_apply(registry: Mapping[str, Any], index: RosterIndex, repos: Iterable[Any]) -> bool:
+    """Whether a review of any target of one of ``repos`` may apply (`_applies`)."""
+    return any(_applies(registry, index, r) for r in repos if r)
+
+
 Requests = tuple[tuple[str, str], ...]  # sorted ``(Unit key, canonical JSON `unit_request`)`` of one view
 # Sorted ``(repo, canonical JSON target)`` a view left undecided.
 Skipped = tuple[tuple[str, str], ...]
@@ -287,7 +314,7 @@ def _requests(facts: WorkstreamFacts, registry: Mapping[str, Any], repos: Sequen
     are skipped. The Units are not folded when no ``repos`` entry may need a review.
     shortcut: the Units are folded twice for such a workstream (here and in `project_view`); pass the fold through
     `WorkstreamFacts` if a policy-heavy board makes it measurable."""
-    if not any(_applies(registry, index, r) for r in (*repos, facts.meta.get("repo")) if r):
+    if not may_apply(registry, index, (*repos, facts.meta.get("repo"))):
         return {}, tuple(sorted(_card_targets(facts.cards)))
     _, units, _ = workstream_projection(facts.workstream, facts.cards, facts.meta, facts.meta.get("governing_trail"),
                                         arenas=facts.arenas)
@@ -303,15 +330,24 @@ def _requests(facts: WorkstreamFacts, registry: Mapping[str, Any], repos: Sequen
     return requests, tuple(sorted(skipped))
 
 
+def _code_model(slug: str, reads: Any = None) -> dict[str, Any]:
+    return resolve_phase_model("verify", repo_slug=slug, subphase="verify_code", reads=reads)
+
+
 def _decide(requests: Mapping[str, Mapping[str, Mapping[str, Any]]], registry: Mapping[str, Any], *,
             trail_conn: Optional[sqlite3.Connection], kanban_conn: Optional[sqlite3.Connection]
             ) -> dict[str, dict[str, dict[str, Any]]]:
     """``{workstream: {Unit key: review}}`` of ``requests`` (same shape) in one `specialist_reviews` batch over the
-    lent snapshots; nothing is read without requests. The same Unit key in two workstreams stays two requests, and a
-    Card one workstream's rounds roster never blocks another's reviews when it is unreadable."""
+    lent snapshots, each live one with its `rerun_evidence`; nothing is read without requests. The same Unit key in two
+    workstreams stays two requests, and a Card one workstream's rounds roster never blocks another's reviews when it is
+    unreadable."""
     flat = {f"{n}\0{k}": req for n, reqs in requests.items() for k, req in reqs.items()}
-    decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn, scopes={
+    governing: dict[str, GoverningRound] = {}
+    decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn, governing=governing, scopes={
         f"{n}\0{k}": n for n, reqs in requests.items() for k in reqs}) if flat else {}
+    for key, evidence in rerun_evidence(governing, trail_conn=trail_conn, kanban_conn=kanban_conn,
+                                        code_model=_code_model).items():
+        decided[key][RERUN_EVIDENCE] = evidence
     return {n: {k: decided[f"{n}\0{k}"] for k in reqs} for n, reqs in requests.items()}
 
 
@@ -444,8 +480,7 @@ def policy_view(slug: str, entry: Mapping[str, Any], *, worker: bool, reads: Any
     every reviewer with its brief, model selection and resolved model) plus whether this process may edit it
     (``editable``; ``edit_disabled_reason`` says why not). The Code Check model is resolved only when a policy is
     stored."""
-    code_check = resolve_phase_model("verify", repo_slug=slug, subphase="verify_code", reads=reads) \
-        if stored_policy(entry) != [] else {}
+    code_check = _code_model(slug, reads) if stored_policy(entry) != [] else {}
     view = specialist_policy_view(stored_policy(entry), code_check)
     reviewers = [{**r, "model": {"selection": r["model"]["selection"],
                                  **{k: r["model"].get(k) for k in ("provider", "model", "reasoning_effort")}},

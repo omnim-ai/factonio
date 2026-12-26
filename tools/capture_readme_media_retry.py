@@ -131,7 +131,7 @@ const RETRY_CASES = {
         [[1, [rtReviewer(MAINT, 'advisory', 'pass'), rtReviewer(SEC, 'advisory', 'pass')]]]) };
   },
   // 7 · both built-in checks pass in round 2, the required specialist rejects: it blocks landing; the owner's action
-  // is in the pinned stack.
+  // is in its pending question.
   7: () => {
     const m = rtMech(9, 9, rtSecs(1, 17), 'pass');
     return { key: 'pr:572', title: 'Public SDK export check', state: 'needs_input', spine: ['pass', 'pass', 'pass', 'fail'],

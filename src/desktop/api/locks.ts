@@ -1,3 +1,4 @@
+import { getOrCreate } from './registry'
 import { useEffect, useState } from './runtime'
 
 /** Listeners re-rendered on every change of a context-wide store. */
@@ -29,6 +30,8 @@ export class PendingLocks extends Emitter {
     this.emit()
     return true
   }
+  /** Tell every listener that what the locks guard changed. */
+  changed(): void { this.emit() }
   release(key: string): void {
     this.pending.delete(key)
     this.emit()
@@ -37,23 +40,12 @@ export class PendingLocks extends Emitter {
 
 /** This `register(ctx)`'s map in `registry`, created on first use. */
 export function contextMapFor<T>(registry: WeakMap<object, Map<string, T>>, ctx: object): Map<string, T> {
-  let m = registry.get(ctx)
-  if (m === undefined) {
-    m = new Map()
-    registry.set(ctx, m)
-  }
-  return m
+  return getOrCreate(registry, ctx, () => new Map<string, T>())
 }
 
 /** One store per `register(ctx)` and kind, created on first use. */
-export function storeFor<T>(registry: WeakMap<object, Map<string, T>>, ctx: object, kind: string, make: () => T): T {
-  const kinds = contextMapFor(registry, ctx)
-  let store = kinds.get(kind)
-  if (store === undefined) {
-    store = make()
-    kinds.set(kind, store)
-  }
-  return store
+export function storeFor<T extends object>(registry: WeakMap<object, Map<string, T>>, ctx: object, kind: string, make: () => T): T {
+  return getOrCreate(contextMapFor(registry, ctx), kind, make)
 }
 
 const registry = new WeakMap<object, Map<string, PendingLocks>>()
@@ -62,7 +54,7 @@ const registry = new WeakMap<object, Map<string, PendingLocks>>()
 export const pendingLocksFor = (ctx: object, kind: string): PendingLocks => storeFor(registry, ctx, kind, () => new PendingLocks())
 
 /** Re-render the caller on every change of `store`, including one made between its render and its subscription. */
-export function useSubscribed<T extends Emitter>(store: T): T {
+export function useSubscribed<T extends Pick<Emitter, 'version' | 'subscribe'>>(store: T): T {
   const [, setVersion] = useState(0)
   const rendered = store.version
   useEffect(() => {

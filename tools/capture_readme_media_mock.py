@@ -13,7 +13,9 @@ from capture_readme_media_interventions import INTERVENTION_SCENES_JS
 from capture_readme_media_resources import RESOURCES_SCENES_JS
 from capture_readme_media_retry import RETRY_SCENES_JS
 from capture_readme_media_retry_limit import RETRY_LIMIT_SCENES_JS
+from capture_readme_media_sign import SIGN_SCENE_JS
 from capture_readme_media_verify import VERIFY_SCENES_JS
+from capture_readme_media_work import WORK_SCENE_JS
 from capture_readme_media_work_deps import WORK_DEPS_SCENE_JS
 
 
@@ -43,7 +45,7 @@ export const V2_CAPABILITIES = [
   'arena_evaluate', 'countersign', 'harness_approve', 'harness_audit', 'land_change', 'metrics_history', 'panel_evaluate', 'publish_change',
   'record_decision', 'refresh_gate', 'repo_settings', 'trail_audit', 'workstream_archive', 'workstream_report', 'v2_events', 'v2_inbox',
   'v2_insights', 'v2_insights_detail', 'v2_insights_performance', 'v2_interventions', 'v2_meta_taxonomy', 'v2_policy', 'v2_recheck_blocker', 'v2_refresh', 'v2_repos', 'v2_resources', 'v2_resources_write', 'v2_trail', 'v2_trail_decisions',
-  'v2_workstreams',
+  'v2_work_active', 'v2_workstreams',
 ];
 export const V2_ATTENTION = {
   need_you_count: 4, running_count: 3, audit_count: 1, outside_need_you_count: null, maintenance_count: 0,
@@ -534,7 +536,7 @@ const RW_TRAIL = 'omnim-ai-factonio-trail-keyset';
 const RW_CACHE = 'omnim-ai-factonio-cache-miss-spike';
 const RW_CLARITY = 'omnim-ai-factonio-sidebar-clarity';
 const P = 'pass';
-const RAIL_LAND_ID = `land_change:${V2_REPO}:352`;
+export const RAIL_LAND_ID = `land_change:${V2_REPO}:352`;
 const RAIL_DESIGN_ID = `approve_design:${V2_REPO}:pill`;
 const RAIL_REPLY_ID = `reply_blocked:${V2_REPO}:idem`;
 const RAIL_RETRY_LINE = 'Retry 2 of 4 is queued; countersign opens when it ends.';
@@ -669,12 +671,21 @@ export const RAIL_TRAIL = { ...V2_TRAIL, total_count: 3, facets: { by_category: 
     ledgerItem({ id: 'd_railfixture001', ts_ms: V2_NOW - 86400000, canonical_code: 'approve_harness', label: 'Harness approved', category: 'human', actor: 'tozes', actor_kind: 'human', workstream: RW_UI, result: 'pass', result_label: 'Approved', result_tone: 'ok', phase: 'verify', why: 'Reviewed the four harness commands before Mechanical Verification.' }),
   ] };
 export const RAIL_TRAIL_PATH = `/v2/trail?workstream=${RW_UI}&preset=human&limit=5`;
-/** `ctx.storage` `rail.disclosure` overrides that open `[workstream, unit summary]` pairs at their served activity. */
-export const railOpened = (pairs) => pairs.map(([ws, u]) => ({ id: `${ws}\u0000${u.key}`, open: true, status_at_toggle: servedUnit(u).activity ?? '' }));
-/** The sidebar scene's stored overrides: none, so every workstream, unit and stage shows its served default. */
-export const RAIL_OPEN = [];
-/** The inbox items the sidebar scene opens in its stack (`ctx.storage` `rail.items`): the worker's decision. */
-export const RAIL_ITEMS_OPEN = [RAIL_REPLY_ID];
+/** `ctx.storage` `rail.disclosure` choices that open `[workstream, unit summary]` pairs. */
+export const railOpened = (pairs) => pairs.map(([ws, u]) => ({ id: `${ws}\u0000${u.key}`, open: true }));
+/** Press what `selector` finds until nothing matches: an owner's clicks (each render may rebuild the DOM). */
+export async function pressAll(selector, settle) {
+  for (let i = 0; i < 40; i++) {
+    const el = document.querySelector(selector);
+    if (!el) return;
+    el.click();
+    await settle();
+  }
+}
+/** A question's closed row; the closed Units that move or ask; the closed stages in trouble. */
+export const closedAsk = (id) => `.fc2-asks [data-id="${id}"] [data-action="toggle-item"][aria-expanded="false"]`;
+export const CLOSED_ACTIVE_UNITS = '.fc2-u:is([data-activity="needs_you"], [data-activity="attention"], [data-activity="running"]) [data-action="toggle-unit"][aria-expanded="false"]';
+export const CLOSED_TROUBLED_STAGES = '.fc2-sp-stage:is([data-status="fail"], [data-status="warn"]):not([data-stage="retry_limit"]) [data-action="stage"][aria-expanded="false"]';
 export const RAIL_STATUS = { ...V2_STATUS, attention: { ...V2_ATTENTION, need_you_count: 4, running_count: 5, preview: RAIL_GLOBAL_INBOX.summary.preview } };
 export const V2_RAIL_SCHEMAS = {
   [`/v2/workstreams?scope=session&session_id=${RAIL_SESSION}`]: 'WorkstreamListResponse', [`/v2/inbox?scope=session&session_id=${RAIL_SESSION}`]: 'InboxResponse',
@@ -741,9 +752,9 @@ export function v2RailFixture(route, query) {
 // Every inbox item carries its served `lane`; five maintenance items nothing waits on (Changes merged or closed on the
 // forge without a countersign, a harness no workstream uses). `calm`: nothing blocks (no warn tone, no hold control);
 // `blocking`: today's blockers, then the same five maintenance items. Sidebar and dashboard read the same answers.
-const MAINT_COUNTERSIGN = (n) => v2Action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign', accepts_idempotency_key: true,
-  consequence_label: `Accepts the rejected round of change ${n} without another Verify run.`, pins: { repo: 'omnim-ai/factonio', change_id: n },
-  inputs: [{ name: 'reason', label: 'Why', type: 'multiline', required: true, max_length: 500 }] });
+const MAINT_COUNTERSIGN = (n) => v2Action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign', accepts_idempotency_key: true, confirmation: 'hold_or_sha',
+  consequence_label: `Accepts the rejected round of change ${n} without another Verify run.`, pins: { repo: 'omnim-ai/factonio', change_id: n, expected_head_sha: V2_HEAD, verify_card_ids: [`t_${n}c`] },
+  inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] });
 const maintRejection = (n, verb, ago) => ({ ...railItem(`review_rejection:${V2_REPO}:${n}`, 'review_rejection', false, `Code Check rejected PR #${n}`,
   { ago, sentence: 'Verification did not pass this unit; countersign the round to accept it.' }), actions: [MAINT_COUNTERSIGN(n)],
   lane: 'maintenance', lane_reason: `Change #${n} was ${verb} on the forge without a countersign.` });
@@ -865,7 +876,7 @@ export const servedPayload = (p) => {
 // Fixture path -> dashboard/schemas.py model (tests/test_desktop_plugin.py validates every fixture).
 export const V2_SCHEMAS = {
   '/status': 'StatusResponse', '/v2/meta/taxonomy': 'TaxonomyResponse', '/v2/events': 'EventsResponse', '/v2/refresh': 'V2RefreshResponse',
-  '/v2/inbox': 'InboxResponse', '/v2/workstreams': 'WorkstreamListResponse', [`/v2/workstreams/${V2_WS}`]: 'WorkstreamDetailResponse',
+  '/v2/inbox': 'InboxResponse', '/v2/work/active': 'WorkActiveResponse', '/v2/workstreams': 'WorkstreamListResponse', [`/v2/workstreams/${V2_WS}`]: 'WorkstreamDetailResponse',
   [`/v2/workstreams/${V2_WS_RATE}`]: 'WorkstreamDetailResponse',
   '/v2/trail': 'LedgerResponse', [`/v2/trail?limit=20&preset=human&workstream=${V2_WS}&unit=pr%3A352`]: 'LedgerResponse', '/v2/insights': 'InsightsResponse',
   '/v2/insights?range=30d&performance=1': 'InsightsPerformanceResponse', '/v2/insights?range=all&performance=1&phase=build&route=anthropic': 'InsightsPerformanceResponse',
@@ -878,7 +889,7 @@ const V2_ROUTES = {
   [`/v2/workstreams/${V2_WS_RATE}`]: () => V2_WORKSTREAM_DETAIL_RATE, '/v2/trail': () => V2_TRAIL,
   '/v2/insights': v2Insights, '/v2/insights/detail': v2InsightsDetail, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY, '/v2/resources': () => v2Resources(),
 };
-/** The `/status` or `/v2/*` answer for `path` (query ignored), else undefined; a long-poll never answers (an idle store)
+/** The `/status` or `/v2/*` answer for `path` (query ignored), a 404 for a Workstream nothing here serves, else undefined; a long-poll never answers (an idle store)
  * unless the scene answers it. */
 export function v2Fixture(path) {
   const [route, query = ''] = String(path).split('?');
@@ -889,8 +900,10 @@ export function v2Fixture(path) {
   if (V2_DRAFT_STATES.includes(draft) && V2_DRAFT_ROUTES[route]) return servedPayload(v2DraftScene(draft)(route));
   const rail = v2RailFixture(route, query);
   if (rail !== undefined) return servedPayload(rail);
+  if (route === '/v2/work/active') return workActive(query);
   if (/^\/v2\/inbox\/[^/]+$/u.test(route)) return inboxDetail(decodeURIComponent(route.slice('/v2/inbox/'.length)));
   const answer = V2_ROUTES[route];
+  if (answer === undefined && /^\/v2\/workstreams\/[^/]+$/u.test(route)) return httpReject(404, 'No live workstream with that name.');
   return answer ? servedPayload(answer(query)) : undefined;
 }
 
@@ -979,4 +992,4 @@ export async function bootPlugin(restHandler, stored = {}) {
   plugin.register(ctx);
   return { regs, settingsPage, ctx };
 }
-""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS + CI_FRESHNESS_SCENE_JS + RESOURCES_SCENES_JS + DIRECT_GATES_SCENE_JS
+""" + VERIFY_SCENES_JS + INTERVENTION_SCENES_JS + CARDS_SCENE_JS + INSIGHTS_SCENES_JS + RETRY_SCENES_JS + RETRY_LIMIT_SCENES_JS + DEPENDENCIES_SCENE_JS + WORK_DEPS_SCENE_JS + CI_FRESHNESS_SCENE_JS + RESOURCES_SCENES_JS + SIGN_SCENE_JS + DIRECT_GATES_SCENE_JS + WORK_SCENE_JS

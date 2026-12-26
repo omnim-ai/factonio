@@ -20,7 +20,8 @@ import { contextMapFor, usePendingLocks, useRefusals } from '../../api/locks'
 import type { PendingLocks } from '../../api/locks'
 import { RETRY_KIND } from '../../api/routes'
 import { InputField } from '../../components/ActionControl'
-import { host, useQueryClient, useState } from '../../api/runtime'
+import { focusIsFree, holdsFocus } from '../../components/actionParts'
+import { host, useQueryClient, useRef, useState } from '../../api/runtime'
 import { V2_KEY, getWorkstream, parseV2Error } from '../../api/v2'
 import type { V2ClientError } from '../../api/v2'
 import type { ActionV2, InboxItemV2, UnitDetailV2 } from '../../types/api.generated'
@@ -326,6 +327,7 @@ export function RetryChoices({ ctx, snap }: { ctx: PluginContext; snap: RetrySna
   const s = useSubmit(ctx, snap)
   // Bumped to move focus: to the opened form's Confirm, or back to a cancelled choice's button.
   const [moved, setMoved] = useState<{ readonly to: string; readonly n: number }>({ to: '', n: 0 })
+  const rootRef = useRef<HTMLDivElement | null>(null)
   const awaiting = awaitingRefresh(snap, s.recorded)
   const offered = held === null && !(s.recorded || s.unknown || s.closed)
   const open = offered ? choices.find(a => a.enabled && actionId(a) === draft.open) : undefined
@@ -338,8 +340,8 @@ export function RetryChoices({ ctx, snap }: { ctx: PluginContext; snap: RetrySna
   const confirm = async (a: ActionV2) => {
     const name = a.inputs[0]?.name
     const out = await s.submit(a, name === undefined ? {} : { [name]: draft.text[actionId(a)] ?? '' })
-    if (out === 'refused') move(actionId(a))
-    else setDraft(EMPTY)  // recorded, or unknown: once a read answers, a choice starts from its button again
+    if (out !== 'refused') setDraft(EMPTY)  // recorded, or unknown: once a read answers, a choice starts from its button again
+    else if (focusIsFree() || holdsFocus(rootRef.current)) move(actionId(a))  // never back from where the owner went meanwhile
   }
   const focusFor = (to: string) => (moved.to === to ? moved : undefined)
   const note = noteOf(s, awaiting, held)
@@ -347,7 +349,7 @@ export function RetryChoices({ ctx, snap }: { ctx: PluginContext; snap: RetrySna
     ? <ChoiceForm key={actionId(a)} a={a} text={draft.text[actionId(a)] ?? ''} busy={s.busy} error={s.fields[a.inputs[0]?.name ?? '']} focus={focusFor(actionId(a))}
       onText={v => setDraft({ ...draft, text: { ...draft.text, [actionId(a)]: v } })} onConfirm={() => { void confirm(a) }} onCancel={() => cancel(a)} />
     : <ChoiceRow key={actionId(a)} a={a} recommended={recommended !== null && choiceOf(a) === recommended} locked={!offered || s.busy} onOpen={() => press(a)} focus={focusFor(`back:${actionId(a)}`)} />)
-  return <div className="fc2-ra-decide" data-part="choices" data-held={note === null && !s.unchecked ? undefined : 'true'}>
+  return <div ref={rootRef} className="fc2-ra-decide" data-part="choices" data-held={note === null && !s.unchecked ? undefined : 'true'}>
     {note === null ? null : <p key="n" className="fc2-note" role="status" data-part="held">{note}</p>}
     {awaiting ? null : choices.map(row)}
     <ChoicesFooter key="f" s={s} awaiting={awaiting} typed={choices.filter(a => a.inputs.length > 0).length} of={choices.length} />

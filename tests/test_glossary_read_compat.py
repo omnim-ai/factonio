@@ -844,7 +844,7 @@ class TestAgentToolAlias(unittest.TestCase):
         except ImportError:
             import yaml
         manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(len(manifest["provides_tools"]), 22)
+        self.assertEqual(len(manifest["provides_tools"]), 23)
         self.assertEqual(sorted(_tools()), sorted(manifest["provides_tools"]))
 
     def test_schemas_expose_only_max_retries(self):
@@ -1434,7 +1434,7 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
             row = {**_receipt(), "unit": None}
             row["mechanical_checks"] = {**base, **flags}
             for stored in (row, self._legacy(row)):
-                with mock.patch.object(mv, "find_mechanical_verify_receipt", return_value={"id": "d_1", "evidence": stored}):
+                with mock.patch.object(mv, "find_mechanical_verify_receipt", return_value={"id": "d_1", "result": "pass", "evidence": stored}):
                     got = mv.mv_reuse(t, ci)
                 if not passes:
                     self.assertTrue(got is None or got[1]["status"] == "fail", flags)

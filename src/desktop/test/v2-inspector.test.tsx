@@ -268,7 +268,7 @@ describe('Workstreams list', () => {
     expect([normText(get(filtered, hasCls('fc2-calm-title'))), env.navigations.at(-1)]).toEqual(['No workstreams match', '/factonio?tab=work'])
     expect(get(view({}), hasCls('fc2-state')).props['data-state']).toBe('loading')
     const err = { data: undefined, isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'store_unavailable', message: 'trail.db is unreadable.' } } } } as QueryResult
-    expect(normText(get(view({ workstreams: err }), byAttr('data-state', 'error')))).toBe('trail.db is unreadable.')
+    expect(normText(get(view({ workstreams: err }), byAttr('data-state', 'error')))).toBe('trail.db is unreadable. Retry')
     expect(normText(get(view({ workstreams: ok(listOf([])) }, undefined, ['v2_inbox']), byAttr('data-state', 'unsupported')))).toStartWith('Workstreams needs a newer Factonio backend.')
   })
 })
@@ -525,6 +525,32 @@ describe('Unit Inspector', () => {
     phase, label, status, card_count: 0, latest: null, wall_seconds: null, started_ms: null, ended_ms: null, need: null, arena_count: 0, ...over,
   })
 
+  test('a Design worker\u2019s question is answered only on its card, each Send named; the Design step keeps its own decision', () => {
+    const ID = 'reply_blocked-0000000000000001'
+    const answer = (kind: string, label: string, over: Rec) => action({ kind, label, endpoint: `/v2/inbox/${ID}/answer`, pins: { request_key: 'k1', ...over } })
+    const sends = ['one', 'two'].map(o => answer('answer_worker', 'Send', { op: 'answer', option_id: o, intent: o }))
+    const asked = (saved: boolean) => ({
+      ...INBOX.items[0], id: ID, kind: 'reply_blocked', title: '[design] Look', sentence: 'A worker asks.', unit_key: null, card_id: 't_des', actions: saved ? [answer('resume_worker', 'Retry resume', { op: 'resume', intent: 'r' })] : sends,
+      intervention: {
+        type: 'decision', provenance: 'structured', unavailable_reason: null, headline: 'Which layout?', why: 'W.', goal: null, answer: saved ? { option_id: 'one', label: 'Layout one' } : null, request_key: 'k1', who_can_act: 'Owner', condition: null,
+        recommendation: null, parked: null, replies_since: 0, message_clipped: false, responses: [], options: ['one', 'two'].map(id => ({ id, label: `Layout ${id}`, consequence: `Uses ${id}.`, recommended: false })) },
+    })
+    const revise = action({ kind: 'request_design_revision', label: 'Request revision', endpoint: '/trail/decisions' })
+    const show = (item: Rec, actions: unknown[]) => {
+      const framing_steps = [STEP('define', 'Define', 'pass'), STEP('design', 'Design', 'blocked', { card_count: 1, need: { item_id: item['id'], kind: item['kind'] } })]
+      v2Env({ workstream: ok(detailOf({ framing: { define: 'done', design: 'blocked' }, framing_steps, framing_cards: [card('t_des', 'design', { status: 'blocked' })], actions, units: [] })),
+        trail: ok(TRAIL), inbox: (o: Opts) => (o.queryKey[3] === 'item' ? LOADING : ok({ ...INBOX, items: [item] })) }, [...CAPS, 'v2_interventions'])
+      const tree = at(mountArea('page'), `${INSPECT}&stage=design`)
+      const inStep = findAll(stagePanel(tree), n => n.type === 'button' && (n.props['data-action'] === 'run' || /_worker$/.test(String(n.props['data-action'])))).map(h => normText(h.node))
+      return [inStep, findAll(tree, n => /_worker$/.test(String(n.props['data-action']))).map(h => h.node.props['aria-label'])]
+    }
+    const named = ['Send: Layout one', 'Send: Layout two']
+    expect(show(asked(false), [])).toEqual([[], named])
+    expect(show(asked(true), [])).toEqual([[], ['Retry resume: Layout one']])
+    expect(show(asked(false), [DESIGN, revise])).toEqual([['Approve design', 'Request revision'], named])
+    expect(show({ ...asked(false), actions: [...sends, DESIGN, revise] }, [])).toEqual([['Approve design', 'Request revision'], named])
+  })
+
   test('served framing_steps: Define and Design are two steps (a running Define never reads queued; its time ticks); each panel lists its cards and Arenas', () => {
     const anchor = NOW - 65_000
     const latest = { card_id: 't_def1', title: '[define] Spec', status: 'running', vendor: 'anthropic', model_short: 'opus', active_seconds: 10, anchor_epoch_ms: anchor }
@@ -733,7 +759,7 @@ const SDK_REJECT = reviewer('sdk-compat', 'SDK compatibility', 'required', 'reje
 const MAINT_RUNNING = reviewer('maintainability', 'Maintainability', 'advisory', 'pending', 'Running', 'info', { card_id: 't_b7e2d915', model: { provider: 'openai', model: 'gpt-5.1-codex', reasoning_effort: null, source: 'specialist:maintainability' } })
 const WHY = { name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }
 const SR_PINS = { repo: 'acme-api', change_id: 42, expected_head_sha: HEAD_A, specialist_reviewer_ids: ['sdk-compat'], policy_revision: REV, base_branch: 'main' }
-const COUNTERSIGN_SR = action({ kind: 'countersign_specialists', label: 'Countersign 1 specialist review', consequence_label: 'Accepts the failing required specialist reviews (sdk-compat) of change 42.', endpoint: '/countersign', pins: SR_PINS, inputs: [WHY], confirmation: 'confirm', accepts_idempotency_key: true })
+const COUNTERSIGN_SR = action({ kind: 'countersign_specialists', label: 'Countersign 1 specialist review', consequence_label: 'Accepts the failing required specialist reviews (sdk-compat) of change 42.', endpoint: '/countersign', pins: SR_PINS, inputs: [WHY], confirmation: 'hold_or_sha', accepts_idempotency_key: true })
 const roundOf = (index: number | null, head: string | null) => ({ id: `d_r${String(index)}`, index, ts: null, head_sha: head, base_branch: 'main', policy_revision: REV, pr_number: 42, branch: null, workstream: WS, rostered: true })
 const review = (over: Rec = {}) => ({
   state: 'blocked', label: 'Blocked', tone: 'bad', reason: 'SDK compatibility rejected this Change.', policy_revision: REV, head_sha: HEAD_A, base_branch: 'main',
@@ -789,23 +815,26 @@ describe('Unit Inspector: Specialist reviews', () => {
     expect(find(must(section(tree)), hasCls('fc2-act'))).toBeNull()
   })
 
-  test('the served countersign is the one filled control: it requires Why and posts the served pins', async () => {
+  test('the served countersign is the one filled control: its review requires Why and posts the served pins once', async () => {
     envSr(review())
     const m = mountArea('page', { rest: () => ({ ok: true }) })
     let tree = open(m)
     const acts = get(must(section(tree)), hasCls('fc2-sr-acts'))
     expect([get(acts, hasCls('fc2-acts')).props['data-emphasis'], findAll(acts, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual(['primary', ['countersign_specialists']])
     fire(find(acts, byAttr('data-action', 'open-confirm')))
-    tree = open(m)
-    fire(find(must(section(tree)), byAttr('data-action', 'confirm')))
-    await tick()
+    fire(find(must(section(open(m))), byAttr('data-action', 'type-sha')))
+    const edit = (name: string, value: string) => (get(must(section(open(m))), n => n.props['name'] === name || n.props['data-action'] === name).props['onChange'] as (e: unknown) => void)({ target: { value } })
+    const confirm = async () => {
+      fire(find(must(section(open(m))), byAttr('data-action', 'confirm-sha')))
+      await tick()
+    }
+    edit('sha', HEAD_A.slice(0, 7))
+    await confirm()
     tree = open(m)
     const signs = () => m.posts().filter(p => p.path === '/countersign')
     expect([signs(), normText(get(must(section(tree)), byAttr('role', 'alert')))]).toEqual([[], 'Why is required.'])
-    ;(get(must(section(tree)), byAttr('name', 'why')).props['onChange'] as (e: unknown) => void)({ target: { value: 'Intended break.' } })
-    tree = open(m)
-    fire(find(must(section(tree)), byAttr('data-action', 'confirm')))
-    await tick()
+    edit('why', 'Intended break.')
+    await confirm()
     const sent: unknown[] = signs().map(p => [p.path, { ...(p.opts?.body as Rec), idempotency_key: 'k' }])
     expect(sent).toEqual([['/countersign', { ...SR_PINS, why: 'Intended break.', confirmed: true, idempotency_key: 'k' }]])
   })
@@ -894,6 +923,7 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
   const head = (m: Mounted) => get(at(m, INSPECT), hasCls('fc2-insp-head'))
   const act = (tree: unknown, action: string) => find(tree, byAttr('data-action', action))
   const summaryOf = (tree: unknown) => get(tree, byAttr('data-state', 'paused'), 'pause summary')
+  const detailsOf = (tree: unknown) => get(tree, byAttr('data-state', 'paused-details'), 'pause details')
   const RESUMED = { ok: true, workstream: WS, paused: false, already_resumed: false, resume_incomplete: false, decision_id: 'd_r1',
     released: ['t_code1', 't_gone1'], unblocked: [], invalidated: [{ card_id: 't_build1', reason: 'The branch head moved from abcdef0 to 9f8e7d6.' }],
     started: [{ card_id: 't_new', phase: 'verify-code' }], incomplete: [], pending_decisions: 2, next_steps: ['Land change 42 when its checks pass.'], warnings: [] }
@@ -945,8 +975,10 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
     const tree = at(m, INSPECT)
     const badge = get(head(m), hasCls('fc2-badge'))
     expect([normText(badge), find(badge, n => n.type === 'svg') === null, act(head(m), 'pause')]).toEqual(['Paused', false, null])
-    const sum = summaryOf(tree)
-    expect([sum.type, sum.props['aria-labelledby'], normText(get(sum, hasCls('fc2-pause-head')))]).toEqual(['section', 'fc2-pause-h', 'Paused tozes · 12m ago Resume'])
+    const top = summaryOf(tree)
+    expect([top.type, top.props['aria-labelledby'], normText(top)]).toEqual(['section', 'fc2-pause-h', 'Paused tozes · 12m ago Resume'])
+    const sum = detailsOf(tree)
+    expect([sum.type, sum.props['aria-labelledby'], normText(get(sum, n => n.type === 'h3'))]).toEqual(['section', 'fc2-pause-d', 'While paused'])
     expect(findAll(sum, n => n.type === 'h4').map(h => normText(h.node))).toEqual(['Still running · 1', 'Held · 3', 'Waiting for your decision · 2', 'Already sent to the forge · 2'])
     const groups = findAll(sum, hasCls('fc2-stage-group')).map(h => normText(h.node))
     expect(groups).toEqual([
@@ -969,11 +1001,11 @@ describe('Workstream view: pause and resume (served `paused` and `pause`)', () =
 
   test('paused with nothing to report: every group stays and says so; an unread decision count shows no number', () => {
     envP({ ...PAUSED, pause: { ...PAUSE, running: [], held: [], pending_decisions: 0, forge_operations: [] } })
-    const sum = summaryOf(at(mountArea('page'), INSPECT))
+    const sum = detailsOf(at(mountArea('page'), INSPECT))
     expect(findAll(sum, hasCls('fc2-stage-group')).map(h => normText(h.node))).toEqual(['Still running · 0 Nothing is running.', 'Held · 0 Nothing is held.',
       'Waiting for your decision · 0 Nothing is waiting for you.', 'Already sent to the forge · 0 Nothing was sent to the forge before the pause.'])
     envP({ ...PAUSED, pause: { ...PAUSE, held: ['t_gone1'], pending_decisions: null } })
-    const unread = summaryOf(at(mountArea('page'), INSPECT))
+    const unread = detailsOf(at(mountArea('page'), INSPECT))
     expect(findAll(unread, n => n.type === 'h4').map(h => normText(h.node)).slice(1, 3)).toEqual(['Held · 1', 'Waiting for your decision'])
     expect(normText(get(unread, hasCls('fc2-cards')))).toContain('Build round 2')
     expect(normText(findAll(unread, hasCls('fc2-stage-group'))[1]?.node)).toContain('1 card')

@@ -19,12 +19,12 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
-from typing import Any, Optional
+from dataclasses import asdict, dataclass, field
+from typing import Any, NamedTuple, Optional
 
 from ..foundation.ports import RepoIdentity
 from ..foundation.validators import full_sha_or_none, validate_full_sha
-from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, normalize_card_phase
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, SPECIALIST_PHASE, normalize_card_phase, parse_iso
 
 Card = Mapping[str, Any]
 PRIOR_SOURCES_LABEL = "- Prior finding sources:"
@@ -179,7 +179,8 @@ class ReviewTarget:
     """What a Verify round reviews: a numbered ``change`` or a local ``branch``, never both. ``base_commit`` is the
     live tip of a change's base branch on its forge, or the base Mechanical Verification checked for a local branch
     (``None``: unresolved, which never equals a known commit). ``review_base`` is the commit a local branch's reviewers
-    diff against, or the base of a change's diff where its forge stores one (else ``None``)."""
+    diff against, or the base of a change's diff where its forge stores one (else ``None``). ``binding_revision``: the
+    integration binding decision governing the round (``None``: never bound, and then no part of the key)."""
 
     repository: RepoIdentity
     workstream: str
@@ -191,6 +192,7 @@ class ReviewTarget:
     base_commit: Optional[str]
     review_base: Optional[str]
     head_sha: Optional[str]
+    binding_revision: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -237,7 +239,8 @@ def review_key(target: ReviewTarget, policy: ReviewPolicy) -> Optional[str]:
     head = full_sha_or_none(target.head_sha)
     if head is None:
         return None
-    payload = {"v": REVIEW_KEY_VERSION, "target": {**asdict(target), "head_sha": head},
+    facts = {k: v for k, v in asdict(target).items() if k != "binding_revision" or v is not None}
+    payload = {"v": REVIEW_KEY_VERSION, "target": {**facts, "head_sha": head},
                "policy": {**asdict(policy), "specialists": sorted(map(asdict, policy.specialists), key=lambda s: s["id"])}}
     text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return f"rk{REVIEW_KEY_VERSION}_{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
@@ -402,12 +405,14 @@ class SubjectCard:
 @dataclass(frozen=True)
 class SubjectClaim:
     """What a caller said its landing is for. A Card or Panel names a Unit, never which of its rounds decides; ``unit``
-    is a stamped Unit named outright (a status read of its Workstream; no landing passes it)."""
+    is a Unit named outright (a status read of its Workstream or a rerun; no landing passes it). ``None`` as ``unit``
+    names no Unit, unless ``unit_named``: then it is the implicit one."""
 
     workstream: Optional[str] = None
     card_id: Optional[str] = None
     panel_id: Optional[str] = None
     unit: Optional[str] = None
+    unit_named: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -478,7 +483,7 @@ def resolve_subject(target: RoundTarget, claim: SubjectClaim, rounds: Sequence[R
                                            f"{_owner_label(owner)}, not to Workstream {claim.workstream}")
         return SubjectDecision(RoundSubject(target, *owner))
     own = [o for o in owners if (claim.workstream is None or o[0] in ("", claim.workstream))
-           and claim.unit in (None, o[1])]
+           and (o[1] == claim.unit or claim.unit is None and not claim.unit_named)]
     if len(own) == 1:
         return SubjectDecision(RoundSubject(target, *own[0]))
     listed = ", ".join(sorted(map(_owner_label, own or owners)))
@@ -487,8 +492,9 @@ def resolve_subject(target: RoundTarget, claim: SubjectClaim, rounds: Sequence[R
                                        "its Workstream and the Card id of one of its Verify Cards")
     if not owners:
         return SubjectDecision()
+    named = f"Unit {claim.unit} of " if claim.unit is not None else "The implicit Unit of " if claim.unit_named else ""
     return SubjectDecision(RoundSubject(target, *owners[0]) if len(owners) == 1 else None,
-                           f"{'' if claim.unit is None else f'Unit {claim.unit} of '}Workstream {claim.workstream} has no "
+                           f"{named}Workstream {claim.workstream} has no "
                            f"Verification of this target; {listed} reviewed it")
 
 
@@ -717,10 +723,11 @@ def _change_id(value: Any, target: Row) -> int | str:
 
 
 def build_rerun_evidence(*, binding: Row, reviewer: Row, change_id: Any, prior_attempt: Any, prior_card_id: Any,
-                         card_id: Any, budget_epoch: Any = None) -> dict[str, Any]:
+                         card_id: Any, budget_epoch: Any = None, budget: Any = None) -> dict[str, Any]:
     """The ``rerun_specialist`` evidence object; ``ValueError`` on any wrong type (never coerced). ``binding`` is
     `round_binding`, ``reviewer`` its roster row, ``prior_card_id`` ``None`` only for a reviewer that never started,
-    ``budget_epoch`` the owner decision that granted the current allowance (``None``: the first one)."""
+    ``budget_epoch`` the owner decision that granted the current allowance (``None``: the first one), ``budget`` the
+    Unit's ``{retries, max_retries}`` once this one is spent, so a replay repeats the original receipt."""
     prior = _ordinal(prior_attempt, "prior_attempt")
     before = None if prior_card_id is None else _text(prior_card_id, "prior_card_id")
     after = _text(card_id, "card_id")
@@ -738,6 +745,8 @@ def build_rerun_evidence(*, binding: Row, reviewer: Row, change_id: Any, prior_a
         "next": {"attempt": prior + 1, "card_id": after},
         "charge": RERUN_CHARGE,
         "budget_epoch": None if budget_epoch is None else _text(budget_epoch, "budget_epoch"),
+        **({} if budget is None else {"budget": {k: _ordinal(_object(budget).get(k), f"budget.{k}")
+                                                 for k in ("retries", "max_retries")}}),
     }
 
 
@@ -749,7 +758,7 @@ def _well_formed(evidence: Any) -> bool:
         built = build_rerun_evidence(
             binding=_object(ev.get("round")), reviewer=_object(ev.get("reviewer")), change_id=ev.get("change_id"),
             prior_attempt=prior.get("attempt"), prior_card_id=prior.get("card_id"), card_id=following.get("card_id"),
-            budget_epoch=ev.get("budget_epoch"))
+            budget_epoch=ev.get("budget_epoch"), budget=ev.get("budget"))
     except ValueError:
         return False
     return _canonical(built) == _canonical(evidence)
@@ -759,6 +768,13 @@ def rerun_round_id(record: Row) -> Optional[str]:
     """The round a record names, ``None`` when that cannot be read."""
     found = _object(_object(record.get("evidence")).get("round")).get("round_id")
     return found if isinstance(found, str) and found else None
+
+
+def unplaced_rerun_seq(records: Iterable[Row], workstream: Optional[str]) -> int:
+    """The place in the Trail of the newest record that may be of ``workstream`` and names no round (0: none). It may be of
+    any round recorded before it, so which attempts of those count is unknown; a round after it is not affected."""
+    return max((r["seq"] for r in records if rerun_round_id(r) is None and r.get("workstream") in (workstream, "", None)),
+               default=0)
 
 
 def is_advisory_rerun(record: Row) -> bool:
@@ -842,6 +858,48 @@ def effective_roster(row: Row, roster: Row, records: Iterable[Row], *, repo: str
         for rid, r in reviewers.items()]}
 
 
+class ReplacedReviewer(NamedTuple):
+    """One reviewer of one round after its accepted reruns: the Cards of its attempts, oldest first (``""``: the first
+    never started), when the Trail admitted each (`_admitted_at`), and what each reviewed."""
+
+    repo: str
+    head_sha: str
+    reviewer_id: str
+    card_ids: tuple[str, ...]
+    admitted_at: tuple[Optional[float], ...]
+
+
+def _admitted_at(attempt: Row) -> Optional[float]:
+    """The whole second the row that made ``attempt`` was recorded in, the precision of a Card's ``created_at``; ``None``
+    when it is unreadable."""
+    try:
+        return parse_iso(attempt["ts"]).replace(microsecond=0).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def replaced_reviewers(rounds: Iterable[tuple[Row, Optional[Row]]], records: Sequence[Row]) -> list[ReplacedReviewer]:
+    """Every reviewer an unbroken chain of the ``records`` (all of them, in append order) replaced in the ``rounds``:
+    ``spawn_verify`` rows with their parsed rosters (``None``: malformed). A round holding a record that contradicts it or is
+    of another Repository proves none, and neither does one whose Workstream has a record that names no round."""
+    out: list[ReplacedReviewer] = []
+    lost = {str(r.get("workstream") or "") for r in records if rerun_round_id(r) is None}
+    for row, roster in rounds:
+        mine = [r for r in records if rerun_round_id(r) == row["id"]]
+        repos = {str(_object(r["evidence"]["round"]).get("repo")) for r in mine}
+        if roster is None or len(repos) != 1 or lost & {str(row.get("workstream") or ""), ""} \
+                or {r.get("repo_slug") for r in mine} != {row.get("repo_slug")}:
+            continue
+        repo = repos.pop()
+        found = effective_roster(row, roster, mine, repo=repo)
+        if found["attempts_error"] is None:
+            head = str(_object(row.get("evidence")).get("head_sha") or "").lower()
+            out += [ReplacedReviewer(repo, head, r["id"], tuple(str(a["card_id"] or "") for a in r["attempts"]),
+                                     tuple(_admitted_at(a) for a in r["attempts"]))
+                    for r in found["reviewers"] if r["attempts_error"] is None and len(r["attempts"]) > 1]
+    return out
+
+
 def pinned_roster(roster: Row, cards: Mapping[Any, Any]) -> dict[str, Any]:
     """An `effective_roster` as a landing recorded it: each reviewer's attempts end at the Card in ``cards`` (reviewer
     id -> Card id), so an attempt accepted after the landing's own evidence never replaces what it landed on."""
@@ -864,7 +922,21 @@ def with_controlling_cards(evidence: Row, reviewers: Optional[Iterable[Row]]) ->
         return dict(evidence)
     cards = {r["id"]: r["card_id"] for r in reviewers}
     return {**evidence, "specialists": {**roster, "reviewers": [
-        {**r, "card_id": cards.get(r["id"], r.get("card_id"))} for r in roster["reviewers"]]}}
+        {**r, **({"card_id": cards[r["id"]], "start_error": None} if cards.get(r["id"]) not in (None, r.get("card_id")) else {})}
+        for r in roster["reviewers"]]}}
+
+
+def controlling_evidence(row: Row, roster: Optional[Row], records: Sequence[Row], *, repo: str) -> Row:
+    """The ``spawn_verify`` evidence of ``row`` naming each reviewer's controlling Card, from its parsed ``roster`` and the
+    ``records`` naming the round. A reviewer whose attempts contradict each other has none: the round is never whole."""
+    recorded = _object(row.get("evidence"))
+    if not records or roster is None:
+        return recorded
+    found = effective_roster(row, roster, records, repo=repo)
+    evidence = with_controlling_cards(recorded, found["reviewers"])
+    broken = {r["id"] for r in found["reviewers"] if r["attempts_error"] or found["attempts_error"]}
+    return {**evidence, "specialists": {**evidence["specialists"], "reviewers": [
+        {**r, "card_id": None, "start_error": None} if r["id"] in broken else r for r in evidence["specialists"]["reviewers"]]}}
 
 
 # --- What a signature covers, and what may be replaced -----------------------------------------------------------------
@@ -889,9 +961,10 @@ def review_generation(round_id: Any, reviewers: Iterable[Row]) -> Optional[str]:
         f"sg1_{hashlib.sha256(_canonical([str(round_id), attempts]).encode('utf-8')).hexdigest()[:32]}"
 
 
-def rerun_refusal(reviewer: Optional[Row], *, state: str, expected_attempt: Any) -> Optional[str]:
+def rerun_refusal(reviewer: Optional[Row], *, state: str, expected_attempt: Any, card_status: Any = None) -> Optional[str]:
     """Why the recorded evidence admits no replacement of ``reviewer`` (its decided row; ``None``: not on the roster)
-    in ``state``, else ``None``. Live pins, pause and budget are the caller's to check."""
+    in ``state``, else ``None``; ``card_status`` is its controlling Card's. Live pins, pause and budget are the caller's
+    to check."""
     if reviewer is None or not reviewer.get("attempts"):
         return "the reviewer is not on the roster of this Verify round"
     current = reviewer.get("controlling_attempt")
@@ -899,6 +972,9 @@ def rerun_refusal(reviewer: Optional[Row], *, state: str, expected_attempt: Any)
         return "the reviewer's recorded attempts are contradictory; run a fresh full Verify"
     if type(expected_attempt) is not int or expected_attempt != current:
         return f"Attempt {current} controls this review now; read its status again"
+    if state == "pending" and card_status == "blocked":  # it may still be answered, so only the owner ends it
+        return (f"Attempt {current} is pending: its Card {reviewer.get('card_id')} is blocked and will not end by itself. "
+                "Unblock it to let it finish, or archive it and repeat this request")
     if state not in RERUNNABLE_STATES:
         return f"Attempt {current} is {state}; only a settled attempt of a current round can be rerun"
     return None

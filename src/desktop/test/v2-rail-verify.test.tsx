@@ -69,7 +69,7 @@ function serve(u: Rec) {
 }
 
 /** The unit's open override (this fixture serves no `activity`: closed by default). */
-const OPENED = { 'rail.disclosure': [{ id: 'ws\u0000pr:41', open: true, status_at_toggle: '' }] }
+const OPENED = { 'rail.disclosure': [{ id: 'ws\u0000pr:41', open: true }] }
 
 /** The rail with `u` open (`_width` labels the case: one layout at every width). */
 function open(u: Rec, _width: number): Mounted {

@@ -1,10 +1,12 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
+import { useActionExecutor } from '../../api/actions'
 import { revealItem } from '../../api/host'
 import { inLane } from '../../api/lanes'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { gateHref, inspectorHref, itemHref, pageHref } from '../../api/routes'
-import { getInbox, getWorkstreams, v2Key } from '../../api/v2'
+import { getWorkstreams, v2Key } from '../../api/v2'
+import { readInbox } from '../../api/workerAnswer'
 import { CapabilityGate } from '../../components/Capability'
 import { Glyph } from '../../components/Glyph'
 import { marked } from '../../components/Marked'
@@ -102,7 +104,7 @@ function Running({ ctx, taxonomy, total, onNavigate }: { ctx: PluginContext; tax
 }
 
 function InboxRows({ ctx, inbox, taxonomy, onNavigate }: { ctx: PluginContext; inbox: InboxResponse; taxonomy: TaxonomyResponse | null; onNavigate: () => void }) {
-  const need = inLane(inbox.items, 'needs_you')
+  const need = useActionExecutor(ctx).pending(inbox.items)
   const handled = inLane(inbox.items, 'handled')
   return [
     <div key="head" className="fc2-pop-head">
@@ -129,7 +131,7 @@ function MaintenanceLink({ inbox, onNavigate }: { inbox: InboxResponse | undefin
 
 function PopoverContent({ ctx, total, onNavigate }: { ctx: PluginContext; total: number | null; onNavigate: () => void }) {
   const taxonomy = useTaxonomy(ctx)
-  const { query, paused } = useV2Query<InboxResponse>(ctx, { queryKey: v2Key('inbox', 'global'), queryFn: () => getInbox(ctx, { scope: 'global' }) })
+  const { query, paused } = useV2Query<InboxResponse>(ctx, { queryKey: v2Key('inbox', 'global'), queryFn: () => readInbox(ctx, { scope: 'global' }) })
   return [
     <ScreenState key="inbox" query={query} paused={paused}>{data => <InboxRows ctx={ctx} inbox={data} taxonomy={taxonomy} onNavigate={onNavigate} />}</ScreenState>,
     <Running key="run" ctx={ctx} taxonomy={taxonomy} total={total} onNavigate={onNavigate} />,

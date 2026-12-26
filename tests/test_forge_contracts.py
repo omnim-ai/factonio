@@ -375,6 +375,13 @@ class TestGitHubAdapter(unittest.TestCase):
                          ("all", ["state", "isCrossRepository"]))
         with self.assertRaisesRegex(ForgeError, "more than 1000 pull requests"):
             Script((["gh", "pr", "list"], every * 334)).run(self.gh.list_changes, self.repo)
+        self.assertNotIn("--head", argv)
+        script = Script((["gh", "pr", "list"], every))
+        script.run(self.gh.list_changes, self.repo, head_branch="feat/x")
+        argv = script.calls[0][0]
+        self.assertEqual((argv[argv.index("--head") + 1], argv[argv.index("--state") + 1]), ("feat/x", "all"))
+        with self.assertRaises(ValueError):
+            Script().run(self.gh.list_changes, self.repo, head_branch="--web")
         issues = Script((["gh", "issue", "list"], [{"number": 5, "title": "t", "labels": [{"name": "bug"}, 3]}])
                         ).run(self.gh.list_open_issues, self.repo, limit=10)
         self.assertEqual((issues[0].number, issues[0].labels), (5, ("bug",)))
@@ -596,6 +603,10 @@ class TestGitLabAdapter(unittest.TestCase):
             (1, "merged", SHA, False), (2, "closed", SHA, False), (3, "open", SHA, False), (4, "closed", "", False),
             (5, "closed", "", False), (6, "merged", SHA, True), (7, "merged", SHA, True), (8, "open", SHA, True)])
         self.assertEqual(listed[0].head_branch, "a")
+        one = "projects/grp%2Fsub%2Fsvc/merge_requests?state=all&source_branch=feat%2Fx&per_page=100&page=1"
+        self.assertEqual(len(Script((GLAB_API + [one], mrs_all[:1])).run(self.gl.list_changes, self.repo, head_branch="feat/x")), 1)
+        with self.assertRaisesRegex(ForgeError, "exceeds 50 pages"):
+            Script(*[(GLAB_API, full)] * 50).run(self.gl.list_changes, self.repo, head_branch="feat/x")
         with self.assertRaisesRegex(ValueError, "change state must be one of"):
             ChangeSummary(1, "a", "main", SHA, state="locked")
         issues = Script((GLAB_API, [{"iid": i, "title": "t", "labels": ["bug", 1]} for i in range(1, 101)])).run(
@@ -1008,6 +1019,8 @@ class TestLocalAdapter(unittest.TestCase):
         self.assertEqual([c.change_id for c in self.local.list_open_changes(self.repo, checkout=self.cwd)], ["feat/x"])
         self.assertEqual([(c.change_id, c.state, c.is_cross_repository)
                           for c in self.local.list_changes(self.repo, checkout=self.cwd)], [("feat/x", "open", False)])
+        self.assertEqual([len(self.local.list_changes(self.repo, checkout=self.cwd, head_branch=b)) for b in ("feat/x", "feat")],
+                         [1, 0])
         self.assertEqual(self.local.create_change(CreateChangeReq(self.repo, "feat/x", "main", self.head, "T",
                                                                   checkout=self.cwd)).head_sha, self.head)
         with self.assertRaisesRegex(ForgeError, "HEAD drift"):

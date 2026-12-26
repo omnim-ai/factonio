@@ -36,6 +36,8 @@ MERGE_ONLY_DECISIONS = (MERGE_ONLY_REQUEST, MERGE_ONLY_CHOICE)
 # One accepted replacement of a specialist reviewer's attempt (`verification.rounds`), and one attempt's
 # result as its Card run ended (`repos.specialist_results`: audit only, never read by a gate).
 RERUN_SPECIALIST_DECISION = "rerun_specialist"
+RERUN_OWNER_ONLY_ERROR = ("a specialist rerun is owner-only: the owner or the Orchestrator requests it, and it is refused in "
+                          "the factonio worker profile and Kanban worker runs")
 SPECIALIST_RESULT_DECISION = "specialist_result"
 SPECIALIST_ATTEMPT_DECISIONS = (RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION)
 # Private key of a `repos.specialist_gate.specialist_reviews` review (never served): failing reviewer id -> the id of the

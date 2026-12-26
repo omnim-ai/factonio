@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { Hooks, atLocation, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, makeClient, makeStorage, mountArea, must, normText, patchHost, text, tick } from './harness'
+import { Hooks, atLocation, byAttr, deferred, env, expand, find, findAll, fire, get, hasCls, keydown, makeClient, makeStorage, mountArea, must, normText, patchHost, text, tick } from './harness'
 
 const { InboxItem } = await import('../views/inbox/InboxItem')
 
@@ -1001,6 +1001,30 @@ describe('Work tab: a rejected round the owner does not accept', () => {
     expect([handoff(g), normText(get(g, hasCls('fc2-rej-status'))), m.posts()]).toEqual([null, 'Cancelled. No decision made.', []])
   })
 
+  test('while its Countersign is sent and once it was recorded the choice waits, its open handoff closed', async () => {
+    const pins = { repo: 'acme-api', change_id: 42, expected_head_sha: 'a1b2c3d4e5'.repeat(4), verify_card_ids: ['t_code'] }
+    const sign = { ...SIGN, confirmation: 'hold_or_sha', accepts_idempotency_key: true, pins, inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 4000 }] }
+    v2Env(ok(inboxOf([{ ...OPEN, actions: [sign] }])), { caps: REJECT_CAPS })
+    let answer: (v: unknown) => void = () => undefined
+    const m = mountArea('page', { rest: () => new Promise(r => { answer = r }) })
+    const act = (name: string) => find(show(m), byAttr('data-action', name))
+    const edit = (pred: (n: HostNode) => boolean, value: string) => (get(show(m), pred).props['onChange'] as (e: unknown) => void)({ target: { value } })
+    const state = () => { const g = show(m); return [must(trigger(g)).node.props['aria-disabled'], handoff(g), normText(get(g, hasCls('fc2-rej-status')))] }
+    fire(act('review-rejection'))
+    expect(handoff(show(m))).not.toBeNull()
+    fire(act('open-confirm'))
+    edit(byAttr('name', 'why'), 'Fine.')
+    fire(act('type-sha'))
+    edit(byAttr('data-action', 'sha'), 'a1b2c3d')
+    fire(act('confirm-sha'))
+    await tick()
+    expect([state(), m.posts().length]).toEqual([['true', null, 'Countersign is being sent for this round.'], 1])
+    fire(act('review-rejection'))
+    answer({ ok: true })
+    await tick()
+    expect(state()).toEqual(['true', null, 'Countersign was recorded for this round.'])
+  })
+
   test('a changed round closes the open handoff, so stale terms are never on show', () => {
     v2Env(ok(inboxOf([OPEN])), { caps: REJECT_CAPS })
     const m = mountArea('page')
@@ -1051,13 +1075,15 @@ describe('sidebar: a rejected round the owner does not accept', () => {
   }
   const controls = (tree: unknown) => [findAll(tree, byAttr('data-action', 'review-rejection')).map(h => normText(h.node)), findAll(tree, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]
 
-  test('a rejected panel and a rejected specialist of one Unit: each closed row names its review and round and says what failed', () => {
+  test('a rejected panel and a rejected specialist of one Unit: each closed row says which review was rejected; opened, its control names the review and round', () => {
     const rows = [
       { ...open, reason: 'AI review rejected', rejection_choice: { ...choice('dismiss'), review: 'AI review panel vp_1 · Round 2' } },
       { ...open, id: 'sr', kind: 'specialist_rejection', reason: 'Specialist review rejected: SDK compatibility', rejection_choice: { ...choice('dismiss'), review: 'Required specialist reviews · Round 1' } },
-    ].map(it => row(it))
+    ]
+    // Closed, the row is its question and served reason alone: two of one Unit still read apart, and nothing acts.
+    expect(rows.map(it => [normText(get(row(it), byAttr('data-part', 'reason'))), controls(row(it))])).toEqual([['AI review rejected', [[], []]], ['Specialist review rejected: SDK compatibility', [[], []]]])
     const title = String(open['title'])
-    expect(rows.map(t => [get(t, byAttr('data-action', 'review-rejection')).props['aria-label'], normText(get(t, byAttr('data-part', 'reason')))])).toEqual([
+    expect(rows.map(it => row(it, true)).map(t => [get(t, byAttr('data-action', 'review-rejection')).props['aria-label'], normText(get(t, byAttr('data-part', 'reason')))])).toEqual([
       [`Don't accept this round: ${title} · AI review panel vp_1 · Round 2`, 'AI review rejected'],
       [`Don't accept this round: ${title} · Required specialist reviews · Round 1`, 'Specialist review rejected: SDK compatibility'],
     ])
@@ -1071,7 +1097,9 @@ describe('sidebar: a rejected round the owner does not accept', () => {
         for (const variant of ['rail', 'page'] as const) {
           for (const opened of [false, true]) {
             const said = normText(row(it, opened, variant))
-            expect([variant, opened, said.split(String(review)).length - 1, said.split(String(context)).length - 1]).toEqual([variant, opened, 1, 1])
+            // A closed pending question in the sidebar is compact: what failed is in its review.
+            const compact = variant === 'rail' && !opened && !('needs_you' in over)
+            expect([variant, opened, said.split(String(review)).length - 1, said.split(String(context)).length - 1]).toEqual([variant, opened, 1, compact ? 0 : 1])
           }
         }
       }
@@ -1080,12 +1108,10 @@ describe('sidebar: a rejected round the owner does not accept', () => {
     expect(findAll(row({ ...open, rejection_choice: null }), byAttr('data-part', 'review'))).toEqual([])
   })
 
-  test('closed or opened, the row holds one pair in compact buttons with the effect in view', () => {
-    for (const opened of [false, true]) {
-      const tree = row(open, opened)
-      expect([opened, ...controls(tree)]).toEqual([opened, ["Don't accept this round"], ['countersign']])
-      expect([normText(get(tree, byAttr('data-part', 'rejection-line'))), get(tree, byAttr('data-action', 'review-rejection')).props['className']]).toEqual(['Effect.', 'fc2-btn fc2-btn--sm'])
-    }
+  test('opened, the row holds one pair in compact buttons with the effect in view; closed, none', () => {
+    const tree = row(open, true)
+    expect([controls(row(open)), controls(tree)]).toEqual([[[], []], [["Don't accept this round"], ['countersign']]])
+    expect([normText(get(tree, byAttr('data-part', 'rejection-line'))), get(tree, byAttr('data-action', 'review-rejection')).props['className']]).toEqual(['Effect.', 'fc2-btn fc2-btn--sm'])
   })
 
   test('a dismissed row reaches Undo dismissal without opening it; a quiet Retry row stays without controls', () => {
@@ -1096,4 +1122,129 @@ describe('sidebar: a rejected round the owner does not accept', () => {
     }
     expect(controls(row({ ...held, rejection_choice: null }))).toEqual([[], []])
   })
+})
+
+// --- the owner's answer in the card (`answer_worker` / `resume_worker`) -------------------------------------------
+
+describe('Work tab: answering a worker in the card', () => {
+  const sendOf = (id: string, option: string, over: Rec = {}) => action({ kind: 'answer_worker', label: 'Send', consequence_label: 'Click Send to post that answer as a comment and resume only this Card.',
+    endpoint: `/v2/inbox/${id}/answer`, pins: { request_key: `k-${id}`, op: 'answer', option_id: option, intent: `i-${option}` }, ...over })
+  const resumeOf = (id: string, over: Rec = {}) => action({ kind: 'resume_worker', label: 'Retry resume', consequence_label: 'Retries only this Card. No new answer or comment.',
+    endpoint: `/v2/inbox/${id}/answer`, pins: { request_key: `k-${id}`, op: 'resume', intent: 'i-resume' }, ...over })
+  const asked = (id: string, title: string, goal: string | null, why: string, over: Rec = {}, actions = OPTIONS.map(o => sendOf(id, o.id))) => item({
+    id, kind: 'reply_blocked', title, card_id: `t_${id.slice(-8)}`, actions,
+    intervention: iv({ headline: 'Which cases must stay fast?', why, goal, options: OPTIONS, recommendation: { option_id: 'two', why: 'It covers both.' }, responses: OPTIONS.map(draftOf),
+      request_key: `k-${id}`, answer: null, ...over }),
+  })
+  const A_ID = 'reply_blocked-0000000000000aa1'
+  const ASKED = asked(A_ID, 'Build: sidebar budget', 'Fast sidebar', 'The sidebar gate needs its cases.')
+  const OTHER = asked('reply_blocked-0000000000000aa2', 'Build: export budget', 'Reliable export', 'The export gate needs its cases.')
+  const SAVED = asked(A_ID, 'Build: sidebar budget', 'Fast sidebar', 'The sidebar gate needs its cases.', { answer: { option_id: 'one', label: 'Restart at 1x only' }, responses: [] }, [resumeOf(A_ID)])
+  const NEWER = asked(A_ID, 'Build: sidebar budget', 'Fast sidebar', 'A new reason.', { headline: 'Which hosts count?', request_key: 'k-newer' })
+  const HREF = `#/factonio?tab=work&item=${A_ID}`
+  const refusal = (status: number, code: string, message: string) => () => Promise.reject({ status, body: { detail: { code, message } } })
+  const sends = (n: HostNode) => findAll(n, byAttr('data-action', 'answer_worker')).map(h => h.node)
+  const button = (n: HostNode, name: string) => find(n, byAttr('data-action', name))
+  const end = (n: HostNode) => findAll(n, byAttr('data-part', 'answer-end')).map(h => [h.node.props['data-end'], normText(h.node)])
+  const settle = async () => { await tick(); await tick() }
+
+  test('the goal, the reason and each consequence are in view with everything folded; only Send posts, once, with the served pins', async () => {
+    cardEnv([ASKED, OTHER], (o: Opts) => ok(detailOf(o.queryKey[4] === A_ID ? ASKED : OTHER)))
+    const gateNow = deferred<unknown>()
+    const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? gateNow.promise : {}) })
+    const c = card(at(m, HREF))
+    expect([normText(get(c, hasCls('fc2-iv-headline'))), normText(get(c, hasCls('fc2-iv-meta'))), normText(get(c, byAttr('data-part', 'work')))])
+      .toEqual(['Which cases must stay fast?', 'Decision \u00b7 Build: sidebar budget \u00b7 acme-api \u00b7 5m ago', 'Goal: Fast sidebar The sidebar gate needs its cases.'])
+    expect(discs(c)).toEqual([['Draft in chat instead', 'false'], ['Card details', 'false']])
+    expect(findAll(c, n => n.props['data-option'] !== undefined).map(h => normText(h.node))).toEqual(OPTIONS.map(o => `${o.label}${o.recommended ? ' Recommended' : ''} ${o.consequence} Send`))
+    expect(sends(c).map(n => n.props['aria-label'])).toEqual(OPTIONS.map(o => `Send: ${o.label}`))
+    expect(findAll(c, byAttr('data-part', 'effect')).map(h => normText(h.node))).toEqual(['Click Send to post that answer as a comment and resume only this Card.'])
+    expect([findAll(c, n => n.props['onClick'] !== undefined && n.type !== 'button').length, filled(c)]).toEqual([0, []])
+    fire(find(c, byAttr('aria-label', 'Send: Restart at 1x only')))
+    const busy = card(again(m))
+    expect([normText(get(busy, byAttr('data-part', 'sending'))), sends(busy).map(n => n.props['aria-disabled'])]).toEqual(['Sending \u201cRestart at 1x only\u201d\u2026', ['true', 'true', 'true']])
+    for (const n of sends(busy)) fire({ node: n, anc: [] } as never)
+    expect(m.posts()).toEqual([{ path: `/v2/inbox/${A_ID}/answer`, opts: { method: 'POST', body: { request_key: `k-${A_ID}`, op: 'answer', option_id: 'one', intent: 'i-one', confirmed: true } } }])
+    // Confirmed: the receipt takes focus, and stays after the item leaves the Inbox.
+    gateNow.resolve({ ok: true })
+    await settle()
+    const said = 'Answered: Restart at 1x only Your answer was added as a comment. This Card resumed and is queued to run.'
+    expect([end(card(again(m))), sends(card(again(m)))]).toEqual([[['sent', said]], []])
+    expect(m.focusLog.at(-1)).toContain('Answered: Restart at 1x only')
+    cardEnv([OTHER])
+    const receipt = get(detail(at(m, HREF)), byAttr('data-part', 'answer-receipt'))
+    expect([normText(receipt), m.posts().length]).toEqual([`Which cases must stay fast? Build: sidebar budget \u00b7 acme-api ${said}`, 1])
+    expect(find(detail(at(m, '#/factonio?tab=work')), byAttr('data-part', 'answer-receipt'))).not.toBeNull()
+    // It lasts while it is in view: picking another gate drops it.
+    fire(find(pickById(again(m), String(OTHER.id)), n => n.type === 'button'))
+    expect(normText(detail(at(m, HREF)))).toContain('That gate is closed')
+    cardEnv([NEWER])
+    const next = card(at(m, HREF))
+    expect([end(next), sends(next).length]).toEqual([[], 3])
+  })
+
+  test('switching between similar questions shows each one\u2019s own work and keeps no state of the other', () => {
+    cardEnv([ASKED, OTHER], (o: Opts) => ok(detailOf(o.queryKey[4] === A_ID ? ASKED : OTHER)))
+    const m = mountArea('page')
+    const work = (id: unknown) => normText(get(card(at(m, `#/factonio?tab=work&item=${String(id)}`)), byAttr('data-part', 'work')))
+    expect([work(ASKED.id), work(OTHER.id), work(ASKED.id)]).toEqual(['Goal: Fast sidebar The sidebar gate needs its cases.', 'Goal: Reliable export The export gate needs its cases.', 'Goal: Fast sidebar The sidebar gate needs its cases.'])
+    cardEnv([asked(A_ID, 'Build: sidebar budget', null, 'The sidebar gate needs its cases.')])
+    expect(work(A_ID)).toBe('The sidebar gate needs its cases.')
+  })
+
+  test('drafts stay unsent drafts behind their own disclosure; who can act and the message are Card details', async () => {
+    cardEnv([ASKED], ok(detailOf(ASKED)))
+    const m = mountArea('page')
+    openDisc(card(at(m, HREF)), 'Draft in chat instead')
+    const c = card(again(m))
+    expect(findAll(c, byAttr('data-action', 'draft-response')).length).toBe(3)
+    const drafts: string[] = []
+    const restore = patchHost({ composer: { insertText: async (_s: unknown, t: string) => { drafts.push(t); return true }, focus: () => undefined } })
+    try {
+      fire(find(c, n => n.props['data-response'] === 'all'))
+      await tick()
+    } finally { restore() }
+    expect([drafts.length, m.posts()]).toEqual([1, []])
+    openDisc(card(again(m)), 'Card details')
+    const open = card(again(m))
+    expect(order(open).slice(-3)).toEqual(['Who can act', 'Worker\u2019s recommendation', 'more'])
+    expect(discs(open).map(d => d[0])).toContain('Worker message')
+  })
+
+  test('saved but not resumed: the choice and only Retry resume, at once and after a reload; the retry never answers again', async () => {
+    cardEnv([ASKED])
+    let reply: () => unknown = refusal(409, 'resume_pending', 'Your answer is saved, but this attempt did not resume the Card.')
+    const m = mountArea('page', { rest: (_p, o) => (o?.method === 'POST' ? reply() : {}) })
+    fire(find(card(at(m, HREF)), byAttr('aria-label', 'Send: Restart at 1x only')))
+    cardEnv([SAVED])
+    await settle()
+    let c = card(again(m))
+    const said = (message: string) => `Answer saved: Restart at 1x only ${message} Retry resume Retries only this Card. No new answer or comment.`
+    expect([end(c), sends(c), discs(c).map(d => d[0])]).toEqual([[['refused', said('Your answer is saved, but this attempt did not resume the Card.')]], [], ['Card details']])
+    c = card(at(mountArea('page'), HREF))  // a reload: no kept state
+    expect([end(c), sends(c)]).toEqual([[['saved', said('The comment was added, but this Card is still blocked.')]], []])
+    reply = () => ({ ok: true })
+    fire(button(card(again(m)), 'resume_worker'))
+    await settle()
+    expect(m.posts().at(-1)?.opts?.body).toEqual({ request_key: `k-${A_ID}`, op: 'resume', intent: 'i-resume', confirmed: true })
+    expect([end(card(again(m))), m.posts().length]).toEqual([[['sent', 'Answered: Restart at 1x only This Card resumed and is queued to run. No new comment was added.']], 2])
+  })
+})
+
+describe('Work tab: a gate decided here', () => {
+  for (const ok_ of [true, false]) {
+    test(ok_ ? 'leaves the badge and the heading at once, its row kept for the receipt' : 'a failed write leaves both counts', async () => {
+      const two = item({ id: 'land_change-0000000000000009', title: 'PR #43', unit_key: 'pr:43', actions: [action({ pins: { repo: 'acme/api', change_id: 43 } })] })
+      v2Env(ok(inboxOf([LAND, two])))
+      const m = mountArea('page', { rest: () => (ok_ ? { ok: true } : Promise.reject({ status: 500, body: { detail: 'No.' } })) })
+      const state = () => {
+        const tree = at(m, `#/factonio?tab=work&item=${String(LAND.id)}`)
+        return [normText(get(tree, byAttr('data-badge', 'need-you'))), gateSections(tree)[0]?.head, picks(tree).length, find(gate(tree), hasCls('fc2-receipt')) !== null]
+      }
+      expect(state()).toEqual(['2', 'Needs you \u00b7 2', 2, false])
+      fire(find(gate(m.render()), byAttr('data-action', 'run')))
+      for (let i = 0; i < 5; i++) await tick()
+      expect(state()).toEqual(ok_ ? ['1', 'Needs you \u00b7 1', 2, true] : ['2', 'Needs you \u00b7 2', 2, false])
+    })
+  }
 })

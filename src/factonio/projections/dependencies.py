@@ -26,9 +26,11 @@ VERIFY_NOT_STARTED = "Its Build passed. Verify hasn't started yet."
 UNKNOWN = "We don't know why this Unit is queued."
 MAX_NODES = 200  # a larger Task DAG serves no plan (never a clipped prefix)
 
-_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})")
+_FENCE_RE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")  # a backtick later in the line makes it inline code
 _HEADING_RE = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
 _DAG_HEADING_RE = re.compile(r" {0,3}##[ \t]+Task DAG\b")
+# Any heading that names a Task DAG, at any level: a plan `parse_task_dag` rejects is still a plan.
+_ANY_DAG_HEADING_RE = re.compile(r" {0,3}#{1,6}[ \t].*\btask[ \t]+dag\b", re.IGNORECASE)
 _ITEM_RE = re.compile(r"([ \t]*)(?:([1-9][0-9]{0,5})\.|[-*+])[ \t]+`([^`]*)`:(.*)")
 _CLAUSE_RE = re.compile(r"(.*?)\(depends on:([^()]*)\)[ \t]*", re.IGNORECASE)
 _NUMBER_RE = re.compile(r"[1-9][0-9]{0,5}")
@@ -41,6 +43,33 @@ class _Item(NamedTuple):
     refs: tuple[tuple[bool, str], ...]  # ``(backticked, token)`` of each ``depends on`` reference
 
 
+def _lines(text: str) -> list[str]:
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def _fence_after(fence: Optional[str], line: str) -> Optional[str]:
+    """The code fence open after ``line`` when ``fence`` (its opening marker, else ``None``) was open before it."""
+    if fence is None:
+        opener = _FENCE_RE.match(line)
+        return opener.group(1) if opener is not None else None
+    return None if re.fullmatch(rf" {{0,3}}{fence[0]}{{{len(fence)},}}[ \t]*", line) else fence
+
+
+def names_task_dag(text: str) -> bool:
+    """Whether any heading of ``text`` names a Task DAG, usable or not. One inside fenced code is an example; a fence
+    that never closes proves no example, so a heading after it still counts."""
+    fence: Optional[str] = None
+    fenced = False
+    for line in _lines(text):
+        if _ANY_DAG_HEADING_RE.match(line):
+            if fence is None:
+                return True
+            fenced = True
+        fence = _fence_after(fence, line)
+        fenced = fenced and fence is not None
+    return fenced
+
+
 def _section(text: str) -> Optional[list[str]]:
     """The lines of the one level-two ``Task DAG`` section (to the next column-zero level-one / two heading or EOF),
     else ``None``. Fenced code outside the section is skipped, so a fenced example heading never starts it; inside it
@@ -49,18 +78,17 @@ def _section(text: str) -> Optional[list[str]]:
     sections: list[list[str]] = []
     current: Optional[list[str]] = None
     fence: Optional[str] = None
-    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    for line in _lines(text):
         if fence is not None:
-            if re.fullmatch(rf" {{0,3}}{fence[0]}{{{len(fence)},}}[ \t]*", line):
-                fence = None
+            fence = _fence_after(fence, line)
         elif (heading := _HEADING_RE.match(line)) is not None and len(heading.group(1)) <= 2 \
                 and (current is None or line[:1] == "#"):
             current = [] if _DAG_HEADING_RE.match(line) else None
             sections += [current] if current is not None else []
         elif current is not None:
             current.append(line)
-        elif (opener := _FENCE_RE.match(line)) is not None:
-            fence = opener.group(1)
+        else:
+            fence = _fence_after(None, line)
     return sections[0] if len(sections) == 1 else None
 
 

@@ -52,12 +52,12 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, ciFreshnessScene, directGatesScene, insightsScene, interventionScene, laneScene, mountHostComposer, qaOverflow, resourcesScene, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workDepsScene }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, ciFreshnessScene, directGatesScene, insightsScene, interventionScene, laneScene, mountHostComposer, qaOverflow, resourcesScene, retryLimitScene, V2_DRAFT_STATES, v2DraftScene, workActiveScene, workDepsScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
     // blockers, then the same five); calm lands on the Work list with nothing selected.
-    // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards and lands on the Work tab with
+    // `?scene=decision|recovery|recovery-cleared|long|missing|answer` serves intervention cards and lands on the Work tab with
     // the first one selected (`interventionScene`; `&check=present|unavailable` on `recovery`, `&tab=work&item=<id>`).
     const qs = new URLSearchParams(location.search);
     // `?scene=dependencies|dependencies-no-plan|dependencies-stress|dependencies-legacy` serves Unit dependencies and
@@ -74,7 +74,8 @@ DASHBOARD_HTML = f"""<!doctype html>
     // passing CI (`ciFreshnessScene`), in the Inspector at its Merge Gate.
     // `?scene=direct-gates`: one waiting Plan, Promise and Merge-only decision (`directGatesScene`), on the Work list.
     // `?tab=resources|settings&section=policy&scene=resources-live|stale|legacy|editor|policy-error` (`resourcesScene`).
-    const lanes = cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? resourcesScene(qs.get('scene')) ?? retryLimit?.answer;
+    // `?tab=work&scene=work-active`: a long Work tab of invented Workstreams (`workActiveScene`).
+    const lanes = workActiveScene(qs.get('scene'))?.answer ?? cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? resourcesScene(qs.get('scene')) ?? retryLimit?.answer;
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
     // drafts it (`ready` with a model, `partial` the model timed out, `unconfigured` no evidence model).
@@ -99,7 +100,7 @@ DASHBOARD_HTML = f"""<!doctype html>
 
     // dashboard.png is the Work tab with PR #352 open in the Inspector beside the list, unless the URL names a tab
     // (`?tab=work&item=` is inbox.png: the selected gate). The status-bar Beacon reads GET /status.attention.
-    if (!qs.has('tab')) history.replaceState(null, '', location.pathname + (retryLimit ? retryLimit.href : cards || qs.get('scene') === 'calm' ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
+    if (!qs.has('tab')) history.replaceState(null, '', location.pathname + (retryLimit ? retryLimit.href : cards ? `?tab=work&item=${{encodeURIComponent(cards.open[0])}}` : qs.get('scene') === 'calm' ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
     if (deps && !qs.has('ws')) history.replaceState(null, '', `${{location.pathname}}?${{new URLSearchParams({{ ...Object.fromEntries(qs), tab: 'work', ws: deps.ws }})}}`);
     if (drafting && !new URLSearchParams(location.search).has('preset')) history.replaceState(null, '', `${{location.pathname}}${{location.search}}&preset=flagged`);
     mountHostComposer(qs.get('scene'));
@@ -210,7 +211,7 @@ SIDEBAR_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, cardsScene, ciFreshnessScene, dependenciesScene, dependenciesQa, directGatesScene, interventionScene, laneScene, markDoneScene, mountHostComposer, qaOverflow, railFault, retryLimitScene, retryScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_ITEMS_OPEN, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, cardsScene, ciFreshnessScene, dependenciesScene, dependenciesQa, directGatesScene, interventionScene, laneScene, markDoneScene, mountHostComposer, pressAll, closedAsk, CLOSED_ACTIVE_UNITS, CLOSED_TROUBLED_STAGES, qaOverflow, railFault, retryLimitScene, retryScene, signScene, verifyScene, RAIL_GLOBAL_INBOX, RAIL_LAND_ID, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     // Global reads of this scene: 4 need you across chats (3 here), with the real inbox-kind labels.
     window.__fcV2Scene = (route, query) => {{
@@ -231,7 +232,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     // assessment step's Cases (`retryLimitScene`);
     // `?scene=dependencies|dependencies-open|dependencies-no-plan|dependencies-stress|dependencies-legacy|dependencies-ids` serves Unit
     // dependencies and Queued reasons (`dependenciesScene`; `&deps=open|closed` overrides where the row starts);
-    // `?scene=decision|recovery|recovery-cleared|long|missing` serves intervention cards, opened in the stack
+    // `?scene=decision|recovery|recovery-cleared|long|missing|answer` serves intervention cards, the first one open
     // (`interventionScene`; `&check=present|unavailable` on `recovery`);
     // `?scene=mark-done` advertises `workstream_done`: the workstream menu offers `Mark Done`, whose POST succeeds, or
     // with `&refuse=1` is refused inline (`markDoneScene`);
@@ -243,7 +244,8 @@ SIDEBAR_HTML = f"""<!doctype html>
     const markDone = markDoneScene(qs.get('scene'), qs.get('refuse') === '1');
     // `?scene=direct-gates` serves one waiting Plan, Promise and Merge-only decision (`directGatesScene`).
     // `?scene=ci-freshness` expands Unit #7 with freshly pending CI that only due scoped refreshes advance (`ciFreshnessScene`).
-    const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene')) ?? ciFreshnessScene(qs.get('scene')) ?? directGatesScene(qs.get('scene'));
+    const qaCards = cardsScene(qs.get('scene')) ?? retryScene(qs.get('scene')) ?? retryLimitScene(qs.get('scene')) ?? ciFreshnessScene(qs.get('scene')) ?? directGatesScene(qs.get('scene'))
+      ?? signScene(qs.get('scene'), qs.get('refuse') === '1');  // `?scene=sign`: two countersigns on one Unit, with slow writes and reads
     const deps = dependenciesScene(qs.get('scene'));
     const lanes = verify?.answer ?? cards?.answer ?? markDone?.answer ?? qaCards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'sidebar');
     if (lanes) {{
@@ -258,7 +260,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     const {{ regs }} = await bootPlugin((path) => {{
       if (path.startsWith('/workstreams/') && path.endsWith('/archive')) return {{ ok: true, archived: true, archived_count: 0 }};
       return markDone?.rest(path) ?? {{}};
-    }}, verify?.stored ?? cards?.stored ?? qaCards?.stored ?? deps?.stored ?? {{ 'rail.disclosure': RAIL_OPEN, 'rail.items': RAIL_ITEMS_OPEN }});
+    }}, verify?.stored ?? cards?.stored ?? qaCards?.stored ?? deps?.stored ?? {{}});
 
     const paneW = Number(qs.get('pane'));
     if ([260, 280, 320, 344, 480, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
@@ -272,9 +274,16 @@ SIDEBAR_HTML = f"""<!doctype html>
     // A verify scene's Workstream is not Active (waiting / done): open its section so the stored Unit shows.
     if (verify) document.querySelectorAll('[data-action="toggle-ws"][aria-expanded="false"]').forEach(b => b.click());
     if (verify) await settle(120);
-    // An intervention scene opens more items than the stack's fold shows: unfold it.
-    if (cards?.unfold) document.querySelector('[data-action="fold-needs"][aria-expanded="false"]')?.click();
-    if (cards?.unfold) await settle(120);
+    // Units and stages start closed: these scenes show their insides, so press open what moves or is in trouble.
+    if (verify || deps || (qaCards && qs.get('scene') !== 'sign')) {{
+      await pressAll(CLOSED_ACTIVE_UNITS, settle);
+      await pressAll(CLOSED_TROUBLED_STAGES, settle);
+    }}
+    // `?open=1` (the README capture): the default sidebar after two presses, the first question's review and the Unit in verification.
+    if (qs.get('open') === '1') {{
+      await pressAll(closedAsk(RAIL_LAND_ID), settle);
+      await pressAll('.fc2-u[data-unit="pr:354"] [data-action="toggle-unit"][aria-expanded="false"]', settle);
+    }}
     if (qs.get('archive') === '1') {{
       document.querySelector('[data-action="ws-menu"]')?.click();
       await settle();
@@ -292,7 +301,12 @@ SIDEBAR_HTML = f"""<!doctype html>
     }}
     // Controls clipped by the pane edge, a horizontally scrolling rail and clipped card text land in data-qa-overflow
     // (an intervention scene with no card rendered: `fc2-iv:missing`); `?qa=1` measures every card disclosure open.
-    const found = await qaOverflow(['.fc2-rail'], settle, qs.get('qa') === '1');
+    // An intervention scene opens and measures its questions one at a time (one review opens at once), its first last.
+    const found = [];
+    for (const id of cards ? [...cards.open.slice(1), cards.open[0]] : [null]) {{
+      if (id !== null) await pressAll(closedAsk(id), settle);
+      found.push(...await qaOverflow(['.fc2-rail'], settle, qs.get('qa') === '1'));
+    }}
     if (cards && !document.querySelector('.fc2-rail .fc2-iv')) found.push('fc2-iv:missing');
     if (deps) found.push(...dependenciesQa(document.querySelector('.fc2-rail')));
     document.body.dataset.qaOverflow = found.join(',');
@@ -347,7 +361,7 @@ RAIL_LAYOUT_HTML = f"""<!doctype html>
     }};
     window.__fcMock = {{ sessionId: RAIL_SESSION, visible: true, __version: 1 }};
     // The waiting header starts closed (a stored override), so each flip leaves enough open to scroll at every width.
-    const {{ regs }} = await bootPlugin(() => ({{}}), {{ 'rail.filter': 'all', 'rail.disclosure': [{{ id: 'wait-badge', open: false, status_at_toggle: 'waiting' }}] }});
+    const {{ regs }} = await bootPlugin(() => ({{}}), {{ 'rail.filter': 'all', 'rail.disclosure': [{{ id: 'wait-badge', open: false }}] }});
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
     const settle = (ms = 80) => new Promise(r => setTimeout(r, ms));
     const box = (el) => {{
@@ -505,7 +519,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount, __rerender }} from 'react';
-    import {{ bootPlugin, railCard, railCi, railDesignActions, railDetail, railGate, railInbox, railItem, railList, railOpened, railRound, railUnit, railWs, v2Action, RAIL_MECH_PASS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, railCard, railCi, railDesignActions, railDetail, railGate, railInbox, railItem, railList, railOpened, pressAll, closedAsk, CLOSED_TROUBLED_STAGES, railRound, railUnit, railWs, v2Action, RAIL_MECH_PASS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     const SESSION = 'sess_demo';
     const WS = 'acme-payments-api-rate-limit-i42';
@@ -662,6 +676,9 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         // A done workstream starts folded: unfold it where the step shows PR #42's Signal Spine.
         if (current.open) document.querySelector('[data-action="toggle-ws"][aria-expanded="false"]')?.click();
         await settle(80);
+        // Everything starts closed: open what the step is about, the question that waits or the stage in trouble.
+        for (const i of (current.items || []).filter(i => i.needs_you)) await pressAll(closedAsk(i.id), settle);
+        if (current.open) await pressAll(`.fc2-done .fc2-disc-btn[aria-expanded="false"], ${{CLOSED_TROUBLED_STAGES}}`, settle);
       }}
     }};
 

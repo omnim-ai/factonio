@@ -153,10 +153,16 @@ export async function settle(m: Mounted, n = 6): Promise<unknown> {
   for (let i = 0; i < n; i++) { m.render(); await flush() }
   return m.render()
 }
-/** Advance fake time to `T0 + ms` in 1 s steps, rendering each step. */
+/** Whether a timer callback ran since `until` last rendered (noted by `watchTimers`). */
+let timerRan = false
+/** Advance fake time to `T0 + ms` in 1 s steps, rendering the first step and each step a timer fired in: nothing
+ * changes in the idle steps between, and rendering them made the long waits time out on a loaded machine. */
 export async function until(m: Mounted, ms: number): Promise<unknown> {
+  timerRan = true
   while (Date.now() < T0 + ms) {
     jest.advanceTimersByTime(Math.min(1000, T0 + ms - Date.now()))
+    if (!timerRan) continue
+    timerRan = false
     await settle(m, 2)
   }
   return settle(m)
@@ -183,9 +189,12 @@ export const inspector = (tree: unknown) => {
   }
 }
 
+/** Storage of an owner who opened these units' spines (a unit starts closed). */
+export const unitsOpened = (...keys: string[]) => makeStorage({ 'rail.disclosure': keys.map(k => ({ id: `${WS}\u0000${k}`, open: true })) })
+
 export function mountRail(s: Server): Mounted {
   ;(globalThis as Rec)['ResizeObserver'] = class { constructor(private readonly cb: (e: unknown[]) => void) {} observe() { this.cb([{ contentRect: { width: 260 } }]) } disconnect() { /* none */ } }
-  const m = mountArea('pane', { focused: S, storage: makeStorage(), rest: s.rest })
+  const m = mountArea('pane', { focused: S, storage: unitsOpened('pr:7'), rest: s.rest })
   hostCache(m)
   setLocation('')
   return m
@@ -199,11 +208,17 @@ export const rail = (tree: unknown) => {
     gateOpen: toggle?.node.props['aria-expanded'] ?? null, facts: text(find(row, hasCls('fc2-facts'))?.node ?? null) }
 }
 
-// The harness's own `document` (and any `ResizeObserver`): restored after each test, so later files keep them.
-const HOST_GLOBALS = ['document', 'ResizeObserver'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const)
+/** Note every callback the timer function `name` runs, for `until`. */
+function watchTimers(name: 'setTimeout' | 'setInterval'): void {
+  const start = globalThis[name] as (fn: () => void, ms?: number) => unknown
+  Object.assign(globalThis, { [name]: (fn: () => void, ms?: number) => start(() => { timerRan = true; fn() }, ms) })
+}
+
+// The harness's own `document` (any `ResizeObserver`, the unwatched timers): restored after each test, so later files keep them.
+const HOST_GLOBALS = ['document', 'ResizeObserver', 'setTimeout', 'setInterval'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const)
 /** Each test of the calling file starts at `T0` on a fake clock and gets the host globals back afterwards. */
 export function ciClockPerTest(): void {
-  beforeEach(() => { jest.useFakeTimers(); jest.setSystemTime(T0) })
+  beforeEach(() => { jest.useFakeTimers(); jest.setSystemTime(T0); watchTimers('setTimeout'); watchTimers('setInterval') })
   afterEach(() => {
     jest.useRealTimers()
     env.queryData = {}

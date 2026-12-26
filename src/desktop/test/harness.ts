@@ -336,7 +336,8 @@ let dirtyPass: ReadonlySet<string> | null = null
 function renderComponent(el: Element & { type: Component }, p: string, force: boolean): unknown {
   const hooks = env.hooks
   const name = el.type.name || 'anon'
-  const path = `${p}/${name}`
+  // A changed key is a new mount, also for a component returned alone (React's rule).
+  const path = el.key === null || el.key === undefined ? `${p}/${name}` : `${p}/${name}#${el.key}`
   const call = force || dirtyPass === null || dirtyPass.has(path) || !hooks.outputs.has(path)
   const prev = hooks.enter(path)
   let out: unknown
@@ -396,6 +397,17 @@ export function get(tree: unknown, pred: (n: HostNode) => boolean, what = 'node'
   if (hit === null) throw new Error(`${what} not found`)
   return hit.node
 }
+
+/** The rail's pending question rows, in display order, wherever they sit; one of them by id. */
+export const askRows = (tree: unknown): HostNode[] => findAll(tree, n => n.type === 'ul' && hasCls('fc2-asks')(n)).flatMap(h => findAll(h.node, n => n.type === 'li' && n.props['data-variant'] === 'rail')).map(h => h.node)
+export const askIds = (tree: unknown): unknown[] => askRows(tree).map(n => n.props['data-id'])
+export function askItem(tree: unknown, id: string): HostNode {
+  const hits = askRows(tree).filter(n => n.props['data-id'] === id)
+  if (hits.length !== 1) throw new Error(`question ${id}: ${hits.length} rows`)
+  return hits[0] as HostNode
+}
+/** Opens (or closes) one question by its own row. */
+export const toggleAsk = (m: { render(): unknown }, id: string) => fire(find(askItem(m.render(), id), byAttr('data-action', 'toggle-item')))
 
 export function text(node: unknown): string {
   if (node === null || node === undefined || typeof node === 'boolean') return ''
@@ -480,13 +492,16 @@ export function attachRefs(tree: unknown, focusLog: string[], attached: Set<unkn
     const ref = n.props['ref']
     if (ref !== undefined && ref !== null) now.push([ref, n])
   })
+  // A test that says where focus is (`document.activeElement`, by name) gets elements that know whether they hold it.
+  const models = (globalThis.document as Partial<Document> | undefined)?.activeElement !== undefined
   const live = new Set(now.map(([ref]) => ref))
   for (const ref of attached) if (!live.has(ref)) setRef(ref, null)
   attached.clear()
   for (const [ref, n] of now) {
     attached.add(ref)
     const name = n.props['role'] === 'dialog' ? 'dialog' : String(n.props['id'] ?? n.props['aria-label'] ?? text(n).trim())
-    setRef(ref, { tag: n.type, name, disabled: n.props['disabled'] === true, focus: () => { focusLog.push(name) }, scrollIntoView: () => { env.scrolls.push(name) } })
+    setRef(ref, { tag: n.type, name, disabled: n.props['disabled'] === true, focus: () => { focusLog.push(name) }, scrollIntoView: () => { env.scrolls.push(name) },
+      ...(models ? { contains: (at: { name?: string } | null) => at?.name === name } : {}) })
   }
 }
 
@@ -575,8 +590,9 @@ export function mountAreas(ids: readonly string[], opts: MountOptions = {}): Mou
 
 function mountRegistered(regs: readonly PluginContribution[], rests: RestCall[], id: string): Mounted {
   const area = regs.find(r => r.id === id)
-  if (area?.render === undefined) throw new Error(`${id} not registered`)
-  const areaRender = area.render
+  // A transcript directive renders from its data, with the attributes the transcript parsed (here none).
+  const areaRender = area?.render ?? (area?.data as { render?: (props: object) => unknown } | undefined)?.render?.bind(null, {})
+  if (areaRender === undefined) throw new Error(`${id} not registered`)
   const hooks = new Hooks()
   // Runs after the current test, or at the end of the describe / file that mounted it.
   afterAll(() => { hooks.unmount() })

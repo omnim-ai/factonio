@@ -303,6 +303,7 @@ def local_target_lines(local: dict[str, str]) -> str:
     return (
         f"- Local branch target: `{local['branch']}` (base=`{local['base_branch']}`, head=`{local['head_sha']}`)\n"
         f"- Change: none (unpublished local branch; publish later with `factonio_publish_change`)\n"
+        f"{local.get('stage_line', '')}"
     )
 
 
