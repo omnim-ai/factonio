@@ -72,7 +72,7 @@ class WorkActiveResponse(_Wire):
 
     @model_validator(mode="after")
     def _counts(self) -> "WorkActiveResponse":
-        sections = [*self.groups, self.outside]
+        sections: list[WorkGroupV2 | WorkOutsideV2] = [*self.groups, self.outside]
         ids = [r.id for s in sections for r in s.rows]
         if tuple(g.kind for g in self.groups) != _WORK_GROUPS or len(set(ids)) != len(ids):
             raise ValueError("groups are the five kinds in order and no row appears twice")
