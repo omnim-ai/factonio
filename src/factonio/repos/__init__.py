@@ -77,7 +77,7 @@ if TYPE_CHECKING:
         UNCERTAIN as UNCERTAIN,
         after_publish as after_publish,
         delivery_run as delivery_run,
-        last_done as last_done,
+        last_decision as last_decision,
         review_ended as review_ended,
         settle as settle,
         settle_previews as settle_previews,
@@ -156,7 +156,7 @@ else:
         ".integration_fork": "integration_view resolve_integration_fork",
         ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
         "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",
-        ".preview_lifecycle": "UNCERTAIN after_publish delivery_run last_done review_ended settle settle_previews",
+        ".preview_lifecycle": "UNCERTAIN after_publish delivery_run last_decision review_ended settle settle_previews",
         ".publish_merge": "inspect_change_gate land_change merge_pr",
         ".countersign": "COUNTERSIGN_OWNER_ONLY_ERROR CountersignConflictError CountersignForgeError "
         "CountersignOwnerOnlyError CountersignUnavailableError countersign_change countersign_specialists "

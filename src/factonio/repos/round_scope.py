@@ -160,35 +160,21 @@ def _on_target(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], repo:
     return "pr_number" in target and found.get("number") == target["pr_number"]
 
 
-def _as_of(rows: list[dict[str, Any]], round_id: str) -> tuple[list[dict[str, Any]], frozenset[str]]:
-    """``(the rows up to round ``round_id``, the Cards of every round recorded after it)``; no rows without that round."""
-    at = next((i for i, row in enumerate(rows, 1) if row["id"] == round_id), 0)
-    return rows[:at], frozenset(i for r in rows[at:] if r["decision"] == "spawn_verify" and isinstance(r["evidence"], Mapping)
-                                for i in round_lane_ids(r["evidence"]))
-
-
-def read_landing_round(full_repo: str, target: Target, claim: Optional[SubjectClaim] = None, *,
-                       as_of: Optional[str] = None) -> LandingRound:
-    """The `LandingRound` of ``target`` for ``claim`` (``None``: the caller claims nothing), from one read of each store.
-    ``as_of``: as if no round after this one was recorded, its Cards being ``foreign`` (a replaced preview's question,
-    never a landing's)."""
+def read_landing_round(full_repo: str, target: Target, claim: Optional[SubjectClaim] = None) -> LandingRound:
+    """The `LandingRound` of ``target`` for ``claim`` (``None``: the caller claims nothing), from one read of each store."""
     cards, rows = read_verify_cards(), _read_rows()
     if cards is None or rows is None:
         return LandingRound(readable=False)
-    later: frozenset[str] = frozenset()
-    if as_of is not None:
-        rows, later = _as_of(rows, as_of)
     slug = resolve_repo_slug(full_repo)
     where = RoundTarget(slug, target.get("pr_number"), target.get("branch"))
     records = round_records(rows, full_repo, slug, where.change)
     linked = frozenset(i for r in records if r.linked_change is not None for i in r.card_ids)
     facts = [SubjectCard(str(t["id"]), task_workstream(t), parse_unit_slug(t.get("body")),
-                         _on_target(t, runs, full_repo.lower(), target, linked)) for t, runs in cards
-             if str(t["id"]) not in later]
+                         _on_target(t, runs, full_repo.lower(), target, linked)) for t, runs in cards]
     decision = resolve_subject(where, claim or SubjectClaim(), records, facts)
     if decision.subject is None:
         return LandingRound(refusal=decision.refusal)
-    foreign = foreign_card_ids(decision.subject, records, facts) | later
+    foreign = foreign_card_ids(decision.subject, records, facts)
     mine = {c.id for c in facts if c.on_target} - foreign
     return _governed(decision.subject, records, facts, LandingRound(
         refusal=decision.refusal, subject=decision.subject, foreign=foreign, on_board=frozenset(c.id for c in facts),

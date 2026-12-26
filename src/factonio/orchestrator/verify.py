@@ -546,6 +546,7 @@ def spawn_verification_pair(
             raise ValueError(panel["warning"])
     ui = has_ui if has_ui is not None else (True if design_files(workstream, board) else None)
     guard_recurrences(workstream, board, clean_unit)
+    settle_previews(workstream)  # a failing receipt, then the new round, can take back a pass that ended a review
     gate = facade().run_mechanical_verify(
         repo_spec, workstream, pr, branch=branch, base_branch=base_branch, head_sha=head_sha, impl_card_id=impl_card_id,
         rigor=effective_rigor, gate_verify_on_ci=gate_verify_on_ci, has_ui=ui, run_mechanical_checks_fn=run_mechanical_checks_fn,
@@ -576,7 +577,7 @@ def spawn_verification_pair(
     ctx["provenance"] = verify_round.provenance(ctx["review_target"].base_commit)
     ctx["review_checks"] = review_checks(ctx, gate, mode, rigor=effective_rigor, has_ui=ui)
     plan = specialist_plan(ctx, reviewers, base)
-    settle_previews(workstream)  # a pass this round follows ends the review it replaced, had its notification been lost
+    settle_previews(workstream)  # again: a check may have finished while the gate ran
     with board_lock(board):
         require_stage(repo, workstream, verify_round.stage)  # an owner's binding change takes this lock too
         receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)

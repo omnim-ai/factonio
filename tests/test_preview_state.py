@@ -190,8 +190,8 @@ class TestGenerationCore(CoreCase):
             self.assertEqual([replaced(cand, "2", run, after) for after in (True, False)], [True, False])
         self.assertFalse(replaced(candidate(), "1", None, True))
 
-    def test_one_request_is_every_pin_but_the_display_key_and_the_done_seen(self):
-        self.assertTrue(pv.same_request(candidate(run=5), candidate(run=5, unit_key="pr:acme/svc#1", done="d_1")))
+    def test_one_request_is_every_pin_but_the_display_key_and_what_was_recorded_before(self):
+        self.assertTrue(pv.same_request(candidate(run=5), candidate(run=5, unit_key="pr:acme/svc#1", since="d_1")))
         for over in ({"run": 6}, {"build": "t_2"}, {"base": "dev"}, {"branch": "feat/y"}, {"head_sha": "2" * 40},
                      {"approval_digest": "e" * 64}, {"kind": "artifact"}):
             self.assertFalse(pv.same_request(candidate(run=5), candidate(**{"run": 5, **over})), over)
@@ -419,7 +419,7 @@ class TestSchemaCore(unittest.TestCase):
         for over in ({"head_sha": "1" * 39}, {"head_sha": "A" * 40}, {"approval_digest": "d" * 63}, {"kind": "other"},
                      {"branch": None}, {"branch": "a..b"}, {"branch": ""}, {"base": ""}, {"base": "-x"}, {"build": " t"},
                      {"unit_key": "a\nb"}, {"unit_key": "x" * 1025}, {"unit_key": "\ud800"}, {"run": 0}, {"run": True}, {"run": "1"},
-                     {"done": ""}, {"done": "a\nb"}, {"done": 1}):
+                     {"since": ""}, {"since": "a\nb"}, {"since": 1}):
             with self.assertRaises(ValueError, msg=over):
                 candidate(**over)
         for over in ({"path": "/etc/passwd"}, {"path": "a/../b"}, {"path": "./a"}, {"path": "a//b"}, {"path": "a\\b"},
@@ -428,7 +428,7 @@ class TestSchemaCore(unittest.TestCase):
             with self.assertRaises(ValueError, msg=over):
                 replace(ARTIFACT, **over)
         self.assertEqual(len(candidate(unit_key="x" * 1024).unit_key), 1024)
-        self.assertEqual((candidate(run=1).run, candidate(done="d_1").done, OLD.run, OLD.done), (1, "d_1", None, None))
+        self.assertEqual((candidate(run=1).run, candidate(since="d_1").since, OLD.run, OLD.since), (1, "d_1", None, None))
         self.assertEqual(replace(ARTIFACT, size_bytes=pv.MAX_ARTIFACT_BYTES).size_bytes, 8 * 1024 * 1024)
         for url in ("javascript:alert(1)", "file:///x", "https://a b", "", "https://" + "x" * 2048, 3):
             with self.assertRaises(ValueError, msg=url):

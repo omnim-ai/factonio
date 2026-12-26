@@ -19,7 +19,7 @@ from ..foundation.store_kanban import load_runs_by_task, open_board_ro
 from ..projections.preview_served import ServedArtifact, serve_recorded
 from ..projections.watermark import StoreUnavailableError, host_roots
 from ..repos import (
-    UNCERTAIN, awaits_publish_consent, delivery_run, last_done, preview_host as host, publish_hold, review_ended, settle,
+    UNCERTAIN, awaits_publish_consent, delivery_run, last_decision, preview_host as host, publish_hold, review_ended, settle,
 )
 from ..repos.build_records import recorded_preview_hint
 from ..repos.forge import entry_checkout
@@ -95,7 +95,7 @@ def _request(workstream: str, unit_key: str, offer: Mapping[str, Any]) -> Option
     if recipe is None:
         return None
     ref = UnitRef(str(entry["slug"]), workstream, unit)
-    candidate = Candidate(unit_key, build, branch, base, sha, recipe.digest, recipe.recipe["kind"], run, last_done(workstream))
+    candidate = Candidate(unit_key, build, branch, base, sha, recipe.digest, recipe.recipe["kind"], run, last_decision(ref))
     if review_ended(ref, candidate):
         return None
     return Request(ref, candidate, recorded_preview_hint(runs, branch=branch, head_sha=sha),

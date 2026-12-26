@@ -106,8 +106,9 @@ class UnitRef:
 class Candidate:
     """The exact publish candidate under review. ``unit_key`` is the public key it was shown under, which can change:
     display data, never an identity. ``base`` is ``None`` when its verification recorded none. ``run`` is the Build run
-    that delivered it and ``done`` the newest Done decision of its Workstream at that time: they place the review among
-    later deliveries and decisions, so an end missed when it happened is still found and never reaches a later review."""
+    that delivered it and ``since`` the newest recorded decision that concerned its previews when it was offered: they
+    place the review among later deliveries and decisions, so an end missed when it happened is still found and never
+    reaches a later review."""
 
     unit_key: str
     build: str
@@ -117,7 +118,7 @@ class Candidate:
     approval_digest: str
     kind: str
     run: Optional[int] = None
-    done: Optional[str] = None
+    since: Optional[str] = None
 
     def __post_init__(self) -> None:
         _line(self.unit_key, "unit_key")
@@ -131,8 +132,8 @@ class Candidate:
         _choice(self.kind, KINDS, "kind")
         if self.run is not None:
             _int(self.run, "run", 1)
-        if self.done is not None:
-            _line(self.done, "done")
+        if self.since is not None:
+            _line(self.since, "since")
 
 
 @dataclass(frozen=True)
@@ -270,8 +271,8 @@ def same_revision(a: Candidate, b: Candidate) -> bool:
 
 
 def same_request(a: Candidate, b: Candidate) -> bool:
-    """Whether both name one Publish request: everything but the display key and the Done decision seen."""
-    return replace(a, unit_key=b.unit_key, done=b.done) == b
+    """Whether both name one Publish request: everything but the display key and what was recorded before."""
+    return replace(a, unit_key=b.unit_key, since=b.since) == b
 
 
 def endable(review: Review) -> tuple[Attempt, ...]:

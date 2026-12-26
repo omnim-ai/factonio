@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import os
 import time
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests import _env
@@ -17,12 +17,16 @@ from tests._env import write_spec
 from tests._harness_fixtures import _commit_all, _git, _write
 from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
 from tests._repo_fixtures import PublishGh, _complete, _set_repo_field, known_workstream
+from tests.test_integration_verify import _checks
 from tests.test_preview_host import HostCase
+from tests.test_specialist_rerun import _Forge
 
 from factonio import _register_preview_hooks, trail
 from factonio.config.config import get_repo
+from factonio.config.preview_store import PreviewStoreUnavailable
 from factonio.harness.approval import approve_harness
 from factonio.orchestrator import publish_preview as previews, spawn_verification_pair
+from factonio.orchestrator.mechanical_verify import run_mechanical_verify
 from factonio.orchestrator.specialist_rerun import rerun_specialist
 from factonio.orchestrator.workstream_done import mark_workstream_done
 from factonio.repos import archive_workstream, preview_host as host, preview_lifecycle as lifecycle, publish_pr
@@ -85,6 +89,20 @@ class LifecycleCase(HostCase):
     def move(self, sha: str) -> None:
         _git(self.repo, "reset", "-q", "--hard", sha)
 
+    @contextlib.contextmanager
+    def failing(self, seam: str = "retire_preview") -> Iterator[None]:
+        """The preview store refuses to retire anything, or (``read_all``) cannot even be read."""
+        broken = mock.patch.object(lifecycle, seam, side_effect=OSError("no space")) if seam == "retire_preview" else \
+            mock.patch.object(STORE, seam, side_effect=PreviewStoreUnavailable())
+        with broken:
+            yield
+
+    @contextlib.contextmanager
+    def real_checks(self) -> Iterator[None]:
+        """Mechanical Verification runs and records its receipts; only the Repository's own checks are a stand-in."""
+        with mock.patch("factonio.orchestrator.run_mechanical_verify", run_mechanical_verify):
+            yield
+
     def build(self, head: str, *, unit: str = "one", **handoff: Any) -> str:
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
@@ -95,11 +113,11 @@ class LifecycleCase(HostCase):
         _complete(card, None, **{"repo": "acme/svc", "branch": "feat/x", "base_branch": "main", "head_sha": head, **handoff})
         return card
 
-    def verify(self, build: str, head: str, *verdicts: str, unit: str = "one", notify: bool = True, change: Optional[int] = None,
-               branch: str = "feat/x") -> dict[str, Any]:
+    def verify(self, build: Optional[str], head: str, *verdicts: str, unit: str = "one", notify: bool = True,
+               change: Optional[int] = None, branch: str = "feat/x", base: str = "main", **checks: Any) -> dict[str, Any]:
         """A real Verify round of ``head``; each verdict finishes the next of its checks."""
-        target = {"branch": branch, "base_branch": "main"} if change is None else {"pr_number": change}
-        spawned = spawn_verification_pair("acme/svc", WS, head_sha=head, impl_card_id=build, unit=unit, **target)
+        target = {"branch": branch, "base_branch": base} if change is None else {"pr_number": change}
+        spawned = spawn_verification_pair("acme/svc", WS, head_sha=head, impl_card_id=build, unit=unit, **target, **checks)
         for kind, verdict in zip(("verify_code_task_id", "verify_behavior_task_id"), verdicts, strict=False):
             _complete(spawned[kind], verdict, head_sha=head)
             if notify:
@@ -316,6 +334,7 @@ class TestReplacement(LifecycleCase):
         self.move(self.a)
         self.deliver(self.a, notify=False)
         self.assertUntouched(preview_id)
+        self.assertEqual(trail.query_decisions_by_name("preview_replacement"), [])
 
     def test_replacement_a_verified_revision_ends_the_review_at_its_last_check_without_a_recipe(self) -> None:
         preview_id = self.ready()
@@ -340,7 +359,7 @@ class TestReplacement(LifecycleCase):
     def test_replacement_missed_is_not_hidden_by_any_later_round_and_spares_a_later_attempt(self) -> None:
         preview_id = self.ready()
         b = self.revise("b")
-        with mock.patch.object(lifecycle, "settle"):  # neither the check nor the next Verify could retire it
+        with self.failing():  # neither the check nor any later Verify could retire it
             build = self.deliver(b)
             self.verify(build, b, "reject", "reject")
             self.move(self.a)
@@ -375,19 +394,70 @@ class TestReplacement(LifecycleCase):
         completed(card)
         self.assertEndedOnce(preview_id)
 
-    def test_replacement_missed_is_caught_before_a_rerun_reopens_the_pass(self) -> None:
+    def assertEndSurvives(self, seam: str) -> None:
+        """B passed unnoticed, then A's next round was admitted while the preview store failed at ``seam``."""
+        preview_id = self.ready()
+        b = self.revise("b")
+        self.build(b)
+        self.verify(None, b, "pass", "pass", notify=False)
+        self.move(self.a)
+        with self.failing(seam):
+            self.deliver(self.a, notify=False)
+        self.assertEqual(self.stored(preview_id).state, "ready")  # type: ignore[union-attr]
+        self.assertEndedOnce(preview_id)
+        self.assertEqual([r["evidence"]["head_sha"] for r in trail.query_decisions_by_name("preview_replacement")], [b])
+        self.assertUntouched(self.ready())
+
+    def test_replacement_survives_a_retirement_that_failed_as_the_old_revision_returned(self) -> None:
+        self.assertEndSurvives("retire_preview")
+
+    def test_replacement_survives_unreadable_previews_as_the_old_revision_returned(self) -> None:
+        self.assertEndSurvives("read_all")
+
+    def test_replacement_by_an_unknown_build_is_not_undone_by_a_later_round_of_the_old_revision(self) -> None:
+        preview_id = self.ready()
+        _git(self.repo, "checkout", "-q", "-b", "feat/y")
+        b = self.revise("b")
+        pending = self.verify(None, b, branch="feat/y")
+        _git(self.repo, "checkout", "-q", "feat/x")
+        self.verify(self.build_a, self.a, "pass", "pass")
+        self.assertUntouched(preview_id)
+        for kind in ("verify_code_task_id", "verify_behavior_task_id"):
+            _complete(pending[kind], "pass", head_sha=b)
+        self.assertEndedOnce(preview_id)
+
+    def test_replacement_survives_an_admitted_rerun_that_takes_the_pass_back(self) -> None:
         preview_id = self.ready()
         _set_repo_field("acme-svc", specialist_reviewers=POLICY)
         b = self.revise("b")
-        spawned = self.verify(self.build(b), b, "pass", "pass", notify=False)
-        _complete(spawned["specialists"]["reviewers"][0]["card_id"], "pass", reviewer_id="sdk", head_sha=b,
-                  reason="checked", findings=[])
+        report = {"reviewer_id": "sdk", "head_sha": b, "reason": "checked"}
+        with self.real_checks():
+            spawned = self.verify(self.build(b), b, "pass", "pass", notify=False, run_mechanical_checks_fn=_checks())
+        _complete(spawned["specialists"]["reviewers"][0]["card_id"], "pass", **report, findings=[])
         round_id = trail.query_decisions_in_append_order(("spawn_verify",), workstream=WS)[-1]["id"]
-        self.assertEqual(self.queue, [])
-        with contextlib.suppress(ValueError):  # whether this pass may be rerun is not this test's question
-            rerun_specialist({"repo": "acme/svc", "workstream": WS, "unit": "one", "change_id": "feat/x", "reviewer_id": "sdk",
-                              "round_id": round_id, "expected_attempt": 1, "why": "again"}, actor="cli")
-        self.assertEqual(len(self.queue), 1)
+        with self.failing(), mock.patch("factonio.orchestrator.rerun_target.repo_forge", lambda _repo: _Forge()):
+            again = rerun_specialist({"repo": "acme/svc", "workstream": WS, "unit": "one", "change_id": "feat/x",
+                                      "reviewer_id": "sdk", "round_id": round_id, "expected_attempt": 1,
+                                      "why": "again"}, actor="cli")
+        self.assertEqual((again["ok"], again["attempt"]), (True, 2))
+        _complete(again["card_id"], "reject", **report, findings=["removed"])
+        self.assertEqual(self.stored(preview_id).state, "ready")  # type: ignore[union-attr]
+        self.assertEndedOnce(preview_id)
+
+    def test_replacement_of_a_bound_unit_survives_a_later_failing_receipt(self) -> None:
+        preview_id = self.ready()
+        _git(self.repo, "branch", "integ", "main")
+        trail.log_decision("integration_binding", workstream=WS, repo_slug="acme-svc", evidence={"integration_branch": "integ"})
+        b = self.revise("b")
+        with self.real_checks():
+            build = self.build(b, base_branch="integ")
+            passed = self.verify(build, b, "pass", "pass", base="integ", notify=False, run_mechanical_checks_fn=_checks())
+            self.assertEqual(passed["base_branch"], "integ")
+            self.move(self.a)  # so B's receipt is not reused: its branch moved
+            with self.failing():
+                again = self.verify(build, b, base="integ", run_mechanical_checks_fn=_checks("fail"))
+        self.assertEqual((again["ok"], again["blocked_by"]), (False, "mechanical_verification"))
+        self.assertEqual(self.stored(preview_id).state, "ready")  # type: ignore[union-attr]
         self.assertEndedOnce(preview_id)
 
     def test_replacement_ignores_older_equivalent_and_unrelated_verified_work(self) -> None:
@@ -453,6 +523,18 @@ class TestClosure(LifecycleCase):
         self.assertTrue(archive_workstream(WS)["ok"])
         self.assertEqual(len(self.queue), 1)
         self.assertEndedOnce(preview_id)
+
+    def test_closure_archive_survives_a_failed_retirement_and_new_work(self) -> None:
+        preview_id = self.ready()
+        with self.failing():
+            self.assertTrue((res := archive_workstream(WS))["ok"], res)
+        recorded = trail.query_decisions_by_name("archive_workstream", workstream=WS)
+        self.assertIn(self.build_a, recorded[0]["evidence"]["archived_card_ids"])
+        self.build(self.a, unit="two", branch="feat/two")  # the Workstream is open again before anything looked
+        self.assertEqual(self.stored(preview_id).state, "ready")  # type: ignore[union-attr]
+        self.assertEndedOnce(preview_id)
+        self.deliver(self.a)
+        self.assertUntouched(self.ready())
 
     def retire_build(self) -> None:
         """Done refuses an unpublished Unit: its Build is archived, which alone is no archive of the Workstream."""

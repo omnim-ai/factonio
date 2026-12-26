@@ -556,7 +556,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             "spawn_amendment", "spawn_revision", "workstream_board", "integration_binding",
             "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", "plan_decision",
             "merge_only_request", "merge_only_choice", "rerun_specialist", "specialist_result",
-            "dismiss_rejection", "undo_rejection_dismissal", "worker_answer"}))
+            "dismiss_rejection", "undo_rejection_dismissal", "worker_answer", "preview_replacement"}))
         for name in ("land_change", "LAND_CHANGE", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",
                      "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR ", "countersign_rejection", " Countersign_Specialist ",
                      " Countersign_Rejection\n", "COUNTERSIGN_REJECTION", " Intervention_Request ", "BLOCKER_RECHECK"):

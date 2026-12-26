@@ -208,12 +208,13 @@ the owner alone (`publish_change.awaits_publish_consent`, the judgment publicati
 every choice and every access to the result, and it refuses a worker. A preview is never a Verdict or publish consent.
 
 [preview_lifecycle.py](../src/factonio/repos/preview_lifecycle.py) decides when a review is over: its exact revision was
-published, a later delivery of its Unit passed Verify, or its Workstream was archived or marked Done. It derives each end from
-the board and the Decision Trail. Each attempt stores its Build's run and the newest Done decision at its start, so an end is
-matched to the attempts before it and never to a later one. `round_scope.read_landing_round(as_of=...)` judges a recorded round
-by the publishing and landing rules as if no later round existed, so a later round cannot hide a pass that was missed.
-Publish, Archive, Done, a finished check, the next Verify or specialist rerun, each dispatch tick and every read ask it.
-Its failures never reach those callers.
+published, a later delivery of its Unit passed Verify, or its Workstream was archived or marked Done. Publication, Archive
+and Done are read from their own Decision Trail rows. A pass can be taken back by a later round, rerun or failing receipt, so
+the round that replaced a review is recorded once as `preview_replacement`, before the preview is retired. No gate reads that
+row. Past rounds are never judged again: only the ones that decide now are, by the publishing and landing rules. Each attempt
+stores its Build's run and the newest such decision at its start, so an end is matched to the attempts before it and never to
+a later one. Publish, Archive, Done, a finished check, the next Verify (before its Mechanical Verification and again before its
+Cards) or specialist rerun, each dispatch tick and every read settle it. Its failures never reach those callers.
 
 ### Storage write ownership
 
