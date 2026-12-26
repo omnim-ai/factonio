@@ -23,6 +23,7 @@ from tests._repeat_fixtures import (  # noqa: E402
     BLOCKER, CONTROLS, LINKED, Edit, TestRepeatedBlockerCore, _corrects, _meta, _open, archive, repeat_board,
 )
 from tests.finding_retry_cases import TestFindingRetryCore  # noqa: E402
+from tests.retry_continuation_cases import TestActionOwedCore  # noqa: E402
 from tests.retry_rationale_cases import TestReviewedDecisionCore  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
@@ -1978,7 +1979,7 @@ class TestEarlyAssessment(unittest.TestCase):
 
 PURE_CORE_CASES = (TestRepeatedBlockerCore, TestStampsAndDecisions, TestRetryAllowance, TestQuickDirectedCore,
                    TestAssessmentOutcome, TestDecisionBinding, TestAmendmentCore, TestAdvisoryOnlyRetry,
-                   TestFindingRetryCore, TestReviewedDecisionCore)
+                   TestFindingRetryCore, TestActionOwedCore, TestReviewedDecisionCore)
 
 
 def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:

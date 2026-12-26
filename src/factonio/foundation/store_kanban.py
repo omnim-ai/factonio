@@ -20,6 +20,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
 from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task  # re-export for callers
 from .kanban_subscribe import resolve_calling_session_id as resolve_calling_session_id  # re-export for callers
+from .kanban_subscribe import completion_route as completion_route, ensure_route as ensure_route, subscribe_route as subscribe_route  # re-exports
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
 from .vocabulary import (
     PAUSE_HOLD_KEY_PREFIX,
@@ -630,7 +631,8 @@ def preflight_card_creation(workstream: str, board: Optional[str] = None) -> Non
 
 
 def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Optional[str] = None,
-                           resume_of: Optional[str] = None, pause_hold: bool = False, **kwargs: Any) -> str:
+                           resume_of: Optional[str] = None, pause_hold: bool = False,
+                           fence: Optional[Callable[[], None]] = None, **kwargs: Any) -> str:
     """Hermes ``kanban_db.create_task`` for one Workstream (Hermes spells the kwarg ``tenant``): the only Card
     creation point in Factonio. `_require_card_creation` runs first, so a Card exists only under `kanban_spawn_lock`
     and never for a paused Workstream or one whose state is unknown. Exemptions: ``pause_hold=True`` (an unassigned,
@@ -639,6 +641,9 @@ def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Opti
 
     ``reasoning_effort`` is re-normalized strictly and omitted when unset, so any Hermes version works; a set effort
     on a Hermes whose ``create_task`` cannot accept it raises ``ValueError`` before the Card is created.
+
+    ``fence`` runs last inside the creating transaction: no other board write can land between it and the commit, and
+    whatever it raises rolls the Card back.
     """
     from hermes_cli import kanban_db as kb
 
@@ -649,14 +654,18 @@ def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Opti
         kwargs["reasoning_effort"] = effort
     card = {**{k: kwargs.get(k) for k in ("title", "skills", "body")}, "parents": list(kwargs.get("parents") or ())}
     _require_card_creation(conn, workstream, resume_of=resume_of, pause_hold=pause_hold, card=card)
-    if pause_hold or resume_of is not None or not _CARD_ORIGIN:  # both exemptions act on a recorded pause's board
+    exempt = pause_hold or resume_of is not None  # both act on a recorded pause's board
+    if fence is None and (exempt or not _CARD_ORIGIN):
         task_id = kb.create_task(conn, tenant=workstream, **kwargs)
     else:
         # The board is recorded before the Card commits: a failed record rolls the Card back (Workstream start's
         # order), so no Card of a Workstream is ever visible without the board it lives on.
         with board_txn(conn, allow_nested=True):
             task_id = kb.create_task(conn, tenant=workstream, **kwargs)
-            _CARD_ORIGIN[0](conn, workstream)
+            if _CARD_ORIGIN and not exempt:
+                _CARD_ORIGIN[0](conn, workstream)
+            if fence is not None:
+                fence()
     _thread_list(_CREATED).append(str(task_id))
     return task_id
 

@@ -127,7 +127,7 @@ def _land(test: unittest.TestCase, home: Path, forge: str, *, seeded: Optional[H
 
     with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
             mock.patch.object(GitLabForgeAdapter, "_api", api), \
-            mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid: mrs[iid]):
+            mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid, **_: mrs[iid]):
         rc, out, err = _cli()("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
                               "--workstream", WS, "--json")
     test.assertEqual(rc, 0, (out, err))

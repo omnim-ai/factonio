@@ -135,6 +135,73 @@ def _subscribe_session(conn: Any, task_id: str) -> bool:
     return True
 
 
+def completion_route(conn: Any, card_id: str) -> Optional[dict[str, Any]]:
+    """The one subscription through which the chat session that created Card ``card_id`` hears of its completion, as
+    ``add_notify_sub`` kwargs: a chat, thread and profile as recorded. ``None`` when it is missing, ambiguous or another
+    subscriber's, or while subscriptions are off: a caller without a session of its own then subscribes nobody."""
+    row = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (card_id,)).fetchone()
+    session = str(row[0] or "").strip() if row is not None else ""
+    if not session or not _auto_subscribe_enabled():
+        return None
+    mine = [s for s in _subscriptions()[0](conn, card_id) if s["chat_id"] == session]
+    if len(mine) != 1 or not mine[0]["notifier_profile"]:
+        return None
+    names = ("platform", "chat_id", "thread_id", "chat_type", "user_id", "user_id_alt", "notifier_profile", "delivery_mode",
+             "delivery_metadata")
+    return {name: mine[0].get(name) for name in names}
+
+
+def subscribe_route(conn: Any, task_id: str, route: Optional[dict[str, Any]]) -> bool:
+    """Subscribe ``task_id`` to a `completion_route`; ``False`` without one or when the host could not store it."""
+    if route is None:
+        return False
+    try:
+        _subscriptions()[1](conn, task_id=task_id, **route)
+    except Exception:
+        return False
+    return True
+
+
+def _hears(conn: Any, task_id: str, subs: list[dict[str, Any]]) -> bool:
+    """Does one of ``subs`` report the end of Card ``task_id``: it still runs, or the subscription was stored before it
+    ended? A subscription starts after the events the Card already has, so one stored later never reports its end."""
+    status = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if status is not None and status[0] not in ("done", "archived"):
+        return True
+    end = conn.execute("SELECT id, created_at FROM task_events WHERE task_id = ? AND kind IN ('completed', 'archived') "
+                       "ORDER BY kind = 'completed' DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+    return end is not None and any(s["last_event_id"] < end[0] or s["created_at"] < end[1] for s in subs)
+
+
+def ensure_route(conn: Any, task_id: str, source_card: str, *, automatic: bool = True) -> str:
+    """Whether the proven driver of ``source_card`` hears of ``task_id``'s completion: ``recorded``, ``none proven``,
+    ``missed`` when the Card ended before that subscription was stored or, for a proven route that could not be read or
+    stored now, ``failed``. Another subscriber is not the driver. A Card without the driver's subscription gets it: its
+    creator may have died, or failed to store it, right after creating the Card; one the driver changed stays as it is. A
+    Card that is not ``automatic`` and names another session is the ``caller``'s own. The Card is read after the
+    subscription is stored, so one that ends meanwhile counts."""
+    try:
+        row, route = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (task_id,)).fetchone(), completion_route(conn, source_card)
+        session = str((row[0] if row is not None else None) or "")
+        if not automatic and session != str((route or {}).get("chat_id") or ""):
+            return "caller" if session else "none proven"
+        route = route or completion_route(conn, task_id)  # the source may have lost it since this Card was created
+        if route is None:
+            return "none proven"
+
+        def mine() -> list[dict[str, Any]]:
+            return [s for s in _subscriptions()[0](conn, task_id)
+                    if all((s[k] or "") == (route[k] or "") for k in ("platform", "chat_id", "thread_id"))]
+        if not mine():
+            if not _hears(conn, task_id, []):
+                return "missed"
+            if not subscribe_route(conn, task_id, route):
+                return "failed"
+        return "recorded" if _hears(conn, task_id, mine()) else "missed"
+    except Exception:
+        return "failed"
+
+
 def auto_subscribe_task(conn: Any, task_id: str, *, session_id: Optional[str] = None) -> bool:
     """Subscribe the calling chat session to completion/block wakes (matches `kanban_create`)."""
     try:

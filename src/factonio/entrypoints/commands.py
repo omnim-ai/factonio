@@ -571,6 +571,7 @@ def _handle_trail_export(args: Any, as_json: bool) -> None:
 
 def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..trail import render_trail_markdown, trail_payload
+    from ..trail.retry_continuations import with_current_checks
 
     action = getattr(args, "action", None)
     if action is not None and action not in TRAIL_ACTIONS:
@@ -593,6 +594,7 @@ def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
         card_id=args.card_id,
         limit=args.limit if args.limit is not None else 50,
     )
+    payload["decisions"] = with_current_checks(payload["decisions"])
     emit_rendered(
         payload, as_json, args.markdown, lambda p: render_trail_markdown(p["decisions"]), render_trail_summary_text
     )

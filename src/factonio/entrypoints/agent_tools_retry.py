@@ -51,6 +51,14 @@ def decision_key(args: Any) -> Optional[tuple[Any, ...]]:
     return (RECORD_RETRY_DECISION, str(entry["slug"]), values[0], values[1], args.get("unit"), *values[2:])
 
 
+def _evidence_token(args: Mapping[str, Any]) -> str:
+    """The evidence the choice rests on now: an approval of it is none of a later assessment run, edit or delivery."""
+    from ..orchestrator.retry_limit import registered_repo
+    from ..orchestrator.retry_pins import evidence_token
+
+    return evidence_token(registered_repo(args["repo"]), args["workstream"], args.get("unit"), args["choice"])
+
+
 def _approval_message(key: tuple[Any, ...], effect: str) -> str:
     _, slug, workstream, card_id, unit, choice, why = key
     directs = " This why is the binding direction of the next Build; no amendment." if effect == "directed_build" else ""
@@ -83,7 +91,7 @@ def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool,
                         register: Callable[[str, tuple[Any, ...]], None]) -> dict[str, Any]:
     """``pre_tool_call`` directive: ``block`` in workers, whenever no human can approve and for a decision that does
     not bind to its assessment Card (`validate_retry_decision`) or is already recorded (`require_undecided`), else
-    ``approve`` with a non-authorizing pending escalation (``register``) for exactly these arguments."""
+    ``approve`` with a non-authorizing pending escalation (``register``) for exactly these arguments and this evidence."""
     from ..orchestrator.retry_limit import OWNER_SURFACES
 
     is_worker = is_worker_profile(ctx)
@@ -93,11 +101,12 @@ def retry_decision_gate(ctx: Any, args: Any, *, approvals_off: bool, yolo: bool,
     if decision != "approve" or key is None:
         return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} {_block_reason(is_worker, decision)}. "
                                               f"The owner uses {OWNER_SURFACES}."}
+    evidence = _evidence_token(args)  # before the checks: what changes under them is not what was approved
     refusal, effect = _validated(args)
     if refusal is not None:
         return {"action": "block", "message": f"BLOCKED: {RECORD_RETRY_DECISION} refused, nothing was recorded: "
                                               f"{refusal}."}
-    return approve_directive(key, _approval_message(key, effect), register)
+    return approve_directive((*key, evidence), _approval_message(key, effect), register)
 
 
 def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any, ...]], bool]) -> dict[str, Any]:
@@ -108,11 +117,13 @@ def record_approved_decision(args: dict[str, Any], consume: Callable[[tuple[Any,
         raise PermissionError(f"{RECORD_RETRY_DECISION} is owner-only and refused in workers; the owner uses "
                               f"{OWNER_SURFACES}.")
     key = decision_key(args)
-    if key is None or not consume(key):
+    evidence = None if key is None else _evidence_token(args)
+    if key is None or evidence is None or not consume((*key, evidence)):
         raise PermissionError(f"{RECORD_RETRY_DECISION} refused: no human approval was granted for exactly these "
-                              "arguments (approvals are one-shot and expire); nothing was recorded.")
+                              "arguments on the evidence as it is now (approvals are one-shot and expire); nothing was "
+                              "recorded.")
     return record_retry_decision(args["repo"], args["workstream"], args.get("unit"), args["assessment_card_id"],
-                                 args["choice"], args["why"], actor="human")
+                                 args["choice"], args["why"], actor="human", approved=evidence)
 
 
 def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:

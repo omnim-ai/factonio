@@ -3,6 +3,7 @@ only, except the fresh local branch of `seed_card_branch`; `orchestrator.integra
 
 from __future__ import annotations
 
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
@@ -13,7 +14,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import validate_default_branch
 from ..foundation.vocabulary import BINDING_KEY
 from ..repos import integration_view
-from ..repos.git_ops import LocalCreation, seed_local_branch, verify_commit
+from ..repos.git_ops import LocalCreation, create_branch_at, seed_local_branch, verify_commit
 from ..repos.pause_gate import recorded_workstream, records_change, workstream_binding
 from ..repos.repo_fields import INTEGRATION_FIELDS
 from ..verification.delivery_target import DeliveryBinding, integration_stamp, stamped_integration
@@ -80,21 +81,36 @@ def bound_build_base(repo: Mapping[str, Any], workstream: str, *, base_branch: O
     return base
 
 
-def _card_branch(project_slug: str, kind: str) -> str:
-    return f"{project_slug}/{kind}-{uuid.uuid4().hex[:8]}"
+def _card_branch(project_slug: str, kind: str, token: Optional[str] = None) -> str:
+    return f"{project_slug}/{kind}-{token or uuid.uuid4().hex[:8]}"
 
 
-def seed_card_branch(repo_path: str, project_slug: str, kind: str, source: str, *, refusal: Optional[str]
-                     ) -> tuple[str, dict[str, Any]]:
+def seed_card_branch(repo_path: str, project_slug: str, kind: str, source: str, *, refusal: Optional[str],
+                     token: Optional[str] = None) -> tuple[str, dict[str, Any]]:
     """``(name, seed_stacked_branch result)`` of a fresh local ``kind`` branch at ``source`` for a Card's worktree. When
-    nothing was seeded, ``refusal`` is raised as a ``ValueError`` with the reason; ``None`` leaves that to the caller."""
+    nothing was seeded, ``refusal`` is raised as a ``ValueError`` with the reason; ``None`` leaves that to the caller.
+    ``token`` names the branch, so an interrupted request that comes back takes the branch it had seeded."""
     from ..repos import seed_stacked_branch
 
-    name = _card_branch(project_slug, kind)
+    name = _card_branch(project_slug, kind, token)
     seed = seed_stacked_branch(repo_path, source, name)
+    if token and seed.get("already_exists"):
+        seed = {**seed, "seeded": True}
     if refusal is not None and not seed.get("seeded"):
         raise ValueError(f"{refusal}: {seed.get('reason')}")
     return name, seed
+
+
+def seed_reviewed_branch(repo_path: str, project_slug: str, kind: str, token: str, head_sha: str) -> str:
+    """The local branch of a decision's first Build, at exactly the reviewed commit wherever the reviewed branch is now. An
+    interrupted request that comes back takes the one it had made; ``ValueError`` (no Card) when it cannot be made."""
+    cwd, name = Path(repo_path).expanduser(), validate_default_branch(_card_branch(project_slug, kind, token))
+    if verify_commit(cwd, f"refs/heads/{name}") != head_sha:
+        try:
+            create_branch_at(cwd, name, head_sha)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            raise ValueError(f"No Build was created: local branch {name!r} could not start at the reviewed commit") from None
+    return name
 
 
 def seed_bound_branch(repo: Mapping[str, Any], project_slug: str, source: str,

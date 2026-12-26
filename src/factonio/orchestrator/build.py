@@ -17,11 +17,11 @@ from ..config.config import (
     spec_file_path,
 )
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
+from ..repos.git_ops import drop_branch
 from ..foundation.store_kanban import (
     find_idempotent_task,
     open_board,
     preflight_card_creation,
-    resolve_calling_session_id,
     resolve_kanban_db_path,
     state_unknown_boundary,
 )
@@ -36,6 +36,8 @@ from ..foundation.validators import (
     validate_workstream_slug,
 )
 from .common import (
+    AutomaticStart,
+    card_reporter,
     completion_contract_for_repo,
     enqueue_unit_name,
     facade,
@@ -57,10 +59,12 @@ from ..verification.review_correction import (
     RetryRoute, correction_section, mandatory_findings_stamp, parse_finding_selection, parse_mandatory_findings,
 )
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
-from .finding_retry import NO_ROUTE, OMITTED, SelectedRetry, replay_selection, resolve_selection
+from ..verification.retry_wake_notice import first_action_key
+from .finding_retry import NO_ROUTE, OMITTED, ReviewedStart, SelectedRetry, replay_selection, resolve_selection
 from .gate_retry import gate_repair
 from .integration import (
     BuildBase, bound_build_base, require_replay_target, require_same_target, seed_bound_branch, seed_card_branch,
+    seed_reviewed_branch,
 )
 from .guards import guard_closed_workstream, guard_non_code_only, retry_findings_ledger
 from .merge_only import refuse_merge_only_key
@@ -69,6 +73,7 @@ from .plan_checkpoint import (
 )
 from .plan_design import DESIGN_LINE, admit_build, design_files
 from .retry_limit import guard_retry_limit
+from .retry_pins import ContinuationRefused, admit_first_action, continued_build, replayed_first_action
 from .verify_cards import ref_check_cwd, validate_local_branch
 
 _LEADING_BUILD_TAGS_RE = re.compile(r"^(?:\s*\[build\])+\s*", re.IGNORECASE)
@@ -155,21 +160,57 @@ def validate_seed_branch(
 
 def seed_worktree_branch(
     repo_path: str, project_slug: str, seed_source: str, seed_branch: Optional[str],
+    reviewed: Optional[ReviewedStart] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """``(seed result, branch kwargs)``: pre-seed a fresh local branch at ``seed_source`` for the card's worktree.
 
     A requested ``seed_branch`` that does not seed a new branch raises ``ValueError`` (no card is created); a
-    plain stacked spawn soft-fails to an unpinned branch.
+    plain stacked spawn soft-fails to an unpinned branch. A ``reviewed`` local continuation starts at the reviewed commit.
     """
+    if reviewed is not None and reviewed.head_sha is not None and seed_branch is not None:
+        return {}, {"branch_name": seed_reviewed_branch(repo_path, project_slug, "retry", reviewed.token, reviewed.head_sha)}
     refusal = None if seed_branch is None else f"seed_branch {seed_branch!r} could not seed a Retry branch"
     candidate, seed = seed_card_branch(repo_path, project_slug, "stack" if seed_branch is None else "retry", seed_source,
-                                       refusal=refusal)
+                                       refusal=refusal, token=reviewed.token if reviewed else None)
     return seed, ({"branch_name": candidate} if seed.get("ok") else {})
+
+
+def _create_build(conn: Any, replay: Optional[str], reviewed: Optional[ReviewedStart], repo_path: str, **card: Any) -> str:
+    """`create_admitted_task` of a Build; a ``reviewed`` start commits only while what it was admitted on still holds, and a
+    refused one leaves no branch behind."""
+    try:
+        return create_admitted_task(conn, replay, "Build", fence=reviewed.fence if reviewed else None, **card)
+    except ContinuationRefused:
+        if card.get("branch_name"):
+            drop_branch(Path(repo_path).expanduser(), card["branch_name"])
+        raise
+
+
+def _first_build(workstream: str, board: Optional[str], repo: Mapping[str, Any], decision_id: Optional[str],
+                 selected: Optional[SelectedRetry], asked: RetryRoute, integration: Optional[BuildBase],
+                 runs: Mapping[str, Any], start: Optional[AutomaticStart]) -> tuple[Optional[SelectedRetry], str]:
+    """``(what the Build continues, its header line)`` once the owner's decision allows it: the first Build of a decision
+    with pinned evidence continues exactly the reviewed delivery (`retry_pins.admit_first_action`); any other keeps
+    ``selected``. An automatic ``start`` that is not that first Build is refused."""
+    first = admit_first_action(repo, decision_id, board=board, asked=asked if selected is None else selected.route,
+                               automatic=start is not None)
+    if first is None or decision_id is None:
+        if start is not None:
+            raise ValueError("the owner's decision has no first Build left to start; no Build Card was created")
+        return selected, ""
+    if first.proven and first.route.seed_branch is not None:
+        validate_seed_branch(repo, first.route.seed_branch, base_branch=first.route.base_branch,
+                             stack_parent_pr=first.route.stack_parent_pr, integration=integration)
+        if integration is not None:
+            require_same_target(workstream, board, first.route.seed_branch, integration, runs, str(repo["repo"]))
+    chosen = selected or (continued_build(repo, first, decision_id) if first.proven else SelectedRetry(asked))
+    return chosen._replace(reviewed=first.start), first.stamp
 
 
 def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                        allow_closed: bool, idempotency_key: Optional[str], *, finding_ids: Optional[list[str]] = None,
-                       asked: RetryRoute = NO_ROUTE, integration: Optional[BuildBase] = None
+                       asked: RetryRoute = NO_ROUTE, integration: Optional[BuildBase] = None,
+                       start: Optional[AutomaticStart] = None
                        ) -> tuple[dict[str, Any], Optional[str], str, str, Optional[ApprovedPlan], Optional[SelectedRetry]]:
     """``(trail evidence, replayed card id, header stamp lines, generated sections, approved plan, selected Retry)``:
     closed-workstream, non-code-only (`guards.guard_non_code_only`), plan approval and its due Design
@@ -197,8 +238,9 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     if existing is not None:
         admit_replay(repo, workstream, board, existing)
         require_replay_target(board, existing, integration)
-        return {}, existing, "", "", None, None if finding_ids is None else replay_selection(
-            existing, workstream, board, repo, unit, finding_ids)
+        first = replayed_first_action(existing, workstream, unit, board=board, asked=asked)
+        again = None if finding_ids is None else replay_selection(existing, workstream, board, repo, unit, finding_ids)
+        return {}, existing, "", "", None, again if first is None else SelectedRetry(first, replayed=True)
     closed_override, tasks, runs = guard_closed_workstream(workstream, board, allow_closed)
     selected = None if finding_ids is None else resolve_selection(workstream, board, repo, unit, finding_ids, asked,
                                                                   tasks, runs, bound=integration is not None)
@@ -215,14 +257,16 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
         if route.seed_branch is not None:
             require_same_target(workstream, board, route.seed_branch, integration, runs, str(repo["repo"]))
     approved = admit_build(repo, workstream)
-    limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs, selected=selected is not None,
+    limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs, selected=selected is not None, start=start,
                               repair=lambda: "" if integration is not None else  # its Builds never update a Change
                               gate_repair(workstream, board, repo, unit, tasks, runs, asked))
-    selected = selected or limit["repair"]
+    decision_id = limit["decision_id"]
+    selected, continues = _first_build(workstream, board, repo, decision_id, selected or limit["repair"], asked,
+                                       integration, runs, start)
     ledger, sources = retry_findings_ledger(workstream, board, unit, tasks, runs,
                                             retry_number=(limit["entry"] or {}).get("executions") or 0,
                                             max_retries=resolve_repo_max_retries(repo), repository=str(repo["repo"]))
-    decision_id, owed = limit["decision_id"], ledger_open_code_ids(ledger)
+    owed = ledger_open_code_ids(ledger)
     mandatory = mandatory_findings_stamp(owed) + prior_sources_stamp(sources) if ledger else ""
     if mandatory and not parse_mandatory_findings(mandatory) == owed == list(parse_prior_sources_stamp(mandatory) or {}):
         raise ValueError("Generated Build card body: the Mandatory findings stamps do not parse back.")
@@ -232,7 +276,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
         **(approved.evidence if approved else {}),
         **({"retry_finding_ids": finding_ids} if finding_ids is not None else {}),
     }, None, (approved.card_line if approved else "") + \
-        (retry_decision_stamp_line(decision_id) if decision_id else "") + limit["answered"] + mandatory + \
+        (retry_decision_stamp_line(decision_id) if decision_id else "") + continues + limit["answered"] + mandatory + \
         (selected.stamp if selected else ""), \
         limit["decision_section"] + (selected.section if selected else "") + ledger + correction_section(owed), \
         approved, selected
@@ -352,9 +396,11 @@ def spawn_build_locked(
     allow_closed: bool,
     seed_branch: Optional[str] = None,
     finding_ids: Optional[list[str]] = None,
+    start: Optional[AutomaticStart] = None,
 ) -> dict[str, Any]:
     """`spawn_build_card` after input validation, holding `kanban_spawn_lock` and `plan_approval_lock` (so the owner's
-    plan approval setting cannot change between its check and the Card)."""
+    plan approval setting cannot change between its check and the Card). ``start``: the
+    recorded decision that starts this Build when no session asks for it."""
     from ..repos import ensure_worktrees_excluded
 
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before any guard or branch
@@ -364,9 +410,11 @@ def spawn_build_locked(
                                            integration=integration)
     overrides, replay, decision_line, ledger_section, approved, selected = spawn_build_guards(
         workstream, board, repo, clean_unit, allow_closed, idempotency_key, finding_ids=finding_ids,
-        asked=RetryRoute(base_branch, seed_branch, stack_parent_pr), integration=integration)
+        asked=RetryRoute(base_branch, seed_branch, stack_parent_pr), integration=integration,
+        start=start)
     if selected is not None:
         base_branch, seed_branch, stack_parent_pr = selected.route
+    read_back = selected is not None and selected.replayed  # a first action that exists: no write, no new subscriber
     slug = str(repo["slug"])
     full_repo = str(repo["repo"])
     repo_path = str(repo["path"])
@@ -432,22 +480,26 @@ def spawn_build_locked(
 
     if approved:
         pin_approved_spec(workstream, approved)
+    reviewed = selected.reviewed if selected else None
     seed: Optional[dict[str, Any]] = None
     branch_kwargs: dict[str, Any] = {}
     if integration is not None and not replay:
-        branch_kwargs = {"branch_name": seed_bound_branch(repo, project_slug, seed_source or target_base)}
+        branch_kwargs = {"branch_name": seed_reviewed_branch(repo_path, project_slug, "stack", reviewed.token, reviewed.head_sha)
+                         if reviewed and reviewed.head_sha else
+                         seed_bound_branch(repo, project_slug, seed_source or target_base)}
     elif seed_source is not None and not replay:
-        seed, branch_kwargs = seed_worktree_branch(repo_path, project_slug, seed_source, seed_branch)
+        seed, branch_kwargs = seed_worktree_branch(repo_path, project_slug, seed_source, seed_branch, reviewed)
     branch_seeded = bool(branch_kwargs)
     worktrees_excluded = False if replay else bool(ensure_worktrees_excluded(repo_path).get("excluded"))
 
     card_title = f"[build] {_LEADING_BUILD_TAGS_RE.sub('', unit_title.strip())}"[:120]
-    effective_session_id = resolve_calling_session_id(session_id)
     with open_board(board) as conn:
-        task_id = create_admitted_task(
+        effective_session_id, subscribe = card_reporter(conn, session_id, start, reviewed.source_card if reviewed else None)
+        task_id = _create_build(
             conn,
             replay,
-            "Build",
+            reviewed,
+            repo_path,
             title=card_title,
             body=body,
             assignee=WORKER_PROFILE,
@@ -457,7 +509,7 @@ def spawn_build_locked(
             project_id=project_slug,
             workstream=workstream,
             parents=parents or [],
-            idempotency_key=idempotency_key,
+            idempotency_key=idempotency_key or (first_action_key(reviewed.decision_id) if reviewed else None),
             skills=["factonio:build"],
             model_override=model_info["model_override"],
             provider_override=model_info["provider_override"],
@@ -468,40 +520,41 @@ def spawn_build_locked(
             completion_contract=contract,
             **branch_kwargs,
         )
-        subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
+        subscribed = not read_back and subscribe(task_id)
 
-    record_transition(
-        "spawn_build",
-        workstream=workstream,
-        repo_slug=slug,
-        phase="build",
-        card_id=task_id,
-        why=unit_title.strip(),
-        evidence={
-            "parents": list(parents or []),
-            "design_linked": bool(design_dir),
-            "completion_contract": contract,
-            "publish_policy": publish_policy,
-            "base_branch": target_base,
-            "is_stacked": is_stacked,
-            "stack_parent_pr": stack_parent_pr,
-            "seed_branch": seed_branch,
-            "branch_seeded": branch_seeded,
-            "branch_name": branch_kwargs.get("branch_name"),
-            "seed_reason": (seed or {}).get("reason"),
-            "harness_present": bool(contract_section),
-            "repro_linked": bool(repro_block),
-            "worktrees_excluded": worktrees_excluded,
-            **unit_field(clean_unit),
-            **(integration.fields if integration else {}),
-            **({"replayed": True} if replay else {}),
-            **overrides,
-        },
-        result="spawned",
-    )
-    enqueue_best_effort("card_name", task_id, {"title": card_title, "phase": "build", "work": unit_body},
-                        repo_slug=slug)
-    enqueue_unit_name(slug, workstream, unit=clean_unit, card_id=task_id, title=unit_title.strip(), work=unit_body)
+    if not read_back:
+        record_transition(
+            "spawn_build",
+            workstream=workstream,
+            repo_slug=slug,
+            phase="build",
+            card_id=task_id,
+            why=unit_title.strip(),
+            evidence={
+                "parents": list(parents or []),
+                "design_linked": bool(design_dir),
+                "completion_contract": contract,
+                "publish_policy": publish_policy,
+                "base_branch": target_base,
+                "is_stacked": is_stacked,
+                "stack_parent_pr": stack_parent_pr,
+                "seed_branch": seed_branch,
+                "branch_seeded": branch_seeded,
+                "branch_name": branch_kwargs.get("branch_name"),
+                "seed_reason": (seed or {}).get("reason"),
+                "harness_present": bool(contract_section),
+                "repro_linked": bool(repro_block),
+                "worktrees_excluded": worktrees_excluded,
+                **unit_field(clean_unit),
+                **(integration.fields if integration else {}),
+                **({"replayed": True} if replay else {}),
+                **overrides,
+            },
+            result="spawned",
+        )
+        enqueue_best_effort("card_name", task_id, {"title": card_title, "phase": "build", "work": unit_body},
+                            repo_slug=slug)
+        enqueue_unit_name(slug, workstream, unit=clean_unit, card_id=task_id, title=unit_title.strip(), work=unit_body)
 
     return {
         "ok": True,

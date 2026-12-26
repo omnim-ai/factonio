@@ -480,7 +480,7 @@ class LocalForgeAdapter:
         return tuple(replace(c, is_cross_repository=False) for c in self.list_open_changes(repo, checkout=checkout)
                      if head_branch in (None, c.head_branch))
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, timeout: Optional[float] = None) -> ChangeMerge:
         raise ForgeError("a local branch has no forge merge record")
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:

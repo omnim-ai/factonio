@@ -15,7 +15,7 @@ capped (``text_truncated`` says so); counts and choice eligibility always use th
 
 from __future__ import annotations
 
-from typing import Any, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.retry_decision import is_reviewed
 from ..foundation.vocabulary import ASSESS_PHASE, HOLDOUT_REDACTED
@@ -67,6 +67,8 @@ DIRECTED_VERIFY = ("The Build your decision directed is being verified. Only a n
                    "follow it.")
 UNUSABLE_LABEL = "Finished without a usable result"
 UNUSABLE_SENTENCE = "No choice can be recorded from it."
+DECIDED_BEFORE = ("The assessment ran again after you decided, so that decision no longer counts. Archive its Card; the next "
+                  "Build request starts a new assessment.")
 _FINISH = "No Build starts until it finishes and you decide."
 LANE_REASONS: dict[str, str] = {
     status: f"The Retry assessment is {word}. You decide what happens next when it finishes."
@@ -82,6 +84,7 @@ _DECISION_STATES = frozenset({"build_allowed", "amendment", "stopped"})
 
 class RetryInputs(NamedTuple):
     """One workstream's Retry-limit inputs, exactly what the Build guard reads (`workstream_reads.load_retry_inputs`).
+    ``replaced``: the assessment Cards whose decision a re-run ended (`governing_rows`), which take no other one.
     ``decisions`` / ``receipts`` are ``None`` when `trail.db` exists but cannot be read: nothing is served then."""
 
     repo: Optional[Mapping[str, Any]]  # the registered Repository entry (``slug``, ``repo``), else None
@@ -90,10 +93,11 @@ class RetryInputs(NamedTuple):
     linked: Sequence[Card]  # ``tasks`` without the specialist attempts a rerun replaced: the Cards that report Verdicts
     runs: Mapping[str, Sequence[Mapping[str, Any]]]  # card id -> full runs, oldest first
     keys: Mapping[str, str]  # card id -> its Kanban idempotency key
-    decisions: Optional[Sequence[Mapping[str, Any]]]  # ``retry_limit_decision`` rows, append order
+    decisions: Optional[Sequence[Mapping[str, Any]]]  # the ``retry_limit_decision`` rows that still count, append order
     receipts: Optional[Sequence[Mapping[str, Any]]]  # Mechanical Verification rows, append order
     mode: Optional[str] = None  # the Workstream's resolved mode (start evidence first), as the Build guard reads it
     records: RetryRecords = NO_RECORDS  # the merge-only Builds and specialist reruns the Decision Trail admitted
+    replaced: Collection[str] = ()
 
 
 def outcome_name(code: str, mode: Optional[str]) -> str:
@@ -322,7 +326,8 @@ def decision_actions(ctx: _Ctx, unit: Optional[str], card: Card, result: _Result
     return [actions.record_retry_decision_action(
         repo=slug, workstream=ctx.workstream, unit=unit, assessment_card_id=cid, expected_run_id=run_id, choice=choice,
         label=DIRECTED_LABELS[choice] if owner_reason_required(mode, choice) else CHOICE_LABELS[choice],
-        consequence=_consequence(choice, result, ctx.inp), disabled_reason=_choice_reason(choice, result, is_newest, mode),
+        consequence=_consequence(choice, result, ctx.inp),
+        disabled_reason=DECIDED_BEFORE if cid in ctx.inp.replaced else _choice_reason(choice, result, is_newest, mode),
         owner_why=owner_reason_required(mode, choice)) for choice in OUTCOMES]
 
 
@@ -394,6 +399,8 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
                                      amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit),
                                      mode=ctx.inp.mode, directed=directed,
                                      block=_block(ctx, amendment if state == "amendment" else card))
+    if state == "owner_decision" and str((card or {}).get("id")) in ctx.inp.replaced:
+        status, label, sentence = "warn", "The assessment ran again", DECIDED_BEFORE
     detail = {"state": state, "status": status, "label": label, "sentence": sentence, "featured": state in FEATURED,
               "assessment": result.served if result is not None else None,
               "decision": _decision(ctx, decision) if decision is not None else None,

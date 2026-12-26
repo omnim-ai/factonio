@@ -1535,7 +1535,7 @@ class TestTrailSchemaV3(unittest.TestCase):
             self.assertFalse(set(SNAPSHOT_LEGACY_COLUMNS) & set(cols))
             with contextlib.closing(sqlite3.connect(str(db))) as conn:
                 version = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0]
-                self.assertEqual(version, "5")
+                self.assertEqual(version, "6")
                 for stmt in ("UPDATE metric_snapshots SET cards_total = 0", "DELETE FROM metric_snapshots"):
                     with self.subTest(stmt=stmt), self.assertRaises(sqlite3.DatabaseError):
                         conn.execute(stmt)
@@ -1713,7 +1713,7 @@ class TestTrailSchemaV4(unittest.TestCase):
 
                 trail.log_decision("after", workstream="ws-c", db_path=db)
                 after = self._schema(db)
-                self.assertEqual(after["version"], "5")
+                self.assertEqual(after["version"], "6")
                 self.assertEqual(after["decisions"][:2], before[1]["decisions"])
                 self.assertEqual(after["columns"]["decision_idempotency"],
                                  ["key_hash", "request_hash", "decision_id", "created_at"])
@@ -1732,7 +1732,7 @@ class TestTrailSchemaV4(unittest.TestCase):
                 self.assertEqual({k: v for k, v in self._schema(db).items() if k != "decisions"},
                                  {k: v for k, v in after.items() if k != "decisions"})
 
-    def test_v4_store_reads_read_only_then_migrates_to_v5_once(self):
+    def test_v4_store_reads_read_only_then_migrates_to_current_once(self):
         from factonio import trail
 
         with isolated_hermes_home(stores=True) as home:
@@ -1746,7 +1746,7 @@ class TestTrailSchemaV4(unittest.TestCase):
 
             row, replayed = trail.log_decision_idempotent("after", workstream="ws-c", idempotency_key="k-1", db_path=db)
             after = self._schema(db)
-            self.assertEqual((after["version"], replayed), ("5", False))
+            self.assertEqual((after["version"], replayed), ("6", False))
             self.assertEqual(after["decisions"][:2], before[1]["decisions"])
             self.assertLessEqual({"idx_decision_idempotency_decision", "trg_decision_idempotency_no_update",
                                   "trg_decision_idempotency_no_delete"}, set(after["objects"]))
@@ -1775,7 +1775,7 @@ class TestTrailSchemaV4(unittest.TestCase):
                     trail.log_decision("crash", workstream="ws-c", db_path=db)
             self.assertEqual(self._schema(db), before)
             trail.log_decision("retry", workstream="ws-c", db_path=db)
-            self.assertEqual(self._schema(db)["version"], "5")
+            self.assertEqual(self._schema(db)["version"], "6")
             self.assertEqual(len(trail.query_decisions(db_path=db)), 3)
 
 

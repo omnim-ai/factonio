@@ -10,13 +10,11 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Mapping, Optional
 
-from ..config.config import PLUGIN_ID, get_root_hermes_home_path
+from ..foundation.host_bindings import retry_follow_up
 from ..foundation.retry_decision import PROVENANCE, REVIEWED_SCHEMA, instruction_failure, owner_text_failure
-from ..foundation.run_files import confined_document
-from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..metrics.card_scope import read_retry_records
-from ..trail import log_decision_once, query_decisions_in_append_order
+from ..trail import log_decision_once, new_decision_id, query_decisions_in_append_order
 from ..verification.promise_wait import RetryFacts, TermsReplaced, retry_terms
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION, newest_assessment
 from ..verification.review_correction import BASE_DECISIONS
@@ -25,6 +23,7 @@ from .retry_limit import (
     RetryDecisionConflict, RetryStoreUnavailable, decision_inputs, not_yet_decided, owner_only, read_board,
     registered_repo, require_decidable, unit_retry_entry,
 )
+from .run_documents import DocumentUnreadable, spec_token
 
 MOVED_TERMS = "what this choice rests on changed since it was reviewed; nothing was recorded. Refresh and review it again"
 
@@ -36,17 +35,6 @@ def _trail_rows(names: tuple[str, ...], workstream: Optional[str]) -> list[dict[
         raise RetryStoreUnavailable("trail.db is unreadable; the assessed round cannot be checked.") from None
 
 
-def _spec_token(workstream: str) -> str:
-    """The identity of the Workstream's current `spec.md` content, read as the served plan reads it: ``absent`` without
-    one; `StoreUnreadable` when it cannot be read whole as text, so its content is never taken for unchanged."""
-    home = get_root_hermes_home_path()
-    text, token = confined_document(
-        home, home / "plugin-data" / PLUGIN_ID / "runs" / safe_workstream_dirname(workstream) / "spec.md")
-    if text is None and token != "absent":
-        raise StoreUnreadable("the Workstream's spec.md cannot be read whole; nothing was recorded.")
-    return token
-
-
 def _retry_facts(repo: Mapping[str, Any], workstream: str, unit: Optional[str], tasks: list[dict[str, Any]],
                  runs: Mapping[str, Any], board: Optional[str]) -> RetryFacts:
     """Everything `retry_terms` binds, read from the authoritative stores; an unreadable one is `RetryStoreUnavailable`."""
@@ -56,9 +44,9 @@ def _retry_facts(repo: Mapping[str, Any], workstream: str, unit: Optional[str], 
     if records.reruns is None:
         raise RetryStoreUnavailable("trail.db is unreadable; the Retries this Unit used cannot be counted.")
     try:
-        cards, spec = linked_cards(board, tasks), _spec_token(workstream)
-    except StoreUnreadable as exc:
-        raise RetryStoreUnavailable(str(exc)) from None
+        cards, spec = linked_cards(board, tasks), spec_token(workstream)
+    except (StoreUnreadable, DocumentUnreadable) as exc:
+        raise RetryStoreUnavailable(f"{str(exc).rstrip('.')}; nothing was recorded.") from None
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
     return RetryFacts(repo, workstream, unit, cards, runs, rounds, receipts, bases,
                       resolved_mode(workstream, tasks, runs), (entry or {}).get("retries") or 0, limit, spec)
@@ -128,10 +116,13 @@ def record_reviewed_decision(repo_slug: str, workstream: str, unit: Optional[str
         if now != pending:
             raise RetryDecisionConflict(MOVED_TERMS)
 
+    enrolling = retry_follow_up().pin(registered_repo(repo_slug), workstream, clean_unit, choice, board=board)
     pending = current()
     if pending["evidence"]["terms_digest"] != terms_digest:
         raise RetryDecisionConflict(MOVED_TERMS)
-    row, _ = log_decision_once(RETRY_LIMIT_DECISION, existing=not_yet_decided(card_id, still_newest=unchanged),
+    decision_id = new_decision_id()
+    existing = enrolling(not_yet_decided(card_id, still_newest=unchanged), decision_id, pending["evidence"]["reviewed"])
+    row, _ = log_decision_once(RETRY_LIMIT_DECISION, existing=existing, row_id=decision_id,
                                workstream=workstream, repo_slug=pending["repo_slug"], phase="build", card_id=card_id,
                                actor="human", why=reason, evidence={**pending["evidence"], **entry}, result="recorded")
     return {"ok": True, "decision_id": row["id"], "choice": choice, "assessment_card_id": card_id,
