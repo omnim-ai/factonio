@@ -136,15 +136,17 @@ def spec_input(name: str) -> tuple[Optional[str], str]:
     """``(text, token)`` of the workstream's own `runs/<workstream>/spec.md`: one regular file reached from the root
     Hermes home without following any symlinked component (`plugin-data`, `runs` and the run directory included) and
     read whole; ``text`` is ``None`` (no plan input) when it is missing, not regular, over `SPEC_MAX_BYTES`, not
-    UTF-8 or holds a NUL. ``token`` (the bytes' SHA-256, else ``absent``) joins the workstream's memo base, so a
-    spec-only change or removal re-projects that view alone, on the next read and after a restart."""
+    UTF-8 or holds a NUL. ``token`` (the bytes' SHA-256, ``absent`` without a file, else ``unreadable``)
+    joins the workstream's memo base, so a spec-only change or removal re-projects that view alone, on the next read and after a restart."""
     try:
         if safe_workstream(name) != name:
             return None, "absent"
         home = get_root_hermes_home_path()
         raw = read_confined(home, (runs_root() / name / "spec.md").relative_to(home).as_posix(), SPEC_MAX_BYTES + 1)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None, "absent"
+    except (OSError, ValueError):
+        return None, "unreadable"
     try:
         text: Optional[str] = raw.decode("utf-8") if len(raw) <= SPEC_MAX_BYTES and b"\0" not in raw else None
     except UnicodeDecodeError:

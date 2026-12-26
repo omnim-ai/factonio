@@ -42,6 +42,7 @@ __all__ = [
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
     "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
+    "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse",
     "PlanDecisionRequest", "PlanDecisionResponse", "PromiseApprovalRequest", "PromiseApprovalResponse", "MergeOnlyLimitRequest", "MergeOnlyLimitResponse",
 ]
 
@@ -972,3 +973,8 @@ class V2RefreshResponse(_Wire):
     is already running, or no ``workstream`` was given for the Merge Gate refresher)."""
 
     summaries_kicked: bool; gate_refresh_kicked: bool
+
+
+if TYPE_CHECKING:
+    from dashboard.schemas_work import WorkActiveResponse, WorkGroupV2, WorkItemRefV2, WorkOutsideV2, WorkProgressV2, WorkRowV2
+with open(__file__.removesuffix("schemas.py") + "schemas_work.py", encoding="utf-8") as _work: exec(compile(_work.read(), _work.name, "exec"))  # by path, like schemas_history.py
