@@ -441,13 +441,13 @@ def _full_trail(fx: _Flow) -> Iterator[None]:
 @contextlib.contextmanager
 def _losing_row(fx: _Flow, surface: str) -> Iterator[None]:
     """The Trail does not keep the row of the next request of ``surface``, whatever it did to the local branch before: an
-    owner's change fails at its commit, and another connection takes the write lock just before a start's append."""
+    owner's change (its lookup on the fork, which comes first, is not recorded here) fails at its commit, and another connection takes the write lock just before a start's append."""
     from factonio import trail as trail_package
-    from factonio.orchestrator import start
+    from factonio.orchestrator import integration_change, start
 
     waits = mock.patch.multiple(trail_package, _BUSY_TIMEOUT_MS=5, _DURABLE_DEADLINE_S=0.2)
     if surface in ("dashboard", "owner"):
-        with _full_trail(fx), waits:
+        with _full_trail(fx), waits, mock.patch.object(integration_change, "_observed", lambda *args: args[-1]()):
             yield
         return
     with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db", isolation_level=None)) as writer:
@@ -1880,7 +1880,12 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                 self.assertEqual((self._recorded(fx, ws), fx.ref("integ")), (before, fx.main))
             with self.subTest("stored, then failed", surface=surface), _flow() as fx:
                 ws = fx.start("Mine", integration_branch=None)["workstream"]
-                with mock.patch("factonio.trail.decisions._notify_written", side_effect=StateUnknown("later")):
+
+                def failing(row: Any) -> None:
+                    if row["decision"] != "integration_lookup":  # the row asked for, not the lookup before it
+                        raise StateUnknown("later")
+
+                with mock.patch("factonio.trail.decisions._notify_written", failing):
                     self._refused_store(fx, surface, ws)
                 self.assertEqual((fx.ref("integ"), len(_trail_rows("integration_binding")), len(_trail_rows("start_workstream"))),
                                  (fx.main, int(surface == "owner"), 1 + (surface == "define")))

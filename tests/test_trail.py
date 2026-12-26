@@ -553,7 +553,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             "spawn_build", "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval",
             "harness_audit", "harness_migrate", "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix",
             "skill_eval", "countersign_rejection", "countersign_specialist", "update_specialist_policy", "journey_contract_acceptance", "role_drift", "retry_limit_decision", "promise_approval", "spawn_assessment",
-            "spawn_amendment", "spawn_revision", "workstream_board", "integration_binding", "integration_sighting", "publish_intent",
+            "spawn_amendment", "spawn_revision", "workstream_board", "integration_binding", "integration_sighting", "integration_lookup", "publish_intent",
             "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", "plan_decision",
             "merge_only_request", "merge_only_choice", "rerun_specialist", "specialist_result",
             "dismiss_rejection", "undo_rejection_dismissal", "worker_answer"}))

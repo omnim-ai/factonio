@@ -113,6 +113,11 @@ BINDING_SEED_KEY = "integration_seed"
 # `trail.db` decision name of a start or owner request that read the branch from the fork (reserved), with the keys of a
 # binding. It binds nothing: it only keeps that the fork had the branch, also when the request changed nothing or was refused.
 INTEGRATION_SIGHTING_DECISION = "integration_sighting"
+# `trail.db` decision name of such a request about to look for the branch on the fork (reserved), with an `LOOKUP_ID_KEY`. Its
+# answer repeats that id: a sighting, or a second row of this name whose `LOOKUP_ANSWER_KEY` says that the fork showed none.
+# Without an answer the branch counts as possibly seen.
+INTEGRATION_LOOKUP_DECISION = "integration_lookup"
+LOOKUP_ID_KEY, LOOKUP_ANSWER_KEY = "lookup_id", "answer"
 # `trail.db` decision name of a fork publication about to write there (reserved). The ``publish_change`` row with the same
 # ``attempt_id`` is its outcome; without one, everything it may have done counts as possibly done.
 PUBLISH_INTENT_DECISION = "publish_intent"

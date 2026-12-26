@@ -3,9 +3,11 @@ creation of the fork's integration branch, the exact push of the Unit and its Ch
 
 Everything is read and judged again (`_read`) before each write and once after the last push, so a write only follows a
 complete, current set of facts and its effect is confirmed by the next reading. The caller's lock (`delivery_held`) keeps
-bindings, registrations and other publications still meanwhile. Before the first write the attempt itself is recorded
-(`_begin`), so an outcome that never reaches the Trail leaves a possible effect there, never silence. Nothing here is ever
-undone: what a failed publication left on the fork is named in ``residual_refs``, and the next attempt continues from it."""
+bindings, registrations and other publications still meanwhile. Before the first write, and again before a
+Change is requested, the attempt itself is recorded (`_begin`), so an outcome that never reaches the Trail leaves a possible
+effect there, never silence. A write that the remote did not certainly refuse stays ``unconfirmed`` until its effect shows
+up: that nothing is there yet proves nothing. Nothing here is ever undone: what a failed publication left on the fork is
+named in ``residual_refs``, and the next attempt continues from it."""
 
 from __future__ import annotations
 
@@ -74,17 +76,17 @@ class _Facts(NamedTuple):
 
 def publish_unit(decision: DeliveryDecision, current: Current, *, card_id: Optional[str] = None,
                  actor: Optional[str] = None) -> Result:
-    """Publish the Unit of a cleared ``decision`` and record the one ``publish_change`` row, after a ``publish_intent`` row
-    once it may write. ``current`` resolves its registration and route again. ``refused`` means that nothing was written to
-    the fork; ``published`` only that the Change was read back there at exactly the verified commit and recorded."""
+    """Publish the Unit of a cleared ``decision`` and record the one ``publish_change`` row, after the ``publish_intent``
+    rows of what it may write. ``current`` resolves its registration and route again. ``refused`` means that nothing was
+    written to the fork; ``published`` only that the Change was read back there at exactly the verified commit and recorded."""
     route, terms = decision.route, dict(decision.terms)
     result = {**new_result(decision.head_sha, decision.change, route.base_branch, terms["draft"]), **route_facts(route),
               "repo": route.target_repo, "remote": route.remote, "base_sha": None, "base_seen": None, "base_created": False,
               "reconciled": False, "unconfirmed": False, "residual_refs": [], "changes_before": None,
               "attempt_id": None}
 
-    def begin(facts: _Facts) -> None:
-        _begin(result, facts, slug=route.slug, card_id=card_id, actor=actor)
+    def begin(facts: _Facts, *, creating: bool = False) -> None:
+        _begin(result, facts, creating=creating, slug=route.slug, card_id=card_id, actor=actor)
 
     def finish(outcome: str, reason: str, error: Optional[str] = None) -> Result:
         return _finish(result, outcome, reason, error, slug=route.slug, card_id=card_id, actor=actor)
@@ -107,18 +109,21 @@ def _wrote(result: Result) -> bool:
     return any(result[k] for k in ("base_created", "pushed", "created", "unconfirmed"))
 
 
-def _begin(result: Result, facts: _Facts, *, slug: str, card_id: Optional[str], actor: Optional[str]) -> None:
-    """Record what this call is about to do, as if every write may already have happened (``unconfirmed``), or refuse: an
-    effect that the Trail could not name later must not happen. Its outcome row settles it (`_attempts`)."""
-    result["attempt_id"] = new_decision_id()
+def _begin(result: Result, facts: _Facts, *, creating: bool, slug: str, card_id: Optional[str],
+           actor: Optional[str]) -> None:
+    """Record what this call is about to do, as if it may already have happened (``unconfirmed``), or refuse: an effect that
+    the Trail could not name later must not happen. Only the row of ``creating`` a Change holds ``changes_before``, so the one
+    before the pushes never stands for a creation. The outcome row settles both (`_attempts`)."""
+    result["attempt_id"] = result["attempt_id"] or new_decision_id()
     change = facts.change
-    intent = {**result, "unconfirmed": True, "changes_before": sorted(facts.listed),
+    intent = {**result, "unconfirmed": True, "changes_before": sorted(facts.listed) if creating else None,
               "change_id": change and change.change_id, "url": change and change.url}
     if not record_publish(intent, outcome="started", reason="started", repo_slug=slug, workstream=result["workstream"],
                           card_id=card_id, actor=actor, decision=PUBLISH_INTENT_DECISION):
         result["recorded"] = False
-        raise _Stop("unrecorded", "The Decision Trail cannot record this publication, so nothing was written to "
-                                  f"{result['target_repo']}; publish again once it can.")
+        kept = "no Change was opened on" if creating else "nothing was written to"
+        raise _Stop("unrecorded", f"The Decision Trail cannot record this publication, so {kept} {result['target_repo']}; "
+                                  "publish again once it can.")
 
 
 def _finish(result: Result, outcome: str, reason: str, error: Optional[str], *, slug: str, card_id: Optional[str],
@@ -141,7 +146,7 @@ def _finish(result: Result, outcome: str, reason: str, error: Optional[str], *, 
     return result
 
 
-def _deliver(decision: DeliveryDecision, current: Current, result: Result, begin: Callable[[_Facts], None],
+def _deliver(decision: DeliveryDecision, current: Current, result: Result, begin: Callable[..., None],
              finish: Callable[..., Result]) -> Result:
     route, terms, sha = decision.route, dict(decision.terms), str(decision.head_sha)
 
@@ -167,6 +172,7 @@ def _deliver(decision: DeliveryDecision, current: Current, result: Result, begin
         raise _Stop("push_unconfirmed", f"Branch {decision.change!r} is not at {sha} on {route.target_repo} after the push.")
     if facts.change is not None:
         return _reconcile(facts, sha, terms["draft"], result, finish)
+    begin(facts, creating=True)
     return _open_change(decision, facts, result, finish)
 
 
@@ -176,27 +182,26 @@ def _open_change(decision: DeliveryDecision, facts: _Facts, result: Result, fini
     result.update(changes_before=sorted(facts.listed), unconfirmed=True)
 
     def created(outcome: str, reason: str, error: Optional[str] = None) -> Result:
+        if outcome == "error":
+            return finish(outcome, reason, f"{error}{_unanswered(facts, route, sha, result)}")
         result["unconfirmed"] = False
-        unknown = _unanswered(facts, route, sha, result) if outcome == "error" else ""
-        return finish(outcome, reason, f"{error}{unknown}" if error else error)
+        return finish(outcome, reason, error)
 
     return create_via_forge(created, result, facts.body, facts.fork_entry, target_base=str(route.base_branch),
                             clean_branch=decision.change, clean_title=terms["title"], draft=terms["draft"], sha=sha)
 
 
 def _unanswered(facts: _Facts, route: DeliveryRoute, sha: str, result: Result) -> str:
-    """What to add to the error of a failed creation. It may still have opened the Change (a timeout): only a listing
-    without a new one says it did not, and a new one is kept in ``result`` by number and URL, whatever became of it."""
-    result["unconfirmed"] = True
+    """What to add to the error of a failed creation. A new Change is kept in ``result`` by number and URL, whatever became
+    of it. A listing without one settles nothing: unless the forge refused the request, it may still open it."""
     if result["created"]:
         return ""
     try:
-        found = _existing_change(_list_changes(facts.fork_entry, route), route, sha, facts.listed)
-        result["unconfirmed"] = found is not None
+        found = _existing_change(_list_changes(facts.fork_entry, route), route, sha)
     except _Stop as stop:
         found = stop.change
     if found is not None:
-        result.update(change_id=found.change_id, url=found.url)
+        result.update(change_id=found.change_id, url=found.url, unconfirmed=True)
         return (f" {format_change_ref(route.forge, found.change_id)} ({found.url}) of this branch is on {route.target_repo} "
                 "since, but that this call opened it is not confirmed; publishing again continues from it.")
     return " Whether the Change was opened is not confirmed; publishing again looks for it." if result["unconfirmed"] else ""
@@ -260,6 +265,7 @@ def _read(decision: DeliveryDecision, current: Current, result: Result) -> _Fact
     if head_tip not in (None, sha) and not _is_ancestor(cwd, str(head_tip), sha):
         raise _Stop("branch_conflict", f"Branch {decision.change!r} on {route.target_repo} is at {head_tip}, which {sha} does "
                                        "not contain; it is never overwritten.")
+    _refuse_pending(change, listed, route)
     return _Facts(fork_entry, cwd, destination, body, base_sha, base_tip, head_tip, change,
                   frozenset(c.change_id for c in listed))
 
@@ -304,24 +310,25 @@ def _is_ancestor(cwd: Path, old: str, new: str) -> bool:
 
 def _attempts(route: DeliveryRoute) -> list[Mapping[str, Any]]:
     """The evidence of every recorded publication, failed and refused ones included, against this integration branch on
-    this fork, whichever Workstream asked for it. What an intent saw always counts; what it may have done only until its
-    outcome is recorded."""
+    this fork, whichever Workstream asked for it. What an intent (``intent``) saw always counts; what it may have done only
+    until its outcome is recorded."""
     try:
         rows = query_decisions_in_append_order(("publish_change", PUBLISH_INTENT_DECISION), workstream=None)
     except (sqlite3.Error, OSError):
         raise _Stop("state_unknown", "state_unknown: the recorded publications cannot be read.") from None
     known = [(row, row["evidence"]) for row in rows if row["repo_slug"] == route.slug and isinstance(row["evidence"], Mapping)]
     outcomes = {ev.get("attempt_id") for row, ev in known if row["decision"] != PUBLISH_INTENT_DECISION}
-    found = [{**ev, "published": row["result"] == "published", "unconfirmed": ev.get("unconfirmed") and not (
-              row["decision"] == PUBLISH_INTENT_DECISION and ev.get("attempt_id") in outcomes)} for row, ev in known]
+    found = [{**ev, "published": row["result"] == "published", "intent": intent,
+              "unconfirmed": ev.get("unconfirmed") and not (intent and ev.get("attempt_id") in outcomes)}
+             for row, ev in known for intent in (row["decision"] == PUBLISH_INTENT_DECISION,)]
     return [ev for ev in found if ev.get("base_branch") == route.base_branch
             and str(ev.get("target_repo")).lower() == route.target_repo.lower()]
 
 
 def _refuse_disappeared(route: DeliveryRoute) -> None:
     """Only the fork's first integration branch is created. One that any binding, other request or earlier publication
-    saw there, or may have created there, was removed since; a binding that does not say where it was read from leaves it
-    unknown."""
+    saw there, or may have seen or created there, was removed since; a binding that does not say where it was read from
+    leaves it unknown."""
     attempts = _attempts(route)
     try:
         binding = get_decision(str(route.binding_revision))
@@ -330,8 +337,8 @@ def _refuse_disappeared(route: DeliveryRoute) -> None:
         raise _Stop("state_unknown", "state_unknown: the recorded integration branches cannot be read.") from None
     if seen or any(ev.get(sign) for ev in attempts for sign in _BASE_SIGNS):
         raise _Stop("base_disappeared", f"Base branch {route.base_branch!r} is not on {route.target_repo}, but was there before "
-                                        "or may have been created there. It is not created again: restore it there, then "
-                                        "publish again.")
+                                        "or may have been (a lookup or creation without a recorded answer). It is not created "
+                                        "again: restore it there, then publish again.")
     if binding is None or binding["evidence"].get(BINDING_SEED_KEY) != "upstream":
         raise _Stop("base_disappeared", f"Base branch {route.base_branch!r} is not on {route.target_repo}, and the binding of "
                                         "this Workstream does not show that it never was. Restore it there, or clear and "
@@ -344,12 +351,26 @@ def _numbers(ev: Mapping[str, Any]) -> set[int]:
     return {int(number)} if number.isdecimal() else set()
 
 
-def _unsettled(attempts: list[Mapping[str, Any]], recorded: set[int]) -> list[set[int]]:
+def _unit_attempts(route: DeliveryRoute) -> list[Mapping[str, Any]]:
+    return [ev for ev in _attempts(route) if ev.get("source_branch") == route.source_branch]
+
+
+def _unsettled(attempts: list[Mapping[str, Any]]) -> list[set[int]]:
     """For each creation whose outcome was never learned, the Changes that were there before it: any other may be the one
-    it opened. A recorded number that was not there before accounts for it."""
-    tries = [set(ev["changes_before"]) for ev in attempts
-             if ev.get("unconfirmed") and isinstance(ev.get("changes_before"), list) and not _numbers(ev)]
-    return [before for before in tries if recorded <= before]
+    it opened. Only a Change that an outcome names, and that was not there before, accounts for it."""
+    named = set[int]().union(*(_numbers(ev) for ev in attempts if not ev["intent"]))
+    tries = [set(ev["changes_before"]) for ev in attempts if ev.get("unconfirmed") and isinstance(ev.get("changes_before"), list)]
+    return [before for before in tries if named <= before]
+
+
+def _refuse_pending(change: Optional[ChangeSummary], listed: list[ChangeSummary], route: DeliveryRoute) -> None:
+    """While a creation got no answer and its Change is not listed, the forge may still open it: no second request. An open
+    ``change`` needs none."""
+    if change is None and any(before.issuperset(c.change_id for c in listed) for before in _unsettled(_unit_attempts(route))):
+        raise _Stop("change_unconfirmed", f"An earlier publication asked {route.target_repo} for the Change of this branch and "
+                                          "got no answer. It is not listed yet, but may still be opened, so no second one is "
+                                          "requested. Publish again once it is there. If it never appears, open one from "
+                                          f"{route.source_branch!r} to {route.base_branch!r} there, then publish again.")
 
 
 def _list_changes(fork_entry: Mapping[str, Any], route: DeliveryRoute) -> list[ChangeSummary]:
@@ -363,27 +384,26 @@ def _list_changes(fork_entry: Mapping[str, Any], route: DeliveryRoute) -> list[C
     return [c for c in listed if c.is_cross_repository is not True and c.head_branch == route.source_branch]
 
 
-def _own_changes(listed: list[ChangeSummary], route: DeliveryRoute, before: Optional[frozenset[Any]]) -> list[ChangeSummary]:
+def _own_changes(listed: list[ChangeSummary], route: DeliveryRoute) -> list[ChangeSummary]:
     """Those of ``listed`` that may be the Unit's delivery: every open one, whatever its base, those to the integration
-    branch or recorded by an earlier publication, and those that an unanswered creation may have opened (``before``: what
-    was there before the one of this very call). A recorded one that is gone from there refuses."""
-    attempts = [ev for ev in _attempts(route) if ev.get("source_branch") == route.source_branch]
+    branch or recorded by an earlier publication, and those that an unanswered creation may have opened (`_unsettled`, the
+    one of this very call included). A recorded one that is gone from there refuses."""
+    attempts = _unit_attempts(route)
     recorded = set[int]().union(*map(_numbers, attempts))
     lost = sorted(recorded.difference(c.change_id for c in listed))
     if lost:
         raise _Stop("change_unidentified", f"{format_change_ref(route.forge, lost[0])} was recorded for this branch, but "
                                            f"{route.target_repo} does not list it as one of its own; no second Change is opened.")
-    tries = [*_unsettled(attempts, recorded), *([] if before is None else [before])]
+    tries = _unsettled(attempts)
     return [c for c in listed if c.state == "open" or c.base_branch == route.base_branch or c.change_id in recorded
             or any(c.change_id not in known for known in tries)]
 
 
-def _existing_change(listed: list[ChangeSummary], route: DeliveryRoute, sha: str,
-                     before: Optional[frozenset[Any]] = None) -> Optional[ChangeSummary]:
+def _existing_change(listed: list[ChangeSummary], route: DeliveryRoute, sha: str) -> Optional[ChangeSummary]:
     """The one open Change from the Unit's branch to the integration branch, both on the fork; ``None`` only when opening
-    one repeats nothing. An open one to another base, or one of this very commit that is closed or merged, refuses: it is
-    never changed, and another would deliver the Unit twice. ``before``: see `_own_changes`."""
-    mine, base, fork = _own_changes(listed, route, before), route.base_branch, route.target_repo.lower()
+    one repeats none that is listed. An open one to another base, or one of this very commit that is closed or merged,
+    refuses: it is never changed, and another would deliver the Unit twice."""
+    mine, base, fork = _own_changes(listed, route), route.base_branch, route.target_repo.lower()
     if any((str(c.source_repo).lower(), str(c.target_repo).lower()) != (fork, fork) for c in mine):
         raise _Stop("change_unidentified", f"A Change of this branch on {route.target_repo} does not name both of its "
                                            "repositories, so whether it is this one is unknown.")
@@ -413,37 +433,38 @@ def _create_base(route: DeliveryRoute, facts: _Facts, result: Result) -> None:
     wins, even at the same commit."""
     base, sha = str(route.base_branch), facts.base_sha
     result["unconfirmed"] = True  # until the fork answers, whatever stops this call
-    error, printed = push_commit(facts.cwd, facts.destination, str(route.remote), sha, base, "--porcelain", *_ONLY_THIS_REF,
-                                 f"--force-with-lease=refs/heads/{base}:{'0' * len(sha)}")
-    if error is None and any(line.startswith("*\t") for line in printed.splitlines()):  # Git's mark of a new ref
+    pushed = push_commit(facts.cwd, facts.destination, str(route.remote), sha, base, "--porcelain", *_ONLY_THIS_REF,
+                         f"--force-with-lease=refs/heads/{base}:{'0' * len(sha)}")
+    if pushed.error is None and any(line.startswith("*\t") for line in pushed.printed.splitlines()):  # Git's mark of a new ref
         result.update(base_created=True, unconfirmed=False)
         _keep(result, base, sha)
         _look(facts.cwd, facts.destination, base, result)
         return
     state, tip = _look(facts.cwd, facts.destination, base, result)
-    if state == core.MISSING:
+    if state == core.MISSING and pushed.refused:
         result["unconfirmed"] = False
-        raise _Stop("base_create_failed", f"Base branch {base!r} was not created on {route.target_repo}. {error}")
-    if state == core.PRESENT and (error is None or tip != sha):
+        raise _Stop("base_create_failed", f"Base branch {base!r} was not created on {route.target_repo}. {pushed.error}")
+    if state == core.PRESENT and (pushed.error is None or tip != sha):
         result["unconfirmed"] = False
         raise _Stop("base_race", f"Base branch {base!r} was created on {route.target_repo} by somebody else meanwhile, at "
                                  f"{tip}. It was left as it is.")
     if tip is not None:  # there at this commit, whoever created it
         _keep(result, base, tip)
-    raise _Stop("base_unconfirmed", f"Whether this created base branch {base!r} on {route.target_repo} is not confirmed. {error}")
+    raise _Stop("base_unconfirmed", f"Whether this created base branch {base!r} on {route.target_repo} is not confirmed. "
+                                    f"{pushed.error or 'Git reported no new branch.'}")
 
 
 def _push_head(route: DeliveryRoute, facts: _Facts, sha: str, result: Result) -> None:
     """Push the verified commit to the Unit's branch. Never forced: Git refuses anything but a fast-forward."""
     branch = str(route.source_branch)
     result["unconfirmed"] = True  # until the fork answers, whatever stops this call
-    error, _ = push_commit(facts.cwd, facts.destination, str(route.remote), sha, branch, *_ONLY_THIS_REF)
+    pushed = push_commit(facts.cwd, facts.destination, str(route.remote), sha, branch, *_ONLY_THIS_REF)
     state, tip = _look(facts.cwd, facts.destination, branch, result)
-    result["unconfirmed"] = error is not None and state == core.UNKNOWN
-    if error is None or tip == sha:
+    result["unconfirmed"] = pushed.error is not None and not pushed.refused and tip != sha
+    if pushed.error is None or tip == sha:
         result["pushed"] = True
         if state != core.MISSING:
             _keep(result, branch, tip or sha)
-    if error is not None:
-        unknown = " Whether the commit arrived is not confirmed." if state == core.UNKNOWN else ""
-        raise _Stop("push_failed", f"{error}{unknown}")
+    if pushed.error is not None:
+        unknown = " Whether the commit arrived is not confirmed." if result["unconfirmed"] else ""
+        raise _Stop("push_failed", f"{pushed.error}{unknown}")

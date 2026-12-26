@@ -6,8 +6,9 @@ board lock, then decide again under it and the registry's lock (`registration_he
 when it is missing (`repos.integration_mirror`) and append their row only while the governing decision is still the one
 they decided on. Neither creates the mirror while `trail.db` cannot be written: a start has just proven that it can
 (`pause.start_bootstrap`), and the owner's change creates it inside its append. A row that is not committed all the same
-takes back a branch made for it (`unrecorded_undone`). Nothing here writes to a remote. That the fork had the branch is
-recorded apart from the binding (`_keep_sighting`), so that a later publication never creates it again.
+takes back a branch made for it (`unrecorded_undone`). Nothing here writes to a remote. Each lookup of the
+branch on the fork is recorded apart from the binding, before and after it (`_observed`), so that a later publication never
+creates a branch again that one of them saw or may have seen.
 """
 
 from __future__ import annotations
@@ -24,12 +25,12 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import (
-    BINDING_FORK_KEY, BINDING_KEY, BINDING_SEED_KEY, INTEGRATION_BINDING_DECISION, INTEGRATION_SIGHTING_DECISION,
-    StateUnknown,
+    BINDING_FORK_KEY, BINDING_KEY, BINDING_SEED_KEY, INTEGRATION_BINDING_DECISION, INTEGRATION_LOOKUP_DECISION,
+    INTEGRATION_SIGHTING_DECISION, LOOKUP_ANSWER_KEY, LOOKUP_ID_KEY, StateUnknown,
 )
 from ..repos.git_ops import LocalCreation
 from ..repos.integration_mirror import (
-    IntegrationHead, IntegrationRefused, refresh_local_mirror, require_fork_default, resolve_integration_head,
+    IntegrationHead, IntegrationRefused, Look, refresh_local_mirror, require_fork_default, resolve_integration_head,
     validate_integration_branch, withdraw_local_mirror,
 )
 from ..repos.pause_gate import fork_context, recorded_workstream, workstream_binding
@@ -71,29 +72,43 @@ def _require_registration(read: Mapping[str, Any], live: Optional[Mapping[str, A
     require_fork_default(live, head)
 
 
-def _keep_sighting(workstream: Optional[str], slug: str, fork: Optional[Mapping[str, Any]], actor: Optional[str],
-                   head: IntegrationHead) -> None:
-    """Record once that ``head`` was read from the fork, before a binding row can say so or when none will: the binding, its
-    revision and every approval stay as they are. ``workstream``: ``None`` for one that does not exist yet. An empty Trail
-    stays empty, since a failed first start removes it again (`start_bootstrap`)."""
-    if head.source != "fork" or fork is None or branch_seen_on_fork(slug, head.branch, str(fork["repo"])) \
-            or not query_decisions(limit=1):
-        return
-    log_decision(INTEGRATION_SIGHTING_DECISION, workstream=workstream, repo_slug=slug, phase="gate", actor=actor,
-                 result="recorded", why=f"Integration branch {head.branch} was on {fork['repo']}",
-                 evidence={BINDING_KEY: head.branch, BINDING_FORK_KEY: dict(fork), BINDING_SEED_KEY: head.source,
-                           "sha": head.sha})
+def _observed(workstream: str, known: bool, repo: Mapping[str, Any], branch: str, actor: Optional[str], look: Look
+              ) -> Optional[str]:
+    """The answer of ``look``, the lookup of ``branch`` on the fork, recorded whatever stops or refuses the request after it;
+    the binding, its revision and every approval stay as they are. A Trail that cannot take the lookup refuses before it is
+    made (`CardStateUnknown`). One that cannot take the answer leaves the lookup open, and so the branch possibly seen.
+    Nothing is recorded once that is so. An empty Trail stays empty, since a failed first start removes it again
+    (`start_bootstrap`). Not ``known``: the Workstream does not exist yet."""
+    slug, fork = str(repo["slug"]), dict(fork_context(repo) or {})
+    evidence = {BINDING_KEY: branch, BINDING_FORK_KEY: fork, LOOKUP_ID_KEY: new_decision_id()}
+    record = partial(log_decision, workstream=workstream if known else None, repo_slug=slug, phase="gate", actor=actor)
+    where = f"integration branch {branch} on {fork.get('repo')}"
+    try:
+        silent = not query_decisions(limit=1) or branch_seen_on_fork(slug, branch, str(fork.get("repo")))
+        if not silent:
+            record(INTEGRATION_LOOKUP_DECISION, result="started", why=f"Looking for {where}", evidence=evidence)
+    except StateUnknown:
+        raise
+    except (sqlite3.Error, OSError):
+        raise CardStateUnknown("the Decision Trail cannot record a lookup of the integration branch, so none was made",
+                               workstream) from None
+    if silent:
+        return look()
 
-
-def _read_head(repo: Mapping[str, Any], branch: str, sighting: Callable[[IntegrationHead], None]) -> IntegrationHead:
-    """`resolve_integration_head`, with the ``sighting`` recorded as soon as the fork showed the branch, whatever stops or
-    refuses the request after that. A Trail that cannot take it leaves the answer to the request's own row."""
-
-    def seen(head: IntegrationHead) -> None:
+    def answer(decision: str, result: str, why: str, **found: str) -> None:
         with suppress(StateUnknown, sqlite3.Error, OSError):
-            sighting(head)
+            record(decision, result=result, why=why, evidence={**evidence, **found})
 
-    return resolve_integration_head(repo, branch, seen)
+    try:
+        sha = look()
+    except IntegrationRefused:
+        answer(INTEGRATION_LOOKUP_DECISION, "failed", f"No answer about {where}", **{LOOKUP_ANSWER_KEY: "lookup_failed"})
+        raise
+    if sha is None:
+        answer(INTEGRATION_LOOKUP_DECISION, "absent", f"There is no {where}", **{LOOKUP_ANSWER_KEY: "absent"})
+    else:
+        answer(INTEGRATION_SIGHTING_DECISION, "recorded", f"Saw {where}", **{BINDING_SEED_KEY: "fork", "sha": sha})
+    return sha
 
 
 # --- the local branches a row needs ------------------------------------------------------------------------------------
@@ -181,15 +196,14 @@ def _refuse_start(workstream: str, bind: DeliveryBinding, branch: Optional[str],
 
 def prepare_start(repo: Mapping[str, Any], workstream: str, branch: Optional[str]) -> StartBinding:
     """The remote reads of a start with ``integration_branch``, before any lock; a request that conflicts with what is
-    recorded is refused first. Only Git objects and what the fork showed (`_keep_sighting`) are written."""
+    recorded is refused first. Only Git objects and what the fork showed (`_observed`) are written."""
     if branch is None:
         return StartBinding()
     name = validate_integration_branch(branch, ref_check_cwd(repo))
     bind, slug = recorded_workstream(workstream)
     _refuse_start(workstream, bind, name, bool(slug))
-    fork = fork_context(repo)
-    sighting = partial(_keep_sighting, workstream if slug else None, str(repo["slug"]), fork, None)
-    return StartBinding(_read_head(repo, name, sighting), fork)
+    head = resolve_integration_head(repo, name, partial(_observed, workstream, bool(slug), repo, name, None))
+    return StartBinding(head, fork_context(repo))
 
 
 class AdmittedStart(NamedTuple):
@@ -214,7 +228,6 @@ def admit_start(conn: sqlite3.Connection, row: PendingRow, workstream: str, aske
     _require_registration(repo, facade().get_repo(str(repo["slug"])), head)
     row.mirror(head)
     if bind.state == "bound":
-        _keep_sighting(workstream, str(repo["slug"]), asked.fork, None, head)
         return AdmittedStart({}, bound_base(repo, bind), bind.decision)
     fork = dict(asked.fork or {})
     return AdmittedStart({BINDING_KEY: head.branch, BINDING_FORK_KEY: fork, BINDING_SEED_KEY: head.source},
@@ -302,10 +315,7 @@ def change_integration_branch(workstream: str, branch: Optional[str], *, actor: 
         return _changed(workstream, None, first.binding.revision, first, changed=False)
     if name is None:
         return _decide_change(workstream, None, first, actor)
-    sighting = partial(_keep_sighting, workstream, str(first.repo["slug"]), fork_context(first.repo), actor)
-    head = _read_head(first.repo, name, sighting)
-    if first.binding.branch == name:  # nothing will change, so no binding row will say it
-        sighting(head)
+    head = resolve_integration_head(first.repo, name, partial(_observed, workstream, True, first.repo, name, actor))
     return _decide_change(workstream, head, first, actor)
 
 

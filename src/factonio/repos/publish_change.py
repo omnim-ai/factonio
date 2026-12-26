@@ -329,7 +329,7 @@ def _publish_destination(
 def _publish_push(
     finish: _Finish, result: dict[str, Any], cwd: Path, *, destination: str, remote: str, sha: str, branch: str,
 ) -> Optional[dict[str, Any]]:
-    error, _ = push_commit(cwd, destination, remote, sha, branch)
+    error = push_commit(cwd, destination, remote, sha, branch).error
     if error is not None:
         return finish("error", "push_failed", error)
     result["pushed"] = True
@@ -338,7 +338,10 @@ def _publish_push(
 
 def _finish_create_failed(finish: _Finish, result: dict[str, Any], cause: remote_core.Cause, *,
                           github: bool) -> dict[str, Any]:
-    """No confirmed Change came of the push: the pushed branch stays, and the one row names it and ``cause``."""
+    """No confirmed Change came of the push: the pushed branch stays, and the one row names it and ``cause``. A result that
+    tracks ``unconfirmed`` effects keeps this one open unless ``cause`` proves that no Change was opened."""
+    if "unconfirmed" in result:
+        result["unconfirmed"] = cause[0] not in remote_core.NOT_OPENED
     return finish("error", "create_failed", remote_core.create_failed_error(
         cause, github=github, repo=str(result["repo"]), base=str(result["base_branch"]), remote=str(result["remote"]),
         branch=str(result["branch"])))

@@ -11,6 +11,7 @@ import itertools
 import json
 import sqlite3
 import subprocess
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -37,23 +38,28 @@ def _failed(text: str = "HTTP 502") -> Any:
     return subprocess.CompletedProcess([], 1, "", text)
 
 
+def _rejected() -> Any:
+    return _failed("HTTP 422: Validation Failed")
+
+
 def _interrupted() -> Any:
     raise KeyboardInterrupt
 
 
 @contextlib.contextmanager
-def _losing(*decisions: str) -> Iterator[None]:
-    """The Trail takes every row but those of ``decisions``."""
+def _losing(*decisions: str, results: tuple[str, ...] = ()) -> Iterator[None]:
+    """The Trail takes every row but those of ``decisions`` (only the ones with one of ``results``, when given)."""
     from factonio import trail
+    from factonio.orchestrator import integration_change
 
     append = trail.log_decision
 
     def losing(decision: str, **kw: Any) -> Any:
-        if decision in decisions:
-            raise sqlite3.OperationalError("database is locked")
+        if decision in decisions and (not results or kw["result"] in results):
+            raise sqlite3.OperationalError("disk I/O error")
         return append(decision, **kw)
 
-    with mock.patch.object(trail, "log_decision", losing):
+    with mock.patch.object(trail, "log_decision", losing), mock.patch.object(integration_change, "log_decision", losing):
         yield
 
 
@@ -505,6 +511,8 @@ class TestForkPublishGuard(_Case):
 
     def _look(self, v: _Fork, name: str) -> str:
         """A repeated start or owner set of the bound branch that does not succeed: why."""
+        from factonio.foundation.vocabulary import StateUnknown
+
         revision, starts = v.fx.status(v.ws)["binding_revision"], len(_trail_rows("start_workstream"))
         try:
             if name == "start":
@@ -513,7 +521,7 @@ class TestForkPublishGuard(_Case):
             code, res = _run("integration-branch", v.ws, "--set", "integ")
             self.assertEqual((code, res["ok"]), (1, False), res)
             error = str(res["error"])
-        except (ValueError, KeyboardInterrupt) as exc:
+        except (ValueError, StateUnknown, KeyboardInterrupt) as exc:
             error = str(exc) or type(exc).__name__
         self.assertEqual((v.fx.status(v.ws)["binding_revision"], len(_trail_rows("start_workstream")),
                           _trail_rows("integration_binding")), (revision, starts, []))
@@ -530,6 +538,47 @@ class TestForkPublishGuard(_Case):
                 (row,) = _trail_rows("integration_sighting")
                 self.assertEqual((row["workstream"], row["evidence"]["sha"]), (v.ws, tip))
                 self._gone(v)
+
+    def test_a_base_whose_sighting_was_lost_is_never_created_again(self) -> None:
+        for (forge, config), name in itertools.product(FORGES.items(), ("start", "owner set")):
+            with self.subTest(name, forge=forge), _fork(config) as v:
+                v.fx.advance("fork", "integ", "theirs", start="main")
+                v.on["fetch:integ"] = _failed
+                with _losing("integration_sighting"):
+                    self.assertIn("could not be fetched", self._look(v, name))
+                self.assertEqual((_trail_rows("integration_lookup")[0]["result"], _trail_rows("integration_sighting")), ("started", []))
+                v.drop("integ")
+                (self._repeat_start if name == "start" else self._repeat_set)(v)  # finding none now settles nothing
+                other = str(v.fx.start("Other")["workstream"])
+                self._gone(v)
+                self._refused(v, None, workstream=other)
+
+    def test_a_lookup_whose_answer_was_lost_counts_as_a_sighting(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest("interrupted", forge=forge), _fork(config) as v:
+                v.on["read:integ"] = _interrupted
+                self.assertIn("KeyboardInterrupt", self._look(v, "start"))
+                self._gone_unseen(v)
+            with self.subTest("absent, not recorded", forge=forge), _fork(config) as v:
+                with _losing("integration_lookup", results=("absent",)):
+                    self._repeat_set(v)
+                self._gone_unseen(v)
+
+    def _gone_unseen(self, v: _Fork) -> None:
+        v.on.clear()
+        self.assertEqual(v.fork("integ"), "")
+        self._refused(v, "base_disappeared")
+
+    def test_a_lookup_the_trail_cannot_announce_is_not_made(self) -> None:
+        for (forge, config), name in itertools.product(FORGES.items(), ("start", "owner set")):
+            with self.subTest(name, forge=forge), _fork(config) as v:
+                lookups = _trail_rows("integration_lookup")
+                v.on["read:integ"] = mock.Mock(side_effect=AssertionError("the fork was asked"))
+                with _losing("integration_lookup"):
+                    self.assertIn("state_unknown", self._look(v, name))
+                v.on.clear()
+                self.assertEqual(_trail_rows("integration_lookup"), lookups)
+                self.assertIs(self._published(v, v.publish())["evidence"]["base_created"], True)
 
     def test_a_request_that_did_not_see_the_base_leaves_its_first_creation_open(self) -> None:
         for forge, config in FORGES.items():
@@ -597,6 +646,82 @@ class TestForkPublishGuard(_Case):
                 self.assertEqual(v.publish()["check"], "base_unconfirmed")
                 self.assertIs(self._published(v, v.publish())["evidence"]["base_created"], False)
 
+    def _timed_out(self, v: _Fork) -> None:
+        """The creation of the base got no answer, and the fork does not show the branch yet."""
+        res = v.publish()
+        self._partial(v, res, "base_unconfirmed")
+        for said in (res, v.rows()[-1]["evidence"]):
+            self.assertEqual((said["unconfirmed"], said["base_created"], said["base_seen"]), (True, False, None))
+        v.on.clear()
+
+    def test_a_base_whose_creation_arrives_after_its_timeout_is_never_created_again(self) -> None:
+        from factonio.repos.git_ops import run_git_default
+
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _fork(config) as v:
+                bare = v.fx.bares["fork"]
+                hook = bare / "hooks" / "pre-receive"
+                hook.parent.mkdir(exist_ok=True)
+                hook.write_text("#!/bin/sh\nsleep 2\n", encoding="utf-8")
+                hook.chmod(0o755)
+                v.on["push:integ"] = lambda v=v, bare=bare: run_git_default(
+                    ["push", str(bare), f"{v.integ}:refs/heads/integ"], cwd=v.fx.checkout, timeout=1)
+                self._timed_out(v)
+                end = time.monotonic() + 30
+                while not v.fork("integ") and time.monotonic() < end:
+                    time.sleep(0.05)
+                self.assertEqual(v.fork("integ"), v.integ)
+                hook.unlink()
+                self._gone(v)
+
+    def test_a_base_whose_creation_timed_out_is_used_once_it_is_there(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _fork(config) as v:
+                v.on["push:integ"] = mock.Mock(side_effect=subprocess.TimeoutExpired("git push", 120))
+                self._timed_out(v)
+                self._no_push(v)  # absent is not proof: it may still arrive
+                v.place("integ", v.integ)
+                self.assertIs(self._published(v, v.publish())["evidence"]["base_created"], False)
+
+    def _no_push(self, v: _Fork) -> None:
+        pushes = len(v.pushes)
+        self.assertEqual((v.publish()["check"], len(v.pushes)), ("base_disappeared", pushes))
+
+    def test_a_unit_push_that_timed_out_is_unconfirmed_and_continues(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _fork(config, present=True) as v:
+                v.on[f"push:{v.unit[0]}"] = mock.Mock(side_effect=subprocess.TimeoutExpired("git push", 120))
+                res = v.publish()
+                self._partial(v, res, "push_failed")
+                self.assertEqual((res["pushed"], res["unconfirmed"]), (False, True))
+                v.on.clear()
+                self._published(v, v.publish())
+
+    def test_only_a_definite_refusal_proves_that_a_push_did_not_arrive(self) -> None:
+        from factonio.repos.publish_rules import push_refused
+
+        for code, text, refused in (
+            (1, "!\ta:refs/heads/x\t[remote rejected] (pre-receive hook declined)\nerror: failed to push some refs", True),
+            (1, " ! [rejected]        a -> x (non-fast-forward)", True),
+            (1, "remote: timed out\n ! [remote rejected] a -> x (hook declined)", True),
+            (1, "!\ta:refs/heads/x\t[rejected] (stale info)", False),
+            (1, "!\ta:refs/heads/x\t[remote rejected] (reference already exists)", False),
+            (1, "!\ta:refs/heads/x\t[remote failure] (remote failed to report status)", False),
+            (128, "git@host: Permission denied (publickey).\nfatal: Could not read from remote repository.", True),
+            (128, "fatal: unable to access 'https://host/a/': The requested URL returned error: 403", True),
+            (128, "fatal: unable to access 'https://host/a/': The requested URL returned error: 408", False),
+            (128, "error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502", False),
+            (128, "remote: denied\nfatal: the remote end hung up unexpectedly", False),
+            (1, "error: failed to push some refs to 'fix/denied'", False), (-9, "denied", False), (1, "", False),
+        ):
+            with self.subTest(text=text):
+                self.assertIs(push_refused(code, text), refused)
+
+    def test_only_a_cause_that_needs_no_check_proves_that_no_change_was_opened(self) -> None:
+        from factonio.repos.publish_rules import CREATE_CAUSES, NOT_OPENED
+
+        self.assertEqual({code for code, text in CREATE_CAUSES.items() if "heck {forge}" not in text}, NOT_OPENED)
+
     def test_a_local_ref_named_like_a_pushed_commit_stops_before_any_push(self) -> None:
         for forge, config in FORGES.items():
             for kind in ("branch", "tag"):
@@ -663,7 +788,7 @@ class TestForkPublishGuard(_Case):
     def test_a_failed_creation_names_the_branches_it_left_and_the_next_call_continues(self) -> None:
         for forge, config in FORGES.items():
             with self.subTest(forge=forge), _fork(config) as v:
-                v.on["create"] = _failed
+                v.on["create"] = _rejected
                 res = v.publish()
                 self._partial(v, res, "create_failed", "integ", v.unit[0])
                 self.assertEqual((res["pushed"], res["created"], res["unconfirmed"], res["change_id"]), (True, False, False, None))
@@ -767,12 +892,15 @@ class TestForkPublishGuard(_Case):
                 intents: list[dict[str, Any]] = []
                 v.on["push:integ"] = lambda intents=intents: intents.extend(_trail_rows("publish_intent"))
                 row = self._published(v, v.publish())
-                (intent,) = intents
+                (intent,), (asked, _) = intents, _trail_rows("publish_intent")  # newest first
                 same = ("attempt_id", "target", "target_repo", "workstream", "binding_revision", "branch", "base_branch",
                         "head_sha", "base_sha")
                 self.assertEqual({k: intent["evidence"][k] for k in same}, {k: row["evidence"][k] for k in same})
                 self.assertEqual({k: intent["evidence"][k] for k in ("unconfirmed", "base_seen", "changes_before", "change_id")},
-                                 {"unconfirmed": True, "base_seen": None, "changes_before": [7], "change_id": None})
+                                 {"unconfirmed": True, "base_seen": None, "changes_before": None, "change_id": None})
+                self.assertEqual({k: asked["evidence"][k] for k in ("attempt_id", "changes_before", "change_id", "base_created")},
+                                 {"attempt_id": row["evidence"]["attempt_id"], "changes_before": [7], "change_id": None,
+                                  "base_created": True})
 
     def _lose_outcome(self, v: _Fork, how: str) -> None:
         """One publication that wrote to the fork, of which only the intent is recorded."""
@@ -783,7 +911,7 @@ class TestForkPublishGuard(_Case):
             with _losing("publish_change"):
                 res = v.publish()
             self.assertEqual((res["ok"], res["published"], res["recorded"]), (False, False, False), res)
-        self.assertEqual((v.rows(), len(_trail_rows("publish_intent"))), ([], 1))
+        self.assertEqual((v.rows(), len({r["evidence"]["attempt_id"] for r in _trail_rows("publish_intent")})), ([], 1))
         v.on.clear()
         v.after.clear()
 
@@ -820,12 +948,64 @@ class TestForkPublishGuard(_Case):
 
     def test_a_change_that_was_there_before_an_unrecorded_attempt_is_not_its_own(self) -> None:
         for forge, config in FORGES.items():
-            for how, fault in {"denied": _failed, "interrupted": _interrupted}.items():
+            for how, fault in {"denied": _rejected, "interrupted": _interrupted}.items():
                 with self.subTest(forge=forge, how=how), _fork(config) as v:
                     v.change(v.unit[0], "trunk", state="closed", sha=v.unit[1])
                     v.on["create"] = fault
                     self._lose_outcome(v, how)
+                    self._no_second(v, "change_unconfirmed")  # no row says that the forge did not open one
+                    v.change(v.unit[0], "integ")
                     self.assertEqual(self._published(v, v.publish())["evidence"]["change_id"], 8)
+
+    def test_a_publication_interrupted_before_it_asked_for_a_change_goes_on(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _fork(config, present=True) as v:
+                v.after[f"push:{v.unit[0]}"] = _interrupted
+                self._lose_outcome(v, "interrupted")
+                self.assertEqual((self._published(v, v.publish())["evidence"]["change_id"], len(v.creates)), (7, 1))
+
+    def _close_during_push(self, v: _Fork) -> Callable[[], None]:
+        """#7 is open for an older commit of the Unit and is closed while the next publication pushes the new one."""
+        old = v.unit[1]
+        self.assertEqual(v.publish()["change_id"], 7)
+        v.unit = v.commit(v.unit[0], "fixed")
+        v.verified()
+        return lambda: v.changes[0].update(state="closed", sha=old)
+
+    def test_a_change_opened_after_the_known_one_was_closed_is_never_doubled(self) -> None:
+        for (forge, config), how, during in itertools.product(FORGES.items(), ("interrupted", "row lost"), (True, False)):
+            with self.subTest(forge=forge, how=how, during=during), _fork(config, present=True) as v:
+                close = self._close_during_push(v)
+                if during:
+                    v.on[f"push:{v.unit[0]}"] = close
+                else:
+                    close()
+                if how == "interrupted":
+                    v.after["create"] = _interrupted
+                with _losing("publish_change"), contextlib.suppress(KeyboardInterrupt):
+                    self.assertIs(v.publish()["published"], False)
+                v.on.clear()
+                v.after.clear()
+                v.changes[1].update(base="trunk", state="closed", sha=v.unit[1])
+                res = v.publish()
+                self.assertEqual((res.get("check"), res["published"], [c["id"] for c in v.changes]), ("change_settled", False, [7, 8]))
+
+    def test_a_creation_the_trail_cannot_announce_is_not_requested(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _fork(config, present=True) as v, contextlib.ExitStack() as stack:
+                close = self._close_during_push(v)
+
+                def lose(close: Any = close, stack: Any = stack) -> None:
+                    close()
+                    stack.enter_context(_losing("publish_intent"))
+
+                v.on[f"push:{v.unit[0]}"] = lose
+                res = v.publish()
+                self.assertEqual((res["check"], res["published"], res["pushed"], res["unconfirmed"], len(v.creates)),
+                                 ("unrecorded", False, True, False, 1), res)
+                self.assertIn("no Change was opened", res["error"])
+                stack.close()
+                self.assertEqual((v.publish()["change_id"], len(v.creates)), (8, 2))
 
     def test_a_base_whose_outcome_was_never_recorded_is_never_created_again(self) -> None:
         histories: dict[str, tuple[str, str, Callable[[], Any]]] = {
@@ -966,7 +1146,7 @@ class TestForkPublishGuard(_Case):
 
     def test_an_unrelated_closed_change_never_stands_for_a_failed_creation(self) -> None:
         def denied(v: _Fork) -> Any:
-            return _failed("denied")
+            return _failed("HTTP 403: denied")
 
         def unread(v: _Fork) -> Any:
             v.on["list"] = lambda: _failed("offline")
@@ -980,7 +1160,33 @@ class TestForkPublishGuard(_Case):
                     res = v.publish()
                     self.assertEqual((res["check"], res["unconfirmed"], res["change_id"]), ("create_failed", unconfirmed, None), res)
                     v.on.clear()
+                    if unconfirmed:
+                        self._no_second(v, "change_unconfirmed")
+                        v.change(v.unit[0], "integ")
                     self.assertEqual(self._published(v, v.publish())["evidence"]["change_id"], 8)
+
+    def test_a_creation_that_may_still_complete_is_awaited_and_never_repeated(self) -> None:
+        late: dict[str, tuple[dict[str, Any], Optional[str]]] = {
+            "open": ({"base": "integ"}, None), "retargeted": ({"base": "trunk"}, "change_conflict"),
+            "closed": ({"base": "trunk", "state": "closed"}, "change_settled"),
+            "merged": ({"base": "trunk", "state": "merged"}, "change_settled")}
+        answers = itertools.cycle(("timed out after 60 seconds", "HTTP 504: Gateway Timeout", "connection reset by peer", "?"))
+        for (forge, config), (name, (over, check)) in itertools.product(FORGES.items(), late.items()):
+            with self.subTest(name, forge=forge), _fork(config, present=True) as v:
+                v.change(v.unit[0], "trunk", state="closed", sha=v.unit[1])  # there before: nobody's lost creation
+                v.on["create"] = partial(_failed, next(answers))
+                res = v.publish()  # the listing right after it shows nothing new
+                self._partial(v, res, "create_failed", v.unit[0])
+                for said in (res, v.rows()[-1]["evidence"]):
+                    self.assertEqual((said["unconfirmed"], said["changes_before"], said["change_id"]), (True, [7], None))
+                v.on.clear()
+                for _ in range(2):  # a refusal does not wear off
+                    self._no_second(v, "change_unconfirmed", "'integ'")
+                v.change(v.unit[0], sha=v.unit[1], **over)
+                if check is None:
+                    self.assertEqual((self._published(v, v.publish())["evidence"]["change_id"], len(v.creates)), (8, 1))
+                else:
+                    self._no_second(v, check, "8")
 
     def test_a_recorded_change_that_is_no_longer_the_forks_own_is_never_replaced(self) -> None:
         for forge, config in FORGES.items():

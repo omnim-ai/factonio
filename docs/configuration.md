@@ -180,10 +180,14 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
   checks stops it.
 - Restacking or updating the base of a Change follows the same ownership: one that comes from a bound or paused
   Workstream's branch is refused, whichever Workstream is named.
-- Setting the same branch again repeats every check of the local branch against the fork and changes nothing. That the fork
-  had the branch is recorded once (`integration_sighting`), also by a repeated start or a refused request, even when
-  fetching the branch then fails. It keeps the `binding_revision`, approvals and Verification, and only stops a later
-  publication from creating the branch again.
+- Setting the same branch again repeats every check of the local branch against the fork and changes nothing.
+- Until a branch is recorded as seen on the fork, each start or owner's `--set` writes an `integration_lookup` row before it
+  looks there. If the Decision Trail cannot take that row, the request is refused without looking (`state_unknown`). The
+  answer is recorded before anything is fetched: `integration_sighting` when the branch is there, else a second
+  `integration_lookup` row (`absent`, or `failed` when the fork could not be read). A lookup without a recorded answer counts
+  as a possible sighting, and a later lookup does not change that. These rows keep the `binding_revision`, approvals and
+  Verification, and only stop a later publication from creating the branch again. The first start of a new installation,
+  whose Trail is still empty, records no lookup.
 - Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
   or clears it.
 
@@ -199,12 +203,15 @@ hermes factonio publish-change acme/app <branch> --target integration --workstre
   is its approval. The destination, remote and base come from the settings, so another `--base` or `--remote` is refused.
 - The first publication creates the integration branch on the fork, at the verified base commit and only while it is
   confirmed absent. If somebody creates it first, theirs stays and the call stops (`base_race`). A branch that cannot be read
-  is not absent (`base_check_failed`), and one that was there before is not created again (`base_disappeared`).
-  That covers every branch a binding, a repeated start, an owner's `--set` or an earlier publication saw there, even a
-  failed one, or whose creation was never confirmed.
-- A `publish_intent` row is written before anything on the fork. If the Decision Trail cannot take it, the call is refused
-  with nothing written (`unrecorded`). While that attempt has no `publish_change` row (the Trail failed later, or the
-  command was interrupted), its integration branch and Change count as possibly created.
+  is not absent (`base_check_failed`), and one that was there before, or may have been, is not created again
+  (`base_disappeared`): restore it on the fork. That covers every branch the Decision Trail records as seen there, by a
+  binding, a start, an owner's `--set` or a publication, even a failed one. It also covers a lookup without a recorded answer,
+  and a creation that timed out or lost its connection (`base_unconfirmed`), because the branch may still arrive. Only a push
+  that the fork certainly refused may be repeated (`base_create_failed`). A publication refused as `unrecorded` before its
+  first write cannot record what it saw, so its sighting is not kept.
+- A `publish_intent` row is written before anything on the fork, and a second one before the Change is requested. If the
+  Decision Trail cannot take a row, that step is not made (`unrecorded`). While the attempt has no `publish_change` row (the
+  Trail failed later, or the command was interrupted), what its rows announced counts as possibly created.
 - Only the verified commit is pushed, to the Unit's branch on the fork, never forced and never to `origin`. Neither branch
   may be the fork's or the upstream's default branch.
 - It counts as published once the Change was read back on the fork with the right repositories, branches and commit, and
@@ -215,6 +222,10 @@ hermes factonio publish-change acme/app <branch> --target integration --workstre
   unanswered creation can have opened it. `change_id` and `url` name a Change found after such a call. It is also refused
   while a Change of the branch is open against another base (`change_conflict`), or when a recorded one is no longer a
   Change of that branch on the fork (`change_unidentified`).
+- When the forge gave no clear answer to the request for a Change (a timeout, a lost connection, a server error), it may
+  still open it. Until one is listed, the call is refused (`change_unconfirmed`) instead of requesting a second one. If none
+  ever appears, open it by hand on the fork, from the Unit's branch to the integration branch, and publish again. A request
+  that the forge refused can simply be repeated.
 
 ## Specialist reviewers
 
