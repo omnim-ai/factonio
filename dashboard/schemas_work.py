@@ -1,15 +1,41 @@
-# The `/v2/work/*` wire models of `dashboard/schemas.py` (stdlib + Pydantic only, like it): the Work index.
+# The `/v2/work/*` wire models of `dashboard/schemas.py` (stdlib + Pydantic only, like it): the Work index and a detail's ``work_view``.
 #
 # Never imported: `dashboard/schemas.py` runs this file in its own namespace after the models these use, so these models
 # are that module's own (its ``__module__``, ``__all__`` and OpenAPI). No module docstring: it would replace that
 # module's ``__doc__``. The TYPE_CHECKING import is for mypy only.
 
-from typing import TYPE_CHECKING, Final, Literal, Optional
+from typing import TYPE_CHECKING, Any, Final, Literal, Optional
 
 from pydantic import Field, model_validator
 
 if TYPE_CHECKING:
     from dashboard.schemas import InboxLaneV2, WorkstreamStatusV2, _Wire
+
+
+class WorkUnitRefV2(_Wire):  # one started Unit of the detail's own ``units``, by key
+    key: str = Field(min_length=1); status_label: str = Field(min_length=1); blocked_reason: Optional[str]; item_ids: list[str]
+
+
+class WorkPlannedV2(_Wire):  # a plan node no Unit started; number: its ``dependency_plan`` node
+    number: int = Field(ge=1); slug: str = Field(min_length=1); title: str = Field(min_length=1)
+
+
+class WorkViewV2(_Wire):
+    """What the Work detail lists, in order: Units still open, planned ones, settled ones; ``item_ids``: the inbox items
+    of no served Unit. ``uncertain``: what is unknown about the Workstream, in words, as its Work index row says it."""
+
+    open: list[WorkUnitRefV2]; planned: list[WorkPlannedV2]; done: list[WorkUnitRefV2]; item_ids: list[str]; uncertain: Optional[str]
+
+
+def _check_work_view(view: Optional[WorkViewV2], keys: list[str], plan: Any) -> None:
+    if view is None:
+        return
+    refs = [*view.open, *view.done]
+    ids = [*view.item_ids, *(i for r in refs for i in r.item_ids)]
+    if sorted(r.key for r in refs) != sorted(keys) or len(set(ids)) != len(ids):
+        raise ValueError("work_view lists every served Unit once and every inbox item once")
+    if [p.number for p in view.planned] != [n.number for n in (plan.nodes if plan is not None else ()) if n.unit_key is None]:
+        raise ValueError("work_view plans exactly the nodes no Unit started, in plan order")
 
 
 WorkGroupKindV2 = Literal["needs_you", "in_progress", "finished", "idle", "maintenance"]

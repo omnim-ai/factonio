@@ -13,11 +13,11 @@ import type { CiShownAt, CiView } from '../../components/CiEvidence'
 import { CopyCommand } from '../../components/CopyCommand'
 import { KeyValue } from '../../components/KeyValue'
 import { CrashStop, PastRun } from '../../components/RunHistory'
-import { GATE_SETTLED, Spine, StateGlyph, UNCONFIRMED, capitalized, displayView, gateIdle, stageIdle, stageStateWord } from '../../components/Spine'
+import { GATE_SETTLED, Spine, StateGlyph, UNCONFIRMED, capitalized, displayView, framingStepView, gateIdle, stageIdle, stageStateWord } from '../../components/Spine'
 import type { StageHint } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CardV2, CheckV2, FramingStepV2, InboxItemV2, MechanicalRunV2, MergeGateV2, PanelV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
-import { framingIdle } from '../rail/FramingRows'
+import { StepTime, framingIdle } from '../rail/FramingRows'
 import { harnessRunState, keyedChecks } from '../rail/StageRows'
 import { phaseName } from '../rail/SpineLanes'
 import { useTaxonomy } from './data'
@@ -71,10 +71,17 @@ function DesignDecision({ ctx, ws, actions, item }: { ctx: PluginContext; ws: st
   </div>
 }
 
+/** `<word>` or `<word> · <time>`; a running step's time ticks. */
+export function FramingSub({ step }: { step: FramingStepV2 }) {
+  const word = framingStepView(step.status).word
+  const timed = (step.status === 'running' && step.latest !== null) || step.wall_seconds !== null
+  return timed ? [`${word} · `, <StepTime key="t" step={step} />] : word
+}
+
 export interface FramingPanelProps { ctx: PluginContext; detail: WorkstreamDetailResponse; step: FramingStepV2; item: InboxItemV2 | undefined }
 
 /** A Define or Design panel: `Mode` (Define), its served cards and Arenas (else the idle line), and on Design its decision. */
-function FramingPanel({ ctx, detail, step, item }: FramingPanelProps) {
+export function FramingPanel({ ctx, detail, step, item }: FramingPanelProps) {
   const cards = (detail.framing_cards ?? []).filter(c => c.phase === step.phase)
   const arenas = (detail.arenas ?? []).filter(a => a.target === step.phase)
   const idle = framingIdle(step)
@@ -142,13 +149,13 @@ function MechanicalPanel({ ctx, unit, ci }: { ctx: PluginContext; unit: UnitDeta
   return <>{past}<ul key="c" className="fc2-checks">{keyedChecks(unit.checks).map(([key, c]) => <CheckRow key={key} ctx={ctx} check={c} last={ci.view} />)}</ul></>
 }
 
-function PanelLanes({ panel, cards }: { panel: PanelV2; cards: readonly CardV2[] }) {
+function PanelLanes({ panel, cards }: { panel: PanelV2; cards: ReadonlyMap<string, CardV2> }) {
   const rows: [string, ReactNode][] = [['Consensus', panel.consensus]]
   if (panel.has_disagreement) rows.push(['Dissent', panel.dissent_lead ?? 'A lane disagrees.'])
   return <>
     <KeyValue key="kv" rows={rows} />
     <ul key="l" className="fc2-cards" aria-label="Verification Panel lanes">
-      {panel.lanes.map(l => [<PastRow key={`${l.card_id}/past`} card={cards.find(c => c.id === l.card_id)} />, <li key={l.card_id} className="fc2-card" data-id={l.card_id} data-status={l.status}>
+      {panel.lanes.map(l => [<PastRow key={`${l.card_id}/past`} card={cards.get(l.card_id)} />, <li key={l.card_id} className="fc2-card" data-id={l.card_id} data-status={l.status}>
         <span key="p" className="fc2-card-status">{l.phase ?? l.status}</span>
         <VendorChip key="v" vendor={l.vendor} model={l.model_short} />
         <ServedState key="vd" className="fc2-card-title" code={l.display_status} fallback={l.verdict ?? l.status} />
@@ -162,7 +169,7 @@ function AiPanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
   const taxonomy = useTaxonomy(ctx) ?? null
   const rounds = unit.rounds.filter(r => r.cards.some(isVerify))
   const body = unit.panel !== null
-    ? <PanelLanes key="p" panel={unit.panel} cards={unit.rounds.flatMap(r => r.cards)} />
+    ? <PanelLanes key="p" panel={unit.panel} cards={new Map(unit.rounds.flatMap(r => r.cards).map(c => [c.id, c]))} />
     : rounds.length > 0 ? <RoundList key="r" rounds={rounds} keep={isVerify} /> : <NotStarted key="n">{stageIdle(unit, 'ai_verification')}</NotStarted>
   return <>
     <Stops key="st" unit={unit} keep={isVerify} work={c => phaseName(taxonomy, c.phase ?? '')} />
@@ -185,11 +192,11 @@ function GateFacts({ gate, ci }: { gate: MergeGateV2; ci: CiView | null }) {
   return <KeyValue rows={rows} />
 }
 
-function GatePanel({ ctx, unit, ci }: { ctx: PluginContext; unit: UnitDetailV2; ci: CiShownAt }) {
+function GatePanel({ ctx, unit, ci, refreshAbove = false }: { ctx: PluginContext; unit: UnitDetailV2; ci: CiShownAt; refreshAbove?: boolean }) {
   const taxonomy = useTaxonomy(ctx)
   const gate = unit.merge_gate
   const v = ci.view
-  const acts = <StageActions key="acts" ctx={ctx} unit={unit} stage="merge_gate" />
+  const acts = refreshAbove ? null : <StageActions key="acts" ctx={ctx} unit={unit} stage="merge_gate" />
   const lead = [<CiNote key="ci" view={v} />, <LastChecked key="t" view={v} nowMs={ci.nowMs} />]
   if (gate === null) return <>{acts}{lead}<NotStarted key="n">{gateIdle(unit, taxonomy)}</NotStarted></>
   return <>
@@ -204,7 +211,7 @@ function GatePanel({ ctx, unit, ci }: { ctx: PluginContext; unit: UnitDetailV2; 
   </>
 }
 
-export interface PanelProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null }
+export interface PanelProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; refreshAbove?: boolean }
 type UnitPanelProps = PanelProps & { unit: UnitDetailV2; ci: CiShownAt }
 
 const PANELS: Readonly<Record<string, (p: UnitPanelProps) => ReactNode>> = {

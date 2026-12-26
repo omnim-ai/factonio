@@ -32,8 +32,16 @@ OWNER_SURFACE = {
         "(POST /publish-change)"
     ),
 }
-OWNER_UNIT_PUBLISH = ("`hermes factonio publish-change <repo> <branch> --target integration --workstream <workstream> "
-                      "--expected-head-sha <sha> --title <title>`")
+OWNER_UNIT_SURFACE = {
+    "factonio_land_change": (
+        "`hermes factonio land-change <repo> <change_id> --target integration --workstream <workstream> "
+        "--expected-head-sha <sha>`"
+    ),
+    "factonio_publish_change": (
+        "`hermes factonio publish-change <repo> <branch> --target integration --workstream <workstream> "
+        "--expected-head-sha <sha> --title <title>`"
+    ),
+}
 UNATTENDED_PLATFORMS = frozenset({"webhook", "msgraph_webhook", "api_server"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 

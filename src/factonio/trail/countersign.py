@@ -374,10 +374,12 @@ def covering_countersign_id(
     return None
 
 
-def merged_landing(conn: sqlite3.Connection, repo: Any, change_id: Any) -> Optional[dict[str, Any]]:
-    """The newest unsuperseded merged ``land_change`` row of (``repo``, ``change_id``) on the caller's ``conn``."""
+def merged_landing(conn: sqlite3.Connection, repo: Any, change_id: Any, **terms: Any) -> Optional[dict[str, Any]]:
+    """The newest unsuperseded merged ``land_change`` row of (``repo``, ``change_id``) on the caller's ``conn`` whose
+    evidence also holds every one of ``terms``."""
     rows = _change_rows(conn, _MERGED_LANDINGS_SQL, (), repo, change_id)
-    return next((r for r in rows if r.get("is_superseded") is False), None)
+    return next((r for r in rows if r.get("is_superseded") is False
+                 and all(r["evidence"].get(k) == v for k, v in terms.items())), None)
 
 
 _CLOSINGS_SQL = (

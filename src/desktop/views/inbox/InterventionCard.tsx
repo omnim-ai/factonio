@@ -8,6 +8,7 @@ import type { ReactNode } from 'react'
 import { prefillReply, useFocusWhen } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
 import { ANSWER_ACTIONS, actionId, useActionExecutor } from '../../api/actions'
+import { onPage, useCarried } from '../../api/carried'
 import type { Settled } from '../../api/settlement'
 import { answerActions, useCurrentItem } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
@@ -484,6 +485,10 @@ const isClosed = (detail: DetailState, settled: readonly (Settled | null)[]) =>
 const StillUpdating = ({ snap }: { snap: CardSnapshot }) =>
   snap.stillUpdating && snap.detail.state !== 'closed' ? <p className="fc2-note" data-part="still-updating" role="status">{'Still updating. The worker message, comments and history return once the details match this request.'}</p> : null
 
+/** The last `Check again` answer; on the page it is still said after another detail was shown. */
+const useChecked = (ctx: PluginContext, id: string, variant: Variant) =>
+  useCarried<Checked | null>(ctx, variant === 'rail' ? null : onPage(`checked ${id}`), null)
+
 /**
  * The shared intervention card of one inbox item (the Work tab's selected gate, the Inspector's owner action block, an
  * opened sidebar item).
@@ -499,7 +504,7 @@ export function InterventionCard({ ctx, item: given, variant = 'page', actions: 
   const read = useInterventionDetail(ctx, listed)
   const snap = useSnapshot(listed, read.detail, read.busy)
   const [open, setOpen] = useOpenDiscs(ctx, listed.id)
-  const [checked, setChecked] = useState<Checked | null>(null)
+  const [checked, setChecked] = useChecked(ctx, listed.id, variant)
   const toggle = (k: string, dflt: boolean) => setOpen(o => ({ ...o, [k]: !(o[k] ?? dflt) }))
   const { detail, settled } = snap
   const item = withCheck(snap.item, checked)

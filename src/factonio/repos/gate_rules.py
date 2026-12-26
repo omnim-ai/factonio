@@ -488,6 +488,54 @@ def forge_check_detail(check: ChangeCheck) -> dict[str, Any]:
             "duration_s": check.duration_s, "url": check.url}
 
 
+# --- A Change on the integration fork ------------------------------------------------------------------------------
+
+
+class BoundChange(NamedTuple):
+    """The fork a bound Workstream's Change is inspected on. ``entry`` addresses it through the registered checkout.
+    ``base_branch`` is the only base it may have and ``base_sha`` its live commit, already in the object store;
+    ``source_branch`` is the branch its publication names (``None``: not asked), ``verified_base_sha`` the commit that
+    publication was verified against."""
+
+    entry: dict[str, Any]
+    base_branch: str
+    base_sha: str
+    source_branch: Optional[str] = None
+    verified_base_sha: Optional[str] = None
+
+
+def _bound_blockers(gate: Mapping[str, Any], bound: BoundChange) -> dict[str, list[str]]:
+    fork, base, source = str(bound.entry["repo"]), gate.get("base_branch"), gate.get("head_branch")
+    human, waiting = list[str](), list[str]()
+    if base != bound.base_branch:
+        human.append(f"Its base is {base!r}, not the integration branch {bound.base_branch!r}")
+    if gate.get("is_cross_repository") is not False or str(gate.get("head_repository") or "").lower() != fork.lower():
+        human.append(f"Its source branch is not confirmed to be in {fork}")
+    if source == bound.base_branch or bound.source_branch not in (None, source):
+        human.append(f"Its source branch {source!r} is not the published Unit branch")
+    if str(gate.get("state") or "").upper() == "OPEN":
+        drift = gate.get("trunk_drift")
+        if not isinstance(drift, Mapping) or drift.get("ok") is not True:
+            waiting.append(f"It could not be compared with {bound.base_branch!r} at {bound.base_sha}")
+        if str(gate.get("mergeable") or "").upper() not in ("MERGEABLE", "CONFLICTING"):
+            waiting.append("The forge does not confirm yet that it can be merged")
+    return {"human_approval": human, "ci_pending": waiting}
+
+
+def bind_gate(gate: Mapping[str, Any], bound: BoundChange) -> dict[str, Any]:
+    """Pure: ``gate``, read on the fork, judged as the one Change ``bound`` describes. Only exactly its base escapes the
+    stacked refusal, and what the forge leaves open blocks. A failed inspection only names its target."""
+    facts = {**gate, "target": "integration", "target_repo": bound.entry["repo"]}
+    if gate.get("ok") is not True:
+        return facts
+    added = _bound_blockers(gate, bound)
+    categories = {cat: [*gate["blocker_categories"][cat], *added.get(cat, [])] for cat in BLOCKER_CATEGORIES}
+    blockers = [b for cat in BLOCKER_CATEGORIES for b in categories[cat]]
+    return {**facts, "blocker_categories": categories, "blockers": blockers, "ready_to_merge": not blockers,
+            "blocker_category": next((cat for cat in BLOCKER_CATEGORIES if categories[cat]), None),
+            "is_stacked": gate.get("base_branch") != bound.base_branch}
+
+
 # --- Repair evidence: what a fresh gate read proves for a Build that would otherwise rest on advice alone ------------
 
 REPAIR_EVIDENCE = "_repair_evidence"  # internal gate key; `pr_gate` strips it from every public result
