@@ -371,13 +371,14 @@ contract: every label, state, eligibility and change notification a `/v2` client
   reviewers, the round strip, the pull request status and the lines changed. The newest Build governs from the moment
   it is recorded. Each check Card and reviewer attempt is then judged on its own against the newest local Mechanical
   Verification run, by the exact time its Verify round was recorded. `mechanical_verify.py` records that run's start
-  as `local_run` on its Decision Trail row, with the run a new CI result reuses. No gate, verdict or reuse rule reads
-  that field, and a row without it retires nothing. A round that is over shows what its own checks and required
-  reviews gave, whatever the owner accepted and whatever a landing recorded, or `unknown` when a required review
-  cannot be read. A retry that names no pull request keeps its own entry, with the same required reviewers and rounds
-  as its Unit's pull request. The full review stays there. The lines changed are measured between the exact commits
-  the forge names when the Merge Gate or a local branch's Mechanical Verification is read (`repos/change_diff.py`) and
-  stored beside it, never during a Dashboard read. It is display only.
+  as `local_run` on its Decision Trail row, with the run a new CI result reuses. When Verify hands the active round back
+  to a newer run, `verify.py` records which one in a `reuse_verify` row, and that round's results stay current. No gate,
+  verdict or reuse rule reads either record. A past round shows only that it happened. The last round of a merged Unit
+  keeps its result when no specialist review applied or the landing recorded a usable one, else it is `unknown`. A retry
+  that names no pull request keeps its own entry, with the required reviewers of its Unit's pull request. The full
+  review stays there. The lines changed are measured between the exact commits the forge names when the Merge Gate or a
+  local branch's Mechanical Verification is read (`repos/change_diff.py`) and stored beside it, never during a
+  Dashboard read. It is display only.
 - `stack_parent.py` explains a Queued Unit whose passed Build is stacked on an unlanded PR or MR of its own
   Workstream (`queue_reason` `stack_parent`). The view memoizes clock-free candidates. The router decides per request
   which still hold, by the stored Merge Gate snapshot's own deadline and one Decision Trail read of recorded landings.

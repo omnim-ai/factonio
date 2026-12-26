@@ -29,7 +29,6 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.projections import workstreams as ws  # noqa: E402
 from factonio.projections.retry_limit import RetryInputs  # noqa: E402
-from factonio.projections.specialists import RECORDED_ROUNDS  # noqa: E402
 from factonio.verification.retry_charges import RetryRecords  # noqa: E402
 from tests.test_v2_retry_history import _decided, _done_runs, _iso, _reviewer  # noqa: E402
 from tests.test_v2_retry_history import _receipt as _unrecorded  # noqa: E402  # a receipt that does not say when it ran
@@ -38,6 +37,8 @@ from tests.test_v2_workstreams import OTHER_SHA, SHA, T0, _card, _gate, _pr, _sc
 KEY = "pr:acme/api#7"
 STAGES = ["build", "mechanical_verification", "ai_verification", "merge_gate"]
 DIFF = {"added": 120, "removed": 4, "files": 3, "generated": 20, "head_sha": SHA}
+WORDS = {"pass": "passed", "fail": "failed", "warn": "passed with a warning or inconclusive", "running": "running", "pending": "not finished",
+         "needs_input": "needs input"}
 SERVED_DIFF = {k: v for k, v in DIFF.items() if k != "head_sha"}
 
 
@@ -53,6 +54,18 @@ def _ms(seconds: float) -> int:
     return int(seconds * 1000)
 
 
+def _said(side: dict[str, Any]) -> list[str]:
+    """What the accessible text says of each round and assessment, after what holds of any Unit: a past box carries no result, and
+    its words name no outcome."""
+    rounds = side["rounds"]
+    shown = [b for b in rounds["boxes"] if b["kind"] == "round"]
+    assert all((b["result"] is None) != b["current"] for b in shown), rounds
+    said: list[str] = rounds["description"].removeprefix(f"{rounds['label']}. ").split(", ")
+    assert [w for w in said if w != "earlier round" and not w.startswith("assessment")] == [
+        WORDS.get(b["result"], "result unknown") for b in shown if b["current"]], rounds
+    return said
+
+
 def _units(cards: list[dict[str, Any]], runs: Optional[dict[str, Any]] = None, **kw: Any) -> dict[str, dict[str, Any]]:
     """``{key: sidebar}`` of ``cards``, schema-validated and equal on the list and the detail."""
     runs = _done_runs([c for c in cards if c["status"] in ("running", "done")]) if runs is None else runs
@@ -66,6 +79,8 @@ def _units(cards: list[dict[str, Any]], runs: Optional[dict[str, Any]] = None, *
     for row in summary["units"]:
         _schemas().UnitSummaryV2.model_validate(row)
     assert [u["sidebar"] for u in summary["units"]] == [u["sidebar"] for u in detail["units"]]
+    for unit in detail["units"]:
+        _said(unit["sidebar"])
     return {u["key"]: u["sidebar"] for u in detail["units"]}
 
 
@@ -151,7 +166,7 @@ class TestStages(unittest.TestCase):
         self.assertEqual(_statuses(side), ["pass", "running", "pending", "pending"])
         self.assertEqual((side["stages"][1]["started_ms"], side["stages"][1]["ended_ms"]), (_ms(T0 + 500), None))
 
-    def test_a_retry_that_names_neither_change_nor_repository_clears_the_old_card_and_keeps_its_rejection(self):
+    def test_a_retry_that_names_neither_change_nor_repository_clears_the_old_card_and_is_the_next_round(self):
         cards, kw = _verified()
         cards[1]["verdict"] = "reject"
         for status, first in (("ready", "pending"), ("todo", "pending"), ("running", "running"), ("blocked", "fail")):
@@ -162,7 +177,7 @@ class TestStages(unittest.TestCase):
                 for side in units.values():
                     self.assertEqual(_statuses(side), [first, "pending", "pending", "pending"])
                     self.assertEqual({(s["started_ms"], s["ended_ms"]) for s in side["stages"][1:]}, {(None, None)})
-                    self.assertEqual(_boxes(side)[:2], [("round", 1, "fail"), ("round", 2, first)])
+                    self.assertEqual(_boxes(side)[:2], [("round", 1, None), ("round", 2, first)])
                     self.assertEqual(side["rounds"]["label"], "Round 2 of 4")
         elsewhere = {**_card("t_o1", "build", "done", T0 + 5), "unit": "u1", "repo_stamp": "acme/web"}  # whose Unit is it?
         kw["repo_policies"] = {"acme/api": ("ask", "squash", "acme-api"), "acme/web": ("ask", "squash", "acme-web")}
@@ -194,7 +209,7 @@ class TestStages(unittest.TestCase):
         cards[1]["verdict"] = "reject"
         self.assertEqual(_boxes(_side([*cards, *done], retries=records, **kw))[0][2], "fail")
         later = _stamped([_card("t_b3", "build", "running", T0 + 2000, pr=_pr())])
-        self.assertEqual(_boxes(_side([*cards, *done, *later], retries=records, **kw))[:2], [("round", 1, "fail"), ("round", 2, "running")])
+        self.assertEqual(_boxes(_side([*cards, *done, *later], retries=records, **kw))[:2], [("round", 1, None), ("round", 2, "running")])
 
 
 class TestVerifyAgain(unittest.TestCase):
@@ -258,21 +273,28 @@ class TestVerifyAgain(unittest.TestCase):
         ran = {**logged, "local_run": {"started_at": _iso(T0 + 500), "reuses": None}}
         self.assertEqual(_statuses(self._again(ran))[2:], ["pending", "pending"])
 
-    def test_a_round_still_open_when_the_run_passed_is_handed_back_and_one_that_failed_hands_back_nothing(self):
-        self.cards[2].update(status="running", verdict=None, completed_at=None)
-        self.assertEqual(_statuses(self._again(_receipt(T0 + 560, decision="d2")))[2], "running")
-        self.assertEqual(_statuses(self._again(_receipt(T0 + 560, "fail", decision="d2", passed=1)))[2], "pending")
-        self.cards[2].update(status="done", verdict="pass", completed_at=T0 + 900)
-        self.assertEqual(_statuses(self._again(_receipt(T0 + 560, decision="d2")))[2], "pass")
+    def test_only_a_round_recorded_as_handed_back_to_the_run_stays_current_whenever_its_cards_end(self):
+        passed, reviews = _receipt(T0 + 560, decision="d2"), {KEY: self._review(T0 + 10)}
+        ci = {**passed, "decision_id": "d3", "ts": _iso(T0 + 700), "local_run": {**passed["local_run"], "reuses": "d2"}}
+        for name, ended in (("running", None), ("before the run", T0 + 400), ("in its second", T0 + 500), ("later", T0 + 900)):
+            self.cards[2].update(status="done" if ended else "running", verdict="pass" if ended else None, completed_at=ended)
+            before = _side(self.cards, **{**self.kw, "specialist_reviews": reviews})
+            for linked in ("d2", "d3"):  # Verify acted on the run's own receipt, or on a later CI result over the same checks
+                with self.subTest(name, linked=linked):
+                    side = self._again(passed, specialist_reviews=reviews, receipts=[self.first, passed, ci], recorded={linked: _iso(T0 + 10)})
+                    self.assertEqual((side["stages"][2], side["reviewers"]), (before["stages"][2], before["reviewers"]))
+            with self.subTest(name, linked=None):
+                side = self._again(passed, specialist_reviews=reviews, recorded={"d1": _iso(T0 + 10), "d9": _iso(T0 + 10)})
+                self.assertEqual((_statuses(side)[2], set(_states(side).values())), ("pending", {"not_started"}))
 
-    def test_a_new_build_after_it_opens_the_next_round_and_the_closed_one_keeps_its_rejection(self):
+    def test_a_new_build_after_it_opens_the_next_round_and_the_closed_one_carries_no_result(self):
         self.cards[1]["verdict"] = "reject"
         for ended in ("pass", "fail"):
             for target in ({"pr": _pr()}, {}):
                 with self.subTest(ended=ended, target=target):
                     side = self._again(_receipt(T0 + 560, ended, decision="d2"), _card("t_b2", "build", "ready", T0 + 1000, **target))
                     self.assertEqual((_statuses(side), _boxes(side)[:2]),
-                                     (["pending"] * 4, [("round", 1, "fail"), ("round", 2, "pending")]))
+                                     (["pending"] * 4, [("round", 1, None), ("round", 2, "pending")]))
                     self.assertEqual(side["reviewers"]["state"], "not_started")
 
 
@@ -296,12 +318,12 @@ class TestRounds(unittest.TestCase):
                 got = _side(self._rejected(1), meta={"max_retries": limit})["rounds"]
                 self.assertEqual((got["allowed"], len(got["boxes"])), (allowed, 1))
 
-    def test_each_retry_is_a_round_with_its_own_result_and_the_words_say_them_all(self):
+    def test_each_retry_is_a_round_and_the_words_say_only_that_the_past_ones_happened(self):
         cards = [*self._rejected(2), _card("t_b9", "build", "running", T0 + 9000, pr=_pr())]
         side = _side(cards)
-        self.assertEqual(_boxes(side), [("round", 1, "fail"), ("round", 2, "fail"), ("round", 3, "running"),
+        self.assertEqual(_boxes(side), [("round", 1, None), ("round", 2, None), ("round", 3, "running"),
                                         ("remaining", 4, None)])
-        self.assertEqual(side["rounds"]["description"], "Round 3 of 4. failed, failed, running")
+        self.assertEqual(side["rounds"]["description"], "Round 3 of 4. earlier round, earlier round, running")
 
     def test_a_restart_spends_no_round(self):
         runs = {"t_b0": [{"started_at": T0 + 1, "ended_at": T0 + 9, "outcome": "crashed", "error": "died", "metadata": None},
@@ -315,15 +337,15 @@ class TestRounds(unittest.TestCase):
                 rounds = _side(self._rejected(n))["rounds"]
                 self.assertEqual((rounds["current"], rounds["label"], rounds["hidden"]), (n, f"Round {n} - limit 4", hidden))
                 self.assertEqual([b["index"] for b in rounds["boxes"]], list(range(hidden + 1, n + 1)))
-                self.assertEqual(rounds["description"].count("failed"), n)  # hidden rounds are still said
+                self.assertEqual(rounds["description"].count("earlier round"), n - 1)  # hidden rounds are still said
 
     def test_an_archived_retry_is_still_a_round(self):
         cards = _stamped([*self._rejected(1), _card("t_b1", "build", "archived", T0 + 1000, pr=_pr()),
                           _card("t_b2", "build", "running", T0 + 2000, pr=_pr())])
         # What the board read passes: the Unit's budget counts archived Builds (`WorkstreamFacts.budgets`).
-        for used, want in ((2, [("round", 1, "fail"), ("round", 2, "unknown"), ("round", 3, "running"), ("remaining", 4, None)]),
-                           (1, [("round", 1, "fail"), ("round", 2, "running"), ("remaining", 3, None), ("remaining", 4, None)])):
-            with self.subTest(used=used):  # one that cost no Retry continues its round, which keeps its result
+        for used, want in ((2, [("round", 1, None), ("round", 2, None), ("round", 3, "running"), ("remaining", 4, None)]),
+                           (1, [("round", 1, None), ("round", 2, "running"), ("remaining", 3, None), ("remaining", 4, None)])):
+            with self.subTest(used=used):  # one that cost no Retry continues its round
                 units = {"u1": {"card_ids": ["t_b0", "t_b1", "t_b2"], "retries": used}}
                 self.assertEqual(_boxes(_side(cards, meta={"units": units})), want)
 
@@ -335,41 +357,82 @@ class TestRounds(unittest.TestCase):
         rounds = _side([*old, *renamed], meta={"units": units})["rounds"]
         self.assertEqual((rounds["current"], rounds["label"], rounds["hidden"]), (2, "Round 2 of 4", 3))
         self.assertEqual([b["index"] for b in rounds["boxes"]], [1, 2, 3, 4])
-        self.assertEqual(rounds["description"].count("failed"), 3)
+        self.assertEqual(rounds["description"].count("earlier round"), 4)
         loose = [*old, _card("t_x", "build", "done", T0 + 5000, pr=_pr())]  # a Build no budget counts costs nothing
         self.assertEqual(_side(loose, meta={"units": {"a": units["a"]}})["rounds"]["current"], 3)
 
-    def test_a_past_round_reads_unknown_when_a_required_review_cannot_be_read_and_never_passes_on_it(self):
-        cards, kw = _verified()
-        again = _stamped([_card("t_b2", "build", "running", T0 + 1000, pr=_pr())])
+    def _ended(self, how: str, verdict: str, review: Optional[dict[str, Any]], **gate: Any) -> dict[str, Any]:
+        """A Unit whose AI checks said ``verdict``, after its Change ``how`` (landed by Factonio, or only seen on the forge)."""
+        cards, kw = _verified(**({"state": how} if how != "landed" else {}), **gate)
+        cards[1]["verdict"] = verdict
+        if how == "landed":
+            kw["meta"]["merged_prs"] = [{"repo": "acme/api", "number": 7}]
+        side = _side(cards, **kw, **({} if review is None else {"specialist_reviews": {KEY: review}}))
+        self.assertEqual(side["pr_status"], "merged" if how == "landed" else how)
+        return side
 
-        def recorded(*states: str, **over: Any) -> dict[str, Any]:
-            return {"ts": _iso(T0 + 70), "build": "t_b1", "required": [[{"ts": _iso(T0 + 70), "card_id": f"t_{s}", "state": s}] for s in states], **over}
+    def test_the_last_round_of_a_merge_keeps_its_result_only_without_a_review_or_with_a_usable_one(self):
+        def landed(state: str, *reviewers: tuple[str, str], **over: Any) -> dict[str, Any]:
+            decided = _decided(state, [_reviewer(f"r{n}", role, said) for n, (role, said) in enumerate(reviewers)])
+            decided["review"].update({"round": None} if not reviewers else {}, **over)
+            return {**decided, "landed": True}
 
-        newer = {"ts": _iso(T0 + 90), "required": None}
-        for name, rounds, want in (("passed", [recorded("pass", "pass")], "pass"), ("rejected", [recorded("pass", "reject")], "fail"),
-                                   ("crashed", [recorded("crashed")], "fail"), ("inconclusive", [recorded("inconclusive")], "warn"),
-                                   *((s, [recorded("pass", s)], "unknown") for s in ("malformed", "missing", "not_started", "pending")),
-                                   ("rejected and unreadable", [recorded("reject", "missing")], "fail"),
-                                   ("inconclusive and unreadable", [recorded("inconclusive", "missing")], "unknown"),
-                                   ("contradictory attempts", [recorded(required=[[]])], "unknown"),
-                                   ("unreadable roster", [recorded(**newer), recorded("pass")], "unknown"),
-                                   ("another Build's roster", [recorded(**newer, build="t_b0"), recorded("pass")], "pass"),
-                                   ("recorded after it ended", [recorded("reject", ts=_iso(T0 + 1500)), recorded("pass")], "pass"),
-                                   ("no Build named", [recorded("reject", build=None)], "fail"),
-                                   ("before the Build", [recorded("pass", build=None, ts=_iso(T0 - 9))], "unknown"),
-                                   ("nothing recorded", [], "unknown"), ("nobody required", [recorded()], "pass")):
-            for state in ("blocked", "not_recorded"):
-                with self.subTest(name, state=state):
-                    decided = _decided(state, [])
-                    decided["review"].update({"round": None, RECORDED_ROUNDS: rounds})
-                    side = _side([*cards, *again], **{**kw, "specialist_reviews": {KEY: decided}})
-                    self.assertEqual(_boxes(side)[:2], [("round", 1, want), ("round", 2, "running")])
-                    words = {"pass": "passed", "fail": "failed", "warn": "passed with a warning or inconclusive"}.get(want, "result unknown")
-                    self.assertEqual(side["rounds"]["description"], f"Round 2 of 4. {words}, running")
-        self.assertEqual(_boxes(_side([*cards, *again], **kw))[0], ("round", 1, "pass"))  # a Repository that requires no reviewer
-        cards[1]["verdict"] = "reject"
-        self.assertEqual(_boxes(_side([*cards, *again], **{**kw, "specialist_reviews": {KEY: decided}}))[0][2], "fail")
+        ok, bad = ("required", "pass"), ("required", "reject")
+        for name, review, passed, rejected in (
+                ("no review applied", None, "pass", "fail"),
+                ("usable", landed("pass", ok), "pass", "fail"),
+                ("accepted", landed("countersigned", bad, failing_reviewer_ids=["r0"]), "warn", "fail"),
+                ("advice", landed("pass", ok, ("advisory", "reject")), "pass", "fail"),
+                ("not recorded", landed("not_recorded"), "unknown", "unknown"),
+                ("round gone or superseded", landed("blocked"), "unknown", "unknown"),
+                ("unresolved", landed("blocked", bad), "unknown", "unknown"),
+                *((said, landed("pass", ok, ("required", said)), "unknown", "unknown") for said in ("pending", "missing", "malformed", "stale"))):
+            for verdict, want in (("pass", passed), ("reject", rejected)):
+                for how in ("landed", "merged"):
+                    with self.subTest(name, verdict=verdict, how=how):
+                        side = self._ended(how, verdict, review)
+                        self.assertEqual((_boxes(side), _said(side)), ([("round", 1, want)], [WORDS.get(want, "result unknown")]))
+        control = self._ended("closed", "reject", landed("blocked", bad))
+        self.assertEqual(_boxes(control), [("round", 1, "fail")])
+
+    def test_a_closed_pull_request_is_not_running_whatever_was_last_stored_of_it(self):
+        ci = {"checks": [{"name": "ci", "status": "running"}]}
+        self.assertEqual(_boxes(self._ended("open", "pass", None, ci=ci))[0], ("round", 1, "running"))
+        for verdict, ai, want in (("pass", "pass", "pass"), ("reject", "fail", "fail")):
+            with self.subTest(verdict=verdict):
+                side = self._ended("closed", verdict, None, ci=ci)
+                self.assertEqual((_statuses(side), _boxes(side)), (["pass", "pass", ai, "unknown"], [("round", 1, want)]))
+                self.assertNotIn("running", side["rounds"]["description"])
+        for n, phase in enumerate(("build", "verify-code")):
+            with self.subTest(phase=phase):  # nor is a Card nobody ended
+                cards, kw = _verified(state="closed")
+                cards[n].update(status="running", verdict=None, completed_at=None)
+                side = _side(cards[:n + 1], **kw)
+                self.assertNotIn("running", [*_statuses(side), _boxes(side)[0][2]])
+
+    def test_an_assessed_round_is_the_last_one_again_once_its_change_ended(self):
+        for state, want in (("open", None), ("closed", "fail"), ("merged", "fail")):
+            with self.subTest(state=state):
+                cards, kw = _verified(state=state)
+                cards[1]["verdict"] = "reject"
+                assess = {**_card("t_a1", "assess", "done", T0 + 900), "skills": '["factonio:assess"]'}
+                inputs = RetryInputs(None, 3, [*cards, assess], cards, {}, {"t_a1": "retry-assessment:u1:t_b1"}, None, None)
+                side = _side(cards, retry=inputs, **kw)
+                self.assertEqual((_boxes(side)[0], _boxes(side)[1][:2], side["rounds"]["boxes"][1]["current"]),
+                                 (("round", 1, want), ("assessment", 1), state == "open"))
+
+    def test_a_current_round_whose_reviews_nobody_can_read_is_never_a_warning(self):
+        def side(verdict: str, decided: dict[str, Any]) -> dict[str, Any]:
+            cards, kw = _verified()
+            cards[1]["verdict"] = verdict
+            return _side(cards, specialist_reviews={KEY: decided}, **kw)
+
+        for name, reviewers in (("nobody left", []), ("only advice left", [_reviewer("ux", "advisory", "stale")]),
+                                ("another one left", [_reviewer("ux", "required", "stale")])):
+            for verdict, want in (("pass", "unknown"), ("reject", "fail")):
+                with self.subTest(name, verdict=verdict):
+                    self.assertEqual(_boxes(side(verdict, _decided("blocked", reviewers)))[0], ("round", 1, want))
+        self.assertEqual(_boxes(side("pass", _decided("blocked", [_reviewer("ux", "required", "missing")])))[0][2], "warn")  # still owed
 
     def test_unreadable_reruns_leave_the_count_unknown(self):
         rounds = _side(self._rejected(1), retries=RetryRecords(reruns=None))["rounds"]
@@ -416,14 +479,13 @@ class TestReviewers(unittest.TestCase):
         cards, kw = _verified()
         decided = _decided("blocked", [{**_reviewer("sec", "required", "reject"), "findings": ["old finding"]}])
         decided["review"]["round"]["ts"] = _iso(T0 + 70)
-        decided["review"][RECORDED_ROUNDS] = [{"ts": _iso(T0 + 70), "build": "t_b1", "required": [[{"ts": _iso(T0 + 70), "card_id": "t_s", "state": "reject"}]]}]
         kw.update(specialist_reviews={KEY: decided}, repo_policies={"acme/api": ("ask", "squash", "acme-api"),
                                                                     "acme/web": ("ask", "squash", "acme-web")})
         apart = {**_card("t_b2", "build", "done", T0 + 1000), "unit": "u1"}
         for name, retry, owed, results in (
-                ("same Repository", {**apart, "repo_stamp": "acme/api"}, ["sec"], ["fail", "pending"]),
-                ("no Repository", apart, ["sec"], ["fail", "pending"]),
-                ("another Repository", {**apart, "repo_stamp": "acme/web"}, [], ["unknown", "pending"]),  # its Retry is counted by name
+                ("same Repository", {**apart, "repo_stamp": "acme/api"}, ["sec"], [None, "pending"]),
+                ("no Repository", apart, ["sec"], [None, "pending"]),
+                ("another Repository", {**apart, "repo_stamp": "acme/web"}, [], [None, "pending"]),  # its Retry is counted by name
                 ("another Unit", {**apart, "unit": "u2"}, [], ["pending"])):
             with self.subTest(name):
                 units = _units([*cards, retry], **kw)
@@ -524,6 +586,7 @@ class TestServedReads(sp._Home):
         [row] = client.get(f"{fx.API}/v2/workstreams").json()["workstreams"]
         [unit] = client.get(f"{fx.API}/v2/workstreams/{sp.WS}").json()["units"]
         self.assertEqual(row["units"][0]["sidebar"], unit["sidebar"])
+        _said(unit["sidebar"])
         return unit["sidebar"]
 
     def test_rerunning_one_reviewer_replaces_only_its_result_and_is_a_round(self):
@@ -540,18 +603,18 @@ class TestServedReads(sp._Home):
         self.assertEqual((items["sdk"]["verdict"], items["sdk"]["first_finding"]), (None, None))
         self.assertEqual(after["stages"][:2], before["stages"][:2])
         self.assertEqual(after["rounds"]["current"], before["rounds"]["current"] + 1)
-        self.assertEqual([b["result"] for b in after["rounds"]["boxes"] if b["kind"] == "round"][0], "fail")
+        self.assertEqual([b["result"] for b in after["rounds"]["boxes"] if b["kind"] == "round"][0], None)
         self.assertNotEqual(after["revision"], before["revision"])
 
-    def test_rerunning_a_passing_advisory_reviewer_leaves_the_closed_round_rejected(self):
+    def test_rerunning_a_passing_advisory_reviewer_leaves_the_current_round_rejected(self):
         cards = lg._round(lg.POLICY)
         lg._finish(cards["sdk"], "reject", "sdk", findings=["removed Client.close"])
         lg._finish(cards["maint"], "pass", "maint")
         self.assertEqual(_boxes(self._sidebar())[0], ("round", 1, "fail"))
         sa.rerun("maint")
         after = self._sidebar()
-        self.assertEqual(_boxes(after)[:2], [("round", 1, "fail"), ("round", 2, "fail")])
-        self.assertEqual(after["rounds"]["description"], "Round 2 of 4. failed, failed")
+        self.assertEqual(_boxes(after)[:2], [("round", 1, None), ("round", 2, "fail")])
+        self.assertEqual(after["rounds"]["description"], "Round 2 of 4. earlier round, failed")
 
     def test_a_real_second_verification_keeps_older_results_history_and_a_reused_one_changes_nothing(self):
         from factonio.orchestrator import run_mechanical_verify
@@ -643,7 +706,7 @@ class TestServedReads(sp._Home):
         [alone] = sides().values()
         self.assertEqual(_statuses(alone)[:3], ["pass", "skipped", "fail"])
 
-    def test_no_acceptance_or_withdrawal_changes_a_past_round_and_the_current_one_shows_what_is_in_force(self):
+    def test_no_acceptance_or_withdrawal_shows_in_a_past_round_and_the_current_one_shows_what_is_in_force(self):
         from factonio.repos import countersign
         from tests.test_countersign import _FakeForge, _SpecialistFixture
 
@@ -658,8 +721,6 @@ class TestServedReads(sp._Home):
             side = self._sidebar()
             [sdk] = [i for i in side["reviewers"]["items"] if i["id"] == "sdk"]
             self.assertEqual(sdk["verdict"], "reject")
-            words = side["rounds"]["description"].partition(". ")[2].split(", ")
-            self.assertEqual(words, [{"fail": "failed", "warn": "passed with a warning or inconclusive"}[r] for _, _, r in _boxes(side)[:len(words)]])
             return [r for kind, _, r in _boxes(side) if kind == "round"], sdk["accepted"]
 
         for name, before, after, ended in (("kept", (sign,), (), True), ("withdrawn after", (sign,), (withdraw,), False),
@@ -676,14 +737,14 @@ class TestServedReads(sp._Home):
                     accepted = act is sign
                     self.assertEqual(shown(), (["warn" if accepted else "fail"], accepted))
                 lg._finish(sa.rerun("maint"), "pass", "maint")
-                self.assertEqual(shown(), (["fail", "warn" if accepted else "fail"], accepted))
+                self.assertEqual(shown(), ([None, "warn" if accepted else "fail"], accepted))
                 for act in after:
                     act()
                     accepted = act is sign
-                    self.assertEqual(shown(), (["fail", "warn" if accepted else "fail"], accepted))
+                    self.assertEqual(shown(), ([None, "warn" if accepted else "fail"], accepted))
                 self.assertEqual(accepted, ended)
                 sa.rerun("sdk")  # the signature covers no replacement
-                self.assertEqual(_boxes(self._sidebar())[:3], [("round", 1, "fail"), ("round", 2, "fail"), ("round", 3, "running")])
+                self.assertEqual(_boxes(self._sidebar())[:3], [("round", 1, None), ("round", 2, None), ("round", 3, "running")])
 
 
 class TestAcceptedVerdict(unittest.TestCase):
@@ -701,7 +762,10 @@ class TestAcceptedVerdict(unittest.TestCase):
             with self.subTest(trail=trail):
                 kw = {"receipts": [_receipt(T0 + 90, decision="d1")], "meta": {"governing_trail": trail}}
                 self.assertEqual(_boxes(_side(cards[:3], **kw))[0], ("round", 1, current))
-                self.assertEqual(_boxes(_side(cards, **kw))[:2], [("round", 1, "fail"), ("round", 2, "running")])
+                self.assertEqual(_boxes(_side(cards, **kw))[:2], [("round", 1, None), ("round", 2, "running")])
+
+
+LANES = ("verify_code_task_id", "verify_behavior_task_id")
 
 
 class _Change(sr.Fx):
@@ -720,6 +784,13 @@ class _Change(sr.Fx):
         self.local_runs, self.seen = 0, dict[str, dict[str, Any]]()
         self.build = spawn_build_card("acme/svc", sr.WS, "U", "b", unit=sr.UNIT)["task_id"]
         sr._complete(self.build, None, repo="acme/svc", pr_number=7, head_sha=self.head)
+
+    def force(self, card: str, status: str) -> None:
+        """The board as if a worker had moved ``card``; the edit leaves no event, so no warm read could notice it."""
+        from factonio.projections import memo
+
+        sa.set_card(card, status)
+        memo.clear()
 
     def retry(self) -> str:
         """A replacement Build of a new commit, still queued; `finish` ends it on the same Change."""
@@ -742,7 +813,8 @@ class _Change(sr.Fx):
 
         gate = {"ok": True, "pr_number": 7, "repo": "acme/svc", "state": state, "head_sha": self.head, "base_branch": "main",
                 "checks": {k: ["ci"] if k == ci else [] for k in ("passed", "failed", "pending")}, "checks_green": ci == "passed",
-                "head_rollup_state": {"passed": "SUCCESS", "failed": "FAILURE", "pending": "PENDING"}[ci], "has_required_checks": True}
+                "head_rollup_state": {"passed": "SUCCESS", "failed": "FAILURE", "pending": "PENDING"}[ci], "has_required_checks": True,
+                "check_details": [{"name": "ci", "status": {"passed": "pass", "failed": "fail", "pending": "running"}[ci]}]}
         capture_gate_snapshot(gate, repo_slug="acme-svc", forge="github", change_id=7, entry_has_required_checks=True)
         return gate
 
@@ -765,36 +837,72 @@ class _Change(sr.Fx):
         return spawn_verification_pair("acme/svc", sr.WS, 7, head_sha=self.head, unit=sr.UNIT, impl_card_id=self.build,
                                        gate_verify_on_ci="always", pr_gate_fn=read, run_mechanical_checks_fn=local, **kw)
 
-    def review(self, sdk: str = "reject") -> dict[str, Any]:
-        """A full Verify whose AI checks and ``maint`` passed and ``sdk`` said ``sdk``; what the sidebar then shows."""
+    def begin(self) -> None:
+        """A full Verify, whose Cards all wait."""
         out = self.verify("passed")
         assert out["ok"], out
         self.row = max(sr._trail_rows("spawn_verify"), key=lambda r: str(r["ts"]))
         self.round_id = self.row["id"]
-        self.cards = {r["id"]: r["card_id"] for r in self.row["evidence"]["specialists"]["reviewers"]}
-        for lane in ("verify_code_task_id", "verify_behavior_task_id"):
-            sr._complete(self.row["evidence"][lane], "pass", repo="acme/svc", pr_number=7, head_sha=self.head, findings=[])
+        self.cards = {r["id"]: r["card_id"] for r in (self.row["evidence"].get("specialists") or {"reviewers": ()})["reviewers"]}
+
+    def finish_checks(self, code: str = "pass") -> None:
+        for lane, verdict in zip(LANES, (code, "pass"), strict=True):
+            sr._complete(self.row["evidence"][lane], verdict, repo="acme/svc", pr_number=7, head_sha=self.head, findings=["f"] if verdict == "reject" else [])
+
+    def review(self, sdk: str = "reject") -> dict[str, Any]:
+        """A full Verify whose AI checks and ``maint`` passed and ``sdk`` said ``sdk``; what the sidebar then shows."""
+        self.begin()
+        self.finish_checks()
         self.settle("sdk", sdk)
         self.settle("maint", "pass")
         time.sleep(1.1)  # the board dates its Cards to the second
         return self.sidebar()
 
     def sidebar(self) -> dict[str, Any]:
+        """The entry of the pull request: list and detail, from a warm read and then a cold one, all equal."""
         from factonio.projections import memo
 
-        memo.clear()
-        client = fx._client()[1]
-        units = client.get(f"{fx.API}/v2/workstreams/{sr.WS}").json()["units"]
-        [row] = client.get(f"{fx.API}/v2/workstreams").json()["workstreams"]
-        assert [u["sidebar"] for u in row["units"]] == [u["sidebar"] for u in units]
+        client, read = fx._client()[1], list[Any]()
+        for cold in (False, True):
+            if cold:
+                memo.clear()
+            units = client.get(f"{fx.API}/v2/workstreams/{sr.WS}").json()["units"]
+            [row] = client.get(f"{fx.API}/v2/workstreams").json()["workstreams"]
+            assert [u["sidebar"] for u in row["units"]] == [u["sidebar"] for u in units]
+            read.append([u["sidebar"] for u in units])
+        assert read[0] == read[1], read
+        for sidebar in read[1]:
+            _said(sidebar)
         self.units = {u["key"]: u["sidebar"] for u in units}
+        self.offers = {r["id"]: r["rerun_action"] for r in (units[0]["specialist_review"] or {}).get("reviewers", ())}
         self.full = {r["id"]: r["state"] for r in (units[0]["specialist_review"] or {}).get("reviewers", ())}
         side: dict[str, Any] = next(u["sidebar"] for u in units if u["key"].startswith("pr:"))
         return side
 
+    def rerun(self, reviewer: str) -> str:
+        """The owner reruns ``reviewer`` from the Dashboard with the offer it serves; the new Card."""
+        action = self.offers[reviewer]
+        res = fx._client()[1].post(f"{fx.API}/specialists/rerun", json={
+            **action["pins"], "why": "Look again.", "confirmed": True, "idempotency_key": f"{reviewer}-{action['pins']['expected_attempt']}"})
+        assert res.status_code == 201, res.text
+        return str(res.json()["card_id"])
+
 
 def _states(side: dict[str, Any]) -> dict[str, str]:
     return {i["id"]: i["state"] for i in side["reviewers"]["items"]}
+
+
+def _agrees(case: unittest.TestCase, side: dict[str, Any]) -> None:
+    """The current box says what the stages and the required reviewers beside it show."""
+    shown = _statuses(side)
+    marks = {*shown[:3], *(s for s in shown[3:] if s in ("running", "fail"))}
+    for item in side["reviewers"]["items"]:
+        if item["role"] == "required":
+            marks.add("warn" if item["accepted"] else {"reject": "fail", "pending": "running", "queued": "running", "not_started": "pending"}.get(item["state"], item["state"]))
+    want = next((m for m in ("running", "fail", "warn") if m in marks), "pass" if marks <= {"pass", "skipped"} else "pending")
+    box = next(b for b in reversed(side["rounds"]["boxes"]) if b["kind"] == "round")
+    if box["current"]:
+        case.assertEqual(box["result"], "unknown" if want == "pending" and side["pr_status"] in ("merged", "closed") else want)
 
 
 class TestRecordedRuns(unittest.TestCase):
@@ -841,7 +949,7 @@ class TestRecordedRuns(unittest.TestCase):
             second = int(datetime.fromisoformat(run["local_run"]["started_at"]).timestamp())
             row = max(sr._trail_rows("spawn_verify"), key=lambda r: str(r["ts"]))
             with connect_closing(db_path=change.home / "kanban.db") as conn:
-                for lane in ("verify_code_task_id", "verify_behavior_task_id"):
+                for lane in LANES:
                     conn.execute("UPDATE tasks SET created_at = ?, completed_at = CASE WHEN completed_at IS NULL THEN NULL ELSE ? END "
                                  "WHERE id = ?", (second, second, row["evidence"][lane]))
                 conn.commit()
@@ -867,56 +975,206 @@ class TestRecordedRuns(unittest.TestCase):
 
     def test_every_lane_of_a_panel_is_dated_by_the_round_that_recorded_it(self):
         from factonio import trail
-        from factonio.trail.reserved_rows import check_cards_on
+        from factonio.trail.reserved_rows import round_times_on
         from factonio.trail.store import query_trail_ro, resolve_db_path
 
         self.enterContext(isolated_hermes_home(stores=True))
         lanes = [{"verify_code_task_id": "t_c1", "verify_behavior_task_id": None}, {"verify_code_task_id": "t_c2"}, "x", {"verify_behavior_task_id": "t_b"}]
-        first, _, _ = [trail.log_decision("spawn_verify", workstream=name, repo_slug="acme-svc", phase="verify", why="w", result="spawned", evidence=evidence)
+        first, _, other = [trail.log_decision("spawn_verify", workstream=name, repo_slug="acme-svc", phase="verify", why="w", result="spawned", evidence=evidence)
                        for name, evidence in ((sr.WS, {"verify_code_task_id": "t_c1", "panel_lanes": lanes}), (sr.WS, {"verify_code_task_id": "t_c1", "panel_lanes": 1}),
                                               ("other", {"verify_code_task_id": "t_o"}))]
         conn = query_trail_ro(resolve_db_path(None))
         empty = sqlite3.connect(":memory:")
         self.addCleanup(conn.close)
         self.addCleanup(empty.close)
-        self.assertEqual(check_cards_on(conn, [sr.WS]), dict.fromkeys(("t_c1", "t_c2", "t_b"), first["ts"]))
-        self.assertEqual((check_cards_on(None, [sr.WS]), check_cards_on(empty, [sr.WS])), ({}, {}))
+        self.assertEqual(round_times_on(conn, [sr.WS]), dict.fromkeys(("t_c1", "t_c2", "t_b"), first["ts"]))
+        for name, round_id, receipt in ((sr.WS, first["id"], "d_run"), (sr.WS, "d_gone", "d_lost"), ("other", first["id"], "d_foreign")):
+            trail.log_decision("reuse_verify", workstream=name, repo_slug="acme-svc", phase="verify", why="w", result="recorded",
+                               evidence={"round_id": round_id, "mechanical_verify_decision_id": receipt})
+        self.assertEqual(round_times_on(conn, [sr.WS, "other"]), {**dict.fromkeys(("t_c1", "t_c2", "t_b", "d_run"), first["ts"]), "t_o": other["ts"]})
+        self.assertEqual((round_times_on(None, [sr.WS]), round_times_on(empty, [sr.WS])), ({}, {}))
 
-    def test_a_merge_that_recorded_no_review_never_turns_a_rejected_round_into_a_pass(self):
+    def test_a_round_handed_back_to_a_new_run_keeps_its_results_whichever_second_its_cards_end_in(self):
+        for wait in (0.0, 1.1):
+            with self.subTest(wait=wait):
+                change = self._change()
+                change.begin()
+                lanes = [change.row["evidence"][k] for k in LANES]
+                for lane in lanes:
+                    change.force(lane, "running")
+                for reviewer in ("sdk", "maint"):
+                    change.settle(reviewer, "pass")
+                before = change.sidebar()
+                change.verify("failed", mechanical_only=True)
+                self.assertEqual(set(_states(change.sidebar()).values()), {"not_started"})
+                time.sleep(1.02 - time.time() % 1)  # the board dates its Cards to the second
+                again = change.verify("passed")
+                self.assertTrue(again["round_reused"], again)
+                self.assertEqual(change.seen["checking"]["stages"][2]["status"], "pending")  # nothing says yet that it comes back
+                side = change.sidebar()
+                self.assertEqual((side["stages"][2], side["reviewers"]), (before["stages"][2], before["reviewers"]))
+                time.sleep(wait)
+                change.finish_checks()
+                side = change.sidebar()
+                self.assertEqual((_statuses(side)[2], _states(side), _boxes(side)[0]), ("pass", {"sdk": "pass", "maint": "pass"}, ("round", 1, "pass")))
+                self.assertIsNotNone(side["stages"][2]["ended_ms"])
+                [reuse] = sr._trail_rows("reuse_verify")
+                self.assertEqual((reuse["workstream"], reuse["card_id"], reuse["evidence"]["unit"], reuse["evidence"]["head_sha"], reuse["evidence"]["round_id"]),
+                                 (sr.WS, change.build, sr.UNIT, change.head, change.round_id))
+                for ci in ("pending", "passed"):  # only CI is read again
+                    change.verify(ci, mechanical_only=True)
+                    self.assertEqual((change.sidebar()["stages"][2], change.sidebar()["reviewers"]), (side["stages"][2], side["reviewers"]))
+                change.verify("failed", mechanical_only=True)
+                change.verify("passed", mechanical_only=True)  # a new run that was handed nothing
+                side = change.sidebar()
+                self.assertEqual((_statuses(side)[2:], set(_states(side).values())), (["pending"] * 2, {"not_started"}))
+
+    def test_a_reuse_the_trail_refuses_never_fails_verify_and_one_that_changes_nothing_is_not_recorded(self):
         from factonio import trail
 
-        def land(change: _Change, review: Optional[dict[str, Any]]) -> None:
+        change = self._change()
+        change.begin()
+        change.force(change.row["evidence"][LANES[0]], "running")
+        self.assertTrue(change.verify("passed")["round_reused"])  # on the receipt the round was started on
+        self.assertEqual(sr._trail_rows("reuse_verify"), [])
+        change.verify("failed", mechanical_only=True)
+        with mock.patch.object(trail, "log_decision_idempotent", side_effect=sqlite3.OperationalError("locked")), \
+                self.assertLogs("factonio.orchestrator", "WARNING"):
+            self.assertTrue(change.verify("passed")["round_reused"])
+        self.assertEqual(_statuses(change.sidebar())[2], "pending")
+        for _ in range(2):  # recorded once
+            self.assertTrue(change.verify("passed")["round_reused"])
+        self.assertEqual((len(sr._trail_rows("reuse_verify")), _statuses(change.sidebar())[2]), (1, "running"))
+
+    def test_nothing_that_ends_after_a_reviewer_rerun_puts_a_result_in_the_past_box(self):
+        for late, wait in (("checks", 0.0), ("checks", 1.1), ("sdk", 0.0), ("sdk", 1.1)):
+            with self.subTest(late=late, wait=wait):
+                change = self._change()
+                change.begin()
+                change.settle("maint", "pass")
+                if late == "checks":
+                    change.settle("sdk", "pass")
+                else:
+                    change.finish_checks()
+                time.sleep(1.02 - time.time() % 1)
+                change.sidebar()
+                change.rerun("maint")
+                before = change.sidebar()
+                time.sleep(wait)
+                if late == "checks":
+                    change.finish_checks()
+                else:
+                    change.settle("sdk", "pass")
+                for side, now in ((before, "pending" if late == "checks" else "running"), (change.sidebar(), "pass")):  # advice still running holds nothing
+                    self.assertEqual((_boxes(side)[:2], _said(side)), ([("round", 1, None), ("round", 2, now)], ["earlier round", WORDS[now]]))
+
+    def test_the_last_round_after_every_ending_and_the_past_ones_before_it(self):
+        from factonio import trail
+
+        def end(change: _Change, how: str, sdk: str) -> None:
+            if how in ("merged", "closed"):
+                change.snapshot(state=how.upper())
+                return
+            review = {"state": "pass" if sdk == "pass" else "countersigned", "round_id": "d_gone" if how == "round gone" else change.round_id,
+                      "policy_revision": change.row["evidence"]["specialists"]["policy_revision"]} if how != "no review" else None
             trail.log_decision("land_change", workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
-                "change_id": 7, "repo": "acme/svc", "head_sha": change.head, "landed_sha": "c" * 40,
-                **({"specialist_review": review} if review else {})})
+                "change_id": 7, "repo": "acme/svc", "head_sha": change.head, "landed_sha": "c" * 40, **({"specialist_review": review} if review else {})})
 
-        def ended(change: _Change, how: str) -> None:
-            if how in ("landed", "round gone"):
-                land(change, {"state": "pass", "round_id": change.round_id if how == "landed" else "d_gone",
-                              "policy_revision": change.row["evidence"]["specialists"]["policy_revision"]})
-            elif how == "no review":
-                land(change, None)
-            else:
-                change.snapshot(state="CLOSED" if how == "closed" else "MERGED")
+        for how, passed, rejected in (("merged", "unknown", "unknown"), ("no review", "unknown", "unknown"), ("round gone", "unknown", "unknown"),
+                                      ("landed", "pass", "warn"), ("closed", "pass", "fail")):
+            for sdk, want in (("pass", passed), ("reject", rejected)):
+                with self.subTest(how, sdk=sdk):
+                    change = self._change()
+                    self.assertEqual(_boxes(change.review(sdk))[0], ("round", 1, "pass" if sdk == "pass" else "fail"))
+                    end(change, how, sdk)
+                    self.assertEqual(_boxes(change.sidebar()), [("round", 1, want)])
+        change = self._change()
+        change.review()
+        change.settle("sdk", "pass", change.rerun("sdk"))
+        self.assertEqual(_boxes(change.sidebar())[:2], [("round", 1, None), ("round", 2, "pass")])
+        end(change, "landed", "pass")
+        self.assertEqual(_boxes(change.sidebar()), [("round", 1, None), ("round", 2, "pass")])
+        self.assertEqual(change.full, {"sdk": "pass", "maint": "pass"})
 
-        for how, state in (("merged", "not_recorded"), ("rerun", "not_recorded"), ("no review", "not_recorded"), ("round gone", "blocked"),
-                           ("landed", "pass"), ("closed", "pass")):
-            with self.subTest(how):
+    def test_a_merged_unit_no_reviewer_applied_to_keeps_either_result_whoever_merged_it(self):
+        from factonio import trail
+
+        for code, want in (("pass", "pass"), ("reject", "fail")):
+            for how in ("factonio", "forge"):
+                with self.subTest(code=code, how=how):
+                    change = self._change()
+                    sr._set_repo_field("acme-svc", specialist_reviewers=[])
+                    change.begin()
+                    change.finish_checks(code)
+                    before = change.sidebar()
+                    if how == "forge":
+                        change.snapshot(state="MERGED")
+                    else:
+                        trail.log_decision("land_change", workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged",
+                                           evidence={"change_id": 7, "repo": "acme/svc", "head_sha": change.head, "landed_sha": "c" * 40})
+                    after = change.sidebar()
+                    self.assertEqual((after["pr_status"], after["reviewers"]["state"]), ("merged", "not_applicable"))
+                    self.assertEqual((_boxes(before)[0], _boxes(after), _said(after)), (("round", 1, want), [("round", 1, want)], [WORDS[want]]))
+
+    def test_removing_the_reviewers_never_softens_a_rejected_round(self):
+        for left in ([], [r for r in sr.SPECIALISTS if r["id"] != "sdk"]):
+            with self.subTest(left=len(left)):
                 change = self._change()
                 self.assertEqual(_boxes(change.review())[0], ("round", 1, "fail"))
-                if how == "rerun":
-                    change.settle("sdk", "pass", change.tool(change_id=7)["card_id"])
-                else:
-                    change.retry()
-                    change.finish()
-                    change.review("pass")
-                self.assertEqual(_boxes(change.sidebar())[0], ("round", 1, "fail"))
-                ended(change, how)
+                sr._set_repo_field("acme-svc", specialist_reviewers=left)
                 side = change.sidebar()
-                self.assertEqual((_boxes(side)[0], side["reviewers"]["state"]), (("round", 1, "fail"), state))
-                self.assertTrue(side["rounds"]["description"].startswith("2 rounds. failed, "), side["rounds"]["description"])
+                self.assertEqual((_boxes(side)[0], _said(side)), (("round", 1, "unknown"), ["result unknown"]))
 
-    def test_a_retry_that_names_no_change_agrees_with_its_pull_request_before_and_after_the_merge(self):
+    def test_a_pull_request_closed_while_its_stored_ci_ran_is_not_running(self):
+        change = self._change()
+        change.review("pass")
+        change.snapshot("pending")
+        self.assertEqual(_boxes(change.sidebar())[0], ("round", 1, "running"))
+        change.snapshot("pending", state="CLOSED")
+        side = change.sidebar()
+        self.assertEqual((_statuses(side), _boxes(side)), (["pass", "skipped", "pass", "unknown"], [("round", 1, "pass")]))
+
+    def test_the_rules_hold_after_every_step_of_a_real_unit(self):
+        """Through the real producers, with the reruns the owner admits from the Dashboard."""
+        change = self._change()
+        change.begin()
+        change.finish_checks()
+        change.settle("sdk", "reject")
+        rows = {r["id"]: r for r in change.sidebar()["reviewers"]["items"]}
+        cards = dict[str, str]()
+
+        def rerun(reviewer: str) -> None:
+            cards[reviewer] = change.rerun(reviewer)
+
+        steps: list[tuple[str, Any, Optional[str], int]] = [  # what happens, how, the only reviewer it may change (``*``: all), rounds after it
+            ("fails", lambda: change.verify("failed", mechanical_only=True), "*", 1), ("handed back", lambda: change.verify("passed"), "*", 1),
+            ("maint passes", lambda: change.settle("maint", "pass"), "maint", 1), ("rerun sdk", lambda: rerun("sdk"), "sdk", 2),
+            ("CI pending", lambda: change.verify("pending", mechanical_only=True), None, 2), ("sdk passes", lambda: change.settle("sdk", "pass", cards["sdk"]), "sdk", 2),
+            ("CI passes", lambda: change.verify("passed", mechanical_only=True), None, 2), ("rerun maint", lambda: rerun("maint"), "maint", 3),
+            ("maint rejects", lambda: change.settle("maint", "reject", cards["maint"]), "maint", 3), ("rerun sdk again", lambda: rerun("sdk"), "sdk", 4),
+            ("sdk rejects", lambda: change.settle("sdk", "reject", cards["sdk"]), "sdk", 4), ("retry", change.retry, "*", 5),
+            ("merged", lambda: change.snapshot(state="MERGED"), "*", 5)]
+        before = change.sidebar()
+        for name, act, may, count in steps:
+            with self.subTest(name):
+                act()
+                side = change.sidebar()  # list and detail, warm and cold; the past boxes and their words
+                self.assertEqual((side["rounds"]["current"], [b[2] for b in _boxes(side) if b[0] == "round"][:-1]), (count, [None] * (count - 1)))
+                if name != "merged":
+                    now = {r["id"]: r for r in side["reviewers"]["items"]}
+                    self.assertEqual({k: v for k, v in now.items() if may not in (k, "*")}, {k: v for k, v in rows.items() if may not in (k, "*")})
+                    rows = now
+                    _agrees(self, side)
+                if may is None:
+                    self.assertEqual((side["stages"][2], side["reviewers"]), (before["stages"][2], before["reviewers"]))
+                if name == "handed back":
+                    self.assertEqual((_statuses(side)[2], _states(side)), ("pass", {"sdk": "reject", "maint": "queued"}))
+                for row in change.units.values():
+                    self.assertEqual(row["reviewers"], side["reviewers"])
+                before = side
+        self.assertEqual({r["actor"] for r in sr._trail_rows("rerun_specialist")}, {"human"})
+
+    def test_a_retry_that_names_no_change_owes_the_reviewers_of_its_pull_request_before_and_after_the_merge(self):
         for stamps in ("- Unit: `u1`\n", "- Unit: `u1`\n- Repository: `acme/svc` (`/r`)\n"):
             change = self._change()
             change.review()
@@ -927,12 +1185,12 @@ class TestRecordedRuns(unittest.TestCase):
                     if step == "merged":
                         change.snapshot(state="MERGED")
                     else:
-                        sa.set_card("t_b2", step)
+                        change.force("t_b2", step)
                     change.sidebar()
                     self.assertEqual(len(change.units), 2)
                     pull, own = change.units["pr:acme/svc#7"], change.units["card:t_b2"]
                     results = [[b for b in _boxes(u) if b[0] == "round"] for u in (pull, own)]
-                    self.assertEqual((results[0], results[0][0], len(results[0])), (results[1], ("round", 1, "fail"), 2))
+                    self.assertEqual((results[0], results[0][0], len(results[0])), (results[1], ("round", 1, None), 2))
                     self.assertEqual((own["pr_status"], pull["reviewers"]), ("none", own["reviewers"]))
                     if step == "merged":  # nobody recorded who had to review it
                         self.assertEqual((own["reviewers"]["state"], own["reviewers"]["items"]), ("not_recorded", None))
@@ -952,13 +1210,13 @@ class TestRecordedRuns(unittest.TestCase):
         for state in ("queued", "pending", "pass"):
             with self.subTest(state=state):
                 if state == "pending":
-                    sa.set_card(rerun["card_id"], "running")
+                    change.force(rerun["card_id"], "running")
                 elif state == "pass":
                     change.settle("sdk", "pass", rerun["card_id"])
                 side = change.sidebar()
                 self.assertEqual(_states(side), {"sdk": state, "maint": "not_started"})
                 self.assertEqual(change.full, {"sdk": "pass" if state == "pass" else "pending", "maint": "pass"})
-                self.assertEqual(_boxes(side)[:2], [("round", 1, "fail"), ("round", 2, "fail" if state == "pass" else "running")])
+                self.assertEqual(_boxes(side)[:2], [("round", 1, None), ("round", 2, "fail" if state == "pass" else "running")])
                 self.assertEqual((side["reviewers"]["passed"], _statuses(side)[1:]), (int(state == "pass"), ["fail", "pending", "pending"]))
                 shown.append(side)
         self.assertNotEqual(shown[1]["revision"], red["revision"])
@@ -1002,7 +1260,7 @@ class _Walk:
         self.recorded: dict[str, str] = {}  # check Card -> when its round was recorded; the board keeps only the second
         self.merge_only: set[str] = set()
         self.of: dict[str, tuple[str, int]] = {}
-        self.merged = False
+        self.merged = self.landed = False
         self.run, self.signed, self.heads = 0, False, itertools.cycle((SHA, OTHER_SHA))
         self.head = next(self.heads)
         self.new_build("t_b1", pr=_pr(head=None))
@@ -1053,6 +1311,7 @@ class _Walk:
                               "ci_gate": {"status": status}})
         self.now += took * 1.01
         if status == "pass" and mine:
+            self.recorded[self.receipts[-1]["decision_id"]] = self.rounds[-1]["ts"]
             newest = {a["card_id"] for r in self.rounds[-1]["reviewers"] for a in r["attempts"][-1:]}
             for card in self.cards:
                 if card["id"] in newest or card in self.checks() and self.of[card["id"]][0] == self.build["id"]:
@@ -1137,6 +1396,12 @@ class _Walk:
         self.merged = self.build["status"] == "done" and not self.open_cards() and bool(self.rounds)
         return self.merged
 
+    def land(self) -> bool:
+        """Landed by Factonio, which recorded the review it landed on."""
+        reviewed = bool(self.rounds) and (self.rounds[-1]["build"] == self.build["id"] or self.build["id"] in self.merge_only)
+        self.landed = reviewed and self.rounds[-1]["head_sha"] == self.head and self.merge()
+        return self.landed
+
     def assess(self) -> bool:
         if self.build["status"] != "done" or self.open_cards() or not self.rounds:
             return False
@@ -1201,11 +1466,9 @@ class _Walk:
             return [{**r, "card_id": r["attempts"][-1]["card_id"], "state": r["attempts"][-1]["state"],
                      "verdict": r["attempts"][-1]["state"]} for r in shown["reviewers"]]
 
-        recorded = {RECORDED_ROUNDS: [{"ts": r["ts"], "build": r["build"], "required": [
-            v["attempts"] for v in r["reviewers"] if v["role"] == "required"]} for r in reversed(self.rounds)]}
-        if self.merged:
+        if self.merged and not self.landed:
             decided = _decided("not_recorded", [])
-            decided["review"].update(round=None, **recorded)
+            decided["review"].update(round=None)
             return {**decided, "landed": True}
         if not self.rounds:
             decided = _decided("blocked", [{**_reviewer(rid, role, "missing"), "verdict": None} for rid, role in REVIEWERS])
@@ -1218,15 +1481,8 @@ class _Walk:
         state = "pass" if set(required.values()) == {"pass"} else "countersigned" if self.signed and "stale" not in required.values() else "blocked"
         decided = _decided(state, reviewers)
         decided["review"].update(round=last, history=[{**r, "reviewers": rows(r)} for r in self.rounds[:-1]],
-                                 failing_reviewer_ids=[rid for rid, s in required.items() if s == "reject"], **recorded)
-        return decided
-
-    def said(self) -> list[str]:
-        """What each required reviewer of the round the Unit is in has said; empty when nobody was asked."""
-        asked = {r["build"]: r for r in self.rounds}
-        build = next(c["id"] for c in reversed(self.cards) if c["phase"] == "build" and (c["id"] in asked or c["id"] not in self.merge_only))
-        shown = asked.get(build, {"reviewers": ()})
-        return [r["attempts"][-1]["state"] for r in shown["reviewers"] if r["role"] == "required"]
+                                 failing_reviewer_ids=[rid for rid, s in required.items() if s == "reject"])
+        return {**decided, "landed": self.landed}
 
     def read(self, *live: dict[str, Any]) -> dict[str, dict[str, Any]]:
         records = RetryRecords(merge_only=frozenset(self.merge_only), reruns=self.reruns)
@@ -1244,58 +1500,34 @@ class TestEveryOrder(unittest.TestCase):
 
     EVENTS = ("finish_build", "finish_build", "verify", "verify", "verify_fails", "read_ci", "finish_one", "finish_one", "finish_all",
               "finish_all", "rerun", "rerun", *["accept"] * 6, "withdraw", "assess", "assess", "merge_only_build",
-              "replace", "replace_apart", "late", "verify_at_once", "merge")
-
-    def _agrees(self, side: dict[str, Any]) -> None:
-        """The current box says what the stages and the required reviewers beside it show."""
-        shown = _statuses(side)
-        marks = {*shown[:3], *(s for s in shown[3:] if s in ("running", "fail"))}
-        for item in side["reviewers"]["items"]:
-            if item["role"] == "required":
-                marks.add("warn" if item["accepted"] else {"reject": "fail", "pending": "running", "not_started": "pending"}.get(item["state"], item["state"]))
-        want = next((m for m in ("running", "fail", "warn") if m in marks), "pass" if marks <= {"pass", "skipped"} else "pending")
-        box = next(b for b in reversed(side["rounds"]["boxes"]) if b["kind"] == "round")
-        if box["current"]:
-            self.assertEqual(box["result"], want)
-
-    def _past(self, result: str, said: list[str]) -> None:
-        """A round that is over never reads better than what its own required reviewers had said."""
-        if "reject" in said:
-            self.assertEqual(result, "fail")
-        elif set(said) != {"pass"}:
-            self.assertNotIn(result, ("pass", "warn"))
+              "replace", "replace_apart", "late", "verify_at_once", "merge", "land", "land")
 
     def _read(self, walk: _Walk) -> dict[str, Any]:
         """The entry of the pull request, after what holds of any single read."""
         rows = walk.read()  # validated, and equal on the list and the detail
         side = rows[KEY]
         for row in rows.values():  # a replacement grouped apart shows the same rounds and owes the same reviewers
-            self.assertEqual(([b for b in _boxes(row) if b[0] != "remaining"], row["reviewers"]),
-                             ([b for b in _boxes(side) if b[0] != "remaining"], side["reviewers"]))
+            self.assertEqual([b for b in _boxes(row) if b[0] != "remaining"], [b for b in _boxes(side) if b[0] != "remaining"])
+            self.assertEqual(*([(i["id"], i["role"]) for i in r["reviewers"]["items"] or ()] for r in (row, side)))
             if not walk.merged:
+                self.assertEqual(row["reviewers"], side["reviewers"])
                 self.assertEqual(row["stages"], side["stages"])
         if walk.merged:
-            self.assertEqual((side["reviewers"]["state"], side["reviewers"]["items"]), ("not_recorded", None))
+            [last] = [b for b in side["rounds"]["boxes"] if b["kind"] == "round" and b["index"] == side["rounds"]["current"]]
+            if len(rows) > 1:  # its replacement is the Unit's last round now
+                self.assertEqual(last["result"], "pending")
+            elif walk.landed and side["reviewers"]["state"] in ("pass", "countersigned"):
+                _agrees(self, side)
+            else:
+                self.assertEqual(last["result"], "unknown")
         else:
             self.assertEqual((side["stages"][2]["status"], _states(side)), (walk.ai(), walk.reviewers()))
-            self._agrees(side)
-        for box in side["rounds"]["boxes"]:
-            if box["kind"] == "round" and not box["current"] and box["index"] == side["rounds"]["current"]:
-                self._past(box["result"], walk.said())  # an assessment followed it
+            _agrees(self, side)
         return side
 
-    def _step(self, walk: _Walk, event: str, before: Optional[dict[str, Any]], closed: dict[int, Any], said: list[str]) -> dict[str, Any]:
+    def _step(self, walk: _Walk, event: str, before: Optional[dict[str, Any]]) -> dict[str, Any]:
         side = self._read(walk)
-        boxes = {b["index"]: b["result"] for b in side["rounds"]["boxes"] if b["kind"] == "round"}
-        over = {i: r for i, r in boxes.items() if i < max(boxes)}
-        self.assertEqual({i: closed[i] for i in over if i in closed}, {i: r for i, r in over.items() if i in closed})
         if before is not None:
-            was = {b["index"]: b["result"] for b in before["rounds"]["boxes"] if b["kind"] == "round"}
-            last = max(was)
-            if last in over:
-                self._past(over[last], said)
-                if was[last] in ("pass", "fail") or was[last] == "warn" and not walk.merged:  # an acceptance, which stays behind
-                    self.assertEqual(over[last], "fail" if was[last] == "warn" else was[last])
             if event == "read_ci":
                 self.assertEqual((side["stages"][2], side["reviewers"]), (before["stages"][2], before["reviewers"]))
                 if before["stages"][1]["status"] != "pending":  # else it is the first run this Build has
@@ -1303,9 +1535,8 @@ class TestEveryOrder(unittest.TestCase):
             if event == "rerun":
                 who = walk.reruns[-1]["who"]
                 self.assertEqual({**_states(before), who: None}, {**_states(side), who: None})
-                self.assertEqual((side["stages"][:3], len(boxes) > 1), (before["stages"][:3], True))
+                self.assertEqual((side["stages"][:3], side["rounds"]["current"]), (before["stages"][:3], before["rounds"]["current"] + 1))
                 self.assertNotEqual(side["revision"], before["revision"])
-        closed.update(over)
         if walk.merged:
             return side
         reading = {**_unrecorded(walk.now, decision="", live=True, head=walk.head), "check_groups": {"harness": {"state": "queued", "started_at": None}}}
@@ -1316,16 +1547,16 @@ class TestEveryOrder(unittest.TestCase):
     def test_the_rules_hold_after_every_step_of_many_orders(self):
         happened: collections.Counter[str] = collections.Counter()
         for seed in SEEDS:
-            walk, trace, closed = _Walk(seed), ["build"], dict[int, Any]()
+            walk, trace = _Walk(seed), ["build"]
             with self.subTest(seed=seed, trace=trace):
-                side = self._step(walk, "build", None, closed, [])
-                while len(trace) < 16 and trace[-2:] != ["merge", "replace_apart"]:
+                side = self._step(walk, "build", None)
+                while len(trace) < 16 and not (walk.merged and trace[-1] == "replace_apart"):
                     walk.now += 100
-                    event, said = "withdraw" if walk.signed and walk.random.random() < 0.3 else walk.random.choice(self.EVENTS), walk.said()
+                    event = "withdraw" if walk.signed and walk.random.random() < 0.3 else walk.random.choice(self.EVENTS)
                     if (not walk.merged or event == "replace_apart") and getattr(walk, event)():  # a merge ends everything else
                         trace.append(event)
                         happened[event] += 1
-                        side = self._step(walk, event, side, closed, said)
+                        side = self._step(walk, event, side)
         self.assertEqual(set(happened), set(self.EVENTS))
         self.assertGreater(min(happened.values()), 20, happened)
 
@@ -1350,7 +1581,7 @@ class TestAssessments(unittest.TestCase):
             sr.TestSharedRetries._reviewed(self, fixture, "reject", "reject")  # type: ignore[arg-type]  # shared helper
             assessment = fixture.tool(expected_attempt=2)["assessment_task_id"]
             sr._complete(assessment, None, outcome="verification_problem", why="w", recommendation="r")
-            past = [("round", 1, "fail", False), ("round", 2, "fail", False)]
+            past = [("round", 1, None, False), ("round", 2, None, False)]
             self.assertEqual(strip(rounds()), [*past, ("assessment", 2, "pass", True)])
             update_repo("acme/svc", max_retries=3)
             rerun = fixture.tool(expected_attempt=2)
@@ -1359,12 +1590,12 @@ class TestAssessments(unittest.TestCase):
             self.assertEqual(strip(got), [*past, ("assessment", 2, "pass", False), ("round", 3, "running", True),
                                           ("remaining", 4, None, False)])
             self.assertEqual((got["label"], got["description"]),
-                             ("Round 3 of 4", "Round 3 of 4. failed, failed, assessment done, running"))
+                             ("Round 3 of 4", "Round 3 of 4. earlier round, earlier round, assessment done, running"))
             fixture.settle("sdk", "reject", rerun["card_id"])
             build = sr._build()
             self.assertTrue(build["ok"], build)
             got = rounds()
-            self.assertEqual(strip(got), [*past, ("assessment", 2, "pass", False), ("round", 3, "fail", False),
+            self.assertEqual(strip(got), [*past, ("assessment", 2, "pass", False), ("round", 3, None, False),
                                           ("round", 4, "pending", True)])
             self.assertEqual(got["label"], "Round 4 of 4")
 

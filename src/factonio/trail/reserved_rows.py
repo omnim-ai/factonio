@@ -166,17 +166,16 @@ def round_times_on(conn: Optional[sqlite3.Connection], workstreams: Sequence[str
     ``sqlite3.Error`` propagates."""
     if conn is None or conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'").fetchone() is None:
         return {}
-    out, rounds = dict[str, str](), dict[str, str]()
-    for did, decision, ts, raw in conn.execute(
-            f"SELECT id, decision, ts, evidence_json FROM decisions WHERE decision IN ('spawn_verify', ?) AND "
-            f"{workstream_column(conn, 'decisions')} IN (SELECT value FROM json_each(?)) ORDER BY rowid",
-            (ROUND_REUSE_DECISION, json.dumps(list(workstreams)))):
+    out, rounds, column = dict[str, str](), dict[tuple[str, str], str](), workstream_column(conn, "decisions")
+    for name, did, decision, ts, raw in conn.execute(
+            f"SELECT {column}, id, decision, ts, evidence_json FROM decisions WHERE decision IN ('spawn_verify', ?) AND {column} IN "
+            "(SELECT value FROM json_each(?)) ORDER BY rowid", (ROUND_REUSE_DECISION, json.dumps(list(workstreams)))):
         evidence = evidence_object(raw) or {}
         if decision == ROUND_REUSE_DECISION:
-            if (at := rounds.get(str(evidence.get("round_id")))) is not None:
+            if (at := rounds.get((name, str(evidence.get("round_id"))))) is not None:
                 out[str(evidence.get("mechanical_verify_decision_id"))] = at
             continue
-        rounds[str(did)] = str(ts)
+        rounds[name, did] = str(ts)
         lanes = evidence.get("panel_lanes")
         for lane in (evidence, *(lanes if isinstance(lanes, list) else ())):
             for key in ("verify_code_task_id", "verify_behavior_task_id"):

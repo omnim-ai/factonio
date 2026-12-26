@@ -24,7 +24,7 @@ from typing import Any, NamedTuple, Optional
 from ..metrics.workstream_summary import change_snapshot, chrono_key, norm_phase, unit_gate_snapshot
 from ..metrics.workstream_summary.core import Panels, ts_seconds, unit_slug
 from ..metrics.workstream_summary.evidence import RoundPlan, RoundReceipts, attribute
-from ..metrics.workstream_summary.holds import receipt_status, round_checks
+from ..metrics.workstream_summary.holds import round_checks
 from ..metrics.workstream_summary.units import CountersignIndex, countersigned_rounds, verify_panel_hold
 from ..trail.change_diff import normalize_diff
 from ..trail.live_progress import LOCAL_RUN_KEY
