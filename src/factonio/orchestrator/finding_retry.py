@@ -31,12 +31,14 @@ NO_ROUTE = RetryRoute(None, None, None)
 
 
 class SelectedRetry(NamedTuple):
-    """A validated selection: the route its Build continues on and the Card's header stamp and sections."""
+    """A validated selection: the route its Build continues on and the Card's header stamp and sections. ``branch_token``
+    names the seeded branch of an owner decision's first Build (`integration.seed_card_branch`)."""
 
     route: RetryRoute
     stamp: str = ""
     section: str = ""
     publication: str = ""
+    branch_token: Optional[str] = None
 
 
 def finding_facts(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],

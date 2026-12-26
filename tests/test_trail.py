@@ -98,7 +98,7 @@ class TestTrailStore(unittest.TestCase):
                 self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
                 self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
                 meta = dict(conn.execute("SELECT key, value FROM schema_meta").fetchall())
-                self.assertEqual(meta["schema_version"], "5")
+                self.assertEqual(meta["schema_version"], "6")
                 cols = [r[1] for r in conn.execute("PRAGMA table_info(decisions)").fetchall()]
                 self.assertEqual(
                     cols,
@@ -110,6 +110,7 @@ class TestTrailStore(unittest.TestCase):
                     "trg_decisions_no_update", "trg_decisions_no_delete",
                     "trg_metric_snapshots_no_update", "trg_metric_snapshots_no_delete",
                     "trg_decision_idempotency_no_update", "trg_decision_idempotency_no_delete",
+                    "trg_retry_continuations_pinned", "trg_retry_continuations_no_delete",
                 })
                 indexed = set()
                 for (idx,) in conn.execute(
@@ -556,7 +557,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             "spawn_amendment", "spawn_revision", "workstream_board", "integration_binding",
             "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", "plan_decision",
             "merge_only_request", "merge_only_choice", "rerun_specialist", "specialist_result",
-            "dismiss_rejection", "undo_rejection_dismissal", "worker_answer"}))
+            "dismiss_rejection", "undo_rejection_dismissal", "worker_answer", "retry_continuation"}))
         for name in ("land_change", "LAND_CHANGE", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",
                      "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR ", "countersign_rejection", " Countersign_Specialist ",
                      " Countersign_Rejection\n", "COUNTERSIGN_REJECTION", " Intervention_Request ", "BLOCKER_RECHECK"):

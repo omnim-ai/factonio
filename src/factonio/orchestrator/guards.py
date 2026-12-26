@@ -7,13 +7,14 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
 
-from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos
+from ..config.config import PLUGIN_ID, get_root_hermes_home_path, holdout_dir_path, list_repos
 from ..metrics import card_scope, define_planned_units, merged_prs_from_trail, workstream_modes_from_trail
 from ..foundation.store_kanban import current_board, open_board, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
 )
+from ..trail.retry_continuations import Continuation, retry_continuation
 from ..foundation.validators import safe_workstream_dirname
 from ..harness import resolve_holdout_scope, walk_scenarios
 from ..metrics.workstream_closure import workstream_closure
@@ -26,9 +27,10 @@ from ..verification.findings_ledger import (
     render_findings_ledger, review_reports, unfinished_verify_cards, unit_builds,
 )
 from ..verification.retry_assessment import (
-    PROMISE_APPROVAL_DECISION, RETRY_LIMIT_DECISION, AmendmentStamps, early_wait, promise_approved, repeated_blockers,
+    PROMISE_APPROVAL_DECISION, RETRY_LIMIT_DECISION, AmendmentStamps, early_wait, newest_run_id, promise_approved, repeated_blockers,
     stamp_repeated_blockers,
 )
+from ..verification.retry_wake_notice import pin_gaps
 from .common import facade
 
 
@@ -288,10 +290,16 @@ class RetryContext(NamedTuple):
     answered: str
 
 
-def retry_decision_rows(workstream: str) -> list[dict[str, Any]]:
-    """The Workstream's ``retry_limit_decision`` rows in Decision Trail append order; ``ValueError`` if unreadable."""
+def retry_decision_rows(workstream: str, runs: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The Workstream's ``retry_limit_decision`` rows in Decision Trail append order, without each one whose assessment
+    Card ran again since: it authorizes nothing on a run the owner did not decide on. ``ValueError`` if unreadable."""
+    def same_run(row: Mapping[str, Any]) -> bool:
+        item = retry_continuation(str(row["id"]))
+        assessed = (item.pins if item else {}).get("assessment")
+        return not assessed or assessed["run_id"] == newest_run_id(runs.get(assessed["card_id"]))
     try:
-        return query_decisions_in_append_order((RETRY_LIMIT_DECISION,), workstream=workstream)
+        rows = query_decisions_in_append_order((RETRY_LIMIT_DECISION,), workstream=workstream)
+        return [row for row in rows if same_run(row)]
     except (sqlite3.Error, OSError, ValueError):
         raise StoreUnreadable("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
 
@@ -323,3 +331,25 @@ def promise_approval_recorded(card_id: str, workstream: str, unit: Optional[str]
     except (sqlite3.Error, OSError, ValueError):
         return False
     return promise_approved(rows, card_id=card_id, workstream=workstream, unit=unit, digest=stamps.digest)
+
+
+def unit_scenario_dir(workstream: str, unit: Optional[str]) -> Path:
+    """The Unit's hidden scenario directory: ``holdout/<unit>`` when the directory is Unit-partitioned, else the flat
+    one (`resolve_holdout_scope`); ``ValueError`` when it cannot be resolved."""
+    root = holdout_dir_path(workstream)
+    try:
+        scope = resolve_holdout_scope(root, unit=unit)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"the hidden scenario directory cannot be resolved: {exc}") from None
+    if scope["scoped_dir"] is not None:
+        return Path(scope["scoped_dir"])
+    if scope["mode"] == "missing" and unit is not None:
+        return Path(scope["root"]) / unit
+    raise ValueError(f"the Unit's hidden scenario directory cannot be resolved: {'; '.join(scope['errors'])}")
+
+
+def pinned(decision_id: Optional[str]) -> Optional[Continuation]:
+    """The recorded continuation of the decision when its evidence is complete, else ``None`` (an older decision, or one
+    whose evidence was never proven, keeps the rules it had)."""
+    item = None if decision_id is None else retry_continuation(decision_id)
+    return None if item is None or pin_gaps(item.pins) else item

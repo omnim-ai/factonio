@@ -42,7 +42,7 @@ from ..foundation.store_kanban import (
 from ..foundation.vocabulary import PLUGIN_ID, StateUnknown, contains_holdout_reference, trail_phase_filter_values
 from ..foundation.vocabulary import parse_iso as parse_iso  # re-export for trail callers
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 1000
 
@@ -272,6 +272,20 @@ BEFORE DELETE ON decision_idempotency
 BEGIN
     SELECT RAISE(ABORT, 'decision_idempotency is append-only: DELETE is not allowed');
 END""",
+)
+# The schedule of the first action each recorded Retry-limit decision still owes (`trail.retry_continuations`): the pins are
+# as immutable as the decision they commit with, only the scheduling columns move; ``due_at`` is NULL once settled.
+MIGRATION_V6_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS retry_continuations (
+    decision_id TEXT PRIMARY KEY REFERENCES decisions(id) DEFERRABLE INITIALLY DEFERRED,
+    board TEXT NOT NULL, pins_json TEXT NOT NULL, outcome TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0, due_at REAL)""",
+    "CREATE INDEX IF NOT EXISTS idx_retry_continuations_due ON retry_continuations(board, due_at) WHERE due_at IS NOT NULL",
+    """CREATE TRIGGER IF NOT EXISTS trg_retry_continuations_pinned
+BEFORE UPDATE OF decision_id, board, pins_json ON retry_continuations
+BEGIN SELECT RAISE(ABORT, 'a Retry continuation keeps the evidence it was recorded with'); END""",
+    """CREATE TRIGGER IF NOT EXISTS trg_retry_continuations_no_delete BEFORE DELETE ON retry_continuations
+BEGIN SELECT RAISE(ABORT, 'retry_continuations: DELETE is not allowed'); END""",
 )
 
 # Pre-v4 name of the Workstream column of `decisions` and `metric_snapshots` (read-only compatibility only).
@@ -514,11 +528,11 @@ def _rename_legacy_workstream_columns(conn: sqlite3.Connection) -> None:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Bring the store up to `SCHEMA_VERSION` (v1 -> v2 -> v3 -> v4 -> v5) atomically; never downgrade a newer store.
+    """Bring the store up to `SCHEMA_VERSION` (v1 -> ... -> v6) atomically; never downgrade a newer store.
 
     v3 renames the schema-v2 `metric_snapshots` KPI columns to their canonical names and v4 renames the pre-v4
     `tenant` column of `decisions` and `metric_snapshots` to `workstream`, both in place (rows and the append-only
-    triggers are preserved); v5 adds the append-only `decision_idempotency` table."""
+    triggers are preserved); v5 adds the append-only `decision_idempotency` table and v6 `retry_continuations`."""
     target = int(SCHEMA_VERSION)
     if _schema_version(conn) >= target:
         return
@@ -530,7 +544,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 conn.execute(stmt)
             _rename_legacy_snapshot_columns(conn)
             _rename_legacy_workstream_columns(conn)
-            for stmt in MIGRATION_V5_STATEMENTS:
+            for stmt in (*MIGRATION_V5_STATEMENTS, *MIGRATION_V6_STATEMENTS):
                 conn.execute(stmt)
             conn.execute(
                 """
@@ -558,7 +572,7 @@ def _initialized(conn: sqlite3.Connection) -> bool:
 
 _TRAIL_TABLES = ("schema_meta", "decisions")
 _DECISION_COLUMNS = ("id", "ts", "decision", "evidence_json")
-_VERSIONED_TABLES = (("metric_snapshots", 2), ("decision_idempotency", 5))
+_VERSIONED_TABLES = (("metric_snapshots", 2), ("decision_idempotency", 5), ("retry_continuations", 6))
 
 
 def _schema_problem(conn: sqlite3.Connection) -> Optional[str]:

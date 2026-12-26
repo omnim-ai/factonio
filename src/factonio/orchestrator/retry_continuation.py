@@ -1,0 +1,237 @@
+"""Starting the one first action each recorded Retry-limit decision allows, without a chat (Thin Shell).
+
+`on_dispatch_tick` is Hermes's public ``on_kanban_dispatch_tick``: one indexed lookup on the dispatch thread and, only
+when a decision is due, one drain thread per board. `drain` claims at most `BATCH` due decisions and `reconcile` settles
+each under the same locks, guards and Card creation point a manual request uses. An action found on the board, whoever
+started it, is never repeated; its Card, not a wake or an intent, is what counts as queued. Every changed outcome is one
+``retry_continuation`` row on the assessment Card (`trail.retry_continuations`), read with ``hermes factonio trail --card``.
+
+shortcut: without dispatcher ticks nothing advances and the elapsed time still counts; upgrade once Hermes offers a timer.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Mapping
+from typing import Any, Optional
+
+from ..config.config import in_worker_context, kanban_spawn_lock, plan_approval_lock
+from ..foundation.store_kanban import (
+    CardCreationRefused, WorkstreamOnOtherBoard, preflight_card_creation, read_task_row, resolve_kanban_db_path,
+)
+from ..foundation.vocabulary import StateUnknown, scrub_public
+from ..trail.retry_continuations import Continuation, claim, due_now, enroll_on, settle
+from ..trail.store import parse_iso
+from ..verification.retry_wake_notice import (
+    AMENDMENT_REASON, FIRST_ACTION, OWNER, RESULTS, Outcome, continued_unit, failure, first_action_brief,
+    parse_continuation_stamp, schedule, target_label, timely, unproven, verification_handoff,
+)
+from .build import spawn_build_locked
+from .common import AutomaticStart, unit_field
+from .guards import WorkstreamClosed
+from .pause_owner import WorkstreamArchived
+from .plan_checkpoint import PlanApprovalRequired, PlanStateUnknown
+from .retry_limit import RetryLimitReached, spawn_amendment_locked
+from .retry_pins import (
+    ContinuationRefused, assessed_repair, card_runs, read_pins, registered, require_current, require_live_delivery, settled_action,
+)
+
+_log = logging.getLogger("factonio.retry_continuation")
+BATCH = 10
+LEASE_S = 90.0
+THREAD_NAME = "factonio-retry-continuation"
+_DRAINING: set[str] = set()
+_DRAINING_LOCK = threading.Lock()
+
+
+Existing = Callable[[sqlite3.Connection], Optional[str]]
+
+
+def pin_decision(repo: Mapping[str, Any], workstream: str, unit: Optional[str], choice: str, *,
+                 board: Optional[str]) -> Callable[[Existing, str], Existing]:
+    """Read, before the choice is validated, the evidence it is made on. The result turns `log_decision_once`'s
+    ``existing`` into one that also schedules the first action of ``decision_id`` in the same transaction.
+
+    The evidence is read again there: a change in between is never pinned in place of what was accepted, it is recorded as
+    unproven. Missing proof never refuses the owner's decision."""
+    accepted = read_pins(repo, workstream, unit, choice, board=board)
+
+    def enrolling(existing: Existing, decision_id: str) -> Existing:
+        def check(conn: sqlite3.Connection) -> Optional[str]:
+            found = existing(conn)
+            if found is None:
+                same = read_pins(repo, workstream, unit, choice, board=board) == accepted
+                pins = accepted if same else {
+                    **accepted, "gaps": [*accepted["gaps"], "the evidence changed while the decision was recorded"]}
+                enroll_on(conn, decision_id, os.path.realpath(resolve_kanban_db_path(board)), pins, time.time())
+            return found
+        return check
+    return enrolling
+
+
+def _final(reason: str, detail: str) -> Outcome:
+    return Outcome("stale", reason, detail, release="review the current evidence with the owner")
+
+
+def _refusal(exc: Exception, workstream: str, attempts: int) -> Outcome:
+    """The outcome of a refused or failed check. Only a gate somebody releases is a hold; anything unrecognised is a
+    failure that is retried and then escalated, never a hold."""
+    detail = str(exc)[:500]
+    if isinstance(exc, ContinuationRefused):
+        return exc.outcome
+    if isinstance(exc, WorkstreamArchived | WorkstreamClosed | WorkstreamOnOtherBoard):
+        return _final({WorkstreamArchived: "archived", WorkstreamClosed: "closed"}.get(type(exc), "other_board"), detail)
+    if isinstance(exc, CardCreationRefused):
+        return Outcome("held", "paused", detail, OWNER, f"the owner resumes Workstream {workstream!r}")
+    if isinstance(exc, PlanApprovalRequired) and not isinstance(exc, PlanStateUnknown):
+        return Outcome("held", "plan_approval", detail, OWNER, "the owner approves the plan or its Design")
+    return failure(f"{type(exc).__name__}: {detail}", attempts,
+                   "refused" if type(exc) in (ValueError, RetryLimitReached) else "transient")
+
+
+def _start(item: Continuation, repo: dict[str, Any], board: Optional[str]) -> None:
+    pins, key = item.pins, item.decision_id
+    workstream, unit, start = pins["workstream"], pins["unit"], AutomaticStart(key, pins["assessment"]["card_id"])
+    brief = first_action_brief(pins, key)
+    if FIRST_ACTION[pins["effect"]] == "amendment":
+        spawn_amendment_locked(repo, workstream, unit, AMENDMENT_REASON[pins["choice"]], brief, None, None, board,
+                               start=start)
+        return
+    route, build = pins["route"], read_task_row(resolve_kanban_db_path(board), pins["build"]["card_id"], "title")
+    spawn_build_locked(repo, workstream, str((build or {}).get("title") or f"Continue {continued_unit(pins)}"), brief,
+                       parents=None, session_id=None, board=board, idempotency_key=f"retry-continuation:{key}",
+                       base_branch=None if pins["integration"] else route["base_branch"], stack_parent_pr=route["stack_parent_pr"],
+                       repro_test_path=None, clean_unit=unit, allow_closed=False, seed_branch=route["seed_branch"],
+                       start=start)
+
+
+def _advance(item: Continuation, board: Optional[str]) -> tuple[Outcome, Any]:
+    """``(outcome, first action's Card)`` of one check under both locks; a refusal raises before anything is created."""
+    pins = item.pins
+    found, card = settled_action(board, pins, item.decision_id)
+    if found is not None:
+        return found, card
+    repo = registered(pins)
+    require_current(repo, pins, board=board)
+    if FIRST_ACTION[pins["effect"]] == "handoff":
+        require_live_delivery(repo, pins)
+        return Outcome("handoff", "verification_problem", "the owner found the fault in verification: no Build follows",
+                       release="the verification evidence is repaired and the delivery is verified again"), None
+    preflight_card_creation(pins["workstream"], board)
+    _start(item, repo, board)
+    found, card = settled_action(board, pins, item.decision_id)  # only the board proves the Card
+    return found or failure("the requested Card is not on the board", item.attempts + 1), card
+
+
+def check(item: Continuation, board: Optional[str]) -> tuple[Outcome, Any]:
+    """One full check of ``item``: never raises, and never turns an unexpected error into a hold."""
+    missing = unproven(item.pins)
+    if missing is not None:
+        return missing, None
+    try:
+        with kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock():
+            return _advance(item, board)
+    except Exception as exc:
+        _log.info("factonio retry continuation %s: %s", item.decision_id, exc)
+        return _refusal(exc, str(item.pins.get("workstream")), item.attempts + 1), None
+
+
+def _card_facts(card: Any, board: Optional[str]) -> dict[str, Any]:
+    """The Card as the board shows it at this check: a queued Card is not a running one, which needs an open run."""
+    if card is None:
+        return {}
+    runs = card_runs(board, str(card["id"]))
+    newest = runs[-1] if runs else {}
+    running = card["status"] == "running" and bool(newest.get("started_at")) and newest.get("ended_at") is None
+    return {"card_id": str(card["id"]), "status": card["status"], "created_at": card["created_at"], "running": running,
+            "run_id": newest.get("id")}
+
+
+def _origin(card: Any) -> str:
+    stamp = None if card is None else parse_continuation_stamp(card["body"])
+    return "automatic" if card is None else stamp[0] if stamp else "unknown"
+
+
+def _evidence(item: Continuation, outcome: Outcome, card: Any, board: Optional[str], now: float,
+              due_at: Optional[float]) -> dict[str, Any]:
+    pins, origin = item.pins, _origin(card)
+    recorded = parse_iso(item.recorded_at)
+    seen = now if card is None else max(float(card["created_at"]), recorded.timestamp() if recorded else 0.0)
+    elapsed = None if recorded is None else round(seen - recorded.timestamp(), 3)
+    target = None if not pins.get("target") else target_label(pins["repo"]["repo"], pins["target"])
+    extra: dict[str, Any] = {}
+    if outcome.disposition == "handoff":
+        extra["handoff"] = verification_handoff(pins, assessed_repair(board, pins))
+    return {"schema": 1, "decision_id": item.decision_id, "choice": pins.get("choice"), "effect": pins.get("effect"),
+            "assessment": pins.get("assessment"), "reviewed_delivery": target, **unit_field(pins.get("unit")),
+            "disposition": outcome.disposition, "reason": outcome.reason, "responsible": outcome.responsible,
+            "release": outcome.release, "origin": origin, "recorded_at": item.recorded_at, "elapsed_s": elapsed,
+            "within_target": timely(outcome, origin, elapsed), "attempts": item.attempts + 1,
+            "next_check_at": due_at, "action": _card_facts(card, board), **extra}
+
+
+def reconcile(item: Continuation, board: Optional[str]) -> Outcome:
+    """Check one claimed decision and record what changed with its next check."""
+    outcome, card = check(item, board)
+    now, failed = time.time(), outcome.disposition in ("retrying", "escalated")
+    attempts = item.attempts + 1 if failed else 0
+    due_at = schedule(outcome, attempts, now)
+    pins = item.pins
+    settle(item, outcome.key, attempts=attempts, due_at=due_at, row=scrub_public({
+        "workstream": pins["workstream"], "repo_slug": (pins.get("repo") or {}).get("slug"), "phase": "build",
+        "card_id": item.assessment_card_id, "why": outcome.detail,
+        "result": RESULTS[outcome.disposition], "evidence": _evidence(item, outcome, card, board, now, due_at)}))
+    return outcome
+
+
+def drain(board: Optional[str]) -> list[Outcome]:
+    """Reconcile at most `BATCH` due decisions of ``board``, longest due first; a claim that is interrupted is due
+    again after `LEASE_S`. One decision's failure never keeps the others from their turn."""
+    key, started, out = os.path.realpath(resolve_kanban_db_path(board)), time.time(), []
+    for _ in range(BATCH):
+        item = claim(key, started, LEASE_S)
+        if item is None:
+            break
+        try:
+            out.append(reconcile(item, board))
+        except Exception as exc:  # its lease ends by itself: nothing to undo
+            _log.warning("factonio retry continuation %s could not be recorded: %s", item.decision_id, exc)
+    return out
+
+
+def _run(board: Optional[str], key: str) -> None:
+    try:
+        if not in_worker_context():
+            drain(board)
+    except (sqlite3.Error, OSError, StateUnknown) as exc:
+        _log.warning("factonio retry continuation: the due decisions cannot be read: %s", exc)
+    finally:
+        with _DRAINING_LOCK:
+            _DRAINING.discard(key)
+
+
+def on_dispatch_tick(**kwargs: Any) -> None:
+    """Start the board's drain when a decision is due. Not a daemon thread: a one-shot dispatcher finishes it."""
+    if kwargs.get("dry_run"):
+        return
+    board = kwargs.get("board")
+    try:
+        key = os.path.realpath(resolve_kanban_db_path(board))
+        if not due_now(key, time.time()):
+            return
+    except (sqlite3.Error, OSError, StateUnknown, ValueError) as exc:
+        _log.warning("factonio retry continuation: the due decisions cannot be read: %s", exc)
+        return
+    with _DRAINING_LOCK:
+        if key in _DRAINING:
+            return
+        _DRAINING.add(key)
+    try:
+        threading.Thread(target=_run, args=(board, key), name=THREAD_NAME).start()
+    except RuntimeError:  # no new thread: the next tick asks again
+        with _DRAINING_LOCK:
+            _DRAINING.discard(key)

@@ -19,7 +19,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 SUBMODULES = ("store", "live_progress", "decisions", "audit", "snapshots", "recall", "render", "countersign", "loosening_acceptance",
-              "pause")
+              "pause", "retry_continuations")
 
 # Every public name the monolithic `trail.py` exposed (incl. config/validators imports), plus private names callers use.
 LEGACY_PUBLIC = (
@@ -245,7 +245,8 @@ class TestPackageLayering(unittest.TestCase):
         # The store sits below config: it takes the SQLite helpers from their own modules and never reads the registry.
         store_only = {"foundation.shared_reads", "foundation.store_kanban", "foundation.vocabulary", "foundation.validators"}
         order = ["trail.store", "trail.live_progress", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render",
-                 "trail.countersign", "trail.loosening_acceptance", "trail.pause"]
+                 "trail.countersign", "trail.loosening_acceptance", "trail.pause",
+                 "trail.retry_continuations"]
         for name in SUBMODULES:
             deps = _imports(PLUGIN_ROOT / "src/factonio/trail" / f"{name}.py")
             internal = {d for d in deps if d.startswith("trail")}

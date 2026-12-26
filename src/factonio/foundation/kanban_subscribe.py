@@ -106,6 +106,40 @@ def _subscribe_session(conn: Any, task_id: str) -> bool:
     return True
 
 
+def _notify_calls() -> tuple[Callable[..., Any], Callable[..., Any]]:
+    """Hermes's public ``(list_notify_subs, add_notify_sub)``, looked up now."""
+    from hermes_cli import kanban_db_notify as kbn
+
+    return kbn.list_notify_subs, kbn.add_notify_sub
+
+
+def completion_route(conn: Any, card_id: str) -> Optional[dict[str, Any]]:
+    """The one subscription through which the chat session that created Card ``card_id`` hears of its completion, as
+    ``add_notify_sub`` kwargs: a chat, thread and profile as recorded. ``None`` when it is missing, ambiguous or another
+    subscriber's, or while subscriptions are off: a caller without a session of its own then subscribes nobody."""
+    row = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (card_id,)).fetchone()
+    session = str(row[0] or "").strip() if row is not None else ""
+    if not session or not _auto_subscribe_enabled():
+        return None
+    mine = [s for s in _notify_calls()[0](conn, card_id) if s["chat_id"] == session]
+    if len(mine) != 1 or not mine[0]["notifier_profile"]:
+        return None
+    names = ("platform", "chat_id", "thread_id", "chat_type", "user_id", "user_id_alt", "notifier_profile", "delivery_mode",
+             "delivery_metadata")
+    return {name: mine[0].get(name) for name in names}
+
+
+def subscribe_route(conn: Any, task_id: str, route: Optional[dict[str, Any]]) -> bool:
+    """Subscribe ``task_id`` to a `completion_route`; ``False`` without one or when the host refuses it."""
+    if route is None:
+        return False
+    try:
+        _notify_calls()[1](conn, task_id=task_id, **route)
+    except Exception:
+        return False
+    return True
+
+
 def auto_subscribe_task(conn: Any, task_id: str, *, session_id: Optional[str] = None) -> bool:
     """Subscribe the calling chat session to completion/block wakes (matches `kanban_create`)."""
     try:
@@ -118,17 +152,16 @@ def auto_subscribe_task(conn: Any, task_id: str, *, session_id: Optional[str] = 
     if not session_id:
         return False
     try:
-        from hermes_cli import kanban_db_notify as kbn
-
+        listed, add = _notify_calls()
         chat_id = str(session_id).strip()
         if not chat_id:
             return False
         if any(
             sub["platform"] == "local" and sub["chat_id"] == chat_id
-            for sub in kbn.list_notify_subs(conn, task_id)
+            for sub in listed(conn, task_id)
         ):
             return True
-        kbn.add_notify_sub(
+        add(
             conn,
             task_id=task_id,
             platform="local",

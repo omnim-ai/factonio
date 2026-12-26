@@ -1,0 +1,131 @@
+"""The first action each recorded Retry-limit decision still owes (Config & Storage).
+
+`enroll_on` adds one ``retry_continuations`` row inside the transaction that appends the owner's ``retry_limit_decision``,
+so neither exists without the other. The row is a schedule, never authority: its pins (the evidence the owner decided on)
+are immutable and only ``outcome``, ``attempts`` and ``due_at`` move. `due_now` is the idle read, one indexed lookup.
+`claim` leases one due row, so an interrupted drain is retried when the lease ends. `settle` records a changed outcome as
+one reserved ``retry_continuation`` row on the assessment Card together with the next check; an unchanged one only moves
+the schedule. Decisions recorded before this table existed have no row and are never backfilled.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Callable, Mapping
+from contextlib import closing
+from pathlib import Path
+from typing import Any, NamedTuple, Optional, TypeVar
+
+from .decisions import log_decision_once
+from .store import decode_evidence, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry
+
+CONTINUATION_DECISION = "retry_continuation"
+_T = TypeVar("_T")
+
+
+class Continuation(NamedTuple):
+    """One scheduled row and its decision's recording time. ``due_at`` is ``None`` once settled."""
+
+    decision_id: str
+    pins: dict[str, Any]
+    outcome: str
+    attempts: int
+    due_at: Optional[float]
+    recorded_at: str
+    assessment_card_id: str
+
+
+class _Unchanged(Exception):
+    """The outcome is already recorded, or another drain settled the row."""
+
+
+_SELECT = ("SELECT c.decision_id, c.pins_json, c.outcome, c.attempts, c.due_at, d.ts, d.card_id FROM retry_continuations c "
+           "JOIN decisions d ON d.id = c.decision_id WHERE ")
+
+
+def enroll_on(conn: sqlite3.Connection, decision_id: str, board: str, pins: Mapping[str, Any], due_at: float) -> None:
+    """Schedule the first action of the decision being appended on ``conn`` as ``decision_id``."""
+    conn.execute("INSERT INTO retry_continuations(decision_id, board, pins_json, due_at) VALUES (?, ?, ?, ?)",
+                 (decision_id, board, json.dumps(dict(pins), sort_keys=True), due_at))
+
+
+def _continuation(row: Any) -> Continuation:
+    return Continuation(str(row[0]), decode_evidence(row[1]), str(row[2]), int(row[3]), row[4], str(row[5]), str(row[6]))
+
+
+def _read(query: Callable[[sqlite3.Connection], _T], empty: _T, db_path: Optional[Path]) -> _T:
+    """``query`` on the read-only Trail; ``empty`` without a store or in one older than the table."""
+    path = resolve_db_path(db_path)
+    if not trail_db_exists(path):
+        return empty
+    with closing(query_trail_ro(path)) as conn:
+        try:
+            return query(conn)
+        except sqlite3.OperationalError as exc:
+            if str(exc).startswith("no such table: retry_continuations"):
+                return empty
+            raise
+
+
+def retry_continuation(decision_id: str, *, db_path: Optional[Path] = None) -> Optional[Continuation]:
+    """The row of ``decision_id``, ``None`` for a decision recorded without one; read errors propagate."""
+    found = _read(lambda conn: conn.execute(_SELECT + "c.decision_id = ?", (decision_id,)).fetchone(), None, db_path)
+    return None if found is None else _continuation(found)
+
+
+def due_now(board: str, now: float, *, db_path: Optional[Path] = None) -> bool:
+    """Does ``board`` owe a check at ``now``? One indexed lookup, whatever the history holds; it writes nothing."""
+    return _read(lambda conn: conn.execute("SELECT 1 FROM retry_continuations WHERE board = ? AND due_at <= ? LIMIT 1",
+                                           (board, now)).fetchone(), None, db_path) is not None
+
+
+def _write(step: Callable[[sqlite3.Connection], _T], db_path: Optional[Path]) -> _T:
+    def run() -> _T:
+        with closing(facade()._connect(db_path, retry=False)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                out = step(conn)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            return out
+    return with_retry(run)
+
+
+def claim(board: str, now: float, lease_s: float, *, db_path: Optional[Path] = None) -> Optional[Continuation]:
+    """The longest-due row of ``board``, hidden from other drains until ``now + lease_s``; ``None`` when nothing is due."""
+    def step(conn: sqlite3.Connection) -> Optional[Continuation]:
+        row = conn.execute(_SELECT + "c.board = ? AND c.due_at <= ? ORDER BY c.due_at, c.rowid LIMIT 1",
+                           (board, now)).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE retry_continuations SET due_at = ? WHERE decision_id = ?", (now + lease_s, str(row[0])))
+        return _continuation(row)
+    return _write(step, db_path)
+
+
+def _reschedule(conn: sqlite3.Connection, item: Continuation, outcome: str, attempts: int,
+                due_at: Optional[float]) -> None:
+    conn.execute("UPDATE retry_continuations SET outcome = ?, attempts = ?, due_at = ? WHERE decision_id = ? "
+                 "AND due_at IS NOT NULL", (outcome, attempts, due_at, item.decision_id))
+
+
+def settle(item: Continuation, outcome: str, *, attempts: int, due_at: Optional[float], row: Mapping[str, Any],
+           db_path: Optional[Path] = None) -> bool:
+    """Record ``outcome`` (its identity: disposition, reason and Card) with the next check, and ``row`` (`log_decision`
+    fields) once per change of it; ``False`` when it was already recorded, which only moves the schedule."""
+    def existing(conn: sqlite3.Connection) -> None:
+        found = conn.execute("SELECT outcome, due_at FROM retry_continuations WHERE decision_id = ?",
+                             (item.decision_id,)).fetchone()
+        if found is None or found[1] is None or found[0] == outcome:
+            raise _Unchanged
+        _reschedule(conn, item, outcome, attempts, due_at)
+
+    try:
+        log_decision_once(CONTINUATION_DECISION, existing=existing, actor="factonio", db_path=db_path, **row)
+    except _Unchanged:
+        _write(lambda conn: _reschedule(conn, item, outcome, attempts, due_at), db_path)
+        return False
+    return True

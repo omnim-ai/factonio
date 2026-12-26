@@ -7,10 +7,11 @@ import re
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from ..config.config import resolve_phase_model, resolve_publish_policy, run_data_dir
 from ..foundation.registries import resolve_repo_forge_id
+from ..foundation.store_kanban import completion_route, resolve_calling_session_id, subscribe_route
 from ..repos.forge import repo_forge, repo_identity
 from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from ..foundation.validators import validate_unit_slug
@@ -20,6 +21,24 @@ from ..verification.panel import parse_unit_slug, unit_slug_anywhere
 def facade() -> ModuleType:
     """The ``orchestrator`` package module, resolved at call time so `mock.patch` seams reach every caller."""
     return sys.modules[__name__.rpartition(".")[0]]
+
+
+class AutomaticStart(NamedTuple):
+    """The recorded decision that starts a Card without a calling session, and the assessment Card it was made on."""
+
+    decision_id: str
+    source_card: str
+
+
+def card_reporter(conn: Any, session_id: Optional[str], start: Optional[AutomaticStart]
+                  ) -> tuple[Optional[str], Callable[[str], bool]]:
+    """``(the session a new Card belongs to, what subscribes that Card)``: the calling session, or, for an automatic
+    ``start``, the proven driver of its assessment Card and else nobody."""
+    if start is None:
+        session = resolve_calling_session_id(session_id)
+        return session, lambda task_id: facade().auto_subscribe_task(conn, task_id, session_id=session)
+    route = completion_route(conn, start.source_card)
+    return (route or {}).get("chat_id"), lambda task_id: subscribe_route(conn, task_id, route)
 
 
 logger = logging.getLogger("factonio.orchestrator")

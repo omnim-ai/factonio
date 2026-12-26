@@ -6,21 +6,20 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import (
-    PLUGIN_ID, WORKER_PROFILE, holdout_dir_path, in_worker_context, kanban_spawn_lock, resolve_repo_max_retries,
+    PLUGIN_ID, WORKER_PROFILE, in_worker_context, kanban_spawn_lock, resolve_repo_max_retries,
     spec_file_path,
 )
+from ..foundation.host_bindings import retry_follow_up
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import (
     create_workstream_task, find_idempotent_task, open_board, preflight_card_creation, query_workstream_cards,
-    read_task_row, resolve_calling_session_id, resolve_kanban_db_path, state_unknown_boundary,
+    read_task_row, resolve_kanban_db_path, state_unknown_boundary,
 )
 from ..foundation.validators import validate_idempotency_key, validate_workstream_slug
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
-from ..harness import resolve_holdout_scope
 from ..metrics.card_scope import read_retry_records
 from ..trail import log_decision_once, merge_only_card_ids, record_transition, retry_decided_id, retry_decided_locked
 from ..verification.findings_ledger import (
@@ -39,10 +38,10 @@ from ..verification.retry_assessment import (
     render_fix_inventory, render_owner_direction, repeat_reason, retry_allowance, retry_choice_failures,
 )
 from ..verification.retry_charges import RetryRecords, answered_stamp_line, build_budget, epoch_charges, unit_retries
-from .common import facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
+from .common import AutomaticStart, card_reporter, facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
     RetryContext, awaited_repeats, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
-    resolved_mode, restricted_scenario_names, retry_decision_rows, unit_label,
+    resolved_mode, restricted_scenario_names, retry_decision_rows, unit_label, unit_scenario_dir,
 )
 
 # The Desktop shows no assessment step below the limit, so an early wait names only these two.
@@ -82,7 +81,7 @@ def load_unit_retry_context(workstream: str, repo: Mapping[str, Any], unit: Opti
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
     tasks = repair_cards(tasks, records.merge_only)
     builds = unit_builds(tasks, unit)
-    decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
+    decision = bound_decision(retry_decision_rows(workstream, runs), repo=repo, workstream=workstream, unit=unit,
                               tasks=tasks, runs=runs) if builds else None
     reruns = epoch_charges(records, workstream, unit, None if decision is None else str(decision["id"]))
     return RetryContext(limit, entry, tasks, builds, build_budget(entry, limit), decision,
@@ -225,19 +224,20 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
 
 
 def _create_worker_card(repo: Mapping[str, Any], workstream: str, board: Optional[str], *, title: str, body: str,
-                        key: Optional[str], skill: str, session_id: Optional[str], **workspace: Any) -> str:
+                        key: Optional[str], skill: str, session_id: Optional[str], start: Optional[AutomaticStart] = None,
+                        **workspace: Any) -> str:
     """Create one local-only worker Card of ``skill`` on the Workstream's board (the `define` phase models), subscribed
-    to the calling session; ``workspace`` is its ``workspace_kind`` / ``workspace_path`` / ``goal_mode``."""
+    by `card_reporter`; ``workspace`` is its ``workspace_kind`` / ``workspace_path`` / ``goal_mode``."""
     model = phase_model_kwargs("define", str(repo["slug"]))
-    session = resolve_calling_session_id(session_id)
     with open_board(board) as conn:
+        session, subscribe = card_reporter(conn, session_id, start)
         task_id = create_workstream_task(
             conn, title=title[:120], body=body, assignee=WORKER_PROFILE, created_by=PLUGIN_ID, project_id="",
             workstream=workstream, idempotency_key=key, skills=[skill], model_override=model["model_override"],
             provider_override=model["provider_override"], reasoning_effort=model["reasoning_effort"],
             session_id=session, board=board, completion_contract="local-only", **workspace,
         )
-        facade().auto_subscribe_task(conn, task_id, session_id=session)
+        subscribe(task_id)
     return task_id
 
 
@@ -492,24 +492,9 @@ def _spec_promise(workstream: str, reason: str) -> Optional[str]:
     return digest
 
 
-def _unit_scenario_dir(workstream: str, unit: Optional[str]) -> Path:
-    """The Unit's hidden scenario directory: ``holdout/<unit>`` when the directory is Unit-partitioned, else the flat
-    one (`resolve_holdout_scope`); ``ValueError`` when it cannot be resolved."""
-    root = holdout_dir_path(workstream)
-    try:
-        scope = resolve_holdout_scope(root, unit=unit)
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"the hidden scenario directory cannot be resolved: {exc}") from None
-    if scope["scoped_dir"] is not None:
-        return Path(scope["scoped_dir"])
-    if scope["mode"] == "missing" and unit is not None:
-        return Path(scope["root"]) / unit
-    raise ValueError(f"the Unit's hidden scenario directory cannot be resolved: {'; '.join(scope['errors'])}")
-
-
 def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str], reason: str, brief: str,
                     decision: Optional[Mapping[str, Any]], tasks: list[dict[str, Any]], runs: Mapping[str, Any],
-                    ledger: Mapping[str, Any]) -> tuple[str, Optional[str]]:
+                    ledger: Mapping[str, Any], continues: str) -> tuple[str, Optional[str]]:
     """``(Card body, promise digest)``; ``ValueError`` before any Card when the Workstream has nothing to amend."""
     mode = resolved_mode(workstream, tasks, runs)
     if mode not in SPEC_MODES:
@@ -520,8 +505,8 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
         "full_repo": repo["repo"], "repo_path": repo["path"], "workstream": workstream, "mode": mode,
         "unit_line": unit_line(unit), "spec_path": spec_file_path(workstream),
         "acceptance_path": facade().acceptance_file_path(workstream),
-        "scenario_dir": _unit_scenario_dir(workstream, unit),
-        "reason": reason, "stamps": amendment_stamp_lines(reason, decision["id"] if decision else None, digest),
+        "scenario_dir": unit_scenario_dir(workstream, unit),
+        "reason": reason, "stamps": amendment_stamp_lines(reason, decision["id"] if decision else None, digest) + continues,
         "change": _current_change(unit_builds(tasks, unit), runs),
     }
     body = render_amendment_card(
@@ -536,7 +521,7 @@ def _amendment_target(workstream: str, board: Optional[str], repo: Mapping[str, 
                       reason: str, tasks: list[dict[str, Any]], runs: Mapping[str, Any]
                       ) -> tuple[Optional[dict[str, Any]], dict[str, Any]]:
     """``(the decision the amendment answers, the Unit's ledger)``; ``ValueError`` when ``reason`` is not allowed."""
-    decision = bound_decision(retry_decision_rows(workstream), repo=repo, workstream=workstream, unit=unit,
+    decision = bound_decision(retry_decision_rows(workstream, runs), repo=repo, workstream=workstream, unit=unit,
                               tasks=tasks, runs=runs) if unit_builds(tasks, unit) else None
     ledger = build_findings_ledger(linked_cards(board, tasks), runs, mechanical_receipts(workstream), unit=unit,
                                    restricted_names=restricted_scenario_names(workstream))
@@ -558,22 +543,27 @@ def _require_bound_replay(card_id: str, tasks: list[dict[str, Any]], workstream:
                          "No amendment Card was created.")
 
 
-def _spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optional[str], reason: str, brief: str,
-                            idempotency_key: Optional[str], session_id: Optional[str], board: Optional[str]
-                            ) -> dict[str, Any]:
+def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optional[str], reason: str, brief: str,
+                           idempotency_key: Optional[str], session_id: Optional[str], board: Optional[str], *,
+                           start: Optional[AutomaticStart] = None) -> dict[str, Any]:
+    """`spawn_amendment` after input validation, holding `kanban_spawn_lock`; ``start`` when no session asks for it."""
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before any read or Card
     _, tasks, runs = guard_closed_workstream(workstream, board, None)  # amendments have no closed override
     decision, ledger = _amendment_target(workstream, board, repo, unit, reason, tasks, runs)
     decision_id = decision["id"] if decision else None
+    if start is not None and start.decision_id != decision_id:
+        raise ValueError(f"{unit_label(unit)}: another owner decision than {start.decision_id} governs. No amendment "
+                         "Card was created.")
     key = amendment_idempotency_key(workstream, unit, decision_id, idempotency_key)
     result = {"ok": True, "workstream": workstream, "reason": reason, "decision_id": decision_id, **unit_field(unit)}
-    existing = find_idempotent_task(resolve_kanban_db_path(board), key) if key is not None else None
+    started, continues = retry_follow_up().admit_amendment(repo, decision_id, board=board, automatic=start is not None)
+    existing = started or (find_idempotent_task(resolve_kanban_db_path(board), key) if key is not None else None)
     if existing is not None:
         _require_bound_replay(existing, tasks, workstream, unit, reason, decision_id)
         return {**result, "task_id": existing, "replayed": True}
-    body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger)
+    body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger, continues)
     task_id = _create_worker_card(repo, workstream, board, title=f"[define] [amend] {unit or workstream}: {reason}",
-                                  body=body, key=key, skill="factonio:define", session_id=session_id,
+                                  body=body, key=key, skill="factonio:define", session_id=session_id, start=start,
                                   workspace_kind="worktree", workspace_path=str(repo["path"]), goal_mode=True)
     record_transition("spawn_amendment", workstream=workstream, repo_slug=str(repo["slug"]), phase="define",
                       card_id=task_id, why=f"{reason} amendment of {unit_label(unit)}", result="spawned",
@@ -596,4 +586,4 @@ def spawn_amendment(repo_spec: Any, workstream: Any, unit: Any, reason: Any, bri
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     with state_unknown_boundary(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)):
-        return _spawn_amendment_locked(repo, workstream, clean_unit, reason, brief, idempotency_key, session_id, board)
+        return spawn_amendment_locked(repo, workstream, clean_unit, reason, brief, idempotency_key, session_id, board)
