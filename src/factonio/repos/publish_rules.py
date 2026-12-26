@@ -102,6 +102,11 @@ CREATE_CAUSES: Mapping[str, str] = {
     "not_found": _COULD_NOT + "it did not find {repo}, or this account cannot see it.",
     "rejected": "{forge} rejected the {change} (HTTP {status}).",
 }
+# The causes that prove that no Change was opened. After any other the request may have arrived, or may still.
+NOT_OPENED = frozenset({
+    "not_installed", "not_started", "not_prepared", "signed_out", "rate_limited", "existing", "missing_ref", "no_commits",
+    "denied", "not_found", "rejected",
+})
 Cause = tuple[str, Optional[int]]  # a `CREATE_CAUSES` code and its HTTP status or exit code
 
 _GH_SIGNED_OUT = 4  # `gh help exit-codes`
@@ -182,3 +187,22 @@ def create_failed_error(cause: Cause, *, github: bool, repo: str, base: str, rem
         forge=forge, tool=tool, change=change, status=status, repo=_name(repo, "the Repository"),
         base=_name(base, "the base branch"), branch=_name(branch, "the pushed branch"))
     return f"Kept {_name(f'{remote}/{branch}', 'the pushed branch')}. {why}"
+
+
+# --- failed push ----------------------------------------------------------------------------------------------------
+
+_REF_REFUSED_RE = re.compile(r"^(?!remote:).*\[(?:remote )?rejected\](.*)$", re.MULTILINE)  # Git's own status of the ref
+_REF_WAS_THERE = _said(r"stale info|already exists")
+_PUSH_LOST = _said(r"timed out|connection |hung up|disconnect|broken pipe|\beof\b|remote failure|failed to report")
+_PUSH_DENIED = _said(r"(?<![\w/-])denied(?![\w/-])|returned error: 4(?!08)\d\d|authentication failed|repository not found|"
+                     r"does not appear to be a git repository")
+
+
+def push_refused(returncode: int, output: str) -> bool:
+    """Whether a failed ``git push`` that printed ``output`` proves that its commit did not arrive and never will: the ref
+    was rejected, or access was denied. Anything else, a lost connection above all, leaves that open. So does a rejection
+    because the ref was there: whoever made it, it is not one that never existed."""
+    status = _REF_REFUSED_RE.search(output)
+    if status is not None:
+        return _REF_WAS_THERE.search(status.group(1)) is None
+    return returncode > 0 and _PUSH_LOST.search(output) is None and _PUSH_DENIED.search(output) is not None

@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Optional
 
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, on_fork
 from .formal import validate_mechanical_verify_receipt
 from .specialist_rerun import FULL_VERIFY
 
@@ -41,8 +41,9 @@ def landing_problem(landings: Iterable[Row], ids: Sequence[Any], head: str) -> O
 
 
 def published_as(publications: Iterable[Row], branch: str, head: str) -> list[Any]:
-    """The Changes the ``publish_change`` rows say ``branch`` became at exactly the reviewed ``head``."""
-    return [r["evidence"].get("change_id") for r in publications if r["result"] == "published"
+    """The Changes the ``publish_change`` rows say ``branch`` became at exactly the reviewed ``head``; one on the
+    integration fork has a number of that fork."""
+    return [r["evidence"].get("change_id") for r in publications if r["result"] == "published" and not on_fork(r["evidence"])
             and r["evidence"].get("branch") == branch and str(r["evidence"].get("head_sha") or "").lower() == head]
 
 

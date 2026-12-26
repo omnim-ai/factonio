@@ -12,14 +12,15 @@ import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Optional, TypeVar
+from types import MappingProxyType
+from typing import Any, NamedTuple, Optional, TypeVar
 
 from ..foundation.vocabulary import (
-    DESIGN_DECISION_CHOICES, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION,
-    stored_text,
+    DESIGN_DECISION_CHOICES, MECHANICAL_VERIFY_DECISION, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION,
+    SPECIALIST_RESULT_DECISION, stored_text,
 )
 from .audit import evidence_object
-from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry
+from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry, workstream_column
 
 _T = TypeVar("_T")
 
@@ -157,6 +158,50 @@ def rerun_rounds(reruns: Sequence[Mapping[str, Any]], *, conn: Optional[sqlite3.
                 for row, raw in zip(enrich(on, stored), stored, strict=True)]
 
     return read(conn) if conn is not None else _read_reserved_rows(read, [], db_path)
+
+
+class TrailLinks(NamedTuple):
+    """Which evidence belongs together, as the rows that made it say."""
+
+    rounds: Mapping[str, str] = MappingProxyType({})  # Verify round id -> its Build Card, ``""`` when it names none
+    started_on: Mapping[str, str] = MappingProxyType({})  # check Card id -> the Mechanical Verification its round was started on
+    asked: Mapping[str, str] = MappingProxyType({})  # Build Card id -> when it was asked for; the board keeps the second
+
+
+NO_LINKS = TrailLinks()
+_LINKED = ("spawn_build", MECHANICAL_VERIFY_DECISION, "spawn_verify")
+# The receipts are large and only name their Unit here, so SQLite reads it; an unreadable one names none.
+_LINKS_SQL = """SELECT {column}, id, decision, ts, COALESCE(card_id, ''), CASE WHEN decision != ? THEN evidence_json
+    WHEN json_valid(evidence_json) THEN json_object('unit', json_extract(evidence_json, '$.unit')) END
+    FROM decisions WHERE decision IN (?, ?, ?) AND {column} IN (SELECT value FROM json_each(?)) ORDER BY rowid"""
+
+
+def _check_cards(evidence: Mapping[str, Any]) -> list[str]:
+    lanes = evidence.get("panel_lanes")
+    return [lane[key] for lane in (evidence, *(lanes if isinstance(lanes, list) else ())) if isinstance(lane, Mapping)
+            for key in ("verify_code_task_id", "verify_behavior_task_id") if isinstance(lane.get(key), str)]
+
+
+def round_links_on(conn: Optional[sqlite3.Connection], workstreams: Sequence[str]) -> TrailLinks:
+    """The `TrailLinks` of ``workstreams``, superseded rows too, on the lent ``conn``. A round names a receipt only of its own
+    Workstream and Unit. No gate reads them; ``sqlite3.Error`` propagates."""
+    if conn is None or conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'").fetchone() is None:
+        return NO_LINKS
+    rounds, started_on, asked = dict[str, str](), dict[str, str](), dict[str, str]()
+    owners = dict[str, tuple[str, Any]]()  # Mechanical Verification id -> its Workstream and Unit
+    for name, did, decision, ts, card, raw in conn.execute(
+            _LINKS_SQL.format(column=workstream_column(conn, "decisions")),
+            (MECHANICAL_VERIFY_DECISION, *_LINKED, json.dumps(list(workstreams)))):
+        evidence = evidence_object(raw) or {}
+        if decision == "spawn_build":
+            asked.setdefault(card, str(ts))
+        elif decision == MECHANICAL_VERIFY_DECISION:
+            owners[did] = name, evidence.get("unit")
+        else:
+            rounds[did], receipt = card, evidence.get("mechanical_verify_decision_id")
+            if isinstance(receipt, str) and owners.get(receipt) == (name, evidence.get("unit")):
+                started_on.update(dict.fromkeys(_check_cards(evidence), receipt))
+    return TrailLinks(rounds, started_on, asked)
 
 
 def keyed_decision(idempotency_key: str, *, db_path: Optional[Path] = None) -> Optional[tuple[str, dict[str, Any]]]:

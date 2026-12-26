@@ -176,11 +176,14 @@ jobs:
         working-directory: hermes-agent
         run: uv sync --locked --python 3.14 --group dev
       - name: Install coverage into the Hermes runtime
-        run: uv pip install --python "${{ github.workspace }}/hermes-agent/.venv/bin/python" coverage==7.8.0
+        run: uv pip install --python "${{ github.workspace }}/hermes-agent/.venv/bin/python" coverage==7.18.0
       - name: Run Factonio test suite shard under coverage (isolated HERMES_HOME)
         working-directory: factonio
         env:
           PYTHONPATH: ${{ github.workspace }}/hermes-agent
+          # The compiled tracer, or coverage stops with an error: a release without a wheel for this Python silently falls
+          # back to one in pure Python that takes several times as long.
+          COVERAGE_CORE: ctrace
           # Coverage data stays outside the checkout so the harness's read-only probes see a clean tree.
           COV_DIR: ${{ runner.temp }}/factonio-coverage
           # tests/test_owner_cli_e2e.py and tests/test_v2_resources.py fail instead of skipping their owner-context flows.
@@ -418,7 +421,7 @@ jobs:
           COV_DIR: ${{ runner.temp }}/factonio-coverage
         run: |
           for shard in {1..6}; do test -s "$COV_DIR/coverage.shard-$shard"; done
-          uv run --no-project --with coverage==7.8.0 python tools/run_tests.py \
+          uv run --no-project --with coverage==7.18.0 python tools/run_tests.py \
             --combine-coverage-dir "$COV_DIR" --coverage-json "$COV_DIR/coverage.json"
           # Fail closed unless the report measured production files inside this checkout.
           python3 - "$COV_DIR/coverage.json" <<'PY'

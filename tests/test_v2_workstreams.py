@@ -987,7 +987,7 @@ class TestUnitEnrichments(unittest.TestCase):
         self.assertEqual(_kinds(detail["units"][0])["land_change"]["label"], "Land #7")
         [unit] = ws.summary_of(detail, [])["units"]
         copied = ("badge", "tone", "change", "featured_stage", "merge_state", "activity", "status_line",
-                  "active_seconds", "live_anchors_ms", "need", "retry_summary", "queue_reason", "stage_hints")
+                  "active_seconds", "live_anchors_ms", "need", "retry_summary", "queue_reason", "stage_hints", "sidebar")
         self.assertEqual(list(unit), ["key", "title", "state", "spine", *copied, "retry_limit"])
         self.assertEqual({k: unit[k] for k in copied}, {k: detail["units"][0][k] for k in copied})
         self.assertEqual((unit["status_line"], unit["need"]), ("Ready to merge", None))  # no inbox item: the badge
@@ -1337,7 +1337,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(names[enrichment.OTHER]["status"], "waiting")
             for name, summary in names.items():
                 with self.subTest(name=name):
-                    self.assertNotIn("rounds", json.dumps({**summary, "units": [{k: v for k, v in u.items() if k != "retry_summary"} for u in summary["units"]]}))
+                    self.assertNotIn("rounds", json.dumps({**summary, "units": [{k: v for k, v in u.items() if k not in ("retry_summary", "sidebar")} for u in summary["units"]]}))
                     self.assertTrue(all(u["retry_summary"] is None or set(u["retry_summary"]) == {"used", "limit", "rounds", "reruns"} for u in summary["units"]))
                     detail = self._get(client, f"/v2/workstreams/{name}").json()
                     for key in ("status", "title", "version", "framing_steps", "human_decision_count"):
