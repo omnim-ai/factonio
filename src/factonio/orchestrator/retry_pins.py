@@ -372,7 +372,8 @@ def admit_first_action(repo: Mapping[str, Any], decision_id: Optional[str], *, b
     """The first ``action`` of a pinned decision, once nothing was started under it, its evidence is unchanged, ``asked``
     does not contradict it and its delivery is live. ``None``, so the existing guards alone decide: a decision recorded
     without a schedule, or a later Build of one that allows several (`allows_later_build`). Everything else is
-    `ContinuationRefused`, by hand too: a decision whose evidence was incomplete when it was recorded starts nothing. Under `kanban_spawn_lock`, after the limit guard."""
+    `ContinuationRefused`, by hand too: a decision whose evidence was incomplete when it was recorded starts nothing.
+    Under `kanban_spawn_lock`, after the limit guard."""
     item = None if decision_id is None else retry_continuation(decision_id)
     if item is None:
         return None

@@ -27,7 +27,7 @@ from tests.test_orchestrator_unit_guards import _run_cli
 from factonio import trail as store  # src/ is on the path by now
 from factonio.config.config import spec_file_path
 from factonio.foundation.retry_decision import DECIDE_AGAIN
-from factonio.orchestrator import finding_retry, retry_pins, spawn_build_card, spawn_verification_pair
+from factonio.orchestrator import build, finding_retry, retry_pins, spawn_build_card, spawn_verification_pair
 from factonio.orchestrator import retry_continuation as rc
 from factonio.trail import trail_db_path
 from factonio.verification import retry_wake_notice as rn
@@ -178,17 +178,11 @@ class TestDamagedCard(ProofCase):
                                 self.by_hand(w, **request)
                         self.drain(w)
                         self.assertEqual((w.cards(), w.branches()), (cards, tips))
-                        self.assertEqual(sum(self.names_unit_work(c) for c in w.cards() - before), 1)
+                        self.assertEqual(sum("- Unit: `u1`" in body_of(c) for c in w.cards() - before), 1)
                         seen = self.last(w)
                         self.assertEqual((seen["disposition"], seen["within_target"]), ("queued", True) if observed else ("conflict", False))
 
-    @staticmethod
-    def names_unit_work(card_id: str) -> bool:
-        return "- Unit: `u1`" in body_of(card_id)
-
     def test_a_build_by_hand_that_lost_its_stamp_before_the_trail_knew_it_is_not_repeated(self):
-        from factonio.orchestrator import build
-
         for key in (None, "my-key"):
             with self.subTest(key), retry_world() as w:
                 w.commit()

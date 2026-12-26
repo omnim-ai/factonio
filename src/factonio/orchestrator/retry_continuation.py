@@ -62,8 +62,8 @@ def pin_decision(repo: Mapping[str, Any], workstream: str, unit: Optional[str], 
 
     The evidence is read again there: a change in between is never pinned in place of what was accepted, it is recorded as
     unproven, and so is evidence that contradicts the ``reviewed`` terms of a reviewed decision. Missing proof never
-    refuses the owner's decision, which then starts nothing, unless it was ``approved`` on named evidence (`evidence_token`): other evidence then
-    raises `RetryDecisionConflict`, and nothing is recorded."""
+    refuses the owner's decision, which then starts nothing, unless it was ``approved`` on named evidence
+    (`evidence_token`): other evidence then raises `RetryDecisionConflict`, and nothing is recorded."""
     accepted = read_pins(repo, workstream, unit, choice, board=board)
 
     def replaced() -> RetryDecisionConflict:

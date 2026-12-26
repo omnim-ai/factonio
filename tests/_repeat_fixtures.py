@@ -17,9 +17,8 @@ Edit = Callable[[Board], None]
 
 
 def unpinned_decisions() -> None:
-    """``setUpModule`` of a suite whose boards are seeded by hand and hold no recorded review of a delivery: its owner decisions
-    are ones recorded before a decision kept its evidence, whose manual rules those suites are about. A decision that keeps
-    its evidence starts nothing without that proof; `tests._retry_world` records whole ones."""
+    """``setUpModule`` of a suite whose hand-seeded boards record no review of a delivery: its owner decisions are ones from
+    before a decision kept its evidence, which keep the manual rules (`tests._retry_world` records whole ones)."""
     patcher = mock.patch("factonio.orchestrator.retry_continuation.enroll_on")
     patcher.start()
     unittest.addModuleCleanup(patcher.stop)

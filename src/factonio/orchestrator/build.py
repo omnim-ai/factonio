@@ -398,8 +398,8 @@ def spawn_build_locked(
     start: Optional[AutomaticStart] = None,
 ) -> dict[str, Any]:
     """`spawn_build_card` after input validation, holding `kanban_spawn_lock` and `plan_approval_lock` (so the owner's
-    plan approval setting cannot change between its check and the Card). ``start``: the
-    recorded decision that starts this Build when no session asks for it."""
+    plan approval setting cannot change between its check and the Card). ``start``: the recorded
+    decision that starts this Build when no session asks for it."""
     from ..repos import ensure_worktrees_excluded
 
     preflight_card_creation(workstream, board)  # paused or unknown state: refused before any guard or branch
@@ -484,8 +484,7 @@ def spawn_build_locked(
     branch_kwargs: dict[str, Any] = {}
     if integration is not None and not replay:
         branch_kwargs = {"branch_name": seed_reviewed_branch(repo_path, project_slug, "stack", reviewed.token, reviewed.head_sha)
-                         if reviewed and reviewed.head_sha else
-                         seed_bound_branch(repo, project_slug, seed_source or target_base)}
+                         if reviewed else seed_bound_branch(repo, project_slug, seed_source or target_base)}
     elif seed_source is not None and not replay:
         seed, branch_kwargs = seed_worktree_branch(repo_path, project_slug, seed_source, seed_branch, reviewed)
     branch_seeded = bool(branch_kwargs)
