@@ -1,5 +1,5 @@
 """Reads of the Decision Trail's reserved rows (Config & Storage): the once-only keys of owner decisions, a Retry-limit
-decision (`orchestrator.retry_limit._not_yet_decided`) and a Design decision (`orchestrator.design_decision`, #635); and
+decision (`orchestrator.retry_limit.not_yet_decided`) and a Design decision (`orchestrator.design_decision`, #635); and
 the merge-only Build records, i.e. the admitted ``spawn_build`` rows, the owner questions asked past the cap and their
 answers, whose rules are `verification.merge_only`'s; and the specialist attempt records, whose rules are
 `verification.rounds`'. All are system decisions, so no note can forge or supersede one."""

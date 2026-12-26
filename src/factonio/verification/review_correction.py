@@ -14,8 +14,9 @@ from the ids that owe a status.
 - **Selection** (`parse_finding_selection`, ``- Selected findings:``): the findings an Orchestrator named as the reason
   for a Retry (`retry_assessment.select_findings` decides eligibility). They are listed with their evidence and owe no
   ``corrections`` entry of their own.
-- **Delivery** (`delivery_target`, `reports_target`, `names_other_change`): the one Change or local branch a Build's
-  handoff delivered, and whether a completion's structured fields agree with it; free text never counts. Every claimed
+- **Delivery** (`delivery_target`, `reports_target`, `contradicts_target`, `names_other_change`): the one Change or local
+  branch a Build's handoff delivered, and whether a Card's header and a completion's structured fields agree with it; free
+  text never counts. Every claimed
   Repository is read as one canonical `RepoIdentity` (forge, host, path) and must equal the registered one.
 - **Base** (`recorded_base`): the branch a reviewed numbered Change targets, while every record naming that Change
   agrees, however it ended; otherwise the live forge decides. The Repository's default branch and the caller's request
@@ -40,7 +41,10 @@ from ..foundation.registries import (
     validate_default_branch,
 )
 # Other names come through the `panel` facade (one edge, a stable module).
-from .panel import FULL_SHA_RE, local_target_from_metadata, parse_json_dict, parse_unit_slug
+from .panel import (
+    FULL_SHA_RE, classify_phase_from_card, local_target_from_body, local_target_from_metadata, parse_json_dict, parse_unit_slug,
+)
+from .panel_parts.refs import identity_claims
 from .panel_parts.stamps import (
     BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, REPO_LINE_RE, SELECTED_FINDINGS_LABEL, SELECTED_ID_PATTERN, card_header_block,
     evidence_id, selected_finding_ids,
@@ -473,6 +477,21 @@ def _contradicts(meta: Mapping[str, Any], repo: Mapping[str, Any], target: Revie
         or names_other_change(meta, target) or any((v.lower() if k == "head_sha" else v) != want[k] for k, v in said.items())
 
 
+def contradicts_target(facts: FindingFacts, card: Mapping[str, Any], said: Mapping[str, Any], target: ReviewTarget) -> bool:
+    """Does ``card`` claim another target than ``target``, in its trusted header (Repository, Change, or local branch with
+    base and head) or in the structured fields ``said`` of its completion (`_contradicts`)? A claim it leaves out
+    states nothing; an unreadable one contradicts. `reports_target` needs the whole header identity instead."""
+    header = card_header_block(card.get("body"))
+    repos = {_claimed_repo(name, facts.repo) for name in REPO_LINE_RE.findall(header)}
+    local = local_target_from_body(header)
+    claims = identity_claims(card, classify_phase_from_card(card), header)
+    # a local Card's generated `- Change: none` names no Change; without the local stamp it is unreadable
+    named = {(c["repo"].lower(), c["number"]) if c else None for c in claims} - ({None} if local is not None else set())
+    return not repos <= {registered_repo(facts.repo)} or not named <= {(str(facts.repo["repo"]).lower(), target.pr_number)} \
+        or local is not None and ReviewTarget(None, local["branch"], local["base_branch"], local["head_sha"]) != target \
+        or _contradicts(said, facts.repo, target)
+
+
 def reports_target(facts: FindingFacts, card: Mapping[str, Any], target: ReviewTarget) -> bool:
     """Is ``card`` completed on exactly ``target``: its trusted header carries this Repository, Workstream, Unit and
     target, and its completion names no other one?"""
@@ -521,6 +540,13 @@ def _row_bases(facts: FindingFacts, row: Mapping[str, Any], build: Mapping[str, 
             said += [claim[f] for f in _BASE_FIELDS if claim.get(f) is not None] or [_UNREAD] * moves
     # An opened Change that did not read back as asked: the row names only the base asked for.
     return [*said, _UNREAD] if said and decision == "publish_change" and row.get("result") == "error" else said
+
+
+def base_record_ids(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget,
+                    rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The ids of the Trail ``rows`` (`BASE_DECISIONS`) that state or move the base of ``build``'s numbered Change
+    ``target`` (none for a local branch). They tell a further move apart when `recorded_base` settles none before or after."""
+    return [] if target.pr_number is None else [str(row["id"]) for row in rows if _row_bases(facts, row, build, target)]
 
 
 def recorded_base(facts: FindingFacts, build: Mapping[str, Any], target: ReviewTarget,

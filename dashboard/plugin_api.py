@@ -64,6 +64,7 @@ _projection_specialist_reruns = importlib.import_module(f"{_PKG_NAME}.projection
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
 _validators = importlib.import_module(f"{_PKG_NAME}.foundation.validators")
+_retry_review = importlib.import_module(f"{_PKG_NAME}.orchestrator.retry_review")
 _validation = importlib.import_module(f"{_DASHBOARD}.dashboard.validation")
 _repo_views = importlib.import_module(f"{_DASHBOARD}.dashboard.repo_views")
 _v1_reads = importlib.import_module(f"{_DASHBOARD}.dashboard.v1_reads")
@@ -943,7 +944,7 @@ def retry_decision_route(request: Request, payload: Any = Depends(_v2_json_body)
     (checked first), ``409`` decided, ``422`` malformed / unconfirmed / refused, ``503``; refusals write nothing."""
     _v2_query(request, ())
     with _as_v2_error():
-        body = _v2_writes.retry_decision(payload, _v2_error)
+        body = _v2_writes.retry_decision(payload, _v2_error, record_reviewed=_retry_review.record_reviewed_decision)
     model = _schemas.RetryDecisionResponseV2.model_validate(_validation.scrub_public(body))
     return model.model_dump(mode="json", exclude_unset=True)
 
