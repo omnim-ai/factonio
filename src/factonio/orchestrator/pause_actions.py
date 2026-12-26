@@ -15,7 +15,7 @@ from typing import Any, Mapping, Optional
 from ..foundation.store_kanban import CardStateUnknown, WorkstreamOnOtherBoard, board_file, open_board, owner_action
 from ..foundation.vocabulary import PAUSE_WORKSTREAM_DECISION, StateUnknown
 from ..trail import new_decision_id
-from ..trail.pause import require_writable
+from ..trail.pause import pause_row, require_writable
 from ..trail.store import store_errors
 from .pause import (
     board_errors,
@@ -27,6 +27,7 @@ from .pause import (
     hold_cards,
     on_pause_board,
     read_state,
+    recorded_board,
     row_board,
     running_cards,
     undo_first_hold,
@@ -54,6 +55,16 @@ def pause_workstream(workstream: Any, *, why: Any = None, actor: str = "cli", bo
     with board_errors(workstream), board_lock(board), open_board(board) as conn:
         require_writable(workstream)  # every branch, before any read: a Trail that takes no write is unknown
         return _locked_pause(conn, workstream, clean_why, actor)
+
+
+def require_archive_board(workstream: str, here: str) -> None:
+    """The board gate of Workstream Archive (`register_archive_gate`): `WorkstreamOnOtherBoard` unless ``here`` (the
+    real path of the `kanban.db` it writes) is the board the Workstream lives on, any board while a healthy Trail names
+    none; `StateUnknown` when the Trail cannot be read. Archive stays allowed while paused. Reads only."""
+    row, _, origin_board, has_origin = pause_row(workstream)
+    board = recorded_board(row, origin_board, has_origin)
+    if board is not None and board != here:
+        raise WorkstreamOnOtherBoard(workstream, board, here, "archiving it")
 
 
 def _pause_evidence(workstream: str, board: Optional[str], active_pause: Optional[str], *, strict: bool = True
