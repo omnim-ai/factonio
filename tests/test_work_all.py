@@ -415,6 +415,10 @@ class TestPageInChromium(unittest.TestCase):
             start(f"older{status}")
             do(REFUSE_JS % (".", status, "null"))
             out[f"older{status}"] = [do(show)]
+            if status != 500:  # asked again, it stays the same list with its focus
+                page.evaluate("(b => { b.focus(); window.kept = b; })(document.querySelector('.fc2-ws [data-action=open-ws]'))")
+                out[f"older{status}"].append(do(refresh))
+                out[f"kept{status}"] = page.evaluate("window.kept.isConnected && document.activeElement === window.kept")
         page.send("Emulation.setTimezoneOverride", {"timezoneId": ""})
         return out
 
@@ -474,12 +478,13 @@ class TestPageInChromium(unittest.TestCase):
                 older = self.seen[f"older{status}"][0]
                 self.assertIn("newer Factonio backend", older["limited"])
                 self.assertEqual((older["older"], older["find"], older["notes"]), (50, 0, []))
+                self.assertTrue(self.seen[f"kept{status}"])
         failed = self.seen["older500"][0]
         self.assertEqual((failed["limited"], failed["older"], failed["notes"]), (None, 0, ["The Trail is locked. Retry"]))
 
     def test_nothing_overflows_or_throws(self) -> None:
         for name, looks in self.seen.items():
-            for look in looks if isinstance(looks, list) else [looks]:
+            for look in looks if isinstance(looks, list) else [looks] if isinstance(looks, dict) else []:
                 with self.subTest(name=name):
                     self.assertEqual((look["wide"], look["errors"]), (False, 0))
 

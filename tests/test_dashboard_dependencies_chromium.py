@@ -97,7 +97,17 @@ ROW_STATE_JS = r"""(() => { const row = window.__row(), a = document.activeEleme
     row_opens: spots.every(s => s === window.__button), link_opens: link ? mid(link) === link : null }; })()"""
 
 
+# The Unit rows of All are what a backend without `/v2/work/all` still shows; the detail pane is the same on both.
+OLDER_JS = "globalThis.__fcRestFault = path => path.startsWith('/v2/work/all') ? Promise.reject({ status: 404, body: { detail: { code: 'not_found', message: 'Not Found' } } }) : undefined"
+
+
+def _older(page: Any) -> None:
+    page.send("Page.enable")
+    page.send("Page.addScriptToEvaluateOnNewDocument", {"source": OLDER_JS})
+
+
 def _refresh(mod: Any, page: Any, base: str) -> dict[str, Any]:
+    _older(page)
     page.goto(f"{base}/__harness/dashboard.html?scene=dependencies-stacked-no-plan&status=all")
     page.settle(300)
     page.evaluate(WATCH_JS)
@@ -116,6 +126,7 @@ def _refresh(mod: Any, page: Any, base: str) -> dict[str, Any]:
 
 
 def _run(mod: Any, page: Any, base: str) -> dict[str, Any]:
+    _older(page)
     out: dict[str, Any] = {}
     for scene in SCENES:
         for width in WIDTHS:

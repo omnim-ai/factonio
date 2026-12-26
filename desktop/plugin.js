@@ -25016,6 +25016,16 @@ function placeOf(filters, all) {
   const pages = all.pages.sig === sig ? all.pages : { sig, count: 1, run: 0 };
   return { asked, sig, pages, known: all.shown?.sig === sig ? all.shown.data : undefined };
 }
+function useMissing(query) {
+  const [isKnown, setKnown] = useState(false);
+  const isMissing = isMissingRoute(query);
+  const isAnswered = query.data !== undefined;
+  useEffect(() => {
+    if (isMissing || isAnswered)
+      setKnown(isMissing);
+  }, [isMissing, isAnswered]);
+  return isMissing || isKnown && !isAnswered;
+}
 function useHistory(ctx, filters, all, setAll) {
   const { asked, sig, pages, known } = placeOf(filters ?? NO_FILTERS, all);
   const key = keyOf4(sig, pages);
@@ -25032,6 +25042,7 @@ function useHistory(ctx, filters, all, setAll) {
     }
   });
   const { data } = query;
+  const isMissing = useMissing(query);
   useEffect(() => {
     if (data !== undefined && (all.shown?.data !== data || all.pages.sig !== sig))
       setAll((a) => ({ ...a, pages, shown: { sig, data } }));
@@ -25041,7 +25052,7 @@ function useHistory(ctx, filters, all, setAll) {
     key,
     query,
     paused,
-    isServed: isAdvertised && !(known === undefined && isMissingRoute(query)),
+    isServed: isAdvertised && !(known === undefined && isMissing),
     data: data ?? known,
     isGrowing: data === undefined && known !== undefined && !query.isError,
     isStale: query.isError && parseV2Error(query.error).code === "stale_snapshot",

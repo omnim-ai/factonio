@@ -2,7 +2,7 @@
 // weeks and counts are the server's.
 import type { PluginContext, QueryKey, UseQueryResult } from '@hermes/plugin-sdk'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { useEffect, useRef } from '../../api/runtime'
+import { useEffect, useRef, useState } from '../../api/runtime'
 import { getWorkAll, hasCapability, parseV2Error, v2Key } from '../../api/v2'
 import type { WorkAllQuery } from '../../api/v2'
 import type { WorkAllResponse } from '../../types/api.generated'
@@ -87,6 +87,15 @@ function placeOf(filters: Filters, all: AllPlace) {
   return { asked, sig, pages, known: all.shown?.sig === sig ? all.shown.data : undefined }
 }
 
+/** Whether the backend has no such route, also while it is asked again: only an answer says otherwise. */
+function useMissing(query: UseQueryResult<WorkAllResponse>): boolean {
+  const [isKnown, setKnown] = useState(false)
+  const isMissing = isMissingRoute(query)
+  const isAnswered = query.data !== undefined
+  useEffect(() => { if (isMissing || isAnswered) setKnown(isMissing) }, [isMissing, isAnswered])
+  return isMissing || (isKnown && !isAnswered)
+}
+
 /** `filters` null: All is not shown, so nothing is read. */
 export function useHistory(ctx: PluginContext, filters: Filters | null, all: AllPlace, setAll: SetAll): History {
   const { asked, sig, pages, known } = placeOf(filters ?? NO_FILTERS, all)
@@ -103,11 +112,12 @@ export function useHistory(ctx: PluginContext, filters: Filters | null, all: All
     },
   })
   const { data } = query
+  const isMissing = useMissing(query)
   // Other filters start at their first page, also when these come back later.
   useEffect(() => { if (data !== undefined && (all.shown?.data !== data || all.pages.sig !== sig)) setAll(a => ({ ...a, pages, shown: { sig, data } })) }, [sig, pages, data, all, setAll])
   const turn = (to: Pages) => setAll(a => ({ ...a, pages: to }))
   return {
-    key, query, paused, isServed: isAdvertised && !(known === undefined && isMissingRoute(query)), data: data ?? known,
+    key, query, paused, isServed: isAdvertised && !(known === undefined && isMissing), data: data ?? known,
     isGrowing: data === undefined && known !== undefined && !query.isError,
     isStale: query.isError && parseV2Error(query.error).code === 'stale_snapshot',
     more: to => {
