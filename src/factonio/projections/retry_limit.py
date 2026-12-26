@@ -26,8 +26,8 @@ from ..verification.findings_ledger import (
 from ..verification.panel import classify_phase_from_card, parse_unit_slug
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
-    assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, decision_effect,
-    ledger_open_code_ids, newest_assessment, newest_build_rejected, newest_run_id, owner_reason_required, parse_amendment_stamp,
+    assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, decided_assessment, decision_effect,
+    governing_decision, ledger_open_code_ids, newest_assessment, newest_build_rejected, newest_run_id, owner_reason_required, parse_amendment_stamp,
     parse_retry_decision_stamp, retry_allowance, retry_choice_failures,
 )
 from ..verification.rounds import board_order
@@ -185,10 +185,17 @@ class _Result(NamedTuple):
     failures: dict[str, list[str]]  # choice -> `retry_choice_failures`
 
 
-def _result(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> _Result:
+def _outcome_metadata(ctx: _Ctx, card: Card, unit: Optional[str]) -> dict[str, Any]:
+    """The `assessment_metadata` that governs assessment ``card``: until the owner decides on it its newest run's, then the
+    one that decision was made on (`decided_assessment`), never a later run's (``{}`` once that run is gone)."""
+    decision = governing_decision([r for r in ctx.inp.decisions or () if r.get("card_id") == card["id"]], unit)
+    return assessment_metadata(ctx.inp.runs.get(str(card["id"]))) if decision is None else decided_assessment(decision, ctx.inp.runs)
+
+
+def _result(ctx: _Ctx, card: Card, unit: Optional[str], builds: Sequence[Card]) -> _Result:
     """The assessment Card's `RetryAssessmentV2`: outcome, why, recommendation and inventory only from a valid
     handoff (`assessment_handoff_failures`), the inventory only when complete (`retry_choice_failures`)."""
-    meta = assessment_metadata(ctx.inp.runs.get(str(card["id"])))
+    meta = _outcome_metadata(ctx, card, unit)
     ids = ledger_open_code_ids(card.get("body"))
     usable = not assessment_handoff_failures(meta, ids)
     failures = {c: retry_choice_failures(meta, ids, c) for c in OUTCOMES}
@@ -363,7 +370,7 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
     else:
         decision = None
     amendment = _amendment(ctx, decision, unit)
-    result = _result(ctx, card, builds) if card is not None else None
+    result = _result(ctx, card, unit, builds) if card is not None else None
     used, limit = int((entry or {}).get("retries") or 0), ctx.inp.max_retries
     status, label, sentence = _words(state, card=card, result=result, decision=decision, used=used, limit=limit,
                                      amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit),

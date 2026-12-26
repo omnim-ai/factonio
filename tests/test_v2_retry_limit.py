@@ -872,7 +872,8 @@ class TestSidebarRetryWrite(unittest.TestCase):
     def assert_refused(self, body: Any, status: int, code: str) -> str:
         cards, rows, wakes = _cards(), len(_rows("retry_limit_decision")), self.wake.call_count
         res = self.api.post(body)
-        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (status, code), res.text)
+        self.assertEqual(res.status_code, status, res.text)
+        self.assertEqual(res.json()["detail"]["code"], code, res.text)
         self.assertEqual((_cards(), len(_rows("retry_limit_decision")), self.wake.call_count), (cards, rows, wakes))
         return str(res.json()["detail"]["message"])
 
@@ -1049,6 +1050,198 @@ class TestSidebarRetryWrite(unittest.TestCase):
         self.assertEqual((scope["review_card_ids"], scope["reviewed_head_sha"]), ([], "2" * 40))
         self.assertEqual(scope["change"], {"pr_number": None, "branch": "feat/x", "base_branch": "main", "head_sha": "2" * 40})
 
+    def restack(self, pr: int = 7, old: str = "main", new: str = "release") -> None:
+        from factonio.repos.restack import _record_restack
+
+        _record_restack({"ok": True, "pr_number": pr, "head_branch": "feature", "old_head_sha": "2" * 40,
+                         "new_head_sha": "2" * 40, "old_base_branch": old, "target_base": new, "pushed": True,
+                         "retargeted": True, "verdict_continuous": True},
+                        repo_slug=SLUG, workstream="another-stream", card_id="", actor="cli")
+
+    def rebase(self, pr: int = 7) -> None:
+        from factonio import trail
+
+        trail.log_decision("rebase_change", workstream=WS, repo_slug=SLUG, phase="gate", card_id="t_b2", result="continuous",
+                           why="x", evidence={"repo": REPO, "change_id": pr, "target_base": "release", "pushed": True})
+
+    def parent_landing(self, pr: int = 7) -> None:
+        from factonio import trail
+
+        trail.log_decision("land_change", workstream="", repo_slug=SLUG, phase="merge", result="merged", why="x", evidence={
+            "repo": REPO, "change_id": 5, "child_protection": {"children": [
+                {"change_id": pr, "outcome": "retargeted", "base_branch": "release"}]}})
+
+    def rewrite(self, card_id: str, meta: dict[str, Any], header: str = "") -> None:
+        """``card_id`` with ``meta`` as its newest run's completion and ``header`` lines after its Unit stamp."""
+        with contextlib.closing(_db()) as conn, conn:
+            conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = ?", (json.dumps(meta), card_id))
+            conn.execute("UPDATE tasks SET body = ? WHERE id = ?",
+                         (f"## Factonio Card\n- Unit: `u1`\n{header}\n## Unit\nwork\n", card_id))
+
+    def change_of(self, choice: str = "different_approach") -> dict[str, Any]:
+        """The Change a fresh offer asserts."""
+        return retry_review.review_retry_terms(SLUG, WS, self.unit, self.card_id, choice, _run_id(self.card_id))[
+            "evidence"]["reviewed"]["change"]
+
+    def test_conflict_when_the_reviewed_change_moves_to_another_base(self):
+        """Whatever base was known at the offer, a recorded move retires it, and a fresh offer never names the old base."""
+        built = {"pr_number": 7, "repo": REPO, "head_sha": "2" * 40}
+        for prior in ("main", None, "unsettled"):
+            for name in ("restack", "rebase", "parent_landing"):
+                with self.subTest(prior=prior, move=name):
+                    self.doCleanups()
+                    self.setUp()
+                    self.ready()
+                    self.rewrite("t_b2", built if prior is None else {**built, "base_branch": "main"})
+                    if prior == "unsettled":
+                        self.restack(new="dev")
+                    self.assertEqual(self.change_of()["base_branch"], "main" if prior == "main" else None)
+                    body = self.offer("different_approach")
+                    getattr(self, name)()
+                    self.assert_refused(body, 409, "conflict")
+                    settled = prior is None and name != "restack"  # the only base on record is the one it moved to
+                    self.assertEqual(self.change_of()["base_branch"], "release" if settled else None)
+                    self.record("different_approach")
+
+    def test_conflict_spares_an_offer_when_only_another_change_moved(self):
+        self.ready()
+        self.rewrite("t_b2", {"pr_number": 7, "repo": REPO, "head_sha": "2" * 40, "base_branch": "main"})
+        body = self.offer("different_approach")
+        for move in (self.restack, self.rebase, self.parent_landing):
+            move(pr=8)
+        self.assertEqual(self.offer("different_approach"), body)
+        res = self.api.post(body)
+        self.assertEqual(res.status_code, 201, res.text)
+        self.assertEqual(self.stored(res.json()["decision_id"])["evidence"]["reviewed"]["change"]["base_branch"], "main")
+        self.assert_refused(body, 409, "conflict")
+
+    def assert_coherence(self, coherent: list[tuple[dict[str, Any], str]], broken: list[tuple[str, dict[str, Any], str]]) -> None:
+        """Each ``broken`` (Card, claims, header) offers no terms and takes no write; each ``coherent`` review is offered."""
+        said = {"t_b2": self.delivered, "t_c2": {"verdict": "reject", "findings": ["x"], "head_sha": "2" * 40}}
+        body = self.offer("different_approach")
+        for card_id, claims, header in broken:
+            with self.subTest(card=card_id, claims=claims, header=header):
+                self.rewrite(card_id, {**said[card_id], **claims}, header)
+                with self.assertRaises(ValueError):
+                    self.offer("different_approach")
+                self.assert_refused(body, 422, "invalid_request")
+                self.rewrite(card_id, said[card_id])
+        for claims, header in coherent:
+            with self.subTest(coherent=claims, header=header):
+                self.rewrite("t_c2", {**said["t_c2"], **claims}, header)
+                self.assertEqual(self.offer("different_approach")["terms_digest"], body["terms_digest"])
+        self.assertEqual(self.api.post(body).status_code, 201)
+        self.assert_refused(body, 409, "conflict")
+        self.assertEqual((len(_rows("retry_limit_decision")), self.wake.call_count), (1, 1))
+
+    def test_refusal_of_a_review_whose_claims_disagree_about_the_change(self):
+        self.ready()
+        self.delivered = {"pr_number": 7, "repo": REPO, "head_sha": "2" * 40, "base_branch": "main"}
+        self.rewrite("t_b2", self.delivered)
+        url, pin = f"https://github.com/{REPO}/pull/", f"- Repository: `{REPO}` (`/x`)\n- Pull Request: `{REPO}#%s`\n"
+        head = f"- Expected HEAD SHA: `{'2' * 40}`\n"
+        self.assert_coherence(
+            [({}, ""), ({"pr_number": 7}, ""), ({"pr_number": 7, "published_pr": url + "7", "change_id": "7", "repo": SLUG}, ""),
+             ({}, pin % 7 + head), ({"pr_number": 7, "repo": REPO, "branch": "feature", "base_branch": "main"}, pin % 7 + head),
+             ({"pr_number": None, "published_pr": None}, pin % 7)],
+            [("t_c2", {"pr_number": 7, "published_pr": url + "8"}, ""), ("t_c2", {"pr_number": 8}, pin % 7 + head),
+             ("t_c2", {"pr_number": 7}, pin % 8 + head), ("t_c2", {"published_pr": "not a link"}, pin % 7),
+             ("t_c2", {"change_id": 8}, ""), ("t_c2", {"repo": "acme/other"}, pin % 7), ("t_c2", {"head_sha": "3" * 40}, pin % 7 + head),
+             ("t_c2", {"base_branch": "release"}, pin % 7), ("t_c2", {}, "- Repository: `acme/other` (`/x`)\n"),
+             ("t_c2", {}, "- Pull Request: unreadable\n"), ("t_c2", {"branch": "feat/x"}, pin % 7 + pin % 8),
+             ("t_c2", {}, f"- Local branch target: `feat/x` (base=`main`, head=`{'2' * 40}`)\n- Change: none\n"),
+             ("t_b2", {"change_id": 8}, ""), ("t_b2", {}, f"- Change: `{REPO}#8`\n")])
+
+    def test_refusal_of_a_review_whose_claims_disagree_about_the_local_branch(self):
+        self.ready()
+        self.delivered = {"branch": "feat/x", "base_branch": "main", "head_sha": "2" * 40, "repo": REPO}
+        self.rewrite("t_b2", self.delivered)
+        pin = "- Local branch target: `%s` (base=`%s`, head=`" + "2" * 40 + "`)\n- Change: none (unpublished local branch)\n"
+        good = pin % ("feat/x", "main")
+        self.assert_coherence(
+            [({}, ""), ({}, good), ({"branch": "feat/x", "base_branch": "main", "change_id": "feat/x", "repo": REPO}, good)],
+            [("t_c2", {}, pin % ("feat/y", "main")), ("t_c2", {}, pin % ("feat/x", "dev")), ("t_c2", {"branch": "feat/y"}, good),
+             ("t_c2", {"base_branch": "dev"}, good), ("t_c2", {"pr_number": 7}, good), ("t_c2", {"head_sha": "3" * 40}, good),
+             ("t_c2", {}, good + f"- Pull Request: `{REPO}#7`\n"), ("t_c2", {}, "- Change: none\n")])
+
+    def test_refusal_of_two_reviews_of_one_round_that_state_different_bases(self):
+        self.ready()
+        self.rewrite("t_c2", {"verdict": "reject", "findings": ["x"], "head_sha": "2" * 40, "base_branch": "main"})
+        for n, base in enumerate(("release", "main")):
+            _seed([{**card(f"t_h{n}", "behavior", 4 + n), "parents": ("t_b2",)}],
+                  {f"t_h{n}": [run("pass", [], head_sha="2" * 40, base_branch=base)]})
+            if base == "main":
+                self.assertIsNone(self.change_of()["base_branch"])  # a review's word alone settles no recorded base
+                self.record("different_approach")
+            else:
+                with self.assertRaisesRegex(ValueError, "does not name exactly the target"):
+                    self.offer("different_approach")
+
+    def test_refusal_when_the_recorded_round_or_its_only_receipt_names_another_change(self):
+        from factonio import trail
+
+        for decision, reviewed in (("spawn_verify", True), ("mechanical_verify", False)):
+            for number in (7, 8):
+                with self.subTest(decision=decision, number=number):
+                    self.doCleanups()
+                    self.setUp()
+                    self.ready()
+                    if not reviewed:
+                        with contextlib.closing(_db()) as conn, conn:
+                            conn.execute("DELETE FROM task_runs WHERE task_id = 't_c2'")
+                            conn.execute("DELETE FROM tasks WHERE id = 't_c2'")
+                    trail.log_decision(decision, workstream=WS, repo_slug=SLUG, phase="verify", card_id="t_b2", why="x",
+                                       result="fail", evidence={"status": "fail", "unit": "u1", "pr_number": number,
+                                                                "head_sha": "2" * 40})
+                    if number == 7:
+                        self.record("different_approach")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "does not name exactly the target"):
+                            self.offer("different_approach")
+
+    def test_storage_decided_unit_shows_the_work_the_owner_reviewed(self):
+        def shown() -> tuple[Any, ...]:
+            limit = self.api.unit()["retry_limit"]
+            work = limit["assessment"]
+            return (limit["state"], limit["sentence"], work["outcome"], work["recommendation"],
+                    [row["fix"] for row in work["inventory"]])
+
+        full = _full_fix(self.ready())["inventory"]
+        ids = [fid for row in full for fid in row["finding_ids"]]
+        current = {"outcome": "complete_fix", "why": "w", "recommendation": "CURRENT",
+                   "inventory": [item(fid, fix=f"CURRENT {fid}") for fid in ids]}
+        _complete(self.card_id, current)  # before a decision the newest run governs
+        self.assertEqual(shown()[2:], ("complete_fix", "CURRENT", [f"CURRENT {fid}" for fid in ids]))
+        decision_id = self.record("complete_fix")
+        reviewed = shown()
+        self.assertEqual(reviewed[:2], ("build_allowed", "This is the one Build your decision allows. It must fix all "
+                                                         f"{len(ids)} listed violations."))
+        advice = {"outcome": "spec_conflict", "why": "w2", "recommendation": "UNREVIEWED"}
+        for later in ({**current, "recommendation": "UNREVIEWED", "inventory": [item(*ids, fix="UNREVIEWED")]}, advice):
+            _complete(self.card_id, later)
+            self.assertEqual(shown(), reviewed)
+        body = self.body_of(self.build(), decision_id)
+        self.assertEqual([f"CURRENT {fid}" in body for fid in ids], [True] * len(ids))
+        self.assertNotIn("UNREVIEWED", body)
+        self.assertEqual(shown(), reviewed)  # its one Build runs
+
+    def test_storage_without_the_reviewed_run_authorizes_nothing_newer(self):
+        self.ready()
+        pinned = _run_id(self.card_id)
+        self.record("complete_fix")
+        _complete(self.card_id, {**_full_fix(self.card_id), "recommendation": "UNREVIEWED"})
+        with contextlib.closing(_db()) as conn, conn:
+            conn.execute("DELETE FROM task_runs WHERE id = ?", (pinned,))
+        unit = self.api.unit()
+        self.assertEqual((unit["retry_limit"]["sentence"], unit["retry_limit"]["assessment"]["inventory"]),
+                         ("No choice can be recorded from it.", []))
+        self.assertNotIn("UNREVIEWED", json.dumps(unit["retry_limit"]))
+        acts = [a for a in unit["actions"] if a["kind"] == "record_retry_decision"]
+        self.assertEqual([a["enabled"] for a in acts], [False] * 4)
+        self.assertEqual(self.api.inbox(), [])
+        before = set(_cards())
+        self.assertEqual((self.build()["retry_limit"]["awaiting"], set(_cards())), ("owner_decision", before))
+
     def changes(self) -> dict[str, Any]:
         """Each way the reviewed facts can be replaced before the decision is appended."""
         from factonio import trail
@@ -1081,6 +1274,7 @@ class TestSidebarRetryWrite(unittest.TestCase):
                                                       "status": "fail", "unit": "u1", "head_sha": "2" * 40}),
             "recorded round": lambda: trail.log_decision("spawn_verify", workstream=WS, repo_slug=REPO, phase="verify",
                                                          card_id="t_b2", evidence={"unit": "u1", "head_sha": "2" * 40}),
+            "restack": self.restack, "rebase": self.rebase, "parent landing": self.parent_landing,
             "mode": lambda: _mode("quick"),
             "Specification": lambda: spec_file_path(WS).write_text("# Changed\n", encoding="utf-8"),
             "Retry limit": lambda: update_repo(REPO, max_retries=2),
@@ -1108,7 +1302,8 @@ class TestSidebarRetryWrite(unittest.TestCase):
                 with mock.patch.object(retry_review, "log_decision_once",
                                        side_effect=lambda *a, _change=change, **kw: (_change(), real(*a, **kw))[1]):
                     res = self.api.post(body)
-                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "conflict"), res.text)
+                self.assertEqual(res.status_code, 409, res.text)
+                self.assertEqual(res.json()["detail"]["code"], "conflict", res.text)
                 self.assertEqual((_rows("retry_limit_decision"), self.wake.call_count), ([], 0))
 
     def test_conflict_when_a_newer_assessment_replaced_the_card(self):

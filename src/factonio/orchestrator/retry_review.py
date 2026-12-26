@@ -19,6 +19,7 @@ from ..metrics.card_scope import read_retry_records
 from ..trail import log_decision_once, query_decisions_in_append_order
 from ..verification.promise_wait import RetryFacts, TermsReplaced, retry_terms
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION, newest_assessment
+from ..verification.review_correction import BASE_DECISIONS
 from .guards import StoreUnreadable, linked_cards, resolved_mode
 from .retry_limit import (
     RetryDecisionConflict, RetryStoreUnavailable, decision_inputs, not_yet_decided, owner_only, read_board,
@@ -28,7 +29,7 @@ from .retry_limit import (
 MOVED_TERMS = "what this choice rests on changed since it was reviewed; nothing was recorded. Refresh and review it again"
 
 
-def _trail_rows(names: tuple[str, ...], workstream: str) -> list[dict[str, Any]]:
+def _trail_rows(names: tuple[str, ...], workstream: Optional[str]) -> list[dict[str, Any]]:
     try:
         return query_decisions_in_append_order(names, workstream=workstream)
     except (sqlite3.Error, OSError, ValueError):
@@ -50,6 +51,7 @@ def _retry_facts(repo: Mapping[str, Any], workstream: str, unit: Optional[str], 
                  runs: Mapping[str, Any], board: Optional[str]) -> RetryFacts:
     """Everything `retry_terms` binds, read from the authoritative stores; an unreadable one is `RetryStoreUnavailable`."""
     rounds, receipts = (_trail_rows(names, workstream) for names in (("spawn_verify",), MECHANICAL_VERIFY_DECISIONS))
+    bases = _trail_rows(BASE_DECISIONS, None)
     records = read_retry_records()
     if records.reruns is None:
         raise RetryStoreUnavailable("trail.db is unreadable; the Retries this Unit used cannot be counted.")
@@ -58,8 +60,8 @@ def _retry_facts(repo: Mapping[str, Any], workstream: str, unit: Optional[str], 
     except StoreUnreadable as exc:
         raise RetryStoreUnavailable(str(exc)) from None
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
-    return RetryFacts(repo, workstream, unit, cards, runs, rounds, receipts, resolved_mode(workstream, tasks, runs),
-                      (entry or {}).get("retries") or 0, limit, spec)
+    return RetryFacts(repo, workstream, unit, cards, runs, rounds, receipts, bases,
+                      resolved_mode(workstream, tasks, runs), (entry or {}).get("retries") or 0, limit, spec)
 
 
 def _require_current(tasks: list[dict[str, Any]], unit: Optional[str], card_id: str) -> None:

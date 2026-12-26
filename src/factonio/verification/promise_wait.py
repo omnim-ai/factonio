@@ -16,12 +16,15 @@ from typing import Any, Mapping, NamedTuple, Optional, Sequence
 from .findings_ledger import (
     newest_round_has_evidence, review_reports, unfinished_verify_cards, unit_builds, unit_receipts,
 )
-from .panel import card_targets, parse_unit_slug
+from .panel import parse_unit_slug
 from .retry_assessment import (
     AmendmentStamps, amendment_stamps, assesses_build, assessment_idempotency_key, assessment_metadata, can_assess,
     decision_effect, ledger_open_code_ids, newest_run_id, promise_approval_failures,
 )
-from .review_correction import FindingFacts, ReviewTarget, assessment_stamps, completed_run, delivery_target, recorded_base
+from .review_correction import (
+    FindingFacts, ReviewTarget, assessment_stamps, base_record_ids, completed_run, contradicts_target, delivery_target,
+    recorded_base,
+)
 from .rounds import round_lanes
 
 
@@ -64,8 +67,9 @@ class TermsReplaced(ValueError):
 
 class RetryFacts(NamedTuple):
     """One read of what a Unit's Retry choices rest on. ``cards`` carry their ``parents`` and leave out replaced
-    specialist attempts; ``rounds`` are the Workstream's ``spawn_verify`` rows and ``receipts`` its Mechanical Verification
-    rows, in append order; ``spec`` is the token of `foundation.run_files.confined_document`."""
+    specialist attempts; ``rounds`` are the Workstream's ``spawn_verify`` rows, ``receipts`` its Mechanical Verification rows
+    and ``bases`` the `review_correction.BASE_DECISIONS` rows of every Workstream (a landing or restack may be recorded
+    outside this one), in append order; ``spec`` is the token of `foundation.run_files.confined_document`."""
 
     repo: Mapping[str, Any]
     workstream: str
@@ -74,6 +78,7 @@ class RetryFacts(NamedTuple):
     runs: Mapping[Any, Any]
     rounds: Sequence[Mapping[str, Any]]
     receipts: Sequence[Mapping[str, Any]]
+    bases: Sequence[Mapping[str, Any]]
     mode: Optional[str]
     retries_used: int
     max_retries: Optional[int]
@@ -94,65 +99,75 @@ def _assessed_build(facts: RetryFacts, card: Mapping[str, Any]) -> tuple[Mapping
     return builds[-1], len(builds)
 
 
-def _delivery(facts: RetryFacts, build: Mapping[str, Any]) -> tuple[ReviewTarget, Optional[str]]:
-    """``(the one Change and head ``build`` delivered, its recorded base)``; ``ValueError`` when no single one is on
-    record. The base is ``None`` when the records do not settle it."""
-    known = FindingFacts(facts.repo, facts.workstream, facts.unit, facts.cards, facts.runs, facts.rounds, {}, {}, {}, None)
+def _known(facts: RetryFacts) -> FindingFacts:
+    return FindingFacts(facts.repo, facts.workstream, facts.unit, facts.cards, facts.runs, facts.rounds, {}, {}, {}, None)
+
+
+def _delivery(facts: RetryFacts, build: Mapping[str, Any]) -> tuple[ReviewTarget, Optional[str], list[str]]:
+    """``(the one Change and head ``build`` delivered, its recorded base, the ids of the rows stating that base)``;
+    ``ValueError`` when no single one is on record. The base is ``None`` when the records do not settle it."""
+    known = _known(facts)
     target = delivery_target(known, build)
-    if target is None:
+    if target is None or contradicts_target(known, build, completed_run(facts.runs, build)[1], target):
         raise ValueError(f"Build {build['id']} records no single Repository, Change (or branch and base) and full head")
     try:
-        return target, target.base_branch or recorded_base(known, build, target, facts.rounds)
+        return target, target.base_branch or recorded_base(known, build, target, facts.bases), \
+            base_record_ids(known, build, target, facts.bases)
     except ValueError:
         raise ValueError(f"the recorded base of Build {build['id']}'s Change is malformed") from None
 
 
-def _names_other_change(facts: RetryFacts, card_id: str, target: ReviewTarget) -> bool:
-    card = next(c for c in facts.cards if str(c["id"]) == card_id)
-    pr, local = card_targets(dict(card), list(facts.runs.get(card["id"]) or []))
-    if pr is not None:
-        return (str(pr["repo"]).lower(), pr["number"]) != (str(facts.repo["repo"]).lower(), target.pr_number)
-    return local is not None and local["branch"] != target.branch
-
-
-def _reviewed_head(facts: RetryFacts, build: Mapping[str, Any], target: ReviewTarget,
-                   reports: Sequence[Mapping[str, Any]]) -> str:
-    """The one full head the round's governing ``reports`` judged (without one: its newest Mechanical Verification
-    receipt); ``ValueError`` when they name another Change or no single head."""
-    if any(_names_other_change(facts, r["card_id"], target) for r in reports):
-        raise ValueError(f"the round of Build {build['id']} reviewed another Change than that Build delivered")
-    seen = [r["head_sha"] for r in reports] or [
-        r["evidence"].get("head_sha") for r in unit_receipts(facts.receipts, facts.unit)
-        if str(build["id"]) == str(r.get("card_id") or "") or r["evidence"].get("head_sha") == target.head_sha][-1:]
-    if len(set(seen)) != 1 or not isinstance(seen[0], str):
-        raise ValueError(f"the round of Build {build['id']} records no single reviewed head")
-    return seen[0].lower()
-
-
-def _round_id(facts: RetryFacts, build: Mapping[str, Any]) -> Optional[str]:
+def _round_row(facts: RetryFacts, build: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
     """The recorded round that governs ``build``: its newest unsuperseded ``spawn_verify`` row, ``None`` without one."""
-    return next((str(r["id"]) for r in reversed(facts.rounds) if (r.get("evidence") or {}).get("unit") == facts.unit
+    return next((r for r in reversed(facts.rounds) if (r.get("evidence") or {}).get("unit") == facts.unit
                  and not r.get("is_superseded") and str(r.get("card_id") or "") in ("", str(build["id"]))), None)
+
+
+def _reviewed_head(facts: RetryFacts, build: Mapping[str, Any], target: ReviewTarget, base: Optional[str],
+                   reports: Sequence[Mapping[str, Any]], row: Optional[Mapping[str, Any]]) -> str:
+    """The one full head the round's governing ``reports`` judged (without one: its newest Mechanical Verification
+    receipt); ``ValueError`` when they or the recorded round ``row`` name no single head or contradict ``target`` or its
+    settled ``base``."""
+    receipts = [] if reports else [
+        r["evidence"] for r in unit_receipts(facts.receipts, facts.unit)
+        if str(build["id"]) == str(r.get("card_id") or "") or r["evidence"].get("head_sha") == target.head_sha][-1:]
+    seen = {r["head_sha"] for r in reports} | {r.get("head_sha") for r in receipts}
+    head = seen.pop() if len(seen) == 1 else None
+    if not isinstance(head, str):
+        raise ValueError(f"the round of Build {build['id']} records no single reviewed head")
+    known, reviewed = _known(facts), target._replace(head_sha=head.lower())
+    cards = {str(c["id"]): c for c in facts.cards}
+    claims = [*((cards[r["card_id"]], r["metadata"]) for r in reports), *(({}, r) for r in receipts),
+              ({}, {} if row is None else row["evidence"])]
+    if any(contradicts_target(known, card, said, reviewed) for card, said in claims) \
+            or len({base, *(said.get("base_branch") for _, said in claims)} - {None}) > 1:
+        raise ValueError(f"the round of Build {build['id']} does not name exactly the target that Build delivered")
+    return reviewed.head_sha
 
 
 def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict[str, Any]:
     """``{digest, reviewed}`` of the owner's ``choice`` on the finished assessment ``card``: ``reviewed`` is the exact
     scope to show and store, ``digest`` the identity of all of it with the full option evidence, budget and Specification.
-    `TermsReplaced` when the assessment is stale, any other ``ValueError`` when its target cannot be proven."""
+    `TermsReplaced` when the assessment is stale, any other ``ValueError`` when its target cannot be proven.
+
+    The round's evidence is its built-in reviews, the ones the assessment's ledger lists. Specialist rulings are not part
+    of it: they keep their own gate, and no Retry choice accepts or clears one."""
     build, number = _assessed_build(facts, card)
-    target, base = _delivery(facts, build)
+    target, base, base_records = _delivery(facts, build)
+    row = _round_row(facts, build)
     reports = [r for r, lanes in round_lanes(review_reports(facts.cards, facts.runs, unit=facts.unit), number) if lanes]
     build_id, runs = str(build["id"]), facts.runs.get(card["id"])
     reviewed = {
         "effect": decision_effect(facts.mode, choice), "mode": facts.mode, "build_card_id": build_id,
-        "build_run_id": completed_run(facts.runs, build)[0].get("id"), "round": number, "round_id": _round_id(facts, build),
+        "build_run_id": completed_run(facts.runs, build)[0].get("id"), "round": number,
+        "round_id": None if row is None else str(row["id"]),
         "review_card_ids": [r["card_id"] for r in reports],
         "change": {"pr_number": target.pr_number, "branch": target.branch, "base_branch": base, "head_sha": target.head_sha},
-        "reviewed_head_sha": _reviewed_head(facts, build, target, reports)}
+        "reviewed_head_sha": _reviewed_head(facts, build, target, base, reports, row)}
     raw = ["factonio-retry-terms", 1, facts.repo["slug"], facts.repo["repo"], facts.workstream, facts.unit, choice, reviewed,
            assessment_idempotency_key(facts.workstream, facts.unit, build_id), str(card["id"]), newest_run_id(runs),
            assessment_metadata(runs), ledger_open_code_ids(card.get("body")),
            [[r["card_id"], r["run_id"], r["lane"], r["verdict"], r["head_sha"]] for r in reports],
            [str(r["id"]) for r in unit_receipts(facts.receipts, facts.unit)],
-           facts.retries_used, facts.max_retries, facts.spec]
+           base_records, facts.retries_used, facts.max_retries, facts.spec]
     return {"digest": hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest(), "reviewed": reviewed}
