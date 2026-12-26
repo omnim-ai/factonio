@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, LAND_METHODS, WORKSTREAM_MODES, canonical_glossary_phase
+from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, DELIVERY_TARGETS, LAND_METHODS, WORKSTREAM_MODES, canonical_glossary_phase
 from .commands_common import (
     bound,
     cli_trail_context,
@@ -513,10 +513,52 @@ def build_publish_change_parser(p: Any) -> Any:
                                  "non-hidden, non-symlink file inside it).")
     p.add_argument("--base", dest="base_branch", default=None, help="Change base branch (default: the Repository default).")
     p.add_argument("--draft", action="store_true", help="Open the Change as a draft.")
-    p.add_argument("--remote", default="origin", help="Git remote to push to (default: origin).")
-    p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail.")
+    p.add_argument("--remote", default=None, help="Git remote to push to (default: origin; the configured fork with --target integration).")
+    p.add_argument("--target", choices=list(DELIVERY_TARGETS), default=None,
+                   help="'integration' publishes a verified Unit to the configured fork, onto its Workstream's integration "
+                        "branch (needs --workstream; omit --base and --remote).")
+    p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail; required with --target integration.")
     p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
     return p
+
+
+def _named_delivery(args: Any) -> Optional[dict[str, Any]]:
+    """What a publication with an explicit ``--target`` did; ``None`` when it is a direct one. The owner's own call is the
+    approval of exactly these terms, whatever the policy."""
+    from ..repos import deliver_bound
+    from ..repos.publish_body import read_confined_body_file
+    from .agent_tools_delivery import resolve_call
+    from .agent_tools_policy import delivery_decision, registered_entry
+
+    refused = {"ok": False, "refused": True, "published": False, "pushed": False, "created": False, "target": args.target}
+    call = {name: value for name in ("repo", "branch", "target", "expected_head_sha", "title", "base_branch", "remote", "body")
+            if (value := getattr(args, name)) is not None} | {"draft": bool(args.draft)}
+    found = resolve_call("factonio_publish_change", call, args.workstream, lambda *_: "auto")
+    if found.refusal is not None:
+        return {**refused, "check": found.refusal.check, "error": f"Refused before any write: {found.refusal}."}
+    entry = registered_entry(args.repo)
+    if found.route is None or entry is None or not found.route.bound:
+        return None
+    if args.body_file is not None:
+        try:
+            call["body"] = read_confined_body_file(Path(entry["path"]), args.body_file)
+        except (OSError, ValueError) as exc:
+            return {**refused, "check": "body_file_unreadable", "error": f"cannot read the body file: {exc}"}
+    decision = delivery_decision(entry, call, found.route, args.workstream)
+    if decision is None:
+        return {**refused, "check": "invalid_input", "error": "a full --expected-head-sha and single-line branch, title and "
+                                                             "Workstream are required"}
+    return deliver_bound(decision, card_id=args.card_id, actor="cli")
+
+
+def run_publish_change(args: Any) -> dict[str, Any]:
+    from ..repos import publish_pr
+
+    named = None if args.target is None else _named_delivery(args)
+    return named if named is not None else publish_pr(
+        args.repo, args.branch, expected_head_sha=args.expected_head_sha, title=args.title, body=args.body,
+        body_file=args.body_file, base_branch=args.base_branch, draft=bool(args.draft),
+        remote="origin" if args.remote is None else args.remote, workstream=args.workstream, card_id=args.card_id, actor="cli")
 
 
 def print_publish(res: dict[str, Any]) -> None:

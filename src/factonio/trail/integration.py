@@ -1,17 +1,22 @@
 """The integration branch rows of `trail.db`: which decision governs a Workstream's binding, in append order, and
-which of two decisions came first. Read-only; `verification.delivery_target.recorded_binding` decides
-what the rows mean."""
+which of two decisions came first; `verification.delivery_target.recorded_binding` decides what they mean. Only
+`recorded_lookup` writes: what a lookup of the branch on the fork showed, or that it may have shown something."""
 
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime
-from typing import Any
+from functools import partial
+from typing import Any, Callable, Mapping, Optional
 
-from ..foundation.vocabulary import BINDING_DECISIONS, BINDING_KEY
+from ..foundation.vocabulary import (
+    BINDING_DECISIONS, BINDING_FORK_KEY, BINDING_KEY, BINDING_SEED_KEY, INTEGRATION_LOOKUP_DECISION,
+    INTEGRATION_SIGHTING_DECISION, LOOKUP_ANSWER_KEY, LOOKUP_ID_KEY, StateUnknown,
+)
 from .audit import evidence_object
-from .store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists, workstream_column
+from .decisions import new_decision_id, query_decisions
+from .store import facade, query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists, workstream_column
 
 _MARKS = ", ".join("?" for _ in BINDING_DECISIONS)
 
@@ -28,19 +33,84 @@ def binding_rows_on(conn: sqlite3.Connection, workstream: str) -> list[dict[str,
 
 def workstreams_naming_branch(repo_slug: str, branch: str) -> dict[str, list[dict[str, Any]]]:
     """Every Workstream of ``repo_slug`` that any row ever bound to ``branch``, sorted, with the evidence of those rows."""
+    found: dict[str, list[dict[str, Any]]] = {}
+    for workstream, evidence in _rows_naming(repo_slug, branch, BINDING_DECISIONS):
+        if workstream:
+            found.setdefault(workstream, []).append(evidence)
+    return dict(sorted(found.items()))
+
+
+def branch_seen_on_fork(repo_slug: str, branch: str, fork_repo: str) -> bool:
+    """Whether any request of ``repo_slug`` saw ``branch`` on ``fork_repo`` or may have: a lookup without its own recorded
+    answer, whatever later ones found, or a binding not recorded as read from the upstream (older versions did not say)."""
+    bindings = _fork_rows(repo_slug, branch, fork_repo, BINDING_DECISIONS)
+    if any(evidence.get(BINDING_SEED_KEY) != "upstream" for evidence in bindings):
+        return True
+    rows = _fork_rows(repo_slug, branch, fork_repo)
+    answered = {evidence.get(LOOKUP_ID_KEY) for evidence in rows if evidence.get(LOOKUP_ANSWER_KEY)}
+    return _sighted(rows) or any(evidence.get(LOOKUP_ID_KEY) not in (None, *answered) for evidence in rows)
+
+
+def _sighted(rows: list[dict[str, Any]]) -> bool:
+    return any(evidence.get(BINDING_SEED_KEY) == "fork" for evidence in rows)
+
+
+def _fork_rows(repo_slug: str, branch: str, fork_repo: str, decisions: tuple[str, ...] = (
+        *BINDING_DECISIONS, INTEGRATION_SIGHTING_DECISION, INTEGRATION_LOOKUP_DECISION)) -> list[dict[str, Any]]:
+    """The evidence of every ``decisions`` row (binding, sighting or lookup) of ``branch`` on ``fork_repo``."""
+    return [evidence for _, evidence in _rows_naming(repo_slug, branch, decisions)
+            if isinstance(fork := evidence.get(BINDING_FORK_KEY), dict) and str(fork.get("repo")).lower() == fork_repo.lower()]
+
+
+def recorded_lookup(look: Callable[[], Optional[str]], failed: type[Exception], *, repo_slug: str, branch: str,
+                    fork: Mapping[str, Any], workstream: Optional[str], actor: Optional[str] = None) -> Optional[str]:
+    """The answer of ``look``, the lookup of ``branch`` on ``fork`` (``None``: confirmed absent; ``failed`` raised: no
+    answer), recorded whatever stops or refuses the request after it. A Trail that cannot take the lookup refuses before it
+    is made (`StateUnknown`). One that cannot take the answer leaves the lookup open, and so the branch possibly seen
+    (`branch_seen_on_fork`). Nothing is recorded once a sighting is. Another request's open lookup is no reason to skip the
+    record, because its answer may still be that there was none. An empty Trail stays empty, since a failed first start
+    removes it again (`start_bootstrap`)."""
+    evidence = {BINDING_KEY: branch, BINDING_FORK_KEY: dict(fork), LOOKUP_ID_KEY: new_decision_id()}
+    record = partial(facade().log_decision, workstream=workstream, repo_slug=repo_slug, phase="gate", actor=actor)
+    where = f"integration branch {branch} on {fork.get('repo')}"
+    try:
+        silent = not query_decisions(limit=1) or _sighted(_fork_rows(repo_slug, branch, str(fork.get("repo"))))
+        if not silent:
+            record(INTEGRATION_LOOKUP_DECISION, result="started", why=f"Looking for {where}", evidence=evidence)
+    except StateUnknown:
+        raise
+    except (sqlite3.Error, OSError):
+        raise StateUnknown("the Decision Trail cannot record a lookup of the integration branch, so none was made") from None
+    if silent:
+        return look()
+
+    def answer(decision: str, result: str, why: str, **found: str) -> None:
+        with suppress(StateUnknown, sqlite3.Error, OSError):
+            record(decision, result=result, why=why, evidence={**evidence, **found})
+
+    try:
+        sha = look()
+    except failed:
+        answer(INTEGRATION_LOOKUP_DECISION, "failed", f"No answer about {where}", **{LOOKUP_ANSWER_KEY: "lookup_failed"})
+        raise
+    if sha is None:
+        answer(INTEGRATION_LOOKUP_DECISION, "absent", f"There is no {where}", **{LOOKUP_ANSWER_KEY: "absent"})
+    else:
+        answer(INTEGRATION_SIGHTING_DECISION, "recorded", f"Saw {where}", **{BINDING_SEED_KEY: "fork", "sha": sha})
+    return sha
+
+
+def _rows_naming(repo_slug: str, branch: str, decisions: tuple[str, ...]) -> list[tuple[str, dict[str, Any]]]:
+    """``(Workstream or "", evidence)`` of every ``decisions`` row of ``repo_slug`` whose evidence names ``branch``."""
     path = resolve_db_path(None)
     if not repo_slug or not trail_db_exists(path):
-        return {}
+        return []
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
-        col = workstream_column(conn, "decisions")
+        col, marks = workstream_column(conn, "decisions"), ", ".join("?" for _ in decisions)
         rows = conn.execute(f"SELECT {col} AS workstream, evidence_json FROM decisions WHERE repo_slug = ? AND decision "
-                            f"IN ({_MARKS})", (repo_slug, *BINDING_DECISIONS)).fetchall()
-    found: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        evidence = evidence_object(row["evidence_json"]) or {}
-        if row["workstream"] and evidence.get(BINDING_KEY) == branch:
-            found.setdefault(str(row["workstream"]), []).append(evidence)
-    return dict(sorted(found.items()))
+                            f"IN ({marks})", (repo_slug, *decisions)).fetchall()
+    found = [(str(row["workstream"] or ""), evidence_object(row["evidence_json"]) or {}) for row in rows]
+    return [(workstream, evidence) for workstream, evidence in found if evidence.get(BINDING_KEY) == branch]
 
 
 def recorded_before(earlier: str, later: str) -> bool:

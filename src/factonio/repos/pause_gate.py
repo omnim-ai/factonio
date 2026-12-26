@@ -25,7 +25,7 @@ from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import CardStateUnknown, forge_gate_refusal, resolve_kanban_db_path, task_workstream
 from ..foundation.validators import DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST
 from ..foundation.vocabulary import (
-    BINDING_FORK_KEY, VERIFY_PHASES, StateUnknown,
+    BINDING_FORK_KEY, VERIFY_PHASES, StateUnknown, on_fork,
 )
 from ..trail import read_trail_snapshot
 from ..trail.audit import ACTIVE_DV_SQL
@@ -91,7 +91,7 @@ def _published(repo: Optional[str], change: Any) -> tuple[set[str], set[str]]:
         raise CardStateUnknown(f"the Decision Trail publish records are unreadable ({exc})") from None
     links = [r["evidence"] | {"workstream": r["workstream"]} for r in rows
              if isinstance(r["evidence"], dict) and r["evidence"].get("change_id") == change
-             and r["evidence"].get("target") != "integration"]  # a fork numbers its own Changes
+             and not on_fork(r["evidence"])]
     return ({str(e["workstream"]) for e in links if e["workstream"]},
             {e["branch"] for e in links if isinstance(e.get("branch"), str)})
 
@@ -436,7 +436,7 @@ def _binding_refusal(named: Optional[str], repo: Optional[str], change: Any, act
                 "error": f"state_unknown: the integration branch cannot be established ({bind.reason})"}
     return {"workstream": bind.workstream, "blocked_by": "integration_unavailable",
             "error": f"Workstream {bind.workstream!r} delivers through integration branch {bind.branch!r}: {action} it "
-                     "is not available yet, and it never falls back to direct delivery"}
+                     "directly is refused, and it never falls back to direct delivery"}
 
 
 def forge_pause_refusal(workstream: Optional[str], repo: Optional[str], change: Any, action: str, *,

@@ -122,6 +122,7 @@ from .commands_workstreams import (
     print_prune,
     print_publish,
     print_restack_one,
+    run_publish_change,
 )
 
 
@@ -341,22 +342,7 @@ def _parser_publish_change(sub: Any) -> Any:
 
 def _handle_publish_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _refuse_in_worker("publish-change", as_json)
-    from ..repos import publish_pr
-
-    res = publish_pr(
-        args.repo,
-        args.branch,
-        expected_head_sha=args.expected_head_sha,
-        title=args.title,
-        body=args.body,
-        body_file=args.body_file,
-        base_branch=args.base_branch,
-        draft=bool(args.draft),
-        remote=args.remote,
-        workstream=args.workstream,
-        card_id=args.card_id,
-        actor="cli",
-    )
+    res = run_publish_change(args)
     if as_json:
         emit_json(res)
     else:

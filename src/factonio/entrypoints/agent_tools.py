@@ -46,6 +46,7 @@ from .agent_tools_policy import (
     MAX_PENDING_ESCALATIONS,
     needs_approval,
     OWNER_SURFACE,
+    OWNER_UNIT_PUBLISH,
     POLICY_GATED_TOOLS,
     registered_entry,
     strict_flag,
@@ -90,7 +91,7 @@ from .agent_tools_workflow import (
 
 if TYPE_CHECKING:
     from ..orchestrator import define_guardrails
-    from ..verification.delivery_target import DeliveryDecision
+    from ..verification.delivery_target import DeliveryDecision, DeliveryRoute
 
 logger = logging.getLogger("factonio.agent_tools")
 
@@ -352,13 +353,15 @@ def _resolved(tool_name: str, args: dict[str, Any]) -> ResolvedCall:
     return resolve_call(tool_name, args, _trail_context(args)["workstream"], effective_tool_policy)
 
 
-def _owner_hint(tool_name: str, bound: bool = False) -> str:
-    """Where the owner does it directly; nothing for a bound route, which no owner surface delivers yet."""
-    return "" if bound else f" The owner runs {OWNER_SURFACE[tool_name]}."
+def _owner_hint(tool_name: str, route: Optional[DeliveryRoute] = None) -> str:
+    """Where the owner does it directly; nothing for a bound route that no owner surface delivers yet."""
+    if route is None or not route.bound:
+        return f" The owner runs {OWNER_SURFACE[tool_name]}."
+    return f" The owner runs {OWNER_UNIT_PUBLISH}." if (route.operation, route.stage) == ("publish", "unit") else ""
 
 
-def _blocked(tool_name: str, reason: str, bound: bool = False) -> dict[str, Any]:
-    return {"action": "block", "message": f"BLOCKED: {tool_name} {reason}.{_owner_hint(tool_name, bound)}"}
+def _blocked(tool_name: str, reason: str, route: Optional[DeliveryRoute] = None) -> dict[str, Any]:
+    return {"action": "block", "message": f"BLOCKED: {tool_name} {reason}.{_owner_hint(tool_name, route)}"}
 
 
 def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
@@ -380,7 +383,7 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
         return None
     if gate == "block":
         return _blocked(tool_name, f"needs human approval ({route.policy_field}: ask) but this session has approvals "
-                                   "off, YOLO active, or no interactive human to approve it", route.bound)
+                                   "off, YOLO active, or no interactive human to approve it", route)
     if decision is None:
         return {"action": "block", "message": (
             f"BLOCKED: {tool_name} under {route.policy_field}: ask needs a registered repo, a full 40/64-hex "
@@ -621,7 +624,7 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[D
         raise PermissionError(
             f"{tool_name} refused: {route.policy_field} {why} "
             f"for this exact call (repo, target, Workstream, branches, head SHA and every method/title/flag argument; "
-            f"approvals are one-shot and expire after {int(ESCALATION_TTL_SECONDS)}s).{_owner_hint(tool_name, route.bound)}")
+            f"approvals are one-shot and expire after {int(ESCALATION_TTL_SECONDS)}s).{_owner_hint(tool_name, route)}")
     return decision
 
 

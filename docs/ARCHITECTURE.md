@@ -120,7 +120,11 @@ prompt only. No gate reads them.
 A Workstream may deliver through an integration branch on the owner's fork. Its newest governing Trail row
 ([trail/integration.py](../src/factonio/trail/integration.py)) is the start entry or an owner's reserved
 `integration_binding` row, and [verification/delivery_target.py](../src/factonio/verification/delivery_target.py) (pure)
-decides what it means. [orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
+decides what it means. An `integration_sighting` row binds nothing: it keeps that the fork had the branch. An
+`integration_lookup` row precedes the lookup that may see it, and without an answer of the same `lookup_id` it counts as a
+sighting. A reserved `publish_intent` row precedes the writes to the fork, and another one the request for the Change. The
+`publish_change` row with their `attempt_id` is the outcome.
+[orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
 changes, and [orchestrator/integration.py](../src/factonio/orchestrator/integration.py) gives a bound Build its local base.
 [`repos/integration_mirror.py`](../src/factonio/repos/integration_mirror.py) only ever creates the local branch, under
 Git's own locks. When the Trail row was not committed, it takes back what was just created for it, a quick start's seed
@@ -259,7 +263,7 @@ handlers and evaluators but can only read: no recording, no judge, no Arena noti
 [agent_tools_sdk_observers.py](../src/factonio/entrypoints/agent_tools_sdk_observers.py) adds passive turn, compaction and
 completed-request hooks that feed corroborated events to the native observation rules, and informational reasoning
 discovery. Only the offline suites `tests/sdk_*.py` load these two modules. Native `register(ctx)` stays the one live
-registration.
+registration. [hermes-dependencies.md](hermes-dependencies.md) accounts for every native dependency that remains.
 
 Forge adapters ([adapters/](../src/factonio/adapters/__init__.py)) are registered explicitly in code, before the
 first access to any adapter registry (`registries.defer_adapters`).
@@ -388,6 +392,20 @@ contract: every label, state, eligibility and change notification a `/v2` client
   view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.
   Age and eligibility come from `trail.gate_snapshot_ttl_s`, the refresher's own policy. It is display only, never a
   gate verdict, landing or refresh.
+- `sidebar.py` (pure) serves each Unit's optional `sidebar`, one object on both reads: its current round's stages and
+  reviewers, the round strip, the pull request status and the lines changed. The newest Build governs from the moment
+  it is recorded, and an amendment waits for the Build stamped with its decision. A newer Mechanical Verification
+  replaces Checks only. AI and reviewer results stay until newer ones, a new Build or an amendment replace them,
+  whether the pull request is open, merged or closed. A past round shows only that it happened. The last round of a merged Unit
+  keeps its result when no specialist review applied or the landing recorded a usable one, else it is `unknown`. A retry
+  that names no pull request keeps its own entry, with the required reviewers of its Unit's pull request. The full
+  review stays there. The lines changed are measured between the exact commits the forge names when the Merge Gate or a
+  local branch's Mechanical Verification is read (`repos/change_diff.py`) and stored beside it, never during a
+  Dashboard read. It is display only.
+- A retry that keeps its commit can start its Verify on the receipt an earlier Build passed with. The opened Unit and its
+  `sidebar` both read it from `evidence.attribute`, by the receipt id that round's own `spawn_verify` row names
+  (`trail/reserved_rows.py` `round_links_on`), within one Workstream, Unit, Repository, target and commit. It only fills a
+  missing receipt with one that holds nothing, so it never adds, drops or replaces a hold on landing.
 - `stack_parent.py` explains a Queued Unit whose passed Build is stacked on an unlanded PR or MR of its own
   Workstream (`queue_reason` `stack_parent`). The view memoizes clock-free candidates. The router decides per request
   which still hold, by the stored Merge Gate snapshot's own deadline and one Decision Trail read of recorded landings.
