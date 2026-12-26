@@ -287,7 +287,7 @@ class ForgeAdapter(Protocol):
         base_branch: Optional[str] = None,
     ) -> ChangeState: ...
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, name_source: bool = False) -> ChangeMerge:
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, name_source: bool = ...) -> ChangeMerge:
         """One read of how ``change_id`` merged; `ForgeError` when it cannot be read. ``name_source``: as `list_changes`."""
         ...
 
@@ -320,7 +320,7 @@ class ForgeAdapter(Protocol):
     ) -> tuple[ChangeSummary, ...]: ...
 
     def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None,
-                     head_branch: Optional[str] = None, name_sources: bool = False) -> tuple[ChangeSummary, ...]:
+                     head_branch: Optional[str] = None, name_sources: bool = ...) -> tuple[ChangeSummary, ...]:
         """Every Change (only ``head_branch``'s when given) in any state; ``name_sources`` also reads each unnamed fork's path."""
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]: ...
