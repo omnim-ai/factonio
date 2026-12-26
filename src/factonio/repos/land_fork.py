@@ -24,11 +24,11 @@ from ..verification.delivery_target import DeliveryDecision, DeliveryRefused, De
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES, approval_status, land_authorization, merge_gate_facts
 from ..verification.rounds import SubjectClaim
 from .bound_proof import (
-    UNPROVEN, UPSTREAM_REMOTE as UPSTREAM_REMOTE, Proven, owed_review as owed_review, release_proof, stale_release_journey,
+    UNPROVEN, UPSTREAM_REMOTE as UPSTREAM_REMOTE, Proven, owed_review as owed_review, release_hold, release_proof,
     unit_evidence as unit_evidence,
 )
 from .forge import FORGE_ERRORS, entry_checkout, format_change_ref, repo_forge, repo_identity
-from .git_ops import is_ancestor, sync_local_default_branch
+from .git_ops import is_ancestor, sync_local_default_branch, verify_commit
 from .integration_mirror import IntegrationRefused, fetch_commit, live_head, read_fork_default, refresh_local_mirror
 from .land_evidence import deferral_gate, land_store_refusal
 from .pr_gate import BoundChange, inspect_pr_gate, record_change_gate, split_conclusions
@@ -268,11 +268,12 @@ def _open(decision: DeliveryDecision, current: Current) -> _Fork:
     return _Fork(entry, {**entry, "repo": route.target_repo}, cwd, publication)
 
 
-def _prove(fork: _Fork, route: DeliveryRoute, change: int, *, moved_base: bool) -> Proven:
+def _prove(fork: _Fork, route: DeliveryRoute, change: int, base: Optional[str], *, moved_base: bool) -> Proven:
     """What proves this delivery now. A Unit's proof is about the published commit, a release's about the commit its governing
-    round judged. Only a Unit's base can be held to the verified commit: the Merge Gate judges how far upstream moved."""
+    round judged. Only a Unit's base can be held to the verified commit: the Merge Gate judges how far upstream moved.
+    ``base``: the upstream commit the journeys of a release must have been measured against (`release_hold`)."""
     if _releases(route):
-        return release_proof(fork.entry, route, change, fork.publication, fork.cwd)
+        return release_proof(fork.entry, route, change, fork.publication, base)
     verified = str(fork.publication.get("head_sha"))
     refusal, proof = unit_evidence(route, verified, moved_base=moved_base, landing=fork.cwd)
     # `unit_evidence` already holds the round to the Repository's rigor.
@@ -305,7 +306,7 @@ def _judge(decision: DeliveryDecision, fork: _Fork, result: Result) -> tuple[str
     the patch must be the verified one: the head may be a clean rebase, and the drift rules judge a base that moved."""
     route, moved, change = decision.route, dict(decision.terms)["allow_patch_continuity"], result["change_id"]
     tip = _base_tip(fork.cwd, route)
-    proven = _prove(fork, route, change, moved_base=moved)
+    proven = _prove(fork, route, change, tip, moved_base=moved)
     unproven, proof, verified = proven.refusal, proven.record, proven.head
     result.update(verified_head_sha=verified, base_sha=proof.get("base_sha"),
                   verification=proof or {"verified": False, "reason": unproven})
@@ -319,7 +320,7 @@ def _judge(decision: DeliveryDecision, fork: _Fork, result: Result) -> tuple[str
         raise _Refused("merge_gate", str(gate.get("error") or "the Merge Gate inspection failed"))
     facts = {**merge_gate_facts(gate), "head_status": "exact" if _head_fits(decision, gate, verified) else "stale",
              "merge_policy": route.policy, "approval": approval_status(decision.head_sha, head)}
-    unproven = unproven or _unsettled(fork, route, change, tip, head, proven, moved_base=moved)
+    unproven = unproven or _unsettled(route, change, tip, head, proven, moved_base=moved)
     # The Behavior Checks judged the verified commit; the checks they deferred to are the live head's.
     target = _target(route, change)
     judged, unreadable = deferral_gate(facts, {**gate, "head_sha": verified}, route.registered_repo, target,
@@ -339,12 +340,12 @@ def _target(route: DeliveryRoute, change: int) -> dict[str, Any]:
     return {"pr_number": change} if _releases(route) else {"branch": str(route.source_branch)}
 
 
-def _unsettled(fork: _Fork, route: DeliveryRoute, change: int, tip: str, head: str, proven: Proven, *, moved_base: bool
+def _unsettled(route: DeliveryRoute, change: int, tip: str, head: str, proven: Proven, *, moved_base: bool
                ) -> Optional[str]:
-    """Why a passing round does not cover the live state: a Unit's base that moved, or a stale journey receipt of the live
-    head of a release."""
+    """Why a passing round does not cover the live state: a Unit's base that moved, or what holds a release at a live head
+    other than the verified one."""
     if _releases(route):
-        return stale_release_journey(route, change, head, fork.cwd)
+        return None if head == proven.head else release_hold(route, change, head, proven.opened, tip)
     if moved_base or tip == proven.record["base_sha"]:
         return None
     return (f"integration branch {route.base_branch!r} is at {tip} on {route.target_repo}, but this Unit was verified against "
@@ -404,7 +405,8 @@ def _reconcile(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, resul
     route, head, change = decision.route, live.head_sha, result["change_id"]
     result.update(merged=True, reconciled=True, head_sha=head)
     judged, confirmed = _judged(route, change, head)
-    proven = None if confirmed else _prove(fork, route, change, moved_base=True)
+    before = _base_before(fork, route, live) if _releases(route) and judged is None else None
+    proven = None if confirmed else _prove(fork, route, change, before, moved_base=True)
     verified = str(judged["verified_head_sha"] if judged else proven.head if proven else head)
     result["verified_head_sha"] = verified
     if decision.head_sha not in (head, verified):
@@ -425,10 +427,18 @@ def _reconcile(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, resul
     return _settle(decision, fork, live, head, result, note)
 
 
+def _base_before(fork: _Fork, route: DeliveryRoute, live: ChangeMerge) -> str:
+    """The upstream base commit that somebody's merge of ``live`` landed on: the first parent of the merge commit.
+    shortcut: a fast-forward or a rebase of several commits does not show it, so journey evidence then counts as stale; read
+    the forge's own record of that base once such a release has to be settled."""
+    tip = _base_tip(fork.cwd, route)
+    return (verify_commit(fork.cwd, f"{live.merge_sha}^1") if live.merge_sha else None) or tip
+
+
 def _judged(route: DeliveryRoute, change_id: int, head: str) -> tuple[Optional[Mapping[str, Any]], bool]:
     """``(evidence, whether it is recorded as merged)`` of the landing of this Workstream that judged the Change at exactly
     ``head`` under the current binding: a merged one, else the newest. A row that does not show the passing round and the
-    attempt it belongs to proves nothing, whatever its result."""
+    attempt it belongs to proves nothing, whatever its result; only a recorded merge by somebody else has no attempt."""
     try:
         rows = query_decisions_in_append_order(("land_change",), workstream=route.workstream)
     except (sqlite3.Error, OSError):
@@ -437,16 +447,18 @@ def _judged(route: DeliveryRoute, change_id: int, head: str) -> tuple[Optional[M
             "binding_revision": route.binding_revision, "change_id": change_id, "head_sha": head}
     found = [(row["result"] == "merged", ev) for row in rows for ev in (row["evidence"],)
              if row["result"] in _JUDGED and isinstance(ev, Mapping) and all(ev.get(k) == v for k, v in want.items())
-             and _passed(ev)]
+             and _passed(ev, merged=row["result"] == "merged")]
     confirmed, evidence = max(reversed(found), key=lambda f: f[0], default=(False, None))
     return evidence, confirmed
 
 
-def _passed(evidence: Mapping[str, Any]) -> bool:
-    """Whether a ``land_change`` row names the attempt it belongs to, the verified commit and the round that passed it."""
-    proof = evidence.get("verification")
-    return (isinstance(proof, Mapping) and proof.get("verified") is True
-            and all(isinstance(evidence.get(k), str) and evidence[k] for k in ("attempt_id", "verified_head_sha")))
+def _passed(evidence: Mapping[str, Any], *, merged: bool) -> bool:
+    """Whether a ``land_change`` row names the attempt it belongs to (``merged`` by somebody else, it has none), the verified
+    commit and the round that passed it."""
+    proof, attempt = evidence.get("verification"), evidence.get("attempt_id")
+    by_somebody_else = merged and evidence.get("reconciled") is True and attempt is None
+    named = [evidence.get("verified_head_sha"), *([] if by_somebody_else else [attempt])]
+    return isinstance(proof, Mapping) and proof.get("verified") is True and all(isinstance(v, str) and v for v in named)
 
 
 def _settle(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, head: str, result: Result, note: Note) -> Result:

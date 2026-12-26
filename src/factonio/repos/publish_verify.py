@@ -323,6 +323,12 @@ def _active_round_outcome(row: Mapping[str, Any], cards: CardRuns, bind: HeadBin
     return replace(verdict, refusal=f"Verification round: {head}" if head is not None else None)
 
 
+def round_refusal(row: Mapping[str, Any], cards: CardRuns, head: str) -> Optional[str]:
+    """Why the recorded round ``row`` alone does not pass exactly ``head``; ``cards`` holds at least its Cards."""
+    bind = head_binding(head, allow_patch_continuity=False, cwd=None, base_branch=None, pinned=True)
+    return _active_round_outcome(row, cards, bind).refusal
+
+
 def head_binding(
     live_head: Optional[str], *, allow_patch_continuity: bool, cwd: Optional[Path], base_branch: Optional[str],
     pinned: bool = False,
@@ -496,8 +502,8 @@ def _receipt_integrity(full_repo: str, change_id: Any, heads: Sequence[str], bas
     return None
 
 
-def _failing_receipt(full_repo: str, change_id: Any, head: str, base_branch: Optional[str],
-                     own: Optional[tuple[str, Any, VerifyStage]] = None) -> Optional[str]:
+def failing_receipt(full_repo: str, change_id: Any, head: str, base_branch: Optional[str],
+                    own: Optional[tuple[str, Any, VerifyStage]] = None) -> Optional[str]:
     """Why the latest Mechanical Verification receipts of (repo, Change) at ``head`` (one per workstream and unit)
     forbid a countersign: unreadable, superseded, or not a passing receipt for exactly that target; ``None`` when
     every one passes or there is none. ``own`` (a bound round's Workstream, Unit and stage) judges only the latest
@@ -532,7 +538,7 @@ def _mechanical_verify_hold(
         return outcome
     heads = [str(h).lower() for h in dict.fromkeys(h for h in (live_head, outcome.round_head_sha) if is_full_sha(h))]
     integrity = _receipt_integrity(full_repo, change_id, heads, base_branch, refs, workstreams)
-    for why in (integrity, *(_failing_receipt(full_repo, change_id, head, base_branch) for head in heads)):
+    for why in (integrity, *(failing_receipt(full_repo, change_id, head, base_branch) for head in heads)):
         if why is not None:
             return VerifyOutcome(outcome.refusal, hold=f"A countersign never covers a Mechanical Verification "
                                  f"failure: {why}", round_head_sha=outcome.round_head_sha,
@@ -582,9 +588,10 @@ def _current_base_commit(local: bool, base_branch: Optional[str], cwd: Optional[
 
 
 def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any], base_branch: Optional[str],
-                            cwd: Optional[Path]) -> Optional[str]:
+                            cwd: Optional[Path], *, base_sha: Optional[str] = None) -> Optional[str]:
     """Why the latest journey Mechanical Verification receipt of (repo, Change) at one of ``heads`` forbids landing
-    today against the current base commit (`_current_base_commit`, from ``cwd``) (`journey_receipt_errors`: stale, malformed
+    today against the current base commit (``base_sha`` when the caller read it, else
+    `_current_base_commit` from ``cwd``) (`journey_receipt_errors`: stale, malformed
     or failed journey evidence, or an unresolvable base); unreadable receipts refuse. A newer receipt without journey
     fields (a CI-blocked rerun) never hides it. A receipt recording an owner-accepted journey loosening lands only
     while that acceptance is still active for its head and bound to the current base (`acceptance_receipt_errors`).
@@ -601,7 +608,7 @@ def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any]
         journey += rows
     if not journey:
         return None
-    base = _current_base_commit(isinstance(change_id, str), base_branch, cwd)
+    base = base_sha or _current_base_commit(isinstance(change_id, str), base_branch, cwd)
     for row in journey:
         ev = row["evidence"]
         errors = journey_receipt_errors(ev, as_of=utc_today(), base_sha=base) + acceptance_receipt_errors(
@@ -835,7 +842,7 @@ def bound_round_problem(entry: Mapping[str, Any], branch: str, sha: str, workstr
     if not receipt:
         return "its round records no Mechanical Verification receipt"
     return _receipt_integrity(repo, branch, [sha], stage.base_branch, [str(receipt)], [workstream], stage) \
-        or _failing_receipt(repo, branch, sha, stage.base_branch, (workstream, evidence.get("unit"), stage))
+        or failing_receipt(repo, branch, sha, stage.base_branch, (workstream, evidence.get("unit"), stage))
 
 
 def _local_status_outcome(

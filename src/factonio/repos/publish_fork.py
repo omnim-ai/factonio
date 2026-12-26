@@ -156,7 +156,7 @@ def _finish(result: Result, outcome: str, reason: str, error: Optional[str], *, 
 
 def _deliver(decision: DeliveryDecision, current: Current, result: Result, begin: Callable[..., None],
              finish: Callable[..., Result]) -> Result:
-    route, terms, sha = decision.route, dict(decision.terms), str(decision.head_sha)
+    route, sha = decision.route, str(decision.head_sha)
 
     def read(*, settled: bool = True) -> _Facts:
         found = _read(decision, current, result)
@@ -178,16 +178,18 @@ def _deliver(decision: DeliveryDecision, current: Current, result: Result, begin
         _keep(result, decision.change, sha)
     if facts.head_tip != sha:
         raise _Stop("push_unconfirmed", f"Branch {decision.change!r} is not at {sha} on {route.target_repo} after the push.")
-    if facts.change is not None:
-        return _reconcile(facts, sha, terms["draft"], result, finish)
-    begin(facts, creating=True)
-    return _open_change(decision, facts, result, finish)
+    return _reconcile_or_open(decision, facts, result, begin, finish)
 
 
 def _release(decision: DeliveryDecision, current: Current, result: Result, begin: Callable[..., None],
              finish: Callable[..., Result]) -> Result:
-    """Open the release, or record the one that is open. `_read` held the fork to the verified commit; nothing is pushed."""
-    facts = _read(decision, current, result)
+    """Open the release, or record the one that is open, which never changes what proves it (`round_scope`). `_read` held
+    the fork to the verified commit; nothing is pushed."""
+    return _reconcile_or_open(decision, _read(decision, current, result), result, begin, finish)
+
+
+def _reconcile_or_open(decision: DeliveryDecision, facts: _Facts, result: Result, begin: Callable[..., None],
+                       finish: Callable[..., Result]) -> Result:
     if facts.change is not None:
         return _reconcile(facts, str(decision.head_sha), dict(decision.terms)["draft"], result, finish)
     begin(facts, creating=True)

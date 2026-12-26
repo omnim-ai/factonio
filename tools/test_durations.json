@@ -346,6 +346,7 @@
   "tests.test_unified_trail_recording": 12.5,
   "tests.test_upstream_release.TestUpstreamReleaseFlow": 38.0,
   "tests.test_upstream_release.TestUpstreamReleaseGuard": 108.0,
+  "tests.test_upstream_release.TestUpstreamReleaseProof": 65.0,
   "tests.test_v2_ci_freshness": 15.5,
   "tests.test_v2_evidence_draft": 35.8,
   "tests.test_v2_foundation": 19.5,

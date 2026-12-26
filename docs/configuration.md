@@ -282,11 +282,15 @@ hermes factonio land-change acme/app <number> --target upstream --workstream <wo
   Change and never requests a second one while the first may still appear. A Change from somebody else's fork is never used.
 - `<number>` is the upstream Change, which only its recorded publication identifies. A Change of the fork with the same
   number counts for nothing here.
-- The combined round also proves the upstream Change, while that is at the published commit. As soon as the Change has a
-  Verify round of its own, only the newest of those counts, also when it rejects or is unfinished. A
-  countersigned rejection does not count.
+- The combined round that the first recorded publication carried also proves the upstream Change, at that commit. No later
+  combined round takes its place, also not after publishing again. One of the same commit that does not pass blocks landing.
+- As soon as the Change has a Verify round of its own, only the newest of those counts, also when it rejects or is
+  unfinished. No combined round counts again then, so only a new Verify of the Change clears a rejection. A countersigned
+  rejection does not count.
 - After the live commit moved, verify the Change again. For a clean rebase with an equal patch, `--allow-patch-continuity`
   is enough, unless specialists are required: they must pass at the live commit.
+- If Mechanical Verification ran for the Change at the verified or live commit, its latest result must pass. Journey evidence
+  must be measured against the current upstream commit: when upstream moved since, verify the Change again.
 - The merge is pinned to the live commit and confirmed as [on the fork](#landing-a-unit-on-the-fork). Every branch stays on
   the fork and locally. The local default branch is fast-forwarded where that is safe.
 

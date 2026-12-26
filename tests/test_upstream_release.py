@@ -1,6 +1,6 @@
 """The combined release of a Workstream: one Change from the fork's integration branch into the upstream default branch, its
 proof, gate, landing and record. ``-k UpstreamReleaseFlow`` is normal use, ``-k UpstreamReleaseGuard`` refusal, races and
-partial failure.
+partial failure, ``-k UpstreamReleaseProof`` which recorded evidence proves it.
 
 Real Git histories, offline: the in-memory GitHub or GitLab of `test_fork_land` serves the fork and the upstream, each with
 its own Changes, both numbered from 7. A push to the upstream fails the test."""
@@ -13,6 +13,7 @@ import json
 import sqlite3
 import subprocess
 import unittest
+from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 from urllib.parse import unquote
@@ -22,8 +23,18 @@ from tests._repo_fixtures import _git, _set_repo_field, _trail_rows
 from tests.test_fork_land import _Land, LAND, OTHER
 from tests.test_fork_publish import _failed, _fork, _losing, _rejected, FORGES, PROJECTS, PUBLISH
 from tests.test_integration_delivery import _prompting
-from tests.test_integration_verify import PANEL, POLICY
+from tests.test_integration_verify import _checks, PANEL, POLICY
 from tests.test_integration_workflow import _Flow, _run, GITHUB
+from tests.test_journey_receipts import _hook_result, _journey
+
+
+def _journeys(base: str) -> Callable[..., dict[str, Any]]:
+    """Passing local checks whose journeys were measured today against ``base``."""
+    from factonio.harness.journey_receipt import journey_receipt_fields
+
+    day = datetime.now(timezone.utc).date().isoformat()
+    fields = journey_receipt_fields([_hook_result(_journey("app.cold"), as_of=day)], base)
+    return lambda *_, **__: {**_checks()(), **fields}
 
 
 class _Release(_Land):
@@ -127,16 +138,33 @@ class _Release(_Land):
         self.finish(res, verdict=verdict)
         return res
 
-    def upstream_round(self, verdict: Optional[str] = "pass") -> dict[str, Any]:
+    def upstream_round(self, verdict: Optional[str] = "pass", **kw: Any) -> dict[str, Any]:
         """A Verify round of upstream Change 7 itself at its live head; still open without a ``verdict``."""
         from factonio.orchestrator import spawn_verification_pair
 
-        res = spawn_verification_pair(self.fx.slug, self.ws, 7, head_sha=self.fork("integ"), gate_verify_on_ci="never")
+        res = spawn_verification_pair(self.fx.slug, self.ws, 7, head_sha=self.fork("integ"), gate_verify_on_ci="never", **kw)
         assert res["ok"], res
         for card in [*res["spawned_cards"], *res.get("specialist_cards", [])] if verdict else []:
             self.fx.finish(card, verdict=verdict, head_sha=self.fork("integ"), repo=self.upstream, pr_number=7,
                            reviewer_id="sdk", reason="checked", findings=[])
         return res
+
+    def mechanical(self, status: str, **target: Any) -> None:
+        """Mechanical Verification alone, of upstream Change 7 unless ``target`` names a branch."""
+        from factonio.orchestrator import run_mechanical_verify
+
+        res = run_mechanical_verify(self.fx.slug, self.ws, None if target else 7, head_sha=self.fork("integ"), **target,
+                                    gate_verify_on_ci="never", run_mechanical_checks_fn=_checks(status), force_rerun=True)
+        assert res["status"] == status, res
+
+    def add_work(self) -> str:
+        """More work on the fork's integration branch, which the local one follows."""
+        self.head = self.fx.advance("fork", "integ", "more", start="fork/integ")
+        self.pull()
+        return self.head
+
+    def pull(self) -> None:
+        _git(self.fx.checkout, "fetch", "-q", str(self.fx.bares["fork"]), "+integ:integ")
 
     def move_upstream(self) -> str:
         """Somebody lands other work upstream."""
@@ -275,16 +303,6 @@ class TestUpstreamReleaseFlow(_Case):
                 again = v.publish()
                 self._published(v, again)
                 self.assertEqual((again["reconciled"], again["created"], len(v.creates)), (True, False, 1))
-
-    def test_a_release_of_newer_work_moves_the_proof_of_its_open_change(self) -> None:
-        with _releasing(published=True) as v:
-            old, v.head = v.head, v.fx.advance("fork", "integ", "more", start="fork/integ")
-            _git(v.fx.checkout, "fetch", "-q", str(v.fx.bares["fork"]), "integ:integ")
-            self._unlanded(v, "head_mismatch")
-            self._unlanded(v, "head_mismatch", expected_head_sha=old)
-            v.combined()
-            self._published(v, v.publish())
-            self._landed(v, v.land())
 
     def test_a_clean_rebase_lands_at_its_live_head_only_with_patch_continuity(self) -> None:
         for forge, config in FORGES.items():
@@ -650,6 +668,143 @@ class TestUpstreamReleaseGuard(_Case):
         res = v.land(**over)
         self.assertEqual((res["ok"], res["merged"], res["check"]), (False, True, "verify_state"), res)
         self.assertEqual((v.recorded("land_change", "merged"), v.merges), ([], []))
+
+
+class TestUpstreamReleaseProof(_Case):
+    """Which recorded evidence proves the open upstream Change."""
+
+    def test_after_a_rejection_of_the_change_only_its_own_pass_counts(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, published=True) as v:
+                v.upstream_round("reject")
+                self._unlanded(v, "verify_state")
+                v.combined()
+                self._unlanded(v, "verify_state")
+                self._published(v, v.publish())
+                self._unlanded(v, "verify_state")
+                v.upstream_round()
+                own = _trail_rows("spawn_verify")[0]["id"]
+                self.assertEqual(self._landed(v, v.land())["evidence"]["verification"]["round_id"], own)
+                self.assertEqual(len(v.merges), 1)
+
+    def test_new_content_needs_a_round_of_the_change_whatever_is_published_again(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, published=True) as v:
+                old, new = v.head, v.add_work()
+                self._unlanded(v, "head_mismatch", expected_head_sha=old)
+                v.combined()
+                self._unlanded(v, "head_mismatch")
+                self._published(v, v.publish())
+                for over in ({}, {"allow_patch_continuity": True}):
+                    self._unlanded(v, "head_mismatch", **over)
+                v.upstream_round()
+                self._landed(v, v.land(), verified=new)
+                self.assertEqual(len(v.merges), 1)
+
+    def test_a_later_combined_round_of_the_commit_never_proves_but_can_hold(self) -> None:
+        with _releasing(published=True) as v:
+            opened = _trail_rows("spawn_verify")[0]["id"]
+            v.combined()
+            self.assertEqual(self._landed(v, v.land())["evidence"]["verification"]["round_id"], opened)
+        for name, lane in (("a check", "spawned_cards"), ("a required specialist", "specialist_cards")):
+            with self.subTest(name), _releasing(published=True, reviewers=POLICY) as v:
+                res = v.verify("integ", "main")
+                for cards in ("spawned_cards", "specialist_cards"):
+                    v.finish({"spawned_cards": [], **{k: res[k] for k in (cards, "head_sha", "branch", "base_branch")}},
+                             verdict="reject" if cards == lane else "pass")
+                self._unlanded(v, "verify_state")
+                v.upstream_round()
+                self._landed(v, v.land())
+
+    def test_a_failing_mechanical_verification_of_the_change_holds_it_until_it_passes(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest("the combined round governs", forge=forge), _releasing(config, published=True) as v:
+                v.mechanical("fail")
+                self._unlanded(v, "verify_state")
+                v.mechanical("pass")
+                v.mechanical("fail", branch="integ", base_branch="main")
+                self._unlanded(v, "verify_state")
+                v.mechanical("pass", branch="integ", base_branch="main")
+                self._landed(v, v.land())
+            with self.subTest("its own round governs", forge=forge), _releasing(config, published=True) as v:
+                v.move_upstream()
+                live = v.rewrite(change="edited")
+                v.gate()  # brings the live head into the checkout
+                v.upstream_round()
+                v.mechanical("fail")
+                self._unlanded(v, "verify_state", expected_head_sha=live)
+                v.mechanical("pass")
+                self._landed(v, v.land(expected_head_sha=live), head=live, verified=live)
+            with self.subTest("a clean rebase", forge=forge), _releasing(config, published=True) as v:
+                v.move_upstream()
+                rebased = {"expected_head_sha": v.rewrite(), "allow_patch_continuity": True}
+                v.mechanical("fail")
+                self._unlanded(v, "verify_state", **rebased)
+                v.mechanical("pass")
+                self._landed(v, v.land(**rebased), head=rebased["expected_head_sha"])
+
+    def test_journeys_are_judged_against_the_live_upstream_in_the_governing_round(self) -> None:
+        for forge, config in FORGES.items():
+            for pulled in (False, True):
+                with self.subTest(forge=forge, pulled=pulled), self._measured(config) as v:
+                    new = v.move_upstream()
+                    if pulled:
+                        _git(v.fx.checkout, "pull", "-q", "--ff-only", str(v.fx.bares["origin"]), "main")
+                    self.assertIn("stale journey evidence", self._unlanded(v, "verify_state")["error"])
+                    v.upstream_round(run_mechanical_checks_fn=_journeys(new))
+                    self._landed(v, v.land())
+            with self.subTest("upstream unmoved", forge=forge), self._measured(config) as v:
+                self._landed(v, v.land())
+            with self.subTest("the round of the Change is stale", forge=forge), self._measured(config) as v:
+                v.upstream_round(run_mechanical_checks_fn=_journeys(v.fx.main))
+                v.move_upstream()
+                self.assertIn("stale journey evidence", self._unlanded(v, "verify_state")["error"])
+
+    @contextlib.contextmanager
+    def _measured(self, config: dict[str, str]) -> Iterator[_Release]:
+        """A published release whose combined round measured its journeys against the upstream of that moment."""
+        with _releasing(config, verified=False) as v:
+            v.combined(run_mechanical_checks_fn=_journeys(v.fx.main))
+            self._published(v, v.publish())
+            yield v
+
+    def test_a_merge_does_not_make_its_own_journeys_stale(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest("without an answer", forge=forge), self._measured(config) as v:
+                v.after["merge"] = lambda v=v: v.on.update(view=_failed) or _failed("timeout")
+                self.assertTrue(v.land()["unconfirmed"])
+                v.on.clear()
+                self._landed(v, v.land())
+            with self.subTest("by somebody else", forge=forge), self._measured(config) as v:
+                v.merge(v.released)
+                self._landed(v, v.land())
+            with self.subTest("by somebody else, after upstream moved", forge=forge), self._measured(config) as v:
+                v.move_upstream()
+                v.merge(v.released)
+                res = v.land()
+                self.assertEqual((res["ok"], res["check"], v.recorded("land_change", "merged")), (False, "verify_state", []), res)
+                self.assertIn("stale journey evidence", res["error"])
+
+    def test_a_recorded_merge_by_somebody_else_outlives_a_later_policy(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, published=True, reviewers=POLICY) as v:
+                v.merge(v.released)
+                row = self._landed(v, v.land())
+                self.assertEqual((row["evidence"]["attempt_id"], row["evidence"]["specialist_review"]["state"]), (None, "pass"))
+                _set_repo_field(v.fx.slug, specialist_reviewers=[{**POLICY[0], "brief": "Another brief."}])
+                again = v.land()
+                self.assertEqual(self._landed(v, again), row)
+                self.assertEqual((again["verification"], v.merges), (row["evidence"]["verification"], []))
+                for over in ({"verification": {"verified": False}}, {"verified_head_sha": None}, {"reconciled": False}):
+                    with self.subTest(over=over), mock.patch(
+                            "factonio.repos.land_fork.query_decisions_in_append_order", side_effect=self._altered(row, over)):
+                        self.assertEqual(v.land()["check"], "verify_state")
+
+    @staticmethod
+    def _altered(row: dict[str, Any], over: dict[str, Any]) -> Callable[..., Any]:
+        from factonio.trail import query_decisions_in_append_order as read
+
+        return lambda names, **kw: [{**row, "evidence": {**row["evidence"], **over}}] if names == ("land_change",) else read(names, **kw)
 
 
 if __name__ == "__main__":
