@@ -14,18 +14,21 @@ export interface ScreenStateProps<T> {
   /** Empty-state copy (from the prototype). */
   empty?: ReactNode
   children: (data: T) => ReactNode
+  /** Reads again after a failed first read. */
+  onRetry?: (() => void) | undefined
 }
 
 /**
  * The four distinct states of every data surface: loading, error (the server `detail.message`), empty and
  * content. A failed refresh over cached data keeps the content and adds a non-alert paused note.
  */
-export function ScreenState<T>({ query, paused = false, isEmpty, empty, children }: ScreenStateProps<T>) {
+export function ScreenState<T>({ query, paused = false, isEmpty, empty, children, onRetry }: ScreenStateProps<T>) {
   const data = query.data
   if (data === undefined) {
     if (query.isError) {
       return <div className="fc2-state" data-state="error" role="alert">
-        <p className="fc2-state-msg">{parseV2Error(query.error).message}</p>
+        <p key="m" className="fc2-state-msg">{parseV2Error(query.error).message}</p>
+        {onRetry === undefined ? null : <button key="r" type="button" className="fc2-btn" data-action="retry-read" onClick={onRetry}>{'Retry'}</button>}
       </div>
     }
     return <div className="fc2-state" data-state="loading" role="status" aria-busy="true">{'Loading…'}</div>

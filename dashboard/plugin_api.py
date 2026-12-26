@@ -48,6 +48,7 @@ _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
 _projection_events = importlib.import_module(f"{_PKG_NAME}.projections.events")
 _projection_inbox = importlib.import_module(f"{_PKG_NAME}.projections.inbox")
+_projection_work_facts = importlib.import_module(f"{_PKG_NAME}.projections.work_facts")
 _projection_intervention_reads = importlib.import_module(f"{_PKG_NAME}.projections.intervention_reads")
 _projection_interventions = importlib.import_module(f"{_PKG_NAME}.projections.interventions")
 _projection_ledger = importlib.import_module(f"{_PKG_NAME}.projections.ledger")
@@ -79,6 +80,7 @@ _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
 _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host")
 _integration_branch = importlib.import_module(f"{_DASHBOARD}.dashboard.integration_branch")
 _worker_answer = importlib.import_module(f"{_DASHBOARD}.dashboard.worker_answer")
+_work = importlib.import_module(f"{_DASHBOARD}.dashboard.work")
 _rejection_choice = importlib.import_module(f"{_DASHBOARD}.dashboard.rejection_choice")
 _runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
 
@@ -738,7 +740,8 @@ def _v2_openapi(model: Any, ok: int = 200, errors: tuple[int, ...] = (404, 422, 
 def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
     """``(detail with unit needs and status lines, inbox refs)`` of one `workstreams.project_view` pair."""
     refs = _projection_inbox.workstream_refs(view, roots)
-    return _projection_workstreams.with_attention(view[0], refs["units"], refs["framing_items"]), refs
+    detail = _projection_workstreams.with_attention(view[0], refs["units"], refs["framing_items"])
+    return {**detail, "finished": _projection_work_facts.finished_unless_paused(view, refs["lanes"])}, refs
 
 
 @router.get("/v2/workstreams", responses=_v2_openapi(_schemas.WorkstreamListResponse))
@@ -883,6 +886,8 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
 
 
 _worker_answer.mount(router, lambda wanted: _v2_store(lambda: _load_item(wanted)), _as_v2_error, _v2_query, _v2_error)
+_work.mount(router, _work.Reads(lambda: _v2_store(lambda: _inbox_read(None)), _v2_registry, _projection_workstreams.registered_full_name,
+                                _projection_workstreams.host_roots, _v2_attention_view))
 
 
 def _refuse_rejection_caller(request: Request) -> None:

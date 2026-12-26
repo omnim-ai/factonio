@@ -20,7 +20,7 @@ SCENES = ("dependencies", "dependencies-no-plan", "dependencies-stress", "depend
 WIDTHS = (1024, 1440)
 WS = "omnim-ai-factonio-insights-performance-plots"
 
-# The new text and controls of the Work tab (list rows and the selected Workstream's Units), measured as rendered.
+# The new text and controls of the Work tab's All view (`status=all`: list rows and the selected Workstream's Units), measured as rendered.
 MEASURE_JS = r"""(() => {
   const parse = c => { const n = c.match(/[\d.]+/g).map(Number); return c.startsWith('color(') ? [n[0] * 255, n[1] * 255, n[2] * 255, n[3] ?? 1] : [n[0], n[1], n[2], n[3] ?? 1]; };
   const over = (top, under) => top.slice(0, 3).map((v, i) => v * top[3] + under[i] * (1 - top[3])).concat(1);
@@ -96,7 +96,7 @@ ROW_STATE_JS = r"""(() => { const row = window.__row(), a = document.activeEleme
 
 
 def _refresh(mod: Any, page: Any, base: str) -> dict[str, Any]:
-    page.goto(f"{base}/__harness/dashboard.html?scene=dependencies-stacked-no-plan")
+    page.goto(f"{base}/__harness/dashboard.html?scene=dependencies-stacked-no-plan&status=all")
     page.settle(300)
     page.evaluate(WATCH_JS)
     steps = []
@@ -119,17 +119,17 @@ def _run(mod: Any, page: Any, base: str) -> dict[str, Any]:
         for width in WIDTHS:
             for theme in ("dark", "light"):
                 page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 1100, "deviceScaleFactor": 1, "mobile": False})
-                page.goto(f"{base}/__harness/dashboard.html?scene={scene}&theme={theme}")
+                page.goto(f"{base}/__harness/dashboard.html?scene={scene}&status=all&theme={theme}")
                 page.settle(300)
                 out[f"{scene} {width} {theme}"] = page.evaluate(MEASURE_JS)
-    page.goto(f"{base}/__harness/dashboard.html?scene=dependencies-stacked-no-plan")
+    page.goto(f"{base}/__harness/dashboard.html?scene=dependencies-stacked-no-plan&status=all")
     page.settle(300)
     hits = page.evaluate(HITS_JS)
     page.press("Tab")
     out["chip link"] = {"hits": hits, "focus": page.focus()}
     page.send("Emulation.setDeviceMetricsOverride", {"width": 1024, "height": 500, "deviceScaleFactor": 1, "mobile": False})
     for key in ("Enter", "Space"):
-        page.goto(f"{base}/__harness/dashboard.html?scene=dependencies")
+        page.goto(f"{base}/__harness/dashboard.html?scene=dependencies&status=all")
         page.settle(300)
         page.evaluate(CHIP_JS)
         page.press("Tab")

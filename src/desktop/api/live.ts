@@ -36,6 +36,9 @@ const ENTITY_FAMILY: Readonly<Record<string, string>> = {
   inbox: 'inbox', status: 'status', trail: 'trail', repos: 'repos', policy: 'policy', insights: 'insights',
 }
 
+/** The entities the Work index is made of; its own family, for no event names it. */
+const WORK_ENTITIES: ReadonlySet<string> = new Set(['workstream', 'inbox', 'trail', 'repos'])
+
 /** The query prefixes one events page invalidates: `reset` or any unknown entity means every `/v2` query. */
 export function invalidationKeys(events: readonly ChangeEvent[], reset: boolean): QueryKey[] {
   if (reset) return [V2_KEY]
@@ -51,6 +54,7 @@ export function invalidationKeys(events: readonly ChangeEvent[], reset: boolean)
     } else {
       return [V2_KEY]
     }
+    if (WORK_ENTITIES.has(e.entity)) add(v2Key('work'))
   }
   return [...keys.values()]
 }
@@ -296,6 +300,13 @@ export function useV2Query<T>(ctx: PluginContext, opts: Omit<UseQueryOptions<T>,
   useEffect(() => { log.shown(key, data) }, [log, key, data])
   const outside = isInbox(data) ? executor.countedOutside(queryKey, data.items) : 0
   return { query: useCounted(useCounted(query, spentIn(executor, data), countInbox), outside, countOutside), paused: health.state === 'paused' }
+}
+
+/** The status read and a `/v2` query sent only while the backend advertises `capability` (`enabled`). */
+export function useCapabilityQuery<T>(ctx: PluginContext, capability: string, opts: Omit<UseQueryOptions<T>, 'refetchInterval' | 'enabled'>) {
+  const { status } = useStatusQuery(ctx)
+  const enabled = hasCapability(status.data, capability)
+  return { status, enabled, ...useV2Query<T>(ctx, { ...opts, enabled }) }
 }
 
 /**

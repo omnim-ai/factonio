@@ -370,7 +370,7 @@ def capture_url(chrome: str, url: str, dest: Path, width: int, height: int, scal
 # target -> (harness page, viewport width, viewport height) for the static PNG captures.
 STATIC_CAPTURES = {
     "dashboard": ("dashboard.html", 1440, 1160),
-    "inbox": ("dashboard.html?scene=decision", 1440, 1160),
+    "inbox": ("dashboard.html?tab=work&scene=work-active", 1440, 1160),
     "sidebar": ("sidebar.html?open=1", 1100, 1760),
     "settings": ("settings.html", 980, 1660),
 }
@@ -412,6 +412,9 @@ QA_STATIC_CAPTURES = {
         ("dashboard-blocking.png", "dashboard.html?scene=blocking", 1440, 1160),
         ("dashboard-blocking-light.png", "dashboard.html?scene=blocking&theme=light", 1440, 1160),
         ("dashboard-ledger-ready-light.png", "dashboard.html?tab=ledger&draft=ready&theme=light", 1440, 1160),
+        # The Active view: a long list beside its first decisions, light and in one column.
+        ("dashboard-work-active-light.png", "dashboard.html?tab=work&scene=work-active&theme=light", 1440, 900),
+        ("dashboard-work-active-650.png", "dashboard.html?tab=work&scene=work-active", 650, 850),
         # Unit dependencies on the Work tab (`?scene=dependencies*`): each at 1440 px dark and 1024 px light.
         *((f"dashboard-{s}{suffix}.png", f"dashboard.html?scene={s}{query}", w, 1400)
           for s in WORK_DEPS_SCENES for suffix, query, w in (("", "", 1440), ("-1024-light", "&theme=light", 1024))),
