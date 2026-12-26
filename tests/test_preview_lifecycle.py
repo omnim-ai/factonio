@@ -17,6 +17,7 @@ from tests._env import write_spec
 from tests._harness_fixtures import _commit_all, _git, _write
 from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
 from tests._repo_fixtures import PublishGh, _complete, _set_repo_field, known_workstream
+from tests.test_archive_board import _add, _Boards, _state
 from tests.test_integration_verify import _checks
 from tests.test_preview_host import HostCase
 from tests.test_specialist_rerun import _Forge
@@ -535,6 +536,31 @@ class TestClosure(LifecycleCase):
         self.assertEndedOnce(preview_id)
         self.deliver(self.a)
         self.assertUntouched(self.ready())
+
+    def test_closure_archive_on_another_board_is_refused_and_only_the_owning_board_ends_the_review(self) -> None:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_boards import create_board
+
+        preview_id = self.ready()
+        url = self.url(preview_id)
+        create_board("other")
+        foreign = _add("other", ws=WS)  # an unrelated Build that only shares the Workstream's name
+        boards = _Boards(self.home, kb.kanban_db_path(), kb.kanban_db_path(board="other"), mock.Mock())
+        before = _state(boards)
+        self.assertEqual(before["other"][0], [(foreign, "ready")])
+        res = archive_workstream(WS, board="other")
+        with self.subTest("refused"):
+            self.assertEqual((res["ok"], res["refused"], res.get("blocked_by")), (False, True, "other_board"), res)
+        with self.subTest("both boards and the Trail are unchanged"):
+            self.assertEqual(_state(boards), before)
+        with self.subTest("the review stays up"):
+            for _ in range(3):
+                lifecycle.settle_previews()
+                self.assertUntouched(preview_id)
+                self.assertEqual(self.url(preview_id), url)
+        self.assertTrue((res := archive_workstream(WS))["ok"], res)
+        self.assertEndedOnce(preview_id)
+        self.assertEqual(_state(boards)["other"], before["other"])
 
     def retire_build(self) -> None:
         """Done refuses an unpublished Unit: its Build is archived, which alone is no archive of the Workstream."""
