@@ -849,13 +849,13 @@ class _Change(sr.Fx):
         for lane, verdict in zip(LANES, (code, "pass"), strict=True):
             sr._complete(self.row["evidence"][lane], verdict, repo="acme/svc", pr_number=7, head_sha=self.head, findings=["f"] if verdict == "reject" else [])
 
-    def review(self, sdk: str = "reject") -> dict[str, Any]:
+    def review(self, sdk: str = "reject", wait: float = 1.1) -> dict[str, Any]:
         """A full Verify whose AI checks and ``maint`` passed and ``sdk`` said ``sdk``; what the sidebar then shows."""
         self.begin()
         self.finish_checks()
         self.settle("sdk", sdk)
         self.settle("maint", "pass")
-        time.sleep(1.1)  # the board dates its Cards to the second
+        time.sleep(wait)  # the board dates its Cards to the second
         return self.sidebar()
 
     def sidebar(self) -> dict[str, Any]:
@@ -1085,7 +1085,7 @@ class TestRecordedRuns(unittest.TestCase):
             for sdk, want in (("pass", passed), ("reject", rejected)):
                 with self.subTest(how, sdk=sdk):
                     change = self._change()
-                    self.assertEqual(_boxes(change.review(sdk))[0], ("round", 1, "pass" if sdk == "pass" else "fail"))
+                    self.assertEqual(_boxes(change.review(sdk, wait=0))[0], ("round", 1, "pass" if sdk == "pass" else "fail"))
                     end(change, how, sdk)
                     self.assertEqual(_boxes(change.sidebar()), [("round", 1, want)])
         change = self._change()
@@ -1398,8 +1398,8 @@ class _Walk:
 
     def land(self) -> bool:
         """Landed by Factonio, which recorded the review it landed on."""
-        reviewed = bool(self.rounds) and (self.rounds[-1]["build"] == self.build["id"] or self.build["id"] in self.merge_only)
-        self.landed = reviewed and self.rounds[-1]["head_sha"] == self.head and self.merge()
+        asked = [c["id"] for c in self.cards if c["phase"] == "build" and c["id"] not in self.merge_only][-1]  # no other Build can land
+        self.landed = bool(self.rounds) and (self.rounds[-1]["build"], self.rounds[-1]["head_sha"]) == (asked, self.head) and self.merge()
         return self.landed
 
     def assess(self) -> bool:

@@ -372,7 +372,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   it is recorded. Each check Card and reviewer attempt is then judged on its own against the newest local Mechanical
   Verification run, by the exact time its Verify round was recorded. `mechanical_verify.py` records that run's start
   as `local_run` on its Decision Trail row, with the run a new CI result reuses. When Verify hands the active round back
-  to a newer run, `verify.py` records which one in a `reuse_verify` row, and that round's results stay current. No gate,
+  to a newer run, `verify_result.py` records it in a `reuse_verify` row, and that round's results stay current. No gate,
   verdict or reuse rule reads either record. A past round shows only that it happened. The last round of a merged Unit
   keeps its result when no specialist review applied or the landing recorded a usable one, else it is `unknown`. A retry
   that names no pull request keeps its own entry, with the required reviewers of its Unit's pull request. The full
