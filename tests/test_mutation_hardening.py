@@ -16,6 +16,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 # Port, cold-read fast-path, specialist stamp and Unit Retry suites: the `mutation-core` manifest runs only this module, so it re-exports them.
+from tests.test_change_diff import TestStoredValue as TestStoredValue
 from tests.test_glossary_read_compat import TestUnitRetries as TestUnitRetries
 from tests.test_mutation_hardening_cold_read import TestColdReadFastPathHardening as TestColdReadFastPathHardening
 from tests.test_mutation_hardening_panel import TestCardChangeIdentity as TestCardChangeIdentity

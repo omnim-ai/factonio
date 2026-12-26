@@ -36,7 +36,7 @@ from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from ..foundation.hook_accounting import (
     FORMAL_KIND, HookTally, formal_outcome, hook_kind, hook_label, recorded_formal, tally_hooks,
 )
-from ..foundation.validators import SLUG_RE, is_full_sha
+from ..foundation.validators import DIFF_EVIDENCE_KEY, SLUG_RE, is_full_sha, normalize_diff
 from ..foundation.vocabulary import (
     GATE_VERIFY_ON_CI_POLICIES,
     HOLDOUT_REDACTED,
@@ -54,7 +54,6 @@ from ..foundation.vocabulary import (
     scrub_public,
     timeout_or_none,
 )
-from .change_diff import DIFF_EVIDENCE_KEY, normalize_diff
 from .store import row_to_dict
 
 logger = logging.getLogger(__name__)
