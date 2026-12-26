@@ -246,35 +246,24 @@ class CdpPipe:
             shutil.rmtree(self._profile)
 
 
-# Seconds a signalled process group may take to exit before escalating (SIGTERM) or giving up (SIGKILL).
+# Seconds a killed process group may take to exit before giving up.
 GROUP_EXIT_TIMEOUT_S = 10.0
 
 
-def _group_gone(pgid: int, timeout_s: float) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while True:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return True
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.02)
-
-
 def _stop_group(proc: subprocess.Popen[bytes]) -> None:
-    """SIGTERM, then SIGKILL, the process group `proc` leads (its pid); reap `proc`; raise if any member survives."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=GROUP_EXIT_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            continue
-        if _group_gone(proc.pid, GROUP_EXIT_TIMEOUT_S):
-            return
+    """SIGKILL the process group `proc` leads (its pid) and reap `proc`; raise if any member survives.
+
+    Never SIGTERM the group: it can end Chrome's zygote before the browser asks it how a renderer ended, and the browser
+    then waits 5 s before it exits. A clean exit would save nothing, since the profile is deleted next."""
+    deadline = time.monotonic() + GROUP_EXIT_TIMEOUT_S
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+        while time.monotonic() < deadline:
+            proc.poll()  # until it is reaped, a dead leader still counts as a member
+            os.killpg(proc.pid, 0)
+            time.sleep(0.02)
+    except ProcessLookupError:
+        return
     raise RuntimeError(f"Chromium process group {proc.pid} outlived SIGKILL; its profile is kept")
 
 
