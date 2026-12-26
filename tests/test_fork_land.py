@@ -411,6 +411,35 @@ class TestForkLandGuard(_Case):
                 self._landed(v, again)
                 self.assertEqual((again["reconciled"], len(v.merges)), (True, 1))
 
+    def test_a_change_retargeted_during_its_merge_is_reported_and_never_settled(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _landing(config) as v:
+                v.after["merge"] = lambda v=v: v.changes[0].update(base="trunk")
+                res = v.land()
+                self.assertEqual((res["ok"], res["merged"], res["check"]), (False, True, "readback_mismatch"), res)
+                again = v.land()
+                self.assertEqual((again["ok"], again["merged"], len(v.merges)), (False, True, 1), again)
+                self.assertNotIn("merged", [r["result"] for r in v.lands()])
+
+    def test_a_crash_after_the_merge_request_is_unconfirmed_and_finished_by_the_next_landing(self) -> None:
+        def crash() -> None:
+            raise RuntimeError("boom")
+
+        with _landing() as v:
+            v.after["merge"] = crash
+            res = v.land()
+            self.assertEqual((res["ok"], res["merged"], res["unconfirmed"]), (False, False, True), res)
+            self.assertNotIn("boom", res["error"])
+            v.after.clear()
+            self._landed(v, v.land())
+            self.assertEqual(len(v.merges), 1)
+
+    def test_a_merged_change_answers_only_for_the_head_that_was_merged(self) -> None:
+        with _landing() as v:
+            v.land()
+            res = v.land(expected_head_sha=OTHER)
+            self.assertEqual((res["ok"], res["check"], len(v.merges)), (False, "head_mismatch", 1), res)
+
     def test_a_landing_the_trail_cannot_record_is_finished_by_the_next_one(self) -> None:
         with _landing() as v:
             with _losing("land_change"):
