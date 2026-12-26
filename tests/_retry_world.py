@@ -388,4 +388,3 @@ def retry_world(*, unit: Optional[str] = "u1", mode: str = "feature", choice: st
             mock.patch("factonio.repos._run_gh", forge if isinstance(forge, Gh) else Gh()), change_base_stub(), \
             use_runner(forge) if isinstance(forge, Glab) else contextlib.nullcontext():
         yield RetryWorld(home, unit=unit, mode=mode, choice=choice, driver=driver, forge=forge, bound=bound, review=review)
-
