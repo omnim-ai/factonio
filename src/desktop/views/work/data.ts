@@ -4,9 +4,10 @@ import type { PluginContext, UseQueryResult } from '@hermes/plugin-sdk'
 import { useActionExecutor } from '../../api/actions'
 import { inLane } from '../../api/lanes'
 import { useCapabilityQuery } from '../../api/live'
+import { getOrCreate } from '../../api/registry'
 import { getWorkActive, parseV2Error, v2Key } from '../../api/v2'
 import { plural } from '../../pure/formatters'
-import type { InboxItemV2, WorkActiveResponse, WorkRowV2, WorkstreamSummaryV2 } from '../../types/api.generated'
+import type { InboxResponse, WorkActiveResponse, WorkRowV2, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
 
 const NO_ROUTE: ReadonlySet<number | null> = new Set([404, 405])
@@ -65,18 +66,39 @@ const isCurrent = (query: Pick<UseQueryResult<unknown>, 'data' | 'isError'>, pau
  * live, and the two do not ask for different decisions (`apart`). One still loading says nothing against it. */
 const standsWith = (inbox: Pick<UseQueryResult<unknown>, 'isError'>, paused: boolean, apart: boolean): boolean => !inbox.isError && !paused && !apart
 
-const asksOf = (rows: readonly WorkRowV2[]): string[] => rows.flatMap(r => r.items.filter(i => i.lane === 'needs_you').map(i => i.id))
+const idsOf = (items: readonly { readonly id: string }[]): ReadonlySet<string> => new Set(items.map(i => i.id))
+const workstreamsOf = (of: readonly { readonly workstream: string | null }[]): ReadonlySet<string> => new Set(of.flatMap(o => (o.workstream === null ? [] : [o.workstream])))
+
+/** What `read` finds in one served response, found once and shared by every row and hook that asks. */
+function perResponse<R extends object, V extends object>(read: (response: R) => V): (response: R) => V {
+  const found = new WeakMap<R, V>()
+  return response => getOrCreate(found, response, () => read(response))
+}
+
+/** The decisions an Inbox read asks for: the items, their ids and the Workstreams they wait in. */
+const askedIn = perResponse((r: InboxResponse) => {
+  const needs = inLane(r.items, 'needs_you')
+  return { needs, ids: idsOf(needs), workstreams: workstreamsOf(needs) }
+})
+const NONE_ASKED: ReturnType<typeof askedIn> = { needs: [], ids: new Set(), workstreams: new Set() }
+
+/** What an index read names: the decisions of its rows, its Workstreams, and those outside its Finished group. */
+const listedIn = perResponse((r: WorkActiveResponse) => {
+  const rows = [...r.groups.flatMap(g => g.rows), ...r.outside.rows]
+  return {
+    asks: new Set(rows.flatMap(row => row.items.filter(i => i.lane === 'needs_you').map(i => i.id))), workstreams: workstreamsOf(rows),
+    unfinished: workstreamsOf(r.groups.filter(g => g.kind !== 'finished').flatMap(g => g.rows)),
+  }
+})
 
 /** The served groups of `repo`, less every decision recorded here since: it leaves the counts at once and stays out of
  * them, whichever of the index and the Inbox is read again first. */
 export function useActiveIndex(ctx: PluginContext, repo: string | null, query: UseQueryResult<WorkActiveResponse>): ActiveIndex | null {
   const executor = useActionExecutor(ctx)
   const { inbox, paused } = useGlobalInbox(ctx)
-  const needs = inLane(inbox.data?.items ?? [], 'needs_you')
+  const { needs, ids: asked } = inbox.data === undefined ? NONE_ASKED : askedIn(inbox.data)
   const { data } = query
   if (data === undefined) return null
-  const idsOf = (items: readonly InboxItemV2[]): ReadonlySet<string> => new Set(items.map(i => i.id))
-  const asked = idsOf(needs)
   const open = idsOf(executor.pending(needs))
   const listed = idsOf(executor.listed(needs))
   const standing: StandingOf = id => {
@@ -86,11 +108,10 @@ export function useActiveIndex(ctx: PluginContext, repo: string | null, query: U
     return left === 'spent' ? 'gone' : left ?? 'open'
   }
   const sections = new Map(data.groups.map(g => [String(g.kind), sectionOf(g.rows, standing)]))
-  const served = [...data.groups.flatMap(g => g.rows), ...data.outside.rows]
-  const named = new Set(asksOf(served))
+  const { asks: named, workstreams } = listedIn(data)
   const unlisted = new Set(isCurrent(inbox, paused) ? [...named].filter(id => !asked.has(id) && standing(id) === 'open') : [])
   // Under a filter only the asks of a Workstream listed here can be missing: which others match is the server's to say.
-  const unnamed = needs.some(i => open.has(i.id) && !named.has(i.id) && (repo === null || served.some(r => r.workstream !== null && r.workstream === i.workstream)))
+  const unnamed = needs.some(i => open.has(i.id) && !named.has(i.id) && (repo === null || (i.workstream !== null && workstreams.has(i.workstream))))
   const apart = unlisted.size > 0 || unnamed
   const rest = isCurrent(inbox, paused) && isCurrent(query, paused) && inbox.isFetching !== true && query.isFetching !== true
   const group = (kind: string): Section => sections.get(kind) ?? { rows: [], decisions: 0 }
@@ -102,12 +123,12 @@ export function useActiveIndex(ctx: PluginContext, repo: string | null, query: U
 
 type Labelled = Pick<WorkstreamSummaryV2, 'workstream' | 'status_label' | 'finished'>
 
-/** What a Workstream's status reads: `Finished` when its own read says so and neither the list on screen nor the Inbox
- * shows it with something left; else its served label. */
-export function useStatusLabel(ctx: PluginContext, w: Labelled, repo: string | null): string {
+/** What each Workstream's status reads: `Finished` when its own read says so and neither the list on screen nor the Inbox
+ * shows it with something left; else its served label. Called once per list: each read of the Inbox walks its items. */
+export function useStatusLabels(ctx: PluginContext, repo: string | null): (w: Labelled) => string {
   const { query, paused } = useWorkActive(ctx, repo)
-  const asks = inLane(useGlobalInbox(ctx).inbox.data?.items ?? [], 'needs_you')
-  const groups = query.isError || paused ? [] : query.data?.groups ?? []
-  const left = asks.some(i => i.workstream === w.workstream) || groups.some(g => g.kind !== 'finished' && g.rows.some(r => r.workstream === w.workstream))
-  return w.finished === true && !left ? 'Finished' : w.status_label
+  const inbox = useGlobalInbox(ctx).inbox.data
+  const asked = inbox === undefined ? NONE_ASKED.workstreams : askedIn(inbox).workstreams
+  const unfinished = query.isError || paused || query.data === undefined ? NONE_ASKED.workstreams : listedIn(query.data).unfinished
+  return w => (w.finished === true && !asked.has(w.workstream) && !unfinished.has(w.workstream) ? 'Finished' : w.status_label)
 }

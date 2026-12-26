@@ -654,7 +654,7 @@ EDGES_JS = r"""(() => { const a = document.activeElement, r = a.getBoundingClien
     seen: [r.top + 1, r.bottom - 1].every(y => a.contains(document.elementFromPoint(r.left + r.width / 2, y))) }; })()"""
 # The detail's blocks from top to bottom, by where they are painted.
 ORDER_JS = r"""(() => { const d = document.querySelector('.fc2-work-detail'), at = { title: '.fc2-insp-head h2', badge: '.fc2-insp-head .fc2-badge', resume: ':is([data-action=resume], [data-action=confirm-resume])',
-  decisions: '[data-section=decisions-needed]', details: '.fc2-pause-groups', stages: '.fc2-stepper' };
+  decisions: '[data-section=decisions-needed]', details: '.fc2-pause-groups', units: '[data-section=units]', before: '[data-section=before-build]' };
   return Object.entries(at).map(([name, s]) => [name, d.querySelector(s)?.getBoundingClientRect().top ?? -1]).sort((a, b) => a[1] - b[1]).map(([name]) => name); })()"""
 # The focused pane's own ring: its look, and any text of the page it touches or clip that cuts it.
 PANE_RING_JS = r"""(() => { const a = document.activeElement, cs = getComputedStyle(a), r = a.getBoundingClientRect(), w = parseFloat(cs.outlineWidth), o = parseFloat(cs.outlineOffset);
@@ -749,17 +749,18 @@ class TestPanesInChromium(unittest.TestCase):
 
     @staticmethod
     def _use_default(page: Any, url: str) -> dict[str, Any]:
-        """A stage, then a Unit, opened from the Workstream shown by default; then the switch to All."""
+        """A Unit, then one of its stages, opened from the Workstream shown by default; then the switch to All."""
         page.goto(url)
         page.settle(500)
         at = "[location.hash || location.search, document.querySelector('.fc2-work-detail').scrollTop, document.activeElement.dataset.stage ?? document.activeElement.className]"
+        default = page.evaluate(at)[0]
+        page.evaluate("document.querySelector('.fc2-work-detail .fc2-wunit [data-action=open-unit]').click()")
+        page.settle(300)
+        unit = [default, page.evaluate(at)[0]]
         page.evaluate("(e => { e.scrollIntoView({ block: 'center' }); e.focus({ preventScroll: true }); })(document.querySelector('.fc2-step[tabindex=\"0\"]'))")
         stage = [page.evaluate(at)]
         page.press("ArrowRight", 300)
         stage.append(page.evaluate(at))
-        page.evaluate("document.querySelector('.fc2-work-detail [data-action=open-unit]').click()")
-        page.settle(300)
-        unit = page.evaluate(at)[0]
         page.evaluate("document.querySelector('[aria-label=View] [data-value=all]').click()")
         page.settle(300)
         return {"stage": stage, "unit": unit, "in_all": page.evaluate(STATE_JS)["head"]}
@@ -773,7 +774,7 @@ class TestPanesInChromium(unittest.TestCase):
             page.evaluate(f"(e => {{ e.scrollTop = 333; e.focus(); }})(document.querySelector('{pane}'))")
             out.append(page.evaluate(PANE_RING_JS))
         page.evaluate("document.activeElement.blur()")
-        x, y = page.evaluate("(r => [r.right - 40, r.bottom - 6])(document.querySelector('.fc2-work-detail').getBoundingClientRect())")
+        x, y = page.evaluate("(r => [r.left + 2, r.bottom - 6])(document.querySelector('.fc2-work-detail').getBoundingClientRect())")
         for kind in ("mousePressed", "mouseReleased"):
             page.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})
         out.append(page.evaluate(PANE_RING_JS))
@@ -796,13 +797,13 @@ class TestPanesInChromium(unittest.TestCase):
             with self.subTest(theme=theme):
                 seen = self.seen[(1440, theme)]
                 (before, top, first), (after, still, second) = seen["stage"]
-                self.assertNotIn("ws=", before)
-                self.assertIn("ws=signal-orchard&stage=", after)
+                self.assertNotIn("ws=", seen["unit"][0])
+                self.assertIn("ws=signal-orchard&unit=", seen["unit"][1])
+                self.assertNotIn("stage=", before)
                 self.assertGreater(top, 0)
                 self.assertEqual(still, top)
                 self.assertNotEqual(first, second)
                 self.assertIn(f"stage={second}", after)  # focus is on the stage it opened, not on the pane
-                self.assertIn("ws=signal-orchard&unit=", seen["unit"])
                 self.assertIn("Collect readings", seen["in_all"])
 
     def test_panes_scroll_apart_the_page_never_does_and_nothing_moves_by_itself(self):
@@ -839,7 +840,7 @@ class TestPanesInChromium(unittest.TestCase):
     def test_a_paused_workstreams_decisions_come_before_its_pause_details(self):
         for theme in ("dark", "light"):
             with self.subTest(theme=theme):  # as opened, while Resume asks for its confirmation, and after Cancel
-                self.assertEqual(self.seen[(1440, theme)]["order"], [["title", "badge", "resume", "decisions", "details", "stages"]] * 3)
+                self.assertEqual(self.seen[(1440, theme)]["order"], [["title", "badge", "resume", "decisions", "details", "units", "before"]] * 3)
 
     def test_one_column_shows_the_detail_then_returns_to_the_row(self):
         for theme in ("dark", "light"):
