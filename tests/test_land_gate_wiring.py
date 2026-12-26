@@ -10,6 +10,7 @@ import dataclasses
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import unittest
 from contextlib import closing
@@ -70,6 +71,26 @@ class TestMergePrObeysLandAuthorization(unittest.TestCase):
             "head_status": "exact", "ci_status": "green", "conflict": False, "verify_state": "untracked",
             "rigor": "standard", "panel_consensus": "none", "specialist_state": "not_applicable",
             "merge_policy": "auto", "approval": "none"})
+
+    def test_a_merge_nobody_could_read_back_is_recorded_as_unconfirmed_and_the_next_one_is_decided_as_ever(self):
+        from factonio.trail import query_decisions_by_name
+
+        def tried() -> list[Any]:
+            return [(r["result"], r["evidence"].get("unconfirmed")) for r in query_decisions_by_name("land_change")]
+
+        def lost(gh: FakeGh, args: list[str], **kw: Any) -> Any:
+            return subprocess.CompletedProcess(args, 1, "", "HTTP 502") if args[:2] == ["pr", "view"] else answer(gh, args, **kw)
+
+        answer = FakeGh.__call__
+        with mock.patch.object(FakeGh, "__call__", lost):
+            res, gh, first = self._merge()
+        self.assertEqual((res["ok"], res["merged"], len(_merges(gh)), tried()), (False, False, 1, [("refused", True)]), res)
+        res, gh, again = self._merge()
+        self.assertEqual((res["merged"], len(_merges(gh))), (True, 1), res)
+        self.assertEqual(again.call_args, first.call_args)
+        self.assertEqual(sorted(tried(), key=str), [("merged", None), ("refused", True)])
+        self._merge(decision=GateDecision(False, "ci_status", "no"))  # refused before it was sent: nothing is uncertain
+        self.assertEqual(tried().count(("refused", True)), 1)
 
     def test_every_land_authorization_refusal_stops_the_merge(self):
         for check in land_gate.LAND_CHECKS[:-1]:
@@ -1261,11 +1282,11 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         _deferring_card(mr, kind="code")
         _deferring_card(mr, deferred_criteria=FORGE_CHECKS)
 
-        def land(*jobs: tuple[str, str, bool]) -> tuple[dict[str, Any], Any]:
+        def land(*jobs: tuple[str, str, bool], outcome: Any = None) -> tuple[dict[str, Any], Any]:
             checks = tuple(check_from_job({"name": n, "status": st, "allow_failure": opt}, SHA) for n, st, opt in jobs)
             live = ChangeState(forge="gitlab", change_id=3, state="open", head_sha=SHA, head_branch="f",
                                base_branch="main", mergeable=True, approved=True, checks=checks)
-            landed = LandResult(ok=True, change_id=3, method="squash", merged=True, landed_sha="c" * 40)
+            landed = LandResult(change_id=3, method="squash", **(outcome or {"ok": True, "merged": True, "landed_sha": "c" * 40}))
             with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
                     mock.patch("factonio.repos.pr_gate._local_gates", return_value=(None, None, None)), \
                     mock.patch.object(GitLabForgeAdapter, "land_change", return_value=landed) as lands:
@@ -1280,6 +1301,8 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         res, lands = land(("ci", "skipped", False), ("lint", "success", False))
         self.assertEqual((res["merged"], lands.call_count), (True, 1), res)
         self.assertNotIn("_check_conclusions", res["gate"])
+        self.assertNotIn("unconfirmed", res)
+        self.assertIs(land(("lint", "success", False), outcome={"ok": False, "merged": False, "unconfirmed": True})[0]["unconfirmed"], True)
         with connect_closing() as conn:
             kb.create_task(conn, title="hold", tenant="t-def", idempotency_key=f"{PAUSE_HOLD_KEY_PREFIX}d_lost")
         res, lands = land(("lint", "success", False))

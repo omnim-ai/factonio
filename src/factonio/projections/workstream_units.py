@@ -251,7 +251,6 @@ class WorkstreamFacts:
     charges: Mapping[str, int] = field(default_factory=dict)  # `unit_history.implicit_charges`, by Card id
     dismissals: Sequence[Mapping[str, Any]] = ()  # `rejection_dismissals.rows_on`: the owner's, in append order
     links: TrailLinks = NO_LINKS  # `reserved_rows.round_links_on`
-    owner_session_id: Optional[str] = None  # `workstream_reads.load_owner_sessions` (``None``: not known for certain)
     gates: Any = None  # `owner_gates.GateInputs` (``None``: no Plan, Promise or Merge-only control)
 
     @cached_property

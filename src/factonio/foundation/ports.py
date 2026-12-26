@@ -160,6 +160,7 @@ class LandResult:
     merged_at: Optional[str] = None
     merged_base_branch: Optional[str] = None
     merge_commit_sha: Optional[str] = None
+    unconfirmed: bool = False  # the merge was sent and its outcome could not be read back (display only)
     refused: bool = field(init=False)
     state: str = field(init=False)
 

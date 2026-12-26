@@ -59,7 +59,7 @@ from .plan_design import design_files, design_for_verify
 from .run_documents import require_linked_documents, review_input_digests
 from .contracts import format_journey_section
 from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
-from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_summary, mechanical_verify_sections
+from .mechanical_verify import live_until_cards, mv_blocked, mv_spawn_inputs, mv_summary, mechanical_verify_sections
 from .verify_identity import (
     active_round,
     pin_change_base,
@@ -434,6 +434,7 @@ def require_stage(repo: Mapping[str, Any], workstream: str, stage: VerifyStage) 
         raise ValueError(f"Verify created no Cards: {moved}. Verify again.")
 
 
+@live_until_cards
 def spawn_verification_pair(
     repo_spec: str,
     workstream: str,

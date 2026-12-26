@@ -40,6 +40,7 @@ __all__ = [
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
     "UnitSidebarV2", "SidebarStageV2", "SidebarBoxV2", "SidebarRoundsV2", "SidebarReviewerV2", "SidebarReviewersV2", "SidebarDiffV2",
+    "SidebarStateV2", "SidebarRowV2", "WorkstreamSidebarV2", "SidebarTallyV2", "SidebarTalliesV2", "SidebarTotalsV2",
     "RejectionChoiceV2", "RejectionDecisionResponse", "InterventionAnswerV2", "WorkerAnswerRequest", "WorkerAnswerResponse",
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
@@ -475,7 +476,7 @@ if TYPE_CHECKING:
     from dashboard.schemas_resources import ResourceConfirmRequest, ResourceHolderV2, ResourceLimitV2, ResourcePoolV2, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse, ResourceWaiterV2
 with open(__file__.removesuffix("schemas.py") + "schemas_resources.py", encoding="utf-8") as _resources: exec(compile(_resources.read(), _resources.name, "exec"))  # the same way
 if TYPE_CHECKING:
-    from dashboard.schemas_sidebar import SidebarBoxV2, SidebarDiffV2, SidebarReviewersV2, SidebarReviewerV2, SidebarRoundsV2, SidebarStageV2, UnitSidebarV2
+    from dashboard.schemas_sidebar import SidebarBoxV2, SidebarDiffV2, SidebarReviewersV2, SidebarReviewerV2, SidebarRoundsV2, SidebarStageV2, SidebarStateV2, SidebarTotalsV2, UnitSidebarV2, WorkstreamSidebarV2
 with open(__file__.removesuffix("schemas.py") + "schemas_sidebar.py", encoding="utf-8") as _sidebar: exec(compile(_sidebar.read(), _sidebar.name, "exec"))  # the same way
 
 
@@ -651,6 +652,7 @@ class _WorkstreamFieldsV2(_Wire):
     paused: Optional[bool]  # null: the pause state cannot be established (offer neither Pause nor Resume)
     dependency_plan: Optional[DependencyPlanV2] = None  # null: no usable Task DAG or ambiguous matching; absent: older backend
     finished: Optional[bool] = None  # in the Work index's Finished group by this same read; absent: older backend
+    sidebar: Optional[WorkstreamSidebarV2] = None  # the Desktop sidebar's own rows and state of it; absent from an older backend
 
     @model_validator(mode="after")
     def _workstream_consistent(self) -> "_WorkstreamFieldsV2":
@@ -700,6 +702,7 @@ class WorkstreamListResponse(_Wire):
     has_more: bool
     total_count: int
     counts: dict[str, int]
+    sidebar_totals: Optional[SidebarTotalsV2] = None  # of every page; absent from an older backend
 
     @model_validator(mode="after")
     def _paged(self) -> "WorkstreamListResponse":
@@ -922,6 +925,7 @@ class InboxItemV2(_Wire):
     intervention: Optional[InterventionV2] = None  # absent from an older backend
     reason: Optional[str] = None  # needs-you lane only: one line (<= 80 chars) from structured facts, never worker text
     rejection_choice: Optional[RejectionChoiceV2] = None  # a current rejection's open owner choice, confirmed on the Dashboard
+    sidebar: Optional[SidebarStateV2] = None  # its line in the Desktop sidebar: needs-you lane only
 
     _text = field_validator("id", "title", "sentence")(staticmethod(_non_blank_text))
     _relative_link = field_validator("deep_link")(staticmethod(_check_endpoint))

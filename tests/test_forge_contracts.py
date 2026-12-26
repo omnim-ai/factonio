@@ -682,6 +682,7 @@ class TestGitLabAdapter(unittest.TestCase):
                 res = Script(*steps).run(self.gl.land_change, req)
                 self.assertFalse(res.ok)
                 self.assertIn(needle, res.error)
+                self.assertEqual(res.unconfirmed, "timed out" in needle)  # sent, and its outcome could not be read back
 
     def test_close_deletes_a_fork_mr_branch_in_its_source_project(self) -> None:
         req = CloseChangeReq(self.repo, 7, "abandoned", delete_branch=True)

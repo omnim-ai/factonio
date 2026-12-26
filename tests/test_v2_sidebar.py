@@ -1034,6 +1034,51 @@ class TestRecordedRuns(unittest.TestCase):
         self.enterContext(mock.patch("factonio.orchestrator.rerun_target.repo_forge", lambda _r: change.forge))
         return change
 
+    def test_from_its_passed_checks_to_its_cards_a_verify_reads_as_starting_and_changes_nothing_else(self):
+        """The snapshot kept until then is display only: without it every served fact but the words is the same."""
+        from factonio.orchestrator import verify
+        from factonio.trail.live_progress import live_checks_dir
+
+        real, shown = verify.verify_context, list[Any]()
+
+        def served(change: _Change) -> dict[str, Any]:
+            change.sidebar()  # equal on the list and the detail, warm and cold
+            detail = _client()[1].get(f"{fx.API}/v2/workstreams/{sr.WS}").json()
+            state = next(u["sidebar"].pop("state") for u in detail["units"] if u["key"].startswith("pr:"))
+            for row in (detail.pop("sidebar"), *(u.pop("ci_freshness") for u in detail["units"])):
+                self.assertIsNotNone(row)
+            return {"words": (state["mark"], state["phrase"]), "rest": [
+                {**detail, "version": None}, *(u["sidebar"].pop("filters") and None for u in detail["units"])]}
+
+        def between(*args: Any, **kw: Any) -> Any:
+            kept = served(change)
+            [file] = live_checks_dir().glob("*.json")
+            held = file.read_bytes()
+            file.unlink()
+            shown.append((kept, served(change)))
+            file.write_bytes(held)
+            if fails:
+                raise ValueError("no Cards")
+            return real(*args, **kw)
+
+        for name, steps, fails in (("first", (), False), ("refused", (), True), ("same commit again", (("review", "pass"), ("retry",), ("finish", False)), False),
+                                   ("over passed checks", (("review", "pass"),), False)):
+            with self.subTest(name), mock.patch.object(verify, "verify_context", between):
+                change = self._change(*steps)
+                shown.clear()
+                with self.assertRaises(ValueError) if fails else contextlib.nullcontext():
+                    self.assertTrue(change.verify("passed")["ok"])
+                [(kept, without)] = shown
+                self.assertEqual(kept["rest"], without["rest"])
+                self.assertEqual(kept["words"], without["words"] if without["words"][0] == "you" else ("move", "Starting Verify"))
+                self.assertEqual(list(live_checks_dir().glob("*.json")), [])
+                self.assertEqual({s["words"][0] for s in shown[0]}, {"move", "wait"} if name == "over passed checks" else {"move", "stop"})
+                for step in ("reading CI", "checking"):
+                    if step in change.seen:
+                        self.assertEqual(change.seen[step]["state"]["mark"], "move", step)
+                after = change.sidebar()["state"]
+                self.assertEqual((after["mark"], after["phrase"]), ("stop", "Verify has not resumed") if fails else ("move", after["phrase"]))
+
     def test_verify_again_replaces_checks_only_through_every_ci_result_and_ending(self):
         for code, sdk, how in (("pass", "pass", "merged"), ("pass", "reject", "closed"), ("reject", "reject", "closed"), ("reject", "pass", "landed")):
             with self.subTest(code=code, sdk=sdk, how=how):

@@ -193,7 +193,7 @@ def _norm_flags(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     if not (in_sync is None or isinstance(in_sync, bool)):
         return None
     return {"ci_policy": policy, "ci_required": raw["ci_required"], "harness_present": raw["harness_present"],
-            "active_timeout_s": raw.get("active_timeout_s"), "formal_in_sync": in_sync}
+            "active_timeout_s": raw.get("active_timeout_s"), "formal_in_sync": in_sync, "handoff": raw.get("handoff") is True}
 
 
 def _norm_unlisted(raw: Any) -> Optional[list[dict[str, Any]]]:
@@ -398,6 +398,7 @@ def live_gate_entry(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "check_group_durations": {p: check_groups[p]["duration_s"] for p in MECHANICAL_CHECK_GROUPS},
         "hooks": [dict(h) for h in snapshot["hooks"] if h["name"] is not None],
         REQUIRED_HARNESS_KEY: [harness["harness_passed"], harness["harness_total"]],
+        **({"handoff": True} if snapshot["handoff"] else {}),  # these checks ended: their Verify is creating its Cards
     }
 
 
@@ -412,10 +413,13 @@ def merge_live_gates(receipts: Iterable[Mapping[str, Any]],
     """Completed receipts merged with live entries per ``(repo_slug, target)``.
 
     A live entry replaces the receipt for its target when ``live.started_at >= receipt.ts`` (a new run of an older
-    receipt); a receipt newer than the live entry's start wins (the run finished, or the live file is orphaned).
+    receipt); a receipt newer than the live entry's start wins (the run finished, or the live file is orphaned), and so does
+    any receipt over a ``handoff`` entry, whose checks ended.
     """
     merged = [dict(r) for r in receipts]
     for entry in live:
+        if entry.get("handoff") is True:
+            continue
         key = gate_target_key(entry)
         idx = next((i for i, g in enumerate(merged) if not g.get("live") and gate_target_key(g) == key), None)
         started = parse_iso_utc(entry.get("started_at"))

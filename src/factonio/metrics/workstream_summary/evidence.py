@@ -218,10 +218,13 @@ def _bucket(plans: Sequence[RoundPlan], index: ReceiptIndex) -> list[list[Mappin
     return out
 
 
-def _live(plan: RoundPlan, index: ReceiptIndex) -> Optional[tuple[float, Mapping[str, Any]]]:
-    """``(start, entry)`` of the newest live run of the current round's target at its governing head."""
+def live_run(plan: RoundPlan, index: ReceiptIndex, handoff: bool = False) -> Optional[tuple[float, Mapping[str, Any]]]:
+    """``(start, entry)`` of the newest live run of the current round's target at its governing head; with ``handoff``, of the
+    newest whose checks passed and whose Verify is creating its Cards (display only: it governs nothing)."""
     best: Optional[tuple[float, Mapping[str, Any]]] = None
     for entry in index.live.get(plan.target, ()) if plan.target is not None and plan.start is not None else ():
+        if (entry.get("handoff") is True) != handoff:
+            continue
         at = ts_seconds(entry.get("started_at"))
         if at is not None and plan.start is not None and at >= plan.start and str(entry.get("head_sha") or "").lower() == plan.head \
                 and (best is None or at >= best[0]):
@@ -256,7 +259,7 @@ def attribute(plans: Sequence[RoundPlan], index: ReceiptIndex) -> tuple[RoundRec
         if at is not None and not plan.active and found[at].get("status") in _HOLDS_NOTHING \
                 and predates(plan.build, found[at].get("ts"), index):
             at = None
-        live = _live(plan, index) if i == len(plans) - 1 else None
+        live = live_run(plan, index) if i == len(plans) - 1 else None
         recorded_at = ts_seconds(found[at].get("ts")) if at is not None else None
         if live is not None and (recorded_at is None or live[0] >= recorded_at):
             earlier = [r for r in found if (ts_seconds(r.get("ts")) or math.inf) <= live[0]]

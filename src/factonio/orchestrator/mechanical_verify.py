@@ -444,6 +444,7 @@ def run_mechanical_verify(
                        pure_core_globs=pure_core_globs, force_rerun=force_rerun, timeout=timeout, actor=actor,
                        run_mechanical_checks_fn=run_mechanical_checks_fn, pr_gate_fn=pr_gate_fn)
         if held is not None and res["ok"]:
+            live.update(handoff=True)
             held.append(live)
         return res
     finally:
@@ -455,8 +456,8 @@ _HELD: ContextVar[Optional[list[LiveCheckTracker]]] = ContextVar("factonio_verif
 
 
 def live_until_cards(spawn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
-    """``spawn`` (one whole Verify) with the live snapshot of checks that passed kept until it returns, so between their
-    receipt and the Cards it creates a read still sees that Verify at work."""
+    """``spawn`` (one whole Verify) with the live snapshot of checks that passed kept as a ``handoff`` until it returns, so
+    between their receipt and the Cards it creates the sidebar still sees that Verify at work. Nothing else reads it."""
     @wraps(spawn)
     def run(*args: Any, **kwargs: Any) -> dict[str, Any]:
         held: list[LiveCheckTracker] = []

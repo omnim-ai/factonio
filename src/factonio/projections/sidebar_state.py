@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
+from ..metrics.workstream_summary.evidence import live_run
 from .workstream_units import PUBLISH_HOLD_LINES, QUEUED, WorkstreamFacts, epoch_ms, unit_plan
 
 Row = Mapping[str, Any]
@@ -42,11 +43,9 @@ IDLE = "Nothing is running."
 NO_RETRY = "No retry has started."
 
 
-def _state(mark: str, phrase: str, reason: Optional[str] = None, since_ms: Optional[int] = None,
-           ask: Optional[tuple[str, str]] = None, affected: Sequence[str] = ()) -> State:
-    """One served state; ``ask``: the label and text of a message the owner may edit and send (never a decision)."""
-    return {"mark": mark, "phrase": phrase, "reason": reason, "since_ms": since_ms, "affected_units": list(affected),
-            "message": None if ask is None else {"label": ask[0], "text": ask[1]}}
+def _state(mark: str, phrase: str, reason: Optional[str] = None, since_ms: Optional[int] = None, affected: Sequence[str] = ()) -> State:
+    """One served state; ``affected``: the keys of the Units one shared cause holds."""
+    return {"mark": mark, "phrase": phrase, "reason": reason, "since_ms": since_ms, "affected_units": list(affected)}
 
 
 def _said(*parts: Optional[str]) -> Optional[str]:
@@ -62,9 +61,9 @@ def _filters(state: State) -> list[str]:
 
 def recorded(units: Sequence[Row], keys: Sequence[str], leads: Mapping[str, str], facts: WorkstreamFacts) -> dict[str, Any]:
     """What `states` needs beyond the detail, by served Unit key: ``leads`` (the entry that holds its newest Build), the
-    Units whose accepted Verify still holds its live snapshot (``verifying``: checks run, or its Cards are being created) and
-    the last recorded try to land each at its head (``landing``)."""
-    live, landing = facts.evidence.receipts.live, dict[str, Any]()
+    Units whose Verify passed its checks and is creating its Cards (``verifying``) and the last recorded try to land each at its
+    head (``landing``)."""
+    landing = dict[str, Any]()
     rows = [r for r in facts.meta.get("governing_trail") or () if r.get("decision") == "land_change" and not r.get("is_superseded")]
     for unit, key in zip(units, keys, strict=True):
         head = unit_plan(unit)[-1].head
@@ -73,9 +72,9 @@ def recorded(units: Sequence[Row], keys: Sequence[str], leads: Mapping[str, str]
         if tries:
             last = max(tries, key=lambda r: epoch_ms(r.get("ts")) or 0)
             landing[key] = {"result": last["result"], "ts_ms": epoch_ms(last.get("ts")), "unconfirmed": last["evidence"].get("unconfirmed") is True}
-    return {"leads": dict(leads), "landing": landing, "owner_session_id": facts.owner_session_id,
+    return {"leads": dict(leads), "landing": landing,
             "verifying": [key for unit, key in zip(units, keys, strict=True)
-                          if (target := unit_plan(unit)[-1].target) is not None and live.get(target)]}
+                          if live_run(unit_plan(unit)[-1], facts.evidence.receipts, handoff=True) is not None]}
 
 
 # --- one Inbox item -----------------------------------------------------------------------------------------------
@@ -100,8 +99,7 @@ class _Unit(NamedTuple):
 
     row: Row
     stages: Mapping[str, Row]  # its sidebar's, by stage
-    ref: str  # how a message names it
-    verifying: bool
+    verifying: bool  # its Verify passed its checks and is creating its Cards
     landing: Optional[Row]
     titles: Mapping[str, str]
 
@@ -138,14 +136,15 @@ def _ci(unit: _Unit) -> Optional[State]:
     fresh, gate, since = unit.row["ci_freshness"], unit.row["merge_gate"], unit.stages["merge_gate"]["started_ms"]
     if fresh is None:
         return None
-    built = unit.stages["build"]["ended_ms"]
-    if fresh["state"] == "missing" or fresh["state"] == "outdated" and built is not None and (gate["snapshot_ms"] or 0) < built:
+    built = unit.stages["build"]["ended_ms"]  # to the second: a read within that one may still be of what was there before
+    if fresh["state"] == "missing" or fresh["state"] == "outdated" and built is not None and (gate["snapshot_ms"] or 0) < built + 1000:
         return _state("move", "Checking CI", "CI of this commit has not been read yet.", since)
     if fresh["state"] in ("unavailable", "outdated"):
         seen = f"Last seen as {_ci_phrase(unit)}." if _rows(unit, "ci") else None
         why = "The last read of CI failed." if fresh["state"] == "unavailable" else "The last read of CI is of another commit."
         return _state("stop", "Lost sight of CI", _said(why, seen), fresh["last_ok_ms"])
-    if _rows(unit, "ci") and any(c["key"] == "ci" and c["value"] == "Running" for c in gate["cells"]):
+    rows = _rows(unit, "ci")  # of a list the forge cut short the cell says nothing, but a running check still runs
+    if any(c["state"] == "running" for c in rows) or rows and any(c["key"] == "ci" and c["value"] == "Running" for c in gate["cells"]):
         return _state("move", _ci_phrase(unit), "As last read; it is due to be read again." if fresh["state"] == "expired" else None, since)
     return None
 
@@ -157,8 +156,9 @@ def _running(unit: _Unit) -> Optional[State]:
     if name == "build":
         return _state("move", "Building", None, since)
     if name == "mechanical_verification":
-        return _state("move", "Mechanical checks" + _tally([*_rows(unit, "harness"), *_rows(unit, "formal")], lambda c: c["state"] == "pass"),
-                      None, since)
+        run = unit.row["rounds"][-1]["mechanical"] if unit.row["rounds"] else None
+        count = f" · {run['harness_passed']} of {run['harness_total']}" if run is not None and run["harness_total"] else ""
+        return _state("move", f"Mechanical checks{count}", None, since)
     if name == "ai_verification":
         panel = unit.row["panel"]
         return _state("move", f"AI panel · {panel['decided_lanes']} of {panel['expected_lanes']}" if panel is not None
@@ -167,8 +167,8 @@ def _running(unit: _Unit) -> Optional[State]:
     if any(r["state"] in ("pending", "queued") for r in reviewers):
         since = min((r["anchor_epoch_ms"] for r in reviewers if r["anchor_epoch_ms"] is not None), default=None)
         return _state("move", "Reviewers" + _tally(reviewers, lambda r: r["state"] not in ("pending", "queued", "not_started")), None, since)
-    queued = [c for c in _checks(unit) if c["status"] in QUEUED]
-    if unit.verifying or queued and unit.stages["ai_verification"]["status"] == "pending" and unit.stages["build"]["status"] == "pass":
+    queued = unit.stages["ai_verification"]["status"] == "pending" and any(c["status"] in QUEUED for c in _checks(unit))
+    if unit.stages["build"]["status"] == "pass" and (unit.verifying or queued):
         return _state("move", "Starting Verify", None, unit.stages["mechanical_verification"]["ended_ms"])
     return _ci(unit) if name == "merge_gate" else None
 
@@ -205,11 +205,9 @@ def _failed(unit: _Unit) -> Optional[State]:
             f"{' and '.join(_CHECKERS[s] for s in failed)} checks failed"
         # The Merge Gate ends when CI was last read, which is not when it failed.
         since = None if failed == ["merge_gate"] else unit.stages[stage]["ended_ms"]
-        return _state("stop", phrase, _said(_failing(unit, failed[-1]), beside or NO_RETRY), since,
-                      ("Ask for a retry", f"{phrase}: {unit.ref}. Start a retry."))
+        return _state("stop", phrase, _said(_failing(unit, failed[-1]), beside or NO_RETRY), since)
     if unit.stages["ai_verification"]["status"] == "warn" and unit.row["countersign"] is None:
-        return _state("stop", "AI checks were inconclusive", beside or NO_RETRY, unit.stages["ai_verification"]["ended_ms"],
-                      ("Verify again", f"The AI checks of {unit.ref} were inconclusive. Run them again."))
+        return _state("stop", "AI checks were inconclusive", beside or NO_RETRY, unit.stages["ai_verification"]["ended_ms"])
     blocking = [r for r in unit.row["sidebar"]["reviewers"]["items"] or () if r["blocks"]]
     if unit.stages["ai_verification"]["status"] not in ("pass", "warn") or not blocking or any(r["state"] in ("pending", "queued") for r in blocking):
         return None
@@ -217,9 +215,7 @@ def _failed(unit: _Unit) -> Optional[State]:
     worst = next((r for r in blocking if r["state"] in _REVIEW_ENDS), blocking[0])
     ended = _REVIEW_ENDS.get(worst["state"])
     phrase = (ended or "{} never reviewed it").format(worst["name"])
-    return _state("stop", phrase, _said("Required before the merge.", beside or IDLE), None,
-                  ("Ask for a retry", f"{phrase}: {unit.ref}. Start a retry.") if worst["state"] == "reject" else
-                  ("Ask for the review", f"{phrase}: {unit.ref}. Start this required review."))
+    return _state("stop", phrase, _said("Required before the merge.", beside or IDLE))
 
 
 def _queued(unit: _Unit) -> Optional[State]:
@@ -233,13 +229,11 @@ def _queued(unit: _Unit) -> Optional[State]:
         return _state("wait", f"Waits for {why['parent']['ref']} to merge", None, unit.stages["build"]["ended_ms"])
     if unit.stages["build"]["status"] == "pass" and unit.stages["ai_verification"]["status"] == "pending":
         began = unit.stages["mechanical_verification"]["status"] != "pending" or unit.row["state"] == "gate_wait"
-        return _state("stop", "Verify has not resumed" if began else "Verify never started", f"Build passed. {IDLE}", unit.stages["build"]["ended_ms"],
-                      ("Start Verify", f"Start Verify for {unit.ref}."))
+        return _state("stop", "Verify has not resumed" if began else "Verify never started", f"Build passed. {IDLE}", unit.stages["build"]["ended_ms"])
     if any(c["status"] == "ready" for c in cards):
         return _state("wait", "Waits for a worker", None, since)
     if unit.stages["build"]["status"] == "pending" and cards:
-        return _state("stop", "Queued, no reason recorded", IDLE, since,
-                      ("Ask what it waits for", f"{unit.ref} is queued with no recorded reason. Find out why and start it."))
+        return _state("stop", "Queued, no reason recorded", IDLE, since)
     return None
 
 
@@ -249,9 +243,7 @@ def _verified(unit: _Unit) -> State:
     if (line := PUBLISH_HOLD_LINES.get((row["badge"], row["tone"]))) is not None:
         phrase = line.rpartition(" · ")[2]
         missing = row["tone"] == "warn"
-        return _state("stop" if missing else "unknown", phrase, "Verified locally. No pull request yet.", None,
-                      ("Restore the base branch", f"The base branch of {unit.ref} is missing, so it cannot be published. Recreate it or retarget it.")
-                      if missing else None)
+        return _state("stop" if missing else "unknown", phrase, "Verified locally. No pull request yet.")
     if tried is not None and tried["result"] == "queued":
         return _state("move", "Merging", "The forge accepted the merge and has not finished it.", tried["ts_ms"])
     if _unconfirmed(tried, gate):
@@ -261,7 +253,7 @@ def _verified(unit: _Unit) -> State:
     cells = {(c["key"], c["value"]) for c in gate["cells"]} if gate is not None else set()
     held = next((phrase for cell, phrase in _HELD.items() if cell in cells), None)
     if held is not None:
-        return _state("stop", held, IDLE, None, ("Ask for a repair", f"{held}: {unit.ref}. Repair it and verify it again."))
+        return _state("stop", held, IDLE)
     if gate is not None and gate["ready_to_land"]:
         if tried is not None and tried["result"] == "refused":
             return _state("stop", "The merge was refused", IDLE, tried["ts_ms"])
@@ -316,11 +308,6 @@ class Source(NamedTuple):
     items: Sequence[Row]
 
 
-def _ref(row: Row, workstream: str) -> str:
-    change = (row["change"] or {}).get("change_id")
-    return f"{f'#{change}' if type(change) is int else change or f'Unit {row['key']}'} of Workstream {workstream}"
-
-
 def _unit_states(source: Source) -> dict[str, State]:
     detail, extra = source.detail, source.facts["sidebar"]
     rows = {u["key"]: u for u in detail["units"]}
@@ -335,8 +322,8 @@ def _unit_states(source: Source) -> dict[str, State]:
         elif (ended := _ended(row)) is not None:
             out[key] = ended
         else:
-            out[key] = _unit_state(_Unit(lead, {s["stage"]: s for s in lead["sidebar"]["stages"]},
-                                         _ref(row, detail["workstream"]), lead["key"] in extra["verifying"], extra["landing"].get(lead["key"]), titles))
+            stages = {s["stage"]: s for s in lead["sidebar"]["stages"]}
+            out[key] = _unit_state(_Unit(lead, stages, lead["key"] in extra["verifying"], extra["landing"].get(lead["key"]), titles))
     return out
 
 
@@ -352,8 +339,7 @@ def _framing_rows(detail: Row) -> list[tuple[str, State]]:
             word = "Investigating" if detail["mode"] == "investigate" else _FRAMING[phase]
             state = _state("move", f"{word} · {count} candidates" if count > 1 else word, None, step["started_ms"])
         elif step["status"] in ("fail", "warn"):
-            state = _state("stop", f"{label} {'is blocked' if step['status'] == 'fail' else 'gave no usable result'}", IDLE, step["ended_ms"],
-                           (f"Restart {label}", f"{label} of Workstream {detail['workstream']} stopped. Find out why and start it again."))
+            state = _state("stop", f"{label} {'is blocked' if step['status'] == 'fail' else 'gave no usable result'}", IDLE, step["ended_ms"])
         elif step["status"] == "pending":
             state = _state("wait", f"{label} waits for a worker")
         else:
@@ -364,45 +350,48 @@ def _framing_rows(detail: Row) -> list[tuple[str, State]]:
 
 def _shared_rows(source: Source, states: Mapping[str, State]) -> tuple[list[tuple[str, State]], set[str]]:
     """One row per cause that holds several Units (one missing base branch, one Unit or Change they all wait for), and the
-    Units it speaks for: each keeps its own state but is counted there once."""
+    entries another row speaks for: each keeps its own state but is counted there once. An entry its Unit was retried apart
+    from says what the entry of that retry says."""
     held: dict[tuple[str, ...], list[str]] = {}
+    leads = source.facts["sidebar"]["leads"]
+    spoken = {key for key, state in states.items() if (lead := leads.get(key, key)) != key and states.get(lead) == state}
     for unit in source.detail["units"]:
         state, why = states[unit["key"]], unit["queue_reason"] or {}
+        if unit["key"] in spoken:
+            continue
         bases = [a["pins"] for a in unit["actions"] if a["kind"] == "publish_change" and not a["enabled"]]
         if state["mark"] == "stop" and bases and (unit["badge"], unit["tone"]) in PUBLISH_HOLD_LINES:
             held.setdefault(("base", str(bases[0]["repo"]).lower(), str(bases[0].get("base_branch"))), []).append(unit["key"])
         elif state["mark"] == "wait" and why.get("kind") in ("upstream_unit", "stack_parent"):
             held.setdefault((why["kind"], *why["on"], *([why["parent"]["ref"]] if why.get("parent") else [])), []).append(unit["key"])
-    out, spoken = [], set[str]()
+    out = []
     for cause, keys in held.items():
         if len(keys) < 2:
             continue
         first, spoken = states[keys[0]], spoken | set(keys)
-        ask = ("Restore the base branch", f"A missing base branch holds {len(keys)} verified Units of Workstream {source.detail['workstream']}. "
-               "Recreate it or retarget them.") if cause[0] == "base" else None
         since = min((s for k in keys if (s := states[k]["since_ms"]) is not None), default=None)
-        out.append((f"shared:{keys[0]}", _state(first["mark"], first["phrase"], f"Holds {len(keys)} Units.", since, ask, keys)))
+        out.append((f"shared:{':'.join(cause)}", _state(first["mark"], first["phrase"], f"Holds {len(keys)} Units.", since, keys)))
     return out, spoken
 
 
 def _tail(source: Source, states: Mapping[str, State]) -> Optional[State]:
     """What an open Workstream whose every known Unit is settled is: between Units, or left open."""
-    detail, work, name = source.detail, source.facts["work"], source.detail["workstream"]
+    detail, work = source.detail, source.facts["work"]
     total = len(states)
     since = max((u["change"]["merged_ms"] for u in detail["units"] if (u["change"] or {}).get("merged_ms") is not None), default=None)
     if any(s["mark"] not in ("done", "closed") for s in states.values()):
         return None
     if work["live"]:
         return _state("unknown", "Can’t tell what it is doing", "A Card is open that belongs to no Unit.")
-    if work["plan"] == "left" or not total and detail["planned_units"]:
-        return _state("stop", "Next Unit never started" if total else "No Unit has started", IDLE, since,
-                      ("Start the next Unit", f"Start the next Unit of Workstream {name}."))
-    if not total:
-        return _state("unknown", "No Unit has started", "Nothing says how many Units it needs.")
-    known = f"{'The one known Unit is' if total == 1 else f'All {total} known Units are'} {'merged' if all(s['mark'] == 'done' for s in states.values()) else 'finished'}."
+    if not total and detail["mode"] == "investigate":
+        return _state("open", "Report ready", "It is not marked Done.")
+    if work["plan"] == "left" or not total:
+        return _state("stop", "Next Unit never started" if total else "No Unit has started", IDLE, since)
+    ended = "merged" if all(s["mark"] == "done" for s in states.values()) else "finished"
+    known = f"{'The one known Unit is' if total == 1 else f'All {total} known Units are'} {ended}."
     why = {"complete": "It is not marked Done.", "unreadable": "Its plan could not be read, so it may not be finished."}.get(
         work["plan"], "No plan size, so it may not be finished.")
-    return _state("open", "Left open", f"{known} {why}", since, ("Ask if it is finished", f"Is Workstream {name} finished? Close it if so."))
+    return _state("open", "Left open", f"{known} {why}", since)
 
 
 def _closed(detail: Row) -> State:
@@ -413,9 +402,9 @@ def _closed(detail: Row) -> State:
 
 
 def _parked(state: State) -> State:
-    """A state of a paused Workstream: what only waits or stopped is held by the pause, and nobody is asked to start it."""
+    """A state of a paused Workstream: what only waits or stopped is held by the pause."""
     held = state["mark"] in ("stop", "wait")
-    return {**state, "message": None, **({"mark": "park", "phrase": "Paused by you", "reason": f"{state['phrase']}."} if held else {})}
+    return {**state, "mark": "park", "phrase": "Paused by you", "reason": f"{state['phrase']}."} if held else state
 
 
 def _not_started(detail: Row) -> Optional[int]:
@@ -441,7 +430,8 @@ def states(source: Source, paused: Optional[bool]) -> dict[str, Any]:
     rows: list[tuple[str, State]] = []
     spoken: set[str] = set()
     if closed:
-        units = {key: s if s["mark"] in ("done", "closed") else _state("open", "Not finished", "Its Workstream is Done.") for key, s in units.items()}
+        left = _state("open", "Not finished", "Its Workstream is Done.")
+        units = {key: s if s["mark"] in ("done", "closed") else left for key, s in units.items()}
         rows.append(("workstream", _closed(detail)))
     else:
         loose = [i for i in source.items if i["lane"] == "needs_you" and i["unit_key"] not in units]
@@ -453,18 +443,20 @@ def states(source: Source, paused: Optional[bool]) -> dict[str, Any]:
         if paused:
             units, rows = {k: _parked(s) for k, s in units.items()}, [(i, _parked(s)) for i, s in rows]
             count = detail["running_count"]
-            rows.insert(0, ("pause", _state("park", "Paused by you", f"{count} Card{' is' if count == 1 else 's are'} still finishing." if count else None)))
+            finishing = f"{count} Card{' is' if count == 1 else 's are'} still finishing." if count else None
+            rows.insert(0, ("pause", _state("park", "Paused by you", finishing)))
         elif paused is None:
             rows.append(("pause", _state("unknown", "Can’t tell if this is paused")))
-    served = [{"id": rid, "item_id": rid if any(i["id"] == rid for i in source.items) else None, "state": s, "filters": _filters(s)} for rid, s in rows]
-    placed = {key: {"state": s, "group": s["mark"] if s["mark"] in ("done", "closed") else "current",
+    asked = {i["id"] for i in source.items}
+    served: list[dict[str, Any]] = [{"id": rid, "item_id": rid if rid in asked else None, "state": s, "filters": _filters(s)} for rid, s in rows]
+    placed: dict[str, dict[str, Any]] = {key: {"state": s, "group": s["mark"] if s["mark"] in ("done", "closed") else "current",
                     "filters": [] if key in spoken else _filters(s)} for key, s in units.items()}
     top = _summary([s for _, s in rows] + [s for key, s in units.items() if key not in spoken]) if rows or units else \
         _state("unknown", "Can’t tell what it is doing", "Its records are incomplete.")
     filters = {f for r in (*served, *placed.values()) for f in r["filters"]}
     return {"units": placed, "sidebar": {
         "state": top, "header_mark": top["mark"], "merged_count": sum(1 for u in detail["units"] if u["activity"] == "merged"),
-        "not_started_count": _not_started(detail), "owner_session_id": source.facts["sidebar"]["owner_session_id"], "rows": served,
+        "not_started_count": _not_started(detail), "rows": served,
         "group": "done" if closed else "left_open" if top["mark"] == "open" else "active", "filters": [m for m in TALLIED if m in filters]}}
 
 

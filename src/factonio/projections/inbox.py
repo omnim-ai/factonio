@@ -335,7 +335,8 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
 def _with_states(items: Iterable[Item], replies: Iterable[Mapping[str, Any]]) -> list[Item]:
     """``items`` each with its ``sidebar`` state; a reply is as old as the block that asks for it."""
     asked = {r["card_id"]: ((r.get("block") or {}).get("event") or {}).get("created_ms") for r in replies}
-    return [{**i, "sidebar": sidebar_state.item_state(i, asked.get(i["card_id"]) if i["kind"] == "reply_blocked" else None)} for i in items]
+    return [{**i, "sidebar": sidebar_state.item_state(i, asked.get(i["card_id"]) if i["kind"] == "reply_blocked" else None)}
+            for i in items]
 
 
 def workstream_needs(view: WorkstreamView, roots: Sequence[str] = ()) -> list[dict[str, Any]]:
@@ -435,7 +436,8 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
     loose = list(loose)
     items += _with_states(reply_items(loose, roots, workstream=None, repo=None, deep_link=LOOSE_LINK), loose)
     active = {_lower(d["repo"]) for d, _ in views if d["active"]} - {""}
-    items += _with_states(harness_items(repos_payload, lambda r: not session or bool(_repo_names(r) & repo_names), roots, active), ())
+    items += _with_states(harness_items(repos_payload, lambda r: not session or bool(_repo_names(r) & repo_names), roots,
+                                        active), ())
     audits = sum(len(f["audit"]) for _, f in views) if session else sum(1 for _ in flagged)
     if focus_ids is not None:
         items = [{**i, "in_session": i["id"] in focus_ids} for i in items]

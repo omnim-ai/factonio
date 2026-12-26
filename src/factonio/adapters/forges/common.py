@@ -138,8 +138,8 @@ def validated_close(req: CloseChangeReq, forge: str) -> tuple[ChangeId, Optional
     return change_id, sha
 
 
-def land_refusal(req: LandReq, change_id: ChangeId, error: str, url: Optional[str] = None) -> LandResult:
-    return LandResult(ok=False, change_id=change_id, method=req.method, merged=False, url=url, error=error)
+def land_refusal(req: LandReq, change_id: ChangeId, error: str, url: Optional[str] = None, *, unconfirmed: bool = False) -> LandResult:
+    return LandResult(ok=False, change_id=change_id, method=req.method, merged=False, url=url, error=error, unconfirmed=unconfirmed)
 
 
 def close_outcome(change_id: ChangeId, closed: bool, head: Optional[str], failure: Optional[str],

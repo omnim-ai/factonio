@@ -763,7 +763,8 @@ def _land_with_adapter(
         return False
     res.update(ok=landed.ok, merged=landed.merged, queued=landed.state == "QUEUED", refused=landed.refused,
                landed_sha=landed.landed_sha, url=landed.url or res["url"], error=landed.error, merged_at=landed.merged_at,
-               merged_base_branch=landed.merged_base_branch, merge_commit_sha=landed.merge_commit_sha)
+               merged_base_branch=landed.merged_base_branch, merge_commit_sha=landed.merge_commit_sha,
+               **({"unconfirmed": True} if landed.unconfirmed else {}))
     return True
 
 
