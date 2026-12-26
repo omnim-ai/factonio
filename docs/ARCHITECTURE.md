@@ -120,7 +120,11 @@ prompt only. No gate reads them.
 A Workstream may deliver through an integration branch on the owner's fork. Its newest governing Trail row
 ([trail/integration.py](../src/factonio/trail/integration.py)) is the start entry or an owner's reserved
 `integration_binding` row, and [verification/delivery_target.py](../src/factonio/verification/delivery_target.py) (pure)
-decides what it means. [orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
+decides what it means. An `integration_sighting` row binds nothing: it keeps that the fork had the branch. An
+`integration_lookup` row precedes the lookup that may see it, and without an answer of the same `lookup_id` it counts as a
+sighting. A reserved `publish_intent` row precedes the writes to the fork, and another one the request for the Change. The
+`publish_change` row with their `attempt_id` is the outcome.
+[orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
 changes, and [orchestrator/integration.py](../src/factonio/orchestrator/integration.py) gives a bound Build its local base.
 [`repos/integration_mirror.py`](../src/factonio/repos/integration_mirror.py) only ever creates the local branch, under
 Git's own locks. When the Trail row was not committed, it takes back what was just created for it, a quick start's seed
@@ -259,7 +263,7 @@ handlers and evaluators but can only read: no recording, no judge, no Arena noti
 [agent_tools_sdk_observers.py](../src/factonio/entrypoints/agent_tools_sdk_observers.py) adds passive turn, compaction and
 completed-request hooks that feed corroborated events to the native observation rules, and informational reasoning
 discovery. Only the offline suites `tests/sdk_*.py` load these two modules. Native `register(ctx)` stays the one live
-registration.
+registration. [hermes-dependencies.md](hermes-dependencies.md) accounts for every native dependency that remains.
 
 Forge adapters ([adapters/](../src/factonio/adapters/__init__.py)) are registered explicitly in code, before the
 first access to any adapter registry (`registries.defer_adapters`).

@@ -118,7 +118,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 ## Integration fork (owner-only)
 
-Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. These settings only record the destination and its policies: fork delivery is not available yet. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
+Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. A Workstream with an [integration branch](#integration-branch-of-a-workstream) [publishes its Units there](#publishing-a-unit-to-the-fork). Landing them on the fork and the combined upstream Change are not available yet. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
 
 ```bash
 git -C ~/dev/app remote add fork git@github.com:me/app.git   # the remote must exist first
@@ -180,9 +180,56 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
   checks stops it.
 - Restacking or updating the base of a Change follows the same ownership: one that comes from a bound or paused
   Workstream's branch is refused, whichever Workstream is named.
-- Setting the same branch again repeats every check of the local branch against the fork and records nothing.
+- Setting the same branch again repeats every check of the local branch against the fork and changes nothing.
+- Until a branch is recorded as seen on the fork, each start, owner's `--set` or publication writes an `integration_lookup`
+  row before it looks there. If the Decision Trail cannot take that row, the request is refused without looking
+  (`state_unknown`, for a publication `unrecorded`). Once a publication has its `publish_intent` row, that one stands in. The
+  answer is recorded before anything else is read or fetched: `integration_sighting` when the branch is there, else a second
+  `integration_lookup` row (`absent`, or `failed` when the fork could not be read). A lookup without a recorded answer counts
+  as a possible sighting, and a later lookup does not change that. These rows keep the `binding_revision`, approvals and
+  Verification, and only stop a later publication from creating the branch again. The first start of a new installation,
+  whose Trail is still empty, records no lookup.
 - Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
   or clears it.
+
+### Publishing a Unit to the fork
+
+```bash
+hermes factonio publish-change acme/app <branch> --target integration --workstream <workstream> \
+  --expected-head-sha <sha> --title "Add invoices"   # or factonio_publish_change with target and workstream
+```
+
+- It needs a passing local round of that Unit at exactly this commit, against the current commit of the local integration
+  branch and under the current binding. The agent tool also follows `integration_publish_policy`. The owner's own command
+  is its approval. The destination, remote and base come from the settings, so another `--base` or `--remote` is refused.
+- The first publication creates the integration branch on the fork, at the verified base commit and only while it is
+  confirmed absent. If somebody creates it first, theirs stays and the call stops (`base_race`). A branch that cannot be read
+  is not absent (`base_check_failed`). One that was there before, or may have been, is not created again
+  (`base_disappeared`): restore it on the fork, or set an integration branch with a new name. Clearing and setting the same
+  branch again does not help, because its earlier records stay. The refusal covers every branch the Decision Trail records as
+  seen there, by a binding, a start, an owner's `--set` or a publication, even a failed one. It also covers a binding by an
+  older version, which did not record where the branch was read from, and a lookup without a recorded answer. A creation that
+  timed out or lost its connection (`base_unconfirmed`) counts too, because the branch may still arrive. Only a push that the
+  fork certainly refused may be repeated (`base_create_failed`). A publication records its lookup before it asks the fork, so
+  what it saw still counts when it is killed or its `publish_change` row cannot be written.
+- A `publish_intent` row is written before anything on the fork, and a second one before the Change is requested. If the
+  Decision Trail cannot take a row, that step is not made (`unrecorded`). While the attempt has no `publish_change` row (the
+  Trail failed later, or the command was interrupted), what its rows announced counts as possibly created.
+  When a refusal cannot be recorded, the result keeps its `check` and adds `recorded: false`.
+- Only the verified commit is pushed, to the Unit's branch on the fork, never forced and never to `origin`. Neither branch
+  may be the fork's or the upstream's default branch.
+- It counts as published once the Change was read back on the fork with the right repositories, branches and commit, and
+  the `publish_change` row was written. Otherwise the result says what was pushed or created, `residual_refs` lists the
+  branches left on the fork, and `unconfirmed` marks an effect whose outcome is unknown. Nothing is removed.
+- Run the same command again to continue. It uses the open Change of the branch and never opens a second one. If one
+  already delivered this commit and is closed or merged, the call is refused (`change_settled`), also when only an
+  unanswered creation can have opened it. `change_id` and `url` name a Change found after such a call. It is also refused
+  while a Change of the branch is open against another base (`change_conflict`), or when a recorded one is no longer a
+  Change of that branch on the fork (`change_unidentified`).
+- When the forge gave no clear answer to the request for a Change (a timeout, a lost connection, a server error), it may
+  still open it. Until one is listed, the call is refused (`change_unconfirmed`) instead of requesting a second one. If none
+  ever appears, open it by hand on the fork, from the Unit's branch to the integration branch, and publish again. A request
+  that the forge refused can simply be repeated.
 
 ## Specialist reviewers
 
