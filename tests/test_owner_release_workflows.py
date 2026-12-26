@@ -564,7 +564,13 @@ class TestCiShellSteps(unittest.TestCase):
         gh, log, summary = self.tmp / "bin" / "gh", self.tmp / "gh.log", self.tmp / "summary"
         gh.write_text('#!/bin/sh\necho "$*" >> "$LOG"\n[ "$2" != "$FAIL" ] || exit 1\n[ "$2" = download ] || echo "11 12"\n')
         gh.chmod(0o755)
-        for fail, calls in (("list", 1), ("download", 1 + 3)):  # one log across both rounds
+        git = ["git", "-C", str(self.tmp / "factonio"), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.tmp / "factonio")], check=True)
+        for args in (["commit", "-qm", "base"], ["checkout", "-qb", "pr"], ["commit", "-qm", "pr"], ["checkout", "-q", "main"],
+                     ["commit", "-qm", "tested base"], ["tag", "tested"], ["merge", "-q", "--no-ff", "-m", "merge", "pr"]):
+            subprocess.run([*git, *args, *(["--allow-empty"] if args[0] == "commit" else [])], check=True)
+        tested = subprocess.run([*git, "rev-parse", "tested"], check=True, capture_output=True, text=True).stdout.strip()
+        for fail, calls in (("list", 2), ("download", 2 + 6)):  # one log across both rounds
             env = {**self.base_env, "LOG": str(log), "FAIL": fail, "GITHUB_REPOSITORY": "o/r",
                    "RUNNER_TEMP": str(self.tmp), "GITHUB_STEP_SUMMARY": str(summary)}
             self.assertEqual(_bash(fetch["run"], env, self.tmp).returncode, 0, fail)
@@ -572,9 +578,14 @@ class TestCiShellSteps(unittest.TestCase):
             shown = _bash(f"cd '{PLUGIN_ROOT}'\n{show['run']}", env, self.tmp)
             self.assertEqual((shown.returncode, shown.stdout[-19:]), (0, "timing unavailable\n"), fail)
             self.assertTrue(summary.read_text().endswith(shown.stdout))
-        _, listed, first, _ = log.read_text().splitlines()
+        listed, first, _, base, base_run, _ = log.read_text().splitlines()[2:]
         self.assertTrue(listed.startswith("run list -R o/r -w ci.yml -b main -e push -s success -L 5 --json databaseId"))
         self.assertEqual(first, f"run download 11 -R o/r -p coverage-shard-* -D {self.tmp}/main-runs/11")
+        self.assertTrue(base.startswith(f"run list -R o/r -w ci.yml -b main -e push -s success -L 1 -c {tested} --json"), base)
+        self.assertEqual(base_run, f"run download 11 -R o/r -p coverage-shard-* -D {self.tmp}/base-run")
+        shutil.rmtree(self.tmp / "factonio")  # without the merge, no other run may stand in for the tested base
+        self.assertEqual(_bash(fetch["run"], {**env, "FAIL": ""}, self.tmp).returncode, 0)
+        self.assertNotIn(" -c ", "\n".join(log.read_text().splitlines()[8:]))
 
     def test_ci_benchmark_validation_and_the_publisher_policy_agree(self) -> None:
         script = _step(CI["jobs"]["benchmarks"], name="Measure cold and history journeys")["run"]
