@@ -58,7 +58,6 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("resume_workstream", "Workstream resumed", "lifecycle", "key"),
     DecisionType("spawn_build", "Build spawned", "lifecycle", "routine", ("spawn_implement",)),
     DecisionType("spawn_verify", "Verification spawned", "lifecycle", "routine"),
-    DecisionType("reuse_verify", "Verification round reused", "lifecycle", "routine"),
     DecisionType("spawn_design", "Design spawned", "lifecycle", "routine"),
     DecisionType("skip_design", "Design skipped", "lifecycle", "routine"),
     DecisionType("spawn_arena", "Arena spawned", "lifecycle", "routine"),

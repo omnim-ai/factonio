@@ -7,6 +7,9 @@ its Build's earlier runs included), its one governing head and its governing che
 trail order, and picks each round's governing receipt at its governing head; the current round compares that
 recording with the live run at the same head (`live_progress.merge_live_gates` precedence). Missing or ambiguous
 scope, window or head attributes nothing: no receipt is borrowed between repositories, targets, revisions or rounds.
+A Retry that keeps its commit may start its Verify on the receipt an earlier Build passed with. That receipt lies in the
+earlier window, so the round is given it by the id its own Verify row names, only where it has none and the receipt holds
+nothing: what a round shows can so be filled in, never a hold added, dropped or replaced.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, NamedTuple, Optional
 
 from ...foundation.validators import FULL_SHA_RE
@@ -21,15 +25,18 @@ from .core import Card, low_text, norm_phase, positive_int, repo_key, ts_seconds
 
 BUILTIN_CHECKS: tuple[str, ...] = ("verify-code", "verify-behavior")
 Target = tuple[str, str, Any]  # (canonical repo key, target_mode, pr_number | branch)
+_HOLDS_NOTHING = ("pass", "skipped")  # the recorded statuses of a receipt that never blocks its Unit
 UNIT_EVIDENCE = "unit_evidence"  # the private `meta` key `build_unit` reads a `UnitEvidence` under
 
 
 class ReceiptIndex(NamedTuple):
     """A workstream's receipts by `Target`: recorded ones in trail order (each non-null ``decision_id`` once, its
-    newest copy) and live runs."""
+    newest copy) and live runs. ``started_on`` and ``asked``: `trail.reserved_rows.TrailLinks` ``receipts`` and ``asked``."""
 
     recorded: Mapping[Target, Sequence[Mapping[str, Any]]]
     live: Mapping[Target, Sequence[Mapping[str, Any]]]
+    started_on: Mapping[str, str] = MappingProxyType({})
+    asked: Mapping[str, str] = MappingProxyType({})
 
 
 class UnitEvidence(NamedTuple):
@@ -51,7 +58,8 @@ def receipt_target(receipt: Mapping[str, Any]) -> Optional[Target]:
     return (repo, "local", branch) if mode == "local" and isinstance(branch, str) and branch else None
 
 
-def receipt_index(receipts: Iterable[Any]) -> ReceiptIndex:
+def receipt_index(receipts: Iterable[Any], started_on: Mapping[str, str] = MappingProxyType({}),
+                  asked: Mapping[str, str] = MappingProxyType({})) -> ReceiptIndex:
     """`ReceiptIndex` of ``receipts`` (oldest first, live runs anywhere among them)."""
     recorded: dict[Target, list[Mapping[str, Any]]] = {}
     live: dict[Target, list[Mapping[str, Any]]] = {}
@@ -63,7 +71,7 @@ def receipt_index(receipts: Iterable[Any]) -> ReceiptIndex:
         if isinstance(did, str):
             seen.add(did)
         (live if receipt.get("live") is True else recorded).setdefault(target, []).append(receipt)
-    return ReceiptIndex({k: v[::-1] for k, v in recorded.items()}, {k: v[::-1] for k, v in live.items()})
+    return ReceiptIndex({k: v[::-1] for k, v in recorded.items()}, {k: v[::-1] for k, v in live.items()}, started_on, asked)
 
 
 EMPTY_EVIDENCE = UnitEvidence(ReceiptIndex({}, {}), {})
@@ -221,19 +229,39 @@ def _live(plan: RoundPlan, index: ReceiptIndex) -> Optional[tuple[float, Mapping
     return best
 
 
+def predates(build: Optional[Card], ts: Any, index: ReceiptIndex) -> bool:
+    """Whether ``ts`` is before the Decision Trail says ``build`` was asked for; the board dates a Build only to the second."""
+    asked = index.asked.get(str(build.get("id"))) if build is not None else None
+    return asked is not None and (ts_seconds(ts) or 0) < (ts_seconds(asked) or 0)
+
+
+def _started_on(plan: RoundPlan, index: ReceiptIndex) -> Optional[Mapping[str, Any]]:
+    """The newest receipt the round's own Verify was started on, of its target, at its governing head and holding nothing."""
+    named = {index.started_on.get(str(c.get("id"))) for c in plan.active} - {None}
+    read = index.recorded.get(plan.target, ()) if plan.target is not None and named else ()
+    return next((r for r in reversed(read) if r.get("decision_id") in named and str(r.get("head_sha")).lower() == plan.head
+                 and r.get("status") in _HOLDS_NOTHING), None)
+
+
 def attribute(plans: Sequence[RoundPlan], index: ReceiptIndex) -> tuple[RoundReceipts, ...]:
     """Each round's `RoundReceipts`: its newest recorded receipt at its governing head and every distinct one before
     it in trail order; the current round's live run at that head replaces that recording (and every one recorded no
-    later than its start) when it started no earlier, like `merge_live_gates`."""
+    later than its start) when it started no earlier, like `merge_live_gates`. A round without either has the receipt it was
+    started on (`_started_on`), and before its Verify starts none that only passed before its Build was asked for."""
     out = []
     for i, (plan, found) in enumerate(zip(plans, _bucket(plans, index), strict=True)):
         at = max((j for j, r in enumerate(found) if plan.head and str(r.get("head_sha")).lower() == plan.head),
                  default=None)
+        if at is not None and not plan.active and predates(plan.build, found[at].get("ts"), index) \
+                and found[at].get("status") in _HOLDS_NOTHING:
+            at = None
         live = _live(plan, index) if i == len(plans) - 1 else None
         recorded_at = ts_seconds(found[at].get("ts")) if at is not None else None
         if live is not None and (recorded_at is None or live[0] >= recorded_at):
             earlier = [r for r in found if (ts_seconds(r.get("ts")) or math.inf) <= live[0]]
             out.append(RoundReceipts(live[1], tuple(earlier)))
+        elif at is None:
+            out.append(RoundReceipts(_started_on(plan, index), ()))
         else:
-            out.append(RoundReceipts(found[at] if at is not None else None, tuple(found[:at] if at else ())))
+            out.append(RoundReceipts(found[at], tuple(found[:at])))
     return tuple(out)

@@ -3,11 +3,8 @@ created the round and one that got it back read the same Cards."""
 
 from __future__ import annotations
 
-import sqlite3
 from typing import Any, Mapping, Optional
 
-from .. import trail
-from ..foundation.vocabulary import ROUND_REUSE_DECISION
 from .common import facade, mapping_or_empty, unit_field
 from .verify_cards import acceptance_result, mode_result
 
@@ -95,22 +92,3 @@ def round_result(ctx: Mapping[str, Any], conn: Any, evidence: Mapping[str, Any],
         "spawned_cards": cards,
         **({"round_reused": True} if reused else {}),
     }
-
-
-def reuse_round(ctx: Mapping[str, Any], conn: Any, active: Mapping[str, Any], mode: Optional[dict[str, Any]],
-                panel: Optional[dict[str, Any]]) -> dict[str, Any]:
-    """The result of the ``active`` round handed back to this call. When another Mechanical Verification receipt than the
-    round's own led here, one `ROUND_REUSE_DECISION` row per pair says so. Display only: a Trail that refuses it never
-    fails the round."""
-    receipt, round_id = ctx.get("mv_evidence", {}).get("mechanical_verify_decision_id"), active.get("round_id")
-    if receipt and round_id and receipt != active.get("mechanical_verify_decision_id"):
-        try:
-            trail.log_decision_idempotent(
-                ROUND_REUSE_DECISION, workstream=ctx["workstream"], repo_slug=ctx["slug"], phase="verify",
-                card_id=ctx["impl_card_id"] or "", why=f"Verify round {round_id} is still active for this commit",
-                result="recorded", idempotency_key=f"{ROUND_REUSE_DECISION}:{round_id}:{receipt}",
-                evidence={"round_id": round_id, "mechanical_verify_decision_id": receipt, "pr_number": ctx["pr"],
-                          **ctx["target_info"], **unit_field(ctx.get("unit"))})
-        except (sqlite3.Error, OSError, ValueError) as exc:
-            facade().logger.warning("Verify round %s was reused but the Decision Trail did not record it (%s)", round_id, type(exc).__name__)
-    return round_result(ctx, conn, active, mode=mode, panel=panel, reused=True)

@@ -40,8 +40,6 @@ RERUN_OWNER_ONLY_ERROR = ("a specialist rerun is owner-only: the owner or the Or
                           "the factonio worker profile and Kanban worker runs")
 SPECIALIST_RESULT_DECISION = "specialist_result"
 SPECIALIST_ATTEMPT_DECISIONS = (RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION)
-# Verify handed the active round back to a local run instead of starting one (`orchestrator.verify`): display only.
-ROUND_REUSE_DECISION = "reuse_verify"
 # Private key of a `repos.specialist_gate.specialist_reviews` review (never served): failing reviewer id -> the id of the
 # Card run that decided it.
 DECIDING_RUNS = "_deciding_run_ids"

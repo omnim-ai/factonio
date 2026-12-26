@@ -378,19 +378,18 @@ contract: every label, state, eligibility and change notification a `/v2` client
   gate verdict, landing or refresh.
 - `sidebar.py` (pure) serves each Unit's optional `sidebar`, one object on both reads: its current round's stages and
   reviewers, the round strip, the pull request status and the lines changed. The newest Build governs from the moment
-  it is recorded, and an amendment waits for the Build stamped with its decision. Recorded links
-  decide which evidence is current (`trail/reserved_rows.py` `round_links_on`). A Verify round names its Build and the
-  Mechanical Verification receipt it stands on, so a retry of the same commit reads the receipt it reused. The time decides only
-  where no row links the two, and a tie within one second then counts as older. A merge or close brings nothing retired
-  back, except the review a landing names. `mechanical_verify.py` records a local run's start
-  as `local_run` on its Decision Trail row, with the run a new CI result reuses. When Verify hands the active round back
-  to a newer run, `verify_result.py` records it in a `reuse_verify` row, and that round's results stay current. No gate,
-  verdict or reuse rule reads either record. A past round shows only that it happened. The last round of a merged Unit
+  it is recorded, and an amendment waits for the Build stamped with its decision. A newer Mechanical Verification
+  replaces Checks only. AI and reviewer results stay until newer ones, a new Build or an amendment replace them,
+  whether the pull request is open, merged or closed. A past round shows only that it happened. The last round of a merged Unit
   keeps its result when no specialist review applied or the landing recorded a usable one, else it is `unknown`. A retry
   that names no pull request keeps its own entry, with the required reviewers of its Unit's pull request. The full
   review stays there. The lines changed are measured between the exact commits the forge names when the Merge Gate or a
   local branch's Mechanical Verification is read (`repos/change_diff.py`) and stored beside it, never during a
   Dashboard read. It is display only.
+- A retry that keeps its commit can start its Verify on the receipt an earlier Build passed with. The opened Unit and its
+  `sidebar` both read it from `evidence.attribute`, by the receipt id that round's own `spawn_verify` row names
+  (`trail/reserved_rows.py` `round_links_on`), within one Workstream, Unit, Repository, target and commit. It only fills a
+  missing receipt with one that holds nothing, so it never adds, drops or replaces a hold on landing.
 - `stack_parent.py` explains a Queued Unit whose passed Build is stacked on an unlanded PR or MR of its own
   Workstream (`queue_reason` `stack_parent`). The view memoizes clock-free candidates. The router decides per request
   which still hold, by the stored Merge Gate snapshot's own deadline and one Decision Trail read of recorded landings.

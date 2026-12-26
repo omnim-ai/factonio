@@ -70,7 +70,7 @@ from .verify_identity import (
     review_target,
 )
 from .verify_prior import guard_recurrences, lane_body, verify_round_inputs
-from .verify_result import LANE_ID_KEYS, reuse_round, round_result
+from .verify_result import LANE_ID_KEYS, round_result
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan
 
 
@@ -288,7 +288,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
     with open_board(ctx["board"]) as conn:
         active = active_round(ctx, conn, policy, specialists)
         if active is not None:
-            return reuse_round(ctx, conn, active, mode, None)
+            return round_result(ctx, conn, active, mode=mode, panel=None, reused=True)
         with staged_round(ctx, conn):
             diff_id = create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']}", body=diff_body,
                                          skill="factonio:verify-code", model=code_lane_model, lane="code")
@@ -399,7 +399,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
     with open_board(ctx["board"]) as conn:
         active = active_round(ctx, conn, policy, specialists)
         if active is not None:
-            return reuse_round(ctx, conn, active, mode, panel)
+            return round_result(ctx, conn, active, mode=mode, panel=panel, reused=True)
         with staged_round(ctx, conn):
             lanes = [spawn_panel_lane(ctx, conn, lane) for lane in plan]
             lane_ids = [lane[k] for lane in lanes for k in LANE_ID_KEYS if lane[k]]
@@ -514,7 +514,7 @@ def spawn_verification_pair(
     hold, where the Card creation point refuses (`CardCreationRefused`, a ``ValueError``) a paused Workstream, so a
     pause recorded while the gate ran creates no Card. In that same hold an equivalent request (the same `review_key`
     and required policy revision) whose round still has an active Card gets that round back, with ``round_reused: true``
-    and no new Card (`verify_identity.active_round`; `verify_result.reuse_round` may record the reuse). An active round that cannot be returned whole, or that a
+    and no new Card or row (`verify_identity.active_round`). An active round that cannot be returned whole, or that a
     newer round of the same Unit and target replaced at the Merge Gate, is ``CardStateUnknown``. ``resume_of`` (the
     owner's resume of that pause) creates a fresh full round under the pause hold Card, each Card keyed uniquely to this call (`_resume_key`), and verifies
     the exact recorded ``head_sha`` of a local target whether or not its branch still points there (Mechanical
