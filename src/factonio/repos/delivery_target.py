@@ -30,7 +30,7 @@ from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, repo_forg
 from .gate_query import GateQueryError, gate_graphql
 from .git_ops import gh_call_kwargs, repo_host, validate_remote
 from .integration_fork import integration_policy, resolve_integration_fork
-from . import publish_change
+from . import publish_change, publish_fork
 from .pause_gate import UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, governing_binding
 from .pr_gate import head_repository
 from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo
@@ -191,13 +191,29 @@ def publish_pr(repo_spec: str, branch: str, *, approved_binding: Optional[str] =
         return publish_change.publish_pr(repo_spec, branch, workstream=workstream, **publication)
 
 
-def deliver_bound(decision: DeliveryDecision) -> dict[str, Any]:
-    """The shared dispatch of a consented decision for a bound Workstream. Fork publication, fork landing and the
-    combined release are not implemented yet, so it refuses before any Git or forge write and reports the exact route
-    and head it was given.
+def _current_route(decision: DeliveryDecision) -> tuple[dict[str, Any], DeliveryRoute]:
+    """The registry entry and route of a cleared publication as they are now; `DeliveryRefused` when there is none."""
+    entry = get_repo(decision.route.slug)
+    if entry is None:
+        raise DeliveryRefused("repo", "the Repository is no longer registered")
+    return entry, resolve_delivery_route(entry, "publish", {**dict(decision.terms), "target": decision.route.target},
+                                         workstream=decision.route.workstream, upstream_policy="ask")
 
-    shortcut: every bound route refuses here, replace per stage when that delivery ships."""
+
+def deliver_bound(decision: DeliveryDecision, *, card_id: Optional[str] = None, actor: Optional[str] = None
+                  ) -> dict[str, Any]:
+    """The shared dispatch of a consented decision for a bound Workstream: a Unit is published to the fork
+    (`publish_fork.publish_unit`). Fork landing and the combined release are not implemented yet, so they refuse before any
+    Git or forge write and report the exact route and head they were given.
+
+    shortcut: every other bound route refuses here, replace per stage when that delivery ships."""
     route = decision.route
+    if (route.operation, route.stage) == ("publish", "unit"):
+        with delivery_held(None) as unheld:
+            if unheld is not None:
+                return {"ok": False, "refused": True, "published": False, "pushed": False, "created": False,
+                        **route_facts(route), **unheld}
+            return publish_fork.publish_unit(decision, _current_route, card_id=card_id, actor=actor)
     return {"ok": False, "refused": True, "check": "integration_unavailable", "head_sha": decision.head_sha,
             "change": decision.change, **route_facts(route),
             "error": f"{route.operation} with target={route.target} is not available yet for a Workstream with an "

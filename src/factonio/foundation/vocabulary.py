@@ -50,6 +50,13 @@ MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 LAND_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
 # Where a Change is delivered: the owner's integration fork, or the registered Repository.
 DELIVERY_TARGETS: tuple[str, ...] = ("integration", "upstream")
+
+
+def on_fork(evidence: Mapping[str, Any]) -> bool:
+    """Whether a delivery row's Change is on the integration fork, whose Change numbers never name an upstream one."""
+    return evidence.get("target") == "integration"
+
+
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Hermes's `none` + `VALID_REASONING_EFFORTS`; `none` is a real level (thinking off), never "unset".
@@ -101,6 +108,20 @@ ORIGIN_DECISIONS: tuple[str, ...] = ("start_workstream", WORKSTREAM_BOARD_DECISI
 INTEGRATION_BINDING_DECISION = "integration_binding"
 BINDING_DECISIONS: tuple[str, ...] = ("start_workstream", INTEGRATION_BINDING_DECISION)
 BINDING_KEY, BINDING_FORK_KEY = "integration_branch", "integration_fork"
+# Where a bound branch was read from: ``fork``, or ``upstream`` when the fork positively had none yet.
+BINDING_SEED_KEY = "integration_seed"
+# `trail.db` decision name of a start, owner request or publication that saw the branch on the fork (reserved), with the
+# keys of a binding. It binds nothing: it only keeps that the fork had the branch, also when the request changed nothing or
+# was refused.
+INTEGRATION_SIGHTING_DECISION = "integration_sighting"
+# `trail.db` decision name of such a request about to look for the branch on the fork (reserved), with an `LOOKUP_ID_KEY`. Its
+# answer repeats that id: a sighting, or a second row of this name whose `LOOKUP_ANSWER_KEY` says that the fork showed none.
+# Without an answer the branch counts as possibly seen.
+INTEGRATION_LOOKUP_DECISION = "integration_lookup"
+LOOKUP_ID_KEY, LOOKUP_ANSWER_KEY = "lookup_id", "answer"
+# `trail.db` decision name of a fork publication about to write there (reserved). The ``publish_change`` row with the same
+# ``attempt_id`` is its outcome; without one, everything it may have done counts as possibly done.
+PUBLISH_INTENT_DECISION = "publish_intent"
 # The two owner choices on a Design Card, each keyed by every spelling that records it (the orchestrator's legacy
 # ``design_approved`` / ``design_revision_requested`` included): one source for `design_awaiting` and the once-only rule.
 DESIGN_DECISION_CHOICES: dict[str, str] = {
