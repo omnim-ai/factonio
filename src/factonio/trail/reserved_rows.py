@@ -19,7 +19,7 @@ from ..foundation.vocabulary import (
     stored_text,
 )
 from .audit import evidence_object
-from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry
+from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry, workstream_column
 
 _T = TypeVar("_T")
 
@@ -157,6 +157,25 @@ def rerun_rounds(reruns: Sequence[Mapping[str, Any]], *, conn: Optional[sqlite3.
                 for row, raw in zip(enrich(on, stored), stored, strict=True)]
 
     return read(conn) if conn is not None else _read_reserved_rows(read, [], db_path)
+
+
+def check_cards_on(conn: Optional[sqlite3.Connection], workstreams: Sequence[str]) -> dict[str, str]:
+    """``{built-in check Card id: when its Verify round was recorded}`` of ``workstreams``, superseded rounds too, on the lent
+    ``conn``. A round and its Cards commit together, so this is when each was created, exact where the board keeps only the
+    second. Display only; ``sqlite3.Error`` propagates."""
+    if conn is None or conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'").fetchone() is None:
+        return {}
+    out: dict[str, str] = {}
+    for ts, raw in conn.execute("SELECT ts, evidence_json FROM decisions WHERE decision = 'spawn_verify' AND "
+                                f"{workstream_column(conn, 'decisions')} IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+                                (json.dumps(list(workstreams)),)):
+        evidence = evidence_object(raw) or {}
+        lanes = evidence.get("panel_lanes")
+        for lane in (evidence, *(lanes if isinstance(lanes, list) else ())):
+            for key in ("verify_code_task_id", "verify_behavior_task_id"):
+                if isinstance(lane, Mapping) and isinstance(cid := lane.get(key), str):
+                    out.setdefault(cid, str(ts))
+    return out
 
 
 def keyed_decision(idempotency_key: str, *, db_path: Optional[Path] = None) -> Optional[tuple[str, dict[str, Any]]]:

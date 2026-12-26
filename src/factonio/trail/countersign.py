@@ -361,20 +361,6 @@ def specialist_countersign_rows(conn: sqlite3.Connection, repo: Any, change_id: 
     return _change_rows(conn, _FIND_SQL, (SPECIALIST_COUNTERSIGN_DECISION,), repo, change_id)
 
 
-def accepted_specialists_on(conn: Optional[sqlite3.Connection]) -> dict[str, list[str]]:
-    """``{specialist Card id: when the owner accepted its result}`` of every active ``countersign_specialist`` row on the
-    caller's ``conn``. What was accepted then, never whether it still covers a review: display only."""
-    if conn is None or conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone() is None:
-        return {}
-    rows = [r for r in enrich(conn, conn.execute(_FIND_SQL, (SPECIALIST_COUNTERSIGN_DECISION,)).fetchall()) if r["is_superseded"] is False]
-    out: dict[str, list[str]] = {}
-    for row in rows:
-        for shown in row["evidence"].get("reviewers") or ():
-            if isinstance(shown, Mapping):
-                out.setdefault(str(shown.get("card_id")), []).append(str(row["ts"]))
-    return out
-
-
 def covering_countersign_id(
     conn: sqlite3.Connection, *, repo: Any, change_id: Any, head_sha: Any, failing_card_ids: Iterable[Any],
     panel_id: Any,

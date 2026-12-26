@@ -7,8 +7,9 @@ This module only decides which of those facts belong to the round the Unit is in
 the moment it is recorded, wherever its Card was grouped (a merge-only one keeps evidence while its commit has not changed),
 and so does its newest local Mechanical Verification run, read from what Mechanical Verification recorded
 (`live_progress.LOCAL_RUN_KEY`), never worked out from its results. Each check Card and reviewer attempt is then judged on its
-own. A round that is over reads what was recorded before it ended. Missing evidence is ``unknown`` or ``None``, never a pass,
-a zero or idle work.
+own. A round that is over reads what its own checks and required reviews had said by then, never what the owner accepted. A
+retry that names no pull request owes the reviewers of its Unit's entry that does. Missing evidence is ``unknown`` or ``None``,
+never a pass, a zero or idle work.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.retry_charges import unit_reruns
 from .retry_limit import assessments_after
 from .served import served_text
+from .specialists import RECORDED_ROUNDS
 from .unit_history import REVIEWER_MARKS, UnitHistory, fold_marks, verify_state
 from .workstream_units import (
     CHECK_STAGE, QUEUED, Card, WorkstreamFacts, attempt_timer, build_stage, card_stage, epoch_ms, mv_receipt, specialist_hold,
@@ -47,6 +49,8 @@ UNKNOWN = "unknown"
 _PASSED = ("pass", "warn", "skipped")
 _SETTLED = ("merged", "closed")
 _OWED = "owed"  # a reviewer whose result is still to come, whatever an older one said
+# What a required review gave a round that is over; any other state is a result nobody can read.
+_REVIEWED = {"pass": "pass", "reject": "fail", "crashed": "fail", "inconclusive": "warn"}
 # What a box says in ``description`` (its accessible text); any other result is unknown.
 _ROUND_WORDS = {"pass": "passed", "fail": "failed", "warn": "passed with a warning or inconclusive", "running": "running",
                 "pending": "not finished", "needs_input": "needs input"}
@@ -76,6 +80,7 @@ class _Scope(NamedTuple):
     status: Mapping[str, Any]  # Build id -> its board status, archived Builds included
     rounds: Mapping[str, tuple[UnitInput, Sequence[RoundPlan], int]]  # Build id -> its round, whichever Unit row holds it
     assessments: Mapping[str, Sequence[tuple[str, str]]]
+    changes: Mapping[str, UnitInput]  # newest Build id of a Unit -> its entry that has a Change, wherever that Build is
 
 
 class _Current(NamedTuple):
@@ -125,6 +130,23 @@ def _unit_builds(units: Sequence[UnitInput], facts: WorkstreamFacts, idents: Map
         named = [at for at, _ in stamped.get(found, ())] if found is not None else []
         out[str(unit.row["key"])] = sorted(named + (unnamed.get(found[0], []) if found is not None and shared <= {found} else []))
     return out
+
+
+def _newest(unit: UnitInput, scope: _Scope) -> Optional[str]:
+    builds = scope.builds[str(unit.row["key"])]
+    return builds[-1][2] if builds else None
+
+
+def _lead(unit: UnitInput, scope: _Scope) -> UnitInput:
+    """The entry that holds the newest Build of ``unit``, itself when the board shows none."""
+    newest = _newest(unit, scope)
+    lead = scope.rounds.get(newest or "", (unit,))[0]
+    return lead if _newest(lead, scope) == newest else unit
+
+
+def _linked(unit: UnitInput, scope: _Scope) -> Optional[UnitInput]:
+    """The Unit's entry with a Change, for one that names none."""
+    return scope.changes.get(_newest(unit, scope) or "") if unit.detail["change"] is None else None
 
 
 def _amended(view: Optional[Row], build: Optional[Card]) -> bool:
@@ -180,6 +202,11 @@ def _local_run(found: RoundReceipts) -> Optional[Row]:
     return next((r for r in reversed(found.earlier) if r.get("head_sha") == last.get("head_sha")), None)
 
 
+def _created(card: Card, scope: _Scope) -> Optional[float]:
+    """When a check Card was created: as its Verify round recorded it, else the second the board keeps."""
+    return ts_seconds(scope.facts.recorded.get(str(card.get("id"))) or card.get("created_at"))
+
+
 def _made_for(build: Optional[Card], card: Optional[Card], at: Optional[float], scope: _Scope) -> bool:
     """Whether a reviewer Card, asked for ``at``, reviews ``build``: its own parent says so, else the time does."""
     if build is None:
@@ -221,8 +248,7 @@ def _current(unit: UnitInput, plan: Sequence[RoundPlan], scope: _Scope) -> _Curr
     attempts = {r.get("id"): r.get("attempts") for r in _decided(unit, scope).get("reviewers") or ()}
     times = {r["id"]: ts_seconds((attempts.get(r["id"]) or [{"ts": asked}])[-1].get("ts")) for r in reviewers}
     older = {r["id"] for r in reviewers if since is not None and (t := times[r["id"]]) is not None and t < since}
-    old = {str(c.get("id")) for c in last.active  # the board dates its Cards to the second
-           if since is not None and (t := ts_seconds(c.get("created_at"))) is not None and t < int(since)}
+    old = {str(c.get("id")) for c in last.active if since is not None and (t := _created(c, scope)) is not None and t < since}
     if since is not None and run is not None and receipt_status(run) != "fail" and len(old) == len(last.active):
         asked_of = (_in_force(attempts.get(r["id"]), since).get("card_id") or r["card_id"] for r in reviewers)
         if any(_open_since(c, since) for c in (*last.active, *(scope.cards.get(str(cid)) for cid in asked_of))):
@@ -313,32 +339,32 @@ def _charge(build: str, scope: _Scope, counted: Optional[Collection[str]]) -> Op
 
 
 def _review_mark(required: Sequence[tuple[str, bool]], checked: bool) -> Optional[str]:
-    """The mark of the ``required`` reviewers' ``(state, accepted)``; ``None`` once all passed or none is required. One
-    nobody asked for yet is missing evidence only once the AI checks before it passed (``checked``)."""
+    """The mark of the current round's ``required`` reviewers' ``(state, accepted)``; ``None`` once all passed or none is
+    required. One nobody asked for yet is missing evidence only once the AI checks before it passed (``checked``)."""
     marks = ["warn" if accepted else "pending" if state == _OWED or state in ("missing", "not_started") and not checked
              else REVIEWER_MARKS.get(state, "fail") for state, accepted in required]
     present = [m for m in marks if m is not None]
     return fold_marks(present) if present else None
 
 
-def _reviews_then(unit: UnitInput, build: Optional[Card], close: _Close, scope: _Scope) -> list[tuple[str, bool]]:
-    """`_review_mark`'s input of the newest review of ``build`` asked for before the round was over: of each required reviewer
-    the attempt in force then."""
+def _reviewed(build: Optional[Card], shown: Row) -> bool:
+    """Whether the recorded round ``shown`` verified ``build``: it says so, else the time does."""
+    if build is None or shown["build"]:
+        return build is None or shown["build"] == str(build.get("id"))
+    return (ts_seconds(shown["ts"]) or 0) >= (ts_seconds(build.get("created_at")) or 0)
+
+
+def _reviews_then(unit: UnitInput, build: Optional[Card], close: _Close, scope: _Scope) -> list[str]:
+    """What each required reviewer had said by the end of a round, in the newest review of ``build`` recorded before it;
+    ``unknown`` for a result still owed or unreadable, and for a review that applies but is not recorded."""
     review = _decided(unit, scope)
-    rounds = {h.get("id"): h for h in ({**(review.get("round") or {}), "reviewers": review.get("reviewers")},
-                                       *(review.get("history") or ()))}  # a round listed in both: as it was recorded
-    for shown in sorted(rounds.values(), key=lambda h: ts_seconds(h.get("ts")) or 0, reverse=True):
-        reviewers, at = shown.get("reviewers") or (), ts_seconds(shown.get("ts"))
-        if not reviewers or (at or 0) >= close.at or not _made_for(build, scope.cards.get(str(reviewers[0].get("card_id"))), at, scope):
-            continue
-        required = [_in_force(r.get("attempts"), close.at) or r for r in reviewers if r.get("role") == "required"]
-        newest, out = max((ts_seconds(a.get("ts")) or 0 for a in required), default=0), []
-        for card, state in ((str(a.get("card_id")), str(a.get("state"))) for a in required):
-            signed = any(newest <= (ts_seconds(ts) or 0) < close.at for ts in scope.facts.accepted.get(card, ()))
-            out.append((_OWED if state == "pending" or _open_since(scope.cards.get(card), close.at) else state,
-                        state in ("reject", "inconclusive") and signed))  # a rerun of any of them ended what was accepted
-        return out
-    return []
+    shown = next((r for r in review.get(RECORDED_ROUNDS) or () if (ts_seconds(r["ts"]) or 0) < close.at and _reviewed(build, r)),
+                 {"required": None})  # newest first
+    if shown["required"] is None:
+        return [UNKNOWN] if review else []
+    forced = [_in_force(attempts, close.at) for attempts in shown["required"]]
+    return [UNKNOWN if _open_since(scope.cards.get(str(a.get("card_id"))), close.at) else _REVIEWED.get(str(a.get("state")), UNKNOWN)
+            for a in forced]
 
 
 def _before(plan: RoundPlan, close: _Close) -> RoundPlan:
@@ -358,16 +384,13 @@ def _result_then(unit: UnitInput, plan: Sequence[RoundPlan], at: int, close: _Cl
     late = {str(c.get("id")) for c in active if not block_display(c) and _open_since(c, close.at)}
     active = tuple({**c, "status": "todo", "verdict": None} if str(c.get("id")) in late else c for c in active)
     then = last._replace(cards=(*([last.build] if last.build is not None else []), *active), active=active)
-    said, own = [], {str(c.get(k)) for c in active for k in ("id", "panel_id")}
-    for index in scope.countersigns:  # what the owner had accepted by then
-        said.append({k: [r for r in index[k] if (ts_seconds(r.get("ts")) or math.inf) < close.at] for k in own & index.keys()})
-    signed = bool(active) and bool(countersigned_rounds(str(unit.row["key"]), (then, then), None, scope.panels, indexed=(said[0], said[1])))
-    ai = verify_state(then, None if late else verify_panel_hold(active, scope.panels), signed)
+    ai = verify_state(then, None if late else verify_panel_hold(active, scope.panels), False)  # never what the owner accepted
+    reviews = _reviews_then(unit, last.build, close, scope)
     build = plan[at].build
     mark = fold_marks([card_stage(build) if build is not None else "pending",
                        CHECK_STAGE.get(receipt_status(told[-1]), "pending") if told else "pending", ai,
-                       _review_mark(_reviews_then(unit, last.build, close, scope), ai in _PASSED)])
-    return UNKNOWN if mark in ("pending", "running") else mark
+                       *(r for r in reviews if r != UNKNOWN)])
+    return UNKNOWN if mark in ("pending", "running") or UNKNOWN in reviews and mark in ("pass", "warn") else mark
 
 
 def _settle(box: _Box, close: _Close, unit: UnitInput, plan: Sequence[RoundPlan], scope: _Scope) -> None:
@@ -437,8 +460,8 @@ def _laid_out(unit: UnitInput, plan: Sequence[RoundPlan], now: _Current, scope: 
     if assessing:  # unless a Verify started since
         at = events[-1][0]
         assessing = max(map(chrono_key, plan[-1].cards)) < at and (now.since is None or int(now.since) <= at[0])
-    if assessing and now.clean:  # an amendment cleared the stages, not how the round it follows ended
-        _settle(boxes[-1], _at(at), unit, plan, scope)
+    if assessing:  # the assessed round is over, with all it has recorded
+        _settle(boxes[-1], _Close(math.inf, (math.inf, math.inf, "")), unit, plan, scope)
     return _Strip(before, boxes, reruns is not None, assessing)
 
 
@@ -470,12 +493,17 @@ def _label(count: Optional[int], allowed: Optional[int], live: bool, assessment:
     return f"Round {count}{limit}" if allowed is None or count > allowed else f"Round {count} of {allowed}"
 
 
+def _last_result(unit: UnitInput, scope: _Scope) -> str:
+    return next(str(b["result"]) for b in reversed(_unit(unit, scope)["rounds"]["boxes"]) if b["kind"] == "round")
+
+
 def _rounds(unit: UnitInput, plan: Sequence[RoundPlan], stages: Sequence[Row], now: _Current, scope: _Scope) -> dict[str, Any]:
     before, laid, known, assessing = _laid_out(unit, plan, now, scope)
     live = (unit.detail["change"] or {}).get("state") not in _SETTLED
     boxes: list[dict[str, Any]] = []
+    lead = _lead(unit, scope)
     for index, box in enumerate(laid, start=1):
-        result = box.result or _current_result(unit, stages, now)
+        result = box.result or (_current_result(unit, stages, now) if live or lead is unit else _last_result(lead, scope))
         boxes.append({"kind": "round", "index": index, "result": result, "current": index == len(laid) and not assessing})
         boxes += [{"kind": "assessment", "index": index, "result": status, "current": False} for status in box.assessments]
     if assessing:
@@ -523,15 +551,17 @@ def _reviewer(shown: Row, raw: Row, review: Row, clean: bool, scope: _Scope) -> 
 
 
 def _reviewers(unit: UnitInput, now: _Current, scope: _Scope) -> dict[str, Any]:
-    """``items`` is ``None`` when who must review cannot be told (``state`` says why), and empty only when nobody does."""
-    review = unit.row["specialist_review"]
+    """``items`` is ``None`` when who must review cannot be told (``state`` says why), and empty only when nobody does. A retry
+    that names no Change owes the reviewers its Unit's Change shows; none of them has started."""
+    linked = _linked(unit, scope)
+    review = (linked or unit).row["specialist_review"]
     if review is None:
         return {"state": "not_applicable", "passed": 0, "total": 0, "items": []}
     if not review["reviewers"] and review["state"] != "not_applicable":
         return {"state": review["state"], "passed": None, "total": None, "items": None}
     settled = unit.row["merged"] or (unit.detail["change"] or {}).get("state") == "closed"
     raw = {str(r.get("id")): r for r in _decided(unit, scope).get("reviewers") or ()}
-    history = {r["id"] for r in review["reviewers"] if r["id"] in now.retired or now.clean and not settled}
+    history = {r["id"] for r in review["reviewers"] if linked is not None or r["id"] in now.retired or now.clean and not settled}
     items = [_reviewer(r, raw.get(r["id"], {}), review, r["id"] in history, scope) for r in review["reviewers"]]
     if settled:
         items = [{**i, "blocks": False} for i in items]  # nothing is left to block
@@ -597,7 +627,9 @@ def _revision(unit: UnitInput, now: _Current, scope: _Scope) -> str:
 
 
 def _unit(unit: UnitInput, scope: _Scope) -> dict[str, Any]:
-    plan = unit_plan(unit.row)
+    plan, lead = unit_plan(unit.row), _lead(unit, scope)
+    if lead is not unit and unit.detail["change"] is None:  # a later retry replaced this one
+        return {**_unit(lead, scope), "created_ms": _created_ms(unit, scope), "pr_status": "none", "diff": None}
     now = _current(unit, plan, scope)
     stages, snapshot = _stages(unit, now, scope), change_snapshot(unit.row, scope.facts.meta.get("change_gates"))
     return {"created_ms": _created_ms(unit, scope), "pr_status": _pr_status(unit, snapshot),
@@ -610,11 +642,13 @@ def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Op
                  countersigns: CountersignIndex, idents: Mapping[str, Ident], stamped: Stamped) -> list[dict[str, Any]]:
     """Each Unit's detail with its ``sidebar``, in order (``idents``, ``stamped``: `Retirements.units` and ``.builds``)."""
     board = (*(facts.retry.tasks if facts.retry is not None else ()), *facts.cards)
-    rounds = {str(r.build.get("id")): (u, plan, at) for u in units for plan in [unit_plan(u.row)]
-              for at, r in enumerate(plan) if r.build is not None}
+    plans = [(u, unit_plan(u.row)) for u in units]
+    rounds = {str(r.build.get("id")): (u, plan, at) for u, plan in plans for at, r in enumerate(plan) if r.build is not None}
+    named = _unit_builds(units, facts, idents, stamped)
+    changes = {named[str(u.row["key"])][-1][2]: u for u, plan in sorted(plans, key=lambda p: chrono_key(p[1][-1].build or {}))
+               if u.detail["change"] is not None and named[str(u.row["key"])]}  # several: the one built last
     builds = (*(c for u in units for c in u.row["cards"] if norm_phase(c) == "build"), *facts.builds)
     status = {str(b.get("id")): b.get("status") for b in builds}
     scope = _Scope(facts, allowed, panels, countersigns, {str(c.get("id")): c for c in facts.cards},
-                   {str(c.get("id")): chrono_key(c) for c in board}, _unit_builds(units, facts, idents, stamped), status, rounds,
-                   assessments_after(facts.retry))
+                   {str(c.get("id")): chrono_key(c) for c in board}, named, status, rounds, assessments_after(facts.retry), changes)
     return [{**u.detail, "sidebar": _unit(u, scope)} for u in units]
