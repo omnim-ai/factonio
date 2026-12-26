@@ -263,7 +263,7 @@ handlers and evaluators but can only read: no recording, no judge, no Arena noti
 [agent_tools_sdk_observers.py](../src/factonio/entrypoints/agent_tools_sdk_observers.py) adds passive turn, compaction and
 completed-request hooks that feed corroborated events to the native observation rules, and informational reasoning
 discovery. Only the offline suites `tests/sdk_*.py` load these two modules. Native `register(ctx)` stays the one live
-registration.
+registration. [hermes-dependencies.md](hermes-dependencies.md) accounts for every native dependency that remains.
 
 Forge adapters ([adapters/](../src/factonio/adapters/__init__.py)) are registered explicitly in code, before the
 first access to any adapter registry (`registries.defer_adapters`).
