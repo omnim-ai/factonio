@@ -12,21 +12,22 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
-from ..config.config import get_root_hermes_home_path, resolve_publish_policy, spec_file_path
+from ..config.config import resolve_publish_policy
 from ..foundation.registries import resolve_repo_forge_id
-from ..foundation.run_files import confined_document
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, board_generation, load_runs_by_task, open_board_ro, query_workstream_cards, resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import ASSESS_PHASE, SPECIALIST_PHASE, VERIFY_PHASES, StateUnknown, WORKSTREAM_BOARD_DECISION
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change
 from ..repos.git_ops import verify_commit
+from ..metrics.card_scope import read_retry_records
 from ..trail import query_decisions_in_append_order
 from ..verification.findings_ledger import newest_round_has_evidence, unit_builds, unit_receipts
+from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase_from_card, parse_unit_slug
 from ..verification.retry_assessment import (
     assessment_metadata, decision_effect, newest_assessment, newest_run_id,
@@ -35,13 +36,14 @@ from ..verification.retry_wake_notice import (
     Outcome, continuation_stamp_line, continuation_step, existing_action, first_action_card, render_continuation, target_label,
 )
 from ..verification.review_correction import (
-    BASE_DECISIONS, REVIEWED_BASE, FindingFacts, RetryRoute, ReviewTarget, continuation_route, delivered_target, recorded_base,
+    BASE_DECISIONS, REVIEWED_BASE, FindingFacts, RetryRoute, ReviewTarget, continuation_route, delivered_target, delivery_target, recorded_base,
     round_reviewed, round_target,
 )
 from .common import facade
-from .finding_retry import NO_ROUTE, SelectedRetry, change_publication, finding_facts
+from .finding_retry import NO_ROUTE, ReviewedStart, SelectedRetry, change_publication, finding_facts
 from .guards import StoreUnreadable, mechanical_receipts, pinned, resolved_mode
 from .integration import bound_build_base, checkout_path, current_binding
+from .run_documents import DocumentUnreadable, spec_token
 
 _EVIDENCE_PHASES = frozenset({"build", ASSESS_PHASE, SPECIALIST_PHASE, *VERIFY_PHASES})
 _UNREADABLE = (ValueError, OSError, sqlite3.Error, StateUnknown, RuntimeError, LookupError, TypeError)
@@ -49,12 +51,13 @@ SPAWNS = ("spawn_build", "spawn_amendment")
 
 
 class FirstAction(NamedTuple):
-    """The admitted first action of a pinned decision: the reviewed delivery it continues, and its header line."""
+    """The admitted first action of a pinned decision: the reviewed delivery it continues, its header line and what binds
+    its Card to that delivery until it is committed."""
 
     pins: Mapping[str, Any]
     route: RetryRoute
     stamp: str
-    branch_token: str
+    start: ReviewedStart
 
 
 class ContinuationRefused(ValueError):
@@ -99,13 +102,18 @@ def _reviewed_delivery(facts: FindingFacts, builds: list[dict[str, Any]], receip
     raise ValueError("no recorded review covers exactly what the newest Build delivered")
 
 
-def _delivery(facts: FindingFacts, builds: list[dict[str, Any]], receipts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _delivery(facts: FindingFacts, repair_id: str, receipts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The reviewed delivery of the repair Build ``repair_id``, or of the newest merge-only Build that moved it on."""
+    every = unit_builds(facts.tasks, facts.unit)
+    first = next(n for n, b in enumerate(every) if str(b["id"]) == repair_id)
+    last = next((n for n in range(len(every) - 1, first, -1) if delivery_target(facts, every[n])), first)
+    builds, repair = every[:last + 1], every[first]
     target, review = _reviewed_delivery(facts, builds, receipts)
     base = target.base_branch or recorded_base(
         facts, builds[-1], target, query_decisions_in_append_order(BASE_DECISIONS, workstream=None))
     if base is None:
         raise ValueError("no record states the base branch of the reviewed delivery")
-    route = continuation_route(target, builds[-1].get("body"), NO_ROUTE, base=base)
+    route = continuation_route(target, repair.get("body"), NO_ROUTE, base=base)
     return {"target": target._replace(base_branch=base)._asdict(), "route": route._asdict(), "round": review}
 
 
@@ -116,13 +124,6 @@ def _integration(workstream: str) -> Optional[dict[str, Any]]:
     if bind.state != "bound":
         raise ValueError(f"the integration branch cannot be established ({bind.reason})")
     return {"branch": bind.branch, "revision": bind.revision, "repo_slug": bind.repo_slug}
-
-
-def _spec_identity(workstream: str) -> str:
-    token = confined_document(get_root_hermes_home_path(), spec_file_path(workstream))[1]
-    if token == "unreadable":
-        raise StoreUnreadable("the Workstream's spec.md cannot be read")
-    return token
 
 
 def _registration(repo: Mapping[str, Any]) -> dict[str, Any]:
@@ -150,23 +151,31 @@ def read_pins(repo: Mapping[str, Any], workstream: str, unit: Optional[str], cho
                 and str(assessment["status"]).lower() in ("done", "archived"):
             pins["assessment"] = {"card_id": str(assessment["id"]), "run_id": newest_run_id(runs[assessment["id"]])}
         facts = finding_facts(workstream, board, repo, unit, tasks, runs)
-        builds = unit_builds(facts.tasks, unit)
+        records = read_retry_records()
+        if records.reruns is None:
+            raise StoreUnreadable("trail.db is unreadable, so merge-only Builds cannot be told apart")
+        repairs = repair_cards(facts.tasks, records.merge_only)
+        builds = unit_builds(repairs, unit)
         if not builds:
             raise ValueError("the Unit has no Build")
         pins["build"] = {"card_id": str(builds[-1]["id"]), "run_id": newest_run_id(runs.get(builds[-1]["id"]))}
         mechanical = mechanical_receipts(workstream)
         receipts = unit_receipts(mechanical, unit)
-        if not newest_round_has_evidence(facts.tasks, runs, mechanical, unit=unit):
+        if not newest_round_has_evidence(repairs, runs, mechanical, unit=unit):
             raise ValueError("the newest Build has no recorded review")
         pins.update(evidence=_evidence(facts, receipts), integration=_integration(workstream),
                     findings=[{k: e.get(k) for k in ("id", "kind", "lane")} for e in facts.ledger["entries"]
                               if e["status"] == "open"],
                     receipts=[str(r["id"]) for r in receipts])
-        pins.update(_delivery(facts, builds, receipts))
-        pins["spec"] = _spec_identity(workstream)
+        pins.update(_delivery(facts, str(builds[-1]["id"]), receipts))
+        bound, target = pins["integration"], pins["target"]
+        if bound is not None and (target["branch"] is None or target["base_branch"] != bound["branch"]):
+            raise ValueError("the reviewed delivery was not built for the Workstream's integration branch")
+        pins["spec"] = spec_token(workstream)
     except _UNREADABLE as exc:
         if strict and isinstance(exc, OSError | sqlite3.Error | StateUnknown | StoreUnreadable):
-            raise StoreUnreadable(f"the evidence of the decision cannot be read now ({type(exc).__name__})") from None
+            why = str(exc) if isinstance(exc, StoreUnreadable | DocumentUnreadable) else type(exc).__name__
+            raise StoreUnreadable(f"the evidence of the decision cannot be read now ({why})") from None
         pins["gaps"].append(str(exc) or type(exc).__name__)
     return pins
 
@@ -254,23 +263,31 @@ def admit_first_action(repo: Mapping[str, Any], decision_id: Optional[str], *, b
                          f"({target_label(pins['repo']['repo'], pins['target'])}); omit it to continue that delivery. "
                          "Nothing was created.")
     require_live_delivery(repo, pins)
+
+    def fence() -> None:
+        """Everything above once more, as the last step of the Card's own board transaction. Board writes wait for it. Git,
+        the forge and the Trail share no transaction with it: they are read as late as possible, and a local branch
+        starts at the reviewed commit whatever happens to its source."""
+        current = registered(pins)
+        require_live_delivery(current, pins)
+        require_current(current, pins, board=board)
     label = target_label(pins["repo"]["repo"], pins["target"])
     return FirstAction(pins, route, continuation_stamp_line("automatic" if automatic else "manual", label),
-                       item.decision_id[2:10])
+                       ReviewedStart(item.decision_id[2:10], pins["target"]["head_sha"], fence))
 
 
 def admit_amendment(repo: Mapping[str, Any], decision_id: Optional[str], *, board: Optional[str], automatic: bool
-                    ) -> tuple[Optional[str], str]:
-    """``(the amendment Card a pinned decision already started, archived or not; the header line of a new one)``.
+                    ) -> tuple[Optional[str], str, Optional[Callable[[], None]]]:
+    """``(the amendment Card a pinned decision already started, archived or not; the header line and fence of a new one)``.
     ``ValueError`` when what it started is another Card or is gone. An unpinned decision has neither."""
     item = pinned(decision_id)
     found = None if item is None else settled_action(board, item.pins, item.decision_id)[0]
     if found is not None and found.disposition != "queued":
         raise ValueError(f"{found.detail} ({found.card_id}). No amendment Card was created.")
     if found is not None:
-        return found.card_id, ""
+        return found.card_id, "", None
     first = admit_first_action(repo, decision_id, board=board, automatic=automatic)
-    return None, first.stamp if first else ""
+    return (None, first.stamp, first.start.fence) if first else (None, "", None)
 
 
 def assessed_repair(board: Optional[str], pins: Mapping[str, Any]) -> Any:

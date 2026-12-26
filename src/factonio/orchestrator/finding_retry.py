@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Optional
+from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from ..config.config import resolve_publish_policy
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
@@ -30,15 +30,24 @@ OMITTED: Any = object()  # no `retry_finding_ids`: an explicit ``None`` is a mal
 NO_ROUTE = RetryRoute(None, None, None)
 
 
+class ReviewedStart(NamedTuple):
+    """What binds the first Build of an owner decision to the revision it was made on: the ``token`` that names its seeded
+    branch, the reviewed commit a local one starts at, and the ``fence`` its Card commits under."""
+
+    token: str
+    head_sha: str
+    fence: Callable[[], None]
+
+
 class SelectedRetry(NamedTuple):
-    """A validated selection: the route its Build continues on and the Card's header stamp and sections. ``branch_token``
-    names the seeded branch of an owner decision's first Build (`integration.seed_card_branch`)."""
+    """A validated selection: the route its Build continues on and the Card's header stamp and sections. ``reviewed``: it
+    is the first Build of an owner decision."""
 
     route: RetryRoute
     stamp: str = ""
     section: str = ""
     publication: str = ""
-    branch_token: Optional[str] = None
+    reviewed: Optional[ReviewedStart] = None
 
 
 def finding_facts(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],

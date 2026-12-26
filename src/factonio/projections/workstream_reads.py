@@ -15,13 +15,15 @@ from .. import trail
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, chunked_in_query, query_workstreams_cards, table_columns,
 )
+from ..foundation.retry_decision import governing_rows
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
 from ..metrics.card_scope import read_retry_records, without_replaced_attempts
 from ..metrics.cards import load_card_parents
+from ..trail.retry_continuations import assessed_runs
 from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase_from_card
-from ..verification.retry_assessment import RETRY_LIMIT_DECISION
+from ..verification.retry_assessment import RETRY_LIMIT_DECISION, newest_run_id
 from ..verification.retry_charges import NO_RECORDS
 from .retry_limit import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
@@ -162,14 +164,17 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         kconn, "SELECT id, idempotency_key FROM tasks WHERE id IN ({placeholders}) AND idempotency_key IS NOT NULL",
         ids)} if ids and "idempotency_key" in table_columns(kconn, "tasks") else {}
     out = {}
+    assessed = assessed_runs([str(r["id"]) for n in wanted for r in rows[n] if r["decision"] == RETRY_LIMIT_DECISION], conn=tconn)
     for name in wanted:
+        decided, replaced = governing_rows([r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION], assessed,
+                                           lambda card_id: newest_run_id(runs.get(card_id)))
         mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(tasks.get(name, []), records.merge_only)]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,
             linked=mine if tconn is None else without_replaced_attempts(mine, conn=tconn),
             runs={str(t["id"]): runs.get(t["id"], []) for t in mine},
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
-            decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
+            decisions=decided, replaced=frozenset(replaced),
             receipts=[r for r in rows[name] if r["decision"] != RETRY_LIMIT_DECISION],
             mode=repos.get(name, _NO_REPO)[2], records=records)
     return out

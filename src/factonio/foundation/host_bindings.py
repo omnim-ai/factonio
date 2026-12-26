@@ -50,10 +50,11 @@ def admit_design_cards(repo: Mapping[str, Any], workstream: str) -> Optional[Adm
 class RetryFollowUp(NamedTuple):
     """`orchestrator.retry_pins`, bound by the package: the recorder and the amendment spawn it checks are what it is built
     on, so they cannot import it. ``pin(repo, workstream, unit, choice, board=)`` reads the evidence a decision is about to be
-    recorded on; ``admit_amendment(repo, decision_id, board=, automatic=)`` admits the amendment one starts."""
+    recorded on; ``admit_amendment(repo, decision_id, board=, automatic=)`` admits the amendment one starts and gives
+    the ``fence`` its Card commits under."""
 
     pin: Callable[..., Callable[..., Any]]
-    admit_amendment: Callable[..., tuple[Optional[str], str]]
+    admit_amendment: Callable[..., tuple[Optional[str], str, Optional[Callable[[], None]]]]
 
 
 _RETRY_FOLLOW_UP: list[RetryFollowUp] = []

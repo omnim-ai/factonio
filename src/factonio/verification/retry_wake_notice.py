@@ -65,11 +65,15 @@ HOLD_RECHECK_S = 60.0
 RETRY_BASE_S = 30.0
 ESCALATE_AFTER = 5
 ESCALATED_RECHECK_S = 3600.0
+ROUTE_FAILED, ROUTE_RETRYING, ROUTE_ESCALATED = "failed", "route_retrying", "route_escalated"
+ROUTE_OWED = (ROUTE_RETRYING, ROUTE_ESCALATED)
 TARGET_S = 120.0  # the owner's target from the recorded decision to its first authorized step or evidenced hold
 PM = "the PM (orchestrator)"
 OWNER = "the owner"
 # The action of each `retry_assessment.EFFECTS` entry; a verification problem never has a Card, so never a Build.
 FIRST_ACTION: dict[str, str] = {"one_build": "build", "directed_build": "build", "amendment": "amendment", "none": "handoff"}
+_ACTION_PHASE: dict[str, str] = {"one_build": "build", "directed_build": "build", "amendment": "define"}
+MANUAL_ACTION = "manual_action"
 AMENDMENT_REASON: dict[str, str] = {"different_approach": "approach", "spec_conflict": "spec_conflict"}
 _PINNED: dict[str, str] = {
     "board": "the board was moved or replaced", "origin": "the Workstream's start record changed",
@@ -91,7 +95,7 @@ RESULTS: dict[str, str] = {
 
 class Outcome(NamedTuple):
     """What one check found: a `RESULTS` disposition, a stable reason code and its text, who acts next, what releases or
-    settles it, and the Card it is about."""
+    settles it, the Card it is about and, for a handoff, the repair the checked assessment asks for."""
 
     disposition: str
     reason: str
@@ -99,6 +103,7 @@ class Outcome(NamedTuple):
     responsible: str = PM
     release: str = ""
     card_id: Optional[str] = None
+    repair: Any = None
 
     @property
     def key(self) -> str:
@@ -178,9 +183,13 @@ def first_action_card(cards: Sequence[Mapping[str, Any]], decision_id: str) -> O
 def existing_action(cards: Sequence[Mapping[str, Any]], pins: Mapping[str, Any], decision_id: str,
                     recorded_cards: Sequence[str]) -> Optional[Outcome]:
     """The outcome a Card already created under the decision settles (``None``: there is none). ``recorded_cards`` are
-    the Cards the Trail says were created for it: one the board no longer has is no permission to repeat it."""
+    the Cards the Trail says were created for it: one the board no longer has is no permission to repeat it. Incomplete
+    ``pins`` start nothing automatically, so their action was requested by hand."""
     card = first_action_card(cards, decision_id)
-    if card is not None and _binds(card, pins, decision_id):
+    if card is not None and pin_gaps(pins) and classify_phase_from_card(card) == _ACTION_PHASE.get(str(pins.get("effect"))):
+        return Outcome("queued", MANUAL_ACTION, "the action this decision allows was started by hand", "the Kanban dispatcher",
+                       "follow the linked Card", str(card["id"]))
+    if card is not None and not pin_gaps(pins) and _binds(card, pins, decision_id):
         return Outcome("queued", "first_action", "the first action this decision allows exists", "the Kanban dispatcher",
                        "follow the linked Card", str(card["id"]))
     if card is not None:
@@ -205,7 +214,7 @@ def continuation_step(pins: Mapping[str, Any], live: Mapping[str, Any]) -> Optio
 def unproven(pins: Mapping[str, Any]) -> Optional[Outcome]:
     gaps = pin_gaps(pins)
     return Outcome("unproven", "missing_proof", "not started automatically: " + "; ".join(gaps),
-                   release="request the recorded action by hand") if gaps else None
+                   release="repair what is missing, then request the recorded action by hand") if gaps else None
 
 
 def failure(detail: str, attempts: int, reason: str = "transient") -> Outcome:
@@ -218,7 +227,30 @@ def failure(detail: str, attempts: int, reason: str = "transient") -> Outcome:
 def schedule(outcome: Outcome, attempts: int, now: float) -> Optional[float]:
     """When to check again (``None``: final)."""
     waits = {"held": HOLD_RECHECK_S, "retrying": RETRY_BASE_S * 2 ** max(0, attempts - 1), "escalated": ESCALATED_RECHECK_S}
-    return now + waits[outcome.disposition] if outcome.disposition in waits else None
+    wait = waits.get({ROUTE_RETRYING: "retrying", ROUTE_ESCALATED: "escalated"}.get(outcome.reason, outcome.disposition))
+    return None if wait is None else now + wait
+
+
+def routed(outcome: Outcome, routing: Optional[str], attempts: int) -> Outcome:
+    """``outcome`` of a queued Card whose proven completion route was not stored (``routing`` ``failed``): the Card counts
+    as queued, but its route is still owed, retried like any transient failure."""
+    if outcome.disposition != "queued" or routing != ROUTE_FAILED:
+        return outcome
+    late = attempts >= ESCALATE_AFTER
+    return outcome._replace(
+        reason=ROUTE_ESCALATED if late else ROUTE_RETRYING, responsible=PM if late else "Factonio",
+        release="repair the cause; the subscription is tried again every hour" if late else "the subscription is retried",
+        detail=f"{outcome.detail}, but its completion subscription could not be stored")
+
+
+def result_of(outcome: Outcome) -> str:
+    """The Trail ``result`` of ``outcome``: `RESULTS`, except that a route that stays unstored is the PM's to repair."""
+    return "escalated" if outcome.reason == ROUTE_ESCALATED else RESULTS[outcome.disposition]
+
+
+def replaces_escalation(outcome: Outcome) -> bool:
+    """Does the row of ``outcome`` take the place of the decision's open escalation: recovered from, or escalated anew?"""
+    return outcome.disposition in ("queued", "handoff", "escalated")
 
 
 def timely(outcome: Outcome, origin: str, elapsed_s: Optional[float]) -> bool:
@@ -237,15 +269,15 @@ def first_action_brief(pins: Mapping[str, Any], decision_id: str) -> str:
     """The bounded task text of an automatic first action: identities only, never recorded prose."""
     return (f"Continue {continued_unit(pins)} under the owner's Retry-limit decision `{decision_id}` "
             f"(`{pins['choice']}`) on assessment Card `{pins['assessment']['card_id']}`. The scope stays that of Build "
-            f"Card `{pins['build']['card_id']}`, whose delivery `{target_label(pins['repo']['repo'], pins['target'])}` "
-            "was reviewed; the sections below carry the decision and the evidence.")
+            f"Card `{pins['build']['card_id']}`; the delivery that was reviewed is "
+            f"`{target_label(pins['repo']['repo'], pins['target'])}`. The sections below carry the decision and the evidence.")
 
 
 def render_continuation(pins: Mapping[str, Any], decision_id: str) -> str:
     """The section of a decision's first Build that names the reviewed delivery it continues."""
     return ("\n## Reviewed Delivery\n"
             f"The owner's Retry-limit decision `{decision_id}` was made on "
-            f"`{target_label(pins['repo']['repo'], pins['target'])}`, delivered by Build Card "
+            f"`{target_label(pins['repo']['repo'], pins['target'])}`, the reviewed delivery of the work of Build Card "
             f"`{pins['build']['card_id']}`. Start from that commit, not from the default branch, keep its commits and "
             "never start a second Change.\n")
 

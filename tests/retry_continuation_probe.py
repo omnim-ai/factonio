@@ -5,6 +5,10 @@ its Retry limit in disposable stores and a local Git checkout (`tests._retry_wor
 decision and observes only what the reopened stores and refs hold. No live service, owner action or worker-guard change;
 exit 0 is a completed observation, a legitimate refusal included. ``--expect-build`` instead asserts (exit 1) that the
 observations hold exactly one ready Build that continues the reviewed delivery. Never discovered as a test.
+
+``input.expected`` is what the fixture recorded (the owner's direction and, apart from it, the rationale; the assessment; the
+open findings; the promise digest of its `spec.md`) and each new Card's ``content`` is what its reopened body holds of the
+same facts, so the two can be compared. All of it is synthetic.
 """
 
 from __future__ import annotations
@@ -21,12 +25,41 @@ from tests import _retry_world as world
 from tests._env import isolated_hermes_home
 from tests._retry_world import BRANCH, REPO, WS, RetryWorld, drain_in_new_process, observations, retry_world, rows, trail
 from tests.test_retry_continuation import enroll_many, idle_work, together
+from factonio.foundation.retry_decision import INSTRUCTED_CHOICES  # the imports above put src/ on the path
+from factonio.verification.retry_assessment import promise_digest
 
 CASES = ("restart", "lost-reply", "overlap", "pause", "rerun", "moved", "idle")
 CHOICES = ("complete_fix", "different_approach", "spec_conflict", "verification_problem")
 _HEADER = re.compile(r"^- ([A-Z][A-Za-z -]+): (.*)$", re.MULTILINE)
 _SHOWN = ("Workstream", "Unit", "Retry decision", "Amendment", "Amendment for decision", "Retry continuation", "Seed branch",
           "Target base branch", "Default branch")
+
+
+def _content(body: str) -> dict[str, Any]:
+    """The decision-bound facts of a Card's body, read from the text alone."""
+    parts = dict(re.findall(r"^## ([^\n]+)\n(.*?)(?=^## |\Z)", body, re.DOTALL | re.MULTILINE))
+    header, ledger = body.split("\n## ", 1)[0], parts.get("Findings Ledger", "")
+    owner = parts.get("Owner Direction") or parts.get("Owner Decision") or ""
+    evidence = re.findall(r"^#### `([^`]+)`\n(.*?)(?=^#### |\Z)", ledger, re.DOTALL | re.MULTILINE)
+    return {
+        "binding_direction": "\n".join(line[2:] for line in owner.splitlines() if line.startswith(">")) or None,
+        "owner_section": owner.strip() or None, "rationale_anywhere": world.WHY in body,
+        "fix_inventory": parts.get("Fix Inventory", "").strip() or None,
+        "mandatory_findings": re.findall(r"`([^`]+)`", "".join(re.findall(r"^- Mandatory findings:(.*)$", header, re.MULTILINE))),
+        "correction_report_owed": "Correction Report" in parts,
+        "finding_evidence": {fid: text.strip().splitlines() for fid, text in evidence},
+        "promise_digest": next(iter(re.findall(r"^- Promise digest: `([0-9a-f]{64})`$", header, re.MULTILINE)), None)}
+
+
+def _expected(w: RetryWorld, reviewed: bool) -> dict[str, Any]:
+    """The same facts as the fixture recorded them, before anything started."""
+    from factonio.config.config import spec_file_path
+
+    spec = spec_file_path(WS)
+    text = spec.read_text(encoding="utf-8") if spec.exists() else None
+    return {"owner_rationale": world.WHY, "binding_direction": world.ORDER if reviewed else None,
+            "assessment": w.outcome(), "open_findings": w.findings, "specification": text,
+            "promise_digest": None if text is None or w.choice != "different_approach" or w.mode == "quick" else promise_digest(text)}
 
 
 def _card(w: RetryWorld, card_id: str) -> dict[str, Any]:
@@ -36,6 +69,7 @@ def _card(w: RetryWorld, card_id: str) -> dict[str, Any]:
     return {"card_id": card_id, "phase": re.findall(r"\[(\w+)\]", row["title"])[0], "status": row["status"],
             "header": {k: header[k] for k in _SHOWN if k in header}, "implicit_unit": "Unit" not in header,
             "sections": re.findall(r"^## (.+)$", row["body"], re.MULTILINE), "brief": brief.group(1).strip() if brief else None,
+            "content": _content(row["body"]),
             "runs": rows("SELECT id, status, started_at, ended_at FROM task_runs WHERE task_id = ?", card_id),
             "routed_to_driver": row["session_id"] == world.SESSION,
             "subscriptions": [r["platform"] for r in rows("SELECT platform FROM kanban_notify_subs WHERE task_id = ?", card_id)]}
@@ -84,8 +118,9 @@ def _overlap(w: RetryWorld, choice: str) -> None:
 
 def observe(case: str, *, unit: Optional[str], mode: str, choice: str, driver: str) -> dict[str, Any]:
     with retry_world(unit=unit, mode=mode, choice=choice, driver=driver) as w:
-        watch = Observer(w)
-        w.commit()
+        watch, reviewed = Observer(w), choice in INSTRUCTED_CHOICES  # the reason of those is apart from the instructions
+        expected = _expected(w, reviewed)
+        w.commit(reviewed=reviewed)
         watch.look("the decision is committed; its response, notice and driver are lost")
         if case == "pause":
             pause_id = w.pause()
@@ -107,7 +142,7 @@ def observe(case: str, *, unit: Optional[str], mode: str, choice: str, driver: s
         return {"case": case, "input": {
             "repository": REPO, "workstream": WS, "unit": unit, "mode": mode, "choice": choice, "driver": driver,
             "decision_id": w.decision_id, "assessment": pins["assessment"], "assessed_build": pins["build"],
-            "reviewed_target": pins["target"], "proof_gaps": pins["gaps"]}, "observations": watch.seen}
+            "reviewed_target": pins["target"], "proof_gaps": pins["gaps"], "expected": expected}, "observations": watch.seen}
 
 
 def observe_idle() -> dict[str, Any]:

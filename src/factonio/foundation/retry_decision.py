@@ -13,7 +13,7 @@ A row carrying any schema-2 key is judged as schema 2 only, so a damaged one nev
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional
 
 from .vocabulary import contains_holdout_reference, is_host_path_value, is_utf8_text
@@ -92,3 +92,34 @@ def owner_direction(decision: Mapping[str, Any]) -> Any:
 def quoted(text: str) -> str:
     """``text`` as a Markdown quote, line for line: no line of it can start a heading, a stamp or a list entry."""
     return "\n".join(f"> {line}".rstrip() for line in text.splitlines())
+
+
+# --- a decision whose assessment ran again ------------------------------------------------------------------------------
+
+# What follows once an assessment ran again after an unpinned decision on it: that Card is never decided twice.
+DECIDE_AGAIN = ("archive the assessment Card on the Hermes Kanban board, then request the Build again: that starts a new "
+                "assessment to decide on")
+
+
+def decided_before(decision_id: Optional[str], card_id: Any) -> str:
+    """Why assessment ``card_id``, whose ``decision_id`` a re-run ended, waits for nobody and what starts a new one (``""``
+    without such a decision)."""
+    return "" if decision_id is None else (
+        f"the owner's decision {decision_id} no longer counts, because assessment Card {card_id} ran again after it, and "
+        f"that Card is decided once; {DECIDE_AGAIN}")
+
+
+def governing_rows(rows: Sequence[Mapping[str, Any]], assessed: Mapping[str, Any], newest_run: Callable[[str], Any]
+                   ) -> tuple[list[Any], dict[str, str]]:
+    """``(the ``retry_limit_decision`` rows that may still authorize work, {assessment Card: the decision on it that no
+    longer does})``. A schema-1 decision authorizes nothing once its Card ran again since the run it was recorded on
+    (``assessed``, by decision id; one recorded without a run keeps its earlier rules), which ``newest_run`` of that Card
+    tells. A reviewed row (schema 2) names its own run, so a later one never replaces what it is read from."""
+    kept, replaced = [], dict[str, str]()
+    for row in rows:
+        on = assessed.get(str(row["id"]))
+        if row["evidence"].get("schema") == 1 and on and on["run_id"] != newest_run(on["card_id"]):
+            replaced[str(on["card_id"])] = str(row["id"])
+        else:
+            kept.append(row)
+    return kept, replaced

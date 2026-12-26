@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, TypeVar
 
+from ..foundation.store_kanban import chunked_in_query
 from .decisions import log_decision_once
 from .store import decode_evidence, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry
 
@@ -54,24 +55,39 @@ def _continuation(row: Any) -> Continuation:
     return Continuation(str(row[0]), decode_evidence(row[1]), str(row[2]), int(row[3]), row[4], str(row[5]), str(row[6]))
 
 
+def _on(conn: sqlite3.Connection, query: Callable[[sqlite3.Connection], _T], empty: _T) -> _T:
+    try:
+        return query(conn)
+    except sqlite3.OperationalError as exc:
+        if str(exc).startswith("no such table: retry_continuations"):
+            return empty
+        raise
+
+
 def _read(query: Callable[[sqlite3.Connection], _T], empty: _T, db_path: Optional[Path]) -> _T:
     """``query`` on the read-only Trail; ``empty`` without a store or in one older than the table."""
     path = resolve_db_path(db_path)
     if not trail_db_exists(path):
         return empty
     with closing(query_trail_ro(path)) as conn:
-        try:
-            return query(conn)
-        except sqlite3.OperationalError as exc:
-            if str(exc).startswith("no such table: retry_continuations"):
-                return empty
-            raise
+        return _on(conn, query, empty)
 
 
 def retry_continuation(decision_id: str, *, db_path: Optional[Path] = None) -> Optional[Continuation]:
     """The row of ``decision_id``, ``None`` for a decision recorded without one; read errors propagate."""
     found = _read(lambda conn: conn.execute(_SELECT + "c.decision_id = ?", (decision_id,)).fetchone(), None, db_path)
     return None if found is None else _continuation(found)
+
+
+def assessed_runs(decision_ids: Sequence[str], *, conn: Optional[sqlite3.Connection] = None) -> dict[str, Any]:
+    """``{decision id: the assessment Card and run it was recorded on}`` of those with a row, read on ``conn`` when lent."""
+    def query(on: sqlite3.Connection) -> dict[str, Any]:
+        return {str(r[0]): decode_evidence(r[1]).get("assessment") for r in chunked_in_query(
+            on, "SELECT decision_id, pins_json FROM retry_continuations WHERE decision_id IN ({placeholders})",
+            list(decision_ids))}
+    if not decision_ids:
+        return {}
+    return _read(query, {}, None) if conn is None else _on(conn, query, {})
 
 
 def due_now(board: str, now: float, *, db_path: Optional[Path] = None) -> bool:
@@ -112,10 +128,20 @@ def _reschedule(conn: sqlite3.Connection, item: Continuation, outcome: str, atte
                  "AND due_at IS NOT NULL", (outcome, attempts, due_at, item.decision_id))
 
 
+def _open_escalation(item: Continuation, db_path: Optional[Path]) -> Optional[str]:
+    """The newest unsuperseded escalation of the decision; its lease keeps every other drain from adding one."""
+    found: list[Any] = _read(lambda conn: conn.execute(
+        "SELECT d.id, d.evidence_json FROM decisions d WHERE d.decision = ? AND d.card_id = ? AND d.result = 'escalated' AND "
+        "NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) ORDER BY d.rowid DESC",
+        (CONTINUATION_DECISION, item.assessment_card_id)).fetchall(), [], db_path)
+    return next((str(r[0]) for r in found if decode_evidence(r[1]).get("decision_id") == item.decision_id), None)
+
+
 def settle(item: Continuation, outcome: str, *, attempts: int, due_at: Optional[float], row: Mapping[str, Any],
-           db_path: Optional[Path] = None) -> bool:
+           replaces_escalation: bool = False, db_path: Optional[Path] = None) -> bool:
     """Record ``outcome`` (its identity: disposition, reason and Card) with the next check, and ``row`` (`log_decision`
-    fields) once per change of it; ``False`` when it was already recorded, which only moves the schedule."""
+    fields) once per change of it; ``False`` when it was already recorded, which only moves the schedule.
+    ``replaces_escalation``: a new row supersedes the decision's open escalation, and only that one."""
     def existing(conn: sqlite3.Connection) -> None:
         found = conn.execute("SELECT outcome, due_at FROM retry_continuations WHERE decision_id = ?",
                              (item.decision_id,)).fetchone()
@@ -124,7 +150,8 @@ def settle(item: Continuation, outcome: str, *, attempts: int, due_at: Optional[
         _reschedule(conn, item, outcome, attempts, due_at)
 
     try:
-        log_decision_once(CONTINUATION_DECISION, existing=existing, actor="factonio", db_path=db_path, **row)
+        log_decision_once(CONTINUATION_DECISION, existing=existing, actor="factonio", db_path=db_path,
+                          supersedes_id=_open_escalation(item, db_path) if replaces_escalation else None, **row)
     except _Unchanged:
         _write(lambda conn: _reschedule(conn, item, outcome, attempts, due_at), db_path)
         return False

@@ -18,14 +18,16 @@ from typing import Any, Callable, Optional
 from unittest import mock
 
 from tests._env import worker_origin
-from tests._retry_world import BRANCH, ORDER, SESSION, WHY, RetryWorld, observations, retry_world, rows, trail
+from tests._retry_world import BRANCH, ORDER, SESSION, WHY, RetryWorld, edit, observations, retry_world, rows, trail
 from tests.test_findings_ledger import REPO, WS
 from tests.test_orchestrator_unit_guards import _run_cli
 from tests.test_retry_continuation import join_drain, together
 from tests.test_v2_workstreams import API, _client
 import factonio  # the imports above put src/ on the path
 from factonio.entrypoints import agent_tools
+from factonio.foundation.retry_decision import DECIDE_AGAIN
 from factonio.projections import memo
+from factonio.projections.retry_limit import DECIDED_BEFORE
 from factonio.trail import retry_continuations as rq
 
 SLUG = REPO.replace("/", "-")
@@ -109,6 +111,7 @@ def by_review(w: RetryWorld, **changed: Any) -> Fields:
     return post(offer(w, **changed))
 
 
+SEED = {"seed_branch": BRANCH, "base_branch": "main"}
 SURFACES: dict[str, Callable[..., Fields]] = {"cli": by_cli, "tool": by_tool, "dashboard": by_dashboard, "review": by_review}
 owned = partial(retry_world, owner=True)
 
@@ -261,6 +264,78 @@ class TestRefusalsOweNothing(OwnerCase):
                 self.assert_nothing_owed(w, before)
                 self.record(w, surface)
                 self.one_card(w, before)
+
+
+class TestRerunAfterADecision(OwnerCase):
+    """An unpinned decision ends when its assessment runs again: every reader agrees, and one named way leads on."""
+
+    def served(self) -> Fields:
+        memo.clear()
+        (unit,) = _client()[1].get(f"{API}/v2/workstreams/{WS}").json()["units"]
+        return {**unit["retry_limit"], "offered": [a for a in unit["actions"] if "choice" in str(a)]}
+
+    def refused_build(self, w: RetryWorld) -> tuple[str, Fields]:
+        from factonio.orchestrator import spawn_build_card
+        from factonio.orchestrator.retry_limit import RetryLimitReached
+
+        with self.assertRaises(RetryLimitReached) as caught:
+            spawn_build_card(REPO, WS, "Again", "Fix", unit=w.unit, **SEED)
+        return str(caught.exception), dict(caught.exception.retry_limit)
+
+    def test_every_surface_names_the_same_recovery_and_it_allows_exactly_one_build(self):
+        for surface in ("cli", "tool", "dashboard"):
+            with self.subTest(surface), owned() as w:
+                self.record(w, surface)
+                self.assertEqual(self.served()["state"], "build_allowed")
+                w.rerun()
+                first, before = w.assessment_id, w.cards()
+                view = self.served()
+                self.assertEqual((view["state"], view["sentence"], view["decision"]), ("owner_decision", DECIDED_BEFORE, None))
+                self.assertEqual({a["disabled_reason"] for a in view["offered"]}, {DECIDED_BEFORE})
+                self.assertIn(DECIDE_AGAIN, self.refused_build(w)[0])
+                self.assertIn(DECIDE_AGAIN, json.dumps(by_cli(w)))
+                Gateway().tick()
+                self.assertEqual((self.last(w)["disposition"], self.last(w)["release"], w.cards()), ("stale", DECIDE_AGAIN, before))
+                edit("UPDATE tasks SET status = 'archived' WHERE id = ?", first)
+                w.assessment_id = self.refused_build(w)[1]["assessment_task_id"]
+                self.assertNotEqual(w.assessment_id, first)
+                w.rerun()  # the new Card's first run
+                old, before = w.decision_id, w.cards()
+                self.assertTrue(by_cli(w)["accepted"])
+                w.decision_id = next(r["id"] for r in trail(DECISIONS) if r["id"] != old)
+                self.one_card(w, before)
+
+    def test_a_reviewed_decision_and_one_without_a_schedule_keep_their_effect(self):
+        from factonio.orchestrator import spawn_build_card
+
+        for surface in ("review", "cli"):
+            with self.subTest(surface), owned() as w:
+                # the cli decision is one recorded before decisions had a schedule
+                with mock.patch("factonio.orchestrator.retry_continuation.enroll_on") if surface == "cli" else \
+                        contextlib.nullcontext():
+                    self.assertTrue(SURFACES[surface](w)["accepted"])
+                w.rerun()
+                self.assertEqual(self.served()["state"], "build_allowed")
+                self.assertTrue(spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit, **SEED)["task_id"])
+
+    def test_a_build_by_hand_is_reported_when_the_evidence_changed_at_the_append(self):
+        from factonio.config.config import spec_file_path
+        from factonio.orchestrator import retry_limit, spawn_build_card
+        from factonio.trail import log_decision_once
+
+        def changed(*args: Any, **kwargs: Any) -> Any:
+            spec_file_path(WS).write_text("# Changed\n", encoding="utf-8")
+            return log_decision_once(*args, **kwargs)
+        with owned() as w:
+            with mock.patch.object(retry_limit, "log_decision_once", changed):
+                w.decision_id = by_cli(w)["decision_id"]
+            made = spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit, **SEED)["task_id"]
+            before = w.cards()
+            Gateway().tick()
+            seen = self.last(w)
+            self.assertEqual((seen["disposition"], seen["origin"], seen["within_target"], seen["action"]["card_id"], w.cards()),
+                             ("queued", "manual", False, made, before))
+            self.assertNotIn("by hand", seen["release"])
 
 
 class TestRunsTargetsAndRaces(OwnerCase):

@@ -152,7 +152,7 @@ def completion_route(conn: Any, card_id: str) -> Optional[dict[str, Any]]:
 
 
 def subscribe_route(conn: Any, task_id: str, route: Optional[dict[str, Any]]) -> bool:
-    """Subscribe ``task_id`` to a `completion_route`; ``False`` without one or when the host refuses it."""
+    """Subscribe ``task_id`` to a `completion_route`; ``False`` without one or when the host could not store it."""
     if route is None:
         return False
     try:
@@ -162,10 +162,20 @@ def subscribe_route(conn: Any, task_id: str, route: Optional[dict[str, Any]]) ->
     return True
 
 
-def ensure_route(conn: Any, task_id: str, source_card: str) -> bool:
-    """Does somebody hear of ``task_id``'s completion? A Card without any subscription gets the proven one of
-    ``source_card``: its creator may have died right after creating it."""
-    return bool(_subscriptions()[0](conn, task_id)) or subscribe_route(conn, task_id, completion_route(conn, source_card))
+def ensure_route(conn: Any, task_id: str, source_card: str, *, live: bool = True) -> str:
+    """Whether somebody hears of ``task_id``'s completion: ``recorded``, ``none proven`` or, for a proven route that could
+    not be read or stored now, ``failed``. A Card without any subscription gets the proven one of ``source_card``: its
+    creator may have died, or failed to store it, right after creating the Card. Once that Card finished (``live`` false)
+    a subscription reports nothing, so the proven route was ``missed``."""
+    try:
+        if _subscriptions()[0](conn, task_id):
+            return "recorded"
+        route = completion_route(conn, source_card)
+    except Exception:
+        return "failed"
+    if route is None or not live:
+        return "none proven" if route is None else "missed"
+    return "recorded" if subscribe_route(conn, task_id, route) else "failed"
 
 
 def auto_subscribe_task(conn: Any, task_id: str, *, session_id: Optional[str] = None) -> bool:

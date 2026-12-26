@@ -1406,7 +1406,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "guarded_resume_host", "status_native", "sdk_native_reads",
               "native_isolation", "native_boundaries",
               "archived_workstream_creation", "archived_workstream_admission",
-              "findings_ledger", "verify_reports", "verify_identity", "verify_reuse", "retry_limit", "retry_continuation", "retry_continuation_owner", "replacement_pr_repeat", "correction_source_run", "repeat_verdict_parity", "quick_retry_decision", "non_code_findings",
+              "findings_ledger", "verify_reports", "verify_identity", "verify_reuse", "retry_limit", "retry_continuation", "retry_continuation_binding", "retry_continuation_owner", "replacement_pr_repeat", "correction_source_run", "repeat_verdict_parity", "quick_retry_decision", "non_code_findings",
               "design_decision_wake",
               "design_decision_continuation", "design_decision_driver"),
     **_domain("plugin", "plugin_registration", "plugin_first_use", "bench_discovery", "handoff_rediscovery", "plugin_load_deadline"),

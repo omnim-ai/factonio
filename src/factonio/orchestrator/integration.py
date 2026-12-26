@@ -3,6 +3,7 @@ only, except the fresh local branch of `seed_card_branch`; `orchestrator.integra
 
 from __future__ import annotations
 
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
@@ -13,7 +14,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import validate_default_branch
 from ..foundation.vocabulary import BINDING_KEY
 from ..repos import integration_view
-from ..repos.git_ops import LocalCreation, seed_local_branch, verify_commit
+from ..repos.git_ops import LocalCreation, create_branch_at, seed_local_branch, verify_commit
 from ..repos.pause_gate import recorded_workstream, records_change, workstream_binding
 from ..repos.repo_fields import INTEGRATION_FIELDS
 from ..verification.delivery_target import DeliveryBinding, integration_stamp, stamped_integration
@@ -88,28 +89,36 @@ def seed_card_branch(repo_path: str, project_slug: str, kind: str, source: str, 
                      token: Optional[str] = None) -> tuple[str, dict[str, Any]]:
     """``(name, seed_stacked_branch result)`` of a fresh local ``kind`` branch at ``source`` for a Card's worktree. When
     nothing was seeded, ``refusal`` is raised as a ``ValueError`` with the reason; ``None`` leaves that to the caller.
-    ``token`` names the branch, so an interrupted request that comes back takes the branch it had seeded, unless it moved."""
+    ``token`` names the branch, so an interrupted request that comes back takes the branch it had seeded."""
     from ..repos import seed_stacked_branch
 
     name = _card_branch(project_slug, kind, token)
     seed = seed_stacked_branch(repo_path, source, name)
-    if token and seed.get("already_exists") and seed["base_commit"] == verify_commit(
-            Path(repo_path).expanduser(), f"refs/heads/{source}"):
+    if token and seed.get("already_exists"):
         seed = {**seed, "seeded": True}
     if refusal is not None and not seed.get("seeded"):
         raise ValueError(f"{refusal}: {seed.get('reason')}")
     return name, seed
 
 
+def seed_reviewed_branch(repo_path: str, project_slug: str, kind: str, token: str, head_sha: str) -> str:
+    """The local branch of a decision's first Build, at exactly the reviewed commit wherever the reviewed branch is now. An
+    interrupted request that comes back takes the one it had made; ``ValueError`` (no Card) when it cannot be made."""
+    cwd, name = Path(repo_path).expanduser(), validate_default_branch(_card_branch(project_slug, kind, token))
+    if verify_commit(cwd, f"refs/heads/{name}") != head_sha:
+        try:
+            create_branch_at(cwd, name, head_sha)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            raise ValueError(f"No Build was created: local branch {name!r} could not start at the reviewed commit") from None
+    return name
+
+
 def seed_bound_branch(repo: Mapping[str, Any], project_slug: str, source: str,
-                      created: Optional[list[LocalCreation]] = None, token: Optional[str] = None) -> str:
+                      created: Optional[list[LocalCreation]] = None) -> str:
     """A fresh local branch at the tip of local ``source`` for a bound Build's worktree, its receipt added to ``created``;
     ``ValueError`` (no Card) when it cannot be made. A remote branch of the same name never stands in for the local one."""
     # `stack` is a prefix worktree cleanup owns (`is_factonio_worker_branch`)
-    name = validate_default_branch(_card_branch(project_slug, "stack", token))
-    if token and (tip := verify_commit(checkout_path(repo), f"refs/heads/{name}")) is not None \
-            and tip == verify_commit(checkout_path(repo), f"refs/heads/{source}"):
-        return name  # seeded by this request before it was interrupted
+    name = validate_default_branch(_card_branch(project_slug, "stack"))
     try:
         seed_local_branch(checkout_path(repo), name, source, [] if created is None else created)
     except ValueError as exc:

@@ -19,6 +19,7 @@ from typing import Any, Optional
 
 from ..config.config import in_worker_context, kanban_spawn_lock, repos_store_lock, resolve_repo_slug, settings_lock
 from ..config.config.specialists import reviewer_facts
+from ..foundation.retry_decision import decided_before
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, archive_task_lookup, check_card_creation, find_idempotent_task, open_board,
     query_workstream_cards, resolve_kanban_db_path, state_unknown_boundary, unblock_task_lookup,
@@ -187,8 +188,9 @@ def _guard_limit(workstream: str, board: Optional[str], repo: Row, unit: Optiona
     if allowance.assess or repeats:
         payload.update(assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, mode, repeats))
     card = f" on assessment Card {payload['assessment_task_id']}" if payload["assessment_task_id"] else ""
+    again = decided_before(payload.get("replaced_decision_id"), payload["assessment_task_id"])
     raise RetryLimitReached(f"{unit_label(unit)}: {refusal}. No specialist rerun was started (awaiting: "
-                            f"{payload['awaiting']}{card}).", payload)
+                            f"{payload['awaiting']}{card}).{again and f' {again}.'}", payload)
 
 
 def _commit(conn: Any, repo: Row, request: RerunRequest, actor: str, ctx: dict[str, Any], entry: Row,

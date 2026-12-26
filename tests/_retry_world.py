@@ -83,6 +83,7 @@ class RetryWorld:
         if mode == "feature":
             _seed([_define_card()], {})
         self.head = ""
+        self.findings: list[dict[str, Any]] = []
         for n in (1, 2):
             self._round(n)
         self.build_id = self.builds()[-1]
@@ -127,8 +128,9 @@ class RetryWorld:
                                                                   else {"pr_number": 7})})
         round_ = spawn_verification_pair(REPO, WS, head_sha=self.head, unit=self.unit, impl_card_id=build,
                                          **({"branch": BRANCH, "base_branch": "main"} if local else {"pr_number": 7}))
-        _complete(round_["verify_code_task_id"], {"verdict": "reject", "findings": [{**CODE, "rule": f"r{n}"}],
-                                                  "head_sha": self.head})
+        found = {**CODE, "rule": f"r{n}"}
+        self.findings.append({"id": f"{round_['verify_code_task_id']}#1", "head_sha": self.head, **found})
+        _complete(round_["verify_code_task_id"], {"verdict": "reject", "findings": [found], "head_sha": self.head})
         _complete(round_["verify_behavior_task_id"], {"verdict": "pass", "findings": [], "head_sha": self.head})
 
     def outcome(self) -> dict[str, Any]:
@@ -216,6 +218,15 @@ class RetryWorld:
         store.log_decision(RESUME_WORKSTREAM_DECISION, workstream=WS, repo_slug="acme-svc", phase="gate", actor="human",
                            result=RESUMING_RESULT, why="go on", evidence={"pause_decision_id": pause_id})
         edit("UPDATE tasks SET status = 'done', result = ?, completed_at = 201 WHERE id = 't_hold'", HOLD_RELEASED_RESULT)
+
+    def correct_assessment(self, recommendation: str) -> None:
+        """The host's public correction of the finished assessment: same Card, same run, another recommendation."""
+        from hermes_cli.kanban_db import edit_task
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            assert edit_task(conn, self.assessment_id, result="corrected",
+                             metadata={**self.outcome(), "recommendation": recommendation})
 
     def run_id(self) -> int:
         """The assessment Card's newest run."""

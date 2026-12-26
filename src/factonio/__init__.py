@@ -8,7 +8,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .foundation.platform_support import posix_support_error
 
@@ -92,7 +92,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
 
         return retry_continuation.pin_decision(*args, **kwargs)
 
-    def _admit_retry_amendment(*args: Any, **kwargs: Any) -> tuple[Optional[str], str]:
+    def _admit_retry_amendment(*args: Any, **kwargs: Any) -> tuple[Optional[str], str, Optional[Callable[[], None]]]:
         from .orchestrator import retry_pins
 
         return retry_pins.admit_amendment(*args, **kwargs)
