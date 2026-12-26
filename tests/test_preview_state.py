@@ -178,6 +178,31 @@ class TestGenerationCore(CoreCase):
         for ending in (stopped(), cleaned(stopped()), cleaned(stopped(), "no"), stopped(granted=())):
             self.assertIs(pv.retire(ending, A, granted=GRANTED), ending)
 
+    def test_only_a_later_delivery_of_another_revision_replaces(self):
+        def replaced(cand: pv.Candidate, head: str, run: Optional[int], after: bool) -> bool:
+            return pv.replaced_by(cand, head_sha=head * 40, run=run, recorded_after=after)
+
+        mine = candidate(run=5)
+        self.assertEqual([replaced(mine, "2", run, not later) for run, later in ((6, True), (5, False), (4, False))],
+                         [True, False, False])
+        self.assertFalse(replaced(mine, "1", 6, True))
+        for cand, run in ((mine, None), (candidate(), 6)):  # an unknown Build run leaves the order of the rounds
+            self.assertEqual([replaced(cand, "2", run, after) for after in (True, False)], [True, False])
+        self.assertFalse(replaced(candidate(), "1", None, True))
+
+    def test_one_request_is_every_pin_but_the_display_key_and_the_done_seen(self):
+        self.assertTrue(pv.same_request(candidate(run=5), candidate(run=5, unit_key="pr:acme/svc#1", done="d_1")))
+        for over in ({"run": 6}, {"build": "t_2"}, {"base": "dev"}, {"branch": "feat/y"}, {"head_sha": "2" * 40},
+                     {"approval_digest": "e" * 64}, {"kind": "artifact"}):
+            self.assertFalse(pv.same_request(candidate(run=5), candidate(**{"run": 5, **over})), over)
+
+    def test_an_end_reaches_what_is_active_or_still_offers_a_retry(self):
+        for review in (started(), ready(), failed_start(), cleaned(failed_start())):
+            self.assertEqual(pv.endable(review), (get(review),))
+            self.assertEqual(pv.endable(pv.retire(review, A, granted=GRANTED)), ())
+        for review in (pv.Review(REF), stopped(), cleaned(stopped()), cleaned(stopped(), "no")):
+            self.assertEqual(pv.endable(review), ())
+
     def test_binding_the_port_keeps_the_owners_pin_and_happens_once(self):
         review = started()
         bound = pv.bind_port(review, A, job=1, port=4100)
@@ -393,7 +418,8 @@ class TestSchemaCore(unittest.TestCase):
     def test_values_are_bounded_and_never_paths_or_urls_of_another_shape(self):
         for over in ({"head_sha": "1" * 39}, {"head_sha": "A" * 40}, {"approval_digest": "d" * 63}, {"kind": "other"},
                      {"branch": None}, {"branch": "a..b"}, {"branch": ""}, {"base": ""}, {"base": "-x"}, {"build": " t"},
-                     {"unit_key": "a\nb"}, {"unit_key": "x" * 1025}, {"unit_key": "\ud800"}):
+                     {"unit_key": "a\nb"}, {"unit_key": "x" * 1025}, {"unit_key": "\ud800"}, {"run": 0}, {"run": True}, {"run": "1"},
+                     {"done": ""}, {"done": "a\nb"}, {"done": 1}):
             with self.assertRaises(ValueError, msg=over):
                 candidate(**over)
         for over in ({"path": "/etc/passwd"}, {"path": "a/../b"}, {"path": "./a"}, {"path": "a//b"}, {"path": "a\\b"},
@@ -402,6 +428,7 @@ class TestSchemaCore(unittest.TestCase):
             with self.assertRaises(ValueError, msg=over):
                 replace(ARTIFACT, **over)
         self.assertEqual(len(candidate(unit_key="x" * 1024).unit_key), 1024)
+        self.assertEqual((candidate(run=1).run, candidate(done="d_1").done, OLD.run, OLD.done), (1, "d_1", None, None))
         self.assertEqual(replace(ARTIFACT, size_bytes=pv.MAX_ARTIFACT_BYTES).size_bytes, 8 * 1024 * 1024)
         for url in ("javascript:alert(1)", "file:///x", "https://a b", "", "https://" + "x" * 2048, 3):
             with self.assertRaises(ValueError, msg=url):

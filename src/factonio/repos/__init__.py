@@ -4,7 +4,7 @@ Public facade for the ``repos/`` subpackage. Every public name and every legacy 
 former monolithic ``repos.py`` is importable from here. Submodules call the patchable seams
 (``_run_gh``, ``_run_git``, ``_run_git_ro``, ``_graphql_sleep``, ``_require_clean_str``,
 ``inspect_github_repo``, ``audit_worktrees``, ``_dirty_inventory``, ``_guarded_cleanup``, ``_branch_housekeeping``,
-``tempfile``) through this module at call time, so ``mock.patch("factonio.repos._run_gh", ...)`` reaches every
+``tempfile``, ``after_publish``, ``settle_previews``) through this module at call time, so ``mock.patch("factonio.repos._run_gh", ...)`` reaches every
 caller in every submodule.
 """
 
@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from . import git_ops, pr_gate, repo_fields, worktrees
     from .close_archive import archive_workstream, close_pr
     from .base_refresh import kick_base_refresh
+    from .delivery_target import awaits_publish_consent as awaits_publish_consent, publish_hold as publish_hold
     from .delivery_target import bind_live_branches, deliver_bound, publish_pr, require_push_target, resolve_delivery_route
     from .integration_fork import integration_view, resolve_integration_fork
     from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
@@ -72,6 +73,15 @@ if TYPE_CHECKING:
         verify_patch_continuity,
     )
     from .pr_gate import inspect_pr_gate, inspect_stack_gate
+    from .preview_lifecycle import (
+        UNCERTAIN as UNCERTAIN,
+        after_publish as after_publish,
+        delivery_run as delivery_run,
+        last_done as last_done,
+        review_ended as review_ended,
+        settle as settle,
+        settle_previews as settle_previews,
+    )
     from .publish_merge import inspect_change_gate, land_change, merge_pr
     from .countersign import (
         COUNTERSIGN_OWNER_ONLY_ERROR,
@@ -138,7 +148,7 @@ else:
         "..foundation.vocabulary": "INACTIVE_CARD_STATUSES WORKTREE_BUCKETS scrub_loosening_hints",
         ".close_archive": "archive_workstream close_pr",
         ".base_refresh": "kick_base_refresh",
-        ".delivery_target": "bind_live_branches deliver_bound publish_pr require_push_target "
+        ".delivery_target": "bind_live_branches deliver_bound publish_pr require_push_target awaits_publish_consent publish_hold "
         "resolve_delivery_route",
         ".gate_refresh": "kick_gate_refresh_if_due refresh_change_gate",
         ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded seed_stacked_branch "
@@ -146,6 +156,7 @@ else:
         ".integration_fork": "integration_view resolve_integration_fork",
         ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
         "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",
+        ".preview_lifecycle": "UNCERTAIN after_publish delivery_run last_done review_ended settle settle_previews",
         ".publish_merge": "inspect_change_gate land_change merge_pr",
         ".countersign": "COUNTERSIGN_OWNER_ONLY_ERROR CountersignConflictError CountersignForgeError "
         "CountersignOwnerOnlyError CountersignUnavailableError countersign_change countersign_specialists "

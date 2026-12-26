@@ -563,6 +563,7 @@ def _archive_planned(
     res["worktree_cleanup"] = _isolated_cleanup(lambda: sweep(res))
     if (archived or res.get("archived_hold_ids")) and record_trail:
         _record_archive(res, result="archived", why=why, actor=actor)
+    _facade.settle_previews(res["workstream"])
     return res
 
 

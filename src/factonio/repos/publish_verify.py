@@ -702,15 +702,16 @@ def _local_mechanical_checks_pass(code_ids: set[str], *, branch: str, base_branc
 
 def local_verify_outcome(
     full_repo: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str],
-    claim: Optional[SubjectClaim] = None,
+    claim: Optional[SubjectClaim] = None, found: Optional[LandingRound] = None,
 ) -> VerifyOutcome:
     """`local_verification_refusal` of the one Unit ``claim`` (default: ``workstream`` alone) names, as a `VerifyOutcome`
     (round head ``sha``) with its countersignable failing set, held by a failing latest exact-target Mechanical
     Verification receipt. The Unit's governing round decides, in append order: a governing Panel is the only Panel
     judged, and no older pass or older failing set stands in for that round (`_local_round_problem`). An older standard
     rejection at ``sha`` still blocks beside it. The round must also be the proof the Workstream's integration binding asks
-    for now (`_stage_problem`)."""
-    found = read_landing_round(full_repo, {"branch": branch}, claim or landing_claim(workstream))
+    for now (`_stage_problem`). ``found``: the `LandingRound` the caller already read (``None``: read it here)."""
+    if found is None:
+        found = read_landing_round(full_repo, {"branch": branch}, claim or landing_claim(workstream))
     if not found.readable:
         return VerifyOutcome("Verification state for this branch could not be read; refusing to land")
     if found.subject is None and found.refusal is not None:

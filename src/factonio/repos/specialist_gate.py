@@ -44,7 +44,7 @@ from ..trail.store import (
 )
 from .forge import entry_checkout, repo_forge_id
 from .roster_index import GoverningRound, RosterIndex, index_rosters, repo_spellings
-from .round_scope import read_landing_round, round_matches as _round_matches
+from .round_scope import LandingRound, read_landing_round, round_matches as _round_matches
 from .verify_stage import fork_unit_round, local_tip
 from ..verification.land_gate import (
     SPECIALIST_ACTIONS,
@@ -508,11 +508,11 @@ def _round_drift(target: Target, newest: Optional[tuple[dict[str, Any], Any]], v
            f"({verify_round_id or 'none'}); retry once the rounds settle"
 
 
-def _unit_gathered(gathered: Gathered, repo: str, target: Target, claim: SubjectClaim) -> Gathered:
+def _unit_gathered(gathered: Gathered, repo: str, target: Target, claim: SubjectClaim, found: Optional[LandingRound] = None) -> Gathered:
     """``gathered`` narrowed to the rounds of the Unit a landing's ``claim`` names, its governing round first: another
     Unit's round neither clears nor blocks it, and an unknown Unit or round is an evidence error. So is a round of the
     Unit recorded after ``gathered`` was read: no older round is judged in its place."""
-    found = read_landing_round(repo, target, claim)
+    found = found or read_landing_round(repo, target, claim)
     if not found.readable:
         return "trail.db or kanban.db could not be read", True, [], {}, []
     by_id = {str(row["id"]): (row, roster) for row, roster in gathered[2]}
@@ -532,13 +532,13 @@ def _owed(entry: Optional[Mapping[str, Any]], gathered: Gathered, target_base: A
     return ([], None) if exempt else (reviewers, revision)
 
 
-def recorded_subject(entry: Mapping[str, Any], target: Target, claim: SubjectClaim
+def recorded_subject(entry: Mapping[str, Any], target: Target, claim: SubjectClaim, found: Optional[LandingRound] = None
                      ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     """``(row, roster, reviewers as reviewed)`` of the round that decides for the Unit ``claim`` names on ``target``,
-    under the round's own policy; ``ValueError`` when it has none or it cannot be judged."""
+    under the round's own policy; ``ValueError`` when it has none or it cannot be judged. ``found``: already read."""
     repo = str(entry["repo"])
     gathered = _gather(entry, target)
-    error, lost, rounds, cards, _ = gathered if gathered[1] else _unit_gathered(gathered, repo, target, claim)
+    error, lost, rounds, cards, _ = gathered if gathered[1] else _unit_gathered(gathered, repo, target, claim, found)
     if lost:
         raise SpecialistStoreUnavailableError(str(error))
     if error is not None or not rounds:

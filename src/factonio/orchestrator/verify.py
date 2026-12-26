@@ -25,6 +25,7 @@ from .. import trail
 from ..trail import scrub_public
 from ..foundation.validators import is_full_sha, validate_workstream_slug
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
+from ..repos import settle_previews
 from ..repos.verify_stage import resolve_stage, stage_moved, stage_rigor
 from ..verification.delivery_target import VerifyRound, VerifyStage
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
@@ -575,6 +576,7 @@ def spawn_verification_pair(
     ctx["provenance"] = verify_round.provenance(ctx["review_target"].base_commit)
     ctx["review_checks"] = review_checks(ctx, gate, mode, rigor=effective_rigor, has_ui=ui)
     plan = specialist_plan(ctx, reviewers, base)
+    settle_previews(workstream)  # a pass this round follows ends the review it replaced, had its notification been lost
     with board_lock(board):
         require_stage(repo, workstream, verify_round.stage)  # an owner's binding change takes this lock too
         receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)

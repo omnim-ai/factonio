@@ -105,7 +105,9 @@ class UnitRef:
 @dataclass(frozen=True)
 class Candidate:
     """The exact publish candidate under review. ``unit_key`` is the public key it was shown under, which can change:
-    display data, never an identity. ``base`` is ``None`` when its verification recorded none."""
+    display data, never an identity. ``base`` is ``None`` when its verification recorded none. ``run`` is the Build run
+    that delivered it and ``done`` the newest Done decision of its Workstream at that time: they place the review among
+    later deliveries and decisions, so an end missed when it happened is still found and never reaches a later review."""
 
     unit_key: str
     build: str
@@ -114,6 +116,8 @@ class Candidate:
     head_sha: str
     approval_digest: str
     kind: str
+    run: Optional[int] = None
+    done: Optional[str] = None
 
     def __post_init__(self) -> None:
         _line(self.unit_key, "unit_key")
@@ -125,6 +129,10 @@ class Candidate:
         _require(validate_full_sha(self.head_sha, "head_sha") == self.head_sha, "head_sha")
         _match(_SHA256_RE, self.approval_digest, "approval_digest")
         _choice(self.kind, KINDS, "kind")
+        if self.run is not None:
+            _int(self.run, "run", 1)
+        if self.done is not None:
+            _line(self.done, "done")
 
 
 @dataclass(frozen=True)
@@ -259,6 +267,24 @@ def decode(raw: Any) -> Review:
 
 def same_revision(a: Candidate, b: Candidate) -> bool:
     return (a.branch, a.head_sha) == (b.branch, b.head_sha)
+
+
+def same_request(a: Candidate, b: Candidate) -> bool:
+    """Whether both name one Publish request: everything but the display key and the Done decision seen."""
+    return replace(a, unit_key=b.unit_key, done=b.done) == b
+
+
+def endable(review: Review) -> tuple[Attempt, ...]:
+    """The attempts a lifecycle event can still end: active, or offering a retry now or once clean."""
+    return tuple(a for a in review.attempts if a.state in (STARTING, READY) or a.start_error is not None)
+
+
+def replaced_by(candidate: Candidate, *, head_sha: str, run: Optional[int], recorded_after: bool) -> bool:
+    """Whether a verified delivery of the same Unit replaces ``candidate``: another revision, from a later Build run.
+    Where a Build run is unknown, the order in which the two Verify rounds were recorded decides."""
+    if head_sha == candidate.head_sha:
+        return False
+    return recorded_after if run is None or candidate.run is None else run > candidate.run
 
 
 def approved(candidate: Candidate, granted: Collection[str]) -> bool:
