@@ -9,7 +9,6 @@ import { answerEndsFor, useAnswerEnds, useShownAfter } from '../../api/workerAns
 import { laneOf } from '../../api/lanes'
 import { navigatePage, useRoute } from '../../api/routes'
 import { useEffect, useState } from '../../api/runtime'
-import { parseV2Error } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
@@ -22,12 +21,15 @@ import { AnswerReceipt } from '../inbox/WorkerAnswer'
 import { Inspector } from '../workstreams/Inspector'
 import { useWorkstreamsRoute } from '../workstreams/route'
 import type { Go, WsRoute } from '../workstreams/route'
+import { useRepos } from '../workstreams/data'
 import { RepoSelect, WorkstreamsList } from '../workstreams/WorkstreamsList'
 import { ActiveList } from './ActiveList'
 import type { Folds } from './ActiveList'
 import { useActiveIndex, useWorkActive } from './data'
 import type { ActiveIndex } from './data'
 import { usePanes } from './panes'
+import { ReadNotes, heldQuery } from './ReadNotes'
+import type { Read } from './ReadNotes'
 
 /** The `status` of All without a status filter; no `status` is Active. */
 const ANY_STATUS = 'all'
@@ -52,26 +54,29 @@ function Calm({ title, help }: { title: string; help: string }) {
   </div>
 }
 
-/** A gate that is not in the inbox: how the owner's answer to it ended, else that it closed. */
-function ClosedGate({ ctx, id }: { ctx: PluginContext; id: string }) {
+/** A gate that is not in the inbox: how the owner's answer to it ended, else that it closed, unless this inbox cannot tell. */
+function ClosedGate({ ctx, id, unsure }: { ctx: PluginContext; id: string; unsure: boolean }) {
   const { end } = useShownAfter(ctx, id, null)
   if (end !== null) return <AnswerReceipt ctx={ctx} end={end} />
+  if (unsure) return <Calm title="That gate could not be checked" help="The Inbox as last read does not show it. It may still be open." />
   return <Calm title="That gate is closed" help="It was handled since this link was made." />
 }
 
-/** The routed (or default) gate from the global inbox; a link to a gate that has since closed says so. */
-function SelectedGate({ ctx, id }: { ctx: PluginContext; id: string }) {
+/** The routed (or default) gate from the global inbox; a link to a gate that has since closed says so. `asked`: the list
+ * still asks for a gate this inbox does not hold. */
+function SelectedGate({ ctx, id, asked }: { ctx: PluginContext; id: string; asked: boolean }) {
   const { status, inbox, paused } = useGlobalInbox(ctx)
-  return <CapabilityGate status={status} requires={['v2_inbox']} surface="This gate">
-      {() => <ScreenState query={inbox} paused={paused} onRetry={() => { void inbox.refetch() }}>
-        {data => {
-          const item = data.items.find(i => i.id === id)
-          // Keyed by gate: switching gates resets gate-local state (open disclosures, a draft's status, the detail page).
-          if (item === undefined) return <ClosedGate key={id} ctx={ctx} id={id} />
-          return [inbox.isError ? <p key="err" className="fc2-err" role="alert" data-part="list-error">{`Could not refresh the list: ${parseV2Error(inbox.error).message}`}</p> : null,
-            <GateDetail key={item.id} ctx={ctx} item={item} />]
-        }}
-      </ScreenState>}
+  return <CapabilityGate status={status} requires={['v2_inbox']} surface="This gate" onRetry={() => { void status.refetch() }}>
+      {() => <>
+        <ReadNotes key="reads" reads={inbox.data === undefined ? [] : [{ id: 'inbox', what: 'the list', query: inbox }]} paused={paused} />
+        <ScreenState key="gate" query={heldQuery(inbox)} onRetry={() => { void inbox.refetch() }}>
+          {data => {
+            const item = data.items.find(i => i.id === id)
+            // Keyed by gate: switching gates resets gate-local state (open disclosures, a draft's status, the detail page).
+            return item === undefined ? <ClosedGate key={id} ctx={ctx} id={id} unsure={inbox.isError || paused || asked} /> : <GateDetail key={item.id} ctx={ctx} item={item} />
+          }}
+        </ScreenState>
+      </>}
     </CapabilityGate>
 }
 
@@ -79,11 +84,11 @@ function SelectedGate({ ctx, id }: { ctx: PluginContext; id: string }) {
 const goIn = (ws: string, go: Go): Go => next => go({ ws, ...next })
 
 /** `Back to Work` sits outside every load state, so a failing read never strands a narrow page on the detail. */
-function Detail({ ctx, sel, route, go, onBack }: { ctx: PluginContext; sel: Selection; route: WsRoute; go: Go; onBack: () => void }) {
+function Detail({ ctx, sel, index, route, go, onBack }: { ctx: PluginContext; sel: Selection; index: ActiveIndex | null; route: WsRoute; go: Go; onBack: () => void }) {
   if (sel === null) return <Calm title="Nothing is selected" help="Pick a gate or a workstream on the left." />
   return <>
     <BackToWork key="back" onBack={onBack} />
-    {'item' in sel ? <SelectedGate key="d" ctx={ctx} id={sel.item} /> : <Inspector key="d" ctx={ctx} ws={sel.ws} route={route} go={goIn(sel.ws, go)} />}
+    {'item' in sel ? <SelectedGate key="d" ctx={ctx} id={sel.item} asked={index?.unlisted.has(sel.item) === true} /> : <Inspector key="d" ctx={ctx} ws={sel.ws} route={route} go={goIn(sel.ws, go)} />}
   </>
 }
 
@@ -149,8 +154,12 @@ function History({ ctx, route, go, current }: { ctx: PluginContext; route: WsRou
 /** A backend without the Work index: both lists as they were, said plainly. */
 function Limited({ ctx, sel, route, go, onPick }: { ctx: PluginContext; sel: Selection; route: WsRoute; go: Go; onPick: (item: string) => void }) {
   const { status } = useStatusQuery(ctx)
+  // Nothing is known of the backend yet: one state for both lists.
+  if (status.data === undefined) {
+    return <div data-twice={sel === null ? undefined : 'true'}><ScreenState query={status} onRetry={() => { void status.refetch() }}>{() => null}</ScreenState></div>
+  }
   return <>
-    {status.data === undefined ? null : <p key="n" className="fc2-help" role="status" data-part="limited">{'The Active view needs a newer Factonio backend. Every gate and Workstream is listed instead.'}</p>}
+    <p key="n" className="fc2-help" role="status" data-part="limited">{'The Active view needs a newer Factonio backend. Every gate and Workstream is listed instead.'}</p>
     <CapabilityGate key="gates" status={status} requires={['v2_inbox']} surface="Needs you">
       {() => <GateList ctx={ctx} current={sel !== null && 'item' in sel ? sel.item : null} onPick={onPick} />}
     </CapabilityGate>
@@ -167,11 +176,25 @@ const Toolbar = ({ ctx, view, index, repo, onView, onRepo }: ToolbarProps) => <d
   <RepoSelect key="r" ctx={ctx} value={repo} onChange={onRepo} />
 </div>
 
+/** The list pane's reads: the status it is gated by, the index (its rows, and the counts beside All), the Repositories of
+ * its filter, and the Inbox its counts are checked against. The older lists state their own. */
+function ListReads({ ctx, view, query, paused, repo, selected, onAll }: {
+  ctx: PluginContext; view: View; query: Read['query']; paused: boolean; repo: string | null; selected: boolean; onAll: () => void
+}) {
+  const { status, inbox } = useGlobalInbox(ctx)
+  const repos = useRepos(ctx)
+  const all = repo === null ? null : <button key="a" type="button" className="fc2-link" data-action="all-repositories" onClick={onAll}>{'Show all repositories'}</button>
+  const index: Read[] = view === 'limited' ? [] : [
+    { id: 'index', what: view === 'all' ? 'the Active and All counts' : 'the list', query, whole: view === 'active', more: all }, { id: 'inbox', what: 'the decisions', query: inbox, twice: selected }]
+  const known: Read[] = status.data === undefined ? [] : [{ id: 'status', what: 'the Factonio status', query: status }]
+  return <ReadNotes reads={[...index, { id: 'repos', what: 'the Repositories', query: repos }, ...known]} paused={paused && view === 'active'} />
+}
+
 export function WorkView({ ctx }: { ctx: PluginContext }) {
   const [route, goTo] = useWorkstreamsRoute()
   const { item } = useRoute()
   const { query, paused, served } = useWorkActive(ctx, route.repo)
-  const index = useActiveIndex(ctx, route.repo, query.data)
+  const index = useActiveIndex(ctx, route.repo, query)
   const view: View = !served ? 'limited' : route.status === null ? 'active' : 'all'
   const { sel, picked } = useSelection(ctx, view, index)
   const [folds, setFolds] = useState<Folds>({})
@@ -193,13 +216,14 @@ export function WorkView({ ctx }: { ctx: PluginContext }) {
     <div key="list" ref={panes.listRef} className="fc2-work-list" tabIndex={-1} role="region" aria-label="Work list" onScroll={panes.onScroll}>
       {view === 'limited' ? <Limited key="limited" ctx={ctx} sel={sel} route={route} go={go} onPick={id => leave({ tab: 'work', ...filters, item: id })} />
         : <Toolbar key="bar" ctx={ctx} view={view} index={index} repo={route.repo} onView={onView} onRepo={onRepo} />}
+      <ListReads key="reads" ctx={ctx} view={view} query={query} paused={paused} repo={route.repo} selected={sel !== null} onAll={() => onRepo(null)} />
       {view === 'all' ? <History key="all" ctx={ctx} route={route} go={go} current={currentOf(sel)} /> : null}
-      {view === 'active' ? <ActiveList key="active" ctx={ctx} query={query} paused={paused} index={index} repo={route.repo} current={row} picked={picked}
-        folds={folds} onFold={(kind, open) => setFolds(f => ({ ...f, [kind]: open }))} onAll={() => onRepo(null)}
+      {view === 'active' ? <ActiveList key="active" ctx={ctx} query={query} fresh={!query.isError && !paused} index={index} repo={route.repo} current={row} picked={picked}
+        folds={folds} onFold={(kind, open) => setFolds(f => ({ ...f, [kind]: open }))}
         onPick={r => leave({ tab: 'work', ...filters, ...targetOf(r) })} /> : null}
     </div>
     <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work">
-      <Detail ctx={ctx} sel={sel} route={route} go={go} onBack={() => leave({ tab: 'work', ...filters })} />
+      <Detail ctx={ctx} sel={sel} index={index} route={route} go={go} onBack={() => leave({ tab: 'work', ...filters })} />
     </div>
   </div>
 }

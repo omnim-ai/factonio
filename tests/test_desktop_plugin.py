@@ -243,7 +243,7 @@ class TestCaptureHarnessReactShim(unittest.TestCase):
         self.assertEqual(_shim_probe()["restLog"], ["scene", {"summaries_kicked": True, "gate_refresh_kicked": False}, log, True])
         lanes = {p.split(" ")[0]: (v[1]["summary"]["need_you_count"], v[1]["summary"]["maintenance_count"]) for p, v in _shim_probe()["v2"].items() if p.endswith(" /v2/inbox?scope=global")}
         self.assertEqual(lanes, {"calm/sidebar": (0, 5), "calm/dashboard": (0, 5), "blocking/sidebar": (4, 5), "blocking/dashboard": (4, 5), "iv-decision/not_checked": (3, 0), "iv-recovery/not_checked": (1, 0), "iv-recovery/present": (1, 0), "iv-recovery/unavailable": (1, 0), "iv-recovery-cleared/not_checked": (1, 0), "iv-long/not_checked": (1, 0), "iv-missing/not_checked": (5, 0), "iv-answer/not_checked": (2, 0), "work-active": (5, 1)})
-        self.assertEqual(_shim_probe()["faults"], {"pending/": "pending|ok|ok|ok|ok", "legacy/": "ok|ok|ok|ok|ok", "error/": "err 500|ok|ok|ok|ok", "/missing": "ok|err 404|err 404|ok|ok", "/error": "ok|err 500|err 500|ok|ok", "logged": 27, "legacy": []})
+        self.assertEqual(_shim_probe()["faults"], {"pending/": "pending|ok|ok|err 404|ok", "legacy/": "ok|ok|ok|err 404|ok", "error/": "err 500|ok|ok|err 404|ok", "/missing": "ok|err 404|err 404|err 404|ok", "/error": "ok|err 500|err 500|err 404|ok", "logged": 27, "legacy": []})
 
 
 if __name__ == "__main__":

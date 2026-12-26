@@ -125,7 +125,7 @@ function waWorkstream(i, open) {
   if (i < 90) return ws('waiting', [waMerged(n, 'Read the sources')], { planned_units: 3, work_group: 'idle', status_reason: 'Between units' });
   return ws('done', [waMerged(n, 'Read the sources'), waMerged(n + 1, 'Write the result')]);
 }
-const waServed = ({ work_group: _group, work_doubt: _doubt, ...w }) => w;
+const waServed = ({ work_group: group, work_doubt: _doubt, ...w }) => ({ ...w, finished: group === 'finished' && !w.paused && w.needs_you_count === 0 });
 
 /** `?scene=work-active` on the dashboard: `{answer}` (its `__fcV2Scene`), else undefined. */
 export function workActiveScene(scene) {

@@ -481,7 +481,7 @@ def summary_of(detail: Mapping[str, Any], needs: Sequence[Mapping[str, Any]],
     caller's ``in_session`` (``None`` without a focused session)."""
     return {**{k: detail[k] for k in SUMMARY_KEYS}, "needs": [dict(n) for n in needs],
             "framing_need": dict(framing_need) if framing_need is not None else None,
-            "framing_active": framing.active(detail["framing_cards"]), "in_session": in_session,
+            "framing_active": framing.active(detail["framing_cards"]), "in_session": in_session, "finished": detail.get("finished"),
             "units": [{**{k: u[k] for k in UNIT_SUMMARY_KEYS}, "retry_limit": retry_limit.summary(u.get("retry_limit"))}
                       for u in detail["units"]]}
 

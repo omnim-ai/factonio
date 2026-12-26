@@ -645,6 +645,7 @@ class _WorkstreamFieldsV2(_Wire):
     framing_steps: list[FramingStepV2]  # exactly Define, then Design
     paused: Optional[bool]  # null: the pause state cannot be established (offer neither Pause nor Resume)
     dependency_plan: Optional[DependencyPlanV2] = None  # null: no usable Task DAG or ambiguous matching; absent: older backend
+    finished: Optional[bool] = None  # in the Work index's Finished group by this same read; absent: older backend
 
     @model_validator(mode="after")
     def _workstream_consistent(self) -> "_WorkstreamFieldsV2":

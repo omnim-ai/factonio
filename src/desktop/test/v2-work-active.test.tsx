@@ -334,7 +334,7 @@ describe('Work: the selected Workstream', () => {
 
   test('a finished Workstream reads Finished in its detail, not Waiting; once the detail is fresher, its own status', () => {
     const waiting = (ws: string) => detailOf(ws, { status: 'waiting', status_label: 'Waiting', needs_you_count: 0 })
-    serve(ok(FULL), { detail: waiting })
+    serve(ok(FULL), { detail: ws => ({ ...waiting(ws), finished: true }) })
     const badge = (tree: unknown) => normText(get(get(detail(tree), hasCls('fc2-insp-meta')), hasCls('fc2-badge')))
     expect(badge(show(`${WORK}&ws=fin`))).toBe('Finished')
     serve(ok(FULL), { detail: ws => ({ ...waiting(ws), latest_activity_ms: NOW }) })
@@ -359,6 +359,200 @@ describe('Work: the selected Workstream', () => {
     serve(ok(FULL))
     expect(shownIds(show(`${WORK}&ws=fin&item=loose`))).toEqual(['loose'])
     expect(normText(detail(show(`${WORK}&item=gone`)))).toBe('Back to Work That gate is closed It was handled since this link was made.')
+  })
+})
+
+describe('Work: a read that failed or is out of date', () => {
+  const DOWN = { status: 503, body: { detail: { code: 'store_unavailable', message: 'kanban.db is unreadable.' } } }
+  /** One read in turn: good, then failing over what it last answered, or paused with it. */
+  const reader = (data: unknown) => {
+    const r = { data, down: false, reads: 0 }
+    return { r, answer: (): QueryResult => ({ ...ok(r.data), ...(r.down ? { isError: true, error: DOWN } : {}), refetch: () => { r.reads++ } }) }
+  }
+  const alerts = (node: unknown) => findAll(node, byAttr('role', 'alert')).map(h => normText(h.node))
+  const calm = (tree: unknown) => normText(detail(tree)).split('Nothing needed from you').length - 1
+  const badge = (tree: unknown) => normText(get(get(detail(tree), hasCls('fc2-insp-meta')), hasCls('fc2-badge')))
+  const INBOX_DOWN = 'Could not refresh the decisions: kanban.db is unreadable. Retry'
+  const PAUSED = 'Live updates paused \u00b7 retrying Retry'
+  const DESIGN = item('design', { kind: 'approve_design', actions: [{ ...action('design'), kind: 'approve_design' }] })
+  const waits = (ws: string) => detailOf(ws, { framing: { define: 'done', design: 'awaiting' }, units: [], actions: DESIGN.actions })
+  const quiet = (ws: string) => detailOf(ws, { status: 'waiting', status_label: 'Waiting', tone: 'muted', needs_you_count: 0 })
+  /** Every way a decision is shown: where, over which items and detail, and what must stay on screen. */
+  const PLACES = [
+    ['by default', '', [A, B, Q, LOOSE], detailOf, 'Publish a'], ['a Workstream', `&ws=${WS}`, [A, B, Q, LOOSE], detailOf, 'Publish q'],
+    ['a Unit with its own gate', `&ws=${WS}&unit=pr%3A1`, [A, LOOSE], detailOf, 'Sentence of a'], ['a design', `&ws=${WS}&stage=define`, [DESIGN, LOOSE], waits, 'Open the Design step'],
+    ['a design, its step open', `&ws=${WS}&stage=design`, [DESIGN, LOOSE], waits, 'Publish design'], ['only quiet items', `&ws=${WS}`, [QUIET, item('h', { needs_you: false, lane: 'handled', actions: [] })], quiet, 'Title of h'],
+    ['no items', `&ws=${WS}`, [], quiet, 'Collect readings'], ['a loose item', '&item=loose', [LOOSE], detailOf, 'Publish loose'],
+  ] as const
+
+  test('an Inbox that cannot be refreshed is said once above every kind of detail, which stays; a good read clears it', () => {
+    for (const [name, hash, items, served, kept] of PLACES) {
+      const box = reader(inboxOf([...items]))
+      serve(ok(FULL), { items: [...items], detail: served, inbox: box.answer })
+      const m = mountArea('page')
+      const said = (tree: unknown) => [alerts(detail(tree)), normText(detail(tree)).includes(kept)]
+      expect([name, said(at(m, `${WORK}${hash}`))]).toEqual([name, [[], true]])
+      const before = calm(at(m, `${WORK}${hash}`))
+      box.r.down = true
+      const tree = at(m, `${WORK}${hash}`)
+      const words = name === 'a loose item' ? INBOX_DOWN.replace('decisions', 'list') : INBOX_DOWN
+      expect([name, said(tree), findAll(list(tree), byAttr('data-read', 'inbox')).map(h => h.node.props['data-twice'])]).toEqual([name, [[words], true], ['true']])
+      // The list of quiet items keeps its title; the verdict that nothing is needed goes.
+      expect([name, calm(tree)]).toEqual([name, name === 'only quiet items' ? 1 : 0])
+      press(detail(tree), 'retry-read')
+      expect([name, box.r.reads]).toEqual([name, 1])
+      box.r.down = false
+      expect([name, said(at(m, `${WORK}${hash}`)), calm(at(m, `${WORK}${hash}`))]).toEqual([name, [[], true], before])
+    }
+  })
+
+  test('a first Inbox read that fails is said once, with no zero and nothing called closed', () => {
+    for (const [name, hash, items, served] of PLACES) {
+      serve(ok(FULL), { items: [...items], detail: served, inbox: failed(503, 'kanban.db is unreadable.') })
+      const tree = show(`${WORK}${hash}`)
+      expect([name, alerts(detail(tree)).length, calm(tree), normText(detail(tree)).includes('closed'), normText(detail(tree)).includes('0 decisions')]).toEqual([name, 1, 0, false, false])
+      expect(normText(get(part(tree, 'needs-you'), n => n.type === 'h3'))).toBe('Needs you 2 \u00b7 4 decisions')
+    }
+  })
+
+  test('paused updates are said in each pane with a way to read again, over the same content', async () => {
+    for (const [name, hash, items, served, kept] of PLACES) {
+      serve(ok(FULL), { items: [...items], detail: served, caps: [...CAPS, 'v2_events'] })
+      const m = mountArea('page', { rest: path => (path.startsWith('/v2/events') ? Promise.reject(DOWN) : {}) })
+      at(m, `${WORK}${hash}`)
+      await tick()
+      const tree = at(m, `${WORK}${hash}`)
+      const notes = (node: HostNode) => findAll(node, byAttr('data-read', 'paused')).map(h => normText(h.node))
+      expect([name, notes(detail(tree)), notes(list(tree)), alerts(tree), normText(detail(tree)).includes(kept)]).toEqual([name, [PAUSED], [PAUSED], [], true])
+      expect([name, calm(tree)]).toEqual([name, name === 'only quiet items' ? 1 : 0])
+      m.unmount()
+    }
+  })
+
+  test('a failed refresh and its recovery keep the open confirmation, the typed draft and what was already sent', async () => {
+    const ask = { ...A, actions: [{ ...action('a'), confirmation: 'confirm', inputs: [{ name: 'why', label: 'Why', type: 'multiline', required: true, max_length: 400 }] }] }
+    const box = reader(inboxOf([ask, B, Q]))
+    for (const hash of ['', `&ws=${WS}`]) {
+      box.r.down = false
+      serve(ok(FULL), { inbox: box.answer })
+      const m = mountArea('page')
+      const draft = (tree: unknown) => findAll(get(detail(tree), byAttr('data-id', 'a')), n => n.type === 'textarea').map(h => h.node.props['value'])
+      const go = () => at(m, `${WORK}${hash}`)
+      fire(find(get(detail(go()), byAttr('data-id', 'a')), n => n.type === 'button' && normText(n) === 'Publish a'))
+      ;(get(get(detail(go()), byAttr('data-id', 'a')), n => n.type === 'textarea').props['onChange'] as (e: unknown) => void)({ target: { value: 'half a reason' } })
+      fire(find(get(detail(go()), byAttr('data-id', 'b')), byAttr('data-action', 'run')))
+      await tick()
+      const shown = (tree: unknown) => [draft(tree), normText(get(detail(tree), byAttr('id', 'fc2-asked-h'))), normText(get(detail(tree), byAttr('data-id', 'b')))]
+      const before = shown(go())
+      expect(before.slice(0, 2)).toEqual([['half a reason'], '2 decisions need you'])
+      box.r.down = true
+      expect([shown(go()), alerts(detail(go()))]).toEqual([before, [INBOX_DOWN]])
+      box.r.down = false
+      expect([shown(go()), alerts(detail(go())), m.posts().length]).toEqual([before, [], 1])
+      m.unmount()
+    }
+  })
+
+  test('whichever of the list and the Inbox fails, the other is still read, and each says only its own failure', () => {
+    for (const down of ['inbox', 'index']) {
+      const box = reader(inboxOf([A, B, Q, LOOSE]))
+      const index = reader(FULL)
+      serve(index.answer, { inbox: box.answer })
+      const m = mountArea('page')
+      at(m)
+      const newer = item('new')
+      if (down === 'inbox') Object.assign(index.r, { data: indexOf({ needs_you: [row(WS, { decision_count: 4, summary: '4 decisions', items: [A, B, Q, newer].map(i => ref(i)) }), LOOSE_ROW] }) })
+      else Object.assign(box.r, { data: inboxOf([newer, A, B, Q, LOOSE]) })
+      Object.assign(down === 'inbox' ? box.r : index.r, { down: true })
+      const tree = at(m)
+      const own = (id: string) => [list(tree), detail(tree)].map(p => findAll(p, byAttr('data-read', id)).length)
+      expect([down, own('inbox'), own('index'), find(tree, byAttr('data-part', 'differs'))]).toEqual([down, down === 'inbox' ? [1, 1] : [0, 0], down === 'index' ? [1, 0] : [0, 0], null])
+      expect([down, normText(get(part(tree, 'needs-you'), n => n.type === 'h3')), normText(get(detail(tree), byAttr('id', 'fc2-asked-h')))])
+        .toEqual([down, down === 'inbox' ? 'Needs you 2 \u00b7 5 decisions' : 'Needs you 2 \u00b7 4 decisions', down === 'inbox' ? '3 decisions need you' : '4 decisions need you'])
+    }
+  })
+
+  test('two good reads that disagree say so until they agree, and are read again; a refresh under way says nothing', () => {
+    const newer = item('new')
+    for (const [name, items, hash, want] of [
+      ['asked only by the Inbox', [newer, A, B, Q, LOOSE], '', true], ['a loose one only in the Inbox', [item('l2', { workstream: null }), A, B, Q, LOOSE], '', true],
+      ['asked only by the list', [A, B, LOOSE], '', true], ['of a Workstream the filter leaves out', [item('far', { workstream: 'far' }), A, B, Q, LOOSE], '&repo=orchard', false],
+      ['of a Workstream listed under the filter', [newer, A, B, Q, LOOSE], '&repo=orchard', true], ['agreeing', [A, B, Q, LOOSE], '', false],
+    ] as const) {
+      const box = reader(inboxOf([...items]))
+      const index = reader(FULL)
+      serve(index.answer, { inbox: box.answer })
+      const m = mountArea('page')
+      const note = () => find(list(at(m, `${WORK}${hash}`)), byAttr('data-part', 'differs'))?.node ?? null
+      expect([name, note() !== null]).toEqual([name, want])
+      if (!want) continue
+      press(note(), 'retry-read')
+      expect([name, box.r.reads, index.r.reads]).toEqual([name, 1, 1])
+      serve(() => ({ ...index.answer(), isFetching: true }) as QueryResult, { inbox: box.answer })
+      expect([name, note()]).toEqual([name, null])
+    }
+  })
+
+  test('nothing is called calm or closed on a list or an Inbox that is not current', () => {
+    const index = reader(indexOf({ in_progress: [row('move')] }))
+    const box = reader(inboxOf([]))
+    serve(index.answer, { inbox: box.answer })
+    const m = mountArea('page')
+    const title = () => normText(get(get(list(at(m)), byAttr('data-empty', 'work')), n => n.type === 'h3'))
+    expect(title()).toBe('Nothing needs you')
+    index.r.down = true
+    expect(title()).toBe('Nothing needed you when this was last read')
+    index.r.down = false
+    box.r.data = inboxOf([LOOSE])
+    expect(title()).toBe('Nothing needed you when this was last read')
+    const gate = () => normText(get(detail(at(m, `${WORK}&item=loose`)), byAttr('data-empty', 'not-found')))
+    Object.assign(box.r, { data: inboxOf([]), down: true })
+    expect(gate()).toContain('That gate could not be checked')
+    box.r.down = false
+    expect(gate()).toContain('That gate is closed')
+    index.r.data = indexOf({ needs_you: [LOOSE_ROW] })
+    expect(gate()).toContain('That gate could not be checked')
+  })
+
+  test('Finished comes from the read that shows it, never from an older list; the detail and All agree', () => {
+    const summary = (finished?: boolean) => ({ ...detailOf('fin', { status: 'waiting', status_label: 'Waiting', tone: 'muted', needs_you_count: 0, needs: [], framing_need: null, framing_steps: [] }), units: [], ...(finished === undefined ? {} : { finished }) })
+    const page = (finished?: boolean) => ({ scope: 'global', workstreams: [summary(finished)], next_cursor: null, has_more: false, total_count: 1, counts: { waiting: 1 } })
+    const moved = indexOf({ in_progress: [row('fin', { status: 'waiting', status_label: 'Waiting' })] })
+    // `finished`: what the detail and All were served; the time and status are the same throughout.
+    for (const [name, finished, global, down, scoped, items, want] of [
+      ['a finished one', true, FULL, false, FULL, [], 'Finished'], ['the plan grew, the list still says Finished', false, FULL, false, FULL, [], 'Waiting'],
+      ['the plan grew and the list cannot be refreshed', false, FULL, true, moved, [], 'Waiting'], ['the list was read first', true, moved, false, moved, [], 'Waiting'],
+      ['a new decision in the Inbox', true, FULL, false, FULL, [item('n', { workstream: 'fin' })], 'Waiting'], ['an older backend', undefined, FULL, false, FULL, [], 'Waiting'],
+      ['the list failed, its own read did not', true, FULL, true, FULL, [], 'Finished'],
+    ] as const) {
+      for (const repo of ['', '&repo=orchard']) {
+        const index = (o: Opts): QueryResult => (o.queryKey[4] === '' ? (down ? failed(503, 'kanban.db is unreadable.', global) : ok(global)) : ok(scoped))
+        serve(index, { items: [...items], detail: () => summary(finished), workstreams: ok(page(finished)) })
+        const m = mountArea('page')
+        expect([name, repo, badge(at(m, `${WORK}&ws=fin${repo}`))]).toEqual([name, repo, want])
+        expect([name, repo, normText(get(get(list(at(m, `${WORK}&status=all${repo}`)), byAttr('data-ws', 'fin')), hasCls('fc2-badge')))]).toEqual([name, repo, want])
+      }
+    }
+  })
+
+  test('each other read says its own failure once, first or later, and keeps what it had', () => {
+    const REPOS = { defaults: {}, repos: [{ slug: 'orchard', repo: 'synthetic/orchard' }] }
+    const status = { ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: CAPS, attention: null }
+    const down = (data?: unknown) => failed(503, 'Down.', data)
+    for (const [name, hash, over, pane, want] of [
+      ['Repositories', '&repo=orchard', { repos: down() }, list, 'Could not read the Repositories: Down. Retry'], ['Repositories, kept', '', { repos: down(REPOS) }, list, 'Could not refresh the Repositories: Down. Retry'],
+      ['status, kept', '', { status: down(status) }, list, 'Could not refresh the Factonio status: Down. Retry'], ['status', '', { status: down(), inbox: LOADING }, list, 'Down. Retry'], ['status of a linked Workstream', `&ws=${WS}`, { status: down() }, detail, 'Down. Retry'],
+      ['the Workstream, kept', `&ws=${WS}`, { workstream: down(detailOf(WS)) }, detail, 'Could not refresh this Workstream: Down. Retry'], ['the Workstream', `&ws=${WS}`, { workstream: down() }, detail, 'Down. Retry'],
+      ['the counts beside All, kept', '&status=all', { work: down(FULL) }, list, 'Could not refresh the Active and All counts: Down. Retry'], ['the counts beside All', '&status=all', { work: down() }, list, 'Could not read the Active and All counts: Down. Retry'],
+    ] as const) {
+      serve(ok(FULL), over)
+      const tree = show(`${WORK}${hash}`)
+      const twice = findAll(tree, byAttr('data-twice', 'true')).flatMap(h => alerts(h.node)).length  // hidden where both panes show
+      expect([name, alerts(tree).length - twice, alerts(pane(tree))]).toEqual([name, 1, [want]])
+    }
+    serve(ok(FULL), { repos: down() })
+    const chosen = get(list(show(`${WORK}&repo=orchard`)), byAttr('data-filter', 'repo'))
+    expect([chosen.props['value'], normText(chosen)]).toEqual(['orchard', 'All repositories orchard'])
   })
 })
 

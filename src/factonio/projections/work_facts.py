@@ -6,7 +6,7 @@ evidence (live Cards, confirmed Change states, the plan read) and never from a s
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Optional
 
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
@@ -91,3 +91,18 @@ def work_facts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], snapsh
             "settled": started > 0 and all(state in SETTLED_CHANGE_STATES for _, state in states),
             "unconfirmed": any(kind == "pr" and state == "unknown" for kind, state in states),
             "plan": plan_state(plan, planned_units, started, spec_text, spec_readable)}
+
+
+def is_finished(closed: bool, facts: Mapping[str, Any], lanes: Collection[str], dated: bool) -> bool:
+    """Whether a Workstream that is not paused is finished but not marked Done: no decision or handled item among its inbox
+    ``lanes``, nothing live, every started Change settled, and no plan left, unread or unmatched. ``dated``: its last
+    activity is known."""
+    return (not closed and dated and not {"needs_you", "handled"} & set(lanes) and not facts["live"] and not facts["running"]
+            and facts["settled"] and not facts["unconfirmed"] and facts["plan"] in ("absent", "complete"))
+
+
+def finished_unless_paused(view: tuple[Mapping[str, Any], Mapping[str, Any]], lanes: Collection[str]) -> bool:
+    """`is_finished` of one `project_view`, for the reads that serve one Workstream's own state; `workstream_pause.with_pause`
+    adds the pause state."""
+    detail, facts = view
+    return is_finished(facts["closed"] is True, facts["work"], lanes, detail["latest_activity_ms"] is not None)

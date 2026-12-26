@@ -1,7 +1,6 @@
 // The Active list of `Work` (`GET /v2/work/active`): Needs you, then In progress, as two-line rows, then the quiet counted
 // folds. Every Workstream is one row; a row selects it. Groups, order and words are served.
 import type { PluginContext, UseQueryResult } from '@hermes/plugin-sdk'
-import { parseV2Error } from '../../api/v2'
 import { Disclosure } from '../../components/Disclosure'
 import type { GlyphKind } from '../../components/Glyph'
 import { ScreenState } from '../../components/ScreenState'
@@ -12,6 +11,7 @@ import { Tone, shortAge } from '../inbox/text'
 import { AuditLink } from '../rail/NavLink'
 import type { ActiveIndex, Section } from './data'
 import { rowDomId } from './panes'
+import { RetryRead } from './ReadNotes'
 
 /** The folds the owner opened or closed; one never touched is open only while it holds the picked row. */
 export type Folds = Readonly<Record<string, boolean>>
@@ -72,11 +72,12 @@ function Group({ id, title, note, rows, ...rest }: RowsProps & { id: string; tit
 
 const counted = (s: Section): string => `${s.rows.length} \u00b7 ${plural(s.decisions, 'decision', 'decisions')}`
 
-function Calm({ index, repo }: { index: ActiveIndex; repo: string | null }) {
+/** `current`: the list is as last served and agrees with the Inbox; else nothing is claimed about now. */
+function Calm({ index, repo, current }: { index: ActiveIndex; repo: string | null; current: boolean }) {
   const none = index.all === 0 && index.active === 0
   const moving = index.group('in_progress').rows.length
   return <div className="fc2-calm" data-empty="work" role="status">
-    <h3 key="h" className="fc2-calm-title">{repo === null ? 'Nothing needs you' : 'Nothing needs you in this Repository'}</h3>
+    <h3 key="h" className="fc2-calm-title">{`${current ? 'Nothing needs you' : 'Nothing needed you when this was last read'}${repo === null ? '' : ' in this Repository'}`}</h3>
     <p key="p" className="fc2-help">{none ? 'There are no Workstreams here yet. Start one from a chat; it appears here at once.' : `${plural(moving, 'Workstream is', 'Workstreams are')} in progress.`}</p>
   </div>
 }
@@ -86,11 +87,13 @@ interface ListProps extends RowsProps {
   readonly repo: string | null
   readonly folds: Folds
   readonly onFold: (kind: string, open: boolean) => void
+  /** The index was read well and its updates are live. */
+  readonly fresh: boolean
   /** The current row was picked, not just shown by default. */
   readonly picked: boolean
 }
 
-function Fold({ kind, title, rows, folds, onFold, picked, ...rest }: Omit<ListProps, 'index' | 'repo'> & { kind: string; title: string; rows: readonly WorkRowV2[] }) {
+function Fold({ kind, title, rows, folds, onFold, picked, ...rest }: Omit<ListProps, 'index' | 'repo' | 'fresh'> & { kind: string; title: string; rows: readonly WorkRowV2[] }) {
   if (rows.length === 0) return null
   const open = folds[kind] ?? (picked && rows.some(r => r.id === rest.current))
   return <section className="fc2-wfold" data-section={kind}>
@@ -102,12 +105,12 @@ function Fold({ kind, title, rows, folds, onFold, picked, ...rest }: Omit<ListPr
   </section>
 }
 
-function Groups({ index, repo, folds, onFold, picked, ...rest }: ListProps) {
+function Groups({ index, repo, fresh, folds, onFold, picked, ...rest }: ListProps) {
   const needs = index.group('needs_you')
   const moving = index.group('in_progress').rows
   return <>
     {index.partial ? <p key="partial" className="fc2-note" role="status" data-part="partial">{'Some facts could not be read. Work that may be finished or quiet stays under In progress.'}</p> : null}
-    {needs.rows.length === 0 ? <Calm key="calm" index={index} repo={repo} /> : <Group key="need" id="needs-you" title="Needs you" note={counted(needs)} rows={needs.rows} {...rest} />}
+    {needs.rows.length === 0 ? <Calm key="calm" index={index} repo={repo} current={fresh && !index.differs} /> : <Group key="need" id="needs-you" title="Needs you" note={counted(needs)} rows={needs.rows} {...rest} />}
     <Group key="outside" id="outside" title="Needs you, Repository unknown" note={`${counted(index.outside)}, outside this filter`} rows={index.outside.rows} {...rest} />
     <Group key="moving" id="in-progress" title="In progress" note={String(moving.length)} rows={moving} {...rest} />
     <div key="folds" className="fc2-wfolds">
@@ -116,25 +119,19 @@ function Groups({ index, repo, folds, onFold, picked, ...rest }: ListProps) {
   </>
 }
 
-/** Why the index cannot be shown, or be shown fresh, with the way to read it again. */
-function ReadFailed({ query, repo, onAll }: { query: UseQueryResult<WorkActiveResponse>; repo: string | null; onAll: () => void }) {
-  const { message } = parseV2Error(query.error)
-  return <div className="fc2-state" data-state="error" role="alert" data-part="list-error">
-    <p key="m" className="fc2-state-msg">{query.data === undefined ? message : `Could not refresh the list: ${message}`}</p>
-    <button key="r" type="button" className="fc2-btn" data-action="retry-read" onClick={() => { void query.refetch() }}>{'Retry'}</button>
-    {repo === null ? null : <button key="a" type="button" className="fc2-link" data-action="all-repositories" onClick={onAll}>{'Show all repositories'}</button>}
-  </div>
-}
-
-export function ActiveList({ ctx, query, paused, index, onAll, ...rest }: Omit<ListProps, 'index'> & {
-  ctx: PluginContext; query: UseQueryResult<WorkActiveResponse>; paused: boolean; index: ActiveIndex | null; onAll: () => void
+/** The groups of the index; its failure and pause are said above it (`ReadNotes`). */
+export function ActiveList({ ctx, query, index, ...rest }: Omit<ListProps, 'index'> & {
+  ctx: PluginContext; query: UseQueryResult<WorkActiveResponse>; index: ActiveIndex | null
 }) {
-  const audits = useGlobalInbox(ctx).inbox.data?.summary.audit_count
+  const { inbox } = useGlobalInbox(ctx)
   return <>
-    {query.isError ? <ReadFailed key="err" query={query} repo={rest.repo} onAll={onAll} /> : null}
-    {query.isError && index === null ? null : <ScreenState key="s" query={{ data: index ?? undefined, isError: false, error: null }} paused={paused}>
+    {index?.differs === true ? <div key="differs" className="fc2-note fc2-read-note" role="status" data-part="differs">
+      <span key="t">{'This list and the Inbox do not show the same decisions yet.'}</span>
+      <RetryRead key="r" onRetry={() => { void query.refetch(); void inbox.refetch() }} />
+    </div> : null}
+    {query.isError && index === null ? null : <ScreenState key="s" query={{ data: index ?? undefined, isError: false, error: null }}>
       {shown => <Groups index={shown} {...rest} />}
     </ScreenState>}
-    <AuditLink key="audit" count={audits} />
+    <AuditLink key="audit" count={inbox.data?.summary.audit_count} />
   </>
 }

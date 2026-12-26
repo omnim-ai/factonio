@@ -24,6 +24,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.projections import memo, work  # noqa: E402
 from factonio.projections.dependencies import parse_task_dag  # noqa: E402
 from factonio.projections.work_facts import plan_state, work_facts  # noqa: E402
+from factonio.projections.workstream_pause import with_pause  # noqa: E402
 from tests import test_v2_inbox as inbox_fx  # noqa: E402
 from tests.test_desktop_rail_chromium import _probe  # noqa: E402
 from tests.test_v2_workstreams import API, _card, _client, _facts, _gate  # noqa: E402
@@ -285,6 +286,17 @@ class TestGroups(unittest.TestCase):
         self.assertEqual([r["id"] for r in body["outside"]["rows"]], ["item:q", "unknown"])
         self.assertEqual((body["outside"]["count"], body["outside"]["decision_count"]), (2, 2))
 
+    def test_a_failed_read_of_a_row_outside_the_filter_makes_the_answer_partial(self):
+        ask, unread = _item("q"), {"plan": "unreadable"}
+        for name, entry, paused, partial in (
+                ("plan", _entry("w", ask, repo=None, **unread), False, True), ("pause", _entry("w", ask, repo=None), None, True),
+                ("closed", _entry("w", ask, repo=None, closed=True, **unread), None, False),
+                ("unproven", _entry("w", ask, repo=None, plan="unproven"), False, False), ("readable", _entry("w", ask, repo=None), False, False),
+                ("not shown", _entry("w", repo=None, **unread), None, False), ("elsewhere", _entry("w", ask, repo="acme/web", **unread), None, False)):
+            with self.subTest(name=name):
+                body = _view([_entry("mine"), entry], (_loose("lone"),), paused={"w": paused}, repo=work.RepoFilter("api", REPO))
+                self.assertEqual((body["partial"], body["all_count"], body["decision_count"]), (partial, 1, 0))
+
     def test_the_wire_model_rejects_a_doubled_row_or_a_wrong_count(self):
         body = _view([_entry("a", _item("x")), _entry("b")])
         for name, change in {"active": {"active_count": 2}, "decisions": {"decision_count": 0},
@@ -400,6 +412,76 @@ class TestRoute(unittest.TestCase):
             self.assertEqual((row["uncertain"], body["partial"]), ("Plan could not be read", True))
             spec.rmdir()
             self.assertEqual(_placed(self._get(client).json())["finished"], ["ws-fin"])
+
+    def test_a_failed_read_outside_the_filter_is_partial(self):
+        with _store() as home:
+            _start("ws-lost")
+            _insert(home, "ws-lost", [inbox_fx._blocked("t_lost")])
+            (home / "dev" / "web").mkdir()
+            from factonio.repos import add_repo
+
+            add_repo("acme/web", local_path=str(home / "dev" / "web"), clone=False, inspect_remote=False)
+            api, client = _client()
+            runs = home / "plugin-data" / "factonio" / "runs"
+            real = api._orchestrator.listed_paused
+
+            def read(slug: str = "acme-api", unknown: str = "") -> tuple[Any, ...]:
+                with mock.patch.object(api._orchestrator, "listed_paused", lambda names: {**real(names), **({unknown: None} if unknown else {})}):
+                    res = self._get(client, repo=slug)
+                self.assertEqual(res.status_code, 200, res.text)
+                body = res.json()
+                self.assertTrue(any(r["workstream"] is None for r in body["outside"]["rows"]))  # the loose question
+                return body["partial"], [r["id"] for r in body["outside"]["rows"] if r["workstream"]], body["outside"]["count"], body["all_count"]
+
+            api_all, web_all = read()[3], read("acme-web")[3]
+            count = 3
+            self.assertEqual((read()[0], set(read()[1]), read()[2]), (False, {"ws-lost", "ws-ask"}, count))
+            self.assertEqual((read(unknown="ws-lost")[0], read(unknown="ws-lost")[2:]), (True, (count, api_all)))
+            spec = runs / "ws-lost" / "spec.md"
+            spec.mkdir(parents=True)
+            self.assertEqual((read()[0], read()[2:]), (True, (count, api_all)))
+            self.assertTrue(read("acme-web")[0])
+            spec.rmdir()
+            for text in (DAG, "# Goals\n## Task DAG\n1. core still needed\n"):  # readable, then merely unproven
+                spec.write_text(text, encoding="utf-8")
+                self.assertEqual((read()[0], read()[2:]), (False, (count, api_all)))
+            other = runs / "ws-fin" / "spec.md"  # of the other Repository
+            other.mkdir(parents=True)
+            self.assertEqual((read("acme-web")[0], read("acme-web")[3], read()[0]), (False, web_all, True))
+
+    def test_the_detail_and_the_history_say_finished_by_their_own_read(self):
+        with _store() as home:
+            api, client = _client()
+            real = api._orchestrator.listed_paused
+
+            def said() -> dict[str, tuple[Any, ...]]:
+                memo.clear()
+                listed = {w["workstream"]: w for w in client.get(f"{API}/v2/workstreams").json()["workstreams"]}
+                index = _placed(self._get(client).json()).get("finished", [])
+                out = {}
+                for name, w in listed.items():
+                    detail = client.get(f"{API}/v2/workstreams/{name}").json()
+                    self.assertEqual((w["finished"], detail["finished"]), (name in index, name in index), name)
+                    out[name] = (detail["finished"], detail["status"], detail["status_label"], detail["latest_activity_ms"])
+                return out
+
+            before = said()
+            self.assertEqual([n for n, s in before.items() if s[0]], ["ws-fin"])
+            self.assertEqual(before["ws-fin"][1:3], ("waiting", "Waiting"))  # the served status is not changed
+            _insert(home, "ws-planned", [_build("t_p", 21, age_days=1, body="- Unit: `core`\n")])
+            _start("ws-planned")
+            _merge("ws-planned", 21, 1)
+            spec = home / "plugin-data" / "factonio" / "runs" / "ws-planned" / "spec.md"
+            spec.parent.mkdir(parents=True)
+            spec.write_text(DAG.splitlines()[0] + "\n## Task DAG\n1. `core`: the core (depends on: none)\n", encoding="utf-8")
+            whole = said()["ws-planned"]
+            spec.write_text(DAG, encoding="utf-8")  # one more Unit, and nothing else
+            edited = said()["ws-planned"]
+            self.assertEqual((whole[0], edited[0], edited[1:]), (True, False, whole[1:]))
+            with mock.patch.object(api._orchestrator, "listed_paused", lambda names, *a: {**real(names, *a), **({"ws-fin": None} if "ws-fin" in names else {})}):
+                self.assertFalse(said()["ws-fin"][0])
+        for paused, finished in ((False, True), (True, False), (None, False)):
+            self.assertIs(with_pause({"finished": True}, paused)["finished"], finished)
 
     def test_an_unconfirmed_plan_is_named_and_folds_only_when_quiet(self):
         malformed = "# Goals\n## Task DAG\n1. core still needed\n"
@@ -766,6 +848,99 @@ class TestPanesInChromium(unittest.TestCase):
             with self.subTest(at=at):
                 self.assertGreater(len(seen["outlines"]), 12)
                 self.assertEqual([o for o in seen["outlines"] if o["covered"] or o["clipped"]], [])
+
+
+ERRORS_JS = "(() => { window.__pageErrors = []; for (const k of ['error', 'unhandledrejection']) addEventListener(k, e => window.__pageErrors.push(String(e.message ?? e.reason?.message ?? e.reason))); })()"
+PLACE_JS = r"""(() => { const q = s => document.querySelector(s), shown = e => e.getClientRects().length > 0, a = document.activeElement;
+  const texts = s => [...document.querySelectorAll('.fc2-work ' + s)].filter(shown).map(e => e.textContent);
+  return { errors: window.__pageErrors, detail: q('.fc2-work-detail')?.innerText ?? null, panes: [q('.fc2-work-list'), q('.fc2-work-detail')].map(e => e !== null && shown(e)),
+    alerts: texts('[role=alert]'), back: texts('[data-action=back-to-work]').length, rows: texts('.fc2-wrow').length, focus: a.dataset.row ?? a.classList[0] ?? null, inList: q('.fc2-work-list')?.contains(a) ?? false,
+    draft: q('.fc2-work-detail :is(textarea, input[type=text])')?.value ?? null, top: q('.fc2-work-detail')?.scrollTop ?? null, wide: document.documentElement.scrollWidth > innerWidth }; })()"""
+# Read the Inbox again, answering 503 while `down`.
+REREAD_JS = r"""(async (down) => { globalThis.__fcRestFault = p => (down && p.split('?')[0] === '/v2/inbox' ? Promise.reject({ status: 503, body: { detail: { code: 'store_unavailable', message: 'kanban.db is unreadable.' } } }) : undefined);
+  await (await import('@hermes/plugin-sdk')).useQueryClient().invalidateQueries({ queryKey: ['factonio', 'v2', 'inbox'] }); })"""
+
+
+class TestReadsInChromium(unittest.TestCase):
+    """What the capture preview shows, under the host's real React, for a target that is not there and a read that fails."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            page.send("Page.enable")
+            page.send("Page.addScriptToEvaluateOnNewDocument", {"source": ERRORS_JS})
+            return {w: cls._visit(page, f"{base}/__harness/dashboard.html?tab=work", w, h) for w, h in ((1440, 900), (650, 850))}
+
+        cls.seen = _probe("real", run)
+
+    @staticmethod
+    def _visit(page: Any, url: str, width: int, height: int) -> dict[str, Any]:
+        page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+        out: dict[str, Any] = {}
+
+        def look(target: str, scene: str = "&scene=work-active") -> Any:
+            page.goto(f"{url}{scene}#/factonio?tab=work{target}")
+            page.settle(400)
+            return page.evaluate(PLACE_JS)
+
+        for name, scene in (("scene", "&scene=work-active"), ("no scene", ""), ("another scene", "&scene=dependencies-no-plan&ws=no-such-synthetic-target")):
+            first = look("&ws=no-such-synthetic-target", scene)
+            page.evaluate("[...document.querySelectorAll('[data-action=back-to-work]')].find(e => e.getClientRects().length > 0)?.click()")
+            page.settle(400)
+            out[name] = (first, page.evaluate(PLACE_JS))
+        out["known"] = look("&ws=signal-orchard")
+        out["item"] = look("&item=no-such-item")
+        out["unit"] = look("&ws=signal-orchard&unit=no-such-unit")
+        look("" if width > 1000 else "&ws=signal-orchard")
+        for i in range(page.evaluate("document.querySelectorAll('.fc2-work-detail [data-action=open-confirm]').length")):  # the first choice that takes a reason
+            page.evaluate(f"document.querySelectorAll('.fc2-work-detail [data-action=open-confirm]')[{i}].click()")
+            page.settle(100)
+            if page.evaluate("(e => { e?.focus(); return e !== null; })(document.querySelector('.fc2-work-detail :is(textarea, input[type=text])'))"):
+                break
+            page.evaluate("document.querySelector('.fc2-work-detail [data-action=cancel]').click()")
+            page.settle(100)
+        page.send("Input.insertText", {"text": "half a reason"})
+        page.settle(100)
+        out["reads"] = [page.evaluate(PLACE_JS)]
+        for down in ("true", "false"):
+            page.evaluate(f"{REREAD_JS}({down})")
+            page.settle(300)
+            out["reads"].append(page.evaluate(PLACE_JS))
+        look("")
+        page.evaluate(f"{REREAD_JS}(true)")
+        page.settle(300)
+        out["unpicked"] = page.evaluate(PLACE_JS)
+        return out
+
+    def test_an_unknown_workstream_is_explained_and_leads_back_to_a_usable_list(self):
+        for width, seen in self.seen.items():
+            for name in ("scene", "no scene", "another scene"):
+                with self.subTest(width=width, name=name):
+                    first, back = seen[name]
+                    self.assertEqual((first["errors"], back["errors"]), ([], []))
+                    self.assertIn("That workstream is not here", first["detail"])
+                    self.assertEqual((first["back"], first["panes"]), (1, [width == 1440, True]))
+                    self.assertTrue(back["panes"][0])
+                    self.assertGreater(back["rows"], 0)
+                    self.assertTrue(back["inList"], back["focus"])
+
+    def test_a_known_workstream_and_a_missing_item_or_unit_read_as_before(self):
+        for width, seen in self.seen.items():
+            with self.subTest(width=width):
+                for name, words in (("known", "Signal Orchard"), ("item", "That gate is closed"), ("unit", "That unit is not in this workstream")):
+                    self.assertIn(words, seen[name]["detail"])
+                    self.assertEqual((seen[name]["errors"], seen[name]["alerts"]), ([], []))
+
+    def test_a_failed_inbox_refresh_is_said_once_and_moves_no_draft_or_focus(self):
+        words = "Could not refresh the decisions: kanban.db is unreadable.Retry"
+        for width, seen in self.seen.items():
+            with self.subTest(width=width):
+                before, down, good = seen["reads"]
+                self.assertEqual(before["draft"], "half a reason")
+                self.assertEqual([s["alerts"] for s in (before, down, good)], [[], [words], []])
+                for state in (down, good):
+                    self.assertEqual((state["draft"], state["focus"], state["errors"], state["wide"]), (before["draft"], before["focus"], [], False))
+                self.assertEqual(seen["unpicked"]["alerts"], [words])
 
 
 if __name__ == "__main__":

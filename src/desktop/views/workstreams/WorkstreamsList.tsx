@@ -12,7 +12,7 @@ import { AuditLink } from '../rail/NavLink'
 import { domId } from '../rail/UnitSpine'
 import { WorkstreamMenu, noUnitsCopy } from '../rail/WorkstreamMenu'
 import { useStatusLabel } from '../work/data'
-import { listQuery, useOlderPages, useRepoOptions, useTaxonomy, useWorkstreamList } from './data'
+import { listQuery, useOlderPages, useRepos, useTaxonomy, useWorkstreamList } from './data'
 import type { ListFilters } from './data'
 import type { Go, WsRoute } from './route'
 import { UnitList, byUnitKey } from './UnitRow'
@@ -30,10 +30,10 @@ export interface Current { readonly ws: string | null; readonly unit: string | n
  * served reason under its title). Its gates are
  * not repeated here: they are the `Needs you` section at the top of the same column (DESIGN V4).
  */
-function WorkstreamCard({ ctx, w, taxonomy, go, current }: { ctx: PluginContext; w: WorkstreamSummaryV2; taxonomy: TaxonomyResponse | undefined; go: Go; current: Current }) {
+function WorkstreamCard({ ctx, w, repo, taxonomy, go, current }: { ctx: PluginContext; repo: string | null; w: WorkstreamSummaryV2; taxonomy: TaxonomyResponse | undefined; go: Go; current: Current }) {
   const here = current.ws === w.workstream
   const byKey = byUnitKey(w.units)
-  const label = useStatusLabel(ctx, w)
+  const label = useStatusLabel(ctx, w, repo)
   return <article className="fc2-ws" data-ws={w.workstream} data-status={w.status} data-current={here && current.unit === null ? 'true' : 'false'}>
     <header key="h" className="fc2-ws-head">
       <h3 key="t" className="fc2-ws-title">
@@ -76,14 +76,17 @@ function StatusSeg({ taxonomy, counts, value, onChange }: { taxonomy: TaxonomyRe
 const statusCodes = (taxonomy: TaxonomyResponse | undefined, counts: WorkstreamListResponse | undefined): string[] =>
   taxonomy?.workstream_statuses.map(e => e.code) ?? Object.keys(counts?.counts ?? {})
 
-/** The one Repository filter of `Work`. */
+/** The one Repository filter of `Work`; the chosen one stays shown, and can be left, while the list of them is unread. */
 export function RepoSelect({ ctx, value, onChange }: { ctx: PluginContext; value: string | null; onChange: (v: string | null) => void }) {
-  const repos = useRepoOptions(ctx)
-  if (repos.length === 0) return null
+  const { data, isError } = useRepos(ctx)
+  const repos = data?.repos ?? []
+  const unread = isError && value !== null && !repos.some(r => r.slug === value)
+  if (repos.length === 0 && !unread) return null
   return <label className="fc2-field fc2-field--inline">
     <span key="l" className="fc2-label">{'Repository'}</span>
     <select key="s" className="fc2-in" data-filter="repo" value={value ?? ''} onChange={(e: ChangeEvent<HTMLSelectElement>) => onChange(e.target.value === '' ? null : String(e.target.value))}>
       <option key="" value="">{'All repositories'}</option>
+      {unread ? <option key={value} value={value}>{value}</option> : null}
       {repos.map(r => <option key={r.slug} value={r.slug}>{r.repo ?? r.slug}</option>)}
     </select>
   </label>
@@ -112,7 +115,7 @@ function ListBody({ ctx, route, go, current, shared = false }: ListProps) {
     </div>
     <ScreenState key="list" query={page.query} paused={page.paused} onRetry={() => { void page.query.refetch() }} isEmpty={d => d.workstreams.length === 0} empty={<NoMatch filtered={f.status !== null || f.repo !== null} go={go} />}>
       {() => <div className="fc2-ws-list">
-        {more.rows.map(w => <WorkstreamCard key={w.workstream} ctx={ctx} w={w} taxonomy={taxonomy} go={go} current={current} />)}
+        {more.rows.map(w => <WorkstreamCard key={w.workstream} ctx={ctx} w={w} repo={f.repo} taxonomy={taxonomy} go={go} current={current} />)}
         {more.canLoad ? <button key="more" type="button" className="fc2-btn fc2-more" data-action="load-more" disabled={more.busy} aria-busy={more.busy ? 'true' : 'false'} onClick={() => { void more.load() }}>{'Load more'}</button> : null}
         {more.error ? <p key="err" className="fc2-err" role="alert">{more.error}</p> : null}
       </div>}

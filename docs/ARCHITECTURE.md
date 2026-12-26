@@ -369,7 +369,8 @@ contract: every label, state, eligibility and change notification a `/v2` client
   receipt, landing or decision time that read holds. Quiet work folds as idle only when nothing undated can be newer.
   Anything unread stays in progress with the doubt named. A plan that
   only does not match the started Units is named too, but quiet work still folds as idle. `dashboard/work.py` mounts the
-  route and reads pause states and the clock per request.
+  route and reads pause states and the clock per request. The list and the detail serve `finished` by the same rule
+  (`work_facts.is_finished`) from their own read, so no label rests on another read.
 - `ci_freshness.py` (pure) serves each Unit's optional `ci_freshness` (`state`, `last_ok_ms`, `refresh_at_ms`) on
   both reads. Clock-free facts (stored Merge Gate snapshot, automatic refresh target, lifecycle) are memoized with the
   view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.

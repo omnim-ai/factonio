@@ -48,6 +48,7 @@ _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
 _projection_events = importlib.import_module(f"{_PKG_NAME}.projections.events")
 _projection_inbox = importlib.import_module(f"{_PKG_NAME}.projections.inbox")
+_projection_work_facts = importlib.import_module(f"{_PKG_NAME}.projections.work_facts")
 _projection_intervention_reads = importlib.import_module(f"{_PKG_NAME}.projections.intervention_reads")
 _projection_interventions = importlib.import_module(f"{_PKG_NAME}.projections.interventions")
 _projection_ledger = importlib.import_module(f"{_PKG_NAME}.projections.ledger")
@@ -739,7 +740,8 @@ def _v2_openapi(model: Any, ok: int = 200, errors: tuple[int, ...] = (404, 422, 
 def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
     """``(detail with unit needs and status lines, inbox refs)`` of one `workstreams.project_view` pair."""
     refs = _projection_inbox.workstream_refs(view, roots)
-    return _projection_workstreams.with_attention(view[0], refs["units"], refs["framing_items"]), refs
+    detail = _projection_workstreams.with_attention(view[0], refs["units"], refs["framing_items"])
+    return {**detail, "finished": _projection_work_facts.finished_unless_paused(view, refs["lanes"])}, refs
 
 
 @router.get("/v2/workstreams", responses=_v2_openapi(_schemas.WorkstreamListResponse))

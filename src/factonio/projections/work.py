@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
 from . import inbox, taxonomy
+from .work_facts import is_finished
 from .workstream_pause import PAUSED_LABEL
 
 QUERY_PARAMS: tuple[str, ...] = ("repo",)
@@ -156,10 +157,10 @@ def group_of(entry: Entry, paused: Optional[bool], now_ms: int) -> Optional[str]
     if entry["closed"]:
         return "maintenance" if lanes else None
     facts = entry["facts"]
+    if paused is False and is_finished(False, facts, lanes, entry["latest_activity_ms"] is not None):
+        return "finished"
     if paused or facts["running"] or "handled" in lanes or _blocking_doubt(entry, paused) is not None:
         return "in_progress"
-    if facts["settled"] and not facts["live"] and facts["plan"] in ("absent", "complete"):
-        return "finished"
     return "idle" if all(_is_quiet(t, now_ms) for t in (entry["latest_activity_ms"], facts["undated_ms"])) else "in_progress"
 
 
@@ -198,20 +199,25 @@ def _placed(entry: Entry, paused: Mapping[str, Optional[bool]], now_ms: int) -> 
 def active_view(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: int,
                 repo: Optional[RepoFilter] = None) -> dict[str, Any]:
     """The response body. Under a ``repo`` filter a pending decision whose Repository is unknown is kept in ``outside``,
-    counted apart. ``partial``: a pause state or a plan could not be read, so some rows are placed cautiously."""
+    counted apart. ``partial``: a pause state or a plan of an open Workstream shown here, in a group or in ``outside``,
+    could not be read, so some rows are placed cautiously."""
     grouped: dict[str, list[dict[str, Any]]] = {kind: [] for kind in GROUPS}
     outside: list[dict[str, Any]] = []
+    unread = False
     for entry in (*index.workstreams, *index.loose):
         group, state = _placed(entry, paused, now_ms)
         if group is None:
             continue
         if repo is None or repo.matches(entry["repo"]):
-            grouped[group].append(_row(entry, group, state, now_ms))
+            section = grouped[group]
         elif not entry["repo"] and group == "needs_you":
-            outside.append(_row(entry, group, state, now_ms))
+            section = outside
+        else:
+            continue
+        section.append(_row(entry, group, state, now_ms))
+        if entry["workstream"] is not None and not entry["closed"]:
+            unread = unread or state is None or entry["facts"]["plan"] == "unreadable"
     matching = [e for e in index.workstreams if repo is None or repo.matches(e["repo"])]
-    unread = any(paused.get(e["workstream"]) is None or e["facts"]["plan"] == "unreadable"
-                 for e in matching if not e["closed"])
     return {"groups": [{"kind": kind, **_section(rows)} for kind, rows in grouped.items()],
             "active_count": len(grouped["needs_you"]) + len(grouped["in_progress"]), "all_count": len(matching),
             "decision_count": _decisions(grouped["needs_you"]),

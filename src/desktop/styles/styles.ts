@@ -440,6 +440,9 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 /* Nothing in Work moves by itself or eases; only a held confirmation fills (below). */
 .fc2-work :is(*, *::before, *::after):not(.fc2-hold) { transition: none !important; animation: none !important; }
 .fc2-work .fc2-hold { transition: none !important; }
+.fc2-read-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; overflow-wrap: anywhere; }
+.fc2-read-note > .fc2-state-msg { margin: 0; }
+.fc2-read-note[data-state="error"] > .fc2-state-msg { color: color-mix(in srgb, var(--fc2-bad) 72%, var(--fc2-fg-0)); }
 .fc2-work-bar { margin-bottom: 4px; }
 .fc2-work-bar > .fc2-field { flex: 1 1 140px; min-width: 0; }
 .fc2-work-bar > .fc2-field > .fc2-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -501,6 +504,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 @container (min-width: 1100px) {
   .fc2-work { grid-template-columns: minmax(320px, 400px) minmax(0, 1fr); gap: 28px; }
   .fc2-work-back { display: none; }
+  .fc2-work [data-twice] { display: none; }
   .fc2-work-detail:has([data-empty="not-found"]) > .fc2-work-back { display: inline-flex; }
   /* The view and the Repository stay on one line at the top of the list, and whatever is revealed lands below them; a very
      short window, where the page scrolls, releases them. */

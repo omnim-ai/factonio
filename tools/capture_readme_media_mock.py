@@ -889,7 +889,7 @@ const V2_ROUTES = {
   [`/v2/workstreams/${V2_WS_RATE}`]: () => V2_WORKSTREAM_DETAIL_RATE, '/v2/trail': () => V2_TRAIL,
   '/v2/insights': v2Insights, '/v2/insights/detail': v2InsightsDetail, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY, '/v2/resources': () => v2Resources(),
 };
-/** The `/status` or `/v2/*` answer for `path` (query ignored), else undefined; a long-poll never answers (an idle store)
+/** The `/status` or `/v2/*` answer for `path` (query ignored), a 404 for a Workstream nothing here serves, else undefined; a long-poll never answers (an idle store)
  * unless the scene answers it. */
 export function v2Fixture(path) {
   const [route, query = ''] = String(path).split('?');
@@ -903,6 +903,7 @@ export function v2Fixture(path) {
   if (route === '/v2/work/active') return workActive(query);
   if (/^\/v2\/inbox\/[^/]+$/u.test(route)) return inboxDetail(decodeURIComponent(route.slice('/v2/inbox/'.length)));
   const answer = V2_ROUTES[route];
+  if (answer === undefined && /^\/v2\/workstreams\/[^/]+$/u.test(route)) return httpReject(404, 'No live workstream with that name.');
   return answer ? servedPayload(answer(query)) : undefined;
 }
 
