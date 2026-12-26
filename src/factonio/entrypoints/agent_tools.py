@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, cast
 
 from ..config.config import (
     PLUGIN_ID,
+    active_config_reader,
     in_worker_context,
     is_worker_profile,
     resolve_merge_policy,
@@ -292,9 +293,7 @@ def _as_approved(decision: DeliveryDecision) -> DeliveryDecision:
 def _approvals_off() -> bool:
     """``approvals.mode`` is ``off`` (YAML ``off`` loads as ``False``); unreadable or unknown values fail closed."""
     try:
-        from hermes_cli.config import load_config_readonly
-
-        approvals = load_config_readonly().get("approvals") or {}
+        approvals = active_config_reader()().get("approvals") or {}
         mode = approvals.get("mode", "manual") if isinstance(approvals, dict) else None
     except Exception:
         return True
@@ -314,15 +313,22 @@ def _yolo_active() -> bool:
         return True
 
 
-def _unattended_session() -> bool:
+def _session_reader() -> Callable[..., str]:
+    """Hermes's session context for the two consent checks below; routing reads its own in `kanban_subscribe`."""
     from gateway.session_context import get_session_env
+
+    return get_session_env
+
+
+def _unattended_session() -> bool:
     from gateway.session_finite import finite_turn_required
 
+    read_session = _session_reader()
     if finite_turn_required() is True:
         return True
-    if truthy(get_session_env("HERMES_SINGLE_QUERY_SESSION")) or truthy(get_session_env("HERMES_CRON_SESSION")):
+    if truthy(read_session("HERMES_SINGLE_QUERY_SESSION")) or truthy(read_session("HERMES_CRON_SESSION")):
         return True
-    return get_session_env("HERMES_SESSION_PLATFORM").strip().lower() in UNATTENDED_PLATFORMS
+    return read_session("HERMES_SESSION_PLATFORM").strip().lower() in UNATTENDED_PLATFORMS
 
 
 def _interactive_human() -> bool:
@@ -331,13 +337,13 @@ def _interactive_human() -> bool:
     try:
         if _unattended_session():
             return False
-        from gateway.session_context import get_session_env
         from tools.approval_context import is_local_interactive_session, is_viewer_turn_with_approver
 
+        read_session = _session_reader()
         if is_local_interactive_session() or is_viewer_turn_with_approver():
             return True
         markers = ("HERMES_INTERACTIVE", "HERMES_GATEWAY_SESSION", "HERMES_EXEC_ASK")
-        return any(truthy(os.environ.get(m)) for m in markers) or bool(get_session_env("HERMES_SESSION_PLATFORM").strip())
+        return any(truthy(os.environ.get(m)) for m in markers) or bool(read_session("HERMES_SESSION_PLATFORM").strip())
     except Exception:
         return False
 
