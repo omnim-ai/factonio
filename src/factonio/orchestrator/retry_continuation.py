@@ -177,8 +177,7 @@ def _card_facts(card: Any, board: Optional[str], source_card: str) -> dict[str, 
     if _origin(card) != "automatic":  # a manual request subscribed its own session
         return facts
     with open_board(board) as conn:
-        return {**facts, "completion_routing": ensure_route(conn, card_id, source_card,
-                                                            live=card["status"] not in ("done", "archived"))}
+        return {**facts, "completion_routing": ensure_route(conn, card_id, source_card)}
 
 
 def _evidence(item: Continuation, outcome: Outcome, card: Any, action: dict[str, Any], now: float,

@@ -11,17 +11,16 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
-import threading
 import unittest
 from functools import partial
 from typing import Any, Callable, Optional
 from unittest import mock
 
 from tests._env import worker_origin
-from tests._retry_world import BRANCH, ORDER, SESSION, WHY, RetryWorld, edit, observations, retry_world, rows, trail
+from tests._retry_world import BRANCH, ORDER, SESSION, WHY, RetryWorld, edit, observations, race, retry_world, rows, trail
 from tests.test_findings_ledger import REPO, WS
 from tests.test_orchestrator_unit_guards import _run_cli
-from tests.test_retry_continuation import join_drain, together
+from tests.test_retry_continuation import join_drain
 from tests.test_v2_workstreams import API, _client
 import factonio  # the imports above put src/ on the path
 from factonio.entrypoints import agent_tools
@@ -385,12 +384,7 @@ class TestRunsTargetsAndRaces(OwnerCase):
                     self.record(w, surface)
                     manual = partial(spawn_build_card, REPO, WS, "By hand", "Fix", unit=w.unit, idempotency_key="k") \
                         if choice == "complete_fix" else partial(spawn_amendment, REPO, WS, w.unit, "approach", "By hand")
-                    start = threading.Barrier(2)
-                    threads = [threading.Thread(target=together, args=(start, step)) for step in (manual, Gateway().tick)]
-                    for t in threads:
-                        t.start()
-                    for t in threads:
-                        t.join(60)
+                    race(Gateway().tick, by_hand=[manual])
                     w.make_due()
                     Gateway().tick()
                     (made,) = w.cards() - before

@@ -113,6 +113,11 @@ class TestActionOwedCore(unittest.TestCase):
         waits = [rn.schedule(rn.failure("x", n), n, 0.0) for n in range(1, 7)]
         self.assertEqual(waits, [30.0, 60.0, 120.0, 240.0, 3600.0, 3600.0])
         self.assertEqual([rn.failure("x", n).responsible for n in (4, 5)], ["Factonio", rn.PM])
+        for count in (1024, 1025, 10 ** 6):
+            self.assertEqual(rn.schedule(rn.failure("x", count), count, 0.0), 3600.0, "an outage of any length")
+            self.assertEqual(rn.schedule(rn.routed(rn.Outcome("queued", "r", "d"), "failed", count), count, 0.0), 3600.0)
+        self.assertEqual([rn.outcome_card(rn.Outcome("queued", "r", "d", card_id=c).key) for c in (None, "t_1")], [None, "t_1"])
+        self.assertIsNone(rn.outcome_card(""), "nothing was checked yet")
         self.assertEqual(rn.schedule(rn.Outcome("held", "paused", "d"), 0, 10.0), 70.0)
         for final in ("queued", "handoff", "stale", "unproven", "conflict"):
             self.assertIsNone(rn.schedule(rn.Outcome(final, "r", "d"), 0, 10.0))

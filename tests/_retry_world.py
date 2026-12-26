@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Sequence
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -74,10 +77,11 @@ class RetryWorld:
     """``unit`` (``None``: implicit) in a ``mode`` Workstream, its newest Build rejected at the limit and its assessment
     done with ``choice``. ``driver``: who follows the assessment Card (``none``, ``local``, ``tui`` or ``ambiguous``).
     ``forge``: its Builds delivered Change 7 there, else a local branch. ``bound``: a hosted Repository whose Workstream
-    builds on the local integration branch ``integ``, so it delivers a local branch and no Change."""
+    builds on the local integration branch ``integ``, so it delivers a local branch and no Change. ``review`` runs once the
+    newest Build reported its delivery and gives the target fields in which its Verify round differs from it."""
 
     def __init__(self, home: Path, *, unit: Optional[str], mode: str, choice: str, driver: str, forge: Any,
-                 bound: bool = False) -> None:
+                 bound: bool = False, review: Optional[Callable[[RetryWorld], dict[str, Any]]] = None) -> None:
         self.home, self.unit, self.mode, self.choice, self.forge = home, unit, mode, choice, forge
         self.repo = home / "dev" / "svc"
         self.local, self.base = forge is None or bound, "integ" if bound else "main"
@@ -92,8 +96,8 @@ class RetryWorld:
             _seed([_define_card()], {})
         self.head = ""
         self.findings: list[dict[str, Any]] = []
-        for n in (1, 2):
-            self._round(n)
+        self._round(1)
+        self._round(2, review)
         self.build_id = self.builds()[-1]
         self.assessment_id = self._assess()
         self._follow(driver)
@@ -139,8 +143,8 @@ class RetryWorld:
                                                "headRepository": {"nameWithOwner": REPO}, **fields})
             self.forge.views[7] = self.forge.prs[7]
 
-    def _round(self, n: int) -> None:
-        from factonio.orchestrator import spawn_build_card, spawn_verification_pair
+    def _round(self, n: int, review: Optional[Callable[[RetryWorld], dict[str, Any]]] = None) -> None:
+        from factonio.orchestrator import spawn_build_card
 
         local, target = self.local, {"branch": BRANCH, "base_branch": self.base}
         seed = {} if n == 1 or not local else {"seed_branch": BRANCH, "base_branch": self.base}
@@ -149,9 +153,15 @@ class RetryWorld:
         self.publish()
         _complete(build, {"repo": REPO, "head_sha": self.head, **(target if local
                                                                   else {"pr_number": 7})})
-        round_ = spawn_verification_pair(REPO, WS, head_sha=self.head, unit=self.unit, impl_card_id=build,
-                                         **(target if local else {"pr_number": 7}))
-        found = {**CODE, "rule": f"r{n}"}
+        differs = {} if review is None else review(self)
+        self.verified(build, f"r{n}", {**(target if local else {"pr_number": 7}), **differs})
+
+    def verified(self, build: str, rule: str, target: dict[str, Any]) -> None:
+        """A Verify round of ``build`` on ``target`` at the current head that rejects it for ``rule``."""
+        from factonio.orchestrator import spawn_verification_pair
+
+        round_ = spawn_verification_pair(REPO, WS, head_sha=self.head, unit=self.unit, impl_card_id=build, **target)
+        found = {**CODE, "rule": rule}
         self.findings.append({"id": f"{round_['verify_code_task_id']}#1", "head_sha": self.head, **found})
         _complete(round_["verify_code_task_id"], {"verdict": "reject", "findings": [found], "head_sha": self.head})
         _complete(round_["verify_behavior_task_id"], {"verdict": "pass", "findings": [], "head_sha": self.head})
@@ -291,11 +301,14 @@ class RetryWorld:
 
 
 CRASHED = 86
+DRAIN_LOG = "factonio.retry_continuation"  # what a drain survives, it logs there as a warning
 _STEPS = {"": "", "claim": "factonio.orchestrator.retry_continuation:claim",
-          "seed": "factonio.orchestrator.build:seed_worktree_branch", "card": "factonio.orchestrator.build:create_admitted_task"}
+          "seed": "factonio.orchestrator.build:seed_worktree_branch", "build": "factonio.orchestrator.build:create_admitted_task",
+          "amendment": "factonio.orchestrator.retry_limit:_create_worker_card",
+          "handoff": "factonio.orchestrator.retry_continuation:settle"}
 # Run outside this package, whose import would move the child to a home of its own.
 _CHILD = f'''
-import importlib, json, os, sys
+import importlib, json, logging, os, sys
 from factonio.orchestrator import retry_continuation
 module, _, name = sys.argv[1].partition(":")
 if name:
@@ -305,13 +318,21 @@ if name:
         real(*args, **kwargs)
         os._exit({CRASHED})
     setattr(owner, name, crash)
-print(json.dumps([o.disposition for o in retry_continuation.drain(None)]))
+failed = []
+log = logging.Handler(logging.WARNING)
+log.emit = lambda record: failed.append(record.getMessage())
+logging.getLogger("{DRAIN_LOG}").addHandler(log)
+done = [o.disposition for o in retry_continuation.drain(None)]
+if failed:
+    sys.exit(str(failed))
+print(json.dumps(done))
 '''
 
 
 def drain_in_new_process(crash_after: str = "") -> list[str]:
     """The dispositions of one drain of the default board in a fresh interpreter, on the current isolated stores.
-    ``crash_after`` (``claim``, ``seed`` or ``card``) kills it without any cleanup right after that step: ``[]``."""
+    ``crash_after`` (``claim``, ``seed``, or the committed ``build``, ``amendment`` or ``handoff``) kills it without any
+    cleanup right after that step: ``[]``. A check the drain could not record is an error."""
     path = os.pathsep.join([str(PLUGIN_ROOT / "src"), *filter(None, [os.environ.get("PYTHONPATH")])])
     done = subprocess.run([sys.executable, "-B", "-c", _CHILD, _STEPS[crash_after]], env={**os.environ, "PYTHONPATH": path},
                           capture_output=True, text=True, timeout=120, check=False)
@@ -320,9 +341,44 @@ def drain_in_new_process(crash_after: str = "") -> list[str]:
     return [] if crash_after else [str(d) for d in json.loads(done.stdout)]
 
 
+def race(*drains: Callable[[], Any], by_hand: Sequence[Callable[[], Any]] = (), timeout: float = 120) -> None:
+    """Start every step at once and wait for all of them. Only a request ``by_hand`` may lose, by a refusal (``ValueError``);
+    ``AssertionError`` names any other error, in these threads or one they start, a check that failed or could not be
+    recorded, and a step that never ended."""
+    start, failed = threading.Barrier(len(drains) + len(by_hand)), list[str]()
+
+    def run(step: Callable[[], Any], refusable: bool) -> None:
+        try:
+            start.wait(timeout)
+            out = step()
+            ends = [getattr(o, "disposition", o) for o in (out if isinstance(out, list) else [out])]
+            failed.extend(f"a check ended {end}" for end in ends if end in ("retrying", "escalated"))
+        except BaseException as exc:
+            if not (refusable and isinstance(exc, ValueError)):
+                failed.append(repr(exc))
+    log = logging.Handler(logging.WARNING)
+    log.emit = lambda record: failed.append(record.getMessage())  # type: ignore[method-assign]
+    threads = [threading.Thread(target=run, args=(step, step in by_hand), daemon=True) for step in (*drains, *by_hand)]
+    logger = logging.getLogger(DRAIN_LOG)
+    logger.addHandler(log)
+    try:
+        with mock.patch.object(threading, "excepthook", lambda args: failed.append(repr(args.exc_value))):
+            for t in threads:
+                t.start()
+            until = time.monotonic() + timeout
+            for t in threads:
+                t.join(max(0.0, until - time.monotonic()))
+            failed.extend("a step never ended" for t in threads if t.is_alive())
+    finally:
+        logger.removeHandler(log)
+    if failed:
+        raise AssertionError(f"the race did not end cleanly: {failed}")
+
+
 @contextlib.contextmanager
 def retry_world(*, unit: Optional[str] = "u1", mode: str = "feature", choice: str = "complete_fix",
-                driver: str = "local", hosted: bool | str = False, owner: bool = False, bound: bool = False) -> Iterator[RetryWorld]:
+                driver: str = "local", hosted: bool | str = False, owner: bool = False, bound: bool = False,
+                review: Optional[Callable[[RetryWorld], dict[str, Any]]] = None) -> Iterator[RetryWorld]:
     """``owner``: the isolated home keeps no worker identity, for the suite of the owner's own writes. ``hosted``: on GitHub,
     or on ``"gitlab"``."""
     forge = Glab() if hosted == "gitlab" else Gh() if hosted else None
@@ -331,5 +387,5 @@ def retry_world(*, unit: Optional[str] = "u1", mode: str = "feature", choice: st
             mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify), \
             mock.patch("factonio.repos._run_gh", forge if isinstance(forge, Gh) else Gh()), change_base_stub(), \
             use_runner(forge) if isinstance(forge, Glab) else contextlib.nullcontext():
-        yield RetryWorld(home, unit=unit, mode=mode, choice=choice, driver=driver, forge=forge, bound=bound)
+        yield RetryWorld(home, unit=unit, mode=mode, choice=choice, driver=driver, forge=forge, bound=bound, review=review)
 

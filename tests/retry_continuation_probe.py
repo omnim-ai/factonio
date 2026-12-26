@@ -3,7 +3,7 @@
 ``python3 -B -m tests.retry_continuation_probe --case restart|lost-reply|overlap|pause|rerun|moved|idle`` builds one Unit at
 its Retry limit in disposable stores and a local Git checkout (`tests._retry_world`), starts from an already committed
 decision and observes only what the reopened stores and refs hold. No live service, owner action or worker-guard change;
-exit 0 is a completed observation, a legitimate refusal included. ``--expect-build`` instead asserts (exit 1) that the
+exit 0 is a completed observation, a legitimate refusal included; a racing process that fails or never ends is an error. ``--expect-build`` instead asserts (exit 1) that the
 observations hold exactly one ready Build that continues the reviewed delivery. Never discovered as a test.
 
 ``input.expected`` is what the fixture recorded (the owner's direction and, apart from it, the rationale; the assessment; the
@@ -17,16 +17,16 @@ import argparse
 import json
 import re
 import sys
-import threading
 from functools import partial
 from typing import Any, Optional
 
 from tests import _retry_world as world
 from tests._env import isolated_hermes_home
-from tests._retry_world import BRANCH, REPO, WS, RetryWorld, drain_in_new_process, observations, retry_world, rows, trail
-from tests.test_retry_continuation import enroll_many, idle_work, together
+from tests._retry_world import BRANCH, REPO, WS, RetryWorld, drain_in_new_process, observations, race, retry_world, rows, trail
+from tests.test_retry_continuation import enroll_many, idle_work
 from factonio.foundation.retry_decision import INSTRUCTED_CHOICES  # the imports above put src/ on the path
-from factonio.verification.retry_assessment import promise_digest
+from factonio.verification.retry_assessment import decision_effect, promise_digest
+from factonio.verification.retry_wake_notice import FIRST_ACTION
 
 CASES = ("restart", "lost-reply", "overlap", "pause", "rerun", "moved", "idle")
 CHOICES = ("complete_fix", "different_approach", "spec_conflict", "verification_problem")
@@ -101,19 +101,19 @@ class Observer:
         self.look(event)
 
 
+LOST = {"build": "a process created the Card and died before it could record it",
+        "amendment": "a process created the Card and died before it could record it",
+        "handoff": "a process recorded the handoff, which needs no Card, and died before anyone heard of it"}
+
+
 def _overlap(w: RetryWorld, choice: str) -> None:
     from factonio.orchestrator import spawn_build_card
     from factonio.orchestrator.retry_limit import spawn_amendment
 
-    start = threading.Barrier(3)
-    manual = partial(spawn_build_card, REPO, WS, "By hand", "Fix", unit=w.unit, idempotency_key="manual-key") \
-        if choice == "complete_fix" or w.mode == "quick" else partial(
-            spawn_amendment, REPO, WS, w.unit, "approach" if choice == "different_approach" else choice, "By hand")
-    threads = [threading.Thread(target=together, args=(start, s)) for s in (manual, drain_in_new_process, drain_in_new_process)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(120)
+    manual = partial(spawn_amendment, REPO, WS, w.unit, "approach" if choice == "different_approach" else choice, "By hand") \
+        if decision_effect(w.mode, choice) == "amendment" else partial(  # refused when the decision allows no Build
+            spawn_build_card, REPO, WS, "By hand", "Fix", unit=w.unit, idempotency_key="manual-key")
+    race(drain_in_new_process, drain_in_new_process, by_hand=[manual])
 
 
 def observe(case: str, *, unit: Optional[str], mode: str, choice: str, driver: str) -> dict[str, Any]:
@@ -132,7 +132,8 @@ def observe(case: str, *, unit: Optional[str], mode: str, choice: str, driver: s
         elif case == "moved":
             w.advance("a = 9\n")
         elif case == "lost-reply":
-            watch.drain("a process created the Card and died before it could record it", crash_after="card")
+            action = FIRST_ACTION[decision_effect(mode, choice)]
+            watch.drain(LOST[action], crash_after=action)
         elif case == "overlap":
             _overlap(w, choice)
             watch.look("one manual request and two processes raced")

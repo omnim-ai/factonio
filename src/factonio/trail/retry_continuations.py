@@ -5,7 +5,8 @@ so neither exists without the other. The row is a schedule, never authority: its
 are immutable and only ``outcome``, ``attempts`` and ``due_at`` move. `due_now` is the idle read, one indexed lookup.
 `claim` leases one due row, so an interrupted drain is retried when the lease ends. `settle` records a changed outcome as
 one reserved ``retry_continuation`` row on the assessment Card together with the next check; an unchanged one only moves
-the schedule. Decisions recorded before this table existed have no row and are never backfilled.
+the schedule. Either happens only while the row is still as its check read or leased it, so a check that outlived its
+lease never undoes what a later one settled. Decisions recorded before this table existed have no row and are never backfilled.
 """
 
 from __future__ import annotations
@@ -24,7 +25,8 @@ _T = TypeVar("_T")
 
 
 class Continuation(NamedTuple):
-    """One scheduled row and its decision's recording time. ``due_at`` is ``None`` once settled."""
+    """One scheduled row and its decision's recording time. ``due_at`` is ``None`` once settled, for a claimed row its
+    lease."""
 
     decision_id: str
     pins: dict[str, Any]
@@ -35,8 +37,8 @@ class Continuation(NamedTuple):
     assessment_card_id: str
 
 
-class _Unchanged(Exception):
-    """The outcome is already recorded, or another drain settled the row."""
+class _Overtaken(Exception):
+    """Another drain claimed or settled the row since it was read."""
 
 
 _SELECT = ("SELECT c.decision_id, c.pins_json, c.outcome, c.attempts, c.due_at, d.ts, d.card_id FROM retry_continuations c "
@@ -116,18 +118,20 @@ def claim(board: str, now: float, lease_s: float, *, db_path: Optional[Path] = N
         if row is None:
             return None
         conn.execute("UPDATE retry_continuations SET due_at = ? WHERE decision_id = ?", (now + lease_s, str(row[0])))
-        return _continuation(row)
+        return _continuation(row)._replace(due_at=now + lease_s)
     return _write(step, db_path)
 
 
 def _reschedule(conn: sqlite3.Connection, item: Continuation, outcome: str, attempts: int,
-                due_at: Optional[float]) -> None:
-    conn.execute("UPDATE retry_continuations SET outcome = ?, attempts = ?, due_at = ? WHERE decision_id = ? "
-                 "AND due_at IS NOT NULL", (outcome, attempts, due_at, item.decision_id))
+                due_at: Optional[float]) -> bool:
+    """Move the row on from exactly the state ``item`` holds; ``False``, writing nothing, when it is in another one."""
+    return conn.execute("UPDATE retry_continuations SET outcome = ?, attempts = ?, due_at = ? WHERE decision_id = ? "
+                        "AND outcome = ? AND attempts = ? AND due_at = ?",
+                        (outcome, attempts, due_at, item.decision_id, item.outcome, item.attempts, item.due_at)).rowcount == 1
 
 
 def _open_escalation(item: Continuation, db_path: Optional[Path]) -> Optional[str]:
-    """The newest unsuperseded escalation of the decision; its lease keeps every other drain from adding one."""
+    """The newest unsuperseded escalation of the decision; `_reschedule` refuses the row when another drain added one since."""
     found: list[Any] = _read(lambda conn: conn.execute(
         "SELECT d.id, d.evidence_json FROM decisions d WHERE d.decision = ? AND d.card_id = ? AND d.result = 'escalated' AND "
         "NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) ORDER BY d.rowid DESC",
@@ -138,20 +142,20 @@ def _open_escalation(item: Continuation, db_path: Optional[Path]) -> Optional[st
 def settle(item: Continuation, outcome: str, *, attempts: int, due_at: Optional[float], row: Mapping[str, Any],
            replaces_escalation: bool = False, db_path: Optional[Path] = None) -> bool:
     """Record ``outcome`` (its identity: disposition, reason and Card) with the next check, and ``row`` (`log_decision`
-    fields) once per change of it; ``False`` when it was already recorded, which only moves the schedule.
+    fields) once per change of it; ``False`` without a new row: it was already recorded, which only moves the schedule, or
+    another drain moved on from ``item`` meanwhile, which keeps what that one recorded.
     ``replaces_escalation``: a new row supersedes the decision's open escalation, and only that one."""
     def existing(conn: sqlite3.Connection) -> None:
-        found = conn.execute("SELECT outcome, due_at FROM retry_continuations WHERE decision_id = ?",
-                             (item.decision_id,)).fetchone()
-        if found is None or found[1] is None or found[0] == outcome:
-            raise _Unchanged
-        _reschedule(conn, item, outcome, attempts, due_at)
+        if not _reschedule(conn, item, outcome, attempts, due_at):
+            raise _Overtaken
 
+    if outcome == item.outcome:
+        _write(lambda conn: _reschedule(conn, item, outcome, attempts, due_at), db_path)
+        return False
     try:
         facade().log_decision_once(
             CONTINUATION_DECISION, existing=existing, actor="factonio", db_path=db_path,
             supersedes_id=_open_escalation(item, db_path) if replaces_escalation else None, **row)
-    except _Unchanged:
-        _write(lambda conn: _reschedule(conn, item, outcome, attempts, due_at), db_path)
+    except _Overtaken:
         return False
     return True

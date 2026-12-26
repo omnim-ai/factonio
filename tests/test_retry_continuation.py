@@ -20,7 +20,7 @@ from tests import _retry_world as world
 from tests._env import isolated_hermes_home, worker_origin
 from tests._harness_fixtures import _git
 from tests._repo_fixtures import _set_repo_field
-from tests._retry_world import BRANCH, SESSION, WHY, drain_in_new_process, observations, retry_world, rows, trail
+from tests._retry_world import BRANCH, SESSION, WHY, drain_in_new_process, observations, race, retry_world, rows, trail
 from tests.test_findings_ledger import REPO, WS
 from factonio.orchestrator import retry_continuation as rc  # the imports above put src/ on the path
 from factonio.trail import retry_continuations as rq
@@ -145,7 +145,7 @@ class TestFirstAction(WorldCase):
 
 class TestInterruptionAndOverlap(WorldCase):
     def test_a_crash_after_any_step_is_recovered_without_a_second_action(self):
-        for step, cards, branches in (("claim", 0, 0), ("seed", 0, 1), ("card", 1, 1)):
+        for step, cards, branches in (("claim", 0, 0), ("seed", 0, 1), ("build", 1, 1)):
             with self.subTest(step), retry_world() as w:
                 before, tips = w.cards(), w.branches()
                 w.commit()
@@ -204,18 +204,13 @@ class TestInterruptionAndOverlap(WorldCase):
     def test_concurrent_drains_and_manual_requests_make_one_card(self):
         for choice in ("complete_fix", "different_approach"):
             with self.subTest(choice), retry_world(choice=choice) as w:
-                before, tips, start = w.cards(), w.branches(), threading.Barrier(4)
+                before, tips = w.cards(), w.branches()
                 w.commit()
                 item = rq.retry_continuation(w.decision_id)
                 assert item is not None
 
-                steps = [partial(rc.reconcile, item, None), partial(rc.reconcile, item, None),
-                         partial(self.manual, w, "k1"), partial(self.manual, w, "k2")]
-                threads = [threading.Thread(target=together, args=(start, s)) for s in steps]
-                for t in threads:
-                    t.start()
-                for t in threads:
-                    t.join(60)
+                race(partial(rc.reconcile, item, None), partial(rc.reconcile, item, None),
+                     by_hand=[partial(self.manual, w, "k1"), partial(self.manual, w, "k2")])
                 w.make_due()
                 drain_in_new_process()
                 self.assertEqual(len(w.cards() - before), 1)
@@ -452,7 +447,9 @@ class TestStoreAndIdleWork(unittest.TestCase):
         from factonio import trail as store
 
         with isolated_hermes_home(stores=True):
-            self.assertEqual(idle_work(), idle_work_after(lambda: enroll_many(300, settled=True)))
+            for size in (3, 300):
+                enroll_many(size, settled=True)
+                self.assertEqual(idle_work(), {"statements": 1, "threads": 0, "stores_written": False}, size)
             with contextlib.closing(sqlite3.connect(store.trail_db_path())) as conn:
                 plan = conn.execute("EXPLAIN QUERY PLAN SELECT 1 FROM retry_continuations WHERE board = ? AND due_at <= ? LIMIT 1",
                                     (os.environ["HERMES_KANBAN_DB"], 1.0)).fetchall()
@@ -473,15 +470,11 @@ class TestStoreAndIdleWork(unittest.TestCase):
             self.assertIsNone(rq.retry_continuation("d_x"))
 
 
-def together(start: threading.Barrier, step: Any) -> None:
-    start.wait()
-    with contextlib.suppress(ValueError, OSError):  # the loser of the race is refused
-        step()
-
-
 def join_drain() -> None:
     for t in [t for t in threading.enumerate() if t.name == rc.THREAD_NAME]:
         t.join(60)
+        if t.is_alive():
+            raise AssertionError("the drain never ended")
 
 
 def idle_work() -> dict[str, Any]:
@@ -503,11 +496,6 @@ def idle_work() -> dict[str, Any]:
         rc.on_dispatch_tick(dry_run=False, board=None)
     return {"statements": len(statements), "threads": threading.active_count() - threads,
             "stores_written": [os.stat(f).st_mtime_ns for f in files] != before}
-
-
-def idle_work_after(change: Any) -> dict[str, Any]:
-    change()
-    return idle_work()
 
 
 if __name__ == "__main__":

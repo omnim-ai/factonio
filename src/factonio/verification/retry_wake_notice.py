@@ -111,6 +111,12 @@ class Outcome(NamedTuple):
         return ":".join((self.disposition, self.reason, self.card_id or "-"))
 
 
+def outcome_card(key: str) -> Optional[str]:
+    """The Card an `Outcome.key` is about."""
+    card = key.rpartition(":")[2]
+    return None if card in ("", "-") else card
+
+
 def target_label(repo: str, target: Mapping[str, Any]) -> str:
     """``owner/repo#7@<head>`` or ``<branch>@<head>``."""
     where = target["branch"] if target.get("pr_number") is None else f"{repo}#{target['pr_number']}"
@@ -226,7 +232,8 @@ def failure(detail: str, attempts: int, reason: str = "transient") -> Outcome:
 
 def schedule(outcome: Outcome, attempts: int, now: float) -> Optional[float]:
     """When to check again (``None``: final)."""
-    waits = {"held": HOLD_RECHECK_S, "retrying": RETRY_BASE_S * 2 ** max(0, attempts - 1), "escalated": ESCALATED_RECHECK_S}
+    backoff = RETRY_BASE_S * 2 ** min(max(0, attempts - 1), ESCALATE_AFTER)  # an escalated failure counts on without end
+    waits = {"held": HOLD_RECHECK_S, "retrying": backoff, "escalated": ESCALATED_RECHECK_S}
     wait = waits.get({ROUTE_RETRYING: "retrying", ROUTE_ESCALATED: "escalated"}.get(outcome.reason, outcome.disposition))
     return None if wait is None else now + wait
 

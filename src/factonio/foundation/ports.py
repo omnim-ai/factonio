@@ -288,8 +288,7 @@ class ForgeAdapter(Protocol):
     ) -> ChangeState: ...
 
     def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, timeout: Optional[float] = None) -> ChangeMerge:
-        """One targeted read of ``change_id``'s state, head, base and how it merged (`ChangeMerge`), in one forge command
-        of at most ``timeout`` seconds (``None``: the adapter's own limit); `ForgeError` when it cannot be read."""
+        """``change_id``'s state, head, base and merge, read by one forge command of at most ``timeout`` seconds; or `ForgeError`."""
         ...
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase: ...

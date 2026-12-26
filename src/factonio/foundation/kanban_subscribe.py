@@ -162,20 +162,37 @@ def subscribe_route(conn: Any, task_id: str, route: Optional[dict[str, Any]]) ->
     return True
 
 
-def ensure_route(conn: Any, task_id: str, source_card: str, *, live: bool = True) -> str:
-    """Whether somebody hears of ``task_id``'s completion: ``recorded``, ``none proven`` or, for a proven route that could
-    not be read or stored now, ``failed``. A Card without any subscription gets the proven one of ``source_card``: its
-    creator may have died, or failed to store it, right after creating the Card. Once that Card finished (``live`` false)
-    a subscription reports nothing, so the proven route was ``missed``."""
+def _hears(conn: Any, task_id: str, subs: list[dict[str, Any]]) -> bool:
+    """Does one of ``subs`` report the end of Card ``task_id``: it still runs, or the subscription was stored before it
+    ended? A subscription starts after the events the Card already has, so one stored later never reports its end."""
+    status = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if status is not None and status[0] not in ("done", "archived"):
+        return True
+    end = conn.execute("SELECT id, created_at FROM task_events WHERE task_id = ? AND kind IN ('completed', 'archived') "
+                       "ORDER BY kind = 'completed' DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+    return end is not None and any(s["last_event_id"] < end[0] or s["created_at"] < end[1] for s in subs)
+
+
+def ensure_route(conn: Any, task_id: str, source_card: str) -> str:
+    """Whether somebody hears of ``task_id``'s completion: ``recorded``, ``none proven``, ``missed`` when the Card ended
+    before its subscription was stored or, for a proven route that could not be read or stored now, ``failed``. A Card
+    without any subscription gets the proven one of ``source_card``: its creator may have died, or failed to store it,
+    right after creating the Card. The Card is read after the subscription is stored, so one that ends meanwhile counts."""
     try:
-        if _subscriptions()[0](conn, task_id):
-            return "recorded"
-        route = completion_route(conn, source_card)
+        list_subs = _subscriptions()[0]
+        subs = list_subs(conn, task_id)
+        if not subs:
+            route = completion_route(conn, source_card)
+            if route is None:
+                return "none proven"
+            if not _hears(conn, task_id, []):
+                return "missed"
+            if not subscribe_route(conn, task_id, route):
+                return "failed"
+            subs = list_subs(conn, task_id)
+        return "recorded" if _hears(conn, task_id, subs) else "missed"
     except Exception:
         return "failed"
-    if route is None or not live:
-        return "none proven" if route is None else "missed"
-    return "recorded" if subscribe_route(conn, task_id, route) else "failed"
 
 
 def auto_subscribe_task(conn: Any, task_id: str, *, session_id: Optional[str] = None) -> bool:

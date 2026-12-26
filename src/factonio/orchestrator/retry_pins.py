@@ -26,6 +26,7 @@ from ..repos.forge import FORGE_ERRORS, inspect_forge_change_identity
 from ..repos.git_ops import verify_commit
 from ..metrics.card_scope import read_retry_records
 from ..trail import query_decisions_in_append_order
+from ..trail.retry_continuations import retry_continuation
 from ..verification.findings_ledger import newest_round_has_evidence, unit_builds, unit_receipts
 from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase_from_card, parse_unit_slug
@@ -33,7 +34,8 @@ from ..verification.retry_assessment import (
     assessment_metadata, decision_effect, newest_assessment, newest_run_id,
 )
 from ..verification.retry_wake_notice import (
-    Outcome, continuation_stamp_line, continuation_step, existing_action, first_action_card, render_continuation, target_label,
+    Outcome, continuation_stamp_line, continuation_step, existing_action, first_action_card, outcome_card,
+    render_continuation, target_label,
 )
 from ..verification.review_correction import (
     BASE_DECISIONS, REVIEWED_BASE, FindingFacts, RetryRoute, ReviewTarget, continuation_route, delivered_target, delivery_target, recorded_base,
@@ -87,13 +89,17 @@ def _evidence(facts: FindingFacts, receipts: Sequence[Mapping[str, Any]]) -> str
 def _reviewed_delivery(facts: FindingFacts, builds: list[dict[str, Any]], receipts: Sequence[Mapping[str, Any]]
                        ) -> tuple[ReviewTarget, str]:
     """``(what the review the owner decided on covers, the id of that round or receipt)``; ``ValueError`` when no one
-    record proves it. A round explicitly linked to the newest Build may have reviewed a later head of its delivery."""
+    record proves it. A round explicitly linked to the newest Build may have reviewed a later head of its delivery; one
+    that reviewed another Change, branch or base contradicts that Build, so nothing is proven."""
     target = delivered_target(facts, builds[-1])
     row = next((r for r in reversed(facts.rounds) if r["evidence"].get("unit") == facts.unit
                 and not r.get("is_superseded")), None)
     seen = None if row is None else round_target(row["evidence"])
-    if row is not None and seen is not None and round_reviewed(facts, row, builds, seen) \
-            and (seen == target or str(row.get("card_id") or "") == str(builds[-1]["id"])):
+    linked = row is not None and str(row.get("card_id") or "") == str(builds[-1]["id"])
+    if linked and seen is not None and ((seen.pr_number, seen.branch) != (target.pr_number, target.branch)
+                                        or seen.base_branch not in (None, target.base_branch)):
+        raise ValueError(f"the newest Verify round reviewed another delivery than Build {builds[-1]['id']} reports")
+    if row is not None and seen is not None and round_reviewed(facts, row, builds, seen) and (seen == target or linked):
         return seen._replace(base_branch=seen.base_branch or row["evidence"].get(REVIEWED_BASE)), str(row["id"])
     for receipt in reversed(receipts):  # a round that Mechanical Verification alone ended
         ev = receipt["evidence"]
@@ -199,10 +205,26 @@ def card_runs(board: Optional[str], card_id: str) -> list[dict[str, Any]]:
 
 
 def recorded_cards(workstream: str, decision_id: str) -> list[str]:
-    """The Cards the Trail records as created under the decision."""
+    """The Cards the Trail records as created under the decision: by their spawn, or by a check that found one."""
     rows = query_decisions_in_append_order(SPAWNS, workstream=workstream)
-    return [str(r["card_id"]) for r in rows
-            if decision_id in (r["evidence"].get("retry_decision_id"), r["evidence"].get("decision_id"))]
+    item = retry_continuation(decision_id)
+    seen = None if item is None else outcome_card(item.outcome)
+    return [*(str(r["card_id"]) for r in rows
+              if decision_id in (r["evidence"].get("retry_decision_id"), r["evidence"].get("decision_id"))),
+            *([] if seen is None else [seen])]
+
+
+def _refuse_lost_card(board: Optional[str], decision_id: Optional[str]) -> None:
+    """`ContinuationRefused` when the Trail records a Card of a scheduled decision that the board no longer has: what it
+    allowed was used, though the board no longer counts it. A decision recorded without a schedule keeps its rules."""
+    item = None if decision_id is None else retry_continuation(decision_id)
+    if item is None:
+        return
+    workstream, held = item.pins["workstream"], {str(c["id"]) for c in every_card(board, item.pins["workstream"])}
+    lost = [c for c in recorded_cards(workstream, item.decision_id) if c not in held]
+    found = existing_action([], item.pins, item.decision_id, lost)
+    if found is not None:
+        raise ContinuationRefused(found)
 
 
 def settled_action(board: Optional[str], pins: Mapping[str, Any], decision_id: str) -> tuple[Optional[Outcome], Any]:
@@ -246,9 +268,16 @@ def admit_first_action(repo: Mapping[str, Any], decision_id: Optional[str], *, b
                        asked: RetryRoute = NO_ROUTE, automatic: bool = False) -> Optional[FirstAction]:
     """The first action of a pinned decision, once nothing was started under it, its evidence is unchanged, ``asked``
     does not contradict it and its delivery is live. ``None`` for a later Build, or for a decision without complete
-    pins or a manual request on newer evidence: the existing guards alone decide those. Under `kanban_spawn_lock`."""
+    pins or a manual request on newer evidence: the existing guards alone decide those, which count the Builds the board
+    holds. Any other Card, or a lost one, that used the decision refuses. Under `kanban_spawn_lock`."""
+    _refuse_lost_card(board, decision_id)
     item = pinned(decision_id)
-    if item is None or settled_action(board, item.pins, item.decision_id)[0] is not None:
+    if item is None:
+        return None
+    found, card = settled_action(board, item.pins, item.decision_id)
+    if found is not None and found.disposition == "conflict" and classify_phase_from_card(card) != "build":
+        raise ContinuationRefused(found)
+    if found is not None:
         return None
     pins = item.pins
     try:
@@ -281,6 +310,7 @@ def admit_amendment(repo: Mapping[str, Any], decision_id: Optional[str], *, boar
                     ) -> tuple[Optional[str], str, Optional[Callable[[], None]]]:
     """``(the amendment Card a pinned decision already started, archived or not; the header line and fence of a new one)``.
     ``ValueError`` when what it started is another Card or is gone. An unpinned decision has neither."""
+    _refuse_lost_card(board, decision_id)
     item = pinned(decision_id)
     found = None if item is None else settled_action(board, item.pins, item.decision_id)[0]
     if found is not None and found.disposition != "queued":

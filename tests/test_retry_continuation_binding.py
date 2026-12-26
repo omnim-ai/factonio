@@ -11,25 +11,31 @@ import json
 import os
 import sqlite3
 import subprocess
+import threading
+import time
 import unittest
 from functools import partial
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._retry_world import (
-    BRANCH, SESSION, RetryWorld, drain_in_new_process, edit, observations, retry_world, rows,
+    BRANCH, SESSION, RetryWorld, drain_in_new_process, edit, observations, race, retry_world, rows, trail,
 )
 from tests import test_merge_only_build as merged
+from tests._env import isolated_hermes_home
 from tests._gate_retry_fixtures import Glab
-from tests.retry_continuation_probe import observe
+from tests.retry_continuation_probe import CHOICES, observe
+from tests._harness_fixtures import _git
 from tests.test_findings_ledger import REPO, WS, _seed, card, run
+from tests.test_retry_continuation import enroll_many
 from tests.test_rebase_only import fixture, used_builds
 from tests.test_retry_limit import _complete, _mode, item
 from factonio.foundation import store_kanban  # the imports above put src/ on the path
 from factonio.foundation.git_cli import use_runner
 from factonio.orchestrator import build, retry_limit, retry_pins, spawn_build_card
 from factonio.orchestrator import retry_continuation as rc
-from factonio.trail import audit_trail_evidence
+from factonio.trail import audit_trail_evidence, trail_db_path
+from factonio.trail import retry_continuations as rq
 from factonio.verification import retry_wake_notice as rn
 
 LATER = "Another repair, from a later correction"
@@ -128,6 +134,199 @@ class TestCreationRaces(BindingCase):
             self.assert_nothing_started(w, state, ("evidence_changed",))
 
 
+class TestDeliveryIdentity(BindingCase):
+    """The round a decision rests on reviewed what its Build delivered, not only a round linked to that Build."""
+
+    @staticmethod
+    def another_change(w: RetryWorld) -> dict[str, Any]:
+        forge = w.forge
+        if isinstance(forge, Glab):
+            forge.mr["iid"] = 8
+        else:
+            forge.prs[8] = forge.views[8] = {**forge.prs[7], "number": 8, "headRefName": "feat/other"}
+        return {"pr_number": 8}
+
+    @staticmethod
+    def another_branch(w: RetryWorld) -> dict[str, Any]:
+        _git(w.repo, "branch", "feat/other", w.head)
+        return {"branch": "feat/other"}
+
+    @staticmethod
+    def another_base(w: RetryWorld) -> dict[str, Any]:
+        _git(w.repo, "branch", "release", "main")
+        return {"base_branch": "release"}
+
+    @staticmethod
+    def later_head(w: RetryWorld) -> dict[str, Any]:
+        w.head = w.advance("a = 77\n")
+        w.publish()
+        return {}
+
+    def test_a_linked_round_of_another_delivery_proves_nothing(self):
+        for hosted, review in ((True, self.another_change), (False, self.another_branch), (False, self.another_base)):
+            for choice in ("complete_fix", "different_approach"):
+                with self.subTest(review.__name__, choice=choice), retry_world(hosted=hosted, choice=choice, review=review) as w:
+                    with self.assertRaisesRegex(ValueError, "does not name exactly the target"):
+                        w.commit(reviewed=True)  # reviewed terms are refused before anything is recorded
+                    w.commit()
+                    state = self.state(w)
+                    self.assertEqual([(o.disposition, "reviewed another delivery" in o.detail) for o in rc.drain(None)],
+                                     [("unproven", True)])
+                    self.assertEqual(self.state(w), state)
+                    self.assertIs(self.last(w)["within_target"], False)
+
+    def test_a_linked_round_of_a_later_head_of_the_same_delivery_is_continued(self):
+        for hosted in (False, True, "gitlab"):
+            with self.subTest(hosted=hosted), retry_world(hosted=hosted, review=self.later_head) as w:
+                w.commit()
+                cards, tips, _ = self.state(w)
+                self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
+                (made,) = w.cards() - cards
+                self.assertIn(f"{'#7' if hosted else BRANCH}@{w.head}`", rows("SELECT body FROM tasks WHERE id = ?", made)[0]["body"])
+                self.assertEqual([t for n, t in self.state(w)[1].items() if n not in tips], [] if hosted else [w.head])
+
+
+class TestLostCard(BindingCase):
+    """A Card the Trail records under a decision used what it allows, also when the board no longer has it."""
+
+    def by_hand(self, w: RetryWorld, key: Optional[str] = "fresh-key") -> dict[str, Any]:
+        if w.choice == "complete_fix" or w.mode == "quick":
+            return spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit, idempotency_key=key)
+        return retry_limit.spawn_amendment(REPO, WS, w.unit, "approach", "By hand")  # one per decision: it takes no key
+
+    def assert_refused(self, w: RetryWorld, made: str) -> None:
+        edit("DELETE FROM tasks WHERE id = ?", made)
+        state, spawned = self.state(w), trail("SELECT id FROM decisions WHERE decision LIKE 'spawn_%'")
+        for key in ("fresh-key", None):
+            with self.assertRaisesRegex(ValueError, "the board no longer has; it is not created again"):
+                self.by_hand(w, key)
+        self.assertEqual((self.state(w), trail("SELECT id FROM decisions WHERE decision LIKE 'spawn_%'")), (state, spawned))
+        w.make_due()
+        rc.drain(None)
+        self.assertEqual(self.state(w), state)
+
+    def test_a_request_by_hand_never_repeats_a_card_the_board_lost(self):
+        for kwargs in ({}, {"hosted": True}, {"mode": "quick", "choice": "different_approach"}, {"choice": "different_approach"}):
+            for first in ("automatic", "by hand"):
+                with self.subTest(first, **kwargs), retry_world(**kwargs) as w:
+                    w.commit()
+                    before = w.cards()
+                    if first == "automatic":
+                        rc.drain(None)
+                    else:
+                        self.by_hand(w, "first-key")
+                    (made,) = w.cards() - before
+                    self.assert_refused(w, made)
+
+    def test_a_card_only_its_check_recorded_counts_too(self):
+        with retry_world() as w:
+            w.commit()
+            before = w.cards()
+            drain_in_new_process(crash_after="build")
+            w.make_due()
+            self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
+            (made,) = w.cards() - before
+            self.assertEqual(retry_pins.recorded_cards(WS, w.decision_id), [made], "no spawn row was written")
+            self.assert_refused(w, made)
+
+    def test_a_card_of_a_decision_without_complete_evidence_counts_too(self):
+        for choice in ("complete_fix", "different_approach"):
+            with self.subTest(choice), retry_world(choice=choice, review=TestDeliveryIdentity.another_base) as w:
+                w.commit()
+                before = w.cards()
+                self.by_hand(w, "first-key")
+                (made,) = w.cards() - before
+                self.assert_refused(w, made)
+
+    def test_the_same_request_still_gets_its_card(self):
+        for choice in ("complete_fix", "different_approach"):
+            with self.subTest(choice), retry_world(choice=choice) as w:
+                w.commit()
+                made = self.by_hand(w, "k")["task_id"]
+                state = self.state(w)
+                again = self.by_hand(w, "k")
+                self.assertEqual((again["task_id"], self.state(w)), (made, state))
+
+    def test_a_directed_decision_still_allows_its_later_build(self):
+        for rerun in (False, True):  # its first Build continues the pinned delivery, or was requested on a newer assessment run
+            for lost in (False, True):
+                with self.subTest(rerun=rerun, lost=lost), retry_world(mode="quick", choice="different_approach") as w:
+                    w.commit(reviewed=True)
+                    before = w.cards()
+                    if rerun:
+                        w.rerun()
+                        spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit, seed_branch=BRANCH, base_branch="main")
+                    rc.drain(None)
+                    self.assertEqual(self.last(w)["disposition"], "conflict" if rerun else "queued")
+                    (first,) = w.cards() - before
+                    w.head = w.advance("a = 50\n")
+                    target = {"branch": BRANCH, "base_branch": "main"}
+                    _complete(first, {"repo": REPO, "head_sha": w.head, **target})
+                    w.verified(first, "r9", target)
+                    if lost:
+                        self.assert_refused(w, first)
+                        continue
+                    state = self.state(w)
+                    second = spawn_build_card(REPO, WS, "Next", "Fix", unit=w.unit, seed_branch=BRANCH, base_branch="main")
+                    self.assertEqual(w.cards() - state[0], {second["task_id"]})
+                    self.assertEqual(w.charged(), state[2] + 1)
+
+
+class TestOvertakenCheck(BindingCase):
+    """A check that outlived its lease changes nothing a later one recorded."""
+
+    LATER = {"escalated": ("escalated:transient:-", 5, 9e9), "terminal": ("queued:first_action:t_1", 0, None),
+             "same outcome, later": ("held:paused:-", 0, 9e9), "same outcome, more attempts": ("held:paused:-", 3, 60.0)}
+
+    def settle(self, item: rq.Continuation, outcome: str, attempts: int, due_at: Optional[float]) -> bool:
+        return rq.settle(item, outcome, attempts=attempts, due_at=due_at, row={
+            "workstream": WS, "card_id": item.assessment_card_id, "why": outcome, "result": outcome.split(":")[0],
+            "evidence": {"decision_id": item.decision_id}})
+
+    def test_only_the_newest_claim_settles(self):
+        stale = (("held:paused:-", 0, 70.0), ("retrying:transient:-", 1, 30.0), ("stale:evidence_changed:-", 0, None))
+        with isolated_hermes_home(stores=True):
+            board, now = os.path.realpath(os.environ["HERMES_KANBAN_DB"]), time.time()
+            for name, held, (outcome, *later), late in ((n, h, v, x) for n, v in self.LATER.items() for h in (False, True) for x in stale):
+                with self.subTest(name, held=held, late=late):  # held: the hold was recorded before both checks
+                    with contextlib.closing(sqlite3.connect(trail_db_path())) as conn, conn:
+                        conn.execute("UPDATE retry_continuations SET due_at = NULL")
+                    (decision_id,) = enroll_many(1)
+                    if held:
+                        first = rq.claim(board, now, 1.0)
+                        assert first is not None
+                        self.assertTrue(self.settle(first, "held:paused:-", 0, 1.0))
+                    old, new = rq.claim(board, now, 1.0), rq.claim(board, now + 2, 1.0)
+                    assert old is not None and new is not None
+                    self.assertEqual({old.decision_id, new.decision_id}, {decision_id})
+                    self.assertFalse(self.settle(old, *late), "its lease went to another check")
+                    self.assertEqual(rq.retry_continuation(decision_id), new)
+                    self.settle(new, outcome, *later)
+                    settled, told = rq.retry_continuation(decision_id), observations(decision_id)
+                    assert settled is not None
+                    self.assertEqual((settled.outcome, settled.attempts, settled.due_at), (outcome, *later))
+                    self.assertFalse(self.settle(old, *late))
+                    self.assertEqual((rq.retry_continuation(decision_id), observations(decision_id)), (settled, told))
+
+    def test_a_hold_never_reopens_what_was_escalated_or_settled_meanwhile(self):
+        for later in (("escalated:transient:-", 5, 9e9), ("stale:evidence_changed:-", 0, None)):
+            with self.subTest(later), retry_world() as w:
+                w.commit()
+                w.pause()
+                self.assertEqual([o.disposition for o in rc.drain(None)], ["held"])
+                w.make_due()
+
+                def overtake(newer: tuple[Any, ...] = later) -> None:
+                    w.make_due()
+                    item = rq.claim(os.path.realpath(os.environ["HERMES_KANBAN_DB"]), time.time(), 1.0)
+                    assert item is not None
+                    self.settle(item, *newer)
+                with racing(rc, "settle", overtake):
+                    rc.drain(None)
+                self.assertEqual(tuple(w.schedule().values()), later)
+                self.assertEqual([o["result"] for o in observations(w.decision_id)], ["held", later[0].split(":")[0]])
+
+
 IDENTITY = {"state", "headRefOid", "baseRefName"}
 UNRELATED = ("statusCheckRollup", "reviewDecision", "mergeable", "graphql", "--paginate", "page=", "/approvals", "/discussions",
              "/pipelines", "/jobs")
@@ -209,8 +408,8 @@ class TestHostedIdentityRead(BindingCase):
                         w.commit()
                         state = self.state(w)
 
-                        def moved(answer: Answer) -> Any:
-                            w.publish(**fields)
+                        def moved(answer: Answer, now: dict[str, str] = fields) -> Any:
+                            w.publish(**now)
                             return answer()
                         with watched_forge(w, moved) as seen:
                             if by_hand:
@@ -410,6 +609,53 @@ class TestPublicReport(unittest.TestCase):
                     self.assertTrue(content["correction_report_owed"])
 
 
+    def test_a_lost_reply_is_recovered_for_every_effect(self):
+        for mode, choices in (("feature", CHOICES[1:]), ("quick", ("different_approach", "verification_problem"))):
+            for choice in choices:
+                with self.subTest(mode=mode, choice=choice):
+                    seen = observe("lost-reply", unit="u1", mode=mode, choice=choice, driver="local")["observations"]
+                    handoff = choice == "verification_problem"
+                    self.assertEqual([(len(o["new_cards"]), len(o["outcomes"])) for o in seen[1:]],
+                                     [(0, 1)] * 3 if handoff else [(1, 0), (1, 1), (1, 1)])
+                    self.assertEqual(seen[-1]["state"], "handoff" if handoff else "queued")
+
+    def test_an_overlap_leaves_one_action_for_every_effect(self):
+        directed = "different_approach", "verification_problem"
+        for mode, choices in (("feature", ("spec_conflict", "verification_problem")), ("quick", directed)):
+            for choice in choices:
+                with self.subTest(mode=mode, choice=choice):
+                    last = observe("overlap", unit="u1", mode=mode, choice=choice, driver="local")["observations"][-1]
+                    self.assertEqual(len(last["new_cards"]), 0 if choice == "verification_problem" else 1)
+
+
+class TestRaceHelper(unittest.TestCase):
+    """The overlap tests and probes fail on any actor that fails or hangs, whatever the others did."""
+
+    def test_only_a_refused_request_by_hand_may_fail(self):
+        def refused() -> None:
+            raise ValueError("another action exists")
+
+        def broken() -> None:
+            raise RuntimeError("actor broke")
+
+        def nested() -> None:
+            inner = threading.Thread(target=broken)
+            inner.start()
+            inner.join()
+
+        def unrecorded() -> None:
+            rc._log.warning("could not be recorded")
+        release = threading.Event()
+        self.addCleanup(release.set)
+        race(lambda: ["queued"], by_hand=[refused])
+        for name, drains, by_hand in (("drain", [broken], [refused]), ("by hand", [lambda: None], [broken]),
+                                      ("refused drain", [refused], []), ("nested thread", [nested], []),
+                                      ("unrecorded", [unrecorded], []), ("failed check", [lambda: ["retrying"]], []),
+                                      ("hung", [release.wait], [])):
+            with self.subTest(name), self.assertRaisesRegex(AssertionError, "did not end cleanly"):
+                race(*drains, by_hand=by_hand, timeout=1 if name == "hung" else 30)
+
+
 class TestSpecificationIdentity(BindingCase):
     DAMAGE = {"invalid UTF-8": b"\xff not text", "NUL": b"a\x00b", "oversize": b"a" * ((1 << 20) + 1)}
 
@@ -496,6 +742,40 @@ class TestRouteRecovery(BindingCase):
                 w.make_due()
                 rc.drain(None)
             self.assertEqual((self.last(w)["action"]["completion_routing"], w.schedule()["due_at"]), ("missed", None))
+
+    def finish(self, before: set[str]) -> None:
+        """The new Card ends as a worker ends it."""
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        (made,) = {r["id"] for r in rows("SELECT id FROM tasks")} - before
+        with connect_closing() as conn:
+            self.assertTrue(kanban_db.complete_task(conn, made, result="done"))
+
+    def test_a_card_that_ended_right_before_its_subscription_was_stored_is_missed(self):
+        from hermes_cli import kanban_db_notify
+
+        for when in ("at creation", "at a later check"):
+            with self.subTest(when), retry_world() as w:
+                w.commit()
+                before = w.cards()
+                if when != "at creation":
+                    with self.failing():
+                        rc.drain(None)
+                    w.make_due()
+                with racing(kanban_db_notify, "add_notify_sub", partial(self.finish, before)):
+                    self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
+                (made,) = w.cards() - before
+                self.assertEqual(len(rows(SUBSCRIBERS, made)), 1)
+                self.assertEqual((self.last(w)["action"]["completion_routing"], w.schedule()["due_at"]), ("missed", None))
+
+    def test_a_card_that_ended_after_its_subscription_was_stored_is_heard(self):
+        with retry_world() as w:
+            w.commit()
+            before = w.cards()
+            with racing(rc, "_card_facts", partial(self.finish, before)):
+                rc.drain(None)
+            self.assertEqual(self.last(w)["action"]["completion_routing"], "recorded")
 
     def test_no_driver_is_ever_inferred(self):
         for driver in ("none", "ambiguous"):
