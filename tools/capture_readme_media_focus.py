@@ -452,48 +452,73 @@ def run_sweep(page: CdpPipe, base: str, scene: str, pane: int) -> dict[str, Any]
     return {"scene": scene, "pane": pane, **page.evaluate(SWEEP_JS)}
 
 
-# The rail held to `height` px; with `grow`, every Needs you card and fold opened. Boxes of the bar, the stack and
-# the pane at the top and scrolled to the end; the stack's last action focused (kept inside the stack's own visible
-# box); then, from the end, `Show unit` and the box of the focused Unit toggle it reveals.
-PINNED_JS = r"""(async (height, grow) => {
+# The rail held to `height` px: each `Next` press (one more than there are questions) with what it opened, where it
+# landed, what holds focus and how many Unit spines are open; then the open review's `Show unit`, and a close.
+PENDING_JS = r"""(async (height) => {
   const wait = ms => new Promise(r => setTimeout(r, ms));
   const q = s => document.querySelector(s);
   const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
-  const read = () => { const rail = q('.fc2-rail'), needs = q('.fc2-needs');
-    return { scroll: rail.scrollTop, rail: box(rail), head: box(q('.fc2-rail-head')), needs: box(needs),
-      position: getComputedStyle(needs).position, inner: [needs.scrollHeight, needs.clientHeight] }; };
+  const ids = s => [...document.querySelectorAll(s)].map(e => e.closest('[data-id]').dataset.id);
+  const read = () => { const rail = q('.fc2-rail'), at = document.activeElement;
+    return { open: ids('.fc2-asks [data-action="toggle-item"][aria-expanded="true"]'), focus: at?.closest('[data-id]')?.dataset.id ?? null, action: at?.dataset.action ?? null,
+      units: document.querySelectorAll('[data-action="toggle-unit"][aria-expanded="true"]').length, scroll: rail.scrollTop, max: rail.scrollHeight - rail.clientHeight, wide: rail.scrollWidth - rail.clientWidth,
+      box: box(at), rail: box(rail), head: box(q('.fc2-rail-head')), hash: location.hash }; };
   q('.fc2-rail').style.height = `${height}px`;
   await wait(150);
-  // The shim renderer rebuilds the DOM on each render: query afresh after every click.
-  for (let i = 0; grow && i < 20; i++) {
-    const shut = q('.fc2-needs :is([data-action="toggle-item"], [data-action="fold-needs"])[aria-expanded="false"]');
-    if (!shut) break;
-    shut.click();
-    await wait(100);
-  }
-  const top = read();
-  q('.fc2-rail').scrollTop = 1e6;
-  await wait(150);
-  const end = read();
-  const actions = [...q('.fc2-needs').querySelectorAll('button, a[href]')];
-  actions[actions.length - 1].focus();
-  await wait(150);
-  const last = { focused: document.activeElement?.closest('.fc2-needs') !== null, box: box(document.activeElement), needs: box(q('.fc2-needs')) };
-  const show = q('.fc2-needs [data-action="show-unit"]');
-  if (!show) return { top, end, last, shown: null };
-  q('.fc2-rail').scrollTop = 1e6;
-  await wait(150);
-  show.click();
-  await wait(300);
-  const el = document.activeElement;
-  return { top, end, last, shown: { action: el?.dataset.action ?? null, box: box(el), needs: box(q('.fc2-needs')), rail: box(q('.fc2-rail')) } };
+  const rows = ids('.fc2-asks [data-action="toggle-item"]');
+  const first = read();
+  const visits = [];
+  for (let i = 0; i <= rows.length; i++) { q('[data-action="next-pending"]').click(); await wait(200); visits.push(read()); }
+  const again = q('.fc2-asks [data-open="true"] [data-action="show-unit"]');
+  if (again) { again.click(); await wait(300); }
+  const shown = again ? read() : null;
+  q('.fc2-asks [data-action="toggle-item"][aria-expanded="true"]').click();
+  await wait(200);
+  return { rows, first, visits, shown, closed: read() };
 })"""
 
 
-def run_pinned(page: CdpPipe, base: str, scene: str, pane: int, height: int, grow: bool = False) -> dict[str, Any]:
-    """`PINNED_JS` over the sidebar `scene` (empty: the default sidebar) at `pane` px wide and `height` px tall."""
-    page.goto(f"{base}/__harness/sidebar.html?pane={pane}" + (f"&scene={scene}" if scene else ""))
-    return {"scene": scene, "pane": pane, "height": height, **page.evaluate(f"{PINNED_JS}({height}, {json.dumps(grow)})")}
+def run_pending(page: CdpPipe, base: str, scene: str, pane: int, height: int, theme: str = "dark") -> dict[str, Any]:
+    """`PENDING_JS` over the sidebar `scene` (empty: the default sidebar) at `pane` px wide and `height` px tall."""
+    page.goto(f"{base}/__harness/sidebar.html?pane={pane}&theme={theme}" + (f"&scene={scene}" if scene else ""))
+    return {"scene": scene, "pane": pane, "height": height, **page.evaluate(f"{PENDING_JS}({height})")}
+
+
+# With the rail scrolled partway and the first question's row focused, the next polls serve `window.__late`: a new
+# question listed first and every Unit failing. The focus, scroll offset and open details before and after.
+LATE_WORK_JS = r"""(async (height) => {
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const rail = () => document.querySelector('.fc2-rail');
+  const read = () => ({ focus: document.activeElement?.closest('[data-id]')?.dataset.id ?? null, top: document.activeElement?.getBoundingClientRect().top ?? null, scroll: rail().scrollTop,
+    open: document.querySelectorAll('.fc2-rail [aria-expanded="true"]:not([data-action="toggle-ws"], .fc2-rws-dec *)').length,
+    rows: document.querySelectorAll('.fc2-asks > li').length, failing: document.querySelectorAll('.fc2-u[data-activity="attention"]').length });
+  const base = window.__fcV2Scene;
+  const mock = await import('/__harness/mock-data.js');
+  let late = false;
+  window.__fcV2Scene = (route, query) => {
+    const served = base(route, query) ?? (query.includes('scope=session') ? { '/v2/inbox': mock.RAIL_INBOX, '/v2/workstreams': mock.RAIL_WORKSTREAMS }[route] : undefined);
+    if (!late || !query.includes('scope=session')) return served;
+    if (route === '/v2/inbox') return { ...served, items: [{ ...served.items[0], id: 'late', title: 'A late question', unit_key: 'pr:355' }, ...served.items] };
+    if (route === '/v2/workstreams') return { ...served, workstreams: served.workstreams.map(w => ({ ...w, status: 'attention', units: w.units.map(u => ({ ...u, state: 'attention', need: null, spine: ['pass', 'fail', 'pending', 'pending'] })) })) };
+    return served;
+  };
+  rail().style.height = `${height}px`;
+  document.querySelector('.fc2-asks [data-action="toggle-item"]').focus({ preventScroll: true });
+  rail().scrollTop = 120;
+  await wait(150);
+  const before = read();
+  late = true;
+  window.__fcMock.__version++;
+  (await import('react')).__rerender();
+  await wait(400);
+  return { before, after: read() };
+})"""
+
+
+def run_late_work(page: CdpPipe, base: str, pane: int, height: int) -> dict[str, Any]:
+    """`LATE_WORK_JS` over the default sidebar."""
+    page.goto(f"{base}/__harness/sidebar.html?pane={pane}")
+    return dict(page.evaluate(f"{LATE_WORK_JS}({height})"))
 
 
 # Counts each Escape keydown that reaches the document unhandled (neither stopped nor prevented): the host's share.
@@ -532,70 +557,55 @@ def run_stage_escape(page: CdpPipe, base: str, scene: str, pane: int) -> dict[st
     return out
 
 
-# After each Tab that lands inside `Needs you`, a full (synchronous) re-render, then the focused control's box against
-# the stack's, and its position among the stack's tabbable controls: at once (before any observer re-measures) and once
-# settled.
-STACK_TAB_JS = r"""(async () => {
-  const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; };
-  const read = () => { const a = document.activeElement, needs = document.querySelector('.fc2-needs');
-    const tabbable = [...needs.querySelectorAll('a[href], button, input, select, textarea, [tabindex]')]
-      .filter(e => e.tabIndex >= 0 && !e.disabled && e.getClientRects().length > 0);
-    return { label: (a?.textContent ?? '').trim().slice(0, 40), inside: !!a?.closest('.fc2-needs'), box: box(a), needs: box(needs),
-      scroll: needs.scrollTop, capped: needs.scrollHeight > needs.clientHeight, index: tabbable.indexOf(a), count: tabbable.length }; };
-  if (!document.activeElement?.closest('.fc2-needs')) return null;
+# The focused control's box against the rail's visible part (under the sticky bar) and its position among the list's
+# tabbable controls, once a full re-render settled.
+RAIL_TAB_JS = r"""(async () => {
+  const at = () => document.activeElement;
+  if (!at()?.closest('.fc2-rail-list')) return null;
   (await import('react')).__rerender();
-  const now = read();
-  await new Promise(r => setTimeout(r, 150));
-  return [now, read()];
-})()"""
-OPEN_NEEDS_JS = r"""(async () => {
-  for (let i = 0; i < 20; i++) {
-    const shut = document.querySelector('.fc2-needs :is([data-action="toggle-item"], [data-action="fold-needs"])[aria-expanded="false"]');
-    if (!shut) break;
-    shut.click();
-    await new Promise(r => setTimeout(r, 100));
-  }
-  document.activeElement?.blur();
+  await new Promise(r => setTimeout(r, 60));
+  const tabbable = [...document.querySelectorAll('.fc2-rail-list :is(a[href], button, input, select, textarea, summary, [tabindex])')]
+    .filter(e => e.tabIndex >= 0 && !e.disabled && e.getClientRects().length > 0);
+  const r = at().getBoundingClientRect(), rail = document.querySelector('.fc2-rail').getBoundingClientRect(), style = getComputedStyle(at());
+  return { label: (at().getAttribute('aria-label') ?? at().textContent).trim().slice(0, 60), action: at().dataset.action ?? null, inside: !!at().closest('.fc2-rail-list'), top: r.top, bottom: r.bottom,
+    index: tabbable.indexOf(at()), count: tabbable.length,
+    head: document.querySelector('.fc2-rail-head').getBoundingClientRect().bottom, end: rail.bottom, outline: `${style.outlineStyle} ${style.outlineWidth}` };
 })()"""
 
 
-class StackTabError(RuntimeError):
-    """`run_stack_tab` never saw one whole, uninterrupted Tab pass through the `Needs you` stack."""
+class RailTabError(RuntimeError):
+    """`run_rail_tab` never saw one whole, uninterrupted Tab pass through the rail's list."""
 
 
-def run_stack_tab(page: CdpPipe, base: str, pane: int, height: int, limit: int = 60) -> list[dict[str, Any]]:
-    """The default sidebar in a `height` px viewport, every Needs you item open, Tab-traversed once through the stack:
-    one `STACK_TAB_JS` row per focused control inside it, read at once and settled after a re-render, from the first
-    Tab into the stack to its first control in order to the first Tab out after its last one.
+def run_rail_tab(page: CdpPipe, base: str, pane: int, height: int, limit: int = 90) -> list[dict[str, Any]]:
+    """The default sidebar in a `height` px viewport with its first question open, Tab-traversed once from the bar through
+    the list: one `RAIL_TAB_JS` row per control, from its first in order to the first Tab out after its last one.
 
-    Raises `StackTabError` when `limit` Tabs never enter or never leave the stack, a Tab skips or repeats one of its
-    controls, or focus drops out of it: rows read past such a break (e.g. a re-entry from the page top, its scroll
-    back at 0) would not describe one traversal."""
+    Raises `RailTabError` when `limit` Tabs never enter or never leave the list, a Tab skips or repeats one of its
+    controls, or focus leaves early or drops to the page: such rows would not describe one traversal."""
     page.send("Emulation.setDeviceMetricsOverride", {"width": 1200, "height": height, "deviceScaleFactor": 1, "mobile": False})
     try:
         page.goto(f"{base}/__harness/sidebar.html?pane={pane}")
-        page.evaluate(OPEN_NEEDS_JS)
+        page.evaluate("document.querySelector('[data-action=\"next-pending\"]').click()")
+        page.settle(150)
+        page.evaluate("document.querySelector('[data-action=\"next-pending\"]').focus()")
         rows: list[dict[str, Any]] = []
         for n in range(1, limit + 1):
             page.press("Tab", settle_ms=40)
-            pair = page.evaluate(STACK_TAB_JS)
-            done = len(rows) // 2
-            if pair is None:
+            row = page.evaluate(RAIL_TAB_JS)
+            done = len(rows)
+            if row is None:
                 if not rows:
                     continue
                 if page.focus()["tag"] in (None, "BODY", "HTML"):
-                    raise StackTabError(f"Tab {n}: focus dropped to the page after {done} Needs you controls")
-                if done < rows[-1]["count"]:
-                    raise StackTabError(f"Tab {n} left Needs you after {done} of its {rows[-1]['count']} controls")
+                    raise RailTabError(f"Tab {n}: focus dropped to the page after {done} controls")
+                if done != rows[-1]["count"]:
+                    raise RailTabError(f"Tab {n} left the list after {done} of its {rows[-1]['count']} controls")
                 return rows
-            now, settled = pair
-            if now["index"] != done or not settled["inside"]:
-                raise StackTabError(f"Tab {n}: expected Needs you control {done}, focus went to {now['index']} of {now['count']} "
-                                    f"({now['label']!r}), settled inside the stack: {settled['inside']}")
-            rows.extend(pair)
-        if not rows:
-            raise StackTabError(f"{limit} Tabs never entered Needs you")
-        raise StackTabError(f"{limit} Tabs never left Needs you ({len(rows) // 2} controls traversed)")
+            if row["index"] != done or not row["inside"]:
+                raise RailTabError(f"Tab {n}: expected control {done}, focus went to {row['index']} of {row['count']} ({row['label']!r}), settled inside the list: {row['inside']}")
+            rows.append(row)
+        raise RailTabError(f"{limit} Tabs never left the list ({len(rows)} controls traversed)" if rows else f"{limit} Tabs never entered the list")
     finally:
         page.send("Emulation.clearDeviceMetricsOverride")
 

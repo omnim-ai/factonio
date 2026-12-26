@@ -1,6 +1,6 @@
 // The trailing `Done · N` disclosure in the rail, the Dashboard Work list and the Workstream overview: served order
-// above, exactly served `merged` / `closed` activity inside, mixed collapsed / all-Done expanded / none no control,
-// the rail's mix-keyed override, lazy rail detail and `Show unit` into a collapsed Done.
+// above, exactly served `merged` / `closed` activity inside, none no control; the pages expand an all-Done group, the
+// rail starts every one closed and keeps the owner's choice; lazy rail detail and `Show unit` into a collapsed Done.
 // No JSX: views load after ./harness mocks the jsx-runtime.
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
@@ -66,49 +66,43 @@ describe('rail Done · N', () => {
   const settle = (m: Mounted) => { m.render(); m.render() }
   const reserve = (m: Mounted, list: Rec[]) => { serveRail(list); settle(m) }
 
-  test('served order above; exactly merged / closed inside; mixed collapsed, all-Done expanded, none no control; progress unchanged', () => {
+  test('served order above; exactly merged / closed inside; collapsed at every mix, none no control; progress unchanged', () => {
     const m = mountRail(makeStorage(), [ws('p', MIXED), ws('q', ALL_DONE), ws('r', [unit('r1', 'queued')])])
     let tree = m.render()
     expect([rows(section(tree, 'p')), doneState(section(tree, 'p'))]).toEqual([['u2', 'u4', 'u5'], ['Done · 2', 'false', 'fc2-done-p']])
-    expect([rows(section(tree, 'q')), doneState(section(tree, 'q')), doneState(section(tree, 'r'))]).toEqual([['d1', 'd2'], ['Done · 2', 'true', 'fc2-done-q'], null])
+    expect([rows(section(tree, 'q')), doneState(section(tree, 'q')), doneState(section(tree, 'r'))]).toEqual([[], ['Done · 2', 'false', 'fc2-done-q'], null])
     const meta = normText(get(section(tree, 'p'), hasCls('fc2-rws-meta')))
     fire(doneBtn(section(tree, 'p')))
     tree = m.render()
-    expect([rows(section(tree, 'p')), doneState(section(tree, 'p'))?.[1], doneState(section(tree, 'q'))?.[1]]).toEqual([['u2', 'u4', 'u5', 'u1', 'u3'], 'true', 'true'])
+    expect([rows(section(tree, 'p')), doneState(section(tree, 'p'))?.[1], doneState(section(tree, 'q'))?.[1]]).toEqual([['u2', 'u4', 'u5', 'u1', 'u3'], 'true', 'false'])
     expect([normText(get(section(tree, 'p'), hasCls('fc2-rws-meta'))), meta]).toEqual(['In progress Units 2/6', 'In progress Units 2/6'])
     // Valid list markup: the rows above and inside Done are each in their own list; the region carries the controlled id.
     const region = get(section(tree, 'p'), byAttr('id', 'fc2-done-p'))
     expect([region.props['hidden'], findAll(region, n => n.type === 'ul').length, findAll(region, n => n.type === 'li' && hasCls('fc2-u')(n)).length]).toEqual([false, 1, 2])
   })
 
-  test('a manual choice survives remount, workstream collapse and a new N; a mix transition restores the new default and a return never revives it', () => {
+  test('Done starts closed at every mix; a manual choice survives remount, workstream collapse, a new N, a mix transition and a time without Done rows', () => {
     const storage = makeStorage()
-    const m = mountRail(storage, [ws('p', MIXED)])
-    fire(doneBtn(section(m.render(), 'p')))
-    expect(stored(storage)).toEqual([{ id: DONE_ID('p'), open: true, status_at_toggle: 'mixed' }])
-    const again = mountRail(storage, [ws('p', [...MIXED, unit('u6', 'closed')])])
-    expect(doneState(section(again.render(), 'p'))?.slice(0, 2)).toEqual(['Done · 3', 'true'])
-    fire(find(section(again.render(), 'p'), byAttr('data-action', 'toggle-ws')))
-    fire(find(section(again.render(), 'p'), byAttr('data-action', 'toggle-ws')))
-    expect(doneState(section(again.render(), 'p'))?.[1]).toBe('true')
-    // Mixed → all-Done beneath a collapsed workstream: the entry goes; the all-Done default (expanded) applies.
-    fire(find(section(again.render(), 'p'), byAttr('data-action', 'toggle-ws')))
-    reserve(again, [ws('p', ALL_DONE)])
-    expect(stored(storage)).toEqual([{ id: 'p', open: false, status_at_toggle: 'in_progress' }])
-    fire(find(section(again.render(), 'p'), byAttr('data-action', 'toggle-ws')))
-    expect(doneState(section(again.render(), 'p'))?.[1]).toBe('true')
-    // A choice at all-Done (collapse), then back to mixed: collapsed by default, and all-Done again is expanded.
-    fire(doneBtn(section(again.render(), 'p')))
-    expect(stored(storage)).toEqual([{ id: DONE_ID('p'), open: false, status_at_toggle: 'all' }])
-    reserve(again, [ws('p', MIXED)])
-    expect([doneState(section(again.render(), 'p'))?.[1], stored(storage)]).toEqual(['false', []])
-    reserve(again, [ws('p', ALL_DONE)])
-    expect([doneState(section(again.render(), 'p'))?.[1], stored(storage)]).toEqual(['true', []])
-    // No Done rows at all also invalidates a stored choice.
-    fire(doneBtn(section(again.render(), 'p')))
-    reserve(again, [ws('p', [unit('n1', 'queued')])])
-    reserve(again, [ws('p', ALL_DONE)])
-    expect([doneState(section(again.render(), 'p'))?.[1], stored(storage)]).toEqual(['true', []])
+    const done = (m: Mounted) => doneState(section(m.render(), 'p'))?.slice(0, 2) ?? null
+    const toggleWs = (m: Mounted) => fire(find(section(m.render(), 'p'), byAttr('data-action', 'toggle-ws')))
+    const m = mountRail(storage, [ws('p', ALL_DONE)])
+    expect(done(m)).toEqual(['Done · 2', 'false'])
+    reserve(m, [ws('p', MIXED)])
+    expect([done(m), stored(storage)]).toEqual([['Done · 2', 'false'], undefined])
+    for (const open of [true, false]) {
+      fire(doneBtn(section(m.render(), 'p')))
+      expect(stored(storage)).toContainEqual({ id: DONE_ID('p'), open })
+      const again = mountRail(storage, [ws('p', [...MIXED, unit('u6', 'closed')])])
+      expect(done(again)).toEqual(['Done · 3', String(open)])
+      toggleWs(again)
+      reserve(again, [ws('p', ALL_DONE)])
+      toggleWs(again)
+      expect(done(again)).toEqual(['Done · 2', String(open)])
+      reserve(again, [ws('p', [unit('n1', 'queued')])])
+      expect(done(again)).toBeNull()
+      reserve(again, [ws('p', MIXED)])
+      expect(done(again)).toEqual(['Done · 2', String(open)])
+    }
   })
 
   test('detail stays lazy: a remembered open row inside collapsed Done reads nothing; expanding Done reads only for an open visible row', () => {
@@ -120,7 +114,7 @@ describe('rail Done · N', () => {
     fire(doneBtn(section(plain.render(), 'z')))
     plain.render()
     expect([rows(section(plain.render(), 'z')), detailReads()]).toEqual([['z2', 'z1', 'z3'], 0])
-    const remembered = mountRail(makeStorage({ 'rail.disclosure': [{ id: 'z\u0000z1', open: true, status_at_toggle: 'merged' }] }), list)
+    const remembered = mountRail(makeStorage({ 'rail.disclosure': [{ id: 'z\u0000z1', open: true }] }), list)
     remembered.render()
     expect(detailReads()).toBe(0)
     fire(doneBtn(section(remembered.render(), 'z')))
@@ -152,7 +146,7 @@ describe('rail Done · N', () => {
     const open = findAll(section(tree, 'p'), byAttr('data-action', 'toggle-unit')).filter(h => h.node.props['aria-expanded'] === 'true').map(h => h.node.props['data-unit'])
     expect([get(section(tree, 'p'), byAttr('data-action', 'toggle-ws')).props['aria-expanded'], doneState(section(tree, 'p'))?.[1], open, m.focusLog.at(-1), env.scrolls.at(-1)])
       .toEqual(['true', 'true', ['u4', 'u1'], 'Unit u1', 'Unit u1'])
-    expect(stored(storage)).toContainEqual({ id: DONE_ID('p'), open: true, status_at_toggle: 'mixed' })
+    expect(stored(storage)).toContainEqual({ id: DONE_ID('p'), open: true })
   })
 })
 

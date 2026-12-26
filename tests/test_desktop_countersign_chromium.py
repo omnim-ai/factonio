@@ -1,5 +1,5 @@
 """The owner countersign in real Chromium, on the capture harness's `?scene=sign`: a real mouse and keyboard hold, the
-typed SHA, Back and Forward or an invalidation during a hold, the receipt while slow reads answer, a refusal, where focus stays when a form's
+typed SHA, a hold after a corrected reason, Back and Forward or an invalidation during a hold, the receipt while slow reads answer, a refusal, where focus stays when a form's
 write fails, and the review's layout at every sidebar width."""
 
 from __future__ import annotations
@@ -14,9 +14,10 @@ import tests.test_desktop_rail_chromium as rail
 from tests.test_desktop_rail_chromium import _probe
 
 SIGN = '[data-kind="countersign"] '
+REVIEW = '[data-action="toggle-item"]'  # the first pending question's row
 POSTS = "window.__harnessRequests.filter(r => r.method === 'POST' && r.path === '/countersign').map(r => r.body)"
-STATE = """(() => { const act = document.querySelector('.fc2-needs [data-kind="countersign"]'); return {
-  posts: %s.length, items: document.querySelectorAll('.fc2-needs .fc2-item').length, text: act?.innerText ?? null,
+STATE = """(() => { const act = document.querySelector('.fc2-asks [data-kind="countersign"]'); return {
+  posts: %s.length, items: document.querySelectorAll('.fc2-asks .fc2-item').length, text: act?.innerText ?? null,
   holding: act?.querySelector('[data-action=hold]')?.dataset.holding ?? null, hint: act?.querySelector('[data-part=hold-hint]')?.innerText ?? null,
   why: act?.querySelector('textarea')?.value ?? null, focus: document.activeElement.classList.contains('fc2-receipt'),
   offers: document.querySelectorAll('[data-kind="countersign"] :is([data-action=hold], [data-action=open-confirm])').length,
@@ -36,8 +37,12 @@ class _Hand:
         self.page.send("Input.dispatchMouseEvent", {"type": kind, "x": at[0], "y": at[1], "button": "left", "clickCount": 1})
 
     def at(self, selector: str) -> list[float]:
-        return list(self.page.evaluate(f"""(() => {{ const e = document.querySelector({json.dumps('.fc2-needs ' + selector)}); e.scrollIntoView({{ block: 'center' }});
+        return list(self.page.evaluate(f"""(() => {{ const e = document.querySelector({json.dumps('.fc2-asks ' + selector)}); e.scrollIntoView({{ block: 'center' }});
           const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; }})()"""))
+
+    def review(self, kind: str) -> None:
+        """Open the question that offers `kind`."""
+        self.click(f'[data-id^="{SCOPES[kind]}"] [data-action="toggle-item"]')
 
     def click(self, selector: str) -> None:
         at = self.at(selector)
@@ -61,8 +66,8 @@ class _Hand:
             time.sleep(0.05)
 
 
-SCOPES = ("countersign", "countersign_specialists")
-HELD = """(() => { const act = document.querySelector('.fc2-needs [data-kind="%s"]'); return [location.hash, %s.length,
+SCOPES = {"countersign": "review_rejection", "countersign_specialists": "specialist_rejection"}  # each action's question kind
+HELD = """(() => { const act = document.querySelector('.fc2-asks [data-kind="%s"]'); return [location.hash, %s.length,
   act.querySelector('[data-action=hold]')?.dataset.holding, act.querySelector('[data-part=hold-hint]')?.innerText, act.querySelector('textarea')?.value]; })()"""
 
 
@@ -71,6 +76,7 @@ def _navigate_while_holding(page: Any, base: str, kind: str) -> list[Any]:
     hand, act, out = _Hand(page), f'[data-kind="{kind}"] ', []
     page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320")
     page.evaluate("location.hash = '#/one'; history.pushState(null, '', '#/two')")
+    hand.review(kind)
     hand.click(act + "[data-action=open-confirm]")
     hand.write("Fine for now.")
 
@@ -80,7 +86,7 @@ def _navigate_while_holding(page: Any, base: str, kind: str) -> list[Any]:
 
     for by, go in (("mouse", lambda: travel(-1)), ("Space", lambda: travel(1)), ("mouse", lambda: page.evaluate("history.pushState(null, '', '#/three')"))):
         at = hand.at(act + "[data-action=hold]")
-        page.evaluate(f"document.querySelector('.fc2-needs {act}[data-action=hold]').focus()")
+        page.evaluate(f"document.querySelector('.fc2-asks {act}[data-action=hold]').focus()")
         hand.mouse("mousePressed", at) if by == "mouse" else hand.key("keyDown")
         time.sleep(0.15)
         armed = page.evaluate(HELD % (kind, POSTS))[2]
@@ -100,17 +106,19 @@ def _run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
     hand = _Hand(page)
     for pane, theme in ((260, "light"), (320, "dark"), (560, "light")):
         page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane={pane}&theme={theme}")
+        hand.click(REVIEW)
         hand.click(SIGN + "[data-action=open-confirm]")
         hand.click(SIGN + "[data-action=type-sha]")
         out["overflow", pane] = page.evaluate(OVERFLOW)
 
     page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320")
     out["start"] = page.evaluate(STATE)
+    hand.click(REVIEW)
     hand.click(SIGN + "[data-action=open-confirm]")
     hand.write("Fine for now.")  # the opened form's field has the focus
     hand.click(SIGN + "[data-action=hold]")
     out["click"] = page.evaluate(STATE)
-    page.evaluate("document.querySelector('.fc2-needs [data-action=hold]').focus()")
+    page.evaluate("document.querySelector('.fc2-asks [data-action=hold]').focus()")
     hand.key("keyDown")
     out["armed"] = hand.until("s.holding === 'true'", 2)
     hand.key("keyUp")
@@ -124,6 +132,7 @@ def _run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
     out["body"] = page.evaluate(POSTS)
 
     page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320&refuse=1")
+    hand.click(REVIEW)
     hand.click(SIGN + "[data-action=open-confirm]")
     hand.write("Fine for now.")
     hand.click(SIGN + "[data-action=type-sha]")
@@ -148,6 +157,7 @@ def _invalidate_while_holding(_mod: Any, page: Any, base: str) -> dict[Any, Any]
         for invalidated in (False, True):
             page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320")
             page.evaluate("import('@hermes/plugin-sdk').then(sdk => { window.__client = sdk.useQueryClient(); })")
+            hand.review(kind)
             hand.click(act + "[data-action=open-confirm]")
             hand.write("Fine for now.")
             at = hand.at(act + "[data-action=hold]")
@@ -179,16 +189,53 @@ def _invalidate_while_holding(_mod: Any, page: Any, base: str) -> dict[Any, Any]
     return out
 
 
+#: The open form's field error, the bodies sent, its hold hint, and how far its hold button has moved since `WATCH`.
+CORRECTED = """(() => { const act = document.querySelector('.fc2-asks [data-kind="%s"]'); return [act.querySelector('.fc2-field .fc2-err')?.innerText ?? null, %s.map(b => b.why),
+  act.querySelector('[data-part=hold-hint]')?.innerText ?? null, window.__moved ?? null]; })()"""
+#: Follow the hold button on every frame until its request is sent.
+WATCH = """(() => { const hold = document.querySelector('.fc2-asks [data-kind="%s"] [data-action=hold]'), top = hold.getBoundingClientRect().top; window.__moved = 0;
+  const frame = () => { if (%s.length > 0 || !hold.isConnected) return; window.__moved = Math.max(window.__moved, Math.abs(hold.getBoundingClientRect().top - top)); requestAnimationFrame(frame); }; frame(); })()"""
+
+
+def _correct_a_blank_reason(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+    """Per scope and width: the form after a whole hold without a reason, once the reason is typed, and after the next
+    hold, whose pointer stays still (``leaves``: goes off the button halfway)."""
+    hand, out = _Hand(page), {}
+    for kind in SCOPES:
+        for pane, leaves in ((260, False), (320, False), (560, False), (320, True)):
+            page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane={pane}")
+            hand.review(kind)
+            hand.click(f'[data-kind="{kind}"] [data-action=open-confirm]')
+            steps = []
+            for reason in (None, "Accepted."):
+                if reason is not None:
+                    hand.write(reason)  # the refused attempt left the focus on the field
+                    time.sleep(0.1)
+                    steps.append(page.evaluate(CORRECTED % (kind, POSTS))[:2])
+                at = hand.at(f'[data-kind="{kind}"] [data-action=hold]')
+                page.evaluate(WATCH % (kind, POSTS))
+                hand.mouse("mousePressed", at)
+                if leaves and reason is not None:
+                    time.sleep(0.4)
+                    hand.mouse("mouseMoved", [at[0], at[1] + 60])
+                time.sleep(1.2)
+                hand.mouse("mouseReleased", at)
+                steps.append(page.evaluate(CORRECTED % (kind, POSTS))[: 2 if reason is None else 4])
+            out[kind, pane, leaves] = steps
+    return out
+
+
 MOCK = "/__harness/mock-data.js"
 #: The scene's reads wait `window.__readDelay` ms once set; `window.__reads` counts those not answered yet.
 SLOW_READS = (("const wait = settled - Date.now();", "const wait = Math.max(window.__readDelay ?? 0, settled - Date.now());"),
               ("new Promise(resolve => setTimeout(() => resolve(servedPayload(now)), wait));",
                "(window.__reads = (window.__reads ?? 0) + 1, new Promise(resolve => setTimeout(() => { window.__reads--; resolve(servedPayload(now)); }, wait)));"))
-#: The scene's first question as a plain confirm form whose write fails.
-FAILING_FORM = (("sgSign({ kind: 'countersign', label: 'Countersign',\n", "sgSign({ kind: 'revoke_countersign', confirmation: 'confirm', label: 'Revoke',\n"),
+#: The scene's first question alone, with both actions: a plain confirm form whose write fails, and the specialist countersign.
+FAILING_FORM = (("Object.entries(SG_ITEMS).filter(", "[['checks', { ...SG_ITEMS.checks, actions: Object.values(SG_ITEMS).flatMap(i => i.actions) }]].filter("),
+                ("sgSign({ kind: 'countersign', label: 'Countersign',\n", "sgSign({ kind: 'revoke_countersign', confirmation: 'confirm', label: 'Revoke',\n"),
                 ("status: 409, body: { detail: { ok: false, error: SG_REFUSAL } }", "status: 500, body: { detail: 'The write failed.' }"))
 FORM, OTHER = '[data-kind="revoke_countersign"] ', '[data-kind="countersign_specialists"] '
-FOCUS = """(() => { const act = k => document.querySelector(`.fc2-needs [data-kind="${k}"]`), e = document.activeElement, form = act('revoke_countersign');
+FOCUS = """(() => { const act = k => document.querySelector(`.fc2-asks [data-kind="${k}"]`), e = document.activeElement, form = act('revoke_countersign');
   return [e.closest('[data-kind]')?.dataset.kind ?? null, e.tagName, form.querySelector('textarea')?.value ?? null, act('countersign_specialists').querySelector('textarea')?.value ?? null,
     form.innerText.includes('The write failed.')]; })()"""
 
@@ -199,6 +246,7 @@ def _fail_a_form(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
     hand = _Hand(page)
     for where in ("moved", "canceled", "stayed"):
         page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320&refuse=1")
+        hand.click(REVIEW)
         hand.click(OTHER + "[data-action=open-confirm]")
         hand.click(FORM + "[data-action=open-confirm]")
         if where == "stayed":
@@ -231,6 +279,16 @@ def _probe_edited(edits: tuple[tuple[str, str], ...], run: Any) -> dict[Any, Any
         js = js.replace(old, new)
     with mock.patch.dict(mod.media.VIRTUAL_ROUTES, {MOCK: (kind, js)}), mock.patch.object(rail, "_focus_module", return_value=mod):
         return _probe("real", run)
+
+
+class TestCorrectedReasonInChromium(unittest.TestCase):
+    def test_a_typed_reason_clears_its_error_so_the_next_hold_stays_under_the_pointer_and_sends_once(self) -> None:
+        got = _probe("real", _correct_a_blank_reason)
+        self.assertEqual(len(got), 8)
+        for (kind, pane, leaves), (blank, typed, held) in got.items():
+            with self.subTest(kind=kind, pane=pane, leaves=leaves):
+                sent, hint = ([], "Canceled. Nothing was sent.") if leaves else (["Accepted."], held[2])
+                self.assertEqual([blank, typed, held], [["Why is required.", []], [None, []], [None, sent, hint, 0]])
 
 
 class TestInvalidatedHoldInChromium(unittest.TestCase):

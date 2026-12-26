@@ -2,7 +2,7 @@
 // while the served `specialist_review` is present. Its word follows the served review (`Blocked`, `Countersigned`),
 // a running reviewer reads Running and advisory findings alone read amber; nothing unknown reads Passed. Reviewers are
 // named by the served name and label (an advisory reviewer's red is softened to the amber diamond); briefs, digests,
-// models and full findings stay in the Inspector, and the owner's countersign stays in the pinned stack.
+// models and full findings stay in the Inspector, and the owner's countersign stays in its pending question.
 import type { ReactNode } from 'react'
 import type { Tone } from '../../components/Badge'
 import { RunningGlyph, ToneGlyph } from '../../components/Cell'

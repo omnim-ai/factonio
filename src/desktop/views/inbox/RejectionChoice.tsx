@@ -5,7 +5,9 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
 import { useActionExecutor } from '../../api/actions'
+import { useCarried } from '../../api/carried'
 import { copyText, useFocusWhen } from '../../api/host'
+import type { Go } from '../../api/host'
 import { laneOf } from '../../api/lanes'
 import { useStatusQuery } from '../../api/live'
 import { useEffect, useRef, useState } from '../../api/runtime'
@@ -53,9 +55,9 @@ const COPY_STATUS = {
 } as const
 
 /** The review's terms, its `effect` (unless the control already says it) and its copyable Dashboard path; Escape or `Cancel` closes it with nothing decided. */
-function Handoff({ ctx, id, choice, effect, blocked, compact, onClose }: { ctx: PluginContext; id: string; choice: RejectionChoiceV2; effect: string | null; blocked: string | null; compact: boolean; onClose: () => void }) {
+function Handoff({ ctx, id, choice, effect, blocked, compact, focus, onClose }: { ctx: PluginContext; id: string; choice: RejectionChoiceV2; effect: string | null; blocked: string | null; compact: boolean; focus: Go; onClose: () => void }) {
   const [copied, setCopied] = useState<Copied>(null)
-  const heading = useFocusWhen<HTMLHeadingElement>(true)
+  const heading = useFocusWhen<HTMLHeadingElement>(focus)
   const pathRef = useRef<HTMLTextAreaElement | null>(null)
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (e.key !== 'Escape') return
@@ -88,15 +90,17 @@ function Handoff({ ctx, id, choice, effect, blocked, compact, onClose }: { ctx: 
 const regionId = (itemId: string, rail: boolean) => `fc2-rej-${itemId}${rail ? '-rail' : ''}`
 const buttonId = (itemId: string, rail: boolean) => `${regionId(itemId, rail)}-b`
 
-/** Where focus goes when a refresh removed the row that held it: the lane the item moved to (its name and count), or
- * the item's own control where it is still shown (the Inspector). */
+/** The id of an item's row head in the sidebar. */
+export const headId = (itemId: string): string => `fc2-q-${itemId}`
+
+/** Where focus goes when a refresh removed the row that held it: in the sidebar the item's own question while it is
+ * pending, else the lane it moved to (its name and count); in the Inspector the item's own control. */
 function refocus(itemId: string, rail: boolean): void {
   const doc = globalThis.document
   if (typeof doc?.getElementById !== 'function' || (doc.activeElement !== null && doc.activeElement !== doc.body)) return
-  const own = doc.getElementById(buttonId(itemId, rail))
-  const lane = own?.closest('.fc2-needs') ? 'fc2-needs-h' : disclosureButtonId(HANDLED_ID)
-  const target = rail ? doc.getElementById(lane) : own
-  target?.focus?.()
+  const head = doc.getElementById(headId(itemId))
+  const target = !rail ? doc.getElementById(buttonId(itemId, rail)) : head?.closest('.fc2-asks') ? head : doc.getElementById(disclosureButtonId(HANDLED_ID))
+  target?.focus?.({ preventScroll: true })
 }
 
 /** Tracks whether focus is inside, and hands it on (`refocus`) when this control is removed while holding it. */
@@ -129,17 +133,22 @@ interface Props {
 const lineOf = (item: InboxItemV2, choice: RejectionChoiceV2) =>
   (isDismissed(item) ? [item.lane_reason, item.sentence].filter(Boolean).join(' ') : choice.action.consequence_label)
 
+/** The open handoff of one served `version`: a changed round closes it, so stale terms are never on show. In the sidebar it
+ * stays open where a refresh moves its row, and takes the focus only as the owner opens it. */
+function useHandoff(ctx: PluginContext, itemId: string, rail: boolean, version: string) {
+  const [openFor, setOpenFor] = useCarried<{ readonly version: string; readonly go: Go } | null>(ctx, rail ? `handoff ${itemId}` : null, null)
+  return [openFor?.version === version ? openFor.go : null, (open: boolean) => setOpenFor(open ? { version, go: {} } : null)] as const
+}
+
 function Choice({ ctx, item, choice, status, compact, children }: Props & { item: InboxItemV2; choice: RejectionChoiceV2; status: StatusResponse | undefined; compact: boolean }) {
-  const version = String(choice.action.pins['version'])
-  // Keyed by the served version: a changed round closes the handoff, so stale terms are never on show.
-  const [openFor, setOpenFor] = useState<string | null>(null)
+  const [go, setOpen] = useHandoff(ctx, item.id, compact, String(choice.action.pins['version']))
   const [cancelled, setCancelled] = useState(false)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const focus = useFocusHandover(item.id, compact)
   const taken = useTaken(ctx, item)
-  const open = openFor === version && taken === null
+  const open = go !== null && taken === null
   const id = regionId(item.id, compact)
-  const toggle = () => { setCancelled(open); setOpenFor(open ? null : version) }
+  const toggle = () => { setCancelled(open); setOpen(!open) }
   const close = () => { toggle(); triggerRef.current?.focus?.() }
   return <div className="fc2-rej" data-rejection={item.id} data-choice={String(choice.action.pins['choice'])} {...focus}>
     <p key="l" id={`${id}-why`} className="fc2-help" data-part="rejection-line">{marked(lineOf(item, choice))}</p>
@@ -149,7 +158,7 @@ function Choice({ ctx, item, choice, status, compact, children }: Props & { item
       {children}
     </div>
     <p key="s" className="fc2-help fc2-rej-status" role="status">{taken ?? (cancelled ? 'Cancelled. No decision made.' : '')}</p>
-    {open ? <Handoff key="h" ctx={ctx} id={id} choice={choice} effect={isDismissed(item) ? choice.action.consequence_label : null} blocked={ownerInput(status)} compact={compact} onClose={close} /> : null}
+    {open ? <Handoff key="h" ctx={ctx} id={id} choice={choice} effect={isDismissed(item) ? choice.action.consequence_label : null} blocked={ownerInput(status)} compact={compact} focus={go} onClose={close} /> : null}
   </div>
 }
 

@@ -7,7 +7,8 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { prefillReply, useFocusWhen } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
-import { ANSWER_ACTIONS, actionId } from '../../api/actions'
+import { ANSWER_ACTIONS, actionId, useActionExecutor } from '../../api/actions'
+import type { Settled } from '../../api/settlement'
 import { answerActions, useCurrentItem } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
 import { useRef, useState } from '../../api/runtime'
@@ -474,6 +475,11 @@ function Body({ detail, slot, ...respond }: BodyProps) {
 
 const servedActions = (item: InboxItemV2) => item.actions
 
+/** The item was handled elsewhere. Answered from here, its receipt stays until the list retires it, though its detail may
+ * already be gone. */
+const isClosed = (detail: DetailState, settled: readonly (Settled | null)[]) =>
+  detail.state === 'closed' && !settled.some(s => s?.mine === true && s.phase !== 'reconciled')
+
 /** The detail still describes another request after every read: say so (its material stays withheld). */
 const StillUpdating = ({ snap }: { snap: CardSnapshot }) =>
   snap.stillUpdating && snap.detail.state !== 'closed' ? <p className="fc2-note" data-part="still-updating" role="status">{'Still updating. The worker message, comments and history return once the details match this request.'}</p> : null
@@ -488,6 +494,7 @@ const StillUpdating = ({ snap }: { snap: CardSnapshot }) =>
  */
 export function InterventionCard({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
+  const executor = useActionExecutor(ctx)
   const listed = useCurrentItem(ctx, given)
   const read = useInterventionDetail(ctx, listed)
   const snap = useSnapshot(listed, read.detail, read.busy)
@@ -498,7 +505,7 @@ export function InterventionCard({ ctx, item: given, variant = 'page', actions: 
   const item = withCheck(snap.item, checked)
   const sig = itemSig(snap.item)
   const iv = ivOf(item)
-  const closed = detail.state === 'closed'
+  const closed = isClosed(detail, item.actions.map(a => executor.settled(a)))
   const lead = closed ? null : <Lead key="lead" iv={iv} detail={detail} openComments={() => setOpen(o => ({ ...o, card: true, comments: true }))} />
   const label = (t: string) => (TYPES.has(t) ? taxonomyLabel(taxonomy, 'intervention_types', t) : 'Message')
   const onDone = (r: unknown) => { snap.onPosted(); setChecked(checkedOf(sig, r)) }

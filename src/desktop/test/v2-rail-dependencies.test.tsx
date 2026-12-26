@@ -153,7 +153,7 @@ describe('rail Unit dependencies', () => {
     const m = mountRail(LIST(ws('alpha', UNITS, { dependency_plan: PLAN })))
     const why = get(card(section(m.render()), 'pr:568'), byAttr('data-action', 'why'))
     const trays = expanded(section(m.render()))
-    expect([why.props['aria-expanded'], trays]).toEqual([undefined, ['false', 'true', 'false']])
+    expect([why.props['aria-expanded'], trays]).toEqual([undefined, ['false', 'false', 'false']])
     fire(find(card(section(m.render()), 'pr:568'), byAttr('data-action', 'why')))
     const alpha = section(m.render())
     expect([must(depsRow(alpha)).node.props['aria-expanded'], card(alpha, 'pr:568').props['data-lit'], card(alpha, 'pr:570').props['data-lit']]).toEqual(['true', 'true', undefined])

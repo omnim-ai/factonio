@@ -101,7 +101,7 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
 
 ## Needs you: intervention cards
 
-A blocked Card brings you a decision, not a log to read. Each inbox item renders as one intervention card in the Work tab, the Inspector and the sidebar `Needs you` stack. The card shows the fields the item serves in `intervention` and never reads the worker's prose for meaning.
+A blocked Card brings you a decision, not a log to read. Each inbox item renders as one intervention card in the Work tab, the Inspector and the sidebar, where each question sits under the Unit, stage, Workstream or Repository it is about. The card shows the fields the item serves in `intervention` and never reads the worker's prose for meaning.
 
 - **Brief:** the headline, why it matters, who can act, the worker's recommendation, then each option with its consequence, all in full at any width. `N comments since this was raised` counts comments by anyone but the assignee since the block (`replies_since`). A Card in `triage` reads `Parked after N blocks` (`parked`).
 - **Request:** a worker calls `factonio_request_intervention` before its `needs_input` `kanban_block` (the handoff check above). The request binds only to that run's block, so an answered question shows under `Earlier on this card`, never as the current one.

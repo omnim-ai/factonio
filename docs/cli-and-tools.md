@@ -257,5 +257,5 @@ The hideable **Factonio** tab docks next to **Files** beside your chat. The [Man
 - `All` / `Active` filters, semantic Git icons, attention callouts, PR shortcuts and expandable Card detail drawers.
 - Workstream Mode badges (`refactor`, `perf`, `investigate · read-only`), opt-in `/arena` Arena strips (candidate and judge vendors) and Verification Panel strips (consensus, vendor lanes, a disagreement callout).
 - With the opt-in `factonio_summary` model, items get readable names (raw slugs, PR numbers and branches move to tooltips). Callouts, Panel disagreements and Merge Gate holds read as a headline plus 1–2 sentences.
-- A collapsed Workstream or Unit that needs you shows a one-line attention subtitle, and calm rows stay one line.
+- Each pending question is one row under its Unit, stage, Workstream or Repository, even while the Unit is closed. Press it to review and act in place. The top bar counts them and `Next` visits each one. New work never opens, focuses or scrolls anything.
 - The Card drawer keeps the original under **Raw details & diagnostics**. Settings shows the Summary slot as `Off (not configured)` until set.

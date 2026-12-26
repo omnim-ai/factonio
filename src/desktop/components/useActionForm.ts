@@ -1,8 +1,9 @@
 // The state of an action's inline form, whichever way it confirms: open or closed, its typed values, its run, and which
 // control takes focus.
+import { useCarried, useDraft } from '../api/carried'
 import { useFocusWhen } from '../api/host'
 import { useState } from '../api/runtime'
-import { useActionRun } from './actionParts'
+import { carryKey, useActionRun } from './actionParts'
 import type { Focusable, Shared } from './actionParts'
 import type { ActionV2 } from '../types/api.generated'
 
@@ -11,9 +12,9 @@ const initialValues = (action: ActionV2): Readonly<Record<string, string>> =>
   Object.fromEntries(action.inputs.flatMap(i => (typeof i.initial === 'string' ? [[i.name, i.initial]] : [])))
 
 export function useActionForm(p: Shared) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useCarried<boolean>(p.ctx, carryKey(p, 'open'), false)
   // Only what the owner typed: a field they left alone follows the served `initial`, which a refresh can change.
-  const [edits, setEdits] = useState<Readonly<Record<string, string>>>({})
+  const [edits, setEdits] = useDraft(p.ctx, p.action, p.compact)
   // Bumped when the form opens or an attempt is refused before it is sent: the first field takes focus.
   const [fieldFocus, setFieldFocus] = useState(0)
   const run = useActionRun(p)
@@ -25,6 +26,9 @@ export function useActionForm(p: Shared) {
     show: () => { setOpen(true); toField() },
     close: () => setOpen(false),
     clear: () => setEdits({}),
-    edit: (name: string, value: string) => setEdits(prev => ({ ...prev, [name]: value })),
+    edit: (name: string, value: string) => {
+      run.amend(name)
+      setEdits(prev => ({ ...prev, [name]: value }))
+    },
   }
 }

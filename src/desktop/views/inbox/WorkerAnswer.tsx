@@ -14,24 +14,28 @@ import type { ActionV2, InboxItemV2, InterventionOptionV2, InterventionV2 } from
 const PLANE = <svg className="fc2-wa-icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M1.5 2 14 8 1.5 14 3 8Z M3 8h6" /></svg>
 const domId = (item: InboxItemV2, part: string) => `fc2-wa-${item.id.replace(/[^A-Za-z0-9_-]+/g, '-')}-${part}`
 
-/** The sidebar drops an answered question with its card: once no result of it is drawn, focus it held goes to the heading
- * of the list. */
-function focusHeading(resultId: string): void {
+/** The id of the sidebar's pending count with `Next`. */
+export const PENDING_ID = 'fc2-needs-h'
+
+/** The sidebar drops an answered question with its card: once no result of it is drawn, focus it held goes to the pending
+ * count. */
+function focusPending(resultId: string): void {
   const doc = globalThis.document
   if (typeof doc?.getElementById !== 'function' || !focusIsFree() || doc.getElementById(resultId) !== null) return
-  doc.getElementById('fc2-needs-h')?.focus()
+  doc.getElementById(PENDING_ID)?.focus()
 }
 
 /** A ref for what may hold focus on `item`'s card. When it goes while it does, focus is handed on: to the end of
- * submission `n`, where it is next drawn, else to the list's heading. */
+ * submission `n`, where it is next drawn, else to the sidebar's pending count. A sidebar row that only moved gives its
+ * focus back itself (`useKeptFocus`). */
 function useHandOn(item: InboxItemV2, ends: ReturnType<typeof useAnswerEnds>, n: number | null) {
   const box = useRef<HTMLElement | null>(null)
   const resultId = domId(item, 'end')
   // React clears a ref while the element is still in the page, so what it holds is still focused.
   const ref = useMemo(() => (el: HTMLElement | null) => {
     if (el === null && holdsFocus(box.current)) {
-      if (n !== null) ends.askFocus(n)
-      setTimeout(() => { focusHeading(resultId) }, 0)
+      if (n !== null) ends.handFocus(n, box.current?.closest?.('.fc2-asks > .fc2-item') ?? null)
+      setTimeout(() => { focusPending(resultId) }, 0)
     }
     box.current = el
   }, [ends, n, resultId])

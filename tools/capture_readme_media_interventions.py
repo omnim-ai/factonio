@@ -228,8 +228,8 @@ const ivWorkstreams = (scope, items) => railList(scope, [...new Set(items.map(i 
 }));
 
 /**
- * `?scene=decision|recovery|recovery-cleared|long|missing|answer` on the sidebar or the dashboard: `{answer, stored, unfold}`
- * (`answer`: the scene's `__fcV2Scene`; `stored`: the sidebar's open items; `unfold`: the stack shows every item),
+ * `?scene=decision|recovery|recovery-cleared|long|missing|answer` on the sidebar or the dashboard: `{answer, stored, open}`
+ * (`answer`: the scene's `__fcV2Scene`; `stored`: the sidebar's stored choices; `open`: the questions the scene opens),
  * else undefined. `check` (`not_checked`, `present`, `unavailable`) is the recovery's re-check state; its `Check
  * again` (`POST .../recheck`) reads `present`.
  */
@@ -259,8 +259,7 @@ export function interventionScene(scene, surface, check = 'not_checked') {
     return sceneRoute(route, query, { list: (scope) => ivWorkstreams(scope, items), details: wsDetails, inbox: (scope) => railInbox(scope, items) });
   };
   const [, , open] = read();
-  // More open items than the stack's fold (3) shows: the scene unfolds it.
-  return { answer, stored: { 'rail.items': open, 'rail.filter': 'all' }, unfold: open.length > 3 };
+  return { answer, stored: { 'rail.filter': 'all' }, open };
 }
 const ivClosed = () => Promise.reject({ status: 404, body: { detail: { code: 'not_found', message: 'No such inbox item.' } } });
 

@@ -96,11 +96,14 @@ export interface AnswerEnd {
   readonly left: boolean
 }
 
+/** Which submission's end should take focus (`askFocus`, `handFocus`). */
+interface Ask { readonly n: number; readonly from: AnswerEnd | null; readonly row: Element | null }
+
 class AnswerEnds extends Emitter {
   private readonly ends = new Map<string, AnswerEnd>()
   private readonly reads = new Map<string, ItemReads>()
   /** The newest submission whose end should take focus once it is on screen. */
-  private focus: number | null = null
+  private focus: Ask | null = null
   get(id: string): AnswerEnd | null { return this.ends.get(id) ?? null }
   /** The item of the newest end still kept. */
   latest(): string | null { return [...this.ends.values()].findLast(e => !e.left)?.item.id ?? null }
@@ -140,13 +143,21 @@ class AnswerEnds extends Emitter {
     for (const [id, end] of this.ends) if (end.settled || end.end === 'sent') this.ends.set(id, { ...end, over: true, left: true })
     this.emit()
   }
-  /** The control or text of submission `n` that holds focus is about to go: its end takes focus where it is next drawn. */
-  askFocus(n: number): void { this.focus = Math.max(this.focus ?? 0, n) }
+  /** The owner sent submission `n`, or had it checked: how that ends takes focus once drawn. `from`: the end being checked,
+   * which does not take it meanwhile. */
+  askFocus(n: number, from: AnswerEnd | null = null): void { if ((this.focus?.n ?? 0) <= n) this.focus = { n, from, row: null } }
+  /** The control or text of submission `n` that holds focus is about to go: its end takes focus where it is next drawn,
+   * unless its sidebar `row` went too: a moved row gives its focus back to the control that had it. */
+  handFocus(n: number, row: Element | null): void {
+    const asked = this.focus
+    if (asked === null || asked.n < n || (asked.n === n && asked.row !== null)) this.focus = { n, from: null, row }
+  }
   /** Whether `end` takes focus now; asked for once, and dropped if the owner has moved focus elsewhere. */
   takeFocus(end: AnswerEnd): boolean {
-    if (this.focus !== end.n) return false
+    const ask = this.focus
+    if (ask?.n !== end.n || ask.from === end) return false
     this.focus = null
-    return focusIsOurs()
+    return ask.row?.isConnected !== false && focusIsOurs()
   }
 }
 
@@ -245,11 +256,14 @@ function endOf(out: Posted, op: AnswerEnd['op'], label: string): Ended {
   return { end: 'refused', replaced: code === 'stale_snapshot', stuck: op === 'resume', title: op === 'answer' ? 'Your answer was not sent' : 'This Card was not resumed', message }
 }
 
+/** What shows how a submission ended. */
+export const ANSWER_END = '[data-part="answer-end"]'
+
 /** Whether focus is on a kept end's text, or was lost with the element that held it. */
 function focusIsOurs(): boolean {
   const doc = globalThis.document as Partial<Document> | undefined
   const at = doc?.activeElement ?? null
-  return at === null || at === doc?.body || at.closest('[data-part="answer-end"]') !== null
+  return at === null || at === doc?.body || at.closest(ANSWER_END) !== null
 }
 
 type Client = Pick<QueryClient, 'invalidateQueries'>
@@ -335,6 +349,6 @@ function checkedEnd(end: AnswerEnd, now: InboxItemV2 | null): Ended {
 /** Read the Inbox again for `end`: until that succeeds, nothing can be sent and it says why. */
 export async function checkAnswer(ctx: PluginContext, client: Client, end: AnswerEnd): Promise<void> {
   const ends = answerEndsFor(ctx)
-  ends.askFocus(end.n)
+  ends.askFocus(end.n, end)
   await reconcile(ctx, ends, client, end)
 }

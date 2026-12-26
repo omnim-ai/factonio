@@ -1,11 +1,13 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { actionId, useActionExecutor, useFailedPosts } from '../api/actions'
 import { isCountersign, offered } from '../api/actionOffer'
+import { useCarried } from '../api/carried'
 import { useFocusWhen } from '../api/host'
-import { useRef, useState } from '../api/runtime'
+import type { Go } from '../api/host'
+import { useRef } from '../api/runtime'
 import { useRequestScope } from '../api/scope'
 import type { ActionV2 } from '../types/api.generated'
-import { ErrorLine, HOLD_HINT, InputField, ProgressLine, btn, density, domId, holdsFocus, useActionRun, useHold } from './actionParts'
+import { ErrorLine, HOLD_HINT, InputField, ProgressLine, btn, carryKey, density, domId, holdsFocus, useActionRun, useHold } from './actionParts'
 import type { FocusRef, Focusable, Shared } from './actionParts'
 import { marked } from './Marked'
 import { Opener } from './Opener'
@@ -86,8 +88,9 @@ function ConfirmAction(p: Shared) {
   </div>
 }
 
-function ShaField({ action, what, onMatch, inputRef }: { action: ActionV2; what: string; onMatch: () => void; inputRef: FocusRef | undefined }) {
-  const [sha, setSha] = useState('')
+function ShaField({ p, what, onMatch, inputRef }: { p: Shared; what: string; onMatch: () => void; inputRef: FocusRef | undefined }) {
+  const { action } = p
+  const [sha, setSha] = useCarried<string>(p.ctx, carryKey(p, 'sha'), '')
   const prefix = shaPrefix(action.pins)
   const matches = (typed: string) => prefix !== null && typed.trim().length >= SHA_PREFIX_LEN && typedPrefix(typed) === prefix
   const onSha = (typed: string) => {
@@ -115,19 +118,20 @@ function HoldAction(p: Shared) {
   const hold = useHold(() => { void r.run({}) }, r)
   // The typed alternative sits behind "Type SHA instead" at every density, so the row stays one button high; the
   // opened field takes focus (and keeps it on a reveal, its typed text kept), otherwise the hold button does.
-  const [typing, setTyping] = useState(false)
+  const [typing, setTyping] = useCarried<Go | null>(p.ctx, carryKey(p, 'typing'), null)
   const typed = shaPrefix(action.pins) !== null
-  const fieldOpen = typed && typing
-  const ref = useFocusWhen<Focusable>(focus, fieldOpen)
+  const field = typed ? typing : null
+  const fieldOpen = field !== null
+  const ref = useFocusWhen<Focusable>(focus, field)
   const help = domId(action, 'help')
   const what = pinWhat(action.pins)
   const holdButton = <button key="b" ref={fieldOpen ? undefined : ref} type="button" className={btn(compact, ' fc2-hold')} data-action="hold" data-holding={hold.holding ? 'true' : 'false'} aria-disabled={r.busy ? 'true' : undefined} aria-busy={r.own ? 'true' : 'false'} aria-label={name} aria-describedby={help} {...hold.handlers}>
     {marked(action.label)}
   </button>
   return <div ref={p.rootRef} className="fc2-act" data-kind={action.kind} data-confirmation="hold_or_sha" data-density={density(compact)}>
-    <div key="row" className="fc2-act-row">{holdButton}{typed && !typing ? <TypeInstead key="alt" what={what} onOpen={() => setTyping(true)} /> : null}</div>
+    <div key="row" className="fc2-act-row">{holdButton}{typed && typing === null ? <TypeInstead key="alt" what={what} onOpen={() => setTyping({})} /> : null}</div>
     <p key="h" id={help} className="fc2-help">{marked(`${action.consequence_label} `)}<span key="s" role="status">{hold.hint === 'refreshing' ? HOLD_HINT.refreshing : 'Press and hold for 1 second.'}</span></p>
-    {fieldOpen ? <ShaField key="s" action={action} what={what} onMatch={() => { void r.run({}) }} inputRef={ref} /> : null}
+    {fieldOpen ? <ShaField key="s" p={p} what={what} onMatch={() => { void r.run({}) }} inputRef={ref} /> : null}
     <ProgressLine key="p" text={r.progress} />
     <ErrorLine key="e" error={r.error} />
   </div>

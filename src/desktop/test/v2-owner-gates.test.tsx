@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, deferred, env, find, findAll, fire, get, mountArea, mountAreas, normText, servedSpines, tick } from './harness'
+import { askRows, atLocation, byAttr, deferred, env, find, findAll, fire, get, mountArea, mountAreas, normText, servedSpines, tick, toggleAsk } from './harness'
 
 type Rec = Record<string, unknown>
 const WS = 'acme-svc-ledger'
@@ -84,9 +84,14 @@ function surface(name: keyof typeof SURFACES, rest: (path: string) => unknown = 
   const [area, hash] = SURFACES[name]
   const m: Mounted = mountArea(area, { focused: null, rest: (p, o) => (o?.method === 'POST' ? rest(p) : answer(p)) })
   refetches(m)
-  // The Work tab shows one selected item: the one that offers `kind`.
-  const at = (kind: string) => (name === 'the Inbox' ? `${hash}&item=${kind === 'promise_approval' ? 'reply_blocked' : kind}-1` : hash)
-  const draw = (kind = 'plan_decision'): unknown => atLocation(at(kind), () => { m.render(); return m.render() })
+  // The Work tab shows one selected item, the sidebar one open review: the one that offers `kind`.
+  const offers = (kind: string) => `${kind === 'promise_approval' ? 'reply_blocked' : kind}-1`
+  const at = (kind: string) => (name === 'the Inbox' ? `${hash}&item=${offers(kind)}` : hash)
+  const draw = (kind = 'plan_decision'): unknown => atLocation(at(kind), () => {
+    const row = askRows(m.render()).find(r => r.props['data-id'] === offers(kind))
+    if (row?.props['data-open'] === 'false') toggleAsk(m, offers(kind))
+    return m.render()
+  })
   const scope = (kind?: string): unknown => {
     const tree = draw(kind)
     return name === 'the Inspector' ? get(tree, n => String(n.props['className'] ?? '') === 'fc2-inspector', 'Inspector') : tree

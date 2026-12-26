@@ -5,6 +5,7 @@
 import type { PluginContext, QueryClient, QueryKey } from '@hermes/plugin-sdk'
 import type { ActionV2, InboxItemV2 } from '../types/api.generated'
 import { INCOMPLETE_COUNTERSIGN, actionId, decisionId, offered } from './actionOffer'
+import { forgetDraft } from './carried'
 import { DESIGN_DECISION_ACTIONS, keepDesignOutcome } from './designOutcome'
 import { PendingLocks, refusalsFor, useRefusals, useSubscribed } from './locks'
 import { host } from './runtime'
@@ -264,6 +265,7 @@ export class ActionExecutor {
   private recorded(action: ActionV2, result: unknown, client: Pick<QueryClient, 'invalidateQueries'> | null): void {
     const receipt = receiptOf(action.kind, result)
     this.attempts.delete(actionId(action))
+    forgetDraft(this.scope, action)
     this.settlements.record(action, receipt, isUndelivered(result))
     announce(this.scope, action, result, receipt)
     void this.settlements.follow(action, refreshAll(client))
