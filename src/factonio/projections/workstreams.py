@@ -47,7 +47,7 @@ from ..verification.promise_wait import awaits_reply as awaits_reply
 from ..trail import receipt_history_from_trail, rejection_dismissals
 from ..trail.reserved_rows import round_links_on
 from ..verification.retry_charges import NO_RECORDS
-from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, sidebar_state, specialists, stack_parent, store, taxonomy
+from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
 from . import specialist_reruns, unit_history
 from .work_facts import last_activity, work_facts
 from .intervention_reads import load_blocks
@@ -435,7 +435,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
              if v is not None and v["item"] is not None}
     return detail, {**attention, "gates": gates, "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "rejections": {
         _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(unit_rows, facts),
-                    "sidebar": sidebar_state.recorded(served, [u["key"] for u in details], leads, facts),
+                    "sidebar": sidebar.recorded(served, [u["key"] for u in details], leads, facts),
                     "stack_waits": dependencies.stack_waits(detail, [u["cards"] for u in unit_rows], rounds, facts.stacks),
                     "work": {"undated_ms": undated_ms, **work_facts(unit_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
                                        detail["dependency_plan"], detail["planned_units"], facts.spec_text, facts.spec_readable)}}

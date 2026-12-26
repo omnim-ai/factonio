@@ -476,7 +476,7 @@ if TYPE_CHECKING:
     from dashboard.schemas_resources import ResourceConfirmRequest, ResourceHolderV2, ResourceLimitV2, ResourcePoolV2, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse, ResourceWaiterV2
 with open(__file__.removesuffix("schemas.py") + "schemas_resources.py", encoding="utf-8") as _resources: exec(compile(_resources.read(), _resources.name, "exec"))  # the same way
 if TYPE_CHECKING:
-    from dashboard.schemas_sidebar import SidebarBoxV2, SidebarDiffV2, SidebarReviewersV2, SidebarReviewerV2, SidebarRoundsV2, SidebarStageV2, SidebarStateV2, SidebarTotalsV2, UnitSidebarV2, WorkstreamSidebarV2
+    from dashboard.schemas_sidebar import SidebarBoxV2, SidebarDiffV2, SidebarReviewersV2, SidebarReviewerV2, SidebarRoundsV2, SidebarRowV2, SidebarStageV2, SidebarStateV2, SidebarTalliesV2, SidebarTallyV2, SidebarTotalsV2, UnitSidebarV2, WorkstreamSidebarV2
 with open(__file__.removesuffix("schemas.py") + "schemas_sidebar.py", encoding="utf-8") as _sidebar: exec(compile(_sidebar.read(), _sidebar.name, "exec"))  # the same way
 
 

@@ -65,7 +65,8 @@ def last_activity(facts: WorkstreamFacts, summarized: Any) -> tuple[Optional[int
     its recorded decisions; and `_undated_ms`."""
     meta, retry = facts.meta, facts.retry
     merged = [epoch_ms(m.get("ts")) for m in list_or_empty(meta.get("merged_prs"))]
-    rows = [*list_or_empty(meta.get("governing_trail")), *(r for r in facts.receipts if r.get("handoff") is not True), *list_or_empty(meta.get("mechanical_verifications")),
+    receipts = [r for r in facts.receipts if r.get("handoff") is not True]  # that a Verify hands off is display only
+    rows = [*list_or_empty(meta.get("governing_trail")), *receipts, *list_or_empty(meta.get("mechanical_verifications")),
             *facts.dismissals, *((retry.decisions or ()) if retry is not None else ())]
     blocks = [facts.block_reasons.get(str(c.get("id"))) or {} for c in facts.cards]
     times = [epoch_ms(summarized), *merged, *(epoch_ms(row.get("ts")) for row in rows),

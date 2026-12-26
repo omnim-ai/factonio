@@ -408,7 +408,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
   router composes it per request, after the clock, stack and pause overlays, for the whole scope: `sidebar_totals`
   counts every page, and list and detail agree. It is display only, and so are the two facts recorded for it.
   `unconfirmed` on a refused `land_change` row says a merge was sent and could not be read back. A live progress
-  snapshot marked `handoff` stays from passed checks until their Verify has created its Cards; receipts, activity
+  snapshot marked `handoff` stays from passed checks until their Verify has created its Cards. Receipts, activity
   times, gates and holds ignore it.
 - A retry that keeps its commit can start its Verify on the receipt an earlier Build passed with. The opened Unit and its
   `sidebar` both read it from `evidence.attribute`, by the receipt id that round's own `spawn_verify` row names

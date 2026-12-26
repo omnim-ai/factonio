@@ -21,7 +21,7 @@ from typing import Any, NamedTuple, Optional
 
 from ..metrics.workstream_summary import change_snapshot, chrono_key, norm_phase, unit_gate_snapshot
 from ..metrics.workstream_summary.core import Panels, ts_seconds, unit_slug
-from ..metrics.workstream_summary.evidence import RoundPlan, attribute, predates
+from ..metrics.workstream_summary.evidence import RoundPlan, attribute, live_run, predates
 from ..metrics.workstream_summary.holds import round_checks
 from ..metrics.workstream_summary.units import CountersignIndex, countersigned_rounds, verify_panel_hold
 from ..trail.change_diff import normalize_diff
@@ -529,3 +529,21 @@ def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Op
     scope = _Scope(facts, allowed, panels, countersigns, {str(c.get("id")): c for c in facts.cards},
                    {str(c.get("id")): chrono_key(c) for c in board}, named, status, held, assessments_after(facts.retry), retries, changes)
     return [{**u.detail, "sidebar": _unit(u, scope)} for u in units], {u.detail["key"]: _lead(u, scope).detail["key"] for u in units}
+
+
+def recorded(units: Sequence[Row], keys: Sequence[str], leads: Mapping[str, str], facts: WorkstreamFacts) -> dict[str, Any]:
+    """What `sidebar_state.states` needs beyond the detail, by served Unit key: ``leads`` (the entry that holds its newest Build), the
+    Units whose Verify passed its checks and is creating its Cards (``verifying``) and the last recorded try to land each at its
+    head (``landing``)."""
+    landing = dict[str, Any]()
+    rows = [r for r in facts.meta.get("governing_trail") or () if r.get("decision") == "land_change" and not r.get("is_superseded")]
+    for unit, key in zip(units, keys, strict=True):
+        head = unit_plan(unit)[-1].head
+        tries = [r for r in rows if head is not None and (e := r["evidence"]).get("head_sha") == head
+                 and (e.get("change_id"), str(e.get("repo")).lower()) == (unit["number"], str(unit["repo"]).lower())]
+        if tries:
+            last = max(tries, key=lambda r: epoch_ms(r.get("ts")) or 0)
+            landing[key] = {"result": last["result"], "ts_ms": epoch_ms(last.get("ts")), "unconfirmed": last["evidence"].get("unconfirmed") is True}
+    return {"leads": dict(leads), "landing": landing,
+            "verifying": [key for unit, key in zip(units, keys, strict=True)
+                          if live_run(unit_plan(unit)[-1], facts.evidence.receipts, handoff=True) is not None]}

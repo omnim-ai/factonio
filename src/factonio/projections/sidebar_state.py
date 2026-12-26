@@ -4,7 +4,7 @@ Workstream's own rows and folds, and the totals of a whole list scope.
 Presentation only, never an authorization, and no rule of its own: it words facts other modules decided. An owner need is an
 Inbox item (`inbox.workstream_items`), what a round came to is its current box (`sidebar`), CI progress the served checks
 under their freshness (`ci_freshness`), the Retry limit `retry_limit`, a queued Unit's wait `dependencies` and `stack_parent`,
-Publish availability `workstream_units.PUBLISH_HOLD_LINES`, Define and Design `framing`, and whether a Workstream is settled
+Publish availability `publish_rules.UNAVAILABLE_WORDS`, Define and Design `framing`, and whether a Workstream is settled
 `work_facts`. `states` runs at the read boundary, after the clock, stack and pause overlays, and the list and the detail both
 serve it, so they agree.
 
@@ -17,8 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from ..metrics.workstream_summary.evidence import live_run
-from .workstream_units import PUBLISH_HOLD_LINES, QUEUED, WorkstreamFacts, epoch_ms, unit_plan
+from ..repos.publish_rules import UNAVAILABLE_WORDS
 
 Row = Mapping[str, Any]
 State = dict[str, Any]
@@ -38,6 +37,7 @@ _REVIEW_ENDS = {"reject": "{} rejected it", "crashed": "{} crashed", "malformed"
                 "inconclusive": "{} was inconclusive", "stale": "{} reviewed another commit"}
 _HELD = {("branch", "Conflicts"): "Conflicts with its base", ("reviews", "Changes requested"): "Changes requested on the pull request",
          ("branch", "Behind"): "Behind its base"}
+_UNPUBLISHABLE = {(badge, tone): line for badge, tone, line in UNAVAILABLE_WORDS.values()}  # a verified Unit whose Publish is unavailable
 _FRAMING = {"define": "Defining", "design": "Designing"}
 IDLE = "Nothing is running."
 NO_RETRY = "No retry has started."
@@ -54,27 +54,6 @@ def _said(*parts: Optional[str]) -> Optional[str]:
 
 def _filters(state: State) -> list[str]:
     return [state["mark"]] if state["mark"] in TALLIED else []
-
-
-# --- recorded facts (memoized with the view) ----------------------------------------------------------------------
-
-
-def recorded(units: Sequence[Row], keys: Sequence[str], leads: Mapping[str, str], facts: WorkstreamFacts) -> dict[str, Any]:
-    """What `states` needs beyond the detail, by served Unit key: ``leads`` (the entry that holds its newest Build), the
-    Units whose Verify passed its checks and is creating its Cards (``verifying``) and the last recorded try to land each at its
-    head (``landing``)."""
-    landing = dict[str, Any]()
-    rows = [r for r in facts.meta.get("governing_trail") or () if r.get("decision") == "land_change" and not r.get("is_superseded")]
-    for unit, key in zip(units, keys, strict=True):
-        head = unit_plan(unit)[-1].head
-        tries = [r for r in rows if head is not None and (e := r["evidence"]).get("head_sha") == head
-                 and (e.get("change_id"), str(e.get("repo")).lower()) == (unit["number"], str(unit["repo"]).lower())]
-        if tries:
-            last = max(tries, key=lambda r: epoch_ms(r.get("ts")) or 0)
-            landing[key] = {"result": last["result"], "ts_ms": epoch_ms(last.get("ts")), "unconfirmed": last["evidence"].get("unconfirmed") is True}
-    return {"leads": dict(leads), "landing": landing,
-            "verifying": [key for unit, key in zip(units, keys, strict=True)
-                          if live_run(unit_plan(unit)[-1], facts.evidence.receipts, handoff=True) is not None]}
 
 
 # --- one Inbox item -----------------------------------------------------------------------------------------------
@@ -167,7 +146,7 @@ def _running(unit: _Unit) -> Optional[State]:
     if any(r["state"] in ("pending", "queued") for r in reviewers):
         since = min((r["anchor_epoch_ms"] for r in reviewers if r["anchor_epoch_ms"] is not None), default=None)
         return _state("move", "Reviewers" + _tally(reviewers, lambda r: r["state"] not in ("pending", "queued", "not_started")), None, since)
-    queued = unit.stages["ai_verification"]["status"] == "pending" and any(c["status"] in QUEUED for c in _checks(unit))
+    queued = unit.stages["ai_verification"]["status"] == "pending" and any(c["display_status"] == "queued" for c in _checks(unit))
     if unit.stages["build"]["status"] == "pass" and (unit.verifying or queued):
         return _state("move", "Starting Verify", None, unit.stages["mechanical_verification"]["ended_ms"])
     return _ci(unit) if name == "merge_gate" else None
@@ -240,7 +219,7 @@ def _queued(unit: _Unit) -> Optional[State]:
 def _verified(unit: _Unit) -> State:
     """A Unit whose checks passed and that has not landed."""
     row, gate, tried = unit.row, unit.row["merge_gate"], unit.landing
-    if (line := PUBLISH_HOLD_LINES.get((row["badge"], row["tone"]))) is not None:
+    if (line := _UNPUBLISHABLE.get((row["badge"], row["tone"]))) is not None:
         phrase = line.rpartition(" · ")[2]
         missing = row["tone"] == "warn"
         return _state("stop" if missing else "unknown", phrase, "Verified locally. No pull request yet.")
@@ -360,7 +339,7 @@ def _shared_rows(source: Source, states: Mapping[str, State]) -> tuple[list[tupl
         if unit["key"] in spoken:
             continue
         bases = [a["pins"] for a in unit["actions"] if a["kind"] == "publish_change" and not a["enabled"]]
-        if state["mark"] == "stop" and bases and (unit["badge"], unit["tone"]) in PUBLISH_HOLD_LINES:
+        if state["mark"] == "stop" and bases and (unit["badge"], unit["tone"]) in _UNPUBLISHABLE:
             held.setdefault(("base", str(bases[0]["repo"]).lower(), str(bases[0].get("base_branch"))), []).append(unit["key"])
         elif state["mark"] == "wait" and why.get("kind") in ("upstream_unit", "stack_parent"):
             held.setdefault((why["kind"], *why["on"], *([why["parent"]["ref"]] if why.get("parent") else [])), []).append(unit["key"])

@@ -146,9 +146,8 @@ class LandReq:
 
 @dataclass(frozen=True)
 class LandResult:
-    """``landed_sha`` may fall back to the landed source head; ``merged_base_branch`` (the destination the forge
-    reports after the merge) and ``merge_commit_sha`` (the full merge or squash commit it attests) never fall back:
-    ``None`` when the forge does not attest them."""
+    """``landed_sha`` may fall back to the landed source head. ``merged_base_branch`` (the destination after the merge)
+    and ``merge_commit_sha`` (the full merge or squash commit) never do: ``None`` when the forge does not attest them."""
 
     ok: bool
     change_id: ChangeId
