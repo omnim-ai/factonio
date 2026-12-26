@@ -43,7 +43,7 @@ import tempfile
 import textwrap
 import unittest
 from collections import Counter
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 from unittest import mock
@@ -183,8 +183,10 @@ def _is_facade_table(call: ast.Call) -> bool:
         and all(key is not None and (_text(key) or "").startswith(".") for key in table.keys)
 
 
+@cache
 class _Modules:
-    """The followed modules one file holds, and what it does with them or looks up that the scan cannot read."""
+    """The followed modules one file holds, and what it does with them or looks up that the scan cannot read. Built once
+    per tree that `_parse` shares: the rules only read it."""
 
     def __init__(self, tree: ast.AST) -> None:
         self.tree, self.nodes = tree, _walk(tree)
