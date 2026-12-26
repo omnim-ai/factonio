@@ -259,7 +259,7 @@ class WorkstreamFacts:
         receipts = self.receipts or canonical_or_legacy(self.meta, "mechanical_verifications", "deterministic_gates") or ()
         heads = {cid: frozenset(r["head_sha"] for r in runs if isinstance(r.get("head_sha"), str))
                  for cid, runs in self.runs.items()}
-        return UnitEvidence(receipt_index(receipts, self.links.receipts, self.links.asked), heads)
+        return UnitEvidence(receipt_index(receipts, self.links.started_on, self.links.asked), heads)
 
     @cached_property
     def budgets(self) -> dict[str, Mapping[str, Any]]:

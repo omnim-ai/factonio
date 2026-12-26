@@ -194,13 +194,13 @@ def _made_for(build: Optional[Card], round_id: Any, card_id: str, at: Optional[f
 
 def _current(unit: UnitInput, plan: Sequence[RoundPlan], scope: _Scope) -> _Current:
     """What counts now: the round of the newest Build (`_governing`, `_proven_at`) and the reviewers whose newest attempt reviewed
-    it. Whether the Change is open, merged or closed changes none of this."""
+    it. A merge or a close changes none of this, except that a merged Unit shows the review its landing names."""
     row, (build, moved), receipts = unit.row, _governing(unit, plan, scope), scope.facts.evidence.receipts
     amended = _amended(_view(unit, scope), build, scope.facts)
     at = _proven_at(plan, scope.facts.retries.merge_only)
     last, kept = plan[at], not moved and at < len(plan) - 1
     review = row["specialist_review"] or {}
-    asked, reviewers = review.get("round") or {}, review.get("reviewers") or ()
+    asked, reviewers = review.get("round") or {}, () if row["merged"] else review.get("reviewers") or ()
     retired = frozenset(r["id"] for r in reviewers if not _made_for(
         last.build, asked.get("id"), str(r["card_id"]), ts_seconds((r["attempts"] or [asked])[-1].get("ts")), scope))
     required = {r["id"] for r in reviewers if r["role"] == "required"}
@@ -215,7 +215,7 @@ def _current(unit: UnitInput, plan: Sequence[RoundPlan], scope: _Scope) -> _Curr
                "countersigned": at in signed}
     checks = mv_receipt(row)
     if checks and not last.active and predates(last.build, checks.get("ts") or checks.get("started_at"), receipts):
-        row = {**row, "checks": None}  # an older Build's, also when it failed: `attribute` keeps such a hold for landing
+        row = {**row, "checks": None}  # also one that failed, which `attribute` keeps because it holds landing
     clean = amended or moved or not kept and build is not None and card_stage(build) != "pass"
     return _Current(row, last, build, retired, kept, amended, clean, moved)
 

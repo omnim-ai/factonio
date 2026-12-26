@@ -31,7 +31,7 @@ UNIT_EVIDENCE = "unit_evidence"  # the private `meta` key `build_unit` reads a `
 
 class ReceiptIndex(NamedTuple):
     """A workstream's receipts by `Target`: recorded ones in trail order (each non-null ``decision_id`` once, its
-    newest copy) and live runs. ``started_on`` and ``asked``: `trail.reserved_rows.TrailLinks` ``receipts`` and ``asked``."""
+    newest copy) and live runs. ``started_on`` and ``asked``: `trail.reserved_rows.TrailLinks`'s."""
 
     recorded: Mapping[Target, Sequence[Mapping[str, Any]]]
     live: Mapping[Target, Sequence[Mapping[str, Any]]]
@@ -247,13 +247,14 @@ def attribute(plans: Sequence[RoundPlan], index: ReceiptIndex) -> tuple[RoundRec
     """Each round's `RoundReceipts`: its newest recorded receipt at its governing head and every distinct one before
     it in trail order; the current round's live run at that head replaces that recording (and every one recorded no
     later than its start) when it started no earlier, like `merge_live_gates`. A round without either has the receipt it was
-    started on (`_started_on`), and before its Verify starts none that only passed before its Build was asked for."""
+    started on (`_started_on`), and before its Verify starts none recorded in the second
+    of its Build but before that was asked for (`predates`), unless that one holds landing."""
     out = []
     for i, (plan, found) in enumerate(zip(plans, _bucket(plans, index), strict=True)):
         at = max((j for j, r in enumerate(found) if plan.head and str(r.get("head_sha")).lower() == plan.head),
                  default=None)
-        if at is not None and not plan.active and predates(plan.build, found[at].get("ts"), index) \
-                and found[at].get("status") in _HOLDS_NOTHING:
+        if at is not None and not plan.active and found[at].get("status") in _HOLDS_NOTHING \
+                and predates(plan.build, found[at].get("ts"), index):
             at = None
         live = _live(plan, index) if i == len(plans) - 1 else None
         recorded_at = ts_seconds(found[at].get("ts")) if at is not None else None

@@ -164,7 +164,7 @@ class TrailLinks(NamedTuple):
     """Which evidence belongs together, as the rows that made it say."""
 
     rounds: Mapping[str, str] = MappingProxyType({})  # Verify round id -> its Build Card, ``""`` when it names none
-    receipts: Mapping[str, str] = MappingProxyType({})  # check Card id -> the Mechanical Verification its round was started on
+    started_on: Mapping[str, str] = MappingProxyType({})  # check Card id -> the Mechanical Verification its round was started on
     asked: Mapping[str, str] = MappingProxyType({})  # Build Card id -> when it was asked for; the board keeps the second
 
 
@@ -187,7 +187,7 @@ def round_links_on(conn: Optional[sqlite3.Connection], workstreams: Sequence[str
     Workstream and Unit. No gate reads them; ``sqlite3.Error`` propagates."""
     if conn is None or conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'").fetchone() is None:
         return NO_LINKS
-    rounds, receipts, asked = dict[str, str](), dict[str, str](), dict[str, str]()
+    rounds, started_on, asked = dict[str, str](), dict[str, str](), dict[str, str]()
     owners = dict[str, tuple[str, Any]]()  # Mechanical Verification id -> its Workstream and Unit
     for name, did, decision, ts, card, raw in conn.execute(
             _LINKS_SQL.format(column=workstream_column(conn, "decisions")),
@@ -200,8 +200,8 @@ def round_links_on(conn: Optional[sqlite3.Connection], workstreams: Sequence[str
         else:
             rounds[did], receipt = card, evidence.get("mechanical_verify_decision_id")
             if isinstance(receipt, str) and owners.get(receipt) == (name, evidence.get("unit")):
-                receipts.update(dict.fromkeys(_check_cards(evidence), receipt))
-    return TrailLinks(rounds, receipts, asked)
+                started_on.update(dict.fromkeys(_check_cards(evidence), receipt))
+    return TrailLinks(rounds, started_on, asked)
 
 
 def keyed_decision(idempotency_key: str, *, db_path: Optional[Path] = None) -> Optional[tuple[str, dict[str, Any]]]:

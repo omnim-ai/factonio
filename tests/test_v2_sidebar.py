@@ -304,10 +304,11 @@ class TestReusedChecks(unittest.TestCase):
     def test_before_its_verify_a_retry_within_the_same_second_has_no_receipt_and_an_older_hold_still_holds_landing(self):
         for status in ("pass", "fail", "pending"):
             with self.subTest(status=status):
-                unit = self._retried(False, receipt=_receipt(T0 + 1000.2, status, decision="d1"))
+                older = _receipt(T0 + 1000.2, status, decision="d1")
+                unit = self._retried(False, receipt=older)
                 self.assertEqual(_statuses(unit["sidebar"])[1], "pending")
                 self.assertEqual(unit["rounds"][1]["mechanical"] is None, status == "pass")
-                self.assertEqual(self._landing(unit), self._landing(self._retried(False, receipt=_receipt(T0 + 1000.2, status, decision="d1"), linked=False)))
+                self.assertEqual(self._landing(unit), self._landing(self._retried(False, receipt=older, linked=False)))
                 own = self._retried(False, receipt=_receipt(T0 + 1000.7, status, decision="d1"))  # control: recorded for it
                 self.assertEqual((_statuses(own["sidebar"])[1], own["rounds"][1]["mechanical"]["state"]), (status, status))
 
@@ -1235,7 +1236,7 @@ class _Walk:
         round_id = f"d_r{next(self.ids)}"
         self.links.rounds[round_id] = parent  # type: ignore[index]
         for phase in ("verify-code", "verify-behavior"):
-            self.links.receipts[self.add(phase, parent)["id"]] = receipt  # type: ignore[index]
+            self.links.started_on[self.add(phase, parent)["id"]] = receipt  # type: ignore[index]
         self.signed = False
         self.rounds.append({"id": round_id, "index": len(self.rounds) + 1, "ts": _iso(self.now), "build": parent,
                             "head_sha": self.head, "policy_revision": "e" * 64, "pr_number": 7, "rostered": True, "reviewers": [
@@ -1408,7 +1409,7 @@ class _Walk:
 
     def mechanical(self) -> Optional[str]:
         """What the newest receipt recorded since the governing Build says, else the one its own Verify was started on."""
-        named = {self.links.receipts[c["id"]] for c in self.checks()}
+        named = {self.links.started_on[c["id"]] for c in self.checks()}
         builds = [c["id"] for c in self.cards if c["phase"] == "build"]
         own = [r for r in self.receipts if self.of[r["decision_id"]] in builds[builds.index(self.governing()):]] or [r for r in self.receipts if r["decision_id"] in named]
         return own[-1]["status"] if own and self.reached() else None
