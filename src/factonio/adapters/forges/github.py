@@ -219,9 +219,9 @@ class GitHubForgeAdapter:
         # A spawn failure or timeout becomes a failed result, so merge / close still read the outcome back.
         return run_gh(args, host=repo.host, timeout=timeout, capture_errors=True)
 
-    def _pr_view(self, repo: RepoIdentity, ref: str, fields: str) -> dict[str, Any]:
+    def _pr_view(self, repo: RepoIdentity, ref: str, fields: str, *, timeout: float = 30) -> dict[str, Any]:
         args = ["pr", "view", ref, "--repo", self._repo_arg(repo), "--json", fields]
-        return json_object(self._gh(repo, args), "gh pr view")
+        return json_object(self._gh(repo, args, timeout=timeout), "gh pr view")
 
     # --- repository ----------------------------------------------------------------------------------------
     def inspect_repo(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> RepoMetadata:
@@ -275,9 +275,9 @@ class GitHubForgeAdapter:
             target_repo=_target_repo(repo, text_field(data, "url"), number),
         )
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, timeout: Optional[float] = None) -> ChangeMerge:
         number = validate_change_id(change_id)
-        found = merge_from_view(self._pr_view(repo, str(number), _MERGE_FIELDS))
+        found = merge_from_view(self._pr_view(repo, str(number), _MERGE_FIELDS, timeout=timeout or 30))
         if found.change_id != number:
             raise ForgeError(f"gh pr view returned #{found.change_id}, not #{number}")
         return found

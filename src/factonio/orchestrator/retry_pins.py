@@ -22,7 +22,7 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, board_generation, load_runs_by_task, open_board_ro, query_workstream_cards, resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import ASSESS_PHASE, SPECIALIST_PHASE, VERIFY_PHASES, StateUnknown, WORKSTREAM_BOARD_DECISION
-from ..repos.forge import FORGE_ERRORS, inspect_forge_change
+from ..repos.forge import FORGE_ERRORS, inspect_forge_change_identity
 from ..repos.git_ops import verify_commit
 from ..metrics.card_scope import read_retry_records
 from ..trail import query_decisions_in_append_order
@@ -48,6 +48,7 @@ from .run_documents import DocumentUnreadable, spec_token
 _EVIDENCE_PHASES = frozenset({"build", ASSESS_PHASE, SPECIALIST_PHASE, *VERIFY_PHASES})
 _UNREADABLE = (ValueError, OSError, sqlite3.Error, StateUnknown, RuntimeError, LookupError, TypeError)
 SPAWNS = ("spawn_build", "spawn_amendment")
+LIVE_READ_S = 10.0  # one hosted identity read; the last one holds the board's write lock
 
 
 class FirstAction(NamedTuple):
@@ -213,19 +214,19 @@ def settled_action(board: Optional[str], pins: Mapping[str, Any], decision_id: s
 
 def require_live_delivery(repo: Mapping[str, Any], pins: Mapping[str, Any]) -> None:
     """`ContinuationRefused` when the reviewed branch or open Change is no longer at its reviewed head and base;
-    ``OSError`` when that cannot be read now."""
+    ``OSError`` when that cannot be read now. A Change costs one forge command of at most `LIVE_READ_S`."""
     target = pins["target"]
     if target["pr_number"] is None:
         if verify_commit(Path(pins["repo"]["path"]), f"refs/heads/{target['branch']}") == target["head_sha"]:
             return
         raise ContinuationRefused(_moved("the reviewed local branch is missing or moved off its reviewed head"))
     try:
-        live = inspect_forge_change(repo, target["pr_number"])
+        live = inspect_forge_change_identity(repo, target["pr_number"], timeout=LIVE_READ_S)
     except FORGE_ERRORS as exc:
         raise OSError(f"the reviewed Change cannot be read ({type(exc).__name__})") from None
-    if not live.is_open:
+    if live.state != "open":
         raise ContinuationRefused(_moved("the reviewed Change is not open"))
-    if (live.head_sha.lower(), live.base_branch) != (target["head_sha"], target["base_branch"]):
+    if (live.head_sha, live.base_branch) != (target["head_sha"], target["base_branch"]):
         raise ContinuationRefused(_moved("the reviewed Change is no longer at its reviewed head and base"))
 
 

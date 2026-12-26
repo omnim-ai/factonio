@@ -813,7 +813,7 @@ def land_gitlab(test: Any, home: Path, child: dict[str, Any], *, parent: Optiona
     with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
             mock.patch.object(GitLabForgeAdapter, "_api", api), \
             mock.patch.object(GitLabForgeAdapter, "source_branch_exists", return_value=True), \
-            mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid: mrs[iid]):
+            mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid, **_: mrs[iid]):
         rc, out, err = _cli()("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
                               "--workstream", WS, "--json")
     test.assertEqual(rc, 0, (out, err))
@@ -854,9 +854,9 @@ class TestMixedStack(_Case):
                     lambda: merge_from_mr(_mr(7, "a", "b", SHA_A, "weird"))):
             self.assertRaises(ForgeError, bad)
         repo = RepoIdentity("gitlab", None, REPO, "acme-sample")
-        with mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid: _mr(8, "a", "b", SHA_A)):
+        with mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid, **_: _mr(8, "a", "b", SHA_A)):
             self.assertRaisesRegex(ForgeError, "not !7", GitLabForgeAdapter().inspect_merge, repo, 7)
-        with mock.patch.object(GitHubForgeAdapter, "_pr_view", lambda self, r, ref, f: {"number": 8, "state": "OPEN"}):
+        with mock.patch.object(GitHubForgeAdapter, "_pr_view", lambda self, r, ref, f, **_: {"number": 8, "state": "OPEN"}):
             self.assertRaisesRegex(ForgeError, "not #7", GitHubForgeAdapter().inspect_merge, repo, 7)
         self.assertRaises(ForgeError, LocalForgeAdapter().inspect_merge, RepoIdentity("local", None, "local/x", "x"), "b")
         landed = _mr(5, "feat/parent", "main", SHA_A, merged_at=PARENT_AT, squash_commit_sha=SHA_C)

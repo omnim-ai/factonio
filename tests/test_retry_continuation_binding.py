@@ -6,22 +6,27 @@ Each race is injected right at the step that creates something, on the disposabl
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import sqlite3
+import subprocess
 import unittest
 from functools import partial
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from unittest import mock
 
 from tests._retry_world import (
     BRANCH, SESSION, RetryWorld, drain_in_new_process, edit, observations, retry_world, rows,
 )
 from tests import test_merge_only_build as merged
+from tests._gate_retry_fixtures import Glab
 from tests.retry_continuation_probe import observe
 from tests.test_findings_ledger import REPO, WS, _seed, card, run
 from tests.test_rebase_only import fixture, used_builds
 from tests.test_retry_limit import _complete, _mode, item
 from factonio.foundation import store_kanban  # the imports above put src/ on the path
+from factonio.foundation.git_cli import use_runner
 from factonio.orchestrator import build, retry_limit, retry_pins, spawn_build_card
 from factonio.orchestrator import retry_continuation as rc
 from factonio.trail import audit_trail_evidence
@@ -123,6 +128,170 @@ class TestCreationRaces(BindingCase):
             self.assert_nothing_started(w, state, ("evidence_changed",))
 
 
+IDENTITY = {"state", "headRefOid", "baseRefName"}
+UNRELATED = ("statusCheckRollup", "reviewDecision", "mergeable", "graphql", "--paginate", "page=", "/approvals", "/discussions",
+             "/pipelines", "/jobs")
+Answer = Callable[[], Any]
+
+
+@contextlib.contextmanager
+def watched_forge(w: RetryWorld, last: Callable[[Answer], Any] = lambda answer: answer()) -> Iterator[list[tuple[str, bool, float]]]:
+    """Every call of the real adapter's forge CLI: ``(its arguments, whether another board writer had to wait for it, its time
+    limit)``. ``last`` gives the answer of those made while the board is locked."""
+    seen: list[tuple[str, bool, float]] = []
+    forge = w.forge
+    assert forge is not None
+
+    def locked() -> bool:
+        with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"], timeout=0.02, isolation_level=None)) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                return True
+        return False
+
+    def call(args: list[str], **kwargs: Any) -> Any:
+        if args[0] == "git":
+            return forge(args, **kwargs)
+        seen.append((" ".join(args), locked(), kwargs["timeout"]))
+        return last(lambda: forge(args, **kwargs)) if seen[-1][1] else forge(args, **kwargs)
+    with use_runner(call) if isinstance(forge, Glab) else mock.patch("factonio.repos._run_gh", call):
+        yield seen
+
+
+class TestHostedIdentityRead(BindingCase):
+    """The board's write lock is held for one bounded identity read of a hosted Change, and that read decides."""
+
+    FORGES: tuple[Any, ...] = (True, "gitlab")
+    CHANGED = {"head": {"head_sha": "d" * 40}, "base": {"baseRefName": "release"}, "closed": {"state": "CLOSED"},
+               "merged": {"state": "MERGED"}}
+
+    def assert_identity_reads(self, seen: list[tuple[str, bool, float]], locks: list[bool]) -> None:
+        self.assertEqual([locked for _, locked, _ in seen], locks, seen)
+        for argv, _, limit in seen:
+            self.assertEqual([word for word in UNRELATED if word in argv], [])
+            self.assertEqual(limit, retry_pins.LIVE_READ_S)
+            if "--json" in argv:
+                self.assertLessEqual(IDENTITY, set(argv.split("--json ")[1].split(",")))
+            else:
+                self.assertTrue(argv.endswith("/merge_requests/7"), argv)
+
+    def test_each_action_reads_the_change_once_before_and_once_under_the_lock(self):
+        self.assertLessEqual(retry_pins.LIVE_READ_S, 10)
+        for hosted in self.FORGES:
+            for kwargs in ({}, {"mode": "quick", "choice": "different_approach"}, {"choice": "spec_conflict", "unit": None}):
+                for by_hand in (False, True) if not kwargs else (False,):
+                    with self.subTest(hosted=hosted, by_hand=by_hand, **kwargs), retry_world(hosted=hosted, **kwargs) as w:
+                        w.commit()
+                        before = w.cards()
+                        with watched_forge(w) as seen:
+                            if by_hand:
+                                spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit)
+                            else:
+                                self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
+                        self.assertEqual(len(w.cards() - before), 1)
+                        self.assert_identity_reads(seen, [False, True])
+
+    def test_a_handoff_reads_the_change_once_and_never_under_the_lock(self):
+        for hosted in self.FORGES:
+            with self.subTest(hosted=hosted), retry_world(hosted=hosted, choice="verification_problem") as w:
+                w.commit()
+                with watched_forge(w) as seen:
+                    self.assertEqual([o.disposition for o in rc.drain(None)], ["handoff"])
+                self.assert_identity_reads(seen, [False])
+
+    def test_a_change_seen_by_the_last_read_starts_nothing(self):
+        for hosted in self.FORGES:
+            for name, fields in self.CHANGED.items():
+                for by_hand in (False, True):
+                    with self.subTest(name, hosted=hosted, by_hand=by_hand), retry_world(hosted=hosted) as w:
+                        w.commit()
+                        state = self.state(w)
+
+                        def moved(answer: Answer) -> Any:
+                            w.publish(**fields)
+                            return answer()
+                        with watched_forge(w, moved) as seen:
+                            if by_hand:
+                                with self.assertRaises(ValueError):
+                                    spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit)
+                                self.assertEqual(self.state(w), state)
+                            else:
+                                rc.drain(None)
+                                self.assert_nothing_started(w, state, ("delivery_moved",))
+                        self.assert_identity_reads(seen, [False, True])
+
+    def unusable(self, hosted: Any) -> dict[str, Callable[[Answer], Any]]:
+        """Answers that prove neither the reviewed identity nor another one."""
+        gitlab = hosted == "gitlab"
+        fields = {"no head": ("sha" if gitlab else "headRefOid", None), "short head": ("sha" if gitlab else "headRefOid", "d" * 12),
+                  "no base": ("target_branch" if gitlab else "baseRefName", ""), "unknown state": ("state", "odd"),
+                  "another Change": ("iid" if gitlab else "number", 8)}
+
+        def changed(field: str, value: Any) -> Callable[[Answer], Any]:
+            def answer(real: Answer) -> Any:
+                done = real()
+                return subprocess.CompletedProcess(done.args, 0, json.dumps({**json.loads(done.stdout), field: value}), "")
+            return answer
+
+        def late(real: Answer) -> Any:
+            raise subprocess.TimeoutExpired("forge", retry_pins.LIVE_READ_S)
+        return {**{name: changed(*change) for name, change in fields.items()}, "timeout": late,
+                "not JSON": lambda real: subprocess.CompletedProcess([], 0, "<html>", ""),
+                "offline": lambda real: subprocess.CompletedProcess([], 1, "", "HTTP 502")}
+
+    def test_an_unusable_last_read_rolls_back_and_is_retried_until_it_can_be_read(self):
+        for hosted in self.FORGES:
+            for name, answer in self.unusable(hosted).items():
+                with self.subTest(name, hosted=hosted), retry_world(hosted=hosted) as w:
+                    w.commit()
+                    state = self.state(w)
+                    with watched_forge(w, answer) as seen:
+                        self.assertEqual([o.disposition for o in rc.drain(None)], ["retrying"])
+                    self.assert_identity_reads(seen, [False, True])
+                    self.assertEqual(self.state(w), state)
+                    self.assertEqual((self.last(w)["within_target"], self.last(w)["action"]), (False, {}))
+                    self.assertIsNotNone(w.schedule()["due_at"])
+                    w.make_due()
+                    self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
+                    w.make_due()
+                    self.assertEqual(rc.drain(None), [])
+                    self.assertEqual((len(w.cards() - state[0]), w.charged()), (1, state[2] + 1))
+
+    def test_a_last_read_that_stays_unusable_is_escalated_without_a_card(self):
+        with retry_world(hosted=True) as w:
+            w.commit()
+            state = self.state(w)
+            with watched_forge(w, self.unusable(True)["timeout"]) as seen:
+                for _ in range(rn.ESCALATE_AFTER):
+                    w.make_due()
+                    rc.drain(None)
+            self.assert_identity_reads(seen, [False, True] * rn.ESCALATE_AFTER)
+            self.assertEqual((self.last(w)["disposition"], self.state(w)), ("escalated", state))
+
+    def test_a_workstream_on_an_integration_branch_asks_no_forge(self):
+        for hosted in self.FORGES:
+            for by_hand in (False, True):
+                for moved in (False, True):
+                    with self.subTest(hosted=hosted, by_hand=by_hand, moved=moved), retry_world(hosted=hosted, bound=True) as w:
+                        w.commit()
+                        state = self.state(w)
+                        change = (lambda: w.advance("a = 999\n")) if moved else (lambda: None)
+                        with watched_forge(w) as seen, racing(build, "create_admitted_task", change), \
+                                self.assertRaises(ValueError) if by_hand and moved else contextlib.nullcontext():
+                            if by_hand:
+                                spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit)
+                            else:
+                                rc.drain(None)
+                        self.assertEqual(seen, [])
+                        if moved:
+                            self.assertEqual(self.state(w), state)
+                        else:
+                            self.assertEqual(len(w.cards() - state[0]), 1)
+                            self.assertEqual([t for n, t in self.state(w)[1].items() if n not in state[1]], [w.head])
+
+
 class TestMergeOnlyDelivery(unittest.TestCase):
     """The newest reviewed Build only merged the base: its head is the delivery, the repair Build before it the scope."""
 
@@ -174,8 +343,8 @@ class TestMergeOnlyDelivery(unittest.TestCase):
                         source, head = merged.admit(fx, f"mo-{n}", source)
                     self.reviewed_round(fx, source, head)
                     decision_id, before = self.decide(reviewed), set(merged.cards())
-                    live = mock.Mock(is_open=True, head_sha=head, base_branch="main")
-                    with mock.patch.object(retry_pins, "inspect_forge_change", return_value=live):
+                    live = mock.Mock(state="open", head_sha=head, base_branch="main")
+                    with mock.patch.object(retry_pins, "inspect_forge_change_identity", return_value=live):
                         self.assertEqual([(o.disposition, o.detail) for o in rc.drain(None)],
                                          [("queued", "the first action this decision allows exists")])
                     (made,) = set(merged.cards()) - before

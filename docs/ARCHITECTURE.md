@@ -211,8 +211,8 @@ Card creation point as a manual request, under the same locks, and both continue
 ([retry_pins.py](../src/factonio/orchestrator/retry_pins.py) `admit_first_action`).
 
 The last step of the Card's own board transaction (`store_kanban.create_workstream_task`) is the action's `fence`. It reads every
-pin and the live delivery again, and a change rolls the Card back. Board writes wait for its one read of the forge, at most
-30 seconds. A local branch is created at the reviewed commit, never at its source's tip. `kanban.db`, Git, the forge and
+pin and the live delivery again, and a change rolls the Card back. Board writes wait for its one read of the forge, which
+asks only for the Change's state, head and base (`forge.inspect_forge_change_identity`) and is stopped after 10 seconds. A local branch is created at the reviewed commit, never at its source's tip. `kanban.db`, Git, the forge and
 `trail.db` share no transaction. A forge or Git change between that read and the commit is therefore left to Verify, and only the
 board proves a Card. A retried request finds its own seeded branch by the decision's name.
 

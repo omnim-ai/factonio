@@ -25,7 +25,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.config import config  # noqa: E402  (sys.path set above)
+from factonio.foundation.git_cli import use_runner  # noqa: E402
 from factonio.verification import retry_assessment as ra  # noqa: E402
+from tests._gate_retry_fixtures import Glab  # noqa: E402
 from tests._harness_fixtures import _commit_all, _git, _write  # noqa: E402
 from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify  # noqa: E402
 from tests._repo_fixtures import Gh, _pr_node, _set_repo_field  # noqa: E402
@@ -71,15 +73,21 @@ def edit(sql: str, *params: Any) -> None:
 class RetryWorld:
     """``unit`` (``None``: implicit) in a ``mode`` Workstream, its newest Build rejected at the limit and its assessment
     done with ``choice``. ``driver``: who follows the assessment Card (``none``, ``local``, ``tui`` or ``ambiguous``).
-    ``forge``: its Builds delivered Change 7 there, else a local branch."""
+    ``forge``: its Builds delivered Change 7 there, else a local branch. ``bound``: a hosted Repository whose Workstream
+    builds on the local integration branch ``integ``, so it delivers a local branch and no Change."""
 
-    def __init__(self, home: Path, *, unit: Optional[str], mode: str, choice: str, driver: str, forge: Optional[Gh]) -> None:
+    def __init__(self, home: Path, *, unit: Optional[str], mode: str, choice: str, driver: str, forge: Any,
+                 bound: bool = False) -> None:
         self.home, self.unit, self.mode, self.choice, self.forge = home, unit, mode, choice, forge
         self.repo = home / "dev" / "svc"
-        _register(home, max_retries=1, publish_policy="ask" if forge is None else "auto", merge_policy="ask")
+        self.local, self.base = forge is None or bound, "integ" if bound else "main"
+        _register(home, max_retries=1, publish_policy="ask" if forge is None else "auto", merge_policy="ask",
+                  **({"forge": "gitlab"} if isinstance(forge, Glab) else {}))
         _set_repo_field("acme-svc", specialist_reviewers=[])
         _mode(mode)
         self._checkout()
+        if bound:
+            self._bind()
         if mode == "feature":
             _seed([_define_card()], {})
         self.head = ""
@@ -101,6 +109,16 @@ class RetryWorld:
         _commit_all(self.repo, "base")
         _git(self.repo, "branch", BRANCH)
 
+    def _bind(self) -> None:
+        from factonio import trail as store
+        from factonio.repos import get_repo
+        from factonio.repos.pause_gate import fork_context
+
+        _git(self.repo, "branch", self.base)
+        _set_repo_field("acme-svc", integration_remote="fork", integration_repo="me/svc")
+        store.log_decision("integration_binding", workstream=WS, repo_slug="acme-svc", phase="gate", actor="human", result="bound",
+                           evidence={"integration_branch": self.base, "integration_fork": fork_context(get_repo(REPO))})
+
     def advance(self, text: str) -> str:
         """One more commit on the reviewed branch; its id."""
         _git(self.repo, "checkout", "-q", BRANCH)
@@ -111,7 +129,12 @@ class RetryWorld:
 
     def publish(self, **fields: Any) -> None:
         """What the forge says of Change 7 now, when there is one."""
-        if self.forge is not None:
+        if isinstance(self.forge, Glab):
+            node = {"state": "OPEN", "headRefOid": self.head, "baseRefName": "main", **fields}
+            head = node.get("head_sha", node["headRefOid"])
+            self.forge.mr.update(state={"OPEN": "opened"}.get(node["state"], node["state"].lower()), sha=head,
+                                 target_branch=node["baseRefName"])
+        elif self.forge is not None:
             self.forge.prs[7] = _pr_node(7, **{"head_sha": self.head, "isCrossRepository": False, "headRefName": BRANCH,
                                                "headRepository": {"nameWithOwner": REPO}, **fields})
             self.forge.views[7] = self.forge.prs[7]
@@ -119,15 +142,15 @@ class RetryWorld:
     def _round(self, n: int) -> None:
         from factonio.orchestrator import spawn_build_card, spawn_verification_pair
 
-        local = self.forge is None
-        seed = {} if n == 1 or not local else {"seed_branch": BRANCH, "base_branch": "main"}
+        local, target = self.local, {"branch": BRANCH, "base_branch": self.base}
+        seed = {} if n == 1 or not local else {"seed_branch": BRANCH, "base_branch": self.base}
         build = spawn_build_card(REPO, WS, "Refresh a", "Do it", unit=self.unit, **seed)["task_id"]
         self.head = self.advance(f"a = {n + 1}\n")
         self.publish()
-        _complete(build, {"repo": REPO, "head_sha": self.head, **({"branch": BRANCH, "base_branch": "main"} if local
+        _complete(build, {"repo": REPO, "head_sha": self.head, **(target if local
                                                                   else {"pr_number": 7})})
         round_ = spawn_verification_pair(REPO, WS, head_sha=self.head, unit=self.unit, impl_card_id=build,
-                                         **({"branch": BRANCH, "base_branch": "main"} if local else {"pr_number": 7}))
+                                         **(target if local else {"pr_number": 7}))
         found = {**CODE, "rule": f"r{n}"}
         self.findings.append({"id": f"{round_['verify_code_task_id']}#1", "head_sha": self.head, **found})
         _complete(round_["verify_code_task_id"], {"verdict": "reject", "findings": [found], "head_sha": self.head})
@@ -145,7 +168,7 @@ class RetryWorld:
 
         try:
             spawn_build_card(REPO, WS, "Again", "Fix", unit=self.unit,
-                             **({"seed_branch": BRANCH, "base_branch": "main"} if self.forge is None else {}))
+                             **({"seed_branch": BRANCH, "base_branch": self.base} if self.local else {}))
         except RetryLimitReached:
             pass
         else:
@@ -299,12 +322,14 @@ def drain_in_new_process(crash_after: str = "") -> list[str]:
 
 @contextlib.contextmanager
 def retry_world(*, unit: Optional[str] = "u1", mode: str = "feature", choice: str = "complete_fix",
-                driver: str = "local", hosted: bool = False, owner: bool = False) -> Iterator[RetryWorld]:
-    """``owner``: the isolated home keeps no worker identity, for the suite of the owner's own writes."""
-    forge = Gh() if hosted else None
+                driver: str = "local", hosted: bool | str = False, owner: bool = False, bound: bool = False) -> Iterator[RetryWorld]:
+    """``owner``: the isolated home keeps no worker identity, for the suite of the owner's own writes. ``hosted``: on GitHub,
+    or on ``"gitlab"``."""
+    forge = Glab() if hosted == "gitlab" else Gh() if hosted else None
     with isolated_hermes_home() as home, mock.patch.dict(os.environ, {} if owner else _WORKER), \
             contextlib.nullcontext() if owner else mock.patch("factonio.config.config._ancestor_environs", _ANCESTORS), \
             mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify), \
-            mock.patch("factonio.repos._run_gh", forge or Gh()), change_base_stub():
-        yield RetryWorld(home, unit=unit, mode=mode, choice=choice, driver=driver, forge=forge)
+            mock.patch("factonio.repos._run_gh", forge if isinstance(forge, Gh) else Gh()), change_base_stub(), \
+            use_runner(forge) if isinstance(forge, Glab) else contextlib.nullcontext():
+        yield RetryWorld(home, unit=unit, mode=mode, choice=choice, driver=driver, forge=forge, bound=bound)
 
