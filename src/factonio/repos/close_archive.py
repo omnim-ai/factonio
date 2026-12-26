@@ -414,13 +414,14 @@ def _archive_outcome(path: Path, *, workstream: Optional[str], card_workstreams:
 
 
 def _record(decision: str, *, phase: str, repo_slug: str, why: str, fallback: str, evidence: dict[str, Any],
-            result: str, workstream: Optional[str], card_id: Optional[str], actor: str) -> None:
+            result: str, workstream: Optional[str], card_id: Optional[str], actor: str, create_store: bool = True) -> None:
     from ..trail import best_effort, record_transition
 
     with best_effort():
         record_transition(
             decision, repo_slug=repo_slug, phase=phase, why=scrub_loosening_hints(why, fallback)[:500],
             evidence=evidence, result=result, workstream=workstream or "", card_id=card_id or "", actor=actor,
+            create_store=create_store,
         )
 
 
@@ -653,8 +654,10 @@ def _close_result(repo_spec: Any, pr_number: Any, reason: Any, superseded_by_pr:
 class _CloseRun:
     """One close attempt: shared result dict plus its single ``close_change`` trail row on finish."""
 
-    def __init__(self, res: dict[str, Any], *, why: Optional[str], actor: str, record_trail: bool) -> None:
+    def __init__(self, res: dict[str, Any], *, why: Optional[str], actor: str, record_trail: bool,
+                 create_trail: bool) -> None:
         self.res, self.why, self.actor, self.record_trail = res, why, actor, record_trail
+        self.create_trail = create_trail  # False: a row that names no Workstream is logged only to a healthy Trail
         self.scope: dict[str, Any] = {}
         self.path = Path()  # the real `kanban.db` `_plan_close` checked: the one archived and swept
         self.head: tuple[str, bool] = ("", False)  # (head branch, provably same-repository) once read back CLOSED
@@ -692,6 +695,7 @@ class _CloseRun:
             why=f"{default}: {self.why}" if self.why and outcome in CLOSE_CHANGE_REASONS else default,
             fallback=f"close_change {outcome}", evidence=evidence, result=outcome,
             workstream=res.get("workstream"), card_id=res.get("card_id"), actor=self.actor,
+            create_store=self.create_trail,
         )
 
 
@@ -941,10 +945,13 @@ def close_pr(
     removed (or confirmed absent) its head branch, ``OPEN`` is closed via
     ``gh pr close`` and must read back ``CLOSED``); then archive the scoped cards (a mid-archive failure reports the cards archived so far). Sibling PR
     cards stay untouched unless ``archive_workstream``. Once closed and archived, owned worktrees and the worker branch
-    are released (`_close_cleanup`) into ``worktree_cleanup``. Appends one ``close_change`` row (phase ``merge``).
+    are released (`_close_cleanup`) into ``worktree_cleanup``. Appends one ``close_change`` row (phase ``merge``);
+    with ``archive_workstream`` only to a healthy Trail, never creating or repairing one.
     """
     res = _close_result(repo_spec, pr_number, reason, superseded_by_pr)
-    run = _CloseRun(res, why=None, actor=_echo(actor) or "orchestrator", record_trail=bool(record_trail))
+    # Raw input, before validation: a Trail created to log an early refusal would pass the board gate as naming no board.
+    run = _CloseRun(res, why=None, actor=_echo(actor) or "orchestrator", record_trail=bool(record_trail),
+                    create_trail=archive_workstream is False)
     try:
         clean = _validate_close_pr_inputs(
             repo_spec, pr_number, reason=reason, superseded_by_pr=superseded_by_pr, delete_branch=delete_branch,

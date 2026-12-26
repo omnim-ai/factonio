@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -428,6 +429,68 @@ class TestCloseOwningBoard(unittest.TestCase):
             self.assertEqual(self.gh.calls, [])
             self.assertEqual({k: v for k, v in after.items() if k != "trail"},
                              {k: v for k, v in before.items() if k != "trail"})
+
+    def test_a_refusal_before_the_board_gate_never_creates_or_repairs_the_trail(self) -> None:
+        from factonio.trail.store import resolve_db_path
+
+        with _boards() as b:
+            _record("start_workstream", b.default)
+            mine = _publish(_add(None), None, 30)
+            for ws in (WS, OTHER):
+                _publish(_add("other", ws=ws), "other")
+            corrupt = b.home / "corrupt.db"
+            corrupt.write_bytes(b"not sqlite" * 100)
+            refusals: dict[str, dict[str, Any]] = {
+                "2 workstreams": {},
+                "needs a workstream": {"number": 99},
+                "kanban.db is unreadable": {"workstream": WS, "db_path": corrupt},
+                "only valid with reason": {"workstream": WS, "superseded_by_pr": 22},
+                "archive_workstream must be": {"workstream": WS, "wide": "yes"},
+                "registered slug": {"workstream": WS, "repo": "unregistered"},
+            }
+            trail = resolve_db_path(None)
+
+            def refuse(error: str) -> dict[str, Any]:
+                res = self._close(**{"board": "other", **refusals[error]})
+                self.assertEqual((res["ok"], res["refused"], res.get("blocked_by")), (False, True, None), res)
+                self.assertIn(error, res["error"])
+                return res
+
+            def files() -> dict[str, bytes]:
+                return {p.name: p.read_bytes() for p in trail.parent.glob(trail.name + "*")}
+
+            healthy = {error: refuse(error) for error in refusals}
+            self.assertEqual([(r["result"], r["why"]) for r in reversed(_rows("close_change", None))],
+                             [("refused", res["error"]) for res in healthy.values()])  # a healthy Trail logs each
+            with contextlib.closing(sqlite3.connect(trail)) as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("PRAGMA journal_mode=DELETE")
+            whole = trail.read_bytes()
+            with contextlib.closing(sqlite3.connect(trail)) as conn:
+                conn.execute("DROP TABLE decision_idempotency")
+                conn.commit()
+            before = {k: v for k, v in _state(b).items() if k != "trail"}
+            for broken, content in (("missing", None), ("empty", b""), ("corrupt", b"not sqlite" * 100),
+                                    ("incomplete", trail.read_bytes())):
+                for error in refusals:
+                    with self.subTest(trail=broken, refusal=error):
+                        for path in trail.parent.glob(trail.name + "*"):
+                            path.unlink()
+                        if content is not None:
+                            trail.write_bytes(content)
+                        kept = files()
+                        self.assertEqual(refuse(error), healthy[error])
+                        self.assertEqual(files(), kept)
+                        self._untouched(self._close(workstream=WS, board="other"), "state_unknown")
+                        self.assertEqual(files(), kept)
+            for path in trail.parent.glob(trail.name + "*"):
+                path.unlink()
+            trail.write_bytes(whole)
+            self.assertEqual({k: v for k, v in _state(b).items() if k != "trail"}, before)
+            self._refused(b, here=b.other, lives_on=b.default, board="other", workstream=WS)
+            self.gh.states[30] = "OPEN"
+            res = self._close(30)
+            self.assertEqual((res["ok"], res["archived_card_ids"], self.gh.states[21]), (True, [mine], "OPEN"), res)
 
 
 if __name__ == "__main__":
