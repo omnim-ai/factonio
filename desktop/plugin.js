@@ -897,9 +897,11 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-wrap[data-tab="work"] > .fc2-page-head { flex: none; margin-bottom: 0; }
 .fc2-panel[data-tab="work"] { flex: 1 1 auto; min-height: 0; padding-top: 0; }
 .fc2-work { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: 100%; }
-/* The padding holds the focus outline of whatever sits at a pane's edge; the scroll padding keeps it clear on reveal. */
-.fc2-work-list, .fc2-work-detail { box-sizing: border-box; min-width: 0; margin: 0 -4px; padding: 14px 4px 32px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-padding: 8px 0; }
+/* The padding holds the focus outline of whatever sits at a pane's edge, the margin the pane's own, outside its scrolled
+   text; the scroll padding keeps both clear on reveal. */
+.fc2-work-list, .fc2-work-detail { box-sizing: border-box; min-width: 0; margin: 2px -4px; padding: 12px 4px 30px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-padding: 8px 0; }
 :is(.fc2-work-list, .fc2-work-detail):focus { outline: none; }
+:is(.fc2-work-list, .fc2-work-detail):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 0; }
 @media (max-height: 500px) {
   .fc2-wrap[data-tab="work"] { height: auto; min-height: 100%; }
   .fc2-work { height: auto; }
@@ -974,7 +976,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
      short window, where the page scrolls, releases them. */
   @media not (max-height: 500px) {
     .fc2-work-list:has(> .fc2-work-bar) { padding-top: 0; }
-    .fc2-work-list > .fc2-work-bar { position: sticky; top: 0; z-index: 1; flex-wrap: nowrap; margin: 0 -4px; padding: 14px 4px 8px; background: var(--ui-chat-surface-background); }
+    .fc2-work-list > .fc2-work-bar { position: sticky; top: 0; z-index: 1; flex-wrap: nowrap; margin: 0 -4px; padding: 12px 4px 8px; background: var(--ui-chat-surface-background); }
     .fc2-work-bar ~ *, .fc2-work-bar ~ * * { scroll-margin-top: 60px; }
   }
 }
@@ -21874,9 +21876,11 @@ function designOf(detail, unit, items, item) {
   const design = framing.find((s) => s.phase === "design");
   const awaiting = unit === null && design?.status === "awaiting";
   const needId = design?.need?.item_id;
-  const designItem = (needId === undefined ? undefined : items.find((i) => i.id === needId)) ?? (awaiting ? item : undefined);
+  const designItem = (needId === undefined ? undefined : items.find((i) => i.id === needId)) ?? (awaiting && item?.kind === "approve_design" ? item : undefined);
   return { framing, awaiting, designItem };
 }
+var listedOf = (asks, awaiting, designItem) => asks.listed.filter((i) => !(awaiting && i.kind === "approve_design" && i === designItem));
+var blockShown = (asks, awaiting) => !awaiting && asks.listed.length + asks.ends.length === 0;
 function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }) {
   const { ctx, detail, unit } = act;
   const { inbox, enabled } = useGlobalInbox(ctx);
@@ -21885,15 +21889,14 @@ function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }) {
     stage,
     go
   }, "design") : null;
-  const listed = asks.listed.filter((i) => !(awaiting && i.kind === "approve_design" && i === designItem));
-  if (unit === null && listed.length + asks.ends.length > 0) {
+  if (unit === null && asks.listed.length + asks.ends.length > 0) {
     const unlisted = detail.actions.filter((a) => !gates.some((g) => g.actions.some((b) => actionId(b) === actionId(a))));
     return /* @__PURE__ */ jsxs70(Fragment19, {
       children: [
         /* @__PURE__ */ jsx77(PendingDecisions, {
           ctx,
           detail,
-          asks: { ...asks, listed },
+          asks,
           go
         }, "asks"),
         /* @__PURE__ */ jsx77(OwnerGates, {
@@ -21935,7 +21938,7 @@ function InspectorContent({ ctx, detail, route, go, clock }) {
   const [jump, setJump] = useState(0);
   const items = useGlobalInbox(ctx).inbox.data?.items ?? [];
   const panel = usePausePanel();
-  const asks = useWorkstreamAsks(ctx, detail.workstream);
+  const every = useWorkstreamAsks(ctx, detail.workstream);
   if (route.unit !== null && unit === null)
     return /* @__PURE__ */ jsx77(NotHere, {
       title: "That unit is not in this workstream",
@@ -21947,6 +21950,7 @@ function InspectorContent({ ctx, detail, route, go, clock }) {
   const item = others.find((i) => !isGateItem(i));
   const unitItem = (kind) => unit === null ? undefined : items.find((i) => i.kind === kind && i.workstream === detail.workstream && i.unit_key === unit.key);
   const { framing, awaiting, designItem } = designOf(detail, unit, items, item);
+  const asks = { ...every, listed: listedOf(every, awaiting, designItem) };
   const steps = stepsOf(framing, unit, ci, taxonomy);
   const stage = selectedStage(steps, route.stage, featuredOf(unit));
   return /* @__PURE__ */ jsxs70(Fragment19, {
@@ -22003,7 +22007,7 @@ function InspectorContent({ ctx, detail, route, go, clock }) {
       unit === null ? /* @__PURE__ */ jsxs70(Fragment19, {
         children: [
           /* @__PURE__ */ jsx77(QuietItems, {
-            items: asks.quiet.filter((i) => i !== item),
+            items: asks.quiet.filter((i) => i !== item || !blockShown(asks, awaiting)),
             route
           }, "quiet"),
           /* @__PURE__ */ jsx77(WorkstreamSections, {
@@ -22324,6 +22328,12 @@ function focusOn2(el) {
     el?.focus?.({ preventScroll: true });
   } catch {}
 }
+var rests = (el) => holds(el) && isShown(el);
+var holder = (el) => holds(el) ? active() : null;
+function toTop(detail, kept) {
+  if (detail !== null && !kept)
+    detail.scrollTop = 0;
+}
 var rowDomId2 = (id) => `fc2-wrow-${encodeURIComponent(id)}`;
 var rowOn = (id) => id === null ? null : globalThis.document?.getElementById?.(rowDomId2(id)) ?? null;
 function usePanes(selected, row, picked) {
@@ -22332,18 +22342,19 @@ function usePanes(selected, row, picked) {
   const fromRef = useRef(null);
   const topRef = useRef(0);
   const rowRef = useRef(row);
+  const shownRef = useRef(null);
   useEffect(() => {
     rowRef.current = row;
   }, [row]);
   useEffect(() => {
     const [list, detail] = [listRef.current, detailRef.current];
-    if (detail !== null)
-      detail.scrollTop = 0;
+    const kept = picked && shownRef.current === selected && holds(detail);
+    shownRef.current = selected;
+    toTop(detail, kept);
     if (!picked || selected === null)
       return;
-    const inList = holds(list);
-    fromRef.current = { opener: inList ? active() : fromRef.current?.opener ?? null, row: rowRef.current };
-    if (!(inList && isShown(list)))
+    fromRef.current = { opener: holder(list) ?? fromRef.current?.opener ?? null, row: rowRef.current };
+    if (!kept && !rests(list))
       focusOn2(detail);
   }, [selected, picked]);
   useEffect(() => {
@@ -22351,7 +22362,7 @@ function usePanes(selected, row, picked) {
     if (picked || was === null)
       return;
     fromRef.current = null;
-    if (list === null || holds(list) && isShown(list))
+    if (list === null || rests(list))
       return;
     list.scrollTop = topRef.current;
     focusOn2(was.opener?.isConnected === true ? was.opener : rowOn(was.row) ?? list);
@@ -22732,6 +22743,7 @@ function SelectedGate({ ctx, id }) {
     })
   });
 }
+var goIn = (ws, go) => (next) => go({ ws, ...next });
 function Detail({ ctx, sel, route, go, onBack }) {
   if (sel === null)
     return /* @__PURE__ */ jsx80(Calm2, {
@@ -22750,12 +22762,12 @@ function Detail({ ctx, sel, route, go, onBack }) {
         ctx,
         ws: sel.ws,
         route,
-        go
+        go: goIn(sel.ws, go)
       }, "d")
     ]
   });
 }
-var targetOf = (row) => row.workstream === null ? { item: row.id } : { ws: row.workstream, unit: null };
+var targetOf = (row) => row.workstream === null ? { item: row.items[0]?.id ?? row.id } : { ws: row.workstream, unit: null };
 function useHeldRow(rows) {
   const [held, setHeld] = useState(null);
   const row = rows.find((r) => r.id === held) ?? rows[0];

@@ -8,8 +8,10 @@ import json
 import random
 import sqlite3
 import sys
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
@@ -20,15 +22,16 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.projections import memo, work  # noqa: E402
+from factonio.projections.dependencies import parse_task_dag  # noqa: E402
 from factonio.projections.work_facts import plan_state, work_facts  # noqa: E402
 from tests import test_v2_inbox as inbox_fx  # noqa: E402
 from tests.test_desktop_rail_chromium import _probe  # noqa: E402
-from tests.test_v2_workstreams import API, _client, _gate  # noqa: E402
+from tests.test_v2_workstreams import API, _card, _client, _facts, _gate  # noqa: E402
 
 REPO = "acme/api"
 DAY = 86_400
 DAG = "# T\n## Task DAG\n1. `core`: the core (depends on: none)\n2. `docs`: the docs (depends on: 1)\n"
-QUIET = {"live": False, "running": False, "settled": True, "unconfirmed": False, "plan": "absent"}
+QUIET = {"live": False, "running": False, "settled": True, "unconfirmed": False, "plan": "absent", "undated_ms": 0}
 
 
 def _item(name: str, lane: str = "needs_you", unit: Optional[str] = None, label: str = "Decision") -> dict[str, Any]:
@@ -43,7 +46,7 @@ def _entry(name: str, *items: dict[str, Any], created: Optional[int] = 1_000, ac
 
 
 def _loose(name: str, lane: str = "needs_you", repo: Optional[str] = None) -> dict[str, Any]:
-    return {**_entry(name, _item(name, lane), repo=repo), "workstream": None, "status": None, "latest_activity_ms": None}
+    return {**_entry(name, _item(name, lane), repo=repo), "id": f"item:{name}", "workstream": None, "status": None, "latest_activity_ms": None}
 
 
 def _view(entries: list[dict[str, Any]], loose: tuple[dict[str, Any], ...] = (), *, now: int = 2_000,
@@ -81,6 +84,56 @@ class TestWorkFacts(unittest.TestCase):
                 ("unreadable", (None, None, 1, None, False))):
             with self.subTest(want=want, args=args):
                 self.assertEqual(plan_state(*args), want)
+
+    def test_a_task_dag_heading_that_is_only_an_example_is_no_plan(self):
+        example = f"# Goals\n```markdown\n{DAG}```\n"
+        for want, spec in (
+                ("absent", example), ("absent", example.replace("```", "~~~~")), ("absent", example.replace("\n", "\r\n")),
+                ("absent", f"````\n{example}````\n"),  # a shorter fence inside does not close the outer one
+                ("unproven", f"{example}{DAG}"), ("unproven", f"{example}### Task DAG\nprose\n"), ("unproven", f"{example}{DAG}{DAG}"),
+                ("unproven", f"{DAG}{example}"), ("unproven", "## Task DAG\n```\n1. core\n```\n"),
+                ("unproven", f"Write ```x``` inline.\n{DAG}"), ("unproven", f"```\nnever closed\n{DAG}")):
+            with self.subTest(want=want, spec=spec):
+                self.assertEqual(plan_state(None, None, 1, spec, True), want)
+        self.assertEqual(parse_task_dag(example + DAG), parse_task_dag(DAG))
+        self.assertEqual(parse_task_dag(f"Write ```x``` inline.\n{DAG}"), parse_task_dag(DAG))
+
+    def test_last_activity_is_the_newest_recorded_time_and_an_unrecorded_one_is_bounded_or_open(self):
+        def iso(at: float) -> str:
+            return datetime.fromtimestamp(at, timezone.utc).isoformat()
+
+        old, new = 1_800_000_000, 1_800_500_000
+        merged = {"id": "d", "ts": iso(new), "decision": "land_change", "result": "merged", "is_superseded": False}
+        design = {**merged, "decision": "approve_design", "result": None}
+        run = {"started_at": old, "ended_at": old + 9}
+        done = _card("t1", "build", "done", old)
+        gate = {**_gate(at=iso(new)), "state": "merged"}
+        blocked = _card("t1", "build", "blocked", old, block_kind="transient")
+        at = new * 1000
+        for name, want, card, kw in (
+                ("completion", (at, 0), {**done, "completed_at": new}, {}),
+                ("start", (at + 5000, 0), {**done, "started_at": new, "completed_at": new + 5}, {}),
+                ("run start", (at, 0), {**done, "status": "running", "completed_at": None}, {"runs": {"t1": [run, {"started_at": new, "ended_at": None}]}}),
+                ("run end", (at, 0), {**done, "completed_at": None}, {"runs": {"t1": [run, {"started_at": old, "ended_at": new}]}}),
+                ("landing", (at, 0), done, {"meta": {"governing_trail": [merged]}}),
+                ("landing of another Workstream's row", (at, 0), done, {"meta": {"merged_prs": [{"repo": REPO, "number": 7, "ts": iso(new)}]}}),
+                ("design decision", (at, 0), done, {"meta": {"governing_trail": [design]}}),
+                ("receipt", (at, 0), done, {"receipts": [{"ts": iso(new)}]}),
+                ("block", (at, 0), blocked, {"block_reasons": {"t1": {"event": {"created_ms": at}, "rows": []}}}),
+                ("answer", (at, 0), blocked, {"block_reasons": {"t1": {"event": {"created_ms": old * 1000}, "rows": [{"ts_ms": at}]}}}),
+                ("block of another Workstream", (old * 1000 + 5000, 0), done, {"block_reasons": {"t9": {"event": {"created_ms": at}, "rows": []}}}),
+                ("queued, never ran", (old * 1000, 0), _card("t1", "build", "todo", old, started_at=None), {}),
+                ("settled outside Factonio", (old * 1000 + 5000, at), done, {"meta": {"change_gates": [gate]}}),
+                ("settled here too", (old * 1000 + 5000, 0), done, {"meta": {"change_gates": [gate], "merged_prs": [{"repo": REPO, "number": 7, "ts": iso(old)}]}}),
+                ("no completion time", (old * 1000, None), {**done, "completed_at": None}, {}),
+                ("no block time", (old * 1000, None), blocked, {}),
+                ("back in the queue", (old * 1000 + 9000, None), _card("t1", "build", "ready", old), {"runs": {"t1": [run]}}),
+                ("unblocked before it ran", (old * 1000, None), _card("t1", "build", "ready", old, started_at=None, block_kind="transient"), {}),
+                ("landings unread", (old * 1000 + 5000, None), done, {"meta": {"governing_trail": None}}),
+                ("no times", (None, None), {**done, "created_at": None, "started_at": None, "completed_at": float("inf")}, {})):
+            with self.subTest(name=name):
+                detail, more = inbox_fx.ws.project_view(_facts([card], **kw))
+                self.assertEqual((detail["latest_activity_ms"], more["work"].get("undated_ms", "not served")), want)
 
     def test_settled_needs_a_started_unit_and_every_change_confirmed(self):
         def unit(kind: str = "pr", *, merged: bool = False, number: int = 7, phase: str = "build", status: str = "done"
@@ -152,6 +205,25 @@ class TestGroups(unittest.TestCase):
                 self.assertEqual(_placed(body), {"in_progress": ["w"]})
         self.assertEqual(_placed(_view([_entry("w", _item("h", "handled"), **old)], now=now)), {"in_progress": ["w"]})
 
+    def test_old_work_that_may_have_moved_since_stays_visible_until_that_is_fourteen_days_ago(self):
+        words, now = "Last activity not confirmed", work.IDLE_MS * 2
+        for undated, kind, said in ((None, "in_progress", words), (now - work.IDLE_MS + 1, "in_progress", words), (now - work.IDLE_MS, "idle", None)):
+            for plan, more in (("left", None), ("unproven", "Plan not confirmed")):
+                with self.subTest(undated=undated, plan=plan):
+                    body = _view([_entry("w", active=5, plan=plan, undated_ms=undated)], now=now)
+                    self.assertEqual((_placed(body), _rows(body)["w"]["uncertain"], body["partial"]),
+                                     ({kind: ["w"]}, " · ".join(filter(None, [said, more])) or None, False))
+        fresh = _rows(_view([_entry("w", active=now, plan="left", undated_ms=None)], now=now))["w"]
+        self.assertIsNone(fresh["uncertain"])  # known to be recent: nothing hangs on it
+        body = _view([_entry("w", active=5, undated_ms=None)], now=now)
+        self.assertEqual((_placed(body), _rows(body)["w"]["summary"], _rows(body)["w"]["uncertain"]), ({"finished": ["w"]}, "Finished", None))
+
+    def test_a_workstream_named_like_a_loose_item_keeps_its_own_row(self):
+        twin = _entry("reply_blocked-1", _item("a"))
+        body = _view([twin, _entry("z", _item("b"))], (_loose("reply_blocked-1"), _loose("q")))
+        self.assertEqual(_placed(body)["needs_you"], ["item:q", "item:reply_blocked-1", "reply_blocked-1", "z"])
+        self.assertEqual((body["active_count"], body["decision_count"]), (4, 4))
+
     def test_a_plan_that_is_only_unconfirmed_is_named_never_finished_and_folds_when_quiet(self):
         words = "Plan not confirmed"
         for now, kind in ((5 + work.IDLE_MS - 1, "in_progress"), (5 + work.IDLE_MS, "idle")):
@@ -181,7 +253,7 @@ class TestGroups(unittest.TestCase):
     def test_history_is_left_out_but_its_maintenance_stays_reachable_once(self):
         body = _view([_entry("done", closed=True), _entry("stale", _item("m", "maintenance"), closed=True)],
                      (_loose("lone", "maintenance"), _loose("running", "handled")))
-        self.assertEqual(_placed(body), {"maintenance": ["lone", "running", "stale"]})
+        self.assertEqual(_placed(body), {"maintenance": ["item:lone", "item:running", "stale"]})
         self.assertEqual((body["active_count"], body["all_count"], body["decision_count"]), (0, 2, 0))
 
     def test_decisions_are_counted_by_question_and_named_by_target(self):
@@ -190,11 +262,11 @@ class TestGroups(unittest.TestCase):
                       _entry("unit", _item("h", unit="u"), _item("i", unit="u"), _item("j"), _item("k")),
                       _entry("one", _item("z", label="Plan approval"))], (_loose("q"),))
         rows = _rows(body)
-        self.assertEqual({k: (r["decision_count"], r["summary"]) for k, r in rows.items() if k != "q"}, {
+        self.assertEqual({k: (r["decision_count"], r["summary"]) for k, r in rows.items() if k != "item:q"}, {
             "many": (4, "4 decisions · 2 Units + 1 question"), "two": (2, "2 decisions"),
             "unit": (4, "4 decisions · 1 Unit + 2 questions"), "one": (1, "Plan approval")})
         self.assertEqual([i["id"] for i in rows["many"]["items"]], ["a", "b", "c", "d", "e"])
-        self.assertEqual((rows["q"]["workstream"], body["decision_count"], body["all_count"]), (None, 12, 4))
+        self.assertEqual((rows["item:q"]["workstream"], body["decision_count"], body["all_count"]), (None, 12, 4))
 
     def test_groups_are_newest_created_first_whatever_the_input_order(self):
         rows = [_entry("b", created=5), _entry("a", created=5), _entry("new", created=9), _entry("undated", created=None)]
@@ -208,9 +280,9 @@ class TestGroups(unittest.TestCase):
                       _entry("unknown", _item("c"), repo=None), _entry("quiet", repo=None)],
                      (_loose("q"), _loose("harness", repo="API"), _loose("web", repo="web"), _loose("m", "maintenance")),
                      repo=chosen)
-        self.assertEqual(_placed(body), {"needs_you": ["harness", "mine"]})
+        self.assertEqual(_placed(body), {"needs_you": ["item:harness", "mine"]})
         self.assertEqual((body["active_count"], body["all_count"], body["decision_count"]), (2, 1, 2))
-        self.assertEqual([r["id"] for r in body["outside"]["rows"]], ["q", "unknown"])
+        self.assertEqual([r["id"] for r in body["outside"]["rows"]], ["item:q", "unknown"])
         self.assertEqual((body["outside"]["count"], body["outside"]["decision_count"]), (2, 2))
 
     def test_the_wire_model_rejects_a_doubled_row_or_a_wrong_count(self):
@@ -227,11 +299,36 @@ def _build(cid: str, number: Optional[int], *, age_days: float = 0, status: str 
             "offset": -age_days * DAY, **meta, **row}
 
 
-def _merge(workstream: str, number: int) -> None:
+def _insert(home: Path, workstream: Optional[str], rows: list[dict[str, Any]]) -> None:
+    """Cards as Hermes keeps them: a done one has its completion time."""
+    inbox_fx._insert(home, workstream, rows)  # type: ignore[arg-type]
+    with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+        conn.execute("UPDATE tasks SET completed_at = started_at + 5 WHERE status = 'done' AND completed_at IS NULL")
+
+
+def _start(*names: str) -> None:
+    """A recorded start: without one a Workstream's pause state is unknown."""
     from factonio import trail
 
-    trail.log_decision("land_change", workstream=workstream, repo_slug=REPO, phase="merge", why="merged",
-                       evidence={"change_id": number}, result="merged")
+    for name in names:
+        trail.record_transition("start_workstream", workstream=name, phase="build", why="seed", result="spawned")
+
+
+def _set(home: Path, card: str, **ages: Optional[float]) -> None:
+    """Card times by their age in seconds."""
+    now = time.time()
+    with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+        for column, age in ages.items():
+            conn.execute(f"UPDATE tasks SET {column} = ? WHERE id = ?", (None if age is None else now - age, card))
+
+
+def _merge(workstream: str, number: int, age_days: float = 0) -> None:
+    from factonio import trail
+
+    at = datetime.fromtimestamp(time.time() - age_days * DAY, timezone.utc).isoformat()
+    with mock.patch("factonio.trail.decisions.now_iso", return_value=at):  # the trail's own clock
+        trail.log_decision("land_change", workstream=workstream, repo_slug=REPO, phase="merge", why="merged",
+                           evidence={"change_id": number}, result="merged")
 
 
 @contextlib.contextmanager
@@ -244,18 +341,16 @@ def _store() -> Iterator[Path]:
     with inbox_fx._home() as home:
         (home / "dev" / "api").mkdir(parents=True)
         add_repo(REPO, local_path=str(home / "dev" / "api"), clone=False, inspect_remote=False)
-        insert = inbox_fx._insert
-        for name in ("ws-ask", "ws-fin", "ws-left", "ws-idle", "ws-run", "ws-done"):  # a pause state needs a recorded start
-            trail.record_transition("start_workstream", workstream=name, phase="build", why="seed", result="spawned")
-        insert(home, "ws-ask", [inbox_fx._blocked("t_a1", offset=1), inbox_fx._blocked("t_a2", title="[define] Scope", offset=2)])
-        insert(home, "ws-fin", [_build("t_f", 11, age_days=20)])
-        insert(home, "ws-left", [_build("t_l", 12, body="- Unit: `core`\n")])
-        insert(home, "ws-idle", [_build("t_i", None, age_days=15)])
-        insert(home, "ws-run", [_build("t_r", 13, age_days=40, status="running")])
-        insert(home, "ws-done", [_build("t_d", 14)])
-        insert(home, None, [inbox_fx._blocked("t_q", title="Which legend?")])  # type: ignore[arg-type]
-        for name, number in (("ws-fin", 11), ("ws-left", 12), ("ws-done", 14)):
-            _merge(name, number)
+        _start("ws-ask", "ws-fin", "ws-left", "ws-idle", "ws-run", "ws-done")
+        _insert(home, "ws-ask", [inbox_fx._blocked("t_a1", offset=1), inbox_fx._blocked("t_a2", title="[define] Scope", offset=2)])
+        _insert(home, "ws-fin", [_build("t_f", 11, age_days=20)])
+        _insert(home, "ws-left", [_build("t_l", 12, body="- Unit: `core`\n")])
+        _insert(home, "ws-idle", [_build("t_i", None, age_days=15)])
+        _insert(home, "ws-run", [_build("t_r", 13, age_days=40, status="running")])
+        _insert(home, "ws-done", [_build("t_d", 14)])
+        _insert(home, None, [inbox_fx._blocked("t_q", title="Which legend?")])
+        for name, number, age in (("ws-fin", 11, 20), ("ws-left", 12, 0), ("ws-done", 14, 0)):
+            _merge(name, number, age)
         spec = home / "plugin-data" / "factonio" / "runs" / "ws-left" / "spec.md"
         spec.parent.mkdir(parents=True)
         spec.write_text(DAG, encoding="utf-8")
@@ -276,7 +371,7 @@ class TestRoute(unittest.TestCase):
             body = res.json()
             inbox = client.get(f"{API}/v2/inbox").json()
             listed = client.get(f"{API}/v2/workstreams").json()
-            loose = next(i["id"] for i in inbox["items"] if i["workstream"] is None and i["needs_you"])
+            loose = "item:" + next(i["id"] for i in inbox["items"] if i["workstream"] is None and i["needs_you"])
             placed = _placed(body)
             self.assertEqual(set(placed["needs_you"]), {"ws-ask", loose})
             self.assertEqual((set(placed["in_progress"]), placed["finished"], placed["idle"]),
@@ -309,10 +404,10 @@ class TestRoute(unittest.TestCase):
     def test_an_unconfirmed_plan_is_named_and_folds_only_when_quiet(self):
         malformed = "# Goals\n## Task DAG\n1. core still needed\n"
         with _store() as home:
-            inbox_fx._insert(home, "ws-new", [_build("t_n", 15, age_days=2)])
-            inbox_fx._insert(home, "ws-known", [_build("t_k", 16, age_days=20, body="- Unit: `core`\n")])
-            for name, number in (("ws-new", 15), ("ws-known", 16)):
-                _merge(name, number)
+            _insert(home, "ws-new", [_build("t_n", 15, age_days=2)])
+            _insert(home, "ws-known", [_build("t_k", 16, age_days=20, body="- Unit: `core`\n")])
+            for name, number, age in (("ws-new", 15, 2), ("ws-known", 16, 20)):
+                _merge(name, number, age)
             _, client = _client()
             runs = home / "plugin-data" / "factonio" / "runs"
             for name in ("ws-fin", "ws-new", "ws-known"):
@@ -336,6 +431,67 @@ class TestRoute(unittest.TestCase):
             for name in ("ws-fin", "ws-new"):
                 (runs / name / "spec.md").unlink()
             self.assertEqual(set(_placed(self._get(client).json())["finished"]), {"ws-fin", "ws-new"})
+
+    def test_quiet_is_judged_by_the_newest_recorded_activity_and_the_detail_shows_the_same_time(self):
+        old, minute = 20 * DAY, 60
+        with _store() as home:
+            for name, number in (("ws-just", None), ("ws-old", None), ("ws-new", None), ("ws-again", None), ("ws-open", None), ("ws-landed", 17), ("ws-finnow", 18)):
+                _start(name)
+                _insert(home, name, [_build(f"t_{name[3:]}", number, age_days=20)])
+            _set(home, "t_just", completed_at=minute)
+            _set(home, "t_old", completed_at=19 * DAY)
+            _set(home, "t_new", started_at=2 * DAY, completed_at=minute)
+            _set(home, "t_open", completed_at=None)
+            _set(home, "t_finnow", completed_at=minute)
+            now = time.time()
+            with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:  # blocked, resumed, stopped again
+                conn.execute("UPDATE tasks SET status = 'ready', completed_at = NULL WHERE id = 't_again'")
+                for start, end in ((old, old - 5), (minute * 2, minute)):
+                    conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome) VALUES "
+                                 "('t_again', 'factonio', 'reclaimed', ?, ?, 'reclaimed')", (now - start, now - end))
+            _merge("ws-landed", 17)
+            _merge("ws-finnow", 18)
+            spec = home / "plugin-data" / "factonio" / "runs" / "ws-landed" / "spec.md"
+            spec.parent.mkdir(parents=True)
+            spec.write_text("## Task DAG\n1. core still needed\n", encoding="utf-8")
+            _, client = _client()
+            res = self._get(client)
+            self.assertEqual(res.status_code, 200, res.text)
+            body, rows = res.json(), _rows(res.json())
+            kinds = {name: kind for kind, names in _placed(body).items() for name in names}
+            self.assertEqual({n: kinds[n] for n in ("ws-just", "ws-old", "ws-new", "ws-again", "ws-landed", "ws-open", "ws-finnow", "ws-fin")}, {
+                "ws-just": "in_progress", "ws-old": "idle", "ws-new": "in_progress", "ws-again": "in_progress", "ws-landed": "in_progress",
+                "ws-open": "in_progress", "ws-finnow": "finished", "ws-fin": "finished"})
+            self.assertEqual({n: rows[n]["uncertain"] for n in ("ws-just", "ws-old", "ws-again", "ws-landed", "ws-open")}, {
+                "ws-just": None, "ws-old": None, "ws-again": None, "ws-landed": "Plan not confirmed", "ws-open": "Last activity not confirmed"})
+            for name in ("ws-just", "ws-again", "ws-landed"):
+                self.assertLess(now * 1000 - rows[name]["latest_activity_ms"], 2 * minute * 1000)
+            for name, row in rows.items():
+                if row["workstream"] is not None:
+                    self.assertEqual(client.get(f"{API}/v2/workstreams/{name}").json()["latest_activity_ms"], row["latest_activity_ms"])
+
+    def test_the_fourteenth_day_is_counted_from_the_completion(self):
+        with _store() as home:
+            _start("ws-edge")
+            _insert(home, "ws-edge", [_build("t_edge", None, age_days=20)])
+            done = 1_800_000_000
+            with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+                conn.execute("UPDATE tasks SET created_at = ?, started_at = ?, completed_at = ? WHERE id = 't_edge'", (done - DAY, done - DAY, done))
+            api, client = _client()
+            for after, kind in ((14 * DAY - 0.001, "in_progress"), (14 * DAY, "idle")):
+                with self.subTest(after=after), mock.patch.object(api._work, "time", mock.Mock(time=mock.Mock(return_value=done + after))):
+                    self.assertIn("ws-edge", _placed(self._get(client).json())[kind])
+
+    def test_a_workstream_may_be_named_like_a_loose_question(self):
+        with _store() as home:
+            _, client = _client()
+            loose = next(r for r in _rows(self._get(client).json()).values() if r["workstream"] is None)
+            twin = loose["items"][0]["id"]
+            _insert(home, twin, [_build("t_twin", None)])
+            res = self._get(client)
+            self.assertEqual(res.status_code, 200, res.text)
+            rows = _rows(res.json())
+            self.assertEqual((rows[twin]["workstream"], rows[loose["id"]]["items"][0]["id"]), (twin, twin))
 
     def test_repository_filter_and_strict_queries(self):
         with _store() as home:
@@ -366,7 +522,7 @@ class TestRoute(unittest.TestCase):
         def cost(extra: int) -> tuple[int, int]:
             with _store() as home:
                 for i in range(extra):
-                    inbox_fx._insert(home, f"ws-x{i}", [_build(f"t_x{i}", 100 + i)])
+                    _insert(home, f"ws-x{i}", [_build(f"t_x{i}", 100 + i)])
                 _, client = _client()
                 memo.clear()
                 with mock.patch.object(sqlite3, "connect", side_effect=sqlite3.connect) as opened, \
@@ -418,6 +574,21 @@ EDGES_JS = r"""(() => { const a = document.activeElement, r = a.getBoundingClien
 ORDER_JS = r"""(() => { const d = document.querySelector('.fc2-work-detail'), at = { title: '.fc2-insp-head h2', badge: '.fc2-insp-head .fc2-badge', resume: ':is([data-action=resume], [data-action=confirm-resume])',
   decisions: '[data-section=decisions-needed]', details: '.fc2-pause-groups', stages: '.fc2-stepper' };
   return Object.entries(at).map(([name, s]) => [name, d.querySelector(s)?.getBoundingClientRect().top ?? -1]).sort((a, b) => a[1] - b[1]).map(([name]) => name); })()"""
+# The focused pane's own ring: its look, and any text of the page it touches or clip that cuts it.
+PANE_RING_JS = r"""(() => { const a = document.activeElement, cs = getComputedStyle(a), r = a.getBoundingClientRect(), w = parseFloat(cs.outlineWidth), o = parseFloat(cs.outlineOffset);
+  if (!a.matches('.fc2-work-list, .fc2-work-detail')) return { pane: null, focus: a.className };
+  const outer = { l: r.left - o - w, t: r.top - o - w, r: r.right + o + w, b: r.bottom + o + w }, inner = { l: r.left - o, t: r.top - o, r: r.right + o, b: r.bottom + o }, covered = [];
+  const texts = document.createTreeWalker(document.querySelector('.fc2-page'), NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) { const n = texts.currentNode, box = document.createRange(); box.selectNodeContents(n);
+    if (!n.data.trim() || n.parentElement.closest('.fc2-sr-only, .fc2-label, option, [hidden]')) continue;
+    for (const q of box.getClientRects()) { const row = n.parentElement.closest('.fc2-wrow-title, .fc2-wrow-sub')?.getBoundingClientRect(), pane = n.parentElement.closest('.fc2-work-list, .fc2-work-detail')?.getBoundingClientRect();
+      const t = { l: Math.max(q.left, pane?.left ?? 0), r: Math.min(q.right, pane?.right ?? q.right, row?.right ?? q.right), t: Math.max(q.top, pane?.top ?? 0), b: Math.min(q.bottom, pane?.bottom ?? q.bottom) };  // as painted
+      if (t.l >= t.r || t.t >= t.b) continue;
+      const touches = t.l < outer.r && t.r > outer.l && t.t < outer.b && t.b > outer.t, inside = t.l >= inner.l && t.r <= inner.r && t.t >= inner.t && t.b <= inner.b;
+      if (touches && !inside) covered.push(n.data.slice(0, 40)); } }
+  const cut = [...(function* () { for (let e = a.parentElement; e; e = e.parentElement) yield e; })()].some(e => { const s = getComputedStyle(e), x = e.getBoundingClientRect();
+    return s.overflow !== 'visible' && (outer.l < x.left - .5 || outer.r > x.left + e.clientLeft + e.clientWidth + .5 || outer.t < x.top - .5 || outer.b > x.bottom + .5); });
+  return { pane: a.classList[0], ring: cs.outlineStyle === 'none' ? null : [cs.outlineStyle, w], seen: cs.outlineColor !== getComputedStyle(document.querySelector('.fc2-page')).backgroundColor, covered, cut }; })()"""
 OPEN_JS = "document.querySelector('[data-section=finished] .fc2-disc-btn').click()"
 FOCUS_JS = "[...document.querySelectorAll('[data-section=finished] .fc2-wrow')][30].focus()"
 
@@ -452,6 +623,8 @@ class TestPanesInChromium(unittest.TestCase):
             if ring is None:
                 break
             out["outlines"].append(ring)
+        if width > 1000:
+            out["rings"] = TestPanesInChromium._rings(page)
         page.evaluate("document.querySelector('.fc2-work-detail').scrollTop = 400")
         page.evaluate(OPEN_JS)
         page.settle(100)
@@ -460,22 +633,89 @@ class TestPanesInChromium(unittest.TestCase):
         out["before"] = page.evaluate(STATE_JS)
         page.press("Enter", 400)
         out["picked"] = page.evaluate(STATE_JS)
+        if width < 1000:
+            out["rings"] = [page.evaluate(PANE_RING_JS)]
         page.evaluate("history.back()" if width > 1000 else "document.querySelector('[data-action=back-to-work]').click()")
         page.settle(400)
         out["back"] = page.evaluate(STATE_JS)
         if width > 1000:
-            top = "document.querySelector('.fc2-work-list').scrollTop"
-            out["bar"] = [page.evaluate(f"{top} = {y}; {BAR_JS}") for y in (0, 30, 700, 99_999)]
-            page.evaluate("[...document.querySelectorAll('.fc2-work-list .fc2-wrow')].at(-1).focus()")
-            out["back_tab"] = []
-            for _ in range(120):
-                out["back_tab"].append(page.evaluate(EDGES_JS))
-                if out["back_tab"][-1]["bar"]:
-                    break
-                for kind in ("rawKeyDown", "keyUp"):  # Shift+Tab
-                    page.send("Input.dispatchKeyEvent", {"type": kind, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "modifiers": 8})
-                page.settle(10)
+            out.update(TestPanesInChromium._bar(page))
+            out.update(TestPanesInChromium._use_default(page, url))
         return out
+
+    @staticmethod
+    def _bar(page: Any) -> dict[str, Any]:
+        """The list's controls at several scroll places, then every row reached backwards with Shift+Tab."""
+        top = "document.querySelector('.fc2-work-list').scrollTop"
+        bar = [page.evaluate(f"{top} = {y}; {BAR_JS}") for y in (0, 30, 700, 99_999)]
+        page.evaluate("[...document.querySelectorAll('.fc2-work-list .fc2-wrow')].at(-1).focus()")
+        back_tab: list[dict[str, Any]] = []
+        for _ in range(120):
+            back_tab.append(page.evaluate(EDGES_JS))
+            if back_tab[-1]["bar"]:
+                break
+            for kind in ("rawKeyDown", "keyUp"):  # Shift+Tab
+                page.send("Input.dispatchKeyEvent", {"type": kind, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "modifiers": 8})
+            page.settle(10)
+        return {"bar": bar, "back_tab": back_tab}
+
+    @staticmethod
+    def _use_default(page: Any, url: str) -> dict[str, Any]:
+        """A stage, then a Unit, opened from the Workstream shown by default; then the switch to All."""
+        page.goto(url)
+        page.settle(500)
+        at = "[location.hash || location.search, document.querySelector('.fc2-work-detail').scrollTop, document.activeElement.dataset.stage ?? document.activeElement.className]"
+        page.evaluate("(e => { e.scrollIntoView({ block: 'center' }); e.focus({ preventScroll: true }); })(document.querySelector('.fc2-step[tabindex=\"0\"]'))")
+        stage = [page.evaluate(at)]
+        page.press("ArrowRight", 300)
+        stage.append(page.evaluate(at))
+        page.evaluate("document.querySelector('.fc2-work-detail [data-action=open-unit]').click()")
+        page.settle(300)
+        unit = page.evaluate(at)[0]
+        page.evaluate("document.querySelector('[aria-label=View] [data-value=all]').click()")
+        page.settle(300)
+        return {"stage": stage, "unit": unit, "in_all": page.evaluate(STATE_JS)["head"]}
+
+    @staticmethod
+    def _rings(page: Any) -> list[dict[str, Any]]:
+        """Each pane focused after a key, scrolled in its middle, then the detail after a mouse click."""
+        out = []
+        for pane in (".fc2-work-list", ".fc2-work-detail"):
+            page.press("Tab", 10)
+            page.evaluate(f"(e => {{ e.scrollTop = 333; e.focus(); }})(document.querySelector('{pane}'))")
+            out.append(page.evaluate(PANE_RING_JS))
+        page.evaluate("document.activeElement.blur()")
+        x, y = page.evaluate("(r => [r.right - 40, r.bottom - 6])(document.querySelector('.fc2-work-detail').getBoundingClientRect())")
+        for kind in ("mousePressed", "mouseReleased"):
+            page.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})
+        out.append(page.evaluate(PANE_RING_JS))
+        page.evaluate("document.querySelector('.fc2-work-list').scrollTop = 0")
+        return out
+
+    def test_a_pane_focused_by_keyboard_shows_a_ring_clear_of_text_and_a_click_shows_none(self):
+        for at, seen in self.seen.items():
+            with self.subTest(at=at):
+                *keyed, last = seen["rings"]
+                clicked = [last] if at[0] == 1440 else []
+                keyed = keyed or [last]
+                self.assertEqual([r["pane"] for r in keyed], ["fc2-work-list", "fc2-work-detail"] if clicked else ["fc2-work-detail"])
+                for ring in keyed:
+                    self.assertEqual((ring["ring"], ring["seen"], ring["covered"], ring["cut"]), (["solid", 2], True, [], False))
+                self.assertEqual([(r["pane"], r["ring"]) for r in clicked], [("fc2-work-detail", None)] if clicked else [])
+
+    def test_the_workstream_shown_by_default_is_named_once_used_and_stays_in_place(self):
+        for theme in ("dark", "light"):
+            with self.subTest(theme=theme):
+                seen = self.seen[(1440, theme)]
+                (before, top, first), (after, still, second) = seen["stage"]
+                self.assertNotIn("ws=", before)
+                self.assertIn("ws=signal-orchard&stage=", after)
+                self.assertGreater(top, 0)
+                self.assertEqual(still, top)
+                self.assertNotEqual(first, second)
+                self.assertIn(f"stage={second}", after)  # focus is on the stage it opened, not on the pane
+                self.assertIn("ws=signal-orchard&unit=", seen["unit"])
+                self.assertIn("Collect readings", seen["in_all"])
 
     def test_panes_scroll_apart_the_page_never_does_and_nothing_moves_by_itself(self):
         for at, seen in self.seen.items():

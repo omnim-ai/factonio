@@ -392,16 +392,24 @@ function UnitSections({ ctx, detail, unit, jump, rejection }: { ctx: PluginConte
 
 /**
  * The Define / Design steps and the design decision: a workstream whose design awaits approval keeps its decision
- * (served workstream actions) in the Design step; its item is the Design step's served need, else the workstream's.
+ * (served workstream actions) in the Design step; its item is the Design step's served need, else the workstream's own
+ * design approval.
  */
 function designOf(detail: WorkstreamDetailResponse, unit: UnitDetailV2 | null, items: readonly InboxItemV2[], item: InboxItemV2 | undefined) {
   const framing = framingOf(detail)
   const design = framing.find(s => s.phase === 'design')
   const awaiting = unit === null && design?.status === 'awaiting'
   const needId = design?.need?.item_id
-  const designItem = (needId === undefined ? undefined : items.find(i => i.id === needId)) ?? (awaiting ? item : undefined)
+  const designItem = (needId === undefined ? undefined : items.find(i => i.id === needId)) ?? (awaiting && item?.kind === 'approve_design' ? item : undefined)
   return { framing, awaiting, designItem }
 }
+
+/** The decisions a workstream lists at once, whichever Unit each is on; a design's stays in the Design step. */
+const listedOf = (asks: WorkstreamAsks, awaiting: boolean, designItem: InboxItemV2 | undefined): readonly InboxItemV2[] =>
+  asks.listed.filter(i => !(awaiting && i.kind === 'approve_design' && i === designItem))
+
+/** Whether the workstream's own first item has the action block: not beside the list of decisions, nor a design's pointer. */
+const blockShown = (asks: WorkstreamAsks, awaiting: boolean): boolean => !awaiting && asks.listed.length + asks.ends.length === 0
 
 interface AskProps extends Omit<UnitActionProps, 'gated'> {
   asks: WorkstreamAsks; gates: readonly InboxItemV2[]; awaiting: boolean; designItem: InboxItemV2 | undefined; stage: string; go: Go }
@@ -412,11 +420,10 @@ function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }: AskPr
   const { ctx, detail, unit } = act
   const { inbox, enabled } = useGlobalInbox(ctx)
   const pointer = awaiting ? <DesignPointer key="design" item={designItem} stage={stage} go={go} /> : null
-  const listed = asks.listed.filter(i => !(awaiting && i.kind === 'approve_design' && i === designItem))
-  if (unit === null && listed.length + asks.ends.length > 0) {
+  if (unit === null && asks.listed.length + asks.ends.length > 0) {
     const unlisted = detail.actions.filter(a => !gates.some(g => g.actions.some(b => actionId(b) === actionId(a))))
     return <>
-      <PendingDecisions key="asks" ctx={ctx} detail={detail} asks={{ ...asks, listed }} go={go} />
+      <PendingDecisions key="asks" ctx={ctx} detail={detail} asks={asks} go={go} />
       <OwnerGates key="gates" ctx={ctx} items={[]} actions={unlisted} />
       {pointer}
     </>
@@ -438,7 +445,7 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
   const [jump, setJump] = useState(0)
   const items = useGlobalInbox(ctx).inbox.data?.items ?? []
   const panel = usePausePanel()
-  const asks = useWorkstreamAsks(ctx, detail.workstream)
+  const every = useWorkstreamAsks(ctx, detail.workstream)
   if (route.unit !== null && unit === null) return <NotHere title="That unit is not in this workstream" go={go} />
   // The unit's served need names its item; else its first item in the served order. An owner gate has its own card.
   const here = items.filter(i => i.workstream === detail.workstream && i.unit_key === (unit === null ? null : unit.key))
@@ -447,6 +454,7 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
   const item = others.find(i => !isGateItem(i))
   const unitItem = (kind: string) => (unit === null ? undefined : items.find(i => i.kind === kind && i.workstream === detail.workstream && i.unit_key === unit.key))
   const { framing, awaiting, designItem } = designOf(detail, unit, items, item)
+  const asks = { ...every, listed: listedOf(every, awaiting, designItem) }
   const steps = stepsOf(framing, unit, ci, taxonomy)
   const stage = selectedStage(steps, route.stage, featuredOf(unit))
   return <>
@@ -458,7 +466,7 @@ function InspectorContent({ ctx, detail, route, go, clock }: ContentProps & { cl
     {unit === null ? <PauseDetails key="held" ctx={ctx} detail={detail} taxonomy={taxonomy} /> : null}
     <Stages key="stages" ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={framing} designItem={designItem} />
     {unit === null
-      ? <><QuietItems key="quiet" items={asks.quiet.filter(i => i !== item)} route={route} /><WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} /></>
+      ? <><QuietItems key="quiet" items={asks.quiet.filter(i => i !== item || !blockShown(asks, awaiting))} route={route} /><WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} /></>
       : <UnitSections key="unit" ctx={ctx} detail={detail} unit={unit} jump={jump} rejection={unitItem(SPECIALIST_KIND)} />}
   </>
 }

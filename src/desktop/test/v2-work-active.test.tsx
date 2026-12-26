@@ -42,7 +42,7 @@ const row = (id: string, over: Rec = {}) => ({
   latest_activity_ms: NOW - HOUR, progress: { done: 1, total: 3 }, paused: false, uncertain: null, decision_count: 0, items: [], ...over,
 })
 const ORCHARD = row(WS, { title: 'Signal Orchard', status: 'needs_you', status_label: 'Needs you', summary: '3 decisions · 1 Unit + 1 question', decision_count: 3, items: [ref(A), ref(B), ref(Q)] })
-const LOOSE_ROW = row('loose', { workstream: null, title: 'Which legend?', repo: null, status: null, status_label: 'Needs you', summary: 'Question', progress: null, paused: null, decision_count: 1, items: [ref(LOOSE)] })
+const LOOSE_ROW = row('item:loose', { workstream: null, title: 'Which legend?', repo: null, status: null, status_label: 'Needs you', summary: 'Question', progress: null, paused: null, decision_count: 1, items: [ref(LOOSE)] })
 const FINISHED = row('fin', { title: 'Old maps', status: 'waiting', status_label: 'Finished', summary: 'Finished', created_ms: NOW - 72 * HOUR })
 
 type Row = ReturnType<typeof row>
@@ -103,11 +103,11 @@ describe('Work: Active', () => {
     const m = mountArea('page')
     let tree = at(m)
     expect(view(tree)).toEqual([['Active 3', 'true'], ['All 40', 'false']])
-    expect(rowsIn(tree).map(r => r.props['data-row'])).toEqual([WS, 'loose', 'move'])
+    expect(rowsIn(tree).map(r => r.props['data-row'])).toEqual([WS, 'item:loose', 'move'])
     expect(normText(get(part(tree, 'needs-you'), n => n.type === 'h3'))).toBe('Needs you 2 · 4 decisions')
     expect(normText(get(part(tree, 'in-progress'), n => n.type === 'h3'))).toBe('In progress 1')
     expect(normText(rowOf(tree, WS))).toBe('Signal Orchard Age 3h orchard · 3 decisions · 1 Unit + 1 question 1/3 Units settled')
-    expect(normText(rowOf(tree, 'loose'))).toBe('Which legend? Age 3h No Repository · Question')
+    expect(normText(rowOf(tree, 'item:loose'))).toBe('Which legend? Age 3h No Repository · Question')
     expect([fold(tree, 'finished'), fold(tree, 'idle')].map(b => [normText(b), b.props['aria-expanded']])).toEqual([['Finished, not marked Done 1', 'false'], ['No activity for 14 days 1', 'false']])
     expect(part(tree, 'maintenance')).toBeNull()
     tap(fold(tree, 'finished'))
@@ -132,7 +132,7 @@ describe('Work: Active', () => {
     const m = mountArea('page')
     let tree = at(m, `${WORK}&repo=orchard`)
     tap(rowOf(tree, WS))
-    tap(rowOf(tree, 'loose'))
+    tap(rowOf(tree, 'item:loose'))
     expect(env.navigations).toEqual([`/factonio?tab=work&ws=${WS}&repo=orchard`, '/factonio?tab=work&item=loose&repo=orchard'])
     tree = at(m, `${WORK}&item=a`)
     expect(rowsIn(tree).filter(r => r.props['aria-current'] === 'true').map(r => r.props['data-row'])).toEqual([WS])
@@ -141,6 +141,22 @@ describe('Work: Active', () => {
     expect([fold(tree, 'finished').props['aria-expanded'], rowOf(tree, 'fin').props['aria-current']]).toEqual(['true', 'true'])
     tap(fold(tree, 'finished'))
     expect(fold(at(m, `${WORK}&ws=fin`), 'finished').props['aria-expanded']).toBe('false')
+  })
+
+  test('a Workstream named like a loose question and that question each open their own detail', () => {
+    const twin = row('loose', { decision_count: 1, items: [ref(Q)] })
+    serve(ok(indexOf({ needs_you: [twin, LOOSE_ROW] })))
+    const m = mountArea('page')
+    const tree = at(m)
+    tap(rowOf(tree, 'loose'))
+    tap(rowOf(tree, 'item:loose'))
+    expect(env.navigations).toEqual(['/factonio?tab=work&ws=loose', '/factonio?tab=work&item=loose'])
+    expect(new Set(rowsIn(tree).map(r => r.props['id'])).size).toBe(2)
+    const current = (hash: string) => rowsIn(at(m, hash)).filter(r => r.props['aria-current'] === 'true').map(r => r.props['data-row'])
+    expect([current(`${WORK}&ws=loose`), current(`${WORK}&item=loose`)]).toEqual([['loose'], ['item:loose']])
+    // Shown by default, the question is still its item.
+    serve(ok(indexOf({ needs_you: [LOOSE_ROW] })), { items: [LOOSE] })
+    expect(shownIds(show())).toEqual(['loose'])
   })
 
   test('Active and All share the Repository filter and keep the selection; a status link opens All, which remembers its status', () => {
@@ -206,6 +222,41 @@ describe('Work: the selected Workstream', () => {
     expect(selected(at(m))).toEqual(['false', 'newer'])
     index = indexOf({ in_progress: [ORCHARD] })
     expect(normText(detail(at(m)))).toContain('Nothing is selected')
+  })
+
+  test('a Unit or a stage opened from the Workstream shown by default names it, so All keeps it; showing it writes no route', () => {
+    serve(ok(FULL))
+    const m = mountArea('page')
+    let tree = at(m, `${WORK}&repo=orchard`)
+    expect(env.navigations).toEqual([])
+    press(detail(tree), 'open-unit')
+    const opened = env.navigations.at(-1) ?? ''
+    expect(opened).toBe(`/factonio?tab=work&ws=${WS}&unit=pr%3A1&repo=orchard`)
+    tap(get(detail(tree), byAttr('data-stage', 'design')))
+    expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}&stage=design&repo=orchard`)
+    press(detail(tree), 'crumb-work')
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=work&repo=orchard')
+    tree = at(m, `#${opened}`)
+    fire(find(get(tree, byAttr('aria-label', 'View')), byAttr('data-value', 'all')))
+    expect(normText(detail(at(m, `#${env.navigations.at(-1)}`)))).toContain('Collect readings')
+  })
+
+  test('an item that needs nothing is shown exactly once, whatever the Workstream asks', () => {
+    const DESIGN = item('design', { kind: 'approve_design', title: 'Approve the design', actions: [{ ...action('design'), kind: 'approve_design' }] })
+    const other = item('other', { unit_key: 'pr:1', needs_you: false, lane: 'handled', lane_reason: 'A worker has it.', actions: [] })
+    const awaiting = (ws: string) => detailOf(ws, { framing: { define: 'done', design: 'awaiting' }, units: [], actions: DESIGN.actions })
+    const calm = (ws: string) => detailOf(ws, { needs_you_count: 0 })
+    for (const [name, items, served, listed, hash] of [
+      ['a Unit decides', [A, QUIET, other], detailOf, ['quiet', 'other'], ''], ['a design waits', [DESIGN, QUIET, other], awaiting, ['quiet', 'other'], ''],
+      ['a design waits, its step open', [DESIGN, QUIET, other], awaiting, ['quiet', 'other'], '&stage=design'], ['a design waits beside a decision', [A, DESIGN, QUIET, other], awaiting, ['quiet', 'other'], ''],
+      ['a design waits, its item unread', [QUIET, other], awaiting, ['quiet', 'other'], ''], ['nothing waits', [QUIET, other], calm, ['other'], ''],
+    ] as const) {
+      serve(ok(FULL), { items: [...items], detail: served })
+      const pane = detail(show(`${WORK}&ws=${WS}${hash}`))
+      const links = findAll(pane, byAttr('data-action', 'pick-item')).map(h => h.node.props['data-id'])
+      expect([name, links]).toEqual([name, [...listed]])
+      expect([name, normText(pane).split('Nothing waits on it.').length - 1]).toEqual([name, listed.length === 1 ? 1 : 0])
+    }
   })
 
   test('a decision recorded here leaves every count at once, and its Workstream keeps its row', async () => {

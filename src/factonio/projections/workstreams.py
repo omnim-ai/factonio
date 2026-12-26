@@ -48,7 +48,7 @@ from ..trail import receipt_history_from_trail, rejection_dismissals
 from ..verification.retry_charges import NO_RECORDS
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, specialists, stack_parent, store, taxonomy
 from . import unit_history
-from .work_facts import work_facts
+from .work_facts import last_activity, work_facts
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
 from .workstream_reads import RetryRepo, load_retry_inputs, load_runs as _runs, load_stop_events, start_whys as _start_whys
@@ -404,6 +404,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     framing_raw = [c for c in _framing_raw(facts, unit_rows) if str(c.get("id")) not in amends]
     detail_arenas = [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None]
     countersigns = unit_history.index_countersigns(rows)
+    latest_ms, undated_ms = last_activity(facts, summary["latest_activity_at"])
     detail = dependencies.attach({
         "workstream": facts.workstream,
         "title": workstream_title(facts.workstream, facts.meta.get("display_name"), facts.start_why, facts.cards,
@@ -419,7 +420,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
         "active": is_active(facts.cards, closed),
         "audit_count": len(facts.audit),
-        "latest_activity_ms": epoch_ms(summary["latest_activity_at"]), "created_ms": epoch_ms(summary["created_at"]),
+        "latest_activity_ms": latest_ms, "created_ms": epoch_ms(summary["created_at"]),
         "version": facts.version, "paused": None, "pause": None,  # served per request (`workstream_pause.with_pause`)
         "arenas": detail_arenas,
         "actions": [*design_actions(facts, rows), *owner_gates.actions_of(gates, unit_of, None)], "human_decision_count": facts.human_decisions,
@@ -430,8 +431,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     return detail, {**attention, "gates": gates, "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "rejections": {
         _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(unit_rows, facts),
                     "stack_waits": dependencies.stack_waits(detail, [u["cards"] for u in unit_rows], rounds, facts.stacks),
-                    "work": work_facts(unit_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
-                                       detail["dependency_plan"], detail["planned_units"], facts.spec_text, facts.spec_readable)}
+                    "work": {"undated_ms": undated_ms, **work_facts(unit_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
+                                       detail["dependency_plan"], detail["planned_units"], facts.spec_text, facts.spec_readable)}}
 
 
 def _gates(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]], replies: Sequence[Mapping[str, Any]],

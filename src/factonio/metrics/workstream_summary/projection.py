@@ -241,8 +241,11 @@ _META_FIELDS = ("read_only", "report_exists", "planned_units", "max_retries", "c
                 "waiting_reason", "merged_prs")
 
 
-def _latest_activity(cards: Sequence[Card]) -> float:
-    return max((num_or_zero(c.get("started_at")) or num_or_zero(c.get("created_at")) for c in cards), default=0.0)
+def _latest_activity(cards: Sequence[Card], trail_rows: Optional[Sequence[Any]]) -> float:
+    """The newest creation, start or completion of a card, or recorded merged landing (epoch seconds; ``0`` without)."""
+    times = [num_or_zero(c.get(key)) for c in cards for key in ("created_at", "started_at", "completed_at")]
+    times += [ms / 1000 for row in trail_rows or () if (ms := _landing_ms(row)) is not None]
+    return max((t for t in times if t < math.inf), default=0.0)
 
 
 def _created_at(cards: Sequence[Card]) -> Optional[float]:
@@ -461,7 +464,7 @@ def workstream_projection(workstream: str, cards: Sequence[Card], meta: Optional
         "card_count": len(scope.cards),
         "running_count": running,
         "can_archive": bool(WORKSTREAM_RE.fullmatch(workstream)) and bool(scope.cards) and running == 0,
-        "latest_activity_at": _latest_activity(scope.cards),
+        "latest_activity_at": _latest_activity(scope.cards, trail_rows),
         "created_at": _created_at(scope.cards),
         "has_live_checks": has_live_checks(meta),
         "state": state,

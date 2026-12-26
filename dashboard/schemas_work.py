@@ -25,7 +25,8 @@ class WorkProgressV2(_Wire):  # settled Units of every known one
 
 
 class WorkRowV2(_Wire):
-    """One Workstream, or (``workstream`` null) one inbox item no Workstream owns; ``id`` is its slug or item id."""
+    """One Workstream, or (``workstream`` null) one inbox item no Workstream owns; ``id`` is its slug, or
+    ``item:`` and the item's id (no slug holds a ``:``), so no two rows share one."""
 
     id: str = Field(min_length=1)
     workstream: Optional[str]
@@ -47,7 +48,7 @@ class WorkRowV2(_Wire):
         ids = [i.id for i in self.items]
         if len(set(ids)) != len(ids) or self.decision_count != sum(1 for i in self.items if i.lane == "needs_you"):
             raise ValueError("items are distinct and decision_count is how many of them need the owner")
-        if self.id != self.workstream and (self.workstream is not None or ids != [self.id]):
+        if self.id != self.workstream and (self.workstream is not None or [f"item:{i}" for i in ids] != [self.id]):
             raise ValueError("a row is one Workstream or exactly one loose item")
         return self
 

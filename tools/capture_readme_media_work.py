@@ -39,7 +39,7 @@ function wkRow(w, items) {
     progress: total ? { done: w.units.filter(wkSettled).length, total: Math.max(total, w.units.length) } : null, paused: w.paused ?? false, uncertain: w.work_doubt ?? null,
     decision_count: asks.length, items: refs };
 }
-const wkLoose = (i) => ({ id: i.id, workstream: null, title: i.title, repo: i.repo, status: null, status_label: RAIL_LABEL[wkLane(i)] ?? (wkLane(i) === 'maintenance' ? 'Maintenance' : 'Being handled'),
+const wkLoose = (i) => ({ id: `item:${i.id}`, workstream: null, title: i.title, repo: i.repo, status: null, status_label: RAIL_LABEL[wkLane(i)] ?? (wkLane(i) === 'maintenance' ? 'Maintenance' : 'Being handled'),
   summary: i.lane_reason || wkRef(i).label, created_ms: i.created_ms ?? null, latest_activity_ms: null, progress: null, paused: null, uncertain: null,
   decision_count: wkLane(i) === 'needs_you' ? 1 : 0, items: [wkRef(i)] });
 const wkGroup = (w, row) => (row.decision_count > 0 ? 'needs_you' : w.status === 'done' ? (row.items.length ? 'maintenance' : null) : w.work_group ?? 'in_progress');

@@ -75,17 +75,21 @@ function SelectedGate({ ctx, id }: { ctx: PluginContext; id: string }) {
     </CapabilityGate>
 }
 
+/** The detail's own moves name the Workstream it shows, routed or shown by default; an explicit `ws` still wins. */
+const goIn = (ws: string, go: Go): Go => next => go({ ws, ...next })
+
 /** `Back to Work` sits outside every load state, so a failing read never strands a narrow page on the detail. */
 function Detail({ ctx, sel, route, go, onBack }: { ctx: PluginContext; sel: Selection; route: WsRoute; go: Go; onBack: () => void }) {
   if (sel === null) return <Calm title="Nothing is selected" help="Pick a gate or a workstream on the left." />
   return <>
     <BackToWork key="back" onBack={onBack} />
-    {'item' in sel ? <SelectedGate key="d" ctx={ctx} id={sel.item} /> : <Inspector key="d" ctx={ctx} ws={sel.ws} route={route} go={go} />}
+    {'item' in sel ? <SelectedGate key="d" ctx={ctx} id={sel.item} /> : <Inspector key="d" ctx={ctx} ws={sel.ws} route={route} go={goIn(sel.ws, go)} />}
   </>
 }
 
+/** A loose row holds exactly its item. */
 const targetOf = (row: WorkRowV2): { readonly item: string } | { readonly ws: string; readonly unit: null } =>
-  (row.workstream === null ? { item: row.id } : { ws: row.workstream, unit: null })
+  (row.workstream === null ? { item: row.items[0]?.id ?? row.id } : { ws: row.workstream, unit: null })
 
 /** The row shown by default: the first that needs the owner, kept while it still does, so a newer one never takes the
  * place of what is being read or typed. */

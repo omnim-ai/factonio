@@ -3,7 +3,8 @@
 `work_index` folds the views of one `workstreams.load_scope` read and its global inbox into lightweight entries; `active_view` groups
 them for one request from what no view version keys: the pause states, the clock and the Repository filter. Pending
 decisions win over every other fact. A Workstream is ``finished`` or ``idle`` only on complete evidence: anything unread
-or unconfirmed keeps it visible in ``in_progress`` with the doubt named. A plan that only cannot be matched to the started
+or unconfirmed keeps it visible in ``in_progress`` with the doubt named, and so does activity whose time no store
+recorded, unless it is bounded to 14 days ago. A plan that only cannot be matched to the started
 Units is named too, but quiet work still folds as ``idle``. Counts always cover the whole matching set.
 """
 
@@ -21,6 +22,7 @@ IDLE_MS = 14 * 86_400_000
 FINISHED_LABEL = "Finished"
 _LANE_LABELS: dict[str, str] = dict(taxonomy.INBOX_LANES)
 _TYPE_LABELS: dict[str, str] = dict(taxonomy.INTERVENTION_TYPES)
+LOOSE_ROW_PREFIX = "item:"  # no Workstream slug holds a ``:``, so the row of a loose item never shares a Workstream's id
 _SETTLED_ACTIVITY = frozenset({"merged", "closed"})
 _ROW_KEYS = ("id", "workstream", "title", "repo", "status", "created_ms", "latest_activity_ms", "progress", "items")
 
@@ -98,7 +100,7 @@ def _workstream_entry(detail: Mapping[str, Any], facts: Mapping[str, Any], items
 
 def _loose_entry(item: Mapping[str, Any]) -> Entry:
     ref = _item_ref(item)
-    return {"id": item["id"], "workstream": None, "title": item["title"], "repo": item["repo"], "status": None,
+    return {"id": f"{LOOSE_ROW_PREFIX}{item['id']}", "workstream": None, "title": item["title"], "repo": item["repo"], "status": None,
             "status_label": _LANE_LABELS[item["lane"]], "created_ms": item["created_ms"], "latest_activity_ms": None,
             "progress": None, "line": item["lane_reason"] or ref["label"], "items": [ref]}
 
@@ -133,10 +135,17 @@ def _blocking_doubt(entry: Entry, paused: Optional[bool]) -> Optional[str]:
     return "Last activity unknown" if entry["latest_activity_ms"] is None else None
 
 
-def doubt(entry: Entry, paused: Optional[bool]) -> Optional[str]:
-    """What is unknown about an open Workstream, in words: `_blocking_doubt`, then a plan its Units do not confirm."""
-    unproven = "Plan not confirmed" if entry["facts"]["plan"] == "unproven" else None
-    return " · ".join(filter(None, [_blocking_doubt(entry, paused), unproven])) or None
+def _is_quiet(since_ms: Optional[int], now_ms: int) -> bool:
+    return since_ms is not None and now_ms - since_ms >= IDLE_MS
+
+
+def doubt(entry: Entry, paused: Optional[bool], now_ms: int) -> Optional[str]:
+    """What is unknown about an open Workstream, in words: `_blocking_doubt`, else activity without a recorded time that
+    may be newer than an old last one; then a plan its Units do not confirm."""
+    facts = entry["facts"]
+    undated = _is_quiet(entry["latest_activity_ms"], now_ms) and not _is_quiet(facts["undated_ms"], now_ms)
+    known = _blocking_doubt(entry, paused) or ("Last activity not confirmed" if undated else None)
+    return " · ".join(filter(None, [known, "Plan not confirmed" if facts["plan"] == "unproven" else None])) or None
 
 
 def group_of(entry: Entry, paused: Optional[bool], now_ms: int) -> Optional[str]:
@@ -151,13 +160,13 @@ def group_of(entry: Entry, paused: Optional[bool], now_ms: int) -> Optional[str]
         return "in_progress"
     if facts["settled"] and not facts["live"] and facts["plan"] in ("absent", "complete"):
         return "finished"
-    return "idle" if now_ms - entry["latest_activity_ms"] >= IDLE_MS else "in_progress"
+    return "idle" if all(_is_quiet(t, now_ms) for t in (entry["latest_activity_ms"], facts["undated_ms"])) else "in_progress"
 
 
-def _row(entry: Entry, group: str, paused: Optional[bool]) -> dict[str, Any]:
+def _row(entry: Entry, group: str, paused: Optional[bool], now_ms: int) -> dict[str, Any]:
     pending = _pending(entry["items"])
-    unknown = doubt(entry, paused) if entry["workstream"] is not None and not entry["closed"] else None
-    done = group == "finished"
+    done = group == "finished"  # proven whatever its last activity
+    unknown = doubt(entry, paused, now_ms) if entry["workstream"] is not None and not entry["closed"] and not done else None
     line = _decision_line(pending) if pending else FINISHED_LABEL if done else None if paused else entry["line"]
     summary = " · ".join(filter(None, [PAUSED_LABEL if paused else None, line, None if pending else unknown]))
     label = PAUSED_LABEL if paused else FINISHED_LABEL if done else entry["status_label"]
@@ -165,8 +174,9 @@ def _row(entry: Entry, group: str, paused: Optional[bool]) -> dict[str, Any]:
             "uncertain": unknown, "decision_count": len(pending)}
 
 
-def _row_order(row: Mapping[str, Any]) -> tuple[bool, int, str]:
-    return row["created_ms"] is None, -(row["created_ms"] or 0), row["id"]
+def _row_order(row: Mapping[str, Any]) -> tuple[bool, int, str, str]:
+    """Newest created first, undated last, then the Workstream slug or the loose item's own id."""
+    return row["created_ms"] is None, -(row["created_ms"] or 0), row["workstream"] or row["items"][0]["id"], row["id"]
 
 
 def _section(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -196,9 +206,9 @@ def active_view(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: 
         if group is None:
             continue
         if repo is None or repo.matches(entry["repo"]):
-            grouped[group].append(_row(entry, group, state))
+            grouped[group].append(_row(entry, group, state, now_ms))
         elif not entry["repo"] and group == "needs_you":
-            outside.append(_row(entry, group, state))
+            outside.append(_row(entry, group, state, now_ms))
     matching = [e for e in index.workstreams if repo is None or repo.matches(e["repo"])]
     unread = any(paused.get(e["workstream"]) is None or e["facts"]["plan"] == "unreadable"
                  for e in matching if not e["closed"])

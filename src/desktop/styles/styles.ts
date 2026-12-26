@@ -427,9 +427,11 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-wrap[data-tab="work"] > .fc2-page-head { flex: none; margin-bottom: 0; }
 .fc2-panel[data-tab="work"] { flex: 1 1 auto; min-height: 0; padding-top: 0; }
 .fc2-work { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: 100%; }
-/* The padding holds the focus outline of whatever sits at a pane's edge; the scroll padding keeps it clear on reveal. */
-.fc2-work-list, .fc2-work-detail { box-sizing: border-box; min-width: 0; margin: 0 -4px; padding: 14px 4px 32px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-padding: 8px 0; }
+/* The padding holds the focus outline of whatever sits at a pane's edge, the margin the pane's own, outside its scrolled
+   text; the scroll padding keeps both clear on reveal. */
+.fc2-work-list, .fc2-work-detail { box-sizing: border-box; min-width: 0; margin: 2px -4px; padding: 12px 4px 30px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scroll-padding: 8px 0; }
 :is(.fc2-work-list, .fc2-work-detail):focus { outline: none; }
+:is(.fc2-work-list, .fc2-work-detail):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 0; }
 @media (max-height: 500px) {
   .fc2-wrap[data-tab="work"] { height: auto; min-height: 100%; }
   .fc2-work { height: auto; }
@@ -504,7 +506,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
      short window, where the page scrolls, releases them. */
   @media not (max-height: 500px) {
     .fc2-work-list:has(> .fc2-work-bar) { padding-top: 0; }
-    .fc2-work-list > .fc2-work-bar { position: sticky; top: 0; z-index: 1; flex-wrap: nowrap; margin: 0 -4px; padding: 14px 4px 8px; background: var(--ui-chat-surface-background); }
+    .fc2-work-list > .fc2-work-bar { position: sticky; top: 0; z-index: 1; flex-wrap: nowrap; margin: 0 -4px; padding: 12px 4px 8px; background: var(--ui-chat-surface-background); }
     .fc2-work-bar ~ *, .fc2-work-bar ~ * * { scroll-margin-top: 60px; }
   }
 }
