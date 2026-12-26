@@ -29,11 +29,11 @@ from . import publish_rules as core
 from .forge import FORGE_ERRORS, entry_checkout, format_change_ref, repo_forge, repo_identity
 from .git_ops import lookup_remote_branch
 from .integration_mirror import IntegrationRefused, read_fork_default
+from .land_fork import unit_evidence
 from .publish_change import (
     create_via_forge, finish_published, local_preconditions, new_result, record_publish, shadow_refusal,
 )
 from .publish_remote import LOOKUP_TIMEOUT_S, push_commit, push_destination
-from .publish_verify import unit_proof
 
 # Patch seams (`factonio.repos._run_git`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -245,7 +245,7 @@ def _read(decision: DeliveryDecision, current: Current, result: Result) -> _Fact
     body, _, _ = local_preconditions(_stop, result, entry, cwd, title=terms["title"], body=terms["body"], body_file=None,
                                      branch=decision.change, base=base, remote=str(route.remote), sha=sha, consent=consent)
     shadow_refusal(_stop, cwd, sha)
-    refusal, proof = unit_proof(route.registered_repo, decision.change, sha, base, str(route.workstream))
+    refusal, proof = unit_evidence(route, sha)
     result["verification"] = proof or {"verified": False, "reason": refusal}
     # A Unit owes no specialist review: those judge the combined branch.
     allowed = publish_authorization(head_status="exact", local_verified=refusal is None, specialist_state="not_applicable",

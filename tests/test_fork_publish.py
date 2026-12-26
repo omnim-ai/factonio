@@ -204,10 +204,10 @@ class _Fork(_Verify):
 
 
 @contextlib.contextmanager
-def _fork(config: dict[str, str] = GITHUB, *, present: bool = False, policy: str = "auto", verified: bool = True
-          ) -> Iterator[_Fork]:
+def _fork(config: dict[str, str] = GITHUB, *, present: bool = False, policy: str = "auto", verified: bool = True,
+          kind: type[_Fork] = _Fork) -> Iterator[Any]:
     with _flow(config) as fx:
-        fork = _Fork(fx, present)
+        fork = kind(fx, present)
         _set_repo_field(fx.slug, integration_publish_policy=policy)
         if verified:
             fork.verified()

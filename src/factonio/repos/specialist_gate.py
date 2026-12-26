@@ -702,10 +702,10 @@ Landings = dict[tuple[type, Any], Mapping[str, Any]]  # (type, change_id) -> its
 
 
 def _landing_index(rows: Iterable[Mapping[str, Any]]) -> Landings:
-    """`_landing_rows` (newest first) by exact Change: a number never equals a boolean, a float or a branch."""
+    """`_landing_rows` (newest first) by exact upstream Change: a number never equals a boolean, a float or a branch."""
     out: Landings = {}
     for ev in (row["evidence"] for row in rows):
-        if isinstance(cid := ev.get("change_id"), (int, str)):
+        if isinstance(cid := ev.get("change_id"), (int, str)) and not on_fork(ev):
             out.setdefault((type(cid), cid), ev)
     return out
 

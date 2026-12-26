@@ -40,7 +40,7 @@ def _record(kwargs: Mapping[str, Any]) -> Optional[str]:
         return None
     from ..foundation.store_kanban import open_kanban_ro
     from .specialist_gate import attempt_result
-    from ..trail.decisions import log_decision_once
+    from ..trail import log_decision_once
     from ..trail.reserved_rows import specialist_result_id
 
     conn = open_kanban_ro(db_path, strict=True)

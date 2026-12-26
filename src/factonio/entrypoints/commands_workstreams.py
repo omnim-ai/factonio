@@ -343,15 +343,18 @@ def build_change_gate_parser(p: Any) -> Any:
     )
     p.add_argument("--verified-sha", default=None, help="HEAD the verdicts were given on (patch continuity).")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
+    p.add_argument("--target", choices=list(DELIVERY_TARGETS), default=None,
+                   help="'integration' reads the Change on the configured fork (needs --workstream; not with --stack).")
+    p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail; required with --target integration.")
     return p
 
 
-def _handle_stack_gate(args: Any, as_json: bool) -> None:
+def _handle_stack_gate(args: Any, as_json: bool, trail: dict[str, Any]) -> None:
     from ..repos import inspect_stack_gate
 
     try:
         numbers = [int(tok) for tok in str(args.stack).replace(" ", "").split(",") if tok]
-        stack = inspect_stack_gate(args.repo, numbers, fetch=bool(args.fetch), **cli_trail_context())
+        stack = inspect_stack_gate(args.repo, numbers, fetch=bool(args.fetch), **trail)
     except ValueError as exc:
         stack = {"ok": False, "error": str(exc), "ready_to_merge": False}
     if as_json:
@@ -418,20 +421,32 @@ def _print_pr_gate(res: dict[str, Any]) -> None:
         print(f"  Blocker: {b}")
 
 
+def _named_gate(args: Any, trail: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The Merge Gate an explicit ``--target`` reads; ``None`` when it is the direct one. `DeliveryRefused` without a route."""
+    from .agent_tools import effective_tool_policy
+    from .agent_tools_delivery import bound_gate, inspected_restriction
+
+    call = {"repo": args.repo, "target": args.target, "change_id": args.change_id, "verified_head_sha": args.verified_sha,
+            "stack_change_ids": args.stack}
+    return bound_gate(inspected_restriction(call, args.workstream, effective_tool_policy), call, card_id=trail["card_id"],
+                      actor=trail["actor"])
+
+
 def handle_change_gate(args: Any, as_json: bool, plugin_dir: Path) -> None:
     from ..repos import RepoNotFoundError, inspect_change_gate
 
-    if getattr(args, "stack", None):
-        _handle_stack_gate(args, as_json)
-        return
-    if args.change_id is None:
-        emit_error_and_exit("pass a change_id or --stack 12,13,14", as_json, stream=sys.stdout)
+    trail = {**cli_trail_context(), **({"workstream": args.workstream} if args.workstream else {})}
     try:
-        res = inspect_change_gate(
-            args.repo, args.change_id, verified_head_sha=args.verified_sha, fetch=bool(args.fetch),
-            **cli_trail_context(),
-        )
-    except (RepoNotFoundError, ValueError) as exc:
+        res = None if args.target is None else _named_gate(args, trail)
+        if res is None and args.stack:
+            _handle_stack_gate(args, as_json, trail)
+            return
+        if args.change_id is None:
+            emit_error_and_exit("pass a change_id or --stack 12,13,14", as_json, stream=sys.stdout)
+        if res is None:
+            res = inspect_change_gate(args.repo, args.change_id, verified_head_sha=args.verified_sha, fetch=bool(args.fetch),
+                                      **trail)
+    except (RepoNotFoundError, PermissionError, ValueError) as exc:
         emit_error_and_exit(exc, as_json, stream=sys.stdout)
     if as_json:
         emit_json(res)
@@ -522,6 +537,39 @@ def build_publish_change_parser(p: Any) -> Any:
     return p
 
 
+def _named_landing(args: Any) -> Optional[dict[str, Any]]:
+    """What a landing with an explicit ``--target`` did; ``None`` when it is a direct one. The owner's own call is the
+    approval of exactly these terms, whatever the policy."""
+    from ..repos import deliver_bound
+    from .agent_tools_delivery import resolve_call
+
+    refused = {"ok": False, "refused": True, "merged": False, "queued": False, "local_synced": False, "target": args.target}
+    call = {name: value for name in ("repo", "change_id", "target", "expected_head_sha", "method")
+            if (value := getattr(args, name)) is not None}
+    call |= {"delete_branch": not args.keep_branch, "allow_patch_continuity": bool(args.allow_patch_continuity),
+             "allow_stacked_merge": bool(args.allow_stacked_merge), "fetch": bool(args.fetch)}
+    found = resolve_call("factonio_land_change", call, args.workstream, lambda *_: "auto")
+    if found.refusal is not None:
+        return {**refused, "check": found.refusal.check, "error": f"Refused before any merge: {found.refusal}."}
+    if found.route is None or not found.route.bound:
+        return None
+    if found.decision is None:
+        return {**refused, "check": "invalid_input", "error": "a Change number, a full --expected-head-sha, a merge method of "
+                                                             "the forge and a single-line Workstream are required"}
+    return deliver_bound(found.decision, card_id=args.card_id, actor="cli")
+
+
+def run_land_change(args: Any) -> dict[str, Any]:
+    from ..repos import land_change
+
+    named = None if args.target is None else _named_landing(args)
+    return named if named is not None else land_change(
+        args.repo, args.change_id, expected_head_sha=args.expected_head_sha, method=args.method,
+        delete_branch=not args.keep_branch, allow_patch_continuity=bool(args.allow_patch_continuity),
+        allow_stacked_merge=bool(args.allow_stacked_merge), fetch=bool(args.fetch), workstream=args.workstream,
+        card_id=args.card_id, actor="cli")
+
+
 def _named_delivery(args: Any) -> Optional[dict[str, Any]]:
     """What a publication with an explicit ``--target`` did; ``None`` when it is a direct one. The owner's own call is the
     approval of exactly these terms, whatever the policy."""
@@ -584,6 +632,9 @@ def build_land_change_parser(p: Any) -> Any:
                    help="Accept a live head whose `git patch-id --stable` matches the verified patch.")
     p.add_argument("--allow-stacked-merge", action="store_true", help="Land a stacked Change into its parent branch.")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
+    p.add_argument("--target", choices=list(DELIVERY_TARGETS), default=None,
+                   help="'integration' lands a published Unit on the configured fork, onto its Workstream's integration branch "
+                        "(needs --workstream).")
     p.add_argument("--workstream", default=None,
                    help="Workstream for the Decision Trail; when several reviewed this Change, also the one whose "
                         "Verify round must pass.")
@@ -598,10 +649,12 @@ def print_land(res: dict[str, Any], repo: str, change_id: Any) -> None:
         state = "Landed" if res.get("merged") else "Queued"
         print(f"{state} {repo}#{change_id} at {res.get('head_sha')} ({res.get('method')})")
         _print_child_protection(res.get("child_protection"))
-        if res.get("trail_recorded") is False:
+        if res.get("trail_recorded") is False or res.get("error") and "target" in res:
             print(f"Warning: {res.get('warning') or res.get('error')}", file=sys.stderr)
+        if res.get("hold"):
+            print(f"Hold: {res['hold']}", file=sys.stderr)
         return
-    print(f"Refused: {res.get('error')}", file=sys.stderr)
+    print(f"{'Unconfirmed' if res.get('unconfirmed') else 'Refused'}: {res.get('error')}", file=sys.stderr)
 
 
 def _print_child_protection(report: Any) -> None:

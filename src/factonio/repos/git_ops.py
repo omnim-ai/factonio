@@ -231,12 +231,13 @@ def ensure_worktrees_excluded(repo_path: str | Path) -> dict[str, Any]:
         return {**out, "reason": str(exc)}
 
 
-def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str] = None) -> Optional[str]:
+def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str] = None, exact: bool = False) -> Optional[str]:
     """Return the stable `git patch-id` of a commit, range, or merge-base diff (None if empty).
 
     - ``base_ref`` given: ``git diff <base_ref>...<rev>`` (all PR commits since the merge-base).
     - ``rev`` contains ``..``: ``git diff <rev>``.
     - Otherwise: ``git show --format= --patch <rev>``.
+    - ``exact``: whitespace and binary contents count too, which ``--stable`` ignores; no user diff setting hides any.
     Raises ``ValueError`` for unsafe refs and ``RuntimeError`` on git failures.
     """
     cwd = Path(repo_path)
@@ -248,12 +249,14 @@ def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str]
         diff_args = ["diff", rev]
     else:
         diff_args = ["show", "--format=", "--patch", rev]
+    if exact:
+        diff_args[1:1] = ["--binary", "--full-index", "--no-ext-diff", "--no-textconv"]
     diff = _facade._run_git([*diff_args, "--"], cwd=cwd, timeout=120)
     if diff.returncode != 0:
         raise RuntimeError(git_err(diff, diff_args[0]))
     if not diff.stdout.strip():
         return None
-    pid = _facade._run_git(["patch-id", "--stable"], cwd=cwd, input_text=diff.stdout, timeout=120)
+    pid = _facade._run_git(["patch-id", "--verbatim" if exact else "--stable"], cwd=cwd, input_text=diff.stdout, timeout=120)
     if pid.returncode != 0:
         raise RuntimeError(git_err(pid, "patch-id"))
     tokens = pid.stdout.split()
@@ -274,10 +277,12 @@ def verify_patch_continuity(
     *,
     base_ref: Optional[str] = None,
     verified_base_ref: Optional[str] = None,
+    exact: bool = False,
 ) -> dict[str, Any]:
     """Check whether `head_sha` carries the same patch as the verified commit (`git patch-id --stable`).
 
-    A verdict stays valid across mechanical rebases when the stable patch-ids match.
+    A verdict stays valid across mechanical rebases when the stable patch-ids match. With ``exact`` the patches must
+    also be equal in whitespace and binary contents (`compute_patch_id`).
     """
     try:
         cwd = Path(repo_path)
@@ -286,6 +291,9 @@ def verify_patch_continuity(
         same_commit = verified_rev == head_rev
         verified_pid = compute_patch_id(cwd, verified_rev, base_ref=verified_base_ref or base_ref)
         head_pid = compute_patch_id(cwd, head_rev, base_ref=base_ref)
+        identical = not exact or same_commit or (
+            compute_patch_id(cwd, verified_rev, base_ref=verified_base_ref or base_ref, exact=True)
+            == compute_patch_id(cwd, head_rev, base_ref=base_ref, exact=True))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return {
             "ok": False,
@@ -298,7 +306,7 @@ def verify_patch_continuity(
         continuous, reason = True, "same commit"
     elif verified_pid is None or head_pid is None:
         continuous, reason = False, "empty diff; patch-id unavailable"
-    elif verified_pid == head_pid:
+    elif verified_pid == head_pid and identical:
         continuous, reason = True, "patch-id match (mechanical rebase)"
     else:
         continuous, reason = False, "patch-id mismatch (content changed since verification)"
@@ -507,10 +515,12 @@ def assess_trunk_drift(
     remote: str = "origin",
     fetch: bool = False,
     workflow_globs: Optional[Iterable[str]] = None,
+    base_sha: Optional[str] = None,
 ) -> dict[str, Any]:
     """Compare files changed on `<remote>/<base>` vs. the PR since their merge-base.
 
-    ``base_branch`` (a stacked PR's true ``baseRefName``) takes precedence over ``default_branch``.
+    ``base_branch`` (a stacked PR's true ``baseRefName``) takes precedence over ``default_branch``. ``base_sha`` compares
+    with exactly that commit instead of the remote-tracking branch.
     ``policy`` tiers the drift: ``clean`` (trunk not ahead), ``workflow_rebase_required`` (trunk touched a
     CI definition matching ``workflow_globs``, the forge's; default `DEFAULT_WORKFLOW_GLOBS`), ``generated_rebase_required`` (every overlapping file is ``linguist-generated``
     per the trunk ref's ``.gitattributes``), ``overlap_rebase_required`` (trunk and PR touched the same file),
@@ -523,7 +533,7 @@ def assess_trunk_drift(
         branch = validate_default_branch(base_branch or default_branch)
         remote = validate_remote(remote)
         head_ref = validate_git_ref(head_ref, "head_ref")
-        trunk_ref = f"{remote}/{branch}"
+        trunk_ref = validate_git_ref(base_sha, "base_sha") if base_sha else f"{remote}/{branch}"
         merge_base, ahead, trunk_raw, pr_raw = _collect_drift_inputs(cwd, trunk_ref, head_ref, remote, branch, fetch)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return {

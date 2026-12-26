@@ -3,7 +3,6 @@ live branches an approved landing names, and dispatch a direct publish or a cons
 
 from __future__ import annotations
 
-import sqlite3
 from functools import partial
 from typing import Any, Mapping, Optional
 
@@ -13,7 +12,6 @@ from ..foundation.store_kanban import forge_gate_refusal
 from ..foundation.validators import (
     DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST, validate_branch_field, validate_change_id,
 )
-from ..trail import query_decisions_in_append_order
 from ..verification.delivery_target import (
     DeliveryBinding,
     DeliveryDecision,
@@ -30,7 +28,8 @@ from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, repo_forg
 from .gate_query import GateQueryError, gate_graphql
 from .git_ops import gh_call_kwargs, repo_host, validate_remote
 from .integration_fork import integration_policy, resolve_integration_fork
-from . import publish_change, publish_fork
+from . import land_fork, publish_change, publish_fork
+from .land_fork import recorded_publication
 from .pause_gate import UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, governing_binding
 from .pr_gate import head_repository
 from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo
@@ -60,20 +59,6 @@ def _registration(entry: Mapping[str, Any], operation: str, upstream_policy: str
         default_branch=str(entry.get("default_branch") or "main"), upstream_policy=upstream_policy,
         integration_policy=policy, fork_remote=remote if isinstance(remote, str) and remote else None,
         fork_repo=fork_repo, fork_error=fork_error)
-
-
-def _publication(workstream: str, target: Any, repo: Optional[str], change: Any) -> Optional[Mapping[str, Any]]:
-    """The newest successful ``publish_change`` evidence of ``workstream`` for ``change`` on exactly ``target`` and its
-    Repository (two Repositories can hold the same Change number)."""
-    try:
-        rows = query_decisions_in_append_order(("publish_change",), workstream=workstream)
-    except (sqlite3.Error, OSError) as exc:
-        raise DeliveryRefused("state_unknown", "state_unknown: the recorded publications cannot be read") from exc
-    want = (target, str(repo or "").lower(), change)
-    found = [r["evidence"] for r in rows if r["result"] == "published" and isinstance(r["evidence"], Mapping)
-             and (r["evidence"].get("target"), str(r["evidence"].get("target_repo") or "").lower(),
-                  r["evidence"].get("change_id")) == want]
-    return found[-1] if found else None
 
 
 def _known_change(operation: str, change: Any, forge: str) -> Any:
@@ -149,16 +134,20 @@ def resolve_delivery_route(entry: Mapping[str, Any], operation: str, args: Mappi
     forge = repo_forge_id(entry)
     change = _known_change(operation, args.get("branch" if operation == "publish" else "change_id"), forge)
     named = workstream.strip() if isinstance(workstream, str) and workstream.strip() else None
-    bind: DeliveryBinding = governing_binding(named, str(entry.get("repo") or ""), change)
+    target, publication = _explicit(args, "target"), None
+    on_the_fork = target == "integration" and operation != "publish"
+    if on_the_fork and named is None:
+        raise DeliveryRefused("workstream", "target=integration needs the Workstream that published the Change")
+    # A number on the fork says nothing about who owns the upstream Change of that number.
+    bind: DeliveryBinding = governing_binding(named, str(entry.get("repo") or ""), None if on_the_fork else change)
     if bind.state == "bound" and operation != "inspect":  # the domain checks the pause of a direct delivery itself
         paused = forge_gate_refusal(str(bind.workstream), "delivering")
         if paused is not None:
             raise DeliveryRefused("workstream_paused", paused.rstrip("."))
     reg = _registration(entry, operation, upstream_policy, prove_fork=bind.state == "bound")
-    target, publication = _explicit(args, "target"), None
     if operation == "land" and bind.state == "bound":
         repo = reg.fork_repo if target == "integration" else reg.repo
-        publication = _publication(str(bind.workstream), target, repo, change)
+        publication = recorded_publication(str(bind.workstream), target, repo, change)
     remote = _explicit(args, "remote")
     direct_push = operation == "publish" and bind.state == "unbound" and forge != "local"
     return delivery_route(reg, bind, DeliveryRequest(
@@ -192,29 +181,51 @@ def publish_pr(repo_spec: str, branch: str, *, approved_binding: Optional[str] =
 
 
 def _current_route(decision: DeliveryDecision) -> tuple[dict[str, Any], DeliveryRoute]:
-    """The registry entry and route of a cleared publication as they are now; `DeliveryRefused` when there is none."""
+    """The registry entry and route of a cleared delivery as they are now; `DeliveryRefused` when there is none."""
     entry = get_repo(decision.route.slug)
     if entry is None:
         raise DeliveryRefused("repo", "the Repository is no longer registered")
-    return entry, resolve_delivery_route(entry, "publish", {**dict(decision.terms), "target": decision.route.target},
+    return entry, resolve_delivery_route(entry, decision.route.operation, {**dict(decision.terms), "target": decision.route.target},
                                          workstream=decision.route.workstream, upstream_policy="ask")
 
 
 def deliver_bound(decision: DeliveryDecision, *, card_id: Optional[str] = None, actor: Optional[str] = None
                   ) -> dict[str, Any]:
     """The shared dispatch of a consented decision for a bound Workstream: a Unit is published to the fork
-    (`publish_fork.publish_unit`). Fork landing and the combined release are not implemented yet, so they refuse before any
-    Git or forge write and report the exact route and head they were given.
+    (`publish_fork.publish_unit`) and landed there (`land_fork.land_unit`). The combined release is not implemented yet, so it
+    refuses before any Git or forge write and reports the exact route and head it was given.
 
-    shortcut: every other bound route refuses here, replace per stage when that delivery ships."""
+    shortcut: the release refuses here, replace when that delivery ships."""
     route = decision.route
-    if (route.operation, route.stage) == ("publish", "unit"):
-        with delivery_held(None) as unheld:
-            if unheld is not None:
-                return {"ok": False, "refused": True, "published": False, "pushed": False, "created": False,
-                        **route_facts(route), **unheld}
-            return publish_fork.publish_unit(decision, _current_route, card_id=card_id, actor=actor)
-    return {"ok": False, "refused": True, "check": "integration_unavailable", "head_sha": decision.head_sha,
-            "change": decision.change, **route_facts(route),
-            "error": f"{route.operation} with target={route.target} is not available yet for a Workstream with an "
-                     "integration branch; nothing was pushed, created or merged"}
+    if route.stage != "unit":
+        return {"ok": False, "refused": True, "check": "integration_unavailable", "head_sha": decision.head_sha,
+                "change": decision.change, **route_facts(route),
+                "error": f"{route.operation} with target={route.target} is not available yet for a Workstream with an "
+                         "integration branch; nothing was pushed, created or merged"}
+    publish = route.operation == "publish"
+    with delivery_held(None) as unheld:
+        if unheld is not None:
+            effects = ("published", "pushed", "created") if publish else ("merged", "queued", "local_synced")
+            return {"ok": False, "refused": True, **dict.fromkeys(effects, False), **route_facts(route), **unheld}
+        deliver = publish_fork.publish_unit if publish else land_fork.land_unit
+        return deliver(decision, _current_route, card_id=card_id, actor=actor)
+
+
+def inspect_bound(route: DeliveryRoute, change_id: Any, **inspection: Any) -> dict[str, Any]:
+    """The Merge Gate of a bound Workstream's Change on its fork (`land_fork.inspect_unit`)."""
+    change = validate_change_id(change_id, forge=route.forge)
+    return land_fork.inspect_unit(get_repo(route.slug) or {}, route, int(change), **inspection)
+
+
+def inspect_fork_change(repo_slug: str, change_id: int, target_repo: str) -> dict[str, Any]:
+    """`inspect_bound` for a refresh, which knows only the Change: for the Workstream that published it. Records nothing."""
+    entry = get_repo(repo_slug) or {}
+    try:
+        publication = recorded_publication(None, "integration", target_repo, change_id) or {}
+        route = resolve_delivery_route(entry, "inspect", {"change_id": change_id, "target": "integration"},
+                                       workstream=publication.get("workstream"), upstream_policy="ask")
+    except (DeliveryRefused, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+    if route.target_repo.lower() != target_repo.lower():
+        return {"ok": False, "error": "the integration fork changed"}
+    return inspect_bound(route, change_id, source=None, record_trail=False)
