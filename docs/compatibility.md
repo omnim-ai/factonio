@@ -37,4 +37,6 @@ Live contracts take only canonical names, and retired spellings are still read b
   - Gate-loosening comparison still reads a committed v1, v2 or v3 base Harness. So migrating a committed v2 or v3 Harness to v4 with no other edit reports no gate loosening.
 - **External Hermes Kanban boundary:** Hermes Agent's own Kanban still spells a Card's Workstream `tenant` (`kanban.db` `tasks.tenant`, `kanban_create(..., tenant=...)`, `kanban_list(tenant=...)`, `HERMES_TENANT`). `store_kanban.py` is the only Factonio module that translates it, so every other Factonio surface says `workstream`.
 
+[Native Hermes dependencies](hermes-dependencies.md) lists what Factonio still takes from Hermes outside its Python SDK.
+
 See the [CLI reference](cli-and-tools.md) for every live subcommand, agent tool and HTTP route.
