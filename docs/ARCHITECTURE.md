@@ -358,7 +358,7 @@ contract: every label, state, eligibility and change notification a `/v2` client
 - `work.py` (`GET /v2/work/active`) groups every Workstream of that read, once, for the Work tab: needs you, in progress,
   finished but not Done, idle for 14 days, maintenance. It joins the global inbox items by Workstream, and a pending item
   wins over every other fact. `work_facts.py` keeps the typed evidence (live Cards, confirmed Change states, how the plan
-  was read) beside the memoized detail. Anything unread stays in progress with the doubt named; a plan that
+  was read) beside the memoized detail. Anything unread stays in progress with the doubt named. A plan that
   only does not match the started Units is named too, but quiet work still folds as idle. `dashboard/work.py` mounts the
   route and reads pause states and the clock per request.
 - `ci_freshness.py` (pure) serves each Unit's optional `ci_freshness` (`state`, `last_ok_ms`, `refresh_at_ms`) on
