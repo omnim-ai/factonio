@@ -4,10 +4,12 @@
 // named by the served name and label (an advisory reviewer's red is softened to the amber diamond); briefs, digests,
 // models and full findings stay in the Inspector, and the owner's countersign stays in its pending question.
 import type { ReactNode } from 'react'
+import { reviewLinkFollowed } from '../../api/host'
 import type { Tone } from '../../components/Badge'
 import { RunningGlyph, ToneGlyph } from '../../components/Cell'
 import { plural } from '../../pure/formatters'
 import type { CheckV2, SpecialistHistoryV2, SpecialistReviewV2, SpecialistReviewerV2 } from '../../types/api.generated'
+import { NavLink } from './NavLink'
 import { History } from './StageHistory'
 import type { HistRow } from './StageHistory'
 import { Rows } from './StageRows'
@@ -61,11 +63,19 @@ function Finding({ r }: { r: SpecialistReviewerV2 }) {
   </span>
 }
 
+/** `Attempt N` before the word, only once a rerun counts; its earlier attempts stay in the Inspector. */
+function Result({ r }: { r: SpecialistReviewerV2 }) {
+  const word = <span key="w" className="fc2-ln-word" data-tone={running(r) ? 'info' : toneOf(r)}>{r.label}</span>
+  const n: unknown = r.controlling_attempt
+  if (!Number.isSafeInteger(n) || Number(n) < 2) return word
+  return <span className="fc2-ln-end"><span key="a" className="fc2-ln-att">{`Attempt ${String(n)}`}</span>{' '}{word}</span>
+}
+
 function ReviewerRow({ r }: { r: SpecialistReviewerV2 }) {
   return <li className="fc2-ln" data-reviewer={r.id} data-role={r.role} data-state={r.state}>
     <Glyphs key="g" r={r} />
     <span key="n" className="fc2-ln-name">{r.name}</span>
-    <span key="w" className="fc2-ln-word" data-tone={running(r) ? 'info' : toneOf(r)}>{r.label}</span>
+    <Result key="w" r={r} />
     <Finding key="f" r={r} />
   </li>
 }
@@ -88,6 +98,10 @@ export function SpecialistRows({ review, all, published }: { review: SpecialistR
   if (groups.length === 0) return null
   return <Rows timed={false} label="Specialist reviewers">{groups.flat()}</Rows>
 }
+
+/** The reviews in full, and their reruns: this Unit's Inspector section, which takes the focus. */
+export const InspectorLink = ({ href, unit }: { href: string; unit: string }) =>
+  <p className="fc2-sr-link"><NavLink href={href} label={`Open in Inspector: Specialist reviews of ${unit}`} onNavigate={() => reviewLinkFollowed(href)}>{'Open in Inspector'}</NavLink></p>
 
 const WORST: readonly Tone[] = ['bad', 'warn', 'info', 'ok']
 

@@ -369,6 +369,19 @@ describe('Specialist reviews: an independent disclosure', () => {
     expect(find(stageLi(mount(unit({ specialist_review: review('pass', [reviewer(SEC, 'required', 'pass')]) })), 'specialist_reviews'), hasCls('fc2-sp-live'))).toBeNull()
   })
 
+  test('a rerun shows its quiet ordinal before the word that counts, only above one, and counts no earlier attempt', () => {
+    const past = { attempt: 1, card_id: 't_1', ts: null, actor: null, why: null, state: 'reject', verdict: 'reject', reason: null, findings: ['Old finding'] }
+    const at = (r: Rec, n: unknown) => ({ ...r, controlling_attempt: n, attempts: [past] })
+    const m = mount(unit({ specialist_review: review('pass', [at(reviewer(SEC, 'required', 'pass'), 2), at(reviewer(SDK, 'required', 'pass'), 1), at(reviewer(MAINT, 'advisory', 'pass'), 'x')]) }))
+    const p = peek(m, 'specialist_reviews')
+    expect([rows(p), word(m), normText(p).includes('Old finding')]).toEqual([['Security Attempt 2 Passed', 'SDK compatibility Passed', 'Maintainability Passed'], ['Passed', 'pass'], false])
+    // The link is the section's only control: no form here.
+    const link = get(p, n => n.type === 'a')
+    expect([normText(link), link.props['aria-label'], findAll(p, n => ['button', 'textarea'].includes(String(n.type))).length]).toEqual(['Open in Inspector \u2197', 'Open in Inspector: Specialist reviews of ' + String(unit()['title']), 0])
+    fire(find(p, n => n.type === 'a'))
+    expect(env.navigations).toEqual(['/factonio?tab=work&ws=ws&unit=pr%3A41&section=specialist_reviews'])
+  })
+
   test('the history caps at three earlier rounds by served index, ascending, with the pass fraction or a dash', () => {
     const hist: [number, Rec[]][] = [5, 4, 3, 2, 1].map(i => [i, [reviewer(SEC, 'required', i === 1 ? 'reject' : 'pass', ['x']), reviewer(MAINT, 'advisory', i <= 3 ? 'reject' : 'pass', ['y'])]])
     const m = mount(unit({ specialist_review: review('pass', [reviewer(SEC, 'required', 'pass')], hist) }))
