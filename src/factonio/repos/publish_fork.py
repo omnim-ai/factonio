@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, NoReturn, Optional
 
 from ..foundation.ports import ChangeSummary
-from ..foundation.vocabulary import BINDING_SEED_KEY
+from ..foundation.vocabulary import BINDING_FORK_KEY, BINDING_SEED_KEY
 from ..trail import get_decision, query_decisions_in_append_order
+from ..trail.integration import workstreams_naming_branch
 from ..verification.delivery_target import DeliveryDecision, DeliveryRefused, DeliveryRoute, route_facts
 from ..verification.land_gate import approval_status, publish_authorization
 from . import publish_rules as core
@@ -33,6 +34,9 @@ from .publish_verify import unit_proof
 _facade = sys.modules[__package__]
 # Neither may follow the user's configuration to another ref or repository.
 _ONLY_THIS_REF = ("--no-follow-tags", "--recurse-submodules=no")
+# What in a recorded publication says that the integration branch was on the fork. ``unconfirmed`` does too: it is only ever
+# set once the branch was there, or when its own creation got no answer.
+_BASE_SIGNS = ("base_seen", "base_created", "published", "unconfirmed")
 
 Current = Callable[[DeliveryDecision], tuple[dict[str, Any], DeliveryRoute]]
 Result = dict[str, Any]
@@ -70,7 +74,7 @@ def publish_unit(decision: DeliveryDecision, current: Current, *, card_id: Optio
     was read back on the fork at exactly the verified commit and recorded."""
     route, terms = decision.route, dict(decision.terms)
     result = {**new_result(decision.head_sha, decision.change, route.base_branch, terms["draft"]), **route_facts(route),
-              "repo": route.target_repo, "remote": route.remote, "base_sha": None, "base_created": False,
+              "repo": route.target_repo, "remote": route.remote, "base_sha": None, "base_seen": None, "base_created": False,
               "reconciled": False, "unconfirmed": False, "residual_refs": []}
 
     def finish(outcome: str, reason: str, error: Optional[str] = None) -> Result:
@@ -199,19 +203,20 @@ def _read(decision: DeliveryDecision, current: Current, result: Result) -> _Fact
     if not allowed.allowed:
         raise _Stop(allowed.check, refusal or allowed.reason)
     result["base_sha"] = base_sha = str(proof["base_sha"])
+    shadow_refusal(_stop, cwd, base_sha)
     _refuse_fork_default(entry, decision.change, base)
     fork_entry = {**entry, "repo": route.target_repo}
     destination = push_destination(fork_entry, cwd, str(route.remote))
     if destination is None:
         raise _Stop("fork", f"Remote {route.remote!r} does not push to exactly {route.target_repo}.")
+    base_tip = _tip(cwd, destination, base, route, result)
     change = _existing_change(fork_entry, route, sha)
-    base_tip = _tip(cwd, destination, base, route)
     if base_tip is None:
         _refuse_disappeared(route)
     elif base_tip != base_sha:
         raise _Stop("base_moved", f"Base branch {base!r} is at {base_tip} on {route.target_repo}, but this Unit was verified "
                                   f"against {base_sha}. Bring the local branch there and verify the Unit again.")
-    head_tip = _tip(cwd, destination, decision.change, route)
+    head_tip = _tip(cwd, destination, decision.change, route, result)
     if head_tip not in (None, sha) and not _is_ancestor(cwd, str(head_tip), sha):
         raise _Stop("branch_conflict", f"Branch {decision.change!r} on {route.target_repo} is at {head_tip}, which {sha} does "
                                        "not contain; it is never overwritten.")
@@ -227,9 +232,21 @@ def _refuse_fork_default(entry: Mapping[str, Any], branch: str, base: str) -> No
         raise _Stop("default_branch", f"{default!r} is the fork's default branch: a Unit is never published to it.")
 
 
-def _tip(cwd: Path, destination: str, branch: str, route: DeliveryRoute) -> Optional[str]:
+def _look(cwd: Path, destination: str, branch: str, result: Result) -> tuple[str, Optional[str]]:
+    """`lookup_remote_branch` on the fork. ``result`` keeps what it showed: that the integration branch was there
+    (``base_seen``, which `_refuse_disappeared` reads later), and where a branch left behind really is now."""
+    state, tip = lookup_remote_branch(cwd, destination, branch, LOOKUP_TIMEOUT_S)
+    if tip is not None and branch == result["base_branch"]:
+        result["base_seen"] = tip
+    if state in (core.PRESENT, core.MISSING):
+        result["residual_refs"] = [{**ref, "sha": tip} if ref["branch"] == branch else ref
+                                   for ref in result["residual_refs"] if tip is not None or ref["branch"] != branch]
+    return state, tip
+
+
+def _tip(cwd: Path, destination: str, branch: str, route: DeliveryRoute, result: Result) -> Optional[str]:
     """The commit of ``branch`` on the fork now; ``None`` only when the fork positively has no such branch."""
-    state, sha = lookup_remote_branch(cwd, destination, branch, LOOKUP_TIMEOUT_S)
+    state, sha = _look(cwd, destination, branch, result)
     if state not in (core.PRESENT, core.MISSING):
         raise _Stop("base_check_failed" if branch == route.base_branch else "branch_check_failed",
                     f"Branch {branch!r} cannot be read on {route.target_repo}, so whether it exists is unknown.")
@@ -244,39 +261,76 @@ def _is_ancestor(cwd: Path, old: str, new: str) -> bool:
         return False
 
 
-def _refuse_disappeared(route: DeliveryRoute) -> None:
-    """Only the fork's first integration branch is created. One that was there when the Workstream was bound, or that an
-    earlier publication saw there, was removed since; a binding that does not say so leaves it unknown."""
+def _attempts(route: DeliveryRoute) -> list[Mapping[str, Any]]:
+    """The evidence of every recorded publication, failed and refused ones included, against this integration branch on
+    this fork, whichever Workstream asked for it."""
     try:
-        binding = get_decision(str(route.binding_revision))
         rows = query_decisions_in_append_order(("publish_change",), workstream=None)
     except (sqlite3.Error, OSError):
         raise _Stop("state_unknown", "state_unknown: the recorded publications cannot be read.") from None
+    found = [{**row["evidence"], "published": row["result"] == "published"} for row in rows
+             if row["repo_slug"] == route.slug and isinstance(row["evidence"], Mapping)]
+    return [ev for ev in found if ev.get("base_branch") == route.base_branch
+            and str(ev.get("target_repo")).lower() == route.target_repo.lower()]
+
+
+def _bound_from_fork(route: DeliveryRoute) -> bool:
+    """Whether any Workstream was ever bound to this integration branch by reading it from this fork."""
+    naming = workstreams_naming_branch(route.slug, str(route.base_branch))
+    seeds = [(ev.get(BINDING_FORK_KEY), ev.get(BINDING_SEED_KEY)) for rows in naming.values() for ev in rows]
+    return any(seed == "fork" and isinstance(fork, Mapping) and str(fork.get("repo")).lower() == route.target_repo.lower()
+               for fork, seed in seeds)
+
+
+def _refuse_disappeared(route: DeliveryRoute) -> None:
+    """Only the fork's first integration branch is created. One that any binding or earlier publication saw there, or may
+    have created there, was removed since; a binding that does not say where it was read from leaves it unknown."""
+    attempts = _attempts(route)
+    try:
+        binding, bound_from_fork = get_decision(str(route.binding_revision)), _bound_from_fork(route)
+    except (sqlite3.Error, OSError):
+        raise _Stop("state_unknown", "state_unknown: the recorded integration branches cannot be read.") from None
+    if bound_from_fork or any(ev.get(sign) for ev in attempts for sign in _BASE_SIGNS):
+        raise _Stop("base_disappeared", f"Base branch {route.base_branch!r} is not on {route.target_repo}, but was there before "
+                                        "or may have been created there. It is not created again: restore it there, then "
+                                        "publish again.")
     if binding is None or binding["evidence"].get(BINDING_SEED_KEY) != "upstream":
         raise _Stop("base_disappeared", f"Base branch {route.base_branch!r} is not on {route.target_repo}, and the binding of "
                                         "this Workstream does not show that it never was. Restore it there, or clear and "
                                         "set the integration branch again.")
-    where = (route.slug, route.target_repo, route.base_branch)
-    for row in rows:
-        ev = row["evidence"] if isinstance(row["evidence"], Mapping) else {}
-        if (row["repo_slug"], ev.get("target_repo"), ev.get("base_branch")) == where \
-                and (row["result"] == "published" or ev.get("base_created") is True):
-            raise _Stop("base_disappeared", f"Base branch {route.base_branch!r} was on {route.target_repo} before and is gone. "
-                                            "It is not created again: restore it there, then publish again.")
 
 
-def _existing_change(fork_entry: Mapping[str, Any], route: DeliveryRoute, sha: str) -> Optional[ChangeSummary]:
-    """The one open Change from the Unit's branch to the integration branch, both on the fork. One of this very commit that
-    is closed or merged refuses: opening another would deliver it twice."""
+def _recorded_changes(route: DeliveryRoute) -> set[int]:
+    """The numbers of the Changes that earlier publications of this branch opened or found; a failed readback may have
+    recorded only the URL."""
+    named = [str(ev.get("change_id") or str(ev.get("url") or "").rpartition("/")[2]) for ev in _attempts(route)
+             if ev.get("source_branch") == route.source_branch]
+    return {int(number) for number in named if number.isdecimal()}
+
+
+def _own_changes(fork_entry: Mapping[str, Any], route: DeliveryRoute) -> list[ChangeSummary]:
+    """The Changes of the Unit's branch on the fork that may be its delivery: every open one, whatever its base, and those
+    to the integration branch or recorded by an earlier publication. A recorded one that is gone from there refuses."""
     try:
         listed = repo_forge(fork_entry).list_changes(repo_identity(fork_entry), checkout=entry_checkout(fork_entry),
                                                      head_branch=route.source_branch)
     except FORGE_ERRORS:
         raise _Stop("change_check_failed", f"The Changes of {route.target_repo} cannot be read, so whether this one "
                                            "exists is unknown.") from None
-    mine = [c for c in listed if c.is_cross_repository is not True
-            and (c.head_branch, c.base_branch) == (route.source_branch, route.base_branch)]
-    fork = route.target_repo.lower()
+    recorded = _recorded_changes(route)
+    here = [c for c in listed if c.is_cross_repository is not True and c.head_branch == route.source_branch]
+    lost = sorted(recorded.difference(c.change_id for c in here))
+    if lost:
+        raise _Stop("change_unidentified", f"{format_change_ref(route.forge, lost[0])} was recorded for this branch, but "
+                                           f"{route.target_repo} does not list it as one of its own; no second Change is opened.")
+    return [c for c in here if c.state == "open" or c.base_branch == route.base_branch or c.change_id in recorded]
+
+
+def _existing_change(fork_entry: Mapping[str, Any], route: DeliveryRoute, sha: str) -> Optional[ChangeSummary]:
+    """The one open Change from the Unit's branch to the integration branch, both on the fork; ``None`` only when opening
+    one repeats nothing. An open one to another base, or one of this very commit that is closed or merged, refuses: it is
+    never changed, and another would deliver the Unit twice."""
+    mine, base, fork = _own_changes(fork_entry, route), route.base_branch, route.target_repo.lower()
     if any((str(c.source_repo).lower(), str(c.target_repo).lower()) != (fork, fork) for c in mine):
         raise _Stop("change_unidentified", f"A Change of this branch on {route.target_repo} does not name both of its "
                                            "repositories, so whether it is this one is unknown.")
@@ -284,7 +338,11 @@ def _existing_change(fork_entry: Mapping[str, Any], route: DeliveryRoute, sha: s
     if done is not None:
         raise _Stop("change_settled", f"{format_change_ref(route.forge, done.change_id)} on {route.target_repo} already "
                                       f"delivered this commit and is {done.state}; no second Change is opened.")
-    live = [c for c in mine if c.state == "open"]
+    live = sorted((c for c in mine if c.state == "open"), key=lambda c: c.base_branch == base)
+    if live and live[0].base_branch != base:
+        raise _Stop("change_conflict", f"{format_change_ref(route.forge, live[0].change_id)} of this branch is open on "
+                                       f"{route.target_repo} against {live[0].base_branch!r}, not {base!r}. It is left as it is "
+                                       f"and no second Change is opened: point it at {base!r}, then publish again.")
     if len(live) > 1:
         raise _Stop("change_ambiguous", f"Several Changes of this branch are open on {route.target_repo}.")
     return live[0] if live else None
@@ -297,39 +355,42 @@ def _keep(result: Result, branch: str, sha: str) -> None:
     result["residual_refs"].append({"repo": result["target_repo"], "branch": branch, "sha": sha})
 
 
-def _seen(facts: _Facts, branch: str) -> tuple[str, Optional[str]]:
-    return lookup_remote_branch(facts.cwd, facts.destination, branch, LOOKUP_TIMEOUT_S)
-
-
 def _create_base(route: DeliveryRoute, facts: _Facts, result: Result) -> None:
     """Create the fork's integration branch at the verified base commit, leased on its absence: whoever creates it first
     wins, even at the same commit."""
     base, sha = str(route.base_branch), facts.base_sha
+    result["unconfirmed"] = True  # until the fork answers, whatever stops this call
     error, printed = push_commit(facts.cwd, facts.destination, str(route.remote), sha, base, "--porcelain", *_ONLY_THIS_REF,
                                  f"--force-with-lease=refs/heads/{base}:{'0' * len(sha)}")
     if error is None and any(line.startswith("*\t") for line in printed.splitlines()):  # Git's mark of a new ref
-        result["base_created"] = True
+        result.update(base_created=True, unconfirmed=False)
         _keep(result, base, sha)
+        _look(facts.cwd, facts.destination, base, result)
         return
-    state, tip = _seen(facts, base)
+    state, tip = _look(facts.cwd, facts.destination, base, result)
     if state == core.MISSING:
+        result["unconfirmed"] = False
         raise _Stop("base_create_failed", f"Base branch {base!r} was not created on {route.target_repo}. {error}")
     if state == core.PRESENT and (error is None or tip != sha):
+        result["unconfirmed"] = False
         raise _Stop("base_race", f"Base branch {base!r} was created on {route.target_repo} by somebody else meanwhile, at "
                                  f"{tip}. It was left as it is.")
-    result["unconfirmed"] = True
+    if tip is not None:  # there at this commit, whoever created it
+        _keep(result, base, tip)
     raise _Stop("base_unconfirmed", f"Whether this created base branch {base!r} on {route.target_repo} is not confirmed. {error}")
 
 
 def _push_head(route: DeliveryRoute, facts: _Facts, sha: str, result: Result) -> None:
     """Push the verified commit to the Unit's branch. Never forced: Git refuses anything but a fast-forward."""
     branch = str(route.source_branch)
+    result["unconfirmed"] = True  # until the fork answers, whatever stops this call
     error, _ = push_commit(facts.cwd, facts.destination, str(route.remote), sha, branch, *_ONLY_THIS_REF)
-    state, tip = (core.PRESENT, sha) if error is None else _seen(facts, branch)
-    if tip == sha:
+    state, tip = _look(facts.cwd, facts.destination, branch, result)
+    result["unconfirmed"] = error is not None and state == core.UNKNOWN
+    if error is None or tip == sha:
         result["pushed"] = True
-        _keep(result, branch, sha)
+        if state != core.MISSING:
+            _keep(result, branch, tip or sha)
     if error is not None:
-        result["unconfirmed"] = state == core.UNKNOWN
         unknown = " Whether the commit arrived is not confirmed." if state == core.UNKNOWN else ""
         raise _Stop("push_failed", f"{error}{unknown}")

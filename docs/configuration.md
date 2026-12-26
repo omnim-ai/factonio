@@ -197,13 +197,17 @@ hermes factonio publish-change acme/app <branch> --target integration --workstre
 - The first publication creates the integration branch on the fork, at the verified base commit and only while it is
   confirmed absent. If somebody creates it first, theirs stays and the call stops (`base_race`). A branch that cannot be read
   is not absent (`base_check_failed`), and one that was there before is not created again (`base_disappeared`).
+  That covers every branch a binding or an earlier publication saw there, even a failed one, or whose creation was never
+  confirmed.
 - Only the verified commit is pushed, to the Unit's branch on the fork, never forced and never to `origin`. Neither branch
   may be the fork's or the upstream's default branch.
 - It counts as published once the Change was read back on the fork with the right repositories, branches and commit, and
   the `publish_change` row was written. Otherwise the result says what was pushed or created, `residual_refs` lists the
   branches left on the fork, and `unconfirmed` marks an effect whose outcome is unknown. Nothing is removed.
 - Run the same command again to continue. It uses the open Change of the branch and never opens a second one. If one
-  already delivered this commit and is closed or merged, the call is refused (`change_settled`).
+  already delivered this commit and is closed or merged, the call is refused (`change_settled`). It is also refused
+  while a Change of the branch is open against another base (`change_conflict`), or when a recorded one is no longer a
+  Change of that branch on the fork (`change_unidentified`).
 
 ## Specialist reviewers
 

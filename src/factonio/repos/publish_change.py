@@ -58,7 +58,7 @@ _PUBLISH_EVIDENCE_KEYS = (
 # Recorded only for a delivery that names its target (`publish_fork`).
 _TARGET_EVIDENCE_KEYS = (
     "target", "target_repo", "source_repo", "source_branch", "host", "workstream", "binding_revision", "base_sha",
-    "verification", "base_created", "reconciled", "residual_refs", "unconfirmed",
+    "verification", "base_seen", "base_created", "reconciled", "residual_refs", "unconfirmed",
 )
 
 
