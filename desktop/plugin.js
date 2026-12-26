@@ -18789,6 +18789,7 @@ function sectionOf(served, standing) {
   return { rows, decisions: rows.reduce((n, r) => n + r.decision_count, 0) };
 }
 var isCurrent = (query, paused) => query.data !== undefined && !query.isError && !paused;
+var standsWith = (inbox, paused, apart) => !inbox.isError && !paused && !apart;
 var asksOf = (rows) => rows.flatMap((r) => r.items.filter((i) => i.lane === "needs_you").map((i) => i.id));
 function useActiveIndex(ctx, repo, query) {
   const executor = useActionExecutor(ctx);
@@ -18814,6 +18815,7 @@ function useActiveIndex(ctx, repo, query) {
   const named = new Set(asksOf(served));
   const unlisted = new Set(isCurrent(inbox, paused) ? [...named].filter((id) => !asked.has(id) && standing(id) === "open") : []);
   const unnamed = needs.some((i) => open.has(i.id) && !named.has(i.id) && (repo === null || served.some((r) => r.workstream !== null && r.workstream === i.workstream)));
+  const apart = unlisted.size > 0 || unnamed;
   const rest = isCurrent(inbox, paused) && isCurrent(query, paused) && inbox.isFetching !== true && query.isFetching !== true;
   const group = (kind) => sections.get(kind) ?? { rows: [], decisions: 0 };
   return {
@@ -18822,7 +18824,8 @@ function useActiveIndex(ctx, repo, query) {
     all: data.all_count,
     partial: data.partial,
     unlisted,
-    differs: rest && (unlisted.size > 0 || unnamed),
+    differs: rest && apart,
+    agreed: standsWith(inbox, paused, apart),
     active: group("needs_you").rows.length + group("in_progress").rows.length
   };
 }
@@ -22657,7 +22660,7 @@ function Groups({ index, repo, fresh, folds, onFold, picked, ...rest }) {
       needs.rows.length === 0 ? /* @__PURE__ */ jsx80(Calm, {
         index,
         repo,
-        current: fresh && !index.differs
+        current: fresh && index.agreed
       }, "calm") : /* @__PURE__ */ jsx80(Group3, {
         id: "needs-you",
         title: "Needs you",

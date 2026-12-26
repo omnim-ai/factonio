@@ -33,6 +33,8 @@ export interface ActiveIndex {
   readonly unlisted: ReadonlySet<string>
   /** Both reads are good and at rest, and one asks for a decision the other does not. */
   readonly differs: boolean
+  /** The Inbox does not stand against what these rows ask for (`standsWith`). */
+  readonly agreed: boolean
 }
 
 /** Where a served ask stands here: `open`, recorded with its receipt still listed (`receipt`), recorded and gone, or gone
@@ -58,6 +60,10 @@ function sectionOf(served: readonly WorkRowV2[], standing: StandingOf): Section 
 }
 
 const isCurrent = (query: Pick<UseQueryResult<unknown>, 'data' | 'isError'>, paused: boolean): boolean => query.data !== undefined && !query.isError && !paused
+
+/** Whether the Inbox leaves the list's word on what needs the owner standing: its last read did not fail, its updates are
+ * live, and the two do not ask for different decisions (`apart`). One still loading says nothing against it. */
+const standsWith = (inbox: Pick<UseQueryResult<unknown>, 'isError'>, paused: boolean, apart: boolean): boolean => !inbox.isError && !paused && !apart
 
 const asksOf = (rows: readonly WorkRowV2[]): string[] => rows.flatMap(r => r.items.filter(i => i.lane === 'needs_you').map(i => i.id))
 
@@ -85,10 +91,11 @@ export function useActiveIndex(ctx: PluginContext, repo: string | null, query: U
   const unlisted = new Set(isCurrent(inbox, paused) ? [...named].filter(id => !asked.has(id) && standing(id) === 'open') : [])
   // Under a filter only the asks of a Workstream listed here can be missing: which others match is the server's to say.
   const unnamed = needs.some(i => open.has(i.id) && !named.has(i.id) && (repo === null || served.some(r => r.workstream !== null && r.workstream === i.workstream)))
+  const apart = unlisted.size > 0 || unnamed
   const rest = isCurrent(inbox, paused) && isCurrent(query, paused) && inbox.isFetching !== true && query.isFetching !== true
   const group = (kind: string): Section => sections.get(kind) ?? { rows: [], decisions: 0 }
   return {
-    group, outside: sectionOf(data.outside.rows, standing), all: data.all_count, partial: data.partial, unlisted, differs: rest && (unlisted.size > 0 || unnamed),
+    group, outside: sectionOf(data.outside.rows, standing), all: data.all_count, partial: data.partial, unlisted, differs: rest && apart, agreed: standsWith(inbox, paused, apart),
     active: group('needs_you').rows.length + group('in_progress').rows.length,
   }
 }

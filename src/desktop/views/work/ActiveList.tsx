@@ -110,7 +110,7 @@ function Groups({ index, repo, fresh, folds, onFold, picked, ...rest }: ListProp
   const moving = index.group('in_progress').rows
   return <>
     {index.partial ? <p key="partial" className="fc2-note" role="status" data-part="partial">{'Some facts could not be read. Work that may be finished or quiet stays under In progress.'}</p> : null}
-    {needs.rows.length === 0 ? <Calm key="calm" index={index} repo={repo} current={fresh && !index.differs} /> : <Group key="need" id="needs-you" title="Needs you" note={counted(needs)} rows={needs.rows} {...rest} />}
+    {needs.rows.length === 0 ? <Calm key="calm" index={index} repo={repo} current={fresh && index.agreed} /> : <Group key="need" id="needs-you" title="Needs you" note={counted(needs)} rows={needs.rows} {...rest} />}
     <Group key="outside" id="outside" title="Needs you, Repository unknown" note={`${counted(index.outside)}, outside this filter`} rows={index.outside.rows} {...rest} />
     <Group key="moving" id="in-progress" title="In progress" note={String(moving.length)} rows={moving} {...rest} />
     <div key="folds" className="fc2-wfolds">

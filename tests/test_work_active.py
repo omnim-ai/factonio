@@ -671,6 +671,12 @@ PANE_RING_JS = r"""(() => { const a = document.activeElement, cs = getComputedSt
   const cut = [...(function* () { for (let e = a.parentElement; e; e = e.parentElement) yield e; })()].some(e => { const s = getComputedStyle(e), x = e.getBoundingClientRect();
     return s.overflow !== 'visible' && (outer.l < x.left - .5 || outer.r > x.left + e.clientLeft + e.clientWidth + .5 || outer.t < x.top - .5 || outer.b > x.bottom + .5); });
   return { pane: a.classList[0], ring: cs.outlineStyle === 'none' ? null : [cs.outlineStyle, w], seen: cs.outlineColor !== getComputedStyle(document.querySelector('.fc2-page')).backgroundColor, covered, cut }; })()"""
+# Where the preview's index puts a finished, an idle and a Done Workstream: before, while and after each is paused.
+PAUSED_ROWS_JS = r"""(async () => { const m = await import('/__harness/mock-data.js'), send = globalThis.__fcV2Scene, groups = () => m.v2Fixture('/v2/work/active').groups;
+  const at = id => { for (const g of groups()) for (const r of g.rows) if (r.id === id) return [g.kind, r.status_label, r.summary]; return null; };
+  const of = kind => groups().find(g => g.kind === kind).rows[0].id, done = send.wkAll().find(w => w.status === 'done').workstream;
+  return Object.fromEntries(Object.entries({ finished: of('finished'), idle: of('idle'), done }).map(([name, id]) =>
+    [name, [null, 'pause', 'resume'].map(verb => { if (verb !== null) send(`/workstreams/${id}/${verb}`); return at(id); })])); })()"""
 OPEN_JS = "document.querySelector('[data-section=finished] .fc2-disc-btn').click()"
 FOCUS_JS = "[...document.querySelectorAll('[data-section=finished] .fc2-wrow')][30].focus()"
 
@@ -910,6 +916,7 @@ class TestReadsInChromium(unittest.TestCase):
         page.evaluate(f"{REREAD_JS}(true)")
         page.settle(300)
         out["unpicked"] = page.evaluate(PLACE_JS)
+        out["paused"] = page.evaluate(PAUSED_ROWS_JS)
         return out
 
     def test_an_unknown_workstream_is_explained_and_leads_back_to_a_usable_list(self):
@@ -923,6 +930,14 @@ class TestReadsInChromium(unittest.TestCase):
                     self.assertTrue(back["panes"][0])
                     self.assertGreater(back["rows"], 0)
                     self.assertTrue(back["inList"], back["focus"])
+
+    def test_the_preview_places_a_paused_workstream_as_the_server_does(self):
+        for width, seen in self.seen.items():
+            with self.subTest(width=width):
+                self.assertEqual(seen["paused"], {
+                    "finished": [["finished", "Finished", "Finished"], ["in_progress", "Paused", "Paused"], ["finished", "Finished", "Finished"]],
+                    "idle": [["idle", "Waiting", "Between units"], ["in_progress", "Paused", "Paused"], ["idle", "Waiting", "Between units"]],
+                    "done": [None, None, None]})
 
     def test_a_known_workstream_and_a_missing_item_or_unit_read_as_before(self):
         for width, seen in self.seen.items():

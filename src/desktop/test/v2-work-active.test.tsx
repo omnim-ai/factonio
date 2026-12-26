@@ -505,6 +505,19 @@ describe('Work: a read that failed or is out of date', () => {
     index.r.down = false
     box.r.data = inboxOf([LOOSE])
     expect(title()).toBe('Nothing needed you when this was last read')
+    box.r.down = true  // the kept Inbox still asks for it
+    expect(title()).toBe('Nothing needed you when this was last read')
+    box.r.down = false
+    serve(() => ({ ...index.answer(), isFetching: true }) as QueryResult, { inbox: box.answer })
+    expect(title()).toBe('Nothing needed you when this was last read')
+    serve(index.answer, { inbox: box.answer })
+    Object.assign(box.r, { data: inboxOf([]), down: true })
+    expect(title()).toBe('Nothing needed you when this was last read')
+    box.r.down = false
+    expect(title()).toBe('Nothing needs you')
+    serve(index.answer, { inbox: LOADING })
+    expect(title()).toBe('Nothing needs you')
+    serve(index.answer, { inbox: box.answer })
     const gate = () => normText(get(detail(at(m, `${WORK}&item=loose`)), byAttr('data-empty', 'not-found')))
     Object.assign(box.r, { data: inboxOf([]), down: true })
     expect(gate()).toContain('That gate could not be checked')

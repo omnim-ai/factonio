@@ -31,7 +31,7 @@ const wkSettled = (u) => u.state === 'merged' || ['merged', 'closed'].includes(u
 function wkRow(w, items) {
   const refs = items.map(wkRef);
   const asks = refs.filter(i => i.lane === 'needs_you');
-  const finished = asks.length === 0 && w.work_group === 'finished';
+  const finished = asks.length === 0 && !w.paused && w.work_group === 'finished';
   const line = asks.length ? wkAsked(asks) : finished ? 'Finished' : w.paused ? null : w.units.find(u => !wkSettled(u))?.status_line ?? w.status_reason ?? w.status_label;
   const total = w.dependency_plan?.nodes.length ?? w.planned_units;
   return { id: w.workstream, workstream: w.workstream, title: w.title, repo: w.repo, status: w.status, status_label: w.paused ? 'Paused' : finished ? 'Finished' : w.status_label,
@@ -42,7 +42,7 @@ function wkRow(w, items) {
 const wkLoose = (i) => ({ id: `item:${i.id}`, workstream: null, title: i.title, repo: i.repo, status: null, status_label: RAIL_LABEL[wkLane(i)] ?? (wkLane(i) === 'maintenance' ? 'Maintenance' : 'Being handled'),
   summary: i.lane_reason || wkRef(i).label, created_ms: i.created_ms ?? null, latest_activity_ms: null, progress: null, paused: null, uncertain: null,
   decision_count: wkLane(i) === 'needs_you' ? 1 : 0, items: [wkRef(i)] });
-const wkGroup = (w, row) => (row.decision_count > 0 ? 'needs_you' : w.status === 'done' ? (row.items.length ? 'maintenance' : null) : w.work_group ?? 'in_progress');
+const wkGroup = (w, row) => (row.decision_count > 0 ? 'needs_you' : w.status === 'done' ? (row.items.length ? 'maintenance' : null) : w.paused ? 'in_progress' : w.work_group ?? 'in_progress');
 const wkSection = (rows) => ({ count: rows.length, rows: [...rows].sort((a, b) => (b.created_ms ?? -1) - (a.created_ms ?? -1) || (a.id < b.id ? -1 : 1)) });
 const wkDecisions = (rows) => rows.reduce((n, r) => n + r.decision_count, 0);
 /** `GET /v2/work/active` over what this page serves; a scene keeps its whole list as `wkAll`. */
