@@ -138,7 +138,7 @@ def log_decision(
     card_id: Optional[str] = None, actor: Optional[str] = None, why: Optional[str] = None,
     evidence: Optional[Mapping[str, Any]] = None, result: Optional[str] = None, supersedes_id: Optional[str] = None,
     db_path: Optional[Path] = None, reject_reserved: bool = False, idempotency_key: Optional[str] = None,
-    row_id: Optional[str] = None) -> dict[str, Any]:
+    row_id: Optional[str] = None, create_store: bool = True) -> dict[str, Any]:
     """Append one decision row and return it (enriched like `query_decisions`).
 
     Raises ``ValueError`` for an empty decision, non-object evidence, a ``supersedes_id`` that does not
@@ -148,12 +148,12 @@ def log_decision(
     ``idempotency_key`` see `log_decision_idempotent` (a replay returns the stored row). A Workstream's row appends
     only to an existing `trail.db` with the complete schema (only Workstream start's `bootstrap_store` creates one for
     a Workstream): a missing or damaged store is `TrailUnavailable` (``state_unknown``). A row with no Workstream (a
-    Repository-level owner write such as the specialist policy) creates a missing store, as before pause existed. ``row_id``: a fresh `new_decision_id`.
+    Repository-level owner write such as the specialist policy) creates a missing store unless ``create_store=False``. ``row_id``: a fresh `new_decision_id`.
     """
     row, _ = _append_decision(
         decision, workstream=workstream, repo_slug=repo_slug, phase=phase, card_id=card_id, actor=actor, why=why,
         evidence=evidence, result=result, supersedes_id=supersedes_id, db_path=db_path,
-        reject_reserved=reject_reserved, idempotency_key=idempotency_key, row_id=row_id,
+        reject_reserved=reject_reserved, idempotency_key=idempotency_key, row_id=row_id, create_store=create_store,
     )
     return row
 
@@ -243,7 +243,7 @@ def _append_decision(
     db_path: Optional[Path] = None, reject_reserved: bool = False, idempotency_key: Optional[str] = None,
     existing: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
     request_evidence: Optional[Mapping[str, Any]] = None, chain: Optional[Chain] = None, late: Optional[Late] = None,
-    row_id: Optional[str] = None, before_commit: Optional[Callable[[], None]] = None,
+    row_id: Optional[str] = None, before_commit: Optional[Callable[[], None]] = None, create_store: bool = True,
 ) -> tuple[dict[str, Any], str]:
     text = str(decision or "").strip()
     if not text:
@@ -272,7 +272,7 @@ def _append_decision(
     )
 
     def _append() -> tuple[dict[str, Any], str]:
-        with closing(facade()._connect(db_path, retry=False, create=not values[2])) as conn:
+        with closing(facade()._connect(db_path, retry=False, create=create_store and not values[2])) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row_values = values if chain is None else _chain_head(conn, values, chain)

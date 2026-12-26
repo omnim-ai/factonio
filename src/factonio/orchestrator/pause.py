@@ -241,16 +241,16 @@ def record_board(conn: sqlite3.Connection, workstream: str) -> None:
                       evidence={"board": here}, result="recorded")
 
 
-def claimed_board(trail_conn: sqlite3.Connection, workstream: str, here: Optional[str]) -> Optional[str]:
+def claimed_board(trail_conn: sqlite3.Connection, workstream: str, here: Optional[str],
+                  action: str = "creating a Card") -> Optional[str]:
     """The compare-and-set of a Workstream's board, run inside the Trail append's own ``BEGIN IMMEDIATE`` transaction
     (`log_decision_once`'s ``existing``): `WorkstreamOnOtherBoard` naming both boards when the Trail already records
     a board other than ``here`` (nothing is appended and the caller's Card rolls back), else the id of the origin or
     pause row that already records the Workstream (``None`` when there is none)."""
     row = latest_on(trail_conn, [workstream]).get(workstream)
-    origin_board, has_origin = origin_board_on(trail_conn, workstream)
-    board = recorded_board(row, origin_board, has_origin)
+    board = recorded_board(row, *origin_board_on(trail_conn, workstream))
     if board is not None and board != here:
-        raise WorkstreamOnOtherBoard(workstream, board, here)
+        raise WorkstreamOnOtherBoard(workstream, board, here, action)
     found = origin_on(trail_conn, workstream) or row
     return str(found["id"]) if found is not None else None
 
