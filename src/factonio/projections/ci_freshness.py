@@ -11,11 +11,13 @@ separate from age. Display only: it never feeds a gate verdict, landing or a ref
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any, Optional, Sequence
 
+from ..foundation.vocabulary import on_fork
 from ..metrics.workstream_summary import change_lifecycle, unit_gate_snapshot
 from ..trail.gate_snapshots import gate_snapshot_ttl_s
+from ..trail.live_progress import canonical_repo_key
 from .served import served_text
 from .workstream_actions import refresh_target
 from .workstream_units import WorkstreamFacts, epoch_ms, lifecycle_unit
@@ -31,24 +33,26 @@ def unit_facts(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[Fact
     """Clock-free freshness facts of one Unit row, else ``None`` when it has no automatic refresh target (local,
     unregistered, merged or closed work). ``state`` is ``missing`` (no usable observation), ``unavailable`` (the newest
     observation is a failed forge read, with or without a HEAD), ``outdated`` (another HEAD or older than the Build)
-    or ``fresh`` until ``due_ms``; ``last_ok_ms`` is the last successful observation (never a failed attempt)."""
+    or ``fresh`` until ``due_ms``; ``last_ok_ms`` is the last successful observation (never a failed attempt) and
+    ``target`` the refresher's own key of the Change (`repos.gate_refresh.GateKey`)."""
     unit = lifecycle_unit(unit, facts)
     snapshots = facts.meta.get("change_gates")
     target = refresh_target(unit, facts)
     if target is None or unit["merged"] or change_lifecycle(unit, snapshots) in _SETTLED:
         return None
+    key = [canonical_repo_key(target["repo_slug"]), target["change_id"], str(target.get("target_repo")).lower() if on_fork(target) else None]
     gate = unit_gate_snapshot(unit, snapshots)
     if gate is None:  # due since the Unit started: a stable deadline, so repeated reads serve identical Units
         started = [ms for c in unit["cards"] if (ms := epoch_ms(c.get("created_at"))) is not None]
-        return {"state": "missing", "last_ok_ms": None, "checked_ms": None, "due_ms": min(started, default=None)}
+        return {"state": "missing", "last_ok_ms": None, "checked_ms": None, "due_ms": min(started, default=None), "target": key}
     snap = gate["snapshot"]
     ok = snap.get("ok") is True
     checked = epoch_ms(snap.get("checked_at"))
-    last_ok = epoch_ms(snap.get("last_ok_at")) or (checked if ok else None)
+    last_ok = checked if ok else epoch_ms(snap.get("last_ok_at"))
     state = "unavailable" if not ok else "outdated" if gate["stale"] else "fresh"
     head = target.get("head_sha") if isinstance(target.get("head_sha"), str) else None
     due = None if checked is None else checked + 1000 * gate_snapshot_ttl_s(snap, head)
-    return {"state": state, "last_ok_ms": last_ok, "checked_ms": checked, "due_ms": due}
+    return {"state": state, "last_ok_ms": last_ok, "checked_ms": checked, "due_ms": due, "target": key}
 
 
 def index(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts) -> dict[str, Facts]:
@@ -59,6 +63,11 @@ def index(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts) -> dict[st
         if found is not None:
             out[served_text(unit["key"], roots=facts.host_roots) or "unit"] = found
     return out
+
+
+def reading(view: Any, under_way: Collection[tuple[str, int, Optional[str]]]) -> tuple[str, ...]:
+    """The served keys of one view's Units whose own Change is among the forge reads ``under_way`` (`repos.gate_reads_under_way`)."""
+    return tuple(key for key, f in view[1]["ci_freshness"].items() if tuple(f["target"]) in under_way)
 
 
 def served(found: Optional[Mapping[str, Any]], now_ms: int) -> Optional[Served]:

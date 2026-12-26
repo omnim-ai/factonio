@@ -14,6 +14,7 @@ the real routes. Same command with ``TestTwoChangeSyntheticReads``.
 from __future__ import annotations
 
 import os
+import threading
 import unittest
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -237,7 +238,7 @@ class TestSidebarCIHandoff(unittest.TestCase):
     warm and cold, and says so when CI can no longer be seen."""
 
     def _words(self, reads: _Reads, now: datetime) -> tuple[str, str]:
-        """The Unit's mark and phrase, which are its Workstream's too."""
+        """The Unit's mark and phrase, which are its Workstream's too (this home cannot say whether it is paused, as unknown as an unread CI)."""
         from factonio.projections import memo
 
         seen = []
@@ -250,7 +251,8 @@ class TestSidebarCIHandoff(unittest.TestCase):
             for body in (detail, row):
                 [unit] = body["units"]
                 state = unit["sidebar"]["state"]
-                self.assertEqual((body["sidebar"]["header_mark"], body["sidebar"]["state"]["phrase"]), (state["mark"], state["phrase"]))
+                header = body["sidebar"]["state"]["phrase"] if state["mark"] != "unknown" else state["phrase"]
+                self.assertEqual((body["sidebar"]["header_mark"], header), (state["mark"], state["phrase"]))
                 seen.append(state)
         self.assertEqual(seen, seen[:1] * 4)
         return seen[0]["mark"], seen[0]["phrase"]
@@ -268,7 +270,7 @@ class TestSidebarCIHandoff(unittest.TestCase):
 
         with seeded(lanes=()) as home:
             reads, now = _Reads(), T0
-            self.assertEqual(self._words(reads, now), ("move", "Checking CI"))  # no Card is live and nothing was read: no count
+            self.assertEqual(self._words(reads, now), ("unknown", "CI not read yet"))  # no Card is live and nobody asks the forge
             for done in range(7):
                 now += timedelta(seconds=20)
                 capture(now, shards(done))
@@ -296,6 +298,35 @@ class TestSidebarCIHandoff(unittest.TestCase):
                 conn.execute("UPDATE tasks SET status = 'running', started_at = ? WHERE id = ?", (int(now.timestamp()), card))
             memo.clear()  # such an edit leaves no event for a warm read to notice
             self.assertEqual(self._words(reads, now), ("move", "AI checks · 0 of 2"))
+
+
+    def test_ci_is_being_checked_only_while_the_refresher_asks_the_forge_about_this_change(self) -> None:
+        from factonio.repos import gate_refresh
+
+        asked, answer = threading.Event(), threading.Event()
+
+        def forge(*_a: Any, **_k: Any) -> dict[str, Any]:
+            asked.set()
+            answer.wait(10)
+            return {"ok": True, "repo": "acme/sample", "url": URL, "state": "OPEN", "head_sha": HEAD, "head_rollup_state": "PENDING", "check_details": RUNNING}
+
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with seeded(build_at=now - timedelta(minutes=5), lanes=()), mock.patch("factonio.repos.inspect_pr_gate", forge):
+            reads = _Reads()
+            self.assertEqual(self._words(reads, now), ("unknown", "CI not read yet"))
+            for number, want in ((8, ("unknown", "CI not read yet")), (7, ("move", "Checking CI"))):  # another Change's read says nothing of this one
+                target = {"forge": "github", "repo_slug": "acme-sample", "change_id": number, "head_sha": HEAD}
+                asked.clear(), answer.clear()
+                thread = gate_refresh.kick_gate_refresh_if_due([target])
+                try:
+                    self.assertTrue(asked.wait(10))
+                    self.assertEqual(self._words(reads, now), want)
+                finally:
+                    answer.set()
+                    assert thread is not None
+                    thread.join(10)
+            self.assertEqual(gate_refresh.gate_reads_under_way(), frozenset())
+            self.assertEqual(self._words(reads, datetime.now(timezone.utc) + timedelta(seconds=1)), ("move", "CI · 0 of 1"))
 
 
 class TestTwoChangeWarmReads(unittest.TestCase):

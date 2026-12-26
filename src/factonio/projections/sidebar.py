@@ -125,10 +125,9 @@ def _newest(unit: UnitInput, scope: _Scope) -> Optional[str]:
 
 
 def _lead(unit: UnitInput, scope: _Scope) -> UnitInput:
-    """The entry that holds the newest Build of ``unit``, itself when the board shows none."""
-    newest = _newest(unit, scope)
-    lead = scope.held.get(newest or "", unit)
-    return lead if _newest(lead, scope) == newest else unit
+    """The one entry that speaks for the Unit of ``unit``: it holds its newest Build that is still on the board."""
+    held = (scope.held.get(at[2]) for at in reversed(scope.builds[str(unit.row["key"])]))
+    return next((h for h in held if h is not None and _newest(h, scope) == _newest(unit, scope)), unit)
 
 
 def _linked(unit: UnitInput, scope: _Scope) -> Optional[UnitInput]:
@@ -516,7 +515,7 @@ def _unit(unit: UnitInput, scope: _Scope) -> dict[str, Any]:
 def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Optional[int], panels: Panels,
                  countersigns: CountersignIndex, idents: Mapping[str, Ident], stamped: Stamped, retries: Mapping[str, Row]
                  ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """``(each Unit's detail with its ``sidebar``, in order; the served key of the entry that holds each one's newest Build, by
+    """``(each Unit's detail with its ``sidebar``, in order; the served key of the entry that speaks for each one (`_lead`), by
     its own)`` (``idents``, ``stamped``: `Retirements.units` and ``.builds``; ``retries``: `retry_limit.unit_views`)."""
     board = (*facts.builds, *(facts.retry.tasks if facts.retry is not None else ()), *facts.cards)
     plans = [(u, unit_plan(u.row)) for u in units]
@@ -532,16 +531,21 @@ def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Op
 
 
 def recorded(units: Sequence[Row], keys: Sequence[str], leads: Mapping[str, str], facts: WorkstreamFacts) -> dict[str, Any]:
-    """What `sidebar_state.states` needs beyond the detail, by served Unit key: ``leads`` (the entry that holds its newest Build), the
-    Units whose Verify passed its checks and is creating its Cards (``verifying``) and the last recorded try to land each at its
-    head (``landing``)."""
-    landing = dict[str, Any]()
+    """What `sidebar_state.states` needs beyond the detail, by served Unit key: ``leads`` (the entry that speaks for its Unit), the
+    Units whose Verify passed its checks and is creating its Cards (``verifying``), those whose last read listed only some CI checks
+    (``cut``) and the last recorded try to land each at its head (``landing``; ``sent_ms``: when a merge was last sent that
+    neither its own readback nor a later try answered, `None` without one)."""
+    landing, verifying, cut = dict[str, Any](), [], []
     for unit, key in zip(units, keys, strict=True):
-        head = unit_plan(unit)[-1].head
-        tries = [t for t in facts.land_tries if (t.head_sha, t.change_id, t.repo) == (head, unit["number"], str(unit["repo"]).lower())]
+        last, gate = unit_plan(unit)[-1], unit_gate_snapshot(unit, facts.meta.get("change_gates"))
+        if live_run(last, facts.evidence.receipts, handoff=True) is not None:
+            verifying.append(key)
+        if gate is not None and (gate["snapshot"].get("ci") or {}).get("checks_truncated") is True:
+            cut.append(key)
+        named = (last.head, unit["number"], str(unit["repo"]).lower())
+        tries = [t for t in facts.land_tries if (t.head_sha, t.change_id, t.repo) == named and epoch_ms(t.ts) is not None]
         if tries:
-            last = tries[-1]
-            landing[key] = {"result": last.result, "ts_ms": epoch_ms(last.ts), "unconfirmed": last.unconfirmed}
-    return {"leads": dict(leads), "landing": landing,
-            "verifying": [key for unit, key in zip(units, keys, strict=True)
-                          if live_run(unit_plan(unit)[-1], facts.evidence.receipts, handoff=True) is not None]}
+            # Only an accepted merge answers an earlier one: a refusal may be of a gate nobody could read.
+            sent = next(t for t in reversed(tries) if t.unconfirmed or t.result == "queued" or t is tries[0])
+            landing[key] = {"result": tries[-1].result, "ts_ms": epoch_ms(tries[-1].ts), "sent_ms": epoch_ms(sent.ts) if sent.unconfirmed else None}
+    return {"leads": dict(leads), "landing": landing, "verifying": verifying, "cut": cut}

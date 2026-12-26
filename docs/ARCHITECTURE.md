@@ -411,7 +411,10 @@ contract: every label, state, eligibility and change notification a `/v2` client
   (`sidebar.state`), and which list tallies count it. It decides nothing itself. It words the inbox items, the current
   round, CI freshness, the Retry limit, the queued reason, Publish availability, Define and Design, and `work_facts`. The
   router composes it per request, after the clock, stack and pause overlays, for the whole scope: `sidebar_totals`
-  counts every page, and list and detail agree. It is display only, and so are the two facts recorded for it.
+  counts every page, and list and detail agree. A Unit retried apart from its pull request has several entries. It is
+  decided and counted once, by the entry that holds its newest Build. Only a forge read that succeeded after a merge was
+  sent answers it. `Checking CI` needs a read of that very Change under way in this process
+  (`gate_refresh.gate_reads_under_way`). It is display only, and so are the two facts recorded for it.
   `unconfirmed` on a refused `land_change` row says a merge was sent and could not be read back. The
   sidebar reads it, with the commit it was for, from `trail/reserved_rows.py` `land_tries_on`, every recorded try to land.
   The public governing rows carry neither. A live progress snapshot marked `handoff` stays from passed checks until their

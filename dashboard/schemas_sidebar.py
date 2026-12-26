@@ -92,7 +92,8 @@ class UnitSidebarV2(_Wire):
     stages: list[SidebarStageV2]; rounds: SidebarRoundsV2; reviewers: SidebarReviewersV2
     diff: Optional[SidebarDiffV2]  # as last read, null: unknown; never part of ``revision``
     revision: str  # names the evidence shown: a different one replaces it
-    # What it is doing now, the fold it belongs to and the tallies that count it here (none: a row of the Workstream does).
+    # What it is doing now, the fold it belongs to and the filters it is under (none: a row of the Workstream is).
+    # Every entry of one Unit says the same, and `SidebarTotalsV2` counts that Unit once.
     state: Optional[SidebarStateV2] = None; group: Optional[Literal["current", "done", "closed"]] = None
     filters: Optional[list[SidebarFilterV2]] = None
 
