@@ -17,9 +17,10 @@ from pathlib import Path
 from statistics import median
 
 SHARD_FILES = [f"timing-{n}.json" for n in range(1, 7)]
-# A fixed point that shows growth too gradual for the moving median: the median of the five `main` runs 51608505951,
-# 51628560073, 51634950684, 51638345966 and 51656395277. It is not a limit, and no feature change needs to edit it.
-REFERENCE_DATE, REFERENCE_SECONDS, REFERENCE_CASES = "2026-12-24", Decimal("10059.9"), "8,298"
+# A fixed point that shows growth too gradual for the moving median: the median of the first five green runs on coverage's
+# compiled tracer, 51977100559, 51978709152 (`main`), 51978733479, 51978735814 and 51978774500. They ran the same suite, give
+# or take a few cases, in 8487 to 10270 s. It is not a limit, and no feature change needs to edit it.
+REFERENCE_DATE, REFERENCE_SECONDS, REFERENCE_CASES = "2026-12-26", Decimal("9327.3"), "9,297"
 _BAD_INPUT = (OSError, ValueError, ArithmeticError, RecursionError)
 
 
