@@ -199,27 +199,28 @@ the one admission above, which proves them again, live.
 ### First action of a Retry decision
 
 Both recorders (`retry_limit.record_retry_decision` and `retry_review.record_reviewed_decision`) commit a
-`retry_limit_decision` together with one `retry_continuations` row. Its immutable pins are the evidence the owner decided on
-(board, start, assessment run, newest repair Build, review, delivery, route and Specification); after merge-only Builds the
-repair Build gives the scope and the newest reviewed head the delivery. Evidence that contradicts a reviewed
-decision's terms, or a Specification that cannot be read as text, leaves it unproven. Its schedule is no authority. Hermes's
+`retry_limit_decision` together with one `retry_continuations` row. Its immutable pins are the evidence the owner decided on:
+board, start, assessment run, newest repair Build, review, delivery, route and Specification. After merge-only Builds, the
+repair Build gives the scope and the newest reviewed head is the delivery. A decision stays unproven when evidence contradicts
+its reviewed terms or its Specification cannot be read as text. Its schedule is no authority. Hermes's
 public `on_kanban_dispatch_tick` runs one indexed lookup, and only a due row starts the board's one drain thread
 ([orchestrator/retry_continuation.py](../src/factonio/orchestrator/retry_continuation.py)), never in a worker.
 [verification/retry_wake_notice.py](../src/factonio/verification/retry_wake_notice.py) (Pure Core) decides each row: settled by a
 Card already stamped with the decision, unproven, stale, held or owed. An owed action passes the same guards and the single
 Card creation point as a manual request, under the same locks, and both continue the pinned delivery
-([retry_pins.py](../src/factonio/orchestrator/retry_pins.py) `admit_first_action`). Its `fence` reads every pin and the live
-delivery again as the last step of the Card's own board transaction (`store_kanban.create_workstream_task`): a change rolls the
-Card back, and board writes wait for that one read of the forge (at most 30 seconds). A local branch is created at the reviewed
-commit, never at its source's tip. `kanban.db`, Git, the forge and `trail.db` share no transaction, so a forge or Git change
-between that read and the commit is left to Verify, the board alone proves a Card, and a retried request finds its own seeded
-branch by the decision's name. Each changed outcome is one reserved `retry_continuation` row on the assessment Card; a recovery
-supersedes the escalation it ends. A completion route that was proven but not stored is retried on the same Card. Decisions
-without a row are not backfilled.
+([retry_pins.py](../src/factonio/orchestrator/retry_pins.py) `admit_first_action`).
 
-An assessment Card is decided once. When it runs again after an unpinned (schema 1) decision, `retry_decision.governing_rows`
-ends that decision for the guards and the read model alike, and both name the way on: archive the Card, then request the Build
-again for a new assessment.
+The last step of the Card's own board transaction (`store_kanban.create_workstream_task`) is the action's `fence`. It reads every
+pin and the live delivery again, and a change rolls the Card back. Board writes wait for its one read of the forge, at most
+30 seconds. A local branch is created at the reviewed commit, never at its source's tip. `kanban.db`, Git, the forge and
+`trail.db` share no transaction. A forge or Git change between that read and the commit is therefore left to Verify, and only the
+board proves a Card. A retried request finds its own seeded branch by the decision's name.
+
+Each changed outcome is one reserved `retry_continuation` row on the assessment Card. A recovery supersedes the escalation it
+ends. A proven completion route that could not be stored is retried on the same Card. Decisions without a row are not backfilled.
+
+An assessment Card is decided once. If it runs again after an unpinned (schema 1) decision, `retry_decision.governing_rows` ends
+that decision for the guards and the read model alike. Both name the way on: archive the Card, then request the Build again.
 
 ### Merge-only builds
 

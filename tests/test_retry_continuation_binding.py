@@ -6,6 +6,7 @@ Each race is injected right at the step that creates something, on the disposabl
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import unittest
 from functools import partial
@@ -16,6 +17,7 @@ from tests._retry_world import (
     BRANCH, SESSION, RetryWorld, drain_in_new_process, edit, observations, retry_world, rows,
 )
 from tests import test_merge_only_build as merged
+from tests.retry_continuation_probe import observe
 from tests.test_findings_ledger import REPO, WS, _seed, card, run
 from tests.test_rebase_only import fixture, used_builds
 from tests.test_retry_limit import _complete, _mode, item
@@ -211,6 +213,32 @@ class TestHandoffEvidence(BindingCase):
                 self.assertNotIn(LATER, str(seen))
                 self.assertEqual(seen.get("handoff", {}).get("repair_needed"), accepted if seen["disposition"] == "handoff" else None)
                 self.assertEqual(seen["disposition"], "stale" if when == "before the read" else "handoff")
+
+
+class TestPublicReport(unittest.TestCase):
+    """`tests.retry_continuation_probe` shows what a Card carries, not only its section titles."""
+
+    def report(self, mode: str, choice: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        report = observe("restart", unit="u1", mode=mode, choice=choice, driver="local")
+        (made,) = report["observations"][-1]["new_cards"]
+        self.assertNotIn(os.environ.get("TMPDIR") or "/tmp", str(report), "no path of the disposable home")
+        return report["input"]["expected"], made["content"]
+
+    def test_the_content_of_each_first_action_equals_what_was_recorded(self):
+        for mode, choice in (("feature", "complete_fix"), ("quick", "different_approach"), ("feature", "different_approach")):
+            with self.subTest(mode=mode, choice=choice):
+                expected, content = self.report(mode, choice)
+                self.assertEqual(content["binding_direction"], expected["binding_direction"])
+                self.assertEqual((content["rationale_anywhere"], content["promise_digest"]),
+                                 (choice == "complete_fix" and expected["owner_rationale"] in str(content), expected["promise_digest"]))
+                self.assertEqual(content["promise_digest"] is None, (mode, choice) != ("feature", "different_approach"))
+                for found in expected["open_findings"]:
+                    self.assertIn(found["issue"], str(content["finding_evidence"][found["id"]]))
+                if choice == "complete_fix":
+                    for fix in expected["assessment"]["inventory"]:
+                        self.assertIn(fix["fix"], content["fix_inventory"])
+                        self.assertEqual(set(fix["finding_ids"]), set(content["mandatory_findings"]))
+                    self.assertTrue(content["correction_report_owed"])
 
 
 class TestSpecificationIdentity(BindingCase):

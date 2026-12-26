@@ -17,8 +17,6 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, TypeVar
 
-from ..foundation.store_kanban import chunked_in_query
-from .decisions import log_decision_once
 from .store import decode_evidence, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry
 
 CONTINUATION_DECISION = "retry_continuation"
@@ -82,9 +80,9 @@ def retry_continuation(decision_id: str, *, db_path: Optional[Path] = None) -> O
 def assessed_runs(decision_ids: Sequence[str], *, conn: Optional[sqlite3.Connection] = None) -> dict[str, Any]:
     """``{decision id: the assessment Card and run it was recorded on}`` of those with a row, read on ``conn`` when lent."""
     def query(on: sqlite3.Connection) -> dict[str, Any]:
-        return {str(r[0]): decode_evidence(r[1]).get("assessment") for r in chunked_in_query(
-            on, "SELECT decision_id, pins_json FROM retry_continuations WHERE decision_id IN ({placeholders})",
-            list(decision_ids))}
+        return {str(r[0]): decode_evidence(r[1]).get("assessment") for r in on.execute(
+            "SELECT decision_id, pins_json FROM retry_continuations WHERE decision_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(decision_ids)),))}
     if not decision_ids:
         return {}
     return _read(query, {}, None) if conn is None else _on(conn, query, {})
@@ -150,8 +148,9 @@ def settle(item: Continuation, outcome: str, *, attempts: int, due_at: Optional[
         _reschedule(conn, item, outcome, attempts, due_at)
 
     try:
-        log_decision_once(CONTINUATION_DECISION, existing=existing, actor="factonio", db_path=db_path,
-                          supersedes_id=_open_escalation(item, db_path) if replaces_escalation else None, **row)
+        facade().log_decision_once(
+            CONTINUATION_DECISION, existing=existing, actor="factonio", db_path=db_path,
+            supersedes_id=_open_escalation(item, db_path) if replaces_escalation else None, **row)
     except _Unchanged:
         _write(lambda conn: _reschedule(conn, item, outcome, attempts, due_at), db_path)
         return False
