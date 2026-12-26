@@ -193,7 +193,8 @@ def _norm_flags(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     if not (in_sync is None or isinstance(in_sync, bool)):
         return None
     return {"ci_policy": policy, "ci_required": raw["ci_required"], "harness_present": raw["harness_present"],
-            "active_timeout_s": raw.get("active_timeout_s"), "formal_in_sync": in_sync, "handoff": raw.get("handoff") is True}
+            "active_timeout_s": raw.get("active_timeout_s"), "formal_in_sync": in_sync,
+            **({"handoff": True} if raw.get("handoff") is True else {})}
 
 
 def _norm_unlisted(raw: Any) -> Optional[list[dict[str, Any]]]:
@@ -398,7 +399,7 @@ def live_gate_entry(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "check_group_durations": {p: check_groups[p]["duration_s"] for p in MECHANICAL_CHECK_GROUPS},
         "hooks": [dict(h) for h in snapshot["hooks"] if h["name"] is not None],
         REQUIRED_HARNESS_KEY: [harness["harness_passed"], harness["harness_total"]],
-        **({"handoff": True} if snapshot["handoff"] else {}),  # these checks ended: their Verify is creating its Cards
+        **({"handoff": True} if snapshot.get("handoff") else {}),  # these checks ended: their Verify is creating its Cards
     }
 
 
