@@ -1,0 +1,313 @@
+"""`work_view` of `GET /v2/workstreams/{workstream}` and the Work tab's detail: every started Unit and every inbox item once,
+matched by served key; and, in Chromium, a Unit opened and left again with folds, scroll and focus as they were."""
+
+from __future__ import annotations
+
+import contextlib
+import itertools
+import sqlite3
+import unittest
+from collections import Counter
+from pathlib import Path
+from typing import Any, Iterator, Optional
+from unittest import mock
+
+from tests.test_desktop_rail_chromium import _probe
+from tests.test_v2_workstreams import API, _client
+from tests.test_work_active import DAG, OUTLINE_JS, STATE_JS, _build, _insert, _merge, _start, _store, inbox_fx
+
+from factonio.projections import memo, work  # isort: skip
+
+QUIET = {"live": False, "running": False, "settled": True, "unconfirmed": False, "plan": "absent", "undated_ms": 0, "planned": []}
+
+
+def _unit(key: str, activity: str = "running", title: str = "Same title", **over: Any) -> dict[str, Any]:
+    return {"key": key, "title": title, "activity": activity, "status_line": f"line {key}", **over}
+
+
+def _item(name: str, unit: Optional[str] = None, lane: str = "needs_you") -> dict[str, Any]:
+    return {"id": name, "unit_key": unit, "lane": lane, "reason": f"why {name}"}
+
+
+def _view(units: list[dict[str, Any]], items: list[dict[str, Any]] = [], *, paused: Optional[bool] = False,  # noqa: B006
+          closed: bool = False, finished: bool = False, **facts: Any) -> dict[str, Any]:
+    detail = {"units": units, "latest_activity_ms": 1_000, "finished": finished}
+    return work.work_view(detail, {"closed": closed, "work": {**QUIET, **facts}}, items, paused, 2_000)
+
+
+def _ids(view: dict[str, Any]) -> list[str]:
+    return [*view["item_ids"], *(i for e in (*view["open"], *view["done"]) for i in e["item_ids"])]
+
+
+class TestWorkView(unittest.TestCase):
+    def test_units_of_one_title_stay_apart_and_each_item_is_listed_once_on_its_own_key(self):
+        items = [_item("b", "pr:2"), _item("own"), _item("lost", "pr:9"), _item("a", "pr:1"), _item("quiet", "pr:1", "handled")]
+        view = _view([_unit("pr:1"), _unit("pr:2")], items)
+        self.assertEqual([(e["key"], e["item_ids"], e["blocked_reason"]) for e in view["open"]],
+                         [("pr:1", ["a", "quiet"], "why a"), ("pr:2", ["b"], "why b")])
+        self.assertEqual(view["item_ids"], ["own", "lost"])  # an item of a Unit this read does not serve is not lost
+        self.assertEqual(sorted(_ids(view)), sorted(i["id"] for i in items))
+
+    def test_only_a_settled_unit_with_nothing_pending_is_done(self):
+        for activity, item, done in (("merged", None, True), ("closed", None, True), ("waiting", None, False), ("a newer word", None, False),
+                                     ("merged", _item("x", "pr:1"), False), ("merged", _item("x", "pr:1", "handled"), True)):
+            with self.subTest(activity=activity, item=item):
+                view = _view([_unit("pr:1", activity)], [item] if item else [])
+                self.assertEqual((len(view["done"]), len(view["open"])), (int(done), int(not done)))
+
+    def test_the_blocked_reason_is_the_reached_retry_limit_then_the_pending_item(self):
+        limit = {"featured": True, "sentence": "No Build starts until you decide."}
+        for unit, items, want in ((_unit("k", retry_limit=limit), [_item("x", "k")], "Retry limit reached. No Build starts until you decide."),
+                                  (_unit("k", retry_limit={**limit, "featured": False}), [_item("x", "k")], "why x"),
+                                  (_unit("k", retry_limit=None), [_item("x", "k", "handled")], None)):
+            with self.subTest(want=want):
+                self.assertEqual(work.blocked_reason(unit, items), want)
+
+    def test_an_unknown_fact_is_named_and_a_settled_one_is_not_doubted(self):
+        self.assertEqual(_view([], paused=None)["uncertain"], work.doubt({"latest_activity_ms": 1_000, "facts": QUIET}, None, 2_000))
+        self.assertTrue(_view([], paused=None)["uncertain"])
+        self.assertTrue(_view([], unconfirmed=True)["uncertain"])
+        self.assertIsNone(_view([], unconfirmed=True, closed=True)["uncertain"])
+        self.assertIsNone(_view([], finished=True)["uncertain"])
+
+    def test_the_work_grows_with_the_sum_of_units_and_items(self):
+        class Counted(dict[str, Any]):
+            reads = 0
+
+            def __getitem__(self, key: str) -> Any:
+                Counted.reads += 1
+                return super().__getitem__(key)
+
+        def cost(n: int) -> int:
+            units = [Counted(_unit(f"pr:{i}", retry_limit=None)) for i in range(n)]
+            items = [Counted(_item(f"i{i}", f"pr:{i}")) for i in range(n)]
+            Counted.reads = 0
+            _view(units, items)  # type: ignore[arg-type]
+            return Counted.reads
+
+        self.assertEqual(cost(200), 4 * cost(50))
+
+
+@contextlib.contextmanager
+def _detail_store() -> Iterator[Path]:
+    """`_store`, and `ws-two`: two Builds of one title, one question on the first of them, one to the Workstream."""
+    with _store() as home:
+        _start("ws-two")
+        _insert(home, "ws-two", [_build("t_u1", 21, title="[build] Twin", status="running"), _build("t_u2", 22, title="[build] Twin", status="running"),
+                                 inbox_fx._blocked("t_ask", title="[define] Scope", offset=1)])
+        yield home
+
+
+class TestRoute(unittest.TestCase):
+    def _get(self, client: Any, name: str) -> dict[str, Any]:
+        res = client.get(f"{API}/v2/workstreams/{name}")
+        self.assertEqual(res.status_code, 200, res.text)
+        return dict(res.json())
+
+    def test_every_unit_and_item_is_listed_once_and_agrees_with_the_index_and_the_inbox(self):
+        with _detail_store():
+            _, client = _client()
+            rows = {r["id"]: r for g in client.get(f"{API}/v2/work/active").json()["groups"] for r in g["rows"]}
+            inbox = client.get(f"{API}/v2/inbox").json()["items"]
+            for name in ("ws-ask", "ws-fin", "ws-left", "ws-idle", "ws-run", "ws-done", "ws-two"):
+                with self.subTest(workstream=name):
+                    body = self._get(client, name)
+                    view = body["work_view"]
+                    self.assertEqual(Counter(e["key"] for e in (*view["open"], *view["done"])), Counter(u["key"] for u in body["units"]))
+                    self.assertEqual(sorted(_ids(view)), sorted(i["id"] for i in inbox if i["workstream"] == name))
+                    lines = {u["key"]: u["status_line"] for u in body["units"]}
+                    self.assertTrue(all(lines[e["key"]] == e["status_label"] for e in (*view["open"], *view["done"])))
+                    if name in rows:
+                        self.assertEqual(view["uncertain"], rows[name]["uncertain"])
+                        self.assertEqual(sorted(_ids(view)), sorted(i["id"] for i in rows[name]["items"]))
+            twins = self._get(client, "ws-two")
+            self.assertEqual(len({e["key"] for e in twins["work_view"]["open"]} & {"pr:acme/api#21", "pr:acme/api#22"}), 2)
+
+    def test_a_plan_lists_what_no_unit_started_and_an_unmatched_or_absent_plan_invents_nothing(self):
+        with _detail_store() as home:
+            _, client = _client()
+            left = self._get(client, "ws-left")["work_view"]
+            self.assertEqual((left["planned"], len(left["done"]), left["open"]), ([{"number": 2, "slug": "docs", "title": "Docs"}], 1, []))
+            self.assertEqual(self._get(client, "ws-two")["work_view"]["planned"], [])
+            spec = home / "plugin-data" / "factonio" / "runs" / "ws-two" / "spec.md"
+            spec.parent.mkdir(parents=True)
+            spec.write_text(DAG, encoding="utf-8")
+            memo.clear()
+            body = self._get(client, "ws-two")
+            nodes = [n["number"] for n in (body["dependency_plan"] or {"nodes": []})["nodes"] if n["unit_key"] is None]
+            self.assertEqual([p["number"] for p in body["work_view"]["planned"]], nodes)
+            self.assertLessEqual({"pr:acme/api#21", "pr:acme/api#22"}, {e["key"] for e in body["work_view"]["open"]})  # no Unit is taken for a plan slug by title
+
+    def test_an_unknown_workstream_is_404_and_an_unreadable_store_503(self):
+        with _store() as home:
+            _, client = _client()
+            self.assertEqual(client.get(f"{API}/v2/workstreams/no-such").status_code, 404)
+            self.assertEqual(client.get(f"{API}/v2/workstreams/ws-fin", params={"x": "1"}).status_code, 422)
+            (home / "kanban.db").write_bytes(b"\x00garbage" * 512)
+            memo.clear()
+            res = client.get(f"{API}/v2/workstreams/ws-fin")
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+
+    def test_an_unknown_pause_state_or_plan_is_named_and_never_finished(self):
+        with _store() as home:
+            api, client = _client()
+            self.assertEqual((self._get(client, "ws-fin")["finished"], self._get(client, "ws-fin")["work_view"]["uncertain"]), (True, None))
+            with mock.patch.object(api._orchestrator, "listed_paused", lambda names: dict.fromkeys(names)), \
+                    mock.patch.object(api._orchestrator, "pause_state", side_effect=OSError("unreadable"), create=True):
+                row = {r["id"]: r for g in client.get(f"{API}/v2/work/active").json()["groups"] for r in g["rows"]}["ws-fin"]
+            self.assertTrue(row["uncertain"])
+            spec = home / "plugin-data" / "factonio" / "runs" / "ws-fin" / "spec.md"
+            spec.mkdir(parents=True)
+            memo.clear()
+            body = self._get(client, "ws-fin")
+            self.assertEqual((body["finished"], body["work_view"]["uncertain"], len(body["work_view"]["done"])), (False, "Plan could not be read", 1))
+
+    def test_a_detail_costs_the_same_reads_whatever_its_number_of_units(self):
+        def cost(units: int) -> tuple[int, int]:
+            with _store() as home:
+                _start("ws-many")
+                _insert(home, "ws-many", [_build(f"t_m{i}", 500 + i) for i in range(units)])
+                for i in range(units):
+                    _merge("ws-many", 500 + i)
+                _, client = _client()
+                self._get(client, "ws-fin")  # what a first request imports is not a read of this one
+                memo.clear()
+                with mock.patch.object(sqlite3, "connect", side_effect=sqlite3.connect) as opened, \
+                        mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as files:
+                    self.assertEqual(len(self._get(client, "ws-many")["work_view"]["done"]), units)
+                return opened.call_count, files.call_count
+
+        self.assertEqual(cost(3), cost(30))
+
+    def test_the_wire_model_rejects_a_lost_unit_a_doubled_item_and_a_wrong_plan(self):
+        with _detail_store():
+            api, client = _client()
+            model = api._schemas.WorkstreamDetailResponse
+            body = self._get(client, "ws-two")
+            view = body["work_view"]
+            model.model_validate({**body, "work_view": None})  # an older backend's answer
+            for name, bad in {"lost": {"open": view["open"][1:]}, "doubled": {"item_ids": _ids(view)},
+                              "planned": {"planned": [{"number": 1, "slug": "x", "title": "X"}]}}.items():
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    model.model_validate({**body, "work_view": {**view, **bad}})
+
+
+# Where the detail is: its route, scroll, focused control, folds and what overflows.
+PLACE_JS = r"""(() => { const d = document.querySelector('.fc2-work-detail'), a = document.activeElement, box = a.getBoundingClientRect(), p = d.getBoundingClientRect();
+  return { href: location.hash || location.search, top: d.scrollTop, focus: a.id || a.className, seen: box.top >= p.top - 1 && box.bottom <= p.bottom + 1,
+    title: d.querySelector('.fc2-insp-head h2')?.textContent ?? null, open: [...d.querySelectorAll('.fc2-disc-btn[aria-expanded=true]')].map(e => e.textContent),
+    drafts: [...d.querySelectorAll('textarea')].map(e => e.value), wide: d.scrollWidth > d.clientWidth || document.documentElement.scrollWidth > innerWidth }; })()"""
+FOLD_JS = "document.querySelector('[data-section=done-units] .fc2-disc-btn').click()"
+DEEP_JS = "(e => { e.focus({ preventScroll: true }); e.scrollIntoView({ block: 'center' }); })([...document.querySelectorAll('[data-section=done-units] [data-action=open-unit]')][14])"
+UP_JS = "document.querySelector('.fc2-work-detail [data-action=crumb-ws]').focus()"
+# Every text of the detail under 4.5:1 against what is painted behind it, and every control under 24 px.
+READS_JS = r"""(() => { const parse = c => { const n = c.match(/[\d.]+/g).map(Number); return c.startsWith('color(') ? [n[0] * 255, n[1] * 255, n[2] * 255, n[3] ?? 1] : [n[0], n[1], n[2], n[3] ?? 1]; };
+  const over = (t, u) => t.slice(0, 3).map((v, i) => v * t[3] + u[i] * (1 - t[3])).concat(1), lum = c => { const [r, g, b] = c.slice(0, 3).map(v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }); return .2126 * r + .7152 * g + .0722 * b; };
+  const back = el => { const l = []; for (let e = el; e; e = e.parentElement) l.push(parse(getComputedStyle(e).backgroundColor)); return l.reverse().reduce((u, t) => over(t, u), [255, 255, 255, 1]); };
+  const ratio = el => { const bg = back(el), [a, b] = [lum(over(parse(getComputedStyle(el).color), bg)), lum(bg)].sort((x, y) => y - x); return (a + .05) / (b + .05); };
+  const all = s => [...document.querySelectorAll(s)].filter(e => e.getClientRects().length > 0), hit = e => { const r = e.getBoundingClientRect(), o = getComputedStyle(e, '::after'); return o.position === 'absolute' && o.content !== 'none' ? e.closest('.fc2-wunit').getBoundingClientRect() : r; };
+  return { low: all('.fc2-wunit-open, .fc2-wunit-plain, .fc2-wunit-sub, .fc2-wunit-deps span, .fc2-wait, .fc2-bc-up, .fc2-asked-jumps button, .fc2-insp-meta .fc2-help').filter(e => ratio(e) < 4.5).map(e => e.className),
+    small: all('.fc2-wunit button, .fc2-asked-jumps button, .fc2-bc-up, .fc2-work-detail .fc2-disc-btn').filter(e => { const r = hit(e); return r.width < 24 || r.height < 24; }).map(e => `${e.className} ${e.textContent}`) }; })()"""
+
+
+class TestReturnInChromium(unittest.TestCase):
+    """The `work-detail` scene under the host's real React."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            return {(w, theme): cls._visit(page, f"{base}/__harness/dashboard.html?tab=work&scene=work-detail&theme={theme}", w, h)
+                    for (w, h), theme in itertools.product(((1440, 900), (650, 850)), ("dark", "light"))}
+
+        cls.seen = _probe("real", run)
+
+    @staticmethod
+    def _visit(page: Any, url: str, width: int, height: int) -> dict[str, Any]:
+        page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+        out: dict[str, Any] = {}
+
+        def look() -> Any:
+            page.settle(300)
+            return page.evaluate(PLACE_JS)
+
+        for start in ("", "&ws=signal-orchard") if width > 1000 else ("&ws=signal-orchard",):
+            for way in ("breadcrumb", "history"):
+                page.goto(f"{url}&visit={len(out)}#/factonio?tab=work{start}")
+                page.settle(500)
+                page.evaluate(FOLD_JS)
+                page.settle(100)
+                page.evaluate(DEEP_JS)
+                before = look()
+                page.press("Enter", 300)
+                unit = look()
+                if way == "breadcrumb":
+                    page.evaluate(UP_JS)
+                    page.press("Enter", 300)
+                else:
+                    page.evaluate("history.back()")
+                out[(start, way)] = (before, unit, look())
+        page.goto(f"{url}&visit=reads#/factonio?tab=work&ws=signal-orchard")
+        page.settle(500)
+        page.evaluate(FOLD_JS)
+        page.settle(100)
+        out["reads"] = [page.evaluate(READS_JS)]
+        page.evaluate("document.querySelector('.fc2-work-detail').focus()")
+        out["outlines"] = []
+        for _ in range(70):
+            page.press("Tab", 10)
+            ring = page.evaluate(OUTLINE_JS)
+            if ring is None:
+                break
+            out["outlines"].append(ring)
+        out["state"] = [page.evaluate(STATE_JS)]
+        page.evaluate("[...document.querySelectorAll('.fc2-work-detail [data-id=\"review_rejection-orchard-8200\"] [data-action=open-confirm]')].at(-1).click()")
+        page.settle(100)
+        page.evaluate("document.querySelector('.fc2-work-detail textarea').focus()")
+        page.send("Input.insertText", {"text": "half a reason"})
+        page.settle(100)
+        drafts = [look()]
+        page.evaluate("document.querySelector('.fc2-wunits [data-unit=\"pr:9300\"] [data-action=open-unit]').click()")
+        drafts.append(look())
+        out["reads"].append(page.evaluate(READS_JS))
+        out["state"].append(page.evaluate(STATE_JS))
+        page.evaluate(UP_JS)
+        page.press("Enter", 300)
+        out["drafts"] = [*drafts, look()]
+        return out
+
+    def test_a_deep_completed_unit_returns_to_the_same_fold_place_and_focus(self):
+        for at, seen in self.seen.items():
+            for key, trip in seen.items():
+                if not isinstance(key, tuple):
+                    continue
+                with self.subTest(at=at, trip=key):
+                    before, unit, back = trip
+                    self.assertGreater(before["top"], 0)
+                    self.assertIn("ws=signal-orchard&unit=", unit["href"])
+                    self.assertEqual(unit["top"], 0)
+                    self.assertNotEqual(unit["title"], "Signal Orchard")
+                    self.assertEqual({k: back[k] for k in ("top", "focus", "open", "title")}, {k: before[k] for k in ("top", "focus", "open", "title")})
+                    self.assertEqual((back["seen"], back["focus"].startswith("fc2-wunit-")), (True, True))
+
+    def test_an_open_form_and_its_draft_survive_a_unit_and_are_not_shown_in_another(self):
+        for at, seen in self.seen.items():
+            with self.subTest(at=at):
+                typed, other, back = seen["drafts"]
+                self.assertEqual((typed["drafts"], other["drafts"], back["drafts"]), (["half a reason"], [], ["half a reason"]))
+
+    def test_it_reads_in_both_themes_fits_and_nothing_moves(self):
+        for at, seen in self.seen.items():
+            with self.subTest(at=at):
+                self.assertEqual(seen["reads"], [{"low": [], "small": []}] * 2)
+                self.assertEqual([(s["page"], s["moves"]) for s in seen["state"]], [([False] * 3, 0)] * 2)
+                self.assertFalse(any(p["wide"] for p in seen["drafts"]))
+
+    def test_no_focus_outline_covers_or_loses_text(self):
+        for at, seen in self.seen.items():
+            with self.subTest(at=at):
+                self.assertGreater(len(seen["outlines"]), 20)
+                self.assertEqual([o for o in seen["outlines"] if o["covered"] or o["clipped"]], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

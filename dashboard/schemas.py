@@ -43,7 +43,7 @@ __all__ = [
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
     "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
-    "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse",
+    "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse", "WorkUnitRefV2", "WorkPlannedV2", "WorkViewV2",
     "PlanDecisionRequest", "PlanDecisionResponse", "PromiseApprovalRequest", "PromiseApprovalResponse", "MergeOnlyLimitRequest", "MergeOnlyLimitResponse",
 ]
 
@@ -818,6 +818,11 @@ class WorkstreamPauseV2(_Wire):
     forge_operations: list[PauseForgeOperationV2]; review_href: str
 
 
+if TYPE_CHECKING:
+    from dashboard.schemas_work import WorkActiveResponse, WorkGroupV2, WorkItemRefV2, WorkOutsideV2, WorkPlannedV2, WorkProgressV2, WorkRowV2, WorkUnitRefV2, WorkViewV2, _check_work_view
+with open(__file__.removesuffix("schemas.py") + "schemas_work.py", encoding="utf-8") as _work: exec(compile(_work.read(), _work.name, "exec"))  # by path, like schemas_history.py
+
+
 class WorkstreamDetailResponse(_WorkstreamFieldsV2):
     """`GET /v2/workstreams/{workstream}`: the list summary fields plus unit detail, arenas and design actions."""
 
@@ -825,11 +830,13 @@ class WorkstreamDetailResponse(_WorkstreamFieldsV2):
     framing_cards: list[CardV2]  # every Define / Design card outside every unit, oldest first
     actions: list[ActionV2]
     pause: Optional[WorkstreamPauseV2]  # null unless paused is true
+    work_view: Optional[WorkViewV2] = None  # what the Work detail lists, in order; absent: older backend
 
     @model_validator(mode="after")
     def _pause_iff_paused(self) -> "WorkstreamDetailResponse":
         if (self.pause is not None) != (self.paused is True):
             raise ValueError("pause is set exactly when paused is true")
+        _check_work_view(self.work_view, [u.key for u in self.units], self.dependency_plan)
         return self
 
 
@@ -980,8 +987,3 @@ class V2RefreshResponse(_Wire):
     is already running, or no ``workstream`` was given for the Merge Gate refresher)."""
 
     summaries_kicked: bool; gate_refresh_kicked: bool
-
-
-if TYPE_CHECKING:
-    from dashboard.schemas_work import WorkActiveResponse, WorkGroupV2, WorkItemRefV2, WorkOutsideV2, WorkProgressV2, WorkRowV2
-with open(__file__.removesuffix("schemas.py") + "schemas_work.py", encoding="utf-8") as _work: exec(compile(_work.read(), _work.name, "exec"))  # by path, like schemas_history.py
