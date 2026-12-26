@@ -382,7 +382,7 @@ def inspect_pr_gate(
     Internal callers (stack gate, merge, patch-id, restack) pass ``record_trail=False`` so each
     user-facing call records exactly one row. Every result (healthy or failed) is also persisted best-effort as the
     Change's Merge Gate snapshot tagged ``source`` (`capture_change_gate_snapshot`; ``None`` skips it). See
-    ``_inspect_pr_gate`` for the gate semantics. ``bound`` inspects that Change on the integration fork instead
+    ``_inspect_pr_gate`` for the gate semantics. ``bound`` inspects the Change of a bound Workstream where it says
     (`gate_rules.bind_gate`); ``repo_spec`` stays the registered Repository.
     """
     read = _inspect_pr_gate(

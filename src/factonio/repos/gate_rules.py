@@ -492,27 +492,34 @@ def forge_check_detail(check: ChangeCheck) -> dict[str, Any]:
 
 
 class BoundChange(NamedTuple):
-    """The fork a bound Workstream's Change is inspected on. ``entry`` addresses it through the registered checkout.
-    ``base_branch`` is the only base it may have and ``base_sha`` its live commit, already in the object store;
-    ``source_branch`` is the branch its publication names (``None``: not asked), ``verified_base_sha`` the commit that
-    publication was verified against."""
+    """Where a bound Workstream's Change is inspected: its fork, or upstream for the combined release. ``entry`` addresses that
+    repository through the registered checkout. ``base_branch`` is the only base it may have and ``base_sha`` its live
+    commit, already in the object store; ``source_branch`` is the branch its publication names (``None``: not asked),
+    ``verified_base_sha`` the commit that publication was verified against. ``source_repo`` is the fork a release comes
+    from (``None``: the inspected repository itself)."""
 
     entry: dict[str, Any]
     base_branch: str
     base_sha: str
     source_branch: Optional[str] = None
     verified_base_sha: Optional[str] = None
+    source_repo: Optional[str] = None
+
+    @property
+    def target(self) -> str:
+        return "integration" if self.source_repo is None else "upstream"
 
 
 def _bound_blockers(gate: Mapping[str, Any], bound: BoundChange) -> dict[str, list[str]]:
-    fork, base, source = str(bound.entry["repo"]), gate.get("base_branch"), gate.get("head_branch")
+    home, base, source = str(bound.source_repo or bound.entry["repo"]), gate.get("base_branch"), gate.get("head_branch")
+    release = bound.source_repo is not None
     human, waiting = list[str](), list[str]()
     if base != bound.base_branch:
-        human.append(f"Its base is {base!r}, not the integration branch {bound.base_branch!r}")
-    if gate.get("is_cross_repository") is not False or str(gate.get("head_repository") or "").lower() != fork.lower():
-        human.append(f"Its source branch is not confirmed to be in {fork}")
+        human.append(f"Its base is {base!r}, not the {'default' if release else 'integration'} branch {bound.base_branch!r}")
+    if gate.get("is_cross_repository") is not release or str(gate.get("head_repository") or "").lower() != home.lower():
+        human.append(f"Its source branch is not confirmed to be in {home}")
     if source == bound.base_branch or bound.source_branch not in (None, source):
-        human.append(f"Its source branch {source!r} is not the published Unit branch")
+        human.append(f"Its source branch {source!r} is not the published {'integration' if release else 'Unit'} branch")
     if str(gate.get("state") or "").upper() == "OPEN":
         drift = gate.get("trunk_drift")
         if not isinstance(drift, Mapping) or drift.get("ok") is not True:
@@ -523,9 +530,9 @@ def _bound_blockers(gate: Mapping[str, Any], bound: BoundChange) -> dict[str, li
 
 
 def bind_gate(gate: Mapping[str, Any], bound: BoundChange) -> dict[str, Any]:
-    """Pure: ``gate``, read on the fork, judged as the one Change ``bound`` describes. Only exactly its base escapes the
+    """Pure: ``gate``, read where ``bound`` says, judged as the one Change ``bound`` describes. Only exactly its base escapes the
     stacked refusal, and what the forge leaves open blocks. A failed inspection only names its target."""
-    facts = {**gate, "target": "integration", "target_repo": bound.entry["repo"]}
+    facts = {**gate, "target": bound.target, "target_repo": bound.entry["repo"]}
     if gate.get("ok") is not True:
         return facts
     added = _bound_blockers(gate, bound)

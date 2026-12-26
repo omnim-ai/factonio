@@ -15,6 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Optional
 from unittest import mock
+from urllib.parse import quote
 
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests._env import WORKER_ORIGINS, worker_origin
@@ -37,6 +38,7 @@ class _Land(_Fork):
         self.gate_tool, self.land_tool = ask_suite._tool(GATE), ask_suite._tool(LAND)
         self.facts: dict[str, Any] = {}
         self.merges: list[list[str]] = []
+        self.seen: dict[str, Any] = {}  # the Change read last
 
     # --- the forge ---
 
@@ -53,6 +55,9 @@ class _Land(_Fork):
         if "/pipelines/" in path or "/merge_requests/" in path:
             return self._gitlab(args, path)
         return super().forge(args, **kw)
+
+    def _bare(self) -> Path:
+        return self.fx.bares["fork" if self.repo == self.fx.config["fork_repo"] else "origin"]
 
     def _json(self, args: list[str], body: Any) -> Any:
         return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
@@ -72,7 +77,7 @@ class _Land(_Fork):
         return str(self.facts.get("ci", "pass"))
 
     def _gitlab(self, args: list[str], path: str) -> Any:
-        assert path.startswith(("projects/me%2Fteam%2Fapp/", "projects/20/")), path
+        assert path.startswith((f"projects/{quote(self.repo, safe='')}/", "projects/20/")), path
         name = path.split("?")[0].rsplit("/", 1)[1]
         if name == "approvals":
             return self._json(args, {"approved": self.facts.get("approved", True)})
@@ -84,17 +89,18 @@ class _Land(_Fork):
             return self._json(args, rows[(at - 1) * 100:at * 100])
         if name == "jobs":
             return self._json(args, [{"name": "test", "status": {"pass": "success", "fail": "failed", "pending": "running"}[
-                self._ci()], "commit": {"id": self._sha(self.changes[0])}}])
+                self._ci()], "commit": {"id": self._sha(self.seen)}}])
         if name == "pipelines":
             return self._json(args, [])
         return self._fault("view", self.on) or self._json(args, self._mr(self._numbered(name)))
 
     def _numbered(self, number: Any) -> dict[str, Any]:
-        return next(c for c in self.changes if str(c["id"]) == str(number))
+        self.seen = next(c for c in self.changes if str(c["id"]) == str(number))
+        return self.seen
 
     def _graphql(self, args: list[str]) -> Any:
         values = dict(a.split("=", 1) for a in args if "=" in a)
-        assert f"{values['owner']}/{values['name']}" == self.fx.config["fork_repo"], values
+        assert f"{values['owner']}/{values['name']}" == self.repo, values
         found = self._fault("gate", self.on)
         if found is not None:
             return found
@@ -106,7 +112,8 @@ class _Land(_Fork):
         threads: dict[str, Any] = {**PAGE, "nodes": [thread] if self.facts.get("thread") and last else []}
         if self.facts.get("thread") and not last:  # the open thread is on the last page
             threads["pageInfo"] = {"hasNextPage": True, "endCursor": "next"}
-        node = {**self._pr(change), "mergeStateStatus": "CLEAN", "reviewThreads": threads,
+        tip = self.fx.ref(change["base"], self._bare())
+        node = {**self._pr(change), "baseRef": {"target": {"oid": tip}}, "mergeStateStatus": "CLEAN", "reviewThreads": threads,
                 "mergeable": {True: "MERGEABLE", False: "CONFLICTING", None: "UNKNOWN"}[self.facts.get("mergeable", True)],
                 "reviewDecision": "APPROVED" if self.facts.get("approved", True) else "CHANGES_REQUESTED",
                 "commits": {"nodes": [{"commit": {"oid": self._sha(change), "statusCheckRollup": {
@@ -129,7 +136,8 @@ class _Land(_Fork):
 
     def merge(self, change: dict[str, Any], squash: bool = True) -> None:
         """What the forge does for a merge request, or somebody in its web page."""
-        bare, head, base = self.fx.bares["fork"], self._sha(change), self.fork(change["base"])
+        bare, head = self._bare(), self._sha(change)
+        base = self.fx.ref(change["base"], bare)
         tree = _git(bare, "merge-tree", "--write-tree", base, head)
         change["merge"] = _git(bare, "-c", "user.name=f", "-c", "user.email=f@f", "commit-tree", tree, "-p", base,
                                *([] if squash else ["-p", head]), "-m", "landed")

@@ -118,7 +118,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 ## Integration fork (owner-only)
 
-Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. A Workstream with an [integration branch](#integration-branch-of-a-workstream) [publishes its Units there](#publishing-a-unit-to-the-fork) and [lands them there](#landing-a-unit-on-the-fork). The combined upstream Change is not available yet. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
+Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. A Workstream with an [integration branch](#integration-branch-of-a-workstream) [publishes its Units there](#publishing-a-unit-to-the-fork) and [lands them there](#landing-a-unit-on-the-fork). One [combined Change](#releasing-the-integration-branch-upstream) then takes them upstream. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
 
 ```bash
 git -C ~/dev/app remote add fork git@github.com:me/app.git   # the remote must exist first
@@ -258,6 +258,41 @@ hermes factonio publish-change acme/app <branch> --target integration --workstre
   still open it. Until one is listed, the call is refused (`change_unconfirmed`) instead of requesting a second one. If none
   ever appears, open it by hand on the fork, from the Unit's branch to the integration branch, and publish again. A request
   that the forge refused can simply be repeated.
+
+### Releasing the integration branch upstream
+
+```bash
+hermes factonio publish-change acme/app <integration-branch> --target upstream --from-integration \
+  --workstream <workstream> --expected-head-sha <sha> --title "Add invoicing"
+hermes factonio change-gate acme/app <number> --target upstream --workstream <workstream>
+hermes factonio land-change acme/app <number> --target upstream --workstream <workstream> --expected-head-sha <sha>
+```
+
+- This opens one Change from the fork's integration branch into the upstream default branch. Nothing is pushed, neither to
+  the fork nor to `origin`. The fork must already be at the verified commit (`fork_head`), and the upstream branch must exist
+  (`base_missing`).
+- It needs a passing combined local round: the integration branch at exactly this commit, against the current upstream
+  default branch, under the current binding. Passes of its Units do not add up to one. Every required
+  [specialist](#specialist-reviewers) must pass at that commit too.
+- The agent tools follow the Repository's own `publish_policy` and `merge_policy`, never the `integration_*` ones. Under `ask`,
+  publishing and landing each need their own approval. The owner's own command is its approval.
+- Both steps are refused while any Workstream that owns the integration branch is paused, or when the owners cannot be
+  established.
+- A repeated or interrupted publication continues as it does [on the fork](#publishing-a-unit-to-the-fork): it uses the open
+  Change and never requests a second one while the first may still appear. A Change from somebody else's fork is never used.
+- `<number>` is the upstream Change, which only its recorded publication identifies. A Change of the fork with the same
+  number counts for nothing here.
+- The combined round that the first recorded publication carried also proves the upstream Change, at that commit. No later
+  combined round takes its place, also not after publishing again. One of the same commit that does not pass blocks landing.
+- As soon as the Change has a Verify round of its own, only the newest of those counts, also when it rejects or is
+  unfinished. No combined round counts again then, so only a new Verify of the Change clears a rejection. A countersigned
+  rejection does not count.
+- After the live commit moved, verify the Change again. For a clean rebase with an equal patch, `--allow-patch-continuity`
+  is enough, unless specialists are required: they must pass at the live commit.
+- If Mechanical Verification ran for the Change at the verified or live commit, its latest result must pass. Journey evidence
+  must be measured against the current upstream commit: when upstream moved since, verify the Change again.
+- The merge is pinned to the live commit and confirmed as [on the fork](#landing-a-unit-on-the-fork). Every branch stays on
+  the fork and locally. The local default branch is fast-forwarded where that is safe.
 
 ## Specialist reviewers
 

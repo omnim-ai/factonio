@@ -1,0 +1,811 @@
+"""The combined release of a Workstream: one Change from the fork's integration branch into the upstream default branch, its
+proof, gate, landing and record. ``-k UpstreamReleaseFlow`` is normal use, ``-k UpstreamReleaseGuard`` refusal, races and
+partial failure, ``-k UpstreamReleaseProof`` which recorded evidence proves it.
+
+Real Git histories, offline: the in-memory GitHub or GitLab of `test_fork_land` serves the fork and the upstream, each with
+its own Changes, both numbered from 7. A push to the upstream fails the test."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sqlite3
+import subprocess
+import unittest
+from datetime import datetime, timezone
+from typing import Any, Callable, Iterator, Optional
+from unittest import mock
+from urllib.parse import unquote
+
+from tests._env import WORKER_ORIGINS, worker_origin
+from tests._repo_fixtures import _git, _set_repo_field, _trail_rows
+from tests.test_fork_land import _Land, LAND, OTHER
+from tests.test_fork_publish import _failed, _fork, _losing, _rejected, FORGES, PROJECTS, PUBLISH
+from tests.test_integration_delivery import _prompting
+from tests.test_integration_verify import _checks, PANEL, POLICY
+from tests.test_integration_workflow import _Flow, _run, GITHUB
+from tests.test_journey_receipts import _hook_result, _journey
+
+
+def _journeys(base: str) -> Callable[..., dict[str, Any]]:
+    """Passing local checks whose journeys were measured today against ``base``."""
+    from factonio.harness.journey_receipt import journey_receipt_fields
+
+    day = datetime.now(timezone.utc).date().isoformat()
+    fields = journey_receipt_fields([_hook_result(_journey("app.cold"), as_of=day)], base)
+    return lambda *_, **__: {**_checks()(), **fields}
+
+
+class _Release(_Land):
+    """A `_Land` whose forge also has the upstream. ``books`` holds the Changes of each repository; ``head`` is the commit
+    of the integration branch that was verified."""
+
+    def __init__(self, fx: _Flow, present: bool) -> None:
+        super().__init__(fx, present)
+        self.upstream, self.home = fx.config["upstream"].removeprefix("https://gitlab.com/"), self.repo
+        self.books: dict[str, list[dict[str, Any]]] = {self.home: self.changes, self.upstream: [], "you/app": []}
+        self.head = self.integ
+
+    # --- the forge ---
+
+    def forge(self, args: list[str], **kw: Any) -> Any:
+        path = args[3] if args[:2] == ["api", "--method"] else ""
+        if "POST" in args:
+            self._ask(next(name for name, i in PROJECTS.items() if i == json.loads(kw["input_text"])["target_project_id"]))
+            return self._open(args, json.loads(kw["input_text"]))
+        if "/pipelines/" not in path:  # those of the Change just read
+            self._ask(self._asked(args, path))
+        if path.count("/") == 1:
+            body = {"id": PROJECTS[self.repo], "path_with_namespace": self.repo, "web_url": None,
+                    "default_branch": self.fx.fork_default if self.repo == self.home else "main"}
+            return self._json(args, body)
+        if "/repository/branches/" in path:
+            return self._json(args, {"commit": {"id": self.fx.ref(unquote(path.rsplit("/", 1)[1]), self._bare())}})
+        if args[:2] == ["pr", "create"] and self.repo == self.upstream:
+            owner, _, head = args[args.index("--head") + 1].partition(":")
+            assert owner == self.home.split("/")[0], "the head names the fork's owner"
+            return self._open(args, {"source_branch": head, "target_branch": args[args.index("--base") + 1],
+                                     "title": "Draft: " if "--draft" in args else ""})
+        return super().forge(args, **kw)
+
+    def git(self, args: list[str], **kw: Any) -> Any:
+        done = super().git(args, **kw)
+        if args[0] == "fetch" and "origin" in args:  # served from a path, which moves no remote-tracking branch
+            _git(self.fx.checkout, "fetch", "-q", str(self.fx.bares["origin"]), "+refs/heads/main:refs/remotes/origin/main")
+        return done
+
+    def _ask(self, repo: str) -> None:
+        self.repo, self.changes = repo, self.books[repo]
+
+    def _asked(self, args: list[str], path: str) -> str:
+        if path:
+            name = unquote(path.split("?")[0].split("/")[1])
+            return next((repo for repo, i in PROJECTS.items() if str(i) == name), name)
+        if args[:2] == ["api", "graphql"]:
+            values = dict(a.split("=", 1) for a in args if "=" in a)
+            return f"{values['owner']}/{values['name']}"
+        named = args[args.index("--repo") + 1] if "--repo" in args else args[2]
+        return named.removeprefix("https://gitlab.com/") if args[0] != "api" else self.repo
+
+    def _open(self, args: list[str], asked: dict[str, Any]) -> Any:
+        self.creates.append((args, asked["title"]))
+        found = self._fault("create", self.on)
+        if found is not None:
+            return found
+        made = self.change(asked["source_branch"], asked["target_branch"], asked["title"].startswith("Draft: "))
+        late = self._fault("create", self.after)
+        return late if late is not None else self._json(args, self._mr(made)) if args[0] == "api" else \
+            subprocess.CompletedProcess(args, 0, self.url(made), "")
+
+    def merge(self, change: dict[str, Any], squash: bool = True) -> None:
+        if self.repo == self.upstream:
+            _git(self.fx.bares["origin"], "fetch", "-q", str(self.fx.bares["fork"]), self._sha(change))
+        super().merge(change, squash)
+        self.origin = self.fx.remotes()[0]
+
+    # --- the caller's side ---
+
+    @property
+    def released(self) -> dict[str, Any]:
+        """The one upstream Change."""
+        self._ask(self.upstream)
+        (change,) = self.changes
+        return change
+
+    def args(self, **over: Any) -> dict[str, Any]:
+        return super().args(**{"target": "upstream", "from_integration": True, "branch": "integ",
+                               "expected_head_sha": self.head, "title": "Collected work", **over})
+
+    def land_args(self, **over: Any) -> dict[str, Any]:
+        return super().land_args(**{"target": "upstream", "expected_head_sha": self.head, **over})
+
+    def gate(self, **over: Any) -> dict[str, Any]:
+        return super().gate(**{"target": "upstream", **over})
+
+    def deliver_unit(self) -> None:
+        """The verified Unit goes to the fork and lands there; the owner then moves the local branch."""
+        unit = {"target": "integration", "expected_head_sha": self.unit[1]}
+        made = self.publish(**unit, from_integration=None, branch=self.unit[0], title="A Unit")
+        assert made["published"], made
+        landed = self.land(**unit, change_id=made["change_id"])
+        assert landed["merged"], landed
+        _git(self.fx.checkout, "fetch", "-q", str(self.fx.bares["fork"]), "integ:integ")
+        self.head = self.fork("integ")
+
+    def combined(self, verdict: str = "pass", **kw: Any) -> dict[str, Any]:
+        res = self.verify("integ", "main", **kw)
+        self.finish(res, verdict=verdict)
+        return res
+
+    def upstream_round(self, verdict: Optional[str] = "pass", **kw: Any) -> dict[str, Any]:
+        """A Verify round of upstream Change 7 itself at its live head; still open without a ``verdict``."""
+        from factonio.orchestrator import spawn_verification_pair
+
+        res = spawn_verification_pair(self.fx.slug, self.ws, 7, head_sha=self.fork("integ"), gate_verify_on_ci="never", **kw)
+        assert res["ok"], res
+        for card in [*res["spawned_cards"], *res.get("specialist_cards", [])] if verdict else []:
+            self.fx.finish(card, verdict=verdict, head_sha=self.fork("integ"), repo=self.upstream, pr_number=7,
+                           reviewer_id="sdk", reason="checked", findings=[])
+        return res
+
+    def mechanical(self, status: str, **target: Any) -> None:
+        """Mechanical Verification alone, of upstream Change 7 unless ``target`` names a branch."""
+        from factonio.orchestrator import run_mechanical_verify
+
+        res = run_mechanical_verify(self.fx.slug, self.ws, None if target else 7, head_sha=self.fork("integ"), **target,
+                                    gate_verify_on_ci="never", run_mechanical_checks_fn=_checks(status), force_rerun=True)
+        assert res["status"] == status, res
+
+    def add_work(self) -> str:
+        """More work on the fork's integration branch, which the local one follows."""
+        self.head = self.fx.advance("fork", "integ", "more", start="fork/integ")
+        self.pull()
+        return self.head
+
+    def pull(self) -> None:
+        _git(self.fx.checkout, "fetch", "-q", str(self.fx.bares["fork"]), "+integ:integ")
+
+    def move_upstream(self) -> str:
+        """Somebody lands other work upstream."""
+        sha = self.fx.advance("origin", "main", "elsewhere", start="origin/main")
+        self.origin = self.fx.remotes()[0]
+        return sha
+
+    def rewrite(self, change: str = "") -> str:
+        """The fork's integration branch, rebased onto the upstream by somebody; with ``change`` its patch differs too."""
+        seed = self.fx.seed
+        _git(seed, "fetch", "-q", "--all")
+        _git(seed, "checkout", "-q", "--detach", "origin/main")
+        _git(seed, "cherry-pick", f"{self.fx.main}..{self.head}")
+        if change:
+            (seed / f"{change}.txt").write_text(change, encoding="utf-8")
+            _git(seed, "add", "-A")
+            _git(seed, "commit", "-q", "-m", change)
+        _git(seed, "push", "-q", "-f", "fork", "HEAD:refs/heads/integ")
+        return _git(seed, "rev-parse", "HEAD")
+
+    def recorded(self, decision: str, result: str) -> list[dict[str, Any]]:
+        return [r for r in reversed(_trail_rows(decision)) if r["result"] == result and r["evidence"].get("target") == "upstream"]
+
+
+@contextlib.contextmanager
+def _releasing(config: dict[str, str] = GITHUB, *, policy: str = "auto", verified: bool = True, published: bool = False,
+               reviewers: Any = None) -> Iterator[_Release]:
+    """An integration branch that is on the fork with work of its own; ``published`` also opens its release."""
+    with _fork(config, present=True, verified=False, kind=_Release) as v, mock.patch("factonio.repos._run_gh", v.forge):
+        _set_repo_field(v.fx.slug, merge_policy=policy, publish_policy=policy, integration_publish_policy="ask",
+                        integration_merge_policy="ask", **({"specialist_reviewers": reviewers} if reviewers else {}))
+        if verified:
+            v.combined()
+        if published:
+            res = v.publish()
+            assert res["published"], res
+        yield v
+
+
+class _Case(unittest.TestCase):
+    def _unpublished(self, v: _Release, check: Optional[str] = None, **over: Any) -> dict[str, Any]:
+        """A publication that asked for nothing anywhere and says so."""
+        before, creates, rows = v.fx.remotes(), len(v.creates), len(v.recorded("publish_change", "published"))
+        res = v.publish(**over)
+        self.assertEqual((res["ok"], res.get("published", False), res.get("pushed", False)), (False, False, False), res)
+        self.assertEqual((v.fx.remotes(), v.pushes, len(v.creates)), (before, [], creates), res)
+        self.assertEqual(len(v.recorded("publish_change", "published")), rows)
+        if check is not None:
+            self.assertEqual((res.get("check"), res.get("refused")), (check, True), res)
+        return res
+
+    def _unlanded(self, v: _Release, check: Optional[str] = None, **over: Any) -> dict[str, Any]:
+        """A landing that asked for no merge and says so."""
+        before, merges = v.fx.remotes(), len(v.merges)
+        res = v.land(**over)
+        self.assertEqual((res["ok"], res.get("merged", False)), (False, False), res)
+        self.assertEqual((v.fx.remotes(), len(v.merges), v.recorded("land_change", "merged")), (before, merges, []), res)
+        if check is not None:
+            self.assertEqual((res.get("check"), res.get("refused")), (check, True), res)
+        return res
+
+    def _published(self, v: _Release, res: dict[str, Any]) -> dict[str, Any]:
+        self.assertEqual((res["ok"], res["published"], res["pushed"], res.get("check"), v.pushes), (True, True, False, None, []), res)
+        row = v.recorded("publish_change", "published")[-1]
+        want = {"target": "upstream", "from_integration": True, "repo": v.upstream, "target_repo": v.upstream,
+                "source_repo": v.home, "source_branch": "integ", "branch": "integ", "base_branch": "main", "base_sha": v.fx.main,
+                "workstream": v.ws, "binding_revision": v.fx.status(v.ws)["binding_revision"], "head_sha": v.head,
+                "change_id": 7, "url": v.url(v.released)}
+        self.assertEqual({k: row["evidence"][k] for k in want}, want)
+        self.assertEqual({k: row["evidence"]["verification"][k] for k in ("verified", "stage", "round_id")},
+                         {"verified": True, "stage": "combined", "round_id": _trail_rows("spawn_verify")[0]["id"]})
+        return row
+
+    def _landed(self, v: _Release, res: dict[str, Any], *, head: str = "", verified: str = "") -> dict[str, Any]:
+        self.assertEqual((res["ok"], res["merged"], res["unconfirmed"], res["error"]), (True, True, False, None), res)
+        self.assertEqual((v.released["state"], v.fork("integ") != ""), ("merged", True))
+        (row,) = v.recorded("land_change", "merged")
+        want = {"target": "upstream", "target_repo": v.upstream, "source_repo": v.home, "source_branch": "integ",
+                "base_branch": "main", "workstream": v.ws, "binding_revision": v.fx.status(v.ws)["binding_revision"],
+                "change_id": 7, "head_sha": head or v.head, "verified_head_sha": verified or v.head,
+                "landed_sha": v.released["merge"]}
+        self.assertEqual({k: row["evidence"][k] for k in want}, want)
+        self.assertIs(row["evidence"]["verification"]["verified"], True)
+        return row
+
+
+class TestUpstreamReleaseFlow(_Case):
+    def test_several_units_become_one_verified_upstream_change_that_lands(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _fork(config, present=True, kind=_Release) as v, \
+                    mock.patch("factonio.repos._run_gh", v.forge):
+                _set_repo_field(v.fx.slug, integration_merge_policy="auto", specialist_reviewers=POLICY)
+                v.deliver_unit()
+                v.unit = v.commit(v.fx.build(v.ws, "two")["branch_name"], "second")
+                v.finish(v.verify(unit="two"))
+                v.deliver_unit()
+                v.pushes.clear()
+                self._unpublished(v, "local_verification")
+                v.combined()
+                self._published(v, v.publish())
+                self.assertEqual([c["id"] for c in v.books[v.home]], [7, 8])
+                gate = v.gate()
+                self.assertTrue(gate["ready_to_merge"], gate)
+                self.assertEqual((gate["target"], gate["target_repo"], gate["head_repository"], gate["merge_restriction"]["policy_field"]),
+                                 ("upstream", v.upstream, v.home, "merge_policy"))
+                merges = len(v.merges)
+                res = v.land()
+                row = self._landed(v, res)
+                self.assertEqual(row["evidence"]["specialist_review"]["state"], "pass")
+                (argv,) = v.merges[merges:]
+                self.assertIn(f"sha={v.head}" if forge == "gitlab" else v.head, argv)
+                self.assertFalse([a for a in argv if a in ("--delete-branch", "should_remove_source_branch=true")])
+                self.assertEqual((res["local_synced"], v.fx.ref("main"), v.fx.ref("integ")), (True, v.released["merge"], v.head))
+                self.assertEqual(sorted(_git(v.fx.bares["origin"], "ls-tree", "--name-only", "main").splitlines()),
+                                 ["collected.txt", "init.txt", "second.txt", "work.txt"])
+
+    def test_ask_needs_an_approval_of_exactly_the_release_for_each_step(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _prompting() as approve, _releasing(config, policy="ask") as v:
+                _set_repo_field(v.fx.slug, integration_publish_policy="auto", integration_merge_policy="auto")
+                self.assertIn("--target upstream --from-integration", self._unpublished(v)["error"])
+                approve(PUBLISH, v.args())
+                self.assertIn("one-shot", self._unpublished(v, title="Another title")["error"])
+                self._published(v, v.publish())
+                self.assertEqual(v.gate()["merge_restriction"]["policy"], "ask")
+                self.assertIn("one-shot", self._unlanded(v)["error"], "neither publishing nor reading the gate is consent")
+                approve(LAND, v.land_args())
+                self.assertIn("one-shot", self._unlanded(v, method="merge")["error"])
+                self._landed(v, v.land())
+                self.assertIn("one-shot", v.land()["error"])
+                self.assertEqual((len(v.creates), len(v.merges)), (1, 1))
+
+    def test_publishing_again_records_the_open_change_and_opens_no_second(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, published=True) as v:
+                again = v.publish()
+                self._published(v, again)
+                self.assertEqual((again["reconciled"], again["created"], len(v.creates)), (True, False, 1))
+
+    def test_a_clean_rebase_lands_at_its_live_head_only_with_patch_continuity(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, published=True) as v:
+                v.move_upstream()
+                live = v.rewrite()
+                self._unlanded(v, "head_mismatch", expected_head_sha=live)
+                self._unlanded(v, "head_mismatch", allow_patch_continuity=True)  # names the commit before the rebase
+                self._landed(v, v.land(expected_head_sha=live, allow_patch_continuity=True), head=live)
+
+    def test_a_fresh_round_of_the_change_proves_its_moved_head(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, published=True, reviewers=POLICY) as v:
+                v.move_upstream()
+                live = v.rewrite(change="edited")
+                self._unlanded(v, None, expected_head_sha=live, allow_patch_continuity=True)
+                v.upstream_round()
+                row = self._landed(v, v.land(expected_head_sha=live), head=live, verified=live)
+                self.assertEqual(row["evidence"]["verification"]["round_id"], _trail_rows("spawn_verify")[0]["id"])
+                self.assertEqual(row["evidence"]["specialist_review"]["state"], "pass")
+
+    def test_a_landing_without_an_answer_is_finished_by_the_next_one(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, published=True) as v:
+                v.after["merge"] = lambda v=v: v.on.update(view=_failed) or _failed("timeout")
+                res = v.land()
+                self.assertEqual((res["ok"], res["merged"], res["unconfirmed"]), (False, False, True), res)
+                self.assertEqual(v.recorded("land_change", "merged"), [])
+                v.on.clear()
+                again = v.land()
+                self._landed(v, again)
+                self._landed(v, v.land())
+                self.assertEqual((again["reconciled"], len(v.merges)), (True, 1))
+
+    def test_the_owner_cli_releases_and_names_the_repository_it_really_changed(self) -> None:
+        from tests import test_cli_and_tools as cli_tests
+
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, policy="ask") as v:
+                v.fx.fork_default = "main"  # as in most forks: only its integration branch must be another one
+                where = ("--target", "upstream", "--workstream", v.ws)
+                publish = ("publish-change", v.fx.slug, "integ", "--expected-head-sha", v.head, "--title", "Collected work")
+                for argv in ((*publish, *where), (*publish, "--from-integration", "--workstream", v.ws)):
+                    code, res = _run(*argv)
+                    self.assertEqual((code, res["ok"], v.creates), (1, False, []), res)
+                printed = []
+                for argv in ((*publish, *where, "--from-integration"), ("change-gate", v.fx.slug, "7", *where),
+                             ("land-change", v.fx.slug, "7", "--expected-head-sha", v.head, *where)):
+                    code, out, err = cli_tests.TestUpdateCli._cli()(*argv)
+                    self.assertEqual(code, 0, out + err)
+                    printed.append(out)
+                self.assertEqual([f"{v.upstream}#7" in out for out in printed], [True] * 3, printed)
+                self.assertNotIn(f" {v.home}#", "".join(printed))
+                self.assertEqual(self._landed(v, {**_run(*argv)[1]})["actor"], "cli")
+
+    def test_a_unit_result_still_names_the_fork(self) -> None:
+        from factonio.entrypoints.commands_workstreams import print_land, print_publish
+
+        for target in ("me/app", "acme/app"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                print_publish({"published": True, "repo": "acme/app", "target_repo": target, "change_id": 7, "url": "u",
+                               "branch": "b", "base_branch": "main", "head_sha": OTHER})
+                print_land({"merged": True, "repo": "acme/app", "target_repo": target}, "acme-app", 7)
+            self.assertEqual(out.getvalue().count(f"{target}#7"), 2)
+
+    def test_an_unbound_workstream_still_publishes_its_branch_directly(self) -> None:
+        from factonio.repos import publish_pr
+
+        with _releasing() as v:
+            ws, branch, sha = v.plain()
+            v.finish(v.verify(branch, "main", ws=ws))
+            asked: list[list[str]] = []
+
+            def git(args: list[str], **kw: Any) -> Any:
+                if args[0] == "push":
+                    asked.append(args)
+                    return _failed("fatal: unreachable")
+                return v.git(args, **kw)
+
+            with mock.patch("factonio.repos._run_git", git):
+                res = publish_pr(v.fx.slug, branch, expected_head_sha=sha, title="Direct", workstream=ws)
+            self.assertEqual((res["check"], "target" in res, res["remote"]), ("push_failed", False, "origin"), res)
+            self.assertEqual([a[-2:] for a in asked], [[v.fx.config["origin"], f"{sha}:refs/heads/{branch}"]])
+
+
+class TestUpstreamReleaseGuard(_Case):
+    def test_only_a_current_combined_pass_can_be_published(self) -> None:
+        def unit_only(v: _Release) -> None:
+            v.finish(v.verify())
+
+        def other_binding(v: _Release) -> None:
+            v.combined()
+            for flag in (("--clear",), ("--set", "integ")):
+                self.assertEqual(_run("integration-branch", v.ws, *flag)[0], 0)
+
+        def low_rigor(v: _Release) -> None:
+            v.combined()
+            _set_repo_field(v.fx.slug, default_rigor="high", models={"verify_panel": PANEL})
+
+        def upstream_moved(v: _Release) -> None:
+            v.combined()
+            v.move_upstream()
+
+        for name, prepare in {"nothing": lambda v: None, "Unit passes": unit_only, "open": lambda v: v.verify("integ", "main"),
+                              "rejected": lambda v: v.combined("reject"), "another binding": other_binding,
+                              "below the Repository's rigor": low_rigor, "upstream moved": upstream_moved}.items():
+            with self.subTest(name), _releasing(verified=False) as v:
+                prepare(v)
+                self._unpublished(v, "local_verification")
+
+    def test_required_specialists_block_publishing_and_landing(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, verified=False, reviewers=POLICY) as v:
+                res = v.verify("integ", "main")
+                v.finish({**res, "specialist_cards": []})
+                self._unpublished(v, "specialist_review")
+                v.finish({**res, "spawned_cards": []}, verdict="reject")
+                self._unpublished(v, "specialist_review")
+            with self.subTest("another policy", forge=forge), _releasing(config, published=True, reviewers=POLICY) as v:
+                _set_repo_field(v.fx.slug, specialist_reviewers=[{**POLICY[0], "brief": "Another brief."}])
+                self._unlanded(v, "specialist_review")
+                self._unpublished(v, "specialist_review")
+
+    def test_patch_continuity_never_waives_a_required_specialist(self) -> None:
+        with _releasing(published=True, reviewers=POLICY) as v:
+            v.move_upstream()
+            self._unlanded(v, "specialist_review", expected_head_sha=v.rewrite(), allow_patch_continuity=True)
+
+    def test_a_fork_or_upstream_that_is_not_as_verified_gets_no_change_and_no_push(self) -> None:
+        def ahead(v: _Release) -> None:
+            v.fx.advance("fork", "integ", "more", start="fork/integ")
+
+        def behind(v: _Release) -> None:
+            v.place("integ", v.fx.main)
+
+        def no_upstream(v: _Release) -> None:
+            v.on["read:main"] = lambda: subprocess.CompletedProcess([], 2, "", "")
+
+        def unread(name: str) -> Callable[[_Release], None]:
+            return lambda v: v.on.update({f"read:{name}": _failed})
+
+        for forge, config in FORGES.items():
+            for name, prepare, check in (("fork ahead", ahead, "fork_head"), ("fork behind", behind, "fork_head"),
+                                         ("fork branch gone", lambda v: v.drop("integ"), "fork_head"),
+                                         ("fork unread", unread("integ"), "branch_check_failed"),
+                                         ("upstream base missing", no_upstream, "base_missing"),
+                                         ("upstream base unread", unread("main"), "base_check_failed")):
+                with self.subTest(name, forge=forge), _releasing(config) as v:
+                    prepare(v)
+                    self._unpublished(v, check)
+
+    def test_requests_that_are_no_release_are_refused(self) -> None:
+        with _releasing(published=True) as v:
+            for name, over in {"no flag": {"from_integration": None}, "a Unit": {"branch": v.unit[0]}, "no Workstream":
+                               {"workstream": None}, "another base": {"base_branch": "trunk"}, "a remote": {"remote": "origin"},
+                               "to the fork": {"target": "integration"}}.items():
+                with self.subTest(name):
+                    self._unpublished(v, None, **over)
+            for name, over in {"a stack": {"allow_stacked_merge": True}, "never published": {"change_id": 8},
+                               "no Workstream": {"workstream": None}, "no target": {"target": None}}.items():
+                with self.subTest(name):
+                    self._unlanded(v, None, **over)
+            self.assertFalse(v.gate(change_id=8)["ready_to_merge"])
+            self.assertIn("no publication", v.gate(change_id=8)["error"])
+
+    def test_a_change_read_back_differently_is_no_publication(self) -> None:
+        for forge, config in FORGES.items():
+            for name, over in {"another fork": {"source": "you/app"}, "the upstream itself": {"source": config["upstream"].removeprefix("https://gitlab.com/")}, "another base": {"base": "trunk"},
+                               "another commit": {"sha": OTHER}}.items():
+                with self.subTest(name, forge=forge), _releasing(config) as v:
+                    v.after["create"] = lambda v=v, over=over: v.released.update(over)
+                    res = v.publish()
+                    self.assertEqual((res["ok"], res["published"], res["created"], res["check"]), (False, False, True, "readback_failed"), res)
+                    self.assertEqual((res["change_id"], v.recorded("publish_change", "published")), (7, []))
+                    v.after.clear()
+                    self.assertFalse(v.publish()["published"])
+                    self.assertEqual((len(v.creates), v.pushes), (1, []))
+
+    def test_a_creation_without_an_answer_is_never_repeated_blindly(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest("it opened one", forge=forge), _releasing(config) as v:
+                v.after["create"] = lambda: _failed("timeout")
+                res = v.publish()
+                self.assertEqual((res["published"], res["unconfirmed"], res["change_id"]), (False, True, 7), res)
+                v.after.clear()
+                self._published(v, v.publish())
+                self.assertEqual(len(v.creates), 1)
+            with self.subTest("nothing is there yet", forge=forge), _releasing(config) as v:
+                v.on["create"] = lambda: _failed("timeout")
+                self.assertTrue(v.publish()["unconfirmed"])
+                v.on.clear()
+                self._unpublished(v, "change_unconfirmed")
+            with self.subTest("refused", forge=forge), _releasing(config) as v:
+                v.on["create"] = _rejected
+                res = v.publish()
+                self.assertEqual((res["published"], res["unconfirmed"], res["check"]), (False, False, "create_failed"), res)
+                v.on.clear()
+                self._published(v, v.publish())
+
+    def test_a_change_of_somebody_elses_fork_is_never_taken_for_this_one(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config) as v:
+                v._ask(v.upstream)
+                v.change("integ", "main", source="you/app", sha=OTHER)
+                res = v.publish()
+                self.assertEqual((res["published"], res["change_id"], len(v.creates)), (True, 8, 1), res)
+
+    def test_a_publication_the_trail_cannot_record_does_not_count(self) -> None:
+        with _releasing() as v:
+            with _losing("publish_intent"):
+                self._unpublished(v, "unrecorded")
+            with _losing("publish_change"):
+                res = v.publish()
+            self.assertEqual((res["published"], res["recorded"], len(v.creates)), (False, False, 1), res)
+            self._unlanded(v)
+            self._published(v, v.publish())
+            self.assertEqual(len(v.creates), 1)
+
+    def test_a_worker_and_a_paused_or_unknown_owner_stop_both_steps(self) -> None:
+        from factonio.orchestrator import pause_workstream
+        from factonio.repos.pause_gate import delivery_held
+
+        with _releasing(published=True) as v:
+            for kind in WORKER_ORIGINS:
+                with self.subTest(kind), worker_origin(kind):
+                    self.assertIn("owner-only", self._unpublished(v)["error"])
+                    self.assertIn("owner-only", self._unlanded(v)["error"])
+        for forge, config in FORGES.items():
+            with self.subTest("another owner of the branch", forge=forge), _releasing(config, published=True) as v:
+                other = str(v.fx.start("Other")["workstream"])
+                with mock.patch("factonio.repos.pause_gate.board_builds", side_effect=sqlite3.OperationalError("locked")):
+                    self.assertIn("state_unknown", self._unpublished(v)["error"])
+                    self.assertIn("state_unknown", self._unlanded(v)["error"])
+                held = lambda refuse, other=other: (pause_workstream(other, actor="cli"), delivery_held(refuse))[1]
+                with mock.patch("factonio.repos.delivery_target.delivery_held", held):  # paused once it was cleared
+                    self.assertIn(other, self._unpublished(v, "workstream_paused")["error"])
+                self.assertIn(other, self._unlanded(v)["error"])
+
+    def test_terms_that_change_before_the_write_stop_it(self) -> None:
+        from factonio.repos.pause_gate import delivery_held
+
+        for field in ({"integration_repo": "me/elsewhere"}, {"publish_policy": "ask", "merge_policy": "ask"}):
+            for step in ("_unpublished", "_unlanded"):
+                with self.subTest(step, field=field), _releasing(published=True) as v:
+                    held = lambda refuse, v=v, field=field: (_set_repo_field(v.fx.slug, **field), delivery_held(refuse))[1]
+                    with mock.patch("factonio.repos.delivery_target.delivery_held", held):
+                        getattr(self, step)(v)
+        for name, race in (("base", lambda v: v.move_upstream()), ("head", lambda v: v.rewrite(change="x"))):
+            with self.subTest(name), _releasing(published=True) as v:
+                v.on["gate"] = lambda v=v, race=race: (v.on.pop("gate"), race(v), None)[-1]
+                res = v.land()
+                self.assertEqual((res["ok"], res["merged"], v.merges), (False, False, []), res)
+
+    def test_the_upstream_gate_decides(self) -> None:
+        for forge, config in FORGES.items():
+            with _releasing(config, published=True) as v:
+                for name, facts, check in (("failing", {"ci": "fail"}, "merge_gate"), ("pending", {"ci": "pending"}, "merge_gate"),
+                                           ("changes requested", {"approved": False}, "merge_gate"),
+                                           ("a thread on the last page", {"thread": True}, "merge_gate"),
+                                           ("a conflict", {"mergeable": False}, "conflict"),
+                                           ("unknown mergeability", {"mergeable": None}, "merge_gate")):
+                    with self.subTest(name, forge=forge):
+                        v.facts = facts
+                        self.assertFalse(v.gate()["ready_to_merge"])
+                        self._unlanded(v, check)
+                v.facts = {}
+                for name, over in {"draft": {"draft": True}, "another base": {"base": "trunk"}, "another fork": {"source": "you/app"},
+                                   "another branch": {"head": v.unit[0]}}.items():
+                    with self.subTest(name, forge=forge):
+                        kept = dict(v.released)
+                        v.place(v.unit[0], v.unit[1])
+                        v.released.update({**over, "sha": v.head})
+                        self.assertFalse(v.gate()["ready_to_merge"])
+                        self._unlanded(v)
+                        v.released.clear()
+                        v.books[v.upstream][0].update(kept)
+                self._landed(v, v.land())
+
+    def test_a_fork_change_of_the_same_number_satisfies_nothing_upstream(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _prompting() as approve, _fork(config, present=True, kind=_Release) as v, \
+                    mock.patch("factonio.repos._run_gh", v.forge):
+                _set_repo_field(v.fx.slug, merge_policy="ask", integration_merge_policy="ask")
+                unit = {"target": "integration", "expected_head_sha": v.unit[1]}
+                self.assertEqual(v.publish(**unit, from_integration=None, branch=v.unit[0])["change_id"], 7)
+                self._unlanded(v, expected_head_sha=v.unit[1])
+                self.assertFalse(v.gate()["ready_to_merge"])
+                approve(LAND, v.land_args(**unit))
+                v.combined()
+                v.pushes.clear()
+                self._published(v, v.publish())
+                self.assertIn("one-shot", self._unlanded(v)["error"], "the approval names the fork")
+                self.assertEqual((v.gate()["head_sha"], v.gate(target="integration")["head_sha"]), (v.head, v.unit[1]))
+
+    def test_the_newest_round_of_the_change_replaces_the_combined_one(self) -> None:
+        for forge, config in FORGES.items():
+            for verdict in ("reject", None):
+                with self.subTest(forge=forge, verdict=verdict), _releasing(config, published=True) as v:
+                    v.upstream_round(verdict)
+                    self._unlanded(v, "verify_state")
+                    self._published_again(v)
+                    self._unlanded(v, "verify_state")
+
+    def _published_again(self, v: _Release) -> None:
+        self.assertTrue(v.publish()["published"], "the local proof is still the combined pass")
+
+    def test_an_edited_head_needs_its_own_round(self) -> None:
+        with _releasing(published=True) as v:
+            v.move_upstream()
+            live = v.rewrite(change="edited")
+            for over in ({}, {"allow_patch_continuity": True}):
+                self._unlanded(v, "head_mismatch", expected_head_sha=live, **over)
+            v.upstream_round("reject")
+            self._unlanded(v, "verify_state", expected_head_sha=live)
+
+    def test_an_approval_never_covers_a_later_head(self) -> None:
+        with _prompting() as approve, _releasing(published=True) as v:
+            _set_repo_field(v.fx.slug, merge_policy="ask")
+            approve(LAND, v.land_args(allow_patch_continuity=True))
+            v.move_upstream()
+            live = v.rewrite()
+            self._unlanded(v, "head_mismatch", allow_patch_continuity=True)
+            self.assertIn("one-shot", self._unlanded(v, expected_head_sha=live, allow_patch_continuity=True)["error"])
+
+    def test_a_merge_that_is_not_the_judged_one_settles_nothing(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest("queued", forge=forge), _releasing(config, published=True) as v:
+                v.on["merge"] = lambda: subprocess.CompletedProcess([], 0, "{}", "")
+                res = v.land()
+                self.assertEqual((res["ok"], res["merged"], res["unconfirmed"]), (False, False, True), res)
+            for name, over in {"another base": {"base": "trunk"}, "another fork": {"source": "you/app"}}.items():
+                with self.subTest(name, forge=forge), _releasing(config, published=True) as v:
+                    v.after["merge"] = lambda v=v, over=over: v.released.update(over)
+                    res = v.land()
+                    self.assertEqual((res["ok"], res["merged"], res["check"]), (False, True, "readback_mismatch"), res)
+                    self.assertEqual((v.land()["ok"], v.recorded("land_change", "merged"), len(v.merges)), (False, [], 1))
+
+    def test_a_merge_by_somebody_else_settles_only_what_was_verified(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest("verified", forge=forge), _releasing(config, published=True) as v:
+                v.merge(v.released)
+                with mock.patch("factonio.repos.bound_proof.read_landing_round", side_effect=sqlite3.OperationalError("locked")):
+                    res = v.land()
+                self.assertEqual((res["ok"], res["check"], v.recorded("land_change", "refused")), (False, "state_unknown", []), res)
+                self._landed(v, v.land())
+                self.assertEqual(v.merges, [])
+            with self.subTest("rejected since", forge=forge), _releasing(config, published=True) as v:
+                v.upstream_round("reject")
+                v.merge(v.released)
+                self._unsettled(v)
+            with self.subTest("another commit", forge=forge), _releasing(config, published=True) as v:
+                v.move_upstream()
+                live = v.rewrite(change="extra")
+                v.merge(v.released)
+                self._unsettled(v, expected_head_sha=live)
+            with self.subTest("no specialist pass", forge=forge), _releasing(config, published=True, reviewers=POLICY) as v:
+                _set_repo_field(v.fx.slug, specialist_reviewers=[{**POLICY[0], "brief": "Another brief."}])
+                v.merge(v.released)
+                self._unsettled(v)
+
+    def _unsettled(self, v: _Release, **over: Any) -> None:
+        res = v.land(**over)
+        self.assertEqual((res["ok"], res["merged"], res["check"]), (False, True, "verify_state"), res)
+        self.assertEqual((v.recorded("land_change", "merged"), v.merges), ([], []))
+
+
+class TestUpstreamReleaseProof(_Case):
+    """Which recorded evidence proves the open upstream Change."""
+
+    def test_after_a_rejection_of_the_change_only_its_own_pass_counts(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, published=True) as v:
+                v.upstream_round("reject")
+                self._unlanded(v, "verify_state")
+                v.combined()
+                self._unlanded(v, "verify_state")
+                self._published(v, v.publish())
+                self._unlanded(v, "verify_state")
+                v.upstream_round()
+                own = _trail_rows("spawn_verify")[0]["id"]
+                self.assertEqual(self._landed(v, v.land())["evidence"]["verification"]["round_id"], own)
+                self.assertEqual(len(v.merges), 1)
+
+    def test_new_content_needs_a_round_of_the_change_whatever_is_published_again(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, published=True) as v:
+                old, new = v.head, v.add_work()
+                self._unlanded(v, "head_mismatch", expected_head_sha=old)
+                v.combined()
+                self._unlanded(v, "head_mismatch")
+                self._published(v, v.publish())
+                for over in ({}, {"allow_patch_continuity": True}):
+                    self._unlanded(v, "head_mismatch", **over)
+                v.upstream_round()
+                self._landed(v, v.land(), verified=new)
+                self.assertEqual(len(v.merges), 1)
+
+    def test_a_later_combined_round_of_the_commit_never_proves_but_can_hold(self) -> None:
+        with _releasing(published=True) as v:
+            opened = _trail_rows("spawn_verify")[0]["id"]
+            v.combined()
+            self.assertEqual(self._landed(v, v.land())["evidence"]["verification"]["round_id"], opened)
+        for name, lane in (("a check", "spawned_cards"), ("a required specialist", "specialist_cards")):
+            with self.subTest(name), _releasing(published=True, reviewers=POLICY) as v:
+                res = v.verify("integ", "main")
+                for cards in ("spawned_cards", "specialist_cards"):
+                    v.finish({"spawned_cards": [], **{k: res[k] for k in (cards, "head_sha", "branch", "base_branch")}},
+                             verdict="reject" if cards == lane else "pass")
+                self._unlanded(v, "verify_state")
+                v.upstream_round()
+                self._landed(v, v.land())
+
+    def test_a_failing_mechanical_verification_of_the_change_holds_it_until_it_passes(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest("the combined round governs", forge=forge), _releasing(config, published=True) as v:
+                v.mechanical("fail")
+                self._unlanded(v, "verify_state")
+                v.mechanical("pass")
+                v.mechanical("fail", branch="integ", base_branch="main")
+                self._unlanded(v, "verify_state")
+                v.mechanical("pass", branch="integ", base_branch="main")
+                self._landed(v, v.land())
+            with self.subTest("its own round governs", forge=forge), _releasing(config, published=True) as v:
+                v.move_upstream()
+                live = v.rewrite(change="edited")
+                v.gate()  # brings the live head into the checkout
+                v.upstream_round()
+                v.mechanical("fail")
+                self._unlanded(v, "verify_state", expected_head_sha=live)
+                v.mechanical("pass")
+                self._landed(v, v.land(expected_head_sha=live), head=live, verified=live)
+            with self.subTest("a clean rebase", forge=forge), _releasing(config, published=True) as v:
+                v.move_upstream()
+                rebased = {"expected_head_sha": v.rewrite(), "allow_patch_continuity": True}
+                v.mechanical("fail")
+                self._unlanded(v, "verify_state", **rebased)
+                v.mechanical("pass")
+                self._landed(v, v.land(**rebased), head=rebased["expected_head_sha"])
+
+    def test_journeys_are_judged_against_the_live_upstream_in_the_governing_round(self) -> None:
+        for forge, config in FORGES.items():
+            for pulled in (False, True):
+                with self.subTest(forge=forge, pulled=pulled), self._measured(config) as v:
+                    new = v.move_upstream()
+                    if pulled:
+                        _git(v.fx.checkout, "pull", "-q", "--ff-only", str(v.fx.bares["origin"]), "main")
+                    self.assertIn("stale journey evidence", self._unlanded(v, "verify_state")["error"])
+                    v.upstream_round(run_mechanical_checks_fn=_journeys(new))
+                    self._landed(v, v.land())
+            with self.subTest("upstream unmoved", forge=forge), self._measured(config) as v:
+                self._landed(v, v.land())
+            with self.subTest("the round of the Change is stale", forge=forge), self._measured(config) as v:
+                v.upstream_round(run_mechanical_checks_fn=_journeys(v.fx.main))
+                v.move_upstream()
+                self.assertIn("stale journey evidence", self._unlanded(v, "verify_state")["error"])
+
+    @contextlib.contextmanager
+    def _measured(self, config: dict[str, str]) -> Iterator[_Release]:
+        """A published release whose combined round measured its journeys against the upstream of that moment."""
+        with _releasing(config, verified=False) as v:
+            v.combined(run_mechanical_checks_fn=_journeys(v.fx.main))
+            self._published(v, v.publish())
+            yield v
+
+    def test_a_merge_does_not_make_its_own_journeys_stale(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest("without an answer", forge=forge), self._measured(config) as v:
+                v.after["merge"] = lambda v=v: v.on.update(view=_failed) or _failed("timeout")
+                self.assertTrue(v.land()["unconfirmed"])
+                v.on.clear()
+                self._landed(v, v.land())
+            with self.subTest("by somebody else", forge=forge), self._measured(config) as v:
+                v.merge(v.released)
+                self._landed(v, v.land())
+            with self.subTest("by somebody else, after upstream moved", forge=forge), self._measured(config) as v:
+                v.move_upstream()
+                v.merge(v.released)
+                res = v.land()
+                self.assertEqual((res["ok"], res["check"], v.recorded("land_change", "merged")), (False, "verify_state", []), res)
+                self.assertIn("stale journey evidence", res["error"])
+
+    def test_a_recorded_merge_by_somebody_else_outlives_a_later_policy(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, published=True, reviewers=POLICY) as v:
+                v.merge(v.released)
+                row = self._landed(v, v.land())
+                self.assertEqual((row["evidence"]["attempt_id"], row["evidence"]["specialist_review"]["state"]), (None, "pass"))
+                _set_repo_field(v.fx.slug, specialist_reviewers=[{**POLICY[0], "brief": "Another brief."}])
+                again = v.land()
+                self.assertEqual(self._landed(v, again), row)
+                self.assertEqual((again["verification"], v.merges), (row["evidence"]["verification"], []))
+                for over in ({"verification": {"verified": False}}, {"verified_head_sha": None}, {"reconciled": False}):
+                    with self.subTest(over=over), mock.patch(
+                            "factonio.repos.land_fork.query_decisions_in_append_order", side_effect=self._altered(row, over)):
+                        self.assertEqual(v.land()["check"], "verify_state")
+
+    @staticmethod
+    def _altered(row: dict[str, Any], over: dict[str, Any]) -> Callable[..., Any]:
+        from factonio.trail import query_decisions_in_append_order as read
+
+        return lambda names, **kw: [{**row, "evidence": {**row["evidence"], **over}}] if names == ("land_change",) else read(names, **kw)
+
+
+if __name__ == "__main__":
+    unittest.main()

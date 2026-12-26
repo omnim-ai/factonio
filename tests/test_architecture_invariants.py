@@ -447,7 +447,7 @@ class TestSingleSources(unittest.TestCase):
 
         self.assertEqual(callers("specialist_gate"), ["repos.specialist_gate"])
         self.assertEqual(callers("specialist_reviewer_state"), ["repos.specialist_gate"])
-        self.assertEqual(callers("specialist_review"), ["repos.countersign", "repos.publish_change",
+        self.assertEqual(callers("specialist_review"), ["repos.bound_proof", "repos.countersign", "repos.publish_change",
                                                          "repos.publish_merge", "repos.specialist_gate"])
         self.assertEqual(callers("specialist_status"), ["entrypoints.commands_specialists"])
         # The `/v2` projection serves the same decision through the same reader (lent read snapshots).
@@ -1397,7 +1397,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
-    **_domain("orchestrator", "fork_land", "fork_publish", "integration_verify", "integration_workflow", "integration_delivery", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
+    **_domain("orchestrator", "fork_land", "fork_publish", "upstream_release", "integration_verify", "integration_workflow", "integration_delivery", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
               "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs",
