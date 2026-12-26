@@ -82,19 +82,19 @@ class ContinuationRefused(ValueError):
         self.outcome = outcome
 
 
-def _digest(value: Any) -> str:
+def evidence_digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 def _evidence(facts: FindingFacts, receipts: Sequence[Mapping[str, Any]]) -> str:
     """A fingerprint of every record the review of the Unit rests on: its Build and Verify Cards with their newest runs, its
     Verify rounds and its Mechanical Verification receipts. The assessment is pinned apart from it."""
-    cards = [[str(t["id"]), _digest(t.get("body")), newest_run_id(facts.runs.get(t["id"])),
-              _digest([r.get("metadata") for r in (facts.runs.get(t["id"]) or [])[-1:]])]
+    cards = [[str(t["id"]), evidence_digest(t.get("body")), newest_run_id(facts.runs.get(t["id"])),
+              evidence_digest([r.get("metadata") for r in (facts.runs.get(t["id"]) or [])[-1:]])]
              for t in facts.tasks if parse_unit_slug(t.get("body")) == facts.unit
              and classify_phase_from_card(t) in _EVIDENCE_PHASES]
     rounds = [str(r["id"]) for r in facts.rounds if r["evidence"].get("unit") == facts.unit]
-    return _digest([cards, rounds, [str(r["id"]) for r in receipts]])
+    return evidence_digest([cards, rounds, [str(r["id"]) for r in receipts]])
 
 
 def _reviewed_delivery(facts: FindingFacts, builds: list[dict[str, Any]], receipts: Sequence[Mapping[str, Any]]
@@ -159,9 +159,18 @@ def _registration(repo: Mapping[str, Any]) -> dict[str, Any]:
             "forge": resolve_repo_forge_id(repo), "host": repo.get("host")}
 
 
+def _finished_assessment(tasks: list[dict[str, Any]], unit: Optional[str], runs: Mapping[str, Any]) -> tuple[dict[str, Any], Any]:
+    """The Unit's newest assessment Card and its runs."""
+    card = newest_assessment(tasks, unit)
+    judged = None if card is None else runs.get(card["id"])
+    if card is None or newest_run_id(judged) is None or str(card["status"]).lower() not in ("done", "archived"):
+        raise ValueError("the Unit has no finished assessment")
+    return card, judged
+
+
 def _accepted(card: Mapping[str, Any], runs: Any, run_id: Optional[int]) -> dict[str, Any]:
     """What run ``run_id`` of the assessment reported, with its Card's text as a fingerprint."""
-    return {"body": _digest(card.get("body")), "outcome": assessment_metadata(runs, run_id)}
+    return {"body": evidence_digest(card.get("body")), "outcome": assessment_metadata(runs, run_id)}
 
 
 def _review(repo: Mapping[str, Any], facts: FindingFacts, repairs: list[dict[str, Any]], card: Mapping[str, Any], choice: str,
@@ -177,7 +186,7 @@ def _proof(pins: Mapping[str, Any], terms: Mapping[str, Any]) -> dict[str, Any]:
     differs = reviewed_gaps(pins, terms) if pins.get("target") else []
     if differs:
         raise ValueError("; ".join(differs))
-    return {"proof": _digest(terms)}
+    return {"proof": evidence_digest(terms)}
 
 
 def _prove(pins: dict[str, Any], proof: Callable[[], Mapping[str, Any]], *, strict: bool) -> bool:
@@ -210,12 +219,7 @@ def read_pins(repo: Mapping[str, Any], workstream: str, unit: Optional[str], cho
             ("start_workstream", WORKSTREAM_BOARD_DECISION), workstream=workstream)]
         mode = resolved_mode(workstream, tasks, runs)
         pins.update(mode=mode, effect=decision_effect(mode, choice))
-        assessment = newest_assessment(tasks, unit)
-        if assessment is None:
-            raise ValueError("the Unit has no assessment")
-        judged = runs.get(assessment["id"])
-        if newest_run_id(judged) is None or str(assessment["status"]).lower() not in ("done", "archived"):
-            raise ValueError("the assessment is not finished")
+        assessment, judged = _finished_assessment(tasks, unit, runs)
         pins["assessment"] = {"card_id": str(assessment["id"]), "run_id": newest_run_id(judged)}
         pins["accepted"] = _accepted(assessment, judged, run_id or newest_run_id(judged))
         facts = finding_facts(workstream, board, repo, unit, tasks, runs)
@@ -243,10 +247,6 @@ def read_pins(repo: Mapping[str, Any], workstream: str, unit: Optional[str], cho
             raise StoreUnreadable(f"the evidence of the decision cannot be read now ({why})") from None
         pins["gaps"].append(str(exc) or type(exc).__name__)
     return pins
-
-
-def evidence_digest(pins: Mapping[str, Any]) -> str:
-    return _digest(pins)
 
 
 def evidence_token(repo: Mapping[str, Any], workstream: str, unit: Optional[str], choice: str, *,
