@@ -413,7 +413,7 @@ function UnitSections({ ctx, detail, unit, jump, rejection, children }: { childr
   const routed = useRoute().section === 'specialist_reviews'
   const review = served ? unit.specialist_review ?? null : null
   return <>
-    {review === null ? null : <SpecialistReviews key="sr" ctx={ctx} review={review} item={rejection} focus={jump} routed={routed} />}
+    {review === null ? null : <SpecialistReviews key="sr" ctx={ctx} review={review} unit={unit} workstream={detail.workstream} repo={detail.repo} item={rejection} focus={jump} routed={routed} />}
     {children ?? <RoundsHistory key="hist" rounds={unit.rounds} entry={retryHistory(unit)} />}
     <UnitDecisions key="dec" ctx={ctx} ws={detail.workstream} unit={unit} />
   </>

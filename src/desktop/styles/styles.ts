@@ -399,18 +399,45 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-sr-why { flex: 1 1 240px; min-width: 0; text-wrap: pretty; }
 .fc2-sr-list { display: flex; flex-direction: column; gap: 14px; margin: 8px 0 0; padding: 0; list-style: none; }
 .fc2-sr { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.fc2-sr .fc2-card-status.fc2-tone { gap: 6px; min-width: 96px; color: color-mix(in srgb, var(--fc2-ink) 82%, var(--fc2-fg-0)); }
+.fc2-sr .fc2-card-status.fc2-tone { gap: 6px; min-width: 96px; }
+/* The served words keep 4.5:1 on their own background in both themes. */
+.fc2-sr .fc2-card-status.fc2-tone, .fc2-sr-state .fc2-badge { color: color-mix(in srgb, var(--fc2-ink) 53%, var(--fc2-fg-0)); }
 .fc2-sr-body { display: flex; flex-direction: column; gap: 4px; padding-left: 10px; }
 .fc2-sr-body > p { margin: 0; text-wrap: pretty; }
 .fc2-sr-reason { color: var(--fc2-fg-1); }
 .fc2-sr-findings { display: flex; flex-direction: column; gap: 2px; margin: 0; padding-left: 18px; color: var(--fc2-fg-0); overflow-wrap: anywhere; }
-.fc2-sr-round { display: flex; flex-direction: column; gap: 6px; margin-top: 16px; }
+.fc2-sr-round { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.fc2-sr-round > p { margin: 0; overflow-wrap: anywhere; }
+.fc2-sr-earlier { margin-top: 12px; }
+.fc2-sr-ctl { margin-left: auto; }
+.fc2-sr-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.fc2-sr-term { color: var(--fc2-fg-1); }
+/* The governing round's exact pins, then what became of a rerun; a reviewer's earlier attempts under it. */
+.fc2-sr-facts { display: flex; flex-direction: column; gap: 6px; margin: 0 0 8px; }
+.fc2-sr-gov { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; margin: 0; }
+.fc2-sr-gov-n { font-weight: 600; }
+.fc2-sr-gov > code { overflow-wrap: anywhere; }
+.fc2-sr-retries { margin-left: auto; }
+.fc2-sr-notice { margin: 0 0 8px; border-radius: var(--fc2-r1); overflow-wrap: anywhere; }
+.fc2-sr-notice[data-notice="conflict"] { color: color-mix(in srgb, var(--fc2-bad) 82%, var(--fc2-fg-0)); }
+.fc2-sr-notice:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
+.fc2-sr-atts { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 2px 0 4px 10px; border-left: 2px solid var(--fc2-line); list-style: none; }
+.fc2-sr-att { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fc2-sr-att > p { margin: 0; overflow-wrap: anywhere; }
+.fc2-sr-att-h { font-weight: 600; }
+.fc2-sr-rerun { margin-top: 4px; }
+.fc2-sr-rerun[data-state="disabled"] { flex-flow: row wrap; align-items: center; gap: 4px 10px; }
+.fc2-sr-rerun.fc2-confirm { align-self: stretch; }
+.fc2-sr-why-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 10px; }
+.fc2-sr-why-head [data-over="true"] { color: var(--fc2-bad); }
 .fc2-sr-acts { margin-top: 12px; }
 .fc2-sr .fc2-chip, .fc2-sr-acts .fc2-btn { max-width: 100%; }
 .fc2-sr .fc2-chip { overflow: hidden; text-overflow: ellipsis; }
 .fc2-sr-acts .fc2-btn { white-space: normal; text-align: left; }
 @container (max-width: 640px) {
   .fc2-sr .fc2-card-status.fc2-tone { min-width: 0; }
+  .fc2-sr-facts > .fc2-kv { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .fc2-sr-facts > .fc2-kv dd { margin-bottom: 6px; }
   .fc2-stepper { grid-auto-flow: row; }
   .fc2-step { border-left: 0; border-top: 1px solid var(--fc2-line); min-height: 44px; }
   .fc2-step:first-child { border-top: 0; }
@@ -1257,6 +1284,9 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-body .fc2-lanes { grid-template-columns: 11px minmax(0, 1fr) max-content max-content; }
 .fc2-u-body .fc2-lanes[data-timed="false"] { grid-template-columns: 11px minmax(0, 1fr) max-content; }
 .fc2-u-body .fc2-ln-word { justify-self: end; text-align: right; font-variant-numeric: tabular-nums; }
+.fc2-ln-end { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 6px; justify-self: end; }
+.fc2-ln-att { color: var(--fc2-fg-1); font-variant-numeric: tabular-nums; }
+.fc2-sr-link { margin: 0; }
 .fc2-u-body .fc2-ln-word[data-span="end"] { grid-column: 3 / -1; }
 .fc2-ln-sub { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 0 5px; margin-top: -3px; padding-bottom: 3px; min-width: 0; color: var(--fc2-fg-1); line-height: 16px; }
 /* The counts line: 16 px of an inner box whose sentence wraps to a second line when it does not fit; the compact form

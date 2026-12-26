@@ -148,6 +148,20 @@ export function revealItem(ctx: PluginContext, itemId: string, scope: RailScope)
   return 'revealed'
 }
 
+const reviewLinkListeners = new Set<(href: string) => void>()
+/** A link to a Unit's `Specialist reviews` was followed: a page already on that route sees no navigation. */
+export const reviewLinkFollowed = (href: string): void => { for (const listener of [...reviewLinkListeners]) listener(href) }
+/** Counts the followed links to exactly `href`, so a section already on show takes the focus again. */
+export function useReviewLink(href: string): number {
+  const [followed, setFollowed] = useState(0)
+  useEffect(() => {
+    const listener = (to: string) => { if (to === href) setFollowed(n => n + 1) }
+    reviewLinkListeners.add(listener)
+    return () => { reviewLinkListeners.delete(listener) }
+  }, [href])
+  return followed
+}
+
 type Revealable = { focus?: () => void; scrollIntoView?: (o?: ScrollIntoViewOptions) => void }
 
 /** One deliberate request to go somewhere, as a reveal trigger: it is honoured once, so an element that mounts again

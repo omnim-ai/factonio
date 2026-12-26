@@ -850,7 +850,11 @@ describe('Unit Inspector: Specialist reviews', () => {
   test('a late result sits under the round and head it reviewed, never among the current rows; no round reads No round', () => {
     const late = reviewer('maintainability', 'Maintainability', 'advisory', 'reject', 'Rejected', 'bad', { verdict: 'reject', reason: 'The retry loop is duplicated.' })
     envSr(review({ round: roundOf(3, HEAD_B), head_sha: HEAD_B, actions: [], reviewers: [{ ...MAINT_RUNNING, head_sha: HEAD_B }], history: [{ ...roundOf(2, HEAD_A), reviewers: [late] }] }))
-    const sec = must(section(open()))
+    const m = mountArea('page')
+    const closed = must(section(open(m)))
+    expect(find(closed, hasCls('fc2-sr-round'))).toBeNull()
+    fire(find(get(closed, hasCls('fc2-sr-earlier')), hasCls('fc2-disc-btn')))
+    const sec = must(section(open(m)))
     expect(rows(get(sec, hasCls('fc2-sr-list'))).map(head)).toEqual(['Running Maintainability advisory openai · gpt-5.1-codex'])
     const past = get(sec, hasCls('fc2-sr-round'))
     expect([normText(get(past, n => n.type === 'h4')), rows(past).map(r => normText(get(r, hasCls('fc2-sr-reason'))))]).toEqual(['Earlier round 2 · head 4c1d9e27a0b3 · not the current head', ['The retry loop is duplicated.']])
