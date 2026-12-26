@@ -152,6 +152,16 @@ each prove the owner in their own way, then share one locked write per gate, rec
 | Promise | [promise_wait.py](../src/factonio/verification/promise_wait.py) | `retry_limit.record_promise_approval` |
 | Merge-only | `verification/merge_only.py` `open_questions` | `orchestrator/merge_only.py` `_commit_choice` |
 
+`POST /retry-decision` has two strict bodies. Without `terms_digest` it keeps its one `why`, which in a `quick` Workstream is
+also the direction. With it, the decision is *reviewed*:
+[promise_wait.py](../src/factonio/verification/promise_wait.py) `retry_terms` (pure) digests what the choice rests on:
+the assessed run and Build, the delivered Change and head, the round's reviews, budget, mode and `spec.md`.
+`retry_review.record_reviewed_decision` reads all of it again in the append transaction. The row keeps the owner's reason in
+`why` and the direction in `evidence.instructions`, and only the latter reaches the amendment or the quick Build.
+[foundation/retry_decision.py](../src/factonio/foundation/retry_decision.py) owns that stored shape (schema 2). A process that
+predates it sees no valid decision and waits, so it cannot take a reason for a direction. A damaged schema-2 row authorizes
+nothing.
+
 [owner_gate_reads.py](../src/factonio/projections/owner_gate_reads.py) reads the facts in the `/v2` snapshot and
 [owner_gates.py](../src/factonio/projections/owner_gates.py) (pure) turns them into actions. A served action is never a permission.
 

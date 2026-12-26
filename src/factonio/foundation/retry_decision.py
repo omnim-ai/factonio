@@ -1,0 +1,94 @@
+"""The stored shape of the owner's ``retry_limit_decision`` (pure): which text the owner may record and how a row that
+keeps the reason apart from the instructions is told from one that does not.
+
+- **Schema 1** (CLI, agent tool, unpinned dashboard form): one ``why``. Where it directs work, it is also the direction.
+- **Schema 2** (a *reviewed* decision): ``why`` is only the owner's reason. ``evidence.instructions`` alone directs work,
+  for exactly the choices that take a direction, and ``expected_run_id`` / ``terms_digest`` / ``reviewed`` say what was
+  reviewed. A Factonio process that predates it reads no valid decision and starts nothing: it never takes the reason
+  for a direction.
+
+A row carrying any schema-2 key is judged as schema 2 only, so a damaged one never falls back to schema 1.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from typing import Any, Optional
+
+from .vocabulary import contains_holdout_reference, is_host_path_value, is_utf8_text
+
+REVIEWED_SCHEMA = 2
+INSTRUCTED_CHOICES: tuple[str, ...] = ("different_approach", "spec_conflict")
+OWNER_TEXT_MAX = 4000
+PROVENANCE = "owner_reviewed"
+_REVIEWED_KEYS = frozenset({"expected_run_id", "terms_digest", "instructions", "provenance", "reviewed"})
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # what the public Trail strips: all but tab and newline
+
+
+def is_terms_digest(value: Any) -> bool:
+    return isinstance(value, str) and _DIGEST_RE.fullmatch(value) is not None
+
+
+def owner_text_failure(name: str, value: Any) -> Optional[str]:
+    """Why ``value`` cannot be stored as the owner's ``name`` and shown back unchanged (``None``: it can). The text
+    itself is never quoted."""
+    if not isinstance(value, str) or not value.strip():
+        return f"{name} must be a non-blank string"
+    if value != value.strip() or len(value) > OWNER_TEXT_MAX:
+        return f"{name} must be trimmed text of at most {OWNER_TEXT_MAX} characters"
+    if not is_utf8_text(value) or _CONTROL_RE.search(value):
+        return f"{name} may hold no control character but tab and newline"
+    if contains_holdout_reference(value) or is_host_path_value(value):
+        return f"{name} names a hidden scenario or a host path, which the Decision Trail cannot show back; remove it"
+    return None
+
+
+def instruction_failure(choice: Any, evidence: Mapping[str, Any]) -> Optional[str]:
+    """Why ``evidence`` does not hold exactly the ``instructions`` a reviewed ``choice`` takes (``None``: it does)."""
+    if choice in INSTRUCTED_CHOICES:
+        return owner_text_failure("instructions", evidence.get("instructions"))
+    return f"{choice} takes no instructions" if "instructions" in evidence else None
+
+
+def claims_review(evidence: Mapping[str, Any]) -> bool:
+    """Is this row's evidence to be judged as a reviewed decision, sound or not?"""
+    return evidence.get("schema") == REVIEWED_SCHEMA or not _REVIEWED_KEYS.isdisjoint(evidence)
+
+
+def _sound_review(row: Mapping[str, Any], evidence: Mapping[str, Any]) -> bool:
+    run_id = evidence.get("expected_run_id")
+    return type(evidence.get("schema")) is int and evidence["schema"] == REVIEWED_SCHEMA and "unit" in evidence \
+        and type(run_id) is int and run_id > 0 and is_terms_digest(evidence.get("terms_digest")) \
+        and evidence.get("provenance") == PROVENANCE and isinstance(evidence.get("reviewed"), Mapping) \
+        and row.get("card_id") == evidence.get("assessment_card_id") \
+        and owner_text_failure("why", row.get("why")) is None \
+        and instruction_failure(evidence.get("choice"), evidence) is None
+
+
+def sound_schema(row: Mapping[str, Any], evidence: Mapping[str, Any]) -> bool:
+    """Does the row hold one whole decision of the schema it claims?"""
+    return _sound_review(row, evidence) if claims_review(evidence) else evidence.get("schema") == 1
+
+
+def reviewed_fields(evidence: Mapping[str, Any]) -> dict[str, Any]:
+    """What a sound row's decision adds when it was reviewed: the pinned ``run_id`` and its ``instructions`` (``None``:
+    the choice takes none); ``{}`` for schema 1."""
+    return {"run_id": evidence["expected_run_id"], "instructions": evidence.get("instructions")} \
+        if claims_review(evidence) else {}
+
+
+def is_reviewed(decision: Optional[Mapping[str, Any]]) -> bool:
+    """Does a governing ``decision`` keep its instructions apart from its why?"""
+    return decision is not None and "instructions" in decision
+
+
+def owner_direction(decision: Mapping[str, Any]) -> Any:
+    """The one text of ``decision`` that may direct work: a reviewed decision's instructions, never its why."""
+    return decision["instructions"] if is_reviewed(decision) else decision.get("why")
+
+
+def quoted(text: str) -> str:
+    """``text`` as a Markdown quote, line for line: no line of it can start a heading, a stamp or a list entry."""
+    return "\n".join(f"> {line}".rstrip() for line in text.splitlines())

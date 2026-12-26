@@ -19,6 +19,7 @@ _retry_limit = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.retry
 _watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
 _retry_wake = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.retry_wake")
+_retry_decision = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.retry_decision")
 _actions = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.actions")
 STORE_DOWN = "trail.db or kanban.db is unavailable: the decision was not recorded."
 
@@ -174,10 +175,41 @@ def retry_decision_request(body: dict[str, Any]) -> dict[str, Any]:
     for the implicit Unit, ``expected_run_id`` the assessed run, a positive integer), ``confirmed: true`` and the
     optional served ``why`` input (a clean multiline string of at most `actions.WHY_MAX_LENGTH`; ``None`` when absent)
     (``HTTPException`` 422 on anything else; nothing is coerced, no actor or idempotency key is accepted). Whether
-    this choice requires or refuses ``why`` is decided by the recorder, never by the key's presence."""
+    this choice requires or refuses ``why`` is decided by the recorder, never by the key's presence. A ``terms_digest``
+    makes it a reviewed decision (`_reviewed_decision_request`), whatever else the body holds."""
+    if "terms_digest" in body:
+        return _reviewed_decision_request(body)
     if not set(RETRY_DECISION_FIELDS) <= set(body) <= {*RETRY_DECISION_FIELDS, *RETRY_DECISION_OPTIONAL}:
         raise validation.unprocessable(f"The body takes exactly: {', '.join(RETRY_DECISION_FIELDS)}, and the "
                                        "served why input where the action asks for it.")
+    out = _retry_pins(body)
+    out["why"] = validation.require_clean_str(body, "why", max_len=_actions.WHY_MAX_LENGTH, multiline=True)
+    return out
+
+
+def _reviewed_decision_request(body: dict[str, Any]) -> dict[str, Any]:
+    """The arguments of the pinned variant: exactly the served pins, ``terms_digest``, the required ``why`` and, only for
+    a choice that takes a direction, the required ``instructions``. Text the Trail would alter is refused."""
+    directed = isinstance(body.get("choice"), str) and body["choice"] in _retry_decision.INSTRUCTED_CHOICES
+    texts = ("why", "instructions") if directed else ("why",)
+    if set(body) != {*RETRY_DECISION_FIELDS, "terms_digest", *texts}:
+        raise validation.unprocessable(f"With terms_digest the body takes exactly: {', '.join(RETRY_DECISION_FIELDS)}, "
+                                       "terms_digest, why, and instructions for different_approach and spec_conflict.")
+    out = _retry_pins(body)
+    if not _retry_decision.is_terms_digest(body["terms_digest"]):
+        raise validation.unprocessable("terms_digest must be 64 lowercase hexadecimal characters.")
+    public = _projection_ledger.redactor(_projection_ledger.path_prefixes(validation.registered_repos()))
+    for name in texts:
+        out[name] = str(validation.require_clean_str(body, name, required=True, max_len=_retry_decision.OWNER_TEXT_MAX,
+                                                     multiline=True)).strip()
+        if public(validation.scrub_public(out[name])) != out[name]:
+            raise validation.unprocessable(f"{name} holds text the Decision Trail cannot show back unchanged (a host path, "
+                                           "a hidden scenario or a carriage return); remove it.")
+    return {**out, "terms_digest": body["terms_digest"]}
+
+
+def _retry_pins(body: dict[str, Any]) -> dict[str, Any]:
+    """The confirmed pins both variants share, each strictly typed."""
     validation.require_confirmed(body)
     out: dict[str, Any] = {name: validation.require_clean_str(body, name, required=True)
                            for name in ("repo", "assessment_card_id")}
@@ -191,7 +223,6 @@ def retry_decision_request(body: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(choice, str) or choice not in _retry_limit.OUTCOMES:
         raise validation.unprocessable(f"choice must be one of {', '.join(_retry_limit.OUTCOMES)}.")
     out["choice"] = choice
-    out["why"] = validation.require_clean_str(body, "why", max_len=_actions.WHY_MAX_LENGTH, multiline=True)
     return out
 
 
@@ -228,30 +259,34 @@ def refuse_retry_worker(error: Callable[[int, str, str], Exception]) -> None:
         raise error(403, "forbidden", RETRY_OWNER_ONLY)
 
 
-def retry_decision(payload: Any, error: Callable[[int, str, str], Exception]) -> dict[str, Any]:
+def retry_decision(payload: Any, error: Callable[[int, str, str], Exception], *,
+                   record_reviewed: Callable[..., dict[str, Any]]) -> dict[str, Any]:
     """`POST /retry-decision`: the worker refusal first (``403``), then the strict body, then the one write, then the
-    wake of the Workstream's driving session (``notified``: the host accepted it; never proof of a Build)."""
+    wake of the Workstream's driving session (``notified``: the host accepted it; never proof of a Build). A reviewed
+    body is written only by ``record_reviewed`` (`retry_review.record_reviewed_decision`), never by the unpinned write."""
     refuse_retry_worker(error)
-    row = record_retry_decision(retry_decision_request(validation.require_json_object(payload)), error)
+    args = retry_decision_request(validation.require_json_object(payload))
+    row = record_retry_decision(
+        args, error, record_reviewed if "terms_digest" in args else _retry_limit.record_dashboard_decision)
     notified = _retry_wake.wake_driving_session(row)
     return {**{k: row[k] for k in RETRY_RESPONSE_FIELDS if k in row}, "notified": notified,
             "message": RECORDED if notified else RECORDED_NO_WAKE}
 
 
-def record_retry_decision(args: dict[str, Any], error: Callable[[int, str, str], Exception]) -> dict[str, Any]:
-    """Record the owner's one decision through `orchestrator.retry_limit.record_dashboard_decision` (actor ``human``,
-    why: the owner's typed reason where the choice directs the next Build, else the assessed run's recommendation;
-    it revalidates the Card, run, binding and choice and writes at most one
-    row per assessment Card). Refusals write nothing and raise ``error(status, code, message)``: 403 worker, 409
+def record_retry_decision(args: dict[str, Any], error: Callable[[int, str, str], Exception],
+                          record: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    """Record the owner's one decision through ``record`` (actor ``human``; unpinned, the why is the owner's typed reason
+    where the choice directs the next Build, else the assessed run's recommendation; reviewed, the owner's reason; it
+    revalidates the Card, run, binding and choice and writes at most one row per assessment Card). Refusals write
+    nothing and raise ``error(status, code, message)``: 403 worker, 409
     already decided / replaced, 422 refused, 503 store unavailable. A store failure on the way (a read torn by a
     concurrent decision's commit) is settled by the once-only key under the Trail write lock: a decision recorded
     meanwhile is 409, none is retried up to `ATTEMPTS` times, an unreadable store is 503."""
     validation.registered_repos()  # 503 when repos.json is unreadable, never a "not registered" refusal
+    names = ("repo", "workstream", "unit", "assessment_card_id", "choice")
     for attempt in range(ATTEMPTS):
         try:
-            return dict(_retry_limit.record_dashboard_decision(
-                args["repo"], args["workstream"], args["unit"], args["assessment_card_id"], args["choice"],
-                expected_run_id=args["expected_run_id"], why=args["why"]))
+            return dict(record(*(args[n] for n in names), **{k: x for k, x in args.items() if k not in names}))
         except PermissionError:
             raise error(403, "forbidden", RETRY_OWNER_ONLY) from None
         except _retry_limit.RetryDecisionConflict as exc:

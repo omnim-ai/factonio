@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
+from ..foundation.retry_decision import is_reviewed
 from ..foundation.vocabulary import ASSESS_PHASE, HOLDOUT_REDACTED
 from ..metrics.workstream_summary import block_display
 from ..verification.findings_ledger import (
@@ -228,9 +229,10 @@ def _assessment_words(card: Optional[Card], result: Optional[_Result], used: int
     return "pending", "Queued", f"It starts when a worker is free. {_FINISH}"
 
 
-def _decided_words(state: str, choice: str, n: int, limit: Optional[int], amended: bool, mode: Optional[str],
-                   block: Optional[str]) -> tuple[str, str, str]:
+def _decided_words(state: str, decision: Optional[Mapping[str, Any]], n: int, limit: Optional[int], amended: bool,
+                   mode: Optional[str], block: Optional[str]) -> tuple[str, str, str]:
     """``(status, label, sentence)`` of the three states a recorded decision governs."""
+    choice = str((decision or {}).get("choice"))
     chose, directed = f"You chose: {_lower(choice, mode)}", decision_effect(mode, choice) == "directed_build"
     if state == "stopped":
         return "skipped", chose, ("No Build follows your decision: it records no reason to direct one." if directed
@@ -242,7 +244,7 @@ def _decided_words(state: str, choice: str, n: int, limit: Optional[int], amende
     if state == "amendment":
         return "pending", chose, "No Build starts until the amendment is done. Then the Retry limit starts fresh."
     if directed:
-        return "pass", chose, (f"Build allowed: it follows your reason, with no amendment, under a fresh limit of "
+        return "pass", chose, (f"Build allowed: it follows your {'instructions' if is_reviewed(decision) else 'reason'}, with no amendment, under a fresh limit of "
                                f"{limit} Retries.")
     if choice == "complete_fix" or not amended:
         return "pass", "You chose: one more Build", (f"This is the one Build your decision allows. It must fix all {n} "
@@ -262,7 +264,7 @@ def _words(state: str, *, card: Optional[Card], result: Optional[_Result], decis
         return _QUIET[state]
     if state in ("assessment", "owner_decision"):
         return _assessment_words(card, result, used, mode, block)
-    return _decided_words(state, str((decision or {}).get("choice")), result.violations if result else 0, limit,
+    return _decided_words(state, decision, result.violations if result else 0, limit,
                           amended, mode, block)
 
 
