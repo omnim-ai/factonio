@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, mountAreas, normText, servedSpines, tick } from './harness'
+import { askIds, askItem, atLocation, byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, mountAreas, normText, servedSpines, tick, toggleAsk } from './harness'
 
 const { contextMapFor } = await import('../api/locks')
 
@@ -63,7 +63,7 @@ const ITEM_ROW = {
   id: ITEM, kind: 'retry_limit_decision', needs_you: true, title: 'Insights 3', sentence: 'Retry limit: choose what happens next', context: 'Insights 3', workstream: WS, unit_key: 'pr:571',
   repo: 'acme/api', card_id: 't_417e5c9f', created_ms: NOW - 60_000, deep_link: '', actions: ACTIONS, lane: 'needs_you', lane_reason: null, reason: 'Retry limit: choose what happens next',
   intervention: { type: 'decision', provenance: 'structured', condition: null, parked: null, headline: 'Retry limit reached: decide what happens to this Unit', why: 'Round 2 was rejected after 9 Retries; the Retry limit is 5 Retries.',
-    who_can_act: 'The owner, in the dashboard.', options: [], recommendation: { option_id: 'complete_fix', why: 'Authorize one narrow Build.' } },
+    who_can_act: 'The owner, in the dashboard.', options: [], recommendation: { option_id: 'complete_fix', why: 'Authorize one narrow Build.' }, unavailable_reason: null, replies_since: 0, message_clipped: false, request_key: 'rk', responses: [] },
 }
 const inbox = (items: unknown[]) => ({ scope: 'global', version: 'i', summary: { need_you_count: items.length, running_count: 0, preview: [] }, items })
 const status = () => ({ ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: CAPS, attention: null })
@@ -77,7 +77,7 @@ function serve(retry: unknown, items: unknown[] = retry === undefined ? [] : [IT
     const k = q.queryKey.slice(2).join('/')
     if (Object.hasOwn(byKey, k)) return ok(byKey[k])
     const f = String(q.queryKey[2])
-    return Object.hasOwn(byFamily, f) ? ok(byFamily[f]) : LOADING
+    return q.queryKey[3] !== 'item' && Object.hasOwn(byFamily, f) ? ok(byFamily[f]) : LOADING
   } }
 }
 
@@ -136,11 +136,13 @@ describe('rail', () => {
     expect(findAll(everywhere, n => typeof n.props['data-action'] === 'string' && String(n.props['data-action']).includes('confirm')).length).toBe(0)
   })
 
-  test('the pinned Needs-you entry names its Unit and links to it and to its Inspector step', () => {
+  test('its pending question names its Unit and, opened, links to it and to its Inspector step', () => {
     serve(DECIDE)
     const m = rail()
-    const tree = again(m)
-    const entry = get(get(tree, hasCls('fc2-needs')), n => n.type === 'li' && n.props['data-id'] === ITEM)
+    again(m)
+    expect(findAll(askItem(m.render(), ITEM), n => n.type === 'a')).toEqual([])
+    toggleAsk(m, ITEM)
+    const entry = askItem(again(m), ITEM)
     expect(normText(entry)).toContain('Insights 3')
     expect(normText(entry)).toContain('Retry limit: choose what happens next')
     expect(find(entry, byAttr('data-action', 'show-unit'))).not.toBeNull()
@@ -722,7 +724,6 @@ describe('a decision recorded here leaves the pending navigation while the reads
     again(m)
     await env.queries.find(q => q.enabled && q.key.slice(2).join('/') === key)?.fn?.({} as never)
   }
-  const stack = (tree: unknown) => findAll(find(tree, hasCls('fc2-needs'))?.node ?? null, n => n.type === 'li' && n.props['data-id'] !== undefined).map(h => h.node.props['data-id'])
   const listed = (tree: unknown) => findAll(tree, byAttr('data-action', 'pick-item')).map(h => h.node.props['data-id'])
   const selected = (tree: unknown) => find(tree, hasCls('fc2-work-item'))?.node.props['data-id'] ?? null
   const WORK = '#/factonio?tab=work'
@@ -734,8 +735,8 @@ describe('a decision recorded here leaves the pending navigation while the reads
       const items = [asked, landing]
       serve(OWNER, items)
       const { pane, work } = open(post, path => (path.startsWith('/v2/inbox?') ? { ...inbox(items), scope: 'session' } : Promise.reject(new TypeError('offline'))))
-      const shown = () => { const page = atLocation(WORK, () => again(work)); return [name, stack(again(pane)), listed(page), selected(page)] }
-      const both = [name, [ITEM, 'land:9'], [ITEM, 'land:9'], ITEM]
+      const shown = () => { const page = atLocation(WORK, () => again(work)); return [name, askIds(again(pane)), listed(page), selected(page)] }
+      const both = [name, ['land:9', ITEM], [ITEM, 'land:9'], ITEM]  // the sidebar: the Workstream's own, then its Unit's
       expect(shown()).toEqual(both)
       atLocation(INSPECT, () => again(work))
       decideOn(work, 'complete_fix')
@@ -753,14 +754,16 @@ describe('a decision recorded here leaves the pending navigation while the reads
     const { pane, work } = open(recorded)
     await submit(pane, LAND)
     const tree = again(pane)
-    expect([stack(tree), normText(find(tree, hasCls('fc2-needs'))?.node)]).toEqual([['land:1'], expect.stringContaining('Recorded')])
+    expect([askIds(tree), normText(askItem(tree, 'land:1'))]).toEqual([['land:1'], expect.stringContaining('Recorded')])
     expect(listed(atLocation(WORK, () => again(work)))).toEqual(['land:1'])
   })
 
-  /** Submit the sidebar's one pending gate: a click, or a countersign's reason and typed SHA. */
+  /** Open the sidebar's one pending question and submit it: a click, or a countersign's reason and typed SHA. */
   async function submit(pane: Mounted, action: Rec) {
-    const press = (act: string) => fire(find(find(again(pane), hasCls('fc2-needs'))?.node, byAttr('data-action', act)))
+    const id = String(askIds(again(pane))[0])
+    const press = (act: string) => fire(find(askItem(again(pane), id), byAttr('data-action', act)))
     const type = (name: string, value: string) => (get(again(pane), n => n.props['name'] === name || n.props['data-action'] === name).props['onChange'] as (e: unknown) => void)({ target: { value } })
+    toggleAsk(pane, id)
     if (action['confirmation'] === 'none') press('run')
     else {
       press('open-confirm')

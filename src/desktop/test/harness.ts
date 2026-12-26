@@ -398,6 +398,17 @@ export function get(tree: unknown, pred: (n: HostNode) => boolean, what = 'node'
   return hit.node
 }
 
+/** The rail's pending question rows, in display order, wherever they sit; one of them by id. */
+export const askRows = (tree: unknown): HostNode[] => findAll(tree, n => n.type === 'ul' && hasCls('fc2-asks')(n)).flatMap(h => findAll(h.node, n => n.type === 'li' && n.props['data-variant'] === 'rail')).map(h => h.node)
+export const askIds = (tree: unknown): unknown[] => askRows(tree).map(n => n.props['data-id'])
+export function askItem(tree: unknown, id: string): HostNode {
+  const hits = askRows(tree).filter(n => n.props['data-id'] === id)
+  if (hits.length !== 1) throw new Error(`question ${id}: ${hits.length} rows`)
+  return hits[0] as HostNode
+}
+/** Opens (or closes) one question by its own row. */
+export const toggleAsk = (m: { render(): unknown }, id: string) => fire(find(askItem(m.render(), id), byAttr('data-action', 'toggle-item')))
+
 export function text(node: unknown): string {
   if (node === null || node === undefined || typeof node === 'boolean') return ''
   if (Array.isArray(node)) return node.map(text).join(' ')

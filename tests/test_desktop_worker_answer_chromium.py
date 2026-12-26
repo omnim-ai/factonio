@@ -56,9 +56,9 @@ def _run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
     # The sidebar drops the answered question with its card.
     page.goto(f"{base}/__harness/sidebar.html?scene=answer&pane=320")
     page.settle(300)
-    page.evaluate("document.querySelector('.fc2-needs [data-action=answer_worker]').focus()")
+    page.evaluate("document.querySelector('.fc2-asks [data-action=answer_worker]').focus()")
     page.press("Enter", 700)
-    out["sidebar"] = page.evaluate("[document.querySelectorAll('.fc2-needs .fc2-item').length, document.activeElement.id]")
+    out["sidebar"] = page.evaluate("[document.querySelectorAll('.fc2-asks .fc2-item').length, document.activeElement.id]")
     return out
 
 
@@ -87,7 +87,7 @@ class TestAnswerFocusInChromium(unittest.TestCase):
     def test_focus_the_owner_moved_before_the_answer_was_sent_stays_there(self):
         self.assertEqual(self.rows["moved"], [True, True])
 
-    def test_in_the_sidebar_focus_moves_to_the_heading_once_the_answered_question_is_gone(self):
+    def test_in_the_sidebar_focus_moves_to_the_pending_count_once_the_answered_question_is_gone(self):
         self.assertEqual(self.rows["sidebar"], [1, "fc2-needs-h"])
 
 

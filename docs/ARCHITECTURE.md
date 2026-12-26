@@ -67,7 +67,7 @@ flowchart TB
 | Dashboard FastAPI router ([dashboard/plugin_api.py](../dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `GET /cards?workstream=` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh; `POST /workstreams/{ws}/done` records the owner's confirmed manual Done and `POST /workstreams/{ws}/pause` / `/resume` run the owner's pause and resume (`dashboard/control_actions.py`, `409` with `blocked_by` when refused); the owner's Plan, Promise and Merge-only decisions (`dashboard/owner_gates.py`, a mounted sub-router); additive `/v2/*` read-model routes are thin shells over [projections/](../src/factonio/projections/__init__.py) (see below) |
 | Desktop UI ([src/desktop/index.tsx](../src/desktop/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Thin Presentation Adapter over the `GET /status` + `/v2` projections of `dashboard/plugin_api.py`: zero-build bundle on public `@hermes/plugin-sdk` surfaces; one long-poll change feed, server-served `ActionV2` mutations; never renders HTML, never mirrors domain logic |
 | Owner CLI ([commands.py](../src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change`, `land-change`, `countersign`, `retry-decision` (the owner's Retry-limit decision), `plan review` (the owner reads the current Define result, `orchestrator/plan_review.py` over the Pure Core `verification/plan_review.py`; with `--choice` the owner approves it, holds it or returns it to Define, `orchestrator/plan_choice.py` and `orchestrator/plan_revision.py`, and every new Design and Build passes `orchestrator/plan_checkpoint.py` (a Build also `orchestrator/plan_design.py`) under the board's spawn lock and `plan_approval_lock`), `plan policy --set` (`repos/plan_policy.py`) and `done` (manual Workstream Done, both refused inside a worker) |
-| Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check, Formal Check and the Retry assessment, and source and diffs from Behavior Check; its best-effort observer (public `pre_llm_call` / `post_compaction` / `post_api_request` hooks) records the run's own primary-loop model-call timings to `observations.db` |
+| Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check, Formal Check and the Retry assessment, and source and diffs from Behavior Check; its best-effort observer (public `pre_llm_call` / `post_compaction` / `post_api_request` hooks) records the run's own primary-loop model-call timings to `observations.db`; at registration it copies the installed package into memory ([agent_tools_revision.py](../src/factonio/entrypoints/agent_tools_revision.py)) and every later Factonio import of the run reads that copy, so an installation updated in place reaches only new workers; when the copy cannot be taken, further imports are refused and the gates fail closed |
 
 ### Owner decision trust boundary
 
@@ -471,15 +471,18 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
   document, the last subscriber leaving or disposal stops it. It also picks the one
   pane that announces a Change's CI evidence. `api/locks.ts` keeps one context-wide single-flight lock and the last
   server refusal per target and mutation kind, so a row remounted by the refetch a `409` triggers keeps both.
-- The rail's open/closed choices are one status-keyed `ctx.storage` override store (`rail.disclosure`,
-  `api/host.ts` `useDisclosure`): an override applies only while the served status it was made at holds.
-  `views/rail/railData.ts` `reconcileDisclosure` observes every workstream, unit and spine stage of each served list
-  (collapsed or filtered out too) and deletes mismatched overrides. Defaults follow the served `status` / `activity`.
+- The rail's open/closed choices are one `ctx.storage` store by identity (`rail.disclosure`, `api/host.ts`
+  `useDisclosure`). Active Workstreams start open. Units, stages and `Done` start closed. No served status opens,
+  closes or forgets one.
+- Pending questions are the `needs_you` items of the scoped `/v2/inbox`, each shown once: `pure/cards.ts` places it
+  under its Unit, stage or Workstream, else in a labelled Workstream, Repository or unlinked group.
+  `views/rail/usePending.ts` keeps the one open review and what `Next` visited per scope, in memory. Only a press or a
+  reveal opens, focuses or scrolls. Asks recorded by the shared action executor leave the count and `Next`.
 - `views/` holds one directory per surface (`page/` shell, `inbox/`, `workstreams/`, `ledger/`, `insights/`,
   `repos/`, `rail/`, `ambient/` Beacon, `directives/` `::your-turn`, `settings/`). Each renders loading, error, empty
   and content states from server-projected status, labels, tones and actions.
-- `views/inbox/InterventionCard.tsx` is the one card of an inbox item in the Work tab, the Inspector and the sidebar
-  stack. It renders the served `intervention` and `actions[]` and reads `GET /v2/inbox/{item_id}` only while the card
+- `views/inbox/InterventionCard.tsx` is the one card of an inbox item in the Work tab, the Inspector and the
+  sidebar. It renders the served `intervention` and `actions[]` and reads `GET /v2/inbox/{item_id}` only while the card
   is shown, keeping that detail only while its `request_key` matches the listed item's. A draft button places the
   served `draft` in the chat composer (else the clipboard) and sends nothing.
 - `pure/` holds Pure Presentation Helpers only (durations, relative time, plurals, sparkline geometry, route query

@@ -1,5 +1,5 @@
-// Rail disclosure from served status (sidebar clarity pass 2): workstreams, units and stage details open or closed by
-// default from their served `status` / `activity`, one status-keyed `ctx.storage` override store (`rail.disclosure`),
+// Rail disclosure: active workstreams start open, units and stage details closed; from then on only the owner opens or
+// closes them, one `ctx.storage` choice per identity (`rail.disclosure`) that no served status changes;
 // the `Active` filter with `waiting`, the served `status_reason` in the header, the shared menu's `Mark Done` and one
 // layout at every width. No JSX: views load after ./harness mocks the jsx-runtime.
 import { afterEach, describe, expect, test } from 'bun:test'
@@ -60,15 +60,13 @@ const unitsOpen = (tree: unknown) => findAll(tree, byAttr('data-action', 'toggle
 const at = (tree: unknown, action: string) => find(tree, byAttr('data-action', action))
 const stored = (storage: Storage) => storage.data['rail.disclosure']
 
-afterEach(() => { env.queryData = {} })
+afterEach(() => { env.queryData = {}; env.scrolls.length = 0 })
 
-describe('rail disclosure from served status', () => {
-  test('workstreams open by default until done; units while served activity needs you or moves; Active counts waiting', () => {
+describe('rail disclosure is the owner\'s', () => {
+  test('workstreams start open until done; every unit starts closed, whatever its activity; Active counts waiting', () => {
     const storage = makeStorage({ 'rail.filter': 'all' })
     const tree = mountRail(storage).render()
-    expect(wsOpen(tree)).toEqual(['true', 'true', 'true', 'true', 'false'])
-    // needs_you, attention, running open; waiting, queued, merged, closed and a missing `activity` (older backend) closed.
-    expect(unitsOpen(tree)).toEqual(['u0', 'u1', 'u2'])
+    expect([wsOpen(tree), unitsOpen(tree)]).toEqual([['true', 'true', 'true', 'true', 'false'], []])
     expect(normText(get(tree, byAttr('aria-label', 'Workstreams shown')))).toBe('Active 4 All 5')
     expect(stored(storage)).toBeUndefined()
     // Active lists the waiting workstream, not the done one.
@@ -83,109 +81,63 @@ describe('rail disclosure from served status', () => {
     expect([rail.props['data-wide'], find(tree, n => n.props['data-layout'] !== undefined)]).toEqual([undefined, null])
   })
 
-  test('a manual toggle is stored with the served status; it survives a remount and a scope round trip; back to the default deletes it', () => {
+  const toggleUnit = (m: Mounted, key: string) => fire(find(m.render(), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === key))
+  const toggleWs = (m: Mounted) => fire(find(section(m.render(), 'p'), byAttr('data-action', 'toggle-ws')))
+  const units = (WORKSTREAMS[2]?.units ?? []) as Rec[]
+  /** Workstream `p` served at `status`, its unit u2 at `activity`. */
+  const served = (status: string, activity: string) => WORKSTREAMS.map(w => (w.workstream === 'p' ? { ...w, status, units: units.map(u => (u['key'] === 'u2' ? { ...u, activity } : u)) } : w))
+
+  test('a manual toggle is stored by identity; it survives a remount and a scope round trip', () => {
     const storage = makeStorage()
     const m = mountRail(storage)
-    const toggleUnit = (mm: Mounted, key: string) => fire(find(mm.render(), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === key))
-    const toggleWs = (mm: Mounted) => fire(find(section(mm.render(), 'p'), byAttr('data-action', 'toggle-ws')))
     toggleUnit(m, 'u2')
     toggleUnit(m, 'u4')
     toggleWs(m)
-    const U2 = { id: 'p\u0000u2', open: false, status_at_toggle: 'running' }
-    const U4 = { id: 'p\u0000u4', open: true, status_at_toggle: 'queued' }
-    expect([wsOpen(section(m.render(), 'p')), stored(storage)]).toEqual([['false'], [U2, U4, { id: 'p', open: false, status_at_toggle: 'in_progress' }]])
-    // Remount: still closed. This chat | All chats and back keeps it: overrides live in storage, not component state.
+    const U2 = { id: 'p\u0000u2', open: true }
+    const U4 = { id: 'p\u0000u4', open: true }
+    expect([wsOpen(section(m.render(), 'p')), stored(storage)]).toEqual([['false'], [U2, U4, { id: 'p', open: false }]])
     const again = mountRail(storage)
     expect(wsOpen(section(again.render(), 'p'))).toEqual(['false'])
     fire(find(again.render(), n => n.props['data-value'] === 'global'))
     expect(wsOpen(section(again.render(), 'p'))).toEqual(['false'])
     fire(find(again.render(), n => n.props['data-value'] === 'session'))
-    // Back to the default (open) deletes the entry; the unit overrides still apply.
     toggleWs(again)
-    expect([wsOpen(section(again.render(), 'p')), unitsOpen(again.render()), stored(storage)]).toEqual([['true'], ['u0', 'u1', 'u4'], [U2, U4]])
+    expect([wsOpen(section(again.render(), 'p')), unitsOpen(again.render()), stored(storage)]).toEqual([['true'], ['u2', 'u4'], [U2, U4, { id: 'p', open: true }]])
     toggleUnit(again, 'u4')
-    toggleUnit(again, 'u2')
-    expect([unitsOpen(again.render()), stored(storage)]).toEqual([['u0', 'u1', 'u2'], []])
+    expect(unitsOpen(again.render())).toEqual(['u2'])
   })
 
-  test('an override is dropped once the served status differs: the default rule applies and the entry is deleted', () => {
-    const storage = makeStorage({ 'rail.disclosure': [{ id: 'p', open: false, status_at_toggle: 'in_progress' }, { id: 'p\u0000u2', open: false, status_at_toggle: 'running' },
-      { id: 'p\u0000u3', open: true, status_at_toggle: 'waiting' }] })
-    const m = mountRail(storage)
-    expect(wsOpen(section(m.render(), 'p'))).toEqual(['false'])
-    // p moves to waiting: open by default again; its units' overrides still match their served activity.
-    const moved = WORKSTREAMS.map(w => (w.workstream === 'p' ? { ...w, status: 'waiting' } : w))
-    const n = mountRail(storage, { list: moved })
-    let tree = n.render()
-    expect([wsOpen(section(tree, 'p')), unitsOpen(tree)]).toEqual([['true'], ['u0', 'u1', 'u3']])
-    tree = n.render()
-    expect(stored(storage)).toEqual([{ id: 'p\u0000u2', open: false, status_at_toggle: 'running' }, { id: 'p\u0000u3', open: true, status_at_toggle: 'waiting' }])
-    // u3 is served running now: open by default (needs no entry); u2 queued: closed by default.
-    const units = (WORKSTREAMS[2]?.units ?? []) as Rec[]
-    const later = moved.map(w => (w.workstream === 'p' ? { ...w, units: units.map(u => (u['key'] === 'u3' ? { ...u, activity: 'running' } : u['key'] === 'u2' ? { ...u, activity: 'queued' } : u)) } : w))
-    const o = mountRail(storage, { list: later })
-    expect(unitsOpen(o.render())).toEqual(['u0', 'u1', 'u3'])
-    o.render()
-    expect(stored(storage)).toEqual([])
-  })
-
-  test('a collapsed workstream still reconciles its units: queued deletes a running override, running then reopens by default', () => {
-    const storage = makeStorage()
-    const units = (WORKSTREAMS[2]?.units ?? []) as Rec[]
-    const servedAs = (activity: string) => WORKSTREAMS.map(w => (w.workstream === 'p' ? { ...w, units: units.map(u => (u['key'] === 'u2' ? { ...u, activity } : u)) } : w))
-    const m = mountRail(storage)
-    fire(find(m.render(), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === 'u2'))
-    fire(find(section(m.render(), 'p'), byAttr('data-action', 'toggle-ws')))
-    expect(stored(storage)).toEqual([{ id: 'p\u0000u2', open: false, status_at_toggle: 'running' }, { id: 'p', open: false, status_at_toggle: 'in_progress' }])
-    serve({ list: servedAs('queued') })
-    m.render()
-    m.render()
-    expect([wsOpen(section(m.render(), 'p')), stored(storage)]).toEqual([['false'], [{ id: 'p', open: false, status_at_toggle: 'in_progress' }]])
-    serve({ list: servedAs('running') })
-    m.render()
-    fire(find(section(m.render(), 'p'), byAttr('data-action', 'toggle-ws')))
-    expect([unitsOpen(m.render()), stored(storage)]).toEqual([['u0', 'u1', 'u2'], []])
-  })
-
-  test('one reconcile pass over the served list: a toggle then A→B→A beneath a collapsed or filtered parent deletes the entry at every level', () => {
-    const AI = 'p\u0000u2\u0000ai_verification'
-    const flow = (ai: string) => ({ ...ws('p', 'in_progress', []), arenas: [], actions: [], framing_cards: [], audit_count: 0, units: [detailUnit('u2', ['pass', 'pass', ai, 'pending'])] })
-    const units = (WORKSTREAMS[2]?.units ?? []) as Rec[]
-    const list = (status: string, u2: string) => WORKSTREAMS.map(w => (w.workstream === 'p' ? { ...w, status, units: units.map(u => (u['key'] === 'u2' ? { ...u, activity: u2 } : u)) } : w))
-    const storage = makeStorage()
-    const m = mountRail(storage, { detail: flow('fail') })
-    const aiRow = (n: { props: Rec }) => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'ai_verification'
-    const stageOpen = () => find(get(m.render(), byAttr('data-unit', 'u2')), aiRow)?.node.props['aria-expanded']
-    const flip = (statuses: [string, string, string][]) => {
-      for (const [w, u, ai] of statuses) {
-        serve({ list: list(w, u), detail: flow(ai) })
-        m.render()
-        m.render()
+  test('no served status opens, closes or forgets anything: every status of a workstream and activity of a unit, chosen or untouched', () => {
+    for (const [name, press, want] of [['untouched', () => undefined, ['true', false]], ['unit opened', (m: Mounted) => { toggleUnit(m, 'u2') }, ['true', true]], ['workstream closed', toggleWs, ['false', false]]] as const) {
+      const storage = makeStorage({ 'rail.filter': 'all' })
+      const m = mountRail(storage)
+      m.render()
+      press(m)
+      const kept = stored(storage)
+      const look = () => { m.render(); const tree = m.render(); return [wsOpen(section(tree, 'p'))[0], unitsOpen(tree).includes('u2')] }
+      for (const status of ['waiting', 'needs_you', 'attention', 'done', 'in_progress']) {
+        for (const activity of ['queued', 'attention', 'needs_you', 'running']) {
+          serve({ list: served(status, activity) })
+          expect([name, status, activity, look(), stored(storage)]).toEqual([name, status, activity, [...want], kept])
+        }
       }
+      expect([m.focusLog, env.scrolls]).toEqual([[], []])
     }
-    // Stage: closed while failing, then its unit collapsed; served fail → running → fail beneath the collapsed unit.
-    expect(stageOpen()).toBe('true')
-    fire(find(get(m.render(), byAttr('data-unit', 'u2')), aiRow))
-    expect([stageOpen(), stored(storage)]).toEqual(['false', [{ id: AI, open: false, status_at_toggle: 'fail' }]])
-    fire(find(m.render(), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === 'u2'))
-    flip([['in_progress', 'running', 'running'], ['in_progress', 'running', 'fail']])
-    expect(stored(storage)).toEqual([{ id: 'p\u0000u2', open: false, status_at_toggle: 'running' }])
-    // Unit: its workstream collapsed; served running → queued → running beneath it.
-    fire(find(section(m.render(), 'p'), byAttr('data-action', 'toggle-ws')))
-    flip([['in_progress', 'queued', 'fail'], ['in_progress', 'running', 'fail']])
-    expect(stored(storage)).toEqual([{ id: 'p', open: false, status_at_toggle: 'in_progress' }])
-    // Workstream: filtered out of Active while served done, then in progress again.
-    flip([['done', 'running', 'fail'], ['in_progress', 'running', 'fail']])
-    expect(stored(storage)).toEqual([])
-    // Every level takes its default: the workstream, the running unit and the failing AI stage are open.
-    expect([wsOpen(section(m.render(), 'p')), unitsOpen(m.render()).includes('u2'), stageOpen(), stored(storage)]).toEqual([['true'], true, 'true', []])
   })
 
-  test('inside an open unit only fail and warn stage details open by default', () => {
-    const detail = { ...ws('p', 'in_progress', []), arenas: [], actions: [], framing_cards: [], audit_count: 0, units: [detailUnit('u2', ['pass', 'fail', 'warn', 'running'])] }
-    const tree = mountRail(makeStorage(), { detail }).render()
-    const rows = findAll(get(tree, byAttr('data-unit', 'u2')), byAttr('data-action', 'stage')).map(h => [h.node.props['data-stage'], h.node.props['aria-expanded']])
-    expect(rows).toEqual([['build', 'false'], ['mechanical_verification', 'true'], ['ai_verification', 'true'], ['merge_gate', 'false']])
+  test('a stage closed by hand stays closed when it fails; its row says so without a click, focus or scroll', () => {
+    const flow = (ai: string) => ({ ...ws('p', 'in_progress', []), arenas: [], actions: [], framing_cards: [], audit_count: 0, units: [detailUnit('u2', ['pass', 'pass', ai, 'pending'])] })
+    const storage = makeStorage()
+    const m = mountRail(storage, { detail: flow('running') })
+    const aiRow = (n: { props: Rec }) => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'ai_verification'
+    const row = () => get(get(m.render(), byAttr('data-unit', 'u2')), aiRow)
+    toggleUnit(m, 'u2')
+    fire(find(m.render(), aiRow))
+    fire(find(m.render(), aiRow))
+    const before = normText(row())
+    serve({ detail: flow('fail') })
+    m.render()
+    expect([row().props['aria-expanded'], normText(row()) === before, row().props['aria-label'], m.focusLog, env.scrolls]).toEqual(['false', false, expect.stringMatching(/reject|fail/i), [], []])
   })
 })
 

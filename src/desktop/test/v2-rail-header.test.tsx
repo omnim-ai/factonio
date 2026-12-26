@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Mounted, QueryResult } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, makeStorage, mountArea, must, normText, tick } from './harness'
+import { askItem, byAttr, env, find, findAll, fire, get, hasCls, makeStorage, mountArea, must, normText, tick } from './harness'
 
 const { STYLES } = await import('../styles/styles')
 
@@ -45,7 +45,6 @@ function mountRail({ list = LIST([]), items = [], ctx }: Served = {}): Mounted {
 
 const alpha = (tree: unknown) => get(tree, n => n.type === 'section' && n.props['data-ws'] === 'alpha', 'workstream alpha')
 const line2 = (tree: unknown, key: string) => get(get(alpha(tree), n => n.type === 'li' && n.props['data-unit'] === key), hasCls('fc2-urow-sub'))
-const stackItem = (tree: unknown, id: string) => get(get(tree, hasCls('fc2-needs')), n => n.type === 'li' && n.props['data-id'] === id, `item ${id}`)
 
 afterEach(() => {
   env.queryData = {}
@@ -82,21 +81,21 @@ describe('rail unit header and copy', () => {
     expect([opened, env.navigations, openRows.length]).toEqual([['https://github.com/acme/x/pull/7'], [], 0])
   })
 
-  test('Needs you: each rail card shows its served one-line reason beside its action, closed or open; none outside Needs you or on an older backend', () => {
+  test('each pending question shows its served one-line reason under it, closed or open, and its action only opened; none in the quiet lanes or on an older backend', () => {
     const items = [
       item('rej:1', 'review_rejection', true, 'AI review rejected: openai reject vs anthropic pass', { actions: [LAND] }),
       item('land:2', 'land_change', true, null),
       item('fyi:1', 'land_change', false, 'Never shown'),
     ]
     const m = mountRail({ items })
-    const reason = (id: string) => find(stackItem(m.render(), id), hasCls('fc2-item-reason'))?.node ?? null
-    const rej = stackItem(m.render(), 'rej:1')
-    // Closed: the head, then the reason, then the action (in that order, all in the one card).
+    const reason = (id: string) => find(askItem(m.render(), id), hasCls('fc2-item-reason'))?.node ?? null
+    const rej = askItem(m.render(), 'rej:1')
+    // Closed: the head, then the reason; no control.
     const parts = findAll(get(rej, hasCls('fc2-item-main')), n => ['fc2-item-lead', 'fc2-item-reason', 'fc2-item-act'].includes(String(n.props['className']))).map(h => h.node.props['className'])
-    expect([normText(must(reason('rej:1'), 'reason')), parts]).toEqual(['AI review rejected: openai reject vs anthropic pass', ['fc2-item-lead', 'fc2-item-reason', 'fc2-item-act']])
+    expect([normText(must(reason('rej:1'), 'reason')), parts]).toEqual(['AI review rejected: openai reject vs anthropic pass', ['fc2-item-lead', 'fc2-item-reason']])
     expect(normText(rej)).not.toMatch(/Review rejection|Consensus Reject|Failed/)
     fire(find(rej, byAttr('data-action', 'toggle-item')))
-    expect(normText(must(reason('rej:1'), 'reason'))).toBe('AI review rejected: openai reject vs anthropic pass')
+    expect([normText(must(reason('rej:1'), 'reason')), findAll(askItem(m.render(), 'rej:1'), hasCls('fc2-hold')).length]).toEqual(['AI review rejected: openai reject vs anthropic pass', 1])
     expect(reason('land:2')).toBeNull()
     expect(normText(m.render())).not.toContain('Never shown')
   })
@@ -106,7 +105,7 @@ describe('rail unit header and copy', () => {
       recommendation: { option_id: 'a', why: 'r' }, condition: null, parked: null, replies_since: 0, message_clipped: false, responses: [] }
     const head = (reason: string | null) => {
       const tree = mountRail({ items: [item('dec:1', 'reply_blocked', true, reason, { intervention })] }).render()
-      return [normText(get(stackItem(tree, 'dec:1'), byAttr('data-action', 'toggle-item'))), normText(find(stackItem(tree, 'dec:1'), hasCls('fc2-item-reason'))?.node ?? null)]
+      return [normText(get(askItem(tree, 'dec:1'), byAttr('data-action', 'toggle-item'))), normText(find(askItem(tree, 'dec:1'), hasCls('fc2-item-reason'))?.node ?? null)]
     }
     expect([head('Decision · Define'), head(null)]).toEqual([['Pick one Recommended: Restart', 'Decision · Define'], ['Pick one Decision · Recommended: Restart', '']])
   })
@@ -137,9 +136,9 @@ describe('rail unit header and copy', () => {
     const head = get(cap, hasCls('fc2-rws-head'))
     expect([find(head, hasCls('fc2-rws-meta')), find(head, byAttr('data-action', 'ws-menu')) !== null]).toEqual([null, true])
     expect(normText(get(cap, hasCls('fc2-rws-meta')))).toBe('Waiting · Between units Units 0/2')
-    // Units: shut (merged, under an expanded Done) and open (attention) are the same card (`.fc2-u`), each carrying its served state and activity.
+    // Units, shut or open, are the same card (`.fc2-u`), each carrying its served state and activity.
     expect(findAll(alpha(tree), n => n.type === 'li' && n.props['className'] === 'fc2-u').map(h => [h.node.props['className'], h.node.props['data-unit'], h.node.props['data-open'], h.node.props['data-activity']]))
-      .toEqual([['fc2-u', 'pr:2', 'true', 'attention'], ['fc2-u', 'pr:1', 'false', 'merged']])
+      .toEqual([['fc2-u', 'pr:2', 'false', 'attention'], ['fc2-u', 'pr:1', 'false', 'merged']])
     // A backend without `activity` serves no attribute, so no tint applies.
     const older = mountRail({ list: LIST([unit('pr:3', 'Queued', { activity: undefined })]) }).render()
     expect(get(older, n => n.type === 'li' && n.props['data-unit'] === 'pr:3').props['data-activity']).toBeUndefined()
@@ -167,7 +166,7 @@ describe('rail unit header and copy', () => {
       `.fc2-rws[data-status="attention"] > .fc2-rws-cap { background: ${mix('--fc2-bad', 6, 10, '--fc2-ws-head')}; }`,
       `.fc2-rws[data-status="done"] > .fc2-rws-cap { background: ${mix('--fc2-ok', 5, 6, '--fc2-ws-head')}; }`])
     // Unit heads: served activity only (never tone, state or badge); running, waiting, queued, closed and unknown stay paper.
-    expect(STYLES.split('\n').filter(l => l.startsWith('.fc2-u[data-'))).toEqual([
+    expect(STYLES.split('\n').filter(l => l.startsWith('.fc2-u[data-activity'))).toEqual([
       '.fc2-u[data-activity="needs_you"] { background: color-mix(in srgb, var(--fc2-warn) 8%, var(--fc2-rail-bg)); }',
       `.fc2-u[data-activity="attention"] { background: ${mix('--fc2-bad', 5, 8, '--fc2-rail-bg')}; }`,
       `.fc2-u[data-activity="merged"] { background: ${mix('--fc2-ok', 4, 5, '--fc2-rail-bg')}; }`])
@@ -179,11 +178,9 @@ describe('rail unit header and copy', () => {
     expect(STYLES).toContain('--fc2-edge: color-mix(in srgb, var(--ui-base, var(--fc2-fg-0)) 23%, transparent); --fc2-rail-bg: var(--ui-bg-sidebar, var(--ui-chat-surface-background));')
     // Forced colours: card outlines, the foot rule and the start mark draw in CanvasText.
     expect(STYLES).toContain('@media (forced-colors: active) { :is(.fc2-u-need, .fc2-u, .fc2-u-body, .fc2-rws, .fc2-rws-dec) { border-color: CanvasText; } :is(.fc2-sp-stage:not(:last-child), .fc2-rws-cap)::before { background: CanvasText; } }')
-    // The pinned stack masks the card outlines scrolling under it: its 7px ring is squared off at the corners by four
-    // sideways copies (the rendered pixel probe found outline and head pixels under the rounded ring's corners).
-    const ring = (dx: number) => `${dx === 0 ? '0' : `${dx}px`} 0 0 7px var(--fc2-rail-bg)`
-    expect(rule('.fc2-needs')).toContain(`position: sticky;`)
-    expect(rule('.fc2-needs')).toContain(`box-shadow: ${[0, -9, 9, -15, 15].map(ring).join(', ')};`)
+    // Nothing is pinned over the list but the top bar; a deliberate move lands under it.
+    expect(STYLES).toContain('.fc2-rail-list * { scroll-margin-top: calc(var(--fc2-head-h, 0px) + 7px); }')
+    expect(STYLES).not.toMatch(/fc2-needs|--fc2-rail-h/)
     // Stage rows are flat 24px lines: an open row is no nested card.
     expect([rule('.fc2-u-body .fc2-sp-row'), rule('.fc2-u-body .fc2-sp-row[aria-expanded="true"]')])
       .toEqual([expect.stringContaining('min-height: 24px; padding: 2px 0;'), '.fc2-u-body .fc2-sp-row[aria-expanded="true"] { background: none; box-shadow: none; }'])

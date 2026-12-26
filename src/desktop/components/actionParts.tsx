@@ -4,6 +4,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, KeyboardEvent, MouseEvent, PointerEvent, RefObject } from 'react'
 import { actionId, inputErrors, useActionExecutor, useFailedPosts } from '../api/actions'
 import type { InputValues, Review } from '../api/actions'
+import { termsKey } from '../api/carried'
 import { onNavigate } from '../api/host'
 import { useEffect, useQueryClient, useRef, useState } from '../api/runtime'
 import type { ActionInputV2, ActionV2 } from '../types/api.generated'
@@ -32,6 +33,10 @@ export interface Shared {
   handoffRef: { current: boolean }
 }
 
+/** Names a `part` of a sidebar control under its exact terms, for `useCarried`; null on the page, where nothing moves. */
+export const carryKey = ({ action, compact }: Pick<Shared, 'action' | 'compact'>, part: string): string | null =>
+  (compact ? termsKey(action, part) : null)
+
 /** One ref fits whichever control takes focus: an opener, a Confirm button, or a form's first field. */
 export type Focusable = HTMLButtonElement & HTMLInputElement & HTMLTextAreaElement
 export type FocusRef = RefObject<Focusable | null>
@@ -51,7 +56,7 @@ export const focusIsFree = (): boolean => {
 }
 
 /** What is outstanding on the action's decision, in words; null when nothing is. */
-const progressOf = (busy: boolean, refreshing: boolean, waits: boolean): string | null =>
+export const progressOf = (busy: boolean, refreshing: boolean, waits: boolean): string | null =>
   (refreshing ? 'Recorded; refreshing\u2026' : busy ? 'Sending\u2026' : waits ? 'Another choice on this decision is being sent\u2026' : null)
 
 export function useActionRun({ ctx, action, onDone, rootRef, handoffRef }: Pick<Shared, 'ctx' | 'action' | 'onDone' | 'rootRef' | 'handoffRef'>) {
@@ -82,11 +87,17 @@ export function useActionRun({ ctx, action, onDone, rootRef, handoffRef }: Pick<
     setRefused(Object.values(errors)[0] ?? null)
     return Object.keys(errors).length === 0
   }
+  /** `name` was edited: what an earlier attempt said of it is gone at once, not at the next press, which would move the
+   * button from under a still pointer. */
+  const amend = (name: string) => {
+    setFields(prev => Object.fromEntries(Object.entries(prev).filter(([field]) => field !== name)))
+    setRefused(null)
+  }
   const own = executor.busy(action)
   const waits = executor.waits(action)
   /** Why its last post failed, whichever copy sent it. */
   const failed = failedPosts.get(actionId(action))
-  return { busy: own || waits, own, review: executor.reviewOf(action), progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, run }
+  return { busy: own || waits, own, review: executor.reviewOf(action), progress: progressOf(own, executor.refreshing(action), waits), failed, error: failed ?? refused, fields, check, amend, run }
 }
 
 export const ErrorLine = ({ error, id }: { error: string | null; id?: string | undefined }) =>
