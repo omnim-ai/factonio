@@ -1,16 +1,23 @@
 """Which module may reach each native Hermes responsibility, over every production file (#770).
 
 ``-k transaction``: Hermes's Kanban write transaction is reached only by `store_kanban.board_txn`. What the callers do
-through that adapter is pinned in `tests/test_native_isolation.py`. ``-k host_import``: the adapter, the specialist rerun
-and the worker answer import exactly the host names reviewed in `tools/sdk_advisory_baseline.json`, which counts every
-import statement, lazy ones included; `tests/check_kanban_sdk.py` measures the whole package with Hermes's own validator.
+through that adapter is pinned in `tests/test_native_isolation.py`.
 
-The transaction scan reads one file at a time, runs nothing, and refuses what it cannot read:
+``-k routing``: Hermes's session context, notifier profile and Card subscriptions are read only by
+`foundation.kanban_subscribe`, except by the functions in `ROUTING_READERS`, each for the names it lists. Its raw
+`ROUTING_HELPERS` are its own; `subscription_reads` is what it hands out.
 
-- Spelling the primitive, also in a string or in literals joined together.
+``-k host_import``: the adapter, the specialist rerun and the worker answer import exactly the host names reviewed in
+`tools/sdk_advisory_baseline.json`, which counts every import statement, lazy ones included;
+`tests/check_kanban_sdk.py` measures the whole package with Hermes's own validator.
+
+The transaction and routing rules use one scan. It reads one file at a time, runs nothing, and refuses what it
+cannot read:
+
+- Spelling a restricted name, also in a string or in literals joined together.
 - Looking a module up by name (`import_module`, ``__import__``, ``sys.modules``), unless the name is literal, this
   module's own, or an unknown root followed by the literal path of a Factonio module.
-- Any use of a Hermes module, of the adapter or of a module under an unknown root, except reading a literal attribute,
+- Any use of a Hermes module, of either owner or of a module under an unknown root, except reading a literal attribute,
   comparing it, or handing it to a plain name or to a function of the same file. The scan follows that name in its scope.
 - Binding a name that these rules trust (`TRUSTED`), also as a parameter or a pattern capture.
 
@@ -26,7 +33,10 @@ import contextlib
 import hashlib
 import json
 import re
+import sqlite3
+import sys
 import tempfile
+import textwrap
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -40,6 +50,22 @@ ADAPTER = "src/factonio/foundation/store_kanban.py"
 # Only the adapter spells these: the host's primitive and the one function that imports it. The connection module may
 # be named elsewhere only to import another of its names from it, never as an object that also carries the primitive.
 TRANSACTION = re.compile(r"\b(?:write_txn|_host_txn|kanban_db_connect)\b")
+ROUTING_OWNER = "src/factonio/foundation/kanban_subscribe.py"
+ROUTING = re.compile(r"\b(?:\w*_notify_subs?|kanban_db_notify|session_context|\w+_session_env|"
+                     r"(?:current|get_active)_profile_name)\b")
+# The owner's functions that hand out those raw host calls. No other file may spell them; `subscription_reads` is public.
+ROUTING_HELPERS = ("_session_env", "_notifier_profile", "_subscriptions")
+OUTSIDE = re.compile(rf"{ROUTING.pattern}|\b(?:{'|'.join(ROUTING_HELPERS)})\b")
+# Reads that are not routing: what each function may spell, and why it keeps its own access.
+ROUTING_READERS = {
+    "src/factonio/entrypoints/agent_tools.py": {
+        "_unattended_session": {"session_context", "get_session_env"},  # consent: a failed read blocks the call
+        "_interactive_human": {"session_context", "get_session_env"}},  # consent: a failed read means nobody can answer
+    "src/factonio/config/config/workers.py": {
+        "_current_profile_name": {"current_profile_name"}},  # worker detection: no name is "", not the notifier default
+    "src/factonio/metrics/card_scope.py": {
+        "_discover_session_scope": {"kanban_notify_subs"}},  # every Card of one chat: Hermes lists them per Card only
+}
 # `guarded_resume` keys its source fingerprints by module name.
 MODULE_NAME_KEYS = {"src/factonio/orchestrator/guarded_resume.py": "hermes_cli.kanban_db_connect"}
 # By the digest of their exact source: an edit is refused until it is reviewed again.
@@ -60,10 +86,11 @@ LOOKUPS = frozenset({"import_module", "__import__", "lazy_exports"})
 TRUSTED = frozenset({"__name__", "__package__", "getattr", "globals", "hasattr", "vars"})
 PLAIN_DUNDERS = frozenset({"__file__", "__name__", "__path__", "__version__"})
 # The modules the scan follows: Hermes's, any under a root it cannot read, and, wherever they are read from, those `NAMED`
-# for holding a lookup or the adapter. A direct member of a Hermes package counts as a module, anything deeper as a value.
+# for holding a lookup or an owner. A direct member of a Hermes package counts as a module, anything deeper as a value.
 UNKNOWN, AMBIGUOUS = "?", "!"
-NAMED = re.compile(r"\b(?:importlib|builtins|sys(?:\.modules)?|foundation|store_kanban(?:\.\w+)?)$")
-MODULE = re.compile(r"[?!]|importlib|builtins|sys|foundation|store_kanban|hermes_\w+|(?:hermes_cli|agent|tools|gateway)(?:\.\w+)?")
+NAMED = re.compile(r"\b(?:importlib|builtins|sys(?:\.modules)?|foundation|(?:store_kanban|kanban_subscribe)(?:\.\w+)?)$")
+MODULE = re.compile(r"[?!]|importlib|builtins|sys|foundation|store_kanban|kanban_subscribe|hermes_\w+|"
+                    r"(?:hermes_cli|agent|tools|gateway)(?:\.\w+)?")
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = (*FUNCTIONS, ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
@@ -279,27 +306,56 @@ def _reviewed(source: str, path: str) -> dict[str, ast.stmt]:
     return {digest: node for digest, node in digests.items() if digest in listed}
 
 
-def _transaction_reach(tree: ast.AST, path: str = "", reviewed: Iterable[ast.stmt] = ()) -> list[str]:
-    """Every way ``tree`` reaches, or could hide reaching, Hermes's write transaction (prose in docstrings is none)."""
+def _reach(tree: ast.AST, restricted: re.Pattern[str], path: str = "", reviewed: Iterable[ast.stmt] = ()
+           ) -> list[tuple[int, str]]:
+    """``(line, what)`` of every way ``tree`` reaches, or could hide reaching, a ``restricted`` host name (prose in
+    docstrings is none)."""
     modules, found = _Modules(tree), []
     exempt = {id(node) for statement in reviewed for node in _walk(statement)}
     prose = {id(node.value) for node in _walk(tree) if isinstance(node, ast.Expr)}
     for node in _walk(tree):
-        names = [name for name in _identifiers(node) if TRANSACTION.search(name)]
+        names = [name for name in _identifiers(node) if restricted.search(name)]
         if isinstance(node, ast.ImportFrom) and str(node.module).startswith("hermes") and node.names[0].name == "*":
             names.append("every host name")
         text = None if id(node) in prose else _text(node)
-        if text is not None and TRANSACTION.search(text) and text != MODULE_NAME_KEYS.get(path):
+        if text is not None and restricted.search(text) and text != MODULE_NAME_KEYS.get(path):
             names.append(repr(text))
         if id(node) not in exempt and (hidden := modules.hidden(node)) is not None:
             names.append(hidden)
-        found += [f"{getattr(node, 'lineno', 0)}: {name}" for name in names]
+        found += [(getattr(node, "lineno", 0), name) for name in names]
     return found
+
+
+def _transaction_reach(tree: ast.AST, path: str = "", reviewed: Iterable[ast.stmt] = ()) -> list[str]:
+    return [f"{line}: {name}" for line, name in _reach(tree, TRANSACTION, path, reviewed)]
 
 
 def _transaction_violations(root: Path) -> dict[str, list[str]]:
     return {path: found for path, source in _production(root).items() if path != ADAPTER
             and (found := _transaction_reach(_parse(source), path, _reviewed(source, path).values()))}
+
+
+def _routing_reach(tree: ast.AST, path: str = "", reviewed: Iterable[ast.stmt] = (),
+                   restricted: re.Pattern[str] = ROUTING) -> list[tuple[int, str]]:
+    """As `_reach`, with any import from a routing module and each name taken from one: they carry the same facts."""
+    modules = [(node.lineno, node.module) for node in _walk(tree) if isinstance(node, ast.ImportFrom) and node.module]
+    found = _reach(tree, restricted, path, reviewed) + [found for found in modules if ROUTING.search(found[1])]
+    scan = _Modules(tree)
+    taken = [(getattr(node, "lineno", 0), (scan.dotted(node) or "").rpartition(".")) for node in scan.nodes]
+    return found + [(line, name) for line, (module, _, name) in taken if ROUTING.search(module)]
+
+
+def _routing_violations(root: Path) -> dict[str, list[str]]:
+    violations = {}
+    for path, source in _production(root).items():
+        tree, readers = _parse(source), ROUTING_READERS.get(path, {})
+        allowed = {line: readers[node.name] for node in tree.body if isinstance(node, FUNCTIONS) and node.name in readers
+                   for line in range(node.lineno, (node.end_lineno or 0) + 1)}
+        found = [f"{line}: {name}" for line, name in _routing_reach(tree, path, _reviewed(source, path).values(), OUTSIDE)
+                 if not set(OUTSIDE.findall(name) or [name]) <= allowed.get(line, set())]
+        if found and path != ROUTING_OWNER:
+            violations[path] = found
+    return violations
 
 
 HOST, LIB, TABLE = "from hermes_cli import kanban_db as kb\n", "import importlib\n", "import sys\n"
@@ -381,6 +437,53 @@ IN_BOUND = (
         "sys.modules[__package__]\nsys.modules[__name__.rpartition('.')[0]]\nname in sys.modules")),
 )
 
+# The wake's own reads as they were, then each routing fact renamed, qualified, disguised or read past the host's API.
+ROUTING_OUT_OF_BOUND = (
+    "def f(conn, card):\n    from hermes_cli import kanban_db_notify\n    return kanban_db_notify.list_notify_subs(conn, card)",
+    "def f():\n    from hermes_cli.profiles import current_profile_name\n    return current_profile_name('default')",
+    "from hermes_cli.kanban_db_notify import list_notify_subs as subs", "import hermes_cli.kanban_db_notify as notify",
+    "import hermes_cli.profiles as p\np.get_active_profile_name()", "from hermes_cli import profiles as p\ngetattr(p, name)",
+    "from gateway.session_context import get_session_env as env", "import gateway.session_context as held",
+    "from gateway import session_context", "import gateway\ngetattr(gateway, 'session_' + 'context')",
+    "from gateway.session_context import bound_session_key", "from hermes_cli.kanban_db_notify import claim_unseen_events_for_sub",
+    "from hermes_cli.kanban_db_notify import *",
+    "import importlib\nimportlib.import_module('hermes_cli.kanban_db_notify')", "import sys\nsys.modules[name]",
+    "conn.execute('SELECT chat_id FROM kanban_notify_subs')", HOST + "getattr(kb, '_'.join(['list', 'notify_subs']))(conn)",
+)
+ROUTING_IN_BOUND = (
+    "from .foundation.kanban_subscribe import subscription_reads\nsubscriptions, profile = subscription_reads()",
+    "from .foundation.store_kanban import auto_subscribe_task, resolve_calling_session_id\nauto_subscribe_task(conn, card)",
+    "from hermes_cli.profiles import get_profile_dir, profile_exists\nprofile_exists(name) and get_profile_dir(name)",
+    "def f(ctx):\n    \"\"\"Unlike `current_profile_name` or ``kanban_notify_subs``.\"\"\"\n    return ctx.profile_name",
+    "from gateway.session_finite import unattended_turn\nunattended_turn()", "SCRUBBED = ('HERMES_SESSION_KEY',)",
+    HOST + "kb.create_task(conn, session_id=session)",
+    "from ..foundation import kanban_subscribe as owner\nsubscriptions, profile = owner.subscription_reads()",
+)
+# The owner's raw helpers taken by another module: by name, renamed, through the module, or disguised.
+HELPERS_OUT_OF_BOUND = tuple(form.format(helper) for helper in ROUTING_HELPERS for form in (
+    "from .foundation.kanban_subscribe import {0}\n{0}()", "from ..foundation.kanban_subscribe import {} as read\nread()",
+    "from ..foundation import kanban_subscribe as owner\nowner.{}()",
+    "from ..foundation import kanban_subscribe as owner\ngetattr(owner, '{}')()")) + (
+    "from ..foundation import kanban_subscribe as owner\ngetattr(owner, name)()",
+    "from ..foundation.kanban_subscribe import subscription_reads\nsubscription_reads.__globals__[name]()")
+# What a consent reader may do with the session context, and other names of that module it may not take.
+CONSENT_IN_BOUND = (
+    "from gateway.session_context import get_session_env\nget_session_env(key)",
+    "from gateway.session_context import get_session_env as env\nenv(key)",
+    "import gateway.session_context as ctx\nctx.get_session_env(key)",
+)
+CONSENT_OUT_OF_BOUND = (
+    "from gateway.session_context import bound_session_key", "from gateway.session_context import bound_session_key as key\nkey()",
+    "import gateway.session_context as ctx\nctx.bound_session_key()", "from gateway.session_context import *",
+    "from gateway import session_context as ctx\nctx.bound_session_key()",
+    "import gateway.session_context\ngateway.session_context.bound_session_key()",
+    "import gateway.session_context as ctx\nheld = ctx\ngetattr(held, 'bound_session_key')()",
+    "import gateway.session_context as ctx\ngetattr(ctx, name)()",
+    "import importlib\nimportlib.import_module('gateway.session_context').bound_session_key()",
+    "from hermes_cli.profiles import current_profile_name\ncurrent_profile_name('')",
+    "from ..foundation.kanban_subscribe import _session_env\n_session_env()",
+)
+
 
 class TestTransactionOwner(unittest.TestCase):
     def flagged(self, path: str, source: str) -> list[str]:
@@ -436,6 +539,129 @@ class TestTransactionOwner(unittest.TestCase):
             for change, target, text in changes:
                 with self.subTest(path=path, change=change):
                     self.assertEqual(self.flagged(target, text), [target])
+
+
+class TestRoutingOwner(unittest.TestCase):
+    CALLER = "src/factonio/orchestrator/retry_wake.py"
+
+    def flagged(self, path: str, source: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source, encoding="utf-8")
+            return list(_routing_violations(Path(tmp)))
+
+    def test_routing_facts_are_read_only_by_their_owner_and_the_reviewed_readers(self) -> None:
+        self.assertEqual(_routing_violations(ROOT), {})
+
+    def test_routing_owner_reaches_each_host_fact_in_one_place(self) -> None:
+        body = _parse(_production(ROOT)[ROUTING_OWNER]).body
+        self.assertEqual({getattr(node, "name", ast.unparse(node)) for node in body if _routing_reach(node)},
+                         set(ROUTING_HELPERS))
+
+    def test_routing_scan_flags_every_out_of_bound_read_in_every_layer(self) -> None:
+        for path in (self.CALLER, "__init__.py", "dashboard/new/reads.py", ADAPTER, *ROUTING_READERS):
+            for source in ROUTING_OUT_OF_BOUND:
+                with self.subTest(path=path, source=source):
+                    self.assertEqual(self.flagged(path, source), [path])
+
+    def test_routing_scan_passes_the_owner_other_host_names_and_prose(self) -> None:
+        for source in ROUTING_IN_BOUND:
+            with self.subTest(source=source):
+                self.assertEqual(self.flagged(self.CALLER, source), [])
+
+    def test_routing_reader_is_excused_only_in_its_function_and_for_its_names(self) -> None:
+        for path, readers in ROUTING_READERS.items():
+            source = _production(ROOT)[path]
+            for name, allowed in readers.items():
+                with self.subTest(path=path, reader=name):
+                    function = next(node for node in _parse(source).body if getattr(node, "name", "") == name)
+                    spelled = {found for _, text in _routing_reach(function) for found in ROUTING.findall(text)}
+                    self.assertEqual(spelled, allowed, "a stale or missing exception")
+                    self.assertEqual(self.flagged(self.CALLER, source), [self.CALLER], "another file")
+                    self.assertEqual(self.flagged(path, source.replace(f"def {name}(", "def renamed(")), [path])
+                    extra = f"def {name}():\n    from hermes_cli.kanban_db_notify import list_notify_subs"
+                    self.assertEqual(self.flagged(path, extra), [path], "another fact")
+
+    def test_routing_consent_reader_takes_only_get_session_env_from_the_session_context(self) -> None:
+        path, approved = "src/factonio/entrypoints/agent_tools.py", CONSENT_IN_BOUND[0]
+        for reader in ROUTING_READERS[path]:
+            for body, found in [*((body, []) for body in CONSENT_IN_BOUND),
+                                *((prefix + body, [path]) for body in CONSENT_OUT_OF_BOUND for prefix in ("", approved + "\n"))]:
+                with self.subTest(reader=reader, body=body):
+                    # A star import is legal only in a module, but the scan parses it anywhere.
+                    self.assertEqual(self.flagged(path, f"def {reader}():\n" + textwrap.indent(body, "    ")), found)
+
+    def test_routing_helpers_are_reached_only_by_their_owner(self) -> None:
+        for path in (self.CALLER, "src/factonio/x.py", *ROUTING_READERS):
+            for source in HELPERS_OUT_OF_BOUND:
+                with self.subTest(path=path, source=source):
+                    self.assertEqual(self.flagged(path, source), [path])
+        self.assertEqual(self.flagged(ROUTING_OWNER, _production(ROOT)[ROUTING_OWNER]), [])
+
+
+class TestRoutingWakeReads(unittest.TestCase):
+    """The order in which the wake reads a driver's facts, on a real board (`retry_wake._driver_key`)."""
+
+    @contextlib.contextmanager
+    def driver(self) -> Iterator[tuple[str, list[str]]]:
+        """A Card its TUI session drives; yields its id and the reads as they happen."""
+        from hermes_cli import kanban_db, kanban_db_notify, profiles
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.orchestrator import retry_wake
+
+        events: list[str] = []
+        list_subs, open_board = kanban_db_notify.list_notify_subs, retry_wake.open_kanban_ro
+
+        def opened(*args: Any, **kwargs: Any) -> Any:
+            events.append("open")
+            self.conn = open_board(*args, **kwargs)
+            return self.conn
+
+        def listed(conn: Any, card: str) -> Any:
+            self.assertIs(conn, self.conn)
+            events.append("subscriptions")
+            return list_subs(conn, card)
+
+        def profile(default: str) -> str:
+            with self.assertRaises(sqlite3.ProgrammingError, msg="the board is closed by now"):
+                self.conn.execute("SELECT 1")
+            events.append(f"profile or {default}")
+            return default
+
+        with pins.isolated_hermes_home(stores=True):
+            with connect_closing() as conn:
+                card = str(kanban_db.create_task(conn, title="[define] Pin", session_id="driver"))
+                kanban_db_notify.add_notify_sub(conn, task_id=card, platform="tui", chat_id="driver",
+                                                notifier_profile="default")
+            with mock.patch.object(retry_wake, "open_kanban_ro", opened), \
+                    mock.patch.object(kanban_db_notify, "list_notify_subs", listed), \
+                    mock.patch.object(profiles, "current_profile_name", profile):
+                yield card, events
+
+    def test_routing_wake_reads_subscriptions_then_closes_then_the_profile(self) -> None:
+        from factonio.orchestrator import retry_wake
+
+        with self.driver() as (card, events):
+            self.assertEqual(retry_wake._driver_key(card), "driver")
+            self.assertEqual(events, ["open", "subscriptions", "profile or default"])
+            events.clear()
+            self.assertIsNone(retry_wake._driver_key("t_missing"))
+            self.assertEqual(events, ["open", "subscriptions"], "no Card, no profile read")
+
+    def test_routing_wake_on_an_unsupported_host_opens_no_board(self) -> None:
+        import hermes_cli
+
+        from factonio.orchestrator import retry_wake
+
+        for module in ("hermes_cli.kanban_db_notify", "hermes_cli.profiles"):
+            with self.subTest(module), self.driver() as (card, events), mock.patch.dict(sys.modules, {module: None}), \
+                    mock.patch.object(hermes_cli, module.rpartition(".")[2]):
+                delattr(hermes_cli, module.rpartition(".")[2])
+                with self.assertRaises(ImportError):
+                    retry_wake._driver_key(card)
+                self.assertEqual(events, [])
 
 
 RERUN, ANSWER = "src/factonio/orchestrator/specialist_rerun.py", "src/factonio/orchestrator/worker_answer.py"

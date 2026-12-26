@@ -22,6 +22,8 @@ const ALLOWED: readonly { re: RegExp; method?: string }[] = [
   { re: /^\/workstreams\/\{\}\/(?:archive|done|pause|resume)$/ }, { re: /^\/repos\/\{\}\/harness\/audit$/ },
   // GET /repos/{slug} is a retired read; only the owner PATCH may name it.
   { re: /^\/repos\/\{\}$/, method: 'PATCH' },
+  // The owner's rerun of one specialist: only compared with a served action's endpoint.
+  { re: /^\/specialists\/rerun$/ },
   // Host navigation targets, never requested from the Factonio backend.
   { re: /^\/factonio$/ }, { re: /^\/settings$/ },
 ]

@@ -23,15 +23,17 @@ export { actionId } from './actionOffer'
 
 export type InputValues = Readonly<Record<string, string>>
 
-/** Kinds only the dashboard Inspector renders (the owner's Retry-limit decision): never on the rail or an inbox row,
+/** Kinds only the dashboard Inspector renders (the owner's Retry-limit decision, a specialist rerun): never on the rail or an inbox row,
  * whatever generic list serves them. Placement is never authorization: the server revalidates every POST. */
-export const INSPECTOR_ONLY_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision'])
+export const INSPECTOR_ONLY_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision', 'rerun_specialist'])
 /** Kinds whose own surface settles a definite refusal (the Retry-limit decision closes its Card on a 409 and reads no
  * state): the executor shows nothing and refetches nothing for their 404 / 409. Recorded, they only leave the pending
  * counts and lists; that surface keeps its own locks and receipt. */
 export const SELF_SETTLED_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision'])
+/** Kinds whose own surface says what became of them, and refreshes after a stale refusal (`specialistRerun.ts`). */
+const SELF_ANNOUNCED_ACTIONS: ReadonlySet<string> = new Set(['rerun_specialist'])
 const refreshesOnStale = (action: Pick<ActionV2, 'kind'>, error: Pick<V2ClientError, 'status'>): boolean =>
-  isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind)
+  isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind) && !SELF_ANNOUNCED_ACTIONS.has(action.kind)
 /** The owner's answer to a worker's question and its resume: drawn only beside the question (`WorkerAnswer`). */
 export const ANSWER_ACTIONS: ReadonlySet<string> = new Set(['answer_worker', 'resume_worker'])
 /** The served actions a rail control or an inbox row may render (`INSPECTOR_ONLY_ACTIONS`, `ANSWER_ACTIONS` dropped). */
@@ -49,10 +51,14 @@ export type ActionOutcome =
    * scope it was shown in is gone. */
   | { readonly ok: false; readonly skipped: true }
 
-const valueOf = (values: InputValues, name: string): string => {
+/** The text of an input as it is checked and posted: trimmed. */
+export const valueOf = (values: InputValues, name: string): string => {
   const v = Object.hasOwn(values, name) ? values[name] : undefined
   return typeof v === 'string' ? v.trim() : ''
 }
+
+/** How many characters the server counts in `text` (an emoji is one, not two). */
+export const charCount = (text: string): number => [...text].length
 
 /** Inline errors per input name: a `required` input left blank, or a value over its `max_length`. */
 export function inputErrors(action: Pick<ActionV2, 'inputs'>, values: InputValues): Record<string, string> {
@@ -60,7 +66,7 @@ export function inputErrors(action: Pick<ActionV2, 'inputs'>, values: InputValue
   for (const input of action.inputs) {
     const v = valueOf(values, input.name)
     if (input.required && v === '') errors[input.name] = `${input.label} is required.`
-    else if (v.length > input.max_length) errors[input.name] = `${input.label} must be at most ${input.max_length} characters.`
+    else if (charCount(v) > input.max_length) errors[input.name] = `${input.label} must be at most ${input.max_length} characters.`
   }
   return errors
 }
@@ -126,8 +132,9 @@ function announceGate(action: ActionV2, result: unknown): void {
 }
 
 /** A success's notice: a Design decision keeps (for its request scope) and announces its served outcome
- * (`keepDesignOutcome`), an owner gate announces its own, a queued landing says it is queued, any other action that it is done. */
+ * (`keepDesignOutcome`), an owner gate announces its own, a specialist rerun is announced by its section, a queued landing says it is queued, any other action that it is done. */
 function announce(scope: object, action: ActionV2, result: unknown, receipt: string): void {
+  if (SELF_ANNOUNCED_ACTIONS.has(action.kind)) return
   if (DESIGN_DECISION_ACTIONS.has(action.kind)) keepDesignOutcome(scope, action, result)
   else if (isOwnerGate(action)) announceGate(action, result)
   else if (ANSWER_ACTIONS.has(action.kind)) host.notify({ kind: 'success', message: 'This Card resumed with your answer' })

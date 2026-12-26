@@ -39,6 +39,11 @@ def _archive_status(res: dict[str, Any]) -> int:
     return 200 if res.get("ok") else 422
 
 
+def _other_board_error(workstream: str, verb: str, res: dict[str, Any]) -> str:
+    return _workstream_pause.other_board_error(workstream, verb, _pause_owner.board_label(res.get("workstream_board")),
+                                               _pause_owner.board_label(res.get("board")))
+
+
 def archive_workstream(workstream: str, payload: Any) -> Any:
     workstream, body = validation.confirmed_workstream_request(workstream, payload, ("confirmed", "why", "repo"))
     why = validation.require_clean_str(body, "why", max_len=500)
@@ -49,6 +54,8 @@ def archive_workstream(workstream: str, payload: Any) -> Any:
         return validation.scrub_public(res)
     if code == 409:
         error = res.get("error")
+        if res.get("blocked_by") == "other_board":  # the store's own message names both boards by host path
+            error = _other_board_error(workstream, "archive", res)
         detail: Any = {
             "ok": False, "archived": False, "refused": True,
             "running_card_ids": res.get("running_card_ids") or [], "error": error, "code": "conflict",
@@ -56,7 +63,7 @@ def archive_workstream(workstream: str, payload: Any) -> Any:
         }
     elif code == 503:
         # The store error can name host paths (a directory or dangling-symlink kanban.db); never echo it.
-        detail = "kanban.db unreadable"
+        detail = "a Factonio store is unreadable" if res.get("blocked_by") else "kanban.db unreadable"
     else:
         detail = res.get("error") or "archive failed"
     raise HTTPException(status_code=code, detail=validation.scrub_public(detail))
@@ -102,8 +109,7 @@ def _owner_pause_action(workstream: str, payload: Any, action: Callable[..., dic
         return served_pause(public(res))
     error = str(res.get("error") or f"The {verb} was refused.")
     if blocked_by == "other_board":
-        error = _workstream_pause.other_board_error(workstream, verb, _pause_owner.board_label(res.get("workstream_board")),
-                                                    _pause_owner.board_label(res.get("board")))
+        error = _other_board_error(workstream, verb, res)
     detail: dict[str, Any] = {"ok": False, "workstream": workstream, "code": "not_found" if code == 404 else "conflict",
                               "blocked_by": blocked_by, "error": error, "message": error}
     if blocked_by == "resume_incomplete":
