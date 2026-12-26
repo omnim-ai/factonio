@@ -294,15 +294,14 @@ def _register_watchdog(ctx: Any) -> None:
 
 
 def _register_retry_continuation(ctx: Any) -> None:
-    """The dispatch-tick drain that starts what a recorded Retry-limit decision allows; never on the worker profile."""
+    """The dispatch-tick drain that starts what a recorded Retry-limit decision allows; in a worker it starts nothing."""
 
     def _on_tick(**kwargs: Any) -> None:
         from .orchestrator.retry_continuation import on_dispatch_tick
 
         on_dispatch_tick(**kwargs)
 
-    if not is_worker_profile(ctx):
-        ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
+    ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
 
 
 def _register_summary_hooks(ctx: Any) -> None:

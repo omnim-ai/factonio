@@ -81,7 +81,7 @@ class TestActionOwedCore(unittest.TestCase):
                          [True, True, False, False, False])
         self.assertEqual([hit(queued, o, 1.0) for o in ("manual", "unknown")], [False, False])
         self.assertEqual([hit(rn.Outcome(d, "r", "d"), "automatic", 1.0) for d in rn.RESULTS],
-                         [d in ("queued", "held", "handoff") for d in rn.RESULTS])
+                         [d in ("queued", "held") for d in rn.RESULTS])
 
     def test_only_the_amendment_of_the_choice_settles_an_amendment(self):
         line = rn.continuation_stamp_line("automatic", f"feat/x@{'a' * 40}")

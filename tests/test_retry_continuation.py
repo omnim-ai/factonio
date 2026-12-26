@@ -84,6 +84,8 @@ class TestFirstAction(WorldCase):
             (row,) = observations(w.decision_id)
             hand = row["evidence"]["handoff"]
             self.assertEqual((row["card_id"], row["result"], hand["addressed_to"]), (w.assessment_id, "needs_input", rn.PM))
+            self.assertLess(row["evidence"]["elapsed_s"], rn.TARGET_S)
+            self.assertIs(row["evidence"]["within_target"], False, "a timely handoff alone is neither a Card nor a hold")
             self.assertEqual((len(hand["affected_findings"]), hand["repair_needed"]), (2, "Re-run the check with a cold cache"))
             self.assertIn(f"Verify `{BRANCH}@{w.head}` again", hand["recheck"])
 

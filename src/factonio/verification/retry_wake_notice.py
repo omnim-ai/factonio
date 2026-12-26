@@ -206,10 +206,11 @@ def schedule(outcome: Outcome, attempts: int, now: float) -> Optional[float]:
 
 
 def timely(outcome: Outcome, origin: str, elapsed_s: Optional[float]) -> bool:
-    """Does this outcome count toward the owner's target: an automatic Card, a verification handoff or a policy hold,
-    observed within `TARGET_S` of the recorded decision? Unknown timing or another origin earns no credit."""
+    """Does this outcome count toward the owner's target: an automatic Card or a policy hold, observed within `TARGET_S`
+    of the recorded decision? Unknown timing or another origin earns no credit, nor does a PM handoff by itself: it is
+    neither a Card nor a hold, and stays in the cohort as a miss."""
     return elapsed_s is not None and 0 <= elapsed_s <= TARGET_S and origin == "automatic" \
-        and outcome.disposition in ("queued", "held", "handoff")
+        and outcome.disposition in ("queued", "held")
 
 
 def continued_unit(pins: Mapping[str, Any]) -> str:
