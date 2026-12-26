@@ -847,7 +847,6 @@ def _continuation(reason: str) -> str:
 
 
 def render_decision(decision: Optional[Mapping[str, Any]], assessment: Mapping[str, Any]) -> str:
-    """The owner's decision and its assessment as an amendment Card carries them."""
     if decision is None:
         return "## Owner Decision\nnone: a `scenario_fix` amendment answers the open non-code findings below.\n\n"
     return ("## Owner Decision\n"
