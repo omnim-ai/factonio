@@ -169,6 +169,21 @@ def _views(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
         page.evaluate("document.querySelector('.fc2-sr-link a').focus()")
         _Keys(page).press("Enter")
         out["link", theme] = page.evaluate("location.hash")
+        # What only shows once something went wrong: a refusal, an unconfirmed delivery, a reason over its limit.
+        keys = _open(page, base, f"&theme={theme}")
+        page.evaluate(_fault("Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'The last Retry was used elsewhere.' } } })"))
+        keys.write("Again.")
+        page.evaluate("document.querySelector('#fc2-sr [data-action=confirm]').click()")
+        keys.until("s.notices.some(n => n.includes('Refreshed'))")
+        page.evaluate(_fault("Promise.reject(new TypeError('Failed to fetch'))"))
+        page.evaluate("document.querySelector('#fc2-sr [data-reviewer=data-integrity] [data-action=open-confirm]').click()")
+        page.settle(100)
+        keys.write("Again.")
+        page.evaluate("document.querySelector('#fc2-sr [data-action=confirm]').click()")
+        page.settle(300)
+        keys.write("x" * 4001)
+        out["trouble", theme] = [page.evaluate("[...document.querySelectorAll('#fc2-sr :is(.fc2-sr-notice, .fc2-err, [data-over])')].map(e => e.className)"),
+                                 page.evaluate(CONTRAST % "'#fc2-sr'")]
     # That very route in the dashboard: the Unit is selected and its section focused once it loads.
     page.goto(f"{base}/__harness/dashboard.html?scene=specialist-rerun&{out['link', 'light'].split('?')[1]}")
     page.settle(300)
@@ -238,6 +253,11 @@ class TestRerunViewsInChromium(unittest.TestCase):
                     layout, low = self.got[view, theme]
                     self.assertLessEqual(layout.pop("width"), 390 if view == "inspector" else 480)
                     self.assertEqual((layout, low), ({"page": 0, "wide": [], "small": []}, []))
+
+    def test_what_went_wrong_keeps_its_contrast_in_either_theme(self) -> None:
+        for theme in THEMES:
+            with self.subTest(theme=theme):
+                self.assertEqual(self.got["trouble", theme], [["fc2-sr-notice", "fc2-help", "fc2-err"], []])
 
     def test_the_rail_marks_only_the_rerun_and_its_link_lands_on_the_focused_section(self) -> None:
         for theme in THEMES:
