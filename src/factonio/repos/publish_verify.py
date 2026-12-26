@@ -740,9 +740,14 @@ def unit_proof(full_repo: str, branch: str, sha: str, base: str, workstream: str
     row = get_decision(outcome.round_id) if outcome.refusal is None and outcome.round_id else None
     if row is None:
         return outcome.refusal or f"Not locally verified at {sha}: no Verify round is recorded for it", {}
-    proof = {k: row["evidence"].get(k) for k in ("stage", "unit", "base_branch", "base_sha", "binding_revision",
-                                                 "mechanical_verify_decision_id")}
-    return None, {"verified": True, "round_id": str(row["id"]), **proof}
+    return None, round_proof(row)
+
+
+def round_proof(row: Mapping[str, Any]) -> dict[str, Any]:
+    """What a delivery records of the ``spawn_verify`` ``row`` that proves it."""
+    return {"verified": True, "round_id": str(row["id"]),
+            **{k: row["evidence"].get(k) for k in ("stage", "unit", "base_branch", "base_sha", "binding_revision",
+                                                   "mechanical_verify_decision_id")}}
 
 
 def local_verify_gate(full_repo: str, branch: str, sha: str, base: Optional[str], workstream: Optional[str],
@@ -794,7 +799,7 @@ def _local_round_problem(found: LandingRound, sha: str, target_base: Optional[st
 def _stage_problem(full_repo: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str],
                    found: LandingRound, *, moved_base: bool = False) -> Optional[str]:
     """Why the governing round is not the proof its Workstream's integration binding asks for now: another stage, binding
-    revision or base commit, or a binding that cannot be established. A bound stage needs a recorded round (`_bound_problem`)."""
+    revision or base commit, or a binding that cannot be established. A bound stage needs a recorded round (`bound_round_problem`)."""
     entry = get_repo(full_repo)
     if entry is None or workstream is None:
         return None  # only a registered Repository's Workstream can be bound
@@ -811,14 +816,21 @@ def _stage_problem(full_repo: str, branch: str, sha: str, target_base: Optional[
     why = proof_problem(evidence, stage)
     if why is not None:
         return f"Verify round {found.row['id'] if found.row else '(none)'} does not count: {why}; run Verify again"
-    return _bound_problem(entry, branch, sha, workstream, evidence, stage) if stage.bound else None
+    return bound_round_problem(entry, branch, sha, workstream, evidence, stage) if stage.bound else None
 
 
-def _bound_problem(entry: Mapping[str, Any], branch: str, sha: str, workstream: str, evidence: Mapping[str, Any],
-                   stage: VerifyStage) -> Optional[str]:
+def rigor_problem(entry: Mapping[str, Any], evidence: Mapping[str, Any]) -> Optional[str]:
+    """Why a round of a bound Workstream is below the Repository's rigor."""
+    needed = stage_rigor(VerifyStage("combined"), str(entry["slug"]), None)
+    return "the Repository requires a high-rigor Panel round" if needed == "high" and evidence.get("rigor") != "high" else None
+
+
+def bound_round_problem(entry: Mapping[str, Any], branch: str, sha: str, workstream: str, evidence: Mapping[str, Any],
+                        stage: VerifyStage) -> Optional[str]:
     """Why a bound round lacks the Repository's rigor or its own current, passing Mechanical Verification receipt."""
-    if stage_rigor(stage, str(entry["slug"]), None) == "high" and evidence.get("rigor") != "high":
-        return "the Repository requires a high-rigor Panel round"
+    low = rigor_problem(entry, evidence)
+    if low is not None:
+        return low
     receipt, repo = evidence.get("mechanical_verify_decision_id"), str(entry["repo"])
     if not receipt:
         return "its round records no Mechanical Verification receipt"

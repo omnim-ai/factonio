@@ -279,10 +279,27 @@ def require_active_fork_owners(repo: str, fork: str, change: Any, branch: str) -
     whoever asks, or when that cannot be established. The owners are those of ``branch`` recorded for ``repo`` or for the
     fork itself, and whoever published it there; ``change`` is never looked up as a number of ``repo``."""
     read = _Owners("landing", {}, {})
+    _require_active(branch, read, lambda: [*_source_owners(repo, change, ChangeSource(branch, fork), read),
+                                           *_fork_owners(fork, change, branch, read)])
+
+
+def require_active_release_owners(repo: str, fork: str, change: Any, branch: str) -> None:
+    """`require_active_fork_owners` of delivering the integration ``branch`` of ``fork`` to ``repo``: also whoever ever had
+    that branch, and those recorded for upstream ``change`` (a branch name before there is one)."""
+    read = _Owners("delivering", {}, {})
+    _require_active(branch, read, lambda: [*(b for named in dict.fromkeys((branch, change))
+                                             for b in _change_bindings(None, repo, named, read=read)),
+                                           *_fork_owners(fork, None, branch, read)])
+
+
+def _fork_owners(fork: str, change: Any, branch: str, read: _Owners) -> list[DeliveryBinding]:
+    return [*_change_bindings(None, fork, branch, read=read),
+            *(b for name in _fork_publishers(fork, change, branch) for b in _change_bindings(name, None, None, read=read))]
+
+
+def _require_active(branch: str, read: _Owners, find: Callable[[], list[DeliveryBinding]]) -> None:
     try:
-        owners = [*_source_owners(repo, change, ChangeSource(branch, fork), read), *_change_bindings(None, fork, branch, read=read)]
-        for name in _fork_publishers(fork, change, branch):
-            owners += _change_bindings(name, None, None, read=read)
+        owners = find()
     except _READ_ERRORS as exc:
         owners = [_unreadable(None, exc)]
     for owner in owners:

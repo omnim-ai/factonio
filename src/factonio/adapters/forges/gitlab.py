@@ -214,6 +214,7 @@ def merge_from_mr(mr: Mapping[str, Any]) -> ChangeMerge:
         change_id=summary.change_id, state=state, head_branch=summary.head_branch, base_branch=summary.base_branch,
         head_sha=full_sha_or_none(mr.get("sha")) or "", merged_at=(text_field(mr, "merged_at") or None) if merged
         else None, merge_sha=landed if merged else None, is_cross_repository=_mr_cross_project(mr), url=summary.url,
+        source_repo=summary.source_repo,
     )
 
 
@@ -372,11 +373,14 @@ class GitLabForgeAdapter:
             raise ForgeError(f"glab api projects did not resolve {repo.path!r} (id {data.get('id')!r}, path {path!r})")
         return project_id
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, name_source: bool = False) -> ChangeMerge:
         iid = self._iid(change_id)
-        found = merge_from_mr(self._mr(repo, iid))
+        mr = self._mr(repo, iid)
+        found = merge_from_mr(mr)
         if found.change_id != iid:
             raise ForgeError(f"glab api returned !{found.change_id}, not !{iid}")
+        if name_source and found.source_repo is None:
+            return replace(found, source_repo=self._project_path(repo, _project_id(mr.get("source_project_id"))))
         return found
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
@@ -644,11 +648,17 @@ class GitLabForgeAdapter:
 
     def list_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, head_branch: Optional[str] = None,
+        name_sources: bool = False,
     ) -> tuple[ChangeSummary, ...]:
         query = {"state": "all"}
         if head_branch is not None:
             query["source_branch"] = validate_branch_field(head_branch, "head_branch")
-        return tuple(_listed_mr(mr) for mr in self._paged(repo, "/merge_requests", query))
+        listed = [_listed_mr(mr) for mr in self._paged(repo, "/merge_requests", query)]
+        if not name_sources:
+            return tuple(listed)
+        # Each project is read once.
+        paths = {i: self._project_path(repo, i) for i in {c.source_project_id for c in listed if c.source_repo is None}}
+        return tuple(replace(c, source_repo=c.source_repo or paths[c.source_project_id]) for c in listed)
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
         iid = self._iid(change_id)

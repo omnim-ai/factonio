@@ -91,7 +91,7 @@ _VIEW_FIELDS = ("number,state,isDraft,headRefOid,headRefName,baseRefName,mergeab
                 f"isCrossRepository,{_SOURCE_FIELDS}")
 _SUMMARY_FIELDS = f"number,headRefName,baseRefName,headRefOid,title,url,isDraft,{_SOURCE_FIELDS}"
 _LISTED_FIELDS = f"{_SUMMARY_FIELDS},state,isCrossRepository"
-_MERGE_FIELDS = "number,state,headRefName,headRefOid,baseRefName,isCrossRepository,mergedAt,mergeCommit,url"
+_MERGE_FIELDS = f"number,state,headRefName,headRefOid,baseRefName,isCrossRepository,mergedAt,mergeCommit,url,{_SOURCE_FIELDS}"
 _STATES = {"OPEN": "open", "MERGED": "merged", "CLOSED": "closed"}
 _MERGEABLE = {"MERGEABLE": True, "CONFLICTING": False}
 _REVIEW_DECISIONS = {"APPROVED": True, "CHANGES_REQUESTED": False, "REVIEW_REQUIRED": False}
@@ -143,6 +143,7 @@ def merge_from_view(data: Mapping[str, Any]) -> ChangeMerge:
         merged_at=(text_field(data, "mergedAt") or None) if merged else None,
         merge_sha=full_sha_or_none(dict_field(data, "mergeCommit").get("oid")) if merged else None,
         is_cross_repository=cross if isinstance(cross, bool) else None, url=text_field(data, "url") or None,
+        source_repo=_source_repo(data),
     )
 
 
@@ -276,7 +277,7 @@ class GitHubForgeAdapter:
             target_repo=_target_repo(repo, text_field(data, "url"), number),
         )
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeMerge:
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, name_source: bool = False) -> ChangeMerge:
         number = validate_change_id(change_id)
         found = merge_from_view(self._pr_view(repo, str(number), _MERGE_FIELDS))
         if found.change_id != number:
@@ -475,6 +476,7 @@ class GitHubForgeAdapter:
 
     def list_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, head_branch: Optional[str] = None,
+        name_sources: bool = False,
     ) -> tuple[ChangeSummary, ...]:
         args = ["pr", "list", "--repo", self._repo_arg(repo), "--state", "all", "--limit", str(MAX_LIST + 1),
                 "--json", _LISTED_FIELDS,

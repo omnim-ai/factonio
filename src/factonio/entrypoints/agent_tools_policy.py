@@ -32,13 +32,13 @@ OWNER_SURFACE = {
         "(POST /publish-change)"
     ),
 }
-OWNER_UNIT_SURFACE = {
+OWNER_BOUND_SURFACE = {  # {target}: the options naming the route's target
     "factonio_land_change": (
-        "`hermes factonio land-change <repo> <change_id> --target integration --workstream <workstream> "
+        "`hermes factonio land-change <repo> <change_id> {target} --workstream <workstream> "
         "--expected-head-sha <sha>`"
     ),
     "factonio_publish_change": (
-        "`hermes factonio publish-change <repo> <branch> --target integration --workstream <workstream> "
+        "`hermes factonio publish-change <repo> <branch> {target} --workstream <workstream> "
         "--expected-head-sha <sha> --title <title>`"
     ),
 }
