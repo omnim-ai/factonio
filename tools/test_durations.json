@@ -415,6 +415,7 @@
   "tests.test_work_active": 65.3,
   "tests.test_work_all": 40.0,
   "tests.test_work_detail": 160.0,
+  "tests.test_work_visits": 80.0,
   "tests.test_workstream_card_attention": 27.1,
   "tests.test_workstream_done": 100.3,
   "tests.test_workstream_modes": 182.2,

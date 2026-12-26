@@ -17599,7 +17599,6 @@ var NONE_ASKED = { needs: [], ids: new Set, workstreams: new Set };
 var listedIn = perResponse((r) => {
   const rows = [...r.groups.flatMap((g) => g.rows), ...r.outside.rows];
   return {
-    rows: new Map(rows.map((row) => [row.workstream, row])),
     asks: new Set(rows.flatMap((row) => row.items.filter((i) => i.lane === "needs_you").map((i) => i.id))),
     workstreams: workstreamsOf(rows),
     unfinished: workstreamsOf(r.groups.filter((g) => g.kind !== "finished").flatMap((g) => g.rows))
@@ -17656,16 +17655,15 @@ var FINISHED = "Finished";
 function useHistoryRow(ctx, repo, key) {
   const { asks, standingIn } = useStandings(ctx);
   const { query, paused } = useWorkActive(ctx, repo);
-  const listed = query.isError || paused || query.data === undefined ? null : listedIn(query.data);
+  const unfinished = query.isError || paused || query.data === undefined ? NONE_ASKED.workstreams : listedIn(query.data).unfinished;
+  const taxonomy = useTaxonomy(ctx);
   const standing = standingIn(key);
   return (served) => {
     const row = unspent(served, standing);
     if (row.status_label !== FINISHED || row.workstream === null)
       return row;
-    const other = listed?.unfinished.has(row.workstream) === true ? listed.rows.get(row.workstream) : undefined;
-    if (other !== undefined)
-      return { ...row, status: other.status, status_label: other.status_label, summary: other.summary };
-    return asks.workstreams.has(row.workstream) ? { ...row, status: "needs_you", status_label: "Needs you", summary: "Needs you" } : row;
+    const isOpen = asks.workstreams.has(row.workstream) || unfinished.has(row.workstream);
+    return isOpen ? { ...row, status_label: taxonomyLabel(taxonomy, "workstream_statuses", String(row.status)) } : row;
   };
 }
 
