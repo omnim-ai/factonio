@@ -1369,7 +1369,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "v2_retry_history", "v2_retry_rounds", "v2_retry_limit", "v2_workstreams_dependencies", "ci_snapshot_freshness", "v2_ci_freshness",
               "rejection_retry", "rejection_retry_fresh", "rejection_retry_mixed", "rejection_retry_repos",
               "rejection_retry_stamps", "v2_rejection_retirement", "v2_stack_run_evidence", "rejection_dismissal",
-               "rejection_dismissal_owner", "v2_sidebar", "v2_resources", "v2_owner_gates", "worker_answers", "work_active", "work_detail"),
+               "rejection_dismissal_owner", "v2_sidebar", "v2_sidebar_state", "v2_resources", "v2_owner_gates", "worker_answers", "work_active", "work_detail"),
     **_domain("desktop-ui", "dashboard_dependencies_chromium", "desktop_capture_scene_routing", "desktop_plugin", "desktop_rail_chromium", "desktop_rerun_chromium",
               "desktop_resources_chromium", "desktop_insights_chromium", "desktop_retry_limit_chromium", "desktop_accent_chromium",
               "desktop_countersign_chromium", "desktop_worker_answer_chromium"),

@@ -23,6 +23,7 @@ from ..foundation.store_kanban import (
 )
 from .. import trail
 from ..trail import scrub_public
+from ..trail.live_progress import live_until_cards
 from ..foundation.validators import is_full_sha, validate_workstream_slug
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
 from ..repos.verify_stage import resolve_stage, stage_moved, stage_rigor
@@ -434,6 +435,7 @@ def require_stage(repo: Mapping[str, Any], workstream: str, stage: VerifyStage) 
         raise ValueError(f"Verify created no Cards: {moved}. Verify again.")
 
 
+@live_until_cards
 def spawn_verification_pair(
     repo_spec: str,
     workstream: str,

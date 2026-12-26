@@ -2,7 +2,7 @@
 decision (`orchestrator.retry_limit.not_yet_decided`) and a Design decision (`orchestrator.design_decision`, #635); and
 the merge-only Build records, i.e. the admitted ``spawn_build`` rows, the owner questions asked past the cap and their
 answers, whose rules are `verification.merge_only`'s; and the specialist attempt records, whose rules are
-`verification.rounds`'. All are system decisions, so no note can forge or supersede one."""
+`verification.rounds`'; and each recorded try to land a Change. All are system decisions, so no note can forge or supersede one."""
 
 from __future__ import annotations
 
@@ -202,6 +202,39 @@ def round_links_on(conn: Optional[sqlite3.Connection], workstreams: Sequence[str
             if isinstance(receipt, str) and owners.get(receipt) == (name, evidence.get("unit")):
                 started_on.update(dict.fromkeys(_check_cards(evidence), receipt))
     return TrailLinks(rounds, started_on, asked)
+
+
+class LandTry(NamedTuple):
+    """One ``land_change`` row of a numbered Change. It stays inside the backend, for the words of a sidebar row
+    (`projections.sidebar.recorded`): the public governing rows carry neither its commit nor whether it was confirmed."""
+
+    repo: str  # lowercase
+    change_id: int
+    head_sha: str  # lowercase
+    result: str
+    ts: Any
+    unconfirmed: bool  # the merge was sent and its outcome could not be read back
+
+
+_LAND_TRIES_SQL = """SELECT {column}, result, ts, evidence_json FROM decisions d WHERE decision = 'land_change'
+    AND {column} IN (SELECT value FROM json_each(?))
+    AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) ORDER BY rowid"""
+
+
+def land_tries_on(conn: Optional[sqlite3.Connection], workstreams: Sequence[str]) -> dict[str, list[LandTry]]:
+    """``{workstream: its unsuperseded ``land_change`` rows}`` of numbered Changes in append order, whatever came of them, on
+    the lent ``conn``. A row that does not name its Repository, Change and commit is of none; ``sqlite3.Error`` propagates."""
+    out = dict[str, list[LandTry]]()
+    if conn is None or conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'").fetchone() is None:
+        return out
+    for name, result, ts, raw in conn.execute(_LAND_TRIES_SQL.format(column=workstream_column(conn, "decisions")),
+                                              (json.dumps(list(workstreams)),)):
+        evidence = evidence_object(raw) or {}
+        repo, change_id, head = (evidence.get(k) for k in ("repo", "change_id", "head_sha"))
+        if isinstance(repo, str) and type(change_id) is int and isinstance(head, str):
+            out.setdefault(name, []).append(
+                LandTry(repo.lower(), change_id, head.lower(), result, ts, evidence.get("unconfirmed") is True))
+    return out
 
 
 def keyed_decision(idempotency_key: str, *, db_path: Optional[Path] = None) -> Optional[tuple[str, dict[str, Any]]]:

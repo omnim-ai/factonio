@@ -60,6 +60,7 @@ _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.waterm
 _projection_workstreams = importlib.import_module(f"{_PKG_NAME}.projections.workstreams")
 _projection_workstream_pause = importlib.import_module(f"{_PKG_NAME}.projections.workstream_pause")
 _projection_status_shares = importlib.import_module(f"{_PKG_NAME}.projections.status_shares")
+_projection_sidebar_state = importlib.import_module(f"{_PKG_NAME}.projections.sidebar_state")
 _projection_specialist_reruns = importlib.import_module(f"{_PKG_NAME}.projections.specialist_reruns")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
@@ -761,34 +762,44 @@ def v2_workstreams(request: Request):
                                                                 unreadable_trail_absent=True))
     roots = _projection_workstreams.host_roots(registry)
 
-    def rows() -> dict[str, Any]:
-        summaries = []
+    def rows() -> tuple[dict[str, Any], list[Any]]:
+        summaries, sources = [], {}
         for view in read.views:
             detail, refs = _v2_attention_view(view, roots)
             member = None if read.focus is None else detail["workstream"] in read.focus.names
             summaries.append(_projection_workstreams.summary_of(detail, refs["needs"], refs["framing_need"], member))
-        return _projection_workstreams.page_summaries(summaries, parsed)
+            sources[detail["workstream"]] = _projection_sidebar_state.Source(detail, view[1], refs["items"])
+        return _projection_workstreams.page_summaries(summaries, parsed), [
+            sources[s["workstream"]] for s in _projection_workstreams.matching(summaries, parsed)]
 
     # Equal view versions name the very same memoized views: one page build serves them all.
-    unpaused = rows() if read.focus is not None else \
+    unpaused, matched = rows() if read.focus is not None else \
         _projection_memo.get_or_compute(("v2_workstreams_rows", parsed, roots), read.versions, rows)
-    # Read per request, outside every memo: the pause state (the page's rows only) follows store health, CI freshness
+    # Read per request, outside every memo: the pause state (of every page: the totals count them) follows store health, CI freshness
     # the clock (`ci_freshness.at`) and a stack wait the clock and any recorded landing; no view version keys them.
-    paused = _orchestrator.listed_paused([s["workstream"] for s in unpaused["workstreams"]])
+    paused = _orchestrator.listed_paused([s.detail["workstream"] for s in matched])
     ci, now = _projection_workstreams.ci_freshness, _projection_workstreams.ci_freshness.now_ms()
     clocks = {view[0]["workstream"]: ci.at(view, now) for view in read.views}
     stacks = _projection_workstreams.stack_parent
-    waits = stacks.at(read.views, now)
+    waits, asking = stacks.at(read.views, now), _repos.gate_reads_under_way()
+    reading = {view[0]["workstream"]: keys for view in read.views if (keys := ci.reading(view, asking))}
+
+    def now_of(served: Any) -> dict[str, Any]:
+        return ci.apply(stacks.apply(served, waits), clocks.get(served["workstream"], {}))
 
     def page() -> dict[str, Any]:
-        listed = [_projection_workstream_pause.with_pause(ci.apply(stacks.apply(s, waits), clocks.get(s["workstream"], {})), paused.get(s["workstream"])) for s in unpaused["workstreams"]]
-        return _v2_public(_schemas.WorkstreamListResponse, {**unpaused, "workstreams": listed})
+        states = {(name := s.detail["workstream"]): _projection_sidebar_state.states(s._replace(detail=now_of(s.detail), reading=reading.get(name, ())), paused.get(name))
+                  for s in matched}
+        listed = [_projection_sidebar_state.attach(_projection_workstream_pause.with_pause(now_of(s), paused.get(s["workstream"])),
+                                                   states[s["workstream"]]) for s in unpaused["workstreams"]]
+        return _v2_public(_schemas.WorkstreamListResponse, {**unpaused, "workstreams": listed,
+                                                            "sidebar_totals": _projection_sidebar_state.totals(list(states.values()))})
 
     if read.focus is not None:
         return page()
-    # Equal view versions, pause states, served freshness and waits (a version, never a key: a deadline replaces, never adds) name one page.
+    # Equal view versions, pause states, served freshness, waits and forge reads (a version, never a key: a deadline replaces, never adds) name one page.
     return Response(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots, tuple(paused.items())),
-                                                    (read.versions, ci.page_key(clocks), stacks.page_key(waits)), lambda: JSONResponse(page()).body),
+                                                    (read.versions, ci.page_key(clocks), stacks.page_key(waits), tuple(reading.items())), lambda: JSONResponse(page()).body),
                     media_type="application/json")
 
 
@@ -981,6 +992,8 @@ def v2_workstream_detail(workstream: str, request: Request):
     detail = ci.apply(stacks.apply(attended, stacks.at(found, now)), ci.at(found[0], now))
     pause = _orchestrator.detail_pause_fields(workstream)  # owner status's answer, per request
     paused = pause.get("paused")
+    states = _projection_sidebar_state.states(_projection_sidebar_state.Source(
+        detail, found[0][1], refs["items"], ci.reading(found[0], _repos.gate_reads_under_way())), paused)
     detail = _work.with_work_view(detail, found[0], refs, paused, now)
-    return _v2_public(_schemas.WorkstreamDetailResponse, _projection_workstream_pause.with_pause(
-        _projection_specialist_reruns.with_pause_held(detail, paused), paused, _control_actions.served_pause(pause.get("pause"))))
+    return _v2_public(_schemas.WorkstreamDetailResponse, _projection_sidebar_state.attach(_projection_workstream_pause.with_pause(
+        _projection_specialist_reruns.with_pause_held(detail, paused), paused, _control_actions.served_pause(pause.get("pause"))), states))

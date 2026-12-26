@@ -165,6 +165,12 @@ def refresh_change_gate(repo_slug: str, change_id: int, *, source: str = "manual
     return flight.result
 
 
+def gate_reads_under_way() -> frozenset[GateKey]:
+    """The Changes this process is asking a forge about right now, without those whose caller gave up waiting."""
+    with _LOCK:
+        return frozenset(key for key, flight in _INFLIGHT.items() if not flight.settled)
+
+
 def _due_target(target: Any, now: datetime) -> Optional[GateKey]:
     """The key of an open, remote target whose snapshot is missing or stale, else ``None``."""
     if not isinstance(target, Mapping) or target.get("forge") not in GATE_FORGES:

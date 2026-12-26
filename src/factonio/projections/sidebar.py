@@ -21,7 +21,7 @@ from typing import Any, NamedTuple, Optional
 
 from ..metrics.workstream_summary import change_snapshot, chrono_key, norm_phase, unit_gate_snapshot
 from ..metrics.workstream_summary.core import Panels, ts_seconds, unit_slug
-from ..metrics.workstream_summary.evidence import RoundPlan, attribute, predates
+from ..metrics.workstream_summary.evidence import RoundPlan, attribute, live_run, predates
 from ..metrics.workstream_summary.holds import round_checks
 from ..metrics.workstream_summary.units import CountersignIndex, countersigned_rounds, verify_panel_hold
 from ..trail.change_diff import normalize_diff
@@ -125,10 +125,9 @@ def _newest(unit: UnitInput, scope: _Scope) -> Optional[str]:
 
 
 def _lead(unit: UnitInput, scope: _Scope) -> UnitInput:
-    """The entry that holds the newest Build of ``unit``, itself when the board shows none."""
-    newest = _newest(unit, scope)
-    lead = scope.held.get(newest or "", unit)
-    return lead if _newest(lead, scope) == newest else unit
+    """The one entry that speaks for the Unit of ``unit``: it holds its newest Build that is still on the board."""
+    held = (scope.held.get(at[2]) for at in reversed(scope.builds[str(unit.row["key"])]))
+    return next((h for h in held if h is not None and _newest(h, scope) == _newest(unit, scope)), unit)
 
 
 def _linked(unit: UnitInput, scope: _Scope) -> Optional[UnitInput]:
@@ -240,7 +239,8 @@ def _reached(unit: UnitInput, now: _Current, scope: _Scope) -> list[dict[str, An
     ``unknown`` for a stage a later one proves was reached but nothing records. A merge skips no stage by itself."""
     row, facts, landed = now.row, scope.facts, (unit.detail["change"] or {}).get("merged_ms")
     read = unit_gate_snapshot(row, facts.meta.get("change_gates"))
-    older = read is not None and predates(now.build, read["snapshot"].get("checked_at"), facts.evidence.receipts)
+    asked = now.last.build if now.kept else now.build  # evidence a merge-only Build keeps is as old as the round it is of
+    older = read is not None and predates(asked, read["snapshot"].get("checked_at"), facts.evidence.receipts)
     first, checks, ai, gate = unit.detail["stage_flow"] if row is unit.row and not older else \
         stage_flow(row, {**read, "stale": True} if read is not None and older else read, facts.attempts)
     build = _not_reached(first) if now.amended else stage_row(first["stage"], first["label"], *build_stage(now.build, facts.attempts))
@@ -514,9 +514,9 @@ def _unit(unit: UnitInput, scope: _Scope) -> dict[str, Any]:
 
 def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Optional[int], panels: Panels,
                  countersigns: CountersignIndex, idents: Mapping[str, Ident], stamped: Stamped, retries: Mapping[str, Row]
-                 ) -> list[dict[str, Any]]:
-    """Each Unit's detail with its ``sidebar``, in order (``idents``, ``stamped``: `Retirements.units` and ``.builds``;
-    ``retries``: `retry_limit.unit_views`)."""
+                 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """``(each Unit's detail with its ``sidebar``, in order; the served key of the entry that speaks for each one (`_lead`), by
+    its own)`` (``idents``, ``stamped``: `Retirements.units` and ``.builds``; ``retries``: `retry_limit.unit_views`)."""
     board = (*facts.builds, *(facts.retry.tasks if facts.retry is not None else ()), *facts.cards)
     plans = [(u, unit_plan(u.row)) for u in units]
     held = {str(r.build.get("id")): u for u, plan in plans for r in plan if r.build is not None}
@@ -527,4 +527,25 @@ def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Op
     status = {str(b.get("id")): b.get("status") for b in builds}
     scope = _Scope(facts, allowed, panels, countersigns, {str(c.get("id")): c for c in facts.cards},
                    {str(c.get("id")): chrono_key(c) for c in board}, named, status, held, assessments_after(facts.retry), retries, changes)
-    return [{**u.detail, "sidebar": _unit(u, scope)} for u in units]
+    return [{**u.detail, "sidebar": _unit(u, scope)} for u in units], {u.detail["key"]: _lead(u, scope).detail["key"] for u in units}
+
+
+def recorded(units: Sequence[Row], keys: Sequence[str], leads: Mapping[str, str], facts: WorkstreamFacts) -> dict[str, Any]:
+    """What `sidebar_state.states` needs beyond the detail, by served Unit key: ``leads`` (the entry that speaks for its Unit), the
+    Units whose Verify passed its checks and is creating its Cards (``verifying``), those whose last read listed only some CI checks
+    (``cut``) and the last recorded try to land each at its head (``landing``; ``sent_ms``: when a merge was last sent that
+    neither its own readback nor a later try answered, `None` without one)."""
+    landing, verifying, cut = dict[str, Any](), [], []
+    for unit, key in zip(units, keys, strict=True):
+        last, gate = unit_plan(unit)[-1], unit_gate_snapshot(unit, facts.meta.get("change_gates"))
+        if live_run(last, facts.evidence.receipts, handoff=True) is not None:
+            verifying.append(key)
+        if gate is not None and (gate["snapshot"].get("ci") or {}).get("checks_truncated") is True:
+            cut.append(key)
+        named = (last.head, unit["number"], str(unit["repo"]).lower())
+        tries = [t for t in facts.land_tries if (t.head_sha, t.change_id, t.repo) == named and epoch_ms(t.ts) is not None]
+        if tries:
+            # Only an accepted merge answers an earlier one: a refusal may be of a gate nobody could read.
+            sent = next(t for t in reversed(tries) if t.unconfirmed or t.result == "queued" or t is tries[0])
+            landing[key] = {"result": tries[-1].result, "ts_ms": epoch_ms(tries[-1].ts), "sent_ms": epoch_ms(sent.ts) if sent.unconfirmed else None}
+    return {"leads": dict(leads), "landing": landing, "verifying": verifying, "cut": cut}

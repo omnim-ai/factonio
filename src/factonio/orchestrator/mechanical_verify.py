@@ -424,7 +424,7 @@ def run_mechanical_verify(
     policy / unit.
 
     While it runs, a barrier-safe live progress snapshot (`trail.LiveCheckTracker`: check_group states, per-hook status and
-    timings) is published for `GET /cards` and always removed in a ``finally``; the receipt records the overall,
+    timings) is published for `GET /cards` and always ended in a ``finally`` (`LiveCheckTracker.finish`); the receipt records the overall,
     CI pre-gate, Mechanical Checks, formal and per-hook wall ``duration_s`` (plus hook ``timeout_s``).
     """
     validate_workstream_slug(workstream)
@@ -435,13 +435,15 @@ def run_mechanical_verify(
     t = mv_target(repo, workstream, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit,
                   verify_round)
     t["exact_commit"] = exact_commit is True
-    live = mv_live_tracker(t)
+    live, passed = mv_live_tracker(t), False
     try:
-        return mv_run(t, live, head_sha=head_sha, impl_card_id=impl_card_id, has_ui=has_ui,
-                       pure_core_globs=pure_core_globs, force_rerun=force_rerun, timeout=timeout, actor=actor,
-                       run_mechanical_checks_fn=run_mechanical_checks_fn, pr_gate_fn=pr_gate_fn)
+        res = mv_run(t, live, head_sha=head_sha, impl_card_id=impl_card_id, has_ui=has_ui,
+                     pure_core_globs=pure_core_globs, force_rerun=force_rerun, timeout=timeout, actor=actor,
+                     run_mechanical_checks_fn=run_mechanical_checks_fn, pr_gate_fn=pr_gate_fn)
+        passed = res["ok"]
+        return res
     finally:
-        live.clear()
+        live.finish(passed)
 
 
 def mv_live_tracker(t: dict[str, Any]) -> LiveCheckTracker:

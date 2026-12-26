@@ -511,7 +511,7 @@ class TestForgePortHardening(unittest.TestCase):
         defaults = {f"{s.__name__}.{f.name}": f.default for s in shapes for f in dataclasses.fields(s)
                     if isinstance(f.default, bool)}
         self.assertEqual(defaults, {
-            "RepoIdentity.local_only": False, "ReviewThread.is_review_bot": False, "ChangeState.draft": False,
+            "RepoIdentity.local_only": False, "LandResult.unconfirmed": False, "ReviewThread.is_review_bot": False, "ChangeState.draft": False,
             "CreateChangeReq.draft": False, "ChangeSummary.draft": False, "LandReq.delete_branch": False,
             "CloseChangeReq.delete_branch": False, "CloseChangeResult.already_closed": False, "ReportThreshold.opt_in": False,
             "DoctorCheck.required": True, "ChangeCheck.optional": False, "StackHookDefault.optional": True,

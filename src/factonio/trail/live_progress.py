@@ -27,7 +27,9 @@ import sqlite3
 import stat
 import tempfile
 import time
+from contextvars import ContextVar
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Optional, Sequence
@@ -193,7 +195,8 @@ def _norm_flags(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     if not (in_sync is None or isinstance(in_sync, bool)):
         return None
     return {"ci_policy": policy, "ci_required": raw["ci_required"], "harness_present": raw["harness_present"],
-            "active_timeout_s": raw.get("active_timeout_s"), "formal_in_sync": in_sync}
+            "active_timeout_s": raw.get("active_timeout_s"), "formal_in_sync": in_sync,
+            **({"handoff": True} if raw.get("handoff") is True else {})}
 
 
 def _norm_unlisted(raw: Any) -> Optional[list[dict[str, Any]]]:
@@ -398,6 +401,7 @@ def live_gate_entry(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         "check_group_durations": {p: check_groups[p]["duration_s"] for p in MECHANICAL_CHECK_GROUPS},
         "hooks": [dict(h) for h in snapshot["hooks"] if h["name"] is not None],
         REQUIRED_HARNESS_KEY: [harness["harness_passed"], harness["harness_total"]],
+        **({"handoff": True} if snapshot.get("handoff") else {}),  # these checks ended: their Verify is creating its Cards
     }
 
 
@@ -412,10 +416,13 @@ def merge_live_gates(receipts: Iterable[Mapping[str, Any]],
     """Completed receipts merged with live entries per ``(repo_slug, target)``.
 
     A live entry replaces the receipt for its target when ``live.started_at >= receipt.ts`` (a new run of an older
-    receipt); a receipt newer than the live entry's start wins (the run finished, or the live file is orphaned).
+    receipt); a receipt newer than the live entry's start wins (the run finished, or the live file is orphaned), and so does
+    any receipt over a ``handoff`` entry, whose checks ended.
     """
     merged = [dict(r) for r in receipts]
     for entry in live:
+        if entry.get("handoff") is True:
+            continue
         key = gate_target_key(entry)
         idx = next((i for i, g in enumerate(merged) if not g.get("live") and gate_target_key(g) == key), None)
         started = parse_iso_utc(entry.get("started_at"))
@@ -638,6 +645,34 @@ class LiveCheckTracker:
     def clear(self) -> None:
         if self._published is not None:
             clear_live_check_progress(self._published)
+
+    def finish(self, passed: bool) -> None:
+        """End the run: inside `live_until_cards` a run that ``passed`` stays as a ``handoff``, any other snapshot is removed."""
+        held = _HELD.get()
+        if held is None or not passed:
+            self.clear()
+            return
+        held.append(self)
+        self.update(handoff=True)
+
+
+_HELD: ContextVar[Optional[list[LiveCheckTracker]]] = ContextVar("factonio_verify_live", default=None)
+
+
+def live_until_cards(spawn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """``spawn`` (one whole Verify) with the live snapshot of checks that passed kept as a ``handoff`` until it returns, so
+    between their receipt and the Cards it creates the sidebar still sees that Verify at work. Nothing else reads it."""
+    @wraps(spawn)
+    def run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        held: list[LiveCheckTracker] = []
+        token = _HELD.set(held)
+        try:
+            return spawn(*args, **kwargs)
+        finally:
+            _HELD.reset(token)
+            for live in held:
+                live.clear()
+    return run
 
 
 def _now_iso() -> str:

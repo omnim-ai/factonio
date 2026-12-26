@@ -265,7 +265,7 @@ class TestGitHubAdapter(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 res = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "merge"], merge_out),
                              (PR_VIEW, (1, "503"))).run(self.gh.land_change, req)
-                self.assertEqual((res.ok, res.merged), (False, False))
+                self.assertEqual((res.ok, res.merged, res.unconfirmed), (False, False, True))
                 self.assertTrue(res.error.startswith(
                     f"{prefix}merge state unverified, check #7 before retrying: gh pr view failed"), res.error)
 
@@ -682,6 +682,7 @@ class TestGitLabAdapter(unittest.TestCase):
                 res = Script(*steps).run(self.gl.land_change, req)
                 self.assertFalse(res.ok)
                 self.assertIn(needle, res.error)
+                self.assertEqual(res.unconfirmed, "timed out" in needle)  # sent, and its outcome could not be read back
 
     def test_close_deletes_a_fork_mr_branch_in_its_source_project(self) -> None:
         req = CloseChangeReq(self.repo, 7, "abandoned", delete_branch=True)

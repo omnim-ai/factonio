@@ -14,6 +14,7 @@ the real routes. Same command with ``TestTwoChangeSyntheticReads``.
 from __future__ import annotations
 
 import os
+import threading
 import unittest
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -48,9 +49,10 @@ def capture(at: datetime, checks: Optional[list[dict[str, Any]]] = None, *, ok: 
 
 
 @contextmanager
-def seeded(build_at: datetime = T0 - timedelta(minutes=1), changes: tuple[int, ...] = (7,)) -> Iterator[Path]:
+def seeded(build_at: datetime = T0 - timedelta(minutes=1), changes: tuple[int, ...] = (7,),
+           lanes: tuple[str, ...] = ("code", "behavior")) -> Iterator[Path]:
     """An isolated home with ``acme/sample`` registered and Workstream ``ws-ci``: per Change (#7 by default) one Build
-    at ``build_at`` and passing Code and Behavior Checks (all on `HEAD`)."""
+    at ``build_at`` and passing Code and Behavior Checks (``lanes``; all on `HEAD`)."""
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect_closing
 
@@ -66,7 +68,7 @@ def seeded(build_at: datetime = T0 - timedelta(minutes=1), changes: tuple[int, .
                                              tenant="ws-ci", skills=["factonio:build"], initial_status="running")
                 assert kanban_db.complete_task(conn, task, summary="Built", fire_lifecycle_hook=False,
                                                metadata={"repo": "acme/sample", "pr_number": number, "head_sha": HEAD})
-                for lane in ("code", "behavior"):
+                for lane in lanes:
                     check = kanban_db.create_task(conn, title=f"[verify:{lane}] #{number}", assignee="factonio",
                                                   tenant="ws-ci", skills=[f"factonio:verify-{lane}"],
                                                   initial_status="running", parents=[task])
@@ -229,6 +231,102 @@ class TestCiFreshnessReads(unittest.TestCase):
                 self.assertEqual(reads.freshness(T0 + timedelta(hours=1))["state"], "expired")
             self.assertEqual({p.name: os.stat(p).st_mtime_ns for p in gate_snapshots_dir().iterdir()}, files)
             boom.assert_not_called()
+
+
+class TestSidebarCIHandoff(unittest.TestCase):
+    """#744: from its finished Build through CI and its checks a Unit nobody opened reads as moving, on both mounted reads,
+    warm and cold, and says so when CI can no longer be seen."""
+
+    def _words(self, reads: _Reads, now: datetime) -> tuple[str, str]:
+        """The Unit's mark and phrase, which are its Workstream's too (this home cannot say whether it is paused, as unknown as an unread CI)."""
+        from factonio.projections import memo
+
+        seen = []
+        for cold in (False, True):
+            if cold:
+                memo.clear()
+            with mock.patch("factonio.projections.ci_freshness.now_ms", return_value=ms(now)):
+                detail = reads.client.get(f"{API}/v2/workstreams/ws-ci").json()
+                [row] = reads.client.get(f"{API}/v2/workstreams").json()["workstreams"]
+            for body in (detail, row):
+                [unit] = body["units"]
+                state = unit["sidebar"]["state"]
+                header = body["sidebar"]["state"]["phrase"] if state["mark"] != "unknown" else state["phrase"]
+                self.assertEqual((body["sidebar"]["header_mark"], header), (state["mark"], state["phrase"]))
+                seen.append(state)
+        self.assertEqual(seen, seen[:1] * 4)
+        return seen[0]["mark"], seen[0]["phrase"]
+
+    def test_ci_moves_from_the_finished_build_to_its_checks_without_a_waiting_flash(self) -> None:
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.projections import memo
+        from factonio.trail import LiveCheckTracker
+
+        def shards(done: int) -> list[dict[str, Any]]:
+            names = [*(f"shard {n}" for n in range(1, 7)), "CodeQL"]
+            return [{"name": n, "status": "pass" if i < done else "running", "optional": False, "duration_s": None} for i, n in enumerate(names)]
+
+        with seeded(lanes=()) as home:
+            reads, now = _Reads(), T0
+            self.assertEqual(self._words(reads, now), ("unknown", "CI not read yet"))  # no Card is live and nobody asks the forge
+            for done in range(7):
+                now += timedelta(seconds=20)
+                capture(now, shards(done))
+                self.assertEqual(self._words(reads, now), ("move", f"CI · {done} of 7"))
+                self.assertEqual(self._words(reads, now + timedelta(minutes=10)), ("move", f"CI · {done} of 7"))  # due again, not idle
+            capture(now, ok=False)
+            self.assertEqual(self._words(reads, now), ("stop", "Lost sight of CI"))
+            capture(now, shards(6), head=OTHER)
+            self.assertEqual(self._words(reads, now), ("stop", "Lost sight of CI"))
+            capture(now, shards(7))
+            self.assertEqual(self._words(reads, now), ("stop", "Verify never started"))  # CI ended and nobody claimed the Verify
+            live = LiveCheckTracker.start(workstream="ws-ci", repo="acme/sample", repo_slug="acme-sample", target_mode="pr", pr_number=7, branch=None,
+                                          base_branch="main", head_sha=HEAD, ci_policy="auto", ci_required=True)
+            self.assertEqual(self._words(reads, now), ("move", "Mechanical checks"))
+            live.update(handoff=True)
+            self.assertEqual(self._words(reads, now), ("move", "Starting Verify"))
+            with connect_closing(db_path=home / "kanban.db") as conn:
+                [build] = conn.execute("SELECT id FROM tasks").fetchone()
+                for lane in ("code", "behavior"):
+                    card = kanban_db.create_task(conn, title=f"[verify:{lane}] #7", assignee="factonio", tenant="ws-ci", skills=[f"factonio:verify-{lane}"],
+                                                 parents=[build], body="- Repository: `acme/sample`\n- Pull Request: `acme/sample#7`\n")
+            live.clear()
+            self.assertEqual(self._words(reads, now), ("move", "Starting Verify"))  # its Cards wait for a worker
+            with connect_closing(db_path=home / "kanban.db") as conn, conn:
+                conn.execute("UPDATE tasks SET status = 'running', started_at = ? WHERE id = ?", (int(now.timestamp()), card))
+            memo.clear()  # such an edit leaves no event for a warm read to notice
+            self.assertEqual(self._words(reads, now), ("move", "AI checks · 0 of 2"))
+
+
+    def test_ci_is_being_checked_only_while_the_refresher_asks_the_forge_about_this_change(self) -> None:
+        from factonio.repos import gate_refresh
+
+        asked, answer = threading.Event(), threading.Event()
+
+        def forge(*_a: Any, **_k: Any) -> dict[str, Any]:
+            asked.set()
+            answer.wait(10)
+            return {"ok": True, "repo": "acme/sample", "url": URL, "state": "OPEN", "head_sha": HEAD, "head_rollup_state": "PENDING", "check_details": RUNNING}
+
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with seeded(build_at=now - timedelta(minutes=5), lanes=()), mock.patch("factonio.repos.inspect_pr_gate", forge):
+            reads = _Reads()
+            self.assertEqual(self._words(reads, now), ("unknown", "CI not read yet"))
+            for number, want in ((8, ("unknown", "CI not read yet")), (7, ("move", "Checking CI"))):  # another Change's read says nothing of this one
+                target = {"forge": "github", "repo_slug": "acme-sample", "change_id": number, "head_sha": HEAD}
+                asked.clear(), answer.clear()
+                thread = gate_refresh.kick_gate_refresh_if_due([target])
+                try:
+                    self.assertTrue(asked.wait(10))
+                    self.assertEqual(self._words(reads, now), want)
+                finally:
+                    answer.set()
+                    assert thread is not None
+                    thread.join(10)
+            self.assertEqual(gate_refresh.gate_reads_under_way(), frozenset())
+            self.assertEqual(self._words(reads, datetime.now(timezone.utc) + timedelta(seconds=1)), ("move", "CI · 0 of 1"))
 
 
 class TestTwoChangeWarmReads(unittest.TestCase):

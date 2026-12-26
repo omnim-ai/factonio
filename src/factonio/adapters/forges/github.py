@@ -409,7 +409,7 @@ class GitHubForgeAdapter:
         except ForgeError as exc:
             prefix = f"{failure}; " if failure else ""
             return land_refusal(req, number, f"{prefix}merge state unverified, check #{number} before retrying: {exc}",
-                                url)
+                                url, unconfirmed=True)
         if after.get("state") != "MERGED":
             return land_refusal(req, number, failure or f"gh pr merge readback: #{number} is not merged", url)
         if text_field(after, "headRefOid").lower() != sha:

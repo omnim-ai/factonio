@@ -407,6 +407,18 @@ contract: every label, state, eligibility and change notification a `/v2` client
   review stays there. The lines changed are measured between the exact commits the forge names when the Merge Gate or a
   local branch's Mechanical Verification is read (`repos/change_diff.py`) and stored beside it, never during a
   Dashboard read. It is display only.
+- `sidebar_state.py` (pure) says in one mark and phrase what each Unit, Workstream row and needs-you inbox item is doing
+  (`sidebar.state`), and which list tallies count it. It decides nothing itself. It words the inbox items, the current
+  round, CI freshness, the Retry limit, the queued reason, Publish availability, Define and Design, and `work_facts`. The
+  router composes it per request, after the clock, stack and pause overlays, for the whole scope: `sidebar_totals`
+  counts every page, and list and detail agree. A Unit retried apart from its pull request has several entries. It is
+  decided and counted once, by the entry that holds its newest Build. Only a forge read that succeeded after a merge was
+  sent answers it. `Checking CI` needs a read of that very Change under way in this process
+  (`gate_refresh.gate_reads_under_way`). It is display only, and so are the two facts recorded for it.
+  `unconfirmed` on a refused `land_change` row says a merge was sent and could not be read back. The
+  sidebar reads it, with the commit it was for, from `trail/reserved_rows.py` `land_tries_on`, every recorded try to land.
+  The public governing rows carry neither. A live progress snapshot marked `handoff` stays from passed checks until their
+  Verify has created its Cards. Receipts, activity times, gates and holds ignore it.
 - A retry that keeps its commit can start its Verify on the receipt an earlier Build passed with. The opened Unit and its
   `sidebar` both read it from `evidence.attribute`, by the receipt id that round's own `spawn_verify` row names
   (`trail/reserved_rows.py` `round_links_on`), within one Workstream, Unit, Repository, target and commit. It only fills a
@@ -416,7 +428,8 @@ contract: every label, state, eligibility and change notification a `/v2` client
   which still hold, by the stored Merge Gate snapshot's own deadline and one Decision Trail read of recorded landings.
   Unclear evidence keeps the ordinary reason. It is display only.
 - `workstream_pause.py` serves `paused` on both reads, `null` when the pause state cannot be established. It is read
-  per request, outside every memo. The list reads only its page's rows, in one batch (`orchestrator.listed_paused`).
+  per request, outside every memo. The list reads its whole scope, whose totals count paused work apart, in one batch
+  (`orchestrator.listed_paused`).
   After owner status's store checks, one chunked Trail query and one hold Card query feed
   `verification.pause.settled_state`. The Card creation gate and the owner's pause and resume read the same rule. The
   detail reads the same batch for its row. Only when paused does it read owner status's `pause_fields`, for its

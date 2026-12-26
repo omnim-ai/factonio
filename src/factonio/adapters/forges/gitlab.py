@@ -531,7 +531,8 @@ class GitLabForgeAdapter:
             after = self._mr(req.repo, iid)
         except ForgeError as exc:
             prefix = f"{failure}; " if failure else ""
-            return land_refusal(req, iid, f"{prefix}merge state unverified, check !{iid} before retrying: {exc}", url)
+            return land_refusal(req, iid, f"{prefix}merge state unverified, check !{iid} before retrying: {exc}", url,
+                                unconfirmed=True)
         if after.get("state") != "merged":
             return land_refusal(req, iid, failure or f"glab api merge readback: !{iid} is not merged", url)
         if text_field(after, "sha").lower() != sha:
