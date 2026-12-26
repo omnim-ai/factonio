@@ -1,8 +1,8 @@
-"""`GET /v2/work/active`: the Work tab's one index of what needs the owner and what is moving, and the ``work_view`` of one
-Workstream's detail (Thin Shell).
+"""`GET /v2/work/active`: the Work tab's one index of what needs the owner and what is moving; `GET /v2/work/all`: the whole
+history, searched and paged; and the ``work_view`` of one Workstream's detail (Thin Shell).
 
-`projections.work` owns the grouping, counts and words. This shell lends it the global inbox read the plugin already
-memoizes, one batched pause read and the clock, and is mounted on the plugin router.
+`projections.work` and `projections.work_all` own the grouping, counts and words. This shell lends it the global inbox read the plugin already
+memoizes, one batched pause read and the clock per request, and is mounted on the plugin router.
 """
 
 from __future__ import annotations
@@ -13,11 +13,12 @@ from typing import Any, Callable, NamedTuple, Optional
 
 from fastapi import APIRouter, Request
 
-from . import bootstrap
+from . import bootstrap, validation
 from .v2_envelope import v2_error, v2_public, v2_query
 
 _schemas = bootstrap.schemas
 _work = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.work")
+_work_all = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.work_all")
 _memo = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.memo")
 _orchestrator = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator")
 
@@ -36,7 +37,7 @@ def _index(reads: Reads, roots: tuple[str, ...]) -> Any:
     """`work.work_index`, built once per distinct set of views and inbox items."""
     read, body = reads.inbox()
     return _memo.get_or_compute(("v2_work_index", roots), (read.versions, body["version"]), lambda: _work.work_index(
-        read.views, body["items"], lambda view: reads.attention(view, roots)[0]))
+        read.views, body["items"], lambda view: reads.attention(view, roots)[0], validation.scrub_public))
 
 
 def with_work_view(detail: dict[str, Any], view: Any, refs: dict[str, Any], paused: Optional[bool], now_ms: int) -> dict[str, Any]:
@@ -53,8 +54,20 @@ def _filter(params: dict[str, str], repos: dict[str, Any], reads: Reads) -> Opti
         raise v2_error(422, "invalid_request", str(exc)) from None
 
 
+def _parsed(params: dict[str, str], chosen: Optional[Any]) -> Any:
+    try:
+        return _work_all.parse_query(params, chosen)
+    except ValueError as exc:
+        raise v2_error(422, "invalid_request", str(exc)) from None
+
+
 def mount(router: APIRouter, reads: Reads) -> None:
-    """Declare the route on ``router``."""
+    """Declare the routes on ``router``."""
+
+    def read_index(repos: dict[str, Any]) -> tuple[Any, dict[str, Any], int]:
+        """``(index, pause states, now)``. Read per request, outside the memo: no view version keys a pause state or the clock."""
+        index = _index(reads, reads.roots(repos))
+        return index, _orchestrator.listed_paused([e["workstream"] for e in index.workstreams]), int(time.time() * 1000)
 
     @router.get("/v2/work/active", responses={
         200: {"model": _schemas.WorkActiveResponse}, **{code: {"model": _schemas.V2Error} for code in (422, 503)}})
@@ -64,7 +77,20 @@ def mount(router: APIRouter, reads: Reads) -> None:
         params = v2_query(request, _work.QUERY_PARAMS)
         repos = reads.registry()
         chosen = _filter(params, repos, reads)
-        index = _index(reads, reads.roots(repos))
-        # Read per request, outside the memo: no view version keys a pause state or the clock.
-        paused = _orchestrator.listed_paused([e["workstream"] for e in index.workstreams])
-        return v2_public(_schemas.WorkActiveResponse, _work.active_view(index, paused, int(time.time() * 1000), chosen))
+        return v2_public(_schemas.WorkActiveResponse, _work.active_view(*read_index(repos), chosen))
+
+    @router.get("/v2/work/all", responses={
+        200: {"model": _schemas.WorkAllResponse}, **{code: {"model": _schemas.V2Error} for code in (409, 422, 503)}})
+    def v2_work_all(request: Request) -> Any:
+        """One page of every Workstream, Done ones included, by the Monday week it was created in ``tz`` (an IANA zone, else
+        UTC), newest first: ``repo`` (a registered slug), ``status`` (5-state) and ``q`` (1..200 characters: title, slug, Unit
+        title or Change number) filter it, ``limit`` 1..200, ``before=<next_cursor>``. Counts cover the whole result. ``409
+        stale_snapshot`` when it changed since ``before`` was served, ``422`` for any other bad query, ``503`` when a store is
+        unreadable, never a false empty list."""
+        params = v2_query(request, _work_all.QUERY_PARAMS)
+        repos = reads.registry()
+        query = _parsed(params, _filter(params, repos, reads))
+        try:
+            return v2_public(_schemas.WorkAllResponse, _work_all.all_view(*read_index(repos), query))
+        except _work_all.StaleSnapshot as exc:
+            raise v2_error(409, "stale_snapshot", str(exc)) from None

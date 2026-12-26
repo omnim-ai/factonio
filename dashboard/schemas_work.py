@@ -109,3 +109,28 @@ class WorkActiveResponse(_Wire):
         if pending != [self.decision_count, 0, 0, 0, 0, self.outside.decision_count]:
             raise ValueError("every pending question is counted, in needs_you or outside")
         return self
+
+
+class WorkWeekV2(_Wire):  # start: the Monday (ISO date) its rows were created from; null: creation time unknown
+    start: Optional[str] = Field(pattern=r"^\d{4}-\d{2}-\d{2}$"); count: int = Field(ge=1); rows: list[WorkRowV2] = Field(min_length=1)
+
+
+class WorkAllResponse(_Wire):
+    """`GET /v2/work/all`: one page of the history, newest first. A week cut by the page keeps its whole ``count``."""
+
+    weeks: list[WorkWeekV2]
+    total_count: int = Field(ge=0)  # every matching Workstream
+    has_more: bool
+    next_cursor: Optional[str]  # for ``before``, with the same filters; null on the last page
+    partial: bool  # the pause state or the plan of a matching open Workstream could not be read
+
+    @model_validator(mode="after")
+    def _page(self) -> "WorkAllResponse":
+        ids = [r.workstream for w in self.weeks for r in w.rows]
+        if None in ids or len(set(ids)) != len(ids) or len({w.start for w in self.weeks}) != len(self.weeks):
+            raise ValueError("every row is one Workstream and every week appears once")
+        if any(w.count < len(w.rows) for w in self.weeks) or sum(w.count for w in self.weeks) > self.total_count:
+            raise ValueError("counts cover the whole result")
+        if self.has_more != (self.next_cursor is not None):
+            raise ValueError("next_cursor is served exactly while there is more")
+        return self
