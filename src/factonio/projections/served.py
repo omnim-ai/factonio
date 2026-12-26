@@ -16,6 +16,7 @@ TEXT_MAX_CHARS = 200
 RUNS_MARKER = "plugin-data/factonio/runs"
 PATH_MAX_CHARS = 4096  # a served file name longer than this is withheld whole, never cut
 QUESTION_LINE_MAX = 280  # one line of an owner question
+REVIEWABLE, MISSING, STALE, UNKNOWN = "reviewable", "missing", "stale", "unknown"  # a Design's `design_review.check`
 _MORE = " (and {n} more)"
 _TOOL_RE = re.compile(r"factonio_\w|kanban_\w|\bhermes\s+\w|(?:^|\s)--[a-z]", re.IGNORECASE)
 _CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f]")  # every Unicode ``Cc`` character

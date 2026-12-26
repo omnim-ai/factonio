@@ -25,9 +25,8 @@ from ..foundation.store_kanban import chunked_in_query, get_root_hermes_home_pat
 from ..foundation.validators import safe_workstream_dirname
 from ..verification.panel_parts.stamps import card_header_block
 from ..verification.plan_review import DESIGNS_DIR, design_key
-from .served import serve_path
+from .served import MISSING, REVIEWABLE, STALE, UNKNOWN, serve_path
 
-REVIEWABLE, MISSING, STALE, UNKNOWN = "reviewable", "missing", "stale", "unknown"
 NOTES = "DESIGN.md"
 PREVIEWS_MAX = 32
 _HEAD_BYTES = 4096  # a file that starts with this much white space counts as empty
@@ -46,9 +45,6 @@ View = tuple[Mapping[str, Any], Mapping[str, Any]]  # `workstreams.project_view`
 def _result(state: str, why: Optional[str], run_id: Optional[int] = None, previews: Sequence[str] = ()) -> Fact:
     return {"state": state, "why": why, "run_id": run_id, "notes": NOTES if state == REVIEWABLE else None,
             "previews": list(previews) if state == REVIEWABLE else []}
-
-
-UNCHECKED: Mapping[str, Any] = _result(UNKNOWN, NOT_READ)
 
 
 # --- what the newest run recorded ----------------------------------------------------------------------------------

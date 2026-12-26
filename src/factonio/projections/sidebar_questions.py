@@ -12,8 +12,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 from ..verification.panel import verdict_bucket
-from .design_review import MISSING, REVIEWABLE, STALE, UNCHECKED
-from .served import QUESTION_LINE_MAX, first_of, plain_line
+from .served import MISSING, QUESTION_LINE_MAX, REVIEWABLE, STALE, UNKNOWN, first_of, plain_line
 
 Item = Mapping[str, Any]
 Fact = Mapping[str, Any]
@@ -23,6 +22,7 @@ NO_DETAIL = "The recorded reviews give no readable detail of what still fails."
 _NO_TEXT = "The request has no text that can be shown here. Open it for the full record."
 _UNPROVEN = {MISSING: "A design step ended without material you can review.",
              STALE: "The design material is not what was handed over for review."}
+_UNCHECKED: Fact = {"state": UNKNOWN, "why": "The files of this design were not checked.", "run_id": None, "notes": None, "previews": []}
 _REVIEWS = {"review_rejection": "review", "specialist_rejection": "required specialist review"}
 _GATES: Mapping[str, tuple[str, str, str]] = {  # kind -> (question, happened, why_now)
     "publish_change": ("Publish this verified branch?", "The branch passed verification.",
@@ -155,7 +155,7 @@ def index(items: Sequence[Item], views: Sequence[View], designs: Mapping[str, Fa
             continue
         retry, held = fact(item, "retry"), fact(item, "rejections") or {}
         other = partner.get(item["id"])
-        design = designs.get(str(item["card_id"]), UNCHECKED) if item["kind"] == "approve_design" else None
+        design = designs.get(str(item["card_id"]), _UNCHECKED) if item["kind"] == "approve_design" else None
         rejection = held.get(item["kind"] if item["kind"] in _REVIEWS else "review_rejection")
         questions.append({"item_id": item["id"], "review_item_id": None if other is None else other["id"],
                           **_lines(item, seen.get(item["workstream"], (None, None))[0], retry, rejection, other is not None, design),
