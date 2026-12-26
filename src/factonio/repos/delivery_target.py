@@ -30,7 +30,9 @@ from .git_ops import gh_call_kwargs, repo_host, validate_remote
 from .integration_fork import integration_policy, resolve_integration_fork
 from . import land_fork, publish_change, publish_fork
 from .land_fork import recorded_publication
-from .pause_gate import UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, governing_binding
+from .pause_gate import (
+    UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, governing_binding, require_active_fork_owners,
+)
 from .pr_gate import head_repository
 from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo
 
@@ -148,6 +150,8 @@ def resolve_delivery_route(entry: Mapping[str, Any], operation: str, args: Mappi
     if operation == "land" and bind.state == "bound":
         repo = reg.fork_repo if target == "integration" else reg.repo
         publication = recorded_publication(str(bind.workstream), target, repo, change)
+        if on_the_fork and publication is not None:  # `land_fork` lands no other branch than the published one
+            require_active_fork_owners(reg.repo, str(repo), change, str(publication.get("source_branch")))
     remote = _explicit(args, "remote")
     direct_push = operation == "publish" and bind.state == "unbound" and forge != "local"
     return delivery_route(reg, bind, DeliveryRequest(

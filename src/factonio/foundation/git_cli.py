@@ -80,9 +80,10 @@ GIT_LOCATION_ENV_VARS: frozenset[str] = frozenset({
 
 
 def clean_git_env(base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
-    """``base`` (default ``os.environ``) without any `GIT_LOCATION_ENV_VARS` entry."""
+    """``base`` (default ``os.environ``) without any `GIT_LOCATION_ENV_VARS` entry, and without ``GIT_DIFF_OPTS``, whose
+    context size would win over a command's own ``--unified``."""
     source = os.environ if base is None else base
-    return {k: v for k, v in source.items() if k not in GIT_LOCATION_ENV_VARS}
+    return {k: v for k, v in source.items() if k not in GIT_LOCATION_ENV_VARS and k != "GIT_DIFF_OPTS"}
 
 
 def kill_process_tree(proc: subprocess.Popen[Any]) -> None:

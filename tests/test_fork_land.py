@@ -12,7 +12,8 @@ import sqlite3
 import subprocess
 import unittest
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from types import MappingProxyType
+from typing import Any, Callable, Iterator, Mapping, Optional
 from unittest import mock
 
 from tests import test_merge_method_and_ask_defaults as ask_suite
@@ -192,11 +193,22 @@ def _landing(config: dict[str, str] = GITHUB, *, policy: str = "auto", published
         yield v
 
 
-def _text(content: bytes) -> Callable[[Path], None]:
-    """Amend the commit so that ``text.txt`` holds exactly ``content``."""
+def _lines(times: int = 1) -> Callable[[Path, dict[str, str], str], str]:
+    """A `_commit` whose files hold their text ``times`` times, each on a line of its own."""
+    return lambda repo, files, msg: _commit(repo, {name: f"{text}\n" * times for name, text in files.items()}, msg)
+
+
+def _amended(files: Mapping[str, bytes] = MappingProxyType({}), *, gone: str = "", runs: str = "") -> Callable[[Path], None]:
+    """Amend the commit so that ``files`` hold exactly that, ``gone`` is not in it and of the older files only ``runs`` is
+    executable."""
     def amend(repo: Path) -> None:
-        (repo / "text.txt").write_bytes(content)
-        _git(repo, "add", "text.txt")
+        for name, content in files.items():
+            (repo / name).write_bytes(content)
+        if gone:
+            (repo / gone).unlink()
+        for name in ("collected.txt", "init.txt"):
+            (repo / name).chmod(0o755 if name == runs else 0o644)
+        _git(repo, "add", "-A")
         _git(repo, "commit", "-q", "--amend", "--no-edit")
 
     return amend
@@ -427,12 +439,12 @@ class TestForkLandGuard(_Case):
                 self._refused(v, expected_head_sha=clean, allow_patch_continuity=True)
 
     def _rebased(self, config: dict[str, str], unit: Callable[[Path], None], amend: Callable[[Path], None], lands: bool,
-                 *git: str) -> None:
+                 *git: tuple[str, ...]) -> None:
         """A rebase of the Unit made with ``unit``, itself amended by ``amend``, lands with patch continuity or is refused.
-        ``git`` runs in the checkout first (``UNIT``: the Unit's branch)."""
+        Each of ``git`` runs in the checkout first (``UNIT``: the Unit's branch)."""
         with _landing(config, unit=unit) as v:
-            if git:
-                _git(v.fx.checkout, *(v.unit[0] if a == "UNIT" else a for a in git))
+            for command in git:
+                _git(v.fx.checkout, *(v.unit[0] if a == "UNIT" else a for a in command))
             v.move_base()
             live = v.rebase(amend=amend)
             if lands:
@@ -444,7 +456,7 @@ class TestForkLandGuard(_Case):
         for forge, config in FORGES.items():
             for name, content, lands in (("same", b"a\nb\n", True), ("CRLF", b"a\r\nb\r\n", False), ("CR", b"a\rb\n", False)):
                 with self.subTest(name, forge=forge):
-                    self._rebased(config, _text(b"a\nb\n"), _text(content), lands)
+                    self._rebased(config, _amended({"text.txt": b"a\nb\n"}), _amended({"text.txt": content}), lands)
 
     def test_a_rebase_that_moves_a_submodule_is_another_patch_whatever_git_ignores(self) -> None:
         for forge, config in FORGES.items():
@@ -452,7 +464,41 @@ class TestForkLandGuard(_Case):
                                              (".gitmodules", "all", ("checkout", "-q", "UNIT"))):  # Git reads the one checked out
                 for sha, lands in (("a" * 40, True), ("b" * 40, False)):
                     with self.subTest(name, forge=forge, lands=lands):
-                        self._rebased(config, _pointer("a" * 40, committed), _pointer(sha, committed), lands, *setting)
+                        self._rebased(config, _pointer("a" * 40, committed), _pointer(sha, committed), lands, setting)
+
+    def test_a_rebase_that_changes_only_a_name_or_mode_after_a_binary_file_is_another_patch(self) -> None:
+        one, two = b"\0one", b"\0two"
+        for forge, config in FORGES.items():
+            for name, unit, amend in (
+                ("binary", _amended({"a.bin": one, "b.bin": two}), _amended({"c.bin": two}, gone="b.bin")),
+                ("empty", _amended({"a.bin": one, "b.py": b""}), _amended({"c.py": b""}, gone="b.py")),
+                ("executable", _amended({"a.bin": one}, runs="collected.txt"), _amended(runs="init.txt")),
+            ):
+                with self.subTest(name, forge=forge):
+                    self._rebased(config, unit, amend, False)
+                with self.subTest(name, forge=forge, lands=True):
+                    self._rebased(config, unit, lambda _: None, True)
+
+    def test_a_rebase_that_moves_a_line_is_another_patch_whatever_the_settings(self) -> None:
+        first, last = _amended({"collected.txt": b"new\ncollected\n"}), _amended({"collected.txt": b"collected\nnew\n"})
+        shapes = [("config", f"diff.{key}", value) for key, value in (
+            ("noprefix", "true"), ("mnemonicPrefix", "true"), ("algorithm", "patience"))]
+        with mock.patch("tests.test_integration_workflow._commit", _lines()):
+            for forge, config in FORGES.items():
+                for settings in ([("config", "diff.context", "0")], shapes):
+                    for amend, lands in ((last, False), (lambda _: None, True)):
+                        with self.subTest(settings[0][1], forge=forge, lands=lands):
+                            self._rebased(config, first, amend, lands, *settings)
+
+    def test_a_rebase_that_moves_a_line_between_equal_lines_is_another_patch(self) -> None:
+        same, new = b"collected\n", b"new\n"
+        unit = _amended({"collected.txt": same * 5 + new + same * 15})
+        with mock.patch("tests.test_integration_workflow._commit", _lines(20)):
+            for forge, config in FORGES.items():
+                for at, lands in ((10, False), (5, True)):
+                    with self.subTest(forge=forge, lands=lands):
+                        amend = _amended({"collected.txt": same * at + new + same * (20 - at)}) if not lands else lambda _: None
+                        self._rebased(config, unit, amend, lands)
 
     def test_an_approval_never_covers_a_later_head(self) -> None:
         with _prompting() as approve, _landing(policy="ask") as v:
@@ -473,6 +519,44 @@ class TestForkLandGuard(_Case):
                     self.assertIn("owner-only", self._refused(v)["error"])
             pause_workstream(v.ws, actor="cli")
             self._refused(v)
+
+    def test_a_paused_or_unknown_owner_of_the_same_branch_stops_it_whoever_lands(self) -> None:
+        from factonio.orchestrator import pause_workstream
+        from factonio.repos.pause_gate import delivery_held
+        from factonio.trail import log_decision
+
+        def upstream(v: _Land) -> str:
+            return v.fx.config["upstream"].removeprefix("https://gitlab.com/")
+
+        def built(v: _Land, ws: str, **handoff: Any) -> None:
+            v.fx.finish(v.fx.build(ws, "other")["task_id"], head_sha=v.unit[1], **handoff)
+
+        def published(v: _Land, ws: str, repo: str) -> None:
+            log_decision("publish_change", workstream=ws, repo_slug=v.fx.slug, phase="publish", why="published", result="published",
+                         evidence={"repo": repo, "change_id": 7, "branch": "elsewhere", "url": "u"})
+
+        owners: dict[str, Callable[[_Land, str], None]] = {
+            "build": lambda v, ws: built(v, ws, repo=upstream(v), branch=v.unit[0]),
+            "build in the fork": lambda v, ws: built(v, ws, repo=v.fx.config["fork_repo"], branch=v.unit[0]),
+            "publication": lambda v, ws: published(v, ws, v.fx.config["fork_repo"])}
+        for forge, config in FORGES.items():
+            for name, own in owners.items():
+                with self.subTest(name, forge=forge), _landing(config) as v:
+                    other = str(v.fx.start("Other", integration_branch=None)["workstream"])
+                    own(v, other)
+                    with mock.patch("factonio.repos.pause_gate.board_builds", side_effect=sqlite3.OperationalError("locked")):
+                        self.assertIn("state_unknown", self._refused(v)["error"])
+                    held = lambda refuse, other=other: (pause_workstream(other, actor="cli"), delivery_held(refuse))[1]
+                    with mock.patch("factonio.repos.delivery_target.delivery_held", held):  # paused once it was cleared
+                        self.assertIn(other, self._refused(v, "workstream_paused")["error"])
+                    self.assertIn(other, self._refused(v)["error"])
+            with self.subTest("an active owner and a paused upstream Change 7", forge=forge), _landing(config) as v:
+                active, other = (str(v.fx.start(name, integration_branch=None)["workstream"]) for name in ("Active", "Other"))
+                owners["build"](v, active)
+                built(v, other, repo=upstream(v), pr_number=7)
+                published(v, other, upstream(v))
+                pause_workstream(other, actor="cli")
+                self._landed(v, v.land())
 
     def test_terms_that_change_before_the_merge_stop_it(self) -> None:
         def drift(v: _Land) -> None:

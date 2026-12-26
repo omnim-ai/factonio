@@ -6,6 +6,7 @@ Also owns the default `git` / `gh` seam implementations the package facade binds
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import os
 import subprocess
 import sys
@@ -241,18 +242,12 @@ def is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
         return False
 
 
-# Every change shows in an exact patch, whatever the user's diff settings or a committed ``.gitmodules`` hide.
-_EXACT_DIFF = ("--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--submodule=short")
-
-
-def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str] = None, exact: bool = False) -> Optional[str]:
+def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str] = None) -> Optional[str]:
     """Return the stable `git patch-id` of a commit, range, or merge-base diff (None if empty).
 
     - ``base_ref`` given: ``git diff <base_ref>...<rev>`` (all PR commits since the merge-base).
     - ``rev`` contains ``..``: ``git diff <rev>``.
     - Otherwise: ``git show --format= --patch <rev>``.
-    - ``exact``: the stable id of the raw bytes (``--verbatim``): whitespace, line endings, binary contents and submodule
-      commits count too. `git patch-id` ignores the rest of a line after a NUL, so such a text patch raises.
     Raises ``ValueError`` for unsafe refs and ``RuntimeError`` on git failures.
     """
     cwd = Path(repo_path)
@@ -264,24 +259,72 @@ def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str]
         diff_args = ["diff", rev]
     else:
         diff_args = ["show", "--format=", "--patch", rev]
-    if exact:
-        diff_args[1:1] = _EXACT_DIFF
-    raw: dict[str, Any] = {"text": False} if exact else {}
-    diff = _facade._run_git([*diff_args, "--"], cwd=cwd, timeout=120, **raw)
+    diff = _facade._run_git([*diff_args, "--"], cwd=cwd, timeout=120)
     if diff.returncode != 0:
         raise RuntimeError(git_err(diff, diff_args[0]))
     if not diff.stdout.strip():
         return None
-    if exact and b"\0" in diff.stdout:
-        raise RuntimeError("a text file of the patch holds a NUL byte, so the patch cannot be compared exactly")
-    pid = _facade._run_git(["patch-id", "--verbatim" if exact else "--stable"], cwd=cwd, input_text=diff.stdout, timeout=120,
-                           **raw)
+    pid = _facade._run_git(["patch-id", "--stable"], cwd=cwd, input_text=diff.stdout, timeout=120)
     if pid.returncode != 0:
         raise RuntimeError(git_err(pid, "patch-id"))
     tokens = pid.stdout.split()
-    if not tokens:
-        return None
-    return tokens[0].decode("ascii") if exact else str(tokens[0])
+    return tokens[0] if tokens else None
+
+
+# Everything that shapes an exact comparison is set here, so that no user or repository setting, replaced object or
+# committed ``.gitmodules`` hides or reshapes a change. A setting without a command-line option is a ``-c`` one.
+_EXACT_GIT = ("--no-replace-objects", "--literal-pathspecs", *(arg for setting in (
+    "core.quotePath=false", "diff.orderFile=", "diff.external=", "diff.noprefix=false", "diff.mnemonicPrefix=false",
+    "diff.context=3", "diff.interHunkContext=0", "diff.algorithm=myers", "diff.suppressBlankEmpty=false",
+    "merge.renames=false", "merge.renormalize=false") for arg in ("-c", setting)))
+_EXACT_DIFF = ("diff-tree", "-r", "--no-renames", "--no-relative", "--ignore-submodules=none")
+_EXACT_PATCH = (
+    "--patch", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short", "--unified=3",
+    "--inter-hunk-context=0", "--diff-algorithm=myers", "--no-indent-heuristic", "--src-prefix=a/", "--dst-prefix=b/")
+
+
+def _exact_git(cwd: Path, *args: str, stdin: Optional[bytes] = None) -> bytes:
+    done = _facade._run_git([*_EXACT_GIT, *args], cwd=cwd, input_text=stdin, timeout=120, text=False)
+    if done.returncode != 0:
+        raise RuntimeError(git_err(done, args[0]))
+    return bytes(done.stdout)
+
+
+def _exact_patch_id(cwd: Path, base: str, rev: str) -> Optional[str]:
+    """A digest of everything that changed from commit ``base`` to ``rev`` (``None``: nothing did): each changed path with its
+    modes, status and `git patch-id --verbatim`, so whitespace, line endings, binary contents and submodule commits count
+    too. Each path has its own patch-id: after a binary patch `git patch-id` skips the header of the next file, and
+    with it the name of an empty or binary one. It also ignores the rest of a line after a NUL, so such a text patch raises."""
+    *fields, end = _exact_git(cwd, *_EXACT_DIFF, "--raw", "-z", "--no-abbrev", base, rev, "--").split(b"\0")
+    if end or len(fields) % 2:
+        raise RuntimeError("git diff-tree: unreadable list of changed files")
+    digest = hashlib.sha256()
+    for path, change in sorted(zip(fields[1::2], fields[::2], strict=True)):
+        old_mode, new_mode, _, _, status = change.removeprefix(b":").split(b" ")
+        patch = _exact_git(cwd, *_EXACT_DIFF, *_EXACT_PATCH, base, rev, "--", os.fsdecode(path))
+        if b"\0" in patch:
+            raise RuntimeError("a text file of the patch holds a NUL byte, so the patch cannot be compared exactly")
+        patch_id = _exact_git(cwd, "patch-id", "--verbatim", stdin=patch).split()
+        if not patch_id:
+            raise RuntimeError("git patch-id: a changed file has no patch id")
+        digest.update(b"\0".join((old_mode, new_mode, status, path, patch_id[0], b"")))
+    return digest.hexdigest() if fields else None
+
+
+def _exact_patch_ids(cwd: Path, verified: str, verified_base: Optional[str], head: str, base: Optional[str]
+                     ) -> tuple[Optional[str], Optional[str], bool]:
+    """`_exact_patch_id` of ``verified`` and ``head``, each since its merge base, and whether equal ones also change the same
+    places: a patch-id does not say where in repeated lines a change is, so moving the verified patch to the new base must
+    give exactly the files of ``head``."""
+    if not verified_base or not base:
+        raise ValueError("an exact comparison needs both base commits")
+    old, new = (_exact_git(cwd, "merge-base", validate_git_ref(ref, "base_ref"), rev).decode("ascii").strip()
+                for ref, rev in ((verified_base, verified), (base, head)))
+    ids = _exact_patch_id(cwd, old, verified), _exact_patch_id(cwd, new, head)
+    if None in ids or ids[0] != ids[1]:
+        return *ids, True
+    rebased = _exact_git(cwd, "merge-tree", "--write-tree", f"--merge-base={old}", new, verified)
+    return *ids, rebased.strip() == _exact_git(cwd, "rev-parse", "--verify", f"{head}^{{tree}}").strip()
 
 
 def _resolve_commit(cwd: Path, rev: str) -> str:
@@ -303,15 +346,19 @@ def verify_patch_continuity(
     """Check whether `head_sha` carries the same patch as the verified commit (`git patch-id --stable`).
 
     A verdict stays valid across mechanical rebases when the stable patch-ids match. With ``exact`` both are
-    the ids of the raw patches (`compute_patch_id`), so a difference in any byte ends it.
+    `_exact_patch_ids`, so a difference in any byte, name, mode or place ends it.
     """
     try:
         cwd = Path(repo_path)
         verified_rev = _resolve_commit(cwd, validate_git_ref(verified_sha, "verified_sha"))
         head_rev = _resolve_commit(cwd, validate_git_ref(head_sha, "head_sha"))
-        same_commit = verified_rev == head_rev
-        verified_pid = compute_patch_id(cwd, verified_rev, base_ref=verified_base_ref or base_ref, exact=exact)
-        head_pid = compute_patch_id(cwd, head_rev, base_ref=base_ref, exact=exact)
+        same_commit, same_places = verified_rev == head_rev, True
+        if exact:
+            verified_pid, head_pid, same_places = _exact_patch_ids(cwd, verified_rev, verified_base_ref or base_ref,
+                                                                   head_rev, base_ref)
+        else:
+            verified_pid = compute_patch_id(cwd, verified_rev, base_ref=verified_base_ref or base_ref)
+            head_pid = compute_patch_id(cwd, head_rev, base_ref=base_ref)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return {
             "ok": False,
@@ -324,6 +371,8 @@ def verify_patch_continuity(
         continuous, reason = True, "same commit"
     elif verified_pid is None or head_pid is None:
         continuous, reason = False, "empty diff; patch-id unavailable"
+    elif not same_places:
+        continuous, reason = False, "patch-id match, but the change is in another place than after a clean rebase"
     elif verified_pid == head_pid:
         continuous, reason = True, "patch-id match (mechanical rebase)"
     else:

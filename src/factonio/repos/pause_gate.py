@@ -27,14 +27,14 @@ from ..foundation.validators import DEFAULT_GITHUB_HOST, DEFAULT_GITLAB_HOST
 from ..foundation.vocabulary import (
     BINDING_FORK_KEY, VERIFY_PHASES, StateUnknown, on_fork,
 )
-from ..trail import read_trail_snapshot
+from ..trail import query_decisions_in_append_order, read_trail_snapshot
 from ..trail.audit import ACTIVE_DV_SQL
 from ..trail.decisions import workstream_repos_on_conn
 from ..trail.integration import binding_rows_on, recorded_at, recorded_before, workstreams_naming_branch
 from ..trail.store import (
     WorkstreamUnrecorded, query_trail_ro, resolve_db_path, row_to_dict, trail_db_exists, trail_health,
 )
-from ..verification.delivery_target import DeliveryBinding, DeliveryDecision, governing, recorded_binding
+from ..verification.delivery_target import DeliveryBinding, DeliveryDecision, DeliveryRefused, governing, recorded_binding
 from ..verification.panel import (
     card_targets, local_branch_verification_status, parse_json_dict, parse_unit_slug, verdict_bucket,
 )
@@ -263,6 +263,34 @@ def _source_owners(repo: Optional[str], change: Any, source: Optional[ChangeSour
 
     return [b for b in _change_bindings(None, repo, source.branch, read=read)
             if not source.repo or not b.fork_repo or str(source.repo).lower() in forks(b)]
+
+
+def _fork_publishers(fork: str, change: Any, branch: str) -> list[str]:
+    """The Workstreams a ``publish_change`` row names for ``change`` of repository ``fork``, or for any Change it has from
+    ``branch``. The rows name the repository a Change is in, so an upstream Change of the same number is another one."""
+    rows = query_decisions_in_append_order(("publish_change",), workstream=None)
+    found = [(str(r["workstream"] or ""), r["evidence"]) for r in rows if isinstance(r["evidence"], Mapping)]
+    return sorted({name for name, ev in found if name and str(ev.get("repo") or "").lower() == fork.lower()
+                   and ev.get("change_id") and (ev["change_id"] == change or ev.get("branch") == branch)})
+
+
+def require_active_fork_owners(repo: str, fork: str, change: Any, branch: str) -> None:
+    """`DeliveryRefused` when landing ``change`` of ``fork`` from its ``branch`` would deliver the work of a paused Workstream,
+    whoever asks, or when that cannot be established. The owners are those of ``branch`` recorded for ``repo`` or for the
+    fork itself, and whoever published it there; ``change`` is never looked up as a number of ``repo``."""
+    read = _Owners("landing", {}, {})
+    try:
+        owners = [*_source_owners(repo, change, ChangeSource(branch, fork), read), *_change_bindings(None, fork, branch, read=read)]
+        for name in _fork_publishers(fork, change, branch):
+            owners += _change_bindings(name, None, None, read=read)
+    except _READ_ERRORS as exc:
+        owners = [_unreadable(None, exc)]
+    for owner in owners:
+        if owner.workstream in read.paused:
+            raise DeliveryRefused("workstream_paused", read.paused[owner.workstream].rstrip("."))
+    bind = governing(owners)
+    if bind.state == "unknown":
+        raise DeliveryRefused("state_unknown", f"state_unknown: who owns branch {branch!r} cannot be established ({bind.reason})")
 
 
 def _with_owners(found: list[DeliveryBinding], owners: list[DeliveryBinding]) -> list[DeliveryBinding]:
