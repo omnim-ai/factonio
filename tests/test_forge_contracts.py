@@ -265,7 +265,7 @@ class TestGitHubAdapter(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 res = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "merge"], merge_out),
                              (PR_VIEW, (1, "503"))).run(self.gh.land_change, req)
-                self.assertEqual((res.ok, res.merged), (False, False))
+                self.assertEqual((res.ok, res.merged, res.unconfirmed), (False, False, True))
                 self.assertTrue(res.error.startswith(
                     f"{prefix}merge state unverified, check #7 before retrying: gh pr view failed"), res.error)
 
