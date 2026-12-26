@@ -1,16 +1,22 @@
-"""Whether a Design that awaits the owner has material proven to be its current hand-off (read-only, #846).
+"""Whether a Design that awaits the owner has the material its newest hand-off names (read-only, #846).
 
 `load_handoffs` reads the newest run of each such Card inside the view's board snapshot and `recorded` decides which files
 of the Card's own directory it names. `at` looks at those files on every Inbox read, outside every memo: no store row
 moves when a file does. The result describes evidence only. The Card's status, its actions and the approval authority
 never depend on it, and it never makes a Design approvable.
 
-shortcut: a hand-off records file names, never their content, so "unchanged" rests on file times to the second; compare
-content once the Design hand-off records a digest of each file.
+``revision`` identifies the named files as this read found them, so two reads tell a replacement apart. It is no proof
+that they are the files handed over.
+
+shortcut: a hand-off records file names, never their content, so a replacement in the second it ended still reads as
+`REVIEWABLE`; compare content once the Design hand-off records a digest of each file.
+shortcut: ``revision`` covers each file's identity, size, times and first `_HEAD_BYTES`, never all of a large preview;
+digest whole files if a filesystem is found that keeps all of these across a later edit.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -42,9 +48,10 @@ Fact = dict[str, Any]
 View = tuple[Mapping[str, Any], Mapping[str, Any]]  # `workstreams.project_view`
 
 
-def _result(state: str, why: Optional[str], run_id: Optional[int] = None, previews: Sequence[str] = ()) -> Fact:
+def _result(state: str, why: Optional[str], run_id: Optional[int] = None, previews: Sequence[str] = (),
+            revision: Optional[str] = None) -> Fact:
     return {"state": state, "why": why, "run_id": run_id, "notes": NOTES if state == REVIEWABLE else None,
-            "previews": list(previews) if state == REVIEWABLE else []}
+            "previews": list(previews) if state == REVIEWABLE else [], "revision": revision}
 
 
 # --- what the newest run recorded ----------------------------------------------------------------------------------
@@ -96,6 +103,7 @@ def recorded(row: Sequence[Any], base: Path) -> Fact:
 class _Seen(NamedTuple):
     blank: bool
     changed: int  # ctime, whole seconds: unlike mtime, a copy or move that keeps an old time still sets it
+    mark: tuple[int | str, ...]  # differs once the file was replaced or edited
 
 
 def _look(root: Path, rel: str) -> Optional[_Seen]:
@@ -113,7 +121,11 @@ def _look(root: Path, rel: str) -> Optional[_Seen]:
         raise
     try:
         found = os.fstat(fd)
-        return _Seen(not os.read(fd, _HEAD_BYTES).strip(), int(found.st_ctime)) if stat.S_ISREG(found.st_mode) else None
+        if not stat.S_ISREG(found.st_mode):
+            return None
+        head = os.read(fd, _HEAD_BYTES)
+        return _Seen(not head.strip(), int(found.st_ctime), (
+            found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns, hashlib.sha256(head).hexdigest()))
     finally:
         os.close(fd)
 
@@ -131,12 +143,14 @@ def check(fact: Mapping[str, Any], root: Path) -> Fact:
         if file is None or file.blank:
             return _result(MISSING, f"{name} is missing or empty.", fact["run_id"])
     times = {name: file.changed for name, file in zip(names, seen, strict=True) if file is not None}
+    marks = [(name, file.mark) for name, file in zip(names, seen, strict=True) if file is not None]
+    revision = hashlib.sha256(json.dumps(marks).encode("utf-8")).hexdigest()
     late = next((name for name in names if times[name] > fact["ended"]), None)
     if late is not None:
-        return _result(STALE, f"{late} changed after the latest hand-off.", fact["run_id"])
+        return _result(STALE, f"{late} changed after the latest hand-off.", fact["run_id"], revision=revision)
     if max(times.values()) < fact["created"]:
-        return _result(STALE, OLDER, fact["run_id"])
-    return _result(REVIEWABLE, None, fact["run_id"], fact["previews"])
+        return _result(STALE, OLDER, fact["run_id"], revision=revision)
+    return _result(REVIEWABLE, None, fact["run_id"], fact["previews"], revision)
 
 
 def at(views: Iterable[View]) -> dict[str, Fact]:

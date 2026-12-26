@@ -22,7 +22,8 @@ NO_DETAIL = "The recorded reviews give no readable detail of what still fails."
 _NO_TEXT = "The request has no text that can be shown here. Open it for the full record."
 _UNPROVEN = {MISSING: "A design step ended without material you can review.",
              STALE: "The design material is not what was handed over for review."}
-_UNCHECKED: Fact = {"state": UNKNOWN, "why": "The files of this design were not checked.", "run_id": None, "notes": None, "previews": []}
+_UNCHECKED: Fact = {"state": UNKNOWN, "why": "The files of this design were not checked.", "run_id": None, "notes": None, "previews": [],
+                    "revision": None}
 _REVIEWS = {"review_rejection": "review", "specialist_rejection": "required specialist review"}
 _GATES: Mapping[str, tuple[str, str, str]] = {  # kind -> (question, happened, why_now)
     "publish_change": ("Publish this verified branch?", "The branch passed verification.",
@@ -160,5 +161,5 @@ def index(items: Sequence[Item], views: Sequence[View], designs: Mapping[str, Fa
         questions.append({"item_id": item["id"], "review_item_id": None if other is None else other["id"],
                           **_lines(item, seen.get(item["workstream"], (None, None))[0], retry, rejection, other is not None, design),
                           "review_key": retry.get("review_key") if item["kind"] == "retry_limit_decision" and retry else None,
-                          "design_review": None if design is None else {k: design[k] for k in ("state", "run_id", "notes", "previews")}})
+                          "design_review": None if design is None else {k: design[k] for k in ("state", "run_id", "notes", "previews", "revision")}})
     return {"count": len(questions), "outside_count": None, "questions": questions}

@@ -73,16 +73,17 @@ class UnitSidebarV2(_Wire):
         return self
 
 
-class DesignReviewV2(_Wire):  # what proves a Design's current hand-off; it grants nothing and no action depends on it
+class DesignReviewV2(_Wire):  # what a Design's newest hand-off names, as found now; it grants nothing and no action depends on it
     state: Literal["reviewable", "missing", "stale", "unknown"]
     run_id: Optional[int]  # the run that handed it over: a different one replaces what was reviewed
     notes: Optional[str]; previews: list[str]  # file names in the Design's own directory, only when reviewable
+    revision: Optional[str]  # of the named files at this read: another or null ends an earlier offer; no proof of what was handed over
 
     @model_validator(mode="after")
     def _proven(self) -> "DesignReviewV2":
-        shown = (self.run_id is not None and self.notes is not None and bool(self.previews)) if self.state == "reviewable" \
+        shown = (None not in (self.run_id, self.notes, self.revision) and bool(self.previews)) if self.state == "reviewable" \
             else self.notes is None and not self.previews
-        return _ensure(self, shown, "only a reviewable design names its hand-off, notes and previews")
+        return _ensure(self, shown, "only a reviewable design names its notes and previews, with its hand-off and revision")
 
 
 class SidebarQuestionV2(_Wire):  # one decision; review_item_id: the built-in rejection the same decision is about

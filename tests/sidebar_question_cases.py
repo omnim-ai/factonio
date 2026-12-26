@@ -215,6 +215,7 @@ class RetryQuestionCases(unittest.TestCase):
         self.assertEqual(failing, {"specialist_rejection"})  # an approval is no failure, nor is an inconclusive check
         self.assertEqual({k for k, q in shown.items() if q["design_review"] is not None}, {"approve_design"})
         self.assertEqual((shown["approve_design"]["design_review"]["state"], shown["approve_design"]["design_review"]["run_id"]), ("unknown", None))
+        self.assertIsNone(shown["approve_design"]["design_review"]["revision"])
         self.assertIn("inconclusive", shown["review_rejection"]["happened"])
         self.assertIn("no readable detail", shown["review_rejection"]["remaining"])
         self.assertEqual(shown["reply_blocked"]["remaining"], "Which queue?")
@@ -440,6 +441,7 @@ class DesignQuestionCases(DesignFixture):
         asked = self.asked()
         self.assertEqual((asked["design_review"]["state"], asked["design_review"]["notes"], asked["design_review"]["previews"]),
                          (state, None, []))
+        self.assertEqual(asked["design_review"]["revision"] is not None, state == "stale")  # only then was every file read
         self.assertIn(why, asked["remaining"])
         self.assertNotIn("ready", f"{asked['question']} {asked['happened']}")
 
@@ -456,7 +458,9 @@ class DesignQuestionCases(DesignFixture):
                     self.assertIn("Build waits", asked["why_now"])
                     with contextlib.closing(_db()) as conn:
                         newest = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (self.design,)).fetchone()[0]
-                    self.assertEqual(asked["design_review"], {"state": "reviewable", "run_id": newest, "notes": "DESIGN.md", "previews": ["preview.html"]})
+                    self.assertRegex(asked["design_review"]["revision"], r"\A[0-9a-f]{64}\Z")
+                    self.assertEqual(asked["design_review"], {"state": "reviewable", "run_id": newest, "notes": "DESIGN.md", "previews": ["preview.html"],
+                                                              "revision": asked["design_review"]["revision"]})
                     self.assertEqual(self.receipts(), [])
                     action = next(a for a in asked["item"]["actions"] if a["kind"] == choice)
                     res = self.client.post(API + action["endpoint"], json={**action["pins"], "why": "Clear.\nKeep the labels.", "confirmed": True})
@@ -484,6 +488,7 @@ class DesignQuestionCases(DesignFixture):
 
     def test_design_files_are_checked_on_every_read(self):
         self.handed_off()
+        self.aged(0, 60)  # the rewrite below is within the recorded hand-off, however slow this test runs
         preview = self.write()
         self.assertEqual(self.asked()["design_review"]["state"], "reviewable")
         spare = preview.with_name("spare.html")
@@ -504,6 +509,75 @@ class DesignQuestionCases(DesignFixture):
         self.write()
         with mock.patch("factonio.projections.design_review.open_parent", side_effect=PermissionError(13, "denied")):
             self.assert_unproven("unknown", "could not be checked")
+
+    def test_design_replaced_between_two_reads_changes_only_its_revision(self):
+        self.handed_off("Please correct it")
+        self.aged(0, 60)  # every replacement below is within the recorded hand-off, so no state gives it away
+        big = "<p>" + "x" * 8192
+
+        def edit(path: Path) -> None:
+            path.write_text("y" * path.stat().st_size, encoding="utf-8")
+
+        def swap(path: Path) -> None:  # the same bytes and modification time in another file
+            old, spare = path.stat(), path.with_name("spare")
+            spare.write_bytes(path.read_bytes())
+            os.utime(spare, ns=(old.st_atime_ns, old.st_mtime_ns))
+            spare.replace(path)
+
+        def tail(path: Path) -> None:  # the same length and first bytes
+            old = path.stat()
+            path.write_text(big[:-1] + "y", encoding="utf-8")
+            os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns + 1))
+
+        def read() -> dict[str, Any]:
+            return {k: v for k, v in self.asked().items() if k != "item"}
+
+        for name in ("preview.html", "DESIGN.md"):
+            for change in (edit, swap, tail):
+                with self.subTest(name=name, change=change.__name__):
+                    path = self.write(name, big if change is tail else "<p>Preview</p>")
+                    before = read()
+                    self.assertEqual(before["design_review"]["state"], "reviewable")
+                    self.assertEqual(read(), before)
+                    size = path.stat().st_size
+                    change(path)
+                    self.assertEqual(path.stat().st_size, size)
+                    after = read()
+                    self.assertNotEqual(after["design_review"]["revision"], before["design_review"]["revision"])
+                    self.assertEqual({**after, "design_review": {**after["design_review"], "revision": None}},
+                                     {**before, "design_review": {**before["design_review"], "revision": None}})
+        self.handed_off()
+        again = read()["design_review"]
+        self.assertEqual(again["state"], "reviewable")
+        self.assertGreater(again["run_id"], after["design_review"]["run_id"])
+        self.assertNotEqual(again["revision"], after["design_review"]["revision"])
+
+    def test_design_of_older_and_current_files_is_judged_by_each(self):
+        from factonio.projections import design_review
+
+        self.handed_off()
+        fact = {"run_id": 1, "created": 100, "ended": 200, "dir": f"{DESIGN_WS}/design", "previews": ["preview.html"], "gap": None}
+        look = design_review._look
+        for preview, notes, state in ((50, 150, "reviewable"), (150, 50, "reviewable"), (50, 50, "stale"), (50, 201, "stale"), (201, 50, "stale")):
+            with self.subTest(preview=preview, notes=notes):
+                def dated(root: Path, rel: str) -> Any:
+                    return look(root, rel)._replace(changed=notes if rel.endswith("DESIGN.md") else preview)  # noqa: B023
+
+                with mock.patch.object(design_review, "_look", dated):
+                    before = design_review.check(fact, self.home)
+                    self.write("preview.html", "<p>Another</p>")
+                    after = design_review.check(fact, self.home)
+                self.assertEqual((before["state"], after["state"]), (state, state))
+                self.assertNotEqual(before["revision"], after["revision"])
+                self.write()
+
+    def test_design_is_never_served_reviewable_without_a_revision(self):
+        from dashboard import schemas
+
+        served = {"state": "reviewable", "run_id": 1, "notes": "DESIGN.md", "previews": ["preview.html"], "revision": "a" * 64}
+        schemas.DesignReviewV2(**served)
+        with self.assertRaises(ValueError):
+            schemas.DesignReviewV2(**{**served, "revision": None})
 
     def test_design_material_of_another_time_or_card_is_stale(self):
         self.handed_off()
