@@ -307,7 +307,7 @@ class TestPromiseClause(unittest.TestCase):
     """Which text of a Specification a proposed change may name as its current clause."""
 
     SPEC = ("# T\n\nIntro names a rule.\n\n## Goals and acceptance criteria\n- [ ] Past rounds show marks. They keep\n  every review.\n"
-            "- [ ] Twice.\n- Twice.\n1. Costs 3.5 units. Fine\n\nA paragraph.\n\n## Non-goals\n* No export\n\n## Technical approach\n- plan A\n")
+            "- [ ] Twice.\n- Twice.\n1. Costs 3.5 units. It is fine\n\nA paragraph.\n\n## Non-goals\n* No export\n\n## Technical approach\n- plan A\n")
 
     def test_only_whole_unique_clauses_of_the_promise_are_found(self):
         for wanted, found in {
@@ -326,6 +326,13 @@ class TestPromiseClause(unittest.TestCase):
             "code span": "Reply `Failed. {} Stopped.` then.", "long code span": "Reply ``Failed. {} Stopped.`` then.",
             "inline comment": "Keep it all. <!-- Older. {} Gone. --> Always.", "quoted words": 'It says "Failed. {} Stopped." then.',
             "brackets": "Keep it all (as before. {} Always).", "setext heading": "{}\n---",
+            **{f"message in {a}{b}": f"It says {a}Failed. {{}} {after}{b} then." for a, b in (
+                "''", "\u2018\u2019", '""', "\u201c\u201d", "\u201e\u201c", "\u00ab\u00bb", "**", "``") for after in ("Stopped.", "It stopped.")},
+            "apostrophes in a message": "It says 'Don't. {} It's off.' then.", "entity": "It says &quot;Failed. {} It stops.&quot; then.",
+            "introduced message": "It says: Failed. {} It stops.", "named example": "For example, stop. {} It stops.",
+            "introduced paragraph": "It says:\n\n{}", "introduced list": "The app must never\n\n- {}", "nested item": "- Never do any of these:\n  - {}",
+            "nested item after a sentence": "- Never do these.\n  - {}", "lead-in of a list": "- {}\n  - Not this.",
+            "lead-in of a paragraph": "- {}\n\n  Unless asked.",
         }
         for section in ("Goals and acceptance criteria", "Non-goals"):
             for name, example in examples.items():
@@ -347,7 +354,10 @@ class TestPromiseClause(unittest.TestCase):
             "Use non-U.S. Dollar prices.": ("Use non-U.S.", "Dollar prices."), "Ask Dr. Smith first.": ("Ask Dr.", "Smith first."),
             "Ask J. Smith first.": ("Ask J.", "Smith first."), "Show units, e.g. Euro.": ("Show units, e.g.", "Euro."),
             "Show it (approx. 5 rows).": ("Show it (approx.",), "Compare A vs. B.": ("Compare A vs.", "B."),
-            "Wait... Then show it.": ("Wait...", "Then show it."), "Hire a Ph.D. Student now.": ("Hire a Ph.D.", "Student now."),
+            "Contact the Assoc. Director before shipping.": ("Contact the Assoc.", "Director before shipping."),
+            "Ask the supt. Engineer first.": ("Ask the supt.", "Engineer first."), "Give the Constr. Manager a list.": ("Give the Constr.", "Manager a list."),
+            "Show a town, e.g. The hague.": ("Show a town, e.g.", "The hague."), "Costs 3.5 units. Fine": ("Costs 3.5 units.", "Fine"),
+            "Wait... Then show it.": ("Wait...", "Then show it."), "Wait... It shows.": ("Wait...", "It shows."), "Hire a Ph.D. Student now.": ("Hire a Ph.D.", "Student now."),
         }.items():
             for part in parts:
                 with self.subTest(text, part=part):
@@ -357,9 +367,10 @@ class TestPromiseClause(unittest.TestCase):
                            ("Cost is 3.5. Show reviews.", "Show reviews."), ("Cost is 3.5. Show reviews.", "Cost is 3.5."),
                            ("Read `a. B`. Show reviews.", "Show reviews."), ("Say \"no way.\" Show reviews.", "Show reviews."),
                            ("Keep marks (all). Is it so? Show reviews!", "Is it so?"), ("Use the U.S. Dollar. Show reviews.", "Show reviews."),
-                           ("Use the U.S. Dollar. Show reviews.", "Use the U.S. Dollar.")):
+                           ("Use the U.S. Dollar. Show reviews.", "Use the U.S. Dollar."), ("Don't stop. Delete all stored data.", "Delete all stored data."),
+                           ("**Keep marks.** Show reviews.", "Show reviews."), ("Say 'no'. Keep it.", "Say 'no'. Keep it."), ("Keep marks:", None)):
             with self.subTest(text, part=part):
-                self.assertEqual(promise_clause(f"## Goals and acceptance criteria\n\n{text}\n", part), part)
+                self.assertEqual(promise_clause(f"## Goals and acceptance criteria\n\n{text}\n", part or text), part)
 
     def test_a_proposal_names_one_current_clause_and_its_replacement_or_is_dropped(self):
         good = {"current": "No export", "proposed": " No export,\nyet \n"}

@@ -92,6 +92,7 @@ GROUP_HISTORY = "History: a reported id its Card's selected run does not record 
 NO_UNREQUESTED_SURFACE = ("This Retry adds no public parameter, route, tool or CLI flag that the Specification does "
                           "not ask for.")
 _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior"}
+BUILT_IN_LANES = tuple(_LANE_OF_PHASE.values())
 _COMPLETED_STATUSES = ("done", "archived")
 _INERT_ESCAPES_RE = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 _MALFORMED = "malformed"

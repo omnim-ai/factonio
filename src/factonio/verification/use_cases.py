@@ -17,7 +17,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any, Mapping, NamedTuple, Optional, Sequence
+import unicodedata
+from typing import Any, Iterator, Mapping, NamedTuple, Optional, Sequence
 
 USE_CASE_LABELS = ("Starting state:", "Action:", "Expected:")
 USE_CASE_SHAPE = "- Starting state: the state before. Action: what happens. Expected: the observable result."
@@ -93,19 +94,26 @@ def has_use_cases(text: str) -> bool:
 # --- The promise: Goals and Non-goals -----------------------------------------------------------------------------
 
 _CHECKBOX_RE = re.compile(r"\A\[[ xX]\]\s+")
-_SENTENCE_END_RE = re.compile(r"([\w.]*[.!?])[\"')\]`*_\u201d\u2019]*\Z")
-# A period after one of these may belong to the word: `U.S.`, `J.`, an ellipsis, a short capitalized title (`Dr.`) or a
-# common abbreviation. shortcut: a longer unlisted one still reads as an end; list it when one turns up.
-_ABBREVIATED_RE = re.compile(
-    r"(?:[^\W\d_]{1,3}\.)+[^\W\d_]{1,3}\.|[^\W\d_]\.|[\w.]*\.\.|[A-Z][a-z]{1,3}\.|"
-    r"(?i:al|approx|ca|cf|ch|co|corp|dept|eds?|eq|est|etc|excl|ext|figs?|hrs?|inc|incl|lbs?|ltd|max|mins?|misc|nos?|oz|pp|pt|"
-    r"refs?|resp|secs?|temp|univ|viz|vols?|vs)\.")
-_PAIRS = (("(", ")"), ("[", "]"), ("\u201c", "\u201d"))
+# A sentence inside a paragraph or list item counts as a requirement of its own only on positive evidence, so a period alone
+# proves nothing (`Assoc.`, `U.S.`). What a cut needs is in `_cut`; anything these patterns do not settle is withheld.
+_ASIDE_RE = re.compile(  # code, a quote, emphasis or brackets, each closed: its text is never a requirement of its own
+    r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)|\"[^\"]*\"|\u201c[^\u201c\u201d]*\u201d|(\*+)[^*]+\2|(?<!\w)_[^_]+_(?!\w)|\([^()]*\)|\[[^\[\]]*\]")
+_APOSTROPHE_RE = re.compile(r"(?<=[A-Za-z])['\u2019](?=[a-z])")
+_EXAMPLE_RE = re.compile(r":(?:\s|\Z)|&#?\w+;|\bexample|\be\.g\.|\bsuch as\b", re.IGNORECASE)
+_STOP_RE = re.compile(r"(?<!\.)(?<!\.[^\W\d])[.!?]\Z")
+_OPENING_RE = re.compile(  # a subject and its verb phrase, or a command with its object: never the rest of a name
+    r"(?:It|They|These|Those|This|The|You|We|There|Every|Each|Nothing|Never|Always|If|When|Is|Are|Does|Do) [a-z]|"
+    r"(?:Add|Allow|Ask|Block|Check|Count|Create|Delete|Disclose|Draw|Explain|Hide|Keep|List|Log|Offer|Open|Preserve|Read|Record|"
+    r"Refuse|Reject|Remove|Report|Require|Return|Run|Save|Send|Serve|Show|Stop|Store|Use|Validate|Verify|Warn|Write) "
+    r"(?:(?:a|all|an|any|each|every|it|its|no|only|the|their|them|these|this|those)\b|[a-z]+s[.!?](?:\s|\Z))")
+_COLON_RE = re.compile(r":[\"')\]`*_\u201d\u2019]*\Z")
+_ENDED_RE = re.compile(r"[.!?][\"')\]`*_\u201d\u2019]*\Z")
+_LED_BLOCKS = ("bullet_list", "ordered_list", "fence", "code_block", "blockquote")
 
 
 class _Text(NamedTuple):
     text: str  # white space folded, without its list mark and checkbox
-    required: bool  # a paragraph or list item of the promise itself, not an example, a quote or HTML
+    required: bool  # a whole requirement: no example, quote, HTML, lead-in or part of a longer list item
     plain: bool  # no inline HTML, so its sentences can be told apart
 
 
@@ -138,47 +146,75 @@ def promise_digest(spec_text: str) -> Optional[str]:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _leads(block: Any, following: Any) -> bool:
+    """Is ``block`` a paragraph that only introduces what follows it (a colon, or a list or example before it ended)?"""
+    if block is None or block.type != "paragraph":
+        return False
+    text = block.children[0].content
+    return _COLON_RE.search(text) is not None or following is not None and following.type in _LED_BLOCKS \
+        and _ENDED_RE.search(text) is None
+
+
+def _texts(parent: Any, whole: bool) -> Iterator[tuple[int, _Text]]:
+    """``(first line, text)`` of every text block in ``parent`` but headings. ``whole``: could it hold a requirement?"""
+    blocks, item = parent.children, parent.type == "list_item"
+    for before, block, after in zip([None, *blocks], blocks, [*blocks[1:], None], strict=False):
+        own = whole and not _leads(before, block)
+        if block.type == "paragraph":
+            text = block.children[0].content
+            yield block.map[0], _Text(
+                " ".join((_CHECKBOX_RE.sub("", text) if item and before is None else text).split()),
+                own and not _leads(block, after) and not (item and after is not None),
+                all(child.type != "html_inline" for child in block.children[0].token.children or ()))
+        elif block.children and block.type != "heading":
+            yield from _texts(block, own and block.type != "blockquote" and not (item and block.type in _LED_BLOCKS))
+        elif not block.children and block.content:
+            yield block.map[0], _Text(" ".join(block.content.split()), False, False)
+
+
 def _promise_texts(spec_text: str) -> list[_Text]:
     """Every text block under the headings of Goals and Non-goals, as the CommonMark parser bounds it."""
+    from markdown_it.tree import SyntaxTreeNode
+
     headings, count = markdown_headings(spec_text), len(LINE_BREAK_RE.split(spec_text))
     sections = [_promise_range(headings, title, count) for title in (GOALS_TITLE, NON_GOALS_TITLE)]
-    out, quoted, opened = list[_Text](), 0, ("", "")  # ``opened``: the types of the two tokens before this one
-    for tok in _tokens(spec_text):
-        quoted += tok.nesting if tok.type.startswith("blockquote") else 0
-        if tok.content and opened[1] != "heading_open" and any(tok.map[0] in lines for lines in sections):
-            text = _CHECKBOX_RE.sub("", tok.content) if opened[0] == "list_item_open" else tok.content
-            out.append(_Text(" ".join(text.split()), tok.type == "inline" and not quoted,
-                             all(child.type != "html_inline" for child in tok.children or ())))
-        opened = (opened[1], tok.type)
-    return out
+    return [text for line, text in _texts(SyntaxTreeNode(_tokens(spec_text)), True) if any(line in lines for lines in sections)]
 
 
-def _ends(text: str) -> bool:
-    """Does ``text`` end where a sentence surely does: at its mark, no abbreviation, with no quote, bracket or code open?"""
-    end = _SENTENCE_END_RE.search(text)
-    return end is not None and _ABBREVIATED_RE.fullmatch(end[1]) is None \
-        and all(text.count(a) == text.count(b) for a, b in _PAIRS) and text.count('"') % 2 == text.count("`") % 2 == 0 \
-        and "``" not in text
+def _prose(text: str) -> Optional[str]:
+    """``text`` with every aside blanked at its length (a quote or emphasis keeps its own end mark), or ``None`` when an
+    unpaired mark or an introduced example leaves open which of its sentences are requirements."""
+    def blank(aside: re.Match[str]) -> str:
+        stop = _ENDED_RE.search(aside[0]) if aside[0][0] in "\"\u201c*_" else None
+        return "_" * (len(aside[0]) - 1) + (stop[0][0] if stop else "_")
+
+    prose = _APOSTROPHE_RE.sub("_", _ASIDE_RE.sub(blank, text))
+    unpaired = any(mark in "\"'`*" or unicodedata.category(mark) in ("Pi", "Pf", "Ps", "Pe") for mark in prose)
+    return None if unpaired or _EXAMPLE_RE.search(prose) else prose
 
 
-def _whole(before: str, clause: str, after: str) -> bool:
-    """Is ``clause`` one or more whole sentences between ``before`` and ``after`` of the same list item or paragraph?"""
-    opens = not before or before.endswith(" ") and _ends(before.rstrip()) and not clause[0].islower()
-    closes = not after or after.startswith(" ") and _ends(clause) and not after.lstrip()[0].islower()
-    return opens and closes
+def _cut(left: str, right: str) -> bool:
+    """Do two sentences surely part between ``left`` and ``right``: an end mark, then words only a new sentence opens with?"""
+    return right[:1] == " " and _STOP_RE.search(left) is not None and _OPENING_RE.match(right[1:]) is not None
 
 
 def promise_clause(spec_text: str, wanted: str) -> Optional[str]:
     """The clause of ``spec_text``'s promise (Goals and Non-goals) that reads exactly ``wanted``, white space folded: a
-    whole list item or paragraph, or whole sentences of one. ``None`` when the promise does not hold it exactly once
-    (examples and quotes count), or holds it only in an example or quote or where it may be part of a longer sentence.
-    `ImportError` as for `promise_digest`."""
+    whole list item or paragraph, or sentences of one that are surely whole (`_cut`). ``None`` when the promise does not
+    hold it exactly once (examples and quotes count), or when it may be an example, a lead-in or part of a longer
+    requirement. `ImportError` as for `promise_digest`."""
     clause = " ".join(wanted.split())
     texts = [t for t in _promise_texts(spec_text) if clause and clause in t.text]
     if len(texts) != 1 or texts[0].text.count(clause) != 1 or not texts[0].required:
         return None
-    before, _, after = texts[0].text.partition(clause)
-    return clause if not before and not after or texts[0].plain and _whole(before, clause, after) else None
+    if texts[0].text == clause:
+        return clause
+    prose, start = _prose(texts[0].text) if texts[0].plain else None, texts[0].text.index(clause)
+    if prose is None:
+        return None
+    end = start + len(clause)
+    opens = start == 0 or _cut(prose[:start - 1], prose[start - 1:])
+    return clause if opens and (end == len(prose) or _cut(prose[:end], prose[end:])) else None
 
 
 def proposed_change(metadata: Any, spec_text: Optional[str]) -> Optional[tuple[str, str]]:

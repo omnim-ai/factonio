@@ -149,23 +149,23 @@ def review(inp: RetryInputs, workstream: str, unit: Optional[str], card: Mapping
                   {"repo": facts.repo["slug"], "unit": unit, "build_card_id": reviewed["build_card_id"],
                    "change_id": change["branch"] if change["pr_number"] is None else change["pr_number"],
                    "head_sha": reviewed["reviewed_head_sha"], "assessed": terms[0]["assessed"],
-                   "reviews": [{k: str(r[k]) for k in ("card_id", "run_id", "verdict")} for r in terms[0]["reports"]]})
+                   "reviews": [{k: str(r[k]) for k in ("card_id", "run_id", "lane", "verdict")} for r in terms[0]["reports"]]})
 
 
 # --- What the question says ------------------------------------------------------------------------------------------
 
 
-def _failed(verdicts: Sequence[str]) -> str:
-    """What the assessed round's governing built-in ``verdicts`` came to: a rejection, only inconclusive reviews, or no
-    review at all (its automated checks failed)."""
-    if any(v not in ("pass", "inconclusive") for v in verdicts):
-        return "failed review"
-    return "has no conclusive review result" if verdicts else "did not pass its automated checks"
-
-
 def _happened(verdicts: Optional[Sequence[str]], used: int) -> str:
-    said = "did not pass verification" if verdicts is None else _failed(verdicts)
-    return f"The change still {said} after {used} {'retry' if used == 1 else 'retries'}." if used else f"The change {said}."
+    """What the ``verdicts`` of the assessed round's governing reviews came to, never why: a rejection, an inconclusive
+    review, only passes, no review at all, or (``None``) a round that cannot be proven."""
+    after = f" after {used} {'retry' if used == 1 else 'retries'}" if used else ""
+    if verdicts is None:
+        return f"The review results of the change could not be confirmed{after}."
+    if verdicts and all(v == "pass" for v in verdicts):
+        return f"The latest recorded reviews passed, but work is still paused{after}."
+    said = "has no recorded review result" if not verdicts else "has no conclusive review result" \
+        if all(v in ("pass", "inconclusive") for v in verdicts) else "failed review"
+    return f"The change {'still ' if used else ''}{said}{after}."
 
 
 def _why_now(card: Mapping[str, Any], used: int, limit: Optional[int]) -> str:

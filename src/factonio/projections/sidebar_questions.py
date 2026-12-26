@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
+from ..verification.findings_ledger import BUILT_IN_LANES
 from ..verification.panel import verdict_bucket
 from .served import MISSING, QUESTION_LINE_MAX, REVIEWABLE, STALE, UNKNOWN, first_of, plain_line
 
@@ -45,8 +46,8 @@ _MESSAGE = ("What should happen with this work?", "A worker stopped and left a m
 
 def proven_pair(scope: Optional[Fact], rejection: Optional[Fact]) -> bool:
     """Is the review ``rejection`` (`rejection_dismissal.resolve`) exactly the one the assessment behind ``scope``
-    (`retry_options.Review`) judged? Its failing Cards and lanes, by the run that decided each, must be all the results
-    that did not pass, in the round of the assessed Build. Anything missing is no proof."""
+    (`retry_options.Review`) judged? Its failing Cards and lanes, by the run that decided each, must be all the built-in
+    results that did not pass, in the round of the assessed Build. Anything missing is no proof."""
     if not scope or not rejection or not scope["assessed"]:
         return False
     target, unit = rejection["target"], scope["unit"]
@@ -57,7 +58,7 @@ def proven_pair(scope: Optional[Fact], rejection: Optional[Fact]) -> bool:
     def results(rows: Sequence[Fact]) -> set[tuple[str, str]]:
         return {(str(r["card_id"]), str(r["run_id"])) for r in rows}
 
-    judged = scope["reviews"]
+    judged = [r for r in scope["reviews"] if r["lane"] in BUILT_IN_LANES]  # a specialist's ruling is its own question
     shown = [*target["round"]["cards"], *target["round"]["lanes"]]
     failing = [*target["round"]["cards"], *(r for r in target["round"]["lanes"] if verdict_bucket(r["verdict"]) != "pass")]
     return bool(shown) and results(shown) <= results(judged) \
@@ -71,6 +72,12 @@ def _said(*values: Any) -> Optional[str]:
     return next((line for value in values if (line := plain_line(value, QUESTION_LINE_MAX, ())) is not None), None)
 
 
+def _still_fails(rejection: Optional[Fact]) -> str:
+    """The recorded findings of ``rejection`` that read as a plain problem, or that there is none."""
+    found = [] if rejection is None else [plain_line(f, QUESTION_LINE_MAX, ()) for f in rejection["findings"]]
+    return first_of([line for line in found if line is not None]) or NO_DETAIL
+
+
 def _review_lines(item: Item, rejection: Optional[Fact]) -> Lines:
     name = _REVIEWS[item["kind"]]
     unclear = str(item["reason"]).partition(":")[0].endswith(" inconclusive")  # the overall result; lanes and names follow
@@ -78,7 +85,7 @@ def _review_lines(item: Item, rejection: Optional[Fact]) -> Lines:
     where = "" if index is None else f" in round {index}"
     return {"question": f"Accept this {'inconclusive' if unclear else 'failed'} {name}?",
             "happened": f"The {name} {'was inconclusive' if unclear else 'rejected the change'}{where}.",
-            "remaining": first_of([] if rejection is None else rejection["findings"]) or NO_DETAIL,
+            "remaining": _still_fails(rejection),
             "why_now": "The change cannot land on this result unless you accept it."}
 
 
@@ -117,8 +124,7 @@ def _lines(item: Item, detail: Optional[Fact], retry: Optional[Fact], rejection:
            design: Optional[Fact]) -> Lines:
     kind = item["kind"]
     if kind == "retry_limit_decision" and retry is not None:
-        found = first_of(rejection["findings"]) if paired and rejection is not None else None
-        return {**retry["lines"], "remaining": retry["lines"]["remaining"] or found or NO_DETAIL}
+        return {**retry["lines"], "remaining": retry["lines"]["remaining"] or _still_fails(rejection if paired else None)}
     if kind in _REVIEWS:
         return _review_lines(item, rejection)
     if design is not None:

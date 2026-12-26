@@ -127,7 +127,7 @@ class RetryQuestionCases(unittest.TestCase):
         self.assertTrue(sq.proven_pair(scope, rejection))
         self.assertFalse(sq.proven_pair(None, rejection))
         self.assertFalse(sq.proven_pair(scope, None))
-        lane = {"card_id": "t_x", "run_id": 9, "verdict": "pass"}
+        lane = {"card_id": "t_x", "run_id": 9, "lane": "behavior", "verdict": "pass"}
         for name, change in {
             "repository": lambda s, r: s.update(repo="acme-other"), "change": lambda s, r: s.update(change_id=8),
             "a branch of that name": lambda s, r: s.update(change_id="7"), "unit": lambda s, r: s.update(unit="u2"),
@@ -140,6 +140,7 @@ class RetryQuestionCases(unittest.TestCase):
             "a rerun of the same check": lambda s, r: r["target"]["round"]["cards"][0].update(run_id=99),
             "a failure the review omits": lambda s, r: s["reviews"].append({**lane, "verdict": "reject"}),
             "a lane nobody judged": lambda s, r: r["target"]["round"]["lanes"].append(lane),
+            "a failure no built-in check recorded": lambda s, r: s["reviews"][0].update(lane="specialist:sdk"),
             "no failing evidence": lambda s, r: (r["target"]["round"].update(cards=[]), s.update(reviews=[])),
         }.items():
             with self.subTest(name):
@@ -177,6 +178,110 @@ class RetryQuestionCases(unittest.TestCase):
         self.assertEqual([q["review_item_id"] for q in sq.index([*items, twin], views, {})["questions"]], [None] * 3)
         moved = {**review, "id": "review_rejection-3", "unit_key": "another"}
         self.assertEqual(len(sq.index([*items, moved], views, {})["questions"]), 2)
+
+    def assessed_round(self, code: str, *, specialist: bool = False, ci: str = "SUCCESS") -> str:
+        """Change #7 at its limit as the real Build tool assesses it: its Code Check said ``code``, its Behavior Check passed
+        and a required ``specialist`` rejected it. The specialist's Card id."""
+        from factonio.repos.pr_gate import capture_change_gate_snapshot
+        from tests import test_land_gate_wiring as lg
+        from tests import test_specialist_attempts as attempts
+        from tests._repo_fixtures import _set_repo_field
+        from tests.test_retry_limit import _complete, _define_card
+
+        rt._mode("feature")
+        policy, at, sdk = [attempts.TWO[0]], {"repo": REPO, "pr_number": 7}, ""
+        _set_repo_field(rt.SLUG, specialist_reviewers=policy if specialist else [])
+        still = [] if code == "pass" else [{"rule": "r", "kind": "code", "issue": "still"}]
+        _seed([_define_card(), card("t_b1", "build", 0), {**card("t_c1", "code", 1), "parents": ("t_b1",)}, card("t_b2", "build", 2),
+               {**card("t_c2", "code", 3), "parents": ("t_b2",)}, {**card("t_h2", "behavior", 4), "parents": ("t_b2",)}],
+              {"t_b1": [run(head_sha=SHA1, **at)], "t_c1": [run("reject", ["old"], head_sha=SHA1, **at)], "t_b2": [run(head_sha=lg.SHA, **at)],
+               "t_c2": [run(code, still, head_sha=lg.SHA, **at)], "t_h2": [run("pass", [], head_sha=lg.SHA, **at)]})
+        if specialist:
+            sdk = lg._specialist_card(policy[0], lg._revision(policy), lg._pr_lines(7, repo=REPO) + "- Unit: `u1`\n", repo=REPO, workstream=WS)
+            lg._round(policy, pr=7, repo=REPO, slug=rt.SLUG, workstream=WS, unit="u1", ids={"sdk": sdk})
+            lg._finish(sdk, "reject", "sdk", findings=["removed Client.close"])
+        gate = {**_gate_result(state="OPEN"), "head_sha": lg.SHA, "head_rollup_state": ci}
+        if ci != "SUCCESS":
+            gate.update(ready_to_merge=False, check_details=[{"name": "unit", "status": "fail", "optional": False, "duration_s": 4.0}])
+        capture_change_gate_snapshot(REPO, 7, gate, source="change_gate")
+        out = rt._call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="Again", body="Fix", unit="u1")
+        _complete(out["retry_limit"]["assessment_task_id"], {"outcome": "different_approach", "why": "w", "recommendation": "R"})
+        rt.memo.clear()
+        return sdk
+
+    def test_pair_keeps_an_assessed_specialist_rejection_as_its_own_question(self):
+        def rerun(card_id: str) -> None:
+            _sql("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) SELECT task_id, profile, status, "
+                 "strftime('%s') + 900, strftime('%s') + 901, outcome, metadata FROM task_runs WHERE task_id = ?", card_id)
+            rt.memo.clear()
+
+        def asked() -> list[tuple[str, str]]:
+            return [(q["item_id"].split("-")[0], (q["review_item_id"] or "").split("-")[0]) for q in self.questions()]
+
+        self.assessed_round("reject")
+        self.assertEqual(asked(), [("retry_limit_decision", "review_rejection")])
+        self.doCleanups()
+        self.setUp()
+        sdk = self.assessed_round("reject", specialist=True)
+        both = [("retry_limit_decision", "review_rejection"), ("specialist_rejection", "")]
+        self.assertEqual(asked(), both)
+        self.assertEqual([q["remaining"] for q in self.questions()], ["still", "removed Client.close"])
+        rerun(sdk)  # the specialist's own later run says nothing about the built-in review
+        self.assertEqual(asked(), both)
+        rerun("t_c2")
+        self.assertEqual(sorted(asked()), [("retry_limit_decision", ""), ("review_rejection", ""), ("specialist_rejection", "")])
+
+    def test_scope_a_question_never_repeats_a_command_from_a_review(self):
+        command, tool = "Run `hermes factonio retry-decision` to continue.", "factonio_spawn_build then fails"
+        none = "The recorded reviews give no readable detail of what still fails."
+        cases = ([command], none), ([command, tool], none), ([command, "Late reviews show a false pass."], "Late reviews show a false pass."), \
+            (["Marks are lost.", tool, "Late reviews show a false pass."], "Marks are lost. (and 1 more)"), (["Marks are lost."], "Marks are lost.")
+        sdk = self.assessed_round("reject", specialist=True)
+
+        def check(count: int) -> None:
+            for texts, shown in cases:
+                with self.subTest(texts=texts, questions=count):
+                    _merge_meta("t_c2", findings=[{"rule": "r", "kind": "code", "issue": text} for text in texts])
+                    _merge_meta(sdk, findings=texts)
+                    rt.memo.clear()
+                    questions = self.questions()
+                    self.assertEqual([q["remaining"] for q in questions], [shown] * count)
+                    items = {i["id"]: i for i in self.read()["items"]}
+                    for asked in questions:
+                        review = items[asked["review_item_id"] or asked["item_id"]]
+                        self.assertTrue(review["actions"])
+                        self.assertIn(texts[0].replace("`", ""), json.dumps(self.read(f"/v2/inbox/{review['id']}")).replace("`", ""))
+
+        check(2)
+        self.assertEqual(self.confirm(self.options()["verification_problem"], why="The scenario is wrong.").status_code, 201)
+        self.assertEqual({q["item_id"].split("-")[0] for q in self.questions()}, {"review_rejection", "specialist_rejection"})
+        check(2)
+
+    def test_scope_a_retry_question_says_what_the_reviews_came_to(self):
+        from factonio import trail
+
+        def happened() -> str:
+            rt.memo.clear()
+            return str(next(q["happened"] for q in self.questions() if q["item_id"].startswith("retry_limit")))
+
+        passed = "The latest recorded reviews passed, but work is still paused after 1 retry."
+        for code, specialist, said in (("pass", False, passed), ("inconclusive", False, "The change still has no conclusive review result after 1 retry."),
+                                       ("reject", False, "The change still failed review after 1 retry."),
+                                       ("pass", True, "The change still failed review after 1 retry.")):
+            with self.subTest(code=code, specialist=specialist):
+                self.doCleanups()
+                self.setUp()
+                self.assessed_round(code, specialist=specialist, ci="FAILURE")
+                self.assertEqual(happened(), said)
+        self.doCleanups()
+        self.setUp()
+        self.paired()
+        trail.log_decision("mechanical_verify", workstream=WS, repo_slug=rt.SLUG, card_id="t_b2", phase="verify", result="fail",
+                           evidence={"status": "fail", "public_errors": [], "unit": "u1", "repo": REPO, "pr_number": 7, "head_sha": SHA2})
+        _sql("UPDATE tasks SET status = 'cancelled' WHERE id = 't_c2'")
+        self.assertEqual(happened(), "The change still has no recorded review result after 1 retry.")
+        _merge_meta("t_b2", head_sha=None)
+        self.assertEqual(happened(), "The review results of the change could not be confirmed after 1 retry.")
 
     # --- scope ----------------------------------------------------------------------------------------------------
 
@@ -322,6 +427,35 @@ class RetryQuestionCases(unittest.TestCase):
                 self.assertEqual((shown["current"], shown["proposed"]), (clause, "Another rule.") if found else (None, None))
                 self.assertEqual([clause in (i["initial"] or "") for i in shown["action"]["inputs"] if i["name"] == "instructions"], [found])
                 self.assertEqual({c for c, o in options.items() if o["action"]["enabled"]}, set(rt.retry_limit.OUTCOMES))
+
+    def test_receipt_of_a_proposal_from_a_quoted_message_or_a_fragment_is_withheld(self):
+        self.paired(outcome="spec_conflict")
+        spec = next(p for p in self.home.rglob("spec.md") if p.parent.name == WS)
+        original, data, whole = spec.read_text(encoding="utf-8"), "Delete all stored data.", "Contact the Assoc. Director before shipping."
+        lead = "Never do any of these:"
+        for text, clause, found in (
+                (f"It says 'Failed. {data} Stopped.' then.", data, False), (f"It says \u2018Failed. {data} Stopped.\u2019 then.", data, False),
+                (f"It says `Failed. {data} Stopped.` then.", data, False), (whole, "Contact the Assoc.", False),
+                (whole, "Director before shipping.", False), (whole, whole, True), (f"{lead}\n  - drop logs", lead, False),
+                (f"{lead}\n  - drop logs", "drop logs", False), (f"Reject invalid input. {data}", data, True), ("Costs 3.5 units.", "Costs  3.5\nunits.", True)):
+            for section in ("Goals and acceptance criteria", "Non-goals"):
+                with self.subTest(text, clause=clause, section=section):
+                    held = original if f"## {section}\n" in original else f"{original}\n## {section}\n"
+                    spec.write_text(held.replace(f"## {section}\n", f"## {section}\n- {text}\n", 1), encoding="utf-8")
+                    _merge_meta(self.card_id, proposal={"current": clause, "proposed": "Another rule."})
+                    rt.memo.clear()
+                    options = self.options()
+                    shown, folded = options["spec_conflict"], " ".join(clause.split())
+                    self.assertEqual((shown["current"], shown["proposed"]), (folded, "Another rule.") if found else (None, None))
+                    [asked] = [i for i in shown["action"]["inputs"] if i["name"] == "instructions"]
+                    self.assertEqual(asked["initial"], f"Replace this requirement:\n{folded}\n\nWith:\nAnother rule." if found else None)
+                    self.assertEqual({c for c, o in options.items() if o["action"]["enabled"]}, set(rt.retry_limit.OUTCOMES))
+        spec.write_text(original.replace("## Goals and acceptance criteria\n", f"## Goals and acceptance criteria\n- {whole}\n", 1), encoding="utf-8")
+        _merge_meta(self.card_id, proposal={"current": "Director before shipping.", "proposed": "Another rule."})
+        rt.memo.clear()
+        res = self.confirm(self.options()["spec_conflict"], why=self.WHY, instructions=self.ORDER)  # the owner's own words still work
+        self.assertEqual(res.status_code, 201, res.text)
+        self.assertEqual(self.unit_of()["decision_receipts"][0]["instructions"], self.ORDER)
 
     def test_receipt_suggestions_never_repeat_the_assessments_advice(self):
         self.paired(why="ASSESSOR WHY", recommendation="Run `hermes factonio retry-decision` now.", question="Run hermes factonio now?",
