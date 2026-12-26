@@ -19,6 +19,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._mechanical_verify import _feature_repo, _git, _register_repo
+from tests._repeat_fixtures import unpinned_decisions
 from tests._repo_fixtures import _complete, _get_task, _set_repo_field, _task_count, _trail_rows, known_workstream
 from tests.test_verify_panel import _cli, _tools
 
@@ -34,6 +35,7 @@ from factonio.verification import rounds as rn
 from factonio.verification import specialist_rerun as sr
 from factonio.verification.panel_parts import stamps as ps
 
+setUpModule = unpinned_decisions
 WS = "t-rerun"
 UNIT = "u1"
 SPECIALISTS = [

@@ -21,6 +21,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.verification import findings_ledger as fl, retry_assessment as ra, retry_wake_notice as wn  # noqa: E402
 from tests._repeat_fixtures import (  # noqa: E402
     BLOCKER, CONTROLS, LINKED, Edit, TestRepeatedBlockerCore, _corrects, _meta, _open, archive, repeat_board,
+    unpinned_decisions as setUpModule,  # noqa: F401
 )
 from tests.finding_retry_cases import TestFindingRetryCore  # noqa: E402
 from tests.retry_continuation_cases import TestActionOwedCore  # noqa: E402

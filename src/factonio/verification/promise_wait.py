@@ -65,10 +65,6 @@ class TermsReplaced(ValueError):
     """The assessment no longer describes the Unit's newest finished round, so terms reviewed on it are stale."""
 
 
-class TermsContradicted(ValueError):
-    """The records name another Unit, delivery, head or base than the one reviewed: not missing proof, but proof against it."""
-
-
 class RetryFacts(NamedTuple):
     """One read of what a Unit's Retry choices rest on. ``cards`` carry their ``parents`` and leave out replaced
     specialist attempts; ``rounds`` are the Workstream's ``spawn_verify`` rows, ``receipts`` its Mechanical Verification rows
@@ -94,7 +90,7 @@ def _assessed_build(facts: RetryFacts, card: Mapping[str, Any]) -> tuple[Mapping
     is finished, any other ``ValueError`` when ``card`` is stamped for another Repository, Workstream or Unit."""
     if assessment_stamps(card.get("body")) != (facts.repo["repo"], facts.workstream, facts.unit) \
             or not stamped_for(card.get("body"), facts.unit):
-        raise TermsContradicted(f"assessment Card {card['id']} is not stamped for this Repository, Workstream and Unit")
+        raise ValueError(f"assessment Card {card['id']} is not stamped for this Repository, Workstream and Unit")
     builds = unit_builds(facts.cards, facts.unit)
     if not builds or not assesses_build(card, str(builds[-1]["id"])):
         raise TermsReplaced(f"assessment Card {card['id']} does not assess the Unit's newest Build")
@@ -141,14 +137,14 @@ def _reviewed_head(facts: RetryFacts, build: Mapping[str, Any], target: ReviewTa
     seen = {r["head_sha"] for r in reports} | {r.get("head_sha") for r in receipts}
     head = seen.pop() if len(seen) == 1 else None
     if not isinstance(head, str):
-        raise (TermsContradicted if seen else ValueError)(f"the round of Build {build['id']} records no single reviewed head")
+        raise ValueError(f"the round of Build {build['id']} records no single reviewed head")
     known, reviewed = _known(facts), target._replace(head_sha=head.lower())
     cards = {str(c["id"]): c for c in facts.cards}
     claims = [*((cards[r["card_id"]], r["metadata"]) for r in reports), *(({}, r) for r in receipts),
               ({}, {} if row is None else row["evidence"])]
     if any(contradicts_target(known, card, said, reviewed) for card, said in claims) \
             or len({base, *(said.get("base_branch") for _, said in claims)} - {None}) > 1:
-        raise TermsContradicted(f"the round of Build {build['id']} does not name exactly the target that Build delivered")
+        raise ValueError(f"the round of Build {build['id']} does not name exactly the target that Build delivered")
     return reviewed.head_sha
 
 

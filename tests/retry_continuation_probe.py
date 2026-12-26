@@ -1,6 +1,6 @@
 """What the store of a recorded Retry decision shows after each check of the production drain, as one JSON report.
 
-``python3 -B -m tests.retry_continuation_probe --case restart|lost-reply|overlap|pause|rerun|moved|idle`` builds one Unit at
+``python3 -B -m tests.retry_continuation_probe --case restart|lost-reply|overlap|pause|rerun|moved|drift|incomplete|idle`` builds one Unit at
 its Retry limit in disposable stores and a local Git checkout (`tests._retry_world`), starts from an already committed
 decision and observes only what the reopened stores and refs hold. No live service, owner action or worker-guard change;
 exit 0 is a completed observation, a legitimate refusal included; a racing process that fails or never ends is an error. ``--expect-build`` instead asserts (exit 1) that the
@@ -8,17 +8,20 @@ observations hold exactly one ready Build that continues the reviewed delivery. 
 
 ``input.expected`` is what the fixture recorded (the owner's direction and, apart from it, the rationale; the assessment; the
 open findings; the promise digest of its `spec.md`) and each new Card's ``content`` is what its reopened body holds of the
-same facts, so the two can be compared. All of it is synthetic.
+same facts, so the two can be compared. All of it is synthetic. Each observation's ``delivery`` puts the reviewed identity, the
+one the admission last observed and the one Git holds now side by side.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
 import sys
 from functools import partial
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+from unittest import mock
 
 from tests import _retry_world as world
 from tests._env import isolated_hermes_home
@@ -28,7 +31,7 @@ from factonio.foundation.retry_decision import INSTRUCTED_CHOICES  # the imports
 from factonio.verification.retry_assessment import decision_effect, promise_digest
 from factonio.verification.retry_wake_notice import FIRST_ACTION
 
-CASES = ("restart", "lost-reply", "overlap", "pause", "rerun", "moved", "idle")
+CASES = ("restart", "lost-reply", "overlap", "pause", "rerun", "moved", "drift", "incomplete", "idle")
 CHOICES = ("complete_fix", "different_approach", "spec_conflict", "verification_problem")
 _HEADER = re.compile(r"^- ([A-Z][A-Za-z -]+): (.*)$", re.MULTILINE)
 _SHOWN = ("Workstream", "Unit", "Retry decision", "Amendment", "Amendment for decision", "Retry continuation", "Seed branch",
@@ -80,7 +83,7 @@ class Observer:
 
     def __init__(self, w: RetryWorld) -> None:
         self.w, self.cards, self.tips, self.seen = w, w.cards(), w.branches(), list[dict[str, Any]]()
-        self.charged = w.charged()
+        self.charged, self.requests = w.charged(), list[dict[str, Any]]()
 
     def look(self, event: str) -> None:
         new = sorted(self.w.cards() - self.cards)
@@ -92,7 +95,22 @@ class Observer:
             "schedule": self.w.schedule(), "new_cards": found, "new_builds": sum(c["phase"] == "build" for c in found),
             "retries_charged": self.w.charged() - self.charged,
             "new_branches": {k: v for k, v in self.w.branches().items() if k not in self.tips},
-            "reviewed_branch": self.w.branches().get(BRANCH)})
+            "reviewed_branch": self.w.branches().get(BRANCH), "delivery": self.delivery(), "requests_by_hand": [*self.requests]})
+
+    def delivery(self) -> dict[str, Any]:
+        row = trail("SELECT pins_json, admitted_json FROM retry_continuations WHERE decision_id = ?", self.w.decision_id)[0]
+        pins, tips = json.loads(row["pins_json"]), self.w.branches()
+        return {"reviewed": {"target": pins.get("target"), "round": pins.get("round")},
+                "last_observed": None if row["admitted_json"] is None else json.loads(row["admitted_json"]),
+                "now": {"branch": BRANCH, "head_sha": tips.get(BRANCH), "base_branch": self.w.base if self.w.base in tips else None}}
+
+    def ask(self, event: str, request: Callable[[], Any]) -> None:
+        """One request by hand, and what it was told."""
+        try:
+            self.requests.append({"request": event, "outcome": "accepted", "card_id": request()["task_id"]})
+        except ValueError as exc:
+            self.requests.append({"request": event, "outcome": "refused", "reason": str(exc)})
+        self.look(event)
 
     def drain(self, event: str, *, crash_after: str = "", due: bool = True) -> None:
         if due:
@@ -106,21 +124,26 @@ LOST = {"build": "a process created the Card and died before it could record it"
         "handoff": "a process recorded the handoff, which needs no Card, and died before anyone heard of it"}
 
 
-def _overlap(w: RetryWorld, choice: str) -> None:
-    from factonio.orchestrator import spawn_build_card
-    from factonio.orchestrator.retry_limit import spawn_amendment
+def _drift(w: RetryWorld) -> None:
+    """One check of the production drain whose reviewed branch gets a commit right after the last matching observation, while the
+    Card is still uncommitted."""
+    from factonio.orchestrator import retry_continuation, retry_pins
 
-    manual = partial(spawn_amendment, REPO, WS, w.unit, "approach" if choice == "different_approach" else choice, "By hand") \
-        if decision_effect(w.mode, choice) == "amendment" else partial(  # refused when the decision allows no Build
-            spawn_build_card, REPO, WS, "By hand", "Fix", unit=w.unit, idempotency_key="manual-key")
-    race(drain_in_new_process, drain_in_new_process, by_hand=[manual])
+    real = retry_pins.record_admission
+
+    def observed(*args: Any, **kwargs: Any) -> None:
+        real(*args, **kwargs)
+        w.advance("a = 9\n")
+    with mock.patch.object(retry_pins, "record_admission", observed):
+        retry_continuation.drain(None)
 
 
 def observe(case: str, *, unit: Optional[str], mode: str, choice: str, driver: str) -> dict[str, Any]:
     with retry_world(unit=unit, mode=mode, choice=choice, driver=driver) as w:
         watch, reviewed = Observer(w), choice in INSTRUCTED_CHOICES  # the reason of those is apart from the instructions
         expected = _expected(w, reviewed)
-        w.commit(reviewed=reviewed)
+        with w.unreadable_spec() if case == "incomplete" else contextlib.nullcontext():
+            w.commit(reviewed=reviewed and case != "incomplete")  # terms are never reviewed on what cannot be read
         watch.look("the decision is committed; its response, notice and driver are lost")
         if case == "pause":
             pause_id = w.pause()
@@ -135,9 +158,16 @@ def observe(case: str, *, unit: Optional[str], mode: str, choice: str, driver: s
             action = FIRST_ACTION[decision_effect(mode, choice)]
             watch.drain(LOST[action], crash_after=action)
         elif case == "overlap":
-            _overlap(w, choice)
+            race(drain_in_new_process, drain_in_new_process, by_hand=[partial(w.by_hand, idempotency_key="manual-key")])
             watch.look("one manual request and two processes raced")
+        elif case == "drift":
+            _drift(w)
+            watch.look("the branch moved after the last observation and before the Card was committed")
+        elif case == "incomplete":
+            watch.ask("requested by hand once the Specification could be read again", partial(w.by_hand, idempotency_key="manual-key"))
         watch.drain("checked in a new process")
+        if case == "incomplete":
+            watch.ask("requested by hand again", partial(w.by_hand, idempotency_key="manual-key"))
         watch.drain("checked again in another process")
         pins = json.loads(trail("SELECT pins_json FROM retry_continuations")[0]["pins_json"])
         return {"case": case, "input": {

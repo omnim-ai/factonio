@@ -6,6 +6,8 @@ only, no forge, no Git process.
 `retry_limit.spawn_amendment_locked`), so for a manual request, a replay and `retry_continuation`'s drain alike, under
 `kanban_spawn_lock`: not pinned (the older rules), owed (exactly the reviewed delivery), used (never again), a later Build
 the decision still allows, or refused. Whatever is stale, missing or unreadable refuses; it is never an ordinary request.
+Its `fence` is the last admission check: stored evidence first, then the live delivery, whose observation is kept
+(`retry_continuations.record_admission`) before the Card commits.
 The rules are `verification.retry_wake_notice`'s.
 """
 
@@ -15,6 +17,7 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
@@ -29,19 +32,19 @@ from ..repos.forge import FORGE_ERRORS, inspect_forge_change_identity
 from ..repos.git_ops import verify_commit
 from ..metrics.card_scope import read_retry_records
 from ..trail import query_decisions_in_append_order
-from ..trail.retry_continuations import retry_continuation
+from ..trail.retry_continuations import newest_row, record_admission, retry_continuation
 from ..verification.findings_ledger import GROUP_OPEN_CODE, ledger_groups, unit_builds, unit_receipts
 from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase_from_card, parse_unit_slug
-from ..verification.promise_wait import RetryFacts, TermsContradicted, TermsReplaced, retry_terms
+from ..verification.promise_wait import RetryFacts, retry_terms
 from ..verification.retry_assessment import (
     RETRY_LIMIT_DECISION, assessment_metadata, decision_effect, governing_decision, newest_assessment, newest_run_id,
     parse_amendment_stamp, parse_retry_decision_stamp, render_decision,
 )
 from ..verification.retry_wake_notice import (
-    FIRST_ACTION, Outcome, allows_later_build, change_label, continuation_stamp_line, continuation_step, existing_action,
-    first_action_card, outcome_card, parse_continuation_stamp, render_continuation, rerun_only, reviewed_gaps, target_label,
-    unproven,
+    FIRST_ACTION, LiveDelivery, Outcome, admission, allows_later_build, change_label, continuation_stamp_line, continuation_step,
+    delivery_change, existing_action, first_action_card, outcome_card, parse_continuation_stamp, pin_gaps, render_continuation,
+    rerun_only, reviewed_gaps, target_label, unproven,
 )
 from ..verification.review_correction import (
     BASE_DECISIONS, REVIEWED_BASE, FindingFacts, RetryRoute, ReviewTarget, continuation_route, delivered_target, delivery_target, recorded_base,
@@ -55,20 +58,19 @@ from .run_documents import DocumentUnreadable, spec_token
 
 _EVIDENCE_PHASES = frozenset({"build", SPECIALIST_PHASE, *VERIFY_PHASES})
 _UNREADABLE = (ValueError, OSError, sqlite3.Error, StateUnknown, RuntimeError, LookupError, TypeError)
+_LOST = (OSError, sqlite3.Error, StateUnknown, StoreUnreadable)  # what proves no change, only that nothing can be read now
 SPAWNS = ("spawn_build", "spawn_amendment")
 LIVE_READ_S = 10.0  # one hosted identity read; the last one holds the board's write lock
 
 
 class FirstAction(NamedTuple):
     """The admitted first action of a pinned decision: the reviewed delivery it continues, its header line (``""`` for one
-    by hand that the pins do not wholly prove) and what binds its Card to that delivery until it is committed. ``proven``:
-    the delivery is on record."""
+    by hand after a re-run of the assessment) and what binds its Card to that delivery until it is committed."""
 
     pins: Mapping[str, Any]
     route: RetryRoute
     stamp: str
     start: ReviewedStart
-    proven: bool
 
 
 class ContinuationRefused(ValueError):
@@ -107,7 +109,7 @@ def _reviewed_delivery(facts: FindingFacts, builds: list[dict[str, Any]], receip
     linked = row is not None and str(row.get("card_id") or "") == str(builds[-1]["id"])
     if linked and seen is not None and ((seen.pr_number, seen.branch) != (target.pr_number, target.branch)
                                         or seen.base_branch not in (None, target.base_branch)):
-        raise TermsContradicted(f"the newest Verify round reviewed another delivery than Build {builds[-1]['id']} reports")
+        raise ValueError(f"the newest Verify round reviewed another delivery than Build {builds[-1]['id']} reports")
     if row is not None and seen is not None and round_reviewed(facts, row, builds, seen) and (seen == target or linked):
         return seen._replace(base_branch=seen.base_branch or row["evidence"].get(REVIEWED_BASE)), str(row["id"])
     for receipt in reversed(receipts):  # a round that Mechanical Verification alone ended
@@ -131,7 +133,7 @@ def _delivery(facts: FindingFacts, repair_id: str, receipts: Sequence[Mapping[st
     if base is None:
         raise ValueError("no record states the base branch of the reviewed delivery")
     if bound is not None and (target.branch is None or base != bound["branch"]):
-        raise TermsContradicted("the reviewed delivery was not built for the Workstream's integration branch")
+        raise ValueError("the reviewed delivery was not built for the Workstream's integration branch")
     route = continuation_route(target, repair.get("body"), NO_ROUTE, base=base)
     return {"target": target._replace(base_branch=base)._asdict(), "route": route._asdict(), "round": review}
 
@@ -143,6 +145,13 @@ def _integration(workstream: str) -> Optional[dict[str, Any]]:
     if bind.state != "bound":
         raise StoreUnreadable(f"the integration branch cannot be established ({bind.reason})")
     return {"branch": bind.branch, "revision": bind.revision, "repo_slug": bind.repo_slug}
+
+
+def _as_reviewed(card: dict[str, Any]) -> dict[str, Any]:
+    """An archived Build Card as the done one it was: tidying the board changes nothing that was reviewed. Its newest run
+    still has to be completed, and a newer round counts as ever."""
+    archived = str(card["status"]).lower() == "archived" and classify_phase_from_card(card) == "build"
+    return {**card, "status": "done"} if archived else card
 
 
 def _registration(repo: Mapping[str, Any]) -> dict[str, Any]:
@@ -164,42 +173,39 @@ def _review(repo: Mapping[str, Any], facts: FindingFacts, repairs: list[dict[str
         query_decisions_in_append_order(BASE_DECISIONS, workstream=None), mode, 0, None, spec), card, choice)["reviewed"])
 
 
-def contradictions(pins: Mapping[str, Any], reviewed: Optional[Mapping[str, Any]]) -> list[str]:
-    """`reviewed_gaps` of a delivery on record: one that is not contradicts nothing, it only stays unproven."""
-    return reviewed_gaps(pins, reviewed) if pins.get("target") else []
-
-
 def _proof(pins: Mapping[str, Any], terms: Mapping[str, Any]) -> dict[str, Any]:
-    differs = contradictions(pins, terms)
+    differs = reviewed_gaps(pins, terms) if pins.get("target") else []
     if differs:
-        raise TermsContradicted("; ".join(differs))
+        raise ValueError("; ".join(differs))
     return {"proof": _digest(terms)}
 
 
-def _prove(pins: dict[str, Any], proof: Callable[[], Mapping[str, Any]]) -> None:
-    """Pin what ``proof`` gives, or name why it gives nothing, and whether the records speak against it."""
+def _prove(pins: dict[str, Any], proof: Callable[[], Mapping[str, Any]], *, strict: bool) -> bool:
+    """Pin what ``proof`` gives, or name why it gives nothing: a gap in one fact leaves the others on record. ``strict``: a
+    store or document that cannot be read is no gap, it raises."""
     try:
         pins.update(proof())
-    except StoreUnreadable:
-        raise
-    except ValueError as exc:
-        pins["gaps"].append(str(exc))
-        pins["contradicted"] = pins["contradicted"] or isinstance(exc, TermsContradicted | TermsReplaced)
+    except _UNREADABLE as exc:
+        if strict and isinstance(exc, _LOST):
+            raise
+        pins["gaps"].append(str(exc) or type(exc).__name__)
+        return False
+    return True
 
 
 def read_pins(repo: Mapping[str, Any], workstream: str, unit: Optional[str], choice: str, *,
               board: Optional[str], strict: bool = False, run_id: Optional[int] = None) -> dict[str, Any]:
     """The evidence of a decision ``choice`` for ``unit`` as the stores record it now; what cannot be proven is named in
-    ``gaps``, never guessed, and records that speak against each other make it ``contradicted``. ``run_id``: the assessment run whose outcome was accepted (its newest one). ``strict`` raises
-    `StoreUnreadable` for a store that cannot be read: that proves no change."""
-    pins: dict[str, Any] = {"schema": 1, "workstream": workstream, "unit": unit, "choice": choice, "gaps": [],
-                            "contradicted": False}
+    ``gaps``, never guessed, beside every fact that can. ``run_id``: the assessment run whose outcome was accepted (its
+    newest one). ``strict`` raises `StoreUnreadable` for a store that cannot be read: that proves no change."""
+    pins: dict[str, Any] = {"schema": 1, "workstream": workstream, "unit": unit, "choice": choice, "gaps": []}
     try:
         db = resolve_kanban_db_path(board)
         pins.update(board=board_generation(db), repo=_registration(repo))
         status, tasks, runs = query_workstream_cards(db, workstream=workstream)
         if status != "ok":
             raise StoreUnreadable(f"kanban.db is {status}")
+        tasks = [_as_reviewed(t) for t in tasks]
         pins["origin"] = [str(r["id"]) for r in query_decisions_in_append_order(
             ("start_workstream", WORKSTREAM_BOARD_DECISION), workstream=workstream)]
         mode = resolved_mode(workstream, tasks, runs)
@@ -223,14 +229,16 @@ def read_pins(repo: Mapping[str, Any], workstream: str, unit: Optional[str], cho
         pins["build"] = {"card_id": str(builds[-1]["id"]), "run_id": newest_run_id(runs.get(builds[-1]["id"]))}
         mechanical = mechanical_receipts(workstream)
         receipts, groups = unit_receipts(mechanical, unit), ledger_groups(facts.ledger)
-        pins.update(evidence=_evidence(facts, receipts), integration=_integration(workstream), spec=spec_token(workstream),
-                    findings=[{k: e.get(k) for k in ("id", "kind", "lane")} for e in facts.ledger["entries"]
+        pins.update(evidence=_evidence(facts, receipts), findings=[{k: e.get(k) for k in ("id", "kind", "lane")} for e in facts.ledger["entries"]
                               if e["status"] == "open"],
                     owed=[str(e["id"]) for e in groups[GROUP_OPEN_CODE]], receipts=[str(r["id"]) for r in receipts])
-        _prove(pins, lambda: _delivery(facts, str(builds[-1]["id"]), receipts, pins["integration"]))
-        _prove(pins, lambda: _proof(pins, _review(repo, facts, repairs, assessment, choice, mode, mechanical, pins["spec"])))
+        if _prove(pins, lambda: {"integration": _integration(workstream)}, strict=strict):
+            _prove(pins, lambda: _delivery(facts, str(builds[-1]["id"]), receipts, pins["integration"]), strict=strict)
+        if _prove(pins, lambda: {"spec": spec_token(workstream)}, strict=strict):
+            _prove(pins, lambda: _proof(pins, _review(repo, facts, repairs, assessment, choice, mode, mechanical, pins["spec"])),
+                   strict=strict)
     except _UNREADABLE as exc:
-        if strict and isinstance(exc, OSError | sqlite3.Error | StateUnknown | StoreUnreadable):
+        if strict and isinstance(exc, _LOST):
             why = str(exc) if isinstance(exc, StoreUnreadable | DocumentUnreadable) else type(exc).__name__
             raise StoreUnreadable(f"the evidence of the decision cannot be read now ({why})") from None
         pins["gaps"].append(str(exc) or type(exc).__name__)
@@ -295,35 +303,33 @@ def settled_action(board: Optional[str], pins: Mapping[str, Any], decision_id: s
     """``(what an already created first action settles, its Card)``, both ``None`` when there is none."""
     cards, recorded = every_card(board, pins["workstream"]), recorded_cards(pins["workstream"], decision_id)
     card = first_action_card(cards, pins, decision_id, recorded)
-    told = "" if card is None or "accepted" not in pins else _told(pins, decision_id)
-    return existing_action(cards, pins, decision_id, recorded, told), card
+    told = "" if card is None or pin_gaps(pins) else _told(pins, decision_id)
+    item = retry_continuation(decision_id)
+    return existing_action(cards, pins, decision_id, recorded, told, None if item is None else item.admitted), card
 
 
-def _base_exists(pins: Mapping[str, Any]) -> bool:
-    """Is the base of a reviewed local branch still there? Only an unbound one may be a remote-tracking branch."""
-    base, path = pins["target"]["base_branch"], Path(pins["repo"]["path"])
-    refs = [f"refs/heads/{base}", *([] if pins["integration"] else [f"refs/remotes/origin/{base}"])]
-    return any(verify_commit(path, ref) is not None for ref in refs)
-
-
-def require_live_delivery(repo: Mapping[str, Any], pins: Mapping[str, Any]) -> None:
-    """`ContinuationRefused` when the reviewed branch or open Change is no longer at its reviewed head and base;
-    ``OSError`` when that cannot be read now. A Change costs one forge command of at most `LIVE_READ_S`."""
-    target = pins["target"]
+def live_delivery(repo: Mapping[str, Any], pins: Mapping[str, Any]) -> LiveDelivery:
+    """The reviewed branch or Change as Git or the forge shows it now; ``OSError`` when that cannot be read. A Change costs
+    one forge command of at most `LIVE_READ_S`. Only an unbound local base may be a remote-tracking branch."""
+    target, path = pins["target"], Path(pins["repo"]["path"])
     if target["pr_number"] is None:
-        if verify_commit(Path(pins["repo"]["path"]), f"refs/heads/{target['branch']}") != target["head_sha"]:
-            raise ContinuationRefused(_moved("the reviewed local branch is missing or moved off its reviewed head"))
-        if not _base_exists(pins):
-            raise ContinuationRefused(_moved("the base branch of the reviewed delivery is missing"))
-        return
+        base = target["base_branch"]
+        refs = [f"refs/heads/{base}", *([] if pins["integration"] else [f"refs/remotes/origin/{base}"])]
+        return LiveDelivery(verify_commit(path, f"refs/heads/{target['branch']}"),
+                            base if any(verify_commit(path, ref) is not None for ref in refs) else None)
     try:
         live = inspect_forge_change_identity(repo, target["pr_number"], timeout=LIVE_READ_S)
     except FORGE_ERRORS as exc:
         raise OSError(f"the reviewed Change cannot be read ({type(exc).__name__})") from None
-    if live.state != "open":
-        raise ContinuationRefused(_moved("the reviewed Change is not open"))
-    if (live.head_sha, live.base_branch) != (target["head_sha"], target["base_branch"]):
-        raise ContinuationRefused(_moved("the reviewed Change is no longer at its reviewed head and base"))
+    return LiveDelivery(live.head_sha, live.base_branch, live.state)
+
+
+def require_live_delivery(repo: Mapping[str, Any], pins: Mapping[str, Any]) -> None:
+    """`ContinuationRefused` when the reviewed branch or open Change is no longer at its reviewed head and base;
+    ``OSError`` when that cannot be read now (`live_delivery`)."""
+    changed = delivery_change(pins["target"], live_delivery(repo, pins))
+    if changed is not None:
+        raise ContinuationRefused(_moved(changed))
 
 
 def _moved(detail: str) -> Outcome:
@@ -356,43 +362,50 @@ def _require_route(pins: Mapping[str, Any], asked: RetryRoute) -> RetryRoute:
     return route
 
 
+def _unlocked(pins: Mapping[str, Any]) -> tuple[Any, ...]:
+    """What identifies the stored evidence that a held board transaction does not keep from changing."""
+    return newest_row(pins["workstream"]), spec_token(pins["workstream"])
+
+
 def admit_first_action(repo: Mapping[str, Any], decision_id: Optional[str], *, board: Optional[str], action: str = "build",
                        asked: RetryRoute = NO_ROUTE, automatic: bool = False) -> Optional[FirstAction]:
     """The first ``action`` of a pinned decision, once nothing was started under it, its evidence is unchanged, ``asked``
     does not contradict it and its delivery is live. ``None``, so the existing guards alone decide: a decision recorded
-    without a schedule, or a later Build of one that allows several (`allows_later_build`). A decision whose delivery was
-    never wholly on record is the owner's all the same: by hand it keeps ``asked`` while nothing it rests on changed.
-    Everything else is `ContinuationRefused`, by hand too. Under `kanban_spawn_lock`, after the limit guard."""
+    without a schedule, or a later Build of one that allows several (`allows_later_build`). Everything else is
+    `ContinuationRefused`, by hand too: a decision whose evidence was incomplete when it was recorded starts nothing. Under `kanban_spawn_lock`, after the limit guard."""
     item = None if decision_id is None else retry_continuation(decision_id)
     if item is None:
         return None
     pins, key = item.pins, item.decision_id
     found, card = settled_action(board, pins, key)
-    if found is not None and found.reason != "card_missing" and action == "build" and allows_later_build(card, pins, key):
-        return None
     gap = unproven(pins)
-    refused = found or (gap if automatic or pins["contradicted"] else None)
+    if gap is None and found is not None and found.reason != "card_missing" and action == "build" \
+            and allows_later_build(card, pins, key, item.admitted):
+        return None
+    refused = found or gap
     if refused is not None:
         raise ContinuationRefused(refused)
     if FIRST_ACTION[pins["effect"]] != action:
         raise ValueError(f"the owner's Retry-limit decision {key} allows no {action} as its first action; nothing was created")
     again = require_current(repo, pins, board=board, by_hand=not automatic)
-    route = asked if gap else _require_route(pins, asked)
-    if gap is None:
-        require_live_delivery(repo, pins)
+    route, origin = _require_route(pins, asked), "automatic" if automatic else "manual"
+    require_live_delivery(repo, pins)
 
-    def fence() -> None:
-        """Everything above once more, as the last step of the Card's own board transaction. Board writes wait for it. Git,
-        the forge and the Trail share no transaction with it: they are read as late as possible, and a local branch
-        starts at the reviewed commit whatever happens to its source."""
-        current = registered(pins)
-        if gap is None:
-            require_live_delivery(current, pins)
+    def fence(card_id: str) -> None:
+        """Everything above once more, as the last step of the Card's own board transaction, which board writes wait for:
+        the stored evidence first, the live delivery last. The Trail and `spec.md` are not locked meanwhile, so whatever is
+        recorded there during that read starts over. Git and the forge may move after it: the Card stays on what was
+        observed, and that observation is on record before the Card commits."""
+        current, stored = registered(pins), _unlocked(pins)
         require_current(current, pins, board=board, by_hand=again)
-    start = ReviewedStart(key[2:10], None if gap else pins["target"]["head_sha"], fence, item.assessment_card_id, key)
-    stamp = "" if gap or again else continuation_stamp_line(
-        "automatic" if automatic else "manual", target_label(pins["repo"]["repo"], pins["target"]))
-    return FirstAction(pins, route, stamp, start, gap is None)
+        require_live_delivery(current, pins)
+        observed_at = datetime.now(timezone.utc).isoformat()
+        if _unlocked(pins) != stored:
+            raise StoreUnreadable("something was recorded while the reviewed delivery was read; nothing was created. Ask again")
+        record_admission(key, {**admission(pins, card_id, origin), "observed_at": observed_at})
+    start = ReviewedStart(key[2:10], pins["target"]["head_sha"], fence, item.assessment_card_id, key)
+    stamp = "" if again else continuation_stamp_line(origin, target_label(pins["repo"]["repo"], pins["target"]))
+    return FirstAction(pins, route, stamp, start)
 
 
 def admit_amendment(repo: Mapping[str, Any], decision_id: Optional[str], *, board: Optional[str], automatic: bool
@@ -406,7 +419,7 @@ def admit_amendment(repo: Mapping[str, Any], decision_id: Optional[str], *, boar
     first = admit_first_action(repo, decision_id, board=board, action="amendment", automatic=automatic)
     return AdmittedAmendment() if first is None else AdmittedAmendment(
         None, first.stamp, first.start.fence,
-        change_label(first.pins["repo"]["repo"], first.pins["target"]) if first.proven else None, first.start.source_card)
+        change_label(first.pins["repo"]["repo"], first.pins["target"]), first.start.source_card)
 
 
 def _used_by(card: Mapping[str, Any], workstream: str) -> Optional[str]:
@@ -436,7 +449,7 @@ def replayed_first_action(card_id: str, workstream: str, unit: Optional[str], *,
         raise ContinuationRefused(found)
     if item.pins["unit"] != unit:
         raise ValueError(f"the idempotency_key names Card {card_id} of another Unit; nothing was created")
-    return asked if unproven(item.pins) else _require_route(item.pins, asked)
+    return _require_route(item.pins, asked)
 
 
 def continued_build(repo: Mapping[str, Any], first: FirstAction, decision_id: str) -> SelectedRetry:

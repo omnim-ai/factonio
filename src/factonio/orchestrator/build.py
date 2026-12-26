@@ -167,7 +167,7 @@ def seed_worktree_branch(
     A requested ``seed_branch`` that does not seed a new branch raises ``ValueError`` (no card is created); a
     plain stacked spawn soft-fails to an unpinned branch. A ``reviewed`` local continuation starts at the reviewed commit.
     """
-    if reviewed is not None and reviewed.head_sha is not None and seed_branch is not None:
+    if reviewed is not None and seed_branch is not None:
         return {}, {"branch_name": seed_reviewed_branch(repo_path, project_slug, "retry", reviewed.token, reviewed.head_sha)}
     refusal = None if seed_branch is None else f"seed_branch {seed_branch!r} could not seed a Retry branch"
     candidate, seed = seed_card_branch(repo_path, project_slug, "stack" if seed_branch is None else "retry", seed_source,
@@ -198,13 +198,12 @@ def _first_build(workstream: str, board: Optional[str], repo: Mapping[str, Any],
         if start is not None:
             raise ValueError("the owner's decision has no first Build left to start; no Build Card was created")
         return selected, ""
-    if first.proven and first.route.seed_branch is not None:
+    if first.route.seed_branch is not None:
         validate_seed_branch(repo, first.route.seed_branch, base_branch=first.route.base_branch,
                              stack_parent_pr=first.route.stack_parent_pr, integration=integration)
         if integration is not None:
             require_same_target(workstream, board, first.route.seed_branch, integration, runs, str(repo["repo"]))
-    chosen = selected or (continued_build(repo, first, decision_id) if first.proven else SelectedRetry(asked))
-    return chosen._replace(reviewed=first.start), first.stamp
+    return (selected or continued_build(repo, first, decision_id))._replace(reviewed=first.start), first.stamp
 
 
 def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],

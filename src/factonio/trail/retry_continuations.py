@@ -2,11 +2,12 @@
 
 `enroll_on` adds one ``retry_continuations`` row inside the transaction that appends the owner's ``retry_limit_decision``,
 so neither exists without the other. The row is a schedule, never authority: its pins (the evidence the owner decided on)
-are immutable and only ``outcome``, ``attempts`` and ``due_at`` move. `due_now` is the idle read, one indexed lookup.
+are immutable and only ``outcome``, ``attempts``, ``due_at`` and ``admitted`` move. `due_now` is the idle read, one indexed lookup.
 `claim` leases one due row, so an interrupted drain is retried when the lease ends. `settle` records a changed outcome as
 one reserved ``retry_continuation`` row on the assessment Card together with the next check; an unchanged one only moves
 the schedule. Either happens only while the row is still as its check read or leased it, so a check that outlived its
-lease never undoes what a later one settled. Decisions recorded before this table existed have no row and are never backfilled.
+lease never undoes what a later one settled. `record_admission` keeps what the last check of a first action observed, written
+before its Card commits: a Card it does not name was never admitted. Decisions recorded before this table existed have no row and are never backfilled.
 """
 
 from __future__ import annotations
@@ -35,14 +36,15 @@ class Continuation(NamedTuple):
     due_at: Optional[float]
     recorded_at: str
     assessment_card_id: str
+    admitted: Optional[dict[str, Any]] = None
 
 
 class _Overtaken(Exception):
     """Another drain claimed or settled the row since it was read."""
 
 
-_SELECT = ("SELECT c.decision_id, c.pins_json, c.outcome, c.attempts, c.due_at, d.ts, d.card_id FROM retry_continuations c "
-           "JOIN decisions d ON d.id = c.decision_id WHERE ")
+_SELECT = ("SELECT c.decision_id, c.pins_json, c.outcome, c.attempts, c.due_at, d.ts, d.card_id, c.admitted_json "
+           "FROM retry_continuations c JOIN decisions d ON d.id = c.decision_id WHERE ")
 
 
 def enroll_on(conn: sqlite3.Connection, decision_id: str, board: str, pins: Mapping[str, Any], due_at: float) -> None:
@@ -52,7 +54,8 @@ def enroll_on(conn: sqlite3.Connection, decision_id: str, board: str, pins: Mapp
 
 
 def _continuation(row: Any) -> Continuation:
-    return Continuation(str(row[0]), decode_evidence(row[1]), str(row[2]), int(row[3]), row[4], str(row[5]), str(row[6]))
+    return Continuation(str(row[0]), decode_evidence(row[1]), str(row[2]), int(row[3]), row[4], str(row[5]), str(row[6]),
+                        None if row[7] is None else decode_evidence(row[7]))
 
 
 def _on(conn: sqlite3.Connection, query: Callable[[sqlite3.Connection], _T], empty: _T) -> _T:
@@ -79,10 +82,10 @@ def retry_continuation(decision_id: str, *, db_path: Optional[Path] = None) -> O
     return None if found is None else _continuation(found)
 
 
-def assessed_runs(decision_ids: Sequence[str], *, conn: Optional[sqlite3.Connection] = None) -> dict[str, Any]:
-    """``{decision id: the assessment Card and run it was recorded on}`` of those with a row, read on ``conn`` when lent."""
-    def query(on: sqlite3.Connection) -> dict[str, Any]:
-        return {str(r[0]): decode_evidence(r[1]).get("assessment") for r in on.execute(
+def recorded_pins(decision_ids: Sequence[str], *, conn: Optional[sqlite3.Connection] = None) -> dict[str, dict[str, Any]]:
+    """``{decision id: the evidence it was recorded on}`` of those with a row, read on ``conn`` when lent."""
+    def query(on: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+        return {str(r[0]): decode_evidence(r[1]) for r in on.execute(
             "SELECT decision_id, pins_json FROM retry_continuations WHERE decision_id IN (SELECT value FROM json_each(?))",
             (json.dumps(list(decision_ids)),))}
     if not decision_ids:
@@ -130,6 +133,20 @@ def claim(board: str, now: float, lease_s: float, *, db_path: Optional[Path] = N
         conn.execute("UPDATE retry_continuations SET due_at = ? WHERE decision_id = ?", (now + lease_s, str(row[0])))
         return _continuation(row)._replace(due_at=now + lease_s)
     return _write(step, db_path)
+
+
+def newest_row(workstream: str, *, db_path: Optional[Path] = None) -> Optional[int]:
+    """The position of the Workstream's newest Trail row: a later one means that something was recorded since."""
+    found = _read(lambda conn: conn.execute("SELECT MAX(rowid) FROM decisions WHERE workstream = ?", (workstream,)).fetchone(),
+                  None, db_path)
+    return None if found is None else found[0]
+
+
+def record_admission(decision_id: str, admitted: Mapping[str, Any], *, db_path: Optional[Path] = None) -> None:
+    """Keep what the last check before the first action's Card commits observed. A later attempt replaces it: the Card of
+    the earlier one was rolled back."""
+    _write(lambda conn: conn.execute("UPDATE retry_continuations SET admitted_json = ? WHERE decision_id = ?",
+                                     (json.dumps(dict(admitted), sort_keys=True), decision_id)), db_path)
 
 
 def _reschedule(conn: sqlite3.Connection, item: Continuation, outcome: str, attempts: int,

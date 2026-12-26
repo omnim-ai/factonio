@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import unittest
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Sequence
 from unittest import mock
@@ -66,6 +67,11 @@ def observations(decision_id: str) -> list[dict[str, Any]]:
                   "'retry_continuation' ORDER BY rowid")
     out = [{**{k: v for k, v in r.items() if k != "evidence_json"}, "evidence": json.loads(r["evidence_json"])} for r in found]
     return [r for r in out if r["evidence"]["decision_id"] == decision_id]
+
+
+class ContinuationCase(unittest.TestCase):
+    def last(self, w: RetryWorld) -> dict[str, Any]:
+        return observations(w.decision_id)[-1]["evidence"]
 
 
 def edit(sql: str, *params: Any) -> None:
@@ -230,6 +236,29 @@ class RetryWorld:
         self.decision_id = decision_id
         return decision_id
 
+    def by_hand(self, **request: Any) -> dict[str, Any]:
+        """The decision's first action requested by hand: a Build, or the amendment its effect is (one per decision: no key)."""
+        from factonio.orchestrator import spawn_build_card
+        from factonio.orchestrator.retry_limit import spawn_amendment
+
+        if ra.decision_effect(self.mode, self.choice) != "amendment":  # refused when the decision allows no Build
+            return spawn_build_card(REPO, WS, "By hand", "Fix", unit=self.unit, **request)
+        return spawn_amendment(REPO, WS, self.unit, "approach" if self.choice == "different_approach" else self.choice, "By hand",
+                               **{k: v for k, v in request.items() if k != "idempotency_key"})
+
+    @contextlib.contextmanager
+    def unreadable_spec(self) -> Iterator[None]:
+        """`spec.md` exists but is no text meanwhile; afterwards it reads as before, or as a first one."""
+        from factonio.config.config import spec_file_path
+
+        spec = spec_file_path(WS)
+        kept = spec.read_bytes() if spec.exists() else b"# Promise\n"
+        spec.write_bytes(b"\xff")
+        try:
+            yield
+        finally:
+            spec.write_bytes(kept)
+
     def pause(self) -> str:
         """The rows of an owner's committed pause, its hold Card included; the pause's id."""
         from factonio import trail as store
@@ -305,6 +334,7 @@ DRAIN_LOG = "factonio.retry_continuation"  # what a drain survives, it logs ther
 _STEPS = {"": "", "claim": "factonio.orchestrator.retry_continuation:claim",
           "seed": "factonio.orchestrator.build:seed_worktree_branch", "build": "factonio.orchestrator.build:create_admitted_task",
           "amendment": "factonio.orchestrator.retry_limit:_create_worker_card",
+          "admission": "factonio.orchestrator.retry_pins:record_admission",
           "handoff": "factonio.orchestrator.retry_continuation:settle"}
 # Run outside this package, whose import would move the child to a home of its own.
 _CHILD = f'''
@@ -331,7 +361,7 @@ print(json.dumps(done))
 
 def drain_in_new_process(crash_after: str = "") -> list[str]:
     """The dispositions of one drain of the default board in a fresh interpreter, on the current isolated stores.
-    ``crash_after`` (``claim``, ``seed``, or the committed ``build``, ``amendment`` or ``handoff``) kills it without any
+    ``crash_after`` (``claim``, ``seed``, ``admission``, or the committed ``build``, ``amendment`` or ``handoff``) kills it without any
     cleanup right after that step: ``[]``. A check the drain could not record is an error."""
     path = os.pathsep.join([str(PLUGIN_ROOT / "src"), *filter(None, [os.environ.get("PYTHONPATH")])])
     done = subprocess.run([sys.executable, "-B", "-c", _CHILD, _STEPS[crash_after]], env={**os.environ, "PYTHONPATH": path},

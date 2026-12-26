@@ -15,9 +15,9 @@ capped (``text_truncated`` says so); counts and choice eligibility always use th
 
 from __future__ import annotations
 
-from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.retry_decision import is_reviewed
+from ..foundation.retry_decision import Ended, is_reviewed
 from ..foundation.vocabulary import ASSESS_PHASE, HOLDOUT_REDACTED
 from ..metrics.workstream_summary import block_display
 from ..verification.findings_ledger import (
@@ -69,6 +69,8 @@ UNUSABLE_LABEL = "Finished without a usable result"
 UNUSABLE_SENTENCE = "No choice can be recorded from it."
 DECIDED_BEFORE = ("The assessment ran again after you decided, so that decision no longer counts. Archive its Card; the next "
                   "Build request starts a new assessment.")
+DECIDED_UNPROVEN = ("Your decision's evidence was incomplete, so it starts nothing, even once repaired. Archive the assessment Card; "
+                    "the next Build request starts a new one.")
 _FINISH = "No Build starts until it finishes and you decide."
 LANE_REASONS: dict[str, str] = {
     status: f"The Retry assessment is {word}. You decide what happens next when it finishes."
@@ -84,7 +86,7 @@ _DECISION_STATES = frozenset({"build_allowed", "amendment", "stopped"})
 
 class RetryInputs(NamedTuple):
     """One workstream's Retry-limit inputs, exactly what the Build guard reads (`workstream_reads.load_retry_inputs`).
-    ``replaced``: the assessment Cards whose decision a re-run ended (`governing_rows`), which take no other one.
+    ``ended``: the assessment Cards whose decision does not count (`governing_rows`), which take no other one.
     ``decisions`` / ``receipts`` are ``None`` when `trail.db` exists but cannot be read: nothing is served then."""
 
     repo: Optional[Mapping[str, Any]]  # the registered Repository entry (``slug``, ``repo``), else None
@@ -97,7 +99,7 @@ class RetryInputs(NamedTuple):
     receipts: Optional[Sequence[Mapping[str, Any]]]  # Mechanical Verification rows, append order
     mode: Optional[str] = None  # the Workstream's resolved mode (start evidence first), as the Build guard reads it
     records: RetryRecords = NO_RECORDS  # the merge-only Builds and specialist reruns the Decision Trail admitted
-    replaced: Collection[str] = ()
+    ended: Mapping[str, Ended] = {}
 
 
 def outcome_name(code: str, mode: Optional[str]) -> str:
@@ -352,6 +354,14 @@ def _consequence(choice: str, result: _Result, inp: RetryInputs) -> str:
     return text.format(n=result.violations, limit=inp.max_retries)
 
 
+def _ended_words(ctx: _Ctx, card_id: Any) -> tuple[str, str]:
+    """``(label, sentence)`` of an assessment Card whose decision does not count, else blank."""
+    ended = ctx.inp.ended.get(str(card_id))
+    if ended is None:
+        return "", ""
+    return ("The evidence was incomplete", DECIDED_UNPROVEN) if ended.missing else ("The assessment ran again", DECIDED_BEFORE)
+
+
 def decision_actions(ctx: _Ctx, unit: Optional[str], card: Card, result: _Result) -> list[dict[str, Any]]:
     """The four ``record_retry_decision`` actions of an assessment Card awaiting the owner, in `OUTCOMES` order; a
     choice the recorder would refuse is served disabled with its plain reason. Never authorization: `POST
@@ -367,7 +377,7 @@ def decision_actions(ctx: _Ctx, unit: Optional[str], card: Card, result: _Result
         repo=slug, workstream=ctx.workstream, unit=unit, assessment_card_id=cid, expected_run_id=run_id, choice=choice,
         label=DIRECTED_LABELS[choice] if owner_reason_required(mode, choice) else CHOICE_LABELS[choice],
         consequence=_consequence(choice, result, ctx.inp),
-        disabled_reason=DECIDED_BEFORE if cid in ctx.inp.replaced else _choice_reason(choice, result, is_newest, mode),
+        disabled_reason=_ended_words(ctx, cid)[1] or _choice_reason(choice, result, is_newest, mode),
         owner_why=owner_reason_required(mode, choice)) for choice in OUTCOMES]
 
 
@@ -439,8 +449,10 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
     status, label, sentence = _words(state, card=card, result=result, decision=decision, used=used, limit=limit,
                                      amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit),
                                      mode=ctx.inp.mode, directed=directed, block=block)
-    if state == "owner_decision" and str((card or {}).get("id")) in ctx.inp.replaced:
-        status, label, sentence = "warn", "The assessment ran again", DECIDED_BEFORE
+    reason = blocked_reason(state, sentence, card=card, result=result, decision=decision, used=used, mode=ctx.inp.mode, block=block)
+    ended = _ended_words(ctx, (card or {}).get("id")) if state == "owner_decision" else ("", "")
+    if ended[1]:
+        status, (label, sentence), reason = "warn", ended, ended[1]
     detail = {"state": state, "status": status, "label": label, "sentence": sentence, "featured": state in FEATURED,
               "assessment": result.served if result is not None else None,
               "decision": _decision(ctx, decision) if decision is not None else None,
@@ -453,7 +465,6 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
             "used": used, "limit": limit, "outcome": result.outcome if result else None,
             "recommendation": result.served["recommendation"] if result else None} \
         if card is not None and state in ("assessment", "owner_decision") else None
-    reason = blocked_reason(state, sentence, card=card, result=result, decision=decision, used=used, mode=ctx.inp.mode, block=block)
     return {"build_id": str(builds[-1]["id"]), "detail": detail, "actions": acts, "item": item, "blocked_reason": reason,
             "live": None if live is None else {"badge": "Assessing" if state == "assessment" else "Amending",
                                                "card_id": str(live["id"])}}

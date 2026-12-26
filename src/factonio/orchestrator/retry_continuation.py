@@ -26,12 +26,12 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.vocabulary import StateUnknown, scrub_public
 from ..trail import query_decisions_in_append_order
-from ..trail.retry_continuations import CONTINUATION_DECISION, Continuation, claim, due_now, enroll_on, settle
+from ..trail.retry_continuations import CONTINUATION_DECISION, Continuation, claim, due_now, enroll_on, retry_continuation, settle
 from ..trail.store import parse_iso
 from ..verification.retry_wake_notice import (
-    AMENDMENT_REASON, FIRST_ACTION, MANUAL_ACTION, OWNER, ROUTE_OWED, Outcome, continued_unit, elapsed, failure, first_action_brief,
-    first_action_key, is_running, parse_continuation_stamp, replaces_escalation, result_of, routed, schedule,
-    target_label, timely, unproven, verification_handoff, way_on,
+    AMENDMENT_REASON, FIRST_ACTION, OWNER, ROUTE_OWED, Outcome, continued_unit, elapsed, failure, first_action_brief,
+    first_action_key, is_running, observed_drift, parse_continuation_stamp, pin_gaps, replaces_escalation, result_of, reviewed_gaps, routed,
+    schedule, target_label, timely, unproven, verification_handoff, way_on,
 )
 from .build import spawn_build_locked
 from .common import AutomaticStart, unit_field
@@ -40,7 +40,7 @@ from .pause_owner import WorkstreamArchived
 from .plan_checkpoint import PlanApprovalRequired, PlanStateUnknown
 from .retry_limit import RetryDecisionConflict, RetryLimitReached, spawn_amendment_locked
 from .retry_pins import (
-    ContinuationRefused, card_runs, contradictions, evidence_digest, read_pins, registered, require_current, require_live_delivery,
+    ContinuationRefused, card_runs, evidence_digest, live_delivery, read_pins, registered, require_current, require_live_delivery,
     settled_action,
 )
 
@@ -62,7 +62,7 @@ def pin_decision(repo: Mapping[str, Any], workstream: str, unit: Optional[str], 
 
     The evidence is read again there: a change in between is never pinned in place of what was accepted, it is recorded as
     unproven, and so is evidence that contradicts the ``reviewed`` terms of a reviewed decision. Missing proof never
-    refuses the owner's decision, unless it was ``approved`` on named evidence (`evidence_token`): other evidence then
+    refuses the owner's decision, which then starts nothing, unless it was ``approved`` on named evidence (`evidence_token`): other evidence then
     raises `RetryDecisionConflict`, and nothing is recorded."""
     accepted = read_pins(repo, workstream, unit, choice, board=board)
 
@@ -76,15 +76,12 @@ def pin_decision(repo: Mapping[str, Any], workstream: str, unit: Optional[str], 
         def check(conn: sqlite3.Connection) -> Optional[str]:
             found = existing(conn)
             if found is None:
-                differs = contradictions(accepted, reviewed)
-                gaps = [*accepted["gaps"], *differs]
+                gaps = [*accepted["gaps"], *(reviewed_gaps(accepted, reviewed) if accepted.get("target") else ())]
                 if read_pins(repo, workstream, unit, choice, board=board) != accepted:
                     if approved is not None:
                         raise replaced()
-                    differs.append("the evidence changed while the decision was recorded")
-                    gaps.append(differs[-1])
-                pins = {**accepted, "gaps": gaps, "contradicted": accepted["contradicted"] or bool(differs),
-                        "reviewed": reviewed is not None}
+                    gaps.append("the evidence changed while the decision was recorded")
+                pins = {**accepted, "gaps": gaps, "reviewed": reviewed is not None}
                 enroll_on(conn, decision_id, os.path.realpath(resolve_kanban_db_path(board)), pins, time.time())
             return found
         return check
@@ -198,7 +195,7 @@ def _decide_again(item: Continuation, board: Optional[str], outcome: Outcome) ->
         _, replaced = retry_decisions(str(item.pins["workstream"]), {card_id: card_runs(board, card_id)})
     except (ValueError, sqlite3.Error, OSError, StateUnknown):
         return outcome
-    return outcome._replace(release=way_on(item.pins, ended=True)) if replaced.get(card_id) == item.decision_id else outcome
+    return outcome._replace(release=way_on(item.pins, ended=True)) if card_id in replaced and replaced[card_id].decision_id == item.decision_id else outcome
 
 
 def _origin(card: Any) -> str:
@@ -226,16 +223,34 @@ def _counted(item: Continuation) -> Optional[str]:
                  if r["evidence"].get("decision_id") == item.decision_id and r["evidence"].get("within_target") is True), None)
 
 
+def _drift(item: Continuation, outcome: Outcome, action: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """How the delivery moved after the action was admitted, asked once: when the Card is first seen and no worker ran on it
+    yet, since its own work moves the delivery too. It changes neither the admission nor the Card."""
+    if outcome.disposition != "queued" or item.outcome.startswith("queued") or action.get("run_id") is not None:
+        return None
+    try:
+        live = live_delivery(registered(item.pins), item.pins)
+    except Exception:  # only a report: whatever fails here, the Card it is about is still recorded
+        live = None
+    return observed_drift(item.pins, live)
+
+
 def _evidence(item: Continuation, outcome: Outcome, card: Any, action: dict[str, Any], now: float,
               due_at: Optional[float]) -> dict[str, Any]:
-    pins, origin, counted = item.pins, "manual" if outcome.reason == MANUAL_ACTION else _origin(card), _counted(item)
+    pins, origin, counted = item.pins, _origin(card), _counted(item)
     took = elapsed(parse_iso(item.recorded_at).timestamp(), now, None if card is None else float(card["created_at"]))
     target = None if not pins.get("target") else target_label(pins["repo"]["repo"], pins["target"])
     extra: dict[str, Any] = {}
     if outcome.disposition == "handoff":
         extra["handoff"] = verification_handoff(pins)
+    if pin_gaps(pins):
+        extra["missing_proof"] = pin_gaps(pins)
+    if card is not None:
+        now_on_record = retry_continuation(item.decision_id)
+        extra.update(admitted=now_on_record and now_on_record.admitted, drift=_drift(item, outcome, action))
     return {"schema": 1, "decision_id": item.decision_id, "choice": pins.get("choice"), "effect": pins.get("effect"),
-            "assessment": pins.get("assessment"), "reviewed_delivery": target, **unit_field(pins.get("unit")),
+            "assessment": pins.get("assessment"), "reviewed_delivery": target, "reviewed_base": (pins.get("target") or {}).get("base_branch"),
+            "review": pins.get("round"), **unit_field(pins.get("unit")),
             "disposition": outcome.disposition, "reason": outcome.reason, "responsible": outcome.responsible,
             "release": outcome.release, "origin": origin, "recorded_at": item.recorded_at, "elapsed_s": took,
             "within_target": counted is None and timely(outcome, origin, took), "counted_in": counted, "attempts": item.attempts + 1,

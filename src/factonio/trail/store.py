@@ -274,12 +274,13 @@ BEGIN
 END""",
 )
 # The schedule of the first action each recorded Retry-limit decision still owes (`trail.retry_continuations`): the pins are
-# as immutable as the decision they commit with, only the scheduling columns move; ``due_at`` is NULL once settled.
+# as immutable as the decision they commit with, only the scheduling columns and the last admission move;
+# ``due_at`` is NULL once settled.
 MIGRATION_V6_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS retry_continuations (
     decision_id TEXT PRIMARY KEY REFERENCES decisions(id) DEFERRABLE INITIALLY DEFERRED,
     board TEXT NOT NULL, pins_json TEXT NOT NULL, outcome TEXT NOT NULL DEFAULT '',
-    attempts INTEGER NOT NULL DEFAULT 0, due_at REAL)""",
+    attempts INTEGER NOT NULL DEFAULT 0, due_at REAL, admitted_json TEXT)""",
     "CREATE INDEX IF NOT EXISTS idx_retry_continuations_due ON retry_continuations(board, due_at) WHERE due_at IS NOT NULL",
     """CREATE TRIGGER IF NOT EXISTS trg_retry_continuations_pinned
 BEFORE UPDATE OF decision_id, board, pins_json ON retry_continuations

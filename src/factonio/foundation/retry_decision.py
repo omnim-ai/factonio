@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from .vocabulary import contains_holdout_reference, is_host_path_value, is_utf8_text
 
@@ -94,32 +94,45 @@ def quoted(text: str) -> str:
     return "\n".join(f"> {line}".rstrip() for line in text.splitlines())
 
 
-# --- a decision whose assessment ran again ------------------------------------------------------------------------------
+# --- a decision that does not count -------------------------------------------------------------------------------------
 
-# What follows once an assessment ran again after an unpinned decision on it: that Card is never decided twice.
+# What follows once the decision on an assessment ended: that Card is never decided twice.
 DECIDE_AGAIN = ("archive the assessment Card on the Hermes Kanban board, then request the Build again: that starts a new "
                 "assessment to decide on")
 
 
-def decided_before(decision_id: Optional[str], card_id: Any) -> str:
-    """Why assessment ``card_id``, whose ``decision_id`` a re-run ended, waits for nobody and what starts a new one (``""``
-    without such a decision)."""
-    return "" if decision_id is None else (
-        f"the owner's decision {decision_id} no longer counts, because assessment Card {card_id} ran again after it, and "
-        f"that Card is decided once; {DECIDE_AGAIN}")
+class Ended(NamedTuple):
+    """A decision that authorizes nothing: what its evidence did not prove when it was recorded (``missing``) or, with
+    nothing missing, that its assessment ran again."""
+
+    decision_id: str
+    missing: tuple[str, ...] = ()
 
 
-def governing_rows(rows: Sequence[Mapping[str, Any]], assessed: Mapping[str, Any], newest_run: Callable[[str], Any]
-                   ) -> tuple[list[Any], dict[str, str]]:
-    """``(the ``retry_limit_decision`` rows that may still authorize work, {assessment Card: the decision on it that no
-    longer does})``. A schema-1 decision authorizes nothing once its Card ran again since the run it was recorded on
-    (``assessed``, by decision id; one recorded without a run keeps its earlier rules), which ``newest_run`` of that Card
-    tells. A reviewed row (schema 2) names its own run, so a later one never replaces what it is read from."""
-    kept, replaced = [], dict[str, str]()
+def decided_before(ended: Optional[Ended], card_id: Any) -> str:
+    """Why assessment ``card_id``, whose decision ``ended``, waits for nobody and what starts a new one (``""`` without
+    such a decision)."""
+    if ended is None:
+        return ""
+    why = f"assessment Card {card_id} ran again after it" if not ended.missing else \
+        f"its evidence was incomplete when it was recorded ({'; '.join(ended.missing)}), which no later repair completes"
+    return f"the owner's decision {ended.decision_id} does not count, because {why}, and that Card is decided once; {DECIDE_AGAIN}"
+
+
+def governing_rows(rows: Sequence[Mapping[str, Any]], pins: Mapping[str, Mapping[str, Any]], newest_run: Callable[[str], Any],
+                   gaps: Callable[[Mapping[str, Any]], Sequence[str]]) -> tuple[list[Any], dict[str, Ended]]:
+    """``(the ``retry_limit_decision`` rows that may still authorize work, {assessment Card: the decision on it that does
+    not})``. ``pins``: the evidence each was recorded on, by decision id; a row without (recorded before there were any)
+    keeps its earlier rules. One whose evidence has ``gaps`` never authorizes anything. A schema-1 one stops once its Card
+    ran again since the run it was recorded on, which ``newest_run`` of that Card tells. A reviewed row (schema 2) names its
+    own run, so a later one never replaces what it is read from."""
+    kept, ended = [], dict[str, Ended]()
     for row in rows:
-        on = assessed.get(str(row["id"]))
-        if row["evidence"].get("schema") == 1 and on and on["run_id"] != newest_run(on["card_id"]):
-            replaced[str(on["card_id"])] = str(row["id"])
-        else:
+        on, evidence = pins.get(str(row["id"])), row["evidence"]
+        missing = () if on is None else tuple(gaps(on))
+        if on is None or not missing and (evidence.get("schema") != 1
+                                          or on["assessment"]["run_id"] == newest_run(on["assessment"]["card_id"])):
             kept.append(row)
-    return kept, replaced
+        else:
+            ended[str(evidence.get("assessment_card_id"))] = Ended(str(row["id"]), missing)
+    return kept, ended

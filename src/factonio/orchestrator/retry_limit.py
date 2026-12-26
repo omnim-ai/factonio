@@ -158,7 +158,7 @@ def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any
         "amendment": "a Build waits for the done amendment Card of the owner's decision (`factonio_spawn_amendment`)",
         "none": "no Build follows this decision",
     }[awaiting]
-    nxt = decided_before(payload.get("replaced_decision_id"), payload["assessment_task_id"]) or nxt
+    nxt = payload.get("ended") or nxt
     return (f"{unit_label(unit)}: {reason} (retries used: {payload['retries_used']}, max_retries: "
             f"{payload['max_retries']}). No Build Card was created: {nxt}.")
 
@@ -193,7 +193,7 @@ def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, A
         card_id = _spawn_assessment(workstream, board, repo, unit, builds, runs, ledger, key, payload, mode, repeats)
     status = next((t.get("status") for t in tasks if str(t.get("id")) == card_id), None)
     return {"awaiting": assessment_awaiting(status), "assessment_task_id": card_id} if card_id not in replaced else \
-        {"awaiting": "assessment", "assessment_task_id": card_id, "replaced_decision_id": replaced[card_id]}
+        {"awaiting": "assessment", "assessment_task_id": card_id, "ended": decided_before(replaced[card_id], card_id)}
 
 
 def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
@@ -298,7 +298,7 @@ def require_decidable(tasks: list[dict[str, Any]], runs: Mapping[str, Any], unit
 def _refuse_decided(decided: Optional[str], card_id: str, what: str = "assessment Card") -> None:
     if decided is not None:
         raise RetryDecisionConflict(f"the owner already decided on {what} {card_id} ({decided}); it is decided once" + (
-            f". If it ran again since: {DECIDE_AGAIN}" if what == "assessment Card" else ""))
+            f". If that decision does not count: {DECIDE_AGAIN}" if what == "assessment Card" else ""))
 
 
 def require_undecided(card_id: str) -> None:

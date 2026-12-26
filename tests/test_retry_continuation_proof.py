@@ -8,6 +8,7 @@ Git ref and counts what is left: Cards, branches, charged Retries, subscriptions
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import sqlite3
 import time
@@ -18,14 +19,17 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._retry_world import (
-    BRANCH, CODE, SESSION, RetryWorld, drain_in_new_process, edit, observations, retry_world, rows, trail,
+    BRANCH, CODE, SESSION, ContinuationCase, RetryWorld, drain_in_new_process, edit, observations, retry_world, rows, trail,
 )
 from tests._harness_fixtures import _git
 from tests.test_findings_ledger import REPO, WS
 from tests.test_orchestrator_unit_guards import _run_cli
-from factonio.orchestrator import finding_retry, spawn_build_card, spawn_verification_pair  # src/ is on the path by now
+from factonio import trail as store  # src/ is on the path by now
+from factonio.config.config import spec_file_path
+from factonio.foundation.retry_decision import DECIDE_AGAIN
+from factonio.orchestrator import finding_retry, retry_pins, spawn_build_card, spawn_verification_pair
 from factonio.orchestrator import retry_continuation as rc
-from factonio.orchestrator.retry_limit import spawn_amendment
+from factonio.trail import trail_db_path
 from factonio.verification import retry_wake_notice as rn
 
 OTHER = "Another repair, from a later correction"
@@ -62,18 +66,12 @@ def subscribe(card_id: str, chat: str) -> None:
         add_notify_sub(conn, task_id=card_id, platform="local", chat_id=chat, notifier_profile="default", delivery_mode="notify+wake")
 
 
-class ProofCase(unittest.TestCase):
+class ProofCase(ContinuationCase):
     def by_hand(self, w: RetryWorld, **request: Any) -> str:
-        if w.choice == "complete_fix" or w.mode == "quick":
-            return str(spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit, **request)["task_id"])
-        reason = "approach" if w.choice == "different_approach" else w.choice
-        return str(spawn_amendment(REPO, WS, w.unit, reason, "By hand", **request)["task_id"])
+        return str(w.by_hand(**request)["task_id"])
 
     def state(self, w: RetryWorld) -> tuple[Any, ...]:
         return w.cards(), w.branches(), w.charged(), rows("SELECT task_id, platform, chat_id FROM kanban_notify_subs ORDER BY 1, 3")
-
-    def last(self, w: RetryWorld) -> dict[str, Any]:
-        return observations(w.decision_id)[-1]["evidence"]
 
     def drain(self, w: RetryWorld) -> list[tuple[str, str]]:
         w.make_due()
@@ -218,6 +216,174 @@ class TestDamagedCard(ProofCase):
             self.assertEqual(w.cards(), before)
 
 
+FORGES: tuple[Any, ...] = (False, True, "gitlab")
+MOVES: dict[str, Callable[[RetryWorld], Any]] = {
+    "head": lambda w: w.advance("a = 9\n") if w.local else w.publish(head_sha="d" * 40),
+    "base": lambda w: w.publish(baseRefName="release"),
+    "unreadable": lambda w: mock.patch.object(rc, "live_delivery", side_effect=OSError("offline")).start()}
+
+
+def where(w: RetryWorld) -> str:
+    return f"{BRANCH if w.local else f'{REPO}#7'}@{w.head}"
+
+
+def newer_round(w: RetryWorld) -> None:
+    w.verified(w.build_id, "new-rule", {"branch": BRANCH, "base_branch": "main"} if w.local else {"pr_number": 7})
+
+
+def archive_build(w: RetryWorld) -> None:
+    edit("UPDATE tasks SET status = 'archived' WHERE id = ?", w.build_id)
+
+
+class TestFinalObservation(ProofCase):
+    """The live delivery is the last thing checked before a first action commits. What moves after it is reported, not followed."""
+
+    def observed(self, w: RetryWorld, move: str) -> Any:
+        """``move`` right after the last matching observation, before the Card commits."""
+        real = retry_pins.record_admission
+
+        def then(*args: Any) -> None:
+            real(*args)
+            MOVES[move](w)
+        self.addCleanup(mock.patch.stopall)
+        return mock.patch.object(retry_pins, "record_admission", then)
+
+    def test_a_move_after_the_observation_keeps_the_admitted_action_and_is_reported(self):
+        for kwargs, hosted, move, first in itertools.product(EFFECTS, FORGES, MOVES, ("automatic", "by hand")):
+            if move == "base" and not hosted or move == "unreadable" and kwargs:
+                continue
+            with self.subTest(move, first=first, hosted=hosted, **kwargs), retry_world(hosted=hosted, **kwargs) as w:
+                w.commit()
+                cards, tips, charged, _ = self.state(w)
+                with self.observed(w, move):
+                    self.drain(w) if first == "automatic" else self.by_hand(w)
+                made, builds = self.made(w, cards), w.mode == "quick" or w.choice == "complete_fix"
+                if first == "by hand":
+                    self.drain(w)
+                mock.patch.stopall()
+                seen = self.last(w)
+                self.assertIn(f"of `{where(w)}`\n", body_of(made), "bound to what was reviewed")
+                self.assertEqual([t for n, t in w.branches().items() if n not in tips], [w.head] if builds and w.local else [])
+                self.assertEqual((seen["disposition"], seen["within_target"], w.charged()), ("queued", first == "automatic", charged + builds))
+                self.assertEqual([seen["admitted"][k] for k in ("card_id", "delivery", "base_branch")], [made, where(w), "main"])
+                reviewed, now = seen["drift"]["reviewed"], seen["drift"]["observed"]
+                self.assertEqual((reviewed, now is None), ({"head_sha": w.head, "base_branch": "main"}, move == "unreadable"))
+                self.assertFalse(now and reviewed.items() <= now.items())
+                state = self.state(w)
+                with self.assertRaises(ValueError) if builds else contextlib.nullcontext():
+                    self.by_hand(w, **({"idempotency_key": "again"} if builds else {}))
+                self.assertEqual((self.drain(w), self.state(w)), ([], state), "neither repeated nor followed")
+
+    def test_a_delivery_that_stays_or_that_its_own_worker_moved_is_no_drift(self):
+        for started in (False, True):
+            with self.subTest(started=started), retry_world() as w:
+                w.commit()
+                before = w.cards()
+                drain_in_new_process("build")
+                if started:
+                    edit("INSERT INTO task_runs (task_id, status, started_at) VALUES (?, 'running', 5)", self.made(w, before))
+                    MOVES["head"](w)
+                self.assertEqual((self.drain(w), self.last(w)["drift"]), ([("queued", "first_action")], None))
+
+    def test_stored_evidence_is_checked_first_and_what_is_recorded_during_the_last_read_starts_over(self):
+        changes: tuple[tuple[Callable[[], Any], tuple[str, str]], ...] = (
+            (lambda: store.log_decision("note", workstream=WS, repo_slug="acme-svc", result="ok", why="w"), ("queued", "first_action")),
+            (lambda: spec_file_path(WS).write_text("# Other\n", encoding="utf-8"), ("stale", "evidence_changed")))
+        for kwargs, (change, then) in itertools.product(EFFECTS, changes):
+            with self.subTest(then=then, **kwargs), retry_world(**kwargs) as w:
+                w.commit()
+                cards, order = w.cards(), list[str]()
+
+                def step(name: str, real: Any, order: list[str] = order, change: Any = change) -> Any:
+                    def call(*args: Any, **kw: Any) -> Any:
+                        out = real(*args, **kw)
+                        order.append(name)
+                        if len(order) == 4:  # stored and live before the transaction, then stored and live inside it
+                            change()
+                        return out
+                    return mock.patch.object(retry_pins, name, call)
+                with step("require_current", retry_pins.require_current), step("require_live_delivery", retry_pins.require_live_delivery):
+                    self.assertEqual(self.drain(w), [("retrying", "transient")])
+                self.assertEqual((order, w.cards()), (["require_current", "require_live_delivery"] * 2, cards))
+                self.assertEqual((self.drain(w), len(w.cards() - cards)), ([then], then[0] == "queued"))
+
+    def test_only_the_recorded_admission_proves_a_card(self):
+        for kwargs in EFFECTS:
+            action = "amendment" if kwargs and "mode" not in kwargs else "build"
+            for crash, kept in (("admission", ""), (action, None), (action, '{"card_id": "t_other"}')):
+                with self.subTest(crash, kept=kept, **kwargs), retry_world(**kwargs) as w:
+                    w.commit()
+                    cards = w.cards()
+                    drain_in_new_process(crash)
+                    if crash == "admission":  # lost right before the commit: there is no Card, and one follows
+                        self.assertEqual((w.cards(), self.drain(w)), (cards, [("queued", "first_action")]))
+                        self.assertEqual(self.last(w)["admitted"]["card_id"], self.made(w, cards))
+                        continue
+                    with contextlib.closing(sqlite3.connect(trail_db_path())) as conn, conn:
+                        conn.execute("UPDATE retry_continuations SET admitted_json = ?", (kept,))
+                    made, state = self.made(w, cards), self.state(w)[:3]
+                    with self.assertRaises(ValueError):
+                        self.by_hand(w)
+                    self.assertEqual((self.drain(w), self.state(w)[:3]), ([("conflict", "other_action")], state))
+                    self.assertEqual((self.last(w)["within_target"], self.last(w)["action"]["card_id"]), (False, made))
+
+
+class TestIncompleteEvidence(ProofCase):
+    """A decision recorded while its Specification could not be read starts nothing, however whole the records are later."""
+
+    def test_neither_order_starts_or_certifies_anything_and_the_review_stays_on_record(self):
+        for kwargs, hosted, change, first in itertools.product(EFFECTS, FORGES, (None, MOVES["head"], newer_round, archive_build),
+                                                               ("automatic", "by hand")):
+            with self.subTest(change=change, first=first, hosted=hosted, **kwargs), retry_world(hosted=hosted, **kwargs) as w:
+                with w.unreadable_spec():
+                    w.commit()
+                if change is not None:
+                    change(w)
+                state = self.state(w)
+                if first == "automatic":
+                    self.assertEqual(self.drain(w), [("unproven", "missing_proof")])
+                routed = {"seed_branch": BRANCH, "base_branch": "main"} if w.local and not kwargs else {}
+                for route in ({}, {"idempotency_key": "k"}, routed):
+                    with self.assertRaises(ValueError):
+                        self.by_hand(w, **route)
+                self.drain(w)
+                seen = self.last(w)
+                self.assertEqual((self.state(w), seen["disposition"], seen["within_target"]), (state, "unproven", False))
+                self.assertEqual([seen[k] for k in ("reviewed_delivery", "reviewed_base", "release")], [where(w), "main", DECIDE_AGAIN])
+                self.assertTrue(seen["review"] and "spec.md cannot be read whole" in str(seen["missing_proof"]))
+
+    def test_work_that_exists_under_it_is_a_conflict_and_a_lost_card_is_not_repeated(self):
+        for lost in (False, True):
+            with self.subTest(lost=lost), retry_world() as w:
+                with w.unreadable_spec():
+                    w.commit()
+                if lost:
+                    store.log_decision("spawn_build", workstream=WS, repo_slug="acme-svc", phase="build", card_id="t_x", result="spawned",
+                                       evidence={"unit": "u1", "retry_decision_id": w.decision_id})
+                else:
+                    edit("INSERT INTO tasks (id, title, body, status, tenant, assignee, skills, created_at) SELECT 't_x', title, replace(body, "
+                         "'- Default branch:', '- Retry decision: `' || ? || '`' || char(10) || '- Default branch:'), 'ready', tenant, assignee, "
+                         "skills, 9000000000 FROM tasks WHERE id = ?", w.decision_id, w.build_id)
+                state = self.state(w)[:2]
+                with self.assertRaises(ValueError):
+                    self.by_hand(w)
+                self.assertEqual((self.drain(w), self.state(w)[:2]), ([("conflict", "card_missing" if lost else "other_action")], state))
+
+    def test_an_archived_reviewed_build_is_continued_and_a_newer_round_at_its_commit_is_not(self):
+        for kwargs, newer, first in itertools.product(EFFECTS, (False, True), ("automatic", "by hand")):
+            with self.subTest(newer=newer, first=first, **kwargs), retry_world(**kwargs) as w:
+                w.commit()
+                if newer:
+                    newer_round(w)
+                archive_build(w)
+                before = w.cards()
+                if first == "by hand":
+                    with self.assertRaisesRegex(ValueError, "a newer Verify round exists") if newer else contextlib.nullcontext():
+                        self.by_hand(w)
+                self.assertEqual(self.drain(w), [("stale", "evidence_changed") if newer else ("queued", "first_action")])
+                self.assertEqual([f"of `{where(w)}`\n" in body_of(c) for c in w.cards() - before], [] if newer else [True])
+
+
 class TestReviewProof(ProofCase):
     """The assessment, its Build, the round, its reports and the delivery are one relationship, or nothing starts."""
 
@@ -349,8 +515,6 @@ class TestCompletionRoute(ProofCase):
 
 class TestHandoffGates(ProofCase):
     def close(self, w: RetryWorld) -> None:
-        from factonio import trail as store
-
         store.log_decision("close_workstream", workstream=WS, repo_slug="acme-svc", phase="gate", actor="human", result="done",
                            evidence={"card_ids": sorted(w.cards())})
 

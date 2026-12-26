@@ -21,6 +21,7 @@ from factonio.projections import memo  # noqa: E402
 from factonio.orchestrator import retry_limit, retry_review  # noqa: E402
 from factonio.orchestrator.retry_wake import wake_driving_session as _wake_driver  # noqa: E402
 from factonio.projections import retry_limit as rl  # noqa: E402
+from tests._repeat_fixtures import unpinned_decisions  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _tools  # noqa: E402
 from tests.test_retry_limit import (  # noqa: E402
@@ -32,6 +33,7 @@ RECORDED_NO_WAKE = ("Decision recorded, but Factonio could not wake the Workstre
                     "session to continue.")
 
 SLUG = REPO.replace("/", "-")
+setUpModule = unpinned_decisions
 CHOICES = ("Choose one more Build", "Choose a different approach", "Choose a Specification change",
            "Choose a verification fix")
 

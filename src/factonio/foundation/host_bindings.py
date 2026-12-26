@@ -54,7 +54,7 @@ class AdmittedAmendment(NamedTuple):
 
     existing: Optional[str] = None
     continues: str = ""
-    fence: Optional[Callable[[], None]] = None
+    fence: Optional[Callable[[str], None]] = None
     change: Optional[str] = None
     source_card: Optional[str] = None
 

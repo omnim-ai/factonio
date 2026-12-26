@@ -32,12 +32,12 @@ NO_ROUTE = RetryRoute(None, None, None)
 
 class ReviewedStart(NamedTuple):
     """What binds the first Build of an owner decision to the revision it was made on: the ``token`` that names its seeded
-    branch, the reviewed commit a local one starts at (``None``: none is on record), the ``fence`` its Card commits under, the assessment Card whose
-    proven driver hears of it when nobody else asked, and the decision."""
+    branch, the reviewed commit a local one starts at, the ``fence`` its Card commits under, the assessment Card whose proven
+    driver hears of it when nobody else asked, and the decision."""
 
     token: str
-    head_sha: Optional[str]
-    fence: Callable[[], None]
+    head_sha: str
+    fence: Callable[[str], None]
     source_card: str
     decision_id: str
 

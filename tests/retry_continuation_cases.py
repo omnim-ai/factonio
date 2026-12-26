@@ -10,20 +10,23 @@ import unittest
 from typing import Any
 
 from tests.test_findings_ledger import REPO, WS  # its import puts src/ on the path
-from factonio.foundation.retry_decision import DECIDE_AGAIN
+from factonio.foundation.retry_decision import DECIDE_AGAIN, Ended, decided_before, governing_rows
 from factonio.verification import retry_wake_notice as rn
 
 DECISION = "d_0123456789ab"
 PINS: dict[str, Any] = {
     "workstream": WS, "unit": "u1", "choice": "complete_fix", "gaps": [], "board": ["b", 1], "origin": ["d_s"],
     "repo": {"slug": "acme-svc", "repo": REPO, "path": "/r"}, "mode": "feature", "effect": "one_build",
-    "assessment": {"card_id": "t_a", "run_id": 7}, "contradicted": False, "proof": "p", "reviewed": False, "owed": ["t_c#1", "t_d#1"],
+    "assessment": {"card_id": "t_a", "run_id": 7}, "proof": "p", "reviewed": False, "owed": ["t_c#1", "t_d#1"],
     "accepted": {"body": "x", "outcome": {"outcome": "verification_problem", "recommendation": "  Re-run\n it "}}, "build": {"card_id": "t_b", "run_id": 3}, "round": "d_r", "evidence": "e",
     "target": {"pr_number": None, "branch": "feat/x", "base_branch": "main", "head_sha": "a" * 40},
     "route": {"base_branch": "main", "seed_branch": "feat/x", "stack_parent_pr": None}, "integration": None, "spec": "absent"}
 REVIEWED: dict[str, Any] = {
     "effect": "one_build", "mode": "feature", "build_card_id": "t_b", "build_run_id": 3, "reviewed_head_sha": "a" * 40,
     "change": {"pr_number": None, "branch": "feat/x", "base_branch": "main", "head_sha": "c" * 40}}
+
+
+ADMITTED = rn.admission(PINS, "t_1", "manual")
 
 
 class TestActionOwedCore(unittest.TestCase):
@@ -71,13 +74,13 @@ class TestActionOwedCore(unittest.TestCase):
                 self.assertFalse(rn.rerun_only(then, now))
 
     def test_every_dead_end_names_a_way_that_exists(self):
-        gap, against = {**PINS, "gaps": ["x"]}, {**PINS, "gaps": ["x"], "contradicted": True}
+        gap = {**PINS, "gaps": ["x"]}
         self.assertEqual(rn.way_on(PINS, ended=True), DECIDE_AGAIN)
-        for pins, by_hand, rerun in ((PINS, "restore", True), (gap, "repair", True), (against, None, True),
-                                     ({**PINS, "reviewed": True}, "restore", False), ({**gap, "reviewed": True}, "repair", False)):
+        for pins, by_hand, again in ((PINS, True, True), (gap, False, True), ({**PINS, "reviewed": True}, True, False),
+                                     ({**gap, "reviewed": True}, False, True)):
             text = rn.way_on(pins)
-            self.assertEqual((next((w for w in ("restore", "repair") if text.startswith(w)), None), DECIDE_AGAIN in text), (by_hand, rerun))
-        self.assertEqual(rn.way_on({**against, "reviewed": True}), "review the current evidence with the owner")
+            self.assertEqual((text.startswith("restore"), DECIDE_AGAIN in text), (by_hand, again))
+        self.assertEqual(rn.way_on(gap), DECIDE_AGAIN, "no repair makes an incomplete decision count")
 
     def test_only_a_build_effect_may_be_a_build(self):
         self.assertEqual(rn.FIRST_ACTION, {"one_build": "build", "directed_build": "build", "amendment": "amendment",
@@ -91,7 +94,7 @@ class TestActionOwedCore(unittest.TestCase):
         for effect, choice, want in (("one_build", "complete_fix", "queued"), ("directed_build", "spec_conflict", "queued"),
                                      ("amendment", "spec_conflict", "conflict"), ("none", "verification_problem", "conflict")):
             with self.subTest(effect):
-                found = rn.existing_action([card], {**PINS, "effect": effect, "choice": choice}, DECISION, [])
+                found = rn.existing_action([card], {**PINS, "effect": effect, "choice": choice}, DECISION, [], "", ADMITTED)
                 self.assertEqual((found.disposition, found.card_id), (want, "t_1"))
         for changed in ({"unit": None}, {"unit": "u2"}, {"workstream": "other"}, {"target": {**PINS["target"], "head_sha": "b" * 40}}):
             with self.subTest(changed=changed):
@@ -99,8 +102,14 @@ class TestActionOwedCore(unittest.TestCase):
         self.assertIsNone(rn.existing_action([card], PINS, "d_ffffffffffff", []))
 
         def judged(made: dict[str, Any], pins: dict[str, Any] = PINS, section: str = "## Fix Inventory\nfix it\n") -> Any:
-            return rn.existing_action([made], pins, DECISION, [], section)
+            return rn.existing_action([made], pins, DECISION, [], section, {**rn.admission(pins, "t_1", "manual"), "observed_at": "t"})
         self.assertEqual(judged(card).reason, "first_action")
+        for admitted in (None, {}, *({**ADMITTED, k: v} for k, v in (("card_id", "t_2"), ("origin", "automatic"), ("base_branch", "release"),
+                                                                     ("delivery", f"feat/x@{'b' * 40}")))):
+            with self.subTest(admitted=admitted):
+                self.assertEqual(rn.existing_action([card], PINS, DECISION, [], "", admitted).reason, "other_action")
+        gap = judged(card, {**PINS, "gaps": ["spec.md was unreadable"]})
+        self.assertEqual((gap.disposition, gap.reason, DECIDE_AGAIN in gap.release), ("conflict", "other_action", True))
         for old, new in (("Seed branch: `feat/x`", "Seed branch: `main`"), ("Default branch: `main`", "Default branch: `other`"),
                          ("`t_d#1` `t_c#1`", "`t_d#1`"), ("`t_d#1` `t_c#1`", "`t_d#1` `t_d#1`"), ("fix it", "fix other"),
                          ("- Unit: `u1`", "- Unit: `u1`\n- Unit: `u1`")):
@@ -122,28 +131,50 @@ class TestActionOwedCore(unittest.TestCase):
             self.assertEqual(judged({**erased, **known}).reason, "other_action", "its key outlives its text")
         self.assertEqual(rn.existing_action([erased], PINS, DECISION, ["t_1"]).reason, "other_action")
         self.assertEqual(rn.existing_action([card], PINS, DECISION, ["t_1", "t_9"]).card_id, "t_9", "one of them is lost")
+        for admitted in (None, {**ADMITTED, "card_id": "t_2"}):
+            self.assertFalse(rn.allows_later_build(card, {**PINS, "effect": "amendment"}, DECISION, admitted), "never admitted")
         for effect, made, want in (("directed_build", card, True), ("amendment", card, True), ("one_build", card, False),
                                    ("directed_build", erased, False), ("directed_build", None, False)):
-            self.assertIs(rn.allows_later_build(made, {**PINS, "effect": effect}, DECISION), want)
+            self.assertIs(rn.allows_later_build(made, {**PINS, "effect": effect}, DECISION, ADMITTED), want)
+        self.assertEqual(rn.existing_action([card], PINS, DECISION, [], "", ADMITTED).reason, "first_action")
         unstamped = {**card, "body": body.replace("- Retry continuation:", "- Note:")}
-        self.assertEqual(rn.existing_action([unstamped], PINS, DECISION, []).reason, "other_action")
+        self.assertEqual(rn.existing_action([unstamped], PINS, DECISION, [], "", ADMITTED).reason, "other_action")
         verify = {**card, "skills": '["factonio:verify-code"]'}
-        self.assertEqual(rn.existing_action([verify], PINS, DECISION, []).reason, "other_action")
+        self.assertEqual(rn.existing_action([verify], PINS, DECISION, [], "", ADMITTED).reason, "other_action")
         self.assertEqual(rn.existing_action([], PINS, "d_ffffffffffff", ["t_9"]).reason, "card_missing")
 
-    def test_the_action_of_incomplete_pins_was_requested_by_hand(self):
-        def card(phase: str) -> dict[str, Any]:
-            return {"id": "t_1", "body": f"## C\n- Retry decision: `{DECISION}`\n", "skills": f'["factonio:{phase}"]',
-                    "created_at": 1, "seq": 1}
-        for effect, phase in (("one_build", "build"), ("directed_build", "build"), ("amendment", "define")):
-            pins = {**PINS, "effect": effect, "gaps": ["the evidence changed"]}
-            for made, want in ((phase, ("queued", rn.MANUAL_ACTION)), ("verify-code", ("conflict", "other_action"))):
-                with self.subTest(effect=effect, made=made):
-                    found = rn.existing_action([card(made)], pins, DECISION, [])
-                    self.assertEqual((found.disposition, found.reason, found.card_id), (*want, "t_1"))
-            for changed, section in (({"contradicted": True}, ""), ({}, "## Fix Inventory")):
-                self.assertEqual(rn.existing_action([card(phase)], {**pins, **changed}, DECISION, [], section).reason, "other_action")
-        self.assertIsNone(rn.existing_action([], {**PINS, "gaps": ["x"]}, DECISION, []))
+    def test_a_delivery_is_the_reviewed_one_only_at_its_whole_identity(self):
+        local, sha = PINS["target"], "a" * 40
+        hosted, now = {**local, "pr_number": 7, "branch": None}, rn.LiveDelivery
+        for target, live, says in ((local, now(sha, "main"), None), (hosted, now(sha, "main"), None), (local, now("b" * 40, "main"), "moved off"),
+                                   (local, now(None, "main"), "now: missing"), (local, now(sha, None), "base branch of the reviewed delivery is missing"),
+                                   (hosted, now("b" * 40, "main"), "no longer at its reviewed head and base"), (hosted, now(sha, "release"), "on release"),
+                                   (hosted, now(sha, "main", "merged"), "not open")):
+            with self.subTest(live=live):
+                drift = rn.observed_drift({**PINS, "target": target}, live)
+                self.assertEqual(drift is None, says is None)
+                if drift:
+                    self.assertTrue(says in drift["detail"] and sha in drift["detail"], drift)
+                    self.assertEqual((drift["reviewed"], drift["observed"]), ({"head_sha": sha, "base_branch": "main"}, live._asdict()))
+        self.assertIsNone(rn.observed_drift(PINS, None)["observed"], "a delivery nobody could read is not called unchanged")
+
+    def test_only_another_round_is_called_a_newer_one(self):
+        for other, says in (("d_s", "a newer Verify round exists"), (None, "no recorded round proves the delivery any more")):
+            self.assertEqual(rn.pin_changes(PINS, {**PINS, "round": other}), [says])
+
+    def test_an_incomplete_decision_and_one_whose_assessment_ran_again_govern_nothing(self):
+        gap, blank = {**PINS, "gaps": ["x"]}, {k: v for k, v in PINS.items() if k != "assessment"}
+        for schema in (1, 2):
+            for name, pins, run, ended in (("complete", PINS, 7, None), ("unpinned", None, 8, None), ("incomplete", gap, 7, ("x",)),
+                                           ("no assessment", blank, 7, ("no recorded assessment",)), ("re-run", PINS, 8, () if schema == 1 else None)):
+                with self.subTest(name, schema=schema):
+                    row = {"id": "d_1", "evidence": {"schema": schema, "assessment_card_id": "t_a"}}
+                    kept, stopped = governing_rows([row], {} if pins is None else {"d_1": pins}, lambda _, run=run: run, rn.pin_gaps)
+                    self.assertEqual((kept, stopped), ([row], {}) if ended is None else ([], {"t_a": Ended("d_1", ended)}))
+        self.assertEqual(decided_before(None, "t_a"), "")
+        for ended, says in ((Ended("d_1"), "ran again after it"), (Ended("d_1", ("the round",)), "(the round), which no later repair completes")):
+            for part in (says, DECIDE_AGAIN, "d_1"):
+                self.assertIn(part, decided_before(ended, "t_a"))
 
     def test_only_a_route_that_failed_is_still_owed(self):
         queued, held = rn.Outcome("queued", "first_action", "d", card_id="t_1"), rn.Outcome("held", "paused", "d")
@@ -222,7 +253,8 @@ class TestActionOwedCore(unittest.TestCase):
                                (amendment(reason, change="b"), "conflict"),
                                (amendment(reason, stamps=""), "conflict")):
                 with self.subTest(choice=choice, want=want):
-                    self.assertEqual(rn.existing_action([card], pins, DECISION, []).disposition, want)
+                    admitted = rn.admission(pins, "t_2", "automatic")
+                    self.assertEqual(rn.existing_action([card], pins, DECISION, [], "", admitted).disposition, want)
             self.assertIsNone(rn.existing_action([amendment(reason, "d_ffffffffffff")], pins, DECISION, []))
             for effect, wrong in (("none", choice), ("amendment", "complete_fix")):
                 self.assertEqual(rn.existing_action([amendment(reason)], {**pins, "effect": effect, "choice": wrong}, DECISION,

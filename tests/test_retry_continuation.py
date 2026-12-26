@@ -8,12 +8,13 @@ the pure contract is `tests.retry_continuation_cases`'s, the recorders and the r
 from __future__ import annotations
 
 import contextlib
+import os
 import sqlite3
 import threading
 import time
 import unittest
 from functools import partial
-from typing import Any, Optional
+from typing import Any
 from unittest import mock
 
 from tests import _retry_world as world
@@ -22,14 +23,17 @@ from tests._harness_fixtures import _git
 from tests._repo_fixtures import _set_repo_field
 from tests._retry_world import BRANCH, SESSION, WHY, drain_in_new_process, observations, race, retry_world, rows, trail
 from tests.test_findings_ledger import REPO, WS
-from factonio.orchestrator import retry_continuation as rc  # the imports above put src/ on the path
+from factonio import trail as store  # the imports above put src/ on the path
+from factonio.config.config import spec_file_path
+from factonio.orchestrator import retry_continuation as rc
+from factonio.orchestrator.retry_limit import RetryLimitReached
 from factonio.trail import retry_continuations as rq
 from factonio.verification import retry_wake_notice as rn
 
 FINDINGS = "SELECT body, session_id, status FROM tasks WHERE id = ?"
 
 
-class WorldCase(unittest.TestCase):
+class WorldCase(world.ContinuationCase):
     def assert_one_action(self, w: world.RetryWorld, before: set[str]) -> dict[str, Any]:
         """Exactly one Card followed the decision, and further checks in this and a new process change nothing."""
         new = w.cards() - before
@@ -40,9 +44,6 @@ class WorldCase(unittest.TestCase):
         self.assertEqual((w.cards() - before, w.branches(), len(observations(w.decision_id)),
                           rows("SELECT * FROM kanban_notify_subs")), (new, *state))
         return {"id": min(new), **rows(FINDINGS, min(new))[0]}
-
-    def last(self, w: world.RetryWorld) -> dict[str, Any]:
-        return observations(w.decision_id)[-1]["evidence"]
 
 
 class TestFirstAction(WorldCase):
@@ -162,14 +163,6 @@ class TestInterruptionAndOverlap(WorldCase):
                 self.assertEqual(w.charged(), 2, "its one Build is one more charged Retry")
                 self.assert_one_action(w, before)
 
-    def manual(self, w: world.RetryWorld, key: Optional[str] = None) -> dict[str, Any]:
-        from factonio.orchestrator import spawn_build_card
-        from factonio.orchestrator.retry_limit import spawn_amendment
-
-        if w.choice != "complete_fix":
-            return spawn_amendment(REPO, WS, w.unit, "approach", "By hand")
-        return spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit, idempotency_key=key)
-
     def test_a_manual_request_first_is_the_first_action_even_archived(self):
         from hermes_cli import kanban_db
         from hermes_cli.kanban_db_connect import connect_closing
@@ -179,7 +172,7 @@ class TestInterruptionAndOverlap(WorldCase):
                 with self.subTest(choice=choice, archived=archived), retry_world(choice=choice) as w:
                     before = w.cards()
                     w.commit()
-                    made = self.manual(w, "my-key")["task_id"]
+                    made = w.by_hand(idempotency_key="my-key")["task_id"]
                     self.assertIn(f"- Retry continuation: `manual` of `{BRANCH}@{w.head}`\n", rows(FINDINGS, made)[0]["body"])
                     if archived:
                         with connect_closing() as conn:
@@ -188,18 +181,6 @@ class TestInterruptionAndOverlap(WorldCase):
                     seen = self.last(w)
                     self.assertEqual((seen["action"]["card_id"], seen["origin"], seen["within_target"]), (made, "manual", False))
                     self.assert_one_action(w, before)
-
-    def test_a_manual_request_after_the_automatic_action_gets_no_second_one(self):
-        for choice in ("complete_fix", "different_approach"):
-            with self.subTest(choice), retry_world(choice=choice) as w:
-                before = w.cards()
-                w.commit()
-                rc.drain(None)
-                (made,) = w.cards() - before
-                with contextlib.suppress(ValueError):
-                    out = self.manual(w, "late-key")
-                    self.assertEqual((out["task_id"], out["replayed"]), (made, True))
-                self.assertEqual(w.cards() - before, {made})
 
     def test_concurrent_drains_and_manual_requests_make_one_card(self):
         for choice in ("complete_fix", "different_approach"):
@@ -210,7 +191,7 @@ class TestInterruptionAndOverlap(WorldCase):
                 assert item is not None
 
                 race(partial(rc.reconcile, item, None), partial(rc.reconcile, item, None),
-                     by_hand=[partial(self.manual, w, "k1"), partial(self.manual, w, "k2")])
+                     by_hand=[partial(w.by_hand, idempotency_key="k1"), partial(w.by_hand, idempotency_key="k2")])
                 w.make_due()
                 drain_in_new_process()
                 self.assertEqual(len(w.cards() - before), 1)
@@ -218,25 +199,14 @@ class TestInterruptionAndOverlap(WorldCase):
                 self.assertEqual(len([o for o in observations(w.decision_id) if o["result"] == "spawned"]), 1)
 
     def test_a_contradicting_manual_target_is_refused_and_leaves_the_action_owed(self):
-        from factonio.orchestrator import spawn_build_card
-
         with retry_world() as w:
             _git(w.repo, "branch", "other", "main")
             before, tips = w.cards(), w.branches()
             w.commit()
             with self.assertRaisesRegex(ValueError, "seed_branch contradicts the delivery"):
-                spawn_build_card(REPO, WS, "By hand", "Fix", unit="u1", seed_branch="other", base_branch="main")
+                w.by_hand(seed_branch="other", base_branch="main")
             self.assertEqual((w.cards(), w.branches()), (before, tips))
             self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
-
-    def test_a_card_that_vanished_is_no_permission_to_repeat_it(self):
-        with retry_world() as w:
-            before = w.cards()
-            w.commit()
-            made = self.manual(w)["task_id"]
-            world.edit("DELETE FROM tasks WHERE id = ?", made)
-            self.assertEqual([(o.disposition, o.reason) for o in rc.drain(None)], [("conflict", "card_missing")])
-            self.assertEqual((w.cards(), w.schedule()["due_at"]), (before, None))
 
 
 class TestStaleAuthority(WorldCase):
@@ -248,27 +218,20 @@ class TestStaleAuthority(WorldCase):
         return self.last(w)
 
     def test_a_rerun_of_the_same_assessment_card_transfers_no_authority(self):
-        from factonio.orchestrator import spawn_build_card
-        from factonio.orchestrator.retry_limit import RetryLimitReached
-
         with retry_world() as w:
             w.commit()
             w.rerun()
             builds = w.builds()
             with self.assertRaises(RetryLimitReached):  # not by hand either
-                spawn_build_card(REPO, WS, "By hand", "Fix", unit="u1")
+                w.by_hand()
             self.assertEqual(w.builds(), builds)
             self.assert_starts_nothing(w, "evidence_changed")
 
     def test_changed_deliveries_reviews_and_registrations_start_nothing(self):
-        from factonio.config.config import spec_file_path
-
         def rewind(w: world.RetryWorld) -> None:
             _git(w.repo, "branch", "-f", BRANCH, "main")
 
         def verified_again(w: world.RetryWorld) -> None:
-            from factonio import trail as store
-
             store.log_decision("spawn_verify", workstream=WS, repo_slug="acme-svc", phase="verify", card_id=w.build_id,
                                result="spawned", evidence={"unit": "u1", "branch": BRANCH, "base_branch": "main",
                                                            "head_sha": w.head})
@@ -339,31 +302,6 @@ class TestWaitsAndFailures(WorldCase):
                              [("held", "plan_approval", rn.OWNER)])
             self.assertEqual(w.cards(), before)
 
-    def test_a_store_that_cannot_be_read_now_proves_no_change(self):
-        with retry_world() as w:
-            w.commit()
-            with mock.patch("factonio.orchestrator.retry_pins.finding_facts", side_effect=sqlite3.OperationalError("locked")):
-                self.assertEqual([(o.disposition, o.reason) for o in rc.drain(None)], [("retrying", "transient")])
-            w.make_due()
-            self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
-
-    def test_an_unreadable_forge_is_retried_escalated_once_and_recovers(self):
-        with retry_world(hosted=True) as w:
-            before, ok = w.cards(), dict(w.forge.views)
-            w.commit()
-            w.forge.views.clear()
-            seen = []
-            for _ in range(rn.ESCALATE_AFTER + 1):
-                w.make_due()
-                seen += [o.disposition for o in rc.drain(None)]
-            self.assertEqual(seen, ["retrying"] * (rn.ESCALATE_AFTER - 1) + ["escalated"] * 2)
-            self.assertEqual((w.cards(), [o["result"] for o in observations(w.decision_id)]), (before, ["retrying", "escalated"]))
-            self.assertEqual((self.last(w)["responsible"], self.last(w)["within_target"]), (rn.PM, False))
-            w.forge.views.update(ok)
-            w.make_due()
-            self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
-            self.assert_one_action(w, before)
-
     def test_one_failing_decision_never_keeps_the_others_from_their_turn(self):
         with retry_world() as w:
             w.commit()
@@ -388,9 +326,6 @@ def other_base(terms: dict[str, Any]) -> dict[str, Any]:
 
 def enroll_many(count: int, *, settled: bool = False, due_at: float = 1.0) -> list[str]:
     """``count`` more recorded decisions of the default board with incomplete evidence, as `log_decision_once` writes them."""
-    import os
-
-    from factonio import trail as store
     from factonio.foundation.store_kanban import resolve_kanban_db_path
 
     board, ids = os.path.realpath(resolve_kanban_db_path(None)), []
@@ -406,8 +341,6 @@ def enroll_many(count: int, *, settled: bool = False, due_at: float = 1.0) -> li
 
 class TestStoreAndIdleWork(unittest.TestCase):
     def test_the_schedule_and_its_decision_commit_or_roll_back_together(self):
-        from factonio import trail as store
-
         def broken(conn: sqlite3.Connection) -> None:
             rq.enroll_on(conn, "d_0123456789ab", "/b", {}, 1.0)
             raise RuntimeError("power cut")
@@ -427,8 +360,6 @@ class TestStoreAndIdleWork(unittest.TestCase):
                     conn.execute("INSERT INTO retry_continuations(decision_id, board, pins_json) VALUES ('d_x', 'b', '{}')")
 
     def test_due_rows_take_turns_longest_due_first(self):
-        import os
-
         with isolated_hermes_home(stores=True):
             late, early = enroll_many(1, due_at=5.0) + enroll_many(1, due_at=2.0)
             board = os.path.realpath(os.environ["HERMES_KANBAN_DB"])
@@ -442,10 +373,6 @@ class TestStoreAndIdleWork(unittest.TestCase):
             self.assertEqual([len(rc.drain(None)) for _ in range(3)], [rc.BATCH, 2, 0])
 
     def test_an_idle_tick_is_one_indexed_read_whatever_the_history_holds(self):
-        import os
-
-        from factonio import trail as store
-
         with isolated_hermes_home(stores=True):
             for size in (3, 300):
                 enroll_many(size, settled=True)
@@ -479,8 +406,6 @@ def join_drain() -> None:
 
 def idle_work() -> dict[str, Any]:
     """What one tick without due work does: SQL statements, SQLite page reads, threads, processes and store bytes."""
-    import os
-
     from factonio.trail import store, trail_db_path
 
     statements: list[str] = []

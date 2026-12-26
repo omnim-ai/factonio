@@ -205,15 +205,15 @@ the one admission above, which proves them again, live.
 
 ### First action of a Retry decision
 
-Both recorders (`retry_limit.record_retry_decision` and `retry_review.record_reviewed_decision`) commit a
-`retry_limit_decision` together with one `retry_continuations` row. Its immutable pins are the evidence the owner decided on:
-board, start, assessment run and what it reported, newest repair Build, review, delivery, route and Specification. The
-assessment, its Build, the round and the round's reports must name one delivery, by the proof a reviewed decision needs
-(`promise_wait.retry_terms`). After merge-only Builds, the repair Build gives the scope and the newest reviewed head is the
-delivery. A decision stays unproven when that proof is missing or contradicted or its Specification cannot be read as text.
-The agent tool's approval names the same evidence, so evidence replaced before the append records nothing. Its schedule is no
-authority. Hermes's
-public `on_kanban_dispatch_tick` runs one indexed lookup, and only a due row starts the board's one drain thread
+Both recorders (`retry_limit.record_retry_decision` and `retry_review.record_reviewed_decision`) commit a `retry_limit_decision`
+together with one `retry_continuations` row. Its immutable pins are the evidence the owner decided on: board, start, assessment
+run and what it reported, newest repair Build, review, delivery, route and Specification. The assessment, its Build, the round
+and the round's reports must name one delivery, by the proof a reviewed decision needs (`promise_wait.retry_terms`). After
+merge-only Builds, the repair Build gives the scope and the newest reviewed head is the delivery. A decision is unproven when
+that proof is missing or contradicted or its Specification cannot be read as text. It keeps every fact that was proven, starts
+nothing by itself or by hand, and no later repair completes it. The agent tool's approval names the same evidence, so evidence
+replaced before the append records nothing. Its schedule is no authority. Hermes's public `on_kanban_dispatch_tick` runs one
+indexed lookup, and only a due row starts the board's one drain thread
 ([orchestrator/retry_continuation.py](../src/factonio/orchestrator/retry_continuation.py)), never in a worker.
 [verification/retry_wake_notice.py](../src/factonio/verification/retry_wake_notice.py) (Pure Core) decides each row: used by a
 Card, unproven, stale, held or owed.
@@ -223,33 +223,36 @@ replayed key the same answer, under the same locks:
 
 - **No schedule**: a decision recorded before schedules existed keeps the manual rules.
 - **Owed**: exactly the reviewed delivery, through the same guards and the single Card creation point.
-- **Used**: never again. A Card is the decision's by its stamp, its idempotency key or the Trail's record. One whose text no
-  longer proves the delivery, scope and obligations is a conflict. A replay only reads the Card back.
+- **Used**: never again. A Card is the decision's by its stamp, its idempotency key or the Trail's record. One whose text or
+  recorded admission does not prove the delivery, scope and obligations is a conflict. A replay only reads the Card back.
 - **Later Build**: only a decision that allows several, under its own rejection and budget rules.
-- **Refused**: anything stale, contradicted or unreadable. It is never treated as an ordinary request.
+- **Refused**: anything stale, unproven or unreadable. It is never treated as an ordinary request.
 
-Two uses by hand remain that never start by themselves. A decision whose delivery was never on record can be used while nothing
-it rests on changed. A reviewed decision outlives a later run of its assessment while its own run and delivery still read as
-reviewed.
+One use by hand never starts by itself: a reviewed decision outlives a later run of its assessment while its own run and
+delivery still read as reviewed. An archived reviewed Build still proves its delivery; a newer round ends the decision.
 
-The last step of the Card's own board transaction (`store_kanban.create_workstream_task`) is the action's `fence`. It reads every
-pin and the live delivery again, and a change rolls the Card back. Board writes wait for its one read of the forge, which asks
-only for the Change's state, head and base (`forge.inspect_forge_change_identity`) and is stopped after 10 seconds. A local
-branch is created at the reviewed commit, never at its source's tip. `kanban.db`, Git, the forge and `trail.db` share no
-transaction. A forge or Git change between that read and the commit is therefore left to Verify, and only the board proves a
-Card. One the Trail records but the board lost is never created again, by hand either. A retried request finds its own seeded
-branch by the decision's name.
+The last step of the Card's own board transaction (`store_kanban.create_workstream_task`) is the action's `fence`. It reads
+every pin again and then, last, the live delivery. A change rolls the Card back, and so does a Trail row or Specification
+written during that last read. What was observed is stored on the schedule row (`admitted`) before the Card commits. Board
+writes wait for its one read of the forge, which asks only for the Change's state, head and base
+(`forge.inspect_forge_change_identity`) and is stopped after 10 seconds. A local branch is created at the reviewed commit, never
+at its source's tip. `kanban.db`, Git, the forge and `trail.db` share no transaction. A forge or Git change between that read
+and the commit is therefore possible: the Card stays on the reviewed delivery, and the check that first sees it reports the
+`drift` once, if no worker ran on it yet. Only the board proves a Card. One the Trail records but the board lost is never
+created again, by hand either. A retried request finds its own seeded branch by the decision's name.
 
 A hold, and the handoff of a `verification_problem`, need an open Workstream and a live delivery too. The proven driver of the
 assessment hears of a first action that no session asked for. Another subscriber on that Card does not replace it.
 
-Each changed outcome is one reserved `retry_continuation` row on the assessment Card. The first row that meets the target counts,
-later ones name it (`counted_in`). `hermes factonio trail --json` adds the `current_check` of the schedule to each row. A check settles its row only while the row
-is as it claimed it, so one that outlived its lease changes nothing. A recovery supersedes the escalation it
-ends. A proven completion route that could not be stored is retried on the same Card. Decisions without a row are not backfilled.
+Each changed outcome is one reserved `retry_continuation` row on the assessment Card. The first row that meets the target
+counts, later ones name it (`counted_in`). `hermes factonio trail --json` adds the `current_check` of the schedule to each row.
+A check settles its row only while the row is as it claimed it, so one that outlived its lease changes nothing. A recovery
+supersedes the escalation it ends. A proven completion route that could not be stored is retried on the same Card. Decisions
+without a row are not backfilled.
 
-An assessment Card is decided once. If it runs again after an unpinned (schema 1) decision, `retry_decision.governing_rows` ends
-that decision for the guards and the read model alike. Both name the way on: archive the Card, then request the Build again.
+An assessment Card is decided once. `retry_decision.governing_rows` ends an unproven decision, and an unpinned (schema 1) one
+whose assessment ran again, for the guards and the read model alike. Both name the way on: archive the Card, then request the
+Build again.
 
 ### Merge-only builds
 
@@ -272,7 +275,7 @@ before the admission. It judges the round that `round_scope` selected and never 
 | Store | Location | Writer | Readers |
 | --- | --- | --- | --- |
 | `kanban.db` | Hermes home | Hermes Agent (Factonio only through public Kanban APIs) | Factonio, read-only `mode=ro` via [store_kanban.py](../src/factonio/foundation/store_kanban.py), or a `query_only` snapshot (`projections/watermark.py`) |
-| `trail.db` (Decision Trail) | `<HERMES_HOME>/plugin-data/factonio/` | [trail/store.py](../src/factonio/trail/store.py), append-only (a parent's `land_change` may append one absorbed `land_change` per proven stacked child, linked by `parent_land_decision_id`); only the schedule columns of `retry_continuations` ([trail/retry_continuations.py](../src/factonio/trail/retry_continuations.py)) are updated | CLI, Dashboard, Orchestrator |
+| `trail.db` (Decision Trail) | `<HERMES_HOME>/plugin-data/factonio/` | [trail/store.py](../src/factonio/trail/store.py), append-only (a parent's `land_change` may append one absorbed `land_change` per proven stacked child, linked by `parent_land_decision_id`); only the schedule and `admitted` columns of `retry_continuations` ([trail/retry_continuations.py](../src/factonio/trail/retry_continuations.py)) are updated | CLI, Dashboard, Orchestrator |
 | `summaries.db` | `<HERMES_HOME>/plugin-data/factonio/` | [summaries/store.py](../src/factonio/summaries/store.py) (queue + cache) | Dashboard, Desktop UI via API |
 | `observations.db` (worker model-call measurements) | `<root HERMES_HOME>/plugin-data/factonio/` (file `0600`, never through a symlink) | [metrics/worker_observation.py](../src/factonio/metrics/worker_observation.py): the observer hooks of a `factonio` Kanban worker apply turn / compaction markers in memory and hand whitelisted timing / output-token scalars to one bounded, non-blocking writer thread, which proves board generation / Card / run / admitted primary-loop attribution read-only and stores them through [metrics/observation_store.py](../src/factonio/metrics/observation_store.py) (rules in [metrics/observation.py](../src/factonio/metrics/observation.py)); per-call rows expire after 30 days, compact per-run summaries stay | `card_repos.observation_run_keys` scopes board-proven runs by explicit registered Repository evidence before `observation_store.read_run_summaries` / `read_run_calls`, read-only. Complete means no detected gap, not a census: a hard exit or shutdown timeout can lose in-flight evidence. |
 | `repos.json` and `config.yaml` | Plugin data / root Hermes home | [config/config/](../src/factonio/config/config/) atomic writes | Every layer through `config` |

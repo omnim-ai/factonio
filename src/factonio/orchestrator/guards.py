@@ -9,13 +9,13 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path, holdout_dir_path, list_repos
 from ..metrics import card_scope, define_planned_units, merged_prs_from_trail, workstream_modes_from_trail
-from ..foundation.retry_decision import governing_rows
+from ..foundation.retry_decision import Ended, governing_rows
 from ..foundation.store_kanban import current_board, open_board, query_workstream_cards, resolve_kanban_db_path
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
 )
-from ..trail.retry_continuations import assessed_runs
+from ..trail.retry_continuations import recorded_pins
 from ..foundation.validators import safe_workstream_dirname
 from ..harness import resolve_holdout_scope, walk_scenarios
 from ..metrics.workstream_closure import workstream_closure
@@ -31,6 +31,7 @@ from ..verification.retry_assessment import (
     PROMISE_APPROVAL_DECISION, RETRY_LIMIT_DECISION, AmendmentStamps, decided_assessment, decision_effect, early_wait,
     newest_run_id, promise_approved, render_fix_inventory, render_owner_direction, repeated_blockers, stamp_repeated_blockers,
 )
+from ..verification.retry_wake_notice import pin_gaps
 from .common import facade
 
 
@@ -290,12 +291,12 @@ class RetryContext(NamedTuple):
     answered: str
 
 
-def retry_decisions(workstream: str, runs: Mapping[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+def retry_decisions(workstream: str, runs: Mapping[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Ended]]:
     """`governing_rows` of the Workstream's ``retry_limit_decision`` rows; ``ValueError`` if unreadable."""
     try:
         rows = query_decisions_in_append_order((RETRY_LIMIT_DECISION,), workstream=workstream)
-        return governing_rows(rows, assessed_runs([str(r["id"]) for r in rows]),
-                              lambda card_id: newest_run_id(runs.get(card_id)))
+        return governing_rows(rows, recorded_pins([str(r["id"]) for r in rows]),
+                              lambda card_id: newest_run_id(runs.get(card_id)), pin_gaps)
     except (sqlite3.Error, OSError, ValueError):
         raise StoreUnreadable("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
 
