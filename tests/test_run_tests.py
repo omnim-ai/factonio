@@ -737,19 +737,21 @@ class TestTimings(unittest.TestCase):
         self.assertEqual((res.returncode, json.loads(res.cases)), (0, {
             "ran": ["test_m.T.test_case", "test_m.T.test_sub"], "skipped": ["test_m.T.test_skip", "test_m.T.test_sub"]}), res.output)
 
-    def _report(self, pr: dict, mains: list[dict], damage=None) -> str:
+    def _report(self, pr: dict, mains: list[dict], damage=None, base: dict | None = None) -> str:
         with tempfile.TemporaryDirectory() as tmp, mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
                 mock.patch("sys.stderr", new_callable=io.StringIO):
-            dirs = [Path(tmp) / str(i) for i in range(len(mains) + 1)]
-            for path, run in zip(dirs, [pr, *mains], strict=True):
+            dirs = [Path(tmp) / str(i) for i in range(len(mains) + 2)]
+            for path, run in zip(dirs, [base, pr, *mains], strict=True):
+                if run is None:
+                    continue
                 for n in range(1, 7):
                     shard = path / f"coverage-shard-{n}" / f"timing-{n}.json"
                     shard.parent.mkdir(parents=True)
                     shard.write_text(json.dumps({"seconds": {}, "ran": [], "skipped": [], "omitted": [],
                                                  **(run if n == 2 else {})}))
             if damage is not None:
-                damage(dirs[3] / "coverage-shard-2" / "timing-2.json")
-            self.assertEqual(test_time.main([str(d) for d in dirs]), 0)
+                damage(dirs[4] / "coverage-shard-2" / "timing-2.json")
+            self.assertEqual(test_time.main(["0123456789ab", *map(str, dirs)]), 0)
             return out.getvalue()
 
     def test_report_thresholds_medians_and_lost_checks(self):
@@ -759,16 +761,64 @@ class TestTimings(unittest.TestCase):
         old = {"a": 120, "b": 120, "c": 100, "d": 200, "flat": 900}
         mains = [{"seconds": old, "ran": ["t.P.test_a", "t.PX.test_a", "t.T.a"]}, *[{"seconds": old, "ran": ["t.T.a"]}] * 4]
         text = self._report({"seconds": {"a": 210, "b": 179.9, "c": 160, "d": 299, "flat": 600, "n": 60, "m": 60.1},
-                             "ran": [], "skipped": ["t.T.a"], "omitted": ["t.P"]}, mains)
-        self.assertEqual([row.split("|")[1].strip(" `") for row in text.splitlines()[5:]],
+                             "ran": [], "skipped": ["t.T.a"], "omitted": ["t.P"]}, mains, base=mains[0])
+        self.assertEqual([row.split("|")[1].strip(" `") for row in text.split("\n\n")[1].splitlines()[3:]],
                          ["a", "c", "m", "t.P.test_a", "t.PX.test_a", "t.T.a"])
         self.assertIn("| `t.P.test_a` | not run | ran | not needed for this change |", text)
         self.assertIn("| `t.PX.test_a` | not run | ran | lost check |", text)
-        self.assertIn("| `t.T.a` | skipped | ran | lost check |", self._report({"skipped": ["t.T.a"]}, mains))
+        self.assertIn("| `t.T.a` | skipped | ran | lost check |", self._report({"skipped": ["t.T.a"]}, mains, base=mains[0]))
+
+    def test_a_lost_check_is_one_the_tested_base_ran_and_the_rest_is_historical_or_unknown(self):
+        def rows(pr: dict, base: dict | None) -> tuple[dict[str, str], str]:
+            text = self._report(pr, [{"ran": ["t.T.old", "t.T.x"]}, *[{"ran": ["t.T.x"]}] * 4], base=base)
+            cells = [row.split("|") for row in text.splitlines() if row.startswith("| `t.")]
+            return {c[1].strip(" `"): c[4].strip() for c in cells}, text.splitlines()[-1]
+
+        # One case goes and another comes: the count is unchanged, the loss is still named.
+        found, note = rows({"ran": ["t.T.new"]}, {"ran": ["t.T.x"]})
+        self.assertEqual(found, {"t.T.x": "lost check", "t.T.old": "historical"})
+        self.assertIn("1 against the tested base `012345678`, 1 historical (not run on that base), 0 unknown.", note)
+        # Only the base ran it, and a part of it that is newly skipped.
+        self.assertEqual(rows({"ran": ["t.T.x"]}, {"ran": ["t.T.x", "t.T.base"]})[0],
+                         {"t.T.base": "lost check", "t.T.old": "historical"})
+        self.assertEqual(rows({"ran": ["t.T.x", "t.T.old"], "skipped": ["t.T.x"]}, {"ran": ["t.T.x"]})[0], {"t.T.x": "lost check"})
+        self.assertEqual(rows({"ran": ["t.T.x", "t.T.old"], "skipped": ["t.T.x"]}, {"ran": ["t.T.x"], "skipped": ["t.T.x"]})[0],
+                         {"t.T.x": "historical"})
+        # The base left out what it did not need, or has no usable run.
+        self.assertEqual(rows({"ran": ["t.T.x"]}, {"ran": ["t.T.x"], "omitted": ["t.T.old"]})[0], {"t.T.old": "unknown"})
+        found, note = rows({}, None)
+        self.assertEqual(found, {"t.T.x": "unknown", "t.T.old": "unknown"})
+        self.assertTrue(note.endswith("0 historical (not run on that base), 2 unknown. That base has no usable timings."), note)
+
+    def test_a_split_module_is_one_row_and_adds_up_to_the_total(self):
+        mains = [{"seconds": {"t.whole": 300, "t.big.A": 400, "t.big.B": 200}}] * 5
+        parts = {f"t.new.T.test_{i}": 50 for i in range(6)}
+        text = self._report({"seconds": {"t.whole.A": 200, "t.whole.B": 100, "t.big.A": 400, "t.big.B": 320, **parts}}, mains)
+        table = text.split("\n\n")[1].splitlines()[3:]
+        self.assertEqual(table, [
+            "| `t.big` (2 targets, longest 6.7 min) | 12.0 min | 10.0 min | one target up 60 s and 50% or more |",
+            "| `t.new` (6 targets, longest 0.8 min) | 5.0 min | - | new module over 60 s |"], "splitting `t.whole` added nothing")
+        self.assertIn("| Total test minutes | 22.0 min |", text)
+        grown = self._report({"seconds": {"t.whole": 300, "t.big.A": 400, "t.big.B": 200, "t.big.C": 61}}, mains)
+        self.assertIn("| `t.big` (3 targets, longest 6.7 min) | 11.0 min | 10.0 min | new target over 60 s |", grown)
+
+    def test_gradual_growth_shows_against_the_fixed_reference_when_every_step_is_quiet(self):
+        reference = float(test_time.REFERENCE_SECONDS)
+        steps = [reference * 1.08 ** n for n in range(6)]
+        shown = [self._report({"seconds": {"t.a": now}}, [{"seconds": {"t.a": before}}] * 5)
+                 for before, now in zip(steps, steps[1:], strict=False)]
+        self.assertTrue(all("| no clear change |" in text for text in shown))
+        self.assertIn(f"**Since {test_time.REFERENCE_DATE}:** `main` +36%, this PR +47%.", shown[-1])
+        self.assertIn("not a limit", shown[-1])
+
+    def test_a_changed_scope_is_marked(self):
+        text = self._report({"ran": ["t.a", "t.b"], "omitted": ["t.P"]}, [{"omitted": ["t.P", "t.Q"]}, *[{}] * 4], base={"ran": ["t.a"]})
+        self.assertIn("**Scope:** 2 here, 1 on the tested base. Scope differs, targets left out: 1 here, 2 in a `main` run.", text)
+        self.assertNotIn("Scope differs", self._report({}, [{}] * 5))
 
     def test_missing_or_damaged_timings_are_unavailable_without_a_partial_comparison(self):
         good = {"seconds": {"t.a": 1}, "ran": ["t.a.x"]}
-        self.assertIn("lost check", self._report({}, [good] * 5))
+        self.assertIn("lost check", self._report({}, [good] * 5, base=good))
         bad = ["", "[]", "{}", *(json.dumps({"seconds": {"t": s}, "ran": [], "skipped": [], "omitted": []})
                                  for s in (float("nan"), -1, True, "1")), '{"seconds": {}, "ran": "x"}']
         cases = [self._report({}, [good] * 4), self._report({}, [good] * 5, Path.unlink),

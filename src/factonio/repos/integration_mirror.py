@@ -13,7 +13,7 @@ import subprocess
 import sys
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Iterator, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.git_cli import dirty_status_entries, held_ref_update, parse_worktrees_z, read_ref, run_git
 from ..foundation.ports import RepoIdentity
@@ -93,7 +93,7 @@ def usable_fork(entry: Mapping[str, Any]) -> RepoIdentity:
         raise IntegrationRefused("conflict", f"the integration fork cannot be used: {why}") from None
 
 
-def _fork_default(entry: Mapping[str, Any]) -> str:
+def read_fork_default(entry: Mapping[str, Any]) -> str:
     """The fork's live default branch; its forge must still name it as the configured Repository."""
     fork = usable_fork(entry)
     try:
@@ -111,7 +111,7 @@ def _fork_default(entry: Mapping[str, Any]) -> str:
 def require_fork_default(entry: Mapping[str, Any], head: IntegrationHead) -> None:
     """Refuse unless the fork of ``entry`` is usable and its live default branch can be read and is still the one ``head``
     was read with, so that it still differs from the integration branch."""
-    if _fork_default(entry) != head.fork_default:
+    if read_fork_default(entry) != head.fork_default:
         raise IntegrationRefused("conflict", "the integration fork's default branch changed meanwhile; try again")
 
 
@@ -137,21 +137,25 @@ def _fetch_commit(cwd: Path, remote: str, branch: str, sha: str) -> None:
                                           "moved meanwhile; try again")
 
 
-def resolve_integration_head(entry: Mapping[str, Any], branch: Any) -> IntegrationHead:
+Look = Callable[[], Optional[str]]
+
+
+def resolve_integration_head(entry: Mapping[str, Any], branch: Any, observed: Callable[[Look], Optional[str]]) -> IntegrationHead:
     """Where the local mirror of ``branch`` belongs now: the fork's tip, or the upstream default's when the fork is
     confirmed not to have that branch. `IntegrationRefused` for a bad or default branch and for anything that cannot be
-    read. Remotes are only read, and no local ref moves."""
+    read. Remotes are only read, and no local ref moves. ``observed`` makes the one lookup of the
+    branch on the fork and returns its answer, before the fetch that can still fail."""
     cwd = entry_checkout(entry)
     if cwd is None:
         raise IntegrationRefused("conflict", "the registered checkout is missing")
     name, default = validate_integration_branch(branch, cwd), str(entry.get("default_branch") or "main")
     if name == default:
         raise IntegrationRefused("invalid", f"integration_branch must differ from the upstream default branch {default!r}")
-    fork_default = _fork_default(entry)
+    fork_default = read_fork_default(entry)
     if name == fork_default:
         raise IntegrationRefused("invalid", f"integration_branch must differ from the fork's default branch {name!r}")
     remote = str(entry["integration_remote"])
-    sha = _live_head(cwd, remote, name)
+    sha = observed(lambda: _live_head(cwd, remote, name))
     if sha is not None:
         _fetch_commit(cwd, remote, name, sha)
         return IntegrationHead(name, sha, "fork", fork_default)

@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -37,7 +36,8 @@ from .git_ops import (
 from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_forge_id, repo_identity
 from .pr_gate import comment_id
 from .pause_gate import forge_pause_refusal
-from .publish_remote import check_base
+from .publish_body import read_confined_body_file
+from .publish_remote import check_base, push_commit
 from .publish_verify import local_round_id, local_verification_refusal
 from .specialist_clearance import SpecialistClearance
 from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
@@ -54,6 +54,12 @@ _PR_URL_RE = re.compile(r"https://\S+/pull/(\d+)\b")
 _WHY_MAX_CHARS = 2000  # a creation failure names long refs several times: keep its whole explanation
 _PUBLISH_EVIDENCE_KEYS = (
     "repo", "branch", "base_branch", "head_sha", "expected_head_sha", "change_id", "url", "draft", "worktree_cleanup",
+)
+# Recorded only for a delivery that names its target (`publish_fork`).
+_TARGET_EVIDENCE_KEYS = (
+    "target", "target_repo", "source_repo", "source_branch", "host", "workstream", "binding_revision", "base_sha",
+    "verification", "base_seen", "base_created", "reconciled", "residual_refs", "unconfirmed", "changes_before",
+    "attempt_id",
 )
 
 
@@ -77,13 +83,17 @@ def _validate_git_ref_name(cwd: Path, name: str, field: str) -> None:
     validate_git_ref_name(cwd, name, field, run_git=_facade._run_git)
 
 
-def _record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_slug: str,
-                    workstream: Optional[str], card_id: Optional[str], actor: Optional[str]) -> None:
+def record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_slug: str,
+                   workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
+                   decision: str = "publish_change") -> bool:
+    """Append the one ``decision`` row of ``result``; whether it was written."""
     from ..trail import record_transition
 
     evidence: dict[str, Any] = {k: result.get(k) for k in _PUBLISH_EVIDENCE_KEYS}
     if "remote" in result:
         evidence["remote"] = result["remote"]
+    if "target" in result:
+        evidence.update({k: result.get(k) for k in _TARGET_EVIDENCE_KEYS})
     evidence.update(specialist_row_evidence(result.get("specialist_review")))
     # The `gate` artifact keeps every row (refusals included) auditable as a high-stakes decision.
     evidence["gate"] = {
@@ -97,8 +107,8 @@ def _record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_s
     else:
         why = str(result.get("error") or f"publish {outcome}")
     # Sanitized independently of preflight so the row lands even when these fields were the bad input.
-    record_transition(
-        "publish_change",
+    return record_transition(
+        decision,
         workstream=_trail_safe(workstream),
         repo_slug=repo_slug,
         phase="publish",
@@ -107,7 +117,7 @@ def _record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_s
         why=why[:_WHY_MAX_CHARS],
         evidence=evidence,
         result=outcome,
-    )
+    ) is not None
 
 
 _Finish = Callable[..., dict[str, Any]]
@@ -154,46 +164,6 @@ def _publish_preflight(
         raise ValueError("pass either body or body_file, not both")
     clean_base = validate_branch_field(base_branch, "base_branch") if base_branch is not None else None
     return spec, clean_branch, clean_remote, sha, clean_title, clean_base
-
-
-_BODY_FILE_MAX_BYTES = 1024 * 1024
-_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-
-
-def _body_file_parts(body_file: str) -> list[str]:
-    """The relative path components of a ``body_file`` confined to the checkout; ``ValueError`` for an absolute
-    path, an empty / ``.`` / ``..`` component, a dotfile or dot-directory (``.env``, ``.ssh``, ``.git``) or a
-    barrier-tainted path."""
-    parts = body_file.split("/")
-    if os.path.isabs(body_file) or "\\" in body_file or contains_holdout_reference(body_file):
-        raise ValueError("body_file must be a relative, barrier-clean path inside the repository checkout")
-    if any(part in ("", ".", "..") or part.startswith(".") for part in parts):
-        raise ValueError("body_file must not contain empty, '.', '..' or hidden (dot-prefixed) path components")
-    return parts
-
-
-def read_confined_body_file(cwd: Path, body_file: str) -> str:
-    """UTF-8 text of the regular file ``body_file`` below ``cwd``, opened component by component relative to each
-    parent descriptor with ``O_NOFOLLOW`` (a symlink at any component, a FIFO or a directory is refused)."""
-    parts = _body_file_parts(body_file)
-    walk = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
-    fds = [os.open(os.path.realpath(cwd), walk)]
-    try:
-        for name in parts[:-1]:
-            fds.append(os.open(name, walk, dir_fd=fds[-1]))
-        fds.append(os.open(parts[-1], os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=fds[-1]))
-        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
-            raise ValueError("body_file is not a regular file")
-        fh = os.fdopen(fds[-1], "rb")
-        fds.pop()  # ownership moved to ``fh`` only once it exists
-    finally:
-        for fd in fds:
-            os.close(fd)
-    with fh:
-        data = fh.read(_BODY_FILE_MAX_BYTES + 1)
-    if len(data) > _BODY_FILE_MAX_BYTES:
-        raise ValueError(f"body_file is larger than {_BODY_FILE_MAX_BYTES} bytes")
-    return data.decode("utf-8")
 
 
 def _publish_body_text(
@@ -322,7 +292,7 @@ def _publish_check_local(
     return None
 
 
-def _publish_shadow_refusal(finish: _Finish, cwd: Path, sha: str) -> Optional[dict[str, Any]]:
+def shadow_refusal(finish: _Finish, cwd: Path, sha: str) -> Optional[dict[str, Any]]:
     # Git matches a push source against local ref names (git-rev-parse(1) rules) before object ids, so a ref named
     # like the SHA would push its own tip instead of the approved commit.
     shadows = [f"refs/{sha}", f"refs/tags/{sha}", f"refs/heads/{sha}", f"refs/remotes/{sha}"]
@@ -343,7 +313,7 @@ def _publish_destination(
     target_base: str,
 ) -> tuple[str, Optional[dict[str, Any]]]:
     """Where the verified commit is pushed, once ``target_base`` is confirmed there."""
-    stop = _publish_shadow_refusal(finish, cwd, sha)
+    stop = shadow_refusal(finish, cwd, sha)
     if stop is not None:
         return "", stop
     result["remote"] = remote
@@ -359,21 +329,19 @@ def _publish_destination(
 def _publish_push(
     finish: _Finish, result: dict[str, Any], cwd: Path, *, destination: str, remote: str, sha: str, branch: str,
 ) -> Optional[dict[str, Any]]:
-    try:
-        push = _facade._run_git(["push", "--", destination, f"{sha}:refs/heads/{branch}"], cwd=cwd, timeout=120)
-    except subprocess.TimeoutExpired as exc:  # its text repeats the command, destination included
-        return finish("error", "push_failed", f"git push failed: timed out after {exc.timeout} seconds")
-    except (OSError, subprocess.SubprocessError) as exc:
-        return finish("error", "push_failed", f"git push failed: {exc}")
-    if push.returncode != 0:
-        return finish("error", "push_failed", git_err(push, "push").replace(destination, remote))
+    error = push_commit(cwd, destination, remote, sha, branch).error
+    if error is not None:
+        return finish("error", "push_failed", error)
     result["pushed"] = True
     return None
 
 
 def _finish_create_failed(finish: _Finish, result: dict[str, Any], cause: remote_core.Cause, *,
                           github: bool) -> dict[str, Any]:
-    """No confirmed Change came of the push: the pushed branch stays, and the one row names it and ``cause``."""
+    """No confirmed Change came of the push: the pushed branch stays, and the one row names it and ``cause``. A result that
+    tracks ``unconfirmed`` effects keeps this one open unless ``cause`` proves that no Change was opened."""
+    if "unconfirmed" in result:
+        result["unconfirmed"] = cause[0] not in remote_core.NOT_OPENED
     return finish("error", "create_failed", remote_core.create_failed_error(
         cause, github=github, repo=str(result["repo"]), base=str(result["base_branch"]), remote=str(result["remote"]),
         branch=str(result["branch"])))
@@ -457,8 +425,8 @@ def _publish_finisher(
         result["refused"] = outcome == "refused"
         if outcome != "published":
             result["check"] = reason
-        _record_publish(result, outcome=outcome, reason=reason, repo_slug=slug[0],
-                        workstream=workstream, card_id=card_id, actor=actor)
+        record_publish(result, outcome=outcome, reason=reason, repo_slug=slug[0],
+                       workstream=workstream, card_id=card_id, actor=actor)
         return result
     return finish
 
@@ -519,32 +487,32 @@ def _resolve_publish_checkout(
     return entry, cwd, full_repo, None
 
 
-def _create_via_forge(
+def create_via_forge(
     finish: _Finish, result: dict[str, Any], body_text: str, entry: dict[str, Any], *, target_base: str,
     clean_branch: str, clean_title: str, draft: bool, sha: str,
 ) -> dict[str, Any]:
-    """Open the Change through the entry's Forge Adapter (GitLab: ``glab mr create`` + API readback of the exact
-    head SHA and target branch)."""
+    """Open the Change through the entry's Forge Adapter, which reads it back at the exact head SHA, branches and
+    repositories (every GitLab Change, and a GitHub one on the integration fork)."""
     try:
         summary = repo_forge(entry).create_change(CreateChangeReq(
             repo=repo_identity(entry), head_branch=clean_branch, base_branch=target_base, head_sha=sha,
             title=clean_title, body=body_text, draft=draft, checkout=entry_checkout(entry),
         ))
     except ChangeCreatedError as exc:
-        result.update(created=True, url=exc.url)
+        result.update(created=True, url=exc.url, change_id=exc.change_id)
         return finish("error", "readback_failed", f"change created, but its readback failed: {exc}")
     except FORGE_ERRORS as exc:
-        return _finish_create_failed(finish, result, remote_core.raised_cause(exc), github=False)
+        return _finish_create_failed(finish, result, remote_core.raised_cause(exc), github=is_github(entry))
     result.update(created=True, change_id=summary.change_id, url=summary.url, draft=summary.draft, state="OPEN")
     if summary.head_sha != sha or summary.base_branch != target_base:
         return finish("error", "readback_mismatch",
                       f"live change does not match the verified publish (head {summary.head_sha or '?'} vs {sha}, "
                       f"base {summary.base_branch or '?'} vs {target_base})")
-    return _finish_published(finish, result, entry, clean_branch, sha)
+    return finish_published(finish, result, entry, clean_branch, sha)
 
 
-def _finish_published(finish: _Finish, result: dict[str, Any], entry: dict[str, Any], branch: str,
-                      sha: str) -> dict[str, Any]:
+def finish_published(finish: _Finish, result: dict[str, Any], entry: dict[str, Any], branch: str,
+                     sha: str) -> dict[str, Any]:
     """The confirmed publish (pushed, open Change read back at exactly ``sha``): release the clean owned worktrees
     holding ``branch`` at ``sha`` (the local branch is kept) into ``worktree_cleanup``, which never flips ``ok`` /
     ``published``, then write the one ``published`` row carrying it."""
@@ -589,7 +557,41 @@ def _create_and_verify_pr(
             f"live PR does not match the verified publish (head {live_head or '?'} vs {sha}, "
             f"base {live_base or '?'} vs {target_base}, state {result['state'] or '?'} vs OPEN)",
         )
-    return _finish_published(finish, result, entry, clean_branch, live_head)
+    return finish_published(finish, result, entry, clean_branch, live_head)
+
+
+def local_preconditions(
+    finish: _Finish, result: dict[str, Any], entry: dict[str, Any], cwd: Path, *, title: str, body: Optional[str],
+    body_file: Optional[str], branch: str, base: Optional[str], remote: str, sha: str, consent: dict[str, Any],
+) -> tuple[str, str, Optional[dict[str, Any]]]:
+    """``(body text, target base, refusal)`` of what the checkout decides alone: the text to publish, both branch names,
+    the local head and the remote's name."""
+    body_text, stop = _publish_body_text(finish, body, body_file, cwd)
+    stop = stop or _publish_barrier_refusal(finish, title, body_text)
+    if stop is not None:
+        return "", "", stop
+    target_base, stop = _publish_target_base(finish, result, entry, cwd, branch, base)
+    stop = stop or _publish_check_local(finish, result, cwd, branch, remote, sha, consent)
+    return body_text, target_base, stop
+
+
+def new_result(expected_head_sha: Any, branch: Any, base_branch: Any, draft: Any) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "published": False,
+        "pushed": False,
+        "created": False,
+        "refused": False,
+        "repo": None,
+        "change_id": None,
+        "url": None,
+        "head_sha": None,
+        "expected_head_sha": _echo(expected_head_sha),
+        "branch": _echo(branch),
+        "base_branch": _echo(base_branch),
+        "draft": draft if isinstance(draft, bool) else None,
+        "state": None,
+    }
 
 
 def _publish_write(
@@ -610,8 +612,8 @@ def _publish_write(
         if stop is not None:
             return stop
         if not is_github(entry):
-            return _create_via_forge(finish, result, body_text, entry, target_base=target_base,
-                                     clean_branch=clean_branch, clean_title=clean_title, draft=draft, sha=sha)
+            return create_via_forge(finish, result, body_text, entry, target_base=target_base,
+                                    clean_branch=clean_branch, clean_title=clean_title, draft=draft, sha=sha)
         return _create_and_verify_pr(
             finish, result, body_text, entry, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
             clean_title=clean_title, draft=draft, sha=sha, host=repo_host(entry))
@@ -656,22 +658,7 @@ def publish_pr(
     While its Workstream (``workstream``, else each one whose Build Card recorded the branch) is paused, or its state
     is unknown, it refuses before any Git or forge call (``check: workstream_paused`` / ``state_unknown``).
     """
-    result: dict[str, Any] = {
-        "ok": False,
-        "published": False,
-        "pushed": False,
-        "created": False,
-        "refused": False,
-        "repo": None,
-        "change_id": None,
-        "url": None,
-        "head_sha": None,
-        "expected_head_sha": _echo(expected_head_sha),
-        "branch": _echo(branch),
-        "base_branch": _echo(base_branch),
-        "draft": draft if isinstance(draft, bool) else None,
-        "state": None,
-    }
+    result = new_result(expected_head_sha, branch, base_branch, draft)
     # trail.record_transition maps a registered spec to its slug and keeps unknown specs verbatim.
     slug = [(_echo(repo_spec.strip()) or "") if isinstance(repo_spec, str) else ""]
     finish = _publish_finisher(result, slug, workstream=workstream, card_id=card_id, actor=actor)
@@ -689,17 +676,10 @@ def publish_pr(
                                                      branch=clean_branch, card_id=card_id, actor=actor)
     if stop is not None or cwd is None:
         return stop or result
-    body_text, stop = _publish_body_text(finish, body, body_file, cwd)
-    if stop is not None:
-        return stop
-    stop = _publish_barrier_refusal(finish, clean_title, body_text)
-    if stop is not None:
-        return stop
-    target_base, stop = _publish_target_base(finish, result, entry, cwd, clean_branch, clean_base)
-    if stop is not None:
-        return stop
     consent = {"publish_policy": publish_policy, "approval": approval_status(approved_head_sha, sha)}
-    stop = _publish_check_local(finish, result, cwd, clean_branch, clean_remote, sha, consent)
+    body_text, target_base, stop = local_preconditions(
+        finish, result, entry, cwd, title=clean_title, body=body, body_file=body_file, branch=clean_branch,
+        base=clean_base, remote=clean_remote, sha=sha, consent=consent)
     if stop is not None:
         return stop
     clearance = SpecialistClearance()
