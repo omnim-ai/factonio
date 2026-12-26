@@ -104,6 +104,22 @@ class _Release(_Land):
         super().merge(change, squash)
         self.origin = self.fx.remotes()[0]
 
+    def outside(self, shape: str) -> None:
+        """Somebody merges the open release in the forge's web page. A fast-forward makes no commit, and GitLab names none."""
+        change, seed = self.released, self.fx.seed
+        if shape in ("squash", "merge"):
+            return self.merge(change, squash=shape == "squash")
+        tip = head = self._sha(change)
+        if shape == "rebase":
+            _git(seed, "fetch", "-q", "--all")
+            _git(seed, "checkout", "-q", "--detach", "origin/main")
+            with mock.patch.dict("os.environ", {"GIT_COMMITTER_NAME": "forge"}):  # so even an unmoved base gives new commits
+                _git(seed, "cherry-pick", f"origin/main..{head}")
+            tip = _git(seed, "rev-parse", "HEAD")
+        _git(seed, "push", "-q", "origin", f"{tip}:refs/heads/main")
+        change.update(state="merged", sha=head, at="2026-12-26T12:00:00Z", merge=tip if shape == "rebase" else None)
+        self.origin = self.fx.remotes()[0]
+
     # --- the caller's side ---
 
     @property
@@ -166,18 +182,24 @@ class _Release(_Land):
     def pull(self) -> None:
         _git(self.fx.checkout, "fetch", "-q", str(self.fx.bares["fork"]), "+integ:integ")
 
-    def move_upstream(self) -> str:
+    def move_upstream(self, text: str = "elsewhere") -> str:
         """Somebody lands other work upstream."""
-        sha = self.fx.advance("origin", "main", "elsewhere", start="origin/main")
+        sha = self.fx.advance("origin", "main", text, start="origin/main")
         self.origin = self.fx.remotes()[0]
         return sha
 
-    def rewrite(self, change: str = "") -> str:
-        """The fork's integration branch, rebased onto the upstream by somebody; with ``change`` its patch differs too."""
+    def take_first(self) -> None:
+        """The upstream already gets the first commit of the integration branch, by itself."""
+        _git(self.fx.seed, "push", "-q", "origin", f"{self.integ}:refs/heads/main")
+        self.origin = self.fx.remotes()[0]
+
+    def rewrite(self, change: str = "", commits: str = "") -> str:
+        """The fork's integration branch (``commits``: that range), rebased onto the upstream by somebody; with ``change`` its
+        patch differs too."""
         seed = self.fx.seed
         _git(seed, "fetch", "-q", "--all")
         _git(seed, "checkout", "-q", "--detach", "origin/main")
-        _git(seed, "cherry-pick", f"{self.fx.main}..{self.head}")
+        _git(seed, "cherry-pick", commits or f"{self.fx.main}..{self.head}")
         if change:
             (seed / f"{change}.txt").write_text(change, encoding="utf-8")
             _git(seed, "add", "-A")
@@ -226,6 +248,14 @@ class _Case(unittest.TestCase):
             self.assertEqual((res.get("check"), res.get("refused")), (check, True), res)
         return res
 
+    def _unsettled(self, v: _Release, **over: Any) -> dict[str, Any]:
+        """A landing that found the Change merged, asked for no merge and records none."""
+        merges = len(v.merges)
+        res = v.land(**over)
+        self.assertEqual((res["ok"], res["merged"], res["check"]), (False, True, "verify_state"), res)
+        self.assertEqual((v.recorded("land_change", "merged"), len(v.merges)), ([], merges))
+        return res
+
     def _published(self, v: _Release, res: dict[str, Any]) -> dict[str, Any]:
         self.assertEqual((res["ok"], res["published"], res["pushed"], res.get("check"), v.pushes), (True, True, False, None, []), res)
         row = v.recorded("publish_change", "published")[-1]
@@ -245,7 +275,7 @@ class _Case(unittest.TestCase):
         want = {"target": "upstream", "target_repo": v.upstream, "source_repo": v.home, "source_branch": "integ",
                 "base_branch": "main", "workstream": v.ws, "binding_revision": v.fx.status(v.ws)["binding_revision"],
                 "change_id": 7, "head_sha": head or v.head, "verified_head_sha": verified or v.head,
-                "landed_sha": v.released["merge"]}
+                "landed_sha": v.released["merge"] or head or v.head}
         self.assertEqual({k: row["evidence"][k] for k in want}, want)
         self.assertIs(row["evidence"]["verification"]["verified"], True)
         return row
@@ -664,11 +694,6 @@ class TestUpstreamReleaseGuard(_Case):
                 v.merge(v.released)
                 self._unsettled(v)
 
-    def _unsettled(self, v: _Release, **over: Any) -> None:
-        res = v.land(**over)
-        self.assertEqual((res["ok"], res["merged"], res["check"]), (False, True, "verify_state"), res)
-        self.assertEqual((v.recorded("land_change", "merged"), v.merges), ([], []))
-
 
 class TestUpstreamReleaseProof(_Case):
     """Which recorded evidence proves the open upstream Change."""
@@ -761,9 +786,11 @@ class TestUpstreamReleaseProof(_Case):
                 self.assertIn("stale journey evidence", self._unlanded(v, "verify_state")["error"])
 
     @contextlib.contextmanager
-    def _measured(self, config: dict[str, str]) -> Iterator[_Release]:
+    def _measured(self, config: dict[str, str], commits: int = 1) -> Iterator[_Release]:
         """A published release whose combined round measured its journeys against the upstream of that moment."""
         with _releasing(config, verified=False) as v:
+            if commits == 2:
+                v.add_work()
             v.combined(run_mechanical_checks_fn=_journeys(v.fx.main))
             self._published(v, v.publish())
             yield v
@@ -775,15 +802,99 @@ class TestUpstreamReleaseProof(_Case):
                 self.assertTrue(v.land()["unconfirmed"])
                 v.on.clear()
                 self._landed(v, v.land())
-            with self.subTest("by somebody else", forge=forge), self._measured(config) as v:
-                v.merge(v.released)
-                self._landed(v, v.land())
-            with self.subTest("by somebody else, after upstream moved", forge=forge), self._measured(config) as v:
+
+    def test_a_merge_by_somebody_else_is_held_to_the_upstream_before_it(self) -> None:
+        shapes = {"github": (("squash", 2), ("rebase", 1), ("rebase", 2)),
+                  "gitlab": (("squash", 2), ("merge", 2), ("fast-forward", 1), ("fast-forward", 2))}
+        for forge, config in FORGES.items():
+            for shape, commits in shapes[forge]:
+                with self.subTest(shape, forge=forge, commits=commits), self._measured(config, commits) as v:
+                    v.outside(shape)
+                    for _ in range(2):
+                        self._landed(v, v.land())
+                    self.assertEqual(v.merges, [])
+            with self.subTest("squash", forge=forge, upstream="moved"), self._measured(config, 2) as v:
                 v.move_upstream()
-                v.merge(v.released)
-                res = v.land()
-                self.assertEqual((res["ok"], res["check"], v.recorded("land_change", "merged")), (False, "verify_state", []), res)
-                self.assertIn("stale journey evidence", res["error"])
+                v.outside("squash")
+                self._stale(v)
+        for name, move in (("moved", _Release.move_upstream), ("took the first commit", _Release.take_first)):
+            with self.subTest("rebase", upstream=name), self._measured(GITHUB, 2) as v:
+                move(v)
+                v.outside("rebase")
+                self._stale(v)
+        with self.subTest("rebase", upstream="moved, then verified again"), self._measured(GITHUB, 2) as v:
+            v.upstream_round(run_mechanical_checks_fn=_journeys(v.move_upstream()))
+            v.outside("rebase")
+            self._landed(v, v.land())
+
+    def test_a_fast_forward_is_held_to_the_upstream_its_round_was_verified_against(self) -> None:
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh), self._measured(FORGES["gitlab"]) as v:
+                old, new = v.fx.main, v.move_upstream()
+                live = v.rewrite()
+                v.gate()  # brings the live head into the checkout
+                v.upstream_round(run_mechanical_checks_fn=_journeys(new if fresh else old))
+                v.outside("fast-forward")
+                if fresh:
+                    v.move_upstream("later")
+                    self._landed(v, v.land(expected_head_sha=live), head=live, verified=live)
+                else:
+                    self._stale(v, expected_head_sha=live)
+
+    def _stale(self, v: _Release, **over: Any) -> None:
+        self.assertIn("stale journey evidence", self._unsettled(v, **over)["error"])
+
+    def test_what_holds_a_rebased_release_while_open_holds_it_once_merged(self) -> None:
+        def rejected(v: _Release) -> None:
+            _git(v.fx.checkout, "pull", "-q", "--ff-only", str(v.fx.bares["origin"]), "main")
+            v.pull()
+            v.combined("reject")
+
+        for forge, config in FORGES.items():
+            for name, hold in (("nothing", None), ("its checks fail", lambda v: v.mechanical("fail")),
+                               ("a later combined round rejects", rejected)):
+                with self.subTest(name, forge=forge), _releasing(config, published=True) as v:
+                    v.move_upstream()
+                    live = v.rewrite()
+                    rebased = {"expected_head_sha": live, "allow_patch_continuity": True}
+                    v.on["merge"] = lambda: _failed("timeout")
+                    self.assertTrue(v.land(**rebased)["unconfirmed"])
+                    v.on.clear()
+                    if hold is not None:
+                        hold(v)
+                        self.assertEqual((v.land(**rebased)["check"], v.recorded("land_change", "merged")), ("verify_state", []))
+                    v.outside("squash")  # or the late merge arrives
+                    asked = len(v.merges)
+                    if hold is not None:
+                        self._unsettled(v, **rebased)
+                    if name == "its checks fail":
+                        v.mechanical("pass")
+                    if hold is not rejected:
+                        for _ in range(2):
+                            self._landed(v, v.land(**rebased), head=live)
+                    self.assertEqual(len(v.merges), asked)
+
+    def test_the_gate_compares_the_patch_from_the_base_of_the_governing_round(self) -> None:
+        def continuity(gate: dict[str, Any]) -> tuple[Any, bool]:
+            found = gate["patch_continuity"]
+            return found["continuous"], bool(found["verified_patch_id"]) and found["verified_patch_id"] == found["head_patch_id"]
+
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _releasing(config, published=True) as v:
+                base = v.move_upstream()
+                v.rewrite()
+                self.assertEqual(continuity(v.gate(verified_head_sha=v.head)), (True, True), "the opening round governs")
+                verified = v.rewrite(change="edited")
+                self.assertEqual(continuity(v.gate(verified_head_sha=v.head)), (False, False))
+                v.upstream_round()
+                v.move_upstream("elsewhere too")
+                v.rewrite(change="edited again", commits=f"{base}..{verified}")
+                self.assertEqual(continuity(v.gate(verified_head_sha=verified)), (False, False))
+                live = v.rewrite(commits=f"{base}..{verified}")
+                self.assertEqual(continuity(v.gate(verified_head_sha=verified)), (True, True))
+                res = v.land(expected_head_sha=live, allow_patch_continuity=True)
+                self._landed(v, res, head=live, verified=verified)
+                self.assertEqual(continuity(res["gate"]), (True, True))
 
     def test_a_recorded_merge_by_somebody_else_outlives_a_later_policy(self) -> None:
         for forge, config in FORGES.items():

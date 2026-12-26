@@ -60,15 +60,23 @@ def owed_review(route: DeliveryRoute, target: Mapping[str, Any], head: str, proo
     return review["state"], str(review["reason"])
 
 
+def governing_round(route: DeliveryRoute, change: int, publication: Mapping[str, Any]
+                    ) -> tuple[LandingRound, str, Optional[str]]:
+    """The round that governs upstream ``change``, the commit it is about and the base commit it was verified against;
+    without a round, the commits of ``publication``. `DeliveryRefused` as `release_proof`."""
+    found = _readable(read_landing_round(route.registered_repo, {"pr_number": change}, SubjectClaim(route.workstream)))
+    recorded = publication if found.row is None else found.row["evidence"]
+    head = recorded.get("head_sha")
+    return found, str(head if is_full_sha(head) else publication.get("head_sha")).lower(), recorded.get("base_sha")
+
+
 def release_proof(entry: Mapping[str, Any], route: DeliveryRoute, change: int, publication: Mapping[str, Any],
                   base: Optional[str]) -> Proven:
     """The proof of upstream ``change`` of ``route``, recorded by ``publication``. No countersigned rejection counts, as for
     a Unit: a release needs a round that passes. ``base`` as in `release_hold`. `DeliveryRefused` (``state_unknown``) when the
     records cannot be read."""
     repo = route.registered_repo
-    found = _readable(read_landing_round(repo, {"pr_number": change}, SubjectClaim(route.workstream)))
-    recorded = {} if found.row is None else found.row["evidence"].get("head_sha")
-    head = str(recorded if is_full_sha(recorded) else publication.get("head_sha")).lower()
+    found, head, _ = governing_round(route, change, publication)
     opened = str(found.row["id"]) if found.row is not None and found.linked else None
     refusal = _round_problem(entry, route, found, head) or release_hold(route, change, head, opened, base)
     if refusal is None:

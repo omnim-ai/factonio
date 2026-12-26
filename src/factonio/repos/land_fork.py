@@ -24,11 +24,11 @@ from ..verification.delivery_target import DeliveryDecision, DeliveryRefused, De
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES, approval_status, land_authorization, merge_gate_facts
 from ..verification.rounds import SubjectClaim
 from .bound_proof import (
-    UNPROVEN, UPSTREAM_REMOTE as UPSTREAM_REMOTE, Proven, owed_review as owed_review, release_hold, release_proof,
-    unit_evidence as unit_evidence,
+    UNPROVEN, UPSTREAM_REMOTE as UPSTREAM_REMOTE, Proven, governing_round, owed_review as owed_review, release_hold,
+    release_proof, unit_evidence as unit_evidence,
 )
 from .forge import FORGE_ERRORS, entry_checkout, format_change_ref, repo_forge, repo_identity
-from .git_ops import is_ancestor, sync_local_default_branch, verify_commit
+from .git_ops import is_ancestor, rebased_onto, sync_local_default_branch, verify_commit
 from .integration_mirror import IntegrationRefused, fetch_commit, live_head, read_fork_default, refresh_local_mirror
 from .land_evidence import deferral_gate, land_store_refusal
 from .pr_gate import BoundChange, inspect_pr_gate, record_change_gate, split_conclusions
@@ -113,6 +113,16 @@ def _bound_change(entry: dict[str, Any], route: DeliveryRoute, tip: str, source:
                        source_repo=route.source_repo if _releases(route) else None)
 
 
+def _verified_base(route: DeliveryRoute, change: int, publication: Mapping[str, Any], verified: Optional[str]) -> Any:
+    """The base commit that ``verified`` was verified against: that of the round governing a release when it is about that
+    commit, as for a landing; else that of the ``publication``."""
+    if _releases(route) and verified:
+        _, head, base = governing_round(route, change, publication)
+        if head == verified.lower():
+            return base
+    return publication.get("base_sha")
+
+
 def inspect_change(entry: Mapping[str, Any], route: DeliveryRoute, change_id: int, *, verified_head_sha: Optional[str] = None,
                    source: Optional[str] = "change_gate", record_trail: bool = True, card_id: Optional[str] = None,
                    actor: Optional[str] = None) -> dict[str, Any]:
@@ -125,7 +135,8 @@ def inspect_change(entry: Mapping[str, Any], route: DeliveryRoute, change_id: in
         if _releases(route) and publication.get("binding_revision") != route.binding_revision:
             raise DeliveryRefused("publication", "no publication of this Change is recorded under the current integration branch")
         bound = _bound_change({**entry, "repo": route.target_repo}, route, _base_tip(cwd, route),
-                              publication.get("source_branch"), publication.get("base_sha"))
+                              publication.get("source_branch"),
+                              _verified_base(route, change_id, publication, verified_head_sha))
     except (IntegrationRefused, DeliveryRefused) as exc:
         gate: dict[str, Any] = {"ok": False, "forge": route.forge, "repo": route.target_repo, "change_id": change_id,
                                 "pr_number": change_id, "target": route.target, "target_repo": route.target_repo,
@@ -340,10 +351,10 @@ def _target(route: DeliveryRoute, change: int) -> dict[str, Any]:
     return {"pr_number": change} if _releases(route) else {"branch": str(route.source_branch)}
 
 
-def _unsettled(route: DeliveryRoute, change: int, tip: str, head: str, proven: Proven, *, moved_base: bool
+def _unsettled(route: DeliveryRoute, change: int, tip: Optional[str], head: str, proven: Proven, *, moved_base: bool
                ) -> Optional[str]:
     """Why a passing round does not cover the live state: a Unit's base that moved, or what holds a release at a live head
-    other than the verified one."""
+    other than the verified one. ``tip``: the base commit its journeys are held to (`release_hold`)."""
     if _releases(route):
         return None if head == proven.head else release_hold(route, change, head, proven.opened, tip)
     if moved_base or tip == proven.record["base_sha"]:
@@ -405,7 +416,7 @@ def _reconcile(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, resul
     route, head, change = decision.route, live.head_sha, result["change_id"]
     result.update(merged=True, reconciled=True, head_sha=head)
     judged, confirmed = _judged(route, change, head)
-    before = _base_before(fork, route, live) if _releases(route) and judged is None else None
+    before = _base_before(fork, route, change, live) if _releases(route) and judged is None else None
     proven = None if confirmed else _prove(fork, route, change, before, moved_base=True)
     verified = str(judged["verified_head_sha"] if judged else proven.head if proven else head)
     result["verified_head_sha"] = verified
@@ -414,7 +425,7 @@ def _reconcile(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, resul
     if judged and confirmed:
         result.update({k: judged.get(k) for k in ("base_sha", "verification", "attempt_id")})
     elif proven is not None:
-        unproven = proven.refusal
+        unproven = proven.refusal or _unsettled(route, change, before, head, proven, moved_base=True)
         if proven.head not in (head, verified if judged else head):
             unproven = f"it was merged at {head}, but the verified commit is {proven.head}"
         result.update(base_sha=proven.record.get("base_sha"), verification=proven.record or {"verified": False, "reason": unproven})
@@ -427,12 +438,17 @@ def _reconcile(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, resul
     return _settle(decision, fork, live, head, result, note)
 
 
-def _base_before(fork: _Fork, route: DeliveryRoute, live: ChangeMerge) -> str:
-    """The upstream base commit that somebody's merge of ``live`` landed on: the first parent of the merge commit.
-    shortcut: a fast-forward or a rebase of several commits does not show it, so journey evidence then counts as stale; read
-    the forge's own record of that base once such a release has to be settled."""
-    tip = _base_tip(fork.cwd, route)
-    return (verify_commit(fork.cwd, f"{live.merge_sha}^1") if live.merge_sha else None) or tip
+def _base_before(fork: _Fork, route: DeliveryRoute, change: int, live: ChangeMerge) -> str:
+    """The upstream base commit that somebody's merge of ``live`` landed on: below the copies of a rebase, else the first parent
+    of the merge or squash commit. A fast-forward made no commit; the base its round was verified against is in its history.
+    When none is shown it is the live tip, which holds the merge, so earlier journeys count as stale.
+    shortcut: upstream that already held some of the release's own commits (for a rebase or squash: copies of them) looks as if
+    they landed with it; ask the forge for the base at the merge once its adapters can attest one."""
+    head, tip = live.head_sha, _base_tip(fork.cwd, route)
+    if live.merge_sha not in (None, head):
+        return rebased_onto(fork.cwd, live.merge_sha, head) or verify_commit(fork.cwd, f"{live.merge_sha}^1") or tip
+    base = governing_round(route, change, fork.publication)[2]
+    return base if base and is_ancestor(fork.cwd, base, head) and is_ancestor(fork.cwd, head, tip) else tip
 
 
 def _judged(route: DeliveryRoute, change_id: int, head: str) -> tuple[Optional[Mapping[str, Any]], bool]:
