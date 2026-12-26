@@ -418,6 +418,9 @@ QA_STATIC_CAPTURES = {
         # One Workstream's detail and one of its Units, wide and in one column.
         *((f"dashboard-work-detail{n}.png", f"dashboard.html?tab=work&scene=work-detail{q}", w, 1160) for n, q, w in (
             ("", "", 1440), ("-unit", "&ws=signal-orchard&unit=pr%3A8200", 1440), ("-650-light", "&ws=signal-orchard&theme=light", 650))),
+        # All by week with its search, wide and in one column.
+        ("dashboard-work-all.png", "dashboard.html?tab=work&scene=work-all&status=all", 1440, 900),
+        ("dashboard-work-all-650-light.png", "dashboard.html?tab=work&scene=work-all&status=all&theme=light", 650, 850),
         # Unit dependencies on the Work tab (`?scene=dependencies*`): each at 1440 px dark and 1024 px light.
         *((f"dashboard-{s}{suffix}.png", f"dashboard.html?scene={s}{query}", w, 1400)
           for s in WORK_DEPS_SCENES for suffix, query, w in (("", "", 1440), ("-1024-light", "&theme=light", 1024))),

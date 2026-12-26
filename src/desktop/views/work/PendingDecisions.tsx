@@ -10,6 +10,7 @@ import { useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import type { AnswerEnd } from '../../api/workerAnswer'
 import { nextAsk } from '../../pure/cards'
 import { groupBy, plural } from '../../pure/formatters'
+import type { Keep } from '../../components/Disclosure'
 import type { InboxItemV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
 import { LaneGlyph } from '../inbox/InboxItem'
@@ -34,10 +35,10 @@ export function useWorkstreamAsks(ctx: PluginContext, ws: string, unit: string |
   return { listed: executor.listed(own), pending: executor.pending(own).length, ends, quiet: own.filter(i => laneOf(i) !== 'needs_you') }
 }
 
-function Ask({ ctx, item, unit }: { ctx: PluginContext; item: InboxItemV2; unit: UnitDetailV2 | undefined }) {
-  if (item.kind === RETRY_KIND && unit !== undefined) return <RetryDecisionBlock ctx={ctx} item={item} unit={unit} actions={unit.actions.filter(a => a.kind === DECISION_KIND)} />
-  if (isGateItem(item)) return <OwnerGates ctx={ctx} items={[item]} actions={[]} />
-  return <article className="fc2-work-item" data-needs="true" data-lane="needs_you" data-id={item.id} data-kind={item.kind}><InterventionCard ctx={ctx} item={item} /></article>
+function Ask({ ctx, item, unit, keep }: { keep: Keep; ctx: PluginContext; item: InboxItemV2; unit: UnitDetailV2 | undefined }) {
+  if (item.kind === RETRY_KIND && unit !== undefined) return <RetryDecisionBlock keep={keep} ctx={ctx} item={item} unit={unit} actions={unit.actions.filter(a => a.kind === DECISION_KIND)} />
+  if (isGateItem(item)) return <OwnerGates keep={keep} ctx={ctx} items={[item]} actions={[]} />
+  return <article className="fc2-work-item" data-needs="true" data-lane="needs_you" data-id={item.id} data-kind={item.kind}><InterventionCard ctx={ctx} item={item} keep={keep} /></article>
 }
 
 function Receipt({ ctx, id }: { ctx: PluginContext; id: string }) {
@@ -88,14 +89,14 @@ function GroupHead({ id, unit, go }: { id: string | null; unit: UnitDetailV2 | u
 }
 
 interface PendingProps {
-  readonly ctx: PluginContext; readonly detail: WorkstreamDetailResponse; readonly asks: WorkstreamAsks; readonly go: Go
+  readonly ctx: PluginContext; readonly detail: WorkstreamDetailResponse; readonly asks: WorkstreamAsks; readonly go: Go; readonly keep: Keep
   /** Shown inside one Unit: its groups need no heading. */
   readonly within?: boolean
   /** An item shown another way than on its card. */
   readonly instead?: (item: InboxItemV2) => ReactNode
 }
 
-export function PendingDecisions({ ctx, detail, asks, go, within = false, instead = () => null }: PendingProps) {
+export function PendingDecisions({ ctx, detail, asks, go, keep, within = false, instead = () => null }: PendingProps) {
   const groups = [...groupBy(asks.listed, i => i.unit_key ?? null)]
   const units = byUnitKey(detail.units)
   const unitOf = (key: string | null) => (key === null ? undefined : units.get(key))
@@ -107,7 +108,7 @@ export function PendingDecisions({ ctx, detail, asks, go, within = false, instea
     {asks.ends.map(e => <Receipt key={e.item.id} ctx={ctx} id={e.item.id} />)}
     {groups.map(([key, items]) => <section key={key ?? ''} className="fc2-asked-unit" data-unit={key ?? undefined}>
       {within ? null : <GroupHead key="h" id={key} unit={unitOf(key)} go={go} />}
-      {items.map(i => <div key={i.id} id={askDomId(i.id)} className="fc2-ask" tabIndex={-1} role="group" aria-label={i.title}>{instead(i) ?? <Ask ctx={ctx} item={i} unit={unitOf(i.unit_key ?? null)} />}</div>)}
+      {items.map(i => <div key={i.id} id={askDomId(i.id)} className="fc2-ask" tabIndex={-1} role="group" aria-label={i.title}>{instead(i) ?? <Ask keep={keep} ctx={ctx} item={i} unit={unitOf(i.unit_key ?? null)} />}</div>)}
     </section>)}
   </section>
 }

@@ -1,5 +1,5 @@
 """`GET /v2/work/active`: every Workstream that is not history, once, in the group that says what it needs; and the
-``work_view`` of one Workstream's detail, from the same facts (Pure Core).
+``work_view`` of one Workstream's detail, from the same facts (Pure Core). `work_all` pages the whole history of the same rows.
 
 `work_index` folds the views of one `workstreams.load_scope` read and its global inbox into lightweight entries; `active_view` groups
 them for one request from what no view version keys: the pause states, the clock and the Repository filter. Pending
@@ -11,11 +11,11 @@ Units is named too, but quiet work still folds as ``idle``. Counts always cover 
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
 from . import inbox, taxonomy
-from .work_facts import is_finished
+from .work_facts import is_finished, search_text
 from .workstream_pause import PAUSED_LABEL
 
 QUERY_PARAMS: tuple[str, ...] = ("repo",)
@@ -93,11 +93,12 @@ def _activity_line(detail: Mapping[str, Any]) -> str:
     return str(line or step or detail["status_reason"] or detail["status_label"])
 
 
-def _workstream_entry(detail: Mapping[str, Any], facts: Mapping[str, Any], items: Sequence[Mapping[str, Any]]) -> Entry:
+def _workstream_entry(detail: Mapping[str, Any], facts: Mapping[str, Any], items: Sequence[Mapping[str, Any]],
+                      public: Callable[[str], str]) -> Entry:
     kept = ("workstream", "title", "repo", "status", "status_label", "created_ms", "latest_activity_ms")
     return {**{k: detail[k] for k in kept}, "id": detail["workstream"], "progress": _progress(detail),
             "line": _activity_line(detail), "closed": facts["closed"] is True, "facts": facts["work"],
-            "items": [_item_ref(i) for i in items]}
+            "items": [_item_ref(i) for i in items], "search": search_text(detail, facts["work"]["planned"], public)}
 
 
 def _loose_entry(item: Mapping[str, Any]) -> Entry:
@@ -107,19 +108,24 @@ def _loose_entry(item: Mapping[str, Any]) -> Entry:
             "progress": None, "line": item["lane_reason"] or ref["label"], "items": [ref]}
 
 
-def work_index(views: Sequence[inbox.WorkstreamView], items: Sequence[Mapping[str, Any]],
-               attention: Attention) -> WorkIndex:
-    """Every Workstream of ``views`` with its own ``items`` (already in `inbox.order_items` order), and one loose entry
-    per item that none of them owns, so no item is dropped or shown twice."""
-    owned: dict[str, list[Mapping[str, Any]]] = {view[0]["workstream"]: [] for view in views}
-    loose = []
+def _partition(items: Sequence[Mapping[str, Any]], owners: Iterable[str], field: str
+               ) -> tuple[dict[str, list[Mapping[str, Any]]], list[Mapping[str, Any]]]:
+    """``items`` by the key of ``owners`` their ``field`` names, and those it names none of; both in the given order."""
+    owned: dict[str, list[Mapping[str, Any]]] = {key: [] for key in owners}
+    loose: list[Mapping[str, Any]] = []
     for item in items:
-        mine = owned.get(item["workstream"]) if item["workstream"] is not None else None
-        if mine is None:
-            loose.append(_loose_entry(item))
-        else:
-            mine.append(item)
-    return WorkIndex([_workstream_entry(attention(v), v[1], owned[v[0]["workstream"]]) for v in views], loose)
+        mine = owned.get(item[field]) if item[field] is not None else None
+        (loose if mine is None else mine).append(item)
+    return owned, loose
+
+
+def work_index(views: Sequence[inbox.WorkstreamView], items: Sequence[Mapping[str, Any]],
+               attention: Attention, public: Callable[[str], str] = str) -> WorkIndex:
+    """Every Workstream of ``views`` with its own ``items`` (already in `inbox.order_items` order), and one loose entry
+    per item that none of them owns, so no item is dropped or shown twice. ``public``: how a response serves a text."""
+    owned, loose = _partition(items, (view[0]["workstream"] for view in views), "workstream")
+    return WorkIndex([_workstream_entry(attention(v), v[1], owned[v[0]["workstream"]], public) for v in views],
+                     [_loose_entry(item) for item in loose])
 
 
 # --- groups (one per request) -------------------------------------------------------------------------------------
@@ -165,7 +171,7 @@ def group_of(entry: Entry, paused: Optional[bool], now_ms: int) -> Optional[str]
     return "idle" if all(_is_quiet(t, now_ms) for t in (entry["latest_activity_ms"], facts["undated_ms"])) else "in_progress"
 
 
-def _row(entry: Entry, group: str, paused: Optional[bool], now_ms: int) -> dict[str, Any]:
+def _row(entry: Entry, group: Optional[str], paused: Optional[bool], now_ms: int) -> dict[str, Any]:
     pending = _pending(entry["items"])
     done = group == "finished"  # proven whatever its last activity
     unknown = doubt(entry, paused, now_ms) if entry["workstream"] is not None and not entry["closed"] and not done else None
@@ -179,6 +185,11 @@ def _row(entry: Entry, group: str, paused: Optional[bool], now_ms: int) -> dict[
 def _row_order(row: Mapping[str, Any]) -> tuple[bool, int, str, str]:
     """Newest created first, undated last, then the Workstream slug or the loose item's own id."""
     return row["created_ms"] is None, -(row["created_ms"] or 0), row["workstream"] or row["items"][0]["id"], row["id"]
+
+
+def _is_unread(entry: Entry, paused: Optional[bool]) -> bool:
+    """Whether the pause state or the plan of an open Workstream could not be read."""
+    return entry["workstream"] is not None and not entry["closed"] and (paused is None or entry["facts"]["plan"] == "unreadable")
 
 
 def _section(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -195,6 +206,13 @@ def _placed(entry: Entry, paused: Mapping[str, Optional[bool]], now_ms: int) -> 
         return ("needs_you" if _pending(entry["items"]) else "maintenance"), None
     state = paused.get(entry["workstream"])
     return group_of(entry, state, now_ms), state
+
+
+def history_row(entry: Entry, paused: Mapping[str, Optional[bool]], now_ms: int) -> tuple[dict[str, Any], bool]:
+    """``(row, unread)`` of a Workstream's entry, as `active_view` serves it also when it belongs only to history;
+    ``unread``: its pause state or plan could not be read."""
+    group, state = _placed(entry, paused, now_ms)
+    return _row(entry, group, state, now_ms), _is_unread(entry, state)
 
 
 def active_view(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: int,
@@ -216,8 +234,7 @@ def active_view(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: 
         else:
             continue
         section.append(_row(entry, group, state, now_ms))
-        if entry["workstream"] is not None and not entry["closed"]:
-            unread = unread or state is None or entry["facts"]["plan"] == "unreadable"
+        unread = unread or _is_unread(entry, state)
     matching = [e for e in index.workstreams if repo is None or repo.matches(e["repo"])]
     return {"groups": [{"kind": kind, **_section(rows)} for kind, rows in grouped.items()],
             "active_count": len(grouped["needs_you"]) + len(grouped["in_progress"]), "all_count": len(matching),
@@ -247,19 +264,12 @@ def work_view(detail: Mapping[str, Any], facts: Mapping[str, Any], items: Sequen
     owner. Units are matched by key, never by title or position; an item of a Unit ``detail`` does not serve stays with the
     Workstream. ``facts``: its view's attention facts;
     ``items``: its inbox items in `inbox.order_items` order. ``uncertain``: the doubt its row in the Work index names."""
-    owned: dict[str, list[Mapping[str, Any]]] = {u["key"]: [] for u in detail["units"]}
-    own: list[str] = []
-    for item in items:
-        mine = owned.get(item["unit_key"]) if item["unit_key"] is not None else None
-        if mine is None:
-            own.append(item["id"])
-        else:
-            mine.append(item)
+    owned, own = _partition(items, (u["key"] for u in detail["units"]), "unit_key")
     groups: dict[str, list[dict[str, Any]]] = {"open": [], "done": []}
     for unit in detail["units"]:
         mine = owned.pop(unit["key"], [])  # two Units served under one key: the items are listed once
         done = unit["activity"] in _SETTLED_ACTIVITY and not _pending(mine)
         groups["done" if done else "open"].append(_entry(unit, mine, facts["retry_reasons"].get(unit["key"])))
     settled = facts["closed"] is True or (paused is False and detail.get("finished") is True)
-    return {**groups, "planned": [dict(p) for p in facts["work"]["planned"]], "item_ids": own,
+    return {**groups, "planned": [dict(p) for p in facts["work"]["planned"]], "item_ids": [i["id"] for i in own],
             "uncertain": None if settled else doubt({"latest_activity_ms": detail["latest_activity_ms"], "facts": facts["work"]}, paused, now_ms)}

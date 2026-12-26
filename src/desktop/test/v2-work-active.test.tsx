@@ -53,6 +53,7 @@ const indexOf = (groups: Record<string, Row[]>, over: Rec = {}) => ({
   active_count: (groups['needs_you'] ?? []).length + (groups['in_progress'] ?? []).length, all_count: 40, decision_count: total(groups['needs_you'] ?? []),
   outside: { ...section([]), decision_count: 0 }, partial: false, ...over,
 })
+const historyOf = (rows: Row[]) => ({ weeks: [{ start: '2026-12-21', count: rows.length, rows }], total_count: rows.length, has_more: false, next_cursor: null, partial: false })
 const FULL = indexOf({ needs_you: [ORCHARD, LOOSE_ROW], in_progress: [row('move')], finished: [FINISHED], idle: [row('old', { created_ms: null })] })
 
 const unit = (key: string, title: string) => ({
@@ -544,8 +545,28 @@ describe('Work: a read that failed or is out of date', () => {
         const m = mountArea('page')
         expect([name, repo, badge(at(m, `${WORK}&ws=fin${repo}`))]).toEqual([name, repo, want])
         expect([name, repo, normText(get(get(list(at(m, `${WORK}&status=all${repo}`)), byAttr('data-ws', 'fin')), hasCls('fc2-badge')))]).toEqual([name, repo, want])
+        if (finished === undefined) continue
+        serve(o => (o.queryKey[3] === 'all' ? ok(historyOf([row('fin', { status: 'waiting', status_label: finished ? 'Finished' : 'Waiting' })])) : index(o)), { items: [...items], detail: () => summary(finished), caps: [...CAPS, 'v2_work_all'] })
+        expect([name, repo, rowOf(list(at(mountArea('page'), `${WORK}&status=all${repo}`)), 'fin').props['title']]).toEqual([name, repo, `Work fin \u00b7 ${want}`])
       }
     }
+  })
+
+  test('a decision recorded here leaves its row in All as it leaves the one in Active; an older backend shows no search', async () => {
+    const caps = [...CAPS, 'v2_work_all']
+    const asked = row(WS, { title: 'Signal Orchard', status: 'needs_you', status_label: 'Needs you', summary: 'Ask a', decision_count: 1, items: [ref(A)] })
+    serve(o => ok(o.queryKey[3] === 'all' ? historyOf([asked]) : indexOf({ needs_you: [asked] })), { items: [A], caps })
+    const m = mountArea('page')
+    const tone = (tree: unknown) => get(rowOf(list(tree), WS), hasCls('fc2-tone')).props['data-tone']
+    let tree = at(m, `${WORK}&status=all&ws=${WS}`)
+    expect([tone(tree), normText(get(list(tree), byAttr('data-part', 'total'))), findAll(list(tree), byAttr('data-filter', 'q')).length]).toEqual(['warn', '1 Workstream', 1])
+    fire(find(get(detail(tree), byAttr('data-id', 'a')), byAttr('data-action', 'run')))
+    await tick()
+    tree = at(m, `${WORK}&status=all&ws=${WS}`)
+    expect([tone(tree), tone(at(m, `${WORK}&ws=${WS}`))]).toEqual(['muted', 'muted'])
+    serve(ok(FULL))
+    tree = show(`${WORK}&status=all`)
+    expect([findAll(list(tree), byAttr('data-filter', 'q')).length, normText(get(list(tree), byAttr('data-part', 'limited')))]).toEqual([0, 'Search and weeks need a newer Factonio backend. The history is listed as before.'])
   })
 
   test('each other read says its own failure once, first or later, and keeps what it had', () => {

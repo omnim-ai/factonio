@@ -12,6 +12,7 @@ import { hasCapability } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import { ToneGlyph } from '../../components/Cell'
 import { Disclosure } from '../../components/Disclosure'
+import type { Keep } from '../../components/Disclosure'
 import { Glyph } from '../../components/Glyph'
 import { KeyValue } from '../../components/KeyValue'
 import { shortSha } from '../../pure/formatters'
@@ -38,15 +39,15 @@ function Status({ r }: { r: SpecialistReviewerV2 }) {
 }
 
 /** `of`: the reviewer, and its round for an earlier one. */
-function Details({ id, r, of }: { id: string; r: SpecialistReviewerV2; of: string }) {
-  return <Disclosure id={`${id}-details`} summary={<span className="fc2-help">{'Details'}<span key="o" className="fc2-sr-only">{` of ${of}`}</span></span>}>
+function Details({ id, r, of, keep }: { keep: Keep; id: string; r: SpecialistReviewerV2; of: string }) {
+  return <Disclosure id={`${id}-details`} keep={keep} summary={<span className="fc2-help">{'Details'}<span key="o" className="fc2-sr-only">{` of ${of}`}</span></span>}>
     <KeyValue rows={[['ID', <code key="id" className="fc2-mono">{r.id}</code>], ['Card', r.card_id === null ? 'None' : <code key="c" className="fc2-mono">{r.card_id}</code>],
       ...attemptRows(r), ['Head', mono(r.head_sha)], ['Brief digest', mono(r.brief_sha256)]]} />
   </Disclosure>
 }
 
 /** Where reviewers' rows stand: `round` names an earlier one; only current rows have a `host` for their Rerun. */
-interface Place { readonly idBase: string; readonly round: string | null; readonly host: RerunHost | null }
+interface Place { readonly idBase: string; readonly round: string | null; readonly host: RerunHost | null; readonly keep: Keep }
 
 function Head({ r, past }: { r: SpecialistReviewerV2; past: boolean }) {
   return <div className="fc2-card">
@@ -71,8 +72,8 @@ function ReviewerResult({ place, r }: { place: Place; r: SpecialistReviewerV2 })
       {r.findings.length === 0 ? null : <ul key="f" className="fc2-sr-findings" aria-label={`Findings of ${of}`}>{r.findings.map((f, i) => <li key={String(i)} className="fc2-sr-text">{f}</li>)}</ul>}
       <RerunWhy key="w" r={r} />
       {r.action === null ? null : <p key="a" className="fc2-sr-next">{r.action}</p>}
-      <Details key="d" id={id} r={r} of={of} />
-      <PreviousAttempts key="p" id={id} r={r} of={of} />
+      <Details key="d" keep={place.keep} id={id} r={r} of={of} />
+      <PreviousAttempts key="p" keep={place.keep} id={id} r={r} of={of} />
       {place.host === null ? null : <SpecialistRerun key="x" host={place.host} r={r} id={`${id}-rerun`} />}
     </div>
   </li>
@@ -82,11 +83,11 @@ const ReviewerResults = ({ place, rows }: { place: Place; rows: readonly Special
   <ul className="fc2-sr-list">{rows.map(r => <ReviewerResult key={r.id} place={place} r={r} />)}</ul>
 
 /** An earlier round, under the round and head it reviewed (a late result never joins the current rows). */
-function EarlierRound({ past, current }: { past: SpecialistHistoryV2; current: string | null }) {
+function EarlierRound({ past, current, keep }: { keep: Keep; past: SpecialistHistoryV2; current: string | null }) {
   const head = past.head_sha === null ? 'unknown head' : `head ${shortSha(past.head_sha)}`
   const moved = past.head_sha !== current ? ' · not the current head' : ''
   const name = past.index === null ? 'Earlier round' : `Earlier round ${past.index}`
-  const place = { idBase: `fc2-sr-${past.id}`, round: past.index === null ? `round ${past.id}` : `round ${past.index}`, host: null }
+  const place = { idBase: `fc2-sr-${past.id}`, round: past.index === null ? `round ${past.id}` : `round ${past.index}`, host: null, keep }
   return <div className="fc2-sr-round" data-round={past.id}>
     <h4 key="h" className="fc2-stage-sub">{`${name} · ${head}${moved}`}</h4>
     <p key="i" className="fc2-help">{'Round ID '}<code key="c" className="fc2-mono">{past.id}</code></p>
@@ -95,10 +96,10 @@ function EarlierRound({ past, current }: { past: SpecialistHistoryV2; current: s
 }
 
 /** Closed until asked for; nothing in it can be rerun. */
-function EarlierRounds({ history, current }: { history: readonly SpecialistHistoryV2[]; current: string | null }) {
+function EarlierRounds({ history, current, keep }: { keep: Keep; history: readonly SpecialistHistoryV2[]; current: string | null }) {
   if (history.length === 0) return null
-  return <div className="fc2-sr-earlier"><Disclosure id="fc2-sr-earlier" summary={<span className="fc2-help">{`Earlier rounds (${history.length})`}</span>}>
-    {history.map(h => <EarlierRound key={h.id} past={h} current={current} />)}
+  return <div className="fc2-sr-earlier"><Disclosure id="fc2-sr-earlier" keep={keep} summary={<span className="fc2-help">{`Earlier rounds (${history.length})`}</span>}>
+    {history.map(h => <EarlierRound key={h.id} keep={keep} past={h} current={current} />)}
   </Disclosure></div>
 }
 
@@ -118,7 +119,7 @@ function ReviewActions({ ctx, review, item }: { ctx: PluginContext; review: Spec
 }
 
 interface SectionProps {
-  ctx: PluginContext; review: SpecialistReviewV2; unit: UnitDetailV2; workstream: string
+  ctx: PluginContext; review: SpecialistReviewV2; unit: UnitDetailV2; workstream: string; keep: Keep
   /** The Workstream's Repository. */
   repo: string | null
   item?: InboxItemV2 | undefined; focus: unknown; routed?: boolean
@@ -126,7 +127,7 @@ interface SectionProps {
 
 /** The section, with the round's owner choice (`item`: its inbox item) beside its Countersign; `focus` (a changing truthy value) scrolls to and focuses it (`Go to Specialist reviews`), as does
  * `routed` turning true (a sidebar link to `?section=specialist_reviews`, once the section mounts) or that link followed again. */
-export function SpecialistReviews({ ctx, review, unit, workstream, repo, item, focus, routed = false }: SectionProps) {
+export function SpecialistReviews({ ctx, review, unit, workstream, repo, item, keep, focus, routed = false }: SectionProps) {
   const followed = useReviewLink(specialistsHref(workstream, unit.key))
   const ref = useFocusWhen<HTMLElement>(focus, routed ? followed + 1 : 0)
   const capable = hasCapability(useStatusQuery(ctx).status.data, RERUN_CAPABILITY)
@@ -140,9 +141,9 @@ export function SpecialistReviews({ ctx, review, unit, workstream, repo, item, f
     <p key="s" className="fc2-sr-state"><Badge key="b" tone={review.tone} size="md">{review.label}</Badge><span key="r" className="fc2-sr-why">{review.reason}</span></p>
     <SpecialistFacts key="f" ctx={ctx} review={review} unit={unit} repo={repoOf(review, repo)} capable={capable} />
     <RerunNotices key="n" {...host} />
-    {review.reviewers.length === 0 ? null : <ReviewerResults key="l" place={{ idBase: 'fc2-sr-current', round: null, host }} rows={review.reviewers} />}
+    {review.reviewers.length === 0 ? null : <ReviewerResults key="l" place={{ idBase: 'fc2-sr-current', round: null, host, keep }} rows={review.reviewers} />}
     {review.countersign_id === null ? null : <p key="cs" className="fc2-note" data-countersign={review.countersign_id}>{`Countersigned by the owner · record ${review.countersign_id}`}</p>}
     <ReviewActions key="a" ctx={ctx} review={review} item={item} />
-    <EarlierRounds key="e" history={review.history} current={review.round?.head_sha ?? review.head_sha} />
+    <EarlierRounds key="e" keep={keep} history={review.history} current={review.round?.head_sha ?? review.head_sha} />
   </section>
 }

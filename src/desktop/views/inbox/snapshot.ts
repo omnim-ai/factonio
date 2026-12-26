@@ -9,6 +9,7 @@ import { boundedSet } from '../../api/registry'
 import { useEffect, useQueryClient, useState } from '../../api/runtime'
 import { v2Key } from '../../api/v2'
 import type { InboxItemV2, InterventionDetailResponse } from '../../types/api.generated'
+import type { Keep } from '../../components/Disclosure'
 
 /** Which page of earlier blocks (`prior_before`) and of one block's decisions (`decisions_before`) is shown. */
 export interface Cursor { readonly prior: string | null; readonly decisions: string | null }
@@ -83,15 +84,18 @@ export function remember(memory: CardMemory, listed: string | null, fresh: Good 
   if (!gone && fresh !== null) memory.good = fresh
 }
 
-/** A card's open disclosures, kept in its item's memory so they survive a remount. */
-export function useOpenDiscs(ctx: unknown, id: string): readonly [Open, (next: (o: Open) => Open) => void] {
+/** A card's disclosures: `keep`'s, else kept in its item's memory so they survive a remount. */
+export function useDiscs(ctx: unknown, id: string, keep: Keep | undefined): Pick<Keep, 'fold' | 'onFold'> {
   const memory = cardMemory(ctx, id)
   const [open, setOpen] = useState<Open>(memory.open)
-  const update = (next: (o: Open) => Open) => {
-    memory.open = next(memory.open)
-    setOpen(memory.open)
+  if (keep !== undefined) return keep.within(`card ${id}`)
+  return {
+    fold: name => open[name],
+    onFold: (name, isOpen) => {
+      memory.open = { ...memory.open, [name]: isOpen }
+      setOpen(memory.open)
+    },
   }
-  return [open, update]
 }
 
 /**

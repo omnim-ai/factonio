@@ -44,7 +44,7 @@ __all__ = [
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
     "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
-    "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse", "WorkUnitRefV2", "WorkPlannedV2", "WorkViewV2",
+    "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse", "WorkWeekV2", "WorkAllResponse", "WorkUnitRefV2", "WorkPlannedV2", "WorkViewV2",
     "PlanDecisionRequest", "PlanDecisionResponse", "PromiseApprovalRequest", "PromiseApprovalResponse", "MergeOnlyLimitRequest", "MergeOnlyLimitResponse",
 ]
 
@@ -824,7 +824,7 @@ class WorkstreamPauseV2(_Wire):
 
 
 if TYPE_CHECKING:
-    from dashboard.schemas_work import WorkActiveResponse, WorkGroupV2, WorkItemRefV2, WorkOutsideV2, WorkPlannedV2, WorkProgressV2, WorkRowV2, WorkUnitRefV2, WorkViewV2, _check_work_view
+    from dashboard.schemas_work import WorkActiveResponse, WorkAllResponse, WorkGroupV2, WorkItemRefV2, WorkOutsideV2, WorkPlannedV2, WorkProgressV2, WorkRowV2, WorkUnitRefV2, WorkViewV2, WorkWeekV2, _check_work_view
 with open(__file__.removesuffix("schemas.py") + "schemas_work.py", encoding="utf-8") as _work: exec(compile(_work.read(), _work.name, "exec"))  # by path, like schemas_history.py
 
 

@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { Disclosure } from './Disclosure'
+import type { Keep } from './Disclosure'
 
 /** Served unit `activity` codes grouped under `Done · N`: exactly these; a missing or unfamiliar code stays above. */
 const DONE_ACTIVITIES: ReadonlySet<unknown> = new Set(['merged', 'closed'])
@@ -26,6 +27,7 @@ interface DoneSectionProps {
   defaultOpen?: boolean
   open?: boolean
   onToggle?: () => void
+  keep?: Keep | undefined
   /** What the closed group hides that still asks for the owner. */
   cue?: ReactNode
   children: ReactNode

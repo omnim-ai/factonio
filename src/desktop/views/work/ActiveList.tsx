@@ -2,6 +2,7 @@
 // folds. Every Workstream is one row; a row selects it. Groups, order and words are served.
 import type { PluginContext, UseQueryResult } from '@hermes/plugin-sdk'
 import { Disclosure } from '../../components/Disclosure'
+import type { Keep } from '../../components/Disclosure'
 import type { GlyphKind } from '../../components/Glyph'
 import { ScreenState } from '../../components/ScreenState'
 import { plural } from '../../pure/formatters'
@@ -9,12 +10,10 @@ import type { WorkActiveResponse, WorkRowV2 } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
 import { Tone, shortAge } from '../inbox/text'
 import { AuditLink } from '../rail/NavLink'
+import { FINISHED } from './data'
 import type { ActiveIndex, Section } from './data'
 import { rowDomId } from './panes'
 import { RetryRead } from './ReadNotes'
-
-/** The folds the owner opened or closed; one never touched is open only while it holds the picked row. */
-export type Folds = ReadonlyMap<string, boolean>
 
 const FOLDS = [['finished', 'Finished, not marked Done'], ['idle', 'No activity for 14 days'], ['maintenance', 'Maintenance']] as const
 
@@ -24,9 +23,9 @@ const LOOKS: Readonly<Record<string, Look>> = {
   in_progress: { tone: 'info', kind: 'running' }, attention: { tone: 'bad', kind: 'x' }, done: { tone: 'muted', kind: 'check' },
 }
 
-function lookOf(row: WorkRowV2, one: boolean): Look {
+function lookOf(row: WorkRowV2): Look {
   if (row.decision_count > 0) return { tone: 'warn', kind: 'dia' }
-  if (one) return { tone: 'muted', kind: 'check' }
+  if (row.status_label === FINISHED) return { tone: 'muted', kind: 'check' }
   if (row.paused === true) return { tone: 'muted', kind: 'pause' }
   return LOOKS[row.status ?? ''] ?? QUIET
 }
@@ -44,14 +43,16 @@ const repoName = (repo: string | null): string => repo?.split('/').at(-1) || 'No
 
 interface RowsProps { readonly current: string | null; readonly onPick: (row: WorkRowV2) => void }
 
+/** `one`: a single line, which says only that its work is finished; its mark names any other status. */
 function Row({ row, current, onPick, one }: RowsProps & { row: WorkRowV2; one: boolean }) {
-  const look = lookOf(row, one)
+  const look = lookOf(row)
+  const finished = one && row.status_label === FINISHED
   return <li>
-    <button type="button" id={rowDomId(row.id)} className="fc2-wrow" data-action="pick-row" data-row={row.id} data-one={one ? 'true' : undefined} title={row.title}
+    <button type="button" id={rowDomId(row.id)} className="fc2-wrow" data-action="pick-row" data-row={row.id} data-one={one ? 'true' : undefined} title={one ? `${row.title} \u00b7 ${row.status_label}` : row.title}
       aria-current={current === row.id ? 'true' : undefined} onClick={() => onPick(row)}>
       <Tone key="g" tone={look.tone} kind={look.kind} label={row.status_label} />
       <span key="t" className="fc2-wrow-title">{row.title}</span>
-      {one ? <span key="s" className="fc2-wrow-sub">{row.summary}</span> : null}
+      {finished ? <span key="s" className="fc2-wrow-sub">{row.status_label}</span> : null}
       <Age key="a" ms={row.created_ms} />
       {one ? null : <span key="s" className="fc2-wrow-sub">{[repoName(row.repo), row.summary].join(' \u00b7 ')}</span>}
       {one ? null : <Progress key="p" of={row.progress} />}
@@ -59,7 +60,7 @@ function Row({ row, current, onPick, one }: RowsProps & { row: WorkRowV2; one: b
   </li>
 }
 
-const Rows = ({ rows, one = false, ...rest }: RowsProps & { rows: readonly WorkRowV2[]; one?: boolean }) =>
+export const Rows = ({ rows, one = false, ...rest }: RowsProps & { rows: readonly WorkRowV2[]; one?: boolean }) =>
   <ul className="fc2-wrows">{rows.map(r => <Row key={r.id} row={r} one={one} {...rest} />)}</ul>
 
 function Group({ id, title, note, rows, ...rest }: RowsProps & { id: string; title: string; note: string; rows: readonly WorkRowV2[] }) {
@@ -85,19 +86,19 @@ function Calm({ index, repo, current }: { index: ActiveIndex; repo: string | nul
 interface ListProps extends RowsProps {
   readonly index: ActiveIndex
   readonly repo: string | null
-  readonly folds: Folds
-  readonly onFold: (kind: string, open: boolean) => void
+  /** The folds the owner opened or closed; one never touched is open only while it holds the picked row. */
+  readonly keep: Keep
   /** The index was read well and its updates are live. */
   readonly fresh: boolean
   /** The current row was picked, not just shown by default. */
   readonly picked: boolean
 }
 
-function Fold({ kind, title, rows, folds, onFold, picked, ...rest }: Omit<ListProps, 'index' | 'repo' | 'fresh'> & { kind: string; title: string; rows: readonly WorkRowV2[] }) {
+function Fold({ kind, title, rows, keep, picked, ...rest }: Omit<ListProps, 'index' | 'repo' | 'fresh'> & { kind: string; title: string; rows: readonly WorkRowV2[] }) {
   if (rows.length === 0) return null
-  const open = folds.get(kind) ?? (picked && rows.some(r => r.id === rest.current))
+  const open = keep.fold(kind) ?? (picked && rows.some(r => r.id === rest.current))
   return <section className="fc2-wfold" data-section={kind}>
-    <Disclosure id={`fc2-wk-${kind}`} open={open} onToggle={() => onFold(kind, !open)}
+    <Disclosure id={`fc2-wk-${kind}`} open={open} onToggle={() => keep.onFold(kind, !open)}
       summary={<><span key="t" className="fc2-wfold-title">{title}</span><span key="n" className="fc2-wrow-n">{String(rows.length)}</span></>}>
       {kind === 'finished' ? <p key="w" className="fc2-help fc2-wfold-why">{'Their Changes have settled. They stay open until marked Done.'}</p> : null}
       <Rows key="r" rows={rows} one={kind === 'finished'} {...rest} />
@@ -105,7 +106,7 @@ function Fold({ kind, title, rows, folds, onFold, picked, ...rest }: Omit<ListPr
   </section>
 }
 
-function Groups({ index, repo, fresh, folds, onFold, picked, ...rest }: ListProps) {
+function Groups({ index, repo, fresh, keep, picked, ...rest }: ListProps) {
   const needs = index.group('needs_you')
   const moving = index.group('in_progress').rows
   return <>
@@ -114,7 +115,7 @@ function Groups({ index, repo, fresh, folds, onFold, picked, ...rest }: ListProp
     <Group key="outside" id="outside" title="Needs you, Repository unknown" note={`${counted(index.outside)}, outside this filter`} rows={index.outside.rows} {...rest} />
     <Group key="moving" id="in-progress" title="In progress" note={String(moving.length)} rows={moving} {...rest} />
     <div key="folds" className="fc2-wfolds">
-      {FOLDS.map(([kind, title]) => <Fold key={kind} kind={kind} title={title} rows={index.group(kind).rows} folds={folds} onFold={onFold} picked={picked} {...rest} />)}
+      {FOLDS.map(([kind, title]) => <Fold key={kind} kind={kind} title={title} rows={index.group(kind).rows} keep={keep} picked={picked} {...rest} />)}
     </div>
   </>
 }

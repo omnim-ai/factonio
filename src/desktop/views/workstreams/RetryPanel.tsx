@@ -4,6 +4,7 @@
 // the round it assessed. The read-only explanations are the client's only own copy (§8.9).
 import type { ReactNode } from 'react'
 import { Disclosure } from '../../components/Disclosure'
+import type { Keep } from '../../components/Disclosure'
 import { KeyValue } from '../../components/KeyValue'
 import { fmtAgo } from '../../pure/formatters'
 import type { CardV2, RetryAssessmentV2, RetryDecisionV2, RetryLimitDetailV2, UnitDetailV2 } from '../../types/api.generated'
@@ -65,14 +66,14 @@ export const AssessmentCard = ({ a }: { a: RetryAssessmentV2 }) =>
 
 /** The fix inventory as plain text (`#`, `Where`, `Violation`, `Fix`), then one closed `Finding ids` disclosure with
  * each row's ids, numbered like the table. */
-function FixInventory({ a, id }: { a: RetryAssessmentV2; id: string }) {
+function FixInventory({ a, id, keep }: { a: RetryAssessmentV2; id: string; keep: Keep | undefined }) {
   return <>
     <table key="t" className="fc2-ra-inv">
       <thead><tr><th scope="col" aria-label="Row">{'#'}</th><th scope="col">{'Where'}</th><th scope="col">{'Violation'}</th><th scope="col">{'Fix'}</th></tr></thead>
       <tbody>{a.inventory.map((r, i) => <tr key={String(i)}><td>{String(i + 1)}</td><td>{r.location}</td><td>{r.violation}</td><td>{r.fix}</td></tr>)}</tbody>
     </table>
     {a.text_truncated ? <p key="cut" className="fc2-help" data-part="truncated">{'The list is shortened. The assessment Card holds the full list. '}<code key="c" className="fc2-mono">{a.card.id}</code></p> : null}
-    <Disclosure key="ids" id={`${id}-ids`} summary="Finding ids">
+    <Disclosure key="ids" id={`${id}-ids`} summary="Finding ids" keep={keep}>
       <ol className="fc2-ra-ids">{a.inventory.map((r, i) => <li key={String(i)}><code className="fc2-mono">{r.finding_ids.join(', ')}</code></li>)}</ol>
     </Disclosure>
   </>
@@ -84,18 +85,18 @@ const Decided = ({ d }: { d: RetryDecisionV2 }) =>
   <Group title="Your decision"><KeyValue rows={[['Choice', d.choice_label], ['Your reason', <span key="w" className="fc2-ra-text">{d.why}</span>], ['Recorded', ago(d.decided_ms)]]} /></Group>
 
 /** After a result: why it concluded, the fix inventory and the recorded decision. */
-function Result({ r, a, id }: { r: RetryLimitDetailV2; a: RetryAssessmentV2 | null; id: string }) {
+function Result({ r, a, id, keep }: { r: RetryLimitDetailV2; a: RetryAssessmentV2 | null; id: string; keep: Keep | undefined }) {
   return <>
     {a?.why ? <Group key="w" title="Why the assessment concluded this"><p className="fc2-ra-text">{a.why}</p></Group> : null}
     {a !== null && a.inventory.length > 0
-      ? <Group key="i" title="Fix inventory"><FixInventory a={a} id={id} /></Group>
+      ? <Group key="i" title="Fix inventory"><FixInventory a={a} id={id} keep={keep} /></Group>
       : a?.text_truncated ? <p key="cut" className="fc2-help" data-part="truncated">{'Some of the assessment\u2019s text is shortened here.'}</p> : null}
     {r.decision === null ? null : <Decided key="d" d={r.decision} />}
   </>
 }
 
 /** The step's panel: the served label and sentence first; an unknown state shows only those. */
-export function RetryPanel({ unit }: { unit: UnitDetailV2 }) {
+export function RetryPanel({ unit, keep }: { unit: UnitDetailV2; keep?: Keep | undefined }) {
   const r = servedRetryDetail(unit)
   if (r === null) return null
   const phase = Object.hasOwn(PHASE, r.state) ? PHASE[r.state] : undefined
@@ -105,7 +106,7 @@ export function RetryPanel({ unit }: { unit: UnitDetailV2 }) {
     {phase === undefined ? null : <KeyValue key="kv" rows={readRows(unit, phase, a)} />}
     {a === null || phase === undefined ? null : <Group key="card" title="Card"><AssessmentCard a={a} /></Group>}
     {phase === 'future' || phase === 'running' ? <Outcomes key="o" /> : null}
-    {phase === 'done' ? <Result key="r" r={r} a={a} id={`fc2-ra-${unit.key.replace(/[^A-Za-z0-9_-]+/g, '-')}`} /> : null}
+    {phase === 'done' ? <Result key="r" r={r} a={a} id={`fc2-ra-${unit.key.replace(/[^A-Za-z0-9_-]+/g, '-')}`} keep={keep} /> : null}
   </>
 }
 

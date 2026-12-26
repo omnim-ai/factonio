@@ -9,7 +9,7 @@ import { Disclosure } from '../../components/Disclosure'
 import { fmtDur, plural } from '../../pure/formatters'
 import type { UnitDetailV2, WorkUnitRefV2 } from '../../types/api.generated'
 import { servedRetryDetail } from '../rail/RetryStage'
-import type { Place } from '../work/panes'
+import type { Place } from '../work/visits'
 import { RetryPanel, retryHistory } from './RetryPanel'
 import { RoundList } from './Rounds'
 import type { Go, WsRoute } from './route'
@@ -58,13 +58,13 @@ export function AllRounds({ unit, place }: { unit: UnitDetailV2; place: Place })
 }
 
 /** The Retry assessment; a link to it (`stage=retry_limit`) brings it into view with focus. */
-export function RetryFindings({ unit, routed, link }: { unit: UnitDetailV2; routed: boolean; link: Place['link'] }) {
-  const ref = useFocusWhen<HTMLElement>(routed, link?.section === RETRY_STAGE ? link : undefined)
+export function RetryFindings({ unit, routed, place }: { unit: UnitDetailV2; routed: boolean; place: Place }) {
+  const ref = useFocusWhen<HTMLElement>(routed, place.link?.section === RETRY_STAGE ? place.link : undefined)
   const served = servedRetryDetail(unit)
   if (served === null) return null
   return <section ref={ref} className="fc2-sec" tabIndex={-1} aria-labelledby="fc2-retry-h" data-section="retry-assessment">
     <h3 key="h" id="fc2-retry-h" className="fc2-sec-head">{served.assessment === null ? 'Retry assessment' : 'What the Retry assessment found'}</h3>
-    <RetryPanel key="p" unit={unit} />
+    <RetryPanel key="p" unit={unit} keep={place} />
   </section>
 }
 
