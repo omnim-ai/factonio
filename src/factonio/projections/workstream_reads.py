@@ -6,6 +6,7 @@ workstream's ``start_workstream`` reason and the Retry-limit inputs (`load_retry
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
@@ -92,6 +93,34 @@ def start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict
                             "IN ({placeholders}) ORDER BY ts DESC, rowid DESC", list(names))
     return {str(r[0]): r[1] for r in rows if isinstance(r[1], str)}  # newest first, so the earliest row wins
 
+# What a chat stamps on its Cards when it has no session id of its own (a gateway routing key, a phone number) is no address.
+_SESSION_ID_RE = re.compile(r"(?!\d+\Z)[A-Za-z0-9][A-Za-z0-9_.-]{0,199}")
+
+
+def load_owner_sessions(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict[str, str]:
+    """The chat session that started each workstream: the one its first Card is stamped with, archived or not. That Card is the
+    one its ``start_workstream`` row names, or for a start without a row the board's first. Absent when it is not known for
+    certain: starts that name chats that differ, a Card gone or without a session, a Trail that cannot be read."""
+    if tconn is None and trail_db_exists(trail.trail_db_path()) or not names:
+        return {}
+    starts: dict[str, set[str]] = {}
+    if tconn is not None and has_table(tconn, "decisions"):
+        col = trail.workstream_column(tconn, "decisions")
+        for name, card in chunked_in_query(tconn, f"SELECT {col}, card_id FROM decisions WHERE decision = 'start_workstream' AND {col} "
+                                           "IN ({placeholders})", list(names)):
+            starts.setdefault(str(name), set()).add(str(card or ""))
+    column, sessions = KANBAN_WORKSTREAM_COLUMN, dict[str, dict[str, Any]]()
+    if "session_id" not in table_columns(kconn, "tasks"):
+        return {}
+    for name, card, session in chunked_in_query(kconn, f"SELECT {column}, id, session_id FROM tasks WHERE {column} IN "
+                                                "({placeholders}) ORDER BY rowid", list(names)):
+        sessions.setdefault(str(name), {})[str(card)] = session
+    out = {}
+    for name, cards in sessions.items():
+        found = {cards.get(card) for card in starts.get(name) or [next(iter(cards))]}
+        if len(found) == 1 and isinstance(session := found.pop(), str) and _SESSION_ID_RE.fullmatch(session):
+            out[name] = session
+    return out
 
 
 _RETRY_ROWS = (RETRY_LIMIT_DECISION, *MECHANICAL_VERIFY_DECISIONS)

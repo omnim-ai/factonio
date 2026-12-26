@@ -515,9 +515,9 @@ def _unit(unit: UnitInput, scope: _Scope) -> dict[str, Any]:
 
 def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Optional[int], panels: Panels,
                  countersigns: CountersignIndex, idents: Mapping[str, Ident], stamped: Stamped, retries: Mapping[str, Row]
-                 ) -> list[dict[str, Any]]:
-    """Each Unit's detail with its ``sidebar``, in order (``idents``, ``stamped``: `Retirements.units` and ``.builds``;
-    ``retries``: `retry_limit.unit_views`)."""
+                 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """``(each Unit's detail with its ``sidebar``, in order; the served key of the entry that holds each one's newest Build, by
+    its own)`` (``idents``, ``stamped``: `Retirements.units` and ``.builds``; ``retries``: `retry_limit.unit_views`)."""
     board = (*facts.builds, *(facts.retry.tasks if facts.retry is not None else ()), *facts.cards)
     plans = [(u, unit_plan(u.row)) for u in units]
     held = {str(r.build.get("id")): u for u, plan in plans for r in plan if r.build is not None}
@@ -528,4 +528,4 @@ def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Op
     status = {str(b.get("id")): b.get("status") for b in builds}
     scope = _Scope(facts, allowed, panels, countersigns, {str(c.get("id")): c for c in facts.cards},
                    {str(c.get("id")): chrono_key(c) for c in board}, named, status, held, assessments_after(facts.retry), retries, changes)
-    return [{**u.detail, "sidebar": _unit(u, scope)} for u in units]
+    return [{**u.detail, "sidebar": _unit(u, scope)} for u in units], {u.detail["key"]: _lead(u, scope).detail["key"] for u in units}

@@ -166,6 +166,7 @@ def record_land(
         **({"countersigned": True, "countersign_decision_id": countersign_decision_id}
            if countersign_decision_id else {}),
         **({"reconciled": True} if reconciled else {}),
+        **({"unconfirmed": True} if res.get("unconfirmed") is True else {}),  # sent, and nobody knows whether it merged
         **({"worktree_cleanup": res["worktree_cleanup"]} if "worktree_cleanup" in res else {}),
         **({"child_protection": res["child_protection"]} if "child_protection" in res else {}),
         **specialist_row_evidence(res.get("specialist_review")),
@@ -445,7 +446,7 @@ def _readback_merge_state(
     live, readback = _read_live_merge_state(gate, pr_number, host)
     if not isinstance(live, dict):
         detail = (readback.stderr or readback.stdout or "").strip() if readback.returncode != 0 else "invalid JSON"
-        return {"ok": False, "merged": False, "queued": False, "gate": gate,
+        return {"ok": False, "merged": False, "queued": False, "unconfirmed": True, "gate": gate,
                 "error": f"gh pr merge exited 0 but live PR state readback failed: {detail}"}
     live_state = str(live.get("state") or "").upper()
     if live_state == "MERGED" and live.get("mergedAt"):

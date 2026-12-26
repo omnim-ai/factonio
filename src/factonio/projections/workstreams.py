@@ -47,12 +47,12 @@ from ..verification.promise_wait import awaits_reply as awaits_reply
 from ..trail import receipt_history_from_trail, rejection_dismissals
 from ..trail.reserved_rows import round_links_on
 from ..verification.retry_charges import NO_RECORDS
-from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
+from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, sidebar_state, specialists, stack_parent, store, taxonomy
 from . import specialist_reruns, unit_history
 from .work_facts import last_activity, work_facts
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
-from .workstream_reads import RetryRepo, load_retry_inputs, load_runs as _runs, load_stop_events, start_whys as _start_whys
+from .workstream_reads import RetryRepo, load_owner_sessions, load_retry_inputs, load_runs as _runs, load_stop_events, start_whys as _start_whys
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -408,6 +408,9 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     served = [lifecycle_unit(u, facts) for u in unit_rows]
     histories = [unit_history.unit_history(u, facts, panels, countersigns=countersigns) for u in served]
     latest_ms, undated_ms = last_activity(facts, summary["latest_activity_at"])
+    details, leads = sidebar.with_sidebar(
+        [sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h) for u, r, h, v in zip(served, rounds, histories, retry, strict=True)],
+        facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns, retired.units, retired.builds, views)
     detail = dependencies.attach({
         "workstream": facts.workstream,
         "title": workstream_title(facts.workstream, facts.meta.get("display_name"), facts.start_why, facts.cards,
@@ -416,9 +419,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
         "status_label": STATUS_LABELS[status], "status_reason": status_reason(status, summary),
         "tone": STATUS_TONES[status],
-        "units": sidebar.with_sidebar([sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h)
-                                       for u, r, h, v in zip(served, rounds, histories, retry, strict=True)],
-                                      facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns, retired.units, retired.builds, views),
+        "units": details,
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
@@ -434,6 +435,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
              if v is not None and v["item"] is not None}
     return detail, {**attention, "gates": gates, "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "rejections": {
         _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(unit_rows, facts),
+                    "sidebar": sidebar_state.recorded(served, [u["key"] for u in details], leads, facts),
                     "stack_waits": dependencies.stack_waits(detail, [u["cards"] for u in unit_rows], rounds, facts.stacks),
                     "work": {"undated_ms": undated_ms, **work_facts(unit_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
                                        detail["dependency_plan"], detail["planned_units"], facts.spec_text, facts.spec_readable)}}
@@ -576,11 +578,16 @@ def _order_key(summary: Mapping[str, Any]) -> tuple[int, str]:
     return -(summary["created_ms"] or 0), str(summary["workstream"])
 
 
+def matching(summaries_: Sequence[Mapping[str, Any]], query: ListQuery) -> list[Mapping[str, Any]]:
+    """The Workstreams a list ``query`` covers on all its pages, newest first (slug ASC on ties)."""
+    return sorted((s for s in summaries_ if (query.repo is None or str(s["repo"] or "").lower() == query.repo)
+                   and (query.status is None or s["status"] == query.status)), key=_order_key)
+
+
 def page_summaries(summaries_: Sequence[Mapping[str, Any]], query: ListQuery) -> dict[str, Any]:
     """Newest first by creation time (slug ASC on ties) keyset page after ``query.before``; ``total_count`` and the
     per 5-state status ``counts`` both cover the fully filtered (scope, repo and status) set, so they always agree."""
-    matched = sorted((s for s in summaries_ if (query.repo is None or str(s["repo"] or "").lower() == query.repo)
-                      and (query.status is None or s["status"] == query.status)), key=_order_key)
+    matched = matching(summaries_, query)
     counts = {status: sum(1 for s in matched if s["status"] == status) for status in STATUSES}
     after = [s for s in matched if query.before is None or _order_key(s) > (-query.before[0], query.before[1])]
     page = after[:query.limit]
@@ -720,7 +727,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
         ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
     gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
-    links = round_links_on(tconn, names)
+    links, owners = round_links_on(tconn, names), load_owner_sessions(kconn, tconn, names)
     batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -730,7 +737,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, owner_session_id=owners.get(ws), stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
