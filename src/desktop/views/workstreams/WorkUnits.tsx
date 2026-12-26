@@ -5,7 +5,7 @@ import type { CiClock } from '../../api/ciRefresh'
 import { useFocusWhen } from '../../api/host'
 import type { Go as Reveal } from '../../api/host'
 import { useState } from '../../api/runtime'
-import { ciView, compactWord } from '../../components/CiEvidence'
+import { ciView, compactWord, useManualRefresh } from '../../components/CiEvidence'
 import { Disclosure } from '../../components/Disclosure'
 import type { GlyphKind } from '../../components/Glyph'
 import type { DependencyNodeV2, UnitDetailV2, WorkPlannedV2, WorkUnitRefV2, WorkViewV2, WorkstreamDetailResponse } from '../../types/api.generated'
@@ -59,7 +59,7 @@ function StartedRow({ entry, unit, plan, ...p }: Shared & { entry: WorkUnitRefV2
   const ref = useTarget(p, node)
   const look = LOOKS[unit.activity] ?? CLOCK
   const blocked = p.blockedOf(entry)
-  const status = compactWord(unit, ciView(unit, p.clock, false), entry.status_label)
+  const status = compactWord(unit, ciView(unit, p.clock, useManualRefresh(p.ctx, p.ws, unit)), entry.status_label)
   const place = plan && node === undefined ? 'Outside the plan' : planned(node)
   return <li ref={ref} id={rowId(p.ws, node)} className="fc2-wunit fc2-dep-row" tabIndex={-1} data-unit={entry.key} data-dep={node?.number}>
     <Tone key="g" tone={look.tone} kind={look.kind} />

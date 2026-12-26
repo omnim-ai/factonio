@@ -65,6 +65,11 @@ function workActive(query) {
     outside: { ...wkSection(outside), decision_count: wkDecisions(outside) }, partial: false };
 }
 
+const wkLower = (s) => `${s[0].toLowerCase()}${s.slice(1)}`;
+/** `retry_limit.blocked_reason` of the steps these scenes serve. */
+const wkHeld = ({ state, sentence, assessment: a, decision: d }) => (state === 'amendment' && d ? `You chose ${wkLower(d.choice_label)}. ${sentence.replace('the amendment', 'its amendment')}`
+  : state === 'owner_decision' && a?.outcome_label && a.outcome !== 'complete_fix' ? `The Retry assessment recommends ${wkLower(a.outcome_label)}. ${sentence}`
+  : sentence.replace(/^It /u, 'The Retry assessment ').replace('for that Build', 'for one more Build'));
 const wkSlug = (title) => title.toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '');
 /** `detail` (one served by `route`) with its `work_view`, from the inbox this page serves; an older backend's stays as it is. */
 export function withWorkView(route, detail) {
@@ -73,7 +78,7 @@ export function withWorkView(route, detail) {
   const keys = new Set(detail.units.map(u => u.key));
   const entry = (u) => { const mine = items.filter(i => i.unit_key === u.key); const ask = mine.find(i => wkLane(i) === 'needs_you'); const limit = u.retry_limit;
     return { done: ['merged', 'closed'].includes(u.activity) && ask === undefined, ref: { key: u.key, status_label: u.status_line, item_ids: mine.map(i => i.id),
-      blocked_reason: limit?.featured ? `Retry limit reached. ${limit.sentence}` : ask?.reason ?? null } }; };
+      blocked_reason: limit?.featured ? wkHeld(limit) : ask?.reason ?? null } }; };
   const entries = detail.units.map(entry);
   const { uncertain_note: note = null, ...served } = detail;
   return { ...served, work_view: { open: entries.filter(e => !e.done).map(e => e.ref), done: entries.filter(e => e.done).map(e => e.ref),

@@ -344,6 +344,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-bc { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; margin-bottom: 8px; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); }
 .fc2-bc .fc2-link { font-weight: 400; }
 .fc2-insp-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 6px; }
+.fc2-insp-meta > .fc2-badge { flex: 0 1 auto; min-width: 0; height: auto; min-height: 20px; white-space: normal; }
 .fc2-insp-meta > .fc2-rws-menu-wrap { margin-left: auto; }
 .fc2-stepper { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); overflow: hidden; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-step { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; align-content: start; align-items: center; min-height: 60px; padding: 10px 12px; border: 0; border-left: 1px solid var(--fc2-line); background: none; color: var(--fc2-fg-1); font: inherit; text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }

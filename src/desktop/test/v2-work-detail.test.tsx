@@ -164,6 +164,43 @@ describe('Work detail: one Unit', () => {
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}`)
   })
 
+  test('its header says what its row says, the CI word included; an older server keeps its badge', () => {
+    const past = { state: 'expired', refresh_at_ms: NOW - HOUR, last_ok_ms: NOW - 2 * HOUR, observation_id: 'o' }
+    const gate = unit('pr:5', 'At the gate', 'waiting', { badge: 'Checking', merge_state: 'checking', featured_stage: 'merge_gate', ci_freshness: past })
+    const units = [...UNITS, gate]
+    const view = { ...VIEW, open: [...VIEW.open, entry('pr:5')] }
+    serve({ workstream: ok(detailOf({ units, dependency_plan: null, work_view: { ...view, planned: [] } })) })
+    const m = mountArea('page')
+    toggle(detail(at(m)), 'done-units')
+    const row = (key: string) => normText(get(get(section(detail(at(m)), 'units'), byAttr('data-unit', key)), hasCls('fc2-wunit-sub')))
+    const badge = (key: string) => normText(get(get(detail(at(m, inUnit(key))), hasCls('fc2-insp-head')), hasCls('fc2-badge')))
+    for (const { key } of units) expect([key, badge(key)]).toEqual([key, row(key)])
+    expect([badge('pr:1'), badge('pr:5')]).toEqual(['Line of pr:1', 'CI data expired'])
+    serve({ workstream: ok(detailOf({ work_view: undefined })) })
+    expect(badge('pr:1')).toBe('Verified')
+  })
+
+  test('another quiet item opened from a Unit keeps the Repository and All', () => {
+    const quiet = ['x', 'y'].map(id => item(id, 'pr:3', { needs_you: false, lane: 'handled', actions: [] }))
+    serve({ inbox: ok(inboxOf(quiet)) })
+    press(section(show(inUnit('pr:3', '&status=all&repo=orchard')), 'quiet-items'), 'pick-item')
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=work&item=y&status=all&repo=orchard')
+  })
+
+  test('a Workstream named as an object property has no remembered Unit until one is opened', () => {
+    for (const ws of ['constructor', '__proto__']) {
+      serve({ inbox: ok(inboxOf([])), workstream: ok(detailOf({ workstream: ws })) })
+      const m = mountArea('page')
+      const here = `${WORK}&ws=${ws}`
+      const isOpen = () => find(section(detail(at(m, here)), 'done-units'), hasCls('fc2-disc-btn'))?.node.props['aria-expanded']
+      expect([ws, isOpen()]).toEqual([ws, 'false'])
+      at(m, `${here}&unit=pr%3A4`)
+      expect([ws, isOpen()]).toEqual([ws, 'true'])
+      toggle(detail(at(m, here)), 'done-units')
+      expect([ws, isOpen()]).toEqual([ws, 'false'])
+    }
+  })
+
   test('an unknown Unit or stage says so and offers a way on; a Define link in a Unit leads to its Workstream', () => {
     serve()
     expect(normText(show(inUnit('pr:9')))).toContain('That unit is not in this workstream')

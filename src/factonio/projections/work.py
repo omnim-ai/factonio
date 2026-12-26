@@ -228,18 +228,15 @@ def active_view(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: 
 # --- one Workstream's detail (``work_view``) ----------------------------------------------------------------------
 
 
-def blocked_reason(unit: Mapping[str, Any], items: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    """Why a Unit cannot go on without the owner, in served words: its reached Retry limit, else its first pending item's
-    reason. ``None`` otherwise: a Queued Unit's wait is its ``queue_reason``."""
-    limit = unit.get("retry_limit") or {}
-    if limit.get("featured"):
-        return f"Retry limit reached. {limit['sentence']}"
+def blocked_reason(at_limit: Optional[str], items: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """Why a Unit cannot go on without the owner, in served words: ``at_limit`` (`retry_limit.blocked_reason`), else its
+    first pending item's reason. ``None`` otherwise: a Queued Unit's wait is its ``queue_reason``."""
     pending = _pending(items)
-    return pending[0].get("reason") if pending else None
+    return at_limit or (pending[0].get("reason") if pending else None)
 
 
-def _entry(unit: Mapping[str, Any], items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    return {"key": unit["key"], "status_label": unit["status_line"], "blocked_reason": blocked_reason(unit, items),
+def _entry(unit: Mapping[str, Any], items: Sequence[Mapping[str, Any]], at_limit: Optional[str]) -> dict[str, Any]:
+    return {"key": unit["key"], "status_label": unit["status_line"], "blocked_reason": blocked_reason(at_limit, items),
             "item_ids": [i["id"] for i in items]}
 
 
@@ -262,7 +259,7 @@ def work_view(detail: Mapping[str, Any], facts: Mapping[str, Any], items: Sequen
     for unit in detail["units"]:
         mine = owned.pop(unit["key"], [])  # two Units served under one key: the items are listed once
         done = unit["activity"] in _SETTLED_ACTIVITY and not _pending(mine)
-        groups["done" if done else "open"].append(_entry(unit, mine))
+        groups["done" if done else "open"].append(_entry(unit, mine, facts["retry_reasons"].get(unit["key"])))
     settled = facts["closed"] is True or (paused is False and detail.get("finished") is True)
     return {**groups, "planned": [dict(p) for p in facts["work"]["planned"]], "item_ids": own,
             "uncertain": None if settled else doubt({"latest_activity_ms": detail["latest_activity_ms"], "facts": facts["work"]}, paused, now_ms)}

@@ -833,6 +833,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-bc { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; margin-bottom: 8px; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); }
 .fc2-bc .fc2-link { font-weight: 400; }
 .fc2-insp-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 6px; }
+.fc2-insp-meta > .fc2-badge { flex: 0 1 auto; min-width: 0; height: auto; min-height: 20px; white-space: normal; }
 .fc2-insp-meta > .fc2-rws-menu-wrap { margin-left: auto; }
 .fc2-stepper { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); overflow: hidden; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-step { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; align-content: start; align-items: center; min-height: 60px; padding: 10px 12px; border: 0; border-left: 1px solid var(--fc2-line); background: none; color: var(--fc2-fg-1); font: inherit; text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
@@ -22666,7 +22667,7 @@ function StartedRow({ entry, unit, plan, ...p }) {
   const ref = useTarget(p, node);
   const look = LOOKS[unit.activity] ?? CLOCK;
   const blocked = p.blockedOf(entry);
-  const status = compactWord(unit, ciView(unit, p.clock, false), entry.status_label);
+  const status = compactWord(unit, ciView(unit, p.clock, useManualRefresh(p.ctx, p.ws, unit)), entry.status_label);
   const place = plan && node === undefined ? "Outside the plan" : planned(node);
   return /* @__PURE__ */ jsxs75("li", {
     ref,
@@ -23441,6 +23442,7 @@ function ChangeState({ unit }) {
     children: String(state)
   }) : null;
 }
+var unitRef = (view, key) => [...view.open, ...view.done].find((u) => u.key === key);
 var RepoName = ({ detail }) => /* @__PURE__ */ jsx84("span", {
   className: "fc2-help",
   children: detail.repo ?? "No repository"
@@ -23500,12 +23502,13 @@ function WorkstreamMeta({ ctx, detail, repo, panel, view }) {
   });
 }
 function UnitHead({ ctx, detail, unit, ci, view }) {
+  const row = view === null ? undefined : unitRef(view, unit.key);
   return /* @__PURE__ */ jsxs77("div", {
     className: "fc2-insp-meta",
     children: [
       /* @__PURE__ */ jsx84(Badge, {
         tone: ci?.word != null && ciDerived(unit) ? "warn" : unit.tone ?? "muted",
-        children: compactWord(unit, ci, unit.badge)
+        children: compactWord(unit, ci, row?.status_label ?? unit.badge)
       }, "b"),
       detail.paused === true ? /* @__PURE__ */ jsx84(Badge, {
         tone: detail.tone,
@@ -23927,7 +23930,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
     ]
   });
 }
-function UnitAsks({ ctx, detail, unit, go, onReviews, unlisted }) {
+function UnitAsks({ ctx, detail, unit, route, go, onReviews, unlisted }) {
   const asks = useWorkstreamAsks(ctx, detail.workstream, unit.key);
   const items = useGlobalInbox(ctx).inbox.data?.items ?? [];
   const { unread, unsure } = useAskState(ctx, unit, unlisted);
@@ -23977,7 +23980,7 @@ function UnitAsks({ ctx, detail, unit, go, onReviews, unlisted }) {
       }, "act"),
       /* @__PURE__ */ jsx84(QuietItems, {
         items: others,
-        route: { status: null, repo: null, ws: null, unit: null, stage: null }
+        route
       }, "quiet")
     ]
   });
@@ -23995,7 +23998,7 @@ function ViewUnit({ ctx, detail, route, go, clock, view, place, panel, settled, 
   const [jump, setJump] = useState(0);
   const unlisted = useUnlisted(ctx, detail.workstream, [unit.need?.item_id], settled);
   const items = useGlobalInbox(ctx).inbox.data?.items ?? [];
-  const entry = [...view.open, ...view.done].find((u) => u.key === unit.key);
+  const entry = unitRef(view, unit.key);
   const steps = stepsOf([], unit, ci, taxonomy).filter((s) => s.stage !== RETRY_STAGE);
   const stage = selectedStage(steps, route.stage, unit.featured_stage);
   const rejection = items.find((i) => i.kind === SPECIALIST_KIND && i.workstream === detail.workstream && i.unit_key === unit.key);
@@ -24044,6 +24047,7 @@ function ViewUnit({ ctx, detail, route, go, clock, view, place, panel, settled, 
         ctx,
         detail,
         unit,
+        route,
         go,
         onReviews: () => setJump((n) => n + 1),
         unlisted
@@ -24562,7 +24566,7 @@ function Calm({ index, repo, current }) {
 function Fold({ kind, title, rows, folds, onFold, picked, ...rest }) {
   if (rows.length === 0)
     return null;
-  const open = folds[kind] ?? (picked && rows.some((r) => r.id === rest.current));
+  const open = folds.get(kind) ?? (picked && rows.some((r) => r.id === rest.current));
   return /* @__PURE__ */ jsx86("section", {
     className: "fc2-wfold",
     "data-section": kind,
@@ -24936,14 +24940,14 @@ function ListReads({ ctx, view, query, paused, repo, selected, onAll }) {
   });
 }
 function usePlace(sel, folds, onFold) {
-  const [from, setFrom] = useState({});
+  const [from, setFrom] = useState(new Map);
   const { ws, unit } = sel !== null && "ws" in sel ? sel : { ws: null, unit: null };
   useEffect(() => {
     if (ws !== null && unit !== null)
-      setFrom((f) => ({ ...f, [ws]: unit }));
+      setFrom((f) => new Map(f).set(ws, unit));
   }, [ws, unit]);
   const named = (name) => `${ws ?? ""}\x00${name}`;
-  return { fold: (name) => folds[named(name)], onFold: (name, open) => onFold(named(name), open), from: ws === null ? null : from[ws] ?? null };
+  return { fold: (name) => folds.get(named(name)), onFold: (name, open) => onFold(named(name), open), from: ws === null ? null : from.get(ws) ?? null };
 }
 function WorkView({ ctx }) {
   const [route, goTo] = useWorkstreamsRoute();
@@ -24952,12 +24956,12 @@ function WorkView({ ctx }) {
   const index = useActiveIndex(ctx, route.repo, query);
   const view = !served ? "limited" : route.status === null ? "active" : "all";
   const { sel, picked } = useSelection2(ctx, view, index);
-  const [folds, setFolds] = useState({});
+  const [folds, setFolds] = useState(new Map);
   const [history, setHistory] = useState(ANY_STATUS);
   const filters = { status: route.status, repo: route.repo };
   const row = rowOf2(sel, index);
   const panes = usePanes(sel, row, picked);
-  const onFold = (name, open) => setFolds((f) => ({ ...f, [name]: open }));
+  const onFold = (name, open) => setFolds((f) => new Map(f).set(name, open));
   const place = usePlace(sel, folds, onFold);
   useKeptForms(ctx);
   const leave = (to) => {

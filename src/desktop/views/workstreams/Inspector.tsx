@@ -328,6 +328,9 @@ function ChangeState({ unit }: { unit: UnitDetailV2 }) {
 
 interface HeaderProps { ctx: PluginContext; detail: WorkstreamDetailResponse; repo: string | null; unit: UnitDetailV2 | null; panel: PausePanel; ci: CiView | null; view: WorkViewV2 | null }
 
+/** The entry of a started Unit in `view`. */
+const unitRef = (view: WorkViewV2, key: string): WorkUnitRefV2 | undefined => [...view.open, ...view.done].find(u => u.key === key)
+
 const RepoName = ({ detail }: { detail: WorkstreamDetailResponse }) => <span className="fc2-help">{detail.repo ?? 'No repository'}</span>
 
 /** Its age, and what the server cannot confirm about it, in the words of its row. */
@@ -349,11 +352,12 @@ function WorkstreamMeta({ ctx, detail, repo, panel, view }: Omit<HeaderProps, 'u
   </div>
 }
 
-/** Unit: badge (and, beside it, the served `Paused` workstream status while paused), change (and its served `merged` /
+/** Unit: its status in the words of its row in `view` (an older server: its badge) (and, beside it, the served `Paused` workstream status while paused), change (and its served `merged` /
  * `closed` state), repo. */
 function UnitHead({ ctx, detail, unit, ci, view }: Omit<HeaderProps, 'unit' | 'repo' | 'panel'> & { unit: UnitDetailV2 }) {
+  const row = view === null ? undefined : unitRef(view, unit.key)
   return <div className="fc2-insp-meta">
-    <Badge key="b" tone={ci?.word != null && ciDerived(unit) ? 'warn' : unit.tone ?? 'muted'}>{compactWord(unit, ci, unit.badge)}</Badge>
+    <Badge key="b" tone={ci?.word != null && ciDerived(unit) ? 'warn' : unit.tone ?? 'muted'}>{compactWord(unit, ci, row?.status_label ?? unit.badge)}</Badge>
     {detail.paused === true ? <Badge key="p" tone={detail.tone} glyph="pause">{detail.status_label}</Badge> : null}
     <ChangeLink key="c" ctx={ctx} unit={unit} />
     <ChangeState key="cs" unit={unit} />
@@ -565,7 +569,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
 }
 
 /** What a Unit asks of the owner: its own pending items only, then its served actions no item offers. */
-function UnitAsks({ ctx, detail, unit, go, onReviews, unlisted }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; go: Go; onReviews: () => void; unlisted: boolean }) {
+function UnitAsks({ ctx, detail, unit, route, go, onReviews, unlisted }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; route: WsRoute; go: Go; onReviews: () => void; unlisted: boolean }) {
   const asks = useWorkstreamAsks(ctx, detail.workstream, unit.key)
   const items = useGlobalInbox(ctx).inbox.data?.items ?? []
   const { unread, unsure } = useAskState(ctx, unit, unlisted)
@@ -584,7 +588,7 @@ function UnitAsks({ ctx, detail, unit, go, onReviews, unlisted }: { ctx: PluginC
     {decides ? <RetryDecisionBlock key="retry" ctx={ctx} item={items.find(i => i.kind === RETRY_KIND && i.workstream === detail.workstream && i.unit_key === unit.key)} unit={unit} actions={[]} /> : null}
     <OwnerGates key="gates" ctx={ctx} items={[]} actions={rest} />
     <ActionBlock key="act" ctx={ctx} actions={acts} item={quiet} tone={asked || decides || unsure ? 'warn' : unit.tone} check={asks.quiet.find(i => i.kind === 'review_rejection')} onReviews={onReviews} />
-    <QuietItems key="quiet" items={others} route={{ status: null, repo: null, ws: null, unit: null, stage: null }} />
+    <QuietItems key="quiet" items={others} route={route} />
   </>
 }
 
@@ -601,7 +605,7 @@ function ViewUnit({ ctx, detail, route, go, clock, view, place, panel, settled, 
   const [jump, setJump] = useState(0)
   const unlisted = useUnlisted(ctx, detail.workstream, [unit.need?.item_id], settled)
   const items = useGlobalInbox(ctx).inbox.data?.items ?? []
-  const entry: WorkUnitRefV2 | undefined = [...view.open, ...view.done].find(u => u.key === unit.key)
+  const entry = unitRef(view, unit.key)
   const steps = stepsOf([], unit, ci, taxonomy).filter(s => s.stage !== RETRY_STAGE)
   const stage = selectedStage(steps, route.stage, unit.featured_stage)
   const rejection = items.find(i => i.kind === SPECIALIST_KIND && i.workstream === detail.workstream && i.unit_key === unit.key)
@@ -613,7 +617,7 @@ function ViewUnit({ ctx, detail, route, go, clock, view, place, panel, settled, 
     <StageNote key="note" route={route} go={go} unit={unit} stages={steps.map(s => s.stage)} />
     <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} go={go} />
     {unlisted ? <Unlisted key="un" onRetry={onRetry} /> : null}
-    <UnitAsks key="asks" ctx={ctx} detail={detail} unit={unit} go={go} onReviews={() => setJump(n => n + 1)} unlisted={unlisted} />
+    <UnitAsks key="asks" ctx={ctx} detail={detail} unit={unit} route={route} go={go} onReviews={() => setJump(n => n + 1)} unlisted={unlisted} />
     <div key="stages" className="fc2-four"><Stages ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={[]} designItem={undefined} refreshAbove /></div>
     <UnitSections key="unit" ctx={ctx} detail={detail} unit={unit} jump={jump} rejection={rejection}>
       <AllRounds key="rounds" unit={unit} place={place} />

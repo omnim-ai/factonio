@@ -32,7 +32,7 @@ def _item(name: str, unit: Optional[str] = None, lane: str = "needs_you") -> dic
 def _view(units: list[dict[str, Any]], items: list[dict[str, Any]] = [], *, paused: Optional[bool] = False,  # noqa: B006
           closed: bool = False, finished: bool = False, **facts: Any) -> dict[str, Any]:
     detail = {"units": units, "latest_activity_ms": 1_000, "finished": finished}
-    return work.work_view(detail, {"closed": closed, "work": {**QUIET, **facts}}, items, paused, 2_000)
+    return work.work_view(detail, {"closed": closed, "retry_reasons": {}, "work": {**QUIET, **facts}}, items, paused, 2_000)
 
 
 def _ids(view: dict[str, Any]) -> list[str]:
@@ -56,12 +56,10 @@ class TestWorkView(unittest.TestCase):
                 self.assertEqual((len(view["done"]), len(view["open"])), (int(done), int(not done)))
 
     def test_the_blocked_reason_is_the_reached_retry_limit_then_the_pending_item(self):
-        limit = {"featured": True, "sentence": "No Build starts until you decide."}
-        for unit, items, want in ((_unit("k", retry_limit=limit), [_item("x", "k")], "Retry limit reached. No Build starts until you decide."),
-                                  (_unit("k", retry_limit={**limit, "featured": False}), [_item("x", "k")], "why x"),
-                                  (_unit("k", retry_limit=None), [_item("x", "k", "handled")], None)):
+        for at_limit, items, want in (("No Build starts.", [_item("x", "k")], "No Build starts."), (None, [_item("x", "k")], "why x"),
+                                      (None, [_item("x", "k", "handled")], None)):
             with self.subTest(want=want):
-                self.assertEqual(work.blocked_reason(unit, items), want)
+                self.assertEqual(work.blocked_reason(at_limit, items), want)
 
     def test_an_unknown_fact_is_named_and_a_settled_one_is_not_doubted(self):
         self.assertEqual(_view([], paused=None)["uncertain"], work.doubt({"latest_activity_ms": 1_000, "facts": QUIET}, None, 2_000))
@@ -198,6 +196,16 @@ PLACE_JS = r"""(() => { const d = document.querySelector('.fc2-work-detail'), a 
     title: d.querySelector('.fc2-insp-head h2')?.textContent ?? null, open: [...d.querySelectorAll('.fc2-disc-btn[aria-expanded=true]')].map(e => e.textContent),
     drafts: [...d.querySelectorAll('textarea')].map(e => e.value), wide: d.scrollWidth > d.clientWidth || document.documentElement.scrollWidth > innerWidth }; })()"""
 FOLD_JS = "document.querySelector('[data-section=done-units] .fc2-disc-btn').click()"
+# Each open Unit opened in turn: the words of its row, those of its header, and its blocked reason in both.
+WORDS_JS = r"""(async () => { const d = document.querySelector('.fc2-work-detail'), text = e => e?.textContent ?? null, wait = () => new Promise(r => setTimeout(r, 60)), out = [];
+  for (const id of [...d.querySelectorAll('[aria-labelledby=fc2-units-h] > .fc2-wunits [data-unit]')].filter(e => !e.closest('[data-section=done-units]')).map(e => e.dataset.unit)) {
+    const row = d.querySelector(`.fc2-wunit[data-unit="${id}"]`), said = [text(row.querySelector('.fc2-wunit-sub')).split(' \u00b7 Unit ')[0].split(' \u00b7 Outside')[0], text(row.querySelector('[data-part=blocked-reason]'))];
+    row.querySelector('[data-action=open-unit]').click(); await wait();
+    out.push([said, [text(d.querySelector('.fc2-insp-head .fc2-badge')), text(d.querySelector('[data-part=blocked-reason]'))]]);
+    d.querySelector('[data-action=crumb-ws]').click(); await wait(); } return out; })()"""
+# The longest served status line in a 390 px pane: how far it runs out of it.
+LONG_JS = """(() => { const d = document.querySelector('.fc2-work-detail'); d.style.cssText += ';width:390px;min-width:0;max-width:390px';
+  d.querySelector('.fc2-insp-head .fc2-badge').lastChild.textContent = 'The Retry assessment is running. You decide what happens next when it finishes. '; const out = d.scrollWidth - d.clientWidth; d.removeAttribute('style'); return out; })()"""
 DEEP_JS = "(e => { e.focus({ preventScroll: true }); e.scrollIntoView({ block: 'center' }); })([...document.querySelectorAll('[data-section=done-units] [data-action=open-unit]')][14])"
 UP_JS = "document.querySelector('.fc2-work-detail [data-action=crumb-ws]').focus()"
 # Every text of the detail under 4.5:1 against what is painted behind it, and every control under 24 px.
@@ -270,9 +278,11 @@ class TestReturnInChromium(unittest.TestCase):
         drafts.append(look())
         out["reads"].append(page.evaluate(READS_JS))
         out["state"].append(page.evaluate(STATE_JS))
+        out["long"] = page.evaluate(LONG_JS)
         page.evaluate(UP_JS)
         page.press("Enter", 300)
         out["drafts"] = [*drafts, look()]
+        out["words"] = page.evaluate(WORDS_JS)
         return out
 
     def test_a_deep_completed_unit_returns_to_the_same_fold_place_and_focus(self):
@@ -300,7 +310,15 @@ class TestReturnInChromium(unittest.TestCase):
             with self.subTest(at=at):
                 self.assertEqual(seen["reads"], [{"low": [], "small": []}] * 2)
                 self.assertEqual([(s["page"], s["moves"]) for s in seen["state"]], [([False] * 3, 0)] * 2)
+                self.assertEqual(seen["long"], 0)
                 self.assertFalse(any(p["wide"] for p in seen["drafts"]))
+
+    def test_a_unit_says_what_its_row_says(self):
+        for at, seen in self.seen.items():
+            with self.subTest(at=at):
+                self.assertEqual([row for row, _ in seen["words"]], [unit for _, unit in seen["words"]])
+                self.assertEqual(seen["words"][0][0], ["Retry limit reached", "The Retry assessment lists 4 violations for one more Build to fix. No Build starts until you decide."])
+                self.assertEqual(len(seen["words"]), 5)
 
     def test_no_focus_outline_covers_or_loses_text(self):
         for at, seen in self.seen.items():

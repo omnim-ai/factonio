@@ -190,13 +190,14 @@ function ListReads({ ctx, view, query, paused, repo, selected, onAll }: {
   return <ReadNotes reads={[...index, { id: 'repos', what: 'the Repositories', query: repos }, ...known]} paused={paused && view === 'active'} />
 }
 
-/** The disclosures of the shown Workstream's detail (kept in `folds`, by Workstream) and the Unit last opened in it. */
+/** The disclosures of the shown Workstream's detail (kept in `folds`, by Workstream) and the Unit last opened in it.
+ * Both are Maps: a name from the route is never a property name. */
 function usePlace(sel: Selection, folds: Folds, onFold: (name: string, open: boolean) => void): Place {
-  const [from, setFrom] = useState<Readonly<Record<string, string>>>({})
+  const [from, setFrom] = useState<ReadonlyMap<string, string>>(new Map())
   const { ws, unit } = sel !== null && 'ws' in sel ? sel : { ws: null, unit: null }
-  useEffect(() => { if (ws !== null && unit !== null) setFrom(f => ({ ...f, [ws]: unit })) }, [ws, unit])
+  useEffect(() => { if (ws !== null && unit !== null) setFrom(f => new Map(f).set(ws, unit)) }, [ws, unit])
   const named = (name: string) => `${ws ?? ''}\u0000${name}`
-  return { fold: name => folds[named(name)], onFold: (name, open) => onFold(named(name), open), from: ws === null ? null : from[ws] ?? null }
+  return { fold: name => folds.get(named(name)), onFold: (name, open) => onFold(named(name), open), from: ws === null ? null : from.get(ws) ?? null }
 }
 
 export function WorkView({ ctx }: { ctx: PluginContext }) {
@@ -206,12 +207,12 @@ export function WorkView({ ctx }: { ctx: PluginContext }) {
   const index = useActiveIndex(ctx, route.repo, query)
   const view: View = !served ? 'limited' : route.status === null ? 'active' : 'all'
   const { sel, picked } = useSelection(ctx, view, index)
-  const [folds, setFolds] = useState<Folds>({})
+  const [folds, setFolds] = useState<Folds>(new Map())
   const [history, setHistory] = useState(ANY_STATUS)
   const filters = { status: route.status, repo: route.repo }
   const row = rowOf(sel, index)
   const panes = usePanes(sel, row, picked)
-  const onFold = (name: string, open: boolean) => setFolds(f => ({ ...f, [name]: open }))
+  const onFold = (name: string, open: boolean) => setFolds(f => new Map(f).set(name, open))
   const place = usePlace(sel, folds, onFold)
   useKeptForms(ctx)
   const leave = (to: Parameters<typeof navigatePage>[0]) => { answerEndsFor(ctx).forgetSettled(); navigatePage(to) }

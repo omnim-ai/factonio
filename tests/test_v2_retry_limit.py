@@ -183,6 +183,65 @@ class TestRetryLimitStates(unittest.TestCase):
                 self.assertEqual([u["retry_limit"]["state"] for u in summary["units"] if u["retry_limit"]], ["verify"])
 
 
+class TestBlockedReason(unittest.TestCase):
+    """The ``blocked_reason`` of the Work detail, under the Unit's status line and away from the assessment's own panel."""
+
+    def test_every_featured_state_serves_a_reason_that_reads_on_its_own_and_does_not_repeat_the_status(self):
+        api, tools = _Api(), _tools()
+        ends = "No Build starts until it finishes and you decide."
+        until = "No Build starts until you decide."
+
+        def expect(state: str, want: Optional[str]) -> None:
+            detail = api.detail()
+            view = detail["work_view"]
+            [unit] = [u for u in detail["units"] if u["retry_limit"] is not None]
+            [entry] = [e for e in (*view["open"], *view["done"]) if e["key"] == unit["key"]]
+            seen.add(unit["retry_limit"]["state"])
+            with self.subTest(state=state, want=want):
+                self.assertEqual((unit["retry_limit"]["state"], entry["blocked_reason"]), (state, want))
+                for said in (entry["status_label"], entry["status_label"].split(".")[0], "Retry limit reached"):
+                    self.assertNotIn(said, want or "")
+
+        seen: set[str] = set()
+        with _home():
+            at_limit()
+            expect("not_started", f"The Retry assessment starts when the orchestrator next asks for a Build. {ends}")
+        with _home():
+            card_id = _assessed(tools)
+            expect("assessment", f"The Retry assessment starts when a worker is free. {ends}")
+            _set(card_id, "running", started=1_790_000_000.0)
+            expect("assessment", f"The Retry assessment reviews why 1 Retry did not pass. {ends}")
+            for kind in ("needs_input", "capability"):
+                _set(card_id, "blocked", kind=kind)
+                expect("assessment", "No Build starts until the Retry assessment finishes and you decide.")
+            fix = _full_fix(card_id)
+            _complete(card_id, {**fix, "inventory": [item(*fix["inventory"][0]["finding_ids"], location=f"a{n}.py:1") for n in range(13)]})
+            expect("owner_decision", f"The Retry assessment lists 13 violations for one more Build to fix. {until}")
+            acts = [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
+            decision_id = api.post(_pins(acts[2])).json()["decision_id"]
+            chose = "You chose a Specification change."
+            expect("amendment", f"{chose} No Build starts until its amendment is done. Then the Retry limit starts fresh.")
+            _seed([amendment_card(decision_id, "spec_conflict")], {})
+            for kind, held in (("needs_input", "needs your input"), ("capability", "is blocked")):
+                _set("t_am", "blocked", kind=kind)
+                expect("amendment", f"{chose} Its amendment {held}. No Build starts until it is done.")
+            _complete("t_am", {})
+            expect("build_allowed", None)
+        for meta, want in (({"outcome": "different_approach"}, f"The Retry assessment recommends a different approach. {until}"),
+                           ({"outcome": "complete_fix"}, "The Retry assessment finished without a usable result. No choice can be recorded from it."),
+                           (None, f"The Retry assessment lists 1 violation for one more Build to fix. {until}")):
+            with _home():
+                card_id = _assessed(tools)
+                _complete(card_id, _full_fix(card_id) if meta is None else {**meta, "why": "w", "recommendation": "r"})
+                expect("owner_decision", want)
+        with _home():
+            _complete(_assessed(tools), {"outcome": "verification_problem", "why": "w", "recommendation": "r"})
+            acts = [a for a in api.unit()["actions"] if a["kind"] == "record_retry_decision"]
+            self.assertEqual(api.post(_pins(acts[3])).status_code, 201)
+            expect("stopped", "No Build follows your decision. The problem to fix is in verification, not in this Change.")
+        self.assertLessEqual(rl.FEATURED, seen)
+
+
 class TestOwnerDecision(unittest.TestCase):
     def test_a_done_assessment_asks_the_owner_with_four_served_choices(self):
         api, tools = _Api(), _tools()
