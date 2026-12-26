@@ -228,8 +228,8 @@ A zero-build Hermes Desktop UI (`desktop/plugin.js`) uses only public `@hermes/p
 
 The `/factonio` page has five tabs: **Work**, **Ledger**, **Insights**, **Resources** and **Settings**. Resources shows the host's shared pools live. An eligible owner replaces them under Settings → Factory policy & Doctor → Shared Resources, after a reviewed preview. The [Manual](https://factonio.omnim.ai/docs/guides/desktop-ui/#insights) describes them.
 
-- The Unit Inspector shows **Specialist reviews** apart from Code Check, Behavior Check and the Verification Panel. It prints each reviewer's served status, Verdict, model, reason, findings and next action, with earlier rounds under the head they reviewed.
-- Its only controls are the served `countersign_specialists` or `revoke_countersign` action. A needs-you `specialist_rejection` gate leads to the section with **Go to Specialist reviews**.
+- The Unit Inspector shows **Specialist reviews** apart from Code Check, Behavior Check and the Verification Panel. It prints each reviewer's served status, Verdict, model, reason, findings and next action, the governing Verify round's recorded pins, each reviewer's earlier attempts, and earlier rounds under the head they reviewed.
+- Its controls are the served `countersign_specialists` or `revoke_countersign` action and, per current reviewer, **Rerun** (`rerun_specialist`): a required Why, then one explicit Confirm. Where a rerun is withheld, the served reason stands beside the disabled button. The sidebar only marks a rerun (`Attempt N`) and links here. A needs-you `specialist_rejection` gate leads to the section with **Go to Specialist reviews**.
 
 ### Inline repository settings editor
 
