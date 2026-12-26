@@ -186,9 +186,9 @@ the one admission above, which proves them again, live.
 
 ### First action of a Retry decision
 
-A `retry_limit_decision` commits together with one `retry_continuations` row: its immutable pins are the evidence the owner
-decided on (board, start, assessment run, newest Build, review, delivery and route), its schedule is no authority. Hermes's
-public `on_kanban_dispatch_tick` runs one indexed lookup; only a due row starts the board's one drain thread
+A `retry_limit_decision` commits together with one `retry_continuations` row. Its immutable pins are the evidence the owner
+decided on (board, start, assessment run, newest Build, review, delivery and route). Its schedule is no authority. Hermes's
+public `on_kanban_dispatch_tick` runs one indexed lookup, and only a due row starts the board's one drain thread
 ([orchestrator/retry_continuation.py](../src/factonio/orchestrator/retry_continuation.py)), never in a worker.
 [verification/retry_wake_notice.py](../src/factonio/verification/retry_wake_notice.py) (Pure Core) decides each row: settled by a
 Card already stamped with the decision, unproven, stale, held or owed. An owed action passes the same guards and the single

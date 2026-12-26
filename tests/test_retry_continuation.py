@@ -1,8 +1,8 @@
 """Unit `retry-continuation` (#849): a recorded Retry-limit decision starts its one first action without a chat.
 
-The pure contract, then the production drain on real disposable stores, a real Git checkout and fresh processes, starting
+The production drain on real disposable stores, a real Git checkout and fresh processes, starting
 from a decision that is already committed (`tests._retry_world`). It performs no owner action and removes no worker guard;
-the recorders and the registered host tick are `tests.test_retry_continuation_owner`'s.
+the pure contract is `tests.retry_continuation_cases`'s, the recorders and the registered host tick are `tests.test_retry_continuation_owner`'s.
 """
 
 from __future__ import annotations
@@ -26,72 +26,7 @@ from factonio.orchestrator import retry_continuation as rc  # the imports above 
 from factonio.trail import retry_continuations as rq
 from factonio.verification import retry_wake_notice as rn
 
-PINS: dict[str, Any] = {
-    "workstream": WS, "unit": "u1", "choice": "complete_fix", "gaps": [], "board": ["b", 1], "origin": ["d_s"],
-    "repo": {"slug": "acme-svc", "repo": REPO, "path": "/r"}, "mode": "feature", "effect": "one_build",
-    "assessment": {"card_id": "t_a", "run_id": 7}, "build": {"card_id": "t_b", "run_id": 3}, "round": "d_r", "evidence": "e",
-    "target": {"pr_number": None, "branch": "feat/x", "base_branch": "main", "head_sha": "a" * 40},
-    "route": {"base_branch": "main", "seed_branch": "feat/x", "stack_parent_pr": None}, "integration": None}
 FINDINGS = "SELECT body, session_id, status FROM tasks WHERE id = ?"
-
-
-class TestContinuationCore(unittest.TestCase):
-    def test_a_missing_pin_is_unproven_and_a_changed_one_is_stale(self):
-        self.assertEqual((rn.unproven(PINS), rn.continuation_step(PINS, PINS)), (None, None))
-        for name in ("board", "origin", "repo", "mode", "effect", "assessment", "build", "target", "route", "round", "evidence",
-                     "workstream", "choice"):
-            with self.subTest(missing=name):
-                self.assertEqual(rn.unproven({**PINS, name: None}).disposition, "unproven")
-        self.assertIn("board gone", rn.unproven({**PINS, "gaps": ["board gone"]}).detail)
-        self.assertIsNone(rn.unproven({**PINS, "unit": None}), "the implicit Unit is no gap")
-        for name in ("board", "origin", "repo", "mode", "effect", "assessment", "build", "target", "route", "integration",
-                     "round", "evidence"):
-            with self.subTest(changed=name):
-                step = rn.continuation_step(PINS, {**PINS, name: "other"})
-                self.assertEqual((step.disposition, rn.schedule(step, 0, 1.0)), ("stale", None))
-
-    def test_only_a_build_effect_may_be_a_build(self):
-        self.assertEqual(rn.FIRST_ACTION, {"one_build": "build", "directed_build": "build", "amendment": "amendment",
-                                           "none": "handoff"})
-        body = (f"## Factonio Build Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `{WS}`\n- Unit: `u1`\n"
-                "- Retry decision: `d_0123456789ab`\n"
-                + rn.continuation_stamp_line("manual", f"feat/x@{'a' * 40}") + "\n## Unit\nx\n")
-        card = {"id": "t_1", "body": body, "skills": '["factonio:build"]', "created_at": 1, "seq": 1}
-        for effect, choice, want in (("one_build", "complete_fix", "queued"), ("directed_build", "spec_conflict", "queued"),
-                                     ("amendment", "spec_conflict", "conflict"), ("none", "verification_problem", "conflict")):
-            with self.subTest(effect):
-                found = rn.existing_action([card], {**PINS, "effect": effect, "choice": choice}, "d_0123456789ab", [])
-                self.assertEqual((found.disposition, found.card_id), (want, "t_1"))
-        for changed in ({"unit": None}, {"unit": "u2"}, {"workstream": "other"}, {"target": {**PINS["target"], "head_sha": "b" * 40}}):
-            with self.subTest(changed=changed):
-                self.assertEqual(rn.existing_action([card], {**PINS, **changed}, "d_0123456789ab", []).disposition, "conflict")
-        self.assertIsNone(rn.existing_action([card], PINS, "d_ffffffffffff", []))
-        self.assertEqual(rn.existing_action([], PINS, "d_ffffffffffff", ["t_9"]).reason, "card_missing")
-
-    def test_a_stamp_is_read_from_the_header_only(self):
-        line = rn.continuation_stamp_line("automatic", "o/r#7@abc")
-        self.assertEqual(rn.parse_continuation_stamp("## C\n" + line), ("automatic", "o/r#7@abc"))
-        for body in ("## C\n\n## Unit\n" + line, "## C\n" + line + line, "## C\n" + line.replace("automatic", "owner"), None):
-            self.assertIsNone(rn.parse_continuation_stamp(body))
-        for label in ("a`b", "a\nb", ""):
-            with self.assertRaises(ValueError):
-                rn.continuation_stamp_line("manual", label)
-
-    def test_transient_failures_back_off_then_reach_the_pm_and_holds_keep_their_cadence(self):
-        waits = [rn.schedule(rn.failure("x", n), n, 0.0) for n in range(1, 7)]
-        self.assertEqual(waits, [30.0, 60.0, 120.0, 240.0, 3600.0, 3600.0])
-        self.assertEqual([rn.failure("x", n).responsible for n in (4, 5)], ["Factonio", rn.PM])
-        self.assertEqual(rn.schedule(rn.Outcome("held", "paused", "d"), 0, 10.0), 70.0)
-        for final in ("queued", "handoff", "stale", "unproven", "conflict"):
-            self.assertIsNone(rn.schedule(rn.Outcome(final, "r", "d"), 0, 10.0))
-
-    def test_the_target_counts_only_timely_independent_progress(self):
-        queued, hit = rn.Outcome("queued", "r", "d"), lambda *a: rn.timely(*a)
-        self.assertEqual([hit(queued, "automatic", s) for s in (0, 120.0, 120.001, -1.0, None)],
-                         [True, True, False, False, False])
-        self.assertEqual([hit(queued, o, 1.0) for o in ("manual", "unknown")], [False, False])
-        self.assertEqual([hit(rn.Outcome(d, "r", "d"), "automatic", 1.0) for d in rn.RESULTS],
-                         [d in ("queued", "held", "handoff") for d in rn.RESULTS])
 
 
 class WorldCase(unittest.TestCase):

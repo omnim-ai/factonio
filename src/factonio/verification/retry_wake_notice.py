@@ -148,7 +148,7 @@ def _binds(card: Mapping[str, Any], pins: Mapping[str, Any], decision_id: str) -
         return False
     if FIRST_ACTION[pins["effect"]] == "build":
         return classify_phase_from_card(card) == "build" and parse_retry_decision_stamp(body) == decision_id
-    return pins["choice"] in AMENDMENT_REASON and not amendment_binding_failures(
+    return FIRST_ACTION[pins["effect"]] == "amendment" and pins["choice"] in AMENDMENT_REASON and not amendment_binding_failures(
         card, workstream=pins["workstream"], unit=unit, reason=AMENDMENT_REASON[pins["choice"]], decision_id=decision_id)
 
 
