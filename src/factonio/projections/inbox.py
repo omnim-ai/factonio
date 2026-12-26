@@ -19,7 +19,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from ..metrics.workstream_summary.core import dissent_lead, verdict_tone
-from . import actions, interventions, rejection_dismissal, retry_limit, taxonomy, worker_answers
+from . import actions, interventions, rejection_dismissal, retry_limit, sidebar_questions, taxonomy, worker_answers
 from .served import TITLE_MAX_CHARS, served_text
 
 KINDS: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_KINDS)
@@ -414,13 +414,16 @@ def _lower(value: Any) -> str:
 def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapping[str, Any],
                 flagged: Iterable[Mapping[str, Any]], running_count: int, roots: Sequence[str] = (),
                 loose: Iterable[Mapping[str, Any]] = (), *, global_need_you: Optional[int] = None,
-                focus_ids: Optional[Collection[str]] = None) -> dict[str, Any]:
+                global_questions: Optional[int] = None, focus_ids: Optional[Collection[str]] = None,
+                designs: Optional[Mapping[str, Mapping[str, Any]]] = None) -> dict[str, Any]:
     """The `GET /v2/inbox` body over in-scope ``views`` and the in-scope workstream-less reply facts ``loose``
     (`workstreams.loose_replies`); in ``session`` scope harness items are kept only for the session's repositories,
     and a harness item needs you only while an ``active`` in-scope workstream is on its repository.
     ``summary.audit_count`` counts the open audit findings in scope: the views' own in ``session`` scope, every
     ``flagged`` row in ``global`` scope. ``running_count`` is the scope's live running card count
     (`metrics.scope_running_count`), ``global_need_you`` sets ``summary.outside_need_you_count`` (`summarize`),
+    ``sidebar`` is the scope's `sidebar_questions.index`, ``global_questions`` its global count (session scope only),
+    ``designs`` the `design_review.at` its Design questions state,
     ``focus_ids`` (the item ids of a focused session's inbox) each item's ``in_session`` (else ``None``), and
     ``version`` digests the whole body."""
     repo_names = {_lower(d["repo"]) for d, _ in views} - {""}
@@ -434,25 +437,30 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
         items = [{**i, "in_session": i["id"] in focus_ids} for i in items]
     ordered = order_items(items)
     summary = summarize(ordered, running_count, audits, global_need_you)
-    digest = hashlib.sha256(json.dumps([summary, ordered], sort_keys=True).encode("utf-8")).hexdigest()[:16]
-    return {"scope": scope, "summary": summary, "items": ordered, "version": f"i{digest}"}
+    sidebar = sidebar_questions.index(ordered, views, designs or {})
+    if global_questions is not None:
+        sidebar["outside_count"] = max(0, global_questions - sidebar["count"])
+    digest = hashlib.sha256(json.dumps([summary, ordered, sidebar], sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return {"scope": scope, "summary": summary, "items": ordered, "sidebar": sidebar, "version": f"i{digest}"}
 
 
-def scope_inbox(read: Any, session: bool, repos_payload: Mapping[str, Any], roots: Sequence[str] = ()
-                ) -> dict[str, Any]:
+def scope_inbox(read: Any, session: bool, repos_payload: Mapping[str, Any], roots: Sequence[str] = (),
+                designs: Optional[Mapping[str, Mapping[str, Any]]] = None) -> dict[str, Any]:
     """The `GET /v2/inbox` body of one `workstreams.load_scope` global read: its ``focus`` session's inbox with
     ``outside_need_you_count`` (global minus session needs-you) when ``session``; else the global inbox, each item
     ``in_session`` iff the focused session's inbox serves it (``None`` without a focus)."""
     def body(scope: str, part: Any, **kw: Any) -> dict[str, Any]:
         return build_inbox(scope, part.views, repos_payload, read.flagged, part.running_count, roots,
-                           part.loose_replies, **kw)
+                           part.loose_replies, designs=designs, **kw)
 
     if session and read.focus is None:
         raise ValueError("a session inbox needs the read's focus scope")
     if read.focus is None:
         return body("global", read)
     if session:
-        return body("session", read.focus, global_need_you=body("global", read)["summary"]["need_you_count"])
+        whole = body("global", read)
+        return body("session", read.focus, global_need_you=whole["summary"]["need_you_count"],
+                    global_questions=whole["sidebar"]["count"])
     return body("global", read, focus_ids={i["id"] for i in body("session", read.focus)["items"]})
 
 

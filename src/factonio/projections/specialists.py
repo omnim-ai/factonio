@@ -370,6 +370,11 @@ def with_reviews(facts: Mapping[str, WorkstreamFacts], registry: Mapping[str, An
     return out
 
 
+def countersign_ids(facts: WorkstreamFacts) -> set[str]:
+    """The Trail ids of the countersigns that decided ``facts``' specialist reviews (recorded in any workstream)."""
+    return {str(cid) for d in facts.specialist_reviews.values() if (cid := (d.get("review") or {}).get("countersign_id"))}
+
+
 def _digest(requests: Requests, decided: Mapping[str, Any]) -> str:
     rows = [(k, r, decided.get(k)) for k, r in requests]
     return hashlib.sha256(json.dumps(rows, sort_keys=True, default=str).encode("utf-8")).hexdigest()

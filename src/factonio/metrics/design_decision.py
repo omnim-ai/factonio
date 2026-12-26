@@ -47,20 +47,28 @@ def design_target_choice(choice: Optional[str], board: str, phases: Mapping[str,
     return choice if phases.get(stored_text(card_id)) == "design" else None
 
 
-def effective_choices(rows: Iterable[Mapping[str, Any]]) -> dict[str, str]:
-    """The effective canonical choice of each Design Card named by one Workstream's enriched governing ``rows``. An
-    approval counts only in phase ``design`` on exactly that Card; an unsuperseded revision request on the Card (a
-    legacy one without a phase included) always wins over it. A row that names no Card decides none."""
-    found: dict[str, str] = {}
+def effective_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, tuple[str, Mapping[str, Any]]]:
+    """``(canonical choice, its newest row that counts)`` of each Design Card named by one Workstream's enriched
+    governing ``rows``, in append order. An approval counts only in phase ``design`` on exactly that Card; an
+    unsuperseded revision request on the Card (a legacy one without a phase included) always wins over it. A row that
+    names no Card decides none."""
+    found: dict[str, tuple[str, Mapping[str, Any]]] = {}
     for row in rows:
         choice, card_id = DESIGN_DECISION_CHOICES.get(_low(row.get("decision"))), stored_text(row.get("card_id"))
         if choice is None or not card_id or row.get("is_superseded"):
             continue
-        if choice == "request_design_revision" and _low(row.get("phase")) in ("design", ""):
-            found[card_id] = choice
-        elif _low(row.get("phase")) == "design":
-            found.setdefault(card_id, choice)
+        if choice == "request_design_revision":
+            counts = _low(row.get("phase")) in ("design", "")
+        else:
+            counts = _low(row.get("phase")) == "design" and found.get(card_id, (choice,))[0] == choice
+        if counts:
+            found[card_id] = (choice, row)
     return found
+
+
+def effective_choices(rows: Iterable[Mapping[str, Any]]) -> dict[str, str]:
+    """The effective canonical choice of each Design Card (`effective_rows`)."""
+    return {card_id: choice for card_id, (choice, _) in effective_rows(rows).items()}
 
 
 def settled_id(choice: str, settled: Optional[tuple[str, str]], card_id: str) -> Optional[str]:

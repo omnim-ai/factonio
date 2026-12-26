@@ -287,3 +287,16 @@ def record_retry_decision_action(*, repo: str, workstream: str, unit: Optional[s
     out = action("record_retry_decision", label, consequence, "/retry-decision", pins=pins,
                  inputs=[_why()] if owner_why else None, disabled_reason=disabled_reason)
     return {**out, "pins": pins}
+
+
+def reviewed_retry_action(base: dict[str, Any], *, terms_digest: str, consequence: str,
+                          instructions: Optional[tuple[str, Optional[str]]] = None) -> dict[str, Any]:
+    """The reviewed variant of a served `record_retry_decision_action`: also pinned to the exact terms shown, always
+    asking for the owner's rationale and, where the choice directs work, for the separate ``instructions`` (``(label,
+    initial text)``). ``POST /retry-decision`` stores the two texts apart."""
+    asked = [text_input("why", "Rationale", multiline=True, max_length=WHY_MAX_LENGTH)]
+    if instructions is not None:
+        asked.append(text_input("instructions", instructions[0], multiline=True, max_length=WHY_MAX_LENGTH,
+                                initial=instructions[1]))
+    return {**base, "consequence_label": consequence, "pins": {**base["pins"], "terms_digest": terms_digest},
+            "inputs": asked}

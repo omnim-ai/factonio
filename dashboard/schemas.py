@@ -40,6 +40,7 @@ __all__ = [
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
     "UnitSidebarV2", "SidebarStageV2", "SidebarBoxV2", "SidebarRoundsV2", "SidebarReviewerV2", "SidebarReviewersV2", "SidebarDiffV2",
+    "DesignReviewV2", "SidebarQuestionV2", "InboxSidebarV2", "RetryOptionV2", "RetryReviewV2", "DecisionTargetV2", "DecisionReceiptV2",
     "RejectionChoiceV2", "RejectionDecisionResponse", "InterventionAnswerV2", "WorkerAnswerRequest", "WorkerAnswerResponse",
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
@@ -466,7 +467,7 @@ _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", 
 if TYPE_CHECKING:
     from dashboard.schemas_history import (CardV2, CrashStopV2, DisplayStatusV2, EarlierRunV2, StageHintV2, _check_stage_hints, InterventionAnswerV2, MechanicalRoundV2, MechanicalRunV2, RejectionChoiceV2,
                                            RejectionDecisionResponse, RetryAssessmentV2, RetryDecisionResponseV2, RunCountsV2, WorkerAnswerRequest, WorkerAnswerResponse,
-                                           RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetrySummaryV2, RoundV2)
+                                           RetryDecisionV2, RetryInventoryItemV2, RetryLimitDetailV2, RetryLimitV2, RetryOutcomeV2 as RetryOutcomeV2, RetrySummaryV2, RoundV2, _ensure as _ensure)
 with open(__file__.removesuffix("schemas.py") + "schemas_history.py", encoding="utf-8") as _history: exec(compile(_history.read(), _history.name, "exec"))  # by path, like this file: its models are this module's
 if TYPE_CHECKING:
     from dashboard.schemas_dependencies import DependencyNodeV2, DependencyPlanV2, QueueParentV2 as QueueParentV2, QueueReasonV2, _check_dependencies
@@ -475,7 +476,7 @@ if TYPE_CHECKING:
     from dashboard.schemas_resources import ResourceConfirmRequest, ResourceHolderV2, ResourceLimitV2, ResourcePoolV2, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse, ResourceWaiterV2
 with open(__file__.removesuffix("schemas.py") + "schemas_resources.py", encoding="utf-8") as _resources: exec(compile(_resources.read(), _resources.name, "exec"))  # the same way
 if TYPE_CHECKING:
-    from dashboard.schemas_sidebar import SidebarBoxV2, SidebarDiffV2, SidebarReviewersV2, SidebarReviewerV2, SidebarRoundsV2, SidebarStageV2, UnitSidebarV2
+    from dashboard.schemas_sidebar import DecisionReceiptV2, DecisionTargetV2, DesignReviewV2, InboxSidebarV2, RetryOptionV2, RetryReviewV2, SidebarQuestionV2, _check_questions, SidebarBoxV2, SidebarDiffV2, SidebarReviewersV2, SidebarReviewerV2, SidebarRoundsV2, SidebarStageV2, UnitSidebarV2
 with open(__file__.removesuffix("schemas.py") + "schemas_sidebar.py", encoding="utf-8") as _sidebar: exec(compile(_sidebar.read(), _sidebar.name, "exec"))  # the same way
 
 
@@ -793,6 +794,8 @@ class UnitDetailV2(_UnitFieldsV2):
     need: Optional[UnitNeedRefV2]  # the unit's first needs-you inbox item
     specialist_review: Optional[SpecialistReviewV2] = None  # null when nothing applies; absent from an older backend
     retry_limit: Optional[RetryLimitDetailV2] = None  # the Retry-limit step; absent from an older backend
+    retry_review: Optional[RetryReviewV2] = None  # the open Retry choices on exact terms; null: none, or not provable
+    decision_receipts: Optional[list[DecisionReceiptV2]] = None  # the stored decisions; null: not readable
 
     @model_validator(mode="after")
     def _consistent(self) -> "UnitDetailV2":
@@ -835,6 +838,7 @@ class WorkstreamDetailResponse(_WorkstreamFieldsV2):
     framing_cards: list[CardV2]  # every Define / Design card outside every unit, oldest first
     actions: list[ActionV2]
     pause: Optional[WorkstreamPauseV2]  # null unless paused is true
+    design_receipts: Optional[list[DecisionReceiptV2]] = None  # per decided Design Card; null: not readable
     work_view: Optional[WorkViewV2] = None  # what the Work detail lists, in order; absent: older backend
 
     @model_validator(mode="after")
@@ -959,7 +963,7 @@ class InboxItemV2(_Wire):
 class InboxResponse(_Wire):
     """`GET /v2/inbox`: every attention item in scope (needs-you first) and its summary."""
 
-    scope: Literal["global", "session"]; summary: AttentionSummaryV2; items: list[InboxItemV2]; version: str
+    scope: Literal["global", "session"]; summary: AttentionSummaryV2; items: list[InboxItemV2]; version: str; sidebar: Optional[InboxSidebarV2] = None
 
     @model_validator(mode="after")
     def _summary_matches_items(self) -> "InboxResponse":
@@ -974,6 +978,7 @@ class InboxResponse(_Wire):
         if (self.scope == "session") != (self.summary.outside_need_you_count is not None):
             raise ValueError("summary.outside_need_you_count is set in session scope only")
         _check_focus(self.scope, [i.in_session for i in self.items])
+        _check_questions(self.sidebar, [i.id for i in needs], self.scope == "session")
         return self
 
 

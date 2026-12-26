@@ -15,6 +15,10 @@ TITLE_MAX_CHARS = 200
 TEXT_MAX_CHARS = 200
 RUNS_MARKER = "plugin-data/factonio/runs"
 PATH_MAX_CHARS = 4096  # a served file name longer than this is withheld whole, never cut
+QUESTION_LINE_MAX = 280  # one line of an owner question
+REVIEWABLE, MISSING, STALE, UNKNOWN = "reviewable", "missing", "stale", "unknown"  # a Design's `design_review.check`
+_MORE = " (and {n} more)"
+_TOOL_RE = re.compile(r"factonio_\w|kanban_\w|\bhermes\s+\w|(?:^|\s)--[a-z]", re.IGNORECASE)
 _CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f]")  # every Unicode ``Cc`` character
 _PATH_ESCAPE_RE = re.compile(r"(\\\\|\\x[0-9a-f]{2})")
 
@@ -29,6 +33,21 @@ def served_text(value: Any, limit: int = TEXT_MAX_CHARS, roots: Sequence[str] = 
     if any(withholds_line(line, markers, host_paths=True) for line in value.split("\n")):
         return None
     return clip_line(value, limit)
+
+
+def plain_line(value: Any, limit: int, roots: Sequence[str]) -> Optional[str]:
+    """One served line without code marks, or ``None`` when it is absent, withheld or names an internal tool or command."""
+    line = served_text(value.replace("`", ""), limit, roots) if isinstance(value, str) else None
+    return None if line is None or _TOOL_RE.search(line) else line
+
+
+def first_of(lines: Sequence[str]) -> Optional[str]:
+    """The first of ``lines`` and how many more there are."""
+    if not lines:
+        return None
+    more = _MORE.format(n=len(lines) - 1) if len(lines) > 1 else ""
+    head = lines[0] if len(lines[0]) + len(more) <= QUESTION_LINE_MAX else lines[0][:QUESTION_LINE_MAX - len(more) - 1].rstrip() + "\u2026"
+    return head + more
 
 
 def served_reason(value: Any, limit: int, roots: Sequence[str] = ()) -> Optional[str]:

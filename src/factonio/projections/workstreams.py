@@ -47,8 +47,8 @@ from ..verification.promise_wait import awaits_reply as awaits_reply
 from ..trail import receipt_history_from_trail, rejection_dismissals
 from ..trail.reserved_rows import round_links_on
 from ..verification.retry_charges import NO_RECORDS
-from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
-from . import specialist_reruns, unit_history
+from . import actions as actions, ci_freshness, dependencies, design_review, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
+from . import decision_reads, decision_receipts, specialist_reruns, unit_history
 from .work_facts import last_activity, work_facts
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
@@ -337,7 +337,7 @@ def reply_fact(card: Card, blocks: Mapping[str, Any], roots: Sequence[str], unit
 def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]], trail_rows: Any
                     ) -> dict[str, list[dict[str, Any]]]:
     """What the inbox reads beyond the detail, oldest first: the needs-input cards outside settled units (``reply``,
-    with their `block_reason`), the designs awaiting the owner (``designs``) and the open audit rows (``audit``,
+    with their `block_reason`), the designs awaiting the owner (``designs``, with their `design_review.recorded` ``handoff``) and the open audit rows (``audit``,
     served as ``audit_count``, never needs-you); plus the Merge Gate refresh targets ``POST /v2/refresh`` kicks
     (``gate_targets``)."""
     roots = facts.host_roots
@@ -350,7 +350,7 @@ def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any
     ordered = sorted(facts.cards, key=chrono_key)
     return {"reply": [reply_fact(c, facts.block_reasons, roots, _unit_key(owner.get(id(c)), roots))
                       for c in ordered if awaits_reply(c) and id(c) not in settled],
-            "designs": [view(c) for c in ordered if design_awaiting(c, facts.cards, trail_rows)],
+            "designs": [{**view(c), "handoff": facts.design_handoffs.get(str(c.get("id")))} for c in ordered if design_awaiting(c, facts.cards, trail_rows)],
             "audit": [dict(row) for row in facts.audit], "gate_targets": [dict(t) for t in facts.gate_targets]}
 
 
@@ -416,9 +416,10 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
         "status_label": STATUS_LABELS[status], "status_reason": status_reason(status, summary),
         "tone": STATUS_TONES[status],
-        "units": sidebar.with_sidebar([sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h)
+        "units": decision_receipts.with_receipts(sidebar.with_sidebar([sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h)
                                        for u, r, h, v in zip(served, rounds, histories, retry, strict=True)],
-                                      facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns, retired.units, retired.builds, views),
+                                      facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns, retired.units, retired.builds, views), served, facts, rounds),
+        "design_receipts": decision_receipts.design_receipts(facts),
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
@@ -719,9 +720,9 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     humans, remotes, dismissals = ledger.human_counts_on(tconn, names), stack_parent.registered(registry), rejection_dismissals.rows_on(tconn, names)
     metas = {ws: (result.get("workstreams") or {}).get(ws) or {} for ws in names}
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
-        ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
+        ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))], specs=specs)
     gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
-    links = round_links_on(tconn, names)
+    links, handoffs = round_links_on(tconn, names), design_review.load_handoffs(kconn, cards)
     batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -731,13 +732,14 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, design_handoffs=handoffs, stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
     if reviewed is not None:
         reviewed.update({ws: what for ws, (_, what) in done.items()})
-    return {ws: project_view(facts) for ws, (facts, _) in done.items()}
+    stored = decision_reads.receipt_rows(tconn, list(done), {ws: specialists.countersign_ids(f) for ws, (f, _) in done.items()})
+    return {ws: project_view(replace(facts, receipt_rows=stored[ws])) for ws, (facts, _) in done.items()}
 
 
 def _retry_repo(registry: Mapping[str, Any], meta: Mapping[str, Any], policies: dict[str, Policy]) -> RetryRepo:
@@ -939,9 +941,10 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(flagged), spec_inputs(names_all)
                 questions = owner_gate_reads.load_questions(tconn, registry)
                 gate_tokens = owner_gate_reads.gate_tokens(names_all, registry, questions)
+                base_tokens = decision_reads.base_tokens(kconn, tconn, names_all)  # a Change moved from any workstream
                 bases: dict[str, Hashable] = {
                     n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
-                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], gate_tokens[n])
+                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], gate_tokens[n], base_tokens.get(n))
                     for n in names_all}
                 grained, published = _grain_versions(bases, grain), publish_bases.load(registry)
                 based = publish_bases.versions(grained, published)

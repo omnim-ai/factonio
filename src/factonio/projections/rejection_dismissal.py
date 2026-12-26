@@ -19,7 +19,7 @@ from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 from ..foundation.vocabulary import DECIDING_RUNS
-from ..metrics.workstream_summary import change_lifecycle
+from ..metrics.workstream_summary import change_lifecycle, norm_phase
 from ..metrics.workstream_summary.core import unit_slug
 from ..trail.rejection_dismissals import ACTOR, DECISIONS, DISMISS_DECISION, PHASE
 from ..verification.decision_host import Terms, intent_digest, terms_digest
@@ -171,6 +171,12 @@ def choice_of(*, enabled: bool, lifecycle: str, closed: bool, dismissed: bool) -
     return "undo" if dismissed else "dismiss"
 
 
+def _builds(rounds: Sequence[Sequence[Row]], index: Optional[int]) -> list[str]:
+    """The Build Cards of the Unit's round ``index``."""
+    return [] if index is None or not 1 <= index <= len(rounds) else \
+        sorted(str(c.get("id")) for c in rounds[index - 1] if norm_phase(c) == "build")
+
+
 def _fact(unit: Row, kind: str, sign: Row, facts: WorkstreamFacts, rounds: Sequence[Sequence[Row]],
           known: Mapping[str, Standing], closed: bool) -> Optional[dict[str, Any]]:
     """One rejection's plain-JSON decision (kept in the view's attention facts), or ``None`` when its evidence cannot
@@ -188,7 +194,9 @@ def _fact(unit: Row, kind: str, sign: Row, facts: WorkstreamFacts, rounds: Seque
     choice = choice_of(enabled=sign["enabled"], lifecycle=change_lifecycle(unit, facts.meta.get("change_gates")),
                        closed=closed, dismissed=was.dismissal is not None)
     terms = _terms(unit, found, target, notice, facts.host_roots)
-    return {"choice": choice, "notice": notice, "review": _review(found), "failing": "; ".join(f.what for f in found.failures), "terms": terms, "generation": was.count, "target": target,
+    return {"choice": choice, "notice": notice, "review": _review(found), "failing": "; ".join(f.what for f in found.failures),
+            "round_index": found.round_index, "findings": [line for f in found.failures for line in f.findings],
+            "build_ids": _builds(rounds, found.round_index), "terms": terms, "generation": was.count, "target": target,
             "target_sha256": sha, "predecessor_id": was.last_id,
             "dismissal_id": None if was.dismissal is None else str(was.dismissal["id"]),
             "version": terms_digest({"target": sha, "choice": choice, "terms": terms, "predecessor": was.last_id})}

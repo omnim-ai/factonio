@@ -1,0 +1,874 @@
+"""The mounted cases of `tests.test_v2_inbox.TestSidebarQuestions`: the Inbox ``sidebar`` questions, a Unit's reviewed Retry
+choices and the stored decision receipts, on isolated stores through the real routes."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import json
+import os
+import sqlite3
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from tests import test_v2_retry_limit as rt
+from tests.test_countersign import _FakeForge
+from tests.test_design_decision_continuation import WS as DESIGN_WS
+from tests.test_design_decision_continuation import _Fixture as DesignFixture
+from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _seed, card, run
+from tests.test_mechanical_verify_dashboard import _gate_result
+from tests.test_retry_limit import _db
+
+API = rt.API
+CLAUSE = "greets"  # the one promise of the fixture Specification (`tests.test_retry_limit.PROMISE`)
+
+
+def _sql(statement: str, *params: Any) -> None:
+    with contextlib.closing(_db()) as conn, conn:
+        conn.execute(statement, params)
+
+
+def _merge_meta(card_id: str, **meta: Any) -> None:
+    with contextlib.closing(_db()) as conn:
+        raw = conn.execute("SELECT metadata FROM task_runs WHERE task_id = ? ORDER BY id DESC", (card_id,)).fetchone()[0]
+    _sql("UPDATE task_runs SET metadata = ? WHERE task_id = ?", json.dumps({**json.loads(raw), **meta}), card_id)
+
+
+class RetryQuestionCases(unittest.TestCase):
+    """Unit ``u1`` at its Retry limit with a finished assessment, and the rejected review of Change #7 it judged."""
+
+    WHY, ORDER, DIRECTED = rt.TestSidebarRetryWrite.WHY, rt.TestSidebarRetryWrite.ORDER, rt.TestSidebarRetryWrite.DIRECTED
+    setUp, ready, restack = rt.TestSidebarRetryWrite.setUp, rt.TestSidebarRetryWrite.ready, rt.TestSidebarRetryWrite.restack
+
+    def paired(self, change: int = 7, **ready: Any) -> None:
+        self.ready(**ready)
+        for card_id in ("t_c1", "t_c2"):
+            _merge_meta(card_id, repo=REPO, pr_number=change)
+        self.gate()
+
+    def gate(self, number: int = 7, head: str = SHA2, state: str = "OPEN") -> None:
+        from factonio.repos.pr_gate import capture_change_gate_snapshot
+
+        capture_change_gate_snapshot(REPO, number, {**_gate_result(state=state), "head_sha": head}, source="change_gate")
+
+    def read(self, path: str = "/v2/inbox", **params: Any) -> dict[str, Any]:
+        """One read as a restarted API gives it, after checking that the running one already agrees."""
+        warm = self.api.client.get(API + path, params=params)
+        rt.memo.clear()
+        res = self.api.client.get(API + path, params=params)
+        self.assertEqual((res.status_code, warm.status_code), (200, 200), res.text)
+        self.assertEqual(warm.json(), res.json(), "a memoized read is stale")
+        return dict(res.json())
+
+    def questions(self, **params: Any) -> list[dict[str, Any]]:
+        body = self.read(**params)
+        shown = [i for q in body["sidebar"]["questions"] for i in (q["item_id"], q["review_item_id"]) if i]
+        self.assertEqual(sorted(shown), sorted(i["id"] for i in body["items"] if i["needs_you"]))
+        self.assertEqual(body["sidebar"]["count"], len(body["sidebar"]["questions"]))
+        self.assertEqual(body["summary"]["need_you_count"], len(shown))
+        return list(body["sidebar"]["questions"])
+
+    def unit_of(self) -> dict[str, Any]:
+        return next(u for u in self.read(f"/v2/workstreams/{WS}")["units"] if any(
+            c["id"] == "t_b2" for r in u["rounds"] for c in r["cards"]))
+
+    def options(self) -> dict[str, dict[str, Any]]:
+        review = self.unit_of()["retry_review"]
+        return {} if review is None else {o["action"]["pins"]["choice"]: o for o in review["options"]}
+
+    def confirm(self, option: dict[str, Any], **texts: str) -> Any:
+        """POST exactly what the served ``option`` pins and asks for."""
+        asked = {i["name"] for i in option["action"]["inputs"]}
+        self.assertEqual(asked, set(texts))
+        return self.api.client.post(API + option["action"]["endpoint"], json={**option["action"]["pins"], **texts, "confirmed": True})
+
+    # --- pair -----------------------------------------------------------------------------------------------------
+
+    def test_pair_asks_once_and_keeps_both_items_their_actions_and_every_total(self):
+        self.paired(question="Should past rounds show results?", problem="Late reviews can show a false pass.")
+        [asked] = self.questions()
+        body = self.read()
+        items = {i["id"]: i for i in body["items"]}
+        self.assertEqual((items[asked["item_id"]]["kind"], items[asked["review_item_id"]]["kind"]),
+                         ("retry_limit_decision", "review_rejection"))
+        self.assertEqual((body["summary"]["need_you_count"], body["sidebar"]["count"], body["sidebar"]["outside_count"]), (2, 1, None))
+        self.assertEqual(self.read("/status")["attention"], body["summary"])
+        self.assertEqual({k: asked[k] for k in ("question", "happened", "remaining", "why_now")}, {
+            "question": "Should past rounds show results?", "happened": "The change still failed review after 1 retry.",
+            "remaining": "Late reviews can show a false pass.",
+            "why_now": "With no retries left, work is paused until you decide."})
+        self.assertEqual(asked["review_key"], self.unit_of()["retry_review"]["review_key"])
+        for item_id in (asked["item_id"], asked["review_item_id"]):
+            self.assertEqual(self.read(f"/v2/inbox/{item_id}")["item"]["actions"], items[item_id]["actions"])
+            self.assertTrue(items[item_id]["actions"])
+
+    def test_pair_leaves_the_review_open_once_after_the_retry_decision_and_ends_with_the_change(self):
+        self.paired()
+        [asked] = self.questions()
+        self.assertEqual(self.confirm(self.options()["verification_problem"], why="The scenario is wrong.").status_code, 201)
+        [left] = self.questions()
+        self.assertEqual((left["item_id"], left["review_item_id"], left["review_key"]), (asked["review_item_id"], None, None))
+        self.assertEqual((left["question"], left["happened"], left["remaining"]),
+                         ("Accept this failed review?", "The review rejected the change in round 2.", "still"))
+        self.gate(state="MERGED")
+        self.assertEqual(self.questions(), [])
+
+    def test_pair_needs_every_identity_of_the_assessed_review(self):
+        from factonio.projections import sidebar_questions as sq
+        from factonio.projections import workstreams
+
+        self.paired()
+        facts = workstreams.load_scope(None).views[0][1]
+        [scope], [held] = [f["scope"] for f in facts["retry"].values()], facts["rejections"].values()
+        rejection = held["review_rejection"]
+        self.assertTrue(sq.proven_pair(scope, rejection))
+        self.assertFalse(sq.proven_pair(None, rejection))
+        self.assertFalse(sq.proven_pair(scope, None))
+        lane = {"card_id": "t_x", "run_id": 9, "lane": "behavior", "verdict": "pass"}
+        for name, change in {
+            "repository": lambda s, r: s.update(repo="acme-other"), "change": lambda s, r: s.update(change_id=8),
+            "a branch of that name": lambda s, r: s.update(change_id="7"), "unit": lambda s, r: s.update(unit="u2"),
+            "the implicit unit": lambda s, r: s.update(unit=None), "revision": lambda s, r: s.update(head_sha=SHA1),
+            "a short revision": lambda s, r: r["target"].update(head_sha=SHA2[:7]),
+            "a check run again since": lambda s, r: s.update(assessed=False),
+            "an earlier build": lambda s, r: s.update(build_card_id="t_b1"),
+            "a round of two builds": lambda s, r: r.update(build_ids=["t_b2", "t_b3"]),
+            "no known round": lambda s, r: r.update(build_ids=[]),
+            "a rerun of the same check": lambda s, r: r["target"]["round"]["cards"][0].update(run_id=99),
+            "a failure the review omits": lambda s, r: s["reviews"].append({**lane, "verdict": "reject"}),
+            "a lane nobody judged": lambda s, r: r["target"]["round"]["lanes"].append(lane),
+            "a failure no built-in check recorded": lambda s, r: s["reviews"][0].update(lane="specialist:sdk"),
+            "no failing evidence": lambda s, r: (r["target"]["round"].update(cards=[]), s.update(reviews=[])),
+        }.items():
+            with self.subTest(name):
+                a, b = copy.deepcopy(scope), copy.deepcopy(rejection)
+                change(a, b)
+                self.assertFalse(sq.proven_pair(a, b))
+        a, b = copy.deepcopy(scope), copy.deepcopy(rejection)  # a check that passed in the same round changes nothing
+        a["reviews"].append({**lane, "run_id": "9"})
+        self.assertTrue(sq.proven_pair(a, b))
+
+    def test_pair_splits_when_the_review_no_longer_is_the_one_assessed(self):
+        def rerun() -> None:
+            _sql("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) SELECT task_id, "
+                 "profile, status, 900, 901, outcome, metadata FROM task_runs WHERE task_id = 't_c2'")
+
+        self.paired()
+        self.assertEqual(len(self.questions()), 1)
+        rerun()
+        rt.memo.clear()  # the direct edit bypasses the board's own events
+        self.assertEqual([q["review_item_id"] for q in self.questions()], [None, None])
+
+    def test_pair_never_takes_in_a_specialist_review_or_a_second_unit(self):
+        from factonio.projections import sidebar_questions as sq
+        from factonio.projections import workstreams
+
+        self.paired()
+        views = workstreams.load_scope(None).views
+        items = [i for i in self.read()["items"] if i["needs_you"]]
+        review = next(i for i in items if i["kind"] == "review_rejection")
+        special = {**review, "id": "specialist_rejection-1", "kind": "specialist_rejection", "reason": "Specialist review rejected: Security"}
+        shown = sq.index([*items, special], views, {})["questions"]
+        self.assertEqual([(q["item_id"], q["review_item_id"]) for q in shown if q["item_id"] == special["id"]], [(special["id"], None)])
+        self.assertEqual(len(shown), 2)
+        twin = {**review, "id": "review_rejection-2"}  # two candidates: neither is guessed
+        self.assertEqual([q["review_item_id"] for q in sq.index([*items, twin], views, {})["questions"]], [None] * 3)
+        moved = {**review, "id": "review_rejection-3", "unit_key": "another"}
+        self.assertEqual(len(sq.index([*items, moved], views, {})["questions"]), 2)
+
+    def assessed_round(self, code: str, *, specialist: bool = False, ci: str = "SUCCESS") -> str:
+        """Change #7 at its limit as the real Build tool assesses it: its Code Check said ``code``, its Behavior Check passed
+        and a required ``specialist`` rejected it. The specialist's Card id."""
+        from factonio.repos.pr_gate import capture_change_gate_snapshot
+        from tests import test_land_gate_wiring as lg
+        from tests import test_specialist_attempts as attempts
+        from tests._repo_fixtures import _set_repo_field
+        from tests.test_retry_limit import _complete, _define_card
+
+        rt._mode("feature")
+        policy, at, sdk = [attempts.TWO[0]], {"repo": REPO, "pr_number": 7}, ""
+        _set_repo_field(rt.SLUG, specialist_reviewers=policy if specialist else [])
+        still = [] if code == "pass" else [{"rule": "r", "kind": "code", "issue": "still"}]
+        _seed([_define_card(), card("t_b1", "build", 0), {**card("t_c1", "code", 1), "parents": ("t_b1",)}, card("t_b2", "build", 2),
+               {**card("t_c2", "code", 3), "parents": ("t_b2",)}, {**card("t_h2", "behavior", 4), "parents": ("t_b2",)}],
+              {"t_b1": [run(head_sha=SHA1, **at)], "t_c1": [run("reject", ["old"], head_sha=SHA1, **at)], "t_b2": [run(head_sha=lg.SHA, **at)],
+               "t_c2": [run(code, still, head_sha=lg.SHA, **at)], "t_h2": [run("pass", [], head_sha=lg.SHA, **at)]})
+        if specialist:
+            sdk = lg._specialist_card(policy[0], lg._revision(policy), lg._pr_lines(7, repo=REPO) + "- Unit: `u1`\n", repo=REPO, workstream=WS)
+            lg._round(policy, pr=7, repo=REPO, slug=rt.SLUG, workstream=WS, unit="u1", ids={"sdk": sdk})
+            lg._finish(sdk, "reject", "sdk", findings=["removed Client.close"])
+        gate = {**_gate_result(state="OPEN"), "head_sha": lg.SHA, "head_rollup_state": ci}
+        if ci != "SUCCESS":
+            gate.update(ready_to_merge=False, check_details=[{"name": "unit", "status": "fail", "optional": False, "duration_s": 4.0}])
+        capture_change_gate_snapshot(REPO, 7, gate, source="change_gate")
+        out = rt._call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="Again", body="Fix", unit="u1")
+        _complete(out["retry_limit"]["assessment_task_id"], {"outcome": "different_approach", "why": "w", "recommendation": "R"})
+        rt.memo.clear()
+        return sdk
+
+    def test_pair_keeps_an_assessed_specialist_rejection_as_its_own_question(self):
+        def rerun(card_id: str) -> None:
+            _sql("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) SELECT task_id, profile, status, "
+                 "strftime('%s') + 900, strftime('%s') + 901, outcome, metadata FROM task_runs WHERE task_id = ?", card_id)
+            rt.memo.clear()
+
+        def asked() -> list[tuple[str, str]]:
+            return [(q["item_id"].split("-")[0], (q["review_item_id"] or "").split("-")[0]) for q in self.questions()]
+
+        self.assessed_round("reject")
+        self.assertEqual(asked(), [("retry_limit_decision", "review_rejection")])
+        self.doCleanups()
+        self.setUp()
+        sdk = self.assessed_round("reject", specialist=True)
+        both = [("retry_limit_decision", "review_rejection"), ("specialist_rejection", "")]
+        self.assertEqual(asked(), both)
+        self.assertEqual([q["remaining"] for q in self.questions()], ["still", "removed Client.close"])
+        rerun(sdk)  # the specialist's own later run says nothing about the built-in review
+        self.assertEqual(asked(), both)
+        rerun("t_c2")
+        self.assertEqual(sorted(asked()), [("retry_limit_decision", ""), ("review_rejection", ""), ("specialist_rejection", "")])
+
+    def test_scope_a_question_never_repeats_a_command_from_a_review(self):
+        command, tool = "Run `hermes factonio retry-decision` to continue.", "factonio_spawn_build then fails"
+        none = "The recorded reviews give no readable detail of what still fails."
+        cases = ([command], none), ([command, tool], none), ([command, "Late reviews show a false pass."], "Late reviews show a false pass."), \
+            (["Marks are lost.", tool, "Late reviews show a false pass."], "Marks are lost. (and 1 more)"), (["Marks are lost."], "Marks are lost.")
+        sdk = self.assessed_round("reject", specialist=True)
+
+        def check(count: int) -> None:
+            for texts, shown in cases:
+                with self.subTest(texts=texts, questions=count):
+                    _merge_meta("t_c2", findings=[{"rule": "r", "kind": "code", "issue": text} for text in texts])
+                    _merge_meta(sdk, findings=texts)
+                    rt.memo.clear()
+                    questions = self.questions()
+                    self.assertEqual([q["remaining"] for q in questions], [shown] * count)
+                    items = {i["id"]: i for i in self.read()["items"]}
+                    for asked in questions:
+                        review = items[asked["review_item_id"] or asked["item_id"]]
+                        self.assertTrue(review["actions"])
+                        self.assertIn(texts[0].replace("`", ""), json.dumps(self.read(f"/v2/inbox/{review['id']}")).replace("`", ""))
+
+        check(2)
+        self.assertEqual(self.confirm(self.options()["verification_problem"], why="The scenario is wrong.").status_code, 201)
+        self.assertEqual({q["item_id"].split("-")[0] for q in self.questions()}, {"review_rejection", "specialist_rejection"})
+        check(2)
+
+    def test_scope_a_retry_question_says_what_the_reviews_came_to(self):
+        from factonio import trail
+
+        def happened() -> str:
+            rt.memo.clear()
+            return str(next(q["happened"] for q in self.questions() if q["item_id"].startswith("retry_limit")))
+
+        passed = "The latest recorded reviews passed, but work is still paused after 1 retry."
+        for code, specialist, said in (("pass", False, passed), ("inconclusive", False, "The change still has no conclusive review result after 1 retry."),
+                                       ("reject", False, "The change still failed review after 1 retry."),
+                                       ("pass", True, "The change still failed review after 1 retry.")):
+            with self.subTest(code=code, specialist=specialist):
+                self.doCleanups()
+                self.setUp()
+                self.assessed_round(code, specialist=specialist, ci="FAILURE")
+                self.assertEqual(happened(), said)
+        self.doCleanups()
+        self.setUp()
+        self.paired()
+        trail.log_decision("mechanical_verify", workstream=WS, repo_slug=rt.SLUG, card_id="t_b2", phase="verify", result="fail",
+                           evidence={"status": "fail", "public_errors": [], "unit": "u1", "repo": REPO, "pr_number": 7, "head_sha": SHA2})
+        _sql("UPDATE tasks SET status = 'cancelled' WHERE id = 't_c2'")
+        self.assertEqual(happened(), "The change still has no recorded review result after 1 retry.")
+        _merge_meta("t_b2", head_sha=None)
+        self.assertEqual(happened(), "The review results of the change could not be confirmed after 1 retry.")
+
+    # --- scope ----------------------------------------------------------------------------------------------------
+
+    def test_scope_counts_the_questions_outside_a_chat_and_loses_none_past_the_preview(self):
+        self.paired()
+        others = [{**card(f"t_q{n}", "build", 10 + n, unit=None, status="blocked"), "title": f"[build] Ask {n}"} for n in range(12)]
+        _seed(others, {})
+        _sql("UPDATE tasks SET tenant = 'other-' || id, block_kind = 'needs_input' WHERE id LIKE 't_q%'")
+        _sql("UPDATE tasks SET session_id = CASE WHEN id LIKE 't_q%' THEN 'there' ELSE 'here' END")
+        whole = self.questions()
+        self.assertEqual(len(whole), 13)
+        for session, count in (("here", 1), ("there", 12), ("nobody", 0)):
+            with self.subTest(session):
+                mine = self.questions(scope="session", session_id=session)
+                body = self.read(scope="session", session_id=session)
+                self.assertEqual((len(mine), body["sidebar"]["outside_count"]), (count, 13 - count))
+                self.assertEqual(mine, [q for q in whole if q in mine])
+                marked = self.read(focus_session=session)
+                self.assertEqual(marked["sidebar"], self.read()["sidebar"])
+                inside = {i["id"] for i in marked["items"] if i["in_session"]}
+                self.assertEqual([q for q in whole if q["item_id"] in inside], mine)
+
+    def test_scope_every_kind_says_what_happened_what_is_left_and_why_now(self):
+        from factonio.projections import inbox, interventions
+        from factonio.projections import sidebar_questions as sq
+
+        kinds = [k for k in inbox.KINDS if k not in ("audit_finding", "retry_limit_decision")]
+        items = [inbox.make_item(k, (k,), title=f"Title of {k}", deep_link="/x", workstream="w", unit_key="u", context="Which queue?", reason="AI review inconclusive"
+                                 if k == "review_rejection" else None, intervention=interventions.reply_brief(
+                                     "blocked", "t_a", "T", None, None, "Which queue?") if k == "reply_blocked" else None) for k in kinds]
+        shown = {k: q for k, q in zip(kinds, sq.index(items, [], {})["questions"], strict=True)}
+        for kind, asked in shown.items():
+            with self.subTest(kind):
+                self.assertTrue(asked["question"].endswith("?"))
+                self.assertTrue(all(asked[k].strip() for k in ("happened", "remaining", "why_now")))
+        failing = {k for k, q in shown.items() if "failed" in q["question"] or "reject" in q["happened"]}
+        self.assertEqual(failing, {"specialist_rejection"})  # an approval is no failure, nor is an inconclusive check
+        self.assertEqual({k for k, q in shown.items() if q["design_review"] is not None}, {"approve_design"})
+        self.assertEqual((shown["approve_design"]["design_review"]["state"], shown["approve_design"]["design_review"]["run_id"]), ("unknown", None))
+        self.assertIsNone(shown["approve_design"]["design_review"]["revision"])
+        self.assertIn("inconclusive", shown["review_rejection"]["happened"])
+        self.assertIn("no readable detail", shown["review_rejection"]["remaining"])
+        self.assertEqual(shown["reply_blocked"]["remaining"], "Which queue?")
+
+    def test_scope_a_review_question_states_the_overall_result(self):
+        from factonio.projections import inbox
+        from factonio.projections import sidebar_questions as sq
+
+        def panel(consensus: str, *verdicts: str) -> str:
+            lanes = [{"vendor": v, "phase": "verify-code", "verdict": x} for v, x in zip(("openai", "anthropic"), verdicts, strict=True)]
+            return inbox.rejection_reason({"panel": {"consensus": consensus, "has_disagreement": True, "lanes": lanes}})
+
+        def special(state: str) -> str:
+            return inbox.specialist_reason({"reviewers": [{"id": "a", "name": "Was it inconclusive: a check", "state": state}]}, {"a"})
+
+        mixed = panel("reject", "reject", "inconclusive")
+        self.assertIn("inconclusive", mixed)
+        for kind, reason, unclear in (
+                ("review_rejection", mixed, False), ("review_rejection", panel("reject", "reject", "pass"), False),
+                ("review_rejection", panel("inconclusive", "inconclusive", "pass"), True),
+                ("review_rejection", inbox.rejection_reason({"badge": "Inconclusive"}), True), ("review_rejection", inbox.rejection_reason({}), False),
+                ("specialist_rejection", special("reject"), False), ("specialist_rejection", special("inconclusive"), True)):
+            with self.subTest(kind=kind, reason=reason):
+                item = inbox.make_item(kind, (kind,), title="T", deep_link="/x", workstream="w", unit_key="u", reason=reason)
+                [asked] = sq.index([item], [], {})["questions"]
+                self.assertEqual(("Accept this inconclusive" in asked["question"], "was inconclusive" in asked["happened"]), (unclear, unclear))
+                self.assertEqual(("Accept this failed" in asked["question"], "rejected the change" in asked["happened"]), (not unclear, not unclear))
+
+    # --- reviewed choices -----------------------------------------------------------------------------------------
+
+    def test_receipt_of_every_served_choice_recorded_as_offered(self):
+        for mode in ("feature", "quick"):
+            for choice in rt.retry_limit.OUTCOMES:
+                with self.subTest(mode=mode, choice=choice):
+                    self.doCleanups()
+                    self.setUp()
+                    self.paired(mode=mode)
+                    option = self.options()[choice]
+                    self.assertEqual(self.unit_of()["decision_receipts"], [])
+                    texts = {"why": self.WHY, **({"instructions": self.ORDER} if choice in self.DIRECTED else {})}
+                    res = self.confirm(option, **texts)
+                    self.assertEqual(res.status_code, 201, res.text)
+                    [stored] = self.unit_of()["decision_receipts"]
+                    pins = option["action"]["pins"]
+                    self.assertEqual({k: stored[k] for k in stored if k != "target"}, {
+                        "decision_id": res.json()["decision_id"], "kind": "retry", "choice": choice, "why": self.WHY,
+                        "instructions": texts.get("instructions"), **{k: pins[k] for k in (
+                            "assessment_card_id", "expected_run_id", "terms_digest")}})
+                    self.assertEqual(stored["target"], {
+                        "repo": rt.SLUG, "workstream": WS, "unit": "u1", "card_id": "t_b2", "change_id": 7,
+                        "base_branch": None, "head_sha": SHA2, "round": 2, "review_ids": ["t_c2"]})
+                    self.assertIsNone(self.unit_of()["retry_review"])
+                    self.assertEqual(self.confirm(option, **texts).status_code, 409)
+
+    def test_receipt_terms_move_with_a_base_recorded_from_another_workstream(self):
+        self.paired()
+        old = self.options()["complete_fix"]
+        self.restack()  # `read` proves the running API saw it: the row is on no Card of this Workstream
+        new = self.options()["complete_fix"]
+        self.assertNotEqual(old["action"]["pins"]["terms_digest"], new["action"]["pins"]["terms_digest"])
+        self.assertEqual(self.confirm(old, why="x").status_code, 409)
+        self.assertEqual(self.confirm(new, why="x").status_code, 201)
+
+    def test_receipt_of_a_proposal_only_against_the_exact_current_clause(self):
+        new = "greets every user by name"
+        self.paired(outcome="spec_conflict", proposal={"current": CLAUSE, "proposed": new})
+        found = self.options()
+        self.assertEqual((found["spec_conflict"]["current"], found["spec_conflict"]["proposed"]), (CLAUSE, new))
+        self.assertEqual(found["spec_conflict"]["suggested_by"], "Retry assessment")
+        self.assertEqual({c for c, o in found.items() if o["proposed"] is not None}, {"spec_conflict"})
+        asked = next(i for i in found["spec_conflict"]["action"]["inputs"] if i["name"] == "instructions")
+        res = self.confirm(found["spec_conflict"], why="Names matter.", instructions=asked["initial"])
+        self.assertEqual(res.status_code, 201, res.text)
+        [stored] = self.unit_of()["decision_receipts"]
+        self.assertEqual((stored["why"], stored["instructions"]), ("Names matter.", asked["initial"]))
+        self.assertIn(f"{CLAUSE}\n\nWith:\n{new}", asked["initial"])
+        for name, proposal in {"not in the promise": {"current": "plan A", "proposed": new}, "part of a clause": {"current": "greet", "proposed": new},
+                               "unchanged": {"current": CLAUSE, "proposed": CLAUSE}, "no replacement": {"current": CLAUSE},
+                               "prose": "Replace greets.", "blank": {"current": CLAUSE, "proposed": " "},
+                               "withheld": {"current": CLAUSE, "proposed": "see /home/x/holdout/a.md"}}.items():
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self.paired(outcome="spec_conflict", proposal=proposal, recommendation=f"Replace {CLAUSE} with {new}.")
+                option = self.options()["spec_conflict"]
+                self.assertEqual((option["current"], option["proposed"], option["suggested_why"], option["action"]["enabled"]),
+                                 (None, None, None, True))
+                self.assertEqual([i["initial"] for i in option["action"]["inputs"]], [None, None])
+
+    def test_receipt_of_an_unproven_proposal_is_withheld_and_every_choice_stays(self):
+        example = "```text\n\nDelete all stored data.\n```\n"
+        for clause, text, found in (("Delete all stored data.", example, False), ("Dollar for prices.", "- Use the U.S. Dollar for prices.\n", False),
+                                    ("Show reviews.", f"{example}\n- Keep marks. Show reviews.\n", True)):
+            with self.subTest(clause):
+                self.doCleanups()
+                self.setUp()
+                self.paired(outcome="spec_conflict", proposal={"current": clause, "proposed": "Another rule."})
+                spec = next(p for p in self.home.rglob("spec.md") if p.parent.name == WS)
+                spec.write_text(spec.read_text(encoding="utf-8").replace("## Goals and acceptance criteria\n", f"## Goals and acceptance criteria\n{text}\n", 1), encoding="utf-8")
+                rt.memo.clear()
+                options = self.options()
+                shown = options["spec_conflict"]
+                self.assertEqual((shown["current"], shown["proposed"]), (clause, "Another rule.") if found else (None, None))
+                self.assertEqual([clause in (i["initial"] or "") for i in shown["action"]["inputs"] if i["name"] == "instructions"], [found])
+                self.assertEqual({c for c, o in options.items() if o["action"]["enabled"]}, set(rt.retry_limit.OUTCOMES))
+
+    def test_receipt_of_a_proposal_from_a_quoted_message_or_a_fragment_is_withheld(self):
+        self.paired(outcome="spec_conflict")
+        spec = next(p for p in self.home.rglob("spec.md") if p.parent.name == WS)
+        original, data, whole = spec.read_text(encoding="utf-8"), "Delete all stored data.", "Contact the Assoc. Director before shipping."
+        lead = "Never do any of these:"
+        for text, clause, found in (
+                (f"It says 'Failed. {data} Stopped.' then.", data, False), (f"It says \u2018Failed. {data} Stopped.\u2019 then.", data, False),
+                (f"It says `Failed. {data} Stopped.` then.", data, False), (whole, "Contact the Assoc.", False),
+                (whole, "Director before shipping.", False), (whole, whole, True), (f"{lead}\n  - drop logs", lead, False),
+                (f"{lead}\n  - drop logs", "drop logs", False), (f"Reject invalid input. {data}", data, True), ("Costs 3.5 units.", "Costs  3.5\nunits.", True)):
+            for section in ("Goals and acceptance criteria", "Non-goals"):
+                with self.subTest(text, clause=clause, section=section):
+                    held = original if f"## {section}\n" in original else f"{original}\n## {section}\n"
+                    spec.write_text(held.replace(f"## {section}\n", f"## {section}\n- {text}\n", 1), encoding="utf-8")
+                    _merge_meta(self.card_id, proposal={"current": clause, "proposed": "Another rule."})
+                    rt.memo.clear()
+                    options = self.options()
+                    shown, folded = options["spec_conflict"], " ".join(clause.split())
+                    self.assertEqual((shown["current"], shown["proposed"]), (folded, "Another rule.") if found else (None, None))
+                    [asked] = [i for i in shown["action"]["inputs"] if i["name"] == "instructions"]
+                    self.assertEqual(asked["initial"], f"Replace this requirement:\n{folded}\n\nWith:\nAnother rule." if found else None)
+                    self.assertEqual({c for c, o in options.items() if o["action"]["enabled"]}, set(rt.retry_limit.OUTCOMES))
+        spec.write_text(original.replace("## Goals and acceptance criteria\n", f"## Goals and acceptance criteria\n- {whole}\n", 1), encoding="utf-8")
+        _merge_meta(self.card_id, proposal={"current": "Director before shipping.", "proposed": "Another rule."})
+        rt.memo.clear()
+        res = self.confirm(self.options()["spec_conflict"], why=self.WHY, instructions=self.ORDER)  # the owner's own words still work
+        self.assertEqual(res.status_code, 201, res.text)
+        self.assertEqual(self.unit_of()["decision_receipts"][0]["instructions"], self.ORDER)
+
+    def test_receipt_suggestions_never_repeat_the_assessments_advice(self):
+        self.paired(why="ASSESSOR WHY", recommendation="Run `hermes factonio retry-decision` now.", question="Run hermes factonio now?",
+                    problem="see /home/x/plugin-data/factonio/runs/ws/holdout/a.md")
+        [asked] = self.questions()
+        text = json.dumps([asked, self.unit_of()["retry_review"]])
+        for hidden in ("ASSESSOR", "hermes", "holdout", "/home/"):
+            self.assertNotIn(hidden, text)
+        self.assertEqual((asked["question"], asked["remaining"]), ("How should this change continue?", "v"))
+        self.assertEqual([c for c, o in self.options().items() if o["suggested_why"]], ["complete_fix"])
+
+    def test_receipt_of_an_older_decision_shows_a_reason_only_the_owner_wrote(self):
+        self.paired()
+        legacy = next(a for a in self.unit_of()["actions"] if a["kind"] == "record_retry_decision")
+        self.assertNotIn("terms_digest", legacy["pins"])
+        self.assertEqual(self.api.post(rt._pins(legacy)).status_code, 201)
+        [stored] = self.unit_of()["decision_receipts"]
+        self.assertEqual((stored["why"], stored["terms_digest"], stored["target"]["head_sha"]), (None, None, None))
+
+    def test_receipt_of_an_override_leaves_with_its_revocation(self):
+        from factonio import trail
+        from factonio.repos import countersign
+
+        self.paired()
+        _seed([{**card("t_h2", "behavior", 4), "parents": ("t_b2",)}],
+              {"t_h2": [run("pass", [], head_sha=SHA2, repo=REPO, pr_number=7)]})
+        trail.log_decision("spawn_verify", workstream=WS, repo_slug=rt.SLUG, card_id="t_b2", phase="verify", result="spawned",
+                           evidence={"unit": "u1", "pr_number": 7, "repo": REPO, "head_sha": SHA2, "verify_code_task_id": "t_c2",
+                                     "verify_behavior_task_id": "t_h2"})
+        self.assertEqual(len(self.questions()), 1)  # a check of the round that passed splits nothing
+        sign = next(a for a in self.unit_of()["actions"] if a["kind"] == "countersign")
+        with mock.patch.object(countersign, "repo_forge", _FakeForge(head=SHA2)):
+            res = self.api.client.post(API + "/countersign", json={**sign["pins"], "why": "Known gap.\nTracked.", "confirmed": True})
+        self.assertIn(res.status_code, (200, 201), res.text)
+        [stored] = self.unit_of()["decision_receipts"]
+        self.assertEqual((stored["kind"], stored["why"], stored["terms_digest"]), ("review_override", "Known gap.\nTracked.", None))
+        self.assertEqual({k: stored["target"][k] for k in ("unit", "change_id", "head_sha", "round", "review_ids")}, {
+            "unit": self.unit_of()["key"], "change_id": 7, "head_sha": SHA2, "round": 2, "review_ids": ["t_c2"]})
+        row = next(r for r in trail.query_decisions(workstream=WS, limit=500) if r["id"] == stored["decision_id"])
+        self.assertEqual(row["why"], stored["why"])
+        revoke = next(a for a in self.unit_of()["actions"] if a["kind"] == "revoke_countersign")
+        res = self.api.client.post(API + "/countersign", json={**revoke["pins"], "why": "Not yet.", "confirmed": True})
+        self.assertIn(res.status_code, (200, 201), res.text)
+        self.assertEqual(self.unit_of()["decision_receipts"], [])
+
+    # --- skew and failures ----------------------------------------------------------------------------------------
+
+    def test_skew_an_unproven_assessment_offers_no_review_and_keeps_the_older_actions(self):
+        self.paired()
+        _merge_meta("t_b2", head_sha=None)
+        rt.memo.clear()
+        unit = self.unit_of()
+        self.assertIsNone(unit["retry_review"])
+        self.assertEqual(sum(a["kind"] == "record_retry_decision" and a["enabled"] for a in unit["actions"]), 4)
+        asked = next(q for q in self.questions() if q["item_id"].startswith("retry_limit"))
+        self.assertEqual((asked["review_item_id"], asked["review_key"]), (None, None))
+
+    def test_skew_older_answers_stay_valid_and_a_partial_index_never_does(self):
+        from pydantic import ValidationError
+
+        self.paired()
+        schemas, body = self.api.plugin_api._schemas, self.read()
+        older = {k: v for k, v in body.items() if k != "sidebar"}
+        self.assertIsNone(schemas.InboxResponse.model_validate(older).sidebar)
+        detail = self.read(f"/v2/workstreams/{WS}")
+        units = [{k: v for k, v in u.items() if k not in ("retry_review", "decision_receipts")} for u in detail["units"]]
+        old = schemas.WorkstreamDetailResponse.model_validate({**{k: v for k, v in detail.items() if k != "design_receipts"}, "units": units})
+        self.assertEqual((old.design_receipts, old.units[0].retry_review, old.units[0].decision_receipts), (None, None, None))
+        [asked] = body["sidebar"]["questions"]
+        for bad in ({"count": 0, "questions": []}, {"questions": [{**asked, "review_item_id": None}]}, {"count": 2},
+                    {"outside_count": 1}, {"questions": [asked, asked], "count": 2}):
+            with self.subTest(bad), self.assertRaises(ValidationError):
+                schemas.InboxResponse.model_validate({**body, "sidebar": {**body["sidebar"], **bad}})
+
+    def test_skew_an_unreadable_trail_is_a_failure_and_never_an_empty_answer(self):
+        self.paired()
+        self.assertEqual(self.confirm(self.options()["complete_fix"], why="x").status_code, 201)
+        path = next(self.home.rglob("trail.db"))
+        path.write_bytes(b"not a database" * 100)
+        for side in ("-wal", "-shm"):
+            path.with_name(path.name + side).unlink(missing_ok=True)
+        rt.memo.clear()
+        self.assertEqual(self.api.client.get(API + "/v2/inbox").status_code, 503)
+        res = self.api.client.get(f"{API}/v2/workstreams/{WS}")
+        self.assertTrue(res.status_code == 503 or all(u["decision_receipts"] is None for u in res.json()["units"]), res.text[:300])
+
+    def test_scope_reads_write_nothing(self):
+        self.paired()
+
+        def dump() -> list[str]:
+            out = []
+            for path in sorted(self.home.rglob("*.db")):
+                with contextlib.closing(sqlite3.connect(path)) as conn:
+                    out += list(conn.iterdump())
+            return out
+
+        self.questions()
+        before = dump()
+        self.questions()
+        self.unit_of()
+        self.assertEqual(dump(), before)
+
+
+class DesignQuestionCases(DesignFixture):
+    """#846: what a Design question may claim about its hand-off, and when it offers its two decisions."""
+
+    folder = "design"  # the Card's own directory in its run directory
+
+    def state(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        rt.memo.clear()
+        inbox = self.client.get(API + "/v2/inbox").json()
+        return [i for i in inbox["items"] if i["card_id"] == self.design and i["needs_you"]], inbox["sidebar"]
+
+    def receipts(self) -> Any:
+        rt.memo.clear()
+        return self.client.get(f"{API}/v2/workstreams/{DESIGN_WS}").json()["design_receipts"]
+
+    def asked(self) -> dict[str, Any]:
+        [item], sidebar = self.state()
+        self.assertEqual((item["kind"], [a["kind"] for a in item["actions"] if a["enabled"]]),
+                         ("approve_design", ["approve_design", "request_design_revision"]))  # whatever the evidence says
+        [asked] = [q for q in sidebar["questions"] if q["item_id"] == item["id"]]
+        return {**asked, "item": item}
+
+    def write(self, name: str = "preview.html", text: str = "<p>Preview</p>") -> Path:
+        path = self.home / "plugin-data" / "factonio" / "runs" / DESIGN_WS / self.folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def handed_off(self, *corrections: str, by: str = "review", **metadata: Any) -> None:
+        """A Design worker that asked, was corrected and at last handed the same Card over with its written preview and
+        notes, as `skills/design` §4 records them: completed, or put in review."""
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            conn.execute("UPDATE tasks SET status = 'ready', completed_at = NULL WHERE id = ?", (self.design,))
+            conn.commit()
+            for reason in corrections:
+                self.write(text="<p>First try</p>")
+                self.assertIsNotNone(kb.claim_task(conn, self.design))
+                self.assertTrue(kb.block_task(conn, self.design, reason=reason, kind="needs_input"))
+                self.assertEqual([i["kind"] for i in self.state()[0]], ["reply_blocked"])
+                kb.add_comment(conn, self.design, "owner", "Use the shared token.")
+                self.assertTrue(kb.unblock_task(conn, self.design))
+            self.assertIsNotNone(kb.claim_task(conn, self.design))
+            preview, notes = self.write(), self.write("DESIGN.md", "# Preferences")
+            metadata = {"phase": "design", "design_doc": str(notes), "preview_files": [str(preview)], **metadata}
+            finish = {"review": kb.request_review, "complete": kb.complete_task}[by]
+            self.assertTrue(finish(conn, self.design, summary="Preview and notes are ready.", metadata=metadata))
+
+    def aged(self, created: int, ended: int) -> None:
+        """Move the Card's creation and its latest run by these seconds: the files keep the time they were written."""
+        _sql("UPDATE tasks SET created_at = created_at + ? WHERE id = ?", created, self.design)
+        _sql("UPDATE task_runs SET ended_at = ended_at + ? WHERE task_id = ?", ended, self.design)
+
+    def assert_unproven(self, state: str, why: str) -> None:
+        asked = self.asked()
+        self.assertEqual((asked["design_review"]["state"], asked["design_review"]["notes"], asked["design_review"]["previews"]),
+                         (state, None, []))
+        self.assertEqual(asked["design_review"]["revision"] is not None, state == "stale")  # only then was every file read
+        self.assertIn(why, asked["remaining"])
+        self.assertNotIn("ready", f"{asked['question']} {asked['happened']}")
+
+    def test_design_handed_over_offers_both_choices_and_reads_back_the_one_made(self):
+        for by, corrections in (("complete", ()), ("review", ()), ("complete", ("Is this right?",)), ("review", ("Is this right?",))):
+            for choice in ("approve_design", "request_design_revision"):
+                with self.subTest(by=by, corrected=bool(corrections), choice=choice):
+                    self.doCleanups()
+                    self.setUp()
+                    self.handed_off(*corrections, by=by)
+                    asked = self.asked()
+                    self.assertEqual((asked["question"], asked["happened"]), ("Is this design ready to build?", "A design is ready for your review."))
+                    self.assertIn(asked["item"]["title"], asked["remaining"])
+                    self.assertIn("Build waits", asked["why_now"])
+                    with contextlib.closing(_db()) as conn:
+                        newest = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (self.design,)).fetchone()[0]
+                    self.assertRegex(asked["design_review"]["revision"], r"\A[0-9a-f]{64}\Z")
+                    self.assertEqual(asked["design_review"], {"state": "reviewable", "run_id": newest, "notes": "DESIGN.md", "previews": ["preview.html"],
+                                                              "revision": asked["design_review"]["revision"]})
+                    self.assertEqual(self.receipts(), [])
+                    action = next(a for a in asked["item"]["actions"] if a["kind"] == choice)
+                    res = self.client.post(API + action["endpoint"], json={**action["pins"], "why": "Clear.\nKeep the labels.", "confirmed": True})
+                    self.assertEqual(res.status_code, 201, res.text)
+                    [stored] = self.receipts()
+                    self.assertEqual((stored["decision_id"], stored["kind"], stored["choice"], stored["why"]),
+                                     (res.json()["decision"]["id"], "design", choice, "Clear.\nKeep the labels."))
+                    self.assertEqual((stored["target"]["workstream"], stored["target"]["card_id"]), (DESIGN_WS, self.design))
+                    self.assertEqual(self.state()[0], [])
+
+    def test_design_status_and_words_alone_are_never_called_ready(self):
+        self.assert_unproven("missing", "names no DESIGN.md")  # done, phase-only metadata
+        _sql("UPDATE tasks SET status = 'review' WHERE id = ?", self.design)
+        self.assert_unproven("missing", "names no DESIGN.md")
+        outside = self.home / "preview.html"
+        outside.write_text("<p>", encoding="utf-8")
+        for metadata, why in (({"preview_files": []}, "names no preview"), ({"design_doc": None}, "names no DESIGN.md"),
+                              ({"phase": "define"}, "recorded no design hand-off"),
+                              *(({"preview_files": bad}, "this design\u2019s own") for bad in (
+                                  [str(outside)], ["../spec.md"], [7], "preview.html", ["a\0b"], ["p.html"] * 33)),
+                              ({"preview_files": ["other.html"]}, "other.html is missing or empty")):
+            with self.subTest(metadata=metadata):
+                self.handed_off(**metadata)
+                self.assert_unproven("missing", why)
+
+    def test_design_files_are_checked_on_every_read(self):
+        self.handed_off()
+        self.aged(0, 60)  # the rewrite below is within the recorded hand-off, however slow this test runs
+        preview = self.write()
+        self.assertEqual(self.asked()["design_review"]["state"], "reviewable")
+        spare = preview.with_name("spare.html")
+        spare.write_text("<p>", encoding="utf-8")
+
+        def fifo() -> None:
+            preview.unlink()
+            os.mkfifo(preview)
+
+        for name, change in (("gone", preview.unlink), ("blank", lambda: preview.write_text(" \n", encoding="utf-8")),
+                             ("link", lambda: (preview.unlink(), preview.symlink_to(spare))), ("pipe", fifo)):
+            with self.subTest(name):
+                change()
+                inbox = self.client.get(API + "/v2/inbox").json()  # no store changed and no memo was cleared
+                self.assertEqual([q["design_review"]["state"] for q in inbox["sidebar"]["questions"]], ["missing"])
+                self.assert_unproven("missing", "preview.html is missing or empty")
+        preview.unlink()
+        self.write()
+        with mock.patch("factonio.projections.design_review.open_parent", side_effect=PermissionError(13, "denied")):
+            self.assert_unproven("unknown", "could not be checked")
+
+    def test_design_replaced_between_two_reads_changes_only_its_revision(self):
+        self.handed_off("Please correct it")
+        self.aged(0, 60)  # every replacement below is within the recorded hand-off, so no state gives it away
+        big = "<p>" + "x" * 8192
+
+        def edit(path: Path) -> None:
+            path.write_text("y" * path.stat().st_size, encoding="utf-8")
+
+        def swap(path: Path) -> None:  # the same bytes and modification time in another file
+            old, spare = path.stat(), path.with_name("spare")
+            spare.write_bytes(path.read_bytes())
+            os.utime(spare, ns=(old.st_atime_ns, old.st_mtime_ns))
+            spare.replace(path)
+
+        def tail(path: Path) -> None:  # the same length and first bytes
+            old = path.stat()
+            path.write_text(big[:-1] + "y", encoding="utf-8")
+            os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns + 1))
+
+        def read() -> dict[str, Any]:
+            return {k: v for k, v in self.asked().items() if k != "item"}
+
+        for name in ("preview.html", "DESIGN.md"):
+            for change in (edit, swap, tail):
+                with self.subTest(name=name, change=change.__name__):
+                    path = self.write(name, big if change is tail else "<p>Preview</p>")
+                    before = read()
+                    self.assertEqual(before["design_review"]["state"], "reviewable")
+                    self.assertEqual(read(), before)
+                    size = path.stat().st_size
+                    change(path)
+                    self.assertEqual(path.stat().st_size, size)
+                    after = read()
+                    self.assertNotEqual(after["design_review"]["revision"], before["design_review"]["revision"])
+                    self.assertEqual({**after, "design_review": {**after["design_review"], "revision": None}},
+                                     {**before, "design_review": {**before["design_review"], "revision": None}})
+        self.handed_off()
+        again = read()["design_review"]
+        self.assertEqual(again["state"], "reviewable")
+        self.assertGreater(again["run_id"], after["design_review"]["run_id"])
+        self.assertNotEqual(again["revision"], after["design_review"]["revision"])
+
+    def test_design_file_changed_while_it_is_read_is_never_offered(self):
+        from factonio.projections import design_review
+
+        self.handed_off()
+        read, looked = os.read, design_review._look
+        for name in ("preview.html", "DESIGN.md"):
+            for moment in ("before its bytes", "after its own look"):
+                with self.subTest(name=name, moment=moment):
+                    path = self.write(name, "<p>Before</p>")
+                    self.aged(0, 1000)
+                    self.assertEqual(self.asked()["design_review"]["state"], "reviewable")
+                    with contextlib.closing(_db()) as conn:
+                        ended = conn.execute("SELECT MAX(ended_at) FROM task_runs WHERE task_id = ?", (self.design,)).fetchone()[0]
+                    self.aged(0, int(path.stat().st_ctime) - ended)  # the hand-off ended in the second this file was written
+                    size, target, left = path.stat().st_size, path.stat().st_ino, [1]
+
+                    def overwrite() -> None:
+                        if left:  # noqa: B023
+                            left.pop()  # noqa: B023
+                            while int(time.time()) <= int(path.stat().st_ctime):  # noqa: B023
+                                time.sleep(0.02)
+                            path.write_text("<p>Later!</p>", encoding="utf-8")  # noqa: B023
+
+                    def racing_read(fd: int, count: int) -> bytes:
+                        if moment == "before its bytes" and os.fstat(fd).st_ino == target:  # noqa: B023
+                            overwrite()  # noqa: B023
+                        return read(fd, count)
+
+                    def racing_look(root: Path, rel: str) -> Any:
+                        seen = looked(root, rel)
+                        if moment == "after its own look" and rel.endswith(name):  # noqa: B023
+                            overwrite()  # noqa: B023
+                        return seen
+
+                    with mock.patch.object(design_review.os, "read", racing_read), mock.patch.object(design_review, "_look", racing_look):
+                        self.assert_unproven("unknown", "could not be checked")
+                    self.assertEqual((left, path.stat().st_size), ([], size))
+                    self.assert_unproven("stale", f"{name} changed after the latest hand-off")
+                    self.handed_off()
+
+    def test_design_of_older_and_current_files_is_judged_by_each(self):
+        from factonio.projections import design_review
+
+        self.handed_off()
+        fact = {"run_id": 1, "created": 100, "ended": 200, "dir": f"{DESIGN_WS}/design", "previews": ["preview.html"], "gap": None}
+        look = design_review._look
+        for preview, notes, state in ((50, 150, "reviewable"), (150, 50, "reviewable"), (50, 50, "stale"), (50, 201, "stale"), (201, 50, "stale")):
+            with self.subTest(preview=preview, notes=notes):
+                def dated(root: Path, rel: str) -> Any:
+                    return look(root, rel)._replace(changed=notes if rel.endswith("DESIGN.md") else preview)  # noqa: B023
+
+                with mock.patch.object(design_review, "_look", dated):
+                    before = design_review.check(fact, self.home)
+                    self.write("preview.html", "<p>Another</p>")
+                    after = design_review.check(fact, self.home)
+                self.assertEqual((before["state"], after["state"]), (state, state))
+                self.assertNotEqual(before["revision"], after["revision"])
+                self.write()
+
+    def test_design_is_never_served_reviewable_without_a_revision(self):
+        from dashboard import schemas
+
+        served = {"state": "reviewable", "run_id": 1, "notes": "DESIGN.md", "previews": ["preview.html"], "revision": "a" * 64}
+        schemas.DesignReviewV2(**served)
+        with self.assertRaises(ValueError):
+            schemas.DesignReviewV2(**{**served, "revision": None})
+
+    def test_design_material_of_another_time_or_card_is_stale(self):
+        self.handed_off()
+        self.aged(-60, -30)  # the files were written 30 seconds after the hand-off
+        self.assert_unproven("stale", "changed after the latest hand-off")
+        os.utime(self.write(), (1, 1))  # a replacement that keeps an old modification time
+        self.assert_unproven("stale", "preview.html changed")
+        self.aged(120, 90)  # the files were there before the Card
+        self.assert_unproven("stale", "older than this design")
+        self.aged(-60, 0)
+        self.assertEqual(self.asked()["design_review"]["state"], "reviewable")
+
+    def test_design_with_its_own_directory_never_shows_the_shared_one(self):
+        self.handed_off()
+        key = "0123456789ab"
+        _sql("UPDATE tasks SET body = ? WHERE id = ?",
+             f"## Factonio Design Card\n- Design output directory: `/runs/{DESIGN_WS}/designs/{key}`\n\n## Instructions\n", self.design)
+        self.assert_unproven("missing", "this design\u2019s own")
+        self.folder = f"designs/{key}"
+        self.handed_off()
+        self.assertEqual(self.asked()["design_review"]["state"], "reviewable")
+
+    def test_design_that_only_stopped_or_asked_offers_no_decision(self):
+        self.handed_off()
+        prose = "The preview and notes are complete and wait for owner approval."
+        for status, kind in (("blocked", "needs_input"), ("triage", "needs_input"), ("blocked", "capability"), ("ready", None), ("running", None)):
+            with self.subTest(status=status, kind=kind):
+                _sql("UPDATE tasks SET status = ?, block_kind = ?, result = ? WHERE id = ?", status, kind, prose, self.design)
+                items, sidebar = self.state()
+                self.assertNotIn("approve_design", {i["kind"] for i in items})
+                self.assertFalse({a["kind"] for i in items for a in i["actions"]} & {"approve_design", "request_design_revision"})
+                self.assertEqual({q["design_review"] for q in sidebar["questions"]} - {None}, set())
+                self.assertEqual(sidebar["count"], len(sidebar["questions"]))
+                self.assertEqual(self.receipts(), [])
+
+    def test_design_receipt_needs_a_decision_on_exactly_that_card(self):
+        from factonio import trail
+
+        other = self.card("design", "spawn_design")
+        self.log("approve_design", self.define)
+        trail.log_decision("approve_design", workstream=DESIGN_WS, card_id="", phase="design", why="no card", actor="human")
+        self.assertEqual(self.receipts(), [])
+        self.log("approve_design", other)  # logged by the driving session: the words are not proven to be the owner's
+        [stored] = self.receipts()
+        self.assertEqual((stored["target"]["card_id"], stored["why"]), (other, None))
+
+    def test_design_receipt_cites_the_decision_that_counts(self):
+        from factonio import trail
+
+        def log(decision: str, why: str, **other: Any) -> str:
+            return str(trail.log_decision(decision, **{"workstream": DESIGN_WS, "card_id": self.design, "phase": "design", "actor": "human", "why": why, **other})["id"])
+
+        def cited() -> list[tuple[str, str, Any]]:
+            return [(r["decision_id"], r["choice"], r["why"]) for r in self.receipts()]
+
+        for choice, alias in (("approve_design", "design_approved"), ("request_design_revision", "design_revision_requested")):
+            with self.subTest(choice):
+                self.doCleanups()
+                self.setUp()
+                self.handed_off()
+                action = next(a for a in self.asked()["item"]["actions"] if a["kind"] == choice)
+                res = self.client.post(API + action["endpoint"], json={**action["pins"], "why": "The owner's words.", "confirmed": True})
+                made = (res.json()["decision"]["id"], choice, "The owner's words.")
+                log(choice, "Said during the Build.", phase="build")
+                log(alias, "Said during the Build.", phase="build")
+                log(choice, "Another Workstream.", workstream="other-ws")
+                self.assertEqual(cited(), [made])
+                again = log(alias, "Corrected words.", supersedes_id=made[0])
+                self.assertEqual(cited(), [(again, choice, "Corrected words.")])
+                agent = log(choice, "An agent's words.", supersedes_id=again, actor="agent")
+                self.assertEqual(cited(), [(agent, choice, None)])
+        self.doCleanups()
+        self.setUp()
+        log("approve_design", "No phase.", phase=None)
+        self.assertEqual(cited(), [])
+        old = log("design_revision_requested", "Older record.", phase=None)
+        log("approve_design", "Later approval.")
+        self.assertEqual(cited(), [(old, "request_design_revision", "Older record.")])  # an open revision request wins
