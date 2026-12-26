@@ -369,8 +369,11 @@ contract: every label, state, eligibility and change notification a `/v2` client
   gate verdict, landing or refresh.
 - `sidebar.py` (pure) serves each Unit's optional `sidebar`, one object on both reads: its current round's stages and
   reviewers, the round strip, the pull request status and the lines changed. The newest Build governs from the moment
-  it is recorded. Each check Card and reviewer attempt is then judged on its own against the newest local Mechanical
-  Verification run, by the exact time its Verify round was recorded. `mechanical_verify.py` records that run's start
+  it is recorded, and an amendment waits for the Build stamped with its decision. Which evidence is current follows the
+  recorded links (`trail/reserved_rows.py` `round_links_on`): a Verify round names its Build and the Mechanical
+  Verification receipt it stands on, so a retry of the same commit reads the receipt it reused. The time decides only
+  where no row links the two, and a tie within one second then counts as older. A merge or close brings nothing retired
+  back, except the review a landing names. `mechanical_verify.py` records a local run's start
   as `local_run` on its Decision Trail row, with the run a new CI result reuses. When Verify hands the active round back
   to a newer run, `verify_result.py` records it in a `reuse_verify` row, and that round's results stay current. No gate,
   verdict or reuse rule reads either record. A past round shows only that it happened. The last round of a merged Unit

@@ -45,7 +45,7 @@ from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..verification.promise_wait import awaits_reply as awaits_reply
 from ..trail import receipt_history_from_trail, rejection_dismissals
-from ..trail.reserved_rows import round_times_on
+from ..trail.reserved_rows import round_links_on
 from ..verification.retry_charges import NO_RECORDS
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
 from . import specialist_reruns, unit_history
@@ -414,9 +414,9 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
         "status_label": STATUS_LABELS[status], "status_reason": status_reason(status, summary),
         "tone": STATUS_TONES[status],
-        "units": sidebar.with_sidebar([sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h, v)
+        "units": sidebar.with_sidebar([sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h)
                                        for u, r, h, v in zip(served, rounds, histories, retry, strict=True)],
-                                      facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns, retired.units, retired.builds),
+                                      facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns, retired.units, retired.builds, views),
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
@@ -715,7 +715,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
         ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
     gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
-    recorded = round_times_on(tconn, names)
+    links = round_links_on(tconn, names)
     batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -725,7 +725,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(specs or {}).get(ws, (None, ""))[0], stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), recorded=recorded, stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(specs or {}).get(ws, (None, ""))[0], stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})

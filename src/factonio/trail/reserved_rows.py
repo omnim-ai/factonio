@@ -12,11 +12,12 @@ import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Optional, TypeVar
+from types import MappingProxyType
+from typing import Any, NamedTuple, Optional, TypeVar
 
 from ..foundation.vocabulary import (
-    DESIGN_DECISION_CHOICES, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION, ROUND_REUSE_DECISION,
-    SPECIALIST_RESULT_DECISION, stored_text,
+    DESIGN_DECISION_CHOICES, MECHANICAL_VERIFY_DECISION, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION,
+    ROUND_REUSE_DECISION, SPECIALIST_RESULT_DECISION, stored_text,
 )
 from .audit import evidence_object
 from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry, workstream_column
@@ -159,29 +160,61 @@ def rerun_rounds(reruns: Sequence[Mapping[str, Any]], *, conn: Optional[sqlite3.
     return read(conn) if conn is not None else _read_reserved_rows(read, [], db_path)
 
 
-def round_times_on(conn: Optional[sqlite3.Connection], workstreams: Sequence[str]) -> dict[str, str]:
-    """When each Verify round of ``workstreams`` was recorded, superseded ones too, on the lent ``conn``: by the id of each of
-    its built-in check Cards, and of each `ROUND_REUSE_DECISION` receipt Verify handed it back to. A round and its Cards
-    commit together, so this is when each was created, exact where the board keeps only the second. Display only;
-    ``sqlite3.Error`` propagates."""
+class RoundLink(NamedTuple):
+    """What one Verify round was made for."""
+
+    build: str  # its Build Card, ``""`` when it names none
+    receipts: tuple[str, ...]  # the Mechanical Verification it was started on, then each it was handed back to
+
+
+class TrailLinks(NamedTuple):
+    """Which evidence belongs together, as the rows that made it say."""
+
+    rounds: Mapping[str, RoundLink] = MappingProxyType({})  # by round id, and by the id of each of its built-in check Cards
+    receipts: Mapping[str, str] = MappingProxyType({})  # Mechanical Verification id -> the Build Card it ran for
+    asked: Mapping[str, str] = MappingProxyType({})  # Build or assessment Card id -> when it was asked for; the board keeps the second
+
+
+NO_LINKS = TrailLinks()
+_ASKED = ("spawn_build", "spawn_assessment")
+_LINKED = (*_ASKED, MECHANICAL_VERIFY_DECISION, "spawn_verify", ROUND_REUSE_DECISION)
+# The receipts are large and only name their Unit here, so SQLite reads it; an unreadable one names none.
+_LINKS_SQL = """SELECT {column}, id, decision, ts, COALESCE(card_id, ''), CASE WHEN decision != ? THEN evidence_json
+    WHEN json_valid(evidence_json) THEN json_object('unit', json_extract(evidence_json, '$.unit')) END
+    FROM decisions WHERE decision IN (?, ?, ?, ?, ?) AND {column} IN (SELECT value FROM json_each(?)) ORDER BY rowid"""
+
+
+def _check_cards(evidence: Mapping[str, Any]) -> list[str]:
+    lanes = evidence.get("panel_lanes")
+    return [lane[key] for lane in (evidence, *(lanes if isinstance(lanes, list) else ())) if isinstance(lane, Mapping)
+            for key in ("verify_code_task_id", "verify_behavior_task_id") if isinstance(lane.get(key), str)]
+
+
+def round_links_on(conn: Optional[sqlite3.Connection], workstreams: Sequence[str]) -> TrailLinks:
+    """The `TrailLinks` of ``workstreams``, superseded rows too, on the lent ``conn``. A round names a receipt only of its own
+    Workstream and Unit. Display only; ``sqlite3.Error`` propagates."""
     if conn is None or conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'").fetchone() is None:
-        return {}
-    out, rounds, column = dict[str, str](), dict[tuple[str, str], str](), workstream_column(conn, "decisions")
-    for name, did, decision, ts, raw in conn.execute(
-            f"SELECT {column}, id, decision, ts, evidence_json FROM decisions WHERE decision IN ('spawn_verify', ?) AND {column} IN "
-            "(SELECT value FROM json_each(?)) ORDER BY rowid", (ROUND_REUSE_DECISION, json.dumps(list(workstreams)))):
-        evidence = evidence_object(raw) or {}
-        if decision == ROUND_REUSE_DECISION:
-            if (at := rounds.get((name, str(evidence.get("round_id"))))) is not None:
-                out[str(evidence.get("mechanical_verify_decision_id"))] = at
+        return NO_LINKS
+    rounds, builds, asked = dict[str, RoundLink](), dict[str, str](), dict[str, str]()
+    units, cards = dict[str, tuple[str, Any]](), dict[str, str]()  # row id -> its Workstream and Unit; check Card -> its round
+    for name, did, decision, ts, card, raw in conn.execute(
+            _LINKS_SQL.format(column=workstream_column(conn, "decisions")),
+            (MECHANICAL_VERIFY_DECISION, *_LINKED, json.dumps(list(workstreams)))):
+        if decision in _ASKED:
+            asked.setdefault(card, str(ts))
             continue
-        rounds[name, did] = str(ts)
-        lanes = evidence.get("panel_lanes")
-        for lane in (evidence, *(lanes if isinstance(lanes, list) else ())):
-            for key in ("verify_code_task_id", "verify_behavior_task_id"):
-                if isinstance(lane, Mapping) and isinstance(cid := lane.get(key), str):
-                    out.setdefault(cid, str(ts))
-    return out
+        evidence = evidence_object(raw) or {}
+        round_id, receipt = str(evidence.get("round_id")), evidence.get("mechanical_verify_decision_id")
+        if decision != ROUND_REUSE_DECISION:
+            round_id, units[did] = did, (name, evidence.get("unit"))
+        if decision == MECHANICAL_VERIFY_DECISION:
+            builds[did] = card
+        elif decision == "spawn_verify":
+            rounds[did] = RoundLink(card, ())
+            cards.update((cid, did) for cid in _check_cards(evidence) if cid not in cards)
+        if isinstance(receipt, str) and round_id in rounds and units.get(receipt) == units[round_id]:
+            rounds[round_id] = rounds[round_id]._replace(receipts=(*rounds[round_id].receipts, receipt))
+    return TrailLinks({**rounds, **{cid: rounds[did] for cid, did in cards.items()}}, builds, asked)
 
 
 def keyed_decision(idempotency_key: str, *, db_path: Optional[Path] = None) -> Optional[tuple[str, dict[str, Any]]]:

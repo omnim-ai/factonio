@@ -31,6 +31,7 @@ from ..metrics.workstream_summary.evidence import (
     EMPTY_EVIDENCE, RoundPlan, UnitEvidence, active_checks, receipt_index, round_plan,
 )
 from ..trail import base_key
+from ..trail.reserved_rows import NO_LINKS, TrailLinks
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.retry_charges import NO_RECORDS, RetryRecords, unit_retries
 from ..repos.publish_rules import LOCAL_ONLY, UNAVAILABLE_WORDS, UNKNOWN
@@ -248,7 +249,7 @@ class WorkstreamFacts:
     retries: RetryRecords = NO_RECORDS  # the Decision Trail's merge-only Builds (no Retry) and specialist reruns (one each)
     charges: Mapping[str, int] = field(default_factory=dict)  # `unit_history.implicit_charges`, by Card id
     dismissals: Sequence[Mapping[str, Any]] = ()  # `rejection_dismissals.rows_on`: the owner's, in append order
-    recorded: Mapping[str, str] = field(default_factory=dict)  # `reserved_rows.round_times_on`
+    links: TrailLinks = NO_LINKS  # `reserved_rows.round_links_on`
     gates: Any = None  # `owner_gates.GateInputs` (``None``: no Plan, Promise or Merge-only control)
 
     @cached_property
