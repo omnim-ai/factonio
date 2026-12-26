@@ -582,11 +582,12 @@ class _RequestCase(unittest.TestCase):
 
     def _refused_behind(self, fx: _Flow, surface: str, ws: str, place: str) -> tuple[Path, str, str]:
         """``(where, the Git command, the fork's tip)`` of the refusal that a branch behind at ``place`` gets, which changed
-        nothing."""
+        nothing, on the remotes either: the recovery that follows could undo that before the fixture's own last check."""
         where, tip = _behind(fx, place)
         before, revision = _state(fx, fx.checkout, where), fx.status(ws)["binding_revision"]
         ok, error = self._request(fx, surface, ws)
         self.assertEqual((ok, _state(fx, fx.checkout, where), fx.status(ws)["binding_revision"]), (False, before, revision))
+        self.assertEqual(fx.remotes(), fx.expected, "the refusal changed a remote")
         command = f"fetch . {tip}:refs/heads/integ" if place == "nowhere" else f"merge --ff-only {tip}"
         self.assertRegex(error, f"local branch 'integ' was not updated: it is behind.* idle .*run `git {command}` in .*, then "
                                 "try again")
@@ -843,13 +844,6 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                         self.assertIn(message, error)
                         self.assertNotIn("run `git", error)
                     self.assertEqual((refs.read_bytes(), _state(fx, fx.checkout)), before)
-
-    def test_a_behind_branch_is_never_moved_wherever_it_is_checked_out(self) -> None:
-        for surface in ("define", "quick", "owner", "dashboard"):
-            for place in PLACES:
-                with self.subTest(surface=surface, place=place), _flow() as fx:
-                    ws = fx.start("Mine", integration_branch=None)["workstream"]
-                    self._refused_behind(fx, surface, ws, place)
 
     def test_the_fetch_command_is_quoted_for_the_shell(self) -> None:
         with _flow() as fx:
