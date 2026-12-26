@@ -81,6 +81,12 @@ export function readRoute() {
 }
 export type Route = ReturnType<typeof readRoute>
 
+/** Whether the link names a step this version does not know (an old `stage=framing` reads as absent). */
+export function isUnknownStage(): boolean {
+  const raw = routeQueryParam('stage')?.trim() ?? ''
+  return raw !== '' && raw !== 'framing' && oneOf(ROUTED_STAGES, raw) === null
+}
+
 /** The documented route state, re-read whenever the route changes (hash change, Back, Forward). */
 export function useRoute(): Route {
   useValue(ROUTE)

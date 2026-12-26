@@ -516,6 +516,46 @@ class TestPatchIdAndTrunkDrift(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 compute_patch_id(local, "does-not-exist")
 
+    def test_an_exact_patch_with_a_nul_in_a_text_file_is_never_compared(self):
+        from factonio.repos.git_ops import verify_patch_continuity
+
+        with isolated_hermes_home() as home, _git_env():
+            _, local, _ = _make_origin(home)
+            heads = []
+            for tail in ("one", "two"):  # `git patch-id` reads no further than the NUL
+                _git(local, "checkout", "-q", "-B", tail, "main")
+                heads.append(_commit(local, {".gitattributes": "*.dat diff\n", "a.dat": f"a\0{tail}\n"}, tail))
+            res = verify_patch_continuity(local, *heads, base_ref="main", exact=True)
+            self.assertEqual((res["ok"], res["continuous"]), (False, False), res)
+            self.assertIn("NUL", res["error"])
+
+    def test_no_setting_reshapes_an_exact_patch(self):
+        from factonio.repos.git_ops import verify_patch_continuity
+
+        with isolated_hermes_home() as home, _git_env():
+            _, local, _ = _make_origin(home)
+            lines = [f"{n}\n" for n in range(30)]
+            start = _commit(local, {"a.txt": "".join(lines), "name": "a file\n"}, "base")
+            _commit(local, {"a.txt": "".join([*lines[:-1], "trunk\n"])}, "the same file elsewhere")
+            (home / "order").write_text("z*\n", encoding="utf-8")
+            heads = {}
+            for name, base, at in (("verified", start, 5), ("rebased", "main", 5), ("moved", "main", 15)):
+                _git(local, "checkout", "-q", "-B", name, base)
+                _git(local, "rm", "-q", "name")  # a file becomes a directory of the same name
+                now = (local / "a.txt").read_text(encoding="utf-8").splitlines(keepends=True)
+                text = "".join([*now[:at], "new\n", *now[at:]])
+                heads[name] = _commit(local, {"a.txt": text, "name/z é*.txt": "x\n"}, name)
+            for setting in ("diff.context=0", f"diff.orderFile={home / 'order'}", "diff.external=false", "diff.noprefix=true",
+                            "diff.algorithm=patience", "color.ui=always", "core.quotePath=true", "GIT_DIFF_OPTS=--unified=0"):
+                key, _, value = setting.partition("=")
+                env = {key: value} if key.isupper() else {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": value}
+                for name, same in (("rebased", True), ("moved", False)):
+                    with self.subTest(setting, head=name), mock.patch.dict(os.environ, env):
+                        res = verify_patch_continuity(local, heads["verified"], heads[name], base_ref="main",
+                                                      verified_base_ref=start, exact=True)
+                        self.assertEqual((res["ok"], res["continuous"]), (True, same), res)
+            self.assertFalse(verify_patch_continuity(local, heads["verified"], heads["rebased"], exact=True)["ok"], "no base")
+
     def test_verify_patch_continuity_across_mechanical_rebase(self):
         from factonio.repos import verify_patch_continuity
 

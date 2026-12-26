@@ -9,10 +9,10 @@ from tests.test_desktop_rail_chromium import _probe
 
 # Witnesses prevent a missing scene, lost accent or empty enumeration from passing.
 SCENES = {
-    "": {"Work", "UI-v2 Wave 2: thin desktop UI", "Type SHA instead", "1 audit finding"},
+    "": {"Land change", "UI-v2 Wave 2: thin desktop UI", "Type SHA instead", "1 audit finding"},
     "&tab=work&item=land_change-3f9a1c2b7d4e5f60": {"Open in the Inspector", "Archive workstream…"},
-    "&tab=work&scene=work-active": {"Collect readings", "Work"},
-    "&scene=dependencies": {"#556", "In progress"},
+    "&tab=work&scene=work-active": {"Collect readings", "Next"},
+    "&scene=dependencies": {"#571", "In progress"},
     "&tab=settings": {"Factory policy"},
     "&tab=insights": {"Factory policy"},
 }

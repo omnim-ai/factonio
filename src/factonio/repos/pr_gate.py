@@ -12,7 +12,7 @@ from ..config.config import get_repo, resolve_overlap_rebase_policy
 from ..harness import check_formal_specs_at_commit
 from ..summaries import enqueue_best_effort
 from ..foundation.validators import normalize_repo, validate_branch_field, validate_default_branch
-from ..foundation.vocabulary import scrub_loosening_hints
+from ..foundation.vocabulary import on_fork, scrub_loosening_hints
 from ..verification.deferred_criteria import CHECK_CONCLUSIONS
 from ..verification.land_gate import base_refusal
 from .git_ops import (
@@ -36,6 +36,7 @@ from .forge import (
     repo_forge_id,
 )
 from .change_diff import github_diff, measure_diff
+from .integration_mirror import IntegrationRefused, fetch_commit
 from .registry import registered_checkout
 from .gate_query import (
     GRAPHQL_RETRY as GRAPHQL_RETRY, GateQueryError, GraphQLRetryPolicy as GraphQLRetryPolicy,
@@ -44,7 +45,7 @@ from .gate_query import (
     head_rollup as _head_rollup,
 )
 from .gate_rules import (
-    BLOCKER_CATEGORIES, FORGE_MERGEABLE as _FORGE_MERGEABLE, FORGE_REVIEW as _FORGE_REVIEW,
+    BLOCKER_CATEGORIES, BoundChange as BoundChange, bind_gate, FORGE_MERGEABLE as _FORGE_MERGEABLE, FORGE_REVIEW as _FORGE_REVIEW,
     MERGEABLE_RETRY_DELAY_S as _MERGEABLE_RETRY_DELAY_S, REPAIR_EVIDENCE, ROLLUP_FAIL as _ROLLUP_FAIL,
     classify_contexts as _classify_contexts, comment_id as comment_id, effective_rollup_state,
     evaluate_overlap_rebase_drift, latest_check_attempts,
@@ -128,6 +129,7 @@ def _local_trunk_drift(
     default_branch: str,
     remote: str,
     workflow_globs: Optional[tuple[str, ...]] = None,
+    base_sha: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Run `assess_trunk_drift` only when the checkout resolves both `<remote>/<base>` and the PR head."""
     if cwd is None or not head_sha:
@@ -135,10 +137,12 @@ def _local_trunk_drift(
     try:
         head = validate_git_ref(str(head_sha), "head_sha")
         base = validate_default_branch(base_branch)
-        if not verify_commit(cwd, f"refs/remotes/{remote}/{base}") or not verify_commit(cwd, head):
+        if not verify_commit(cwd, base_sha or f"refs/remotes/{remote}/{base}") or not verify_commit(cwd, head):
             return None
     except (ValueError, OSError, subprocess.SubprocessError):
         return None
+    if base_sha is not None:
+        return assess_trunk_drift(cwd, head, base_branch=base, remote=remote, workflow_globs=workflow_globs, base_sha=base_sha)
     if workflow_globs is None:
         return assess_trunk_drift(cwd, head, base_branch=base, default_branch=default_branch, remote=remote)
     return assess_trunk_drift(cwd, head, base_branch=base, default_branch=default_branch, remote=remote,
@@ -152,6 +156,7 @@ def _gate_patch_continuity(
     *,
     base_branch: str,
     remote: str,
+    bound: Optional[BoundChange] = None,
 ) -> dict[str, Any]:
     if head_sha and verified_head_sha == head_sha:
         return {
@@ -175,6 +180,9 @@ def _gate_patch_continuity(
         base_ref = f"{remote}/{validate_default_branch(base_branch)}"
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         return {**unavailable, "error": str(exc)}
+    if bound is not None:
+        return verify_patch_continuity(cwd, verified_head_sha, str(head_sha), base_ref=bound.base_sha,
+                                       verified_base_ref=bound.verified_base_sha, exact=True)
     return verify_patch_continuity(cwd, verified_head_sha, str(head_sha), base_ref=base_ref)
 
 
@@ -234,6 +242,7 @@ def record_change_gate(
 ) -> None:
     """One ``change_gate`` row (``change_id``: a change number, or a local branch name)."""
     checks = _as_dict(gate.get("checks"))
+    fork: dict[str, Any] = {k: gate[k] for k in ("target", "target_repo") if k in gate}
     blockers = list(gate.get("blockers") or [])
     result = _gate_result(gate)
     why = (
@@ -247,6 +256,7 @@ def record_change_gate(
             "change_id": change_id if isinstance(change_id, str) else int(change_id),
             "head_sha": gate.get("head_sha"),
             "url": gate.get("url"),
+            **fork,
             "blocker_category": gate.get("blocker_category"),
             "checks_passed": len(checks.get("passed") or []),
             "checks_failed": len(checks.get("failed") or []),
@@ -304,15 +314,19 @@ def _local_gates(
     remote: str,
     merge_pinned: bool = False,
     workflow_globs: Optional[tuple[str, ...]] = None,
+    bound: Optional[BoundChange] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """``(trunk_drift, patch_continuity, formal_spec_gate)`` computed from the registered local checkout.
 
     ``merge_pinned`` (a merge with a verified head) fetches a locally missing PR head even without ``fetch`` and
-    never lets the `formal_spec` gate skip silently (`_local_formal_spec_gate` ``required``)."""
+    never lets the `formal_spec` gate skip silently (`_local_formal_spec_gate` ``required``). A ``bound`` Change is compared
+    with the exact fork commits it names: its head comes in as an object only, so no remote-tracking branch moves."""
     is_open = state_u == "OPEN"
     want_drift = check_trunk_drift and is_open
     pinned_missing = merge_pinned and is_open and _head_missing_locally(cwd, head_sha)
-    if (fetch and (is_open or verified_head_sha)) or pinned_missing:
+    if bound is not None:
+        _fetch_bound_head(cwd, remote, head_branch, head_sha)
+    elif (fetch and (is_open or verified_head_sha)) or pinned_missing:
         _fetch_gate_refs(
             cwd, head_sha=head_sha, head_branch=head_branch, base_branch=true_base, entry=entry,
             change_id=change_id, remote=remote,
@@ -321,15 +335,25 @@ def _local_gates(
     if want_drift:
         trunk_drift = _local_trunk_drift(
             cwd, head_sha=head_sha, base_branch=true_base, default_branch=default_branch, remote=remote,
-            workflow_globs=workflow_globs,
+            workflow_globs=workflow_globs, base_sha=bound and bound.base_sha,
         )
     patch_continuity: Optional[dict[str, Any]] = None
     if verified_head_sha:
         patch_continuity = _gate_patch_continuity(
-            cwd, str(verified_head_sha), head_sha, base_branch=true_base, remote=remote,
+            cwd, str(verified_head_sha), head_sha, base_branch=true_base, remote=remote, bound=bound,
         )
     formal_spec_gate = _local_formal_spec_gate(cwd, head_sha=head_sha, required=merge_pinned) if is_open else None
     return trunk_drift, patch_continuity, formal_spec_gate
+
+
+def _fetch_bound_head(cwd: Optional[Path], remote: str, branch: Optional[str], sha: Optional[str]) -> None:
+    """Bring a bound Change's head into the object store; without it the checks that need it block."""
+    if cwd is None or not branch or not sha:
+        return
+    try:
+        fetch_commit(cwd, remote, branch, sha)
+    except IntegrationRefused:
+        logger.debug("factonio gate: the head of a bound Change could not be fetched")
 
 
 def inspect_pr_gate(
@@ -348,6 +372,7 @@ def inspect_pr_gate(
     source: Optional[str] = "change_gate",
     raw_conclusions: bool = False,
     repair_evidence: bool = False,
+    bound: Optional[BoundChange] = None,
 ) -> dict[str, Any]:
     """Inspect a numbered Change's (GitHub PR / GitLab MR) merge gate; with ``record_trail`` append one
     ``change_gate`` row to ``trail.db``. Only ``raw_conclusions`` (a land path) keeps the internal
@@ -357,13 +382,14 @@ def inspect_pr_gate(
     Internal callers (stack gate, merge, patch-id, restack) pass ``record_trail=False`` so each
     user-facing call records exactly one row. Every result (healthy or failed) is also persisted best-effort as the
     Change's Merge Gate snapshot tagged ``source`` (`capture_change_gate_snapshot`; ``None`` skips it). See
-    ``_inspect_pr_gate`` for the gate semantics.
+    ``_inspect_pr_gate`` for the gate semantics. ``bound`` inspects that Change on the integration fork instead
+    (`gate_rules.bind_gate`); ``repo_spec`` stays the registered Repository.
     """
     read = _inspect_pr_gate(
         repo_spec, pr_number, verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift,
-        fetch=fetch, remote=remote, merge_pinned=merge_pinned,
+        fetch=fetch, remote=remote, merge_pinned=merge_pinned, bound=bound,
     )
-    gate = _public(read, raw_conclusions)
+    gate = _public(read if bound is None else bind_gate(read, bound), raw_conclusions)
     if source is not None:
         capture_change_gate_snapshot(repo_spec, pr_number, gate, source=source)
     if record_trail:
@@ -402,9 +428,11 @@ def capture_change_gate_snapshot(repo_spec: str, change_id: Any, gate: dict[str,
                                  source: str) -> Optional[dict[str, Any]]:
     """Resolve ``repo_spec`` and persist ``gate`` best-effort as the Change's Merge Gate snapshot
     (`forge.capture_gate_result`); never raises or alters ``gate``. Returns the persisted snapshot (``None``: not
-    persisted)."""
+    persisted). One of the integration fork is kept apart from the same number upstream."""
     try:
         entry = get_repo(repo_spec)
+        if entry and on_fork(gate):
+            entry = {**entry, "repo": gate["target_repo"]}
         full_repo = str(entry["repo"]) if entry else normalize_repo(repo_spec)[0]
     except (KeyError, ValueError) as exc:
         logger.debug("factonio gate snapshot: capture skipped: %s", exc)
@@ -510,7 +538,7 @@ def inspect_forge_gate(
 
 def _inspect_forge_gate(
     repo_spec: str, entry: dict[str, Any], change_id: Any, *, verified_head_sha: Optional[str],
-    check_trunk_drift: bool, fetch: bool, remote: str, merge_pinned: bool,
+    check_trunk_drift: bool, fetch: bool, remote: str, merge_pinned: bool, bound: Optional[BoundChange] = None,
 ) -> dict[str, Any]:
     forge, full_repo = repo_forge_id(entry), str(entry["repo"])
     try:
@@ -526,7 +554,7 @@ def _inspect_forge_gate(
         verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift and forge != "local",
         fetch=fetch and forge != "local", true_base=state.base_branch or default_branch, default_branch=default_branch,
         entry=entry, change_id=state.change_id, remote=remote, merge_pinned=merge_pinned,
-        workflow_globs=repo_forge(entry).workflow_globs,
+        workflow_globs=repo_forge(entry).workflow_globs, bound=bound,
     )
     trunk_drift = evaluate_overlap_rebase_drift(
         trunk_drift, overlap_rebase_policy=_resolve_gate_overlap_policy(entry),
@@ -570,6 +598,7 @@ def _inspect_pr_gate(
     fetch: bool = False,
     remote: str = "origin",
     merge_pinned: bool = False,
+    bound: Optional[BoundChange] = None,
 ) -> dict[str, Any]:
     """Inspect a GitHub PR's exact HEAD, merge state, review threads, and CI checks via GraphQL.
 
@@ -591,11 +620,11 @@ def _inspect_pr_gate(
     required `formal_spec` hooks is a ``ci_failed`` blocker instead of a silent skip.
     """
     remote = validate_remote(remote)
-    repo_entry = get_repo(repo_spec)
+    repo_entry = get_repo(repo_spec) if bound is None else bound.entry
     if repo_entry is not None and repo_forge_id(repo_entry) == "gitlab":
         return _inspect_forge_gate(
             repo_spec, repo_entry, pr_number, verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift,
-            fetch=fetch, remote=remote, merge_pinned=merge_pinned,
+            fetch=fetch, remote=remote, merge_pinned=merge_pinned, bound=bound,
         )
     full_repo = str(repo_entry["repo"]) if repo_entry else normalize_repo(repo_spec)[0]
     identity = repo_entry or {"repo": full_repo}
@@ -635,7 +664,7 @@ def _inspect_pr_gate(
         cwd, state_u=state_u, head_sha=head_sha, head_branch=data.get("headRefName"),
         verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift, fetch=fetch, true_base=true_base,
         default_branch=default_branch, entry=repo_entry, change_id=int(pr_number), remote=remote,
-        merge_pinned=merge_pinned,
+        merge_pinned=merge_pinned, bound=bound,
     )
 
     overlap_rebase_policy = _resolve_gate_overlap_policy(repo_entry)

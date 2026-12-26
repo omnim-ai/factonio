@@ -14,7 +14,7 @@ import { rowDomId } from './panes'
 import { RetryRead } from './ReadNotes'
 
 /** The folds the owner opened or closed; one never touched is open only while it holds the picked row. */
-export type Folds = Readonly<Record<string, boolean>>
+export type Folds = ReadonlyMap<string, boolean>
 
 const FOLDS = [['finished', 'Finished, not marked Done'], ['idle', 'No activity for 14 days'], ['maintenance', 'Maintenance']] as const
 
@@ -95,7 +95,7 @@ interface ListProps extends RowsProps {
 
 function Fold({ kind, title, rows, folds, onFold, picked, ...rest }: Omit<ListProps, 'index' | 'repo' | 'fresh'> & { kind: string; title: string; rows: readonly WorkRowV2[] }) {
   if (rows.length === 0) return null
-  const open = folds[kind] ?? (picked && rows.some(r => r.id === rest.current))
+  const open = folds.get(kind) ?? (picked && rows.some(r => r.id === rest.current))
   return <section className="fc2-wfold" data-section={kind}>
     <Disclosure id={`fc2-wk-${kind}`} open={open} onToggle={() => onFold(kind, !open)}
       summary={<><span key="t" className="fc2-wfold-title">{title}</span><span key="n" className="fc2-wrow-n">{String(rows.length)}</span></>}>
