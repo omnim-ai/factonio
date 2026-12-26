@@ -28,7 +28,7 @@ import { ActiveList } from './ActiveList'
 import type { Folds } from './ActiveList'
 import { useActiveIndex, useWorkActive } from './data'
 import type { ActiveIndex } from './data'
-import { usePanes } from './panes'
+import { useArrival, usePanes } from './panes'
 import type { Place, Selection } from './panes'
 import { ReadNotes, heldQuery } from './ReadNotes'
 import type { Read } from './ReadNotes'
@@ -192,12 +192,15 @@ function ListReads({ ctx, view, query, paused, repo, selected, onAll }: {
 
 /** The disclosures of the shown Workstream's detail (kept in `folds`, by Workstream) and the Unit last opened in it.
  * Both are Maps: a name from the route is never a property name. */
-function usePlace(sel: Selection, folds: Folds, onFold: (name: string, open: boolean) => void): Place {
+function usePlace(sel: Selection, stage: string | null, folds: Folds, onFold: (name: string, open: boolean) => void) {
   const [from, setFrom] = useState<ReadonlyMap<string, string>>(new Map())
   const { ws, unit } = sel !== null && 'ws' in sel ? sel : { ws: null, unit: null }
   useEffect(() => { if (ws !== null && unit !== null) setFrom(f => new Map(f).set(ws, unit)) }, [ws, unit])
   const named = (name: string) => `${ws ?? ''}\u0000${name}`
-  return { fold: name => folds.get(named(name)), onFold: (name, open) => onFold(named(name), open), from: ws === null ? null : from.get(ws) ?? null }
+  const onOwn: Place['onFold'] = (name, open) => onFold(named(name), open)
+  const { arrivalRef, link, aim } = useArrival({ ws, unit, stage }, onOwn)
+  const place: Place = { fold: name => folds.get(named(name)), onFold: onOwn, from: ws === null ? null : from.get(ws) ?? null, link, aim }
+  return { place, arrivalRef }
 }
 
 export function WorkView({ ctx }: { ctx: PluginContext }) {
@@ -211,13 +214,13 @@ export function WorkView({ ctx }: { ctx: PluginContext }) {
   const [history, setHistory] = useState(ANY_STATUS)
   const filters = { status: route.status, repo: route.repo }
   const row = rowOf(sel, index)
-  const panes = usePanes(sel, row, picked)
   const onFold = (name: string, open: boolean) => setFolds(f => new Map(f).set(name, open))
-  const place = usePlace(sel, folds, onFold)
+  const { place, arrivalRef } = usePlace(sel, route.stage, folds, onFold)
+  const panes = usePanes(sel, row, picked, arrivalRef)
   useKeptForms(ctx)
   const leave = (to: Parameters<typeof navigatePage>[0]) => { answerEndsFor(ctx).forgetSettled(); navigatePage(to) }
   const go: Go = next => {
-    if (next.unit != null) panes.onOpen()
+    if (next.ws != null && next.unit != null) panes.onOpen(next.ws, next.unit)
     // Into a Unit of the shown Workstream and back is no leaving: what was just answered there stays said.
     if (sel === null || !('ws' in sel) || next.ws !== sel.ws) answerEndsFor(ctx).forgetSettled()
     goTo(next)

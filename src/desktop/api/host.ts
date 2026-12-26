@@ -75,6 +75,11 @@ export function onNavigate(listener: () => void): () => void {
   }
 }
 
+/** This page's history entry: the same again on Back and Forward to it, new for every link. Null where the browser does not say
+ * (the Navigation API); there every move counts as a link. */
+export const historyEntry = (): string | null =>
+  (globalThis as { navigation?: { readonly currentEntry?: { readonly id: string } | null } }).navigation?.currentEntry?.id ?? null
+
 // `?workstream=` from the hash route (`#/factonio?workstream=…`) or the plain search string; a deep link
 // naming only the historical `legacy` key (`?tenant=`) still resolves.
 export function routeQueryParam(name: string, legacy: string = name) {

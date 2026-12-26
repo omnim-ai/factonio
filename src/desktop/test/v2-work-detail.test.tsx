@@ -125,6 +125,45 @@ describe('Work detail: a Workstream', () => {
     }
   })
 
+  test('`Next` goes on from the decision last gone to, whatever left or arrived since, and wraps at the end', () => {
+    const four = ['1', '2', '3', '4'].map(id => item(id, null))
+    const only = (...ids: string[]) => ids.map(id => four.find(i => i.id === id) ?? item(id, null))
+    for (const [name, start, to, now, want] of [
+      ['nothing gone to', ['1', '2', '3'], null, ['1', '2', '3'], ['2', '3', '1']], ['the first leaves', ['1', '2', '3'], '1', ['2', '3'], ['2', '3', '2']],
+      ['the middle one leaves', ['1', '2', '3'], '2', ['1', '3'], ['3', '1', '3']], ['the last leaves', ['1', '2', '3'], '3', ['1', '2'], ['1', '2', '1']],
+      ['it and the next leave', ['1', '2', '3', '4'], '2', ['1', '4'], ['4', '1']], ['it and the one before leave', ['1', '2', '3', '4'], '2', ['3', '4'], ['3', '4', '3']],
+      ['one before it leaves', ['1', '2', '3'], '2', ['2', '3'], ['3', '2']], ['one arrives before it', ['1', '2', '3'], '2', ['new', '1', '2', '3'], ['3', 'new']],
+      ['it leaves as one arrives', ['1', '2', '3'], '2', ['new', '1', '3'], ['3', 'new', '1']], ['one arrives after the last', ['1', '2'], '2', ['1', '2', 'new'], ['new', '1']],
+    ] as const) {
+      let items = only(...start)
+      serve({ inbox: () => ok(inboxOf(items)) })
+      const m = mountArea('page')
+      const seen: string[] = []
+      const doc = globalThis.document as unknown as Rec
+      doc['getElementById'] = (id: string) => (id.startsWith('fc2-ask-') ? { focus: () => { seen.push(id.slice('fc2-ask-'.length)) } } : null)
+      try {
+        if (to !== null) fire(find(detail(at(m)), byAttr('data-ask', to)))
+        else detail(at(m))
+        seen.length = 0
+        items = only(...now)
+        for (const _ of want) press(detail(at(m)), 'next-ask')
+      } finally { delete doc['getElementById'] }
+      expect([name, seen]).toEqual([name, [...want]])
+      m.unmount()
+    }
+    // It leaves, and what followed it only later.
+    let items = only('1', '2', '3', '4')
+    serve({ inbox: () => ok(inboxOf(items)) })
+    const m = mountArea('page')
+    fire(find(detail(at(m)), byAttr('data-ask', '2')))
+    for (const ids of [['1', '3', '4'], ['1', '4']]) { items = only(...ids); at(m) }
+    const seen: string[] = []
+    const doc = globalThis.document as unknown as Rec
+    doc['getElementById'] = (id: string) => ({ focus: () => { seen.push(id) } })
+    try { press(detail(at(m)), 'next-ask') } finally { delete doc['getElementById'] }
+    expect(seen).toEqual(['fc2-ask-4'])
+  })
+
   test('without `work_view` the earlier detail stays and says it is limited', () => {
     serve({ workstream: ok({ ...detailOf(), work_view: undefined }) })
     for (const hash of [HERE, inUnit('pr:1')]) {
@@ -199,6 +238,37 @@ describe('Work detail: one Unit', () => {
       toggle(detail(at(m, here)), 'done-units')
       expect([ws, isOpen()]).toEqual([ws, 'false'])
     }
+  })
+
+  test('a link to Design opens it once: closed by hand it stays closed through a refresh, Back and the breadcrumb, until the next link', () => {
+    const G = globalThis as { navigation?: unknown }
+    const before = G.navigation
+    // The browser's history: `to` a link's own entry, or back at one seen before.
+    const history: string[] = []
+    let entry = 0
+    G.navigation = { get currentEntry() { return { id: String(entry) } }, addEventListener: () => undefined, removeEventListener: () => undefined }
+    try {
+      serve()
+      const m = mountArea('page')
+      const link = (hash: string) => { entry = history.push(hash) - 1; return detail(at(m, hash)) }
+      const traverse = (n: number) => { entry = n; return detail(at(m, history[n])) }
+      const isOpen = (tree: unknown) => find(section(tree, 'design'), hasCls('fc2-disc-btn'))?.node.props['aria-expanded']
+      const DESIGN = `${HERE}&stage=design`
+      expect(isOpen(link(HERE))).toBe('false')
+      toggle(link(HERE), 'design')
+      toggle(detail(at(m)), 'design')
+      expect(isOpen(detail(at(m)))).toBe('false')
+      link(inUnit('pr:3', '&stage=design'))
+      m.focusLog.length = 0
+      expect([isOpen(link(DESIGN)), m.focusLog.filter(f => f === 'Design').length]).toEqual(['true', 1])
+      toggle(detail(at(m, DESIGN)), 'design')
+      expect([isOpen(detail(at(m, DESIGN))), m.focusLog.filter(f => f === 'Design').length]).toEqual(['false', 1])
+      link(inUnit('pr:3'))
+      expect([isOpen(traverse(3)), m.focusLog.filter(f => f === 'Design').length]).toEqual(['false', 1])
+      link(inUnit('pr:3'))
+      expect(isOpen(link(HERE))).toBe('false')
+      expect([isOpen(link(DESIGN)), m.focusLog.filter(f => f === 'Design').length]).toEqual(['true', 2])
+    } finally { G.navigation = before }
   })
 
   test('an unknown Unit or stage says so and offers a way on; a Define link in a Unit leads to its Workstream', () => {

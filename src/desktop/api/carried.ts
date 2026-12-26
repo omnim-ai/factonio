@@ -2,7 +2,8 @@
 // control mounts it anew in another place, in the render that removes the old one: the new one starts from what the old one
 // had, and a change made by either reaches whichever is mounted. It goes with its last control, except typed text (a draft)
 // while an inbox read still offers its very terms: a fold, another question or a failed post never lose it. On the page the
-// same holds between its own controls, apart from the sidebar's, for as long as `Work` is on show (`useKeptForms`).
+// same holds between its own controls, apart from the sidebar's, for as long as `Work` is on show (`useKeptForms`); there two
+// controls on show at once keep their own text, and one that is gone (its request ended since) speaks for what took its place.
 import type { ActionV2, InboxItemV2 } from '../types/api.generated'
 import { actionId } from './actionOffer'
 import { boundedSet, getOrCreate } from './registry'
@@ -18,6 +19,7 @@ type Terms = Pick<ActionV2, 'kind' | 'method' | 'endpoint' | 'pins' | 'consequen
 export const termsKey = (action: Terms, part: string): string => JSON.stringify([actionId(action), action.consequence_label, part])
 
 type Copy = (value: never) => void
+type Next<T> = T | ((prev: T) => T)
 interface Kept { value: unknown; readonly copies: Set<Copy> }
 
 const isBlank = (draft: unknown): boolean => draft === null || Object.values(draft as Readonly<Record<string, string>>).every(v => v === '')
@@ -33,8 +35,11 @@ class Carried {
   private readonly asked = new Map<string, Set<string>>()
   /** How many views keep page forms whose control is off show. */
   private keepers = 0
+  /** When each copy was first shown and last taken away, in steps of `clock`. */
+  private readonly shown = new WeakMap<Copy, number>()
+  private readonly gone = new WeakMap<Copy, number>()
+  private clock = 0
 
-  get(key: string): Kept | undefined { return this.kept.get(key) }
   /** What a new control starts from; one on the page only where page forms are kept. */
   start(key: string): Kept | undefined { return key.startsWith(PAGE) && this.keepers === 0 ? undefined : this.kept.get(key) }
 
@@ -43,8 +48,10 @@ class Carried {
     const entry = getOrCreate(this.kept, key, () => ({ value, copies: new Set<Copy>() }))
     entry.value = value
     entry.copies.add(copy)
+    if (!this.shown.has(copy)) this.shown.set(copy, ++this.clock)
     return () => {
       entry.copies.delete(copy)
+      this.gone.set(copy, ++this.clock)
       if (entry.copies.size > 0) return
       const asked = [...this.asked.values()].some(keys => keys.has(key)) && !isBlank(entry.value)
       if (asked || (this.keepers > 0 && key.startsWith(PAGE) && isInUse(key, entry.value))) boundedSet(this.kept, key, entry, KEPT)
@@ -52,13 +59,36 @@ class Carried {
     }
   }
 
-  /** `value`, at once in every mounted copy; the page's copies each keep their own while shown. */
-  put(key: string, value: unknown): void {
+  /** `next` (a value, or what makes it from the kept one) set by the copy `by`; the answer is the value. It is at once in every
+   * mounted copy; on the page `by` alone has it while shown, and once gone the copies shown since, each from its own value. */
+  put<T>(key: string, next: Next<T>, by?: Copy): Next<T> {
     const entry = this.kept.get(key)
-    if (entry === undefined) return
-    entry.value = value
-    if (!key.startsWith(PAGE)) for (const copy of entry.copies) copy(value as never)
-    if (entry.copies.size === 0 && isBlank(value)) this.kept.delete(key)
+    if (entry === undefined) return next
+    const to = typeof next === 'function' ? (next as (prev: T) => T)(entry.value as T) : next
+    const isPage = key.startsWith(PAGE)
+    const heirs = isPage ? this.heirsOf(entry, by) : [...entry.copies]
+    if (heirs === null) return to
+    entry.value = to
+    for (const copy of heirs) copy((isPage ? next : to) as never)
+    if (entry.copies.size === 0 && isBlank(to)) this.kept.delete(key)
+    return to
+  }
+
+  /** The page's copies that took the place of `by`: none while it is on show. Null: only others are, and theirs is their own. */
+  private heirsOf({ copies }: Kept, by: Copy | undefined): Copy[] | null {
+    const left = by === undefined || copies.has(by) ? undefined : this.gone.get(by)
+    if (left === undefined) return []
+    const heirs = [...copies].filter(copy => (this.shown.get(copy) ?? 0) > left)
+    return heirs.length === 0 && copies.size > 0 ? null : heirs
+  }
+
+  /** Nothing of the page form `terms` starts names is there for a later control; what is on show is its sender's to close. */
+  spend(terms: string): void {
+    for (const [key, entry] of [...this.kept]) {
+      if (!key.startsWith(terms)) continue
+      entry.value = null
+      if (entry.copies.size === 0) this.kept.delete(key)
+    }
   }
 
   /** Keep page forms while the caller is on show; the answer lets the ones off show go. */
@@ -90,16 +120,14 @@ export function useCarried<T extends string | boolean | object | null>(ctx: obje
   const store = storeOf(scopeOf(ctx))
   const [value, setValue] = useState<T>(() => {
     const entry = key === null ? undefined : store.start(key)
-    return entry === undefined ? init : entry.value as T
+    return entry === undefined || entry.value === null ? init : entry.value as T
   })
   // The old control's cleanup runs before the new one's effect, and after the new one read the value above.
   useEffect(() => (key === null ? undefined : store.hold(key, value, setValue)), [store, key, value])
   /** Kept at once, not at the next render: a control removed by then has already handed over the new value. */
-  const set = (next: T | ((prev: T) => T)) => {
-    const entry = key === null ? undefined : store.get(key)
-    const to = entry !== undefined && typeof next === 'function' ? next(entry.value as T) : next
+  const set = (next: Next<T>) => {
+    const to = key === null ? next : store.put(key, next, setValue)
     setValue(key?.startsWith(PAGE) === true ? next : to)
-    if (key !== null) store.put(key, to)
   }
   return [value, set] as const
 }
@@ -114,9 +142,10 @@ export function useKeptForms(ctx: object): void {
   useEffect(() => store.keepPage(), [store])
 }
 
-/** Once `action` was recorded in request scope `scope`, nothing typed for it comes back. */
-export const forgetDraft = (scope: object, action: Terms): void => {
-  for (const key of [termsKey(action, DRAFT), onPage(termsKey(action, DRAFT))]) storeOf(scope).put(key, {})
+/** Once `action` was recorded in request scope `scope`, nothing opened or typed for it comes back. */
+export const forgetForm = (scope: object, action: Terms): void => {
+  storeOf(scope).put(termsKey(action, DRAFT), {})
+  storeOf(scope).spend(onPage(termsKey(action, '')).slice(0, -'""]'.length))
 }
 
 /** Keep drafts while the inbox of chat scope `scope` offers their terms; `items` undefined: not read, so nothing changes. */

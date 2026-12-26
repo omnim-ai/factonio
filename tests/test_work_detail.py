@@ -327,5 +327,112 @@ class TestReturnInChromium(unittest.TestCase):
                 self.assertEqual([o for o in seen["outlines"] if o["covered"] or o["clipped"]], [])
 
 
+# What holds focus (its section, else its id, else its row in the list), whether it is in view, and whether Design is open.
+LANDED_JS = r"""(() => { const a = document.activeElement, box = a.getBoundingClientRect(), p = (a.closest('.fc2-work-detail, .fc2-work-list') ?? document.body).getBoundingClientRect();
+  return { focus: a.dataset.section ?? (a.id || a.className), seen: box.top < p.bottom && box.top >= p.top - 1, href: location.hash.split('?')[1],
+    design: document.querySelector('[data-section=design] .fc2-disc-btn')?.getAttribute('aria-expanded') ?? null }; })()"""
+ORCHARD, REPORTS = "tab=work&ws=signal-orchard", "tab=work&ws=align-evening-reports"
+
+
+class TestLandingInChromium(unittest.TestCase):
+    """The `work-detail` scene under the host's real React: a link lands on what it names, Back and Forward where each Unit was opened."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            return {(w, theme): cls._visit(page, f"{base}/__harness/dashboard.html?tab=work&scene=work-detail&theme={theme}", w, h)
+                    for (w, h), theme in itertools.product(((1440, 900), (650, 850)), ("dark", "light"))}
+
+        cls.seen = _probe("real", run)
+
+    @staticmethod
+    def _visit(page: Any, url: str, width: int, height: int) -> dict[str, Any]:
+        page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+
+        def do(js: str) -> Any:
+            page.evaluate(js)
+            page.settle(200)
+            return page.evaluate(LANDED_JS)
+
+        def press(selector: str) -> Any:
+            """Enter on the control, as the owner's keyboard does."""
+            page.evaluate(f"document.querySelector({selector!r}).focus()")
+            page.press("Enter", 200)
+            return page.evaluate(LANDED_JS)
+
+        def start(name: str, route: str) -> None:
+            page.goto(f"{url}&visit={name}#/factonio?{route}")
+            page.settle(500)
+
+        def unit(key: str) -> str:
+            return f'.fc2-wunits [data-unit="{key}"] [data-action=open-unit]'
+
+        up, out = ".fc2-work-detail [data-action=crumb-ws]", {}
+        to_design = "location.hash = '#/factonio?tab=work&ws=signal-orchard&unit=pr%3A9200&stage=design'"
+        fold = "document.querySelector('[data-section=design] .fc2-disc-btn').click()"
+        start("link", ORCHARD)
+        press(unit("pr:9200"))
+        do(to_design)
+        out["link"] = [press("[data-action=open-framing]")]
+        do(fold)
+        do(to_design)
+        out["link"].append(press("[data-action=open-framing]"))
+        out["closed"] = [do(fold)]
+        press(unit("pr:9200"))
+        out["closed"].append(do("history.back()"))
+        press(unit("pr:9200"))
+        out["closed"].append(press(up))
+        press(unit("pr:9200"))
+        out["pause"] = press("[data-action=open-pause]")
+        start("units", ORCHARD)
+        press("#fc2-asked-pr\\%3A8200")
+        press(up)
+        press(unit("pr:9300"))
+        out["units"] = [do(f"history.{way}()") for way in ("back", "back", "back", "forward", "forward", "forward", "back")]
+        page.evaluate("location.hash = '#/factonio?tab=work&ws=align-evening-reports'")
+        page.settle(300)
+        press(unit("pr:3051"))
+        out["workstreams"] = [do(f"history.{way}()") for way in (*["back"] * 4, *["forward"] * 4, "back")]
+        if width < 1000:
+            start("rows", "tab=work")
+            for name in ("signal-orchard", "align-evening-reports"):
+                press(f'.fc2-work-list [data-row="{name}"]')
+                press("[data-action=back-to-work]")
+            out["rows"] = [do("history.back()") for _ in range(4)]
+        return out
+
+    def test_a_link_to_a_section_opens_it_in_view_with_focus_each_time(self) -> None:
+        for at, seen in self.seen.items():
+            with self.subTest(at=at):
+                self.assertEqual(seen["link"], [{"focus": "design", "seen": True, "href": f"{ORCHARD}&stage=design", "design": "true"}] * 2)
+                self.assertEqual((seen["pause"]["focus"], seen["pause"]["seen"]), ("fc2-pause-h", True))
+
+    def test_a_section_closed_by_hand_stays_closed_and_a_return_restores_the_row(self) -> None:
+        for at, seen in self.seen.items():
+            with self.subTest(at=at):
+                self.assertEqual([s["design"] for s in seen["closed"]], ["false"] * 3)
+                self.assertEqual([(s["focus"], s["seen"], s["href"]) for s in seen["closed"][1:]],
+                                 [("fc2-wunit-pr%3A9200", True, f"{ORCHARD}&stage=design"), ("fc2-wunit-pr%3A9200", True, ORCHARD)])
+
+    def test_back_and_forward_return_to_what_opened_each_unit(self) -> None:
+        head, row, other = "fc2-asked-pr%3A8200", "fc2-wunit-pr%3A9300", "fc2-wunit-pr%3A3051"
+        for at, seen in self.seen.items():
+            with self.subTest(at=at):
+                def landed(name: str) -> list[Any]:
+                    return [s["focus"] for s in seen[name] if "&unit=" not in s["href"] and s["seen"]]  # noqa: B023
+
+                self.assertEqual([s["href"].partition("&unit=")[2] for s in seen["units"]], ["", "pr%3A8200", "", "pr%3A8200", "", "pr%3A9300", ""])
+                self.assertEqual(landed("units"), [row, head, head, row])
+                self.assertEqual([s["href"] for s in seen["workstreams"][:2]], [REPORTS, ORCHARD])
+                self.assertEqual([landed("workstreams")[0], landed("workstreams")[-1]], [other, other])
+                self.assertEqual([s["focus"] for s in seen["workstreams"] if s["href"] == ORCHARD][1:3], [head, head])
+
+    def test_back_to_the_list_returns_to_the_row_each_workstream_was_picked_from(self) -> None:
+        for at, seen in self.seen.items():
+            if at[0] < 1000:  # beside the detail the list never gives up its focus
+                with self.subTest(at=at):
+                    self.assertEqual([s["focus"] for s in seen["rows"][1::2]], ["fc2-wrow-align-evening-reports", "fc2-wrow-signal-orchard"])
+
+
 if __name__ == "__main__":
     unittest.main()

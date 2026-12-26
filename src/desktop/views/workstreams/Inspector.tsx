@@ -373,10 +373,11 @@ const Header = ({ unit, ...p }: HeaderProps) => <header className="fc2-view-head
 </header>
 
 /** Under the header: the workstream's pause block, or on a unit of a paused workstream the note leading to it. */
-function PauseArea({ ctx, detail, unit, panel, go }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; panel: PausePanel; go: Go }) {
+function PauseArea({ ctx, detail, unit, panel, place, go }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; panel: PausePanel; place: Place; go: Go }) {
   const taxonomy = useTaxonomy(ctx)
   if (unit === null) return <PauseBlock ctx={ctx} detail={detail} panel={panel} taxonomy={taxonomy} />
-  return detail.paused === true ? <PausedNote onOpen={() => go({ unit: null, stage: null })} /> : null
+  const toSummary = () => { place.aim(); panel.toHead(); go({ unit: null, stage: null }) }
+  return detail.paused === true ? <PausedNote onOpen={toSummary} /> : null
 }
 
 /** `‹ <Workstream>`: from a Unit back to where it was opened. */
@@ -477,7 +478,7 @@ function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }: AskPr
 }
 
 /** The detail of an older server, which serves no `work_view`. */
-function LimitedContent({ ctx, detail, route, go, clock, panel }: ContentProps & Kept & { clock: CiClock }) {
+function LimitedContent({ ctx, detail, route, go, clock, place, panel }: ContentProps & Kept & { clock: CiClock }) {
   const unit = detail.units.find(u => u.key === route.unit) ?? null
   const ci = ciView(unit, clock, useManualRefresh(ctx, detail.workstream, unit))
   const taxonomy = useTaxonomy(ctx)
@@ -499,7 +500,7 @@ function LimitedContent({ ctx, detail, route, go, clock, panel }: ContentProps &
     <p key="lim" className="fc2-help" role="status" data-part="limited">{'Limited view. Decisions by Unit, planned Units and why a Unit waits need a newer Factonio backend.'}</p>
     <Breadcrumb key="bc" detail={detail} unit={unit} go={go} />
     <Header key="h" ctx={ctx} detail={detail} repo={route.repo} unit={unit} panel={panel} ci={ci} view={null} />
-    <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} go={go} />
+    <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} place={place} go={go} />
     <AskArea key="act" ctx={ctx} detail={detail} unit={unit} asks={asks} gates={gates} item={item} retry={unitItem(RETRY_KIND)} check={unitItem('review_rejection')}
       onReviews={() => setJump(n => n + 1)} awaiting={awaiting} designItem={designItem} stage={stage} go={go} />
     {unit === null ? <PauseDetails key="held" ctx={ctx} detail={detail} taxonomy={taxonomy} /> : null}
@@ -554,7 +555,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
   return <>
     <Header key="h" ctx={ctx} detail={detail} repo={route.repo} unit={null} panel={panel} ci={null} view={view} />
     <StageNote key="note" route={route} go={go} unit={null} stages={[]} />
-    <PauseArea key="pause" ctx={ctx} detail={detail} unit={null} panel={panel} go={go} />
+    <PauseArea key="pause" ctx={ctx} detail={detail} unit={null} panel={panel} place={place} go={go} />
     {unlisted ? <Unlisted key="un" onRetry={onRetry} /> : null}
     {unread}
     {asked ? <PendingDecisions key="asks" ctx={ctx} detail={detail} asks={asks} go={go} /> : null}
@@ -563,7 +564,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
     <PauseDetails key="held" ctx={ctx} detail={detail} taxonomy={taxonomy} />
     {detail.mode === INVESTIGATE ? <Report key="report" ctx={ctx} ws={detail.workstream} /> : null}
     <WorkUnits key="units" ctx={ctx} view={view} detail={detail} go={go} clock={clock} place={place} />
-    <BeforeBuild key="before" ctx={ctx} detail={detail} steps={steps} place={place} routed={route.stage} actions={rest} />
+    <BeforeBuild key="before" ctx={ctx} detail={detail} steps={steps} place={place} actions={rest} />
     <QuietItems key="quiet" items={asks.quiet} route={route} />
   </>
 }
@@ -615,7 +616,7 @@ function ViewUnit({ ctx, detail, route, go, clock, view, place, panel, settled, 
     <UnitRefresh key="refresh" ctx={ctx} unit={unit} />
     <WaitLines key="wait" ctx={ctx} unit={unit} entry={entry} units={byUnitKey(detail.units)} />
     <StageNote key="note" route={route} go={go} unit={unit} stages={steps.map(s => s.stage)} />
-    <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} go={go} />
+    <PauseArea key="pause" ctx={ctx} detail={detail} unit={unit} panel={panel} place={place} go={go} />
     {unlisted ? <Unlisted key="un" onRetry={onRetry} /> : null}
     <UnitAsks key="asks" ctx={ctx} detail={detail} unit={unit} route={route} go={go} onReviews={() => setJump(n => n + 1)} unlisted={unlisted} />
     <div key="stages" className="fc2-four"><Stages ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={[]} designItem={undefined} refreshAbove /></div>

@@ -162,8 +162,12 @@ function Menu({ ctx, ws, inWorkstreams = false, onPause }: MenuProps) {
   useEffect(() => { menuRef.current = menu })
   const refocus = () => { try { button.current?.focus() } catch { /* focus is best-effort */ } }
   const close = () => { setMenu('closed'); refocus() }
-  // A request settling after its confirmation was dismissed (Cancel, then another action) leaves the menu as it is.
-  const closeFrom = (kind: MenuState) => () => { if (menuRef.current === kind) close() }
+  // A request settling after its confirmation was dismissed (Cancel, then another action) leaves the menu as it is, also the
+  // one shown in this one's place since.
+  const closeFrom = (kind: MenuState) => () => {
+    setMenu(m => (m === kind ? 'closed' : m))
+    if (menuRef.current === kind) refocus()
+  }
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key !== 'Escape') return
     e.preventDefault()

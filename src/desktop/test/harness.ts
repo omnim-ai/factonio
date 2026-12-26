@@ -34,6 +34,7 @@ interface Element {
 // --- hooks ------------------------------------------------------------------------------------
 
 type Deps = readonly unknown[] | undefined
+interface StateSlot<T> { value: T; readonly set: (v: T | ((prev: T) => T)) => void }
 interface DepsSlot { deps: Deps; value?: unknown; cleanup?: (() => void) | undefined }
 
 const sameDeps = (a: Deps, b: Deps): boolean =>
@@ -62,16 +63,18 @@ export class Hooks {
 
   useState<T>(init: T | (() => T)): [T, (v: T | ((prev: T) => T)) => void] {
     const k = this.slot()
-    if (!this.store.has(k)) this.store.set(k, typeof init === 'function' ? (init as () => T)() : init)
-    const set = (v: T | ((prev: T) => T)) => {
-      if (!this.store.has(k)) return
-      const prev = this.store.get(k) as T
-      const next = typeof v === 'function' ? (v as (prev: T) => T)(prev) : v
-      if (Object.is(prev, next)) return
-      this.store.set(k, next)
+    const kept = this.store.get(k) as StateSlot<T> | undefined
+    if (kept !== undefined) return [kept.value, kept.set]
+    // Like React: one setter per mount, and none reaches what is mounted in the same place later.
+    const slot: StateSlot<T> = { value: typeof init === 'function' ? (init as () => T)() : init, set: v => {
+      if (this.store.get(k) !== slot) return
+      const next = typeof v === 'function' ? (v as (prev: T) => T)(slot.value) : v
+      if (Object.is(slot.value, next)) return
+      slot.value = next
       this.dirty.add(ownerOf(k))
-    }
-    return [this.store.get(k) as T, set]
+    } }
+    this.store.set(k, slot)
+    return [slot.value, slot.set]
   }
 
   useRef<T>(init: T): { current: T } {

@@ -172,6 +172,7 @@ function onNavigate(listener) {
     navigation?.removeEventListener("currententrychange", onEntry);
   };
 }
+var historyEntry = () => globalThis.navigation?.currentEntry?.id ?? null;
 function routeQueryParam(name, legacy = name) {
   try {
     const loc = globalThis.location;
@@ -2167,9 +2168,9 @@ class Carried {
   kept = new Map;
   asked = new Map;
   keepers = 0;
-  get(key) {
-    return this.kept.get(key);
-  }
+  shown = new WeakMap;
+  gone = new WeakMap;
+  clock = 0;
   start(key) {
     return key.startsWith(PAGE) && this.keepers === 0 ? undefined : this.kept.get(key);
   }
@@ -2177,8 +2178,11 @@ class Carried {
     const entry = getOrCreate(this.kept, key, () => ({ value, copies: new Set }));
     entry.value = value;
     entry.copies.add(copy);
+    if (!this.shown.has(copy))
+      this.shown.set(copy, ++this.clock);
     return () => {
       entry.copies.delete(copy);
+      this.gone.set(copy, ++this.clock);
       if (entry.copies.size > 0)
         return;
       const asked = [...this.asked.values()].some((keys) => keys.has(key)) && !isBlank(entry.value);
@@ -2188,16 +2192,37 @@ class Carried {
         this.kept.delete(key);
     };
   }
-  put(key, value) {
+  put(key, next, by) {
     const entry = this.kept.get(key);
     if (entry === undefined)
-      return;
-    entry.value = value;
-    if (!key.startsWith(PAGE))
-      for (const copy of entry.copies)
-        copy(value);
-    if (entry.copies.size === 0 && isBlank(value))
+      return next;
+    const to = typeof next === "function" ? next(entry.value) : next;
+    const isPage = key.startsWith(PAGE);
+    const heirs = isPage ? this.heirsOf(entry, by) : [...entry.copies];
+    if (heirs === null)
+      return to;
+    entry.value = to;
+    for (const copy of heirs)
+      copy(isPage ? next : to);
+    if (entry.copies.size === 0 && isBlank(to))
       this.kept.delete(key);
+    return to;
+  }
+  heirsOf({ copies }, by) {
+    const left = by === undefined || copies.has(by) ? undefined : this.gone.get(by);
+    if (left === undefined)
+      return [];
+    const heirs = [...copies].filter((copy) => (this.shown.get(copy) ?? 0) > left);
+    return heirs.length === 0 && copies.size > 0 ? null : heirs;
+  }
+  spend(terms) {
+    for (const [key, entry] of [...this.kept]) {
+      if (!key.startsWith(terms))
+        continue;
+      entry.value = null;
+      if (entry.copies.size === 0)
+        this.kept.delete(key);
+    }
   }
   keepPage() {
     this.keepers += 1;
@@ -2227,15 +2252,12 @@ function useCarried(ctx, key, init) {
   const store = storeOf(scopeOf(ctx));
   const [value, setValue] = useState(() => {
     const entry = key === null ? undefined : store.start(key);
-    return entry === undefined ? init : entry.value;
+    return entry === undefined || entry.value === null ? init : entry.value;
   });
   useEffect(() => key === null ? undefined : store.hold(key, value, setValue), [store, key, value]);
   const set = (next) => {
-    const entry = key === null ? undefined : store.get(key);
-    const to = entry !== undefined && typeof next === "function" ? next(entry.value) : next;
+    const to = key === null ? next : store.put(key, next, setValue);
     setValue(key?.startsWith(PAGE) === true ? next : to);
-    if (key !== null)
-      store.put(key, to);
   };
   return [value, set];
 }
@@ -2244,9 +2266,9 @@ function useKeptForms(ctx) {
   const store = storeOf(scopeOf(ctx));
   useEffect(() => store.keepPage(), [store]);
 }
-var forgetDraft = (scope, action) => {
-  for (const key of [termsKey(action, DRAFT), onPage(termsKey(action, DRAFT))])
-    storeOf(scope).put(key, {});
+var forgetForm = (scope, action) => {
+  storeOf(scope).put(termsKey(action, DRAFT), {});
+  storeOf(scope).spend(onPage(termsKey(action, "")).slice(0, -'""]'.length));
 };
 function useAskedDrafts(ctx, scope, items) {
   const store = storeOf(scopeOf(ctx));
@@ -2959,7 +2981,7 @@ class ActionExecutor {
   recorded(action, result, client) {
     const receipt = receiptOf(action.kind, result);
     this.attempts.delete(actionId(action));
-    forgetDraft(this.scope, action);
+    forgetForm(this.scope, action);
     this.settlements.record(action, receipt, isUndelivered(result));
     announce(this.scope, action, result, receipt);
     this.settlements.follow(action, refreshAll2(client));
@@ -15531,8 +15553,9 @@ function Menu({ ctx, ws, inWorkstreams = false, onPause }) {
     refocus();
   };
   const closeFrom = (kind) => () => {
+    setMenu((m) => m === kind ? "closed" : m);
     if (menuRef.current === kind)
-      close();
+      refocus();
   };
   const onKeyDown = (e) => {
     if (e.key !== "Escape")
@@ -20489,33 +20512,40 @@ var toAsk = (id) => {
     el?.focus?.({ preventScroll: true });
   } catch {}
 };
+var NONE2 = new Set;
 function Jumps({ ctx, items }) {
   const taxonomy = useTaxonomy(ctx);
-  const [at, setAt] = useState(0);
-  const go = (n) => {
-    setAt(n);
-    const item = items[n];
-    if (item !== undefined)
-      toAsk(item.id);
+  const ids = items.map((i) => i.id);
+  const placeRef = useRef({ at: ids[0] ?? null, trail: ids });
+  useEffect(() => {
+    if (ids.includes(placeRef.current.at ?? ""))
+      placeRef.current.trail = ids;
+  });
+  const go = (id) => {
+    if (id === null)
+      return;
+    placeRef.current = { at: id, trail: ids };
+    toAsk(id);
   };
+  const next = () => go(nextAsk(ids, NONE2, placeRef.current.at, placeRef.current.trail));
   return /* @__PURE__ */ jsxs67("nav", {
     className: "fc2-asked-jumps",
     "aria-label": "Pending decisions",
     children: [
-      items.map((i, n) => /* @__PURE__ */ jsx74("button", {
+      items.map((i) => /* @__PURE__ */ jsx74("button", {
         type: "button",
         className: "fc2-link",
         "data-action": "goto-ask",
         "data-ask": i.id,
         title: i.title,
-        onClick: () => go(n),
+        onClick: () => go(i.id),
         children: typeLabel(i, taxonomy)
       }, i.id)),
       items.length > 1 ? /* @__PURE__ */ jsx74("button", {
         type: "button",
         className: "fc2-link",
         "data-action": "next-ask",
-        onClick: () => go((at + 1) % items.length),
+        onClick: next,
         children: "Next"
       }, "next") : null
     ]
@@ -20675,12 +20705,13 @@ function usePausePanel() {
       setBack((n) => n + 1);
     },
     done: (a) => {
-      setConfirm(null);
+      setConfirm((c) => c === a.kind ? null : c);
       if (a.kind === "resume")
         setAnswer(a.result);
       else
         setFocusHead(true);
     },
+    toHead: () => setFocusHead(true),
     headFocused: () => setFocusHead(false),
     closeResult: () => setAnswer(null)
   };
@@ -20858,10 +20889,11 @@ function Summary({ ctx, detail, pause, panel, offered }) {
   const head = useRef(null);
   const button = useRef(null);
   useEffect(() => {
-    if (panel.focusHead) {
+    if (!panel.focusHead)
+      return;
+    if (focusIsFree())
       focusOn(head.current);
-      panel.headFocused();
-    }
+    panel.headFocused();
   });
   const who = [pause.actor, fmtAgo(new Date(pause.paused_at_ms).toISOString())].filter(Boolean).join(" · ");
   return /* @__PURE__ */ jsxs68("section", {
@@ -22560,23 +22592,56 @@ function toTop(detail, kept) {
 }
 var rowDomId2 = (id) => `fc2-wrow-${encodeURIComponent(id)}`;
 var rowOn = (id) => id === null ? null : globalThis.document?.getElementById?.(rowDomId2(id)) ?? null;
+function useArrival({ ws, unit, stage }, onFold) {
+  const arrivalRef = useRef({ isNew: true, isAimed: false });
+  const seenRef = useRef(new Set);
+  const aimRef = useRef(false);
+  const [link, setLink] = useState(null);
+  const openRef = useRef(onFold);
+  const entry = historyEntry();
+  useEffect(() => {
+    openRef.current = onFold;
+  });
+  useEffect(() => {
+    const now = historyEntry();
+    const isNew = now === null || !seenRef.current.has(now);
+    const section = isNew && unit === null ? stage : null;
+    arrivalRef.current = { isNew, isAimed: aimRef.current || section !== null };
+    aimRef.current = false;
+    setLink(section === null ? null : { section });
+    if (section !== null)
+      openRef.current(section, true);
+  }, [ws, unit, stage]);
+  useEffect(() => {
+    if (entry !== null)
+      seenRef.current.add(entry);
+  }, [entry]);
+  return { arrivalRef, link, aim: () => {
+    aimRef.current = true;
+  } };
+}
 var dom = (id) => id === null ? null : globalThis.document?.getElementById?.(id) ?? null;
 var unitDomId = (key) => `fc2-wunit-${encodeURIComponent(key)}`;
-function unitLeft(was, now) {
-  if (was === null || now === null)
+function unitLeft({ isAimed: leads }, was, now) {
+  if (leads || was === null || now === null)
     return null;
   const [from, to] = [JSON.parse(was), JSON.parse(now)];
   return "ws" in from && "ws" in to && from.ws === to.ws && to.unit === null ? from.unit : null;
 }
-function restore(kept, selected, unit, el, focus) {
+function restore(kept, { was, to, unit }, el, focus) {
   if (el !== null)
-    el.scrollTop = kept.tops.get(selected ?? "") ?? 0;
+    el.scrollTop = kept.tops.get(to ?? "") ?? 0;
   if (focus && isShown(el))
-    focusOn2(dom(kept.opener) ?? dom(unitDomId(unit)) ?? el);
+    focusOn2(dom(kept.openers.get(was ?? "") ?? null) ?? dom(unitDomId(unit)) ?? el);
+}
+function pickOf(kept, selected, isNew, now) {
+  if (isNew)
+    kept.picks.set(selected, now);
+  return kept.picks.get(selected) ?? null;
 }
 var isAimed = (detail) => holds(detail) && active() !== detail;
 var staysPut = (picked, same, detail) => same ? picked && holds(detail) : isAimed(detail);
-function usePanes(sel, row, picked) {
+function usePanes(sel, row, picked, arrivalRef) {
   const selected = sel === null ? null : JSON.stringify(sel);
   const listRef = useRef(null);
   const detailRef = useRef(null);
@@ -22584,26 +22649,27 @@ function usePanes(sel, row, picked) {
   const topRef = useRef(0);
   const rowRef = useRef(row);
   const shownRef = useRef(null);
-  const keptRef = useRef({ tops: new Map, opener: null });
+  const keptRef = useRef({ tops: new Map, openers: new Map, picks: new Map });
   const upRef = useRef(false);
   useEffect(() => {
     rowRef.current = row;
   }, [row]);
   useEffect(() => {
     const [list, detail] = [listRef.current, detailRef.current];
-    const left = unitLeft(shownRef.current, selected);
-    const stays = left !== null || staysPut(picked, shownRef.current === selected, detail);
+    const [was, kept, arrival] = [shownRef.current, keptRef.current, arrivalRef.current];
+    const left = unitLeft(arrival, was, selected);
+    const stays = left !== null || staysPut(picked, was === selected, detail);
     shownRef.current = selected;
     upRef.current = left !== null;
     toTop(detail, stays);
     if (left !== null)
-      restore(keptRef.current, selected, left, detail, !rests(list));
+      restore(kept, { was, to: selected, unit: left }, detail, !rests(list));
     if (!picked || selected === null)
       return;
-    fromRef.current = { opener: holder(list) ?? fromRef.current?.opener ?? null, row: rowRef.current };
+    fromRef.current = { opener: pickOf(kept, selected, arrival.isNew, holder(list) ?? fromRef.current?.opener ?? null), row: rowRef.current };
     if (!stays && !rests(list))
       focusOn2(detail);
-  }, [selected, picked]);
+  }, [selected, picked, arrivalRef]);
   useEffect(() => {
     const [list, was] = [listRef.current, fromRef.current];
     if (picked || was === null)
@@ -22622,8 +22688,8 @@ function usePanes(sel, row, picked) {
     if (shownRef.current !== null && isShown(detailRef.current))
       keptRef.current.tops.set(shownRef.current, detailRef.current?.scrollTop ?? 0);
   };
-  const onOpen = () => {
-    keptRef.current.opener = holder(detailRef.current)?.id || null;
+  const onOpen = (ws, unit) => {
+    keptRef.current.openers.set(JSON.stringify({ ws, unit }), holder(detailRef.current)?.id || null);
   };
   return { listRef, detailRef, onScroll, onDetailScroll, onOpen };
 }
@@ -22855,11 +22921,10 @@ function WorkUnits({ view, detail, ...p }) {
 
 // src/desktop/views/workstreams/BeforeBuild.tsx
 import { jsx as jsx83, jsxs as jsxs76, Fragment as Fragment24 } from "react/jsx-runtime";
-function Step({ ctx, detail, step, place, routed, actions }) {
-  const aimed = routed === step.phase;
-  const ref = useFocusWhen(aimed);
+function Step({ ctx, detail, step, place, actions }) {
   const decides = step.phase === "design" && actions.some((a) => a.enabled && DESIGN_DECISION_ACTIONS.has(a.kind));
-  const open = place.fold(step.phase) ?? (aimed || decides);
+  const open = place.fold(step.phase) ?? decides;
+  const ref = useFocusWhen(open && place.link?.section === step.phase ? place.link : undefined);
   return /* @__PURE__ */ jsx83("div", {
     ref,
     className: "fc2-wfold",
@@ -23552,7 +23617,7 @@ var Header = ({ unit, ...p }) => /* @__PURE__ */ jsxs77("header", {
     }, "u")
   ]
 });
-function PauseArea({ ctx, detail, unit, panel, go }) {
+function PauseArea({ ctx, detail, unit, panel, place, go }) {
   const taxonomy = useTaxonomy(ctx);
   if (unit === null)
     return /* @__PURE__ */ jsx84(PauseBlock, {
@@ -23561,8 +23626,13 @@ function PauseArea({ ctx, detail, unit, panel, go }) {
       panel,
       taxonomy
     });
+  const toSummary = () => {
+    place.aim();
+    panel.toHead();
+    go({ unit: null, stage: null });
+  };
   return detail.paused === true ? /* @__PURE__ */ jsx84(PausedNote, {
-    onOpen: () => go({ unit: null, stage: null })
+    onOpen: toSummary
   }) : null;
 }
 var ToWorkstream = ({ title, go }) => /* @__PURE__ */ jsx84("nav", {
@@ -23713,7 +23783,7 @@ function AskArea({ asks, gates, awaiting, designItem, stage, go, ...act }) {
     ]
   });
 }
-function LimitedContent({ ctx, detail, route, go, clock, panel }) {
+function LimitedContent({ ctx, detail, route, go, clock, place, panel }) {
   const unit = detail.units.find((u) => u.key === route.unit) ?? null;
   const ci = ciView(unit, clock, useManualRefresh(ctx, detail.workstream, unit));
   const taxonomy = useTaxonomy(ctx);
@@ -23756,6 +23826,7 @@ function LimitedContent({ ctx, detail, route, go, clock, panel }) {
         detail,
         unit,
         panel,
+        place,
         go
       }, "pause"),
       /* @__PURE__ */ jsx84(AskArea, {
@@ -23877,6 +23948,7 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
         detail,
         unit: null,
         panel,
+        place,
         go
       }, "pause"),
       unlisted ? /* @__PURE__ */ jsx84(Unlisted, {
@@ -23920,7 +23992,6 @@ function ViewWorkstream({ ctx, detail, route, go, clock, view, place, panel, set
         detail,
         steps,
         place,
-        routed: route.stage,
         actions: rest
       }, "before"),
       /* @__PURE__ */ jsx84(QuietItems, {
@@ -24038,6 +24109,7 @@ function ViewUnit({ ctx, detail, route, go, clock, view, place, panel, settled, 
         detail,
         unit,
         panel,
+        place,
         go
       }, "pause"),
       unlisted ? /* @__PURE__ */ jsx84(Unlisted, {
@@ -24939,7 +25011,7 @@ function ListReads({ ctx, view, query, paused, repo, selected, onAll }) {
     paused: paused && view === "active"
   });
 }
-function usePlace(sel, folds, onFold) {
+function usePlace(sel, stage, folds, onFold) {
   const [from, setFrom] = useState(new Map);
   const { ws, unit } = sel !== null && "ws" in sel ? sel : { ws: null, unit: null };
   useEffect(() => {
@@ -24947,7 +25019,10 @@ function usePlace(sel, folds, onFold) {
       setFrom((f) => new Map(f).set(ws, unit));
   }, [ws, unit]);
   const named = (name) => `${ws ?? ""}\x00${name}`;
-  return { fold: (name) => folds.get(named(name)), onFold: (name, open) => onFold(named(name), open), from: ws === null ? null : from.get(ws) ?? null };
+  const onOwn = (name, open) => onFold(named(name), open);
+  const { arrivalRef, link, aim } = useArrival({ ws, unit, stage }, onOwn);
+  const place = { fold: (name) => folds.get(named(name)), onFold: onOwn, from: ws === null ? null : from.get(ws) ?? null, link, aim };
+  return { place, arrivalRef };
 }
 function WorkView({ ctx }) {
   const [route, goTo] = useWorkstreamsRoute();
@@ -24960,17 +25035,17 @@ function WorkView({ ctx }) {
   const [history, setHistory] = useState(ANY_STATUS);
   const filters = { status: route.status, repo: route.repo };
   const row = rowOf2(sel, index);
-  const panes = usePanes(sel, row, picked);
   const onFold = (name, open) => setFolds((f) => new Map(f).set(name, open));
-  const place = usePlace(sel, folds, onFold);
+  const { place, arrivalRef } = usePlace(sel, route.stage, folds, onFold);
+  const panes = usePanes(sel, row, picked, arrivalRef);
   useKeptForms(ctx);
   const leave = (to) => {
     answerEndsFor(ctx).forgetSettled();
     navigatePage(to);
   };
   const go = (next) => {
-    if (next.unit != null)
-      panes.onOpen();
+    if (next.ws != null && next.unit != null)
+      panes.onOpen(next.ws, next.unit);
     if (sel === null || !("ws" in sel) || next.ws !== sel.ws)
       answerEndsFor(ctx).forgetSettled();
     goTo(next);

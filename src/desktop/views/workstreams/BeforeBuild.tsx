@@ -14,17 +14,14 @@ interface Props {
   readonly detail: WorkstreamDetailResponse
   readonly steps: readonly FramingStepV2[]
   readonly place: Place
-  /** The step a link names. */
-  readonly routed: string | null
   /** The Workstream's served actions that no pending item above offers. */
   readonly actions: readonly ActionV2[]
 }
 
-function Step({ ctx, detail, step, place, routed, actions }: Omit<Props, 'steps'> & { step: FramingStepV2 }) {
-  const aimed = routed === step.phase
-  const ref = useFocusWhen<HTMLDivElement>(aimed)
+function Step({ ctx, detail, step, place, actions }: Omit<Props, 'steps'> & { step: FramingStepV2 }) {
   const decides = step.phase === 'design' && actions.some(a => a.enabled && DESIGN_DECISION_ACTIONS.has(a.kind))
-  const open = place.fold(step.phase) ?? (aimed || decides)
+  const open = place.fold(step.phase) ?? decides
+  const ref = useFocusWhen<HTMLDivElement>(open && place.link?.section === step.phase ? place.link : undefined)
   return <div ref={ref} className="fc2-wfold" tabIndex={-1} role="group" aria-label={step.label} data-section={step.phase}>
     <Disclosure id={`fc2-before-${step.phase}`} open={open} onToggle={() => place.onFold(step.phase, !open)}
       summary={<><span key="g" className="fc2-spine"><FramingGlyph status={step.status} /></span><span key="t" className="fc2-wfold-title">{step.label}</span><span key="s" className="fc2-wrow-n"><FramingSub step={step} /></span></>}>

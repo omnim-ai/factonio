@@ -5,9 +5,10 @@ import type { ReactNode } from 'react'
 import { useActionExecutor } from '../../api/actions'
 import { laneOf } from '../../api/lanes'
 import { RETRY_KIND, navigatePage } from '../../api/routes'
-import { useState } from '../../api/runtime'
+import { useEffect, useRef } from '../../api/runtime'
 import { useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import type { AnswerEnd } from '../../api/workerAnswer'
+import { nextAsk } from '../../pure/cards'
 import { groupBy, plural } from '../../pure/formatters'
 import type { InboxItemV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
@@ -53,14 +54,24 @@ const toAsk = (id: string): void => {
   } catch { /* focus is best-effort */ }
 }
 
-/** One link per decision, in the order they are shown, and `Next` through them. */
+const NONE: ReadonlySet<string> = new Set()
+
+/** One link per decision, in the order they are shown, and `Next` through them: from the one last gone to, or where it stood
+ * once it has left (`trail`: the last order that held it). */
 function Jumps({ ctx, items }: { ctx: PluginContext; items: readonly InboxItemV2[] }) {
   const taxonomy = useTaxonomy(ctx)
-  const [at, setAt] = useState(0)
-  const go = (n: number) => { setAt(n); const item = items[n]; if (item !== undefined) toAsk(item.id) }
+  const ids = items.map(i => i.id)
+  const placeRef = useRef({ at: ids[0] ?? null, trail: ids })
+  useEffect(() => { if (ids.includes(placeRef.current.at ?? '')) placeRef.current.trail = ids })
+  const go = (id: string | null) => {
+    if (id === null) return
+    placeRef.current = { at: id, trail: ids }
+    toAsk(id)
+  }
+  const next = () => go(nextAsk(ids, NONE, placeRef.current.at, placeRef.current.trail))
   return <nav className="fc2-asked-jumps" aria-label="Pending decisions">
-    {items.map((i, n) => <button key={i.id} type="button" className="fc2-link" data-action="goto-ask" data-ask={i.id} title={i.title} onClick={() => go(n)}>{typeLabel(i, taxonomy)}</button>)}
-    {items.length > 1 ? <button key="next" type="button" className="fc2-link" data-action="next-ask" onClick={() => go((at + 1) % items.length)}>{'Next'}</button> : null}
+    {items.map(i => <button key={i.id} type="button" className="fc2-link" data-action="goto-ask" data-ask={i.id} title={i.title} onClick={() => go(i.id)}>{typeLabel(i, taxonomy)}</button>)}
+    {items.length > 1 ? <button key="next" type="button" className="fc2-link" data-action="next-ask" onClick={next}>{'Next'}</button> : null}
   </nav>
 }
 
