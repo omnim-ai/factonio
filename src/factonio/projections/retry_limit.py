@@ -217,16 +217,25 @@ _QUIET: dict[str, tuple[str, str, str]] = {
 }
 
 
+def _found(result: Optional[_Result], mode: Optional[str]) -> Optional[tuple[str, Optional[int]]]:
+    """What a finished assessment recommends, and how many violations a complete fix must fix (``None`` for another
+    outcome); ``None`` without a usable result."""
+    if result is None or not result.usable or result.outcome is None:
+        return None
+    return _lower(result.outcome, mode), result.violations if result.outcome == "complete_fix" else None
+
+
 def _assessment_words(card: Optional[Card], result: Optional[_Result], used: int, mode: Optional[str],
                       block: Optional[str]) -> tuple[str, str, str]:
     """``(status, label, sentence)`` while the assessment Card is not done (``assessment``) or once it is
     (``owner_decision``)."""
     if card is not None and _status(card) == "done":
-        if result is None or not result.usable or result.outcome is None:
+        found = _found(result, mode)
+        if found is None:
             return "warn", UNUSABLE_LABEL, UNUSABLE_SENTENCE
-        lead = f"It lists {result.violations} violations for that Build to fix. " \
-            if result.outcome == "complete_fix" else ""
-        return "warn", f"Recommends {_lower(result.outcome, mode)}", f"{lead}No Build starts until you decide."
+        recommends, violations = found
+        lead = "" if violations is None else f"It lists {violations} violations for that Build to fix. "
+        return "warn", f"Recommends {recommends}", f"{lead}No Build starts until you decide."
     if _status(card) == "running":
         return "running", "Running", f"It reviews why {used} Retries did not pass. {_FINISH}"
     if block == "needs_input":
@@ -296,11 +305,13 @@ def blocked_reason(state: str, sentence: str, *, card: Optional[Card], result: O
         return f"The Retry assessment starts when a worker is free. {_FINISH}" if block is None else \
             "No Build starts until the Retry assessment finishes and you decide."
     if state == "owner_decision":
-        if result is None or not result.usable or result.outcome is None:
+        found = _found(result, mode)
+        if found is None:
             return f"The Retry assessment finished without a usable result. {UNUSABLE_SENTENCE}"
-        found = f"lists {result.violations} violation{'' if result.violations == 1 else 's'} for one more Build to fix" \
-            if result.outcome == "complete_fix" else f"recommends {_lower(result.outcome, mode)}"
-        return f"The Retry assessment {found}. No Build starts until you decide."
+        recommends, violations = found
+        says = f"recommends {recommends}" if violations is None else \
+            f"lists {violations} violation{'' if violations == 1 else 's'} for one more Build to fix"
+        return f"The Retry assessment {says}. No Build starts until you decide."
     return sentence
 
 

@@ -172,7 +172,28 @@ function onNavigate(listener) {
     navigation?.removeEventListener("currententrychange", onEntry);
   };
 }
-var historyEntry = () => globalThis.navigation?.currentEntry?.id ?? null;
+var historyEntry = () => globalThis.navigation?.currentEntry ?? null;
+var visitId = () => historyEntry()?.id ?? currentRoute();
+var VISIT = {
+  get: visitId,
+  get value() {
+    return visitId();
+  },
+  listen(listener) {
+    const { navigation } = globalThis;
+    const on = () => listener(visitId());
+    const stop = ROUTE.listen(on);
+    navigation?.addEventListener("currententrychange", on);
+    return () => {
+      stop();
+      navigation?.removeEventListener("currententrychange", on);
+    };
+  },
+  subscribe(listener) {
+    listener(visitId());
+    return VISIT.listen(listener);
+  }
+};
 function routeQueryParam(name, legacy = name) {
   try {
     const loc = globalThis.location;
@@ -22509,8 +22530,8 @@ function AllRounds({ unit, place }) {
     })
   });
 }
-function RetryFindings({ unit, routed }) {
-  const ref = useFocusWhen(routed);
+function RetryFindings({ unit, routed, link }) {
+  const ref = useFocusWhen(routed, link?.section === RETRY_STAGE ? link : undefined);
   const served = servedRetryDetail(unit);
   if (served === null)
     return null;
@@ -22592,106 +22613,147 @@ function toTop(detail, kept) {
 }
 var rowDomId2 = (id) => `fc2-wrow-${encodeURIComponent(id)}`;
 var rowOn = (id) => id === null ? null : globalThis.document?.getElementById?.(rowDomId2(id)) ?? null;
-function useArrival({ ws, unit, stage }, onFold) {
-  const arrivalRef = useRef({ isNew: true, isAimed: false });
-  const seenRef = useRef(new Set);
-  const aimRef = useRef(false);
+var visitFrom = (was) => ({ id: "", top: 0, list: was.list, pick: was.pick, from: null, back: null, ahead: null, named: null });
+var VISITS = 200;
+function visitAt(visits, key, was) {
+  const visit = visits.get(key) ?? visitFrom(was);
+  visits.delete(key);
+  visits.set(key, visit);
+  for (const oldest of visits.keys())
+    if (visits.size > VISITS)
+      visits.delete(oldest);
+  return visit;
+}
+var isSameWs = (was, { ws }) => ws !== null && was.ws === ws;
+var unitLeft = (was, at) => isSameWs(was, at) && at.unit === null ? was.unit : null;
+var openerOf = (visit, unit) => [visit?.ahead, visit?.back].find((o) => o?.unit === unit) ?? { unit, id: null };
+var opened2 = (was, at, by) => isSameWs(was, at) && was.unit === null && at.unit !== null ? { unit: at.unit, id: by?.unit === at.unit ? by.id : null } : null;
+function follow(visit, was, at, by) {
+  if (was.visit !== visit)
+    was.visit.ahead = opened2(was, at, by);
+  const from = was.unit === null ? was.visit : was.visit.from;
+  const left = unitLeft(was, at);
+  if (at.unit !== null || !isSameWs(was, at))
+    visit.from = isSameWs(was, at) ? from : null;
+  if (left === null)
+    return;
+  visit.top = from?.top ?? 0;
+  visit.back = openerOf(from, left);
+}
+function linkTo(visit, was, at, move) {
+  const kept = was.visit.named;
+  follow(visit, was, at, move.opener);
+  if (move.kind === "filter") {
+    visit.named = kept;
+    return null;
+  }
+  visit.named = at.unit === null && at.stage !== null ? { name: at.stage, open: true } : null;
+  return at.stage === null ? null : { section: at.stage };
+}
+function useArrival({ shown, ws, unit, stage }, onFold) {
+  const visitsRef = useRef(new Map);
+  const arrivalRef = useRef({ isNew: true, left: null, ws: null, unit: null, visit: visitFrom({ list: 0, pick: null }) });
+  const moveRef = useRef({});
   const [link, setLink] = useState(null);
   const openRef = useRef(onFold);
-  const entry = historyEntry();
+  const id = useValue(VISIT);
   useEffect(() => {
     openRef.current = onFold;
   });
   useEffect(() => {
-    const now = historyEntry();
-    const isNew = now === null || !seenRef.current.has(now);
-    const section = isNew && unit === null ? stage : null;
-    arrivalRef.current = { isNew, isAimed: aimRef.current || section !== null };
-    aimRef.current = false;
-    setLink(section === null ? null : { section });
-    if (section !== null)
-      openRef.current(section, true);
-  }, [ws, unit, stage]);
-  useEffect(() => {
-    if (entry !== null)
-      seenRef.current.add(entry);
-  }, [entry]);
-  return { arrivalRef, link, aim: () => {
-    aimRef.current = true;
+    const [now, was, move] = [historyEntry(), arrivalRef.current, moveRef.current];
+    if (now !== null && now.id !== id)
+      return;
+    moveRef.current = {};
+    const visit = visitAt(visitsRef.current, now?.key ?? shown, was.visit);
+    const isNew = now === null || visit.id !== id;
+    visit.id = id;
+    const to = isNew ? linkTo(visit, was, { ws, unit, stage }, move) : null;
+    const isAimed = move.kind === "aim" || to !== null;
+    arrivalRef.current = { isNew, left: isAimed ? null : unitLeft(was, { ws, unit }), visit, ws, unit };
+    setLink(to);
+    if (visit.named !== null)
+      openRef.current(visit.named.name, visit.named.open);
+  }, [id, shown, ws, unit, stage]);
+  const onHand = (name, open) => {
+    for (const v of visitsRef.current.values())
+      if (!open && v.named?.name === name && v.named.open)
+        v.named = null;
+    if (unit === null && name === stage)
+      arrivalRef.current.visit.named = { name, open };
+    onFold(name, open);
+  };
+  const tell = (move, go) => {
+    const before = VISIT.get();
+    moveRef.current = move;
+    go();
+    if (VISIT.get() === before)
+      moveRef.current = {};
+  };
+  return { id, arrivalRef, link, onHand, tell, aim: () => {
+    moveRef.current = { kind: "aim" };
   } };
 }
 var dom = (id) => id === null ? null : globalThis.document?.getElementById?.(id) ?? null;
 var unitDomId = (key) => `fc2-wunit-${encodeURIComponent(key)}`;
-function unitLeft({ isAimed: leads }, was, now) {
-  if (leads || was === null || now === null)
-    return null;
-  const [from, to] = [JSON.parse(was), JSON.parse(now)];
-  return "ws" in from && "ws" in to && from.ws === to.ws && to.unit === null ? from.unit : null;
-}
-function restore(kept, { was, to, unit }, el, focus) {
+function restore(visit, unit, el, focus) {
   if (el !== null)
-    el.scrollTop = kept.tops.get(to ?? "") ?? 0;
+    el.scrollTop = visit.top;
   if (focus && isShown(el))
-    focusOn2(dom(kept.openers.get(was ?? "") ?? null) ?? dom(unitDomId(unit)) ?? el);
+    focusOn2(dom(openerOf(visit, unit).id) ?? dom(unitDomId(unit)) ?? el);
 }
-function pickOf(kept, selected, isNew, now) {
-  if (isNew)
-    kept.picks.set(selected, now);
-  return kept.picks.get(selected) ?? null;
-}
+var pickIn = (from) => from?.opener ?? null;
 var isAimed = (detail) => holds(detail) && active() !== detail;
 var staysPut = (picked, same, detail) => same ? picked && holds(detail) : isAimed(detail);
-function usePanes(sel, row, picked, arrivalRef) {
-  const selected = sel === null ? null : JSON.stringify(sel);
+function usePanes(selected, row, picked, { id, arrivalRef }) {
   const listRef = useRef(null);
   const detailRef = useRef(null);
   const fromRef = useRef(null);
-  const topRef = useRef(0);
   const rowRef = useRef(row);
   const shownRef = useRef(null);
-  const keptRef = useRef({ tops: new Map, openers: new Map, picks: new Map });
-  const upRef = useRef(false);
   useEffect(() => {
     rowRef.current = row;
   }, [row]);
   useEffect(() => {
     const [list, detail] = [listRef.current, detailRef.current];
-    const [was, kept, arrival] = [shownRef.current, keptRef.current, arrivalRef.current];
-    const left = unitLeft(arrival, was, selected);
-    const stays = left !== null || staysPut(picked, was === selected, detail);
+    const { isNew, left, visit } = arrivalRef.current;
+    const stays = left !== null || staysPut(picked, shownRef.current === selected, detail);
     shownRef.current = selected;
-    upRef.current = left !== null;
     toTop(detail, stays);
     if (left !== null)
-      restore(kept, { was, to: selected, unit: left }, detail, !rests(list));
+      restore(visit, left, detail, !rests(list));
     if (!picked || selected === null)
       return;
-    fromRef.current = { opener: pickOf(kept, selected, arrival.isNew, holder(list) ?? fromRef.current?.opener ?? null), row: rowRef.current };
+    if (isNew)
+      visit.pick = holder(list) ?? pickIn(fromRef.current);
+    fromRef.current = { opener: visit.pick, row: rowRef.current };
     if (!stays && !rests(list))
       focusOn2(detail);
   }, [selected, picked, arrivalRef]);
+  useEffect(() => {
+    if (arrivalRef.current.left === null)
+      arrivalRef.current.visit.top = detailRef.current?.scrollTop ?? 0;
+  }, [id, selected, arrivalRef]);
   useEffect(() => {
     const [list, was] = [listRef.current, fromRef.current];
     if (picked || was === null)
       return;
     fromRef.current = null;
-    if (list === null || rests(list) || upRef.current && rests(detailRef.current))
+    if (list === null || rests(list) || arrivalRef.current.left !== null && rests(detailRef.current))
       return;
-    list.scrollTop = topRef.current;
+    list.scrollTop = arrivalRef.current.visit.list;
     focusOn2(was.opener?.isConnected === true ? was.opener : rowOn(was.row) ?? list);
-  }, [picked]);
+  }, [picked, arrivalRef]);
   const onScroll = () => {
     if (isShown(listRef.current))
-      topRef.current = listRef.current?.scrollTop ?? 0;
+      arrivalRef.current.visit.list = listRef.current?.scrollTop ?? 0;
   };
   const onDetailScroll = () => {
-    if (shownRef.current !== null && isShown(detailRef.current))
-      keptRef.current.tops.set(shownRef.current, detailRef.current?.scrollTop ?? 0);
+    if (isShown(detailRef.current))
+      arrivalRef.current.visit.top = detailRef.current?.scrollTop ?? 0;
   };
-  const onOpen = (ws, unit) => {
-    keptRef.current.openers.set(JSON.stringify({ ws, unit }), holder(detailRef.current)?.id || null);
-  };
-  return { listRef, detailRef, onScroll, onDetailScroll, onOpen };
+  const openerFor = (unit) => ({ unit, id: holder(detailRef.current)?.id || null });
+  return { listRef, detailRef, onScroll, onDetailScroll, openerFor };
 }
 
 // src/desktop/views/workstreams/WorkUnits.tsx
@@ -24151,7 +24213,8 @@ function ViewUnit({ ctx, detail, route, go, clock, view, place, panel, settled, 
           }, "rounds"),
           /* @__PURE__ */ jsx84(RetryFindings, {
             unit,
-            routed: route.stage === RETRY_STAGE
+            routed: route.stage === RETRY_STAGE,
+            link: place.link
           }, "found")
         ]
       }, "unit")
@@ -25011,7 +25074,7 @@ function ListReads({ ctx, view, query, paused, repo, selected, onAll }) {
     paused: paused && view === "active"
   });
 }
-function usePlace(sel, stage, folds, onFold) {
+function usePlace(sel, selected, stage, folds, onFold) {
   const [from, setFrom] = useState(new Map);
   const { ws, unit } = sel !== null && "ws" in sel ? sel : { ws: null, unit: null };
   useEffect(() => {
@@ -25020,10 +25083,12 @@ function usePlace(sel, stage, folds, onFold) {
   }, [ws, unit]);
   const named = (name) => `${ws ?? ""}\x00${name}`;
   const onOwn = (name, open) => onFold(named(name), open);
-  const { arrivalRef, link, aim } = useArrival({ ws, unit, stage }, onOwn);
-  const place = { fold: (name) => folds.get(named(name)), onFold: onOwn, from: ws === null ? null : from.get(ws) ?? null, link, aim };
-  return { place, arrivalRef };
+  const arrival = useArrival({ shown: selected ?? "", ws, unit, stage }, onOwn);
+  const { link, aim } = arrival;
+  const place = { fold: (name) => folds.get(named(name)), onFold: arrival.onHand, from: ws === null ? null : from.get(ws) ?? null, link, aim };
+  return { place, arrival };
 }
+var isFilter = (next) => next.ws === undefined && next.unit === undefined && next.stage === undefined;
 function WorkView({ ctx }) {
   const [route, goTo] = useWorkstreamsRoute();
   const { item } = useRoute();
@@ -25036,21 +25101,25 @@ function WorkView({ ctx }) {
   const filters = { status: route.status, repo: route.repo };
   const row = rowOf2(sel, index);
   const onFold = (name, open) => setFolds((f) => new Map(f).set(name, open));
-  const { place, arrivalRef } = usePlace(sel, route.stage, folds, onFold);
-  const panes = usePanes(sel, row, picked, arrivalRef);
+  const selected = sel === null ? null : JSON.stringify(sel);
+  const { place, arrival } = usePlace(sel, selected, route.stage, folds, onFold);
+  const panes = usePanes(selected, row, picked, arrival);
   useKeptForms(ctx);
   const leave = (to) => {
     answerEndsFor(ctx).forgetSettled();
     navigatePage(to);
   };
   const go = (next) => {
-    if (next.ws != null && next.unit != null)
-      panes.onOpen(next.ws, next.unit);
     if (sel === null || !("ws" in sel) || next.ws !== sel.ws)
       answerEndsFor(ctx).forgetSettled();
-    goTo(next);
+    if (isFilter(next))
+      arrival.tell({ kind: "filter" }, () => goTo(next));
+    else if (next.unit != null)
+      arrival.tell({ opener: panes.openerFor(next.unit) }, () => goTo(next));
+    else
+      goTo(next);
   };
-  const relist = (next) => leave({ tab: "work", ...route, item, ...next });
+  const relist = (next) => arrival.tell({ kind: "filter" }, () => leave({ tab: "work", ...route, item, ...next }));
   const onView = (next) => {
     if (next === view)
       return;

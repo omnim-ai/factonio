@@ -75,10 +75,35 @@ export function onNavigate(listener: () => void): () => void {
   }
 }
 
-/** This page's history entry: the same again on Back and Forward to it, new for every link. Null where the browser does not say
- * (the Navigation API); there every move counts as a link. */
-export const historyEntry = (): string | null =>
-  (globalThis as { navigation?: { readonly currentEntry?: { readonly id: string } | null } }).navigation?.currentEntry?.id ?? null
+type HistoryEntry = { readonly id: string; readonly key: string }
+type Navigation = EventTarget & { readonly currentEntry?: HistoryEntry | null }
+
+/** This page's history entry: `key` is its place in the history, `id` also changes when a link to the same address replaces it.
+ * Null where the browser does not say (the Navigation API); there every move counts as a link. */
+export const historyEntry = (): HistoryEntry | null => (globalThis as { navigation?: Navigation }).navigation?.currentEntry ?? null
+
+const visitId = (): string => historyEntry()?.id ?? currentRoute()
+
+/** `historyEntry().id` as an atom like `ROUTE`, which a link to the same address leaves unchanged; the route itself where the
+ * browser does not say. */
+export const VISIT: typeof ROUTE = {
+  get: visitId,
+  get value() { return visitId() },
+  listen(listener) {
+    const { navigation } = globalThis as { navigation?: Navigation }
+    const on = () => listener(visitId())
+    const stop = ROUTE.listen(on)
+    navigation?.addEventListener('currententrychange', on)
+    return () => {
+      stop()
+      navigation?.removeEventListener('currententrychange', on)
+    }
+  },
+  subscribe(listener) {
+    listener(visitId())
+    return VISIT.listen(listener)
+  },
+}
 
 // `?workstream=` from the hash route (`#/factonio?workstream=…`) or the plain search string; a deep link
 // naming only the historical `legacy` key (`?tenant=`) still resolves.

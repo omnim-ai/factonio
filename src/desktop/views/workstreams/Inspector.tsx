@@ -622,7 +622,7 @@ function ViewUnit({ ctx, detail, route, go, clock, view, place, panel, settled, 
     <div key="stages" className="fc2-four"><Stages ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={[]} designItem={undefined} refreshAbove /></div>
     <UnitSections key="unit" ctx={ctx} detail={detail} unit={unit} jump={jump} rejection={rejection}>
       <AllRounds key="rounds" unit={unit} place={place} />
-      <RetryFindings key="found" unit={unit} routed={route.stage === RETRY_STAGE} />
+      <RetryFindings key="found" unit={unit} routed={route.stage === RETRY_STAGE} link={place.link} />
     </UnitSections>
   </>
 }

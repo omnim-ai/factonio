@@ -434,5 +434,158 @@ class TestLandingInChromium(unittest.TestCase):
                     self.assertEqual([s["focus"] for s in seen["rows"][1::2]], ["fc2-wrow-align-evening-reports", "fc2-wrow-signal-orchard"])
 
 
+# A link the owner follows, wherever it came from: the browser gives it its own history entry, or a new one in place at the same address.
+FOLLOW_JS = "((a) => { a.href = '#/factonio?%s'; document.body.append(a); a.click(); a.remove(); })(document.createElement('a'))"
+REFRESH_JS = "(async () => { window.__harnessRequests.length = 0; window.__fcMock.__version++; (await import('react')).__rerender(); })()"
+REPO_JS = "(s => { s.value = '%s'; s.dispatchEvent(new Event('change', { bubbles: true })); })(document.querySelector('.fc2-work-bar [data-filter=repo]'))"
+# A browser without the Navigation API, for the visits named `plain`.
+PLAIN_JS = "if (location.search.includes('visit=plain')) Object.defineProperty(window, 'navigation', { value: undefined })"
+HEAD, ROW = "fc2-asked-pr%3A8200", "fc2-wunit-pr%3A8200"
+
+
+class TestVisitsInChromium(unittest.TestCase):
+    """The `work-detail` scene under the host's real React: what a link opens and what a return restores belong to the visit."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        def run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
+            page.send("Page.enable")
+            page.send("Page.addScriptToEvaluateOnNewDocument", {"source": PLAIN_JS})
+            return {w: cls._visit(page, f"{base}/__harness/dashboard.html?tab=work&scene=work-detail", w) for w in (1440, 650)}
+
+        cls.seen = _probe("real", run)
+
+    @staticmethod
+    def _visit(page: Any, url: str, width: int) -> dict[str, Any]:
+        page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 700, "deviceScaleFactor": 1, "mobile": False})
+        out: dict[str, Any] = {}
+
+        def do(js: str) -> Any:
+            page.evaluate(js)
+            page.settle(200)
+            tops = page.evaluate("['detail', 'list'].map(p => Math.round(document.querySelector(`.fc2-work-${p}`).scrollTop))")
+            return {**page.evaluate(LANDED_JS), "top": tops[0], "list": tops[1]}
+
+        def start(name: str, route: str) -> None:
+            page.goto(f"{url}&visit={name}#/factonio?{route}")
+            page.settle(500)
+
+        def press(selector: str) -> Any:
+            """Enter on the control, where it is on screen; the place it was left at."""
+            page.evaluate(f"document.querySelector({selector!r}).focus({{ preventScroll: true }})")
+            left = do("0")
+            page.press("Enter", 200)
+            return left
+
+        def go(*ways: str) -> list[Any]:
+            return [do(f"history.{way}()") for way in ways]
+
+        def twice() -> list[Any]:
+            """One Unit opened from its decision, then from its row."""
+            do("document.querySelector('.fc2-work-detail').scrollTop = 37")
+            first = press(head)
+            press(up)
+            do(f"document.querySelector({row!r}).scrollIntoView({{ block: 'center' }})")
+            return [first, press(row)]
+
+        up, head, row = ".fc2-work-detail [data-action=crumb-ws]", "#fc2-asked-pr\\%3A8200", '.fc2-wunits [data-unit="pr:8200"] [data-action=open-unit]'
+        fold, design = "[data-section=design] .fc2-disc-btn", f"{ORCHARD}&stage=design"
+        start("again", design)
+        out["again"] = []
+        for link in (design, f"{design}&repo=orchard", f"{design}&repo=orchard", design):
+            press(fold)
+            do("document.querySelector('.fc2-work-detail').scrollTop = 0")
+            out["again"].append(do(FOLLOW_JS % link))
+        start("retry", f"{ORCHARD}&unit=pr%3A8200&stage=retry_limit")
+        do("document.querySelector('.fc2-work-detail').focus()")
+        out["retry"] = do(FOLLOW_JS % f"{ORCHARD}&unit=pr%3A8200&stage=retry_limit&repo=orchard")
+
+        start("filter", design)
+        press(fold)
+        out["filter"] = [do("0"), do(REPO_JS % "orchard"), do(REFRESH_JS)]
+        out["reads"] = page.evaluate("window.__harnessRequests.length")
+        out["filter"] += [do(REPO_JS % ""), *(do(f"[...document.querySelectorAll('.fc2-work-bar button')].find(b => b.textContent.startsWith('{v}')).click()") for v in ("All", "Active"))]
+        out["filter"] += go("back", "back", "back", "forward")
+        out["after_filter"] = do(FOLLOW_JS % f"{design}&repo=orchard")
+        out["closed"] = [*go("back", "forward", "back")]
+        press(row)
+        out["closed"] += go("back")
+
+        start("twice", ORCHARD)
+        out["left"] = twice()
+        out["twice"] = go("back", "back", "back", "forward", "forward", "forward", "back", "back", "back")
+        do(FOLLOW_JS % f"{ORCHARD}&unit=pr%3A8200")
+        out["dropped"] = go("back")
+        page.evaluate(f"document.querySelector({head!r}).id = 'gone'")
+        press("#gone")
+        out["gone"] = go("back")
+
+        start("plain", ORCHARD)
+        out["api"] = page.evaluate("typeof window.navigation")
+        twice()
+        out["plain"] = go("back", "back", "back", "forward")
+        press(up)
+        press('.fc2-wunits [data-unit="pr:9300"] [data-action=open-unit]')
+        out["plain"] += go("back", "back", "back")
+        out["plain_link"] = do(FOLLOW_JS % design)
+        press(fold)
+        out["plain_link"] = [out["plain_link"], do(REPO_JS % "orchard"), do(FOLLOW_JS % design)]
+        if width < 1000:
+            start("lists", "tab=work")
+            out["lists"] = [do("document.querySelector('.fc2-work-list').scrollTop = 20")]
+            press('.fc2-work-list [data-row="signal-orchard"]')
+            press("[data-action=back-to-work]")
+            out["lists"].append(do("document.querySelector('.fc2-work-list').scrollTop = 160"))
+            press('.fc2-work-list [data-row="align-evening-reports"]')
+            out["lists"] += go("back", "back", "back")
+        return out
+
+    def test_a_new_link_to_the_section_already_named_opens_it_in_view_with_focus(self) -> None:
+        for width, seen in self.seen.items():
+            with self.subTest(width=width):
+                self.assertEqual([(s["design"], s["focus"], s["seen"]) for s in seen["again"]], [("true", "design", True)] * 4)
+                self.assertEqual((seen["retry"]["focus"], seen["retry"]["seen"]), ("retry-assessment", True))
+                self.assertEqual((seen["after_filter"]["design"], seen["after_filter"]["focus"]), ("true", "design"))
+
+    def test_a_filter_or_a_refresh_moves_nothing_in_the_detail(self) -> None:
+        for width, seen in self.seen.items():
+            with self.subTest(width=width):
+                self.assertGreater(seen["reads"], 0)
+                closed = {k: seen["filter"][0][k] for k in ("design", "focus", "top")}
+                self.assertEqual((closed["design"], closed["focus"]), ("false", "fc2-before-design-b"))
+                self.assertEqual([{k: s[k] for k in closed} for s in seen["filter"]], [closed] * 10)
+                self.assertEqual([s["href"] for s in seen["filter"][1:5]], [f"{ORCHARD}&stage=design&repo=orchard"] * 2 + [f"{ORCHARD}&stage=design", "tab=work&status=all&ws=signal-orchard&stage=design"])
+
+    def test_back_and_forward_keep_the_section_as_each_visit_left_it(self) -> None:
+        for width, seen in self.seen.items():
+            with self.subTest(width=width):
+                self.assertEqual([s["design"] for s in seen["closed"]], ["false", "true", "false", "false"])
+
+    def test_one_unit_opened_twice_returns_to_the_control_and_scroll_of_each_visit(self) -> None:
+        for width, seen in self.seen.items():
+            with self.subTest(width=width):
+                first, second = [(s["focus"], s["top"], True) for s in seen["left"]]
+                self.assertEqual((first, second[0]), ((HEAD, 37, True), ROW))
+                self.assertGreater(second[1], 37)
+                self.assertEqual([(s["focus"], s["top"], s["seen"]) for s in seen["twice"] if "&unit=" not in s["href"]], [second, first, second, second, first])
+
+    def test_a_dropped_visit_or_a_control_that_is_gone_gives_way_to_the_row(self) -> None:
+        for width, seen in self.seen.items():
+            for case in ("dropped", "gone"):
+                with self.subTest(width=width, case=case):
+                    self.assertEqual([(s["focus"], s["seen"], s["href"]) for s in seen[case]], [(ROW, True, ORCHARD)])
+
+    def test_without_the_navigation_api_a_return_never_lands_on_another_unit(self) -> None:
+        for width, seen in self.seen.items():
+            with self.subTest(width=width):
+                self.assertEqual(seen["api"], "undefined")
+                self.assertEqual([(s["focus"], s["seen"]) for s in seen["plain"] if "&unit=" not in s["href"]], [(ROW, True)] * 2 + [("fc2-wunit-pr%3A9300", True), (ROW, True)])
+                self.assertEqual([(s["design"], s["focus"]) for s in seen["plain_link"]], [("true", "design"), ("false", "fc2-before-design-b"), ("true", "design")])
+
+    def test_back_to_the_list_returns_to_the_row_and_scroll_of_each_visit(self) -> None:
+        s = self.seen[650]["lists"]  # beside the detail the list never gives up its focus
+        self.assertEqual([(v["focus"], v["list"]) for v in (s[2], s[4])], [("fc2-wrow-align-evening-reports", 160), ("fc2-wrow-signal-orchard", 20)])
+
+
 if __name__ == "__main__":
     unittest.main()
