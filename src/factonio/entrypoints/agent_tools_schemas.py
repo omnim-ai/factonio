@@ -14,7 +14,8 @@ _TARGET_SCHEMA: dict[str, Any] = {
     "enum": list(DELIVERY_TARGETS),
     "description": "Omit for direct delivery to the registered Repository. A Workstream with an integration branch must "
     "name 'integration' (the configured fork, under the integration_* policies) or 'upstream' (under the Repository's "
-    "own policies); those deliveries are refused until they are available.",
+    "own policies). Publishing a verified Unit with 'integration' is available; every other named delivery is refused "
+    "until it is.",
 }
 
 
@@ -247,7 +248,9 @@ LAND_CHANGE_PARAMETERS: dict[str, Any] = {
 PUBLISH_CHANGE_DESCRIPTION = (
     "Explicitly publish a verified local branch (publish_policy: ask): refuse unless refs/heads/<branch> "
     "is exactly expected_head_sha and passed local verification, push that SHA, open the Change on the "
-    "Repository's forge (GitHub PR / GitLab MR), and confirm it live."
+    "Repository's forge (GitHub PR / GitLab MR), and confirm it live. With target=integration the verified Unit goes to "
+    "the configured fork instead, onto the Workstream's integration branch, which the first publication creates there; "
+    "repeating a call continues from what an earlier one left and never opens a second Change."
 )
 
 
@@ -264,14 +267,16 @@ PUBLISH_CHANGE_PARAMETERS: dict[str, Any] = {
         "body": {"type": "string", "description": "Change body text."},
         "base_branch": {"type": "string", "description": "Change base branch (defaults to the Repository default branch)."},
         "draft": {"type": "boolean", "default": False, "description": "Open the Change as a draft."},
-        "remote": {"type": "string", "default": "origin", "description": "Git remote to push to."},
+        "remote": {"type": "string", "description": "Git remote to push to (default: origin). Omit it, and base_branch, with "
+                   "target=integration: both come from the owner's settings."},
         "target": _TARGET_SCHEMA,
         "from_integration": {
             "type": "boolean",
             "default": False,
             "description": "With target=upstream: publish the combined integration branch.",
         },
-        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
+        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream); "
+                       "required for one with an integration branch."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
     },
     "required": ["repo", "branch", "expected_head_sha", "title"],
