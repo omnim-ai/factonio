@@ -555,8 +555,10 @@ def inert_status_paths(work_tree: str, git_dir: str, common_dir: str, *, timeout
 
 
 def git_err(proc: subprocess.CompletedProcess, what: str) -> str:
-    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-    return f"git {what} failed: {detail}"
+    detail = proc.stderr or proc.stdout or f"exit {proc.returncode}"
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", "replace")
+    return f"git {what} failed: {detail.strip()}"
 
 
 def parse_status_z(text: str) -> list[tuple[str, str]]:

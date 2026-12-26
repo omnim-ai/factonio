@@ -537,26 +537,45 @@ def build_publish_change_parser(p: Any) -> Any:
     return p
 
 
-def _named_landing(args: Any) -> Optional[dict[str, Any]]:
-    """What a landing with an explicit ``--target`` did; ``None`` when it is a direct one. The owner's own call is the
-    approval of exactly these terms, whatever the policy."""
+def _named_delivery(args: Any, tool: str, call: dict[str, Any], effects: tuple[str, ...], *, before: str, required: str,
+                    body_file: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """What a delivery with an explicit ``--target`` did; ``None`` when it is a direct one. The owner's own call is the
+    approval of exactly these terms, whatever the policy. ``effects`` are the result flags a refusal denies and ``before``
+    the first of them; ``required`` says what a valid ``call`` needs. ``body_file`` is read only for a bound route."""
     from ..repos import deliver_bound
+    from ..repos.publish_body import read_confined_body_file
     from .agent_tools_delivery import resolve_call
+    from .agent_tools_policy import delivery_decision, registered_entry
 
-    refused = {"ok": False, "refused": True, "merged": False, "queued": False, "local_synced": False, "target": args.target}
-    call = {name: value for name in ("repo", "change_id", "target", "expected_head_sha", "method")
-            if (value := getattr(args, name)) is not None}
-    call |= {"delete_branch": not args.keep_branch, "allow_patch_continuity": bool(args.allow_patch_continuity),
-             "allow_stacked_merge": bool(args.allow_stacked_merge), "fetch": bool(args.fetch)}
-    found = resolve_call("factonio_land_change", call, args.workstream, lambda *_: "auto")
+    refused = {"ok": False, "refused": True, **dict.fromkeys(effects, False), "target": args.target}
+    found = resolve_call(tool, call, args.workstream, lambda *_: "auto")
     if found.refusal is not None:
-        return {**refused, "check": found.refusal.check, "error": f"Refused before any merge: {found.refusal}."}
-    if found.route is None or not found.route.bound:
+        return {**refused, "check": found.refusal.check, "error": f"Refused before any {before}: {found.refusal}."}
+    entry = registered_entry(args.repo)
+    if found.route is None or entry is None or not found.route.bound:
         return None
-    if found.decision is None:
-        return {**refused, "check": "invalid_input", "error": "a Change number, a full --expected-head-sha, a merge method of "
-                                                             "the forge and a single-line Workstream are required"}
-    return deliver_bound(found.decision, card_id=args.card_id, actor="cli")
+    if body_file is not None:
+        try:
+            call = {**call, "body": read_confined_body_file(Path(entry["path"]), body_file)}
+        except (OSError, ValueError) as exc:
+            return {**refused, "check": "body_file_unreadable", "error": f"cannot read the body file: {exc}"}
+    decision = delivery_decision(entry, call, found.route, args.workstream)
+    if decision is None:
+        return {**refused, "check": "invalid_input", "error": f"{required} are required"}
+    return deliver_bound(decision, card_id=args.card_id, actor="cli")
+
+
+def _given(args: Any, *names: str) -> dict[str, Any]:
+    return {name: value for name in names if (value := getattr(args, name)) is not None}
+
+
+def _named_landing(args: Any) -> Optional[dict[str, Any]]:
+    call = _given(args, "repo", "change_id", "target", "expected_head_sha", "method") | {
+        "delete_branch": not args.keep_branch, "allow_patch_continuity": bool(args.allow_patch_continuity),
+        "allow_stacked_merge": bool(args.allow_stacked_merge), "fetch": bool(args.fetch)}
+    return _named_delivery(
+        args, "factonio_land_change", call, ("merged", "queued", "local_synced"), before="merge",
+        required="a Change number, a full --expected-head-sha, a merge method of the forge and a single-line Workstream")
 
 
 def run_land_change(args: Any) -> dict[str, Any]:
@@ -570,39 +589,18 @@ def run_land_change(args: Any) -> dict[str, Any]:
         card_id=args.card_id, actor="cli")
 
 
-def _named_delivery(args: Any) -> Optional[dict[str, Any]]:
-    """What a publication with an explicit ``--target`` did; ``None`` when it is a direct one. The owner's own call is the
-    approval of exactly these terms, whatever the policy."""
-    from ..repos import deliver_bound
-    from ..repos.publish_body import read_confined_body_file
-    from .agent_tools_delivery import resolve_call
-    from .agent_tools_policy import delivery_decision, registered_entry
-
-    refused = {"ok": False, "refused": True, "published": False, "pushed": False, "created": False, "target": args.target}
-    call = {name: value for name in ("repo", "branch", "target", "expected_head_sha", "title", "base_branch", "remote", "body")
-            if (value := getattr(args, name)) is not None} | {"draft": bool(args.draft)}
-    found = resolve_call("factonio_publish_change", call, args.workstream, lambda *_: "auto")
-    if found.refusal is not None:
-        return {**refused, "check": found.refusal.check, "error": f"Refused before any write: {found.refusal}."}
-    entry = registered_entry(args.repo)
-    if found.route is None or entry is None or not found.route.bound:
-        return None
-    if args.body_file is not None:
-        try:
-            call["body"] = read_confined_body_file(Path(entry["path"]), args.body_file)
-        except (OSError, ValueError) as exc:
-            return {**refused, "check": "body_file_unreadable", "error": f"cannot read the body file: {exc}"}
-    decision = delivery_decision(entry, call, found.route, args.workstream)
-    if decision is None:
-        return {**refused, "check": "invalid_input", "error": "a full --expected-head-sha and single-line branch, title and "
-                                                             "Workstream are required"}
-    return deliver_bound(decision, card_id=args.card_id, actor="cli")
+def _named_publication(args: Any) -> Optional[dict[str, Any]]:
+    call = _given(args, "repo", "branch", "target", "expected_head_sha", "title", "base_branch", "remote", "body") | {
+        "draft": bool(args.draft)}
+    return _named_delivery(
+        args, "factonio_publish_change", call, ("published", "pushed", "created"), before="write", body_file=args.body_file,
+        required="a full --expected-head-sha and single-line branch, title and Workstream")
 
 
 def run_publish_change(args: Any) -> dict[str, Any]:
     from ..repos import publish_pr
 
-    named = None if args.target is None else _named_delivery(args)
+    named = None if args.target is None else _named_publication(args)
     return named if named is not None else publish_pr(
         args.repo, args.branch, expected_head_sha=args.expected_head_sha, title=args.title, body=args.body,
         body_file=args.body_file, base_branch=args.base_branch, draft=bool(args.draft),
@@ -647,7 +645,8 @@ def build_land_change_parser(p: Any) -> Any:
 def print_land(res: dict[str, Any], repo: str, change_id: Any) -> None:
     if res.get("merged") or res.get("queued"):
         state = "Landed" if res.get("merged") else "Queued"
-        print(f"{state} {repo}#{change_id} at {res.get('head_sha')} ({res.get('method')})")
+        landed_on = res.get("target_repo") or res.get("repo") or repo  # a Unit lands on the fork, not on ``repo``
+        print(f"{state} {landed_on}#{change_id} at {res.get('head_sha')} ({res.get('method')})")
         _print_child_protection(res.get("child_protection"))
         if res.get("trail_recorded") is False or res.get("error") and "target" in res:
             print(f"Warning: {res.get('warning') or res.get('error')}", file=sys.stderr)

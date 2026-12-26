@@ -11,12 +11,13 @@ import json
 import sqlite3
 import subprocess
 import unittest
-from typing import Any, Iterator
+from pathlib import Path
+from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests._env import WORKER_ORIGINS, worker_origin
-from tests._repo_fixtures import _commit, _git, _set_repo_field, _trail_rows
+from tests._repo_fixtures import _cli, _commit, _git, _set_repo_field, _trail_rows
 from tests.test_fork_publish import FORGES, _failed, _Fork, _fork, _losing
 from tests.test_integration_delivery import _prompting
 from tests.test_integration_workflow import GITHUB, _Flow, _run
@@ -156,27 +157,63 @@ class _Land(_Fork):
         _git(self.fx.seed, "fetch", "-q", "fork")
         return self.fx.advance("fork", "integ", text, start="fork/integ")
 
-    def rebase(self, *, change: str = "", onto: str = "integ") -> str:
-        """The Unit's branch on the fork, rebased there by somebody; with ``change`` its patch differs too."""
+    def rebase(self, *, change: str = "", onto: str = "integ", amend: Callable[[Path], Any] = lambda seed: None) -> str:
+        """The Unit's branch on the fork, rebased there by somebody; with ``change`` its patch differs too, as with an
+        ``amend`` that changes its commit."""
         seed = self.fx.seed
         _git(seed, "fetch", "-q", "fork")
         _git(seed, "checkout", "-q", "--detach", f"fork/{onto}")
         _git(seed, "cherry-pick", self.unit[1])
         if change:
             _commit(seed, {f"{change}.txt": change}, change)
+        amend(seed)
         sha = _git(seed, "rev-parse", "HEAD")
         _git(seed, "push", "-q", "-f", "fork", f"HEAD:refs/heads/{self.unit[0]}")
         return sha
 
 
 @contextlib.contextmanager
-def _landing(config: dict[str, str] = GITHUB, *, policy: str = "auto", published: bool = True) -> Iterator[_Land]:
-    with _fork(config, present=True, kind=_Land) as v, mock.patch("factonio.repos._run_gh", v.forge):
+def _landing(config: dict[str, str] = GITHUB, *, policy: str = "auto", published: bool = True,
+             unit: Optional[Callable[[Path], Any]] = None) -> Iterator[_Land]:
+    """``unit`` amends the Unit's commit before it is verified."""
+    def commit(repo: Path, files: dict[str, str], msg: str) -> str:
+        sha = _commit(repo, files, msg)
+        if unit is not None and msg == "work":
+            unit(repo)
+            sha = _git(repo, "rev-parse", "HEAD")
+        return sha
+
+    with mock.patch("tests.test_integration_verify._commit", commit), \
+            _fork(config, present=True, kind=_Land) as v, mock.patch("factonio.repos._run_gh", v.forge):
         _set_repo_field(v.fx.slug, integration_merge_policy=policy)
         if published:
             res = v.publish()
             assert res["published"], res
         yield v
+
+
+def _text(content: bytes) -> Callable[[Path], None]:
+    """Amend the commit so that ``text.txt`` holds exactly ``content``."""
+    def amend(repo: Path) -> None:
+        (repo / "text.txt").write_bytes(content)
+        _git(repo, "add", "text.txt")
+        _git(repo, "commit", "-q", "--amend", "--no-edit")
+
+    return amend
+
+
+def _pointer(sha: str, ignore: str = "") -> Callable[[Path], None]:
+    """Amend the commit so that the submodule ``lib`` points at ``sha``; ``ignore`` is what its ``.gitmodules`` says."""
+    def amend(repo: Path) -> None:
+        if ignore:
+            _git(repo, "config", "-f", ".gitmodules", "submodule.lib.path", "lib")
+            _git(repo, "config", "-f", ".gitmodules", "submodule.lib.url", "./lib")
+            _git(repo, "config", "-f", ".gitmodules", "submodule.lib.ignore", ignore)
+            _git(repo, "add", ".gitmodules")
+        _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{sha},lib")
+        _git(repo, "commit", "-q", "--amend", "--no-edit")
+
+    return amend
 
 
 class _Case(unittest.TestCase):
@@ -280,6 +317,30 @@ class TestForkLandFlow(_Case):
             self.assertEqual(code, 0, res)
             self.assertEqual(self._landed(v, res)["actor"], "cli")
 
+    def test_the_owner_cli_names_the_fork_it_gated_and_landed_on(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _landing(config) as v:
+                cli, scope = _cli(), ("--target", "integration", "--workstream", v.ws)
+                change = f"{config['fork_repo']}#7 "
+                code, out, err = cli("change-gate", v.fx.slug, "7", *scope)
+                self.assertEqual((code, out.startswith(f"READY: {change}")), (0, True), out + err)
+                code, out, err = cli("land-change", v.fx.slug, "7", "--expected-head-sha", v.unit[1], *scope)
+                self.assertEqual((code, out.startswith(f"Landed {change}at {v.unit[1]}")), (0, True), out + err)
+
+    def test_a_direct_landing_of_the_same_change_does_not_stand_in_for_the_units(self) -> None:
+        from factonio.trail import log_decision
+        from factonio.trail.audit import merged_prs_from_trail
+
+        with _landing() as v:  # the fork is also registered on its own, and its Change 7 was landed there
+            log_decision("land_change", workstream="direct", repo_slug="me-app", phase="merge", why="landed", result="merged",
+                         evidence={"repo": "me/app", "change_id": 7, "head_sha": v.unit[1], "merged": True})
+            v.merge(v.changes[0])
+            for _ in range(2):
+                self.assertTrue(v.land()["ok"])
+                self.assertEqual([r["evidence"].get("target") for r in v.lands()], [None, "integration"])
+            (entry,) = merged_prs_from_trail([v.ws])[v.ws]
+            self.assertEqual(entry["change_id"], v.unit[0], entry)
+
     def test_a_landing_settles_the_unit_and_leaves_its_workstream_open(self) -> None:
         from factonio.orchestrator.guards import workstream_closure_status
         from factonio.orchestrator.workstream_done import mark_workstream_done
@@ -364,6 +425,34 @@ class TestForkLandGuard(_Case):
                 v.on["fetch:" + v.unit[0]] = _failed
                 clean = v.rebase()
                 self._refused(v, expected_head_sha=clean, allow_patch_continuity=True)
+
+    def _rebased(self, config: dict[str, str], unit: Callable[[Path], None], amend: Callable[[Path], None], lands: bool,
+                 *git: str) -> None:
+        """A rebase of the Unit made with ``unit``, itself amended by ``amend``, lands with patch continuity or is refused.
+        ``git`` runs in the checkout first (``UNIT``: the Unit's branch)."""
+        with _landing(config, unit=unit) as v:
+            if git:
+                _git(v.fx.checkout, *(v.unit[0] if a == "UNIT" else a for a in git))
+            v.move_base()
+            live = v.rebase(amend=amend)
+            if lands:
+                self._landed(v, v.land(expected_head_sha=live, allow_patch_continuity=True), live)
+            else:
+                self._refused(v, "head_mismatch", expected_head_sha=live, allow_patch_continuity=True)
+
+    def test_a_rebase_that_changes_only_line_endings_is_another_patch(self) -> None:
+        for forge, config in FORGES.items():
+            for name, content, lands in (("same", b"a\nb\n", True), ("CRLF", b"a\r\nb\r\n", False), ("CR", b"a\rb\n", False)):
+                with self.subTest(name, forge=forge):
+                    self._rebased(config, _text(b"a\nb\n"), _text(content), lands)
+
+    def test_a_rebase_that_moves_a_submodule_is_another_patch_whatever_git_ignores(self) -> None:
+        for forge, config in FORGES.items():
+            for name, committed, setting in (("user setting", "", ("config", "diff.ignoreSubmodules", "all")),
+                                             (".gitmodules", "all", ("checkout", "-q", "UNIT"))):  # Git reads the one checked out
+                for sha, lands in (("a" * 40, True), ("b" * 40, False)):
+                    with self.subTest(name, forge=forge, lands=lands):
+                        self._rebased(config, _pointer("a" * 40, committed), _pointer(sha, committed), lands, *setting)
 
     def test_an_approval_never_covers_a_later_head(self) -> None:
         with _prompting() as approve, _landing(policy="ask") as v:
@@ -458,6 +547,78 @@ class TestForkLandGuard(_Case):
                 res = v.land(expected_head_sha=sha)
                 self.assertEqual((res["ok"], res["merged"], res["check"]), (False, True, "verify_state"), res)
             self.assertNotIn("merged", [r["result"] for r in v.lands()])
+
+    def test_a_failed_read_of_the_proof_never_becomes_the_proof(self) -> None:
+        def edited(v: _Land) -> str:
+            return v.rebase(change="extra")
+
+        def rejected(v: _Land) -> str:
+            v.finish(v.verify(), verdict="reject")
+            return v.unit[1]
+
+        locked = sqlite3.OperationalError("database is locked")
+        for forge, config in FORGES.items():
+            for case in (edited, rejected):
+                with self.subTest(case.__name__, forge=forge), _landing(config) as v:
+                    head = case(v)
+                    v.merge(v.changes[0])
+                    for seam in ("get_decision", "local_branch_verification_status"):
+                        with mock.patch(f"factonio.repos.publish_verify.{seam}", side_effect=locked) as read:
+                            res = v.land(expected_head_sha=head)
+                        if read.called:  # a rejected Unit has no passing round to read
+                            self.assertEqual((res["ok"], res["merged"], res["check"]), (False, True, "state_unknown"), res)
+                        for _ in range(2):
+                            res = v.land(expected_head_sha=head)
+                            self.assertEqual((res["ok"], res["merged"], res["check"]), (False, True, "verify_state"), res)
+                    self.assertEqual(({r["result"] for r in v.lands()}, v.merges), ({"refused"}, []))
+
+    def test_a_failed_read_delays_a_verified_unit_merged_by_somebody_else(self) -> None:
+        with _landing() as v:
+            v.merge(v.changes[0])
+            with mock.patch("factonio.repos.publish_verify.get_decision", side_effect=sqlite3.OperationalError("locked")):
+                res = v.land()
+            self.assertEqual((res["ok"], res["check"], v.lands()), (False, "state_unknown", []), res)
+            self._landed(v, v.land())
+
+    def test_only_a_complete_row_of_an_earlier_landing_vouches_for_a_rebased_head(self) -> None:
+        from factonio.trail import query_decisions_in_append_order
+
+        with _landing() as v:
+            v.move_base()
+            live = v.rebase()
+            v.after["merge"] = lambda: v.on.update(view=_failed) or _failed("timeout")
+            self.assertTrue(v.land(expected_head_sha=live, allow_patch_continuity=True)["unconfirmed"])
+            v.on.clear()
+            started = v.lands()[0]
+            rows = [{**r, "evidence": dict(r["evidence"])} for r in v.lands()]
+            for name, over in (("proof", {"verification": None}), ("failed", {"verification": {"verified": False}}),
+                               ("attempt", {"attempt_id": None}), ("commit", {"verified_head_sha": None}),
+                               ("target", {"target": None}), ("repo", {"target_repo": "acme/app"}), ("number", {"change_id": 8}),
+                               ("head", {"head_sha": OTHER}), ("binding", {"binding_revision": "old"}),
+                               ("workstream", {"workstream": "other"})):
+                with self.subTest(name), mock.patch("factonio.repos.land_fork.query_decisions_in_append_order", side_effect=(
+                        lambda names, over=over, **kw: [{**r, "evidence": {**r["evidence"], **over}} for r in rows]
+                        if names == ("land_change",) else query_decisions_in_append_order(names, **kw))):
+                    res = v.land(expected_head_sha=live)
+                    self.assertEqual((res["ok"], res["check"]), (False, "verify_state"), res)
+            self._landed(v, v.land(expected_head_sha=live), live)
+            self.assertEqual((v.lands()[-1]["evidence"]["attempt_id"], len(v.merges)), (started["evidence"]["attempt_id"], 1))
+
+    def test_a_rejection_after_a_failed_landing_holds_but_undoes_no_recorded_one(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _landing(config) as v:
+                v.on["merge"] = _failed
+                self.assertTrue(v.land()["unconfirmed"])
+                v.on.clear()
+                v.finish(v.verify(), verdict="reject")
+                v.merge(v.changes[0])
+                res = v.land()
+                self.assertEqual((res["ok"], res["merged"], res["check"]), (False, True, "verify_state"), res)
+                self.assertNotIn("merged", [r["result"] for r in v.lands()])
+        with _landing() as v:
+            v.land()
+            v.finish(v.verify(), verdict="reject")
+            self._landed(v, v.land())  # recorded as merged: only the local branch is looked at
 
     def test_local_work_is_never_touched_when_the_local_branch_cannot_follow(self) -> None:
         def checked_out(v: _Land) -> None:

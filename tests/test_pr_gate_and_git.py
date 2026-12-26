@@ -516,6 +516,19 @@ class TestPatchIdAndTrunkDrift(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 compute_patch_id(local, "does-not-exist")
 
+    def test_an_exact_patch_with_a_nul_in_a_text_file_is_never_compared(self):
+        from factonio.repos.git_ops import verify_patch_continuity
+
+        with isolated_hermes_home() as home, _git_env():
+            _, local, _ = _make_origin(home)
+            heads = []
+            for tail in ("one", "two"):  # `git patch-id` reads no further than the NUL
+                _git(local, "checkout", "-q", "-B", tail, "main")
+                heads.append(_commit(local, {".gitattributes": "*.dat diff\n", "a.dat": f"a\0{tail}\n"}, tail))
+            res = verify_patch_continuity(local, *heads, base_ref="main", exact=True)
+            self.assertEqual((res["ok"], res["continuous"]), (False, False), res)
+            self.assertIn("NUL", res["error"])
+
     def test_verify_patch_continuity_across_mechanical_rebase(self):
         from factonio.repos import verify_patch_continuity
 

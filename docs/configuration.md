@@ -206,12 +206,13 @@ hermes factonio land-change acme/app <number> --target integration --workstream 
   draft, mergeable, with passing CI, clear reviews and no open thread. `--allow-stacked-merge` is refused.
 - The Unit needs its publication and a passing local round under the current binding. Without `--allow-patch-continuity` the
   live commit must be the verified one and the integration branch still at the base it was verified against.
-- With `--allow-patch-continuity`, a clean rebase of the verified commit may land when both patches are equal, whitespace and
-  binary contents included. `--expected-head-sha` and any approval must name the live commit, which the merge is pinned to.
+- With `--allow-patch-continuity`, a clean rebase of the verified commit may land when both patches are equal, whitespace, line
+  endings, binary contents and submodule commits included. `--expected-head-sha` and any approval must name the live commit,
+  which the merge is pinned to.
 - The merge uses the Repository's `merge_method`. Both branches stay on the fork. Unless `--keep-branch` is given, only the
   Unit's local branch and worktree are cleaned up.
 - A merge the forge does not confirm is `unconfirmed`, not landed. Run the command again: it reads the live state first and
-  never merges twice.
+  never merges twice. A merge found that way does not settle the Unit when a newer round rejected its commit.
 - The local integration branch is never moved. When it is behind, the result has `merged: true`, `local_synced: false` and a
   `hold` with the Git command that fast-forwards it. Run that, then land again to confirm
   `local_synced: true`. Later Units need the updated branch.

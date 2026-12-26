@@ -11,34 +11,31 @@ first, so a merged Change is only recorded and synchronized, never merged twice.
 from __future__ import annotations
 
 import sqlite3
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from ..foundation.ports import ChangeMerge, LandReq
-from ..foundation.vocabulary import on_fork, scrub_loosening_hints
+from ..foundation.vocabulary import scrub_loosening_hints
 from ..trail import log_decision_once, new_decision_id, query_decisions_in_append_order, record_transition
 from ..trail.countersign import merged_landing
 from ..verification.delivery_target import DeliveryDecision, DeliveryRefused, DeliveryRoute, route_facts
 from ..verification.land_gate import approval_status, land_authorization, merge_gate_facts
 from ..verification.rounds import SubjectClaim
 from .forge import FORGE_ERRORS, entry_checkout, format_change_ref, repo_forge, repo_identity
+from .git_ops import is_ancestor
 from .integration_mirror import IntegrationRefused, fetch_commit, live_head, read_fork_default, refresh_local_mirror
 from .land_evidence import deferral_gate, land_store_refusal
 from .pr_gate import BoundChange, inspect_pr_gate, record_change_gate, split_conclusions
 from .publish_verify import journey_receipt_refusal, unit_proof
 from .worktrees import guarded_cleanup, housekeep_branch
 
-# Patch seams (`factonio.repos._run_git`, ...) resolve through the package facade at call time.
-_facade = sys.modules[__package__]
 _EVIDENCE_KEYS = (
     "change_id", "repo", "registered_repo", "head_sha", "expected_head_sha", "verified_head_sha", "landed_sha", "method",
     "delete_branch", "merged", "merged_at", "url", "target", "target_repo", "source_repo", "source_branch", "base_branch", "host",
     "workstream", "binding_revision", "base_sha", "verification", "local_synced", "local_sync_note", "reconciled",
     "unconfirmed", "attempt_id",
 )
-# Results of a ``land_change`` row that say this Unit had passed every check at the head it names.
+# Results of a ``land_change`` row that a landing writes once the Unit passed every check at the head it names.
 _JUDGED = ("started", "unconfirmed", "merged")
 
 Current = Callable[[DeliveryDecision], tuple[dict[str, Any], DeliveryRoute]]
@@ -162,6 +159,11 @@ def land_unit(decision: DeliveryDecision, current: Current, *, card_id: Optional
     except Exception as exc:
         if not (result["unconfirmed"] or result["merged"]):
             raise
+        if result["attempt_id"] is None:  # merged by somebody else: no landing of ours was judged, so no row says so
+            result.update(refused=True, check="state_unknown", error=(
+                f"Refused: state_unknown: {_ref(decision)} is already merged, but what verifies it could not be read or recorded "
+                f"({type(exc).__name__}). Land it again to continue."))
+            return result
         return _unconfirmed(result, note, f"The landing stopped after the merge was requested ({type(exc).__name__})")
 
 
@@ -177,7 +179,8 @@ def _unconfirmed(result: Result, note: Note, why: str) -> Result:
 
 def _record(result: Result, outcome: str, slug: str, terms: Mapping[str, Any], *, card_id: Optional[str],
             actor: Optional[str]) -> bool:
-    """Append one ``land_change`` row, a merged one at most once; whether the Trail has it."""
+    """Append one ``land_change`` row, a merged one at most once per Workstream and binding; whether the Trail has it. A
+    direct landing of the same Change, by a registration of the fork itself, settles no Unit and does not count."""
     ref = format_change_ref(result["forge"], result["change_id"])
     said = f"{ref} on {result['target_repo']}: {outcome}"
     evidence = {k: result.get(k) for k in _EVIDENCE_KEYS}
@@ -193,7 +196,8 @@ def _record(result: Result, outcome: str, slug: str, terms: Mapping[str, Any], *
         return record_transition("land_change", **row) is not None
     try:
         log_decision_once("land_change", existing=lambda conn: (
-            merged_landing(conn, result["target_repo"], result["change_id"]) or {}).get("id"), **row)
+            merged_landing(conn, result["target_repo"], result["change_id"], **{k: result[k] for k in (
+                "target", "workstream", "binding_revision")}) or {}).get("id"), **row)
     except (sqlite3.Error, OSError, ValueError):
         return False
     return True
@@ -347,38 +351,52 @@ def _merge(decision: DeliveryDecision, fork: _Fork, head: str) -> Optional[str]:
 
 
 def _reconcile(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, result: Result, note: Note) -> Result:
-    """A Change that is merged already: nothing is merged. It settles the Unit when an earlier attempt of this Workstream
-    judged exactly that head, or when it is the published commit and its round still passes."""
+    """A Change that is merged already: nothing is merged. It settles the Unit when its round still passes and that
+    head is the published commit, or one an earlier landing of this Workstream judged (a clean rebase). Only a landing recorded
+    as merged needs no new look: a later rejection does not undo it."""
     route, head = decision.route, live.head_sha
     result.update(merged=True, reconciled=True, head_sha=head)
-    judged = _judged(route, result["change_id"], head)
-    verified = str((judged or fork.publication).get("verified_head_sha" if judged else "head_sha"))
+    judged, confirmed = _judged(route, result["change_id"], head)
+    verified = str(judged["verified_head_sha"] if judged else fork.publication.get("head_sha"))
     result["verified_head_sha"] = verified
     if decision.head_sha not in (head, verified):
         raise _Refused("head_mismatch", f"{_ref(decision)} was merged at {head}, not {decision.head_sha}")
-    if judged:
+    if judged and confirmed:
         result.update({k: judged.get(k) for k in ("base_sha", "verification", "attempt_id")})
     else:
         unproven, proof = unit_evidence(route, verified, moved_base=True, landing=fork.cwd)
-        if head != verified:
+        if judged is None and head != verified:
             unproven = f"it was merged at {head}, but the published, verified commit is {verified}"
         result.update(base_sha=proof.get("base_sha"), verification=proof or {"verified": False, "reason": unproven})
         if unproven is not None:
             raise _Refused("verify_state", f"{_ref(decision)} is already merged, but not by a verified landing: {unproven}. It "
                                            "does not settle the Unit")
+        result["attempt_id"] = judged["attempt_id"] if judged else None
     return _settle(decision, fork, live, head, result, note)
 
 
-def _judged(route: DeliveryRoute, change_id: int, head: str) -> Optional[Mapping[str, Any]]:
-    """The newest recorded attempt of this Workstream to land the Change at ``head`` under the current binding."""
+def _judged(route: DeliveryRoute, change_id: int, head: str) -> tuple[Optional[Mapping[str, Any]], bool]:
+    """``(evidence, whether it is recorded as merged)`` of the landing of this Workstream that judged the Change at exactly
+    ``head`` under the current binding: a merged one, else the newest. A row that does not show the passing round and the
+    attempt it belongs to proves nothing, whatever its result."""
     try:
         rows = query_decisions_in_append_order(("land_change",), workstream=route.workstream)
     except (sqlite3.Error, OSError):
         raise _Refused("state_unknown", "state_unknown: the recorded landings cannot be read") from None
-    want = (route.target_repo, change_id, head, route.binding_revision)
-    return next((ev for row in reversed(rows) for ev in (row["evidence"],) if row["result"] in _JUDGED and isinstance(ev, Mapping)
-                 and on_fork(ev) and tuple(ev.get(k) for k in ("target_repo", "change_id", "head_sha", "binding_revision")) == want),
-                None)
+    want = {"target": route.target, "target_repo": route.target_repo, "workstream": route.workstream,
+            "binding_revision": route.binding_revision, "change_id": change_id, "head_sha": head}
+    found = [(row["result"] == "merged", ev) for row in rows for ev in (row["evidence"],)
+             if row["result"] in _JUDGED and isinstance(ev, Mapping) and all(ev.get(k) == v for k, v in want.items())
+             and _passed(ev)]
+    confirmed, evidence = max(reversed(found), key=lambda f: f[0], default=(False, None))
+    return evidence, confirmed
+
+
+def _passed(evidence: Mapping[str, Any]) -> bool:
+    """Whether a ``land_change`` row names the attempt it belongs to, the verified commit and the round that passed it."""
+    proof = evidence.get("verification")
+    return (isinstance(proof, Mapping) and proof.get("verified") is True
+            and all(isinstance(evidence.get(k), str) and evidence[k] for k in ("attempt_id", "verified_head_sha")))
 
 
 def _settle(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, head: str, result: Result, note: Note) -> Result:
@@ -408,7 +426,7 @@ def _sync(fork: _Fork, route: DeliveryRoute, result: Result) -> None:
     base = str(route.base_branch)
     try:
         tip = _base_tip(fork.cwd, route)
-        if _contains(fork.cwd, tip, result["landed_sha"]):
+        if is_ancestor(fork.cwd, result["landed_sha"], tip):
             synced, note, _ = refresh_local_mirror(fork.cwd, base, tip)
         else:
             synced, note = False, f"local branch {base!r} was not updated: the fork does not show the landed commit yet"
@@ -418,10 +436,3 @@ def _sync(fork: _Fork, route: DeliveryRoute, result: Result) -> None:
     if not synced:
         result["hold"] = (f"The Unit is merged on {route.target_repo}, but {note}. Landing it again after that only checks the "
                           "local branch and merges nothing.")
-
-
-def _contains(cwd: Path, tip: str, sha: str) -> bool:
-    try:
-        return bool(_facade._run_git(["merge-base", "--is-ancestor", sha, tip], cwd=cwd).returncode == 0)
-    except (OSError, subprocess.SubprocessError):
-        return False

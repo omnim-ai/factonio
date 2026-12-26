@@ -11,7 +11,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Mapping, NamedTuple, Optional
+from typing import Any, Iterable, Mapping, NamedTuple, Optional, Union
 
 from ..foundation.git_cli import (
     MANAGED_WORKTREES_DIR,
@@ -94,15 +94,17 @@ def run_git_default(
     args: list[str],
     *,
     cwd: Path,
-    input_text: Optional[str] = None,
+    input_text: Optional[Union[str, bytes]] = None,
     timeout: int = 30,
-) -> subprocess.CompletedProcess[str]:
+    text: bool = True,
+) -> subprocess.CompletedProcess[Any]:
     """Default `git` runner, bound as the facade seam ``factonio.repos._run_git``. Every call targets its explicit
     ``cwd``, so an inherited ``GIT_DIR`` / ``GIT_WORK_TREE`` (e.g. from a Git hook) never redirects it. A remote lookup
-    (``ls-remote``) runs without a terminal and its timeout also ends the transport helper it started."""
+    (``ls-remote``) runs without a terminal and its timeout also ends the transport helper it started. ``text=False``
+    exchanges raw bytes: decoding would turn CRLF and a lone CR into LF."""
     if args[:1] == ["ls-remote"]:
         return run_git_lookup(args, cwd=cwd, timeout=timeout, env=clean_git_env())
-    return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout, env=clean_git_env())
+    return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout, text=text, env=clean_git_env())
 
 
 def run_git_ro_default(args: list[str], *, cwd: Path, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -231,13 +233,26 @@ def ensure_worktrees_excluded(repo_path: str | Path) -> dict[str, Any]:
         return {**out, "reason": str(exc)}
 
 
+def is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
+    """Whether ``descendant`` contains ``ancestor``; a commit this checkout does not have is not contained."""
+    try:
+        return bool(_facade._run_git(["merge-base", "--is-ancestor", ancestor, descendant], cwd=cwd).returncode == 0)
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+# Every change shows in an exact patch, whatever the user's diff settings or a committed ``.gitmodules`` hide.
+_EXACT_DIFF = ("--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--submodule=short")
+
+
 def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str] = None, exact: bool = False) -> Optional[str]:
     """Return the stable `git patch-id` of a commit, range, or merge-base diff (None if empty).
 
     - ``base_ref`` given: ``git diff <base_ref>...<rev>`` (all PR commits since the merge-base).
     - ``rev`` contains ``..``: ``git diff <rev>``.
     - Otherwise: ``git show --format= --patch <rev>``.
-    - ``exact``: whitespace and binary contents count too, which ``--stable`` ignores; no user diff setting hides any.
+    - ``exact``: the stable id of the raw bytes (``--verbatim``): whitespace, line endings, binary contents and submodule
+      commits count too. `git patch-id` ignores the rest of a line after a NUL, so such a text patch raises.
     Raises ``ValueError`` for unsafe refs and ``RuntimeError`` on git failures.
     """
     cwd = Path(repo_path)
@@ -250,17 +265,23 @@ def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str]
     else:
         diff_args = ["show", "--format=", "--patch", rev]
     if exact:
-        diff_args[1:1] = ["--binary", "--full-index", "--no-ext-diff", "--no-textconv"]
-    diff = _facade._run_git([*diff_args, "--"], cwd=cwd, timeout=120)
+        diff_args[1:1] = _EXACT_DIFF
+    raw: dict[str, Any] = {"text": False} if exact else {}
+    diff = _facade._run_git([*diff_args, "--"], cwd=cwd, timeout=120, **raw)
     if diff.returncode != 0:
         raise RuntimeError(git_err(diff, diff_args[0]))
     if not diff.stdout.strip():
         return None
-    pid = _facade._run_git(["patch-id", "--verbatim" if exact else "--stable"], cwd=cwd, input_text=diff.stdout, timeout=120)
+    if exact and b"\0" in diff.stdout:
+        raise RuntimeError("a text file of the patch holds a NUL byte, so the patch cannot be compared exactly")
+    pid = _facade._run_git(["patch-id", "--verbatim" if exact else "--stable"], cwd=cwd, input_text=diff.stdout, timeout=120,
+                           **raw)
     if pid.returncode != 0:
         raise RuntimeError(git_err(pid, "patch-id"))
     tokens = pid.stdout.split()
-    return tokens[0] if tokens else None
+    if not tokens:
+        return None
+    return tokens[0].decode("ascii") if exact else str(tokens[0])
 
 
 def _resolve_commit(cwd: Path, rev: str) -> str:
@@ -281,19 +302,16 @@ def verify_patch_continuity(
 ) -> dict[str, Any]:
     """Check whether `head_sha` carries the same patch as the verified commit (`git patch-id --stable`).
 
-    A verdict stays valid across mechanical rebases when the stable patch-ids match. With ``exact`` the patches must
-    also be equal in whitespace and binary contents (`compute_patch_id`).
+    A verdict stays valid across mechanical rebases when the stable patch-ids match. With ``exact`` both are
+    the ids of the raw patches (`compute_patch_id`), so a difference in any byte ends it.
     """
     try:
         cwd = Path(repo_path)
         verified_rev = _resolve_commit(cwd, validate_git_ref(verified_sha, "verified_sha"))
         head_rev = _resolve_commit(cwd, validate_git_ref(head_sha, "head_sha"))
         same_commit = verified_rev == head_rev
-        verified_pid = compute_patch_id(cwd, verified_rev, base_ref=verified_base_ref or base_ref)
-        head_pid = compute_patch_id(cwd, head_rev, base_ref=base_ref)
-        identical = not exact or same_commit or (
-            compute_patch_id(cwd, verified_rev, base_ref=verified_base_ref or base_ref, exact=True)
-            == compute_patch_id(cwd, head_rev, base_ref=base_ref, exact=True))
+        verified_pid = compute_patch_id(cwd, verified_rev, base_ref=verified_base_ref or base_ref, exact=exact)
+        head_pid = compute_patch_id(cwd, head_rev, base_ref=base_ref, exact=exact)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return {
             "ok": False,
@@ -306,7 +324,7 @@ def verify_patch_continuity(
         continuous, reason = True, "same commit"
     elif verified_pid is None or head_pid is None:
         continuous, reason = False, "empty diff; patch-id unavailable"
-    elif verified_pid == head_pid and identical:
+    elif verified_pid == head_pid:
         continuous, reason = True, "patch-id match (mechanical rebase)"
     else:
         continuous, reason = False, "patch-id mismatch (content changed since verification)"
