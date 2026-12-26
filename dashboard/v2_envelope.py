@@ -4,12 +4,18 @@ Shared by `dashboard/plugin_api.py` and the sub-routers it mounts."""
 from __future__ import annotations
 
 import contextlib
+import importlib
 from typing import Any, Iterator, Optional
 
 from fastapi import HTTPException, Request
 
 from . import bootstrap, validation
 
+_config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
+_served = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.served")
+_watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
+
+_REFUSAL_MAX = 500
 IGNORED_PARAMS = ("profile",)
 ERROR_CODES = {403: "forbidden", 404: "not_found", 409: "conflict", 422: "invalid_request", 503: "store_unavailable"}
 
@@ -18,6 +24,15 @@ def v2_error(status: int, code: str, message: str, headers: Optional[dict[str, s
     """The `/v2` error envelope ``{"detail": {"code", "message"}}`` (validated through `schemas.V2Error`)."""
     body = bootstrap.schemas.V2Error.model_validate({"detail": {"code": code, "message": validation.scrub_public(message)}})
     return HTTPException(status_code=status, detail=body.model_dump(mode="json")["detail"], headers=headers)
+
+
+def refusal_text(exc: Exception, fallback: str) -> str:
+    """The domain's own refusal when every line of it may be served, else ``fallback``."""
+    try:
+        roots = _watermark.host_roots(_config.list_repos())
+    except (ValueError, OSError):
+        return fallback
+    return _served.served_text(str(exc), _REFUSAL_MAX, roots) or fallback
 
 
 def v2_query(request: Request, allowed: tuple[str, ...]) -> dict[str, str]:

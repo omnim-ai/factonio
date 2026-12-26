@@ -32,6 +32,10 @@ from ..verification.retry_assessment import (
 from .common import facade
 
 
+class StoreUnreadable(ValueError):
+    """`kanban.db` or `trail.db` cannot be read, so what a Unit may still spend is unknown; nothing was started."""
+
+
 # ---------------------------------------------------------------------------
 # Read-only Workstream closure and Unit Retry guards (no new state: kanban.db + trail.db projections)
 # ---------------------------------------------------------------------------
@@ -162,7 +166,7 @@ def mechanical_receipts(workstream: str) -> list[dict[str, Any]]:
     try:
         return query_decisions_in_append_order(MECHANICAL_VERIFY_DECISIONS, workstream=workstream)
     except (sqlite3.Error, OSError, ValueError):
-        raise ValueError("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
+        raise StoreUnreadable("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
 
 
 def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -171,11 +175,11 @@ def linked_cards(board: Optional[str], tasks: list[dict[str, Any]]) -> list[dict
     try:
         linked = card_scope.linked_cards(resolve_kanban_db_path(board), tasks)
     except sqlite3.Error as exc:
-        raise ValueError(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
+        raise StoreUnreadable(f"kanban.db is unreadable ({exc}); the Retry's findings ledger cannot be assembled.") from None
     try:
         return card_scope.without_replaced_attempts(linked)
     except (sqlite3.Error, OSError):
-        raise ValueError("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
+        raise StoreUnreadable("trail.db is unreadable; the Retry's findings ledger cannot be assembled.") from None
 
 
 def restricted_scenario_names(workstream: str) -> Optional[list[str]]:
@@ -265,18 +269,6 @@ def awaited_repeats(workstream: str, board: Optional[str], repo: Mapping[str, An
         workstream, board, str(repo["repo"]), unit, tasks, runs) if allowed else [])
 
 
-def require_current_build(tasks: list[dict[str, Any]], binding: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The Unit's Builds. One after the reviewed Build, or one still at work, retires the round (``ValueError``): its head
-    is about to move."""
-    unit = unit_builds(tasks, binding["unit"])
-    builds = [b for b in unit
-              if str(b["id"]) == binding["parent"] or b.get("status") not in ("archived", "cancelled")]
-    if builds and (binding["parent"] not in (None, str(builds[-1]["id"]))
-                   or builds[-1].get("status") not in ("done", "archived", "cancelled")):
-        raise ValueError(f"Build Card {builds[-1]['id']} follows this Verify round; run a fresh full Verify once it is done")
-    return unit
-
-
 class RetryContext(NamedTuple):
     """What one more Retry of a Unit is judged on. ``limit`` / ``entry``: `unit_retry_entry`; ``tasks`` / ``builds``: the
     Workstream's Cards and the Unit's Builds without merge-only ones; ``budget``: `build_budget` of ``entry``;
@@ -301,7 +293,7 @@ def retry_decision_rows(workstream: str) -> list[dict[str, Any]]:
     try:
         return query_decisions_in_append_order((RETRY_LIMIT_DECISION,), workstream=workstream)
     except (sqlite3.Error, OSError, ValueError):
-        raise ValueError("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
+        raise StoreUnreadable("trail.db is unreadable; the Unit's Retry-limit decision cannot be read.") from None
 
 
 def resolved_mode(workstream: str, tasks: list[dict[str, Any]], runs: Mapping[str, Any]) -> Optional[str]:

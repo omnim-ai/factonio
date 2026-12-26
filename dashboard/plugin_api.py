@@ -59,6 +59,7 @@ _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.waterm
 _projection_workstreams = importlib.import_module(f"{_PKG_NAME}.projections.workstreams")
 _projection_workstream_pause = importlib.import_module(f"{_PKG_NAME}.projections.workstream_pause")
 _projection_status_shares = importlib.import_module(f"{_PKG_NAME}.projections.status_shares")
+_projection_specialist_reruns = importlib.import_module(f"{_PKG_NAME}.projections.specialist_reruns")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
 _validators = importlib.import_module(f"{_PKG_NAME}.foundation.validators")
@@ -71,6 +72,7 @@ _change_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.change_action
 _v2_writes = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_writes")
 _envelope = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_envelope")
 _owner_gates = importlib.import_module(f"{_DASHBOARD}.dashboard.owner_gates")
+_specialist_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.specialist_actions")
 _resources = importlib.import_module(f"{_DASHBOARD}.dashboard.resources")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 _capabilities = importlib.import_module(f"{_DASHBOARD}.dashboard.capabilities")
@@ -944,6 +946,18 @@ def retry_decision_route(request: Request, payload: Any = Depends(_v2_json_body)
     return model.model_dump(mode="json", exclude_unset=True)
 
 
+@router.post("/specialists/rerun", status_code=201, dependencies=[Depends(_specialist_actions.refuse_worker)], responses={
+    **{code: {"model": _schemas.SpecialistRerunResponse} for code in (200, 201)},
+    **{code: {"model": _schemas.SpecialistRerunError} for code in (403, 404, 409, 422, 502, 503)}})
+@_v2_writes.documents_body(_schemas.SpecialistRerunRequest)
+def specialist_rerun_route(request: Request, response: Response, payload: Any = Depends(_v2_unique_json_body)):
+    """One fresh attempt of one specialist reviewer for one Unit Retry (`specialist_actions.rerun`, actor ``human``):
+    ``201``, ``200`` replay; ``403`` worker (checked first); refusals start and charge nothing."""
+    _v2_query(request, ())
+    response.status_code, body = _specialist_actions.rerun(request, payload)
+    return _v2_public(_schemas.SpecialistRerunResponse, body, omit_unset=True)
+
+
 @router.get("/v2/workstreams/{workstream}", responses=_v2_openapi(_schemas.WorkstreamDetailResponse))
 def v2_workstream_detail(workstream: str, request: Request):
     """One workstream's summary fields plus every unit's stage flow, checks, Merge Gate, rounds, panel, countersign
@@ -962,5 +976,6 @@ def v2_workstream_detail(workstream: str, request: Request):
     now = ci.now_ms()  # one clock per read
     detail = ci.apply(stacks.apply(_v2_attention_view(found[0], roots)[0], stacks.at(found, now)), ci.at(found[0], now))
     pause = _orchestrator.detail_pause_fields(workstream)  # owner status's answer, per request
+    paused = pause.get("paused")
     return _v2_public(_schemas.WorkstreamDetailResponse, _projection_workstream_pause.with_pause(
-        detail, pause.get("paused"), _control_actions.served_pause(pause.get("pause"))))
+        _projection_specialist_reruns.with_pause_held(detail, paused), paused, _control_actions.served_pause(pause.get("pause"))))

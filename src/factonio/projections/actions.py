@@ -15,13 +15,15 @@ ACTION_KINDS: tuple[str, ...] = (
     "land_change", "publish_change", "countersign", "revoke_countersign", "approve_design", "request_design_revision",
     "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel", "countersign_specialists",
     "recheck_blocker", "record_retry_decision", "plan_decision", "promise_approval", "merge_only_limit",
+    "rerun_specialist",
 )
 WHY_MAX_LENGTH = 4000
 COVERS_UNAVAILABLE = "What failed is not available here; read the review before countersigning."
 OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
 RESERVED_TARGET_REASON = "A reserved system decision cannot be corrected; record a note instead."
 # The only action endpoints whose body accepts ``idempotency_key`` (every other route rejects unknown keys).
-IDEMPOTENT_ENDPOINTS: frozenset[str] = frozenset({"/trail/decisions", "/countersign", "/v2/trail/decisions"})
+IDEMPOTENT_ENDPOINTS: frozenset[str] = frozenset({"/trail/decisions", "/countersign", "/v2/trail/decisions",
+                                                  "/specialists/rerun"})
 _PATH_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PANEL_ID_RE = re.compile(r"\Avp_[0-9a-f]{6,32}\Z")  # what `POST /panels/evaluate` accepts as ``panel_id``
 ITEM_ID_RE = re.compile(r"\A[a-z_]+-[0-9a-f]{16}\Z")  # an inbox item id (`inbox.item_id`)
@@ -60,6 +62,15 @@ def promise_approval_action(*, pins: dict[str, Pin], label: str, consequence: st
 def merge_only_limit_action(*, pins: dict[str, Pin], label: str, consequence: str) -> dict[str, Any]:
     """The owner's one answer to a merge-only question past the cap (`POST /v2/merge-only-limit`)."""
     return _owner_action("merge_only_limit", "/v2/merge-only-limit", pins, label, consequence, [_why()])
+
+
+def rerun_specialist_action(*, pins: dict[str, Pin], name: str, required: bool) -> dict[str, Any]:
+    """One fresh attempt of one specialist reviewer (`POST /specialists/rerun`), pinned to the round, attempt and target it
+    was offered on. An implicit Unit and an absent required policy revision are served, and posted, as ``null``."""
+    effect = "Any prior pass for this reviewer and the current countersign immediately stop counting toward clearance." \
+        if required else "This advisory review does not block clearance."
+    return _owner_action("rerun_specialist", "/specialists/rerun", pins, "Rerun",
+                         f"Rerun {name}? This uses 1 Unit Retry. {effect}", [_why()])
 
 
 def _why() -> dict[str, Any]:

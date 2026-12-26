@@ -242,6 +242,7 @@ class WorkstreamFacts:
     stop_events: Mapping[str, Sequence[tuple[str, Mapping[str, Any]]]] = field(default_factory=dict)  # `load_stop_events`
     receipts: Sequence[Mapping[str, Any]] = ()  # every active recorded receipt (oldest first) and live run of it
     retry: Any = None  # `retry_limit.RetryInputs` of the workstream (``None``: not read, nothing served)
+    retry_repos: Mapping[str, tuple[Any, Optional[int]]] = field(default_factory=dict)  # slug -> its entry and Retry limit
     builds: Sequence[Mapping[str, Any]] = ()  # `card_memo.build_stamps`: every Build Card, archived too (retirement)
     stacks: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # Build id -> `stack_parent.evidence`
     publish_bases: PublishBases = NO_PUBLISH_BASES  # remote base observations of the read (none: nothing publishable)
