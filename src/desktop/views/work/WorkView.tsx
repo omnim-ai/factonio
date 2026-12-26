@@ -4,6 +4,7 @@
 // list shows alone until something is picked, then the detail alone with `Back to Work` (CSS, `data-picked`).
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useActionExecutor } from '../../api/actions'
+import { useKeptForms } from '../../api/carried'
 import { useStatusQuery } from '../../api/live'
 import { answerEndsFor, useAnswerEnds, useShownAfter } from '../../api/workerAnswer'
 import { laneOf } from '../../api/lanes'
@@ -27,14 +28,13 @@ import { ActiveList } from './ActiveList'
 import type { Folds } from './ActiveList'
 import { useActiveIndex, useWorkActive } from './data'
 import type { ActiveIndex } from './data'
-import { usePanes } from './panes'
+import { useArrival, usePanes } from './panes'
+import type { Place, Selection } from './panes'
 import { ReadNotes, heldQuery } from './ReadNotes'
 import type { Read } from './ReadNotes'
 
 /** The `status` of All without a status filter; no `status` is Active. */
 const ANY_STATUS = 'all'
-
-type Selection = { readonly item: string } | { readonly ws: string; readonly unit: string | null } | null
 
 const BackToWork = ({ onBack }: { onBack: () => void }) =>
   <button type="button" className="fc2-link fc2-work-back" data-action="back-to-work" onClick={onBack}>{'Back to Work'}</button>
@@ -84,11 +84,11 @@ function SelectedGate({ ctx, id, asked }: { ctx: PluginContext; id: string; aske
 const goIn = (ws: string, go: Go): Go => next => go({ ws, ...next })
 
 /** `Back to Work` sits outside every load state, so a failing read never strands a narrow page on the detail. */
-function Detail({ ctx, sel, index, route, go, onBack }: { ctx: PluginContext; sel: Selection; index: ActiveIndex | null; route: WsRoute; go: Go; onBack: () => void }) {
+function Detail({ ctx, sel, index, route, go, place, onBack }: { ctx: PluginContext; sel: Selection; index: ActiveIndex | null; route: WsRoute; go: Go; place: Place; onBack: () => void }) {
   if (sel === null) return <Calm title="Nothing is selected" help="Pick a gate or a workstream on the left." />
   return <>
     <BackToWork key="back" onBack={onBack} />
-    {'item' in sel ? <SelectedGate key="d" ctx={ctx} id={sel.item} asked={index?.unlisted.has(sel.item) === true} /> : <Inspector key="d" ctx={ctx} ws={sel.ws} route={route} go={goIn(sel.ws, go)} />}
+    {'item' in sel ? <SelectedGate key="d" ctx={ctx} id={sel.item} asked={index?.unlisted.has(sel.item) === true} /> : <Inspector key="d" ctx={ctx} ws={sel.ws} route={route} go={goIn(sel.ws, go)} place={place} />}
   </>
 }
 
@@ -190,6 +190,23 @@ function ListReads({ ctx, view, query, paused, repo, selected, onAll }: {
   return <ReadNotes reads={[...index, { id: 'repos', what: 'the Repositories', query: repos }, ...known]} paused={paused && view === 'active'} />
 }
 
+/** The disclosures of the shown Workstream's detail (kept in `folds`, by Workstream) and the Unit last opened in it.
+ * Both are Maps: a name from the route is never a property name. */
+function usePlace(sel: Selection, selected: string | null, stage: string | null, folds: Folds, onFold: (name: string, open: boolean) => void) {
+  const [from, setFrom] = useState<ReadonlyMap<string, string>>(new Map())
+  const { ws, unit } = sel !== null && 'ws' in sel ? sel : { ws: null, unit: null }
+  useEffect(() => { if (ws !== null && unit !== null) setFrom(f => new Map(f).set(ws, unit)) }, [ws, unit])
+  const named = (name: string) => `${ws ?? ''}\u0000${name}`
+  const onOwn: Place['onFold'] = (name, open) => onFold(named(name), open)
+  const arrival = useArrival({ shown: selected ?? '', ws, unit, stage }, onOwn)
+  const { link, aim } = arrival
+  const place: Place = { fold: name => folds.get(named(name)), onFold: arrival.onHand, from: ws === null ? null : from.get(ws) ?? null, link, aim }
+  return { place, arrival }
+}
+
+/** A move that only changes what is listed. */
+const isFilter = (next: Partial<WsRoute>): boolean => next.ws === undefined && next.unit === undefined && next.stage === undefined
+
 export function WorkView({ ctx }: { ctx: PluginContext }) {
   const [route, goTo] = useWorkstreamsRoute()
   const { item } = useRoute()
@@ -197,15 +214,25 @@ export function WorkView({ ctx }: { ctx: PluginContext }) {
   const index = useActiveIndex(ctx, route.repo, query)
   const view: View = !served ? 'limited' : route.status === null ? 'active' : 'all'
   const { sel, picked } = useSelection(ctx, view, index)
-  const [folds, setFolds] = useState<Folds>({})
+  const [folds, setFolds] = useState<Folds>(new Map())
   const [history, setHistory] = useState(ANY_STATUS)
   const filters = { status: route.status, repo: route.repo }
   const row = rowOf(sel, index)
-  const panes = usePanes(sel === null ? null : JSON.stringify(sel), row, picked)
+  const onFold = (name: string, open: boolean) => setFolds(f => new Map(f).set(name, open))
+  const selected = sel === null ? null : JSON.stringify(sel)
+  const { place, arrival } = usePlace(sel, selected, route.stage, folds, onFold)
+  const panes = usePanes(selected, row, picked, arrival)
+  useKeptForms(ctx)
   const leave = (to: Parameters<typeof navigatePage>[0]) => { answerEndsFor(ctx).forgetSettled(); navigatePage(to) }
-  const go: Go = next => { answerEndsFor(ctx).forgetSettled(); goTo(next) }
+  const go: Go = next => {
+    // Into a Unit of the shown Workstream and back is no leaving: what was just answered there stays said.
+    if (sel === null || !('ws' in sel) || next.ws !== sel.ws) answerEndsFor(ctx).forgetSettled()
+    if (isFilter(next)) arrival.tell({ kind: 'filter' }, () => goTo(next))
+    else if (next.unit != null) arrival.tell({ opener: panes.openerFor(next.unit) }, () => goTo(next))
+    else goTo(next)
+  }
   // The view and the Repository change what is listed, never what is selected.
-  const relist = (next: Partial<typeof filters>) => leave({ tab: 'work', ...route, item, ...next })
+  const relist = (next: Partial<typeof filters>) => arrival.tell({ kind: 'filter' }, () => leave({ tab: 'work', ...route, item, ...next }))
   const onView = (next: string) => {
     if (next === view) return
     if (route.status !== null) setHistory(route.status)
@@ -219,11 +246,11 @@ export function WorkView({ ctx }: { ctx: PluginContext }) {
       <ListReads key="reads" ctx={ctx} view={view} query={query} paused={paused} repo={route.repo} selected={sel !== null} onAll={() => onRepo(null)} />
       {view === 'all' ? <History key="all" ctx={ctx} route={route} go={go} current={currentOf(sel)} /> : null}
       {view === 'active' ? <ActiveList key="active" ctx={ctx} query={query} fresh={!query.isError && !paused} index={index} repo={route.repo} current={row} picked={picked}
-        folds={folds} onFold={(kind, open) => setFolds(f => ({ ...f, [kind]: open }))}
+        folds={folds} onFold={onFold}
         onPick={r => leave({ tab: 'work', ...filters, ...targetOf(r) })} /> : null}
     </div>
-    <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work">
-      <Detail ctx={ctx} sel={sel} index={index} route={route} go={go} onBack={() => leave({ tab: 'work', ...filters })} />
+    <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work" onScroll={panes.onDetailScroll}>
+      <Detail ctx={ctx} sel={sel} index={index} route={route} go={go} place={place} onBack={() => leave({ tab: 'work', ...filters })} />
     </div>
   </div>
 }

@@ -1,4 +1,5 @@
-"""`GET /v2/work/active`: the Work tab's one index of what needs the owner and what is moving (Thin Shell).
+"""`GET /v2/work/active`: the Work tab's one index of what needs the owner and what is moving, and the ``work_view`` of one
+Workstream's detail (Thin Shell).
 
 `projections.work` owns the grouping, counts and words. This shell lends it the global inbox read the plugin already
 memoizes, one batched pause read and the clock, and is mounted on the plugin router.
@@ -36,6 +37,11 @@ def _index(reads: Reads, roots: tuple[str, ...]) -> Any:
     read, body = reads.inbox()
     return _memo.get_or_compute(("v2_work_index", roots), (read.versions, body["version"]), lambda: _work.work_index(
         read.views, body["items"], lambda view: reads.attention(view, roots)[0]))
+
+
+def with_work_view(detail: dict[str, Any], view: Any, refs: dict[str, Any], paused: Optional[bool], now_ms: int) -> dict[str, Any]:
+    """``detail`` (of ``view``, with its inbox ``refs``) with its ``work_view``; no read of its own."""
+    return {**detail, "work_view": _work.work_view(detail, view[1], refs["items"], paused, now_ms)}
 
 
 def _filter(params: dict[str, str], repos: dict[str, Any], reads: Reads) -> Optional[Any]:

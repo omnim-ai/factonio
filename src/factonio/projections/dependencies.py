@@ -225,6 +225,13 @@ def dependency_plan(spec_text: Any, keys: Sequence[str], titles: Sequence[str],
     return {"nodes": served, "outside_unit_keys": [k for i, k in enumerate(keys) if i not in matched]}
 
 
+def planned_entries(plan: Optional[Mapping[str, Any]], spec_text: Any) -> list[dict[str, Any]]:
+    """``{number, slug, title}`` of each node of a served ``plan`` that no Unit started, in plan order."""
+    waiting = [n for n in plan["nodes"] if n["unit_key"] is None] if plan is not None else []
+    slugs = {number: slug for number, slug, _ in parse_task_dag(spec_text) or ()} if waiting else {}
+    return [{"number": n["number"], "slug": slugs[n["number"]], "title": n["title"]} for n in waiting if n["number"] in slugs]
+
+
 def _sentence(slug: str) -> str:
     text = slug.replace("-", " ")
     return text[:1].upper() + text[1:]

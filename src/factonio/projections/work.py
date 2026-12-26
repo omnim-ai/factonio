@@ -1,4 +1,5 @@
-"""`GET /v2/work/active`: every Workstream that is not history, once, in the group that says what it needs (Pure Core).
+"""`GET /v2/work/active`: every Workstream that is not history, once, in the group that says what it needs; and the
+``work_view`` of one Workstream's detail, from the same facts (Pure Core).
 
 `work_index` folds the views of one `workstreams.load_scope` read and its global inbox into lightweight entries; `active_view` groups
 them for one request from what no view version keys: the pause states, the clock and the Repository filter. Pending
@@ -222,3 +223,43 @@ def active_view(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: 
             "active_count": len(grouped["needs_you"]) + len(grouped["in_progress"]), "all_count": len(matching),
             "decision_count": _decisions(grouped["needs_you"]),
             "outside": {**_section(outside), "decision_count": _decisions(outside)}, "partial": unread}
+
+
+# --- one Workstream's detail (``work_view``) ----------------------------------------------------------------------
+
+
+def blocked_reason(at_limit: Optional[str], items: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """Why a Unit cannot go on without the owner, in served words: ``at_limit`` (`retry_limit.blocked_reason`), else its
+    first pending item's reason. ``None`` otherwise: a Queued Unit's wait is its ``queue_reason``."""
+    pending = _pending(items)
+    return at_limit or (pending[0].get("reason") if pending else None)
+
+
+def _entry(unit: Mapping[str, Any], items: Sequence[Mapping[str, Any]], at_limit: Optional[str]) -> dict[str, Any]:
+    return {"key": unit["key"], "status_label": unit["status_line"], "blocked_reason": blocked_reason(at_limit, items),
+            "item_ids": [i["id"] for i in items]}
+
+
+def work_view(detail: Mapping[str, Any], facts: Mapping[str, Any], items: Sequence[Mapping[str, Any]], paused: Optional[bool],
+              now_ms: int) -> dict[str, Any]:
+    """``{open, planned, done, item_ids, uncertain}`` of one served ``detail``, every started Unit and every inbox
+    item once. A Unit is ``done`` only when its Change is confirmed merged or closed and nothing on it waits for the
+    owner. Units are matched by key, never by title or position; an item of a Unit ``detail`` does not serve stays with the
+    Workstream. ``facts``: its view's attention facts;
+    ``items``: its inbox items in `inbox.order_items` order. ``uncertain``: the doubt its row in the Work index names."""
+    owned: dict[str, list[Mapping[str, Any]]] = {u["key"]: [] for u in detail["units"]}
+    own: list[str] = []
+    for item in items:
+        mine = owned.get(item["unit_key"]) if item["unit_key"] is not None else None
+        if mine is None:
+            own.append(item["id"])
+        else:
+            mine.append(item)
+    groups: dict[str, list[dict[str, Any]]] = {"open": [], "done": []}
+    for unit in detail["units"]:
+        mine = owned.pop(unit["key"], [])  # two Units served under one key: the items are listed once
+        done = unit["activity"] in _SETTLED_ACTIVITY and not _pending(mine)
+        groups["done" if done else "open"].append(_entry(unit, mine, facts["retry_reasons"].get(unit["key"])))
+    settled = facts["closed"] is True or (paused is False and detail.get("finished") is True)
+    return {**groups, "planned": [dict(p) for p in facts["work"]["planned"]], "item_ids": own,
+            "uncertain": None if settled else doubt({"latest_activity_ms": detail["latest_activity_ms"], "facts": facts["work"]}, paused, now_ms)}

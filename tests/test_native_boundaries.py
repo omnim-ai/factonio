@@ -14,6 +14,9 @@ through that adapter is pinned in `tests/test_native_isolation.py`.
 host names reviewed in `tools/sdk_advisory_baseline.json`, which counts every import statement, lazy ones included;
 `tests/check_kanban_sdk.py` measures the whole package with Hermes's own validator.
 
+``-k accounting``: the import statements of the whole package, tools included, and its native entry point are exactly the
+reviewed findings, by identity and count, on a host without the SDK too. `docs/hermes-dependencies.md` places each once.
+
 The first three rules use one scan. It reads one file at a time, runs nothing, and refuses what it
 cannot read:
 
@@ -38,17 +41,19 @@ import hashlib
 import json
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
 from collections import Counter
 from functools import cache, partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Iterator
 from unittest import mock
 
 from tests import test_native_isolation as pins
+from tests import test_sdk_advisory as sdk
 from tests.test_architecture_invariants import HERMES_CORE_PACKAGES, ROOT, _parse, _walk
 
 ADAPTER = "src/factonio/foundation/store_kanban.py"
@@ -864,6 +869,104 @@ class TestHostImports(unittest.TestCase):
                     extra = f"\n\ndef late():\n    def nested():\n        {line}\n        {line}\n"
                     self.assertEqual(_host_imports(source + extra) - _host_imports(source), Counter({name: 2}))
         self.assertEqual(_host_imports("from ..foundation.store_kanban import open_board\nimport sqlite3\n"), Counter())
+
+
+# How Hermes words its two findings about a package that registers natively. They name no import.
+NATIVE_ENTRY = ("Export a module-level hermes_sdk.Plugin as 'plugin' instead of register(ctx)",
+                "__init__.py export plugin = hermes_sdk.Plugin() instead of legacy register(ctx)")
+
+
+_unchanged_imports = cache(_host_imports)  # each control changes one or two files of the whole package
+
+
+def _inspected() -> dict[str, str]:
+    """``{path: source}`` of the tracked Python files Hermes's validator reads: none of a test or a hidden directory."""
+    listed = subprocess.run(["git", "ls-files", "-z", "--", "*.py"], cwd=ROOT, capture_output=True, text=True, check=True)
+    paths = [PurePosixPath(name) for name in listed.stdout.split("\0") if name]
+    return {str(path): (ROOT / path).read_text(encoding="utf-8") for path in paths
+            if not any(part == "tests" or part.startswith(".") for part in path.parts[:-1])}
+
+
+def _findings(sources: dict[str, str]) -> Counter[str]:
+    """What the validator reports for ``sources``, without line numbers, read from the source alone."""
+    found = Counter({f"{path} {name}{sdk.ONLY}": count for path, source in sources.items()
+                     for name, count in _unchanged_imports(source).items()})
+    entry = {_bound(node) for node in _parse(sources["__init__.py"]).body for node in _walk(node)}
+    found.update(NATIVE_ENTRY if "register" in entry and "plugin" not in entry else ())
+    return found
+
+
+def _reconcile(found: Counter[str], reviewed: Counter[str]) -> None:
+    """Fail unless both hold the same findings equally often, by the comparison the advisory report uses."""
+    result = sdk.advisory.compare(found, reviewed)
+    if result.new or result.gone:
+        raise AssertionError(f"not reviewed: {list(result.new)}; reviewed but gone: {list(result.gone)}")
+
+
+def _misplaced(inventory: str, reviewed: Counter[str]) -> set[str]:
+    """The groups of the inventory whose count is not that of their files, and the files not listed exactly once."""
+    counts, listed, wrong = Counter[str](), Counter[str](), set()
+    for finding, count in reviewed.items():
+        path = finding.split(" ")[0]
+        counts[path if path.endswith(".py") else "__init__.py"] += count
+    for group, files, count in re.findall(r"^\| \*\*(.+?):\*\* (.+?) \| (\d+) \|$", inventory, re.MULTILINE):
+        paths = re.findall(r"`([^`]+)`", files)
+        listed.update(paths)
+        if sum(counts[path] for path in paths) != int(count):
+            wrong.add(group)
+    return wrong | {path for path in counts.keys() | listed.keys() if (path in counts, listed[path]) != (True, 1)}
+
+
+class TestAccounting(unittest.TestCase):
+    REVIEWED = Counter(sdk.REVIEWED["sdk_findings"])
+    IMPORT = "    from hermes_cli import kanban_db\n"
+    HOME, OTHER = "src/factonio/orchestrator/guards.py", "src/factonio/orchestrator/start.py"
+
+    def setUp(self) -> None:
+        self.sources = _inspected()
+        self.assertEqual(self.sources[self.HOME].count(self.IMPORT), 1)
+
+    def refused(self, sources: dict[str, str]) -> tuple[str, int]:
+        """Why `_reconcile` refuses these sources, and how far their total is from the reviewed one."""
+        found = _findings(sources)
+        with self.assertRaises(AssertionError) as caught:
+            _reconcile(found, self.REVIEWED)
+        return str(caught.exception), found.total() - self.REVIEWED.total()
+
+    def finding(self, path: str) -> str:
+        return f"{path} hermes_cli.kanban_db{sdk.ONLY}"
+
+    def test_accounting_the_package_agrees_with_the_reviewed_findings(self) -> None:
+        _reconcile(_findings(self.sources), self.REVIEWED)
+
+    def test_accounting_refuses_a_reviewed_finding_the_package_no_longer_has(self) -> None:
+        source = self.sources[self.HOME].replace(self.IMPORT, "")
+        self.assertEqual(self.refused({**self.sources, self.HOME: source}),
+                         (f"not reviewed: []; reviewed but gone: {[self.finding(self.HOME)]}", -1))
+
+    def test_accounting_refuses_one_more_occurrence_of_a_reviewed_finding(self) -> None:
+        source = self.sources[self.HOME].replace(self.IMPORT, self.IMPORT * 2)
+        self.assertEqual(self.refused({**self.sources, self.HOME: source}),
+                         (f"not reviewed: {[self.finding(self.HOME)]}; reviewed but gone: []", 1))
+
+    def test_accounting_refuses_a_finding_moved_to_another_file_at_an_equal_total(self) -> None:
+        moved = {self.HOME: self.sources[self.HOME].replace(self.IMPORT, ""),
+                 self.OTHER: f"{self.sources[self.OTHER]}\n\ndef late():\n{self.IMPORT}"}
+        self.assertEqual(self.refused({**self.sources, **moved}),
+                         (f"not reviewed: {[self.finding(self.OTHER)]}; reviewed but gone: {[self.finding(self.HOME)]}", 0))
+
+    def test_accounting_counts_the_native_entry_point(self) -> None:
+        source = "from hermes_sdk import Plugin\nplugin = Plugin()\n"
+        self.assertEqual(self.refused({**self.sources, "__init__.py": source}),
+                         (f"not reviewed: []; reviewed but gone: {sorted(NATIVE_ENTRY)}", -2))
+
+    def test_accounting_inventory_places_every_reviewed_finding_once(self) -> None:
+        text = (ROOT / "docs" / "hermes-dependencies.md").read_text(encoding="utf-8")
+        self.assertEqual(_misplaced(text, self.REVIEWED), set())
+        self.assertEqual(_misplaced(text, self.REVIEWED + Counter([self.finding(self.OTHER)])), {self.OTHER})
+        self.assertEqual(_misplaced(text, self.REVIEWED - Counter([self.finding(self.HOME)])), {"Board access", self.HOME})
+        self.assertEqual(_misplaced(text.replace(f"`{self.HOME}`", f"`{self.OTHER}`"), self.REVIEWED),
+                         {"Board access", self.HOME, self.OTHER})
 
 
 class TestTransactionMissingOnTheHost(unittest.TestCase):
