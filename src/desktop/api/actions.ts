@@ -51,7 +51,8 @@ export type ActionOutcome =
    * scope it was shown in is gone. */
   | { readonly ok: false; readonly skipped: true }
 
-const valueOf = (values: InputValues, name: string): string => {
+/** The text of an input as it is checked and posted: trimmed. */
+export const valueOf = (values: InputValues, name: string): string => {
   const v = Object.hasOwn(values, name) ? values[name] : undefined
   return typeof v === 'string' ? v.trim() : ''
 }

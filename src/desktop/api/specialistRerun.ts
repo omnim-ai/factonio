@@ -35,15 +35,21 @@ export function rerunOffer(r: SpecialistReviewerV2, roundId: string | null, capa
   return isCompleteRerun(action, shown) ? { action } : { held: INCOMPLETE_RERUN }
 }
 
-/** A reviewer as last read: what a confirmation was opened on (`evidence`) and the attempt that counts. */
-export interface Seen { readonly reviewer: string; readonly evidence: string; readonly attempt: number }
+/** A reviewer as last read: the governing round whose roster names it (null: none does), what a confirmation was opened on
+ * (`evidence`) and the attempt that counts in that round. */
+export interface Seen { readonly reviewer: string; readonly round: string | null; readonly evidence: string; readonly attempt: number }
 
-/** `r`'s evidence: the served action with its terms, and the result it would replace. */
-export function seenOf(r: SpecialistReviewerV2, offer: RerunOffer): Seen {
+/** `r` in the governing round `round`: its evidence is that round, the served action with its terms, and the result it would replace. */
+export function seenOf(r: SpecialistReviewerV2, offer: RerunOffer, round: string | null): Seen {
   const terms = offer !== null && 'action' in offer ? [actionId(offer.action), offer.action.consequence_label] : null
-  return { reviewer: r.id, attempt: r.controlling_attempt ?? 0,
-    evidence: JSON.stringify([terms, r.controlling_attempt, r.state, r.verdict, r.reason, r.findings, r.card_id, r.head_sha]) }
+  return { reviewer: r.id, round, attempt: r.controlling_attempt ?? 0,
+    evidence: JSON.stringify([round, terms, r.controlling_attempt, r.state, r.verdict, r.reason, r.findings, r.card_id, r.head_sha]) }
 }
+
+/** Whether the reviewer moved on from a request confirmed on `then`: another round governs, its roster no longer names the
+ * reviewer, or an attempt later than the one asked for counts. Attempts of different rounds never compare. */
+const isPast = (now: Seen, then: Seen, attempt: number | null = null): boolean =>
+  now.round !== then.round || (attempt ?? then.attempt + 1) < now.attempt
 
 export interface RerunNotice {
   readonly kind: 'started' | 'conflict' | 'changed'
@@ -116,11 +122,18 @@ const refusal = (name: string, error: V2ClientError): string => `Rerun of ${name
 /** A notice that takes the focus when `lost`. */
 const landing = (lost: boolean): Pick<RerunNotice, 'go'> => (lost ? { go: {} } : {})
 
+/** What is said once `s`'s reviewer shows `seen`: that a form left, else what the change does not outdate. A receipt stays
+ * within its own round. */
+function saidAt(s: Slot, seen: Seen): RerunNotice | null {
+  const foreign = s.notice?.kind === 'started' && seen.round !== s.seen.round
+  if (s.open ? s.sending === null : s.awaiting && foreign) return changed(s.name)
+  return s.notice === null || s.notice.aged === true || foreign ? null : { ...s.notice, aged: true }
+}
+
 /** What `s` holds once its reviewer shows `seen`: no confirmation, and what still has to be said. */
 function movedTo(s: Slot, seen: Seen, free: boolean): Slot {
   const lost = (s.open || s.awaiting) && free
-  const kept = s.notice === null || s.notice.aged === true ? null : { ...s.notice, aged: true }
-  const said = s.open && s.sending === null ? changed(s.name) : kept
+  const said = saidAt(s, seen)
   return { ...s, seen, open: false, awaiting: false, lost: lost && s.sending !== null, failure: null, notice: said === null ? null : { ...said, ...landing(lost) } }
 }
 
@@ -183,7 +196,7 @@ export class SpecialistReruns extends Emitter {
   observe(unit: string, rows: readonly Seen[], isFree: () => boolean): void {
     for (const [key, s] of [...this.slots]) {
       if (s.unit !== unit) continue
-      const seen = rows.find(r => r.reviewer === s.seen.reviewer) ?? { ...s.seen, evidence: '' }
+      const seen = rows.find(r => r.reviewer === s.seen.reviewer) ?? { ...s.seen, round: null, evidence: '' }
       if (seen.evidence !== s.seen.evidence) this.patch(key, movedTo(s, seen, isFree()))
     }
   }
@@ -216,25 +229,31 @@ export class SpecialistReruns extends Emitter {
     return this.slots.get(key)?.failure != null
   }
 
-  /** What an answer means wherever its form is by now: a used reason is gone, a stale refusal asks for a fresh read. */
+  /** What an answer means wherever its form is by now: a used reason is gone, a stale refusal asks for a fresh read
+   * unless a newer one already moved the reviewer on. */
   private after(out: ActionOutcome, terms: RerunTerms, client: Client): void {
     if (out.ok) this.drafts.delete(actionId(terms.action))
-    else if (!('skipped' in out) && isStaleState(out.error)) refreshStale(client, refusal(terms.name, out.error))
+    else if (!('skipped' in out) && isStaleState(out.error) && !this.isLate(terms)) refreshStale(client, refusal(terms.name, out.error))
+  }
+
+  private isLate(terms: RerunTerms): boolean {
+    const now = this.slots.get(keyOf(terms))
+    return now !== undefined && isPast(now.seen, terms.seen)
   }
 
   private settle(out: ActionOutcome, now: Slot, terms: RerunTerms, answered: Answered): void {
     if (out.ok) this.started(now, terms, out.result)
-    else if ('skipped' in out) return
+    else if ('skipped' in out || isPast(now.seen, terms.seen)) return
     // A refusal of evidence no longer on show says nothing of what is.
     else if (now.seen.evidence !== terms.seen.evidence) this.patch(keyOf(terms), { notice: { ...changed(terms.name), ...landing(now.lost) } })
     else if (isStaleState(out.error)) this.conflict(terms, out.error, answered)
     else this.patch(keyOf(terms), { failure: rerunFailure(out.error) })
   }
 
-  /** A receipt older than the attempt on show says nothing. */
+  /** A receipt of another round, or older than the attempt on show, says nothing. */
   private started(now: Slot, terms: RerunTerms, result: unknown): void {
     const { attempt, text } = rerunReceipt(terms.name, result)
-    const late = attempt !== null && attempt < now.seen.attempt
+    const late = isPast(now.seen, terms.seen, attempt)
     const awaiting = now.seen.evidence === terms.seen.evidence
     this.patch(keyOf(terms), { open: false, awaiting, notice: late ? null : { kind: 'started', text, aged: !awaiting, ...landing(now.lost) } })
     if (!late) host.notify({ kind: 'success', message: text })

@@ -20419,14 +20419,16 @@ function rerunOffer(r, roundId, capable) {
   const shown = { round_id: roundId, reviewer_id: r.id, expected_attempt: r.controlling_attempt };
   return isCompleteRerun(action, shown) ? { action } : { held: INCOMPLETE_RERUN };
 }
-function seenOf(r, offer) {
+function seenOf(r, offer, round) {
   const terms = offer !== null && "action" in offer ? [actionId(offer.action), offer.action.consequence_label] : null;
   return {
     reviewer: r.id,
+    round,
     attempt: r.controlling_attempt ?? 0,
-    evidence: JSON.stringify([terms, r.controlling_attempt, r.state, r.verdict, r.reason, r.findings, r.card_id, r.head_sha])
+    evidence: JSON.stringify([round, terms, r.controlling_attempt, r.state, r.verdict, r.reason, r.findings, r.card_id, r.head_sha])
   };
 }
+var isPast = (now, then, attempt = null) => now.round !== then.round || (attempt ?? then.attempt + 1) < now.attempt;
 var rerunUnit = (workstream, unit) => JSON.stringify([workstream, unit]);
 var slotKey = (unit, reviewer) => JSON.stringify([unit, reviewer]);
 var keyOf3 = ({ unit, seen }) => slotKey(unit, seen.reviewer);
@@ -20451,10 +20453,15 @@ function rerunFailure(e) {
 var changed = (name) => ({ kind: "changed", aged: true, text: `The review of ${name} changed. Check it below, and confirm again if you still want a rerun.` });
 var refusal = (name, error) => `Rerun of ${name} refused. ${sentence(error.message)}`;
 var landing2 = (lost) => lost ? { go: {} } : {};
+function saidAt(s, seen) {
+  const foreign = s.notice?.kind === "started" && seen.round !== s.seen.round;
+  if (s.open ? s.sending === null : s.awaiting && foreign)
+    return changed(s.name);
+  return s.notice === null || s.notice.aged === true || foreign ? null : { ...s.notice, aged: true };
+}
 function movedTo(s, seen, free) {
   const lost = (s.open || s.awaiting) && free;
-  const kept = s.notice === null || s.notice.aged === true ? null : { ...s.notice, aged: true };
-  const said = s.open && s.sending === null ? changed(s.name) : kept;
+  const said = saidAt(s, seen);
   return { ...s, seen, open: false, awaiting: false, lost: lost && s.sending !== null, failure: null, notice: said === null ? null : { ...said, ...landing2(lost) } };
 }
 
@@ -20510,7 +20517,7 @@ class SpecialistReruns extends Emitter {
     for (const [key, s] of [...this.slots]) {
       if (s.unit !== unit)
         continue;
-      const seen = rows.find((r) => r.reviewer === s.seen.reviewer) ?? { ...s.seen, evidence: "" };
+      const seen = rows.find((r) => r.reviewer === s.seen.reviewer) ?? { ...s.seen, round: null, evidence: "" };
       if (seen.evidence !== s.seen.evidence)
         this.patch(key, movedTo(s, seen, isFree()));
     }
@@ -20544,13 +20551,17 @@ class SpecialistReruns extends Emitter {
   after(out, terms, client) {
     if (out.ok)
       this.drafts.delete(actionId(terms.action));
-    else if (!("skipped" in out) && isStaleState(out.error))
+    else if (!("skipped" in out) && isStaleState(out.error) && !this.isLate(terms))
       refreshStale(client, refusal(terms.name, out.error));
+  }
+  isLate(terms) {
+    const now = this.slots.get(keyOf3(terms));
+    return now !== undefined && isPast(now.seen, terms.seen);
   }
   settle(out, now, terms, answered) {
     if (out.ok)
       this.started(now, terms, out.result);
-    else if ("skipped" in out)
+    else if ("skipped" in out || isPast(now.seen, terms.seen))
       return;
     else if (now.seen.evidence !== terms.seen.evidence)
       this.patch(keyOf3(terms), { notice: { ...changed(terms.name), ...landing2(now.lost) } });
@@ -20561,7 +20572,7 @@ class SpecialistReruns extends Emitter {
   }
   started(now, terms, result) {
     const { attempt, text } = rerunReceipt(terms.name, result);
-    const late = attempt !== null && attempt < now.seen.attempt;
+    const late = isPast(now.seen, terms.seen, attempt);
     const awaiting = now.seen.evidence === terms.seen.evidence;
     this.patch(keyOf3(terms), { open: false, awaiting, notice: late ? null : { kind: "started", text, aged: !awaiting, ...landing2(now.lost) } });
     if (!late)
@@ -20837,7 +20848,7 @@ function SpecialistFacts({ ctx, review, unit, repo, capable }) {
 // src/desktop/views/workstreams/SpecialistRerun.tsx
 import { jsx as jsx73, jsxs as jsxs66, Fragment as Fragment16 } from "react/jsx-runtime";
 function useRerunWatch({ reruns, unit, roundId, capable }, review) {
-  const rows = JSON.stringify(review.reviewers.map((r) => seenOf(r, rerunOffer(r, roundId, capable))));
+  const rows = JSON.stringify(review.reviewers.map((r) => seenOf(r, rerunOffer(r, roundId, capable), roundId)));
   useEffect(() => {
     reruns.observe(unit, JSON.parse(rows), focusIsFree);
   }, [reruns, unit, rows]);
@@ -20904,9 +20915,7 @@ var Failure = ({ id, failure }) => failure === null ? null : /* @__PURE__ */ jsx
   role: "alert",
   children: failure.text
 });
-function Why({ id, name, max, why, locked, failure, inputRef, onEdit }) {
-  const count = charCount(why);
-  const over = count > max;
+function Why({ id, name, max, why, count, over, locked, failure, inputRef, onEdit }) {
   const invalid = over || failure?.field === true;
   const described = [`${id}-effect`, `${id}-count`, ...failure === null ? [] : [`${id}-err`]].join(" ");
   return /* @__PURE__ */ jsxs66("div", {
@@ -20992,7 +21001,9 @@ function reasonOf({ host, terms }, locked) {
   const slot = host.reruns.slot(host.unit, terms.seen.reviewer);
   const why = locked ? slot?.sent ?? "" : host.reruns.draft(terms.action);
   const max = terms.action.inputs[0]?.max_length ?? 0;
-  return { why, max, ready: why.trim() !== "" && charCount(why) <= max, failure: slot?.failure ?? null, focus: slot?.why };
+  const count = charCount(valueOf({ why }, "why"));
+  const ready = inputErrors(terms.action, { why })["why"] === undefined;
+  return { why, max, count, ready, over: !ready && count > 0, failure: slot?.failure ?? null, focus: slot?.why };
 }
 function Form({ locked, ...p }) {
   const { host, terms, id } = p;
@@ -21000,7 +21011,7 @@ function Form({ locked, ...p }) {
   const { action, name } = terms;
   const client = useQueryClient();
   const rootRef = useRef(null);
-  const { why, max, ready, failure, focus } = reasonOf(p, locked);
+  const { why, max, count, over, ready, failure, focus } = reasonOf(p, locked);
   const inputRef = useFocusWhen(focus);
   const mayFocus = () => focusIsFree() || holdsFocus(rootRef.current);
   const confirm = async () => {
@@ -21029,6 +21040,8 @@ function Form({ locked, ...p }) {
         name,
         max,
         why,
+        count,
+        over,
         locked,
         failure,
         inputRef,
@@ -21086,7 +21099,7 @@ function Offered({ host, r, action, id }) {
   const executor = useActionExecutor(ctx);
   const rootRef = useRef(null);
   const handoffRef = useRef(true);
-  const terms = { unit, name: r.name, action, seen: seenOf(r, { action }) };
+  const terms = { unit, name: r.name, action, seen: seenOf(r, { action }, host.roundId) };
   const settled = executor.settled(action);
   if (settled !== null && settled.phase !== "refreshing") {
     return /* @__PURE__ */ jsx73(Receipt, {

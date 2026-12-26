@@ -213,12 +213,30 @@ describe('the confirmation', () => {
       return [p.disabled('data'), p.why('data').props['aria-invalid'], normText(get(must(p.form('data')), byAttr('data-part', 'count')))]
     }
     expect([at(''), at(' \n\t'), at('x'), at('😀'.repeat(4000)), at('x'.repeat(4001))]).toEqual([
-      [true, 'false', '0 / 4000'], [true, 'false', '3 / 4000'], [false, 'false', '1 / 4000'], [false, 'false', '4000 / 4000'], [true, 'true', '4001 / 4000']])
+      [true, 'false', '0 / 4000'], [true, 'false', '0 / 4000'], [false, 'false', '1 / 4000'], [false, 'false', '4000 / 4000'], [true, 'true', '4001 / 4000']])
     await p.confirm('data')
     expect(p.bodies()).toEqual([])
     p.type('data', '😀'.repeat(4000))
     await p.confirm('data')
     expect(p.bodies().map(b => b['why'])).toEqual(['😀'.repeat(4000)])
+  })
+
+  test('counts and checks the reason without its surrounding whitespace, as it is posted', async () => {
+    const p = page()
+    await p.open('data')
+    const at = (v: string) => {
+      p.type('data', v)
+      const count = get(must(p.form('data')), byAttr('data-part', 'count'))
+      return [p.disabled('data'), p.why('data').props['aria-invalid'], normText(count), count.props['data-over']]
+    }
+    const full = `x${' '.repeat(3998)}x`
+    expect([at(` \n${'x'.repeat(4001)}\n`), at(`\t${'😀'.repeat(4001)} `), at(' '.repeat(4001)), at('x'.repeat(4000)), at(`${'😀'.repeat(4000)}\n`), at(` \n${full}\n`)]).toEqual([
+      [true, 'true', '4001 / 4000', 'true'], [true, 'true', '4001 / 4000', 'true'], [true, 'false', '0 / 4000', undefined],
+      [false, 'false', '4000 / 4000', undefined], [false, 'false', '4000 / 4000', undefined], [false, 'false', '4000 / 4000', undefined]])
+    // What was typed stays as typed; what is posted is what was counted.
+    expect(p.why('data').props['value']).toBe(` \n${full}\n`)
+    await p.confirm('data')
+    expect(p.bodies().map(b => b['why'])).toEqual([full])
   })
 
   test('posts the served pins unchanged once, however often it is pressed, and stays locked until the refresh shows more', async () => {
@@ -341,6 +359,103 @@ describe('what may go wrong', () => {
     gate.resolve({ ok: true, attempt: 3, replayed: false })
     await tick()
     expect([p.why('data').props['value'], p.disabled('data'), p.notices(), env.notifications]).toEqual(['For attempt 4', false, [], []])
+  })
+})
+
+describe('an answer that arrives after its round', () => {
+  const NEXT = { ...ROUND, id: 't_round3', index: 3 }
+  const inNext = (id: string, name: string, role: string, n = 1) => {
+    const r = reviewer(id, name, role, [attempt(n, 'pass')])
+    return { ...r, rerun_action: offer(name, { round_id: NEXT.id, reviewer_id: id, expected_attempt: n }) }
+  }
+  const DOCS_NEXT = inNext('docs', 'Documentation', 'advisory')
+  const DATA_NEXT = inNext('data', 'Data integrity', 'required')
+  const nextRound = (reviewers: Rec[]) => review({ round: NEXT, reviewers, history: [{ ...ROUND, reviewers: [DATA, DOCS] }] })
+  const STARTED = 'Data integrity · Attempt 3 started. 1 Unit Retry used.'
+  const success = { ok: true, round_id: 't_round2', attempt: 3, replayed: false }
+  const refused = (status: number, code: string) => ({ status, body: { detail: { code, message: 'Said' } } })
+
+  /** Confirm a rerun of `data` in round 2 and hold its answer. */
+  async function sent() {
+    const gate = deferred<unknown>()
+    const p = page(() => gate.promise)
+    await p.open('data')
+    p.type('data', 'Slow')
+    await p.confirm('data')
+    return { p, gate }
+  }
+
+  const answersLate: [string, (gate: { resolve: (v: unknown) => void; reject: (e: unknown) => void }) => void][] = [
+    ['success', g => g.resolve(success)],
+    ['replay', g => g.resolve({ ...success, replayed: true })],
+    ['success without an attempt', g => g.resolve({ ok: true })],
+    ['conflict', g => g.reject(refused(409, 'conflict'))],
+    ['missing', g => g.reject(refused(404, 'not_found'))],
+    ['refused reason', g => g.reject(refused(422, 'invalid_request'))],
+    ['server failure', g => g.reject(refused(503, 'store_unavailable'))],
+    ['lost connection', g => g.reject(new Error('socket hang up'))],
+  ]
+  const moves: [string, () => unknown][] = [
+    ['the next round, back at Attempt 1', () => nextRound([DATA_NEXT, DOCS_NEXT])],
+    ['the next round, at the same ordinal', () => nextRound([inNext('data', 'Data integrity', 'required', 3), DOCS_NEXT])],
+    ['the next round without the reviewer', () => nextRound([DOCS_NEXT])],
+    ['Attempt 4 of the same round', () => review({ reviewers: [reviewer('data', 'Data integrity', 'required', [FIRST, attempt(2, 'pass'), attempt(3, 'pass'), attempt(4, 'pass')]), DOCS] })],
+  ]
+  for (const [move, now] of moves) {
+    test.each(answersLate)(`${move}: a late %s says nothing here or in the host`, async (_, settle) => {
+      const { p, gate } = await sent()
+      serve(now())
+      p.tree()
+      settle(gate)
+      await tick()
+      expect([p.notices(), env.notifications, findAll(p.section(), byAttr('role', 'alert')).length, p.bodies().length]).toEqual([[], [], 0, 1])
+    })
+  }
+
+  test('a confirmation opened in the next round is untouched by a late conflict of the last one', async () => {
+    const { p, gate } = await sent()
+    serve(nextRound([DATA_NEXT, DOCS_NEXT]))
+    p.tree()
+    await p.open('data')
+    p.type('data', 'For round 3')
+    gate.reject(refused(409, 'conflict'))
+    await tick()
+    expect([p.why('data').props['value'], p.disabled('data'), p.notices(), env.notifications]).toEqual(['For round 3', false, [], []])
+  })
+
+  test('the same round showing the attempt it started, or still the one before, announces it', async () => {
+    for (const rv of [review({ reviewers: [DATA_3, DOCS] }), review()]) {
+      serve()
+      env.notifications.length = 0
+      const { p, gate } = await sent()
+      serve(rv)
+      p.tree()
+      gate.resolve(success)
+      await tick()
+      expect([p.notices(), env.notifications]).toEqual([[['started', STARTED]], [{ kind: 'success', message: STARTED }]])
+    }
+  })
+
+  test('a receipt already on show leaves with its round; the form it kept open says the review changed', async () => {
+    const { p, gate } = await sent()
+    gate.resolve(success)
+    await tick()
+    expect(p.notices()).toEqual([['started', STARTED]])
+    serve(nextRound([DATA_NEXT, DOCS_NEXT]))
+    p.tree()
+    expect([p.form('data'), p.notices().map(([kind]) => kind)]).toEqual([null, ['changed']])
+  })
+
+  test('a receipt whose form is already gone leaves with its round unsaid', async () => {
+    const { p, gate } = await sent()
+    serve(review({ reviewers: [DATA_3, DOCS] }))
+    p.tree()
+    gate.resolve(success)
+    await tick()
+    expect(p.notices()).toEqual([['started', STARTED]])
+    serve(nextRound([DOCS_NEXT]))
+    p.tree()
+    expect(p.notices()).toEqual([])
   })
 })
 

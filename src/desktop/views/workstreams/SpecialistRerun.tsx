@@ -2,7 +2,7 @@
 // why there is none. What a confirmation holds and what becomes of it is kept in `api/specialistRerun.ts`.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { RefObject } from 'react'
-import { charCount, useActionExecutor } from '../../api/actions'
+import { charCount, inputErrors, useActionExecutor, valueOf } from '../../api/actions'
 import { useFocusWhen } from '../../api/host'
 import { useEffect, useQueryClient, useRef } from '../../api/runtime'
 import { rerunOffer, seenOf } from '../../api/specialistRerun'
@@ -23,7 +23,7 @@ export interface RerunHost {
 
 /** Close every confirmation whose evidence `review` no longer shows. */
 export function useRerunWatch({ reruns, unit, roundId, capable }: RerunHost, review: SpecialistReviewV2): void {
-  const rows = JSON.stringify(review.reviewers.map(r => seenOf(r, rerunOffer(r, roundId, capable))))
+  const rows = JSON.stringify(review.reviewers.map(r => seenOf(r, rerunOffer(r, roundId, capable), roundId)))
   useEffect(() => { reruns.observe(unit, JSON.parse(rows) as Seen[], focusIsFree) }, [reruns, unit, rows])
 }
 
@@ -59,14 +59,12 @@ const Failure = ({ id, failure }: { id: string; failure: RerunFailure | null }) 
   (failure === null ? null : <p id={`${id}-err`} className="fc2-err" role="alert">{failure.text}</p>)
 
 interface WhyProps {
-  id: string; name: string; max: number; why: string; locked: boolean; failure: RerunFailure | null
+  id: string; name: string; max: number; why: string; count: number; over: boolean; locked: boolean; failure: RerunFailure | null
   inputRef: RefObject<HTMLTextAreaElement | null>; onEdit: (v: string) => void
 }
 
-/** The required reason with its live count. No `maxLength`: a longer paste stays whole and says why it cannot be sent. */
-function Why({ id, name, max, why, locked, failure, inputRef, onEdit }: WhyProps) {
-  const count = charCount(why)
-  const over = count > max
+/** The required reason with the live count of what would be posted. No `maxLength`: a longer paste stays whole and says why it cannot be sent. */
+function Why({ id, name, max, why, count, over, locked, failure, inputRef, onEdit }: WhyProps) {
   const invalid = over || failure?.field === true
   const described = [`${id}-effect`, `${id}-count`, ...(failure === null ? [] : [`${id}-err`])].join(' ')
   return <div className="fc2-field">
@@ -98,12 +96,14 @@ function Buttons({ name, ready, locked, onConfirm, onCancel }: ButtonsProps) {
   </div>
 }
 
-/** The reason on show: as sent while its request is out, else as typed. */
+/** The reason on show, as sent while its request is out, else as typed; the shared input check decides whether it may be sent. */
 function reasonOf({ host, terms }: ControlProps, locked: boolean) {
   const slot = host.reruns.slot(host.unit, terms.seen.reviewer)
   const why = locked ? slot?.sent ?? '' : host.reruns.draft(terms.action)
   const max = terms.action.inputs[0]?.max_length ?? 0
-  return { why, max, ready: why.trim() !== '' && charCount(why) <= max, failure: slot?.failure ?? null, focus: slot?.why }
+  const count = charCount(valueOf({ why }, 'why'))
+  const ready = inputErrors(terms.action, { why })['why'] === undefined
+  return { why, max, count, ready, over: !ready && count > 0, failure: slot?.failure ?? null, focus: slot?.why }
 }
 
 function Form({ locked, ...p }: ControlProps & { locked: boolean }) {
@@ -112,7 +112,7 @@ function Form({ locked, ...p }: ControlProps & { locked: boolean }) {
   const { action, name } = terms
   const client = useQueryClient()
   const rootRef = useRef<HTMLDivElement | null>(null)
-  const { why, max, ready, failure, focus } = reasonOf(p, locked)
+  const { why, max, count, over, ready, failure, focus } = reasonOf(p, locked)
   const inputRef = useFocusWhen<HTMLTextAreaElement>(focus)
   const mayFocus = () => focusIsFree() || holdsFocus(rootRef.current)
   const confirm = async () => {
@@ -122,7 +122,7 @@ function Form({ locked, ...p }: ControlProps & { locked: boolean }) {
   }
   return <div ref={rootRef} className="fc2-act fc2-confirm fc2-sr-rerun" data-kind={action.kind} data-confirmation="confirm" role="group" aria-label={`Rerun ${name}`} aria-busy={locked ? 'true' : 'false'}>
     <Effect key="c" id={id} name={name} text={action.consequence_label} />
-    <Why key="w" id={id} name={name} max={max} why={why} locked={locked} failure={failure} inputRef={inputRef} onEdit={v => reruns.edit(terms, v)} />
+    <Why key="w" id={id} name={name} max={max} why={why} count={count} over={over} locked={locked} failure={failure} inputRef={inputRef} onEdit={v => reruns.edit(terms, v)} />
     <Buttons key="row" name={name} ready={ready} locked={locked} onConfirm={() => { void confirm() }} onCancel={() => reruns.cancel(terms)} />
     <span key="p" className="fc2-sr-only" role="status">{locked ? `Submitting the rerun of ${name}\u2026` : ''}</span>
     <Failure key="e" id={id} failure={failure} />
@@ -145,7 +145,7 @@ function Offered({ host, r, action, id }: { host: RerunHost; r: SpecialistReview
   const executor = useActionExecutor(ctx)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const handoffRef = useRef(true)  // the receipt replaces the form, so it takes the focus that form held
-  const terms: RerunTerms = { unit, name: r.name, action, seen: seenOf(r, { action }) }
+  const terms: RerunTerms = { unit, name: r.name, action, seen: seenOf(r, { action }, host.roundId) }
   const settled = executor.settled(action)
   if (settled !== null && settled.phase !== 'refreshing') {
     return <Receipt ctx={ctx} action={action} compact={false} name={`Rerun ${r.name}`} focus={undefined} help={false} rootRef={rootRef} handoffRef={handoffRef} settled={settled} />
