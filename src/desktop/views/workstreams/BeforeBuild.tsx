@@ -6,7 +6,7 @@ import { useFocusWhen } from '../../api/host'
 import { Disclosure } from '../../components/Disclosure'
 import { FramingGlyph } from '../../components/Spine'
 import type { ActionV2, FramingStepV2, WorkstreamDetailResponse } from '../../types/api.generated'
-import type { Place } from '../work/panes'
+import type { Place } from '../work/visits'
 import { FramingPanel, FramingSub } from './StagePanels'
 
 interface Props {

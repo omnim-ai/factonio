@@ -5,7 +5,7 @@ import type { PluginContext, PluginRestOptions, QueryKey } from '@hermes/plugin-
 import type {
   EventsResponse, EvidenceDraftResponse, InboxResponse, InsightsContributorResponse, InsightsDetailResponse, InsightsPerformanceResponse, InsightsResponse, InterventionDetailResponse, InterventionMessageV2, LedgerResponse, PolicyResponse, RepoDetailV2, RepoHarnessV2, ReposResponse,
   ResourceConfirmRequest, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse,
-  StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkActiveResponse, WorkstreamDetailResponse, WorkstreamListResponse,
+  StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkActiveResponse, WorkAllResponse, WorkstreamDetailResponse, WorkstreamListResponse,
 } from '../types/api.generated'
 
 // --- query keys --------------------------------------------------------------------------------
@@ -92,6 +92,8 @@ function hostError(err: Record<string, unknown>): V2ClientError {
 
 /** `focus_session` (global scope only): the server marks each row's `in_session` for that chat. */
 export interface WorkstreamsQuery { scope?: 'global' | 'session'; session_id?: string; focus_session?: string; limit?: number; before?: string; status?: string; repo?: string }
+/** `q`: 1 to 200 characters once trimmed; `tz`: an IANA name; `before`: a served `next_cursor`, with the same filters. */
+export interface WorkAllQuery { repo?: string; status?: string; q?: string; tz?: string; limit?: number; before?: string }
 export interface InboxQuery { scope?: 'global' | 'session'; session_id?: string; focus_session?: string }
 /** Served cursors only: `prior_before` a `prior_next`, `decisions_before` a `decisions_next` (with the same `prior_before`). */
 export interface InboxItemQuery { prior_before?: string | null; decisions_before?: string | null }
@@ -109,6 +111,7 @@ export const QUERY_PARAMS = {
   events: ['since', 'wait'],
   workstreams: ['scope', 'session_id', 'focus_session', 'limit', 'before', 'status', 'repo'],
   workActive: ['repo'],
+  workAll: ['repo', 'status', 'q', 'tz', 'limit', 'before'],
   inbox: ['scope', 'session_id', 'focus_session'],
   inboxItem: ['prior_before', 'decisions_before'],
   trail: ['limit', 'before', 'preset', 'since', 'until', 'repo', 'repo_scope', 'workstream', 'unit', 'q'],
@@ -146,6 +149,7 @@ export const getEvents = (ctx: Rest, query?: EventsQuery, opts?: PluginRestOptio
 export const getWorkstreams = (ctx: Rest, query?: WorkstreamsQuery) =>
   ctx.rest<WorkstreamListResponse>(withQuery('/v2/workstreams', QUERY_PARAMS.workstreams, query))
 export const getWorkActive = (ctx: Rest, query?: { repo?: string }) => ctx.rest<WorkActiveResponse>(withQuery('/v2/work/active', QUERY_PARAMS.workActive, query))
+export const getWorkAll = (ctx: Rest, query?: WorkAllQuery) => ctx.rest<WorkAllResponse>(withQuery('/v2/work/all', QUERY_PARAMS.workAll, query))
 export const getWorkstream = (ctx: Rest, workstream: string, opts?: PluginRestOptions) =>
   ctx.rest<WorkstreamDetailResponse>(`/v2/workstreams/${seg(workstream)}`, opts)
 export const getInbox = (ctx: Rest, query?: InboxQuery) => ctx.rest<InboxResponse>(withQuery('/v2/inbox', QUERY_PARAMS.inbox, query))

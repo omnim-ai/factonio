@@ -13,8 +13,9 @@ from typing import Any, Iterator, Optional
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+from tests.test_desktop_rail_chromium import _probe
 from tests.test_v2_workstreams import API, _client
-from tests.test_work_active import DAG, REPO, _build, _insert, _merge, _start, _store, inbox_fx
+from tests.test_work_active import REPO, _build, _insert, _merge, _store
 
 from factonio.projections import memo, work, work_all  # isort: skip
 
@@ -319,6 +320,168 @@ class TestScale(Route):
             return Counted.reads
 
         self.assertEqual(cost(400) - cost(300), cost(200) - cost(100))
+
+
+# What All shows: its rows, count, notes and controls, and every request it made.
+PAGE_JS = r"""(() => { const l = document.querySelector('.fc2-work-list'), all = s => [...l.querySelectorAll(s)], text = s => all(s).map(e => e.innerText.replace(/\s+/g, ' '));
+  const rows = all('[data-week] [data-row]').map(e => e.dataset.row), doc = document.documentElement, a = document.activeElement;
+  return { rows: rows.length, twice: rows.length - new Set(rows).size, first: rows[0] ?? null, total: text('[data-part=total]')[0] ?? null, notes: text('[role=alert]'), state: text('[data-state=loading]')[0] ?? null, none: text('[data-empty]')[0] ?? null,
+    limited: text('[data-part=limited]')[0] ?? null, older: all('.fc2-ws').length, find: all('.fc2-work-find').length, weeks: all('[data-week]').map(w => [w.dataset.week, Number(w.querySelector('.fc2-sec-note').textContent), w.querySelectorAll('[data-row]').length]),
+    asked: window.__harnessRequests.filter(r => r.path.startsWith('/v2/work/all')).map(r => r.path), focus: a.dataset.row ?? a.dataset.action ?? a.dataset.filter ?? a.className, wide: doc.scrollWidth > innerWidth || l.scrollWidth > l.clientWidth, errors: (window.__pageErrors ?? []).length }; })()"""
+# Replies of the history the test holds back (`held`), refuses (`refuse`) or lets through.
+FAULT_JS = r"""window.held = []; window.refuse = null; globalThis.__fcRestFault = path => { if (!path.startsWith('/v2/work/all')) return undefined;
+  if (window.refuse !== null && window.refuse.only.test(path)) return Promise.reject({ status: window.refuse.status, body: { detail: { code: window.refuse.code ?? 'store_unavailable', message: 'The Trail is locked.' } } });
+  return window.holding ? new Promise(done => { const fault = globalThis.__fcRestFault; window.held.push([path, () => { globalThis.__fcRestFault = undefined; done(window.answer(path)); globalThis.__fcRestFault = fault; }]); }) : undefined; };
+  window.answer = undefined; import('/__harness/mock-data.js').then(m => { window.answer = m.v2Fixture; });"""
+REFUSE_JS = "window.refuse = { only: /%s/, status: %d, code: %s }"
+RELEASE_JS = "window.held.find(([path]) => %s)[1]()"
+
+
+class TestPageInChromium(unittest.TestCase):
+    """The `work-all` scene under the host's real React: the page beside a server that is late, fails, moved on or is older."""
+
+    seen: dict[str, Any]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.seen = _probe("real", cls._run)
+
+    @staticmethod
+    def _run(_mod: Any, page: Any, base: str) -> dict[str, Any]:
+        page.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 700, "deviceScaleFactor": 1, "mobile": False})
+        page.send("Emulation.setTimezoneOverride", {"timezoneId": "Asia/Tokyo"})
+        out: dict[str, Any] = {}
+
+        def do(js: str, ms: int = 200) -> Any:
+            page.evaluate(f"(() => {{ {js} }})()")
+            page.settle(ms)
+            return page.evaluate(PAGE_JS)
+
+        def start(name: str) -> None:
+            """Active, with the replies of All under the test's hand."""
+            page.goto(f"{base}/__harness/dashboard.html?tab=work&scene=work-all&visit={name}#/factonio?tab=work")
+            page.settle(400)
+            do(FAULT_JS)
+
+        def find(text: str, ms: int = 450) -> Any:
+            page.evaluate("(e => { e.focus(); e.select(); })(document.querySelector('[data-filter=q]'))")
+            page.send("Input.insertText", {"text": text})
+            page.settle(ms)
+            return page.evaluate(PAGE_JS)
+
+        def click(action: str) -> Any:
+            page.evaluate(f"document.querySelector('.fc2-work-list [data-action={action}]').focus()")
+            page.press("Enter", 250)
+            return page.evaluate(PAGE_JS)
+
+        show = "[...document.querySelectorAll('.fc2-work-bar .fc2-seg-btn')].find(b => b.dataset.value === 'all').click();"
+        refresh = "window.__fcMock.__version++; import('react').then(r => r.__rerender());"
+        start("pages")
+        out["pages"] = [do(show), click("load-more"), click("load-more")]
+        out["found"] = [find("  #70421 "), find("COPPER finch"), find("x" * 200), find("y" * 201), find("no such river")]
+        out["cleared"] = click("clear-filters")
+
+        start("late")
+        do(show)
+        do("window.holding = true;")
+        find("chart")
+        out["late"] = [find("frost"), do(RELEASE_JS % "path.includes('q=frost')"), do(RELEASE_JS % "path.includes('q=chart')")]
+        find("snow")
+        find("lake")
+        out["late"] += [do(RELEASE_JS % "path.includes('q=snow')"), do(RELEASE_JS % "path.includes('q=lake')")]
+
+        start("fails")
+        do(REFUSE_JS % (".", 503, "null"))
+        out["first"] = [do(show)]
+        do("window.refuse = null;")
+        out["first"].append(click("retry-read"))
+        do(REFUSE_JS % ("before=", 503, "null"))
+        out["next"] = [click("load-more")]
+        do("window.refuse = null;")
+        out["next"].append(click("retry-read"))
+        do(REFUSE_JS % (".", 503, "null"))
+        out["refresh"] = [do(refresh)]
+        out["refresh"].append(find("lake"))
+        do("window.refuse = null;")
+        out["refresh"].append(click("retry-read"))
+
+        start("stale")
+        do(show)
+        page.evaluate("import('/__harness/mock-data.js').then(m => m.bootPlugin)")
+        do("const all = globalThis.__fcV2Scene.wkAll; globalThis.__fcV2Scene.wkAll = () => all().map((w, i) => (i === 3 ? { ...w, title: 'Renamed since' } : w));")
+        out["stale"] = [click("load-more"), click("restart-history"), click("load-more")]
+
+        for status in (404, 405, 500):
+            start(f"older{status}")
+            do(REFUSE_JS % (".", status, "null"))
+            out[f"older{status}"] = [do(show)]
+        page.send("Emulation.setTimezoneOverride", {"timezoneId": ""})
+        return out
+
+    def test_pages_join_a_split_week_once_and_focus_the_first_new_row(self) -> None:
+        one, two, three = self.seen["pages"]
+        self.assertEqual([(p["rows"], p["twice"], p["total"]) for p in (one, two, three)], [(50, 0, "150 Workstreams"), (100, 0, "150 Workstreams"), (150, 0, "150 Workstreams")])
+        week, count, shown = one["weeks"][-1]
+        self.assertGreater(count, shown)  # the first page ends inside a week, which says its whole count
+        self.assertIn([week, count, count], two["weeks"])
+        self.assertEqual([len({w[0] for w in p["weeks"]}) for p in (one, two, three)], [len(p["weeks"]) for p in (one, two, three)])
+        self.assertTrue(all(count == shown for _, count, shown in three["weeks"]))
+        self.assertNotIn(two["focus"], ("load-more", ""))
+        self.assertIn("tz=Asia%2FTokyo", one["asked"][0])
+        self.assertNotIn("q=", one["asked"][0])
+
+    def test_a_search_is_trimmed_checked_before_it_is_sent_and_cleared(self) -> None:
+        number, title, longest, over, none = self.seen["found"]
+        self.assertEqual([(p["first"], p["rows"], p["total"]) for p in (number, title)], [("autumn-relay", 1, "1 Workstream")] * 2)
+        self.assertIn("q=%2370421&", number["asked"][-1])
+        self.assertIn("No Workstreams match", longest["none"])
+        self.assertEqual((over["notes"], over["rows"], over["none"], over["asked"]), (["Search with at most 200 characters."], 0, None, longest["asked"]))
+        self.assertEqual((none["total"], none["rows"], none["focus"]), ("0 Workstreams", 0, "q"))
+        self.assertIn("No Workstreams match", none["none"])
+        self.assertEqual((self.seen["cleared"]["total"], self.seen["cleared"]["none"]), ("150 Workstreams", None))
+
+    def test_a_reply_to_an_earlier_search_never_replaces_a_newer_one(self) -> None:
+        waiting, newest, late, early, answered = self.seen["late"]
+        self.assertEqual((waiting["rows"], waiting["none"], waiting["total"], waiting["state"]), (0, None, None, "Loading\u2026"))
+        self.assertGreater(newest["rows"], 0)
+        self.assertIn("frost", newest["first"])
+        self.assertEqual({k: late[k] for k in ("rows", "first", "total")}, {k: newest[k] for k in ("rows", "first", "total")})
+        self.assertEqual((early["rows"], early["state"]), (0, "Loading\u2026"))  # the older reply came first
+        self.assertIn("lake", answered["first"])
+
+    def test_a_failed_read_keeps_the_known_rows_and_is_never_an_empty_answer(self) -> None:
+        first, again = self.seen["first"]
+        self.assertEqual((first["notes"], first["none"], first["total"], first["limited"]), (["The Trail is locked. Retry"], None, None, None))
+        self.assertEqual(again["rows"], 50)
+        more, joined = self.seen["next"]
+        self.assertEqual((more["rows"], more["notes"], more["total"]), (50, ["Could not read more of the history: The Trail is locked. Retry"], "150 Workstreams"))
+        self.assertEqual((joined["rows"], joined["twice"], joined["notes"]), (100, 0, []))
+        kept, search, found = self.seen["refresh"]
+        self.assertEqual((kept["rows"], kept["notes"]), (100, ["Could not refresh the history: The Trail is locked. Retry"]))
+        self.assertEqual((search["rows"], search["none"], search["notes"]), (0, None, ["The Trail is locked. Retry"]))
+        self.assertGreater(found["rows"], 0)
+
+    def test_a_page_that_no_longer_follows_offers_a_fresh_start_and_mixes_nothing(self) -> None:
+        stale, fresh, more = self.seen["stale"]
+        self.assertEqual((stale["rows"], stale["twice"], len(stale["notes"])), (50, 0, 1))
+        self.assertIn("Start again", stale["notes"][0])
+        self.assertEqual((fresh["rows"], fresh["notes"], fresh["focus"]), (50, [], fresh["first"]))
+        self.assertEqual((more["rows"], more["twice"], more["notes"]), (100, 0, []))
+
+    def test_only_a_backend_without_the_route_keeps_the_older_history(self) -> None:
+        for status in (404, 405):
+            with self.subTest(status=status):
+                older = self.seen[f"older{status}"][0]
+                self.assertIn("newer Factonio backend", older["limited"])
+                self.assertEqual((older["older"], older["find"], older["notes"]), (50, 0, []))
+        failed = self.seen["older500"][0]
+        self.assertEqual((failed["limited"], failed["older"], failed["notes"]), (None, 0, ["The Trail is locked. Retry"]))
+
+    def test_nothing_overflows_or_throws(self) -> None:
+        for name, looks in self.seen.items():
+            for look in looks if isinstance(looks, list) else [looks]:
+                with self.subTest(name=name):
+                    self.assertEqual((look["wide"], look["errors"]), (False, 0))
 
 
 if __name__ == "__main__":

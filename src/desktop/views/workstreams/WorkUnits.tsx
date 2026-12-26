@@ -4,7 +4,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { CiClock } from '../../api/ciRefresh'
 import { useFocusWhen } from '../../api/host'
 import type { Go as Reveal } from '../../api/host'
-import { useState } from '../../api/runtime'
+import { useEffect, useState } from '../../api/runtime'
 import { ciView, compactWord, useManualRefresh } from '../../components/CiEvidence'
 import { Disclosure } from '../../components/Disclosure'
 import type { GlyphKind } from '../../components/Glyph'
@@ -12,7 +12,7 @@ import type { DependencyNodeV2, UnitDetailV2, WorkPlannedV2, WorkUnitRefV2, Work
 import { Tone } from '../inbox/text'
 import { noUnitsCopy } from '../rail/WorkstreamMenu'
 import { unitDomId } from '../work/panes'
-import type { Place } from '../work/panes'
+import type { Place } from '../work/visits'
 import type { Go } from './route'
 import { useBlockedReason } from './UnitFacts'
 import { ReasonLine, byUnitKey } from './UnitRow'
@@ -91,6 +91,15 @@ function PlannedRow({ entry, ...p }: Shared & { entry: WorkPlannedV2 }) {
 
 const DONE = 'done'
 
+/** Whether the settled Units are shown: as the owner left them here; a Unit just left is, when this visit says nothing else. */
+function useDone(place: Place, settled: ReadonlySet<string>): boolean {
+  const held = place.fold(DONE)
+  const holdsLeft = place.left !== null && settled.has(place.left) && (place.isOver || held === undefined)
+  // From here on it is as this visit has it, so what is opened next does not close it.
+  useEffect(() => { if (holdsLeft) place.onFold(DONE, true) })
+  return holdsLeft || held === true
+}
+
 /** The rows of `view`; a chip leads to its row, opening the fold that holds it. */
 function Rows({ view, detail, place, ...rest }: Pick<Shared, 'ctx' | 'go' | 'clock'> & { view: WorkViewV2; detail: WorkstreamDetailResponse; place: Place }) {
   const [target, setTarget] = useState<Target | null>(null)
@@ -107,7 +116,7 @@ function Rows({ view, detail, place, ...rest }: Pick<Shared, 'ctx' | 'go' | 'clo
   }
   const shared: Shared = { ...rest, ws: detail.workstream, units, nodes, nodeOf, target, onTarget, blockedOf }
   const started = (entries: readonly WorkUnitRefV2[]) => entries.flatMap(e => { const unit = units.get(e.key); return unit === undefined ? [] : [<StartedRow key={e.key} {...shared} entry={e} unit={unit} plan={plan.length > 0} />] })
-  const open = place.fold(DONE) ?? (place.from !== null && settled.has(place.from))
+  const open = useDone(place, settled)
   return <>
     <ul key="open" className="fc2-wunits" aria-labelledby="fc2-units-h">{started(view.open)}{view.planned.map(e => <PlannedRow key={`planned:${e.slug}`} {...shared} entry={e} />)}</ul>
     {view.done.length === 0 ? null : <div key="done" className="fc2-wunits-done" data-section="done-units">

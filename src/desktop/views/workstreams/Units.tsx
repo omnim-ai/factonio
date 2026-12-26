@@ -11,6 +11,7 @@ import { noUnitsCopy } from '../rail/WorkstreamMenu'
 import type { Go } from './route'
 import type { Named } from './UnitRow'
 import { ReasonLine, UnitList, UnitRow, byUnitKey, rowState } from './UnitRow'
+import type { Keep } from '../../components/Disclosure'
 
 export const INVESTIGATE = 'investigate'
 
@@ -88,7 +89,7 @@ function PlanTable({ ctx, detail, byKey, plan, go, taxonomy }: { ctx: PluginCont
 }
 
 /** The workstream's Units: the plan table when a plan with nodes is served (even before the first unit), else the list. */
-export function UnitsSection({ ctx, detail, go, taxonomy }: { ctx: PluginContext; detail: WorkstreamDetailResponse; go: Go; taxonomy: TaxonomyResponse | undefined }) {
+export function UnitsSection({ ctx, detail, go, taxonomy, keep }: { keep: Keep; ctx: PluginContext; detail: WorkstreamDetailResponse; go: Go; taxonomy: TaxonomyResponse | undefined }) {
   const plan = detail.dependency_plan ?? null
   const planned = plan !== null && plan.nodes.length > 0 ? plan : null
   const byKey = byUnitKey(detail.units)
@@ -97,6 +98,6 @@ export function UnitsSection({ ctx, detail, go, taxonomy }: { ctx: PluginContext
     <h3 key="h" id="fc2-units-h" className="fc2-sec-head">{'Units'}</h3>
     {planned !== null
       ? <PlanTable key="p" ctx={ctx} detail={detail} byKey={byKey} plan={planned} go={go} taxonomy={taxonomy} />
-      : <UnitList key="l" ctx={ctx} units={detail.units} byKey={byKey} taxonomy={taxonomy} doneId={domId('ovdone', detail.workstream)} current={() => false} onOpen={key => go({ unit: key, stage: null })} />}
+      : <UnitList key="l" ctx={ctx} units={detail.units} byKey={byKey} taxonomy={taxonomy} doneId={domId('ovdone', detail.workstream)} keep={keep} current={() => false} onOpen={key => go({ unit: key, stage: null })} />}
   </section>
 }

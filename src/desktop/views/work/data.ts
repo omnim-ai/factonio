@@ -1,16 +1,21 @@
 // The Work index read (`GET /v2/work/active`): the served groups, and the same groups without what the owner already
 // decided here. Membership, order, summaries and counts are the server's.
-import type { PluginContext, UseQueryResult } from '@hermes/plugin-sdk'
+import type { PluginContext, QueryKey, UseQueryResult } from '@hermes/plugin-sdk'
 import { useActionExecutor } from '../../api/actions'
 import { inLane } from '../../api/lanes'
 import { useCapabilityQuery } from '../../api/live'
 import { getOrCreate } from '../../api/registry'
-import { getWorkActive, parseV2Error, v2Key } from '../../api/v2'
+import { getWorkActive, parseV2Error, taxonomyLabel, v2Key } from '../../api/v2'
 import { plural } from '../../pure/formatters'
 import type { InboxResponse, WorkActiveResponse, WorkRowV2, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
+import { useTaxonomy } from '../workstreams/data'
 
 const NO_ROUTE: ReadonlySet<number | null> = new Set([404, 405])
+
+/** The backend answered that it has no such route: an older one, not a failure. */
+export const isMissingRoute = (query: Pick<UseQueryResult<unknown>, 'data' | 'isError' | 'error'>): boolean =>
+  query.data === undefined && query.isError && NO_ROUTE.has(parseV2Error(query.error).status)
 
 const activeKey = (repo: string | null) => v2Key('work', 'active', repo ?? '')
 
@@ -19,8 +24,7 @@ export function useWorkActive(ctx: PluginContext, repo: string | null) {
   const { enabled, query, paused } = useCapabilityQuery<WorkActiveResponse>(ctx, 'v2_work_active', {
     queryKey: activeKey(repo), queryFn: () => getWorkActive(ctx, repo === null ? {} : { repo }),
   })
-  const missing = query.data === undefined && query.isError && NO_ROUTE.has(parseV2Error(query.error).status)
-  return { query, paused, served: enabled && !missing }
+  return { query, paused, served: enabled && !isMissingRoute(query) }
 }
 
 export interface Section { readonly rows: readonly WorkRowV2[]; readonly decisions: number }
@@ -91,22 +95,29 @@ const listedIn = perResponse((r: WorkActiveResponse) => {
   }
 })
 
+/** The Inbox, and where each ask of the read at `key` stands against it and what was decided here. */
+function useStandings(ctx: PluginContext) {
+  const executor = useActionExecutor(ctx)
+  const { inbox, paused } = useGlobalInbox(ctx)
+  const asks = inbox.data === undefined ? NONE_ASKED : askedIn(inbox.data)
+  const open = idsOf(executor.pending(asks.needs))
+  const listed = idsOf(executor.listed(asks.needs))
+  const standingIn = (key: QueryKey): StandingOf => id => {
+    if (open.has(id)) return 'open'
+    if (asks.ids.has(id)) return listed.has(id) ? 'receipt' : 'gone'
+    const left = executor.left(id, key)
+    return left === 'spent' ? 'gone' : left ?? 'open'
+  }
+  return { inbox, paused, asks, open, standingIn }
+}
+
 /** The served groups of `repo`, less every decision recorded here since: it leaves the counts at once and stays out of
  * them, whichever of the index and the Inbox is read again first. */
 export function useActiveIndex(ctx: PluginContext, repo: string | null, query: UseQueryResult<WorkActiveResponse>): ActiveIndex | null {
-  const executor = useActionExecutor(ctx)
-  const { inbox, paused } = useGlobalInbox(ctx)
-  const { needs, ids: asked } = inbox.data === undefined ? NONE_ASKED : askedIn(inbox.data)
+  const { inbox, paused, asks: { needs, ids: asked }, open, standingIn } = useStandings(ctx)
   const { data } = query
   if (data === undefined) return null
-  const open = idsOf(executor.pending(needs))
-  const listed = idsOf(executor.listed(needs))
-  const standing: StandingOf = id => {
-    if (open.has(id)) return 'open'
-    if (asked.has(id)) return listed.has(id) ? 'receipt' : 'gone'
-    const left = executor.left(id, activeKey(repo))
-    return left === 'spent' ? 'gone' : left ?? 'open'
-  }
+  const standing = standingIn(activeKey(repo))
   const sections = new Map(data.groups.map(g => [String(g.kind), sectionOf(g.rows, standing)]))
   const { asks: named, workstreams } = listedIn(data)
   const unlisted = new Set(isCurrent(inbox, paused) ? [...named].filter(id => !asked.has(id) && standing(id) === 'open') : [])
@@ -130,5 +141,24 @@ export function useStatusLabels(ctx: PluginContext, repo: string | null): (w: La
   const inbox = useGlobalInbox(ctx).inbox.data
   const asked = inbox === undefined ? NONE_ASKED.workstreams : askedIn(inbox).workstreams
   const unfinished = query.isError || paused || query.data === undefined ? NONE_ASKED.workstreams : listedIn(query.data).unfinished
-  return w => (w.finished === true && !asked.has(w.workstream) && !unfinished.has(w.workstream) ? 'Finished' : w.status_label)
+  return w => (w.finished === true && !asked.has(w.workstream) && !unfinished.has(w.workstream) ? FINISHED : w.status_label)
+}
+
+/** What a Workstream reads once its work has settled; its served status stays as it is. */
+export const FINISHED = 'Finished'
+
+/** A row of the history read at `key` as `Active` has it: less what was decided here, and `Finished` only while neither the
+ * list nor the Inbox shows it with something left. */
+export function useHistoryRow(ctx: PluginContext, repo: string | null, key: QueryKey): (row: WorkRowV2) => WorkRowV2 {
+  const { asks, standingIn } = useStandings(ctx)
+  const { query, paused } = useWorkActive(ctx, repo)
+  const unfinished = query.isError || paused || query.data === undefined ? NONE_ASKED.workstreams : listedIn(query.data).unfinished
+  const taxonomy = useTaxonomy(ctx)
+  const standing = standingIn(key)
+  return served => {
+    const row = unspent(served, standing)
+    if (row.status_label !== FINISHED || row.workstream === null) return row
+    const isOpen = asks.workstreams.has(row.workstream) || unfinished.has(row.workstream)
+    return isOpen ? { ...row, status_label: taxonomyLabel(taxonomy, 'workstream_statuses', String(row.status)) } : row
+  }
 }

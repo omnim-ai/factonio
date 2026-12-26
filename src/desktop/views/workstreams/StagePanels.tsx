@@ -23,6 +23,7 @@ import { phaseName } from '../rail/SpineLanes'
 import { useTaxonomy } from './data'
 import { Group, RetryPanel } from './RetryPanel'
 import { CardRow, PastRow, RoundList, ServedState, VendorChip } from './Rounds'
+import type { Keep } from '../../components/Disclosure'
 
 /** Served actions; `emphasis`: the first is the one filled button (the selected needs-you item's). */
 export const Actions = ({ ctx, actions, emphasis = false }: { ctx: PluginContext; actions: readonly ActionV2[]; emphasis?: boolean }) =>
@@ -211,7 +212,7 @@ function GatePanel({ ctx, unit, ci, refreshAbove = false }: { ctx: PluginContext
   </>
 }
 
-export interface PanelProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; refreshAbove?: boolean }
+export interface PanelProps { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; refreshAbove?: boolean; keep: Keep }
 type UnitPanelProps = PanelProps & { unit: UnitDetailV2; ci: CiShownAt }
 
 const PANELS: Readonly<Record<string, (p: UnitPanelProps) => ReactNode>> = {

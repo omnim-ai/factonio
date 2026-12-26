@@ -20,11 +20,12 @@ import { plural } from '../../pure/formatters'
 import type { ActionV2, InboxItemV2, InterventionConditionV2, InterventionResponseV2, InterventionV2, TaxonomyResponse } from '../../types/api.generated'
 import { useTaxonomy } from '../workstreams/data'
 import { Comments, DetailStatus, Disc, MessageBlock, Prior, Technical, Tried, useInterventionDetail } from './InterventionMore'
-import { itemSig, useOpenDiscs, useSnapshot } from './snapshot'
-import type { CardSnapshot, DetailState, Open } from './snapshot'
+import { itemSig, useDiscs, useSnapshot } from './snapshot'
+import type { CardSnapshot, DetailState } from './snapshot'
 import { RejectionChoice, isDismissed, pairOf, rejectionChoice } from './RejectionChoice'
 import { FileName, Tone, createdAgo } from './text'
 import { WorkerAnswer } from './WorkerAnswer'
+import type { Keep } from '../../components/Disclosure'
 
 // The open enums' values this card knows (spec: an unknown one presents the card as a `message` / `legacy` one).
 const TYPES: ReadonlySet<string> = new Set(['decision', 'blocker', 'message', 'gate'])
@@ -268,6 +269,8 @@ interface CardProps {
   decision?: DecisionSlot
   /** The item's row shows its actions and choice, so the card shows neither. */
   actionsElsewhere?: boolean
+  /** Keeps its disclosures; else they are its item's, wherever it is shown. */
+  keep?: Keep | undefined
 }
 
 /** The header: the headline in full (else the title; in the rail the row's head carries it), type · title ·
@@ -318,17 +321,17 @@ function MessageStart({ item, detail }: { item: InboxItemV2; detail: DetailState
   </Sec>
 }
 
-interface MoreProps { item: InboxItemV2; detail: DetailState; open: Open; toggle: (k: string, dflt: boolean) => void; label: (t: string) => string }
+interface MoreProps { item: InboxItemV2; detail: DetailState; fold: Keep['fold']; onFold: Keep['onFold']; label: (t: string) => string }
 
 /** A detail that cannot be matched to this request (`unkeyed`): the card shows the list's item alone. */
 const Unkeyed = ({ detail }: { detail: DetailState }) =>
   detail.state === 'unkeyed' ? <p className="fc2-note" data-state="unkeyed" role="status">{'Details unavailable. The worker message, comments and history could not be matched to this request.'}</p> : null
 
 /** The supporting disclosures from the detail (each only when it has content), then `Technical details`. */
-function More({ item, detail, open, toggle, label }: MoreProps) {
+function More({ item, detail, fold, onFold, label }: MoreProps) {
   const id = (k: string) => `fc2-iv-${item.id.replace(/[^A-Za-z0-9_-]+/g, '-')}-${k}`
   const disc = (k: string, name: string, dflt: boolean, body: () => ReactNode) =>
-    <Disc key={k} id={id(k)} name={name} open={open[k] ?? dflt} onToggle={() => toggle(k, dflt)}>{body}</Disc>
+    <Disc key={k} id={id(k)} name={name} open={fold(k) ?? dflt} onToggle={() => onFold(k, !(fold(k) ?? dflt))}>{body}</Disc>
   return <div className="fc2-iv-more">
     <DetailStatus key="st" detail={detail} messageMissing={ivOf(item) !== null && item.kind === 'reply_blocked'} />
     <Unkeyed key="unkeyed" detail={detail} />
@@ -442,10 +445,10 @@ function AnswerBody({ ctx, item, iv, actions, compact, onDone }: { iv: Intervent
 /** Under an answerable question: unsent drafts, then the rest of the Card (who can act, the worker's reason for its
  * recommendation, its message and history). */
 function AnswerMore({ ctx, compact, ...more }: MoreProps & { ctx: PluginContext; compact: boolean }) {
-  const { item, open, toggle } = more
+  const { item, fold, onFold } = more
   const iv = ivOf(item)
   const disc = (k: string, name: string, body: () => ReactNode) =>
-    <Disc key={k} id={`fc2-iv-${item.id.replace(/[^A-Za-z0-9_-]+/g, '-')}-${k}`} name={name} open={open[k] ?? false} onToggle={() => toggle(k, false)}>{body}</Disc>
+    <Disc key={k} id={`fc2-iv-${item.id.replace(/[^A-Za-z0-9_-]+/g, '-')}-${k}`} name={name} open={fold(k) ?? false} onToggle={() => onFold(k, !(fold(k) ?? false))}>{body}</Disc>
   return <div className="fc2-iv-more">
     {offersDrafts(item, compact) ? disc('drafts', 'Draft in chat instead', () => <DraftResponses ctx={ctx} item={item} compact={compact} />) : null}
     {disc('card', 'Card details', () => <>
@@ -497,21 +500,20 @@ const useChecked = (ctx: PluginContext, id: string, variant: Variant) =>
  * it is of the same request (`request_key`); a detail of another request is read again a bounded number of times.
  * After an answer, the item read since stands in for whatever its own list still holds (`useCurrentItem`).
  */
-export function InterventionCard({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere }: CardProps) {
+export function InterventionCard({ ctx, item: given, variant = 'page', actions: actionsOf = servedActions, focus, decision, actionsElsewhere, keep }: CardProps) {
   const taxonomy = useTaxonomy(ctx)
   const executor = useActionExecutor(ctx)
   const listed = useCurrentItem(ctx, given)
   const read = useInterventionDetail(ctx, listed)
   const snap = useSnapshot(listed, read.detail, read.busy)
-  const [open, setOpen] = useOpenDiscs(ctx, listed.id)
+  const { fold, onFold } = useDiscs(ctx, listed.id, keep)
   const [checked, setChecked] = useChecked(ctx, listed.id, variant)
-  const toggle = (k: string, dflt: boolean) => setOpen(o => ({ ...o, [k]: !(o[k] ?? dflt) }))
   const { detail, settled } = snap
   const item = withCheck(snap.item, checked)
   const sig = itemSig(snap.item)
   const iv = ivOf(item)
   const closed = isClosed(detail, item.actions.map(a => executor.settled(a)))
-  const lead = closed ? null : <Lead key="lead" iv={iv} detail={detail} openComments={() => setOpen(o => ({ ...o, card: true, comments: true }))} />
+  const lead = closed ? null : <Lead key="lead" iv={iv} detail={detail} openComments={() => { onFold('card', true); onFold('comments', true) }} />
   const label = (t: string) => (TYPES.has(t) ? taxonomyLabel(taxonomy, 'intervention_types', t) : 'Message')
   const onDone = (r: unknown) => { snap.onPosted(); setChecked(checkedOf(sig, r)) }
   return <div className="fc2-iv" data-type={iv?.type ?? 'none'} data-provenance={iv?.provenance ?? 'none'} data-variant={variant} data-settled={settled ? 'true' : 'false'} data-read={snap.state}>
@@ -520,6 +522,6 @@ export function InterventionCard({ ctx, item: given, variant = 'page', actions: 
     {closed
       ? <p key="closed" className="fc2-note" data-state="closed" role="status">{'Closed. This was handled since the list was read.'}</p>
       : [<Body key="body" ctx={ctx} item={item} actions={actionsOf(snap.item)} detail={detail} compact={variant === 'rail'} onDone={onDone} focus={focus} slot={decision} own={!actionsElsewhere} />,
-        <Supporting key="more" ctx={ctx} compact={variant === 'rail'} item={item} detail={detail} open={open} toggle={toggle} label={label} />]}
+        <Supporting key="more" ctx={ctx} compact={variant === 'rail'} item={item} detail={detail} fold={fold} onFold={onFold} label={label} />]}
   </div>
 }

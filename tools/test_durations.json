@@ -411,6 +411,7 @@
   "tests.test_watchdog_metrics_api.TestWorkstreamModes": 6.6,
   "tests.test_watchdog_metrics_api.TestWorkstreamUnitProjection": 9.8,
   "tests.test_work_active": 65.3,
+  "tests.test_work_all": 40.0,
   "tests.test_work_detail": 160.0,
   "tests.test_workstream_card_attention": 27.1,
   "tests.test_workstream_done": 100.3,

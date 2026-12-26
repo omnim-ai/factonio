@@ -1,4 +1,5 @@
-"""README capture harness: the Work index and `work_view` of every scene, and the dashboard's `?scene=work-active|work-detail`.
+"""README capture harness: the Work index, history and `work_view` of every scene, and the dashboard's
+`?scene=work-active|work-detail|work-all`.
 
 Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers).
 
@@ -9,6 +10,10 @@ Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers).
   Retry decision and a rejection on one Unit and a question to the Workstream itself; a question belongs to no
   Workstream; the rest is moving, paused, uncertain, finished, idle or Done. A countersign, a Retry decision, a
   Pause or a Resume sent here is simulated and served as recorded. Synthetic: no live store, Repository or person.
+- `workAll(query)` answers `GET /v2/work/all` over the same list: filters, the literal search, Monday weeks in `tz`, pages,
+  and the refusal of bad input (422), of a cursor of other filters (422) and of one whose rows changed (409).
+- `?scene=work-all`: the page of `work-active` where the old Done Workstream Autumn Relay, past the first page, has the Unit
+  Copper Finch with Change 70421; the 50th row falls inside a week.
 - `withWorkView(route, detail)` adds the `work_view` that `projections/work_detail.py` serves to a scene's detail; a scene of
   an older backend serves `work_view: null` and keeps it.
 - `?scene=work-detail`: the same page, where Signal Orchard has a plan: open Units (two of one title), a queued one, one
@@ -65,6 +70,60 @@ function workActive(query) {
     outside: { ...wkSection(outside), decision_count: wkDecisions(outside) }, partial: false };
 }
 
+const WK_STATUSES = ['needs_you', 'in_progress', 'attention', 'waiting', 'done'];
+const wkRefuse = (status, code, message) => Promise.reject({ status, body: { detail: { code, message } } });
+const wkBad = (message) => wkRefuse(422, 'invalid_request', message);
+const wkHash = (value) => { let h = 5381; for (const c of JSON.stringify(value)) h = (Math.imul(h, 33) ^ c.codePointAt(0)) >>> 0; return h.toString(16).padStart(8, '0'); };
+function wkWeek(ms, tz) {
+  if (ms === null) return null;
+  const at = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(ms).map(p => [p.type, p.value]));
+  const day = new Date(Date.UTC(Number(at.year), Number(at.month) - 1, Number(at.day)));
+  day.setUTCDate(day.getUTCDate() - (day.getUTCDay() + 6) % 7);
+  return day.toISOString().slice(0, 10);
+}
+function wkFound(w, q) {
+  const texts = [w.title, w.workstream, ...w.units.map(u => u.title), ...(w.dependency_plan?.nodes ?? []).map(n => n.title)];
+  const number = /^#?([0-9]+)$/u.exec(q)?.[1];
+  return texts.some(t => t.toLowerCase().includes(q)) || (number !== undefined && w.units.some(u => String(u.change?.change_id ?? '').includes(number)));
+}
+/** The filters of a query, or the message that refuses it. */
+function wkAllQuery(query) {
+  const p = new URLSearchParams(query);
+  const names = [...p.keys()];
+  if (names.some(n => !['repo', 'status', 'q', 'tz', 'limit', 'before'].includes(n)) || new Set(names).size !== names.length) return 'Unknown or repeated query parameter.';
+  const [repo, status, tz, limit] = [p.get('repo'), p.get('status'), p.get('tz') ?? 'UTC', p.get('limit') ?? '50'];
+  const q = p.has('q') ? p.get('q').trim() : null;
+  if (repo !== null && !v2Fixture('/v2/repos')?.repos.some(r => r.slug === repo)) return 'repo must be a registered slug.';
+  if (status !== null && !WK_STATUSES.includes(status)) return 'status must be one of the five statuses.';
+  if (q !== null && (q === '' || [...q].length > 200)) return 'q must have 1 to 200 characters besides surrounding spaces.';
+  if (!/^[1-9][0-9]{0,2}$/u.test(limit) || Number(limit) > 200) return 'limit must be an integer 1..200.';
+  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); } catch { return 'tz must be an IANA time zone name.'; }
+  return { repo, status, tz, q: q === null ? null : q.toLowerCase(), limit: Number(limit), before: p.get('before') };
+}
+/** `GET /v2/work/all` over what this page serves. */
+function workAll(query) {
+  const f = wkAllQuery(query);
+  if (typeof f === 'string') return wkBad(f);
+  const { limit, before, ...filters } = f;
+  const full = v2Fixture('/v2/repos')?.repos.find(r => r.slug === f.repo)?.repo;
+  const items = v2Fixture('/v2/inbox?scope=global')?.items ?? [];
+  const list = globalThis.__fcV2Scene?.wkAll?.() ?? v2Fixture('/v2/workstreams?scope=global')?.workstreams ?? [];
+  const rows = wkSection(list.filter(w => (f.repo === null || [f.repo, full].includes(w.repo)) && (f.status === null || w.status === f.status) && (f.q === null || wkFound(w, f.q)))
+    .map(w => wkRow(w, items.filter(i => i.workstream === w.workstream)))).rows.map(row => [wkWeek(row.created_ms, f.tz), row]);
+  const snapshot = wkHash(rows);
+  const cursor = (at) => `${at}.${wkHash([filters, at])}.${snapshot}`;
+  const from = before === null ? 0 : Number(before.split('.')[0]);
+  if (before !== null && before.split('.')[1] !== wkHash([filters, from])) return wkBad('before must be the next_cursor of a page with the same filters.');
+  if (before !== null && before !== cursor(from)) return wkRefuse(409, 'stale_snapshot', 'The history changed since this page was read. Start again from the first page.');
+  const weeks = [];
+  for (const [start, row] of rows.slice(from, from + limit)) {
+    if (weeks.at(-1)?.start !== start) weeks.push({ start, count: rows.filter(([s]) => s === start).length, rows: [] });
+    weeks.at(-1).rows.push(row);
+  }
+  const more = from + limit < rows.length;
+  return { weeks, total_count: rows.length, has_more: more, next_cursor: more ? cursor(from + limit) : null, partial: false };
+}
+
 const wkLower = (s) => `${s[0].toLowerCase()}${s.slice(1)}`;
 /** `retry_limit.blocked_reason` of the steps these scenes serve. */
 const wkHeld = ({ state, sentence, assessment: a, decision: d }) => (state === 'amendment' && d ? `You chose ${wkLower(d.choice_label)}. ${sentence.replace('the amendment', 'its amendment')}`
@@ -86,7 +145,7 @@ export function withWorkView(route, detail) {
     item_ids: items.filter(i => !keys.has(i.unit_key)).map(i => i.id), uncertain: note } };
 }
 
-// ===== v2 fixtures: `?scene=work-active` and `?scene=work-detail` =====
+// ===== v2 fixtures: `?scene=work-active`, `?scene=work-detail` and `?scene=work-all` =====
 const WA_WS = 'signal-orchard';
 const WA_UNIT = 'pr:8200';
 const WA_REPOS = ['orchard', 'atlas', 'harbor'];
@@ -146,11 +205,14 @@ const waDetailPlan = (units) => { const settled = units.slice(5);
     waNode(21, 'Label the rows', units[2].key, [20]), waNode(22, 'Label the rows', units[3].key, [18]), waNode(23, 'Print the season summary', null, [19, 21]), waNode(24, 'Archive the season', null, [23])],
   outside_unit_keys: [units[4].key] }; };
 
-function waWorkstream(i, open, rich = false) {
+const WA_OLD = 141;  // an `orchard` one, Done, past the first page
+function waWorkstream(i, open, scene) {
+  const rich = scene === 'work-detail';
   const o = { repo: waRepo(i), created_ms: waAt(i), latest_activity_ms: waAt(i) + WA_HOUR / 2, framing: { define: 'done', design: 'skipped' } };
   const asked = (items) => ({ needs_you_count: items.length, needs: items.map(x => ({ item_id: x.id, kind: x.kind, title: x.title, unit_key: x.unit_key })) });
   const ws = (status, units, extra = {}) => railWs(waSlug(i), waTitle(i), status, units, { ...o, ...extra });
   const n = 3000 + i * 10;
+  if (i === WA_OLD && scene === 'work-all') return railWs('autumn-relay', 'Autumn Relay', 'done', [waMerged(70421, 'Copper Finch')], o);
   if (i === 0 && rich) { const units = waDetailUnits(open.filter(x => x.unit_key === WA_UNIT));
     return ws(open.length ? 'needs_you' : 'waiting', units, { paused: true, status_label: 'Paused', tone: 'muted', planned_units: 24, dependency_plan: waDetailPlan(units), ...asked(open) }); }
   if (i === 0) return ws(open.length ? 'needs_you' : 'waiting', waOrchardUnits(open.filter(x => x.unit_key === WA_UNIT)), { paused: true, status_label: 'Paused', tone: 'muted', planned_units: 22, ...asked(open) });
@@ -165,15 +227,15 @@ function waWorkstream(i, open, rich = false) {
 }
 const waServed = ({ work_group: group, work_doubt: _doubt, ...w }) => ({ dependency_plan: null, ...w, finished: group === 'finished' && !w.paused && w.needs_you_count === 0 });
 
-/** `?scene=work-active|work-detail` on the dashboard: `{answer}` (its `__fcV2Scene`), else undefined. */
+/** `?scene=work-active|work-detail|work-all` on the dashboard: `{answer}` (its `__fcV2Scene`), else undefined. */
+const WA_SCENES = ['work-active', 'work-detail', 'work-all'];
 export function workActiveScene(scene) {
-  if (!['work-active', 'work-detail'].includes(scene)) return undefined;
-  const rich = scene === 'work-detail';
+  if (!WA_SCENES.includes(scene)) return undefined;
   const settled = new Set();
   const paused = new Map();  // slug -> what a Pause or Resume sent here left
   const orchard = () => [waRetry().item, WA_REJECTION, WA_ASK].filter(i => !settled.has(i.kind));
   const items = () => [...orchard(), waPlan(waSlug(1)), WA_LEGEND, WA_HARNESS];
-  const all = () => Array.from({ length: 150 }, (_, i) => { const w = waWorkstream(i, orchard(), rich); const now = paused.get(w.workstream);
+  const all = () => Array.from({ length: 150 }, (_, i) => { const w = waWorkstream(i, orchard(), scene); const now = paused.get(w.workstream);
     return now === undefined ? w : { ...w, paused: now, status_label: now ? 'Paused' : RAIL_LABEL[w.status], tone: now ? 'muted' : RAIL_TONE[w.status] }; });
   const detail = (w) => { const c = waRetry(); const open = w.workstream === WA_WS ? orchard() : [];
     const retry = open.some(i => i.kind === 'retry_limit_decision');
@@ -211,12 +273,12 @@ export function workActiveScene(scene) {
   return { answer: Object.assign(answer, { wkAll: all }) };
 }
 /** `[<scene> <path>, [model, payload]]` of its reads (validated like `V2_SCHEMAS`). */
-export const workActiveSceneFixtures = () => ['work-active', 'work-detail'].flatMap(scene => {
+export const workActiveSceneFixtures = () => WA_SCENES.flatMap(scene => {
   const before = globalThis.__fcV2Scene;
   const { answer } = workActiveScene(scene);
   globalThis.__fcV2Scene = answer;
   try {
-    return [['/status', 'StatusResponse'], ['/v2/work/active', 'WorkActiveResponse'], ['/v2/work/active?repo=orchard', 'WorkActiveResponse'], ['/v2/inbox?scope=global', 'InboxResponse'],
+    return [['/status', 'StatusResponse'], ['/v2/work/active', 'WorkActiveResponse'], ['/v2/work/active?repo=orchard', 'WorkActiveResponse'], ['/v2/work/all', 'WorkAllResponse'], ['/v2/work/all?q=%2370421&tz=Europe%2FLisbon', 'WorkAllResponse'], ['/v2/inbox?scope=global', 'InboxResponse'],
       ['/v2/workstreams?scope=global', 'WorkstreamListResponse'], ['/v2/repos', 'ReposResponse'], [`/v2/workstreams/${WA_WS}`, 'WorkstreamDetailResponse'], [`/v2/workstreams/${waSlug(20)}`, 'WorkstreamDetailResponse']]
       .map(([path, model]) => [`${scene} ${path}`, [model, v2Fixture(path)]]);
   } finally { globalThis.__fcV2Scene = before; }

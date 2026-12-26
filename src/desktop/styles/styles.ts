@@ -479,6 +479,9 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-work-bar > .fc2-field > .fc2-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .fc2-work-bar .fc2-in { width: 100%; min-width: 0; }
 .fc2-work-list :is(.fc2-seg-btn, .fc2-disc-btn, .fc2-in):focus-visible { outline-offset: -2px; }
+.fc2-work-find { flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.fc2-work-find > .fc2-in { flex: 1 1 120px; width: auto; }
+.fc2-work-find > .fc2-link { flex: none; min-height: 24px; }
 .fc2-wgroup-head { margin: 12px 0 4px; padding: 0 8px; font-size: var(--fc2-t12); font-weight: 600; line-height: 20px; }
 .fc2-wrows { margin: 0; padding: 0; list-style: none; }
 .fc2-wrow { box-sizing: border-box; display: grid; grid-template-columns: 11px minmax(0, 1fr) auto; align-items: center; gap: 0 10px; width: 100%; min-height: 32px; padding: 6px 8px; border: 0; border-radius: var(--fc2-r2); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
@@ -493,6 +496,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-wrow[data-one="true"] { grid-template-columns: 11px minmax(0, 1fr) auto auto; padding-block: 4px; }
 .fc2-wrow[data-one="true"] > .fc2-wrow-title { font-weight: 400; }
 .fc2-wrow[data-one="true"] > .fc2-wrow-sub { grid-column: auto; }
+.fc2-wrow[data-one="true"] > .fc2-wrow-n { grid-column: 4; }
 .fc2-wfolds:not(:empty) { margin-top: 16px; padding-top: 8px; border-top: 1px solid var(--fc2-line); }
 .fc2-wfold .fc2-disc-btn { box-sizing: border-box; width: 100%; min-height: 32px; padding: 0 8px; gap: 8px; text-align: left; }
 .fc2-wfold .fc2-disc-body { padding: 0; }
@@ -572,6 +576,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
     .fc2-work-list:has(> .fc2-work-bar) { padding-top: 0; }
     .fc2-work-list > .fc2-work-bar { position: sticky; top: 0; z-index: 1; flex-wrap: nowrap; margin: 0 -4px; padding: 12px 4px 8px; background: var(--ui-chat-surface-background); }
     .fc2-work-bar ~ *, .fc2-work-bar ~ * * { scroll-margin-top: 60px; }
+    .fc2-work-list > .fc2-work-bar:has(> .fc2-work-find) { flex-wrap: wrap; }
+    .fc2-work-bar:has(> .fc2-work-find) ~ *, .fc2-work-bar:has(> .fc2-work-find) ~ * * { scroll-margin-top: 100px; }
   }
 }
 @container (max-width: 1099.98px) {
