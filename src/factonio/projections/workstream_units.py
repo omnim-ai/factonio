@@ -252,6 +252,7 @@ class WorkstreamFacts:
     dismissals: Sequence[Mapping[str, Any]] = ()  # `rejection_dismissals.rows_on`: the owner's, in append order
     links: TrailLinks = NO_LINKS  # `reserved_rows.round_links_on`
     gates: Any = None  # `owner_gates.GateInputs` (``None``: no Plan, Promise or Merge-only control)
+    receipt_rows: Optional[Mapping[str, Mapping[str, Any]]] = None  # `decision_reads.receipt_rows` (``None``: not read)
 
     @cached_property
     def evidence(self) -> UnitEvidence:

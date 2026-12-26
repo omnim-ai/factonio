@@ -14,9 +14,9 @@ import json
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from .findings_ledger import (
-    newest_round_has_evidence, review_reports, unfinished_verify_cards, unit_builds, unit_receipts,
+    newest_round_has_evidence, repair_saw, review_reports, unfinished_verify_cards, unit_builds, unit_receipts,
 )
-from .panel import parse_unit_slug
+from .panel import parse_unit_slug, verdict_bucket
 from .retry_assessment import (
     AmendmentStamps, amendment_stamps, assesses_build, assessment_idempotency_key, assessment_metadata, can_assess,
     decision_effect, ledger_open_code_ids, newest_run_id, promise_approval_failures,
@@ -146,8 +146,10 @@ def _reviewed_head(facts: RetryFacts, build: Mapping[str, Any], target: ReviewTa
 
 
 def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict[str, Any]:
-    """``{digest, reviewed}`` of the owner's ``choice`` on the finished assessment ``card``: ``reviewed`` is the exact
-    scope to show and store, ``digest`` the identity of all of it with the full option evidence, budget and Specification.
+    """``{digest, reviewed, reports, assessed}`` of the owner's ``choice`` on the finished assessment ``card``: ``reviewed`` is the
+    exact scope to show and store, ``digest`` the identity of all of it with the full option evidence, budget and
+    Specification, ``reports`` the governing built-in `review_reports` behind it and ``assessed`` whether
+    ``card`` read the very runs that did not pass (`repair_saw`; a check run again since is another review). Neither is stored.
     `TermsReplaced` when the assessment is stale, any other ``ValueError`` when its target cannot be proven.
 
     The round's evidence is its built-in reviews, the ones the assessment's ledger lists. Specialist rulings are not part
@@ -170,4 +172,6 @@ def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict
            [[r["card_id"], r["run_id"], r["lane"], r["verdict"], r["head_sha"]] for r in reports],
            [str(r["id"]) for r in unit_receipts(facts.receipts, facts.unit)],
            base_records, facts.retries_used, facts.max_retries, facts.spec]
-    return {"digest": hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest(), "reviewed": reviewed}
+    return {"digest": hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest(), "reviewed": reviewed,
+            "reports": reports, "assessed": all(repair_saw(card, runs or (), r, f"{r['card_id']}#1") for r in reports
+                                                if verdict_bucket(r["verdict"]) != "pass")}

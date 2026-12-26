@@ -18,6 +18,7 @@ from ..verification.retry_charges import epoch_charges, unit_retries
 from ..verification.rounds import board_order, rerun_refusal
 from ..verification.specialist_rerun import build_problem, rerun_availability
 from . import actions, retry_limit
+from .retry_options import RetryInputs
 from .served import served_text
 from .workstream_units import WorkstreamFacts
 
@@ -44,7 +45,7 @@ class Offer(NamedTuple):
 class RepoLimit(NamedTuple):
     """What the Changes of one Repository are judged by: its own entry and Retry limit, never the Workstream's one."""
 
-    inputs: retry_limit.RetryInputs
+    inputs: RetryInputs
     views: Mapping[str, Row]  # `retry_limit.unit_views` under ``inputs``
 
 

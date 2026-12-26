@@ -23,7 +23,8 @@ from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase_from_card
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION
 from ..verification.retry_charges import NO_RECORDS
-from .retry_limit import RetryInputs
+from .decision_reads import ROUND_ROWS, base_rows, undecided, workstream_rows
+from .retry_options import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
 
 _RUN_FIELDS = ("started_at", "ended_at", "outcome", "error", "metadata", "head_sha", "block_kind", "id",
@@ -130,12 +131,14 @@ _NO_REPO: RetryRepo = (None, None, None)
 
 
 def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str],
-                      repos: dict[str, RetryRepo], reviewed: Sequence[str] = ()) -> dict[str, RetryInputs]:
+                      repos: dict[str, RetryRepo], reviewed: Sequence[str] = (),
+                      specs: Optional[Mapping[str, tuple[Optional[str], str]]] = None) -> dict[str, RetryInputs]:
     """The `RetryInputs` of each workstream that may serve a Retry-limit step (a recorded decision, or more Build
     executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend more) or a specialist rerun offer
     (``reviewed``): the very rows `guard_retry_limit` reads (every Card, archived too, with its body, Kanban parents and
     idempotency key; full runs; the Trail rows), in one batch over the lent connections. ``repos``: each workstream's registered Repository entry, resolved ``max_retries`` and resolved mode
-    (the snapshot's, start evidence first; ``None``: unknown).
+    (the snapshot's, start evidence first; ``None``: unknown). ``specs``: each `workstream_grains.spec_input`. The rounds
+    and recorded bases the reviewed terms bind are read only while a finished assessment waits for its decision.
     ``sqlite3.Error`` when `kanban.db` cannot be read (the caller's 503). A `trail.db` these reads take as absent
     (`watermark.open_trail`) serves no step and no choice: unknown evidence authorizes nothing.
 
@@ -161,8 +164,11 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
     keys = {str(r[0]): r[1] for r in chunked_in_query(
         kconn, "SELECT id, idempotency_key FROM tasks WHERE id IN ({placeholders}) AND idempotency_key IS NOT NULL",
         ids)} if ids and "idempotency_key" in table_columns(kconn, "tasks") else {}
+    waiting = [n for n in wanted if undecided(tasks.get(n, []), [r for r in rows[n] if r["decision"] == RETRY_LIMIT_DECISION])]
+    rounds, bases = (workstream_rows(tconn, waiting, ROUND_ROWS) or {}, base_rows(tconn)) if waiting else ({}, [])
     out = {}
     for name in wanted:
+        spec_text, spec = (specs or {}).get(name, (None, None))
         mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(tasks.get(name, []), records.merge_only)]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,
@@ -171,5 +177,6 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
             decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
             receipts=[r for r in rows[name] if r["decision"] != RETRY_LIMIT_DECISION],
-            mode=repos.get(name, _NO_REPO)[2], records=records)
+            mode=repos.get(name, _NO_REPO)[2], records=records,
+            rounds=rounds.get(name), bases=bases, spec=spec, spec_text=spec_text)
     return out

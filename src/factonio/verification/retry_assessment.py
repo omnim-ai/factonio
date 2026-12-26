@@ -41,8 +41,6 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import shlex
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
@@ -71,7 +69,7 @@ from .review_correction import (
 )
 from .retry_charges import UNKNOWN_RETRIES, fresh_budget
 from .rounds import PRIOR_SOURCES_LABEL, board_order, prior_sources_stamp, round_lanes
-from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
+from .use_cases import promise_digest as promise_digest
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
 RETRY_LIMIT_DECISION = "retry_limit_decision"
@@ -99,7 +97,6 @@ _AMENDMENT_REASON_RE = re.compile(rf"^- Amendment: `({'|'.join(AMENDMENT_REASONS
 _PROMISE_DIGEST_RE = re.compile(r"^- Promise digest: `([0-9a-f]{64})`[ \t]*$", re.MULTILINE)
 # Any amendment stamp line, well formed or not: a header carrying one is an amendment Card's, whatever it parses to.
 _AMENDMENT_LABEL_RE = re.compile(r"^- (?:Amendment|Amendment for decision|Promise digest):", re.MULTILINE)
-NON_GOALS_TITLE = "Non-goals"
 PROMISE_APPROVAL_DECISION = "promise_approval"
 PROMISE_APPROVAL_SURFACE = ("`hermes factonio retry-decision <repo> --workstream W [--unit U] --approve-promise "
                             "<amendment card_id> --why <text> --confirm`")
@@ -652,7 +649,9 @@ def render_assessment_card(*, header: Mapping[str, Any], builds: Sequence[tuple[
         "Complete with metadata `outcome`, a non-blank `why` with its evidence, a one-paragraph `recommendation` the "
         "orchestrator puts to the owner once, and for `complete_fix` an `inventory` of every remaining violation, "
         "each `{finding_ids, location, violation, fix}`, whose `finding_ids` cover every open-code id of the ledger "
-        "below.\n\n"
+        "below. Optionally add what the owner reads first: `question` (the decision as one short question), `problem` (one "
+        "sentence on what still goes wrong) and, to change one promise, `proposal` `{current, proposed}` (one whole "
+        "clause copied from the Specification's Goals or Non-goals, and its complete replacement).\n\n"
         "## Information Barrier\n"
         "Read only the repository, the Specification, the diff and the previous Build Cards. Do not search for or read "
         "any `holdout/` files. Change nothing: no commit, push, Change, Card or Decision Trail row.\n"
@@ -745,32 +744,6 @@ def amendment_refusal(reason: Any, decision: Optional[Mapping[str, Any]], open_n
     if got != want:
         return f"{reason} needs the Unit's governing Retry-limit decision to be {want}, not {got or 'none'}"
     return None
-
-
-def _promise_section(lines: Sequence[str], headings: Sequence[Any], title: str) -> list[str]:
-    """The first level-2 ``title`` section (heading included, up to the next level-1 or level-2 heading), each line
-    without trailing whitespace and trailing blank lines dropped."""
-    first = next((i for i, h in enumerate(headings) if h.level == 2 and h.title == title), None)
-    if first is None:
-        return []
-    end = next((h.start for h in headings[first + 1:] if h.level <= 2), len(lines))
-    out = [line.rstrip() for line in lines[headings[first].start:end]]
-    while out and not out[-1]:
-        out.pop()
-    return out
-
-
-def promise_digest(spec_text: str) -> Optional[str]:
-    """The sha256 of the promise in ``spec.md``: its first ``## Goals and acceptance criteria`` and ``## Non-goals``
-    sections (CommonMark headings), trailing whitespace on each line ignored. ``None`` without a Goals section; raises
-    `ImportError` without markdown-it-py, so the caller refuses instead of guessing."""
-    headings = markdown_headings(spec_text)
-    lines = LINE_BREAK_RE.split(spec_text)
-    goals = _promise_section(lines, headings, GOALS_TITLE)
-    if not goals:
-        return None
-    payload = json.dumps([goals, _promise_section(lines, headings, NON_GOALS_TITLE)])
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def promise_approval_failures(card: Optional[Mapping[str, Any]], *, repo_full: str, workstream: str,

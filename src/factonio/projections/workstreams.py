@@ -48,7 +48,7 @@ from ..trail import receipt_history_from_trail, rejection_dismissals
 from ..trail.reserved_rows import round_links_on
 from ..verification.retry_charges import NO_RECORDS
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
-from . import specialist_reruns, unit_history
+from . import decision_reads, decision_receipts, specialist_reruns, unit_history
 from .work_facts import last_activity, work_facts
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
@@ -416,9 +416,10 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
         "status_label": STATUS_LABELS[status], "status_reason": status_reason(status, summary),
         "tone": STATUS_TONES[status],
-        "units": sidebar.with_sidebar([sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h)
+        "units": decision_receipts.with_receipts(sidebar.with_sidebar([sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h)
                                        for u, r, h, v in zip(served, rounds, histories, retry, strict=True)],
-                                      facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns, retired.units, retired.builds, views),
+                                      facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns, retired.units, retired.builds, views), served, facts, rounds),
+        "design_receipts": decision_receipts.design_receipts(facts),
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
@@ -718,7 +719,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     humans, remotes, dismissals = ledger.human_counts_on(tconn, names), stack_parent.registered(registry), rejection_dismissals.rows_on(tconn, names)
     metas = {ws: (result.get("workstreams") or {}).get(ws) or {} for ws in names}
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
-        ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
+        ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))], specs=specs)
     gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
     links = round_links_on(tconn, names)
     batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
@@ -736,7 +737,8 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
     if reviewed is not None:
         reviewed.update({ws: what for ws, (_, what) in done.items()})
-    return {ws: project_view(facts) for ws, (facts, _) in done.items()}
+    stored = decision_reads.receipt_rows(tconn, list(done), {ws: specialists.countersign_ids(f) for ws, (f, _) in done.items()})
+    return {ws: project_view(replace(facts, receipt_rows=stored[ws])) for ws, (facts, _) in done.items()}
 
 
 def _retry_repo(registry: Mapping[str, Any], meta: Mapping[str, Any], policies: dict[str, Policy]) -> RetryRepo:
@@ -938,9 +940,10 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(flagged), spec_inputs(names_all)
                 questions = owner_gate_reads.load_questions(tconn, registry)
                 gate_tokens = owner_gate_reads.gate_tokens(names_all, registry, questions)
+                base_tokens = decision_reads.base_tokens(kconn, tconn, names_all)  # a Change moved from any workstream
                 bases: dict[str, Hashable] = {
                     n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
-                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], gate_tokens[n])
+                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], gate_tokens[n], base_tokens.get(n))
                     for n in names_all}
                 grained, published = _grain_versions(bases, grain), publish_bases.load(registry)
                 based = publish_bases.versions(grained, published)

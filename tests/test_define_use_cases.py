@@ -10,6 +10,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
@@ -17,7 +18,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.orchestrator import define_guardrails as dg  # noqa: E402  (path set above)
-from factonio.verification.use_cases import USE_CASE_SHAPE, has_use_cases  # noqa: E402  (path set above)
+from factonio.verification.use_cases import USE_CASE_SHAPE, has_use_cases, promise_clause, proposed_change  # noqa: E402  (path set above)
 
 GOALS = "## Goals and acceptance criteria\n- [ ] x\n"
 CASE = "- Starting state: s. Action: a. Expected: e.\n"
@@ -300,6 +301,35 @@ class TestUseCasesThroughTheHook(unittest.TestCase):
             self.assertNotIn(res["acceptance_path"], out["message"])
             Path(res["acceptance_path"]).write_text(COMPLETE)
             self.assertIsNone(complete())
+
+
+class TestPromiseClause(unittest.TestCase):
+    """Which text of a Specification a proposed change may name as its current clause."""
+
+    SPEC = ("# T\n\nIntro names a rule.\n\n## Goals and acceptance criteria\n- [ ] Past rounds show marks. They keep\n  every review.\n"
+            "- [ ] Twice.\n- Twice.\n1. Costs 3.5 units. Fine\n\nA paragraph.\n\n## Non-goals\n* No export\n\n## Technical approach\n- plan A\n")
+
+    def test_only_whole_unique_clauses_of_the_promise_are_found(self):
+        for wanted, found in {
+            "Past rounds show marks. They keep every review.": True, "Past rounds show marks.": True, "They  keep\nevery review.": True,
+            "No export": True, "A paragraph.": True, "Costs 3.5 units.": True,
+            "Past rounds show": False, "rounds show marks.": False, "5 units.": False, "keep every review.": False, "export": False,
+            "Twice.": False, "plan A": False, "Intro names a rule.": False, "Goals and acceptance criteria": False, " ": False,
+        }.items():
+            with self.subTest(wanted):
+                self.assertEqual(promise_clause(self.SPEC, wanted), " ".join(wanted.split()) if found else None)
+
+    def test_a_proposal_names_one_current_clause_and_its_replacement_or_is_dropped(self):
+        good = {"current": "No export", "proposed": " No export,\nyet \n"}
+        self.assertEqual(proposed_change({"proposal": good}, self.SPEC), ("No export", "No export,\nyet"))
+        for bad in (None, [], "No export", {"current": "No export"}, {**good, "why": "x"}, {**good, "current": " "}, {**good, "current": 7},
+                    {**good, "proposed": ""}, {**good, "proposed": None}, {**good, "proposed": "No  export "}, {**good, "current": "plan A"}):
+            with self.subTest(bad):
+                self.assertIsNone(proposed_change({"proposal": bad}, self.SPEC))
+        for meta, spec in (({"proposal": good}, None), ({}, self.SPEC), (None, self.SPEC), ("proposal", self.SPEC)):
+            self.assertIsNone(proposed_change(meta, spec))
+        with mock.patch("factonio.verification.use_cases.promise_clause", side_effect=ImportError):
+            self.assertIsNone(proposed_change({"proposal": good}, self.SPEC))
 
 
 if __name__ == "__main__":

@@ -420,6 +420,15 @@ contract: every label, state, eligibility and change notification a `/v2` client
 - `inbox.py` (`GET /v2/inbox`, `GET /status` `attention`) turns those same memoized Workstream views, the `repos.py`
   harness snapshot and the `trail --audit` flagged rows into attention items. A Workstream's `needs_you_count` is its
   needs-you item count and `/status.attention` is the global inbox `summary`.
+- `sidebar_questions.py` (pure) adds the inbox's `sidebar`, one question per decision over the needs-you items in order.
+  A Retry choice and the built-in review it was assessed on share a question only when `proven_pair` matches their
+  Repository, Change, full revision, Build and deciding runs. Everything else stays its own question. It changes no
+  item, action or total and grants nothing. Only a `done` or `review` Design is offered its two decisions: a `blocked` or
+  `triage` one carries prose, which proves no hand-off.
+- `retry_options.py` (pure) serves a Unit's `retry_review`: each Retry choice on the exact terms `retry_terms` digests,
+  from the rows `decision_reads.py` reads in the same snapshot, beside the unpinned legacy `actions[]`.
+  `decision_receipts.py` (pure) serves the stored decisions back: a Unit's latest Retry decision and overrides in force,
+  and each Design decision of the Workstream (`design_receipts`). A receipt never says that work started.
 - `interventions.py` (pure) gives every inbox item its `intervention`. It binds an `intervention_request` or
   `role_drift` Trail row to a needs-input Card's newest block event only when both carry the same run id, so a request
   from an earlier run never resurfaces. Each `intervention` carries a `request_key` (an opaque digest, the same for every

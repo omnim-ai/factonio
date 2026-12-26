@@ -31,8 +31,9 @@ from ..verification.retry_assessment import (
     parse_retry_decision_stamp, retry_allowance, retry_choice_failures,
 )
 from ..verification.rounds import board_order
-from ..verification.retry_charges import NO_RECORDS, RetryRecords, build_budget, epoch_charges, unit_retries
-from . import actions
+from ..verification.retry_charges import build_budget, epoch_charges, unit_retries
+from . import actions, retry_options
+from .retry_options import RetryInputs as RetryInputs
 from .served import served_text
 from .workstream_units import Attempt, card_stage, card_view, epoch_ms, round_clock, safe_card_id
 
@@ -78,22 +79,6 @@ WHO_CAN_ACT = ("The owner, in the dashboard, with `hermes factonio retry-decisio
 ENDPOINT = "/retry-decision"
 TEXT_MAX, FIELD_MAX, ROWS_MAX, OWNER_WHY_MAX = 600, 240, 12, actions.WHY_MAX_LENGTH
 _DECISION_STATES = frozenset({"build_allowed", "amendment", "stopped"})
-
-
-class RetryInputs(NamedTuple):
-    """One workstream's Retry-limit inputs, exactly what the Build guard reads (`workstream_reads.load_retry_inputs`).
-    ``decisions`` / ``receipts`` are ``None`` when `trail.db` exists but cannot be read: nothing is served then."""
-
-    repo: Optional[Mapping[str, Any]]  # the registered Repository entry (``slug``, ``repo``), else None
-    max_retries: Optional[int]
-    tasks: Sequence[Card]  # every Card, archived too, Kanban order, with ``body``, ``seq`` and ``parents``
-    linked: Sequence[Card]  # ``tasks`` without the specialist attempts a rerun replaced: the Cards that report Verdicts
-    runs: Mapping[str, Sequence[Mapping[str, Any]]]  # card id -> full runs, oldest first
-    keys: Mapping[str, str]  # card id -> its Kanban idempotency key
-    decisions: Optional[Sequence[Mapping[str, Any]]]  # ``retry_limit_decision`` rows, append order
-    receipts: Optional[Sequence[Mapping[str, Any]]]  # Mechanical Verification rows, append order
-    mode: Optional[str] = None  # the Workstream's resolved mode (start evidence first), as the Build guard reads it
-    records: RetryRecords = NO_RECORDS  # the merge-only Builds and specialist reruns the Decision Trail admitted
 
 
 def outcome_name(code: str, mode: Optional[str]) -> str:
@@ -406,7 +391,16 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
             "used": used, "limit": limit, "outcome": result.outcome if result else None,
             "recommendation": result.served["recommendation"] if result else None} \
         if card is not None and state in ("assessment", "owner_decision") else None
+    review = None
+    if item is not None and card is not None and result is not None and state == "owner_decision":
+        meta = _outcome_metadata(ctx, card, unit)
+        review = retry_options.review(ctx.inp, ctx.workstream, unit, card, acts, meta=meta, violations=result.violations,
+                                      used=used, roots=ctx.roots)
+        item.update(review_key=review.served["review_key"] if review else None, scope=review.scope if review else None,
+                    lines=retry_options.question_lines(card, meta, review, used=used, limit=limit, usable=result.usable,
+                                                       roots=ctx.roots))
     return {"build_id": str(builds[-1]["id"]), "detail": detail, "actions": acts, "item": item,
+            "review": review.served if review is not None else None,
             "live": None if live is None else {"badge": "Assessing" if state == "assessment" else "Amending",
                                                "card_id": str(live["id"])}}
 
@@ -438,9 +432,10 @@ def view_of(views: Mapping[str, Mapping[str, Any]], cards: Sequence[Card], termi
 
 def apply(detail: Mapping[str, Any], view: Optional[Mapping[str, Any]], attempts: Mapping[str, Attempt],
           cards: Sequence[Card]) -> dict[str, Any]:
-    """The Unit ``detail`` with its ``retry_limit``; while the assessment or amendment Card runs, the Unit is served
+    """The Unit ``detail`` with its ``retry_limit`` and ``retry_review``; while the assessment or amendment Card runs, the Unit is served
     running with the neutral ``Assessing`` / ``Amending`` badge and that Card's current-attempt clock (§8.4)."""
-    out = {**detail, "retry_limit": view["detail"] if view is not None else None}
+    out = {**detail, "retry_limit": view["detail"] if view is not None else None,
+           "retry_review": view["review"] if view is not None else None}
     live = view["live"] if view is not None else None
     card = next((c for c in cards if live is not None and str(c.get("id")) == live["card_id"]), None)
     if live is None or card is None:

@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Literal, Optional
 from pydantic import Field, model_validator
 
 if TYPE_CHECKING:
-    from dashboard.schemas import _UNIT_STAGES, UnitStageV2, _Wire
+    from dashboard.schemas import _UNIT_STAGES, ActionV2, UnitStageV2, _Wire
+    from dashboard.schemas_history import RetryOutcomeV2, _ensure
 
 
 SidebarStageStatusV2 = Literal["pending", "running", "pass", "fail", "warn", "skipped", "needs_input", "unknown"]
@@ -71,3 +72,50 @@ class UnitSidebarV2(_Wire):
         if tuple(s.stage for s in self.stages) != _UNIT_STAGES:
             raise ValueError("stages must be the 4 unit stages in order")
         return self
+
+
+class SidebarQuestionV2(_Wire):  # one decision; review_item_id: the built-in rejection the same decision is about
+    item_id: str = Field(min_length=1); review_item_id: Optional[str]
+    question: str = Field(min_length=1); happened: str = Field(min_length=1)
+    remaining: str = Field(min_length=1); why_now: str = Field(min_length=1)
+    review_key: Optional[str]  # the Unit's ``retry_review`` this question is about; it grants nothing
+
+
+class InboxSidebarV2(_Wire):  # every needs-you item once, in inbox order; outside_count: session scope only
+    count: int = Field(ge=0); outside_count: Optional[int] = Field(ge=0); questions: list[SidebarQuestionV2]
+
+
+class RetryOptionV2(_Wire):  # one reviewed choice; current / proposed: a verified replacement, both or neither
+    action: ActionV2; current: Optional[str]; proposed: Optional[str]
+    suggested_why: Optional[str]; suggested_by: Optional[str]
+
+    @model_validator(mode="after")
+    def _reviewed(self) -> "RetryOptionV2":
+        return _ensure(self, self.action.kind == "record_retry_decision" and "terms_digest" in self.action.pins
+                       and (self.current is None) == (self.proposed is None)
+                       and (self.action.enabled or self.suggested_why is None and self.suggested_by is None),
+                       "a reviewed choice pins its terms, shows a whole replacement and suggests only what is open")
+
+
+class RetryReviewV2(_Wire): review_key: str = Field(min_length=1); options: list[RetryOptionV2] = Field(min_length=1)
+
+
+class DecisionTargetV2(_Wire):  # exactly what the stored decision names; null: it does not record it
+    repo: Optional[str]; workstream: str; unit: Optional[str]; card_id: Optional[str]; change_id: Optional[int | str]
+    base_branch: Optional[str]; head_sha: Optional[str]; round: Optional[int] = Field(ge=1); review_ids: list[str]
+
+
+class DecisionReceiptV2(_Wire):  # one stored owner decision; it never says that work started
+    decision_id: str = Field(min_length=1); kind: Literal["retry", "review_override", "specialist_override", "design"]
+    choice: RetryOutcomeV2 | Literal["countersign", "countersign_specialists", "approve_design", "request_design_revision"]
+    why: Optional[str]  # the owner's own words, null when the record does not prove they are
+    target: DecisionTargetV2; assessment_card_id: Optional[str]; expected_run_id: Optional[int]
+    terms_digest: Optional[str]; instructions: Optional[str]
+
+
+def _check_questions(sidebar: Optional[InboxSidebarV2], pending: list[str], session: bool) -> None:
+    if sidebar is None:  # an older backend
+        return
+    shown = [i for q in sidebar.questions for i in (q.item_id, q.review_item_id) if i is not None]
+    if sidebar.count != len(sidebar.questions) or sorted(shown) != sorted(pending) or (sidebar.outside_count is not None) != session:
+        raise ValueError("sidebar asks about every needs-you item exactly once, and counts outside a session only")

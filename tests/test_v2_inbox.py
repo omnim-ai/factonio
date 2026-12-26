@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator, Sequence
 from unittest import mock
 
+from tests import sidebar_question_cases as questions
 from tests import test_v2_workstreams as fx
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
 from tests._mechanical_verify import _register
@@ -1530,6 +1531,16 @@ class TestRoleDriftReports(unittest.TestCase):
         for name in ("undeclared primary output", "relatório {limit}.md", ".notes"):
             brief = interventions.drift_report({"primary_output": name, "limit_seconds": 1})
             self.assertIn(f"{name} missed the 1-second deadline", brief.headline)
+
+
+@unittest.skipUnless(_hermes_routes_available(), "needs the Hermes venv")
+class TestSidebarQuestions(questions.RetryQuestionCases):
+    """One question per decision, the reviewed Retry choices and the stored receipts, over HTTP."""
+
+
+@unittest.skipUnless(_hermes_routes_available(), "needs the Hermes venv")
+class TestSidebarDesignQuestions(questions.DesignQuestionCases):
+    """Which Design hand-off offers its two decisions, and the stored one read back (#846)."""
 
 
 if __name__ == "__main__":
