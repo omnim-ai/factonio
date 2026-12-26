@@ -229,17 +229,17 @@ replayed key the same answer, under the same locks:
 - **Refused**: anything stale, unproven or unreadable. It is never treated as an ordinary request.
 
 One use by hand never starts by itself: a reviewed decision outlives a later run of its assessment while its own run and
-delivery still read as reviewed. An archived reviewed Build still proves its delivery; a newer round ends the decision.
+delivery still read as reviewed. An archived reviewed Build still proves its delivery. A newer round ends the decision.
 
 The last step of the Card's own board transaction (`store_kanban.create_workstream_task`) is the action's `fence`. It reads
 every pin again and then, last, the live delivery. A change rolls the Card back, and so does a Trail row or Specification
 written during that last read. What was observed is stored on the schedule row (`admitted`) before the Card commits. Board
 writes wait for its one read of the forge, which asks only for the Change's state, head and base
 (`forge.inspect_forge_change_identity`) and is stopped after 10 seconds. A local branch is created at the reviewed commit, never
-at its source's tip. `kanban.db`, Git, the forge and `trail.db` share no transaction. A forge or Git change between that read
-and the commit is therefore possible: the Card stays on the reviewed delivery, and the check that first sees it reports the
-`drift` once, if no worker ran on it yet. Only the board proves a Card. One the Trail records but the board lost is never
-created again, by hand either. A retried request finds its own seeded branch by the decision's name.
+at its source's tip. `kanban.db`, Git, the forge and `trail.db` share no transaction. So a forge or Git change can still come
+between that read and the commit. The Card then stays on the reviewed delivery. The check that first sees it reports the `drift`
+once, if no worker ran on it yet. Only the board proves a Card. One the Trail records but the board lost is never created again,
+by hand either. A retried request finds its own seeded branch by the decision's name.
 
 A hold, and the handoff of a `verification_problem`, need an open Workstream and a live delivery too. The proven driver of the
 assessment hears of a first action that no session asked for. Another subscriber on that Card does not replace it.
