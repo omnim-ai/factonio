@@ -450,23 +450,30 @@ jobs:
           if [ -n "$BASE" ]; then export FACTONIO_BASE_REF="$BASE"; fi
           FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json" python3 tools/code_health_check.py --json
       # Advisory only: neither step can fail the job, and only the fetch sees the token.
-      - name: Fetch test timings of the last five successful main runs
+      - name: Fetch test timings of the last five successful main runs and of the tested base
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ids=$(timeout 30 gh run list -R "$GITHUB_REPOSITORY" -w ci.yml -b main -e push -s success -L 5 \
-            --json databaseId -q '.[].databaseId') || ids=""
-          for id in $ids; do
-            timeout 30 gh run download "$id" -R "$GITHUB_REPOSITORY" -p 'coverage-shard-*' -D "$RUNNER_TEMP/main-runs/$id" \
-              || echo "No timings from run $id"
-          done
+          runs() {
+            timeout 30 gh run list -R "$GITHUB_REPOSITORY" -w ci.yml -b main -e push -s success "$@" \
+              --json databaseId -q '.[].databaseId' || true
+          }
+          fetch() {
+            timeout 30 gh run download "$1" -R "$GITHUB_REPOSITORY" -p 'coverage-shard-*' -D "$2" || echo "No timings from run $1"
+          }
+          for id in $(runs -L 5); do fetch "$id" "$RUNNER_TEMP/main-runs/$id"; done
+          # What this run tested is the merge's first parent; the event's base SHA can be older.
+          base=$(git -C factonio rev-parse --verify 'HEAD^1') || exit 0
+          for id in $(runs -L 1 -c "$base"); do fetch "$id" "$RUNNER_TEMP/base-run"; done
       - name: Report test time and lost checks
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         continue-on-error: true
         working-directory: factonio
-        run: python3 tools/test_time.py "$RUNNER_TEMP/factonio-coverage" "$RUNNER_TEMP"/main-runs/*/ | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          python3 tools/test_time.py "$(git rev-parse 'HEAD^1')" "$RUNNER_TEMP/base-run" "$RUNNER_TEMP/factonio-coverage" \
+            "$RUNNER_TEMP"/main-runs/*/ | tee -a "$GITHUB_STEP_SUMMARY"
 
   result:
     name: CI passed
