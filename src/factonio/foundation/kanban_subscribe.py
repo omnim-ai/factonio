@@ -140,6 +140,12 @@ def subscribe_route(conn: Any, task_id: str, route: Optional[dict[str, Any]]) ->
     return True
 
 
+def ensure_route(conn: Any, task_id: str, source_card: str) -> bool:
+    """Does somebody hear of ``task_id``'s completion? A Card without any subscription gets the proven one of
+    ``source_card``: its creator may have died right after creating it."""
+    return bool(_notify_calls()[0](conn, task_id)) or subscribe_route(conn, task_id, completion_route(conn, source_card))
+
+
 def auto_subscribe_task(conn: Any, task_id: str, *, session_id: Optional[str] = None) -> bool:
     """Subscribe the calling chat session to completion/block wakes (matches `kanban_create`)."""
     try:

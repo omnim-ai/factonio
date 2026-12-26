@@ -20,7 +20,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
 from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task  # re-export for callers
 from .kanban_subscribe import resolve_calling_session_id as resolve_calling_session_id  # re-export for callers
-from .kanban_subscribe import completion_route as completion_route, subscribe_route as subscribe_route  # re-exports
+from .kanban_subscribe import completion_route as completion_route, ensure_route as ensure_route, subscribe_route as subscribe_route  # re-exports
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
 from .vocabulary import (
     PAUSE_HOLD_KEY_PREFIX,

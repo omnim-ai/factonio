@@ -21,7 +21,8 @@ from typing import Any, Optional
 
 from ..config.config import in_worker_context, kanban_spawn_lock, plan_approval_lock
 from ..foundation.store_kanban import (
-    CardCreationRefused, WorkstreamOnOtherBoard, preflight_card_creation, read_task_row, resolve_kanban_db_path,
+    CardCreationRefused, WorkstreamOnOtherBoard, ensure_route, open_board, preflight_card_creation, read_task_row,
+    resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import StateUnknown, scrub_public
 from ..trail.retry_continuations import Continuation, claim, due_now, enroll_on, settle
@@ -140,20 +141,26 @@ def check(item: Continuation, board: Optional[str]) -> tuple[Outcome, Any]:
         return _refusal(exc, str(item.pins.get("workstream")), item.attempts + 1), None
 
 
-def _card_facts(card: Any, board: Optional[str]) -> dict[str, Any]:
-    """The Card as the board shows it at this check: a queued Card is not a running one, which needs an open run."""
-    if card is None:
-        return {}
-    runs = card_runs(board, str(card["id"]))
-    newest = runs[-1] if runs else {}
-    running = card["status"] == "running" and bool(newest.get("started_at")) and newest.get("ended_at") is None
-    return {"card_id": str(card["id"]), "status": card["status"], "created_at": card["created_at"], "running": running,
-            "run_id": newest.get("id")}
-
-
 def _origin(card: Any) -> str:
     stamp = None if card is None else parse_continuation_stamp(card["body"])
     return "automatic" if card is None else stamp[0] if stamp else "unknown"
+
+
+def _card_facts(card: Any, board: Optional[str], source_card: str) -> dict[str, Any]:
+    """The Card as the board shows it at this check: a queued Card is not a running one, which needs an open run. An
+    automatic one also gets the completion route its creator may not have lived to record."""
+    if card is None:
+        return {}
+    card_id = str(card["id"])
+    runs = card_runs(board, card_id)
+    newest = runs[-1] if runs else {}
+    running = card["status"] == "running" and bool(newest.get("started_at")) and newest.get("ended_at") is None
+    facts = {"card_id": card_id, "status": card["status"], "created_at": card["created_at"], "running": running,
+             "run_id": newest.get("id")}
+    if _origin(card) != "automatic":  # a manual request subscribed its own session
+        return facts
+    with open_board(board) as conn:
+        return {**facts, "completion_routing": "recorded" if ensure_route(conn, card_id, source_card) else "none proven"}
 
 
 def _evidence(item: Continuation, outcome: Outcome, card: Any, board: Optional[str], now: float,
@@ -171,7 +178,7 @@ def _evidence(item: Continuation, outcome: Outcome, card: Any, board: Optional[s
             "disposition": outcome.disposition, "reason": outcome.reason, "responsible": outcome.responsible,
             "release": outcome.release, "origin": origin, "recorded_at": item.recorded_at, "elapsed_s": elapsed,
             "within_target": timely(outcome, origin, elapsed), "attempts": item.attempts + 1,
-            "next_check_at": due_at, "action": _card_facts(card, board), **extra}
+            "next_check_at": due_at, "action": _card_facts(card, board, item.assessment_card_id), **extra}
 
 
 def reconcile(item: Continuation, board: Optional[str]) -> Outcome:
