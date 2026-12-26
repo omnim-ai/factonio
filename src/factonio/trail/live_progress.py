@@ -27,7 +27,9 @@ import sqlite3
 import stat
 import tempfile
 import time
+from contextvars import ContextVar
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Optional, Sequence
@@ -643,6 +645,34 @@ class LiveCheckTracker:
     def clear(self) -> None:
         if self._published is not None:
             clear_live_check_progress(self._published)
+
+    def finish(self, passed: bool) -> None:
+        """End the run: inside `live_until_cards` a run that ``passed`` stays as a ``handoff``, any other snapshot is removed."""
+        held = _HELD.get()
+        if held is None or not passed:
+            self.clear()
+            return
+        held.append(self)
+        self.update(handoff=True)
+
+
+_HELD: ContextVar[Optional[list[LiveCheckTracker]]] = ContextVar("factonio_verify_live", default=None)
+
+
+def live_until_cards(spawn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """``spawn`` (one whole Verify) with the live snapshot of checks that passed kept as a ``handoff`` until it returns, so
+    between their receipt and the Cards it creates the sidebar still sees that Verify at work. Nothing else reads it."""
+    @wraps(spawn)
+    def run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        held: list[LiveCheckTracker] = []
+        token = _HELD.set(held)
+        try:
+            return spawn(*args, **kwargs)
+        finally:
+            _HELD.reset(token)
+            for live in held:
+                live.clear()
+    return run
 
 
 def _now_iso() -> str:

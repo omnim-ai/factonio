@@ -45,7 +45,7 @@ from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..verification.promise_wait import awaits_reply as awaits_reply
 from ..trail import receipt_history_from_trail, rejection_dismissals
-from ..trail.reserved_rows import round_links_on
+from ..trail.reserved_rows import land_tries_on, round_links_on
 from ..verification.retry_charges import NO_RECORDS
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
 from . import specialist_reruns, unit_history
@@ -728,7 +728,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
         ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
     gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
-    links = round_links_on(tconn, names)
+    links, tries = round_links_on(tconn, names), land_tries_on(tconn, names)
     batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -738,7 +738,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, land_tries=tries.get(ws, ()), stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})

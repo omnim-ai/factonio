@@ -23,6 +23,7 @@ from ..foundation.store_kanban import (
 )
 from .. import trail
 from ..trail import scrub_public
+from ..trail.live_progress import live_until_cards
 from ..foundation.validators import is_full_sha, validate_workstream_slug
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
 from ..repos.verify_stage import resolve_stage, stage_moved, stage_rigor
@@ -59,7 +60,7 @@ from .plan_design import design_files, design_for_verify
 from .run_documents import require_linked_documents, review_input_digests
 from .contracts import format_journey_section
 from .pause import board_lock, open_holds, resume_decision_id, workstream_tasks
-from .mechanical_verify import live_until_cards, mv_blocked, mv_spawn_inputs, mv_summary, mechanical_verify_sections
+from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_summary, mechanical_verify_sections
 from .verify_identity import (
     active_round,
     pin_change_base,

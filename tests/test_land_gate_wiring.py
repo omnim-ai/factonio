@@ -1303,6 +1303,7 @@ class TestLandingEnforcesDeferredCriteria(unittest.TestCase):
         self.assertNotIn("_check_conclusions", res["gate"])
         self.assertNotIn("unconfirmed", res)
         self.assertIs(land(("lint", "success", False), outcome={"ok": False, "merged": False, "unconfirmed": True})[0]["unconfirmed"], True)
+        self.assertNotIn("unconfirmed", land(("lint", "success", False), outcome={"ok": True, "merged": True, "unconfirmed": "yes"})[0])  # not a bool: ignored
         with connect_closing() as conn:
             kb.create_task(conn, title="hold", tenant="t-def", idempotency_key=f"{PAUSE_HOLD_KEY_PREFIX}d_lost")
         res, lands = land(("lint", "success", False))

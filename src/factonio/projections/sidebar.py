@@ -536,14 +536,12 @@ def recorded(units: Sequence[Row], keys: Sequence[str], leads: Mapping[str, str]
     Units whose Verify passed its checks and is creating its Cards (``verifying``) and the last recorded try to land each at its
     head (``landing``)."""
     landing = dict[str, Any]()
-    rows = [r for r in facts.meta.get("governing_trail") or () if r.get("decision") == "land_change" and not r.get("is_superseded")]
     for unit, key in zip(units, keys, strict=True):
         head = unit_plan(unit)[-1].head
-        tries = [r for r in rows if head is not None and (e := r["evidence"]).get("head_sha") == head
-                 and (e.get("change_id"), str(e.get("repo")).lower()) == (unit["number"], str(unit["repo"]).lower())]
+        tries = [t for t in facts.land_tries if (t.head_sha, t.change_id, t.repo) == (head, unit["number"], str(unit["repo"]).lower())]
         if tries:
-            last = max(tries, key=lambda r: epoch_ms(r.get("ts")) or 0)
-            landing[key] = {"result": last["result"], "ts_ms": epoch_ms(last.get("ts")), "unconfirmed": last["evidence"].get("unconfirmed") is True}
+            last = tries[-1]
+            landing[key] = {"result": last.result, "ts_ms": epoch_ms(last.ts), "unconfirmed": last.unconfirmed}
     return {"leads": dict(leads), "landing": landing,
             "verifying": [key for unit, key in zip(units, keys, strict=True)
                           if live_run(unit_plan(unit)[-1], facts.evidence.receipts, handoff=True) is not None]}

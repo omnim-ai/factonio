@@ -1079,6 +1079,34 @@ class TestRecordedRuns(unittest.TestCase):
                 after = change.sidebar()["state"]
                 self.assertEqual((after["mark"], after["phrase"]), ("stop", "Verify has not resumed") if fails else ("move", after["phrase"]))
 
+    def test_a_recorded_try_to_land_is_worded_for_its_own_head_and_its_facts_stay_inside(self):
+        from factonio.repos.publish_merge import record_land
+
+        def words(repo: str = "acme/svc", number: int = 7, head: Optional[str] = None, **res: Any) -> tuple[str, str]:
+            change = self._change(("no_reviewers",), ("begin",), ("finish_checks",), ("snapshot",))
+            sr._set_repo_field("acme-svc", merge_policy="auto")
+            CLOCK.sleep(1)
+            if res:
+                self.assertIsNotNone(record_land("acme/svc", number, {"repo": repo, "head_sha": head or change.head, **res}, expected_head_sha=change.head,
+                                                 method="squash", delete_branch=False, allow_patch_continuity=False, allow_stacked_merge=False,
+                                                 workstream=sr.WS, card_id=None, actor="cli"))
+            state = change.sidebar()["state"]
+            client = _client()[1]
+            bodies = [client.get(f"{fx.API}/{path}").json() for path in ("cards", f"cards?workstream={sr.WS}", "workstreams", "v2/workstreams", f"v2/workstreams/{sr.WS}", "v2/inbox")]
+            self.assertNotIn("\"unconfirmed\"", json.dumps(bodies))
+            landed = [r["evidence"] for body in bodies[:2] for r in body["workstreams"][sr.WS]["governing_trail"] if r["decision"] == "land_change"]
+            self.assertEqual(landed, [{"change_id": number, "repo": repo, "url": "https://github.com/acme/svc/pull/7"}] * (2 if res.get("merged") else 0))
+            return state["mark"], state["phrase"]
+
+        self.enterContext(mock.patch("factonio.repos.kick_gate_refresh_if_due"))  # `GET /cards` would ask the forge
+        lost, untried = {"refused": False, "error": "HTTP 502", "unconfirmed": True}, words()
+        self.assertEqual(words(**lost), ("stop", "Can’t tell if it merged"))
+        self.assertEqual(words(queued=True), ("move", "Merging"))
+        for other in ({"head": "e" * 40}, {"repo": "acme/other"}, {"number": 8}):
+            with self.subTest(other=other):
+                self.assertEqual(words(**other, **lost), untried)
+        self.assertEqual(words(merged=True, url="https://github.com/acme/svc/pull/7", unconfirmed=True), ("done", "Merged"))
+
     def test_verify_again_replaces_checks_only_through_every_ci_result_and_ending(self):
         for code, sdk, how in (("pass", "pass", "merged"), ("pass", "reject", "closed"), ("reject", "reject", "closed"), ("reject", "pass", "landed")):
             with self.subTest(code=code, sdk=sdk, how=how):

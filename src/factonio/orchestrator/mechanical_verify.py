@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import inspect
 import time
-from collections.abc import Callable
-from contextvars import ContextVar
 from datetime import date, datetime, timezone
-from functools import wraps
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -427,7 +424,7 @@ def run_mechanical_verify(
     policy / unit.
 
     While it runs, a barrier-safe live progress snapshot (`trail.LiveCheckTracker`: check_group states, per-hook status and
-    timings) is published for `GET /cards` and always removed in a ``finally``; the receipt records the overall,
+    timings) is published for `GET /cards` and always ended in a ``finally`` (`LiveCheckTracker.finish`); the receipt records the overall,
     CI pre-gate, Mechanical Checks, formal and per-hook wall ``duration_s`` (plus hook ``timeout_s``).
     """
     validate_workstream_slug(workstream)
@@ -438,37 +435,15 @@ def run_mechanical_verify(
     t = mv_target(repo, workstream, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit,
                   verify_round)
     t["exact_commit"] = exact_commit is True
-    live, held = mv_live_tracker(t), _HELD.get()
+    live, passed = mv_live_tracker(t), False
     try:
         res = mv_run(t, live, head_sha=head_sha, impl_card_id=impl_card_id, has_ui=has_ui,
-                       pure_core_globs=pure_core_globs, force_rerun=force_rerun, timeout=timeout, actor=actor,
-                       run_mechanical_checks_fn=run_mechanical_checks_fn, pr_gate_fn=pr_gate_fn)
-        if held is not None and res["ok"]:
-            live.update(handoff=True)
-            held.append(live)
+                     pure_core_globs=pure_core_globs, force_rerun=force_rerun, timeout=timeout, actor=actor,
+                     run_mechanical_checks_fn=run_mechanical_checks_fn, pr_gate_fn=pr_gate_fn)
+        passed = res["ok"]
         return res
     finally:
-        if held is None or live not in held:
-            live.clear()
-
-
-_HELD: ContextVar[Optional[list[LiveCheckTracker]]] = ContextVar("factonio_verify_live", default=None)
-
-
-def live_until_cards(spawn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
-    """``spawn`` (one whole Verify) with the live snapshot of checks that passed kept as a ``handoff`` until it returns, so
-    between their receipt and the Cards it creates the sidebar still sees that Verify at work. Nothing else reads it."""
-    @wraps(spawn)
-    def run(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        held: list[LiveCheckTracker] = []
-        token = _HELD.set(held)
-        try:
-            return spawn(*args, **kwargs)
-        finally:
-            _HELD.reset(token)
-            for live in held:
-                live.clear()
-    return run
+        live.finish(passed)
 
 
 def mv_live_tracker(t: dict[str, Any]) -> LiveCheckTracker:

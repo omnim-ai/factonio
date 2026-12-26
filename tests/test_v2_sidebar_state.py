@@ -18,6 +18,7 @@ from tests.test_v2_workstreams import OTHER_SHA, SHA, T0, _card, _gate, _pr, _sc
 
 from factonio.projections import ci_freshness, inbox, sidebar_state, workstream_pause
 from factonio.projections import workstreams as ws
+from factonio.trail.reserved_rows import LandTry
 
 KEY = sb.KEY
 TALLIED = ("you", "stop", "move", "wait")
@@ -162,8 +163,7 @@ class TestMergeTries(unittest.TestCase):
 
     def _tried(self, result: str, at: str = "2027-01-01T00:00:05+00:00", head: str = SHA, policy: Any = None, **evidence: Any) -> dict[str, Any]:
         cards, kw = sb._verified()
-        kw["meta"]["governing_trail"] = [{"id": "d_l", "decision": "land_change", "ts": at, "result": result, "is_superseded": False, "evidence": {
-            "change_id": 7, "repo": "acme/api", "head_sha": head, **evidence}}]
+        kw["land_tries"] = [LandTry("acme/api", 7, head, result, at, evidence.get("unconfirmed") is True)]
         return _read(cards, **(self.AUTO if policy is None else policy), **kw)
 
     def test_a_try_reads_as_what_the_forge_last_answered(self):
