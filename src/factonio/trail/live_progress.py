@@ -54,6 +54,7 @@ from ..foundation.vocabulary import (
     scrub_public,
     timeout_or_none,
 )
+from .change_diff import DIFF_EVIDENCE_KEY, normalize_diff
 from .store import row_to_dict
 
 logger = logging.getLogger(__name__)
@@ -869,6 +870,7 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "check_group_durations": _check_group_durations(ev),
         "hooks": _public_hooks(ev, tally),
         REQUIRED_HARNESS_KEY: [tally.harness_passed, tally.harness_total],
+        **({"diff": diff} if (diff := normalize_diff(ev.get(DIFF_EVIDENCE_KEY))) is not None else {}),
     }
 
 

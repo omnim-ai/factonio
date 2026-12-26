@@ -164,6 +164,11 @@ class Retirements:
     order: Mapping[str, Chrono]
     panels: Mapping[str, Chrono]
 
+    def builds_of(self, key: str) -> list[Chrono]:
+        """Every Build stamped with delivery group ``key``'s Unit, oldest first; empty when nothing identifies it."""
+        ident = self.units.get(key)
+        return [at for at, _ in self.builds.get(ident, ())] if ident is not None else []
+
     def round_start(self, ids: Collection[Any]) -> Optional[Chrono]:
         """Board creation order (`chrono_key`: ``created_at``, then the board's ``seq`` for a same-second tie) of a
         specialist roster round's earliest Card (``ids``); ``None`` when none is on the board. Looks up only those ids."""

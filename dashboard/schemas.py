@@ -38,6 +38,7 @@ __all__ = [
     "InterventionCommentV2", "InterventionClosedV2", "InterventionPriorDecisionV2", "InterventionPriorV2",
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
+    "UnitSidebarV2", "SidebarStageV2", "SidebarBoxV2", "SidebarRoundsV2", "SidebarReviewerV2", "SidebarReviewersV2", "SidebarDiffV2",
     "RejectionChoiceV2", "RejectionDecisionResponse", "InterventionAnswerV2", "WorkerAnswerRequest", "WorkerAnswerResponse",
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
@@ -470,6 +471,9 @@ with open(__file__.removesuffix("schemas.py") + "schemas_dependencies.py", encod
 if TYPE_CHECKING:
     from dashboard.schemas_resources import ResourceConfirmRequest, ResourceHolderV2, ResourceLimitV2, ResourcePoolV2, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse, ResourceWaiterV2
 with open(__file__.removesuffix("schemas.py") + "schemas_resources.py", encoding="utf-8") as _resources: exec(compile(_resources.read(), _resources.name, "exec"))  # the same way
+if TYPE_CHECKING:
+    from dashboard.schemas_sidebar import SidebarBoxV2, SidebarDiffV2, SidebarReviewersV2, SidebarReviewerV2, SidebarRoundsV2, SidebarStageV2, UnitSidebarV2
+with open(__file__.removesuffix("schemas.py") + "schemas_sidebar.py", encoding="utf-8") as _sidebar: exec(compile(_sidebar.read(), _sidebar.name, "exec"))  # the same way
 
 
 def _non_negative(value: Optional[int], field: str) -> None:
@@ -577,6 +581,7 @@ class _UnitFieldsV2(_Wire):
     queue_reason: Optional[QueueReasonV2] = None  # a Queued Unit's served reason; absent from an older backend
     stage_hints: Optional[dict[str, StageHintV2]] = None  # by stage code, sparse; absent from an older backend
     ci_freshness: Optional[CiFreshnessV2] = None  # null: no automatic refresh target; absent from an older backend
+    sidebar: Optional[UnitSidebarV2] = None  # the Desktop sidebar's facts of the current round; absent from an older backend
 
     @model_validator(mode="after")
     def _merge_truth(self) -> "_UnitFieldsV2":

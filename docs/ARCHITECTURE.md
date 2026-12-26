@@ -360,6 +360,11 @@ contract: every label, state, eligibility and change notification a `/v2` client
   view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.
   Age and eligibility come from `trail.gate_snapshot_ttl_s`, the refresher's own policy. It is display only, never a
   gate verdict, landing or refresh.
+- `sidebar.py` (pure) serves each Unit's optional `sidebar`, one object on both reads: its current round's stages and
+  reviewers, the round strip, the pull request status and the lines changed. A newer Build, a running Verify or a
+  Specification amendment starts later stages clean. The lines changed are measured when the Merge Gate or a local
+  branch's Mechanical Verification is read (`repos/change_diff.py`) and stored beside it, never during a Dashboard read.
+  It is display only.
 - `stack_parent.py` explains a Queued Unit whose passed Build is stacked on an unlanded PR or MR of its own
   Workstream (`queue_reason` `stack_parent`). The view memoizes clock-free candidates. The router decides per request
   which still hold, by the stored Merge Gate snapshot's own deadline and one Decision Trail read of recorded landings.

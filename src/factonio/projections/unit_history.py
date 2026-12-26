@@ -53,8 +53,8 @@ WAIT_KINDS = frozenset({"needs_input", "capability"})  # block kinds that wait f
 _BLOCKS = frozenset({"blocked", "block_loop_detected"})
 _FORMAL = frozenset({"pass", "fail", "skipped"})
 # Round mark of one required reviewer state (any other state fails closed); unavailable evidence never reads as pass.
-_REVIEWER_MARKS = {"pass": None, "pending": "running", "reject": "fail", "crashed": "fail", "malformed": "fail",
-                   "inconclusive": "warn", "stale": "warn", "missing": "warn", "not_started": "warn"}
+REVIEWER_MARKS = {"pass": None, "pending": "running", "reject": "fail", "crashed": "fail", "malformed": "fail",
+                  "inconclusive": "warn", "stale": "warn", "missing": "warn", "not_started": "warn"}
 
 
 def prior_runs(runs: Sequence[Run], status: Any) -> list[Run]:
@@ -173,7 +173,7 @@ def verify_state(rnd: RoundPlan, hold: Any, countersigned: bool) -> str:
 def _review_mark(reviewers: Any) -> Optional[str]:
     """The required reviewers' fold (``running`` > ``fail`` > ``warn``; ``None`` once all passed or none is
     required); advisory reviewers never count."""
-    marks = [_REVIEWER_MARKS.get(str(r.get("state")), "fail") for r in reviewers or ()
+    marks = [REVIEWER_MARKS.get(str(r.get("state")), "fail") for r in reviewers or ()
              if isinstance(r, Mapping) and r.get("role") == "required"]
     return next((s for s in ("running", "fail", "warn") if s in marks), None)
 
@@ -337,6 +337,8 @@ class UnitHistory(NamedTuple):
     cards: list[list[dict[str, Any]]]  # per round, per card (round order): `card_history`
     mechanical: list[Optional[dict[str, Any]]]  # per round: `round_mechanical`
     retry_summary: Optional[dict[str, Any]]
+    used: int  # `retry_used`
+    marks: list[str]  # per round: `_round_marks`
 
 
 def card_history(rnd: RoundPlan, facts: WorkstreamFacts) -> list[dict[str, Any]]:
@@ -391,9 +393,10 @@ def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
     reruns = (sum(len(row[0]["earlier_runs"]) for rnd, row in zip(plan, cards, strict=True) if rnd.build is not None)
               + sum(len(f.earlier) for f in found if f.governing is not None) + sum(len(r.superseded) for r in plan))
     used = retry_used(plan, facts.runs, facts.budgets, facts.retries, facts.charges)
+    marks = _round_marks(unit, facts, panels, plan, mechanical, countersigns=countersigns)
     if used == 0 and reruns == 0:
-        return UnitHistory(cards, mechanical, None)
+        return UnitHistory(cards, mechanical, None, used, marks)
     max_retries = facts.meta.get("max_retries")
     return UnitHistory(cards, mechanical, {
         "used": used, "limit": max_retries if type(max_retries) is int and max_retries >= 0 else None,
-        "rounds": _round_marks(unit, facts, panels, plan, mechanical, countersigns=countersigns), "reruns": reruns})
+        "rounds": marks, "reruns": reruns}, used, marks)

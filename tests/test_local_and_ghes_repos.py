@@ -1453,6 +1453,7 @@ class TestOfflineLocalFlow(unittest.TestCase):
         from factonio.foundation import git_cli
         from factonio.orchestrator import run_mechanical_verify, spawn_build_card, spawn_verification_pair
         from factonio.repos import add_repo
+        from factonio.trail import mechanical_verify_from_trail
 
         with isolated_hermes_home(stores=True) as home:
             repo = _local_git(home)
@@ -1479,6 +1480,9 @@ class TestOfflineLocalFlow(unittest.TestCase):
                 gate = run_mechanical_verify("local-app", "t-off", branch="feat/x", head_sha=sha)
                 self.assertTrue(gate["ok"], gate)
                 self.assertEqual(gate["receipt"]["ci_gate"]["status"], "skipped")
+                [row] = mechanical_verify_from_trail(["t-off"])["t-off"]  # its size, measured against its base, display only
+                self.assertEqual(row["diff"], {"added": 1, "removed": 0, "files": 1, "generated": 0, "head_sha": sha})
+                self.assertNotIn("change_diff", gate["receipt"])
                 res = spawn_verification_pair("local-app", "t-off", branch="feat/x", head_sha=sha)
             self.assertEqual((res["target_mode"], res["base_branch"], res["head_sha"]), ("local", "trunk", sha))
             diff = _get_task(res["verify_code_task_id"]).body

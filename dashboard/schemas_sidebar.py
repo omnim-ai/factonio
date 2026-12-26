@@ -1,0 +1,73 @@
+# The additive /v2 Unit ``sidebar`` wire models of `dashboard/schemas.py` (stdlib + Pydantic only, like it): one object,
+# the same on a Workstream's summary row and in its detail (`projections/sidebar.py` decides every value).
+#
+# Never imported: `dashboard/schemas.py` is loaded by file path, so it runs this file in its own namespace after its
+# shared base ``_Wire`` and before the models that use these. The models below are therefore that module's own (its
+# ``__module__``, ``__all__`` and OpenAPI). No module docstring: it would replace that module's ``__doc__``. The
+# TYPE_CHECKING import is for mypy only. Null always means unknown or not applicable, never zero.
+
+from typing import TYPE_CHECKING, Literal, Optional
+
+from pydantic import Field, model_validator
+
+if TYPE_CHECKING:
+    from dashboard.schemas import _UNIT_STAGES, UnitStageV2, _Wire
+
+
+SidebarStageStatusV2 = Literal["pending", "running", "pass", "fail", "warn", "skipped", "needs_input", "unknown"]
+
+
+class SidebarStageV2(_Wire):  # pending: not reached in this round; unknown: reached, but nothing records how it went
+    stage: UnitStageV2; status: SidebarStageStatusV2
+    started_ms: Optional[int] = Field(ge=0); ended_ms: Optional[int] = Field(ge=0); duration_seconds: Optional[int] = Field(ge=0)
+
+
+class SidebarBoxV2(_Wire):  # assessment: after round ``index``; remaining: an allowed round not started (null result)
+    kind: Literal["round", "assessment", "remaining"]; index: int = Field(ge=1)
+    result: Optional[SidebarStageStatusV2]; current: bool
+
+    @model_validator(mode="after")
+    def _result(self) -> "SidebarBoxV2":
+        if (self.result is None) != (self.kind == "remaining") or self.current and self.kind == "remaining":
+            raise ValueError("only a remaining round has no result, and it is never the current one")
+        return self
+
+
+class SidebarRoundsV2(_Wire):  # allowed: the Retry limit plus one; hidden: older boxes left out; description: the strip in words
+    current: Optional[int] = Field(ge=1); allowed: Optional[int] = Field(ge=1); label: str; description: str
+    hidden: int = Field(ge=0); boxes: list[SidebarBoxV2]
+
+
+class SidebarReviewerV2(_Wire):  # accepted: a rejection the owner countersigned (its verdict stays); blocks: holds landing now
+    id: str; name: str; role: str; state: str; verdict: Optional[str]; label: str; blocks: bool; accepted: bool
+    active_seconds: Optional[int] = Field(ge=0); anchor_epoch_ms: Optional[int] = Field(ge=0)
+    first_finding: Optional[str]; more_count: int = Field(ge=0)
+
+
+class SidebarReviewersV2(_Wire):  # items null: who must review cannot be told (``state`` says why); empty: nobody does
+    state: str; passed: Optional[int] = Field(ge=0); total: Optional[int] = Field(ge=0); items: Optional[list[SidebarReviewerV2]]
+
+    @model_validator(mode="after")
+    def _totals(self) -> "SidebarReviewersV2":
+        if (self.passed, self.total) != ((None, None) if self.items is None else (
+                sum(1 for i in self.items if i.state == "pass" or i.accepted), len(self.items))):
+            raise ValueError("passed and total count the served items, and are null without them")
+        return self
+
+
+class SidebarDiffV2(_Wire):  # added / removed / files: the whole Change; generated: its lines in generated files, null: not read
+    added: int = Field(ge=0); removed: int = Field(ge=0); files: int = Field(ge=0); generated: Optional[int] = Field(ge=0)
+
+
+class UnitSidebarV2(_Wire):
+    created_ms: Optional[int] = Field(ge=0)
+    pr_status: Literal["open", "draft", "merged", "closed", "branch", "none", "unknown"]
+    stages: list[SidebarStageV2]; rounds: SidebarRoundsV2; reviewers: SidebarReviewersV2
+    diff: Optional[SidebarDiffV2]  # as last read, null: unknown; never part of ``revision``
+    revision: str  # names the evidence shown: a different one replaces it
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "UnitSidebarV2":
+        if tuple(s.stage for s in self.stages) != _UNIT_STAGES:
+            raise ValueError("stages must be the 4 unit stages in order")
+        return self
