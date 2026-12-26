@@ -25219,7 +25219,7 @@ function Found({ ctx, history, repo, filtered, data, ...rest }) {
     if (isGrowing)
       return;
     focusRow(rowsOf2(data).length);
-    if (query.isError)
+    if (query.isError && query.data === undefined)
       query.refetch();
     else
       history.more(data);

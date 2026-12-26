@@ -104,7 +104,7 @@ function Found({ ctx, history, repo, filtered, data, ...rest }: Omit<ListProps, 
   const onMore = () => {
     if (isGrowing) return
     focusRow(rowsOf(data).length)
-    if (query.isError) void query.refetch()
+    if (query.isError && query.data === undefined) void query.refetch() // The page asked for last failed; a failed refresh keeps its rows.
     else history.more(data)
   }
   return <>

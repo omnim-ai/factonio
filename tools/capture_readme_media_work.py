@@ -113,7 +113,7 @@ function workAll(query) {
   const snapshot = wkHash(rows);
   const cursor = (at) => `${at}.${wkHash([filters, at])}.${snapshot}`;
   const from = before === null ? 0 : Number(before.split('.')[0]);
-  if (before !== null && before.split('.')[1] !== wkHash([filters, from])) return wkBad('before must be the next_cursor of a page with the same filters.');
+  if (before !== null && (!/^[1-9][0-9]*(\.[0-9a-f]{8}){2}$/u.test(before) || before.split('.')[1] !== wkHash([filters, from]))) return wkBad('before must be the next_cursor of a page with the same filters.');
   if (before !== null && before !== cursor(from)) return wkRefuse(409, 'stale_snapshot', 'The history changed since this page was read. Start again from the first page.');
   const weeks = [];
   for (const [start, row] of rows.slice(from, from + limit)) {

@@ -10,6 +10,7 @@ import unittest
 from typing import Any, Optional
 
 from tests.test_desktop_rail_chromium import _probe
+from tests.test_work_active import ERRORS_JS
 from tests.test_work_detail import FOLLOW_JS, HEAD, ORCHARD, REFRESH_JS, REPO_JS
 
 DONE_UNIT = "fc2-wunit-pr%3A7114"
@@ -19,7 +20,7 @@ SEEN_JS = r"""(() => { const q = s => document.querySelector(s), a = document.ac
   const fold = s => { const b = q(`.fc2-work-detail ${s} .fc2-disc-btn`); return b === null ? null : b.getAttribute('aria-expanded') === 'true'; };
   return { href: location.hash.split('?')[1] ?? '', focus: a.dataset.section ?? (a.id || a.className), seen: box.top >= p.top - 1 && box.bottom <= p.bottom + 1, edge: Math.min(Math.abs(box.top - p.top), Math.abs(box.bottom - p.bottom)) < 14,
     held: l.contains(a), top: Math.round(d.scrollTop), list: Math.round(l.scrollTop), folds: Object.fromEntries(Object.entries(%s).map(([k, s]) => [k, fold(s)])), q: q('[data-filter=q]')?.value ?? null, status: q('.fc2-work-bar [data-filter=status]')?.value ?? null,
-    repo: q('.fc2-work-bar [data-filter=repo]')?.value ?? null, rows: l.querySelectorAll('[data-week] [data-row]').length, total: q('[data-part=total]')?.textContent ?? null, errors: (window.__pageErrors ?? []).length }; })()""" % json.dumps(FOLDS)
+    repo: q('.fc2-work-bar [data-filter=repo]')?.value ?? null, rows: l.querySelectorAll('[data-week] [data-row]').length, total: q('[data-part=total]')?.textContent ?? null, errors: window.__pageErrors.length }; })()""" % json.dumps(FOLDS)
 PICK_JS = "(s => { s.value = '%s'; s.dispatchEvent(new Event('change', { bubbles: true })); })(document.querySelector('.fc2-work-bar [data-filter=status]'))"
 VIEW_JS = "[...document.querySelectorAll('.fc2-work-bar .fc2-seg-btn')].find(b => b.dataset.value === '%s').click()"
 
@@ -30,6 +31,8 @@ class Page:
     def __init__(self, page: Any, base: str, scene: str, width: int, height: int = 700) -> None:
         self.page, self.url, self.wait = page, f"{base}/__harness/dashboard.html?tab=work&scene={scene}&width={width}", 150
         page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+        page.send("Page.enable")
+        page.send("Page.addScriptToEvaluateOnNewDocument", {"source": ERRORS_JS})
 
     def start(self, name: str, route: str) -> None:
         self.page.goto(f"{self.url}&visit={name}#/factonio?{route}")

@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from tests.test_desktop_rail_chromium import _probe
 from tests.test_v2_workstreams import API, _client
-from tests.test_work_active import REPO, _build, _insert, _merge, _store
+from tests.test_work_active import ERRORS_JS, REPO, _build, _insert, _merge, _store
 
 from factonio.projections import memo, work, work_all  # isort: skip
 
@@ -327,7 +327,7 @@ PAGE_JS = r"""(() => { const l = document.querySelector('.fc2-work-list'), all =
   const rows = all('[data-week] [data-row]').map(e => e.dataset.row), doc = document.documentElement, a = document.activeElement;
   return { rows: rows.length, twice: rows.length - new Set(rows).size, first: rows[0] ?? null, total: text('[data-part=total]')[0] ?? null, notes: text('[role=alert]'), state: text('[data-state=loading]')[0] ?? null, none: text('[data-empty]')[0] ?? null,
     limited: text('[data-part=limited]')[0] ?? null, older: all('.fc2-ws').length, find: all('.fc2-work-find').length, weeks: all('[data-week]').map(w => [w.dataset.week, Number(w.querySelector('.fc2-sec-note').textContent), w.querySelectorAll('[data-row]').length]),
-    asked: window.__harnessRequests.filter(r => r.path.startsWith('/v2/work/all')).map(r => r.path), focus: a.dataset.row ?? a.dataset.action ?? a.dataset.filter ?? a.className, wide: doc.scrollWidth > innerWidth || l.scrollWidth > l.clientWidth, errors: (window.__pageErrors ?? []).length }; })()"""
+    asked: window.__harnessRequests.filter(r => r.path.startsWith('/v2/work/all')).map(r => r.path), focus: a.dataset.row ?? a.dataset.action ?? a.dataset.filter ?? a.className, wide: doc.scrollWidth > innerWidth || l.scrollWidth > l.clientWidth, errors: window.__pageErrors.length }; })()"""
 # Replies of the history the test holds back (`held`), refuses (`refuse`) or lets through.
 FAULT_JS = r"""window.held = []; window.refuse = null; globalThis.__fcRestFault = path => { if (!path.startsWith('/v2/work/all')) return undefined;
   if (window.refuse !== null && window.refuse.only.test(path)) return Promise.reject({ status: window.refuse.status, body: { detail: { code: window.refuse.code ?? 'store_unavailable', message: 'The Trail is locked.' } } });
@@ -350,6 +350,8 @@ class TestPageInChromium(unittest.TestCase):
     def _run(_mod: Any, page: Any, base: str) -> dict[str, Any]:
         page.send("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 700, "deviceScaleFactor": 1, "mobile": False})
         page.send("Emulation.setTimezoneOverride", {"timezoneId": "Asia/Tokyo"})
+        page.send("Page.enable")
+        page.send("Page.addScriptToEvaluateOnNewDocument", {"source": ERRORS_JS})
         out: dict[str, Any] = {}
 
         def do(js: str, ms: int = 200) -> Any:
@@ -401,13 +403,18 @@ class TestPageInChromium(unittest.TestCase):
         out["next"].append(click("retry-read"))
         do(REFUSE_JS % (".", 503, "null"))
         out["refresh"] = [do(refresh)]
+        do("window.refuse = null;")
+        out["after"] = click("load-more")
+        do(REFUSE_JS % (".", 503, "null"))
         out["refresh"].append(find("lake"))
         do("window.refuse = null;")
         out["refresh"].append(click("retry-read"))
 
         start("stale")
         do(show)
-        page.evaluate("import('/__harness/mock-data.js').then(m => m.bootPlugin)")
+        do("const c = window.answer('/v2/work/all').next_cursor, ask = b => Promise.resolve(window.answer(`/v2/work/all?before=${b}`)).then(() => 200, e => e.status);"
+           "Promise.all([c, c.slice(0, c.lastIndexOf('.')), `${c}.0`].map(ask)).then(codes => { window.codes = codes; });")
+        out["cursors"] = page.evaluate("window.codes")
         do("const all = globalThis.__fcV2Scene.wkAll; globalThis.__fcV2Scene.wkAll = () => all().map((w, i) => (i === 3 ? { ...w, title: 'Renamed since' } : w));")
         out["stale"] = [click("load-more"), click("restart-history"), click("load-more")]
 
@@ -462,6 +469,8 @@ class TestPageInChromium(unittest.TestCase):
         self.assertEqual((joined["rows"], joined["twice"], joined["notes"]), (100, 0, []))
         kept, search, found = self.seen["refresh"]
         self.assertEqual((kept["rows"], kept["notes"]), (100, ["Could not refresh the history: The Trail is locked. Retry"]))
+        after = self.seen["after"]  # the next page, though the refresh before it failed
+        self.assertEqual((after["rows"], after["twice"], after["notes"]), (150, 0, []))
         self.assertEqual((search["rows"], search["none"], search["notes"]), (0, None, ["The Trail is locked. Retry"]))
         self.assertGreater(found["rows"], 0)
 
@@ -471,6 +480,9 @@ class TestPageInChromium(unittest.TestCase):
         self.assertIn("Start again", stale["notes"][0])
         self.assertEqual((fresh["rows"], fresh["notes"], fresh["focus"]), (50, [], fresh["first"]))
         self.assertEqual((more["rows"], more["twice"], more["notes"]), (100, 0, []))
+
+    def test_the_preview_refuses_a_malformed_cursor_as_the_server_does(self) -> None:
+        self.assertEqual(self.seen["cursors"], [200, 422, 422])
 
     def test_only_a_backend_without_the_route_keeps_the_older_history(self) -> None:
         for status in (404, 405):
@@ -484,7 +496,7 @@ class TestPageInChromium(unittest.TestCase):
 
     def test_nothing_overflows_or_throws(self) -> None:
         for name, looks in self.seen.items():
-            for look in looks if isinstance(looks, list) else [looks] if isinstance(looks, dict) else []:
+            for look in [x for x in (looks if isinstance(looks, list) else [looks]) if isinstance(x, dict)]:
                 with self.subTest(name=name):
                     self.assertEqual((look["wide"], look["errors"]), (False, 0))
 
