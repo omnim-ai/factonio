@@ -23,7 +23,7 @@ from .retry_assessment import (
 )
 from .review_correction import (
     FindingFacts, ReviewTarget, assessment_stamps, base_record_ids, completed_run, contradicts_target, delivery_target,
-    recorded_base,
+    recorded_base, stamped_for,
 )
 from .rounds import round_lanes
 
@@ -65,6 +65,10 @@ class TermsReplaced(ValueError):
     """The assessment no longer describes the Unit's newest finished round, so terms reviewed on it are stale."""
 
 
+class TermsContradicted(ValueError):
+    """The records name another Unit, delivery, head or base than the one reviewed: not missing proof, but proof against it."""
+
+
 class RetryFacts(NamedTuple):
     """One read of what a Unit's Retry choices rest on. ``cards`` carry their ``parents`` and leave out replaced
     specialist attempts; ``rounds`` are the Workstream's ``spawn_verify`` rows, ``receipts`` its Mechanical Verification rows
@@ -88,8 +92,9 @@ class RetryFacts(NamedTuple):
 def _assessed_build(facts: RetryFacts, card: Mapping[str, Any]) -> tuple[Mapping[str, Any], int]:
     """``(Build, its round)`` that ``card`` assesses; `TermsReplaced` unless it is the Unit's newest Build and its round
     is finished, any other ``ValueError`` when ``card`` is stamped for another Repository, Workstream or Unit."""
-    if assessment_stamps(card.get("body")) != (facts.repo["repo"], facts.workstream, facts.unit):
-        raise ValueError(f"assessment Card {card['id']} is not stamped for this Repository, Workstream and Unit")
+    if assessment_stamps(card.get("body")) != (facts.repo["repo"], facts.workstream, facts.unit) \
+            or not stamped_for(card.get("body"), facts.unit):
+        raise TermsContradicted(f"assessment Card {card['id']} is not stamped for this Repository, Workstream and Unit")
     builds = unit_builds(facts.cards, facts.unit)
     if not builds or not assesses_build(card, str(builds[-1]["id"])):
         raise TermsReplaced(f"assessment Card {card['id']} does not assess the Unit's newest Build")
@@ -118,9 +123,11 @@ def _delivery(facts: RetryFacts, build: Mapping[str, Any]) -> tuple[ReviewTarget
 
 
 def _round_row(facts: RetryFacts, build: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
-    """The recorded round that governs ``build``: its newest unsuperseded ``spawn_verify`` row, ``None`` without one."""
+    """The recorded round that governs ``build``: its newest unsuperseded ``spawn_verify`` row, ``None`` without one. A
+    round of a merge-only Build, which ``cards`` leaves out, reviewed the same work at its merged head."""
+    older = {str(b["id"]) for b in unit_builds(facts.cards, facts.unit)} - {str(build["id"])}
     return next((r for r in reversed(facts.rounds) if (r.get("evidence") or {}).get("unit") == facts.unit
-                 and not r.get("is_superseded") and str(r.get("card_id") or "") in ("", str(build["id"]))), None)
+                 and not r.get("is_superseded") and str(r.get("card_id") or "") not in older), None)
 
 
 def _reviewed_head(facts: RetryFacts, build: Mapping[str, Any], target: ReviewTarget, base: Optional[str],
@@ -134,14 +141,14 @@ def _reviewed_head(facts: RetryFacts, build: Mapping[str, Any], target: ReviewTa
     seen = {r["head_sha"] for r in reports} | {r.get("head_sha") for r in receipts}
     head = seen.pop() if len(seen) == 1 else None
     if not isinstance(head, str):
-        raise ValueError(f"the round of Build {build['id']} records no single reviewed head")
+        raise (TermsContradicted if seen else ValueError)(f"the round of Build {build['id']} records no single reviewed head")
     known, reviewed = _known(facts), target._replace(head_sha=head.lower())
     cards = {str(c["id"]): c for c in facts.cards}
     claims = [*((cards[r["card_id"]], r["metadata"]) for r in reports), *(({}, r) for r in receipts),
               ({}, {} if row is None else row["evidence"])]
     if any(contradicts_target(known, card, said, reviewed) for card, said in claims) \
             or len({base, *(said.get("base_branch") for _, said in claims)} - {None}) > 1:
-        raise ValueError(f"the round of Build {build['id']} does not name exactly the target that Build delivered")
+        raise TermsContradicted(f"the round of Build {build['id']} does not name exactly the target that Build delivered")
     return reviewed.head_sha
 
 

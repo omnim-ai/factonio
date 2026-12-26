@@ -20,27 +20,28 @@ from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
 from ..config.config import in_worker_context, kanban_spawn_lock, plan_approval_lock
-from ..foundation.retry_decision import DECIDE_AGAIN
 from ..foundation.store_kanban import (
     CardCreationRefused, WorkstreamOnOtherBoard, ensure_route, open_board, preflight_card_creation, read_task_row,
     resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import StateUnknown, scrub_public
-from ..trail.retry_continuations import Continuation, claim, due_now, enroll_on, settle
+from ..trail import query_decisions_in_append_order
+from ..trail.retry_continuations import CONTINUATION_DECISION, Continuation, claim, due_now, enroll_on, settle
 from ..trail.store import parse_iso
 from ..verification.retry_wake_notice import (
-    AMENDMENT_REASON, FIRST_ACTION, MANUAL_ACTION, OWNER, ROUTE_OWED, Outcome, continued_unit, failure,
-    first_action_brief, parse_continuation_stamp, replaces_escalation, result_of, reviewed_gaps, routed, schedule, target_label,
-    timely, unproven, verification_handoff,
+    AMENDMENT_REASON, FIRST_ACTION, MANUAL_ACTION, OWNER, ROUTE_OWED, Outcome, continued_unit, elapsed, failure, first_action_brief,
+    first_action_key, is_running, parse_continuation_stamp, replaces_escalation, result_of, routed, schedule,
+    target_label, timely, unproven, verification_handoff, way_on,
 )
 from .build import spawn_build_locked
 from .common import AutomaticStart, unit_field
-from .guards import WorkstreamClosed, retry_decisions
+from .guards import WorkstreamClosed, guard_closed_workstream, retry_decisions
 from .pause_owner import WorkstreamArchived
 from .plan_checkpoint import PlanApprovalRequired, PlanStateUnknown
-from .retry_limit import RetryLimitReached, spawn_amendment_locked
+from .retry_limit import RetryDecisionConflict, RetryLimitReached, spawn_amendment_locked
 from .retry_pins import (
-    ContinuationRefused, assessed_repair, card_runs, read_pins, registered, require_current, require_live_delivery, settled_action,
+    ContinuationRefused, card_runs, contradictions, evidence_digest, read_pins, registered, require_current, require_live_delivery,
+    settled_action,
 )
 
 _log = logging.getLogger("factonio.retry_continuation")
@@ -55,23 +56,35 @@ Existing = Callable[[sqlite3.Connection], Optional[str]]
 
 
 def pin_decision(repo: Mapping[str, Any], workstream: str, unit: Optional[str], choice: str, *,
-                 board: Optional[str]) -> Callable[..., Existing]:
+                 board: Optional[str], approved: Optional[str] = None) -> Callable[..., Existing]:
     """Read, before the choice is validated, the evidence it is made on. The result turns `log_decision_once`'s
     ``existing`` into one that also schedules the first action of ``decision_id`` in the same transaction.
 
     The evidence is read again there: a change in between is never pinned in place of what was accepted, it is recorded as
     unproven, and so is evidence that contradicts the ``reviewed`` terms of a reviewed decision. Missing proof never
-    refuses the owner's decision."""
+    refuses the owner's decision, unless it was ``approved`` on named evidence (`evidence_token`): other evidence then
+    raises `RetryDecisionConflict`, and nothing is recorded."""
     accepted = read_pins(repo, workstream, unit, choice, board=board)
+
+    def replaced() -> RetryDecisionConflict:
+        return RetryDecisionConflict("the evidence changed since this decision was approved; nothing was recorded. Read the "
+                                     "assessment again and ask for a new approval")
+    if approved is not None and evidence_digest(accepted) != approved:
+        raise replaced()
 
     def enrolling(existing: Existing, decision_id: str, reviewed: Optional[Mapping[str, Any]] = None) -> Existing:
         def check(conn: sqlite3.Connection) -> Optional[str]:
             found = existing(conn)
             if found is None:
-                gaps = [*accepted["gaps"], *reviewed_gaps(accepted, reviewed)]
+                differs = contradictions(accepted, reviewed)
+                gaps = [*accepted["gaps"], *differs]
                 if read_pins(repo, workstream, unit, choice, board=board) != accepted:
-                    gaps.append("the evidence changed while the decision was recorded")
-                pins = {**accepted, "gaps": gaps}
+                    if approved is not None:
+                        raise replaced()
+                    differs.append("the evidence changed while the decision was recorded")
+                    gaps.append(differs[-1])
+                pins = {**accepted, "gaps": gaps, "contradicted": accepted["contradicted"] or bool(differs),
+                        "reviewed": reviewed is not None}
                 enroll_on(conn, decision_id, os.path.realpath(resolve_kanban_db_path(board)), pins, time.time())
             return found
         return check
@@ -108,7 +121,7 @@ def _start(item: Continuation, repo: dict[str, Any], board: Optional[str]) -> No
         return
     route, build = pins["route"], read_task_row(resolve_kanban_db_path(board), pins["build"]["card_id"], "title")
     spawn_build_locked(repo, workstream, str((build or {}).get("title") or f"Continue {continued_unit(pins)}"), brief,
-                       parents=None, session_id=None, board=board, idempotency_key=f"retry-continuation:{key}",
+                       parents=None, session_id=None, board=board, idempotency_key=first_action_key(key),
                        base_branch=None if pins["integration"] else route["base_branch"], stack_parent_pr=route["stack_parent_pr"],
                        repro_test_path=None, clean_unit=unit, allow_closed=False, seed_branch=route["seed_branch"],
                        start=start)
@@ -121,24 +134,54 @@ def _advance(item: Continuation, board: Optional[str]) -> tuple[Outcome, Any]:
     found = found or unproven(pins)
     if found is not None:
         return found, card
-    repo, handoff = registered(pins), FIRST_ACTION[pins["effect"]] == "handoff"
-    repair = assessed_repair(board, pins) if handoff else None  # read before the check that it is still the accepted one
+    repo = registered(pins)
     require_current(repo, pins, board=board)
-    if handoff:
-        require_live_delivery(repo, pins)
-        return Outcome("handoff", "verification_problem", "the owner found the fault in verification: no Build follows",
-                       release="the verification evidence is repaired and the delivery is verified again", repair=repair), None
     preflight_card_creation(pins["workstream"], board)
+    if FIRST_ACTION[pins["effect"]] == "handoff":  # work for the PM: the gates of a Card hold it too
+        _require_eligible(repo, pins, board)
+        return Outcome("handoff", "verification_problem", "the owner found the fault in verification: no Build follows",
+                       release="the verification evidence is repaired and the delivery is verified again"), None
     _start(item, repo, board)
     found, card = settled_action(board, pins, item.decision_id)  # only the board proves the Card
     return found or failure("the requested Card is not on the board", item.attempts + 1), card
+
+
+def _require_eligible(repo: Mapping[str, Any], pins: Mapping[str, Any], board: Optional[str]) -> None:
+    """Raises unless the Workstream is open and the reviewed delivery is live: what only creating a Card checks otherwise."""
+    guard_closed_workstream(pins["workstream"], board, None)
+    require_live_delivery(repo, pins)
+
+
+def _held(item: Continuation, board: Optional[str], hold: Outcome) -> Outcome:
+    """``hold``, or why the action could not start without it either. Asked once, when the hold is first seen: a hold that
+    cannot show the action was otherwise eligible stays one, without credit."""
+    if item.outcome == hold.key:
+        return hold
+    try:
+        repo = registered(item.pins)
+        require_current(repo, item.pins, board=board)
+        _require_eligible(repo, item.pins, board)
+    except Exception as exc:
+        why = _refusal(exc, str(item.pins["workstream"]), item.attempts + 1)
+        return why if why.disposition == "stale" else hold._replace(eligible=False)
+    return hold
+
+
+def _checked(item: Continuation, board: Optional[str]) -> tuple[Outcome, Any]:
+    try:
+        return _advance(item, board)
+    except Exception as exc:
+        outcome = _refusal(exc, str(item.pins.get("workstream")), item.attempts + 1)
+        if outcome.disposition != "held":
+            raise
+        return _held(item, board, outcome), None
 
 
 def check(item: Continuation, board: Optional[str]) -> tuple[Outcome, Any]:
     """One full check of ``item``: never raises, and never turns an unexpected error into a hold."""
     try:
         with kanban_spawn_lock(resolve_kanban_db_path(board)), plan_approval_lock():
-            outcome, card = _advance(item, board)
+            outcome, card = _checked(item, board)
     except Exception as exc:
         _log.info("factonio retry continuation %s: %s", item.decision_id, exc)
         outcome, card = _refusal(exc, str(item.pins.get("workstream")), item.attempts + 1), None
@@ -155,7 +198,7 @@ def _decide_again(item: Continuation, board: Optional[str], outcome: Outcome) ->
         _, replaced = retry_decisions(str(item.pins["workstream"]), {card_id: card_runs(board, card_id)})
     except (ValueError, sqlite3.Error, OSError, StateUnknown):
         return outcome
-    return outcome._replace(release=DECIDE_AGAIN) if replaced.get(card_id) == item.decision_id else outcome
+    return outcome._replace(release=way_on(item.pins, ended=True)) if replaced.get(card_id) == item.decision_id else outcome
 
 
 def _origin(card: Any) -> str:
@@ -165,43 +208,49 @@ def _origin(card: Any) -> str:
 
 def _card_facts(card: Any, board: Optional[str], source_card: str) -> dict[str, Any]:
     """The Card as the board shows it at this check: a queued Card is not a running one, which needs an open run. An
-    automatic one also gets the completion route its creator may not have lived to record."""
+    one that no session of its own asked for also gets the completion route its creator may not have lived to record."""
     if card is None:
         return {}
     card_id = str(card["id"])
     runs = card_runs(board, card_id)
     newest = runs[-1] if runs else {}
-    running = card["status"] == "running" and bool(newest.get("started_at")) and newest.get("ended_at") is None
-    facts = {"card_id": card_id, "status": card["status"], "created_at": card["created_at"], "running": running,
-             "run_id": newest.get("id")}
-    if _origin(card) != "automatic":  # a manual request subscribed its own session
-        return facts
+    facts = {"card_id": card_id, "status": card["status"], "created_at": card["created_at"],
+             "running": is_running(card, newest), "run_id": newest.get("id")}
     with open_board(board) as conn:
-        return {**facts, "completion_routing": ensure_route(conn, card_id, source_card)}
+        return {**facts, "completion_routing": ensure_route(conn, card_id, source_card, automatic=_origin(card) == "automatic")}
+
+
+def _counted(item: Continuation) -> Optional[str]:
+    """The earlier observation that already counts toward the target: each decision counts once, by its first one."""
+    return next((str(r["id"]) for r in query_decisions_in_append_order((CONTINUATION_DECISION,), workstream=item.pins["workstream"])
+                 if r["evidence"].get("decision_id") == item.decision_id and r["evidence"].get("within_target") is True), None)
 
 
 def _evidence(item: Continuation, outcome: Outcome, card: Any, action: dict[str, Any], now: float,
               due_at: Optional[float]) -> dict[str, Any]:
-    pins, origin = item.pins, "manual" if outcome.reason == MANUAL_ACTION else _origin(card)
-    recorded = parse_iso(item.recorded_at)
-    seen = now if card is None else max(float(card["created_at"]), recorded.timestamp() if recorded else 0.0)
-    elapsed = None if recorded is None else round(seen - recorded.timestamp(), 3)
+    pins, origin, counted = item.pins, "manual" if outcome.reason == MANUAL_ACTION else _origin(card), _counted(item)
+    took = elapsed(parse_iso(item.recorded_at).timestamp(), now, None if card is None else float(card["created_at"]))
     target = None if not pins.get("target") else target_label(pins["repo"]["repo"], pins["target"])
     extra: dict[str, Any] = {}
     if outcome.disposition == "handoff":
-        extra["handoff"] = verification_handoff(pins, outcome.repair)
+        extra["handoff"] = verification_handoff(pins)
     return {"schema": 1, "decision_id": item.decision_id, "choice": pins.get("choice"), "effect": pins.get("effect"),
             "assessment": pins.get("assessment"), "reviewed_delivery": target, **unit_field(pins.get("unit")),
             "disposition": outcome.disposition, "reason": outcome.reason, "responsible": outcome.responsible,
-            "release": outcome.release, "origin": origin, "recorded_at": item.recorded_at, "elapsed_s": elapsed,
-            "within_target": timely(outcome, origin, elapsed), "attempts": item.attempts + 1,
+            "release": outcome.release, "origin": origin, "recorded_at": item.recorded_at, "elapsed_s": took,
+            "within_target": counted is None and timely(outcome, origin, took), "counted_in": counted, "attempts": item.attempts + 1,
             "next_check_at": due_at, "action": action, **extra}
 
 
 def reconcile(item: Continuation, board: Optional[str]) -> Outcome:
     """Check one claimed decision and record what changed with its next check."""
     outcome, card = check(item, board)
-    action = _card_facts(card, board, item.assessment_card_id)
+    try:
+        action = _card_facts(card, board, item.assessment_card_id)
+    except (sqlite3.Error, OSError, StateUnknown, ValueError) as exc:  # the Card exists: only its observation is retried
+        action = {"card_id": str(card["id"])}
+        outcome = failure(f"the created Card cannot be observed ({type(exc).__name__})", item.attempts + 1)._replace(
+            card_id=str(card["id"]))
     outcome = routed(outcome, action.get("completion_routing"), item.attempts + 1)
     now, failed = time.time(), outcome.disposition in ("retrying", "escalated") or outcome.reason in ROUTE_OWED
     attempts = item.attempts + 1 if failed else 0

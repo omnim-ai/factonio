@@ -47,14 +47,25 @@ def admit_design_cards(repo: Mapping[str, Any], workstream: str) -> Optional[Adm
     return _DESIGN_GATE[0](repo, workstream)
 
 
+class AdmittedAmendment(NamedTuple):
+    """The amendment of an owner decision: the ``existing`` Card it already started, else what a new one carries: the header
+    line and ``change`` of the reviewed delivery, the ``fence`` it commits under and the ``source_card`` whose proven driver
+    hears of it when nobody else asked. All empty for a decision recorded without a schedule."""
+
+    existing: Optional[str] = None
+    continues: str = ""
+    fence: Optional[Callable[[], None]] = None
+    change: Optional[str] = None
+    source_card: Optional[str] = None
+
+
 class RetryFollowUp(NamedTuple):
     """`orchestrator.retry_pins`, bound by the package: the recorder and the amendment spawn it checks are what it is built
     on, so they cannot import it. ``pin(repo, workstream, unit, choice, board=)`` reads the evidence a decision is about to be
-    recorded on; ``admit_amendment(repo, decision_id, board=, automatic=)`` admits the amendment one starts and gives
-    the ``fence`` its Card commits under."""
+    recorded on; ``admit_amendment(repo, decision_id, board=, automatic=)`` admits the amendment one starts."""
 
     pin: Callable[..., Callable[..., Any]]
-    admit_amendment: Callable[..., tuple[Optional[str], str, Optional[Callable[[], None]]]]
+    admit_amendment: Callable[..., AdmittedAmendment]
 
 
 _RETRY_FOLLOW_UP: list[RetryFollowUp] = []

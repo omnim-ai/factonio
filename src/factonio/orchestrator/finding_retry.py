@@ -22,7 +22,7 @@ from ..verification.review_correction import (
     render_selected_findings, replayed_route, selected_findings_stamp, selection_refusal,
 )
 from ..verification.rounds import with_controlling_cards
-from .guards import linked_cards, mechanical_receipts, restricted_scenario_names
+from .guards import StoreUnreadable, linked_cards, mechanical_receipts, restricted_scenario_names
 
 OMITTED: Any = object()  # no `retry_finding_ids`: an explicit ``None`` is a malformed selection, never an omission
 
@@ -32,22 +32,26 @@ NO_ROUTE = RetryRoute(None, None, None)
 
 class ReviewedStart(NamedTuple):
     """What binds the first Build of an owner decision to the revision it was made on: the ``token`` that names its seeded
-    branch, the reviewed commit a local one starts at, and the ``fence`` its Card commits under."""
+    branch, the reviewed commit a local one starts at (``None``: none is on record), the ``fence`` its Card commits under, the assessment Card whose
+    proven driver hears of it when nobody else asked, and the decision."""
 
     token: str
-    head_sha: str
+    head_sha: Optional[str]
     fence: Callable[[], None]
+    source_card: str
+    decision_id: str
 
 
 class SelectedRetry(NamedTuple):
     """A validated selection: the route its Build continues on and the Card's header stamp and sections. ``reviewed``: it
-    is the first Build of an owner decision."""
+    is the first Build of an owner decision; ``replayed``: that Build exists and is only read back."""
 
     route: RetryRoute
     stamp: str = ""
     section: str = ""
     publication: str = ""
     reviewed: Optional[ReviewedStart] = None
+    replayed: bool = False
 
 
 def finding_facts(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
@@ -58,7 +62,7 @@ def finding_facts(workstream: str, board: Optional[str], repo: Mapping[str, Any]
         rounds = query_decisions_in_append_order(("spawn_verify",), workstream=workstream)
         reviewers = round_reviewers(repo, rounds, linked, runs)
     except (sqlite3.Error, OSError, ValueError):
-        raise selection_refusal("trail.db is unreadable, so no review round can be confirmed") from None
+        raise StoreUnreadable(str(selection_refusal("trail.db is unreadable, so no review round can be confirmed"))) from None
     # The round's current Cards: a replaced attempt's findings cannot be selected (`linked_cards` drops its Card).
     rounds = [{**r, "evidence": with_controlling_cards(r["evidence"], reviewers[str(r["id"])])} for r in rounds]
     ledger = build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit, restricted_names=hidden)

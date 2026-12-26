@@ -90,6 +90,16 @@ def assessed_runs(decision_ids: Sequence[str], *, conn: Optional[sqlite3.Connect
     return _read(query, {}, None) if conn is None else _on(conn, query, {})
 
 
+def with_current_checks(rows: Sequence[Mapping[str, Any]], *, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
+    """Trail ``rows`` with the ``current_check`` of each observed decision: what its schedule holds now. A row keeps the
+    ``next_check_at`` of its own time, and an unchanged outcome adds no row."""
+    ids = {str(r["evidence"].get("decision_id")) for r in rows if r.get("decision") == CONTINUATION_DECISION}
+    now = {i: item for i in ids if (item := retry_continuation(i, db_path=db_path)) is not None}
+    return [dict(r) if r.get("decision") != CONTINUATION_DECISION or (item := now.get(str(r["evidence"].get("decision_id")))) is None
+            else {**r, "current_check": {"outcome": item.outcome, "attempts": item.attempts, "next_check_at": item.due_at}}
+            for r in rows]
+
+
 def due_now(board: str, now: float, *, db_path: Optional[Path] = None) -> bool:
     """Does ``board`` owe a check at ``now``? One indexed lookup, whatever the history holds; it writes nothing."""
     return _read(lambda conn: conn.execute("SELECT 1 FROM retry_continuations WHERE board = ? AND due_at <= ? LIMIT 1",

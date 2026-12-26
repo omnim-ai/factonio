@@ -67,7 +67,8 @@ def by_cli(w: RetryWorld, *, confirm: bool = True, why: str = WHY) -> Fields:
     return {**json.loads(out), "accepted": code == 0}
 
 
-def by_tool(w: RetryWorld, *, approve: bool = True) -> Fields:
+def by_tool(w: RetryWorld, *, approve: bool = True, meanwhile: Callable[[], Any] = lambda: None) -> Fields:
+    """``meanwhile`` happens after the human approved and before the tool runs."""
     args = {"repo": REPO, "workstream": WS, "assessment_card_id": w.assessment_id, "choice": w.choice, "why": WHY,
             **({"unit": w.unit} if w.unit else {})}
     gateway = Gateway()
@@ -77,6 +78,7 @@ def by_tool(w: RetryWorld, *, approve: bool = True) -> Fields:
         asked = agent_tools.make_pre_tool_call_hook(None)(tool_name=TOOL, args=args)
         if approve:
             agent_tools.post_approval_response(pattern_key=f"plugin_rule:{asked['rule_key']}", choice="once")
+        meanwhile()
         out = json.loads(gateway.tools[TOOL](args))
     return {**out, "accepted": out["ok"]}
 
@@ -265,6 +267,44 @@ class TestRefusalsOweNothing(OwnerCase):
                 self.one_card(w, before)
 
 
+class TestApprovalBinding(OwnerCase):
+    """An approval is given on the evidence shown then. It authorizes no other one, at whichever step that changed."""
+
+    CHANGES: dict[str, Callable[[RetryWorld], Any]] = {
+        "re-run": lambda w: w.rerun(), "same-run correction": lambda w: w.correct_assessment("Something else"),
+        "newer round": lambda w: w.verified(w.build_id, "new", {"branch": BRANCH, "base_branch": "main"})}
+
+    def test_evidence_replaced_after_the_approval_needs_a_new_approval(self):
+        for name, change in self.CHANGES.items():
+            with self.subTest(name), owned() as w:
+                out = by_tool(w, meanwhile=partial(change, w))
+                self.assertFalse(out["accepted"])
+                self.assertIn("no human approval", out["error"])
+                self.assertEqual((trail(DECISIONS), trail("SELECT * FROM retry_continuations")), ([], []))
+                before = w.cards()
+                self.assertTrue(by_tool(w)["accepted"], "a fresh approval is given on what is there now")
+                self.assertEqual(w.cards(), before)
+
+    def test_evidence_replaced_inside_the_recording_records_nothing(self):
+        from factonio.orchestrator import retry_continuation, retry_limit
+        from factonio.trail import log_decision_once
+
+        for name, change in self.CHANGES.items():
+            for step, owner, attr in (("before the read", retry_continuation, "read_pins"), ("before the append", retry_limit, "log_decision_once")):
+                with self.subTest(name, step=step), owned() as w:
+                    real, pending = log_decision_once if attr == "log_decision_once" else retry_continuation.read_pins, [change]
+
+                    def raced(*args: Any, w: RetryWorld = w, real: Any = real, pending: list[Any] = pending, **kwargs: Any) -> Any:
+                        while pending:
+                            pending.pop()(w)
+                        return real(*args, **kwargs)
+                    with mock.patch.object(owner, attr, raced):
+                        out = by_tool(w)
+                    self.assertFalse(out["accepted"])
+                    self.assertIn("ask for a new approval", out["error"])
+                    self.assertEqual((trail(DECISIONS), trail("SELECT * FROM retry_continuations")), ([], []))
+
+
 class TestRerunAfterADecision(OwnerCase):
     """An unpinned decision ends when its assessment runs again: every reader agrees, and one named way leads on."""
 
@@ -317,7 +357,7 @@ class TestRerunAfterADecision(OwnerCase):
                 self.assertEqual(self.served()["state"], "build_allowed")
                 self.assertTrue(spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit, **SEED)["task_id"])
 
-    def test_a_build_by_hand_is_reported_when_the_evidence_changed_at_the_append(self):
+    def test_evidence_that_changed_at_the_append_starts_nothing_by_hand_either(self):
         from factonio.config.config import spec_file_path
         from factonio.orchestrator import retry_limit, spawn_build_card
         from factonio.trail import log_decision_once
@@ -328,13 +368,16 @@ class TestRerunAfterADecision(OwnerCase):
         with owned() as w:
             with mock.patch.object(retry_limit, "log_decision_once", changed):
                 w.decision_id = by_cli(w)["decision_id"]
-            made = spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit, **SEED)["task_id"]
-            before = w.cards()
+            before, charged = w.cards(), w.charged()
+            with self.assertRaisesRegex(ValueError, "run the assessment Card again to end this decision"):
+                spawn_build_card(REPO, WS, "By hand", "Fix", unit=w.unit, **SEED)
             Gateway().tick()
             seen = self.last(w)
-            self.assertEqual((seen["disposition"], seen["origin"], seen["within_target"], seen["action"]["card_id"], w.cards()),
-                             ("queued", "manual", False, made, before))
-            self.assertNotIn("by hand", seen["release"])
+            self.assertEqual((seen["disposition"], seen["within_target"], w.cards(), w.charged()), ("unproven", False, before, charged))
+            self.assertIn(DECIDE_AGAIN, seen["release"])
+            w.rerun()  # the named way: it ends the decision, and the archived Card makes room for a new assessment
+            edit("UPDATE tasks SET status = 'archived' WHERE id = ?", w.assessment_id)
+            self.assertNotEqual(self.refused_build(w)[1]["assessment_task_id"], w.assessment_id)
 
 
 class TestRunsTargetsAndRaces(OwnerCase):
@@ -367,6 +410,8 @@ class TestRunsTargetsAndRaces(OwnerCase):
                     out = SURFACES[surface](w) if sent is None else post(sent)
                 if surface in ("dashboard", "review"):
                     self.assertEqual(out["status"], 409, out)
+                if surface != "cli":
+                    self.assertFalse(out["accepted"], "only the CLI confirms and records in one step")
                     self.assert_nothing_owed(w, before)
                     continue
                 w.decision_id = out["decision_id"]  # no surface run pin: recorded as before, but on no proven run

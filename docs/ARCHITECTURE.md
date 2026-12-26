@@ -204,15 +204,30 @@ the one admission above, which proves them again, live.
 
 Both recorders (`retry_limit.record_retry_decision` and `retry_review.record_reviewed_decision`) commit a
 `retry_limit_decision` together with one `retry_continuations` row. Its immutable pins are the evidence the owner decided on:
-board, start, assessment run, newest repair Build, review, delivery, route and Specification. After merge-only Builds, the
-repair Build gives the scope and the newest reviewed head is the delivery. A decision stays unproven when evidence contradicts
-its reviewed terms or its Specification cannot be read as text. Its schedule is no authority. Hermes's
+board, start, assessment run and what it reported, newest repair Build, review, delivery, route and Specification. The
+assessment, its Build, the round and the round's reports must name one delivery, by the proof a reviewed decision needs
+(`promise_wait.retry_terms`). After merge-only Builds, the repair Build gives the scope and the newest reviewed head is the
+delivery. A decision stays unproven when that proof is missing or contradicted or its Specification cannot be read as text.
+The agent tool's approval names the same evidence, so evidence replaced before the append records nothing. Its schedule is no
+authority. Hermes's
 public `on_kanban_dispatch_tick` runs one indexed lookup, and only a due row starts the board's one drain thread
 ([orchestrator/retry_continuation.py](../src/factonio/orchestrator/retry_continuation.py)), never in a worker.
-[verification/retry_wake_notice.py](../src/factonio/verification/retry_wake_notice.py) (Pure Core) decides each row: settled by a
-Card already stamped with the decision, unproven, stale, held or owed. An owed action passes the same guards and the single
-Card creation point as a manual request, under the same locks, and both continue the pinned delivery
-([retry_pins.py](../src/factonio/orchestrator/retry_pins.py) `admit_first_action`).
+[verification/retry_wake_notice.py](../src/factonio/verification/retry_wake_notice.py) (Pure Core) decides each row: used by a
+Card, unproven, stale, held or owed.
+
+[retry_pins.py](../src/factonio/orchestrator/retry_pins.py) `admit_first_action` gives the drain, a request by hand and a
+replayed key the same answer, under the same locks:
+
+- **No schedule**: a decision recorded before schedules existed keeps the manual rules.
+- **Owed**: exactly the reviewed delivery, through the same guards and the single Card creation point.
+- **Used**: never again. A Card is the decision's by its stamp, its idempotency key or the Trail's record. One whose text no
+  longer proves the delivery, scope and obligations is a conflict. A replay only reads the Card back.
+- **Later Build**: only a decision that allows several, under its own rejection and budget rules.
+- **Refused**: anything stale, contradicted or unreadable. It is never treated as an ordinary request.
+
+Two uses by hand remain that never start by themselves. A decision whose delivery was never on record can be used while nothing
+it rests on changed. A reviewed decision outlives a later run of its assessment while its own run and delivery still read as
+reviewed.
 
 The last step of the Card's own board transaction (`store_kanban.create_workstream_task`) is the action's `fence`. It reads every
 pin and the live delivery again, and a change rolls the Card back. Board writes wait for its one read of the forge, which asks
@@ -222,7 +237,11 @@ transaction. A forge or Git change between that read and the commit is therefore
 Card. One the Trail records but the board lost is never created again, by hand either. A retried request finds its own seeded
 branch by the decision's name.
 
-Each changed outcome is one reserved `retry_continuation` row on the assessment Card. A check settles its row only while the row
+A hold, and the handoff of a `verification_problem`, need an open Workstream and a live delivery too. The proven driver of the
+assessment hears of a first action that no session asked for. Another subscriber on that Card does not replace it.
+
+Each changed outcome is one reserved `retry_continuation` row on the assessment Card. The first row that meets the target counts,
+later ones name it (`counted_in`). `hermes factonio trail --json` adds the `current_check` of the schedule to each row. A check settles its row only while the row
 is as it claimed it, so one that outlived its lease changes nothing. A recovery supersedes the escalation it
 ends. A proven completion route that could not be stored is retried on the same Card. Decisions without a row are not backfilled.
 

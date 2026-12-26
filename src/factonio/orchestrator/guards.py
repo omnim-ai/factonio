@@ -15,7 +15,7 @@ from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS
 from ..trail import (
     contains_holdout_reference, query_decisions_in_append_order, workstream_closure_marks_from_trail,
 )
-from ..trail.retry_continuations import Continuation, assessed_runs, retry_continuation
+from ..trail.retry_continuations import assessed_runs
 from ..foundation.validators import safe_workstream_dirname
 from ..harness import resolve_holdout_scope, walk_scenarios
 from ..metrics.workstream_closure import workstream_closure
@@ -31,7 +31,6 @@ from ..verification.retry_assessment import (
     PROMISE_APPROVAL_DECISION, RETRY_LIMIT_DECISION, AmendmentStamps, decided_assessment, decision_effect, early_wait,
     newest_run_id, promise_approved, render_fix_inventory, render_owner_direction, repeated_blockers, stamp_repeated_blockers,
 )
-from ..verification.retry_wake_notice import pin_gaps
 from .common import facade
 
 
@@ -353,10 +352,3 @@ def unit_scenario_dir(workstream: str, unit: Optional[str]) -> Path:
     if scope["mode"] == "missing" and unit is not None:
         return Path(scope["root"]) / unit
     raise ValueError(f"the Unit's hidden scenario directory cannot be resolved: {'; '.join(scope['errors'])}")
-
-
-def pinned(decision_id: Optional[str]) -> Optional[Continuation]:
-    """The recorded continuation of the decision when its evidence is complete, else ``None`` (an older decision, or one
-    whose evidence was never proven, keeps the rules it had)."""
-    item = None if decision_id is None else retry_continuation(decision_id)
-    return None if item is None or pin_gaps(item.pins) else item

@@ -30,14 +30,15 @@ class AutomaticStart(NamedTuple):
     source_card: str
 
 
-def card_reporter(conn: Any, session_id: Optional[str], start: Optional[AutomaticStart]
+def card_reporter(conn: Any, session_id: Optional[str], start: Optional[AutomaticStart], source_card: Optional[str] = None
                   ) -> tuple[Optional[str], Callable[[str], bool]]:
     """``(the session a new Card belongs to, what subscribes that Card)``: the calling session, or, for an automatic
-    ``start``, the proven driver of its assessment Card and else nobody."""
-    if start is None:
-        session = resolve_calling_session_id(session_id)
+    ``start`` and a decision's first action that no session asked for, the proven driver of its assessment Card
+    (``source_card``) and else nobody."""
+    session = resolve_calling_session_id(session_id) if start is None else None
+    if start is None and (session is not None or source_card is None):
         return session, lambda task_id: facade().auto_subscribe_task(conn, task_id, session_id=session)
-    route = completion_route(conn, start.source_card)
+    route = completion_route(conn, start.source_card if start else str(source_card))
     return (route or {}).get("chat_id"), lambda task_id: subscribe_route(conn, task_id, route)
 
 

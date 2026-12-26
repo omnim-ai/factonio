@@ -8,7 +8,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from .foundation.platform_support import posix_support_error
 
@@ -26,6 +26,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     from .foundation.host_bindings import (
         ARENA_EVALUATE_LISTENERS,
         ARENA_SPAWN_LISTENERS,
+        AdmittedAmendment,
         AdmittedDesign,
         RetryFollowUp,
         add_listener,
@@ -92,7 +93,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
 
         return retry_continuation.pin_decision(*args, **kwargs)
 
-    def _admit_retry_amendment(*args: Any, **kwargs: Any) -> tuple[Optional[str], str, Optional[Callable[[], None]]]:
+    def _admit_retry_amendment(*args: Any, **kwargs: Any) -> AdmittedAmendment:
         from .orchestrator import retry_pins
 
         return retry_pins.admit_amendment(*args, **kwargs)

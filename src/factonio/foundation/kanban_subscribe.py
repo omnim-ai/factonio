@@ -173,24 +173,31 @@ def _hears(conn: Any, task_id: str, subs: list[dict[str, Any]]) -> bool:
     return end is not None and any(s["last_event_id"] < end[0] or s["created_at"] < end[1] for s in subs)
 
 
-def ensure_route(conn: Any, task_id: str, source_card: str) -> str:
-    """Whether somebody hears of ``task_id``'s completion: ``recorded``, ``none proven``, ``missed`` when the Card ended
-    before its subscription was stored or, for a proven route that could not be read or stored now, ``failed``. A Card
-    without any subscription gets the proven one of ``source_card``: its creator may have died, or failed to store it,
-    right after creating the Card. The Card is read after the subscription is stored, so one that ends meanwhile counts."""
+def ensure_route(conn: Any, task_id: str, source_card: str, *, automatic: bool = True) -> str:
+    """Whether the proven driver of ``source_card`` hears of ``task_id``'s completion: ``recorded``, ``none proven``,
+    ``missed`` when the Card ended before that subscription was stored or, for a proven route that could not be read or
+    stored now, ``failed``. Another subscriber is not the driver. A Card without the driver's subscription gets it: its
+    creator may have died, or failed to store it, right after creating the Card; one the driver changed stays as it is. A
+    Card that is not ``automatic`` and names another session is the ``caller``'s own. The Card is read after the
+    subscription is stored, so one that ends meanwhile counts."""
     try:
-        list_subs = _subscriptions()[0]
-        subs = list_subs(conn, task_id)
-        if not subs:
-            route = completion_route(conn, source_card)
-            if route is None:
-                return "none proven"
+        row, route = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (task_id,)).fetchone(), completion_route(conn, source_card)
+        session = str((row[0] if row is not None else None) or "")
+        if not automatic and session != str((route or {}).get("chat_id") or ""):
+            return "caller" if session else "none proven"
+        route = route or completion_route(conn, task_id)  # the source may have lost it since this Card was created
+        if route is None:
+            return "none proven"
+
+        def mine() -> list[dict[str, Any]]:
+            return [s for s in _subscriptions()[0](conn, task_id)
+                    if all((s[k] or "") == (route[k] or "") for k in ("platform", "chat_id", "thread_id"))]
+        if not mine():
             if not _hears(conn, task_id, []):
                 return "missed"
             if not subscribe_route(conn, task_id, route):
                 return "failed"
-            subs = list_subs(conn, task_id)
-        return "recorded" if _hears(conn, task_id, subs) else "missed"
+        return "recorded" if _hears(conn, task_id, mine()) else "missed"
     except Exception:
         return "failed"
 

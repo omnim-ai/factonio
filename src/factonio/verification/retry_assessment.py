@@ -846,7 +846,8 @@ def _continuation(reason: str) -> str:
     return "Build continues on the Current Change; no new Workstream."
 
 
-def _decision_section(decision: Optional[Mapping[str, Any]], assessment: Mapping[str, Any]) -> str:
+def render_decision(decision: Optional[Mapping[str, Any]], assessment: Mapping[str, Any]) -> str:
+    """The owner's decision and its assessment as an amendment Card carries them."""
     if decision is None:
         return "## Owner Decision\nnone: a `scenario_fix` amendment answers the open non-code findings below.\n\n"
     return ("## Owner Decision\n"
@@ -886,7 +887,7 @@ def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mappi
         "this Unit's hidden scenarios (paths above) together so they stay consistent with each other, and keep every "
         f"other Unit's content. Read the Repository in this Card's own worktree. {_promise_rule(h['reason'], is_reviewed(decision))} {_continuation(h['reason'])} "
         "Complete as §4, with `planned_units` counting the whole Task DAG.\n\n"
-        f"{_decision_section(decision, assessment)}"
+        f"{render_decision(decision, assessment)}"
         f"## Brief\n{brief.strip()}\n"
         f"{ledger}"
     )

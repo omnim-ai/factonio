@@ -12,7 +12,7 @@ from ..config.config import (
     PLUGIN_ID, WORKER_PROFILE, in_worker_context, kanban_spawn_lock, resolve_repo_max_retries,
     spec_file_path,
 )
-from ..foundation.host_bindings import retry_follow_up
+from ..foundation.host_bindings import AdmittedAmendment, retry_follow_up
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.retry_decision import DECIDE_AGAIN, decided_before
 from ..foundation.store_kanban import (
@@ -226,12 +226,12 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
 
 def _create_worker_card(repo: Mapping[str, Any], workstream: str, board: Optional[str], *, title: str, body: str,
                         key: Optional[str], skill: str, session_id: Optional[str], start: Optional[AutomaticStart] = None,
-                        **workspace: Any) -> str:
+                        source_card: Optional[str] = None, **workspace: Any) -> str:
     """Create one local-only worker Card of ``skill`` on the Workstream's board (the `define` phase models), subscribed
     by `card_reporter`; ``workspace`` is its ``workspace_kind`` / ``workspace_path`` / ``goal_mode`` / ``fence``."""
     model = phase_model_kwargs("define", str(repo["slug"]))
     with open_board(board) as conn:
-        session, subscribe = card_reporter(conn, session_id, start)
+        session, subscribe = card_reporter(conn, session_id, start, source_card)
         task_id = create_workstream_task(
             conn, title=title[:120], body=body, assignee=WORKER_PROFILE, created_by=PLUGIN_ID, project_id="",
             workstream=workstream, idempotency_key=key, skills=[skill], model_override=model["model_override"],
@@ -382,16 +382,17 @@ def owner_only() -> None:
 
 
 def record_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment_card_id: Any, choice: Any, why: Any,
-                          *, actor: str, board: Optional[str] = None, expected_run_id: Optional[int] = None
-                          ) -> dict[str, Any]:
-    """Record the owner's one ``retry_limit_decision`` that `validate_retry_decision` accepts.
+                          *, actor: str, board: Optional[str] = None, expected_run_id: Optional[int] = None,
+                          approved: Optional[str] = None) -> dict[str, Any]:
+    """Record the owner's one ``retry_limit_decision`` that `validate_retry_decision` accepts. ``approved``: the evidence
+    (`retry_pins.evidence_token`) a human approval was given on; any other evidence is `RetryDecisionConflict`.
 
     Owner-only (``PermissionError`` in a worker); every refusal (``ValueError``) writes nothing.
     """
     owner_only()
     clean_unit, _, _ = decision_inputs(workstream, unit, assessment_card_id, choice, why,
                                         optional_why=expected_run_id is not None)
-    enrolling = retry_follow_up().pin(registered_repo(repo_spec), workstream, clean_unit, choice, board=board)
+    enrolling = retry_follow_up().pin(registered_repo(repo_spec), workstream, clean_unit, choice, board=board, approved=approved)
     pending = validate_retry_decision(repo_spec, workstream, unit, assessment_card_id, choice, why, board=board,
                                       expected_run_id=expected_run_id)
     evidence = pending["evidence"]
@@ -501,7 +502,7 @@ def _spec_promise(workstream: str, reason: str) -> Optional[str]:
 
 def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str], reason: str, brief: str,
                     decision: Optional[Mapping[str, Any]], tasks: list[dict[str, Any]], runs: Mapping[str, Any],
-                    ledger: Mapping[str, Any], continues: str) -> tuple[str, Optional[str]]:
+                    ledger: Mapping[str, Any], admitted: AdmittedAmendment) -> tuple[str, Optional[str]]:
     """``(Card body, promise digest)``; ``ValueError`` before any Card when the Workstream has nothing to amend."""
     mode = resolved_mode(workstream, tasks, runs)
     if mode not in SPEC_MODES:
@@ -513,8 +514,8 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
         "unit_line": unit_line(unit), "spec_path": spec_file_path(workstream),
         "acceptance_path": facade().acceptance_file_path(workstream),
         "scenario_dir": unit_scenario_dir(workstream, unit),
-        "reason": reason, "stamps": amendment_stamp_lines(reason, decision["id"] if decision else None, digest) + continues,
-        "change": _current_change(unit_builds(tasks, unit), runs),
+        "reason": reason, "stamps": amendment_stamp_lines(reason, decision["id"] if decision else None, digest) + admitted.continues,
+        "change": admitted.change or _current_change(unit_builds(tasks, unit), runs),
     }
     body = render_amendment_card(
         header=header, decision=decision, brief=brief,
@@ -566,15 +567,15 @@ def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optio
                          "Card was created.")
     key = amendment_idempotency_key(workstream, unit, decision_id, idempotency_key)
     result = {"ok": True, "workstream": workstream, "reason": reason, "decision_id": decision_id, **unit_field(unit)}
-    started, continues, fence = retry_follow_up().admit_amendment(repo, decision_id, board=board, automatic=start is not None)
-    existing = started or (find_idempotent_task(resolve_kanban_db_path(board), key) if key is not None else None)
+    admitted = retry_follow_up().admit_amendment(repo, decision_id, board=board, automatic=start is not None)
+    existing = admitted.existing or (find_idempotent_task(resolve_kanban_db_path(board), key) if key is not None else None)
     if existing is not None:
         _require_bound_replay(existing, tasks, workstream, unit, reason, decision_id)
         return {**result, "task_id": existing, "replayed": True}
-    body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger, continues)
+    body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger, admitted)
     task_id = _create_worker_card(repo, workstream, board, title=f"[define] [amend] {unit or workstream}: {reason}",
                                   body=body, key=key, skill="factonio:define", session_id=session_id, start=start,
-                                  fence=fence, workspace_kind="worktree", workspace_path=str(repo["path"]), goal_mode=True)
+                                  source_card=admitted.source_card, fence=admitted.fence, workspace_kind="worktree", workspace_path=str(repo["path"]), goal_mode=True)
     record_transition("spawn_amendment", workstream=workstream, repo_slug=str(repo["slug"]), phase="define",
                       card_id=task_id, why=f"{reason} amendment of {unit_label(unit)}", result="spawned",
                       evidence={"reason": reason, "decision_id": decision_id, "promise_digest": digest,

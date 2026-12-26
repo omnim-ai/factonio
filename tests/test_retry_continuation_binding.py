@@ -230,13 +230,31 @@ class TestLostCard(BindingCase):
             self.assert_refused(w, made)
 
     def test_a_card_of_a_decision_without_complete_evidence_counts_too(self):
+        from factonio.config.config import spec_file_path
+
+        for choice in ("complete_fix", "different_approach"):
+            with self.subTest(choice), retry_world(choice=choice) as w:
+                spec = spec_file_path(WS)
+                kept = spec.read_bytes() if spec.exists() else b"# Promise\n"
+                spec.write_bytes(b"\xff")
+                w.commit()
+                before = w.cards()
+                spec.write_bytes(kept)
+                self.by_hand(w, "first-key")
+                (made,) = w.cards() - before
+                rc.drain(None)
+                self.assertEqual((self.last(w)["reason"], self.last(w)["origin"], self.last(w)["within_target"]),
+                                 (rn.MANUAL_ACTION, "manual", False))
+                self.assert_refused(w, made)
+
+    def test_a_decision_its_records_speak_against_starts_nothing_by_hand_either(self):
         for choice in ("complete_fix", "different_approach"):
             with self.subTest(choice), retry_world(choice=choice, review=TestDeliveryIdentity.another_base) as w:
                 w.commit()
-                before = w.cards()
-                self.by_hand(w, "first-key")
-                (made,) = w.cards() - before
-                self.assert_refused(w, made)
+                state = self.state(w)
+                with self.assertRaisesRegex(ValueError, "reviewed another delivery"):
+                    self.by_hand(w, "first-key")
+                self.assertEqual(self.state(w), state)
 
     def test_the_same_request_still_gets_its_card(self):
         for choice in ("complete_fix", "different_approach"):
@@ -569,7 +587,7 @@ class TestMergeOnlyDelivery(unittest.TestCase):
 
 class TestHandoffEvidence(BindingCase):
     def test_a_handoff_never_borrows_a_later_recommendation(self):
-        for when, owner, name in (("before the read", rc, "assessed_repair"), ("after the check", rc, "require_live_delivery"),
+        for when, owner, name in (("before the check", rc, "require_current"), ("after the check", rc, "preflight_card_creation"),
                                   ("after the outcome", rc, "_card_facts")):
             with self.subTest(when), retry_world(choice="verification_problem", unit=None) as w:
                 accepted, before = w.outcome()["recommendation"], w.cards()
@@ -580,7 +598,7 @@ class TestHandoffEvidence(BindingCase):
                 self.assertEqual(w.cards(), before)
                 self.assertNotIn(LATER, str(seen))
                 self.assertEqual(seen.get("handoff", {}).get("repair_needed"), accepted if seen["disposition"] == "handoff" else None)
-                self.assertEqual(seen["disposition"], "stale" if when == "before the read" else "handoff")
+                self.assertEqual(seen["disposition"], "stale" if when == "before the check" else "handoff")
 
 
 class TestPublicReport(unittest.TestCase):

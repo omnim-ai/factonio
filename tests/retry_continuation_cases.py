@@ -10,13 +10,15 @@ import unittest
 from typing import Any
 
 from tests.test_findings_ledger import REPO, WS  # its import puts src/ on the path
+from factonio.foundation.retry_decision import DECIDE_AGAIN
 from factonio.verification import retry_wake_notice as rn
 
 DECISION = "d_0123456789ab"
 PINS: dict[str, Any] = {
     "workstream": WS, "unit": "u1", "choice": "complete_fix", "gaps": [], "board": ["b", 1], "origin": ["d_s"],
     "repo": {"slug": "acme-svc", "repo": REPO, "path": "/r"}, "mode": "feature", "effect": "one_build",
-    "assessment": {"card_id": "t_a", "run_id": 7}, "build": {"card_id": "t_b", "run_id": 3}, "round": "d_r", "evidence": "e",
+    "assessment": {"card_id": "t_a", "run_id": 7}, "contradicted": False, "proof": "p", "reviewed": False, "owed": ["t_c#1", "t_d#1"],
+    "accepted": {"body": "x", "outcome": {"outcome": "verification_problem", "recommendation": "  Re-run\n it "}}, "build": {"card_id": "t_b", "run_id": 3}, "round": "d_r", "evidence": "e",
     "target": {"pr_number": None, "branch": "feat/x", "base_branch": "main", "head_sha": "a" * 40},
     "route": {"base_branch": "main", "seed_branch": "feat/x", "stack_parent_pr": None}, "integration": None, "spec": "absent"}
 REVIEWED: dict[str, Any] = {
@@ -27,14 +29,14 @@ REVIEWED: dict[str, Any] = {
 class TestActionOwedCore(unittest.TestCase):
     def test_a_missing_pin_is_unproven_and_a_changed_one_is_stale(self):
         self.assertEqual((rn.unproven(PINS), rn.continuation_step(PINS, PINS)), (None, None))
-        for name in ("board", "origin", "repo", "mode", "effect", "assessment", "build", "target", "route", "round", "evidence",
-                     "spec", "workstream", "choice"):
+        for name in ("board", "origin", "repo", "mode", "effect", "assessment", "accepted", "proof", "build", "target", "route", "round",
+                     "evidence", "spec", "workstream", "choice"):
             with self.subTest(missing=name):
                 self.assertEqual(rn.unproven({**PINS, name: None}).disposition, "unproven")
         self.assertIn("board gone", rn.unproven({**PINS, "gaps": ["board gone"]}).detail)
         self.assertIsNone(rn.unproven({**PINS, "unit": None}), "the implicit Unit is no gap")
-        for name in ("board", "origin", "repo", "mode", "effect", "assessment", "build", "target", "route", "integration",
-                     "round", "evidence", "spec"):
+        for name in ("board", "origin", "repo", "mode", "effect", "assessment", "accepted", "proof", "build", "target", "route",
+                     "integration", "round", "evidence", "spec"):
             with self.subTest(changed=name):
                 step = rn.continuation_step(PINS, {**PINS, name: "other"})
                 self.assertEqual((step.disposition, rn.schedule(step, 0, 1.0)), ("stale", None))
@@ -54,13 +56,38 @@ class TestActionOwedCore(unittest.TestCase):
                 self.assertEqual(rn.reviewed_gaps(PINS, {**REVIEWED, **changed}), [f"the {name} is not the one the owner reviewed"])
         self.assertEqual(len(rn.reviewed_gaps({}, REVIEWED)), 5, "missing evidence confirms nothing")
 
+    def test_a_fact_that_was_never_pinned_did_not_change(self):
+        partial = {k: v for k, v in PINS.items() if k not in ("target", "integration")}
+        self.assertIsNone(rn.continuation_step(partial, PINS))
+        self.assertEqual(rn.continuation_step({**PINS, "integration": None}, {**PINS, "integration": "b"}).disposition, "stale")
+
+    def test_only_a_reviewed_decision_outlives_a_later_run_of_its_assessment(self):
+        pins, later = {**PINS, "reviewed": True}, {**PINS, "assessment": {"card_id": "t_a", "run_id": 8}}
+        self.assertTrue(rn.rerun_only(pins, later))
+        for name, then, now in (("unreviewed", PINS, later), ("unchanged", pins, PINS), ("edited too", pins, {**later, "accepted": "x"}),
+                                ("another Card", pins, {**PINS, "assessment": {"card_id": "t_z", "run_id": 8}}),
+                                ("moved too", pins, {**later, "target": "x"}), ("gone", pins, {**PINS, "assessment": None})):
+            with self.subTest(name):
+                self.assertFalse(rn.rerun_only(then, now))
+
+    def test_every_dead_end_names_a_way_that_exists(self):
+        gap, against = {**PINS, "gaps": ["x"]}, {**PINS, "gaps": ["x"], "contradicted": True}
+        self.assertEqual(rn.way_on(PINS, ended=True), DECIDE_AGAIN)
+        for pins, by_hand, rerun in ((PINS, "restore", True), (gap, "repair", True), (against, None, True),
+                                     ({**PINS, "reviewed": True}, "restore", False), ({**gap, "reviewed": True}, "repair", False)):
+            text = rn.way_on(pins)
+            self.assertEqual((next((w for w in ("restore", "repair") if text.startswith(w)), None), DECIDE_AGAIN in text), (by_hand, rerun))
+        self.assertEqual(rn.way_on({**against, "reviewed": True}), "review the current evidence with the owner")
+
     def test_only_a_build_effect_may_be_a_build(self):
         self.assertEqual(rn.FIRST_ACTION, {"one_build": "build", "directed_build": "build", "amendment": "amendment",
                                            "none": "handoff"})
         body = (f"## Factonio Build Card\n- Repository: `{REPO}` (`/r`)\n- Workstream: `{WS}`\n- Unit: `u1`\n"
-                "- Retry decision: `" + DECISION + "`\n"
-                + rn.continuation_stamp_line("manual", f"feat/x@{'a' * 40}") + "\n## Unit\nx\n")
-        card = {"id": "t_1", "body": body, "skills": '["factonio:build"]', "created_at": 1, "seq": 1}
+                "- Retry decision: `" + DECISION + "`\n- Mandatory findings: `t_d#1` `t_c#1`\n- Default branch: `main`\n"
+                "- Seed branch: `feat/x`\n"
+                + rn.continuation_stamp_line("manual", f"feat/x@{'a' * 40}") + "\n## Unit\nx\n\n## Fix Inventory\nfix it\n")
+        card = {"id": "t_1", "body": body, "skills": '["factonio:build"]', "created_at": 1, "seq": 1,
+                "branch_name": "svc/retry-" + DECISION[2:10]}
         for effect, choice, want in (("one_build", "complete_fix", "queued"), ("directed_build", "spec_conflict", "queued"),
                                      ("amendment", "spec_conflict", "conflict"), ("none", "verification_problem", "conflict")):
             with self.subTest(effect):
@@ -70,6 +97,34 @@ class TestActionOwedCore(unittest.TestCase):
             with self.subTest(changed=changed):
                 self.assertEqual(rn.existing_action([card], {**PINS, **changed}, DECISION, []).disposition, "conflict")
         self.assertIsNone(rn.existing_action([card], PINS, "d_ffffffffffff", []))
+
+        def judged(made: dict[str, Any], pins: dict[str, Any] = PINS, section: str = "## Fix Inventory\nfix it\n") -> Any:
+            return rn.existing_action([made], pins, DECISION, [], section)
+        self.assertEqual(judged(card).reason, "first_action")
+        for old, new in (("Seed branch: `feat/x`", "Seed branch: `main`"), ("Default branch: `main`", "Default branch: `other`"),
+                         ("`t_d#1` `t_c#1`", "`t_d#1`"), ("`t_d#1` `t_c#1`", "`t_d#1` `t_d#1`"), ("fix it", "fix other"),
+                         ("- Unit: `u1`", "- Unit: `u1`\n- Unit: `u1`")):
+            with self.subTest(damaged=new):
+                self.assertEqual(judged({**card, "body": body.replace(old, new)}).reason, "other_action")
+        self.assertEqual(judged({**card, "branch_name": "svc/retry-other"}).reason, "other_action")
+        hosted = {**PINS, "target": {**PINS["target"], "pr_number": 7, "branch": None}, "route": {**PINS["route"], "seed_branch": None}}
+        change = {**card, "branch_name": None, "body": body.replace("- Seed branch: `feat/x`\n", "").replace("`feat/x@", f"`{REPO}#7@")}
+        self.assertEqual(judged(change, hosted).reason, "first_action", "a Change has no seeded branch")
+        none_owed = {**card, "body": body.replace("- Mandatory findings: `t_d#1` `t_c#1`\n", "")}
+        self.assertEqual([judged(none_owed, {**PINS, "owed": []}).reason, judged(none_owed).reason], ["first_action", "other_action"])
+        bound = {**card, "body": body.replace("- Seed", "- Integration base branch: `integ` (local; fork `me/svc`)\n- Seed")}
+        self.assertEqual([judged(bound, {**PINS, "route": {**PINS["route"], "base_branch": b}}).reason for b in ("integ", "main")],
+                         ["first_action", "other_action"])
+        erased = {**card, "body": body.replace("- Retry decision:", "- Earlier decision:")}
+        self.assertIsNone(judged(erased))
+        for known in ({"idempotency_key": rn.first_action_key(DECISION)},
+                      {"idempotency_key": f"spawn-amendment:{WS}:u1:{DECISION}"}):
+            self.assertEqual(judged({**erased, **known}).reason, "other_action", "its key outlives its text")
+        self.assertEqual(rn.existing_action([erased], PINS, DECISION, ["t_1"]).reason, "other_action")
+        self.assertEqual(rn.existing_action([card], PINS, DECISION, ["t_1", "t_9"]).card_id, "t_9", "one of them is lost")
+        for effect, made, want in (("directed_build", card, True), ("amendment", card, True), ("one_build", card, False),
+                                   ("directed_build", erased, False), ("directed_build", None, False)):
+            self.assertIs(rn.allows_later_build(made, {**PINS, "effect": effect}, DECISION), want)
         unstamped = {**card, "body": body.replace("- Retry continuation:", "- Note:")}
         self.assertEqual(rn.existing_action([unstamped], PINS, DECISION, []).reason, "other_action")
         verify = {**card, "skills": '["factonio:verify-code"]'}
@@ -86,6 +141,8 @@ class TestActionOwedCore(unittest.TestCase):
                 with self.subTest(effect=effect, made=made):
                     found = rn.existing_action([card(made)], pins, DECISION, [])
                     self.assertEqual((found.disposition, found.reason, found.card_id), (*want, "t_1"))
+            for changed, section in (({"contradicted": True}, ""), ({}, "## Fix Inventory")):
+                self.assertEqual(rn.existing_action([card(phase)], {**pins, **changed}, DECISION, [], section).reason, "other_action")
         self.assertIsNone(rn.existing_action([], {**PINS, "gaps": ["x"]}, DECISION, []))
 
     def test_only_a_route_that_failed_is_still_owed(self):
@@ -127,22 +184,42 @@ class TestActionOwedCore(unittest.TestCase):
         self.assertEqual([hit(queued, "automatic", s) for s in (0, 120.0, 120.001, -1.0, None)],
                          [True, True, False, False, False])
         self.assertEqual([hit(queued, o, 1.0) for o in ("manual", "unknown")], [False, False])
+        self.assertFalse(hit(rn.Outcome("held", "r", "d", eligible=False), "automatic", 1.0))
         self.assertEqual([hit(rn.Outcome(d, "r", "d"), "automatic", 1.0) for d in rn.RESULTS],
                          [d in ("queued", "held") for d in rn.RESULTS])
+
+    def test_a_card_second_is_read_as_late_as_it_can_be_and_disputed_clocks_prove_nothing(self):
+        for recorded, now, created, want in ((10.5, 13.25, None, 2.75), (10.5, 10.5, None, 0.0), (10.5, 10.4, None, None),
+                                             (10.5, 200.0, 129.0, 119.5), (10.5, 200.0, 130.0, 120.5), (10.5, 10.75, 10.0, 0.25),
+                                             (10.5, 200.0, 9.0, None), (10.0, 200.0, 9.0, None), (10.5, 20.0, 21.0, None),
+                                             (10.5, 20.0, 20.0, 9.5)):
+            with self.subTest(recorded=recorded, now=now, created=created):
+                self.assertEqual(rn.elapsed(recorded, now, created), want)
+
+    def test_only_the_active_run_of_a_running_card_is_running(self):
+        card, run = {"status": "running", "current_run_id": 4}, {"id": 4, "started_at": 5, "ended_at": None}
+        self.assertTrue(rn.is_running(card, run))
+        for changed, other in (({"status": "ready"}, {}), ({"current_run_id": 3}, {}), ({"current_run_id": None}, {"id": None}),
+                               ({}, {"started_at": None}), ({}, {"ended_at": 6})):
+            with self.subTest(card=changed, run=other):
+                self.assertFalse(rn.is_running({**card, **changed}, {**run, **other}))
+        self.assertFalse(rn.is_running({**card, "current_run_id": None}, {}))
 
     def test_only_the_amendment_of_the_choice_settles_an_amendment(self):
         line = rn.continuation_stamp_line("automatic", f"feat/x@{'a' * 40}")
 
-        def amendment(reason: str, decision: str = DECISION, stamps: str = line) -> dict[str, Any]:
+        def amendment(reason: str, decision: str = DECISION, stamps: str = line, change: str = "a") -> dict[str, Any]:
             digest = "" if reason == "spec_conflict" else f"- Promise digest: `{'c' * 64}`\n"
             return {"id": "t_2", "skills": '["factonio:define"]', "created_at": 2, "seq": 2, "workstream": WS,
                     "body": f"## Factonio Define Card (amendment: {reason})\n- Repository: `{REPO}` (`/r`)\n"
                             f"- Workstream: `{WS}`\n- Unit: `u1`\n- Amendment: `{reason}`\n"
-                            f"- Amendment for decision: `{decision}`\n{digest}{stamps}\n## Brief\nx\n"}
+                            f"- Amendment for decision: `{decision}`\n{digest}{stamps}"
+                            f"- Current Change: `feat/x@{change * 40}`\n\n## Brief\nx\n"}
         for choice, reason in rn.AMENDMENT_REASON.items():
             pins = {**PINS, "effect": "amendment", "choice": choice}
             other = "spec_conflict" if reason == "approach" else "approach"
             for card, want in ((amendment(reason), "queued"), (amendment(other), "conflict"),
+                               (amendment(reason, change="b"), "conflict"),
                                (amendment(reason, stamps=""), "conflict")):
                 with self.subTest(choice=choice, want=want):
                     self.assertEqual(rn.existing_action([card], pins, DECISION, []).disposition, want)
@@ -154,24 +231,29 @@ class TestActionOwedCore(unittest.TestCase):
     def test_the_oldest_stamped_card_is_the_first_action(self):
         def stamped(cid: str, seq: int) -> dict[str, Any]:
             return {"id": cid, "body": f"## C\n- Retry decision: `{DECISION}`\n", "created_at": 5, "seq": seq}
-        self.assertEqual(rn.first_action_card([stamped("t_new", 2), stamped("t_old", 1)], DECISION)["id"], "t_old")
-        self.assertIsNone(rn.first_action_card([], DECISION))
+        self.assertEqual(rn.first_action_card([stamped("t_new", 2), stamped("t_old", 1)], PINS, DECISION, [])["id"], "t_old")
+        self.assertIsNone(rn.first_action_card([], PINS, DECISION, []))
 
     def test_the_texts_name_the_unit_the_delivery_and_what_verification_owes(self):
         hosted = {**PINS, "unit": None, "target": {**PINS["target"], "branch": None, "pr_number": 7}}
         self.assertEqual([rn.target_label(REPO, p["target"]) for p in (PINS, hosted)],
                          [f"feat/x@{'a' * 40}", f"{REPO}#7@{'a' * 40}"])
+        self.assertEqual([rn.change_label(REPO, p["target"]) for p in (PINS, hosted)], [f"`feat/x@{'a' * 40}`", f"`{REPO}#7`"])
         self.assertEqual([rn.continued_unit(p) for p in (PINS, hosted)], ["Unit `u1`", "the Workstream's implicit Unit"])
         for text in (rn.first_action_brief(hosted, DECISION), rn.render_continuation(hosted, DECISION)):
             for needle in (DECISION, "t_b", f"{REPO}#7@{'a' * 40}"):
                 self.assertIn(needle, text)
         pins = {**PINS, "findings": [{"id": "t_c#1"}], "receipts": ["d_m"]}
-        full = rn.verification_handoff(pins, "  Re-run\n it ")
+        full = rn.verification_handoff(pins)
         self.assertEqual((full["affected_findings"], full["affected_receipts"], full["affected_round"], full["repair_needed"]),
                          ([{"id": "t_c#1"}], ["d_m"], "d_r", "Re-run it"))
-        bare = rn.verification_handoff(PINS, None)
-        self.assertEqual((bare["affected_findings"], bare["affected_receipts"], bare["repair_needed"]),
-                         ([], [], "see the assessment Card"))
+        self.assertIsNone(full["assessment_context"])
+        for said, context in (({"outcome": "complete_fix", "recommendation": "Change the code"},
+                               {"outcome": "complete_fix", "recommendation": "Change the code"}),
+                              ({"outcome": "verification_problem", "recommendation": None}, None)):
+            bare = rn.verification_handoff({**PINS, "accepted": {"outcome": said}})
+            self.assertEqual((bare["affected_findings"], bare["affected_receipts"], bare["assessment_context"]), ([], [], context))
+            self.assertTrue(bare["repair_needed"].startswith("correct the verification evidence"), bare)
 
     def test_an_outcome_is_identified_by_its_disposition_reason_and_card(self):
         self.assertEqual([rn.Outcome("held", "paused", "d", card_id=c).key for c in (None, "t_1")],
