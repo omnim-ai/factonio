@@ -25,6 +25,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import decision_request_fingerprint
 from ..foundation.vocabulary import RERUN_OWNER_ONLY_ERROR, RERUN_SPECIALIST_DECISION
+from ..repos import settle_previews
 from ..repos.specialist_gate import SpecialistStoreUnavailableError, recorded_subject
 from ..trail import IdempotencyConflictError, keyed_decision, log_decision_idempotent, specialist_reruns
 from ..verification.findings_ledger import unit_builds
@@ -63,6 +64,7 @@ def rerun_specialist(args: Mapping[str, Any], *, actor: str, plugin_ctx: Any = N
     if actor not in RERUN_ACTORS:
         raise ValueError("unknown rerun origin")
     request = parse_request(args)
+    settle_previews(request.workstream)  # the pass this attempt reopens may already have replaced a review
     with state_unknown_boundary(request.workstream), kanban_spawn_lock(resolve_kanban_db_path(board)):
         try:
             repo = _registered(request.repo)  # read under the lock: an edit saved while this request waited counts

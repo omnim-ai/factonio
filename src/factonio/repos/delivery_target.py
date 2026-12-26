@@ -31,6 +31,7 @@ from .gate_query import GateQueryError, gate_graphql
 from .git_ops import gh_call_kwargs, repo_host, validate_remote
 from .integration_fork import integration_policy, resolve_integration_fork
 from . import publish_change
+from .publish_change import awaits_publish_consent as awaits_publish_consent, publish_hold as publish_hold  # re-exported
 from .pause_gate import UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, governing_binding
 from .pr_gate import head_repository
 from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo

@@ -40,6 +40,9 @@ RERUN_OWNER_ONLY_ERROR = ("a specialist rerun is owner-only: the owner or the Or
                           "the factonio worker profile and Kanban worker runs")
 SPECIALIST_RESULT_DECISION = "specialist_result"
 SPECIALIST_ATTEMPT_DECISIONS = (RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION)
+# A Verify round that passed and so ended the previews of the deliveries before it (`repos.preview_lifecycle`): kept
+# because a later round, rerun or receipt can take the pass itself back. No gate reads it.
+PREVIEW_REPLACEMENT_DECISION = "preview_replacement"
 # Private key of a `repos.specialist_gate.specialist_reviews` review (never served): failing reviewer id -> the id of the
 # Card run that decided it.
 DECIDING_RUNS = "_deciding_run_ids"

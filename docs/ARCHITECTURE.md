@@ -212,6 +212,22 @@ Retry accounting reads Cards through `merge_only.repair_cards`, which drops only
 before the admission. It judges the round that `round_scope` selected and never selects one itself. Verify reuse
 ([verify_identity.py](../src/factonio/orchestrator/verify_identity.py)) refuses such a round too.
 
+### Publish preview reviews
+
+[orchestrator/publish_preview.py](../src/factonio/orchestrator/publish_preview.py) is the backend seam for later owner surfaces.
+No CLI, route or UI calls it yet. It offers a preview only for a Publish the Workstream view offers under `ask` that waits for
+the owner alone (`publish_change.awaits_publish_consent`, the judgment publication itself uses). It re-resolves that on
+every choice and every access to the result, and it refuses a worker. A preview is never a Verdict or publish consent.
+
+[preview_lifecycle.py](../src/factonio/repos/preview_lifecycle.py) decides when a review is over: its exact revision was
+published, a later delivery of its Unit passed Verify, or its Workstream was archived or marked Done. Publication, Archive
+and Done are read from their own Decision Trail rows. A pass can be taken back by a later round, rerun or failing receipt, so
+the round that replaced a review is recorded once as `preview_replacement`, before the preview is retired. No gate reads that
+row. Past rounds are never judged again: only the ones that decide now are, by the publishing and landing rules. Each attempt
+stores its Build's run and the newest such decision at its start, so an end is matched to the attempts before it and never to
+a later one. Publish, Archive, Done, a finished check, the next Verify (before its Mechanical Verification and again before its
+Cards) or specialist rerun, each dispatch tick and every read settle it. Its failures never reach those callers.
+
 ### Storage write ownership
 
 | Store | Location | Writer | Readers |

@@ -17,6 +17,7 @@ from ..foundation.validators import validate_workstream_slug
 from ..metrics import thread_cards
 from ..metrics.workstream_closure import duplicate_side_units, manual_done_decision
 from ..metrics.workstream_summary import change_lifecycle, norm_phase, workstream_projection
+from ..repos import settle_previews
 from ..trail import IdempotencyConflictError, log_decision_once
 
 DONE_ACTORS: tuple[str, ...] = ("cli", "human", "agent")
@@ -136,4 +137,5 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
         return {**res, "error": str(exc)}
     except (sqlite3.Error, OSError):
         return {**res, "db_error": True, "error": "a Factonio store is unreadable or unwritable; nothing was recorded"}
+    settle_previews(clean)
     return {**res, "ok": True, "done": True, "decision_id": stored["id"]}

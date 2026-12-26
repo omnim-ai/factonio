@@ -8,9 +8,10 @@ from pathlib import Path
 from typing import NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import HOLDOUT_REDACTED
-from ..repos.preview_files import read_artifact
+from ..repos.preview_files import CHANGED, accept_artifact, read_artifact
+from ..verification.preview import Artifact
 from ..verification.preview_material import (
-    DIAGNOSTIC_MAX_BYTES, TEXT, TEXT_MAX_BYTES, ArtifactRef, private_markers, private_payload,
+    DIAGNOSTIC_MAX_BYTES, TEXT, TEXT_MAX_BYTES, ArtifactRef, MaterialRefused, private_markers, private_payload,
 )
 from .served import ServedLines, served_lines
 
@@ -50,6 +51,15 @@ def serve_artifact(data_dir: Path, ref: ArtifactRef, *, roots: Sequence[str]) ->
         return ServedArtifact(ref, None, data, False, False)
     served = _redact(data, (*roots, str(data_dir), str(data_dir.resolve())), max_bytes=TEXT_MAX_BYTES)
     return ServedArtifact(ref, served.text, None, served.withheld_lines > 0, served.truncated)
+
+
+def serve_recorded(data_dir: Path, result_path: Path, kept: Artifact, *, roots: Sequence[str]) -> ServedArtifact:
+    """`serve_artifact` of the artifact a preview's record names; `MaterialRefused` once it is not that same file."""
+    ref = accept_artifact(data_dir, kept.path, result_path=result_path, roots=roots)
+    if (ref.sha256, ref.size_bytes, ref.display, *ref.identity[-1]) != (
+            kept.sha256, kept.size_bytes, kept.display, kept.device, kept.inode):
+        raise MaterialRefused(CHANGED)
+    return serve_artifact(data_dir, ref, roots=roots)
 
 
 def serve_diagnostic(output: str | bytes, *, roots: Sequence[str], complete: bool = True, clipped: bool = False,

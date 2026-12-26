@@ -317,6 +317,23 @@ def _register_specialist_result_hooks(ctx: Any) -> None:
     ctx.register_hook("on_kanban_worker_exited", specialist_results.on_worker_exited)
 
 
+def _register_preview_hooks(ctx: Any) -> None:
+    """Ends a publish preview whose review is over and recovers its cleanup (never breaks a transition)."""
+
+    def _on_completed(**kwargs: Any) -> None:
+        from .repos.preview_lifecycle import on_task_completed as settle_after
+
+        settle_after(**kwargs)
+
+    def _on_tick(**kwargs: Any) -> None:
+        from .repos.preview_lifecycle import on_dispatch_tick
+
+        on_dispatch_tick(**kwargs)
+
+    ctx.register_hook("kanban_task_completed", _on_completed)
+    ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
+
+
 def _register_worker_observation(ctx: Any, observer: Any = None) -> None:
     """Best-effort worker model-call observer, all or nothing: a host without one of its public hooks leaves it off
     (rather than miscounting), never failing load."""
@@ -374,7 +391,7 @@ def _register_unsupported_platform(ctx: Any, message: str) -> None:
 
 def register(ctx: Any) -> None:
     """Register Factonio's auxiliary model slots, skills, tools, merge/publish policy gate, CLI, watchdog, summary hooks,
-    live OTLP export hooks, card-exit worktree housekeeping hooks, the worker model-call observer and blueprints."""
+    live OTLP export hooks, card-exit worktree housekeeping hooks, preview lifecycle hooks, the worker model-call observer and blueprints."""
     if UNSUPPORTED_PLATFORM_ERROR is not None:
         _register_unsupported_platform(ctx, UNSUPPORTED_PLATFORM_ERROR)
         return
@@ -394,5 +411,6 @@ def register(ctx: Any) -> None:
     _register_otlp_hooks(ctx)
     _register_worktree_hooks(ctx)
     _register_specialist_result_hooks(ctx)
+    _register_preview_hooks(ctx)
     _register_worker_observation(ctx)
     _register_blueprints(ctx)
