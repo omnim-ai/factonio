@@ -1255,7 +1255,7 @@ class TestQualityFloor(unittest.TestCase):
                          ("code_health", False, "python3 tools/code_health_check.py"))
         self.assertEqual((health["max_crap"], health["max_clone_percent"], health["changed_only"]), (10, 5, True))
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for needle in ("coverage==7.8.0", 'FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json"', "--run-hooks"):
+        for needle in ("coverage==7.18.0", "COVERAGE_CORE: ctrace", 'FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json"', "--run-hooks"):
             self.assertIn(needle, ci)
         self.assertIn("src/factonio", self.pyproject["tool"]["mypy"]["files"])
 

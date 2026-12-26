@@ -22,6 +22,7 @@ from factonio.metrics.workstream_summary import core as ws_core  # noqa: E402
 from factonio.projections import actions  # noqa: E402
 from factonio.projections import workstream_units as wu  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
+from tests._repo_fixtures import _no_plugin_scan  # noqa: E402
 from tests.test_v2_workstreams import (  # noqa: E402
     API, OTHER_SHA, PANEL, SHA, T0, _card, _client, _facts, _fixtures, _gate, _home, _pr, _receipt, _schemas,
     _verified_pr_unit,
@@ -730,8 +731,9 @@ class TestHumanGateStatus(unittest.TestCase):
                 _fixtures()[1]._insert_cards(home / "kanban.db", WS_GATE, [{**self._row("t_b", "build"), "offset": 0}])
             tid = self.kb.create_task(conn, title=f"[{phase}] acme/api#1", assignee="factonio", tenant=WS_GATE,
                                  skills=[f"factonio:{phase}"], body="https://github.com/acme/api/pull/1\n")
-            for step, *args in steps:
-                step(conn, tid, *args)
+            with _no_plugin_scan():  # a fresh home would load every bundled plugin at its first transition
+                for step, *args in steps:
+                    step(conn, tid, *args)
             self.assertEqual(self.kb.get_task(conn, tid).status, "blocked")
             _, client = _client()
             detail = client.get(f"{API}/v2/workstreams/{WS_GATE}").json()
