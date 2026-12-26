@@ -110,8 +110,9 @@ BINDING_DECISIONS: tuple[str, ...] = ("start_workstream", INTEGRATION_BINDING_DE
 BINDING_KEY, BINDING_FORK_KEY = "integration_branch", "integration_fork"
 # Where a bound branch was read from: ``fork``, or ``upstream`` when the fork positively had none yet.
 BINDING_SEED_KEY = "integration_seed"
-# `trail.db` decision name of a start or owner request that read the branch from the fork (reserved), with the keys of a
-# binding. It binds nothing: it only keeps that the fork had the branch, also when the request changed nothing or was refused.
+# `trail.db` decision name of a start, owner request or publication that saw the branch on the fork (reserved), with the
+# keys of a binding. It binds nothing: it only keeps that the fork had the branch, also when the request changed nothing or
+# was refused.
 INTEGRATION_SIGHTING_DECISION = "integration_sighting"
 # `trail.db` decision name of such a request about to look for the branch on the fork (reserved), with an `LOOKUP_ID_KEY`. Its
 # answer repeats that id: a sighting, or a second row of this name whose `LOOKUP_ANSWER_KEY` says that the fork showed none.

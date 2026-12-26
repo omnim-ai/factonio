@@ -181,9 +181,10 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
 - Restacking or updating the base of a Change follows the same ownership: one that comes from a bound or paused
   Workstream's branch is refused, whichever Workstream is named.
 - Setting the same branch again repeats every check of the local branch against the fork and changes nothing.
-- Until a branch is recorded as seen on the fork, each start or owner's `--set` writes an `integration_lookup` row before it
-  looks there. If the Decision Trail cannot take that row, the request is refused without looking (`state_unknown`). The
-  answer is recorded before anything is fetched: `integration_sighting` when the branch is there, else a second
+- Until a branch is recorded as seen on the fork, each start, owner's `--set` or publication writes an `integration_lookup`
+  row before it looks there. If the Decision Trail cannot take that row, the request is refused without looking
+  (`state_unknown`, for a publication `unrecorded`). Once a publication has its `publish_intent` row, that one stands in. The
+  answer is recorded before anything else is read or fetched: `integration_sighting` when the branch is there, else a second
   `integration_lookup` row (`absent`, or `failed` when the fork could not be read). A lookup without a recorded answer counts
   as a possible sighting, and a later lookup does not change that. These rows keep the `binding_revision`, approvals and
   Verification, and only stop a later publication from creating the branch again. The first start of a new installation,
@@ -207,11 +208,12 @@ hermes factonio publish-change acme/app <branch> --target integration --workstre
   (`base_disappeared`): restore it on the fork. That covers every branch the Decision Trail records as seen there, by a
   binding, a start, an owner's `--set` or a publication, even a failed one. It also covers a lookup without a recorded answer,
   and a creation that timed out or lost its connection (`base_unconfirmed`), because the branch may still arrive. Only a push
-  that the fork certainly refused may be repeated (`base_create_failed`). A publication refused as `unrecorded` before its
-  first write cannot record what it saw, so its sighting is not kept.
+  that the fork certainly refused may be repeated (`base_create_failed`). A publication records its lookup before it asks
+  the fork, so what it saw still counts when it is killed or its `publish_change` row cannot be written.
 - A `publish_intent` row is written before anything on the fork, and a second one before the Change is requested. If the
   Decision Trail cannot take a row, that step is not made (`unrecorded`). While the attempt has no `publish_change` row (the
   Trail failed later, or the command was interrupted), what its rows announced counts as possibly created.
+  When a refusal cannot be recorded, the result keeps its `check` and adds `recorded: false`.
 - Only the verified commit is pushed, to the Unit's branch on the fork, never forced and never to `origin`. Neither branch
   may be the fork's or the upstream's default branch.
 - It counts as published once the Change was read back on the fork with the right repositories, branches and commit, and

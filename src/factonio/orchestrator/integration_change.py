@@ -14,7 +14,7 @@ creates a branch again that one of them saw or may have seen.
 from __future__ import annotations
 
 import sqlite3
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
@@ -25,8 +25,7 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import (
-    BINDING_FORK_KEY, BINDING_KEY, BINDING_SEED_KEY, INTEGRATION_BINDING_DECISION, INTEGRATION_LOOKUP_DECISION,
-    INTEGRATION_SIGHTING_DECISION, LOOKUP_ANSWER_KEY, LOOKUP_ID_KEY, StateUnknown,
+    BINDING_FORK_KEY, BINDING_KEY, BINDING_SEED_KEY, INTEGRATION_BINDING_DECISION, StateUnknown,
 )
 from ..repos.git_ops import LocalCreation
 from ..repos.integration_mirror import (
@@ -34,8 +33,8 @@ from ..repos.integration_mirror import (
     validate_integration_branch, withdraw_local_mirror,
 )
 from ..repos.pause_gate import fork_context, recorded_workstream, workstream_binding
-from ..trail import get_decision, log_decision, log_decision_once, new_decision_id, query_decisions
-from ..trail.integration import binding_rows_on, branch_seen_on_fork
+from ..trail import get_decision, log_decision_once, new_decision_id
+from ..trail.integration import binding_rows_on, recorded_lookup
 from ..verification.delivery_target import DeliveryBinding, recorded_binding
 from ..verification.pause import TERMINAL_STATUSES, card_phase
 from .common import facade
@@ -74,41 +73,13 @@ def _require_registration(read: Mapping[str, Any], live: Optional[Mapping[str, A
 
 def _observed(workstream: str, known: bool, repo: Mapping[str, Any], branch: str, actor: Optional[str], look: Look
               ) -> Optional[str]:
-    """The answer of ``look``, the lookup of ``branch`` on the fork, recorded whatever stops or refuses the request after it;
-    the binding, its revision and every approval stay as they are. A Trail that cannot take the lookup refuses before it is
-    made (`CardStateUnknown`). One that cannot take the answer leaves the lookup open, and so the branch possibly seen.
-    Nothing is recorded once that is so. An empty Trail stays empty, since a failed first start removes it again
-    (`start_bootstrap`). Not ``known``: the Workstream does not exist yet."""
-    slug, fork = str(repo["slug"]), dict(fork_context(repo) or {})
-    evidence = {BINDING_KEY: branch, BINDING_FORK_KEY: fork, LOOKUP_ID_KEY: new_decision_id()}
-    record = partial(log_decision, workstream=workstream if known else None, repo_slug=slug, phase="gate", actor=actor)
-    where = f"integration branch {branch} on {fork.get('repo')}"
+    """`recorded_lookup` of ``branch`` on the fork for a start or an owner's change; the binding, its revision and every
+    approval stay as they are. Not ``known``: the Workstream does not exist yet."""
     try:
-        silent = not query_decisions(limit=1) or branch_seen_on_fork(slug, branch, str(fork.get("repo")))
-        if not silent:
-            record(INTEGRATION_LOOKUP_DECISION, result="started", why=f"Looking for {where}", evidence=evidence)
-    except StateUnknown:
-        raise
-    except (sqlite3.Error, OSError):
-        raise CardStateUnknown("the Decision Trail cannot record a lookup of the integration branch, so none was made",
-                               workstream) from None
-    if silent:
-        return look()
-
-    def answer(decision: str, result: str, why: str, **found: str) -> None:
-        with suppress(StateUnknown, sqlite3.Error, OSError):
-            record(decision, result=result, why=why, evidence={**evidence, **found})
-
-    try:
-        sha = look()
-    except IntegrationRefused:
-        answer(INTEGRATION_LOOKUP_DECISION, "failed", f"No answer about {where}", **{LOOKUP_ANSWER_KEY: "lookup_failed"})
-        raise
-    if sha is None:
-        answer(INTEGRATION_LOOKUP_DECISION, "absent", f"There is no {where}", **{LOOKUP_ANSWER_KEY: "absent"})
-    else:
-        answer(INTEGRATION_SIGHTING_DECISION, "recorded", f"Saw {where}", **{BINDING_SEED_KEY: "fork", "sha": sha})
-    return sha
+        return recorded_lookup(look, IntegrationRefused, repo_slug=str(repo["slug"]), branch=branch,
+                               fork=fork_context(repo) or {}, workstream=workstream if known else None, actor=actor)
+    except StateUnknown as exc:
+        raise CardStateUnknown(str(exc), workstream) from None
 
 
 # --- the local branches a row needs ------------------------------------------------------------------------------------

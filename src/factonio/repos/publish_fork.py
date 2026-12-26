@@ -3,7 +3,8 @@ creation of the fork's integration branch, the exact push of the Unit and its Ch
 
 Everything is read and judged again (`_read`) before each write and once after the last push, so a write only follows a
 complete, current set of facts and its effect is confirmed by the next reading. The caller's lock (`delivery_held`) keeps
-bindings, registrations and other publications still meanwhile. Before the first write, and again before a
+bindings, registrations and other publications still meanwhile. Until then each lookup of the integration branch is recorded
+before it is made and answered right after it (`_base_tip`). Before the first write, and again before a
 Change is requested, the attempt itself is recorded (`_begin`), so an outcome that never reaches the Trail leaves a possible
 effect there, never silence. A write that the remote did not certainly refuse stays ``unconfirmed`` until its effect shows
 up: that nothing is there yet proves nothing. Nothing here is ever undone: what a failed publication left on the fork is
@@ -14,13 +15,14 @@ from __future__ import annotations
 import sqlite3
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, NoReturn, Optional
 
 from ..foundation.ports import ChangeSummary
-from ..foundation.vocabulary import BINDING_SEED_KEY, PUBLISH_INTENT_DECISION
+from ..foundation.vocabulary import BINDING_SEED_KEY, PUBLISH_INTENT_DECISION, StateUnknown
 from ..trail import get_decision, new_decision_id, query_decisions_in_append_order
-from ..trail.integration import branch_seen_on_fork
+from ..trail.integration import branch_seen_on_fork, recorded_lookup
 from ..verification.delivery_target import DeliveryDecision, DeliveryRefused, DeliveryRoute, route_facts
 from ..verification.land_gate import approval_status, publish_authorization
 from . import publish_rules as core
@@ -138,7 +140,11 @@ def _finish(result: Result, outcome: str, reason: str, error: Optional[str], *, 
     result["refused"] = outcome == "refused"
     recorded = record_publish(result, outcome=outcome, reason=reason, repo_slug=slug, workstream=result["workstream"],
                               card_id=card_id, actor=actor)
-    if not recorded and result["attempt_id"] and result.get("recorded") is not False:
+    if recorded or result.get("recorded") is False:  # the latter: the error already says so
+        return result
+    if outcome == "refused":
+        result.update(recorded=False, error=f"{result['error']} The Decision Trail could not record this refusal.")
+    else:
         what = result.get("error") or f"Change {result['change_id']} ({result['url']}) is open on {result['target_repo']}"
         result.update(ok=False, published=False, recorded=False, residual_refs=left, check=result.get("check", "unrecorded"),
                       error=f"{what} The Decision Trail could not record this, so it does not count as published; "
@@ -253,7 +259,7 @@ def _read(decision: DeliveryDecision, current: Current, result: Result) -> _Fact
     destination = push_destination(fork_entry, cwd, str(route.remote))
     if destination is None:
         raise _Stop("fork", f"Remote {route.remote!r} does not push to exactly {route.target_repo}.")
-    base_tip = _tip(cwd, destination, base, route, result)
+    base_tip = _base_tip(cwd, destination, route, result)
     listed = _list_changes(fork_entry, route)
     change = _existing_change(listed, route, sha)
     if base_tip is None:
@@ -298,6 +304,22 @@ def _tip(cwd: Path, destination: str, branch: str, route: DeliveryRoute, result:
         raise _Stop("base_check_failed" if branch == route.base_branch else "branch_check_failed",
                     f"Branch {branch!r} cannot be read on {route.target_repo}, so whether it exists is unknown.")
     return sha
+
+
+def _base_tip(cwd: Path, destination: str, route: DeliveryRoute, result: Result) -> Optional[str]:
+    """`_tip` of the integration branch, kept by the Trail whatever becomes of this call. Once the attempt itself is
+    recorded (`_begin`), that row already counts as a sighting until its outcome names what was seen."""
+    branch = str(route.base_branch)
+    look = partial(_tip, cwd, destination, branch, route, result)
+    if result["attempt_id"]:
+        return look()
+    try:
+        return recorded_lookup(look, _Stop, repo_slug=route.slug, branch=branch, workstream=route.workstream,
+                               fork={"forge": route.forge, "host": route.host, "remote": route.remote, "repo": route.target_repo})
+    except StateUnknown:
+        result["recorded"] = False
+        raise _Stop("unrecorded", f"The Decision Trail cannot record a lookup of base branch {branch!r}, so {route.target_repo} "
+                                  "was not asked for it and nothing was written there; publish again once it can.") from None
 
 
 def _is_ancestor(cwd: Path, old: str, new: str) -> bool:

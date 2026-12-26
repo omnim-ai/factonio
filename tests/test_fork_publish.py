@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import os
 import sqlite3
 import subprocess
 import time
@@ -50,7 +51,6 @@ def _interrupted() -> Any:
 def _losing(*decisions: str, results: tuple[str, ...] = ()) -> Iterator[None]:
     """The Trail takes every row but those of ``decisions`` (only the ones with one of ``results``, when given)."""
     from factonio import trail
-    from factonio.orchestrator import integration_change
 
     append = trail.log_decision
 
@@ -59,7 +59,7 @@ def _losing(*decisions: str, results: tuple[str, ...] = ()) -> Iterator[None]:
             raise sqlite3.OperationalError("disk I/O error")
         return append(decision, **kw)
 
-    with mock.patch.object(trail, "log_decision", losing), mock.patch.object(integration_change, "log_decision", losing):
+    with mock.patch.object(trail, "log_decision", losing):
         yield
 
 
@@ -579,6 +579,99 @@ class TestForkPublishGuard(_Case):
                 v.on.clear()
                 self.assertEqual(_trail_rows("integration_lookup"), lookups)
                 self.assertIs(self._published(v, v.publish())["evidence"]["base_created"], True)
+
+    def _killed(self, v: _Fork) -> None:
+        """A publication in a process that a fault ends at once: nothing after it runs, no handler and no row."""
+        pid = os.fork()
+        if pid == 0:
+            try:
+                v.publish()
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 9, "it ended somewhere else")
+        self.assertEqual((_trail_rows("publish_intent"), v.rows()), ([], []))
+
+    def test_a_base_that_a_killed_publication_saw_is_never_created_again(self) -> None:
+        def appears(v: _Fork) -> None:
+            """The first reading finds no branch, the second one does."""
+            v.on["list"] = lambda: v.place("integ", v.integ) or v.on.update(list=lambda: os._exit(9))
+
+        def seen(v: _Fork, at: str = "list") -> None:
+            v.place("integ", v.integ)
+            v.on[at] = lambda: os._exit(9)
+
+        kills: dict[str, tuple[Callable[[_Fork], None], tuple[str, ...], int]] = {
+            "before the Changes were listed": (seen, (), 1), "during the lookup": (partial(seen, at="read:integ"), (), 0),
+            "in the second reading": (appears, (), 1), "its answer was lost too": (seen, ("integration_sighting",), 0)}
+        for (forge, config), (name, (prepare, lost, sightings)) in itertools.product(FORGES.items(), kills.items()):
+            with self.subTest(name, forge=forge), _fork(config) as v:
+                prepare(v)
+                with _losing(*lost):
+                    self._killed(v)
+                self.assertEqual((len(_trail_rows("integration_sighting")), v.fork("integ")), (sightings, v.integ))
+                self._gone(v)
+
+    def test_a_base_seen_by_a_refusal_that_was_not_recorded_is_never_created_again(self) -> None:
+        for (forge, config), lost in itertools.product(FORGES.items(), (
+                (), ("publish_change",), ("publish_change", "integration_sighting"))):
+            with self.subTest(forge=forge, lost=lost), _fork(config) as v:
+                _git(v.fx.checkout, "branch", "theirs", "main")
+                v.place("integ", v.commit("theirs", "theirs")[1])
+                with _losing(*lost):
+                    res = self._refused(v, "base_moved")
+                self.assertEqual((res.get("recorded"), "could not record" in res["error"], res["base_created"], len(v.rows())),
+                                 (False, True, False, 0) if lost else (None, False, False, 1), res)
+                self.assertIn("Bring the local branch there", res["error"])
+                self._gone(v)
+
+    def test_a_publication_that_cannot_announce_its_lookup_does_not_ask_the_fork(self) -> None:
+        for (forge, config), second in itertools.product(FORGES.items(), (False, True)):
+            with self.subTest(forge=forge, second=second), _fork(config) as v, contextlib.ExitStack() as stack:
+                asked = mock.Mock(side_effect=AssertionError("the fork was asked"))
+
+                def lose(v: _Fork = v, stack: Any = stack, asked: Any = asked) -> None:
+                    stack.enter_context(_losing("integration_lookup", "publish_change"))
+                    v.on = {"read:integ": asked, "list": asked}
+
+                if second:
+                    v.on["list"] = lose
+                else:
+                    lose()
+                res = self._refused(v, "unrecorded")
+                self.assertEqual((res["recorded"], asked.call_count, res["error"].count("Decision Trail")), (False, 0, 1), res)
+                v.on = {}
+                stack.close()
+                self.assertIs(self._published(v, v.publish())["evidence"]["base_created"], True)
+
+    def test_a_base_absent_at_every_refused_publication_is_still_created(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _fork(config) as v:
+                before = len(_trail_rows("integration_lookup"))
+                for at, check in (("list", "change_check_failed"), ("read:integ", "base_check_failed"), ("list", "change_check_failed")):
+                    v.on = {at: _failed}
+                    self._refused(v, check)
+                v.on = {}
+                self.assertIs(self._published(v, v.publish())["evidence"]["base_created"], True)
+                rows = list(reversed(_trail_rows("integration_lookup")))[before:]
+                self.assertEqual([r["result"] for r in rows], ["started", "absent", "started", "failed", *["started", "absent"] * 3])
+                self.assertEqual([r["evidence"]["lookup_id"] for r in rows[::2]], [r["evidence"]["lookup_id"] for r in rows[1::2]])
+                self.assertEqual((len({r["evidence"]["lookup_id"] for r in rows}), {r["workstream"] for r in rows}), (5, {v.ws}))
+
+    def test_a_base_seen_during_another_open_lookup_is_never_created_again(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _fork(config) as v:
+                def meanwhile(v: _Fork = v) -> None:
+                    """The branch is there only while a start waits for the answer to its own lookup, which is then: none."""
+                    v.on = {"list": _failed}
+                    v.place("integ", v.integ)
+                    with _losing("publish_change"):
+                        self._refused(v, "change_check_failed")
+                    v.drop("integ")
+
+                v.on["read:integ"] = meanwhile
+                self._repeat_start(v)
+                self.assertEqual(_trail_rows("integration_lookup")[0]["result"], "absent")
+                self._gone(v)
 
     def test_a_request_that_did_not_see_the_base_leaves_its_first_creation_open(self) -> None:
         for forge, config in FORGES.items():
