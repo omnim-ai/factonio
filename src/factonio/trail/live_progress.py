@@ -72,6 +72,8 @@ _TERMINAL_HOOK = ("pass", "fail")
 # Private gate entry key: ``[passed, total]`` required hooks except Formal, for `projections.unit_history` (`GET
 # /cards` drops it).
 REQUIRED_HARNESS_KEY = "_required_harness"
+# Display only, on a ``mechanical_verify`` row's evidence beside its receipt: which local run the row belongs to.
+LOCAL_RUN_KEY = "local_run"
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -818,6 +820,18 @@ def _check_group_durations(ev: Mapping[str, Any]) -> dict[str, Optional[float]]:
     return {group: duration_or_none(_as_mapping(block).get("duration_s")) for group, block in blocks}
 
 
+def recorded_run(ev: Mapping[str, Any]) -> Optional[dict[str, Optional[str]]]:
+    """``{started_at, reuses}`` of a row: when its own local checks started (or a failed CI pre-gate stopped it before
+    them), and the decision id of the run it reuses when it only recorded a new CI result (``started_at`` is then that
+    run's). A malformed value is unknown; ``None`` for a row written before both were recorded. Display only."""
+    raw = ev.get(LOCAL_RUN_KEY)
+    if not isinstance(raw, Mapping):
+        return None
+    started, reuses = raw.get("started_at"), raw.get("reuses")
+    return {"started_at": started if parse_iso_utc(started) is not None else None,
+            "reuses": reuses if isinstance(reuses, str) and _clean_str(reuses) else None}
+
+
 def _consistent_status(status: Any, mechanical_checks: Optional[str], harness_present: Any) -> Any:
     """A receipt's outer ``status``, degraded from ``pass`` unless its resolved Mechanical Checks also passed, or
     were legitimately ``skipped`` on a repository with no harness (``harness_present is False``); ``pending`` stays
@@ -871,6 +885,7 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "hooks": _public_hooks(ev, tally),
         REQUIRED_HARNESS_KEY: [tally.harness_passed, tally.harness_total],
         **({"diff": diff} if (diff := normalize_diff(ev.get(DIFF_EVIDENCE_KEY))) is not None else {}),
+        **({LOCAL_RUN_KEY: run} if (run := recorded_run(ev)) is not None else {}),
     }
 
 

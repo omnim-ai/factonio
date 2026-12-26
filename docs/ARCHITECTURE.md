@@ -361,8 +361,11 @@ contract: every label, state, eligibility and change notification a `/v2` client
   Age and eligibility come from `trail.gate_snapshot_ttl_s`, the refresher's own policy. It is display only, never a
   gate verdict, landing or refresh.
 - `sidebar.py` (pure) serves each Unit's optional `sidebar`, one object on both reads: its current round's stages and
-  reviewers, the round strip, the pull request status and the lines changed. What was recorded before the newest
-  Build, Mechanical Verification run or Specification amendment is history, however that run ended. The lines changed
+  reviewers, the round strip, the pull request status and the lines changed. The newest Build governs from the moment it
+  is recorded. Each check Card and reviewer attempt is then judged on its own against the newest local Mechanical
+  Verification run. `mechanical_verify.py` records that run's start as `local_run` on its Decision Trail row, with the run
+  a new CI result reuses. No gate, verdict or reuse rule reads that field, and a row without it retires nothing. A round
+  that is over keeps the result recorded before it ended, or `unknown`. The lines changed
   are measured between the exact commits the forge names when the Merge Gate or a local branch's Mechanical Verification
   is read (`repos/change_diff.py`) and stored beside it, never during a Dashboard read. It is display only.
 - `stack_parent.py` explains a Queued Unit whose passed Build is stacked on an unlanded PR or MR of its own

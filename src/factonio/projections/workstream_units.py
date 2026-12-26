@@ -247,6 +247,7 @@ class WorkstreamFacts:
     retries: RetryRecords = NO_RECORDS  # the Decision Trail's merge-only Builds (no Retry) and specialist reruns (one each)
     charges: Mapping[str, int] = field(default_factory=dict)  # `unit_history.implicit_charges`, by Card id
     dismissals: Sequence[Mapping[str, Any]] = ()  # `rejection_dismissals.rows_on`: the owner's, in append order
+    accepted: Mapping[str, Sequence[str]] = field(default_factory=dict)  # `countersign.accepted_specialists_on`
     gates: Any = None  # `owner_gates.GateInputs` (``None``: no Plan, Promise or Merge-only control)
 
     @cached_property
@@ -282,13 +283,12 @@ def stage_row(stage: str, label: str, status: str, started: Optional[int] = None
     return {"stage": stage, "label": label, "status": status, "started_ms": started, "ended_ms": ended}
 
 
-def _build_stage(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> tuple[str, Optional[int], Optional[int]]:
-    """The newest Build's status, timed by its current attempt only (never an earlier round or the queue gap)."""
-    builds = [c for c in cards if norm_phase(c) == "build"]
-    if not builds:
+def build_stage(build: Optional[Card], attempts: Mapping[str, Attempt]) -> tuple[str, Optional[int], Optional[int]]:
+    """A Build's status, timed by its current attempt only (never an earlier round or the queue gap)."""
+    if build is None:
         return "pending", None, None
-    status = card_stage(builds[-1])
-    return (status, *attempts_span(builds[-1:], attempts, status == "running"))
+    status = card_stage(build)
+    return (status, *attempts_span([build], attempts, status == "running"))
 
 
 def fold_verify(verify: Sequence[Card], tones: AbstractSet[Optional[str]], hold: Any = None) -> str:
@@ -406,7 +406,7 @@ def stage_flow(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]],
     ai, ai_started, ai_ended = _ai_stage(unit, unit_plan(unit, rounds), attempts)
     gate_status = _gate_stage(unit, gate)
     return [
-        stage_row(build, b_label, *_build_stage(cards, attempts)),
+        stage_row(build, b_label, *build_stage(next((c for c in reversed(cards) if norm_phase(c) == "build"), None), attempts)),
         stage_row(mv, mv_label, mechanical, *_mv_times(mv_receipt(unit))),
         stage_row(ai_stage, ai_label, ai, ai_started, ai_ended),
         stage_row(mg, mg_label, gate_status, ai_ended, _gate_ended(unit, gate, gate_status)),

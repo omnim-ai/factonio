@@ -178,7 +178,11 @@ class TestRepeatAndUpgrade(unittest.TestCase):
                 self.assertEqual(changed["receipt"]["ci_gate"]["checks_pending"], 2)
                 self.assertEqual((pr.gate.calls, pr.spy.calls), (4, 1))
                 rows = {r["id"]: (r["result"], r["evidence"]) for r in _receipt_rows()}
-                self.assertEqual(rows, {r["decision_id"]: (r["status"], r["receipt"]) for r in (first, changed, passed)})
+                started = rows[first["decision_id"]][1]["local_run"]["started_at"]
+                self.assertIsInstance(started, str)
+                runs = {"started_at": started, "reuses": None}, *[{"started_at": started, "reuses": first["decision_id"]}] * 2
+                self.assertEqual(rows, {r["decision_id"]: (r["status"], {**r["receipt"], "local_run": run})
+                                        for r, run in zip((first, changed, passed), runs, strict=True)})
 
     def test_an_earlier_pass_never_answers_a_current_required_wait(self):
         with _pr() as pr:

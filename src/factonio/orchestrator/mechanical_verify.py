@@ -30,6 +30,7 @@ from ..repos.forge import change_head_refspec
 from ..repos.git_ops import remote_branch_commit
 from ..repos.verify_stage import resolve_stage, stage_moved, stage_rigor
 from ..trail.change_diff import DIFF_EVIDENCE_KEY
+from ..trail.live_progress import LOCAL_RUN_KEY, iso_utc, recorded_run
 from ..trail.loosening_acceptance import journey_acceptances
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
@@ -164,7 +165,8 @@ def mv_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Optional
     row = log_decision(
         MECHANICAL_VERIFY_DECISION, workstream=t["workstream"], repo_slug=t["slug"], phase="verify",
         card_id=impl_card_id or "", actor=actor, result=receipt["status"],
-        evidence={**receipt, DIFF_EVIDENCE_KEY: diff} if diff is not None else receipt,
+        evidence={**receipt, **({DIFF_EVIDENCE_KEY: diff} if diff is not None else {}),
+                  **({LOCAL_RUN_KEY: t[LOCAL_RUN_KEY]} if LOCAL_RUN_KEY in t else {})},
         why=f"Mechanical Verification {receipt['status']} for {target} at {receipt['head_sha'][:12]}",
     )
     return str(row["id"])
@@ -271,6 +273,8 @@ def mv_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[
     fresh = {**mv_receipt(t, ci, receipt), "watched_file_changes": watched, "base_sha": receipt.get("base_sha")}
     if fresh["status"] == receipt["status"] == "pending" and ci_facts(fresh) == ci_facts(receipt):
         return str(row["id"]), receipt, False
+    run = recorded_run(raw) or {"started_at": None, "reuses": None}
+    t[LOCAL_RUN_KEY] = {**run, "reuses": run["reuses"] or str(row["id"])}  # display only, never part of the receipt
     return "", fresh, True
 
 
@@ -486,10 +490,12 @@ def mv_run(t: dict[str, Any], live: LiveCheckTracker, *, head_sha: Optional[str]
     if reused is not None:
         receipt = reused[1]
     elif ci["status"] == "fail":
+        t[LOCAL_RUN_KEY] = {"started_at": iso_utc(datetime.now(timezone.utc)), "reuses": None}
         receipt = mv_receipt(t, ci, {"mechanical_checks": MV_SKIPPED_LOCAL, "has_ui": has_ui},
                               duration_s=time.monotonic() - started)
     else:
         live.check_group("harness", "running")
+        t[LOCAL_RUN_KEY] = {"started_at": live.snapshot["check_groups"]["harness"]["started_at"], "reuses": None}
         fields = mv_local(t, run_mechanical_checks_fn=run_mechanical_checks_fn, timeout=timeout, head_drift=drift,
                            progress_cb=live.progress)
         live.check_group("harness", status_of_local(fields))

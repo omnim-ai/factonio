@@ -338,7 +338,6 @@ class UnitHistory(NamedTuple):
     mechanical: list[Optional[dict[str, Any]]]  # per round: `round_mechanical`
     retry_summary: Optional[dict[str, Any]]
     used: int  # `retry_used`
-    marks: list[str]  # per round: `_round_marks`
 
 
 def card_history(rnd: RoundPlan, facts: WorkstreamFacts) -> list[dict[str, Any]]:
@@ -393,10 +392,9 @@ def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
     reruns = (sum(len(row[0]["earlier_runs"]) for rnd, row in zip(plan, cards, strict=True) if rnd.build is not None)
               + sum(len(f.earlier) for f in found if f.governing is not None) + sum(len(r.superseded) for r in plan))
     used = retry_used(plan, facts.runs, facts.budgets, facts.retries, facts.charges)
-    marks = _round_marks(unit, facts, panels, plan, mechanical, countersigns=countersigns)
     if used == 0 and reruns == 0:
-        return UnitHistory(cards, mechanical, None, used, marks)
+        return UnitHistory(cards, mechanical, None, used)
     max_retries = facts.meta.get("max_retries")
     return UnitHistory(cards, mechanical, {
         "used": used, "limit": max_retries if type(max_retries) is int and max_retries >= 0 else None,
-        "rounds": marks, "reruns": reruns}, used, marks)
+        "rounds": _round_marks(unit, facts, panels, plan, mechanical, countersigns=countersigns), "reruns": reruns}, used)
