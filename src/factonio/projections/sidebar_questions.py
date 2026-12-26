@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 from ..verification.panel import verdict_bucket
+from .design_review import MISSING, REVIEWABLE, STALE, UNCHECKED
 from .served import QUESTION_LINE_MAX, first_of, plain_line
 
 Item = Mapping[str, Any]
@@ -20,6 +21,8 @@ Lines = dict[str, str]
 View = tuple[Mapping[str, Any], Mapping[str, Any]]  # `workstreams.project_view`
 NO_DETAIL = "The recorded reviews give no readable detail of what still fails."
 _NO_TEXT = "The request has no text that can be shown here. Open it for the full record."
+_UNPROVEN = {MISSING: "A design step ended without material you can review.",
+             STALE: "The design material is not what was handed over for review."}
 _REVIEWS = {"review_rejection": "review", "specialist_rejection": "required specialist review"}
 _GATES: Mapping[str, tuple[str, str, str]] = {  # kind -> (question, happened, why_now)
     "publish_change": ("Publish this verified branch?", "The branch passed verification.",
@@ -78,11 +81,17 @@ def _review_lines(item: Item, rejection: Optional[Fact]) -> Lines:
             "why_now": "The change cannot land on this result unless you accept it."}
 
 
-def _design_lines(item: Item, detail: Optional[Fact]) -> Lines:
+def _design_lines(item: Item, detail: Optional[Fact], review: Fact) -> Lines:
+    title = _said(item["title"]) or "the design"
     planned = None if detail is None or detail["units"] else detail["planned_units"]
     waits = "Build" if not planned else f"Build of the {planned} planned Units" if planned > 1 else "Build of the planned Unit"
+    if review["state"] != REVIEWABLE:
+        return {"question": "What should happen with this design?",
+                "happened": _UNPROVEN.get(review["state"], "Whether this design can be reviewed is not known."),
+                "remaining": f"{review['why']} Design: {title}",
+                "why_now": f"{waits} waits for your decision, and nothing here proves what you would approve."}
     return {"question": "Is this design ready to build?", "happened": "A design is ready for your review.",
-            "remaining": f"To review: {_said(item['title']) or 'the design'}",
+            "remaining": f"To review: {title}",
             "why_now": f"{waits} waits until you approve the design or request a revision."}
 
 
@@ -103,24 +112,26 @@ def _gate_lines(item: Item) -> Lines:
             "remaining": title if number is None else f"Change #{number}: {title}"}
 
 
-def _lines(item: Item, detail: Optional[Fact], retry: Optional[Fact], rejection: Optional[Fact], paired: bool) -> Lines:
+def _lines(item: Item, detail: Optional[Fact], retry: Optional[Fact], rejection: Optional[Fact], paired: bool,
+           design: Optional[Fact]) -> Lines:
     kind = item["kind"]
     if kind == "retry_limit_decision" and retry is not None:
         found = first_of(rejection["findings"]) if paired and rejection is not None else None
         return {**retry["lines"], "remaining": retry["lines"]["remaining"] or found or NO_DETAIL}
     if kind in _REVIEWS:
         return _review_lines(item, rejection)
-    if kind == "approve_design":
-        return _design_lines(item, detail)
+    if design is not None:
+        return _design_lines(item, detail, design)
     return _gate_lines(item) if kind in _GATES else _reply_lines(item)
 
 
 # --- the index -----------------------------------------------------------------------------------------------------
 
 
-def index(items: Sequence[Item], views: Sequence[View]) -> dict[str, Any]:
-    """The ``sidebar`` of ``items`` (one scope's, already ordered) served from ``views``. ``outside_count`` is the
-    caller's: only a session scope has one."""
+def index(items: Sequence[Item], views: Sequence[View], designs: Mapping[str, Fact]) -> dict[str, Any]:
+    """The ``sidebar`` of ``items`` (one scope's, already ordered) served from ``views``. ``designs`` is their
+    `design_review.at`: a Design it does not name was not checked. ``outside_count`` is the caller's: only a session
+    scope has one."""
     pending = [i for i in items if i["lane"] == "needs_you"]
     seen = {d["workstream"]: (d, f) for d, f in views}
 
@@ -144,8 +155,10 @@ def index(items: Sequence[Item], views: Sequence[View]) -> dict[str, Any]:
             continue
         retry, held = fact(item, "retry"), fact(item, "rejections") or {}
         other = partner.get(item["id"])
+        design = designs.get(str(item["card_id"]), UNCHECKED) if item["kind"] == "approve_design" else None
         rejection = held.get(item["kind"] if item["kind"] in _REVIEWS else "review_rejection")
         questions.append({"item_id": item["id"], "review_item_id": None if other is None else other["id"],
-                          **_lines(item, seen.get(item["workstream"], (None, None))[0], retry, rejection, other is not None),
-                          "review_key": retry.get("review_key") if item["kind"] == "retry_limit_decision" and retry else None})
+                          **_lines(item, seen.get(item["workstream"], (None, None))[0], retry, rejection, other is not None, design),
+                          "review_key": retry.get("review_key") if item["kind"] == "retry_limit_decision" and retry else None,
+                          "design_review": None if design is None else {k: design[k] for k in ("state", "run_id", "notes", "previews")}})
     return {"count": len(questions), "outside_count": None, "questions": questions}

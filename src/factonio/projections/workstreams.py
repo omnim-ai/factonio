@@ -47,7 +47,7 @@ from ..verification.promise_wait import awaits_reply as awaits_reply
 from ..trail import receipt_history_from_trail, rejection_dismissals
 from ..trail.reserved_rows import round_links_on
 from ..verification.retry_charges import NO_RECORDS
-from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
+from . import actions as actions, ci_freshness, dependencies, design_review, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
 from . import decision_reads, decision_receipts, specialist_reruns, unit_history
 from .work_facts import last_activity, work_facts
 from .intervention_reads import load_blocks
@@ -337,7 +337,7 @@ def reply_fact(card: Card, blocks: Mapping[str, Any], roots: Sequence[str], unit
 def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]], trail_rows: Any
                     ) -> dict[str, list[dict[str, Any]]]:
     """What the inbox reads beyond the detail, oldest first: the needs-input cards outside settled units (``reply``,
-    with their `block_reason`), the designs awaiting the owner (``designs``) and the open audit rows (``audit``,
+    with their `block_reason`), the designs awaiting the owner (``designs``, with their `design_review.recorded` ``handoff``) and the open audit rows (``audit``,
     served as ``audit_count``, never needs-you); plus the Merge Gate refresh targets ``POST /v2/refresh`` kicks
     (``gate_targets``)."""
     roots = facts.host_roots
@@ -350,7 +350,7 @@ def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any
     ordered = sorted(facts.cards, key=chrono_key)
     return {"reply": [reply_fact(c, facts.block_reasons, roots, _unit_key(owner.get(id(c)), roots))
                       for c in ordered if awaits_reply(c) and id(c) not in settled],
-            "designs": [view(c) for c in ordered if design_awaiting(c, facts.cards, trail_rows)],
+            "designs": [{**view(c), "handoff": facts.design_handoffs.get(str(c.get("id")))} for c in ordered if design_awaiting(c, facts.cards, trail_rows)],
             "audit": [dict(row) for row in facts.audit], "gate_targets": [dict(t) for t in facts.gate_targets]}
 
 
@@ -721,7 +721,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
         ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))], specs=specs)
     gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
-    links = round_links_on(tconn, names)
+    links, handoffs = round_links_on(tconn, names), design_review.load_handoffs(kconn, cards)
     batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -731,7 +731,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, design_handoffs=handoffs, stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})

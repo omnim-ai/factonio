@@ -6,8 +6,10 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
+import os
 import sqlite3
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -167,13 +169,13 @@ class RetryQuestionCases(unittest.TestCase):
         items = [i for i in self.read()["items"] if i["needs_you"]]
         review = next(i for i in items if i["kind"] == "review_rejection")
         special = {**review, "id": "specialist_rejection-1", "kind": "specialist_rejection", "reason": "Specialist review rejected: Security"}
-        shown = sq.index([*items, special], views)["questions"]
+        shown = sq.index([*items, special], views, {})["questions"]
         self.assertEqual([(q["item_id"], q["review_item_id"]) for q in shown if q["item_id"] == special["id"]], [(special["id"], None)])
         self.assertEqual(len(shown), 2)
         twin = {**review, "id": "review_rejection-2"}  # two candidates: neither is guessed
-        self.assertEqual([q["review_item_id"] for q in sq.index([*items, twin], views)["questions"]], [None] * 3)
+        self.assertEqual([q["review_item_id"] for q in sq.index([*items, twin], views, {})["questions"]], [None] * 3)
         moved = {**review, "id": "review_rejection-3", "unit_key": "another"}
-        self.assertEqual(len(sq.index([*items, moved], views)["questions"]), 2)
+        self.assertEqual(len(sq.index([*items, moved], views, {})["questions"]), 2)
 
     # --- scope ----------------------------------------------------------------------------------------------------
 
@@ -204,13 +206,15 @@ class RetryQuestionCases(unittest.TestCase):
         items = [inbox.make_item(k, (k,), title=f"Title of {k}", deep_link="/x", workstream="w", unit_key="u", context="Which queue?", reason="AI review inconclusive"
                                  if k == "review_rejection" else None, intervention=interventions.reply_brief(
                                      "blocked", "t_a", "T", None, None, "Which queue?") if k == "reply_blocked" else None) for k in kinds]
-        shown = {k: q for k, q in zip(kinds, sq.index(items, [])["questions"], strict=True)}
+        shown = {k: q for k, q in zip(kinds, sq.index(items, [], {})["questions"], strict=True)}
         for kind, asked in shown.items():
             with self.subTest(kind):
                 self.assertTrue(asked["question"].endswith("?"))
                 self.assertTrue(all(asked[k].strip() for k in ("happened", "remaining", "why_now")))
         failing = {k for k, q in shown.items() if "failed" in q["question"] or "reject" in q["happened"]}
         self.assertEqual(failing, {"specialist_rejection"})  # an approval is no failure, nor is an inconclusive check
+        self.assertEqual({k for k, q in shown.items() if q["design_review"] is not None}, {"approve_design"})
+        self.assertEqual((shown["approve_design"]["design_review"]["state"], shown["approve_design"]["design_review"]["run_id"]), ("unknown", None))
         self.assertIn("inconclusive", shown["review_rejection"]["happened"])
         self.assertIn("no readable detail", shown["review_rejection"]["remaining"])
         self.assertEqual(shown["reply_blocked"]["remaining"], "Which queue?")
@@ -379,7 +383,9 @@ class RetryQuestionCases(unittest.TestCase):
 
 
 class DesignQuestionCases(DesignFixture):
-    """#846: what a Design hand-off must be before the owner is offered its two decisions."""
+    """#846: what a Design question may claim about its hand-off, and when it offers its two decisions."""
+
+    folder = "design"  # the Card's own directory in its run directory
 
     def state(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         rt.memo.clear()
@@ -390,8 +396,22 @@ class DesignQuestionCases(DesignFixture):
         rt.memo.clear()
         return self.client.get(f"{API}/v2/workstreams/{DESIGN_WS}").json()["design_receipts"]
 
-    def handed_off(self, *corrections: str) -> None:
-        """A Design worker that asked, was corrected and at last handed the same Card over for review."""
+    def asked(self) -> dict[str, Any]:
+        [item], sidebar = self.state()
+        self.assertEqual((item["kind"], [a["kind"] for a in item["actions"] if a["enabled"]]),
+                         ("approve_design", ["approve_design", "request_design_revision"]))  # whatever the evidence says
+        [asked] = [q for q in sidebar["questions"] if q["item_id"] == item["id"]]
+        return {**asked, "item": item}
+
+    def write(self, name: str = "preview.html", text: str = "<p>Preview</p>") -> Path:
+        path = self.home / "plugin-data" / "factonio" / "runs" / DESIGN_WS / self.folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def handed_off(self, *corrections: str, by: str = "review", **metadata: Any) -> None:
+        """A Design worker that asked, was corrected and at last handed the same Card over with its written preview and
+        notes, as `skills/design` §4 records them: completed, or put in review."""
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
 
@@ -399,39 +419,115 @@ class DesignQuestionCases(DesignFixture):
             conn.execute("UPDATE tasks SET status = 'ready', completed_at = NULL WHERE id = ?", (self.design,))
             conn.commit()
             for reason in corrections:
+                self.write(text="<p>First try</p>")
                 self.assertIsNotNone(kb.claim_task(conn, self.design))
                 self.assertTrue(kb.block_task(conn, self.design, reason=reason, kind="needs_input"))
                 self.assertEqual([i["kind"] for i in self.state()[0]], ["reply_blocked"])
                 kb.add_comment(conn, self.design, "owner", "Use the shared token.")
                 self.assertTrue(kb.unblock_task(conn, self.design))
             self.assertIsNotNone(kb.claim_task(conn, self.design))
-            self.assertTrue(kb.request_review(conn, self.design, summary="Preview and notes are ready.",
-                                              metadata={"phase": "design", "preview_files": ["preview.html"]}))
+            preview, notes = self.write(), self.write("DESIGN.md", "# Preferences")
+            metadata = {"phase": "design", "design_doc": str(notes), "preview_files": [str(preview)], **metadata}
+            finish = {"review": kb.request_review, "complete": kb.complete_task}[by]
+            self.assertTrue(finish(conn, self.design, summary="Preview and notes are ready.", metadata=metadata))
 
-    def test_design_handed_over_after_a_correction_offers_both_choices_and_reads_back_the_one_made(self):
-        for choice in ("approve_design", "request_design_revision"):
-            with self.subTest(choice):
-                self.doCleanups()
-                self.setUp()
-                self.handed_off("Is this preview right?")
-                [item], sidebar = self.state()
-                self.assertEqual((item["kind"], [a["kind"] for a in item["actions"] if a["enabled"]]),
-                                 ("approve_design", ["approve_design", "request_design_revision"]))
-                [asked] = [q for q in sidebar["questions"] if q["item_id"] == item["id"]]
-                self.assertEqual((asked["question"], asked["happened"]), ("Is this design ready to build?", "A design is ready for your review."))
-                self.assertIn(item["title"], asked["remaining"])
-                self.assertIn("Build waits", asked["why_now"])
-                self.assertEqual(self.receipts(), [])
-                action = next(a for a in item["actions"] if a["kind"] == choice)
-                res = self.client.post(API + action["endpoint"], json={**action["pins"], "why": "Clear.\nKeep the labels.", "confirmed": True})
-                self.assertEqual(res.status_code, 201, res.text)
-                [stored] = self.receipts()
-                self.assertEqual((stored["decision_id"], stored["kind"], stored["choice"], stored["why"]),
-                                 (res.json()["decision"]["id"], "design", choice, "Clear.\nKeep the labels."))
-                self.assertEqual((stored["target"]["workstream"], stored["target"]["card_id"]), (DESIGN_WS, self.design))
-                self.assertEqual(self.state()[0], [])
+    def aged(self, created: int, ended: int) -> None:
+        """Move the Card's creation and its latest run by these seconds: the files keep the time they were written."""
+        _sql("UPDATE tasks SET created_at = created_at + ? WHERE id = ?", created, self.design)
+        _sql("UPDATE task_runs SET ended_at = ended_at + ? WHERE task_id = ?", ended, self.design)
+
+    def assert_unproven(self, state: str, why: str) -> None:
+        asked = self.asked()
+        self.assertEqual((asked["design_review"]["state"], asked["design_review"]["notes"], asked["design_review"]["previews"]),
+                         (state, None, []))
+        self.assertIn(why, asked["remaining"])
+        self.assertNotIn("ready", f"{asked['question']} {asked['happened']}")
+
+    def test_design_handed_over_offers_both_choices_and_reads_back_the_one_made(self):
+        for by, corrections in (("complete", ()), ("review", ()), ("complete", ("Is this right?",)), ("review", ("Is this right?",))):
+            for choice in ("approve_design", "request_design_revision"):
+                with self.subTest(by=by, corrected=bool(corrections), choice=choice):
+                    self.doCleanups()
+                    self.setUp()
+                    self.handed_off(*corrections, by=by)
+                    asked = self.asked()
+                    self.assertEqual((asked["question"], asked["happened"]), ("Is this design ready to build?", "A design is ready for your review."))
+                    self.assertIn(asked["item"]["title"], asked["remaining"])
+                    self.assertIn("Build waits", asked["why_now"])
+                    with contextlib.closing(_db()) as conn:
+                        newest = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (self.design,)).fetchone()[0]
+                    self.assertEqual(asked["design_review"], {"state": "reviewable", "run_id": newest, "notes": "DESIGN.md", "previews": ["preview.html"]})
+                    self.assertEqual(self.receipts(), [])
+                    action = next(a for a in asked["item"]["actions"] if a["kind"] == choice)
+                    res = self.client.post(API + action["endpoint"], json={**action["pins"], "why": "Clear.\nKeep the labels.", "confirmed": True})
+                    self.assertEqual(res.status_code, 201, res.text)
+                    [stored] = self.receipts()
+                    self.assertEqual((stored["decision_id"], stored["kind"], stored["choice"], stored["why"]),
+                                     (res.json()["decision"]["id"], "design", choice, "Clear.\nKeep the labels."))
+                    self.assertEqual((stored["target"]["workstream"], stored["target"]["card_id"]), (DESIGN_WS, self.design))
+                    self.assertEqual(self.state()[0], [])
+
+    def test_design_status_and_words_alone_are_never_called_ready(self):
+        self.assert_unproven("missing", "names no DESIGN.md")  # done, phase-only metadata
+        _sql("UPDATE tasks SET status = 'review' WHERE id = ?", self.design)
+        self.assert_unproven("missing", "names no DESIGN.md")
+        outside = self.home / "preview.html"
+        outside.write_text("<p>", encoding="utf-8")
+        for metadata, why in (({"preview_files": []}, "names no preview"), ({"design_doc": None}, "names no DESIGN.md"),
+                              ({"phase": "define"}, "recorded no design hand-off"),
+                              *(({"preview_files": bad}, "this design\u2019s own") for bad in (
+                                  [str(outside)], ["../spec.md"], [7], "preview.html", ["a\0b"], ["p.html"] * 33)),
+                              ({"preview_files": ["other.html"]}, "other.html is missing or empty")):
+            with self.subTest(metadata=metadata):
+                self.handed_off(**metadata)
+                self.assert_unproven("missing", why)
+
+    def test_design_files_are_checked_on_every_read(self):
+        self.handed_off()
+        preview = self.write()
+        self.assertEqual(self.asked()["design_review"]["state"], "reviewable")
+        spare = preview.with_name("spare.html")
+        spare.write_text("<p>", encoding="utf-8")
+
+        def fifo() -> None:
+            preview.unlink()
+            os.mkfifo(preview)
+
+        for name, change in (("gone", preview.unlink), ("blank", lambda: preview.write_text(" \n", encoding="utf-8")),
+                             ("link", lambda: (preview.unlink(), preview.symlink_to(spare))), ("pipe", fifo)):
+            with self.subTest(name):
+                change()
+                inbox = self.client.get(API + "/v2/inbox").json()  # no store changed and no memo was cleared
+                self.assertEqual([q["design_review"]["state"] for q in inbox["sidebar"]["questions"]], ["missing"])
+                self.assert_unproven("missing", "preview.html is missing or empty")
+        preview.unlink()
+        self.write()
+        with mock.patch("factonio.projections.design_review.open_parent", side_effect=PermissionError(13, "denied")):
+            self.assert_unproven("unknown", "could not be checked")
+
+    def test_design_material_of_another_time_or_card_is_stale(self):
+        self.handed_off()
+        self.aged(-60, -30)  # the files were written 30 seconds after the hand-off
+        self.assert_unproven("stale", "changed after the latest hand-off")
+        os.utime(self.write(), (1, 1))  # a replacement that keeps an old modification time
+        self.assert_unproven("stale", "preview.html changed")
+        self.aged(120, 90)  # the files were there before the Card
+        self.assert_unproven("stale", "older than this design")
+        self.aged(-60, 0)
+        self.assertEqual(self.asked()["design_review"]["state"], "reviewable")
+
+    def test_design_with_its_own_directory_never_shows_the_shared_one(self):
+        self.handed_off()
+        key = "0123456789ab"
+        _sql("UPDATE tasks SET body = ? WHERE id = ?",
+             f"## Factonio Design Card\n- Design output directory: `/runs/{DESIGN_WS}/designs/{key}`\n\n## Instructions\n", self.design)
+        self.assert_unproven("missing", "this design\u2019s own")
+        self.folder = f"designs/{key}"
+        self.handed_off()
+        self.assertEqual(self.asked()["design_review"]["state"], "reviewable")
 
     def test_design_that_only_stopped_or_asked_offers_no_decision(self):
+        self.handed_off()
         prose = "The preview and notes are complete and wait for owner approval."
         for status, kind in (("blocked", "needs_input"), ("triage", "needs_input"), ("blocked", "capability"), ("ready", None), ("running", None)):
             with self.subTest(status=status, kind=kind):
@@ -439,6 +535,7 @@ class DesignQuestionCases(DesignFixture):
                 items, sidebar = self.state()
                 self.assertNotIn("approve_design", {i["kind"] for i in items})
                 self.assertFalse({a["kind"] for i in items for a in i["actions"]} & {"approve_design", "request_design_revision"})
+                self.assertEqual({q["design_review"] for q in sidebar["questions"]} - {None}, set())
                 self.assertEqual(sidebar["count"], len(sidebar["questions"]))
                 self.assertEqual(self.receipts(), [])
 

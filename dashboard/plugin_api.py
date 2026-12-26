@@ -823,19 +823,19 @@ def _inbox_read(session_id: Optional[str], focus_session: Optional[str] = None) 
     `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`, `trail.db`, `config.yaml` or
     `repos.json` is unreadable or corrupt."""
     read = _projection_workstreams.load_scope(None, focus_session=session_id or focus_session)
-    roots = _projection_workstreams.host_roots(_projection_repos.read_registry())
+    roots, designs = _projection_workstreams.host_roots(_projection_repos.read_registry()), _projection_workstreams.design_review.at(read.views)
     repos_version, repos = _projection_repos.load_repos_versioned()
     try:
         rest = None if session_id is not None or read.focus is not None else \
-            json.dumps([read.flagged, read.running_count, read.loose_replies], sort_keys=True)
+            json.dumps([read.flagged, read.running_count, read.loose_replies, designs], sort_keys=True)
     except (TypeError, ValueError):
         rest = None
     if rest is None:
-        return read, _projection_inbox.scope_inbox(read, session_id is not None, repos, roots)
-    # Equal view versions, open audit rows, running count, loose replies and repos version are every input of the
+        return read, _projection_inbox.scope_inbox(read, session_id is not None, repos, roots, designs)
+    # Equal view versions, open audit rows, running count, loose replies, Design files and repos version are every input of the
     # pure `scope_inbox`: one global build serves them all (callers never mutate the shared body).
     return read, _projection_memo.get_or_compute(("v2_inbox_global", roots), (read.versions, rest, repos_version),
-                                                 lambda: _projection_inbox.scope_inbox(read, False, repos, roots))
+                                                 lambda: _projection_inbox.scope_inbox(read, False, repos, roots, designs))
 
 
 @router.get("/v2/inbox/{item_id}")

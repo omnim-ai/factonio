@@ -40,7 +40,7 @@ __all__ = [
     "InterventionMetaV2", "InterventionDetailResponse", "InterventionRecheckResponse", "RetryLimitV2",
     "RetryInventoryItemV2", "RetryAssessmentV2", "RetryDecisionV2", "RetryLimitDetailV2", "RetryDecisionResponseV2",
     "UnitSidebarV2", "SidebarStageV2", "SidebarBoxV2", "SidebarRoundsV2", "SidebarReviewerV2", "SidebarReviewersV2", "SidebarDiffV2",
-    "SidebarQuestionV2", "InboxSidebarV2", "RetryOptionV2", "RetryReviewV2", "DecisionTargetV2", "DecisionReceiptV2",
+    "DesignReviewV2", "SidebarQuestionV2", "InboxSidebarV2", "RetryOptionV2", "RetryReviewV2", "DecisionTargetV2", "DecisionReceiptV2",
     "RejectionChoiceV2", "RejectionDecisionResponse", "InterventionAnswerV2", "WorkerAnswerRequest", "WorkerAnswerResponse",
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
@@ -476,7 +476,7 @@ if TYPE_CHECKING:
     from dashboard.schemas_resources import ResourceConfirmRequest, ResourceHolderV2, ResourceLimitV2, ResourcePoolV2, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse, ResourceWaiterV2
 with open(__file__.removesuffix("schemas.py") + "schemas_resources.py", encoding="utf-8") as _resources: exec(compile(_resources.read(), _resources.name, "exec"))  # the same way
 if TYPE_CHECKING:
-    from dashboard.schemas_sidebar import DecisionReceiptV2, DecisionTargetV2, InboxSidebarV2, RetryOptionV2, RetryReviewV2, SidebarQuestionV2, _check_questions, SidebarBoxV2, SidebarDiffV2, SidebarReviewersV2, SidebarReviewerV2, SidebarRoundsV2, SidebarStageV2, UnitSidebarV2
+    from dashboard.schemas_sidebar import DecisionReceiptV2, DecisionTargetV2, DesignReviewV2, InboxSidebarV2, RetryOptionV2, RetryReviewV2, SidebarQuestionV2, _check_questions, SidebarBoxV2, SidebarDiffV2, SidebarReviewersV2, SidebarReviewerV2, SidebarRoundsV2, SidebarStageV2, UnitSidebarV2
 with open(__file__.removesuffix("schemas.py") + "schemas_sidebar.py", encoding="utf-8") as _sidebar: exec(compile(_sidebar.read(), _sidebar.name, "exec"))  # the same way
 
 

@@ -74,11 +74,24 @@ class UnitSidebarV2(_Wire):
         return self
 
 
+class DesignReviewV2(_Wire):  # what proves a Design's current hand-off; it grants nothing and no action depends on it
+    state: Literal["reviewable", "missing", "stale", "unknown"]
+    run_id: Optional[int]  # the run that handed it over: a different one replaces what was reviewed
+    notes: Optional[str]; previews: list[str]  # file names in the Design's own directory, only when reviewable
+
+    @model_validator(mode="after")
+    def _proven(self) -> "DesignReviewV2":
+        shown = (self.run_id is not None and self.notes is not None and bool(self.previews)) if self.state == "reviewable" \
+            else self.notes is None and not self.previews
+        return _ensure(self, shown, "only a reviewable design names its hand-off, notes and previews")
+
+
 class SidebarQuestionV2(_Wire):  # one decision; review_item_id: the built-in rejection the same decision is about
     item_id: str = Field(min_length=1); review_item_id: Optional[str]
     question: str = Field(min_length=1); happened: str = Field(min_length=1)
     remaining: str = Field(min_length=1); why_now: str = Field(min_length=1)
     review_key: Optional[str]  # the Unit's ``retry_review`` this question is about; it grants nothing
+    design_review: Optional[DesignReviewV2]  # of a Design question only
 
 
 class InboxSidebarV2(_Wire):  # every needs-you item once, in inbox order; outside_count: session scope only
