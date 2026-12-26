@@ -3,7 +3,8 @@
 `work_index` folds the views of one `workstreams.load_scope` read and its global inbox into lightweight entries; `active_view` groups
 them for one request from what no view version keys: the pause states, the clock and the Repository filter. Pending
 decisions win over every other fact. A Workstream is ``finished`` or ``idle`` only on complete evidence: anything unread
-or unconfirmed keeps it visible in ``in_progress`` with the doubt named. Counts always cover the whole matching set.
+or unconfirmed keeps it visible in ``in_progress`` with the doubt named. A plan that only cannot be matched to the started
+Units is named too, but quiet work still folds as ``idle``. Counts always cover the whole matching set.
 """
 
 from __future__ import annotations
@@ -120,8 +121,8 @@ def work_index(views: Sequence[inbox.WorkstreamView], items: Sequence[Mapping[st
 # --- groups (one per request) -------------------------------------------------------------------------------------
 
 
-def doubt(entry: Entry, paused: Optional[bool]) -> Optional[str]:
-    """The first fact about an open Workstream that is unknown, in words; ``None`` when nothing is."""
+def _blocking_doubt(entry: Entry, paused: Optional[bool]) -> Optional[str]:
+    """The first unknown fact that keeps an open Workstream in ``in_progress``, in words; ``None`` when nothing does."""
     facts = entry["facts"]
     if paused is None:
         return "Pause state unknown"
@@ -132,6 +133,12 @@ def doubt(entry: Entry, paused: Optional[bool]) -> Optional[str]:
     return "Last activity unknown" if entry["latest_activity_ms"] is None else None
 
 
+def doubt(entry: Entry, paused: Optional[bool]) -> Optional[str]:
+    """What is unknown about an open Workstream, in words: `_blocking_doubt`, then a plan its Units do not confirm."""
+    unproven = "Plan not confirmed" if entry["facts"]["plan"] == "unproven" else None
+    return " · ".join(filter(None, [_blocking_doubt(entry, paused), unproven])) or None
+
+
 def group_of(entry: Entry, paused: Optional[bool], now_ms: int) -> Optional[str]:
     """The one `GROUPS` code of a Workstream entry; ``None`` when it belongs only to history."""
     lanes = {i["lane"] for i in entry["items"]}
@@ -140,7 +147,7 @@ def group_of(entry: Entry, paused: Optional[bool], now_ms: int) -> Optional[str]
     if entry["closed"]:
         return "maintenance" if lanes else None
     facts = entry["facts"]
-    if paused or facts["running"] or "handled" in lanes or doubt(entry, paused) is not None:
+    if paused or facts["running"] or "handled" in lanes or _blocking_doubt(entry, paused) is not None:
         return "in_progress"
     if facts["settled"] and not facts["live"] and facts["plan"] in ("absent", "complete"):
         return "finished"

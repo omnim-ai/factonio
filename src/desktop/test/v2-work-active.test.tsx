@@ -208,7 +208,7 @@ describe('Work: the selected Workstream', () => {
     expect(normText(detail(at(m)))).toContain('Nothing is selected')
   })
 
-  test('a decision recorded here leaves every count at once, and its row stays only for the receipt', async () => {
+  test('a decision recorded here leaves every count at once, and its Workstream keeps its row', async () => {
     serve(ok(indexOf({ needs_you: [ORCHARD] })))
     const m = mountArea('page')
     let tree = at(m, `${WORK}&ws=${WS}`)
@@ -223,6 +223,62 @@ describe('Work: the selected Workstream', () => {
     await tick()
     tree = at(m, `${WORK}&ws=${WS}`)
     expect([normText(get(part(tree, 'needs-you'), n => n.type === 'h3')), normText(rowOf(tree, WS)).includes('Decision recorded')]).toEqual(['Needs you 1 · 0 decisions', true])
+  })
+
+  test('a recorded decision never returns to the counts, whichever of the index and the Inbox is read again first; a new offer does', async () => {
+    const two = indexOf({ needs_you: [row(WS, { summary: '2 decisions', decision_count: 2, items: [ref(A), ref(B)] })] })
+    const one = indexOf({ needs_you: [row(WS, { summary: 'Ask b', decision_count: 1, items: [ref(B)] })] })
+    for (const first of ['inbox', 'index']) {
+      let index: unknown = two
+      let items: unknown[] = [A, B]
+      serve(() => ok(index), { inbox: () => ok(inboxOf(items)) })
+      const m = mountArea('page')
+      const hash = `${WORK}&ws=${WS}`
+      const counts = (tree: unknown) => [normText(get(part(tree, 'needs-you'), n => n.type === 'h3')), normText(get(detail(tree), byAttr('id', 'fc2-asked-h')))]
+      const ONE = ['Needs you 1 \u00b7 1 decision', '1 decision needs you']
+      const TWO = ['Needs you 1 \u00b7 2 decisions', '2 decisions need you']
+      expect(counts(at(m, hash))).toEqual(TWO)
+      fire(find(get(detail(at(m, hash)), byAttr('data-id', 'a')), byAttr('data-action', 'run')))
+      await tick()
+      expect(counts(at(m, hash))).toEqual(ONE)
+      if (first === 'inbox') items = [B]
+      else index = one
+      const tree = at(m, hash)
+      expect([first, counts(tree), normText(rowOf(tree, WS)).includes('Ask b')]).toEqual([first, ONE, true])
+      items = [B]
+      expect([shownIds(at(m, hash)), counts(at(m, hash))]).toEqual([['b'], ONE])
+      index = two
+      items = [{ ...A, actions: [{ ...action('a'), pins: { change_id: 'a', expected_head_sha: 'next' } }] }, B]
+      expect([first, counts(at(m, hash))]).toEqual([first, TWO])
+    }
+  })
+
+  test('a recorded decision that a fresh read still offers after it left the Inbox is said to be unconfirmed, not counted', async () => {
+    let items: unknown[] = [A, B]
+    serve(ok(indexOf({ needs_you: [row(WS, { summary: '2 decisions', decision_count: 2, items: [ref(A), ref(B)] })] })), { inbox: () => ok(inboxOf(items)) })
+    const m = mountArea('page', { rest: path => (path === '/publish-change' ? { ok: true } : { actions: A.actions }) })
+    const hash = `${WORK}&ws=${WS}`
+    fire(find(get(detail(at(m, hash)), byAttr('data-id', 'a')), byAttr('data-action', 'run')))
+    await tick()
+    items = [B]
+    at(m, hash)
+    await seen.find(o => o.queryKey[2] === 'workstream')?.queryFn({} as never)
+    const tree = at(m, hash)
+    expect(normText(get(part(tree, 'needs-you'), n => n.type === 'h3'))).toBe('Needs you 1 \u00b7 1 decision')
+    expect(normText(rowOf(tree, WS))).toContain('Ask b \u00b7 Recorded decision not confirmed')
+  })
+
+  test('once its last ask left the Inbox, a Workstream keeps its row and a loose question goes', async () => {
+    let items: unknown[] = [Q, LOOSE]
+    serve(ok(indexOf({ needs_you: [row(WS, { decision_count: 1, items: [ref(Q)] }), LOOSE_ROW] })), { inbox: () => ok(inboxOf(items)) })
+    const m = mountArea('page')
+    for (const [hash, id] of [[`${WORK}&ws=${WS}`, 'q'], [`${WORK}&item=loose`, 'loose']] as const) {
+      fire(find(get(detail(at(m, hash)), byAttr('data-id', id)), byAttr('data-action', 'run')))
+      await tick()
+    }
+    items = []
+    const tree = at(m)
+    expect([rowsIn(tree).map(r => r.props['data-row']), normText(rowOf(tree, WS)).includes('Decision recorded')]).toEqual([[WS], true])
   })
 
   test('a finished Workstream reads Finished in its detail, not Waiting; once the detail is fresher, its own status', () => {

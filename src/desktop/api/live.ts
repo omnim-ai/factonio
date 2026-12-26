@@ -302,6 +302,13 @@ export function useV2Query<T>(ctx: PluginContext, opts: Omit<UseQueryOptions<T>,
   return { query: useCounted(useCounted(query, spentIn(executor, data), countInbox), outside, countOutside), paused: health.state === 'paused' }
 }
 
+/** The status read and a `/v2` query sent only while the backend advertises `capability` (`enabled`). */
+export function useCapabilityQuery<T>(ctx: PluginContext, capability: string, opts: Omit<UseQueryOptions<T>, 'refetchInterval' | 'enabled'>) {
+  const { status } = useStatusQuery(ctx)
+  const enabled = hasCapability(status.data, capability)
+  return { status, enabled, ...useV2Query<T>(ctx, { ...opts, enabled }) }
+}
+
 /**
  * `query` with its last good data while a refresh loads or fails: a host that drops cached data on invalidation still
  * shows the last good read (with the refresh's error, if any) instead of a blank surface.

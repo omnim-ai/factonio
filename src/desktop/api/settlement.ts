@@ -134,6 +134,15 @@ export class Settlements {
       && !this.log.since(e.recordedAt).some(data => asksFor(data, id)))
   }
 
+  /** What became of inbox item `id`'s ask, recorded here and gone from the Inbox, that a read started at `started` still
+   * names: `spent`, or `unsure` while another fresh read offers it. Null for one not recorded, or that the read, started
+   * after it was seen gone, asks anew. */
+  left(id: string, started: number): 'spent' | 'unsure' | null {
+    const own = [...this.entries.values()].filter(e => e.items.has(id) && !e.repeats && !stillAsks(e) && (e.goneAt === 0 || started < e.goneAt))
+    if (own.length === 0) return null
+    return own.some(e => e.doubt === 'offered') ? 'unsure' : 'spent'
+  }
+
   private isStaged(action: ActionV2): boolean {
     const e = this.entries.get(decisionId(action))
     return e !== undefined && e.goneAt > 0 && stagedOn(e).has(offerId(action))

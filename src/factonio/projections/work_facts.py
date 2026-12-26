@@ -25,14 +25,15 @@ def plan_state(plan: Optional[Mapping[str, Any]], planned_units: Optional[int], 
                spec_text: Optional[str], readable: bool) -> str:
     """``unreadable`` (the specification exists but could not be read), ``left`` (a planned Unit has not started),
     ``complete`` (every planned Unit started), ``absent`` (no plan was ever written) or ``unproven`` (a plan exists
-    but does not match the started Units)."""
+    but does not match the started Units, whatever a planned count says)."""
     if not readable:
         return "unreadable"
-    if planned_units is not None and planned_units > started:
+    if plan is None and spec_text is not None and _PLAN_HEADING_RE.search(spec_text):
+        return "unproven"
+    unstarted = plan is not None and any(node["unit_key"] is None for node in plan["nodes"])
+    if unstarted or (planned_units is not None and planned_units > started):
         return "left"
-    if plan is not None:
-        return "left" if any(node["unit_key"] is None for node in plan["nodes"]) else "complete"
-    return "unproven" if spec_text is not None and _PLAN_HEADING_RE.search(spec_text) else "absent"
+    return "absent" if plan is None else "complete"
 
 
 def _is_started(unit: Mapping[str, Any]) -> bool:

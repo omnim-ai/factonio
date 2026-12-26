@@ -38,7 +38,7 @@ class WorkRowV2(_Wire):
     latest_activity_ms: Optional[int] = Field(ge=0)
     progress: Optional[WorkProgressV2]
     paused: Optional[bool]  # null: unknown, or a loose item
-    uncertain: Optional[str]  # the first unknown fact about an open Workstream, in words
+    uncertain: Optional[str]  # what is unknown about an open Workstream, in words
     decision_count: int = Field(ge=0)  # pending questions, never their options
     items: list[WorkItemRefV2]
 

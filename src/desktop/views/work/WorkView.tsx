@@ -167,7 +167,7 @@ export function WorkView({ ctx }: { ctx: PluginContext }) {
   const [route, goTo] = useWorkstreamsRoute()
   const { item } = useRoute()
   const { query, paused, served } = useWorkActive(ctx, route.repo)
-  const index = useActiveIndex(ctx, query.data)
+  const index = useActiveIndex(ctx, route.repo, query.data)
   const view: View = !served ? 'limited' : route.status === null ? 'active' : 'all'
   const { sel, picked } = useSelection(ctx, view, index)
   const [folds, setFolds] = useState<Folds>({})

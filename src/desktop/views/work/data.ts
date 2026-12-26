@@ -3,20 +3,20 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useActionExecutor } from '../../api/actions'
 import { inLane } from '../../api/lanes'
-import { useStatusQuery, useV2Query } from '../../api/live'
-import { getWorkActive, hasCapability, parseV2Error, v2Key } from '../../api/v2'
+import { useCapabilityQuery } from '../../api/live'
+import { getWorkActive, parseV2Error, v2Key } from '../../api/v2'
 import { plural } from '../../pure/formatters'
 import type { InboxItemV2, WorkActiveResponse, WorkRowV2, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
 
 const NO_ROUTE: ReadonlySet<number | null> = new Set([404, 405])
 
+const activeKey = (repo: string | null) => v2Key('work', 'active', repo ?? '')
+
 /** The index of one Repository (`null`: all). `served` is false on a backend without the route. */
 export function useWorkActive(ctx: PluginContext, repo: string | null) {
-  const { status } = useStatusQuery(ctx)
-  const enabled = hasCapability(status.data, 'v2_work_active')
-  const { query, paused } = useV2Query<WorkActiveResponse>(ctx, {
-    queryKey: v2Key('work', 'active', repo ?? ''), queryFn: () => getWorkActive(ctx, repo === null ? {} : { repo }), enabled,
+  const { enabled, query, paused } = useCapabilityQuery<WorkActiveResponse>(ctx, 'v2_work_active', {
+    queryKey: activeKey(repo), queryFn: () => getWorkActive(ctx, repo === null ? {} : { repo }),
   })
   const missing = query.data === undefined && query.isError && NO_ROUTE.has(parseV2Error(query.error).status)
   return { query, paused, served: enabled && !missing }
@@ -31,34 +31,48 @@ export interface ActiveIndex {
   readonly partial: boolean
 }
 
-type Spent = ReadonlySet<string>
+/** Where a served ask stands here: `open`, recorded with its receipt still listed (`receipt`), recorded and gone, or gone
+ * from the Inbox while another read still offers it (`unsure`). */
+type Standing = 'open' | 'receipt' | 'gone' | 'unsure'
+type StandingOf = (id: string) => Standing
 
-/** A row without the asks recorded here (`spent`): its served words name them, so they are said anew. */
-function unspent(row: WorkRowV2, spent: Spent): WorkRowV2 {
-  const left = row.items.filter(i => i.lane === 'needs_you' && !spent.has(i.id))
+/** A row without the asks recorded here: its served words name them, so they are said anew. */
+function unspent(row: WorkRowV2, standing: StandingOf): WorkRowV2 {
+  const asks = row.items.filter(i => i.lane === 'needs_you')
+  const left = asks.filter(i => standing(i.id) === 'open')
   if (left.length === row.decision_count) return row
   const one = left.length === 1 ? left[0]?.label : undefined
-  return { ...row, decision_count: left.length, summary: left.length === 0 ? 'Decision recorded' : one ?? plural(left.length, 'decision', 'decisions') }
+  const said = left.length === 0 ? 'Decision recorded' : one ?? plural(left.length, 'decision', 'decisions')
+  const doubt = asks.some(i => standing(i.id) === 'unsure') ? 'Recorded decision not confirmed' : null
+  return { ...row, decision_count: left.length, summary: doubt === null ? said : `${said} \u00b7 ${doubt}`, uncertain: doubt ?? row.uncertain }
 }
 
-function sectionOf(served: readonly WorkRowV2[], spent: Spent, hidden: Spent): Section {
-  const rows = served.filter(r => r.decision_count === 0 || r.items.some(i => i.lane === 'needs_you' && !hidden.has(i.id))).map(r => unspent(r, spent))
+/** A Workstream keeps its row until the index is read again; a loose item goes with its ask and receipt. */
+function sectionOf(served: readonly WorkRowV2[], standing: StandingOf): Section {
+  const rows = served.filter(r => r.workstream !== null || r.decision_count === 0 || r.items.some(i => standing(i.id) !== 'gone')).map(r => unspent(r, standing))
   return { rows, decisions: rows.reduce((n, r) => n + r.decision_count, 0) }
 }
 
-/** The served groups, less every decision recorded here since: it leaves the counts at once, and its row with its last
- * ask unless a control still shows its receipt there (`listed`). */
-export function useActiveIndex(ctx: PluginContext, data: WorkActiveResponse | undefined): ActiveIndex | null {
+/** The served groups of `repo`, less every decision recorded here since: it leaves the counts at once and stays out of
+ * them, whichever of the index and the Inbox is read again first. */
+export function useActiveIndex(ctx: PluginContext, repo: string | null, data: WorkActiveResponse | undefined): ActiveIndex | null {
   const executor = useActionExecutor(ctx)
   const needs = inLane(useGlobalInbox(ctx).inbox.data?.items ?? [], 'needs_you')
   if (data === undefined) return null
-  const without = (kept: readonly InboxItemV2[]): Spent => new Set(needs.filter(i => !kept.includes(i)).map(i => i.id))
-  const spent = without(executor.pending(needs))
-  const hidden = without(executor.listed(needs))
-  const sections = new Map(data.groups.map(g => [String(g.kind), sectionOf(g.rows, spent, hidden)]))
+  const idsOf = (items: readonly InboxItemV2[]): ReadonlySet<string> => new Set(items.map(i => i.id))
+  const asked = idsOf(needs)
+  const open = idsOf(executor.pending(needs))
+  const listed = idsOf(executor.listed(needs))
+  const standing: StandingOf = id => {
+    if (open.has(id)) return 'open'
+    if (asked.has(id)) return listed.has(id) ? 'receipt' : 'gone'
+    const left = executor.left(id, activeKey(repo))
+    return left === 'spent' ? 'gone' : left ?? 'open'
+  }
+  const sections = new Map(data.groups.map(g => [String(g.kind), sectionOf(g.rows, standing)]))
   const group = (kind: string): Section => sections.get(kind) ?? { rows: [], decisions: 0 }
   return {
-    group, outside: sectionOf(data.outside.rows, spent, hidden), all: data.all_count, partial: data.partial,
+    group, outside: sectionOf(data.outside.rows, standing), all: data.all_count, partial: data.partial,
     active: group('needs_you').rows.length + group('in_progress').rows.length,
   }
 }

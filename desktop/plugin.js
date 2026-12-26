@@ -2321,6 +2321,12 @@ class Settlements {
   decided(id) {
     return [...this.entries.values()].some((e) => e.items.has(id) && !stillAsks(e) && this.isSpent(e) && !this.log.since(e.recordedAt).some((data) => asksFor(data, id)));
   }
+  left(id, started) {
+    const own = [...this.entries.values()].filter((e) => e.items.has(id) && !e.repeats && !stillAsks(e) && (e.goneAt === 0 || started < e.goneAt));
+    if (own.length === 0)
+      return null;
+    return own.some((e) => e.doubt === "offered") ? "unsure" : "spent";
+  }
   isStaged(action) {
     const e = this.entries.get(decisionId(action));
     return e !== undefined && e.goneAt > 0 && stagedOn(e).has(offerId(action));
@@ -2772,6 +2778,9 @@ class ActionExecutor {
   decided(itemId) {
     return this.settlements.decided(itemId);
   }
+  left(itemId, queryKey) {
+    return this.settlements.left(itemId, this.log.startedAt(queryKey));
+  }
   countedOutside(queryKey, items) {
     return this.settlements.countedOutside(this.log.startedAt(queryKey), JSON.stringify(queryKey), items);
   }
@@ -3099,6 +3108,11 @@ function useV2Query(ctx, opts) {
   }, [log, key, data]);
   const outside = isInbox(data) ? executor.countedOutside(queryKey, data.items) : 0;
   return { query: useCounted(useCounted(query, spentIn(executor, data), countInbox), outside, countOutside), paused: health.state === "paused" };
+}
+function useCapabilityQuery(ctx, capability, opts) {
+  const { status } = useStatusQuery(ctx);
+  const enabled = hasCapability(status.data, capability);
+  return { status, enabled, ...useV2Query(ctx, { ...opts, enabled }) };
 }
 function useKept(query) {
   const [last, setLast] = useState(null);
@@ -9559,9 +9573,7 @@ function retryQuery(query, queryClient, queryKey) {
 // src/desktop/views/inbox/data.ts
 var INBOX_KEY = v2Key("inbox", "global");
 function useGlobalInbox(ctx) {
-  const { status } = useStatusQuery(ctx);
-  const enabled = hasCapability(status.data, "v2_inbox");
-  const { query, paused } = useV2Query(ctx, { queryKey: INBOX_KEY, queryFn: () => readInbox(ctx, { scope: "global" }), enabled });
+  const { status, enabled, query, paused } = useCapabilityQuery(ctx, "v2_inbox", { queryKey: INBOX_KEY, queryFn: () => readInbox(ctx, { scope: "global" }) });
   return { status, inbox: useKept(query), paused, enabled };
 }
 
@@ -18746,41 +18758,51 @@ function FramingRows({ ctx, ws, asks, taxonomy, detail, open, onOpen }) {
 
 // src/desktop/views/work/data.ts
 var NO_ROUTE = new Set([404, 405]);
+var activeKey = (repo) => v2Key("work", "active", repo ?? "");
 function useWorkActive(ctx, repo) {
-  const { status } = useStatusQuery(ctx);
-  const enabled = hasCapability(status.data, "v2_work_active");
-  const { query, paused } = useV2Query(ctx, {
-    queryKey: v2Key("work", "active", repo ?? ""),
-    queryFn: () => getWorkActive(ctx, repo === null ? {} : { repo }),
-    enabled
+  const { enabled, query, paused } = useCapabilityQuery(ctx, "v2_work_active", {
+    queryKey: activeKey(repo),
+    queryFn: () => getWorkActive(ctx, repo === null ? {} : { repo })
   });
   const missing = query.data === undefined && query.isError && NO_ROUTE.has(parseV2Error(query.error).status);
   return { query, paused, served: enabled && !missing };
 }
-function unspent(row, spent) {
-  const left = row.items.filter((i) => i.lane === "needs_you" && !spent.has(i.id));
+function unspent(row, standing) {
+  const asks = row.items.filter((i) => i.lane === "needs_you");
+  const left = asks.filter((i) => standing(i.id) === "open");
   if (left.length === row.decision_count)
     return row;
   const one = left.length === 1 ? left[0]?.label : undefined;
-  return { ...row, decision_count: left.length, summary: left.length === 0 ? "Decision recorded" : one ?? plural(left.length, "decision", "decisions") };
+  const said = left.length === 0 ? "Decision recorded" : one ?? plural(left.length, "decision", "decisions");
+  const doubt = asks.some((i) => standing(i.id) === "unsure") ? "Recorded decision not confirmed" : null;
+  return { ...row, decision_count: left.length, summary: doubt === null ? said : `${said} · ${doubt}`, uncertain: doubt ?? row.uncertain };
 }
-function sectionOf(served, spent, hidden) {
-  const rows = served.filter((r) => r.decision_count === 0 || r.items.some((i) => i.lane === "needs_you" && !hidden.has(i.id))).map((r) => unspent(r, spent));
+function sectionOf(served, standing) {
+  const rows = served.filter((r) => r.workstream !== null || r.decision_count === 0 || r.items.some((i) => standing(i.id) !== "gone")).map((r) => unspent(r, standing));
   return { rows, decisions: rows.reduce((n, r) => n + r.decision_count, 0) };
 }
-function useActiveIndex(ctx, data) {
+function useActiveIndex(ctx, repo, data) {
   const executor = useActionExecutor(ctx);
   const needs = inLane(useGlobalInbox(ctx).inbox.data?.items ?? [], "needs_you");
   if (data === undefined)
     return null;
-  const without = (kept) => new Set(needs.filter((i) => !kept.includes(i)).map((i) => i.id));
-  const spent = without(executor.pending(needs));
-  const hidden = without(executor.listed(needs));
-  const sections = new Map(data.groups.map((g) => [String(g.kind), sectionOf(g.rows, spent, hidden)]));
+  const idsOf = (items) => new Set(items.map((i) => i.id));
+  const asked = idsOf(needs);
+  const open = idsOf(executor.pending(needs));
+  const listed = idsOf(executor.listed(needs));
+  const standing = (id) => {
+    if (open.has(id))
+      return "open";
+    if (asked.has(id))
+      return listed.has(id) ? "receipt" : "gone";
+    const left = executor.left(id, activeKey(repo));
+    return left === "spent" ? "gone" : left ?? "open";
+  };
+  const sections = new Map(data.groups.map((g) => [String(g.kind), sectionOf(g.rows, standing)]));
   const group = (kind) => sections.get(kind) ?? { rows: [], decisions: 0 };
   return {
     group,
-    outside: sectionOf(data.outside.rows, spent, hidden),
+    outside: sectionOf(data.outside.rows, standing),
     all: data.all_count,
     partial: data.partial,
     active: group("needs_you").rows.length + group("in_progress").rows.length
@@ -22834,7 +22856,7 @@ function WorkView({ ctx }) {
   const [route, goTo] = useWorkstreamsRoute();
   const { item } = useRoute();
   const { query, paused, served } = useWorkActive(ctx, route.repo);
-  const index = useActiveIndex(ctx, query.data);
+  const index = useActiveIndex(ctx, route.repo, query.data);
   const view = !served ? "limited" : route.status === null ? "active" : "all";
   const { sel, picked } = useSelection2(ctx, view, index);
   const [folds, setFolds] = useState({});

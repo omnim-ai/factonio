@@ -77,6 +77,7 @@ class TestWorkFacts(unittest.TestCase):
                 ("complete", (plan("a", "b"), 2, 2, DAG, True)), ("left", (plan("a", None), None, 1, DAG, True)),
                 ("left", (None, 2, 1, None, True)), ("left", (plan("a"), 2, 1, DAG, True)),
                 ("unproven", (None, None, 2, DAG, True)), ("unproven", (None, 2, 2, "### The task DAG\nprose", True)),
+                ("unproven", (None, 3, 1, DAG, True)),
                 ("unreadable", (None, None, 1, None, False))):
             with self.subTest(want=want, args=args):
                 self.assertEqual(plan_state(*args), want)
@@ -150,6 +151,21 @@ class TestGroups(unittest.TestCase):
                 body = _view([_entry("w", **{**old, **facts})], now=now, paused={"w": paused})
                 self.assertEqual(_placed(body), {"in_progress": ["w"]})
         self.assertEqual(_placed(_view([_entry("w", _item("h", "handled"), **old)], now=now)), {"in_progress": ["w"]})
+
+    def test_a_plan_that_is_only_unconfirmed_is_named_never_finished_and_folds_when_quiet(self):
+        words = "Plan not confirmed"
+        for now, kind in ((5 + work.IDLE_MS - 1, "in_progress"), (5 + work.IDLE_MS, "idle")):
+            for settled in (True, False):
+                with self.subTest(now=now, settled=settled):
+                    body = _view([_entry("w", active=5, plan="unproven", settled=settled)], now=now)
+                    row = _rows(body)["w"]
+                    self.assertEqual((_placed(body), row["uncertain"], row["summary"], body["partial"]),
+                                     ({kind: ["w"]}, words, f"Between units · {words}", False))
+        for blocked, facts, paused in (("Pause state unknown", {}, None), ("Change state not confirmed", {"unconfirmed": True}, False),
+                                       ("Last activity unknown", {"active": None}, False)):
+            with self.subTest(blocked=blocked):
+                body = _view([_entry("w", **{"active": 5, "plan": "unproven", **facts})], now=work.IDLE_MS * 2, paused={"w": paused})
+                self.assertEqual((_placed(body), _rows(body)["w"]["uncertain"]), ({"in_progress": ["w"]}, f"{blocked} · {words}"))
 
     def test_doubt_is_named_and_a_failed_read_makes_the_answer_partial(self):
         for facts, paused, words, partial in (
@@ -289,6 +305,37 @@ class TestRoute(unittest.TestCase):
             self.assertEqual((row["uncertain"], body["partial"]), ("Plan could not be read", True))
             spec.rmdir()
             self.assertEqual(_placed(self._get(client).json())["finished"], ["ws-fin"])
+
+    def test_an_unconfirmed_plan_is_named_and_folds_only_when_quiet(self):
+        malformed = "# Goals\n## Task DAG\n1. core still needed\n"
+        with _store() as home:
+            inbox_fx._insert(home, "ws-new", [_build("t_n", 15, age_days=2)])
+            inbox_fx._insert(home, "ws-known", [_build("t_k", 16, age_days=20, body="- Unit: `core`\n")])
+            for name, number in (("ws-new", 15), ("ws-known", 16)):
+                _merge(name, number)
+            _, client = _client()
+            runs = home / "plugin-data" / "factonio" / "runs"
+            for name in ("ws-fin", "ws-new", "ws-known"):
+                (runs / name).mkdir(parents=True)
+            (runs / "ws-known" / "spec.md").write_text(DAG, encoding="utf-8")
+            for text in (DAG, malformed):  # the Builds carry no Unit slug, so a valid plan matches none of them
+                with self.subTest(text=text):
+                    for name in ("ws-fin", "ws-new"):
+                        (runs / name / "spec.md").write_text(text, encoding="utf-8")
+                    res = self._get(client)
+                    self.assertEqual(res.status_code, 200, res.text)
+                    body, rows = res.json(), _rows(res.json())
+                    self.assertIn("ws-fin", _placed(body)["idle"])
+                    self.assertIn("ws-new", _placed(body)["in_progress"])
+                    for name in ("ws-fin", "ws-new"):
+                        self.assertEqual((rows[name]["uncertain"], rows[name]["summary"]),
+                                         ("Plan not confirmed", "Between units · Plan not confirmed"))
+                    self.assertFalse(body["partial"])
+                    self.assertIn("ws-known", _placed(body)["idle"])  # a known unfinished plan is no doubt
+                    self.assertIsNone(rows["ws-known"]["uncertain"])
+            for name in ("ws-fin", "ws-new"):
+                (runs / name / "spec.md").unlink()
+            self.assertEqual(set(_placed(self._get(client).json())["finished"]), {"ws-fin", "ws-new"})
 
     def test_repository_filter_and_strict_queries(self):
         with _store() as home:
