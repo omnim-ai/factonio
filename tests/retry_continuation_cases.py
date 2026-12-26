@@ -76,6 +76,30 @@ class TestActionOwedCore(unittest.TestCase):
         self.assertEqual(rn.existing_action([verify], PINS, DECISION, []).reason, "other_action")
         self.assertEqual(rn.existing_action([], PINS, "d_ffffffffffff", ["t_9"]).reason, "card_missing")
 
+    def test_the_action_of_incomplete_pins_was_requested_by_hand(self):
+        def card(phase: str) -> dict[str, Any]:
+            return {"id": "t_1", "body": f"## C\n- Retry decision: `{DECISION}`\n", "skills": f'["factonio:{phase}"]',
+                    "created_at": 1, "seq": 1}
+        for effect, phase in (("one_build", "build"), ("directed_build", "build"), ("amendment", "define")):
+            pins = {**PINS, "effect": effect, "gaps": ["the evidence changed"]}
+            for made, want in ((phase, ("queued", rn.MANUAL_ACTION)), ("verify-code", ("conflict", "other_action"))):
+                with self.subTest(effect=effect, made=made):
+                    found = rn.existing_action([card(made)], pins, DECISION, [])
+                    self.assertEqual((found.disposition, found.reason, found.card_id), (*want, "t_1"))
+        self.assertIsNone(rn.existing_action([], {**PINS, "gaps": ["x"]}, DECISION, []))
+
+    def test_only_a_route_that_failed_is_still_owed(self):
+        queued, held = rn.Outcome("queued", "first_action", "d", card_id="t_1"), rn.Outcome("held", "paused", "d")
+        for outcome, routing in ((queued, "recorded"), (queued, "none proven"), (queued, "missed"), (queued, None), (held, "failed")):
+            self.assertEqual(rn.routed(outcome, routing, 1), outcome)
+        owed = [rn.routed(queued, "failed", n) for n in (rn.ESCALATE_AFTER - 1, rn.ESCALATE_AFTER)]
+        self.assertEqual([(o.disposition, o.reason, o.responsible, rn.result_of(o), rn.schedule(o, 1, 0.0)) for o in owed],
+                         [("queued", rn.ROUTE_RETRYING, "Factonio", rn.RESULTS["queued"], rn.RETRY_BASE_S),
+                          ("queued", rn.ROUTE_ESCALATED, rn.PM, "escalated", rn.ESCALATED_RECHECK_S)])
+        self.assertEqual([rn.result_of(rn.Outcome(d, "r", "d")) for d in rn.RESULTS], list(rn.RESULTS.values()))
+        self.assertEqual({d for d in rn.RESULTS if rn.replaces_escalation(rn.Outcome(d, "r", "d"))},
+                         {"queued", "handoff", "escalated"})
+
     def test_a_stamp_is_read_from_the_header_only(self):
         line = rn.continuation_stamp_line("automatic", "o/r#7@abc")
         self.assertEqual(rn.parse_continuation_stamp("## C\n" + line), ("automatic", "o/r#7@abc"))
