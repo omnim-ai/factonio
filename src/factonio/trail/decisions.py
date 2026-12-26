@@ -25,7 +25,7 @@ from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     HOLDOUT_REDACTED,
-    INTEGRATION_BINDING_DECISION, JOURNEY_ACCEPTANCE_DECISION,
+    INTEGRATION_BINDING_DECISION, INTEGRATION_SIGHTING_DECISION, JOURNEY_ACCEPTANCE_DECISION,
     MECHANICAL_VERIFY_DECISIONS,
     MERGE_ONLY_DECISIONS, PLAN_DECISION, SPECIALIST_ATTEMPT_DECISIONS,
     TRAIL_SIGNALS,
@@ -101,7 +101,7 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
     WORKSTREAM_BOARD_DECISION,
     # Owner-opened disposable probes, their one owner choice and its continuation outcome (`trail.decision_host`); the owner's plan and binding choices; merge-only cap questions and answers; the owner's answer to a worker's question.
-    "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", PLAN_DECISION, INTEGRATION_BINDING_DECISION, *MERGE_ONLY_DECISIONS, "worker_answer",
+    "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", PLAN_DECISION, INTEGRATION_BINDING_DECISION, INTEGRATION_SIGHTING_DECISION, *MERGE_ONLY_DECISIONS, "worker_answer",
 })
 
 

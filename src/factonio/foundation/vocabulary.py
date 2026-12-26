@@ -110,6 +110,9 @@ BINDING_DECISIONS: tuple[str, ...] = ("start_workstream", INTEGRATION_BINDING_DE
 BINDING_KEY, BINDING_FORK_KEY = "integration_branch", "integration_fork"
 # Where a bound branch was read from: ``fork``, or ``upstream`` when the fork positively had none yet.
 BINDING_SEED_KEY = "integration_seed"
+# `trail.db` decision name of a start or owner request that read the branch from the fork (reserved), with the keys of a
+# binding. It binds nothing: it only keeps that the fork had the branch, also when the request changed nothing or was refused.
+INTEGRATION_SIGHTING_DECISION = "integration_sighting"
 # The two owner choices on a Design Card, each keyed by every spelling that records it (the orchestrator's legacy
 # ``design_approved`` / ``design_revision_requested`` included): one source for `design_awaiting` and the once-only rule.
 DESIGN_DECISION_CHOICES: dict[str, str] = {

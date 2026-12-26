@@ -9,7 +9,9 @@ from contextlib import closing
 from datetime import datetime
 from typing import Any
 
-from ..foundation.vocabulary import BINDING_DECISIONS, BINDING_KEY
+from ..foundation.vocabulary import (
+    BINDING_DECISIONS, BINDING_FORK_KEY, BINDING_KEY, BINDING_SEED_KEY, INTEGRATION_SIGHTING_DECISION,
+)
 from .audit import evidence_object
 from .store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists, workstream_column
 
@@ -28,19 +30,32 @@ def binding_rows_on(conn: sqlite3.Connection, workstream: str) -> list[dict[str,
 
 def workstreams_naming_branch(repo_slug: str, branch: str) -> dict[str, list[dict[str, Any]]]:
     """Every Workstream of ``repo_slug`` that any row ever bound to ``branch``, sorted, with the evidence of those rows."""
+    found: dict[str, list[dict[str, Any]]] = {}
+    for workstream, evidence in _rows_naming(repo_slug, branch, BINDING_DECISIONS):
+        if workstream:
+            found.setdefault(workstream, []).append(evidence)
+    return dict(sorted(found.items()))
+
+
+def branch_seen_on_fork(repo_slug: str, branch: str, fork_repo: str) -> bool:
+    """Whether any binding of ``repo_slug`` was read from ``branch`` on ``fork_repo``, or any other request saw it there."""
+    forks = [evidence.get(BINDING_FORK_KEY) for _, evidence in
+             _rows_naming(repo_slug, branch, (*BINDING_DECISIONS, INTEGRATION_SIGHTING_DECISION))
+             if evidence.get(BINDING_SEED_KEY) == "fork"]
+    return any(isinstance(fork, dict) and str(fork.get("repo")).lower() == fork_repo.lower() for fork in forks)
+
+
+def _rows_naming(repo_slug: str, branch: str, decisions: tuple[str, ...]) -> list[tuple[str, dict[str, Any]]]:
+    """``(Workstream or "", evidence)`` of every ``decisions`` row of ``repo_slug`` whose evidence names ``branch``."""
     path = resolve_db_path(None)
     if not repo_slug or not trail_db_exists(path):
-        return {}
+        return []
     with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
-        col = workstream_column(conn, "decisions")
+        col, marks = workstream_column(conn, "decisions"), ", ".join("?" for _ in decisions)
         rows = conn.execute(f"SELECT {col} AS workstream, evidence_json FROM decisions WHERE repo_slug = ? AND decision "
-                            f"IN ({_MARKS})", (repo_slug, *BINDING_DECISIONS)).fetchall()
-    found: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        evidence = evidence_object(row["evidence_json"]) or {}
-        if row["workstream"] and evidence.get(BINDING_KEY) == branch:
-            found.setdefault(str(row["workstream"]), []).append(evidence)
-    return dict(sorted(found.items()))
+                            f"IN ({marks})", (repo_slug, *decisions)).fetchall()
+    found = [(str(row["workstream"] or ""), evidence_object(row["evidence_json"]) or {}) for row in rows]
+    return [(workstream, evidence) for workstream, evidence in found if evidence.get(BINDING_KEY) == branch]
 
 
 def recorded_before(earlier: str, later: str) -> bool:

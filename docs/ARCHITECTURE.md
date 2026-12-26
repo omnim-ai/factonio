@@ -120,7 +120,8 @@ prompt only. No gate reads them.
 A Workstream may deliver through an integration branch on the owner's fork. Its newest governing Trail row
 ([trail/integration.py](../src/factonio/trail/integration.py)) is the start entry or an owner's reserved
 `integration_binding` row, and [verification/delivery_target.py](../src/factonio/verification/delivery_target.py) (pure)
-decides what it means. [orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
+decides what it means. An `integration_sighting` row binds nothing: it keeps that the fork had the branch.
+[orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
 changes, and [orchestrator/integration.py](../src/factonio/orchestrator/integration.py) gives a bound Build its local base.
 [`repos/integration_mirror.py`](../src/factonio/repos/integration_mirror.py) only ever creates the local branch, under
 Git's own locks. When the Trail row was not committed, it takes back what was just created for it, a quick start's seed
