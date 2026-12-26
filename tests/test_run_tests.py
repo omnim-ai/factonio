@@ -606,7 +606,8 @@ class TestSuiteSelection(unittest.TestCase):
         )} | {store + "TestStoreControls"}
         self.assertFalse(everyday & costly)
         self.assertTrue({journey + "TestColdSidebarProposal", journey + "TestColdSidebarStrictBound",
-                         store + "TestCodec", store + "TestRestart", "tests.test_owner_cli_e2e"} <= everyday)
+                         store + "TestCodec", store + "TestRestart"} <= everyday)
+        self.assertGreater(len([t for t in everyday if t.startswith("tests.test_owner_cli_e2e.")]), 1)
         self.assertEqual(set(self.resolve("--full")), everyday | costly)
         self.assertIn(store + "TestStoreControls", self.resolve(store[:-1]))
         self.assertCountEqual(self.resolve(*sorted(costly)), costly)
