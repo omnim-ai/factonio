@@ -160,7 +160,7 @@ def mv_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Optional
     if t["unit"] is not None:
         target += f" (unit {t['unit']})"
     # A local branch has no forge snapshot to keep its lines changed, so its row records them (display only).
-    diff = measure_diff(Path(t["path"]) if t["path"] else None, [mv_base_ref(t)], t["head_sha"]) if t["local"] else None
+    diff = measure_diff(Path(t["path"]) if t["path"] else None, mv_base_ref(t), t["head_sha"]) if t["local"] else None
     row = log_decision(
         MECHANICAL_VERIFY_DECISION, workstream=t["workstream"], repo_slug=t["slug"], phase="verify",
         card_id=impl_card_id or "", actor=actor, result=receipt["status"],

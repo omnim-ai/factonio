@@ -21,21 +21,25 @@ def _is_count(value: Any) -> bool:
 
 
 def normalize_diff(raw: Any) -> Optional[dict[str, Any]]:
-    """``{added, removed, files, generated, head_sha}``, else ``None`` (unknown, never zeros). ``generated``: the added
-    plus removed lines in files the Repository marks generated, ``None`` when that could not be read; ``head_sha``: the
-    commit all of it was read at."""
+    """``{added, removed, files, generated, head_sha, base_sha}``, else ``None`` (unknown, never zeros). ``generated``: the
+    added plus removed lines in files the Repository marks generated, ``None`` when that could not be read. All of it was
+    read at the commit ``head_sha`` against the commit ``base_sha`` (``None``: unknown)."""
     if not isinstance(raw, Mapping) or not is_full_sha(raw.get("head_sha")) or not all(_is_count(raw.get(k)) for k in _COUNTS):
         return None
-    generated = raw.get("generated")
+    generated, base = raw.get("generated"), raw.get("base_sha")
+    if base is not None and not is_full_sha(base):
+        return None
     if not (generated is None or _is_count(generated) and generated <= raw["added"] + raw["removed"]):
         return None
-    return {**{k: raw[k] for k in _COUNTS}, "generated": generated, "head_sha": str(raw["head_sha"]).lower()}
+    return {**{k: raw[k] for k in _COUNTS}, "generated": generated, "head_sha": str(raw["head_sha"]).lower(),
+            "base_sha": base.lower() if base is not None else None}
 
 
-def kept_diff(read: Any, previous: Any, *, same_base: bool) -> Optional[dict[str, Any]]:
+def kept_diff(read: Any, previous: Any) -> Optional[dict[str, Any]]:
     """What a Change stores after a read: the new ``read``, else its ``previous`` value. The generated count is a fact of
-    the exact commits, so one already measured for this head, base and size outlives a later lookup that failed."""
+    the exact commits, so one already measured for this head and base commit outlives a later lookup that failed; the
+    same base branch at another or an unknown commit proves nothing."""
     new, old = normalize_diff(read), normalize_diff(previous)
     if new is None or old is None:
         return new or old
-    return old if new["generated"] is None and same_base and {**old, "generated": None} == new else new
+    return old if new["base_sha"] is not None and {**old, "generated": None} == new else new

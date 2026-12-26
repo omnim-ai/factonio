@@ -369,8 +369,7 @@ def build_gate_snapshot(
         "has_required_checks": resolve_has_required_checks(entry_has_required_checks, rollup),
         "checked_at": checked_at, "last_ok_at": checked_at if ok else before.get("last_ok_at"),
         "source": source, **fields,
-        "diff": kept_diff(gate.get("diff") if ok else None, before.get("diff"),
-                          same_base=fields["base_branch"] == before.get("base_branch")),
+        "diff": kept_diff(gate.get("diff") if ok else None, before.get("diff")),
     })
 
 

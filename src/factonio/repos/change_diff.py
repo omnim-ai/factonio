@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import Any, Iterable, Mapping, NamedTuple, Optional
+from typing import Any, Mapping, NamedTuple, Optional
 
 from ..foundation.validators import is_full_sha
 from ..trail.change_diff import normalize_diff
@@ -61,30 +61,28 @@ def _measured(cwd: Path, base_ref: str, head_sha: str) -> Optional[dict[str, Any
         return None
     marked, checked = classify_generated_paths(cwd, base[0], {f.path for f in files})
     return {"added": sum(f.lines[0] for f in files), "removed": sum(f.lines[1] for f in files), "files": len(files),
-            "generated": sum(sum(f.lines) for f in files if f.path in marked) if checked else None, "head_sha": head[0]}
+            "generated": sum(sum(f.lines) for f in files if f.path in marked) if checked else None, "head_sha": head[0],
+            "base_sha": base[0]}
 
 
-def measure_diff(cwd: Optional[Path], base_refs: Iterable[Any], head_sha: Any) -> Optional[dict[str, Any]]:
-    """The ``diff`` of ``head_sha`` against the first of ``base_refs`` this checkout has; best effort, never raises."""
-    if cwd is None or not is_full_sha(head_sha):
+def measure_diff(cwd: Optional[Path], base_ref: Any, head_sha: Any) -> Optional[dict[str, Any]]:
+    """The ``diff`` of ``head_sha`` against ``base_ref`` when this checkout has both; best effort, never raises. A forge's
+    Change passes the commit its forge names: a remote-tracking branch may be of any age, so it never stands in."""
+    if cwd is None or not isinstance(base_ref, str) or not base_ref or not is_full_sha(head_sha):
         return None
     try:
-        for ref in base_refs:
-            if isinstance(ref, str) and ref and (found := _measured(cwd, ref, head_sha)) is not None:
-                return normalize_diff(found)
+        return normalize_diff(_measured(cwd, base_ref, head_sha))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    return None
 
 
-def github_diff(pull: Mapping[str, Any], cwd: Optional[Path], remote: str) -> Optional[dict[str, Any]]:
+def github_diff(pull: Mapping[str, Any], cwd: Optional[Path]) -> Optional[dict[str, Any]]:
     """The ``diff`` GitHub reports for the ``pull`` node of the gate query. The generated share is measured locally and
-    counts only when that measurement is of the very same diff (equal totals)."""
-    head = pull.get("headRefOid")
-    told = normalize_diff({"added": pull.get("additions"), "removed": pull.get("deletions"),
-                           "files": pull.get("changedFiles"), "generated": None, "head_sha": head})
-    if told is None:
-        return None
-    base = pull.get("baseRefName")
-    local = measure_diff(cwd, (pull.get("baseRefOid"), f"{remote}/{base}" if base else None), head)
+    counts only when that measurement is of the very same diff (equal commits and totals)."""
+    base = pull.get("baseRefOid")
+    told = normalize_diff({"added": pull.get("additions"), "removed": pull.get("deletions"), "files": pull.get("changedFiles"),
+                           "generated": None, "head_sha": pull.get("headRefOid"), "base_sha": base if is_full_sha(base) else None})
+    if told is None or told["base_sha"] is None:
+        return told
+    local = measure_diff(cwd, told["base_sha"], told["head_sha"])
     return local if local is not None and {**local, "generated": None} == told else told

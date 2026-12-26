@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import unittest
 from typing import Any, Optional
 
 from tests import test_land_gate_wiring as lg
 from tests import test_specialist_attempts as sa
+from tests import test_specialist_rerun as sr
 from tests import test_v2_retry_limit as rl
 from tests import test_v2_specialists as sp
 from tests import test_v2_workstreams as fx
@@ -131,6 +133,23 @@ class TestStages(unittest.TestCase):
         self.assertEqual(_statuses(side), ["pass", "running", "pending", "pending"])
         self.assertEqual((side["stages"][1]["started_ms"], side["stages"][1]["ended_ms"]), (_ms(T0 + 500), None))
 
+    def test_a_retry_that_names_neither_change_nor_repository_clears_the_old_card_and_keeps_its_rejection(self):
+        cards, kw = _verified()
+        cards[1]["verdict"] = "reject"
+        for status, first in (("ready", "pending"), ("todo", "pending"), ("running", "running"), ("blocked", "fail")):
+            with self.subTest(status=status):
+                retry = {**_card("t_b2", "build", status, T0 + 1000), "unit": "u1"}
+                units = _units([*cards, retry], **kw)
+                self.assertEqual(len(units), 2)
+                for side in units.values():
+                    self.assertEqual(_statuses(side), [first, "pending", "pending", "pending"])
+                    self.assertEqual({(s["started_ms"], s["ended_ms"]) for s in side["stages"][1:]}, {(None, None)})
+                    self.assertEqual(_boxes(side)[:2], [("round", 1, "fail"), ("round", 2, first)])
+                    self.assertEqual(side["rounds"]["label"], "Round 2 of 4")
+        elsewhere = {**_card("t_o1", "build", "done", T0 + 5), "unit": "u1", "repo_stamp": "acme/web"}  # whose Unit is it?
+        kw["repo_policies"] = {"acme/api": ("ask", "squash", "acme-api"), "acme/web": ("ask", "squash", "acme-web")}
+        self.assertEqual(_statuses(_side([*cards, elsewhere, retry], **kw))[:3], ["pass", "pass", "fail"])
+
     def test_a_merge_only_build_keeps_the_evidence_of_a_commit_it_has_not_changed(self):
         cards, kw = _verified()
         kept = _side(cards, **kw)
@@ -143,6 +162,99 @@ class TestStages(unittest.TestCase):
                 self.assertEqual((side["rounds"]["current"], side["reviewers"]), (1, kept["reviewers"]))
         moved = _stamped([_card("t_b2", "build", "done", T0 + 1000, pr=_pr(head=OTHER_SHA))])
         self.assertEqual(_statuses(_side([*cards, *moved], retries=records, **kw))[1:3], ["pending", "pending"])
+
+    def test_the_round_of_a_merge_only_build_reads_what_its_stages_show(self):
+        cards, kw = _verified()
+        records = RetryRecords(merge_only=frozenset({"t_b2"}))
+        for status, head, want in (("done", SHA, "pass"), ("running", None, "running"), ("blocked", None, "fail"),
+                                   ("ready", None, "pending"), ("done", OTHER_SHA, "pending")):
+            with self.subTest(status=status, head=head):
+                merge = _stamped([_card("t_b2", "build", status, T0 + 1000, pr=_pr(head=head))])
+                side = _side([*cards, *merge], retries=records, **kw)
+                self.assertEqual((_boxes(side)[0], side["rounds"]["current"]), (("round", 1, want), 1))
+        done = _stamped([_card("t_b2", "build", "done", T0 + 1000, pr=_pr())])
+        cards[1]["verdict"] = "reject"
+        self.assertEqual(_boxes(_side([*cards, *done], retries=records, **kw))[0][2], "fail")
+        later = _stamped([_card("t_b3", "build", "running", T0 + 2000, pr=_pr())])
+        self.assertEqual(_boxes(_side([*cards, *done, *later], retries=records, **kw))[:2], [("round", 1, "fail"), ("round", 2, "running")])
+
+
+class TestVerifyAgain(unittest.TestCase):
+    """A second Mechanical Verification of the same commit, after AI checks and a specialist review of the first."""
+
+    def setUp(self) -> None:
+        self.cards, self.kw = _verified()
+        self.first = self.kw["receipts"][0]
+        self.kw["specialist_reviews"] = {KEY: self._review(T0 + 70)}
+
+    def _review(self, at: float, state: str = "reject") -> dict[str, Any]:
+        decided = _decided("blocked" if state == "reject" else "pass",
+                           [{**_reviewer("sec", "required", state), "findings": ["old finding"] if state == "reject" else []}])
+        decided["review"]["round"]["ts"] = _iso(at)
+        return decided
+
+    def _again(self, receipt: dict[str, Any], *more: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        given = {**self.kw, "receipts": [self.first, receipt],
+                 "meta": {**self.kw["meta"], "mechanical_verifications": [receipt]}, **kw}
+        return _side([*self.cards, *_stamped(list(more))], **given)
+
+    def _lanes(self, at: float, **kw: Any) -> list[dict[str, Any]]:
+        return [_card(f"t_n{i}", phase, "done", at + i, pr=_pr(), parents=["t_b1"], verdict="pass", **kw)
+                for i, phase in enumerate(("verify-code", "verify-behavior"))]
+
+    def test_older_results_stay_history_while_the_run_goes_and_however_it_ends(self):
+        before = _side(self.cards, **self.kw)
+        self.assertEqual((_statuses(before)[2:], before["reviewers"]["items"][0]["first_finding"]), (["pass", "warn"], "old finding"))
+        for name, receipt, checks in (("live", _receipt(T0 + 500, decision="", live=True), "running"),
+                                      ("passed", _receipt(T0 + 560, decision="d2"), "pass"),
+                                      ("failed", _receipt(T0 + 560, "fail", decision="d2", passed=1), "fail"),
+                                      ("untimed", _receipt(T0 + 560, decision="d2", duration=None), "pass")):
+            with self.subTest(name):
+                side = self._again(receipt)
+                self.assertEqual(_statuses(side), ["pass", checks, "pending", "pending"])
+                self.assertEqual(side["stages"][0], before["stages"][0])
+                self.assertEqual({(s["started_ms"], s["ended_ms"]) for s in side["stages"][2:]}, {(None, None)})
+                self.assertNotIn("old finding", json.dumps(side))
+                got = side["reviewers"]
+                self.assertEqual((got["state"], got["passed"], got["items"][0]["state"], got["items"][0]["verdict"]),
+                                 ("not_started", 0, "not_started", None))
+                self.assertEqual(_boxes(side)[0], ("round", 1, "pending" if checks == "pass" else checks))
+                self.assertNotEqual(side["revision"], before["revision"])
+
+    def test_checks_and_reviews_of_the_new_run_count_and_a_review_it_still_owes_is_no_pass(self):
+        second = _receipt(T0 + 560, decision="d2")
+        reviewed = {"specialist_reviews": {KEY: self._review(T0 + 570, "pass")}}
+        side = self._again(second, *self._lanes(T0 + 570), **reviewed)
+        self.assertEqual((_statuses(side)[:3], _boxes(side)[0]), (["pass"] * 3, ("round", 1, "pass")))
+        self.assertEqual((side["stages"][2]["started_ms"], side["reviewers"]["passed"]), (_ms(T0 + 571), 1))
+        owed = self._again(second, *self._lanes(T0 + 570))
+        self.assertEqual((_statuses(owed)[2], _boxes(owed)[0][2], owed["reviewers"]["state"]), ("pass", "pending", "not_started"))
+
+    def test_a_ci_result_logged_again_over_the_same_local_proof_is_no_new_run(self):
+        self.first["ci_gate"] = {"policy": "always", "required": True, "status": "pending"}
+        before = _side(self.cards, **self.kw)
+        logged = {**self.first, "decision_id": "d2", "ts": _iso(T0 + 560), "ci_gate": {**self.first["ci_gate"], "status": "pass"}}
+        side = self._again(logged)
+        self.assertEqual((_statuses(side)[2:], side["reviewers"]), (_statuses(before)[2:], before["reviewers"]))
+        ran = {**logged, "duration_s": 61.0}
+        self.assertEqual(_statuses(self._again(ran))[2:], ["pending", "pending"])
+
+    def test_a_round_still_open_when_the_run_passed_is_handed_back_and_one_that_failed_hands_back_nothing(self):
+        self.cards[2].update(status="running", verdict=None, completed_at=None)
+        self.assertEqual(_statuses(self._again(_receipt(T0 + 560, decision="d2")))[2], "running")
+        self.assertEqual(_statuses(self._again(_receipt(T0 + 560, "fail", decision="d2", passed=1)))[2], "pending")
+        self.cards[2].update(status="done", verdict="pass", completed_at=T0 + 900)
+        self.assertEqual(_statuses(self._again(_receipt(T0 + 560, decision="d2")))[2], "pass")
+
+    def test_a_new_build_after_it_opens_the_next_round_and_the_closed_one_keeps_its_rejection(self):
+        self.cards[1]["verdict"] = "reject"
+        for ended in ("pass", "fail"):
+            for target in ({"pr": _pr()}, {}):
+                with self.subTest(ended=ended, target=target):
+                    side = self._again(_receipt(T0 + 560, ended, decision="d2"), _card("t_b2", "build", "ready", T0 + 1000, **target))
+                    self.assertEqual((_statuses(side), _boxes(side)[:2]),
+                                     (["pending"] * 4, [("round", 1, "fail"), ("round", 2, "pending")]))
+                    self.assertEqual(side["reviewers"]["state"], "not_started")
 
 
 class TestRounds(unittest.TestCase):
@@ -351,8 +463,90 @@ class TestServedReads(sp._Home):
         self.assertEqual([b["result"] for b in after["rounds"]["boxes"] if b["kind"] == "round"][0], "fail")
         self.assertNotEqual(after["revision"], before["revision"])
 
+    def test_rerunning_a_passing_advisory_reviewer_leaves_the_closed_round_rejected(self):
+        cards = lg._round(lg.POLICY)
+        lg._finish(cards["sdk"], "reject", "sdk", findings=["removed Client.close"])
+        lg._finish(cards["maint"], "pass", "maint")
+        self.assertEqual(_boxes(self._sidebar())[0], ("round", 1, "fail"))
+        sa.rerun("maint")
+        after = self._sidebar()
+        self.assertEqual(_boxes(after)[:2], [("round", 1, "fail"), ("round", 2, "fail")])
+        self.assertEqual(after["rounds"]["description"], "Round 2 of 4. failed, failed")
+
+    def test_a_real_second_verification_keeps_older_results_history_and_a_reused_one_changes_nothing(self):
+        from factonio.orchestrator import run_mechanical_verify
+
+        def verify(ci: str = "passed") -> tuple[str, bool]:
+            gate = {"ok": True, "pr_number": 21, "repo": lg.REPO, "state": "OPEN", "head_sha": lg.SHA, "base_branch": "main",
+                    "checks": {k: ["ci"] if k == ci else [] for k in ("passed", "failed", "pending")}, "checks_green": ci == "passed",
+                    "head_rollup_state": {"passed": "SUCCESS", "failed": "FAILURE", "pending": "PENDING"}[ci],
+                    "has_required_checks": True}
+            local = {"harness_present": False, "mechanical_checks": {"status": "pass", "ran": True, "ok": True}}
+            res = run_mechanical_verify("acme-sample", sp.WS, pr_number=21, head_sha=lg.SHA, gate_verify_on_ci="always",
+                                        run_mechanical_checks_fn=lambda *_a, **_k: local, pr_gate_fn=lambda *_a, **_k: gate)
+            return res["status"], res["reused"]
+
+        self.assertEqual(verify(), ("pass", False))
+        meta = {"repo": lg.REPO, "pr_number": 21, "head_sha": lg.SHA, "verdict": "pass", "findings": []}
+        fx._fixtures()[1]._insert_cards(self.home / "kanban.db", sp.WS, [
+            {"id": f"t_{kind}", "title": f"[verify:{kind}] acme/sample#21", "status": "done", "skill": f"factonio:verify-{kind}",
+             "offset": 1000, "meta": meta} for kind in ("code", "behavior")])
+        cards = lg._round(lg.POLICY)
+        lg._finish(cards["sdk"], "reject", "sdk", findings=["old finding"])
+        lg._finish(cards["maint"], "pass", "maint")
+        before = self._sidebar()
+        self.assertEqual((_statuses(before)[2], before["reviewers"]["items"][0]["state"]), ("pass", "reject"))
+        self.assertEqual(verify(), ("pass", True))
+        self.assertEqual(self._sidebar(), before)
+        time.sleep(1.1)  # the board dates its Cards to the second
+        self.assertEqual(verify("pending"), ("pending", False))  # only CI was read again: the local proof is the first run's
+        waiting = self._sidebar()
+        self.assertEqual((waiting["stages"][2], waiting["reviewers"]), (before["stages"][2], before["reviewers"]))
+        self.assertEqual(verify("failed"), ("fail", False))
+        after = self._sidebar()
+        self.assertEqual((_statuses(after), after["stages"][0]), (["pass", "fail", "pending", "pending"], before["stages"][0]))
+        self.assertEqual({i["state"] for i in after["reviewers"]["items"]}, {"not_started"})
+        self.assertNotIn("old finding", json.dumps(after))
+
 
 class TestAssessments(unittest.TestCase):
+    def test_a_reviewer_rerun_after_an_assessment_is_the_next_round_and_the_assessment_stays_where_it_was(self):
+        from factonio.projections import memo
+        from factonio.repos.registry import update_repo
+
+        def rounds() -> dict[str, Any]:
+            memo.clear()
+            client = fx._client()[1]
+            [unit] = client.get(f"{fx.API}/v2/workstreams/{sr.WS}").json()["units"]
+            [row] = client.get(f"{fx.API}/v2/workstreams").json()["workstreams"]
+            self.assertEqual(row["units"][0]["sidebar"], unit["sidebar"])
+            return unit["sidebar"]["rounds"]
+
+        def strip(got: dict[str, Any]) -> list[tuple[str, int, Any, bool]]:
+            return [(b["kind"], b["index"], b["result"], b["current"]) for b in got["boxes"]]
+
+        with sr.fixture(max_retries=1) as fixture:
+            sr.TestSharedRetries._reviewed(self, fixture, "reject", "reject")  # type: ignore[arg-type]  # shared helper
+            assessment = fixture.tool(expected_attempt=2)["assessment_task_id"]
+            sr._complete(assessment, None, outcome="verification_problem", why="w", recommendation="r")
+            past = [("round", 1, "fail", False), ("round", 2, "fail", False)]
+            self.assertEqual(strip(rounds()), [*past, ("assessment", 2, "pass", True)])
+            update_repo("acme/svc", max_retries=3)
+            rerun = fixture.tool(expected_attempt=2)
+            self.assertTrue(rerun["ok"], rerun)
+            got = rounds()
+            self.assertEqual(strip(got), [*past, ("assessment", 2, "pass", False), ("round", 3, "running", True),
+                                          ("remaining", 4, None, False)])
+            self.assertEqual((got["label"], got["description"]),
+                             ("Round 3 of 4", "Round 3 of 4. failed, failed, assessment done, running"))
+            fixture.settle("sdk", "reject", rerun["card_id"])
+            build = sr._build()
+            self.assertTrue(build["ok"], build)
+            got = rounds()
+            self.assertEqual(strip(got), [*past, ("assessment", 2, "pass", False), ("round", 3, "fail", False),
+                                          ("round", 4, "pending", True)])
+            self.assertEqual(got["label"], "Round 4 of 4")
+
     def test_an_assessment_follows_its_round_and_a_chosen_amendment_clears_every_stage(self):
         api, tools = rl._Api(), rl._tools()
         with rl._home():

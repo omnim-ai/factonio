@@ -1481,7 +1481,8 @@ class TestOfflineLocalFlow(unittest.TestCase):
                 self.assertTrue(gate["ok"], gate)
                 self.assertEqual(gate["receipt"]["ci_gate"]["status"], "skipped")
                 [row] = mechanical_verify_from_trail(["t-off"])["t-off"]  # its size, measured against its base, display only
-                self.assertEqual(row["diff"], {"added": 1, "removed": 0, "files": 1, "generated": 0, "head_sha": sha})
+                self.assertEqual(row["diff"], {"added": 1, "removed": 0, "files": 1, "generated": 0, "head_sha": sha,
+                                               "base_sha": _git(repo, "rev-parse", "trunk").strip()})
                 self.assertNotIn("change_diff", gate["receipt"])
                 res = spawn_verification_pair("local-app", "t-off", branch="feat/x", head_sha=sha)
             self.assertEqual((res["target_mode"], res["base_branch"], res["head_sha"]), ("local", "trunk", sha))

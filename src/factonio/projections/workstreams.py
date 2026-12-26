@@ -412,9 +412,9 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
         "status_label": STATUS_LABELS[status], "status_reason": status_reason(status, summary),
         "tone": STATUS_TONES[status],
-        "units": sidebar.with_sidebar([sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h, v, retired.builds_of(u["key"]))
+        "units": sidebar.with_sidebar([sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h, v)
                                        for u, r, h, v in zip(served, rounds, histories, retry, strict=True)],
-                                      facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns),
+                                      facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns, retired.units, retired.builds),
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
