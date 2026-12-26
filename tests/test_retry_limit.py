@@ -24,6 +24,7 @@ from tests._repeat_fixtures import (  # noqa: E402
 )
 from tests.finding_retry_cases import TestFindingRetryCore  # noqa: E402
 from tests.retry_continuation_cases import TestActionOwedCore  # noqa: E402
+from tests.retry_rationale_cases import TestReviewedDecisionCore  # noqa: E402
 from tests.test_findings_ledger import REPO, SHA1, SHA2, WS, _register, _seed, card, run  # noqa: E402
 from tests.test_orchestrator_unit_guards import _call_tool, _run_cli, _tools  # noqa: E402
 
@@ -353,7 +354,7 @@ class TestAssessmentOutcome(unittest.TestCase):
         self.assertIn("metadata.outcome", " ".join(ra.retry_choice_failures({}, ids, "verification_problem")))
 
     def test_fix_inventory_and_assessment_card_render_scrubbed(self):
-        inv = ra.render_fix_inventory([item("t_c#1", violation=f"see {HIDDEN}", fix="multi\nline")], "because\nso")
+        inv = ra.render_fix_inventory([item("t_c#1", violation=f"see {HIDDEN}", fix="multi\nline")], {"why": "because\nso"})
         self.assertTrue(inv.startswith(f"\n{ra.FIX_INVENTORY_HEADING}\n"))
         self.assertNotIn("holdout", inv)
         self.assertIn("[withheld: barrier]", inv)
@@ -1978,7 +1979,7 @@ class TestEarlyAssessment(unittest.TestCase):
 
 PURE_CORE_CASES = (TestRepeatedBlockerCore, TestStampsAndDecisions, TestRetryAllowance, TestQuickDirectedCore,
                    TestAssessmentOutcome, TestDecisionBinding, TestAmendmentCore, TestAdvisoryOnlyRetry,
-                   TestFindingRetryCore, TestActionOwedCore)
+                   TestFindingRetryCore, TestActionOwedCore, TestReviewedDecisionCore)
 
 
 def _cases(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:

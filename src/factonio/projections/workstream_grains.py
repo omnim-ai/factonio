@@ -4,7 +4,6 @@ their persistence (`store`): a restarted process seeds both under the exact vers
 
 from __future__ import annotations
 
-import hashlib
 import os
 import threading
 from pathlib import Path
@@ -13,7 +12,7 @@ from typing import Any, Callable, Hashable, Mapping, NamedTuple, Optional, Seque
 
 from .. import summaries, trail
 from ..arena.arena.manifests import runs_root, safe_workstream
-from ..foundation.confined_fs import read_confined
+from ..foundation.run_files import confined_document
 from ..foundation.store_kanban import get_root_hermes_home_path
 from . import memo, store
 from .store_codec import Entry, Header
@@ -129,29 +128,19 @@ def project_grained(own: list[str], bases: Mapping[str, Hashable], versions: Map
     return views
 
 
-SPEC_MAX_BYTES = 1 << 20  # a larger `spec.md` is no plan input (the plan is never read from a clipped prefix)
-
-
 def spec_input(name: str) -> tuple[Optional[str], str]:
     """``(text, token)`` of the workstream's own `runs/<workstream>/spec.md`: one regular file reached from the root
     Hermes home without following any symlinked component (`plugin-data`, `runs` and the run directory included) and
-    read whole; ``text`` is ``None`` (no plan input) when it is missing, not regular, over `SPEC_MAX_BYTES`, not
-    UTF-8 or holds a NUL. ``token`` (the bytes' SHA-256, ``absent`` without a file, else ``unreadable``)
-    joins the workstream's memo base, so a spec-only change or removal re-projects that view alone, on the next read and after a restart."""
+    read whole; ``text`` is ``None`` (no plan input) when it is missing, not regular, over
+    `run_files.DOCUMENT_MAX_BYTES`, not UTF-8 or holds a NUL. ``token`` (the bytes' SHA-256, ``absent`` without a file,
+    else ``unreadable``) joins the workstream's memo base, so a spec-only change or removal re-projects that view alone,
+    on the next read and after a restart."""
     try:
         if safe_workstream(name) != name:
             return None, "absent"
-        home = get_root_hermes_home_path()
-        raw = read_confined(home, (runs_root() / name / "spec.md").relative_to(home).as_posix(), SPEC_MAX_BYTES + 1)
-    except FileNotFoundError:
-        return None, "absent"
-    except (OSError, ValueError):
+    except ValueError:
         return None, "unreadable"
-    try:
-        text: Optional[str] = raw.decode("utf-8") if len(raw) <= SPEC_MAX_BYTES and b"\0" not in raw else None
-    except UnicodeDecodeError:
-        text = None
-    return text, hashlib.sha256(raw).hexdigest()
+    return confined_document(get_root_hermes_home_path(), runs_root() / name / "spec.md")
 
 
 def spec_inputs(names: Sequence[str]) -> dict[str, tuple[Optional[str], str]]:

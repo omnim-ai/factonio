@@ -18,23 +18,41 @@ PINS: dict[str, Any] = {
     "repo": {"slug": "acme-svc", "repo": REPO, "path": "/r"}, "mode": "feature", "effect": "one_build",
     "assessment": {"card_id": "t_a", "run_id": 7}, "build": {"card_id": "t_b", "run_id": 3}, "round": "d_r", "evidence": "e",
     "target": {"pr_number": None, "branch": "feat/x", "base_branch": "main", "head_sha": "a" * 40},
-    "route": {"base_branch": "main", "seed_branch": "feat/x", "stack_parent_pr": None}, "integration": None}
+    "route": {"base_branch": "main", "seed_branch": "feat/x", "stack_parent_pr": None}, "integration": None, "spec": "absent"}
+REVIEWED: dict[str, Any] = {
+    "effect": "one_build", "mode": "feature", "build_card_id": "t_b", "build_run_id": 3, "reviewed_head_sha": "a" * 40,
+    "change": {"pr_number": None, "branch": "feat/x", "base_branch": "main", "head_sha": "c" * 40}}
 
 
 class TestActionOwedCore(unittest.TestCase):
     def test_a_missing_pin_is_unproven_and_a_changed_one_is_stale(self):
         self.assertEqual((rn.unproven(PINS), rn.continuation_step(PINS, PINS)), (None, None))
         for name in ("board", "origin", "repo", "mode", "effect", "assessment", "build", "target", "route", "round", "evidence",
-                     "workstream", "choice"):
+                     "spec", "workstream", "choice"):
             with self.subTest(missing=name):
                 self.assertEqual(rn.unproven({**PINS, name: None}).disposition, "unproven")
         self.assertIn("board gone", rn.unproven({**PINS, "gaps": ["board gone"]}).detail)
         self.assertIsNone(rn.unproven({**PINS, "unit": None}), "the implicit Unit is no gap")
         for name in ("board", "origin", "repo", "mode", "effect", "assessment", "build", "target", "route", "integration",
-                     "round", "evidence"):
+                     "round", "evidence", "spec"):
             with self.subTest(changed=name):
                 step = rn.continuation_step(PINS, {**PINS, name: "other"})
                 self.assertEqual((step.disposition, rn.schedule(step, 0, 1.0)), ("stale", None))
+
+    def test_evidence_that_contradicts_the_reviewed_terms_is_a_gap(self):
+        change = REVIEWED["change"]
+        hosted = {**PINS, "target": {**PINS["target"], "pr_number": 7, "branch": None}}
+        for pins, reviewed in ((PINS, None), (PINS, REVIEWED), (PINS, {**REVIEWED, "change": {**change, "base_branch": None}}),
+                               (hosted, {**REVIEWED, "change": {**change, "pr_number": 7}})):
+            self.assertEqual(rn.reviewed_gaps(pins, reviewed), [])
+        for name, changed in (("effect", {"effect": "amendment"}), ("mode", {"mode": "quick"}), ("Build", {"build_card_id": "t_x"}),
+                              ("Build", {"build_run_id": 4}), ("delivery", {"reviewed_head_sha": "b" * 40}),
+                              ("delivery", {"change": {**change, "branch": "other"}}),
+                              ("delivery", {"change": {**change, "pr_number": 7}}),
+                              ("base", {"change": {**change, "base_branch": "release"}})):
+            with self.subTest(changed=changed):
+                self.assertEqual(rn.reviewed_gaps(PINS, {**REVIEWED, **changed}), [f"the {name} is not the one the owner reviewed"])
+        self.assertEqual(len(rn.reviewed_gaps({}, REVIEWED)), 5, "missing evidence confirms nothing")
 
     def test_only_a_build_effect_may_be_a_build(self):
         self.assertEqual(rn.FIRST_ACTION, {"one_build": "build", "directed_build": "build", "amendment": "amendment",

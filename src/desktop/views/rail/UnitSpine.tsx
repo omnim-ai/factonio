@@ -23,7 +23,7 @@ import type { StageHint } from '../../components/Spine'
 import type { CheckV2, InboxItemV2, MergeGateV2, RetryLimitDetailV2, SpecialistReviewV2, StageV2, UnitDetailV2 } from '../../types/api.generated'
 import { DashLink, NavLink } from './NavLink'
 import { RETRY_NAME, RetryDetail, RetryLive, RetryMark, retryView, servedRetryDetail } from './RetryStage'
-import { SPECIALISTS, SPECIALISTS_LABEL, SpecialistHistory, SpecialistRows, hasNonGreen, specialistView } from './Specialists'
+import { InspectorLink, SPECIALISTS, SPECIALISTS_LABEL, SpecialistHistory, SpecialistRows, hasNonGreen, specialistView } from './Specialists'
 import { LaneRow, aiLanes, cardLane, isBuild, newestCards } from './SpineLanes'
 import type { Tax } from './SpineLanes'
 import { AiHistory, BuildHistory, MechHistory } from './StageHistory'
@@ -301,9 +301,11 @@ function SpecialistStage({ workstream, unit, review, ...p }: SpecialistProps) {
   const published = typeof unit.change?.change_id === 'number'
   const glyph = <StateGlyph state={v.status} label={`${SPECIALISTS_LABEL} ${v.word.toLowerCase()}`} />
   const live = hasNonGreen(review) ? <SpecialistRows review={review} all={false} published={published} /> : null
-  const detail = [<SpecialistRows key="r" review={review} all published={published} />, <SpecialistHistory key="h" history={review.history} />]
+  const href = specialistsHref(workstream, unit.key)
+  const detail = [<SpecialistRows key="r" review={review} all published={published} />, <SpecialistHistory key="h" history={review.history} />,
+    <InspectorLink key="i" href={href} unit={unit.title} />]
   return <StageShell {...p} code={SPECIALISTS} label={SPECIALISTS_LABEL} status={v.status} view={{ glyph, word: v.word, tone: v.status === 'pending' ? 'idle' : v.status }}
-    chips={[]} href={specialistsHref(workstream, unit.key)} live={live} detail={detail} />
+    chips={[]} href={href} live={live} detail={detail} />
 }
 
 type RetryProps = Wiring & { workstream: string; unit: UnitDetailV2; retry: RetryLimitDetailV2; taxonomy: Tax }

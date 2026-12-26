@@ -1,9 +1,42 @@
 """Completion-wake subscriptions of the calling chat session to the Cards Factonio creates (as Hermes
-`kanban_create` does): `resolve_calling_session_id` and `auto_subscribe_task` (re-exported by `store_kanban`)."""
+`kanban_create` does): `resolve_calling_session_id` and `auto_subscribe_task` (re-exported by `store_kanban`).
+
+The one owner of Hermes's session context, notifier profile and Card subscriptions as routing facts. `subscription_reads`
+hands the read half to `orchestrator.retry_wake`. Nothing here decides whom to wake."""
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, Callable, Optional
+
+ListSubs = Callable[[Any, str], list[dict[str, Any]]]
+
+
+def _session_env() -> Callable[[str, str], str]:
+    from gateway.session_context import get_session_env
+
+    return get_session_env
+
+
+def _notifier_profile() -> Callable[[], Optional[str]]:
+    """Reads the current profile under its notifier default (worker detection asks for another default)."""
+    from hermes_cli.profiles import current_profile_name
+
+    return partial(current_profile_name, "default")
+
+
+def _subscriptions() -> tuple[ListSubs, Callable[..., Any]]:
+    """Hermes's list and add calls. Each is looked up when it runs, so a host without one fails only there."""
+    from hermes_cli import kanban_db_notify as kbn
+
+    return (lambda conn, task_id: kbn.list_notify_subs(conn, task_id),
+            lambda conn, **sub: kbn.add_notify_sub(conn, **sub))
+
+
+def subscription_reads() -> tuple[ListSubs, Callable[[], Optional[str]]]:
+    """``(subscriptions of a Card on an open board, current notifier profile)``. An unsupported Hermes raises here,
+    before the caller opens a board; neither is read until it is called."""
+    return _subscriptions()[0], _notifier_profile()
 
 
 def resolve_calling_session_id(explicit: Optional[str] = None) -> Optional[str]:
@@ -11,10 +44,9 @@ def resolve_calling_session_id(explicit: Optional[str] = None) -> Optional[str]:
     if explicit and str(explicit).strip():
         return str(explicit).strip()
     try:
-        from gateway.session_context import get_session_env
-
+        env = _session_env()
         for key in ("HERMES_SESSION_CHAT_ID", "HERMES_SESSION_KEY"):
-            val = (get_session_env(key, "") or "").strip()
+            val = (env(key, "") or "").strip()
             if val:
                 return val
     except Exception:
@@ -26,11 +58,11 @@ def calling_session_identity(explicit: Optional[str] = None) -> tuple[str, ...]:
     """What tells one calling chat session from another: the explicit session id and the chat its Cards subscribe to.
     The message id is left out, so a later message of the same chat is the same caller."""
     try:
-        from gateway.session_context import get_session_env
+        env = _session_env()
     except ImportError:
         return (explicit or "",)
     names = ("HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_THREAD_ID", "HERMES_SESSION_KEY")
-    return (explicit or "", *(get_session_env(name, "") or "" for name in names))
+    return (explicit or "", *(env(name, "") or "" for name in names))
 
 
 def _auto_subscribe_enabled() -> bool:
@@ -69,9 +101,7 @@ def _session_notify_target() -> Optional[dict[str, Any]]:
     shortcut: a TUI key that went stale after a compaction fork is not re-resolved to the live continuation
     tip (Hermes exposes no public resolver); upgrade once one is public.
     """
-    from gateway.session_context import get_session_env as env
-    from hermes_cli.profiles import current_profile_name
-
+    env, notifier_profile = _session_env(), _notifier_profile()
     platform, chat_id = env("HERMES_SESSION_PLATFORM", ""), env("HERMES_SESSION_CHAT_ID", "")
     if not platform or not chat_id:
         session_key = env("HERMES_SESSION_KEY", "")
@@ -84,7 +114,7 @@ def _session_notify_target() -> Optional[dict[str, Any]]:
         platform=platform, chat_id=chat_id, chat_type=chat_type, thread_id=thread_id,
         user_id=env("HERMES_SESSION_USER_ID", "") or None,
         user_id_alt=env("HERMES_SESSION_USER_ID_ALT", "") or None,
-        notifier_profile=env("HERMES_SESSION_PROFILE", "") or current_profile_name("default"),
+        notifier_profile=env("HERMES_SESSION_PROFILE", "") or notifier_profile(),
         delivery_mode="notify+wake" if platform != "tui" else None,
         delivery_metadata=_session_delivery_metadata(env, platform, thread_id, chat_type),
     )
@@ -97,20 +127,12 @@ def _subscribe_session(conn: Any, task_id: str) -> bool:
     target = _session_notify_target()
     if target is None:
         return False
-    from hermes_cli import kanban_db_notify as kbn
-
+    list_subs, add_sub = _subscriptions()
     if any(sub["platform"] == target["platform"] and sub["chat_id"] == target["chat_id"]
-           and (sub["thread_id"] or "") == (target["thread_id"] or "") for sub in kbn.list_notify_subs(conn, task_id)):
+           and (sub["thread_id"] or "") == (target["thread_id"] or "") for sub in list_subs(conn, task_id)):
         return True
-    kbn.add_notify_sub(conn, task_id=task_id, **target)
+    add_sub(conn, task_id=task_id, **target)
     return True
-
-
-def _notify_calls() -> tuple[Callable[..., Any], Callable[..., Any]]:
-    """Hermes's public ``(list_notify_subs, add_notify_sub)``, looked up now."""
-    from hermes_cli import kanban_db_notify as kbn
-
-    return kbn.list_notify_subs, kbn.add_notify_sub
 
 
 def completion_route(conn: Any, card_id: str) -> Optional[dict[str, Any]]:
@@ -121,7 +143,7 @@ def completion_route(conn: Any, card_id: str) -> Optional[dict[str, Any]]:
     session = str(row[0] or "").strip() if row is not None else ""
     if not session or not _auto_subscribe_enabled():
         return None
-    mine = [s for s in _notify_calls()[0](conn, card_id) if s["chat_id"] == session]
+    mine = [s for s in _subscriptions()[0](conn, card_id) if s["chat_id"] == session]
     if len(mine) != 1 or not mine[0]["notifier_profile"]:
         return None
     names = ("platform", "chat_id", "thread_id", "chat_type", "user_id", "user_id_alt", "notifier_profile", "delivery_mode",
@@ -134,7 +156,7 @@ def subscribe_route(conn: Any, task_id: str, route: Optional[dict[str, Any]]) ->
     if route is None:
         return False
     try:
-        _notify_calls()[1](conn, task_id=task_id, **route)
+        _subscriptions()[1](conn, task_id=task_id, **route)
     except Exception:
         return False
     return True
@@ -143,7 +165,7 @@ def subscribe_route(conn: Any, task_id: str, route: Optional[dict[str, Any]]) ->
 def ensure_route(conn: Any, task_id: str, source_card: str) -> bool:
     """Does somebody hear of ``task_id``'s completion? A Card without any subscription gets the proven one of
     ``source_card``: its creator may have died right after creating it."""
-    return bool(_notify_calls()[0](conn, task_id)) or subscribe_route(conn, task_id, completion_route(conn, source_card))
+    return bool(_subscriptions()[0](conn, task_id)) or subscribe_route(conn, task_id, completion_route(conn, source_card))
 
 
 def auto_subscribe_task(conn: Any, task_id: str, *, session_id: Optional[str] = None) -> bool:
@@ -158,16 +180,16 @@ def auto_subscribe_task(conn: Any, task_id: str, *, session_id: Optional[str] = 
     if not session_id:
         return False
     try:
-        listed, add = _notify_calls()
+        list_subs, add_sub = _subscriptions()
         chat_id = str(session_id).strip()
         if not chat_id:
             return False
         if any(
             sub["platform"] == "local" and sub["chat_id"] == chat_id
-            for sub in listed(conn, task_id)
+            for sub in list_subs(conn, task_id)
         ):
             return True
-        add(
+        add_sub(
             conn,
             task_id=task_id,
             platform="local",

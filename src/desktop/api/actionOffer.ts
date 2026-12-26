@@ -64,3 +64,17 @@ export const isCompleteCountersign = (a: ActionV2): boolean => a.confirmation ==
 /** The action as offered here: an incomplete countersign is disabled with why. */
 export const offered = (a: ActionV2): ActionV2 =>
   (a.enabled && isCountersign(a.kind) && !isCompleteCountersign(a) ? { ...a, enabled: false, disabled_reason: INCOMPLETE_COUNTERSIGN } : a)
+
+const isPin = (v: unknown): boolean => v === null || text(v)
+const isOrdinal = (v: unknown): boolean => Number.isSafeInteger(v) && Number(v) > 0
+export const INCOMPLETE_RERUN = 'Rerun unavailable: this Factonio does not serve its full terms. Update Factonio, then reload Hermes.'
+
+/** Whether an enabled specialist rerun may be offered: the documented request with a required reason, and every pin served
+ * (an explicit null names the implicit Unit or no required revision) for exactly the round, reviewer and attempt shown. */
+export function isCompleteRerun(a: ActionV2, shown: { round_id: string | null; reviewer_id: string; expected_attempt: number | null }): boolean {
+  const p = a.pins
+  const request = [a.kind === 'rerun_specialist', a.method === 'POST', a.endpoint === '/specialists/rerun', a.confirmation === 'confirm', a.accepts_idempotency_key === true, asksWhy(a.inputs)]
+  const pins = [isTarget(p), text(p['workstream']), isPin(p['unit']), text(p['round_id']), isOrdinal(p['expected_attempt']), text(p['base_branch']), isPin(p['policy_revision'])]
+  const same = [p['round_id'] === shown.round_id, p['reviewer_id'] === shown.reviewer_id, p['expected_attempt'] === shown.expected_attempt]
+  return [...request, ...pins, ...same].every(Boolean)
+}

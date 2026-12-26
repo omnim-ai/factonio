@@ -292,8 +292,11 @@ class RetryContext(NamedTuple):
 
 def retry_decision_rows(workstream: str, runs: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The Workstream's ``retry_limit_decision`` rows in Decision Trail append order, without each one whose assessment
-    Card ran again since: it authorizes nothing on a run the owner did not decide on. ``ValueError`` if unreadable."""
+    Card ran again since: it authorizes nothing on a run the owner did not decide on. A reviewed row (schema 2)
+    names its own run, so a later one never replaces what it is read from. ``ValueError`` if unreadable."""
     def same_run(row: Mapping[str, Any]) -> bool:
+        if row["evidence"].get("schema") != 1:
+            return True
         item = retry_continuation(str(row["id"]))
         assessed = (item.pins if item else {}).get("assessment")
         return not assessed or assessed["run_id"] == newest_run_id(runs.get(assessed["card_id"]))

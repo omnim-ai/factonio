@@ -29,7 +29,7 @@ from ..trail.retry_continuations import Continuation, claim, due_now, enroll_on,
 from ..trail.store import parse_iso
 from ..verification.retry_wake_notice import (
     AMENDMENT_REASON, FIRST_ACTION, OWNER, RESULTS, Outcome, continued_unit, failure, first_action_brief,
-    parse_continuation_stamp, schedule, target_label, timely, unproven, verification_handoff,
+    parse_continuation_stamp, reviewed_gaps, schedule, target_label, timely, unproven, verification_handoff,
 )
 from .build import spawn_build_locked
 from .common import AutomaticStart, unit_field
@@ -53,21 +53,23 @@ Existing = Callable[[sqlite3.Connection], Optional[str]]
 
 
 def pin_decision(repo: Mapping[str, Any], workstream: str, unit: Optional[str], choice: str, *,
-                 board: Optional[str]) -> Callable[[Existing, str], Existing]:
+                 board: Optional[str]) -> Callable[..., Existing]:
     """Read, before the choice is validated, the evidence it is made on. The result turns `log_decision_once`'s
     ``existing`` into one that also schedules the first action of ``decision_id`` in the same transaction.
 
     The evidence is read again there: a change in between is never pinned in place of what was accepted, it is recorded as
-    unproven. Missing proof never refuses the owner's decision."""
+    unproven, and so is evidence that contradicts the ``reviewed`` terms of a reviewed decision. Missing proof never
+    refuses the owner's decision."""
     accepted = read_pins(repo, workstream, unit, choice, board=board)
 
-    def enrolling(existing: Existing, decision_id: str) -> Existing:
+    def enrolling(existing: Existing, decision_id: str, reviewed: Optional[Mapping[str, Any]] = None) -> Existing:
         def check(conn: sqlite3.Connection) -> Optional[str]:
             found = existing(conn)
             if found is None:
-                same = read_pins(repo, workstream, unit, choice, board=board) == accepted
-                pins = accepted if same else {
-                    **accepted, "gaps": [*accepted["gaps"], "the evidence changed while the decision was recorded"]}
+                gaps = [*accepted["gaps"], *reviewed_gaps(accepted, reviewed)]
+                if read_pins(repo, workstream, unit, choice, board=board) != accepted:
+                    gaps.append("the evidence changed while the decision was recorded")
+                pins = {**accepted, "gaps": gaps}
                 enroll_on(conn, decision_id, os.path.realpath(resolve_kanban_db_path(board)), pins, time.time())
             return found
         return check

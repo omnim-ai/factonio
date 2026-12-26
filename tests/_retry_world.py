@@ -34,6 +34,7 @@ from tests.test_retry_limit import _complete, _define_card, _mode, item  # noqa:
 
 BRANCH = "feat/x"
 WHY = "Drop the cache; read the file on every request."
+ORDER = "Remove the cache module.\n- Keep the public name."
 SESSION = "driver-session"
 CODE = {"rule": "r1", "kind": "code", "severity": "blocking", "location": "a.py:1", "issue": "a stays stale", "input": "i",
         "observed": "o", "expected": "e"}
@@ -166,22 +167,30 @@ class RetryWorld:
 
     # --- the committed decision and what follows it ---
 
-    def commit(self, *, choice: Optional[str] = None, before_append: Any = None) -> str:
-        """Append the decision row with its schedule, as a recorder does once the owner consented; its id."""
+    def commit(self, *, choice: Optional[str] = None, before_append: Any = None, reviewed: bool = False) -> str:
+        """Append the decision row with its schedule, as a recorder does once the owner consented; its id. ``reviewed``:
+        the row that keeps the reason apart from the instructions (``ORDER``)."""
         from factonio import trail as store
         from factonio.foundation.host_bindings import retry_follow_up
+        from factonio.foundation.retry_decision import INSTRUCTED_CHOICES
         from factonio.orchestrator.retry_limit import validate_retry_decision
+        from factonio.orchestrator.retry_review import review_retry_terms
         from factonio.repos import get_repo
 
         choice, repo = choice or self.choice, get_repo(REPO)
         assert repo is not None
         enrolling = retry_follow_up().pin(repo, WS, self.unit, choice, board=None)
-        row = validate_retry_decision(REPO, WS, self.unit, self.assessment_id, choice, WHY)
+        if reviewed:
+            terms = review_retry_terms(REPO, WS, self.unit, self.assessment_id, choice, self.run_id())
+            row = {**terms, "why": WHY, "evidence": {**terms["evidence"], **(
+                {"instructions": ORDER} if choice in INSTRUCTED_CHOICES else {})}}
+        else:
+            row = validate_retry_decision(REPO, WS, self.unit, self.assessment_id, choice, WHY)
         if before_append is not None:
             before_append()
         decision_id = store.new_decision_id()
-        store.log_decision_once(ra.RETRY_LIMIT_DECISION, existing=enrolling(lambda conn: None, decision_id), row_id=decision_id,
-                                workstream=WS, repo_slug=row["repo_slug"], phase="build", card_id=self.assessment_id,
+        store.log_decision_once(ra.RETRY_LIMIT_DECISION, row_id=decision_id, existing=enrolling(
+                                    lambda conn: None, decision_id, row["evidence"].get("reviewed")), workstream=WS, repo_slug=row["repo_slug"], phase="build", card_id=self.assessment_id,
                                 actor="human", why=row["why"], evidence=row["evidence"], result="recorded")
         self.decision_id = decision_id
         return decision_id
@@ -207,6 +216,10 @@ class RetryWorld:
         store.log_decision(RESUME_WORKSTREAM_DECISION, workstream=WS, repo_slug="acme-svc", phase="gate", actor="human",
                            result=RESUMING_RESULT, why="go on", evidence={"pause_decision_id": pause_id})
         edit("UPDATE tasks SET status = 'done', result = ?, completed_at = 201 WHERE id = 't_hold'", HOLD_RELEASED_RESULT)
+
+    def run_id(self) -> int:
+        """The assessment Card's newest run."""
+        return int(rows("SELECT MAX(id) AS id FROM task_runs WHERE task_id = ?", self.assessment_id)[0]["id"])
 
     def rerun(self) -> None:
         """The same assessment Card runs again and reports the same outcome."""
@@ -275,10 +288,11 @@ def drain_in_new_process(crash_after: str = "") -> list[str]:
 
 @contextlib.contextmanager
 def retry_world(*, unit: Optional[str] = "u1", mode: str = "feature", choice: str = "complete_fix",
-                driver: str = "local", hosted: bool = False) -> Iterator[RetryWorld]:
+                driver: str = "local", hosted: bool = False, owner: bool = False) -> Iterator[RetryWorld]:
+    """``owner``: the isolated home keeps no worker identity, for the suite of the owner's own writes."""
     forge = Gh() if hosted else None
-    with isolated_hermes_home() as home, mock.patch.dict(os.environ, _WORKER), \
-            mock.patch("factonio.config.config._ancestor_environs", _ANCESTORS), \
+    with isolated_hermes_home() as home, mock.patch.dict(os.environ, {} if owner else _WORKER), \
+            contextlib.nullcontext() if owner else mock.patch("factonio.config.config._ancestor_environs", _ANCESTORS), \
             mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify), \
             mock.patch("factonio.repos._run_gh", forge or Gh()), change_base_stub():
         yield RetryWorld(home, unit=unit, mode=mode, choice=choice, driver=driver, forge=forge)

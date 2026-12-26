@@ -32,7 +32,7 @@ RESUME: dict[str, str] = {
 }
 # A `different_approach` / `spec_conflict` whose `retry_assessment.decision_effect` is ``directed_build``.
 RESUME_DIRECTED = ("request the next Build this decision directs (`factonio_spawn_build`) once, unless it already "
-                   "exists; it carries the owner's reason and needs no amendment")
+                   "exists; it carries the owner's direction and needs no amendment")
 
 
 def wake_session_key(session_id: Any, subs: Sequence[Any], profile: Optional[str]) -> Optional[str]:
@@ -77,7 +77,7 @@ _PINNED: dict[str, str] = {
     "effect": "the choice has another effect now", "assessment": "the assessment was re-run, edited or replaced",
     "build": "a newer Build or Build run exists", "target": "the reviewed delivery changed",
     "route": "the target base or stack changed", "integration": "the integration branch changed",
-    "round": "a newer Verify round exists", "evidence": "the review evidence changed",
+    "round": "a newer Verify round exists", "evidence": "the review evidence changed", "spec": "spec.md changed",
 }
 _REQUIRED = tuple(name for name in _PINNED if name != "integration") + ("workstream", "choice")
 _CONTINUATION_LABEL = "- Retry continuation:"
@@ -133,6 +133,22 @@ def parse_continuation_stamp(body: Any) -> Optional[tuple[str, str]]:
 def pin_gaps(pins: Mapping[str, Any]) -> list[str]:
     """What the recorded evidence does not prove, so nothing may start from it by itself."""
     return [*map(str, pins.get("gaps") or ()), *(f"no recorded {name}" for name in _REQUIRED if not pins.get(name))]
+
+
+def reviewed_gaps(pins: Mapping[str, Any], reviewed: Optional[Mapping[str, Any]]) -> list[str]:
+    """Which of the terms the owner confirmed (``evidence.reviewed`` of a reviewed decision, ``None``: another one) the
+    evidence read for it contradicts. A base the review showed as not settled contradicts nothing."""
+    if reviewed is None:
+        return []
+    change, target, build = reviewed["change"], pins.get("target") or {}, pins.get("build") or {}
+    where = "branch" if change["pr_number"] is None else "pr_number"
+    pairs = {
+        "effect": (reviewed["effect"], pins.get("effect")), "mode": (reviewed["mode"], pins.get("mode")),
+        "Build": ((reviewed["build_card_id"], reviewed["build_run_id"]), (build.get("card_id"), build.get("run_id"))),
+        "delivery": ((change["pr_number"], change[where], reviewed["reviewed_head_sha"]),
+                     (target.get("pr_number"), target.get(where), target.get("head_sha"))),
+        "base": (change["base_branch"], change["base_branch"] and target.get("base_branch"))}
+    return [f"the {name} is not the one the owner reviewed" for name, (said, read) in pairs.items() if said != read]
 
 
 def pin_changes(pins: Mapping[str, Any], live: Mapping[str, Any]) -> list[str]:

@@ -74,6 +74,28 @@ class TestFirstAction(WorldCase):
                                   seen["action"]["status"], seen["action"]["running"], seen["reviewed_delivery"]),
                                  ("queued", "automatic", True, card["id"], "ready", False, f"{BRANCH}@{w.head}"))
 
+    def test_a_reviewed_decision_directs_its_first_action_by_the_instructions_alone(self):
+        quote = "> Remove the cache module.\n> - Keep the public name.\n"
+        for kwargs in ({"mode": "quick", "choice": "spec_conflict"}, {"unit": None, "choice": "different_approach"},
+                       {"hosted": True}, {}):
+            with self.subTest(**kwargs), retry_world(**kwargs) as w:
+                before = w.cards()
+                w.commit(reviewed=True)
+                self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
+                body = rows(FINDINGS, min(w.cards() - before))[0]["body"]
+                self.assertEqual((quote in body, WHY in body), (w.choice != "complete_fix", False))
+                self.assertEqual("re-read a on every request" in body, w.choice == "complete_fix", "the reviewed inventory")
+
+    def test_reviewed_terms_that_contradict_the_evidence_start_nothing(self):
+        from factonio.orchestrator import retry_review
+
+        real = retry_review.review_retry_terms
+        with retry_world() as w, mock.patch.object(retry_review, "review_retry_terms", lambda *a, **k: other_base(real(*a, **k))):
+            before = w.cards()
+            w.commit(reviewed=True)
+            self.assertEqual([(o.reason, "the base is not" in o.detail) for o in rc.drain(None)], [("missing_proof", True)])
+            self.assertEqual(w.cards(), before)
+
     def test_a_verification_problem_is_one_pm_handoff_and_never_a_card(self):
         with retry_world(unit=None, choice="verification_problem") as w:
             before, tips = w.cards(), w.branches()
@@ -244,6 +266,8 @@ class TestStaleAuthority(WorldCase):
             self.assert_starts_nothing(w, "evidence_changed")
 
     def test_changed_deliveries_reviews_and_registrations_start_nothing(self):
+        from factonio.config.config import spec_file_path
+
         def rewind(w: world.RetryWorld) -> None:
             _git(w.repo, "branch", "-f", BRANCH, "main")
 
@@ -267,6 +291,7 @@ class TestStaleAuthority(WorldCase):
                                      "evidence_changed"),
             "another registered Repository": (lambda w: _set_repo_field("acme-svc", repo="acme/other"), "repository_changed"),
             "another mode": (lambda w: world._mode("quick"), "evidence_changed"),
+            "another Specification": (lambda w: spec_file_path(WS).write_text("# Other\n", encoding="utf-8"), "evidence_changed"),
         }
         for name, (change, reason) in cases.items():
             with self.subTest(name), retry_world() as w:
@@ -319,6 +344,14 @@ class TestWaitsAndFailures(WorldCase):
                              [("held", "plan_approval", rn.OWNER)])
             self.assertEqual(w.cards(), before)
 
+    def test_a_store_that_cannot_be_read_now_proves_no_change(self):
+        with retry_world() as w:
+            w.commit()
+            with mock.patch("factonio.orchestrator.retry_pins.finding_facts", side_effect=sqlite3.OperationalError("locked")):
+                self.assertEqual([(o.disposition, o.reason) for o in rc.drain(None)], [("retrying", "transient")])
+            w.make_due()
+            self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
+
     def test_an_unreadable_forge_is_retried_escalated_once_and_recovers(self):
         with retry_world(hosted=True) as w:
             before, ok = w.cards(), dict(w.forge.views)
@@ -350,6 +383,12 @@ class TestWaitsAndFailures(WorldCase):
             with mock.patch.object(rc, "reconcile", first_fails), self.assertLogs("factonio.retry_continuation", "WARNING"):
                 rc.drain(None)
             self.assertEqual(len(set(calls)), 2)
+
+
+def other_base(terms: dict[str, Any]) -> dict[str, Any]:
+    reviewed = terms["evidence"]["reviewed"]
+    return {**terms, "evidence": {**terms["evidence"], "reviewed": {
+        **reviewed, "change": {**reviewed["change"], "base_branch": "release"}}}}
 
 
 def enroll_many(count: int, *, settled: bool = False, due_at: float = 1.0) -> list[str]:

@@ -16,8 +16,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
-from ..config.config import resolve_publish_policy
+from ..config.config import get_root_hermes_home_path, resolve_publish_policy, spec_file_path
 from ..foundation.registries import resolve_repo_forge_id
+from ..foundation.run_files import confined_document
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, board_generation, load_runs_by_task, open_board_ro, query_workstream_cards, resolve_kanban_db_path,
 )
@@ -39,7 +40,7 @@ from ..verification.review_correction import (
 )
 from .common import facade
 from .finding_retry import NO_ROUTE, SelectedRetry, change_publication, finding_facts
-from .guards import mechanical_receipts, pinned, resolved_mode
+from .guards import StoreUnreadable, mechanical_receipts, pinned, resolved_mode
 from .integration import bound_build_base, checkout_path, current_binding
 
 _EVIDENCE_PHASES = frozenset({"build", ASSESS_PHASE, SPECIALIST_PHASE, *VERIFY_PHASES})
@@ -117,22 +118,29 @@ def _integration(workstream: str) -> Optional[dict[str, Any]]:
     return {"branch": bind.branch, "revision": bind.revision, "repo_slug": bind.repo_slug}
 
 
+def _spec_identity(workstream: str) -> str:
+    token = confined_document(get_root_hermes_home_path(), spec_file_path(workstream))[1]
+    if token == "unreadable":
+        raise StoreUnreadable("the Workstream's spec.md cannot be read")
+    return token
+
+
 def _registration(repo: Mapping[str, Any]) -> dict[str, Any]:
     return {"slug": repo["slug"], "repo": repo["repo"], "path": str(checkout_path(repo)),
             "forge": resolve_repo_forge_id(repo), "host": repo.get("host")}
 
 
 def read_pins(repo: Mapping[str, Any], workstream: str, unit: Optional[str], choice: str, *,
-              board: Optional[str]) -> dict[str, Any]:
+              board: Optional[str], strict: bool = False) -> dict[str, Any]:
     """The evidence of a decision ``choice`` for ``unit`` as the stores record it now; what cannot be proven is named in
-    ``gaps``, never guessed."""
+    ``gaps``, never guessed. ``strict`` raises `StoreUnreadable` for a store that cannot be read: that proves no change."""
     pins: dict[str, Any] = {"schema": 1, "workstream": workstream, "unit": unit, "choice": choice, "gaps": []}
     try:
         db = resolve_kanban_db_path(board)
         pins.update(board=board_generation(db), repo=_registration(repo))
         status, tasks, runs = query_workstream_cards(db, workstream=workstream)
         if status != "ok":
-            raise ValueError(f"kanban.db is {status}")
+            raise StoreUnreadable(f"kanban.db is {status}")
         pins["origin"] = [str(r["id"]) for r in query_decisions_in_append_order(
             ("start_workstream", WORKSTREAM_BOARD_DECISION), workstream=workstream)]
         mode = resolved_mode(workstream, tasks, runs)
@@ -155,7 +163,10 @@ def read_pins(repo: Mapping[str, Any], workstream: str, unit: Optional[str], cho
                               if e["status"] == "open"],
                     receipts=[str(r["id"]) for r in receipts])
         pins.update(_delivery(facts, builds, receipts))
+        pins["spec"] = _spec_identity(workstream)
     except _UNREADABLE as exc:
+        if strict and isinstance(exc, OSError | sqlite3.Error | StateUnknown | StoreUnreadable):
+            raise StoreUnreadable(f"the evidence of the decision cannot be read now ({type(exc).__name__})") from None
         pins["gaps"].append(str(exc) or type(exc).__name__)
     return pins
 
@@ -214,8 +225,9 @@ def _moved(detail: str) -> Outcome:
 
 
 def require_current(repo: Mapping[str, Any], pins: Mapping[str, Any], *, board: Optional[str]) -> None:
-    """`ContinuationRefused` unless every pinned fact still reads the same."""
-    stale = continuation_step(pins, read_pins(repo, pins["workstream"], pins["unit"], pins["choice"], board=board))
+    """`ContinuationRefused` unless every pinned fact still reads the same, `StoreUnreadable` when that cannot be read."""
+    stale = continuation_step(pins, read_pins(repo, pins["workstream"], pins["unit"], pins["choice"], board=board,
+                                              strict=True))
     if stale is not None:
         raise ContinuationRefused(stale)
 
