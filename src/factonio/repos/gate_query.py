@@ -28,6 +28,10 @@ query($owner: String!, $name: String!, $number: Int!, $threadsCursor: String, $c
       headRefName
       headRefOid
       baseRefName
+      baseRefOid
+      additions
+      deletions
+      changedFiles
       isCrossRepository
       headRepository { nameWithOwner }
       mergeable

@@ -45,8 +45,9 @@ from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..verification.promise_wait import awaits_reply as awaits_reply
 from ..trail import receipt_history_from_trail, rejection_dismissals
+from ..trail.reserved_rows import round_links_on
 from ..verification.retry_charges import NO_RECORDS
-from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, specialists, stack_parent, store, taxonomy
+from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
 from . import specialist_reruns, unit_history
 from .work_facts import last_activity, work_facts
 from .intervention_reads import load_blocks
@@ -280,15 +281,14 @@ def _merge_gate(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], fact
 
 
 def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
-                 rounds: Optional[Sequence[Sequence[Card]]] = None, *,
-                 countersigns: Optional[Any] = None, retry: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+                 rounds: Optional[Sequence[Sequence[Card]]], history: unit_history.UnitHistory,
+                 retry: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """The served detail of one Unit row whose ``merged`` is already its `lifecycle_unit` resolution."""
     if (change := change_view(unit, facts)) is None and unit["merged"]:
         unit = {**unit, "merged": False}  # no servable Change to rest it on: never claim merged (fail closed)
     gate = unit_gate_snapshot(unit, facts.meta.get("change_gates"))
     rounds = unit_rounds(unit["cards"]) if rounds is None else rounds
     flow, roots = stage_flow(unit, gate, facts.attempts, rounds), facts.host_roots
-    history = unit_history.unit_history(unit, facts, panels, countersigns=countersigns)
     key = served_text(unit["key"], roots=roots)
     merge_gate = _merge_gate(unit, gate, facts)
     gate_state = merge_state(unit, gate, flow[2]["status"], bool(merge_gate and merge_gate["ready_to_land"]),
@@ -405,6 +405,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     framing_raw = [c for c in _framing_raw(facts, unit_rows) if str(c.get("id")) not in amends]
     detail_arenas = [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None]
     countersigns = unit_history.index_countersigns(rows)
+    served = [lifecycle_unit(u, facts) for u in unit_rows]
+    histories = [unit_history.unit_history(u, facts, panels, countersigns=countersigns) for u in served]
     latest_ms, undated_ms = last_activity(facts, summary["latest_activity_at"])
     detail = dependencies.attach({
         "workstream": facts.workstream,
@@ -414,8 +416,9 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
         "status_label": STATUS_LABELS[status], "status_reason": status_reason(status, summary),
         "tone": STATUS_TONES[status],
-        "units": [_unit_detail(lifecycle_unit(u, facts), facts, panels, r, countersigns=countersigns, retry=v)
-                  for u, r, v in zip(unit_rows, rounds, retry, strict=True)],
+        "units": sidebar.with_sidebar([sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h)
+                                       for u, r, h, v in zip(served, rounds, histories, retry, strict=True)],
+                                      facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns, retired.units, retired.builds, views),
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
@@ -470,7 +473,7 @@ SUMMARY_KEYS: tuple[str, ...] = (
 
 UNIT_SUMMARY_KEYS: tuple[str, ...] = ("key", "title", "state", "spine", "badge", "tone", "change", "featured_stage",
                                       "merge_state", "activity", "status_line", "active_seconds", "live_anchors_ms",
-                                      "need", "retry_summary", "queue_reason", "stage_hints")
+                                      "need", "retry_summary", "queue_reason", "stage_hints", "sidebar")
 
 
 def summary_of(detail: Mapping[str, Any], needs: Sequence[Mapping[str, Any]],
@@ -717,6 +720,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
         ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
     gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
+    links = round_links_on(tconn, names)
     batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
     for ws in names:
         mine = by_ws.get(ws, [])
@@ -726,7 +730,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})

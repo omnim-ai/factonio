@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHEMAS_REL = "dashboard/schemas.py"
 # every file `dashboard/schemas.py` runs or loads, in digest order
 SCHEMA_RELS = (SCHEMAS_REL, "dashboard/schemas_actions.py", "dashboard/schemas_history.py", "dashboard/schemas_dependencies.py", "dashboard/schemas_insights.py",
-               "dashboard/schemas_status.py", "dashboard/schemas_resources.py", "dashboard/schemas_work.py")
+               "dashboard/schemas_status.py", "dashboard/schemas_resources.py", "dashboard/schemas_sidebar.py", "dashboard/schemas_work.py")
 GENERATOR_REL = "tools/generate_api_types.py"
 INPUTS_REL: tuple[str, ...] = (*SCHEMA_RELS, GENERATOR_REL)
 OUTPUT_REL = "src/desktop/types/api.generated.ts"
