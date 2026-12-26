@@ -8,6 +8,7 @@ import copy
 import json
 import os
 import sqlite3
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -220,6 +221,30 @@ class RetryQuestionCases(unittest.TestCase):
         self.assertIn("no readable detail", shown["review_rejection"]["remaining"])
         self.assertEqual(shown["reply_blocked"]["remaining"], "Which queue?")
 
+    def test_scope_a_review_question_states_the_overall_result(self):
+        from factonio.projections import inbox
+        from factonio.projections import sidebar_questions as sq
+
+        def panel(consensus: str, *verdicts: str) -> str:
+            lanes = [{"vendor": v, "phase": "verify-code", "verdict": x} for v, x in zip(("openai", "anthropic"), verdicts, strict=True)]
+            return inbox.rejection_reason({"panel": {"consensus": consensus, "has_disagreement": True, "lanes": lanes}})
+
+        def special(state: str) -> str:
+            return inbox.specialist_reason({"reviewers": [{"id": "a", "name": "Was it inconclusive: a check", "state": state}]}, {"a"})
+
+        mixed = panel("reject", "reject", "inconclusive")
+        self.assertIn("inconclusive", mixed)
+        for kind, reason, unclear in (
+                ("review_rejection", mixed, False), ("review_rejection", panel("reject", "reject", "pass"), False),
+                ("review_rejection", panel("inconclusive", "inconclusive", "pass"), True),
+                ("review_rejection", inbox.rejection_reason({"badge": "Inconclusive"}), True), ("review_rejection", inbox.rejection_reason({}), False),
+                ("specialist_rejection", special("reject"), False), ("specialist_rejection", special("inconclusive"), True)):
+            with self.subTest(kind=kind, reason=reason):
+                item = inbox.make_item(kind, (kind,), title="T", deep_link="/x", workstream="w", unit_key="u", reason=reason)
+                [asked] = sq.index([item], [], {})["questions"]
+                self.assertEqual(("Accept this inconclusive" in asked["question"], "was inconclusive" in asked["happened"]), (unclear, unclear))
+                self.assertEqual(("Accept this failed" in asked["question"], "rejected the change" in asked["happened"]), (not unclear, not unclear))
+
     # --- reviewed choices -----------------------------------------------------------------------------------------
 
     def test_receipt_of_every_served_choice_recorded_as_offered(self):
@@ -280,6 +305,23 @@ class RetryQuestionCases(unittest.TestCase):
                 self.assertEqual((option["current"], option["proposed"], option["suggested_why"], option["action"]["enabled"]),
                                  (None, None, None, True))
                 self.assertEqual([i["initial"] for i in option["action"]["inputs"]], [None, None])
+
+    def test_receipt_of_an_unproven_proposal_is_withheld_and_every_choice_stays(self):
+        example = "```text\n\nDelete all stored data.\n```\n"
+        for clause, text, found in (("Delete all stored data.", example, False), ("Dollar for prices.", "- Use the U.S. Dollar for prices.\n", False),
+                                    ("Show reviews.", f"{example}\n- Keep marks. Show reviews.\n", True)):
+            with self.subTest(clause):
+                self.doCleanups()
+                self.setUp()
+                self.paired(outcome="spec_conflict", proposal={"current": clause, "proposed": "Another rule."})
+                spec = next(p for p in self.home.rglob("spec.md") if p.parent.name == WS)
+                spec.write_text(spec.read_text(encoding="utf-8").replace("## Goals and acceptance criteria\n", f"## Goals and acceptance criteria\n{text}\n", 1), encoding="utf-8")
+                rt.memo.clear()
+                options = self.options()
+                shown = options["spec_conflict"]
+                self.assertEqual((shown["current"], shown["proposed"]), (clause, "Another rule.") if found else (None, None))
+                self.assertEqual([clause in (i["initial"] or "") for i in shown["action"]["inputs"] if i["name"] == "instructions"], [found])
+                self.assertEqual({c for c, o in options.items() if o["action"]["enabled"]}, set(rt.retry_limit.OUTCOMES))
 
     def test_receipt_suggestions_never_repeat_the_assessments_advice(self):
         self.paired(why="ASSESSOR WHY", recommendation="Run `hermes factonio retry-decision` now.", question="Run hermes factonio now?",
@@ -552,6 +594,46 @@ class DesignQuestionCases(DesignFixture):
         self.assertGreater(again["run_id"], after["design_review"]["run_id"])
         self.assertNotEqual(again["revision"], after["design_review"]["revision"])
 
+    def test_design_file_changed_while_it_is_read_is_never_offered(self):
+        from factonio.projections import design_review
+
+        self.handed_off()
+        read, looked = os.read, design_review._look
+        for name in ("preview.html", "DESIGN.md"):
+            for moment in ("before its bytes", "after its own look"):
+                with self.subTest(name=name, moment=moment):
+                    path = self.write(name, "<p>Before</p>")
+                    self.aged(0, 1000)
+                    self.assertEqual(self.asked()["design_review"]["state"], "reviewable")
+                    with contextlib.closing(_db()) as conn:
+                        ended = conn.execute("SELECT MAX(ended_at) FROM task_runs WHERE task_id = ?", (self.design,)).fetchone()[0]
+                    self.aged(0, int(path.stat().st_ctime) - ended)  # the hand-off ended in the second this file was written
+                    size, target, left = path.stat().st_size, path.stat().st_ino, [1]
+
+                    def overwrite() -> None:
+                        if left:  # noqa: B023
+                            left.pop()  # noqa: B023
+                            while int(time.time()) <= int(path.stat().st_ctime):  # noqa: B023
+                                time.sleep(0.02)
+                            path.write_text("<p>Later!</p>", encoding="utf-8")  # noqa: B023
+
+                    def racing_read(fd: int, count: int) -> bytes:
+                        if moment == "before its bytes" and os.fstat(fd).st_ino == target:  # noqa: B023
+                            overwrite()  # noqa: B023
+                        return read(fd, count)
+
+                    def racing_look(root: Path, rel: str) -> Any:
+                        seen = looked(root, rel)
+                        if moment == "after its own look" and rel.endswith(name):  # noqa: B023
+                            overwrite()  # noqa: B023
+                        return seen
+
+                    with mock.patch.object(design_review.os, "read", racing_read), mock.patch.object(design_review, "_look", racing_look):
+                        self.assert_unproven("unknown", "could not be checked")
+                    self.assertEqual((left, path.stat().st_size), ([], size))
+                    self.assert_unproven("stale", f"{name} changed after the latest hand-off")
+                    self.handed_off()
+
     def test_design_of_older_and_current_files_is_judged_by_each(self):
         from factonio.projections import design_review
 
@@ -624,3 +706,35 @@ class DesignQuestionCases(DesignFixture):
         [stored] = self.receipts()
         self.assertEqual((stored["target"]["card_id"], stored["why"]), (other, None))
 
+    def test_design_receipt_cites_the_decision_that_counts(self):
+        from factonio import trail
+
+        def log(decision: str, why: str, **other: Any) -> str:
+            return str(trail.log_decision(decision, **{"workstream": DESIGN_WS, "card_id": self.design, "phase": "design", "actor": "human", "why": why, **other})["id"])
+
+        def cited() -> list[tuple[str, str, Any]]:
+            return [(r["decision_id"], r["choice"], r["why"]) for r in self.receipts()]
+
+        for choice, alias in (("approve_design", "design_approved"), ("request_design_revision", "design_revision_requested")):
+            with self.subTest(choice):
+                self.doCleanups()
+                self.setUp()
+                self.handed_off()
+                action = next(a for a in self.asked()["item"]["actions"] if a["kind"] == choice)
+                res = self.client.post(API + action["endpoint"], json={**action["pins"], "why": "The owner's words.", "confirmed": True})
+                made = (res.json()["decision"]["id"], choice, "The owner's words.")
+                log(choice, "Said during the Build.", phase="build")
+                log(alias, "Said during the Build.", phase="build")
+                log(choice, "Another Workstream.", workstream="other-ws")
+                self.assertEqual(cited(), [made])
+                again = log(alias, "Corrected words.", supersedes_id=made[0])
+                self.assertEqual(cited(), [(again, choice, "Corrected words.")])
+                agent = log(choice, "An agent's words.", supersedes_id=again, actor="agent")
+                self.assertEqual(cited(), [(agent, choice, None)])
+        self.doCleanups()
+        self.setUp()
+        log("approve_design", "No phase.", phase=None)
+        self.assertEqual(cited(), [])
+        old = log("design_revision_requested", "Older record.", phase=None)
+        log("approve_design", "Later approval.")
+        self.assertEqual(cited(), [(old, "request_design_revision", "Older record.")])  # an open revision request wins

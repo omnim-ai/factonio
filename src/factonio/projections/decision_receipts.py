@@ -12,8 +12,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.retry_decision import claims_review
-from ..foundation.vocabulary import DESIGN_DECISION_CHOICES
-from ..metrics.design_decision import effective_choices
+from ..metrics.design_decision import effective_rows
 from ..metrics.workstream_summary import norm_phase
 from ..verification.findings_ledger import unit_builds
 from ..verification.panel import classify_phase_from_card, parse_unit_slug
@@ -135,12 +134,6 @@ def design_receipts(facts: WorkstreamFacts) -> Optional[list[Receipt]]:
     if facts.receipt_rows is None:
         return None
     cards = {str(c.get("id")) for c in facts.cards if norm_phase(c) == "design"}
-    rows = [r for r in facts.receipt_rows.values() if str(r.get("decision")).strip().lower() in DESIGN_DECISION_CHOICES
-            and r.get("workstream") == facts.workstream]
-    newest = dict[str, Receipt]()
-    for card_id, choice in effective_choices(rows).items():
-        row = next(r for r in reversed(rows) if r.get("card_id") == card_id and not r.get("is_superseded")
-                   and DESIGN_DECISION_CHOICES[str(r["decision"]).strip().lower()] == choice)
-        if card_id in cards:
-            newest[card_id] = _receipt(row, "design", choice, facts.workstream, facts.host_roots, card_id=safe_card_id(card_id))
-    return list(newest.values())
+    rows = [r for r in facts.receipt_rows.values() if r.get("workstream") == facts.workstream]
+    return [_receipt(row, "design", choice, facts.workstream, facts.host_roots, card_id=safe_card_id(card_id))
+            for card_id, (choice, row) in effective_rows(rows).items() if card_id in cards]

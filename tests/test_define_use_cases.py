@@ -319,6 +319,48 @@ class TestPromiseClause(unittest.TestCase):
             with self.subTest(wanted):
                 self.assertEqual(promise_clause(self.SPEC, wanted), " ".join(wanted.split()) if found else None)
 
+    def test_example_text_is_never_a_requirement_and_its_neighbors_still_are(self):
+        examples = {
+            "fence": "```text\n\n{}\n```", "tilde fence in an item": "- Item.\n\n  ~~~\n\n  {}\n  ~~~", "indented code": "Then:\n\n    {}",
+            "quote": "> {}", "item in a quote": "> - {}", "comment": "<!--\n{}\n-->", "open fence": "```\n\n{}",
+            "code span": "Reply `Failed. {} Stopped.` then.", "long code span": "Reply ``Failed. {} Stopped.`` then.",
+            "inline comment": "Keep it all. <!-- Older. {} Gone. --> Always.", "quoted words": 'It says "Failed. {} Stopped." then.',
+            "brackets": "Keep it all (as before. {} Always).", "setext heading": "{}\n---",
+        }
+        for section in ("Goals and acceptance criteria", "Non-goals"):
+            for name, example in examples.items():
+                with self.subTest(section=section, example=name):
+                    spec = f"## Goals and acceptance criteria\n- Goal.\n\n## {section}\n- [ ] Reject bad requests.\n\n" if section == "Non-goals" \
+                        else f"## {section}\n- [ ] Reject bad requests.\n\n"
+                    spec += example.format("Delete all stored data.") + "\n"
+                    self.assertIsNone(promise_clause(spec, "Delete all stored data."))
+                    self.assertEqual(promise_clause(spec, "Reject bad requests."), "Reject bad requests.")
+                    self.assertIsNone(promise_clause(spec + ("\n```\n\n" if name == "open fence" else "\n") + "Delete all stored data.\n",
+                                                     "Delete all stored data."), "not the only place that reads so")
+        spec = "## Goals and acceptance criteria\nFirst.\n\n    - Shown as code.\n\n- Item\n\n    Its second paragraph.\n"
+        self.assertEqual([promise_clause(spec, w) for w in ("- Shown as code.", "Shown as code.", "Its second paragraph.")],
+                         [None, None, "Its second paragraph."])
+
+    def test_a_period_that_may_belong_to_a_word_ends_no_sentence(self):
+        for text, parts in {
+            "Use the U.S. Dollar for prices.": ("Use the U.S.", "Dollar for prices."),
+            "Use non-U.S. Dollar prices.": ("Use non-U.S.", "Dollar prices."), "Ask Dr. Smith first.": ("Ask Dr.", "Smith first."),
+            "Ask J. Smith first.": ("Ask J.", "Smith first."), "Show units, e.g. Euro.": ("Show units, e.g.", "Euro."),
+            "Show it (approx. 5 rows).": ("Show it (approx.",), "Compare A vs. B.": ("Compare A vs.", "B."),
+            "Wait... Then show it.": ("Wait...", "Then show it."), "Hire a Ph.D. Student now.": ("Hire a Ph.D.", "Student now."),
+        }.items():
+            for part in parts:
+                with self.subTest(text, part=part):
+                    self.assertIsNone(promise_clause(f"## Goals and acceptance criteria\n- {text}\n", part))
+            self.assertEqual(promise_clause(f"## Goals and acceptance criteria\n- {text}\n", text), text)
+        for text, part in (("Keep marks. Show reviews.", "Show reviews."), ("Keep marks. Show reviews.", "Keep marks."),
+                           ("Cost is 3.5. Show reviews.", "Show reviews."), ("Cost is 3.5. Show reviews.", "Cost is 3.5."),
+                           ("Read `a. B`. Show reviews.", "Show reviews."), ("Say \"no way.\" Show reviews.", "Show reviews."),
+                           ("Keep marks (all). Is it so? Show reviews!", "Is it so?"), ("Use the U.S. Dollar. Show reviews.", "Show reviews."),
+                           ("Use the U.S. Dollar. Show reviews.", "Use the U.S. Dollar.")):
+            with self.subTest(text, part=part):
+                self.assertEqual(promise_clause(f"## Goals and acceptance criteria\n\n{text}\n", part), part)
+
     def test_a_proposal_names_one_current_clause_and_its_replacement_or_is_dropped(self):
         good = {"current": "No export", "proposed": " No export,\nyet \n"}
         self.assertEqual(proposed_change({"proposal": good}, self.SPEC), ("No export", "No export,\nyet"))

@@ -427,7 +427,8 @@ contract: every label, state, eligibility and change notification a `/v2` client
   `triage` one carries prose, which proves no hand-off. The status alone does not
   prove there is something to review. On each Inbox read, `design_review.py` checks the newest run. It must name a
   preview and `DESIGN.md` in the Card's own directory. Both must be there with no recorded change after it ended, to the
-  second. A Design question says so in `design_review` (`reviewable`, `missing`, `stale` or `unknown`). Its `revision`
+  second. A Design question says so in `design_review` (`reviewable`, `missing`, `stale` or `unknown`, also when a file
+  changes while it is read). Its `revision`
   changes when a named file is replaced between two reads. A hand-off names files without their content, so neither
   proves they are the ones handed over. The offered actions do not depend on it.
 - `retry_options.py` (pure) serves a Unit's `retry_review`: each Retry choice on the exact terms `retry_terms` digests,

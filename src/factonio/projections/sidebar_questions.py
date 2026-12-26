@@ -73,7 +73,7 @@ def _said(*values: Any) -> Optional[str]:
 
 def _review_lines(item: Item, rejection: Optional[Fact]) -> Lines:
     name = _REVIEWS[item["kind"]]
-    unclear = "inconclusive" in str(item["reason"])
+    unclear = str(item["reason"]).partition(":")[0].endswith(" inconclusive")  # the overall result; lanes and names follow
     index = None if rejection is None else rejection["round_index"]
     where = "" if index is None else f" in round {index}"
     return {"question": f"Accept this {'inconclusive' if unclear else 'failed'} {name}?",

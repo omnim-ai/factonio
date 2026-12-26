@@ -136,8 +136,10 @@ def check(fact: Mapping[str, Any], root: Path) -> Fact:
         return _result(MISSING, fact["gap"], fact["run_id"])
     names = [*fact["previews"], NOTES]
     try:
-        seen = [_look(root, f"plugin-data/{PLUGIN_ID}/runs/{fact['dir']}/{name}") for name in names]
+        seen, again = ([_look(root, f"plugin-data/{PLUGIN_ID}/runs/{fact['dir']}/{name}") for name in names] for _ in range(2))
     except OSError:
+        return _result(UNKNOWN, NOT_READ, fact["run_id"])
+    if seen != again:  # a file changed while they were read, so the times and bytes may belong to different contents
         return _result(UNKNOWN, NOT_READ, fact["run_id"])
     for name, file in zip(names, seen, strict=True):
         if file is None or file.blank:

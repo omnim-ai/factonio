@@ -38,11 +38,16 @@ class Heading(NamedTuple):
     title: str
 
 
-def markdown_headings(text: str) -> list[Heading]:
-    """Every heading the CommonMark parser reports, in document order. Raises `ImportError` without markdown-it-py."""
+def _tokens(text: str) -> list[Any]:
+    """The CommonMark block tokens of ``text``. Raises `ImportError` without markdown-it-py."""
     from markdown_it import MarkdownIt
 
-    tokens = MarkdownIt("commonmark").parse(text)
+    return list(MarkdownIt("commonmark").parse(text))
+
+
+def markdown_headings(text: str) -> list[Heading]:
+    """Every heading the CommonMark parser reports, in document order. Raises `ImportError` without markdown-it-py."""
+    tokens = _tokens(text)
     return [Heading(int(tok.tag[1:]), tok.map[0], tok.map[1], tokens[i + 1].content)
             for i, tok in enumerate(tokens) if tok.type == "heading_open" and tok.map]
 
@@ -87,18 +92,34 @@ def has_use_cases(text: str) -> bool:
 
 # --- The promise: Goals and Non-goals -----------------------------------------------------------------------------
 
-_ITEM_RE = re.compile(r"\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?")
-_SENTENCE_END_RE = re.compile(r"[.!?][\"')\]`*_\u201d\u2019]*\Z")
+_CHECKBOX_RE = re.compile(r"\A\[[ xX]\]\s+")
+_SENTENCE_END_RE = re.compile(r"([\w.]*[.!?])[\"')\]`*_\u201d\u2019]*\Z")
+# A period after one of these may belong to the word: `U.S.`, `J.`, an ellipsis, a short capitalized title (`Dr.`) or a
+# common abbreviation. shortcut: a longer unlisted one still reads as an end; list it when one turns up.
+_ABBREVIATED_RE = re.compile(
+    r"(?:[^\W\d_]{1,3}\.)+[^\W\d_]{1,3}\.|[^\W\d_]\.|[\w.]*\.\.|[A-Z][a-z]{1,3}\.|"
+    r"(?i:al|approx|ca|cf|ch|co|corp|dept|eds?|eq|est|etc|excl|ext|figs?|hrs?|inc|incl|lbs?|ltd|max|mins?|misc|nos?|oz|pp|pt|"
+    r"refs?|resp|secs?|temp|univ|viz|vols?|vs)\.")
+_PAIRS = (("(", ")"), ("[", "]"), ("\u201c", "\u201d"))
 
 
-def _promise_section(lines: Sequence[str], headings: Sequence[Any], title: str) -> list[str]:
-    """The first level-2 ``title`` section (heading included, up to the next level-1 or level-2 heading), each line
-    without trailing whitespace and trailing blank lines dropped."""
+class _Text(NamedTuple):
+    text: str  # white space folded, without its list mark and checkbox
+    required: bool  # a paragraph or list item of the promise itself, not an example, a quote or HTML
+    plain: bool  # no inline HTML, so its sentences can be told apart
+
+
+def _promise_range(headings: Sequence[Heading], title: str, line_count: int) -> range:
+    """The lines of the first level-2 ``title`` section: its heading, up to the next level-1 or level-2 heading."""
     first = next((i for i, h in enumerate(headings) if h.level == 2 and h.title == title), None)
     if first is None:
-        return []
-    end = next((h.start for h in headings[first + 1:] if h.level <= 2), len(lines))
-    out = [line.rstrip() for line in lines[headings[first].start:end]]
+        return range(0)
+    return range(headings[first].start, next((h.start for h in headings[first + 1:] if h.level <= 2), line_count))
+
+
+def _promise_section(lines: Sequence[str], headings: Sequence[Heading], title: str) -> list[str]:
+    """The `_promise_range` of ``title``, each line without trailing whitespace and trailing blank lines dropped."""
+    out = [lines[i].rstrip() for i in _promise_range(headings, title, len(lines))]
     while out and not out[-1]:
         out.pop()
     return out
@@ -117,41 +138,47 @@ def promise_digest(spec_text: str) -> Optional[str]:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _clauses(section: Sequence[str]) -> list[str]:
-    """The list items and paragraphs under one section's headings, each folded to one line without its list mark."""
-    out, fresh = list[str](), True
-    for line in section:
-        mark = _ITEM_RE.match(line)
-        if not line.strip() or line.startswith("#"):
-            fresh = True
-        elif fresh or mark is not None:
-            out.append(" ".join((line[mark.end():] if mark else line).split()))
-            fresh = False
-        else:
-            out[-1] += " " + " ".join(line.split())
+def _promise_texts(spec_text: str) -> list[_Text]:
+    """Every text block under the headings of Goals and Non-goals, as the CommonMark parser bounds it."""
+    headings, count = markdown_headings(spec_text), len(LINE_BREAK_RE.split(spec_text))
+    sections = [_promise_range(headings, title, count) for title in (GOALS_TITLE, NON_GOALS_TITLE)]
+    out, quoted, opened = list[_Text](), 0, ("", "")  # ``opened``: the types of the two tokens before this one
+    for tok in _tokens(spec_text):
+        quoted += tok.nesting if tok.type.startswith("blockquote") else 0
+        if tok.content and opened[1] != "heading_open" and any(tok.map[0] in lines for lines in sections):
+            text = _CHECKBOX_RE.sub("", tok.content) if opened[0] == "list_item_open" else tok.content
+            out.append(_Text(" ".join(text.split()), tok.type == "inline" and not quoted,
+                             all(child.type != "html_inline" for child in tok.children or ())))
+        opened = (opened[1], tok.type)
     return out
+
+
+def _ends(text: str) -> bool:
+    """Does ``text`` end where a sentence surely does: at its mark, no abbreviation, with no quote, bracket or code open?"""
+    end = _SENTENCE_END_RE.search(text)
+    return end is not None and _ABBREVIATED_RE.fullmatch(end[1]) is None \
+        and all(text.count(a) == text.count(b) for a, b in _PAIRS) and text.count('"') % 2 == text.count("`") % 2 == 0 \
+        and "``" not in text
 
 
 def _whole(before: str, clause: str, after: str) -> bool:
     """Is ``clause`` one or more whole sentences between ``before`` and ``after`` of the same list item or paragraph?"""
-    opens = not before or before.endswith(" ") and _SENTENCE_END_RE.search(before.rstrip()) is not None \
-        and not clause[0].islower()
-    closes = not after or after.startswith(" ") and _SENTENCE_END_RE.search(clause) is not None \
-        and not after.lstrip()[0].islower()
+    opens = not before or before.endswith(" ") and _ends(before.rstrip()) and not clause[0].islower()
+    closes = not after or after.startswith(" ") and _ends(clause) and not after.lstrip()[0].islower()
     return opens and closes
 
 
 def promise_clause(spec_text: str, wanted: str) -> Optional[str]:
     """The clause of ``spec_text``'s promise (Goals and Non-goals) that reads exactly ``wanted``, white space folded: a
-    whole list item or paragraph, or whole sentences of one. ``None`` when the promise does not hold it exactly once or
-    holds it only inside a longer sentence. `ImportError` as for `promise_digest`."""
-    headings, lines = markdown_headings(spec_text), LINE_BREAK_RE.split(spec_text)
-    clauses = [c for title in (GOALS_TITLE, NON_GOALS_TITLE) for c in _clauses(_promise_section(lines, headings, title))]
+    whole list item or paragraph, or whole sentences of one. ``None`` when the promise does not hold it exactly once
+    (examples and quotes count), or holds it only in an example or quote or where it may be part of a longer sentence.
+    `ImportError` as for `promise_digest`."""
     clause = " ".join(wanted.split())
-    if not clause or sum(c.count(clause) for c in clauses) != 1:
+    texts = [t for t in _promise_texts(spec_text) if clause and clause in t.text]
+    if len(texts) != 1 or texts[0].text.count(clause) != 1 or not texts[0].required:
         return None
-    before, _, after = next(c for c in clauses if clause in c).partition(clause)
-    return clause if _whole(before, clause, after) else None
+    before, _, after = texts[0].text.partition(clause)
+    return clause if not before and not after or texts[0].plain and _whole(before, clause, after) else None
 
 
 def proposed_change(metadata: Any, spec_text: Optional[str]) -> Optional[tuple[str, str]]:
