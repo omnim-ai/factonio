@@ -433,7 +433,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     }, facts.spec_text, [u["cards"] for u in unit_rows], rounds)
     items = {_unit_key(u["key"], facts.host_roots): v["item"] for u, v in zip(unit_rows, retry, strict=True)
              if v is not None and v["item"] is not None}
-    return detail, {**attention, "gates": gates, "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "rejections": {
+    reasons = {_unit_key(u["key"], facts.host_roots): v["blocked_reason"] for u, v in zip(unit_rows, retry, strict=True) if v is not None}
+    return detail, {**attention, "gates": gates, "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "retry_reasons": reasons, "rejections": {
         _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(unit_rows, facts),
                     "sidebar": sidebar.recorded(served, [u["key"] for u in details], leads, facts),
                     "stack_waits": dependencies.stack_waits(detail, [u["cards"] for u in unit_rows], rounds, facts.stacks),

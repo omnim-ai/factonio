@@ -11,7 +11,7 @@ import type { TaxonomyResponse, WorkstreamListResponse, WorkstreamSummaryV2 } fr
 import { AuditLink } from '../rail/NavLink'
 import { domId } from '../rail/UnitSpine'
 import { WorkstreamMenu, noUnitsCopy } from '../rail/WorkstreamMenu'
-import { useStatusLabel } from '../work/data'
+import { useStatusLabels } from '../work/data'
 import { listQuery, useOlderPages, useRepos, useTaxonomy, useWorkstreamList } from './data'
 import type { ListFilters } from './data'
 import type { Go, WsRoute } from './route'
@@ -30,10 +30,9 @@ export interface Current { readonly ws: string | null; readonly unit: string | n
  * served reason under its title). Its gates are
  * not repeated here: they are the `Needs you` section at the top of the same column (DESIGN V4).
  */
-function WorkstreamCard({ ctx, w, repo, taxonomy, go, current }: { ctx: PluginContext; repo: string | null; w: WorkstreamSummaryV2; taxonomy: TaxonomyResponse | undefined; go: Go; current: Current }) {
+function WorkstreamCard({ ctx, w, label, taxonomy, go, current }: { ctx: PluginContext; label: string; w: WorkstreamSummaryV2; taxonomy: TaxonomyResponse | undefined; go: Go; current: Current }) {
   const here = current.ws === w.workstream
   const byKey = byUnitKey(w.units)
-  const label = useStatusLabel(ctx, w, repo)
   return <article className="fc2-ws" data-ws={w.workstream} data-status={w.status} data-current={here && current.unit === null ? 'true' : 'false'}>
     <header key="h" className="fc2-ws-head">
       <h3 key="t" className="fc2-ws-title">
@@ -107,6 +106,7 @@ function ListBody({ ctx, route, go, current, shared = false }: ListProps) {
   const f: ListFilters = { status: known === undefined || known.includes(route.status ?? '') ? route.status : null, repo: route.repo }
   const { page, counts } = useWorkstreamList(ctx, f)
   const more = useLoadMore(ctx, f, page.query.data)
+  const labelOf = useStatusLabels(ctx, f.repo)
   return <>
     <div key="f" className="fc2-filters">
       <StatusSeg key="seg" taxonomy={taxonomy} counts={counts} value={f.status} onChange={status => go({ status })} />
@@ -115,7 +115,7 @@ function ListBody({ ctx, route, go, current, shared = false }: ListProps) {
     </div>
     <ScreenState key="list" query={page.query} paused={page.paused} onRetry={() => { void page.query.refetch() }} isEmpty={d => d.workstreams.length === 0} empty={<NoMatch filtered={f.status !== null || f.repo !== null} go={go} />}>
       {() => <div className="fc2-ws-list">
-        {more.rows.map(w => <WorkstreamCard key={w.workstream} ctx={ctx} w={w} repo={f.repo} taxonomy={taxonomy} go={go} current={current} />)}
+        {more.rows.map(w => <WorkstreamCard key={w.workstream} ctx={ctx} w={w} label={labelOf(w)} taxonomy={taxonomy} go={go} current={current} />)}
         {more.canLoad ? <button key="more" type="button" className="fc2-btn fc2-more" data-action="load-more" disabled={more.busy} aria-busy={more.busy ? 'true' : 'false'} onClick={() => { void more.load() }}>{'Load more'}</button> : null}
         {more.error ? <p key="err" className="fc2-err" role="alert">{more.error}</p> : null}
       </div>}

@@ -386,7 +386,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   Anything unread stays in progress with the doubt named. A plan that
   only does not match the started Units is named too, but quiet work still folds as idle. `dashboard/work.py` mounts the
   route and reads pause states and the clock per request. The list and the detail serve `finished` by the same rule
-  (`work_facts.is_finished`) from their own read, so no label rests on another read.
+  (`work_facts.is_finished`) from their own read, so no label rests on another read. `work.work_view` adds the optional
+  `work_view` to the detail from the facts, inbox items and pause state of the row. It lists open Units, planned entries
+  and settled Units by served key, with the inbox items of each. An item of no served Unit stays with the Workstream.
 - `ci_freshness.py` (pure) serves each Unit's optional `ci_freshness` (`state`, `last_ok_ms`, `refresh_at_ms`) on
   both reads. Clock-free facts (stored Merge Gate snapshot, automatic refresh target, lifecycle) are memoized with the
   view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.
@@ -527,7 +529,8 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
   `views/rail/usePending.ts` keeps the one open review and what `Next` visited per scope, in memory. Only a press or a
   reveal opens, focuses or scrolls. Asks recorded by the shared action executor leave the count and `Next`.
 - `views/work/` is the Work tab: Active (`ActiveList.tsx`) renders the served groups and only takes out decisions recorded
-  here. All is the Workstream list. `panes.ts` owns where focus and scroll go between list and detail.
+  here. All is the Workstream list. `panes.ts` owns where focus and scroll go between list and detail, and
+  from a Unit back to its Workstream. While Work is on screen, `api/carried.ts` keeps a page form that goes out of view.
 - `views/` holds one directory per surface (`page/` shell, `work/`, `inbox/`, `workstreams/`, `ledger/`, `insights/`,
   `repos/`, `rail/`, `ambient/` Beacon, `directives/` `::your-turn`, `settings/`). Each renders loading, error, empty
   and content states from server-projected status, labels, tones and actions.

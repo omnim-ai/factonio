@@ -6,9 +6,11 @@ import { Spine, spineName, unitSpine } from '../../components/Spine'
 
 /** A served unit `state` code as words (`gate_wait` → `gate wait`). */
 export const stateWords = (state: string): string => state.replace(/_/g, ' ')
+/** What a unit's row reads as its state: a verified one waiting on people (`human`) reads its served badge. */
+export const rowState = (unit: RowUnit): string => (unit.state === 'human' ? unit.badge ?? 'verified' : stateWords(unit.state))
 
 /** A unit as its row reads it; `queue_reason`, `stage_hints` and `merge_state` are absent from a backend that predates them. */
-export type RowUnit = Pick<UnitSummaryV2, 'key' | 'title' | 'state' | 'spine'> & { readonly queue_reason?: QueueReasonV2 | null; readonly stage_hints?: UnitSummaryV2['stage_hints']; readonly merge_state?: UnitSummaryV2['merge_state'] }
+export type RowUnit = Pick<UnitSummaryV2, 'key' | 'title' | 'state' | 'spine'> & { readonly queue_reason?: QueueReasonV2 | null; readonly stage_hints?: UnitSummaryV2['stage_hints']; readonly merge_state?: UnitSummaryV2['merge_state']; readonly badge?: string }
 /** The served units of one workstream by key: their titles name a reason's `on` keys. */
 export type Named = ReadonlyMap<string, Pick<UnitSummaryV2, 'title'>>
 
@@ -37,7 +39,7 @@ export function ReasonLine({ ctx, reason, units }: { ctx: PluginContext; reason:
 function rowName(unit: RowUnit, reason: QueueReasonV2 | null, taxonomy: TaxonomyResponse | undefined, units: Named): string | undefined {
   if (reason !== null && parentLink(reason) !== null) return undefined
   const why = reason === null ? [] : [reason.sentence, reasonTitles(reason, units).join(' \u00b7 ')]
-  return [spineName(unitSpine(unit, taxonomy)), unit.title, ...why, stateWords(unit.state)].filter(Boolean).join(' ')
+  return [spineName(unitSpine(unit, taxonomy)), unit.title, ...why, rowState(unit)].filter(Boolean).join(' ')
 }
 
 /**
@@ -57,7 +59,7 @@ export function UnitRow({ ctx, unit, taxonomy, onOpen, current = false, units = 
           aria-current={pressed} onClick={onOpen}>{unit.title}</button>
         {reason === null ? null : <ReasonLine key="r" ctx={ctx} reason={reason} units={units} />}
       </span>
-      <span key="st" className="fc2-unit-state">{stateWords(unit.state)}</span>
+      <span key="st" className="fc2-unit-state">{rowState(unit)}</span>
     </div>
   </li>
 }
