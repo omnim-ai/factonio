@@ -470,7 +470,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-asked > .fc2-sec-head { margin: 0; }
 .fc2-asked-unit { display: flex; flex-direction: column; gap: 8px; }
 .fc2-asked-unit > .fc2-stage-sub { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; margin: 0; }
-.fc2-work-list > .fc2-content > .fc2-audit-link { margin-top: 12px; }
+.fc2-work-list > .fc2-audit-link { margin: 12px 8px 0; }
 .fc2-work-list .fc2-filters { gap: 8px; }
 .fc2-work-list .fc2-filters > .fc2-seg { flex-wrap: wrap; max-width: 100%; }
 .fc2-work-list .fc2-seg-btn { flex: none; }
@@ -885,6 +885,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-nav-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :is(.fc2-rail, .fc2-pop, .fc2-yt) a.fc2-btn { text-decoration: none; align-self: flex-start; }
 :is(.fc2-nav-link, .fc2-nav-row, .fc2-urow, .fc2-rws-toggle, .fc2-rws-menu-item):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+.fc2-work .fc2-nav-link:focus-visible { outline-offset: 2px; }
 /* The gutter is reserved, so opening or closing a block never moves the header controls when the rail starts or stops
    scrolling. */
 .fc2-rail { height: 100%; overflow: auto; scrollbar-gutter: stable; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }

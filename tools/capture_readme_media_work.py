@@ -134,10 +134,12 @@ export function workActiveScene(scene) {
   const orchard = () => [waRetry().item, WA_REJECTION, WA_ASK].filter(i => !settled.has(i.kind));
   const items = () => [...orchard(), waPlan(waSlug(1)), WA_LEGEND, WA_HARNESS];
   const all = () => Array.from({ length: 150 }, (_, i) => waWorkstream(i, orchard()));
-  const detail = (w) => { const c = waRetry(); const open = orchard();
+  const detail = (w) => { const c = waRetry(); const open = w.workstream === WA_WS ? orchard() : [];
     const retry = open.some(i => i.kind === 'retry_limit_decision');
     return railDetail(waServed(w), w.workstream !== WA_WS ? {} : { [WA_UNIT]: { served: { rounds: c.rounds, checks: RAIL_MECH_PASS, retry_limit: retry ? c.step : null,
-      actions: [...(retry ? c.actions : []), ...(settled.has('review_rejection') ? [] : WA_REJECTION.actions)] } } }, { actions: w.workstream === waSlug(1) ? waPlan(w.workstream).actions : [] }); };
+      actions: [...(retry ? c.actions : []), ...(settled.has('review_rejection') ? [] : WA_REJECTION.actions)] } } }, { actions: w.workstream === waSlug(1) ? waPlan(w.workstream).actions : [],
+    ...(w.paused ? { pause: { decision_id: 'd_wa_pause', paused_at_ms: V2_NOW - WA_HOUR / 2, actor: 'owner', why: 'Waiting for the sensor audit.', running: [], held: [], pending_decisions: open.length, forge_operations: [],
+      review_href: `/factonio?tab=ledger&workstream=${w.workstream}` } } : {}) }); };
   const page = (q) => { const repo = q.get('repo'); const mine = all().filter(w => repo === null || w.repo === `synthetic/${repo}`);
     const rows = mine.filter(w => !q.get('status') || w.status === q.get('status')).map(waServed);
     const from = Number(q.get('before') ?? 0); const to = from + Number(q.get('limit') ?? 50);

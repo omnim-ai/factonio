@@ -3866,11 +3866,9 @@
   "1797681600000 GET /v2/repos null",
   "1797681600000 GET /v2/events null",
   "1797681600000 POST /v2/refresh {}",
-  "1797681600000 GET /v2/workstreams/acme-payments-api-rate-limit-i42 null",
-  "1797681600000 POST /v2/refresh {\"workstream\": \"acme-payments-api-rate-limit-i42\"}",
-  "1797681600000 GET /v2/events?since=c1&wait=20 null",
   "1797681600000 GET /v2/meta/taxonomy null",
-  "1797681600000 GET /v2/inbox/approve_design-2c5f8e0a91b4d736 null"
+  "1797681600000 GET /v2/inbox/reply_blocked-4d1e7a90c3b25f81 null",
+  "1797681600000 GET /v2/events?since=c1&wait=20 null"
  ],
  "trace dashboard dependencies": [
   "1797681600000 GET /status null",

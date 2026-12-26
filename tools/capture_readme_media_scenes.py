@@ -100,7 +100,7 @@ DASHBOARD_HTML = f"""<!doctype html>
 
     // dashboard.png is the Work tab with PR #352 open in the Inspector beside the list, unless the URL names a tab
     // (`?tab=work&item=` is inbox.png: the selected gate). The status-bar Beacon reads GET /status.attention.
-    if (!qs.has('tab')) history.replaceState(null, '', location.pathname + (retryLimit ? retryLimit.href : cards || qs.get('scene') === 'calm' ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
+    if (!qs.has('tab')) history.replaceState(null, '', location.pathname + (retryLimit ? retryLimit.href : cards ? `?tab=work&item=${{encodeURIComponent(cards.open[0])}}` : qs.get('scene') === 'calm' ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
     if (deps && !qs.has('ws')) history.replaceState(null, '', `${{location.pathname}}?${{new URLSearchParams({{ ...Object.fromEntries(qs), tab: 'work', ws: deps.ws }})}}`);
     if (drafting && !new URLSearchParams(location.search).has('preset')) history.replaceState(null, '', `${{location.pathname}}${{location.search}}&preset=flagged`);
     mountHostComposer(qs.get('scene'));

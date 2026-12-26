@@ -355,6 +355,11 @@ contract: every label, state, eligibility and change notification a `/v2` client
   slice of the memoized detail (keyed by each
   [Workstream](https://factonio.omnim.ai/docs/reference/glossary/#term-workstream)'s watermark version), so list and
   detail always agree.
+- `work.py` (`GET /v2/work/active`) groups every Workstream of that read, once, for the Work tab: needs you, in progress,
+  finished but not Done, idle for 14 days, maintenance. It joins the global inbox items by Workstream, and a pending item
+  wins over every other fact. `work_facts.py` keeps the typed evidence (live Cards, confirmed Change states, how the plan
+  was read) beside the memoized detail. Anything unread stays in progress with the doubt named. `dashboard/work.py` mounts
+  the route and reads pause states and the clock per request.
 - `ci_freshness.py` (pure) serves each Unit's optional `ci_freshness` (`state`, `last_ok_ms`, `refresh_at_ms`) on
   both reads. Clock-free facts (stored Merge Gate snapshot, automatic refresh target, lifecycle) are memoized with the
   view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.
@@ -471,7 +476,9 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
   under its Unit, stage or Workstream, else in a labelled Workstream, Repository or unlinked group.
   `views/rail/usePending.ts` keeps the one open review and what `Next` visited per scope, in memory. Only a press or a
   reveal opens, focuses or scrolls. Asks recorded by the shared action executor leave the count and `Next`.
-- `views/` holds one directory per surface (`page/` shell, `inbox/`, `workstreams/`, `ledger/`, `insights/`,
+- `views/work/` is the Work tab: Active (`ActiveList.tsx`) renders the served groups and only takes out decisions recorded
+  here. All is the Workstream list. `panes.ts` owns where focus and scroll go between list and detail.
+- `views/` holds one directory per surface (`page/` shell, `work/`, `inbox/`, `workstreams/`, `ledger/`, `insights/`,
   `repos/`, `rail/`, `ambient/` Beacon, `directives/` `::your-turn`, `settings/`). Each renders loading, error, empty
   and content states from server-projected status, labels, tones and actions.
 - `views/inbox/InterventionCard.tsx` is the one card of an inbox item in the Work tab, the Inspector and the

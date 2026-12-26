@@ -51,7 +51,7 @@ def _run(_mod: Any, page: Any, base: str) -> dict[Any, Any]:
     # The owner moves on while the answer is still being sent.
     show(SENT_ID)
     page.evaluate(FOCUS % "answer_worker")
-    page.evaluate("document.activeElement.click(); (window.__other = document.querySelector('button[data-id=\"%s\"]')).focus()" % SAVED_ID)
+    page.evaluate("document.activeElement.click(); (window.__other = document.querySelector('.fc2-wrow:not([aria-current])')).focus()")
     out["moved"] = [_until(page, "s.receipt")["receipt"], page.evaluate("document.activeElement === window.__other")]
     # The sidebar drops the answered question with its card.
     page.goto(f"{base}/__harness/sidebar.html?scene=answer&pane=320")
