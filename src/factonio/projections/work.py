@@ -1,5 +1,5 @@
 """`GET /v2/work/active`: every Workstream that is not history, once, in the group that says what it needs; and the
-``work_view`` of one Workstream's detail, from the same facts (Pure Core). `work_all` pages the whole history.
+``work_view`` of one Workstream's detail, from the same facts (Pure Core). `work_all` pages the whole history of the same rows.
 
 `work_index` folds the views of one `workstreams.load_scope` read and its global inbox into lightweight entries; `active_view` groups
 them for one request from what no view version keys: the pause states, the clock and the Repository filter. Pending
@@ -171,8 +171,7 @@ def group_of(entry: Entry, paused: Optional[bool], now_ms: int) -> Optional[str]
     return "idle" if all(_is_quiet(t, now_ms) for t in (entry["latest_activity_ms"], facts["undated_ms"])) else "in_progress"
 
 
-def row_of(entry: Entry, group: Optional[str], paused: Optional[bool], now_ms: int) -> dict[str, Any]:
-    """The served row of ``entry``, placed in ``group`` (``None``: only in history)."""
+def _row(entry: Entry, group: Optional[str], paused: Optional[bool], now_ms: int) -> dict[str, Any]:
     pending = _pending(entry["items"])
     done = group == "finished"  # proven whatever its last activity
     unknown = doubt(entry, paused, now_ms) if entry["workstream"] is not None and not entry["closed"] and not done else None
@@ -188,7 +187,7 @@ def _row_order(row: Mapping[str, Any]) -> tuple[bool, int, str, str]:
     return row["created_ms"] is None, -(row["created_ms"] or 0), row["workstream"] or row["items"][0]["id"], row["id"]
 
 
-def is_unread(entry: Entry, paused: Optional[bool]) -> bool:
+def _is_unread(entry: Entry, paused: Optional[bool]) -> bool:
     """Whether the pause state or the plan of an open Workstream could not be read."""
     return entry["workstream"] is not None and not entry["closed"] and (paused is None or entry["facts"]["plan"] == "unreadable")
 
@@ -209,6 +208,13 @@ def _placed(entry: Entry, paused: Mapping[str, Optional[bool]], now_ms: int) -> 
     return group_of(entry, state, now_ms), state
 
 
+def history_row(entry: Entry, paused: Mapping[str, Optional[bool]], now_ms: int) -> tuple[dict[str, Any], bool]:
+    """``(row, unread)`` of a Workstream's entry, as `active_view` serves it also when it belongs only to history;
+    ``unread``: its pause state or plan could not be read."""
+    group, state = _placed(entry, paused, now_ms)
+    return _row(entry, group, state, now_ms), _is_unread(entry, state)
+
+
 def active_view(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: int,
                 repo: Optional[RepoFilter] = None) -> dict[str, Any]:
     """The response body. Under a ``repo`` filter a pending decision whose Repository is unknown is kept in ``outside``,
@@ -227,8 +233,8 @@ def active_view(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: 
             section = outside
         else:
             continue
-        section.append(row_of(entry, group, state, now_ms))
-        unread = unread or is_unread(entry, state)
+        section.append(_row(entry, group, state, now_ms))
+        unread = unread or _is_unread(entry, state)
     matching = [e for e in index.workstreams if repo is None or repo.matches(e["repo"])]
     return {"groups": [{"kind": kind, **_section(rows)} for kind, rows in grouped.items()],
             "active_count": len(grouped["needs_you"]) + len(grouped["in_progress"]), "all_count": len(matching),

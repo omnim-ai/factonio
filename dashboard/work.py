@@ -91,6 +91,8 @@ def mount(router: APIRouter, reads: Reads) -> None:
         repos = reads.registry()
         query = _parsed(params, _filter(params, repos, reads))
         try:
-            return v2_public(_schemas.WorkAllResponse, _work_all.all_view(*read_index(repos), query))
+            index, paused, now_ms = read_index(repos)
+            body = _work_all.all_view(index.workstreams, lambda entry: _work.history_row(entry, paused, now_ms), query)
+            return v2_public(_schemas.WorkAllResponse, body)
         except _work_all.StaleSnapshot as exc:
             raise v2_error(409, "stale_snapshot", str(exc)) from None

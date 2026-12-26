@@ -315,7 +315,7 @@ class TestScale(Route):
             entries = [Counted({"id": f"w{i}", "workstream": f"w{i}", "title": "T", "repo": REPO, "status": "waiting", "status_label": "Waiting", "created_ms": i, "latest_activity_ms": i,
                                 "progress": None, "line": "Between units", "closed": False, "facts": quiet, "items": [], "search": {"texts": ("t", f"w{i}"), "numbers": (str(i),)}}) for i in range(n)]
             Counted.reads = 0
-            body = work_all.all_view(work.WorkIndex(entries, []), {}, 2_000, work_all.parse_query({"q": "w", "limit": "10"}, None))  # type: ignore[arg-type]
+            body = work_all.all_view(entries, lambda e: work.history_row(e, {}, 2_000), work_all.parse_query({"q": "w", "limit": "10"}, None))  # type: ignore[arg-type]
             self.assertEqual(body["total_count"], n)
             return Counted.reads
 

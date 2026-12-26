@@ -1,6 +1,7 @@
 """`GET /v2/work/all`: every Workstream, history included, one row each by the week it was created (Pure Core).
 
-`all_view` filters the entries of `work.work_index` (Repository, status, search), then cuts one page of the whole result.
+`all_view` filters the entries of `work.work_index` (Repository, status, search), has each match placed by the caller
+(`work.history_row`), then cuts one page of the whole result.
 The search is a literal, case-insensitive substring of what a response serves: title, slug, Unit and planned titles, and
 Change numbers. Weeks start on Monday in the reader's time zone. Counts cover the whole result, never the page. A cursor
 names its filters and the exact rows of the result it was cut from: with other filters it is refused, and once any of those
@@ -13,13 +14,12 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone, tzinfo
-from typing import Any, NamedTuple, Optional
+from typing import Any, NamedTuple, Optional, Protocol
 from zoneinfo import ZoneInfo
 
 from . import taxonomy
-from .work import Entry, RepoFilter, WorkIndex, group_of, is_unread, row_of
 
 QUERY_PARAMS: tuple[str, ...] = ("repo", "status", "q", "tz", "limit", "before")
 LIMIT_DEFAULT, LIMIT_MAX = 50, 200
@@ -36,8 +36,22 @@ class StaleSnapshot(Exception):
     """The result a cursor was cut from is not the current one."""
 
 
+class Repository(Protocol):
+    """What the filter needs of `work.RepoFilter`."""
+
+    @property
+    def full_name(self) -> str: ...
+
+    def matches(self, repo: Any) -> bool: ...
+
+
+Entry = Mapping[str, Any]
+# The served row of an entry, and whether a fact it is placed by could not be read.
+Placed = Callable[[Entry], tuple[dict[str, Any], bool]]
+
+
 class AllQuery(NamedTuple):
-    repo: Optional[RepoFilter] = None
+    repo: Optional[Repository] = None
     status: Optional[str] = None
     q: Optional[str] = None  # trimmed and casefolded
     tz: str = "UTC"
@@ -74,7 +88,7 @@ def _search(raw: str) -> str:
     return text.casefold()
 
 
-def parse_query(params: Mapping[str, str], repo: Optional[RepoFilter]) -> AllQuery:
+def parse_query(params: Mapping[str, str], repo: Optional[Repository]) -> AllQuery:
     """The query of ``params`` (already restricted to `QUERY_PARAMS`; ``repo``: its Repository); ``ValueError`` names the
     bad one, a cursor of other filters included."""
     limit = params.get("limit", str(LIMIT_DEFAULT))
@@ -115,16 +129,17 @@ def _matches(entry: Entry, query: AllQuery) -> bool:
         and (query.q is None or _is_found(entry, query.q))
 
 
-def all_view(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: int, query: AllQuery) -> dict[str, Any]:
+def all_view(entries: Sequence[Entry], placed: Placed, query: AllQuery) -> dict[str, Any]:
     """The response body: ``query``'s page, newest created first (slug on ties, unknown times last), in weeks that carry
     their whole count. ``partial``: the pause state or the plan of a matching open Workstream could not be read.
     `StaleSnapshot` when the rows are not those the cursor was cut from."""
     zone = _zone(query.tz)
-    matching = [e for e in index.workstreams if _matches(e, query)]
-    dated = []
-    for entry in matching:
-        state = paused.get(entry["workstream"])
-        dated.append((week_start(entry["created_ms"], zone), row_of(entry, group_of(entry, state, now_ms), state, now_ms)))
+    dated, partial = [], False
+    for entry in entries:
+        if _matches(entry, query):
+            row, unread = placed(entry)
+            dated.append((week_start(entry["created_ms"], zone), row))
+            partial = partial or unread
     dated.sort(key=lambda d: (d[0] is None, -(d[1]["created_ms"] or 0), d[1]["workstream"]))
     snapshot = _digest(dated, 32)
     if query.snapshot not in (None, snapshot):
@@ -138,4 +153,4 @@ def all_view(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: int
     return {"weeks": [{"start": start, "count": counts[start], "rows": rows} for start, rows in weeks.items()],
             "total_count": len(dated), "has_more": more,
             "next_cursor": f"{end}.{_filters(query, end)}.{snapshot}" if more else None,
-            "partial": any(is_unread(e, paused.get(e["workstream"])) for e in matching)}
+            "partial": partial}
