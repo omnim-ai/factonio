@@ -13,8 +13,6 @@ named in ``residual_refs``, and the next attempt continues from it."""
 from __future__ import annotations
 
 import sqlite3
-import subprocess
-import sys
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, NoReturn, Optional
@@ -27,16 +25,14 @@ from ..verification.delivery_target import DeliveryDecision, DeliveryRefused, De
 from ..verification.land_gate import approval_status, publish_authorization
 from . import publish_rules as core
 from .forge import FORGE_ERRORS, entry_checkout, format_change_ref, repo_forge, repo_identity
-from .git_ops import lookup_remote_branch
+from .git_ops import is_ancestor, lookup_remote_branch
 from .integration_mirror import IntegrationRefused, read_fork_default
+from .land_fork import unit_evidence
 from .publish_change import (
     create_via_forge, finish_published, local_preconditions, new_result, record_publish, shadow_refusal,
 )
 from .publish_remote import LOOKUP_TIMEOUT_S, push_commit, push_destination
-from .publish_verify import unit_proof
 
-# Patch seams (`factonio.repos._run_git`, ...) resolve through the package facade at call time.
-_facade = sys.modules[__package__]
 # Neither may follow the user's configuration to another ref or repository.
 _ONLY_THIS_REF = ("--no-follow-tags", "--recurse-submodules=no")
 # What in a recorded publication says that the integration branch was on the fork. ``unconfirmed`` does too: it is only ever
@@ -245,7 +241,7 @@ def _read(decision: DeliveryDecision, current: Current, result: Result) -> _Fact
     body, _, _ = local_preconditions(_stop, result, entry, cwd, title=terms["title"], body=terms["body"], body_file=None,
                                      branch=decision.change, base=base, remote=str(route.remote), sha=sha, consent=consent)
     shadow_refusal(_stop, cwd, sha)
-    refusal, proof = unit_proof(route.registered_repo, decision.change, sha, base, str(route.workstream))
+    refusal, proof = unit_evidence(route, sha)
     result["verification"] = proof or {"verified": False, "reason": refusal}
     # A Unit owes no specialist review: those judge the combined branch.
     allowed = publish_authorization(head_status="exact", local_verified=refusal is None, specialist_state="not_applicable",
@@ -268,7 +264,7 @@ def _read(decision: DeliveryDecision, current: Current, result: Result) -> _Fact
         raise _Stop("base_moved", f"Base branch {base!r} is at {base_tip} on {route.target_repo}, but this Unit was verified "
                                   f"against {base_sha}. Bring the local branch there and verify the Unit again.")
     head_tip = _tip(cwd, destination, decision.change, route, result)
-    if head_tip not in (None, sha) and not _is_ancestor(cwd, str(head_tip), sha):
+    if head_tip not in (None, sha) and not is_ancestor(cwd, str(head_tip), sha):
         raise _Stop("branch_conflict", f"Branch {decision.change!r} on {route.target_repo} is at {head_tip}, which {sha} does "
                                        "not contain; it is never overwritten.")
     _refuse_pending(change, listed, route)
@@ -320,14 +316,6 @@ def _base_tip(cwd: Path, destination: str, route: DeliveryRoute, result: Result)
         result["recorded"] = False
         raise _Stop("unrecorded", f"The Decision Trail cannot record a lookup of base branch {branch!r}, so {route.target_repo} "
                                   "was not asked for it and nothing was written there; publish again once it can.") from None
-
-
-def _is_ancestor(cwd: Path, old: str, new: str) -> bool:
-    """Whether ``new`` contains ``old``; a commit this checkout does not have is not contained."""
-    try:
-        return bool(_facade._run_git(["merge-base", "--is-ancestor", old, new], cwd=cwd).returncode == 0)
-    except (OSError, subprocess.SubprocessError):
-        return False
 
 
 def _attempts(route: DeliveryRoute) -> list[Mapping[str, Any]]:

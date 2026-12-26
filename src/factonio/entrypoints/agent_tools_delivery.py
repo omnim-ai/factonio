@@ -130,7 +130,7 @@ def dispatch_delivery(tool: str, args: Mapping[str, Any], decision: Optional[Del
 
 
 def inspected_restriction(args: Mapping[str, Any], workstream: Any, policy_of: PolicyOf) -> dict[str, Any]:
-    """The ``merge_restriction`` of a Merge Gate read, plus ``unavailable`` when its route cannot be inspected yet.
+    """The ``merge_restriction`` of a Merge Gate read, plus the ``route`` of a bound Workstream (`bound_gate`).
     Raises the refusal of a request without a route; an omitted target on an unregistered Repository or an unknown
     binding is still inspected, reported under ``ask``."""
     from ..verification.delivery_target import merge_restriction
@@ -144,6 +144,23 @@ def inspected_restriction(args: Mapping[str, Any], workstream: Any, policy_of: P
     assert route is not None  # `_resolve` returns a route or a refusal
     out: dict[str, Any] = {"merge_restriction": merge_restriction(route)}
     if route.bound:
-        out["unavailable"] = (f"the Merge Gate with target={route.target} is not available yet for a Workstream with "
-                              "an integration branch")
+        out["route"] = route
     return out
+
+
+def bound_gate(found: dict[str, Any], args: Mapping[str, Any], *, card_id: Any, actor: Any) -> Optional[dict[str, Any]]:
+    """The Merge Gate of a bound Workstream's Change on its fork, or its refusal while the combined release does not exist;
+    ``None`` when ``found`` (`inspected_restriction`) names no such route. Never consent."""
+    from ..repos import inspect_bound
+
+    route: Optional[DeliveryRoute] = found.pop("route", None)
+    if route is None:
+        return None
+    if route.stage != "unit":
+        return {"ok": False, "refused": True, "ready_to_merge": False, **found, "error": (
+            f"the Merge Gate with target={route.target} is not available yet for a Workstream with an integration branch")}
+    if args.get("change_id") is None:
+        raise ValueError("pass the change_id of one Change on the fork")
+    gate = inspect_bound(route, args["change_id"], verified_head_sha=args.get("verified_head_sha") or None, card_id=card_id,
+                         actor=actor)
+    return {**gate, "workstream": route.workstream, "binding_revision": route.binding_revision, **found}

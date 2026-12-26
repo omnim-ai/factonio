@@ -11,7 +11,7 @@ from typing import Any, Optional, Sequence
 
 from ...foundation.ports import CHANGE_STATES
 from ...foundation.validators import FULL_SHA_RE
-from ...foundation.vocabulary import canonical_or_legacy
+from ...foundation.vocabulary import canonical_or_legacy, on_fork
 from .core import (
     Card,
     is_str_in,
@@ -150,8 +150,8 @@ def _error_fits_head(snap: Mapping[str, Any], head: Optional[str]) -> bool:
 
 def _snapshot_at(raw: Any, number: int, repo: str, head: Optional[str]) -> Optional[float]:
     """A usable snapshot's ``checked_at`` (epoch seconds), else ``None`` (desktop `snapshotFor` + `errorFitsHead`)."""
-    if not isinstance(raw, Mapping) or raw.get("forge") not in _REMOTE_FORGES:
-        return None
+    if not isinstance(raw, Mapping) or raw.get("forge") not in _REMOTE_FORGES or on_fork(raw):
+        return None  # a Unit's own number is upstream's, never one of the fork
     same = type(raw.get("change_id")) is int and raw.get("change_id") == number
     same = same and repo_key(raw.get("repo_slug") or raw.get("repo")) == repo_key(repo)
     fits = raw.get("ok") is True or _error_fits_head(raw, head)
