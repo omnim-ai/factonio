@@ -22,14 +22,14 @@ class SidebarStageV2(_Wire):  # pending: not reached in this round; unknown: rea
     started_ms: Optional[int] = Field(ge=0); ended_ms: Optional[int] = Field(ge=0); duration_seconds: Optional[int] = Field(ge=0)
 
 
-class SidebarBoxV2(_Wire):  # assessment: after round ``index``; remaining: an allowed round not started (null result)
+class SidebarBoxV2(_Wire):  # round: a past one only happened; assessment: after round ``index``; remaining: allowed, not started
     kind: Literal["round", "assessment", "remaining"]; index: int = Field(ge=1)
     result: Optional[SidebarStageStatusV2]; current: bool
 
     @model_validator(mode="after")
     def _result(self) -> "SidebarBoxV2":
-        if (self.result is None) != (self.kind == "remaining") or self.current and self.kind == "remaining":
-            raise ValueError("only a remaining round has no result, and it is never the current one")
+        if (self.result is None) != (self.kind != "assessment" and not self.current) or self.current and self.kind == "remaining":
+            raise ValueError("only the current round and an assessment have a result, and a remaining round is never current")
         return self
 
 

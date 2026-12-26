@@ -863,6 +863,18 @@ class TestSubjectSelection(unittest.TestCase):
         self.assertEqual(self._resolve([_rec("d_1", ("", None))], workstream="v"), ("", None))
         self.assertIn("(no Workstream)/(no Unit)", self._resolve([_rec("d_1", ("", None)), one])[1])
 
+    def test_a_unit_named_outright_is_only_that_one_and_no_unit_means_the_implicit_one_only_when_named(self):
+        bare, one, two = (_rec(f"d_{n}", ("w", unit), (f"c{n}",)) for n, unit in enumerate((None, "a", "b")))
+        for rounds in ([bare, one, two], [two, one, bare]):
+            for unit in (None, "a", "b"):
+                self.assertEqual(self._resolve(rounds, workstream="w", unit=unit, unit_named=True), ("w", unit))
+            self.assertEqual(self._resolve(rounds, workstream="w", unit="a"), ("w", "a"))
+            self.assertIn("cannot be determined: w/(no Unit), w/a, w/b each", self._resolve(rounds, workstream="w")[1])
+        self.assertEqual(self._resolve([one], workstream="w"), ("w", "a"))
+        self.assertEqual(self._resolve([one, two], workstream="w", unit_named=True),
+                         (None, "The implicit Unit of Workstream w has no Verification of this target; w/a, w/b reviewed it"))
+        self.assertTrue(self._resolve([one], workstream="w", unit="b")[1].startswith("Unit b of Workstream w has no"))
+
     def test_a_card_or_panel_names_a_unit_never_a_round(self):
         old, new = _rec("d_1", ("w", "a"), ("c1",), superseded=True), _rec("d_2", ("w", "a"), ("c2",), panel_id="vp_1")
         other = _rec("d_3", ("w", "b"), ("c3", "c2x"))

@@ -1,6 +1,6 @@
 # The served `/v2` actions and the owner decisions posted from them, of `dashboard/schemas.py` (stdlib + Pydantic only,
-# like it): `ActionV2`, then the exact bodies and results of `POST /v2/plan-decision`, `/v2/promise-approval` and
-# `/v2/merge-only-limit`.
+# like it): `ActionV2`, then the exact bodies and results of `POST /v2/plan-decision`, `/v2/promise-approval`,
+# `/v2/merge-only-limit` and `/specialists/rerun`.
 #
 # Never imported: `dashboard/schemas.py` runs this file in its own namespace after its shared base ``_Wire`` and checks,
 # so these models are that module's own (its ``__module__``, ``__all__`` and OpenAPI). No module docstring: it would
@@ -88,6 +88,51 @@ class MergeOnlyLimitRequest(_Wire):
     repo: _Ident; workstream: _Ident; unit: Optional[str] = Field(min_length=1, max_length=200, pattern=_IDENT); request_id: _Ident; change_id: _Positive
     source_card_id: _Ident; head_sha: _Commit; base_sha: _Commit; count_used: _Count; cap: _Positive
     terms_digest: _Digest; choice: Literal["grant", "decline"]; why: _Why; confirmed: Literal[True]
+
+
+class SpecialistAttemptV2(_Wire):
+    """One recorded attempt of a specialist reviewer; ``why`` is null for the round's own first one."""
+
+    attempt: _Positive; card_id: Optional[str]; ts: Optional[str]; actor: Optional[str]; why: Optional[str]
+    state: str; verdict: Optional[str]; reason: Optional[str]; findings: list[str]
+
+
+class SpecialistRerunRequest(_Wire):
+    """`POST /specialists/rerun`: every pin of the served ``rerun_specialist`` action (an implicit Unit and an absent
+    required policy revision as ``null``), the reason and the confirmation. The idempotency key is required, here or in the
+    ``Idempotency-Key`` header; sent in both, they must match."""
+
+    repo: _Ident; workstream: _Ident; unit: Optional[str] = Field(min_length=1, max_length=200, pattern=_IDENT)
+    change_id: int | str; round_id: _Ident; expected_attempt: _Positive; reviewer_id: _Ident
+    expected_head_sha: _Commit; base_branch: str = Field(min_length=1, pattern=_IDENT)  # as long as Git allows
+    policy_revision: Optional[str] = Field(pattern=r"^[0-9a-f]{64}$")
+    why: _Why; confirmed: Literal[True]
+    idempotency_key: Optional[str] = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("change_id")
+    @classmethod
+    def _change(cls, value: int | str) -> int | str:
+        if value < 1 if isinstance(value, int) else not value.strip():
+            raise ValueError("change_id must be a positive Change number or a branch name")
+        return value
+
+
+class SpecialistRerunResponse(_Wire):
+    """201 for a new attempt, 200 with ``replayed`` for the same keyed request again: its original receipt."""
+
+    ok: Literal[True]; decision_id: str; round_id: str; reviewer_id: str; attempt: _Positive; card_id: str
+    retries: _Count; retries_remaining: _Count; max_retries: _Positive; replayed: Optional[Literal[True]] = None
+
+
+class SpecialistRerunErrorDetail(_Wire):
+    """``code`` and ``message``; at the Retry limit also what the Unit waits for."""
+
+    code: Literal["forbidden", "invalid_request", "not_found", "conflict", "forge_unavailable", "store_unavailable"]
+    message: str; awaiting: Optional[str] = None; assessment_task_id: Optional[str] = None
+    retries_used: Optional[int] = None; max_retries: Optional[int] = None; retry_decision_id: Optional[str] = None
+
+
+class SpecialistRerunError(_Wire): detail: SpecialistRerunErrorDetail
 
 
 class PromiseApprovalResponse(_Wire):  # 201: recorded once per amendment Card, so never a replay

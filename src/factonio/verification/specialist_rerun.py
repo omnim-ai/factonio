@@ -4,9 +4,10 @@ the ones it reviewed, and whether its Unit has a Retry left for it (`retry_charg
 `verification.rounds` owns the attempts themselves (`rerun_refusal`, `build_rerun_evidence`). Here:
 
 - **Request** (`parse_request`): strict types, no caller-supplied actor, never coerced.
-- **Inputs** (`pins_problem`, `reviewer_problem`): a replacement reads exactly what the round read, or a full Verify is due.
-- **Allowance** (`rerun_allowance`): the last Retry may be spent once. A fresh limit follows only a Build the owner's
-  decision already allowed, and a one-Build decision buys no rerun.
+- **Inputs** (`pins_problem`, `reviewer_problem`, `build_problem`): a replacement reads exactly what the round
+  read, or a full Verify is due. `offer_problem` checks what a confirmed offer named.
+- **Allowance** (`rerun_availability`, `rerun_allowance`): the last Retry may be spent once. A fresh limit follows only a
+  Build the owner's decision already allowed, and a one-Build decision buys no rerun.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from ..foundation.validators import (
 )
 from ..foundation.vocabulary import SENSITIVE_TEXT_RE, WITHHELD_SENSITIVE
 from .panel import summarize_unit_retries
-from .retry_assessment import decision_effect, parse_retry_decision_stamp
+from .retry_assessment import decision_effect, early_wait, parse_retry_decision_stamp, repeat_reason
 from .rounds import MAX_RERUN_WHY_CHARS, RoundCard, RoundRecord, RoundSubject, subject_rounds
 
 Row = Mapping[str, Any]
@@ -35,8 +36,9 @@ FULL_VERIFY = "run a fresh full Verify"
 
 @dataclass(frozen=True)
 class RerunRequest:
-    """One request as every surface makes it. ``unit`` ``None``: the one Unit reviewed on the target. ``why`` is the
-    public reason; ``why_sha256`` tells reasons apart that read the same once their sensitive text is withheld."""
+    """One request as every surface makes it. ``unit`` ``None``: the one Unit reviewed on the target, or the implicit
+    Unit when an offer is confirmed. ``why`` is the public reason; ``why_sha256`` tells reasons apart that read the same
+    once their sensitive text is withheld."""
 
     repo: str
     workstream: str
@@ -131,6 +133,39 @@ def pins_problem(recorded: RerunPins, live: RerunPins) -> Optional[str]:
     return None
 
 
+def recorded_pins_of(row: Row, binding: Row) -> RerunPins:
+    """The pins the round ``row`` (`rounds.round_binding` ``binding``) recorded; an input it did not record is absent."""
+    pins = row["evidence"].get("review_pins")
+    inputs = pins.get("inputs") if isinstance(pins, Mapping) else None
+    return RerunPins(**{k: binding[k] for k, _ in _PIN_LABELS}, inputs=inputs if isinstance(inputs, Mapping) else {})
+
+
+_OFFER_LABELS = (("unit", "Unit"), *(p for p in _PIN_LABELS if p[0] in ("head_sha", "base_branch", "policy_revision")))
+
+
+def offer_problem(offered: Optional[Row], binding: Row) -> Optional[str]:
+    """Which pin of the offer a caller confirmed (``{unit, head_sha, base_branch, policy_revision}``; ``None``: a surface
+    that names only the round) is not exactly the round's own; ``None`` as a Unit names the implicit one only."""
+    wrong = [] if offered is None else [label for field, label in _OFFER_LABELS if offered[field] != binding[field]]
+    return f"the confirmed {', '.join(wrong)} is not what Verify round {binding['round_id']} recorded; read its status " \
+           "again" if wrong else None
+
+
+def build_problem(unit_builds: Sequence[Row], binding: Row) -> Optional[str]:
+    """Why the Unit's Builds (oldest first) retire the round: one after the reviewed Build, or one still at work, is about
+    to move its head."""
+    builds = [b for b in unit_builds
+              if str(b["id"]) == binding["parent"] or b.get("status") not in ("archived", "cancelled")]
+    if builds and (binding["parent"] not in (None, str(builds[-1]["id"]))
+                   or builds[-1].get("status") not in ("done", "archived", "cancelled")):
+        return f"Build Card {builds[-1]['id']} follows this Verify round; run a fresh full Verify once it is done"
+    return None
+
+
+def deleted_build_problem(parent: str) -> str:
+    return f"Build Card {parent}, which this Verify round reviewed, no longer exists; {FULL_VERIFY}"
+
+
 _MODEL_FIELDS = ("provider", "model", "reasoning_effort")
 
 
@@ -207,3 +242,22 @@ def rerun_allowance(builds: Sequence[Row], runs: Any, max_retries: Optional[int]
         return RerunAllowance(False, reason, assess=True)
     return RerunAllowance(False, f"{reason}, and the owner's decision {decision['id']} allows no specialist rerun",
                           awaiting="none")
+
+
+class RerunAvailability(NamedTuple):
+    """The Unit's `RerunAllowance` with the repeated blockers it waits on; ``refusal``: why no rerun may start now."""
+
+    allowance: RerunAllowance
+    repeats: list[str]
+    refusal: Optional[str]
+
+
+def rerun_availability(tasks: Sequence[Row], unit: Optional[str], builds: Sequence[Row], runs: Any,
+                       max_retries: Optional[int], decision: Optional[Row], *, entry: Optional[Row], amendment_done: bool,
+                       mode: Any, epoch_used: Optional[int]) -> RerunAvailability:
+    """`rerun_allowance` over the Workstream's Cards ``tasks``, and the repeated blockers an assessment already recorded
+    (`early_wait`; a rerun confirms none anew), whose reason comes first."""
+    allowance = rerun_allowance(builds, runs, max_retries, decision, entry=entry, amendment_done=amendment_done, mode=mode,
+                                epoch_used=epoch_used)
+    repeats = early_wait(tasks, unit, str(builds[-1]["id"]), decision, []) if builds else []
+    return RerunAvailability(allowance, repeats, repeat_reason(repeats) or (None if allowance.allowed else allowance.reason))
