@@ -52,7 +52,6 @@ REVIEWER_LABELS: dict[str, tuple[str, str]] = {
     "stale": ("Stale", "warn"), "crashed": ("Crashed", "bad"), "malformed": ("Unreadable", "bad"),
     "pass": ("Passed", "ok"), "reject": ("Rejected", "bad"), "inconclusive": ("Inconclusive", "warn"),
 }
-RECORDED_ROUNDS = "_recorded_rounds"  # private key of a decided review: `_recorded_rounds`
 _MODEL_KEYS = ("provider", "model", "reasoning_effort", "source")
 _ROUND_TEXT = ("ts", "base_branch", "branch", "workstream")
 
@@ -307,15 +306,6 @@ def _requests(facts: WorkstreamFacts, registry: Mapping[str, Any], repos: Sequen
     return requests, tuple(sorted(skipped))
 
 
-def _recorded_rounds(rounds: Sequence[tuple[Mapping[str, Any], Any]]) -> list[dict[str, Any]]:
-    """``{ts, build, required}`` of every recorded Verify round of a target (`specialist_reviews`' ``past``), newest first: the
-    Build it names and per required reviewer its attempts (``ts``, ``card_id``, ``state``) as reviewed. ``required`` is ``None``
-    when nobody can read who was; a reviewer whose attempts contradict each other has none. Display only."""
-    return [{"ts": row.get("ts"), "build": row.get("card_id") or None, "required": None if reviewers is None else [
-        [{k: a[k] for k in ("ts", "card_id", "state")} for a in r["attempts"] if r["controlling_attempt"] is not None]
-        for r in reviewers if r["role"] == "required"]} for row, reviewers in rounds]
-
-
 def _decide(requests: Mapping[str, Mapping[str, Mapping[str, Any]]], registry: Mapping[str, Any], *,
             trail_conn: Optional[sqlite3.Connection], kanban_conn: Optional[sqlite3.Connection]
             ) -> dict[str, dict[str, dict[str, Any]]]:
@@ -323,11 +313,8 @@ def _decide(requests: Mapping[str, Mapping[str, Mapping[str, Any]]], registry: M
     lent snapshots; nothing is read without requests. The same Unit key in two workstreams stays two requests, and a
     Card one workstream's rounds roster never blocks another's reviews when it is unreadable."""
     flat = {f"{n}\0{k}": req for n, reqs in requests.items() for k, req in reqs.items()}
-    past: dict[str, Any] = {}
-    decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn, past=past, scopes={
+    decided = specialist_reviews(flat, registry, trail_conn=trail_conn, kanban_conn=kanban_conn, scopes={
         f"{n}\0{k}": n for n, reqs in requests.items() for k in reqs}) if flat else {}
-    for key, review in decided.items():
-        review[RECORDED_ROUNDS] = _recorded_rounds(past.get(key, ()))  # none: `trail.db` could not be read
     return {n: {k: decided[f"{n}\0{k}"] for k in reqs} for n, reqs in requests.items()}
 
 

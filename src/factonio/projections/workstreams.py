@@ -45,7 +45,7 @@ from ..metrics.workstream_summary.evidence import UNIT_EVIDENCE, attributable
 from ..repos.forge import change_url, repo_forge_id
 from ..verification.promise_wait import awaits_reply as awaits_reply
 from ..trail import receipt_history_from_trail, rejection_dismissals
-from ..trail.reserved_rows import check_cards_on
+from ..trail.reserved_rows import round_times_on
 from ..verification.retry_charges import NO_RECORDS
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
 from . import unit_history
@@ -710,7 +710,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, (result.get("workstreams") or {}).get(
         ws) or {}, policies) for ws in names})
     gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
-    recorded = check_cards_on(tconn, names)
+    recorded = round_times_on(tconn, names)
     batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
     for ws in names:
         mine = by_ws.get(ws, [])

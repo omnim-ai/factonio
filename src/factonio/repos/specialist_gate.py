@@ -422,13 +422,6 @@ def _history(repo: str, rounds: list[tuple[dict[str, Any], dict[str, Any], int]]
         for row, roster, index in rounds]
 
 
-def _as_reviewed(index: RepoRounds, rounds: Any, tasks: Mapping[str, Any], runs: Mapping[str, Any]) -> list[tuple[Any, Any]]:
-    """``rounds``, each row with its reviewers as reviewed (`_history`; ``None``: a malformed roster or unreadable reruns)."""
-    cards = _cards_of([tasks[i] for i in _card_ids(rounds) if i in tasks], runs, index.owners())
-    return [(row, None if roster is None or roster["attempts_error"] else _history(index.repo, [(row, roster, 0)], cards)[0]["reviewers"])
-            for row, roster in rounds]
-
-
 def round_reviewers(entry: Mapping[str, Any], rows: Iterable[Mapping[str, Any]], tasks: list[dict[str, Any]],
                     runs: Mapping[str, Any]) -> dict[str, Optional[list[dict[str, Any]]]]:
     """``{round id: its rostered reviewers as reviewed (`_history`)}`` of ``spawn_verify`` ``rows`` over already read
@@ -592,33 +585,29 @@ def rostered_claims(repo_spec: str, target: Target) -> list[Optional[SubjectClai
 
 
 def specialist_reviews(requests: Mapping[str, Mapping[str, Any]], registry: Mapping[str, Any], *, trail_conn: Any,
-                       kanban_conn: Any, scopes: Optional[Mapping[str, str]] = None,
-                       past: Optional[dict[str, Any]] = None) -> dict[str, dict[str, Any]]:
+                       kanban_conn: Any, scopes: Optional[Mapping[str, str]] = None) -> dict[str, dict[str, Any]]:
     """`specialist_review` (no built-in round binding) of each request ``{repo, target, live_head, target_base}``
     over an already read ``registry`` and lent `trail.db` / `kanban.db` connections inside the caller's read
     snapshots (``None``: that store is absent): one row read and index per Repository and family, and one Card read,
     however many requests, so every review of a read describes one store state. An unreadable store blocks the
     reviews it feeds; an unreadable Card only the requests of the ``scopes`` entry (a Workstream; default: one for
-    all) that rosters it. A request with ``landed`` gets the read-only `landed_review` of its merged target instead;
-    ``past`` receives every round of each target (`_as_reviewed`), whatever its landing recorded."""
+    all) that rosters it. A request with ``landed`` gets the read-only `landed_review` of its merged target instead."""
     policies = {}
     for spec in {str(req["repo"]) for req in requests.values()}:
         entry = get_repo(spec, dict(registry)) or {"repo": spec, "slug": ""}
         policies[spec] = (entry, *_policy(entry))
     plans = {key: policies[str(req["repo"])] for key, req in requests.items()}
     landed = [plans[k][0] for k, req in requests.items() if req.get("landed")]
-    rows_by_repo = _repo_trail_rows([p[0] for p in plans.values()], trail_conn)
+    rows_by_repo = _repo_trail_rows([*(p[0] for p in plans.values() if p[1] is None), *landed], trail_conn)
     entries = {_repo_key(entry): entry for entry, *_ in plans.values()}
     indexes = {key: _repo_index(entries[key], rows) for key, rows in rows_by_repo.items() if rows is not None}
     landings = {repo: None if rows is None else _landing_index(rows)
                 for repo, rows in _repo_trail_rows(landed, trail_conn, read=_landing_rows).items()}
-    every = {key: index.rounds_of(requests[key]["target"]) for key, (entry, *_) in plans.items()
-             if (index := indexes.get(_repo_key(entry))) is not None}
-    rounds = {key: _pinned_rounds(found, _landing(requests[key]["target"], landings[_repo_key(plans[key][0])]))
-              if requests[key].get("landed") else found for key, found in every.items()}
-    cards = _lent_cards(kanban_conn, {key: _card_ids(r) for key, r in every.items()}, scopes or {})
-    if past is not None:
-        past.update({key: _as_reviewed(indexes[_repo_key(plans[key][0])], found, *cards[key][:2]) for key, found in every.items()})
+    rounds = {key: index.rounds_of(requests[key]["target"]) for key, (entry, error, _, _) in plans.items()
+              if (error is None or requests[key].get("landed")) and (index := indexes.get(_repo_key(entry))) is not None}
+    for key in rounds.keys() & {k for k, req in requests.items() if req.get("landed")}:  # the landing before Cards
+        rounds[key] = _pinned_rounds(rounds[key], _landing(requests[key]["target"], landings[_repo_key(plans[key][0])]))
+    cards = _lent_cards(kanban_conn, {key: _card_ids(r) for key, r in rounds.items()}, scopes or {})
     out = {}
     for key, (entry, error, reviewers, revision) in plans.items():
         req = requests[key]

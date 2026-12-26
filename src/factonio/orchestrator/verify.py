@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -24,7 +26,7 @@ from ..foundation.store_kanban import (
 from .. import trail
 from ..trail import scrub_public
 from ..foundation.validators import is_full_sha, validate_workstream_slug
-from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX
+from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, ROUND_REUSE_DECISION
 from ..repos.verify_stage import resolve_stage, stage_moved, stage_rigor
 from ..verification.delivery_target import VerifyRound, VerifyStage
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
@@ -72,6 +74,8 @@ from .verify_identity import (
 from .verify_prior import guard_recurrences, lane_body, verify_round_inputs
 from .verify_result import LANE_ID_KEYS, round_result
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan
+
+logger = logging.getLogger(__name__)
 
 
 def scrub_mechanical_checks_receipt(fast_path: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -245,6 +249,25 @@ def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, An
     return recorded
 
 
+def reuse_round(ctx: dict[str, Any], conn: Any, active: Mapping[str, Any], mode: Optional[dict[str, Any]],
+                panel: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """The result of the ``active`` round handed back to this call. When another Mechanical Verification receipt than the
+    round's own led here, one `ROUND_REUSE_DECISION` row per pair says so. Display only: a Trail that refuses it never
+    fails the round."""
+    receipt, round_id = ctx.get("mv_evidence", {}).get("mechanical_verify_decision_id"), active.get("round_id")
+    if receipt and round_id and receipt != active.get("mechanical_verify_decision_id"):
+        try:
+            trail.log_decision_idempotent(
+                ROUND_REUSE_DECISION, workstream=ctx["workstream"], repo_slug=ctx["slug"], phase="verify",
+                card_id=ctx["impl_card_id"] or "", why=f"Verify round {round_id} is still active for this commit",
+                result="recorded", idempotency_key=f"{ROUND_REUSE_DECISION}:{round_id}:{receipt}",
+                evidence={"round_id": round_id, "mechanical_verify_decision_id": receipt, "pr_number": ctx["pr"],
+                          **ctx["target_info"], **unit_field(ctx.get("unit"))})
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            logger.warning("Verify round %s was reused but the Decision Trail did not record it (%s)", round_id, type(exc).__name__)
+    return round_result(ctx, conn, active, mode=mode, panel=panel, reused=True)
+
+
 def blackbox_fields(bb_id: Optional[str], receipt: Optional[dict[str, Any]]) -> dict[str, Any]:
     if receipt is None:
         return {"blackbox_card_id": bb_id, "blackbox_mode": BEHAVIOR_CHECK_MODE_FULL}
@@ -288,7 +311,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
     with open_board(ctx["board"]) as conn:
         active = active_round(ctx, conn, policy, specialists)
         if active is not None:
-            return round_result(ctx, conn, active, mode=mode, panel=None, reused=True)
+            return reuse_round(ctx, conn, active, mode, None)
         with staged_round(ctx, conn):
             diff_id = create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']}", body=diff_body,
                                          skill="factonio:verify-code", model=code_lane_model, lane="code")
@@ -399,7 +422,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
     with open_board(ctx["board"]) as conn:
         active = active_round(ctx, conn, policy, specialists)
         if active is not None:
-            return round_result(ctx, conn, active, mode=mode, panel=panel, reused=True)
+            return reuse_round(ctx, conn, active, mode, panel)
         with staged_round(ctx, conn):
             lanes = [spawn_panel_lane(ctx, conn, lane) for lane in plan]
             lane_ids = [lane[k] for lane in lanes for k in LANE_ID_KEYS if lane[k]]
@@ -514,7 +537,7 @@ def spawn_verification_pair(
     hold, where the Card creation point refuses (`CardCreationRefused`, a ``ValueError``) a paused Workstream, so a
     pause recorded while the gate ran creates no Card. In that same hold an equivalent request (the same `review_key`
     and required policy revision) whose round still has an active Card gets that round back, with ``round_reused: true``
-    and no new Card or row (`verify_identity.active_round`). An active round that cannot be returned whole, or that a
+    and no new Card (`verify_identity.active_round`; `reuse_round` may record the reuse). An active round that cannot be returned whole, or that a
     newer round of the same Unit and target replaced at the Merge Gate, is ``CardStateUnknown``. ``resume_of`` (the
     owner's resume of that pause) creates a fresh full round under the pause hold Card, each Card keyed uniquely to this call (`_resume_key`), and verifies
     the exact recorded ``head_sha`` of a local target whether or not its branch still points there (Mechanical
