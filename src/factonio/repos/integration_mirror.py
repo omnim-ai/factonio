@@ -115,7 +115,7 @@ def require_fork_default(entry: Mapping[str, Any], head: IntegrationHead) -> Non
         raise IntegrationRefused("conflict", "the integration fork's default branch changed meanwhile; try again")
 
 
-def _live_head(cwd: Path, remote: str, branch: str) -> Optional[str]:
+def live_head(cwd: Path, remote: str, branch: str) -> Optional[str]:
     """The commit of ``branch`` on ``remote`` now; ``None`` only when the remote positively has no such branch."""
     state, sha = lookup_remote_branch(cwd, remote, branch, LOOKUP_TIMEOUT_S)
     if state not in (core.PRESENT, core.MISSING):
@@ -124,7 +124,7 @@ def _live_head(cwd: Path, remote: str, branch: str) -> Optional[str]:
     return sha
 
 
-def _fetch_commit(cwd: Path, remote: str, branch: str, sha: str) -> None:
+def fetch_commit(cwd: Path, remote: str, branch: str, sha: str) -> None:
     """Bring exactly ``sha`` into the object store. No ref, tag or ``FETCH_HEAD`` is written."""
     try:
         if verify_commit(cwd, sha) != sha:
@@ -155,14 +155,14 @@ def resolve_integration_head(entry: Mapping[str, Any], branch: Any, observed: Ca
     if name == fork_default:
         raise IntegrationRefused("invalid", f"integration_branch must differ from the fork's default branch {name!r}")
     remote = str(entry["integration_remote"])
-    sha = observed(lambda: _live_head(cwd, remote, name))
+    sha = observed(lambda: live_head(cwd, remote, name))
     if sha is not None:
-        _fetch_commit(cwd, remote, name, sha)
+        fetch_commit(cwd, remote, name, sha)
         return IntegrationHead(name, sha, "fork", fork_default)
-    seed = _live_head(cwd, "origin", default)
+    seed = live_head(cwd, "origin", default)
     if seed is None:
         raise IntegrationRefused("conflict", f"the upstream default branch {default!r} does not exist on origin")
-    _fetch_commit(cwd, "origin", default, seed)
+    fetch_commit(cwd, "origin", default, seed)
     return IntegrationHead(name, seed, "upstream", fork_default)
 
 

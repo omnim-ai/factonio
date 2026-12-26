@@ -17,7 +17,7 @@ from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardCreationRef
                                        board_file, chunked_in_query, open_kanban_ro,
                                        resolve_kanban_db_path, sqlite_problem)
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import (PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS,
+from ..foundation.vocabulary import (landed_as, on_fork, PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, WORKSTREAM_PAUSE_DECISIONS,
                                      scrub_loosening_hints, workstream_archived)
 from ..trail import log_decision_once, query_decisions_by_name
 from ..trail.decisions import workstream_repos_on_conn
@@ -222,10 +222,16 @@ def canonical_repo(value: Any, workstream_repo: str) -> Optional[str]:
 
 
 def _change_fact(row: Mapping[str, Any], repo: str, head: Any) -> dict[str, Any]:
-    """A ``land_change`` / ``restack_change`` row as a target fact: ``change_id`` is a branch or a Change number."""
-    change = row_evidence(row).get("change_id")
+    """A ``land_change`` / ``restack_change`` row as a target fact: ``change_id`` is a branch or a Change number. A landing
+    on the integration fork is one of the Repository's local branch, at the head it was verified at."""
+    evidence = row_evidence(row)
+    if row.get("decision") == "land_change" and on_fork(evidence):
+        branch, landed = landed_as(evidence)
+        return {"branch": branch, "repo": canonical_repo(evidence.get("registered_repo"), repo), "head_sha": landed,
+                "ts": row.get("ts")}
+    change = evidence.get("change_id")
     target: dict[str, Any] = {"branch": change} if isinstance(change, str) else {"pr_number": change}
-    return {**target, "repo": canonical_repo(row_evidence(row).get("repo") or row.get("repo_slug"), repo),
+    return {**target, "repo": canonical_repo(evidence.get("repo") or row.get("repo_slug"), repo),
             "head_sha": head, "ts": row.get("ts")}
 
 

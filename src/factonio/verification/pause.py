@@ -39,7 +39,7 @@ VERIFY_CARD_PHASES: frozenset[str] = frozenset({*VERIFY_PHASES, SPECIALIST_PHASE
 # Trail decisions that sent something to a forge, with the results that mean it was sent.
 FORGE_DECISIONS: Mapping[str, frozenset[str]] = {
     "publish_change": frozenset({"published"}),
-    "land_change": frozenset({"merged", "queued"}),
+    "land_change": frozenset({"merged", "queued", "unconfirmed"}),
     "restack_change": frozenset({"continuous", "reverify_required"}),
     "rebase_change": frozenset({"continuous", "reverify_required"}),
 }
@@ -297,11 +297,13 @@ def is_landed(build: Mapping[str, Any], landed: Sequence[Mapping[str, Any]],
               published: Sequence[Mapping[str, Any]] = ()) -> bool:
     """Whether a ``land_change`` row with result ``merged`` (``landed``: ``repo``, ``branch`` / ``pr_number``) names
     the Build's target, or the Change its local branch was published as at exactly its head (``published``: ``repo``,
-    ``pr_number``, ``head_branch``, ``head_sha``). A later head of that branch is new work, which has not landed."""
+    ``pr_number``, ``head_branch``, ``head_sha``). A later head of that branch is new work, which has not landed; a
+    landed row that names its own ``head_sha`` (one on the integration fork) lands only that commit."""
     head = _head(build.get("recorded_head")) or _head(build.get("live_head"))
     links = [p for p in published if head is not None and _head(p.get("head_sha")) == head
              and _target(build) == ("branch", p.get("head_branch")) and _repo(p) == _repo(build)]
-    return any(_target(own) is not None and _same_change(row, own) for own in (build, *links) for row in landed)
+    return any(_target(own) is not None and _same_change(row, own) for own in (build, *links) for row in landed
+               if _head(row.get("head_sha")) in (None, head))
 
 
 def published_build(build: Mapping[str, Any], restacks: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
