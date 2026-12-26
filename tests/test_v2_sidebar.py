@@ -31,6 +31,7 @@ from tests import test_v2_retry_limit as rl
 from tests import test_v2_specialists as sp
 from tests import test_v2_workstreams as fx
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import Gh, _check, _pr_node
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -887,12 +888,20 @@ class _Change(sr.Fx):
         capture_gate_snapshot(gate, repo_slug="acme-svc", forge="github", change_id=7, entry_has_required_checks=True)
         return gate
 
+    def read_forge(self, *checks: dict[str, Any]) -> dict[str, Any]:
+        """The real gate read, stored, of a pull request for which GitHub lists only ``checks``."""
+        from factonio.repos import inspect_pr_gate
+
+        node = _pr_node(7, head_sha=self.head, contexts=list(checks), rollup_state="SUCCESS" if checks else None)
+        with mock.patch("factonio.repos._run_gh", Gh({7: node})):
+            return inspect_pr_gate("acme/svc", 7, check_trunk_drift=False)
+
     def verify(self, ci: str, mechanical_only: bool = False) -> dict[str, Any]:
-        """One Verify request while CI reads ``ci``; ``seen`` keeps what the sidebar showed while it read CI and while its
-        local checks ran."""
+        """One Verify request while CI reads ``ci`` (``none``: it reported nothing, and this Verify does not wait for it);
+        ``seen`` keeps what the sidebar showed while it read CI and while its local checks ran."""
         from factonio.orchestrator import spawn_verification_pair
 
-        gate = self.snapshot(ci)
+        gate = self.read_forge() if ci == "none" else self.snapshot(ci)
 
         def read(*_a: Any, **_k: Any) -> dict[str, Any]:
             self.seen["reading CI"] = self.sidebar()
@@ -904,7 +913,7 @@ class _Change(sr.Fx):
             return {"harness_present": False, "mechanical_checks": {"status": "pass", "ran": True, "ok": True}}
 
         return spawn_verification_pair("acme/svc", sr.WS, 7, head_sha=self.head, unit=sr.UNIT, impl_card_id=self.build,
-                                       gate_verify_on_ci="always", pr_gate_fn=read, run_mechanical_checks_fn=local,
+                                       gate_verify_on_ci="never" if ci == "none" else "always", pr_gate_fn=read, run_mechanical_checks_fn=local,
                                        mechanical_only=mechanical_only)
 
     def end(self, how: str, round_id: Optional[str] = None) -> None:
@@ -918,9 +927,9 @@ class _Change(sr.Fx):
         trail.log_decision("land_change", workstream=sr.WS, repo_slug="acme-svc", phase="merge", why="merged", result="merged", evidence={
             "change_id": 7, "repo": "acme/svc", "head_sha": self.head, "landed_sha": "c" * 40, **review})
 
-    def begin(self) -> None:
+    def begin(self, ci: str = "passed") -> None:
         """A full Verify, whose Cards all wait."""
-        out = self.verify("passed")
+        out = self.verify(ci)
         assert out["ok"], out
         self.row = max(sr._trail_rows("spawn_verify"), key=lambda r: str(r["ts"]))
         self.round_id = self.row["id"]
@@ -932,6 +941,9 @@ class _Change(sr.Fx):
 
     def no_reviewers(self) -> None:
         sr._set_repo_field("acme-svc", specialist_reviewers=[])
+
+    def require_ci(self) -> None:
+        sr._set_repo_field("acme-svc", has_required_checks=True)
 
     def settle_all(self) -> None:
         for reviewer in self.cards:
@@ -1106,6 +1118,16 @@ class TestRecordedRuns(unittest.TestCase):
             with self.subTest(other=other):
                 self.assertEqual(words(**other, **lost), untried)
         self.assertEqual(words(merged=True, url="https://github.com/acme/svc/pull/7", unconfirmed=True), ("done", "Merged"))
+
+    def test_a_verified_unit_whose_required_ci_ran_nothing_says_so(self):
+        """Verify need not wait for CI, so the AI checks can pass before GitHub lists any check, or beside only skipped ones."""
+        for name, checks in (("none listed", ()), ("only skipped", (_check("ci", "SKIPPED"),))):
+            with self.subTest(name):
+                change = self._change(("no_reviewers",), ("require_ci",), ("begin", "none"), ("finish_checks",))
+                change.read_forge(*checks)
+                state = change.sidebar()["state"]  # equal on the list and the detail, warm and cold
+                self.assertEqual((state["mark"], state["phrase"], state["reason"]),
+                                 ("unknown", "No CI result yet", "CI has run no check of this commit."))
 
     def test_verify_again_replaces_checks_only_through_every_ci_result_and_ending(self):
         for code, sdk, how in (("pass", "pass", "merged"), ("pass", "reject", "closed"), ("reject", "reject", "closed"), ("reject", "pass", "landed")):

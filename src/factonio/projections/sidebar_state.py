@@ -219,7 +219,9 @@ def _queued(unit: _Unit) -> Optional[State]:
 def _verified(unit: _Unit) -> State:
     """A Unit whose checks passed and that has not landed."""
     row, gate, tried = unit.row, unit.row["merge_gate"], unit.landing
-    if (line := _UNPUBLISHABLE.get((row["badge"], row["tone"]))) is not None:
+    line = _UNPUBLISHABLE.get((row["badge"], row["tone"]))
+    # The Merge Gate of an open Change has the badge ``Checking`` too: only a disabled Publish says there is none yet.
+    if line is not None and any(a["kind"] == "publish_change" and not a["enabled"] for a in row["actions"]):
         phrase = line.rpartition(" · ")[2]
         missing = row["tone"] == "warn"
         return _state("stop" if missing else "unknown", phrase, "Verified locally. No pull request yet.")
@@ -229,6 +231,11 @@ def _verified(unit: _Unit) -> State:
         return _state("stop", "Can’t tell if it merged", UNCONFIRMED, tried["ts_ms"] if tried is not None else None)
     if ci := _ci(unit):
         return ci
+    return _at_gate(gate, tried)
+
+
+def _at_gate(gate: Optional[Row], tried: Optional[Row]) -> State:
+    """What the last read of its Merge Gate says holds a verified Unit."""
     cells = {(c["key"], c["value"]) for c in gate["cells"]} if gate is not None else set()
     held = next((phrase for cell, phrase in _HELD.items() if cell in cells), None)
     if held is not None:
@@ -238,7 +245,7 @@ def _verified(unit: _Unit) -> State:
             return _state("stop", "The merge was refused", IDLE, tried["ts_ms"])
         return _state("unknown", "Ready to merge", "Nothing says a merge has started.")
     if ("ci", "Running") in cells:
-        return _state("unknown", "No CI result yet", "CI has reported no check for this commit.")
+        return _state("unknown", "No CI result yet", "CI has run no check of this commit.")
     if ("reviews", "Pending") in cells:
         return _state("wait", "Waits for a review on the pull request")
     return _state("unknown", "Can’t tell what it waits for", "Its checks passed. Nothing says what holds it.")
