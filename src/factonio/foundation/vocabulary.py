@@ -57,6 +57,14 @@ def on_fork(evidence: Mapping[str, Any]) -> bool:
     return evidence.get("target") == "integration"
 
 
+def landed_as(evidence: Mapping[str, Any]) -> tuple[Any, Any]:
+    """``(Change number or branch, reviewed head)`` a ``land_change`` row settles. A landing on the fork settles its Unit's
+    local branch at the verified commit, which a clean rebase there may have replaced."""
+    if on_fork(evidence):
+        return evidence.get("source_branch"), evidence.get("verified_head_sha")
+    return evidence.get("change_id"), evidence.get("head_sha")
+
+
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Hermes's `none` + `VALID_REASONING_EFFORTS`; `none` is a real level (thinking off), never "unset".

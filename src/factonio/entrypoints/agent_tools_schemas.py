@@ -14,8 +14,8 @@ _TARGET_SCHEMA: dict[str, Any] = {
     "enum": list(DELIVERY_TARGETS),
     "description": "Omit for direct delivery to the registered Repository. A Workstream with an integration branch must "
     "name 'integration' (the configured fork, under the integration_* policies) or 'upstream' (under the Repository's "
-    "own policies). Publishing a verified Unit with 'integration' is available; every other named delivery is refused "
-    "until it is.",
+    "own policies). A verified Unit is published, gated and landed with 'integration'; the combined 'upstream' delivery "
+    "is refused until it is available.",
 }
 
 
