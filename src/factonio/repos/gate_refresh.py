@@ -187,7 +187,10 @@ def _due_target(target: Any, now: datetime) -> Optional[GateKey]:
 
 def _drain(batch: list[GateKey]) -> None:
     for slug, change_id, fork in batch:
-        refresh_change_gate(slug, change_id, source="background_refresh", target_repo=fork)
+        if fork is None:
+            refresh_change_gate(slug, change_id, source="background_refresh")
+        else:
+            refresh_change_gate(slug, change_id, source="background_refresh", target_repo=fork)
 
 
 def kick_gate_refresh_if_due(targets: Iterable[Any], *, now: Optional[datetime] = None) -> Optional[threading.Thread]:

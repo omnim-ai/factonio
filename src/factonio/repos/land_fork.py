@@ -302,12 +302,12 @@ def _judge(decision: DeliveryDecision, fork: _Fork, result: Result) -> tuple[str
 
 def _head_fits(decision: DeliveryDecision, gate: Mapping[str, Any], verified: str) -> bool:
     """Whether the live head may land: the verified commit, or with ``allow_patch_continuity`` a proven clean rebase of it.
-    The request names the live head or, when only the patch counts, the verified one."""
+    The request always names the live head: an approval of an earlier commit covers no later one."""
     head, continuity = gate.get("head_sha"), gate.get("patch_continuity")
-    if head == verified:
-        return decision.head_sha == head
-    return bool(dict(decision.terms)["allow_patch_continuity"] and decision.head_sha in (head, verified)
-                and isinstance(continuity, Mapping) and continuity.get("continuous") is True)
+    if decision.head_sha != head:
+        return False
+    return head == verified or bool(dict(decision.terms)["allow_patch_continuity"] and isinstance(continuity, Mapping)
+                                    and continuity.get("continuous") is True)
 
 
 def _why(check: str, reason: str, decision: DeliveryDecision, gate: Mapping[str, Any], unproven: Optional[str], verified: str,

@@ -264,6 +264,7 @@ class TestForkLandFlow(_Case):
                 live = v.rebase()
                 self._refused(v, "head_mismatch")
                 self._refused(v, "head_mismatch", expected_head_sha=live)
+                self._refused(v, "head_mismatch", allow_patch_continuity=True)  # names the commit before the rebase
                 res = v.land(expected_head_sha=live, allow_patch_continuity=True)
                 self._landed(v, res, live)
                 self.assertTrue(any(live in a for a in v.merges[0]), v.merges)
@@ -363,6 +364,16 @@ class TestForkLandGuard(_Case):
                 v.on["fetch:" + v.unit[0]] = _failed
                 clean = v.rebase()
                 self._refused(v, expected_head_sha=clean, allow_patch_continuity=True)
+
+    def test_an_approval_never_covers_a_later_head(self) -> None:
+        with _prompting() as approve, _landing(policy="ask") as v:
+            approve(LAND, v.land_args(allow_patch_continuity=True))
+            v.move_base()
+            v.rebase()
+            self._refused(v, "head_mismatch", allow_patch_continuity=True)
+            code, res = _run("land-change", v.fx.slug, "7", "--target", "integration", "--workstream", v.ws,
+                             "--expected-head-sha", v.unit[1], "--allow-patch-continuity")
+            self.assertEqual((code, res["check"], res["merged"], v.merges), (1, "head_mismatch", False, []), res)
 
     def test_a_worker_and_a_paused_workstream_land_nothing(self) -> None:
         from factonio.orchestrator import pause_workstream

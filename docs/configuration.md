@@ -207,7 +207,7 @@ hermes factonio land-change acme/app <number> --target integration --workstream 
 - The Unit needs its publication and a passing local round under the current binding. Without `--allow-patch-continuity` the
   live commit must be the verified one and the integration branch still at the base it was verified against.
 - With `--allow-patch-continuity`, a clean rebase of the verified commit may land when both patches are equal, whitespace and
-  binary contents included. The merge is pinned to the live commit, and an approval names that commit.
+  binary contents included. `--expected-head-sha` and any approval must name the live commit, which the merge is pinned to.
 - The merge uses the Repository's `merge_method`. Both branches stay on the fork. Unless `--keep-branch` is given, only the
   Unit's local branch and worktree are cleaned up.
 - A merge the forge does not confirm is `unconfirmed`, not landed. Run the command again: it reads the live state first and

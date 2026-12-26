@@ -124,7 +124,7 @@ decides what it means. An `integration_sighting` row binds nothing: it keeps tha
 `integration_lookup` row precedes the lookup that may see it, and without an answer of the same `lookup_id` it counts as a
 sighting. A reserved `publish_intent` row precedes the writes to the fork, and another one the request for the Change. The
 `publish_change` row with their `attempt_id` is the outcome.
-[repos/land_fork.py](../src/factonio/repos/land_fork.py) gates and lands a published Unit there. Its `land_change` row names the
+[`repos/land_fork.py`](../src/factonio/repos/land_fork.py) gates and lands a published Unit there. Its `land_change` row names the
 fork, and it settles the Unit by its local branch (`landed_as`), because a Change number of the fork can equal one upstream.
 Gate snapshots add the fork to their key for the same reason.
 [orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both

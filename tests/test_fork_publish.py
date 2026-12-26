@@ -982,7 +982,7 @@ class TestForkPublishGuard(_Case):
 
         with _fork() as v:
             v.after[f"push:{v.unit[0]}"] = lambda: crash.start() and None
-            crash = mock.patch.object(publish_fork, "unit_proof", side_effect=sqlite3.OperationalError("disk I/O error"))
+            crash = mock.patch.object(publish_fork, "unit_evidence", side_effect=sqlite3.OperationalError("disk I/O error"))
             try:
                 res = v.publish()
             finally:
