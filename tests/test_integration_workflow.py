@@ -441,13 +441,13 @@ def _full_trail(fx: _Flow) -> Iterator[None]:
 @contextlib.contextmanager
 def _losing_row(fx: _Flow, surface: str) -> Iterator[None]:
     """The Trail does not keep the row of the next request of ``surface``, whatever it did to the local branch before: an
-    owner's change fails at its commit, and another connection takes the write lock just before a start's append."""
+    owner's change (its lookup on the fork, which comes first, is not recorded here) fails at its commit, and another connection takes the write lock just before a start's append."""
     from factonio import trail as trail_package
-    from factonio.orchestrator import start
+    from factonio.orchestrator import integration_change, start
 
     waits = mock.patch.multiple(trail_package, _BUSY_TIMEOUT_MS=5, _DURABLE_DEADLINE_S=0.2)
     if surface in ("dashboard", "owner"):
-        with _full_trail(fx), waits:
+        with _full_trail(fx), waits, mock.patch.object(integration_change, "_observed", lambda *args: args[-1]()):
             yield
         return
     with contextlib.closing(sqlite3.connect(fx.home / "plugin-data" / "factonio" / "trail.db", isolation_level=None)) as writer:
@@ -582,11 +582,12 @@ class _RequestCase(unittest.TestCase):
 
     def _refused_behind(self, fx: _Flow, surface: str, ws: str, place: str) -> tuple[Path, str, str]:
         """``(where, the Git command, the fork's tip)`` of the refusal that a branch behind at ``place`` gets, which changed
-        nothing."""
+        nothing, on the remotes either: the recovery that follows could undo that before the fixture's own last check."""
         where, tip = _behind(fx, place)
         before, revision = _state(fx, fx.checkout, where), fx.status(ws)["binding_revision"]
         ok, error = self._request(fx, surface, ws)
         self.assertEqual((ok, _state(fx, fx.checkout, where), fx.status(ws)["binding_revision"]), (False, before, revision))
+        self.assertEqual(fx.remotes(), fx.expected, "the refusal changed a remote")
         command = f"fetch . {tip}:refs/heads/integ" if place == "nowhere" else f"merge --ff-only {tip}"
         self.assertRegex(error, f"local branch 'integ' was not updated: it is behind.* idle .*run `git {command}` in .*, then "
                                 "try again")
@@ -844,13 +845,6 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                         self.assertNotIn("run `git", error)
                     self.assertEqual((refs.read_bytes(), _state(fx, fx.checkout)), before)
 
-    def test_a_behind_branch_is_never_moved_wherever_it_is_checked_out(self) -> None:
-        for surface in ("define", "quick", "owner", "dashboard"):
-            for place in PLACES:
-                with self.subTest(surface=surface, place=place), _flow() as fx:
-                    ws = fx.start("Mine", integration_branch=None)["workstream"]
-                    self._refused_behind(fx, surface, ws, place)
-
     def test_the_fetch_command_is_quoted_for_the_shell(self) -> None:
         with _flow() as fx:
             _git(fx.checkout, "branch", "a$(b)&c")
@@ -992,8 +986,8 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                     ws = fx.start("Mine", integration_branch=None)["workstream"]
                     tip = fx.advance("fork", "integ", "unit", start="main")
 
-                    def changed(entry: Any, branch: Any, fx: _Flow = fx, change: Any = change) -> Any:
-                        head = resolve(entry, branch)
+                    def changed(*args: Any, fx: _Flow = fx, change: Any = change) -> Any:
+                        head = resolve(*args)
                         if change is not None:
                             change(fx)
                         return head
@@ -1015,8 +1009,8 @@ class TestIntegrationWorkflowGuard(_RequestCase):
             for default, message in (("integ", "default branch changed meanwhile"), ("other", "default branch changed meanwhile"),
                                      (None, "default branch cannot be read")):
 
-                def changed(entry: Any, branch: Any, default: Optional[str] = default) -> Any:
-                    head = resolve(entry, branch)
+                def changed(*args: Any, default: Optional[str] = default) -> Any:
+                    head = resolve(*args)
                     fx.fork_default = default
                     return head
 
@@ -1880,7 +1874,12 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                 self.assertEqual((self._recorded(fx, ws), fx.ref("integ")), (before, fx.main))
             with self.subTest("stored, then failed", surface=surface), _flow() as fx:
                 ws = fx.start("Mine", integration_branch=None)["workstream"]
-                with mock.patch("factonio.trail.decisions._notify_written", side_effect=StateUnknown("later")):
+
+                def failing(row: Any) -> None:
+                    if row["decision"] != "integration_lookup":  # the row asked for, not the lookup before it
+                        raise StateUnknown("later")
+
+                with mock.patch("factonio.trail.decisions._notify_written", failing):
                     self._refused_store(fx, surface, ws)
                 self.assertEqual((fx.ref("integ"), len(_trail_rows("integration_binding")), len(_trail_rows("start_workstream"))),
                                  (fx.main, int(surface == "owner"), 1 + (surface == "define")))

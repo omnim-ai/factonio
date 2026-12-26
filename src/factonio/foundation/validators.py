@@ -306,6 +306,29 @@ def is_full_sha(value: Any) -> bool:
     return isinstance(value, str) and FULL_SHA_RE.fullmatch(value) is not None
 
 
+DIFF_EVIDENCE_KEY = "change_diff"  # its key on a local ``mechanical_verify`` row's evidence
+_DIFF_COUNTS = ("added", "removed", "files")
+
+
+def _is_count(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def normalize_diff(raw: Any) -> Optional[dict[str, Any]]:
+    """``{added, removed, files, generated, head_sha, base_sha}``, else ``None`` (unknown, never zeros). ``generated``: the
+    added plus removed lines in files the Repository marks generated, ``None`` when that could not be read. All of it was
+    read at the commit ``head_sha`` against the commit ``base_sha`` (``None``: unknown)."""
+    if not isinstance(raw, Mapping) or not is_full_sha(raw.get("head_sha")) or not all(_is_count(raw.get(k)) for k in _DIFF_COUNTS):
+        return None
+    generated, base = raw.get("generated"), raw.get("base_sha")
+    if base is not None and not is_full_sha(base):
+        return None
+    if not (generated is None or _is_count(generated) and generated <= raw["added"] + raw["removed"]):
+        return None
+    return {**{k: raw[k] for k in _DIFF_COUNTS}, "generated": generated, "head_sha": str(raw["head_sha"]).lower(),
+            "base_sha": base.lower() if base is not None else None}
+
+
 def validate_full_sha(value: Any, field: str = "expected_head_sha") -> str:
     """Accept only a full 40/64-hex commit id (lowercased); abbreviations, refs and any surrounding whitespace or
     control character are refused (strip raw ``git`` stdout at the subprocess boundary, never here)."""
