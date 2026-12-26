@@ -163,7 +163,8 @@ class TestRerunCore(unittest.TestCase):
                 self.assertIn(want or "", problem or "")
         published = row("publish_change", "published", branch="feat", change_id=7)
         self.assertEqual(rp.published_as([published], "feat", head), [7])
-        for other in ({**published, "result": "refused"}, row("publish_change", "published", branch="dev", change_id=7),
+        for other in ({**published, "result": "refused"},
+                      row("publish_change", "published", branch="feat", change_id=7, target="integration"), row("publish_change", "published", branch="dev", change_id=7),
                       row("publish_change", "published", branch="feat", change_id=7, head_sha="b" * 40)):
             self.assertEqual(rp.published_as([other], "feat", head), [])
         self.assertIn("Change #7", rp.published_problem("feat", 7))

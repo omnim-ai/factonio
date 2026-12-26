@@ -215,9 +215,10 @@ class GitHubForgeAdapter:
     def _repo_arg(repo: RepoIdentity) -> str:
         return f"{repo.host}/{repo.path}" if repo.host else repo.path
 
-    def _gh(self, repo: RepoIdentity, args: list[str], *, timeout: float = 30) -> subprocess.CompletedProcess:
+    def _gh(self, repo: RepoIdentity, args: list[str], *, timeout: float = 30,
+            input_text: Optional[str] = None) -> subprocess.CompletedProcess:
         # A spawn failure or timeout becomes a failed result, so merge / close still read the outcome back.
-        return run_gh(args, host=repo.host, timeout=timeout, capture_errors=True)
+        return run_gh(args, host=repo.host, input_text=input_text, timeout=timeout, capture_errors=True)
 
     def _pr_view(self, repo: RepoIdentity, ref: str, fields: str, *, timeout: float = 30) -> dict[str, Any]:
         args = ["pr", "view", ref, "--repo", self._repo_arg(repo), "--json", fields]
@@ -349,8 +350,9 @@ class GitHubForgeAdapter:
         if source is not None:
             head = f"{self._head_owner(req.repo, source)}:{head}"
         args = ["pr", "create", "--repo", self._repo_arg(req.repo), "--base", base, "--head", head,
-                "--title", req.title, "--body", req.body, *(["--draft"] if req.draft else [])]
-        proc = self._gh(req.repo, args, timeout=60)
+                "--title", req.title, "--body-file", "-", *(["--draft"] if req.draft else [])]
+        # The body travels on stdin, never in argv (readable by every local process).
+        proc = self._gh(req.repo, args, timeout=60, input_text=req.body)
         created = _PR_URL_RE.search(str(proc.stdout or "").strip())
         if created is None:
             require_ok(proc, "gh pr create")

@@ -121,7 +121,7 @@ def dispatch_delivery(tool: str, args: Mapping[str, Any], decision: Optional[Del
     if decision is None or route is None:
         repo, call, consent = args.get("repo"), dict(args), undecided_consent(tool)
     elif route.bound:
-        return deliver_bound(decision)
+        return deliver_bound(decision, card_id=trail["card_id"], actor=trail["actor"])
     else:
         require_push_target(route)
         repo, call, consent = route.slug, {**args, **dict(decision.terms)}, consent_kwargs(decision)
