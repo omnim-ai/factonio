@@ -1,5 +1,6 @@
 """What the package binds at registration for modules loaded only at first use: the host's LLM and plugin context, the
-Arena listeners and the plan gate of new Design Cards. A leaf, so binding loads no consumer."""
+Arena listeners, the plan gate of new Design Cards and the board gate of Workstream Archive. A leaf, so binding loads
+no consumer."""
 
 from __future__ import annotations
 
@@ -44,6 +45,23 @@ def admit_design_cards(repo: Mapping[str, Any], workstream: str) -> Optional[Adm
     if not _DESIGN_GATE:
         raise ValueError("no plan approval gate is registered, so no Design was created")
     return _DESIGN_GATE[0](repo, workstream)
+
+
+# ``(workstream, real path of the board to write)``: raises unless the Workstream lives there or the Trail names no
+# board for it. Bound by the package: Repos cannot import the orchestrator that owns the rule.
+ArchiveGate = Callable[[str, str], None]
+_ARCHIVE_GATE: list[ArchiveGate] = []
+
+
+def register_archive_gate(gate: ArchiveGate) -> None:
+    _ARCHIVE_GATE[:] = [gate]
+
+
+def require_archive_board(workstream: str, here: str) -> None:
+    """The registered gate's check, before Archive changes anything; ``RuntimeError`` without one."""
+    if not _ARCHIVE_GATE:
+        raise RuntimeError("no board gate is registered, so the board cannot be checked and nothing was archived")
+    _ARCHIVE_GATE[0](workstream, here)
 
 
 _PLUGIN_LLM_LOCK = threading.Lock()

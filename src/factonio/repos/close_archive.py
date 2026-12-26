@@ -9,6 +9,7 @@ seam, and archives cards through Hermes's ``kanban_db.archive_task``, refusing i
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -20,9 +21,11 @@ from urllib.parse import quote
 
 from ..config.config import get_repo
 from ..metrics import card_targets, classify_phase
+from ..foundation.host_bindings import require_archive_board
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     WORKSTREAM_SELECT,
+    WorkstreamOnOtherBoard,
     chunked_in_query,
     open_kanban_ro,
     resolve_kanban_db_path,
@@ -33,7 +36,7 @@ from ..foundation.validators import (
     normalize_repo, validate_default_branch, validate_full_sha, validate_workstream_slug,
 )
 from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, PAUSE_HOLD_KEY_PREFIX, WORKER_PROFILE, scrub_loosening_hints
-from ..foundation.vocabulary import workstream_archived
+from ..foundation.vocabulary import StateUnknown, workstream_archived
 from ..foundation.ports import CloseChangeReq, CloseChangeResult
 from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, is_github, repo_forge, repo_identity
 from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host
@@ -524,6 +527,20 @@ def _record_archive(res: dict[str, Any], *, result: str, why: Optional[str], act
     )
 
 
+def _board_refusal(workstream: str, here: str) -> dict[str, Any]:
+    """The result fields refusing to archive ``workstream`` on board ``here`` (real path of the `kanban.db` to write),
+    ``{}`` when it lives there or a healthy Trail names no board for it. An unreadable Trail is ``state_unknown``,
+    never "no board". Neither refusal records a Trail row."""
+    try:
+        require_archive_board(workstream, here)
+    except WorkstreamOnOtherBoard as exc:
+        return {"refused": True, "blocked_by": exc.blocked_by, "board": here, "workstream_board": exc.recorded,
+                "error": str(exc)}
+    except Exception as exc:  # `StateUnknown`, or a gate that is missing or failed: fail closed
+        return {"db_error": True, "blocked_by": StateUnknown.blocked_by, "error": str(exc)}
+    return {}
+
+
 def _refuse_running(res: dict[str, Any], running: list[str], *, why: Optional[str], actor: str, record_trail: bool) -> dict[str, Any]:
     res.update(refused=True, running_card_ids=running,
                error=f"Refusing to archive: running card(s) {', '.join(running)}; wait for them to finish")
@@ -579,7 +596,9 @@ def archive_workstream(
     """Archive every non-archived Factonio card of ``workstream`` (fail closed on any ``running`` card).
 
     ``not_found`` when ``kanban.db`` is absent (never created) or holds no Factonio card for ``workstream``;
-    ``db_error`` when it is unreadable or corrupt; idempotent ``already_archived`` when nothing is left.
+    ``db_error`` when it is unreadable or corrupt. Cards on a board the Workstream does not live on are refused
+    (``blocked_by: other_board``) before any effect, as are Cards whose board the Trail cannot tell (``db_error``,
+    ``blocked_by: state_unknown``). Idempotent ``already_archived`` when nothing is left.
     Archiving, running-card refusals and mid-archive ``db_error`` failures (reporting the cards archived
     so far) append one ``archive_workstream`` row (phase ``gate``). Once archived (or already archived) the
     workstream's archived cards are swept (`sweep_archived_cards`) into ``worktree_cleanup``, also in that row. A
@@ -599,6 +618,10 @@ def archive_workstream(
     plan = plan_workstream_archive(clean_workstream, [t for t, _runs in cards or []])
     if cards is None or plan["not_found"]:
         return {**res, "not_found": True, "error": f"No Factonio cards found for workstream {clean_workstream!r}"}
+    path = Path(os.path.realpath(path))  # the file checked here is the one archived and swept below
+    refusal = _board_refusal(clean_workstream, str(path))
+    if refusal:
+        return {**res, **refusal}
     res["pr_numbers"], repos = _card_targets(cards)
     res["repo"] = _workstream_repo(clean_workstream, clean_repo, repos)
     if plan["refused"]:
