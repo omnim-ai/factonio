@@ -9,13 +9,12 @@ from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
 from ..foundation.ports import ChangeBase
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION
 from ..repos.forge import FORGE_ERRORS, entry_checkout, inspect_forge_change_base, repo_forge, repo_identity
 from ..repos.git_ops import is_local_only_repo, merge_base
 from ..repos.roster_index import repo_spellings
 from ..trail import get_decision, query_decisions_by_name, scrub_public
 from ..verification.delivery_target import VerifyRound, VerifyStage
-from ..verification.formal import validate_mechanical_verify_receipt
+from ..verification.rerun_proof import landing_problem, published_as, published_problem, receipt_problem
 from ..verification.specialist_rerun import FULL_VERIFY
 from .mechanical_verify import canonical_receipt, git_ok, mv_base_ref, mv_journey_errors
 from .verify_identity import commit_of, pin_review_base
@@ -33,8 +32,12 @@ class ProvenTarget(NamedTuple):
     local: Optional[dict[str, str]]
 
 
-def _unproven(what: str, exc: BaseException) -> ValueError:
-    return ValueError(f"{what} could not be proven on its forge ({scrub_public(str(exc))}); nothing was started")
+class ForgeUnproven(ValueError):
+    """The forge did not answer, so the live target is unproven; nothing was started."""
+
+
+def _unproven(what: str, exc: BaseException) -> ForgeUnproven:
+    return ForgeUnproven(f"{what} could not be proven on its forge ({scrub_public(str(exc))}); nothing was started")
 
 
 def same_registration(repo: Row, judged: Row) -> bool:
@@ -48,13 +51,8 @@ def _rows(repo: Row, decision: str) -> list[dict[str, Any]]:
 
 
 def _require_unlanded(repo: Row, ids: tuple[Any, ...], head: str) -> None:
-    """Refuse a head a landing already merged, or handed to its forge's merge queue: that write is out of our hands."""
-    for row in _rows(repo, "land_change"):
-        ev = row["evidence"]
-        if row["result"] in ("merged", "queued") and str(ev.get("head_sha") or "").lower() == head \
-                and any(type(ev.get("change_id")) is type(i) and ev["change_id"] == i for i in ids):
-            raise ValueError(f"this head is already {'landed' if row['result'] == 'merged' else 'queued to merge'} "
-                             f"({row['id']}); its review is read-only")
+    if (problem := landing_problem(_rows(repo, "land_change"), ids, head)) is not None:
+        raise ValueError(problem)
 
 
 def _open_change(repo: Row, change: int) -> ChangeBase:
@@ -72,8 +70,7 @@ def _require_unpublished(repo: Row, branch: str, head: str) -> None:
     """A branch whose reviewed head became a Change is reviewed as that Change, so its closed or merged state counts. The
     forge is asked for this branch alone, however many Changes the Repository has. A listed Change that names no branch or
     no head may be the reviewed one, so it refuses too."""
-    links = [r["evidence"].get("change_id") for r in _rows(repo, "publish_change") if r["result"] == "published"
-             and r["evidence"].get("branch") == branch and str(r["evidence"].get("head_sha") or "").lower() == head]
+    links = published_as(_rows(repo, "publish_change"), branch, head)
     if not links and not is_local_only_repo(repo):
         try:
             listed = repo_forge(repo).list_changes(repo_identity(repo), checkout=entry_checkout(repo), head_branch=branch)
@@ -81,7 +78,7 @@ def _require_unpublished(repo: Row, branch: str, head: str) -> None:
             raise _unproven(f"That branch {branch} has no Change", exc) from exc
         links = [c.change_id for c in listed if c.head_branch in (branch, "") and c.head_sha.lower() in (head, "")]
     if links:
-        raise ValueError(f"branch {branch} was published as Change #{links[0]}; request the rerun through that Change")
+        raise ValueError(published_problem(branch, links[0]))
 
 
 def _recorded_round(evidence: Row, binding: Row, base: str, base_commit: Optional[str]) -> Optional[VerifyRound]:
@@ -134,13 +131,10 @@ def governing_receipt(repo: Row, binding: Row) -> dict[str, Any]:
     ``ValueError`` otherwise. A newer receipt is never used in its place."""
     did, target = binding["mechanical_verify_decision_id"], binding["target"]
     row = None if did is None else get_decision(did)
-    if row is None or row["is_superseded"] or row["decision"] != MECHANICAL_VERIFY_DECISION:
-        raise ValueError(f"this round's Mechanical Verification receipt is missing or superseded; {FULL_VERIFY}")
+    if (problem := receipt_problem(did, row, binding)) is not None or row is None:
+        raise ValueError(problem)
     mode, raw = "local" if "branch" in target else "pr", row["evidence"]
     at = {"target_mode": mode, "head_sha": binding["head_sha"], "base_branch": binding["base_branch"]}
-    ok, _ = validate_mechanical_verify_receipt(raw, **at, pr_number=target.get("pr_number"), branch=target.get("branch"))
-    receipt = canonical_receipt(raw)
-    if not ok or receipt.get("unit") != binding["unit"] or mv_journey_errors(
-            {**at, "path": str(repo["path"]), "local": mode == "local", "full_repo": str(repo["repo"])}, raw):
+    if mv_journey_errors({**at, "path": str(repo["path"]), "local": mode == "local", "full_repo": str(repo["repo"])}, raw):
         raise ValueError(f"this round's Mechanical Verification receipt {did} is no longer valid; {FULL_VERIFY}")
-    return {"status": "pass", "decision_id": did, "receipt": receipt}
+    return {"status": "pass", "decision_id": did, "receipt": canonical_receipt(raw)}

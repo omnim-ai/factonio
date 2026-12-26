@@ -6,7 +6,24 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any
+from typing import Any, NamedTuple, Optional
+
+
+RERUN_EVIDENCE = "_rerun_evidence"  # The private key of a decided `/v2` review for its `rerun_evidence`; never served.
+
+
+class GoverningRound(NamedTuple):
+    """The rostered round that decides one live review (`specialist_gate.specialist_reviews`), for `rerun_evidence`: its
+    Repository's entry, current reviewers and required revision, the request it answers, its row, its roster with every
+    attempt and its `rounds.round_binding`."""
+
+    entry: Mapping[str, Any]
+    reviewers: Sequence[Mapping[str, Any]]
+    revision: Optional[str]
+    request: Mapping[str, Any]
+    row: Mapping[str, Any]
+    roster: Mapping[str, Any]
+    binding: Mapping[str, Any]
 
 
 def repo_spellings(entry: Mapping[str, Any]) -> tuple[str, str, str]:

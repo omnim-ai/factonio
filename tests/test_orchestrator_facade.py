@@ -65,7 +65,8 @@ PUBLIC = {
     "listed_paused": "panel", "detail_pause_fields": "panel", "current_plan": "plan_review",
     "read_limit_request": "merge_only", "record_desktop_limit_choice": "merge_only", "record_limit_choice": "merge_only",
     "recorded_choice": "merge_only",
-    "rerun_specialist": "specialist_rerun",
+    "rerun_specialist": "specialist_rerun", "ForgeUnproven": "specialist_rerun", "RerunTargetUnknown": "specialist_rerun",
+    "RetryLimitReached": "specialist_rerun",
 }
 # Names the former ``orchestrator.py`` imported from other factonio modules; still importable from the facade.
 LEGACY_REEXPORTS = {
@@ -139,12 +140,12 @@ class TestFacadeSurface(unittest.TestCase):
         from factonio import orchestrator
 
         reexports = {name for names in LEGACY_REEXPORTS.values() for name in names}
-        self.assertEqual(len(PUBLIC), 29)
+        self.assertEqual(len(PUBLIC), 32)
         self.assertEqual(len(reexports), 89)
         self.assertEqual(len(orchestrator.__all__), len(set(orchestrator.__all__)))
         # The former ``orchestrator.py`` had no ``__all__``: ``import *`` exported every public module name.
         self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports | set(LEGACY_STDLIB) | {"annotations"})
-        self.assertEqual(len(orchestrator.__all__), 134)
+        self.assertEqual(len(orchestrator.__all__), 137)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             target = "run_mechanical_verify" if name == "run_mechanical_verification" else name

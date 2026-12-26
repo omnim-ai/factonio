@@ -212,6 +212,12 @@ def resolve_reviewer_model(reviewer: SpecialistReviewer, code_check_model: Mappi
     return {**chosen, "source": f"specialist:{reviewer['id']}"}
 
 
+def reviewer_facts(reviewer: SpecialistReviewer, resolved: Mapping[str, Any]) -> dict[str, Any]:
+    """What a Verify round's roster records of the reviewer it ran, for the policy's ``reviewer`` on ``resolved``."""
+    return {"role": reviewer["role"], "brief_sha256": brief_sha256(reviewer["brief"]),
+            "model_selection": model_selection(reviewer)["selection"], "model": dict(resolved)}
+
+
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
 
