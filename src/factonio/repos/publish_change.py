@@ -59,6 +59,7 @@ _PUBLISH_EVIDENCE_KEYS = (
 _TARGET_EVIDENCE_KEYS = (
     "target", "target_repo", "source_repo", "source_branch", "host", "workstream", "binding_revision", "base_sha",
     "verification", "base_seen", "base_created", "reconciled", "residual_refs", "unconfirmed", "changes_before",
+    "attempt_id",
 )
 
 
@@ -83,8 +84,9 @@ def _validate_git_ref_name(cwd: Path, name: str, field: str) -> None:
 
 
 def record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_slug: str,
-                   workstream: Optional[str], card_id: Optional[str], actor: Optional[str]) -> bool:
-    """Append the one ``publish_change`` row of ``result``; whether it was written."""
+                   workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
+                   decision: str = "publish_change") -> bool:
+    """Append the one ``decision`` row of ``result``; whether it was written."""
     from ..trail import record_transition
 
     evidence: dict[str, Any] = {k: result.get(k) for k in _PUBLISH_EVIDENCE_KEYS}
@@ -106,7 +108,7 @@ def record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_sl
         why = str(result.get("error") or f"publish {outcome}")
     # Sanitized independently of preflight so the row lands even when these fields were the bad input.
     return record_transition(
-        "publish_change",
+        decision,
         workstream=_trail_safe(workstream),
         repo_slug=repo_slug,
         phase="publish",

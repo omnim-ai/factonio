@@ -71,9 +71,9 @@ def _require_registration(read: Mapping[str, Any], live: Optional[Mapping[str, A
     require_fork_default(live, head)
 
 
-def _keep_sighting(workstream: Optional[str], slug: str, fork: Optional[Mapping[str, Any]], head: IntegrationHead,
-                   actor: Optional[str] = None) -> None:
-    """Record once that ``head`` was read from the fork, for a request without a binding row that says so: the binding, its
+def _keep_sighting(workstream: Optional[str], slug: str, fork: Optional[Mapping[str, Any]], actor: Optional[str],
+                   head: IntegrationHead) -> None:
+    """Record once that ``head`` was read from the fork, before a binding row can say so or when none will: the binding, its
     revision and every approval stay as they are. ``workstream``: ``None`` for one that does not exist yet. An empty Trail
     stays empty, since a failed first start removes it again (`start_bootstrap`)."""
     if head.source != "fork" or fork is None or branch_seen_on_fork(slug, head.branch, str(fork["repo"])) \
@@ -85,15 +85,15 @@ def _keep_sighting(workstream: Optional[str], slug: str, fork: Optional[Mapping[
                            "sha": head.sha})
 
 
-@contextmanager
-def _refusal_keeps(sighting: Callable[[], None]) -> Iterator[None]:
-    """Record ``sighting`` when the request inside is refused. A Trail that cannot take it leaves the refusal as it is."""
-    try:
-        yield
-    except IntegrationRefused:
+def _read_head(repo: Mapping[str, Any], branch: str, sighting: Callable[[IntegrationHead], None]) -> IntegrationHead:
+    """`resolve_integration_head`, with the ``sighting`` recorded as soon as the fork showed the branch, whatever stops or
+    refuses the request after that. A Trail that cannot take it leaves the answer to the request's own row."""
+
+    def seen(head: IntegrationHead) -> None:
         with suppress(StateUnknown, sqlite3.Error, OSError):
-            sighting()
-        raise
+            sighting(head)
+
+    return resolve_integration_head(repo, branch, seen)
 
 
 # --- the local branches a row needs ------------------------------------------------------------------------------------
@@ -181,13 +181,15 @@ def _refuse_start(workstream: str, bind: DeliveryBinding, branch: Optional[str],
 
 def prepare_start(repo: Mapping[str, Any], workstream: str, branch: Optional[str]) -> StartBinding:
     """The remote reads of a start with ``integration_branch``, before any lock; a request that conflicts with what is
-    recorded is refused first. Nothing but Git objects is written."""
+    recorded is refused first. Only Git objects and what the fork showed (`_keep_sighting`) are written."""
     if branch is None:
         return StartBinding()
     name = validate_integration_branch(branch, ref_check_cwd(repo))
     bind, slug = recorded_workstream(workstream)
     _refuse_start(workstream, bind, name, bool(slug))
-    return StartBinding(resolve_integration_head(repo, name), fork_context(repo))
+    fork = fork_context(repo)
+    sighting = partial(_keep_sighting, workstream if slug else None, str(repo["slug"]), fork, None)
+    return StartBinding(_read_head(repo, name, sighting), fork)
 
 
 class AdmittedStart(NamedTuple):
@@ -209,12 +211,10 @@ def admit_start(conn: sqlite3.Connection, row: PendingRow, workstream: str, aske
     _refuse_start(workstream, bind, None if head is None else head.branch, known)
     if head is None:
         return AdmittedStart({}, bound_build_base(repo, workstream) if go_direct else None, bind.decision)
-    sighting = partial(_keep_sighting, workstream if known else None, str(repo["slug"]), asked.fork, head)
-    with _refusal_keeps(sighting):
-        _require_registration(repo, facade().get_repo(str(repo["slug"])), head)
-        row.mirror(head)
+    _require_registration(repo, facade().get_repo(str(repo["slug"])), head)
+    row.mirror(head)
     if bind.state == "bound":
-        sighting()
+        _keep_sighting(workstream, str(repo["slug"]), asked.fork, None, head)
         return AdmittedStart({}, bound_base(repo, bind), bind.decision)
     fork = dict(asked.fork or {})
     return AdmittedStart({BINDING_KEY: head.branch, BINDING_FORK_KEY: fork, BINDING_SEED_KEY: head.source},
@@ -302,12 +302,11 @@ def change_integration_branch(workstream: str, branch: Optional[str], *, actor: 
         return _changed(workstream, None, first.binding.revision, first, changed=False)
     if name is None:
         return _decide_change(workstream, None, first, actor)
-    head = resolve_integration_head(first.repo, name)
-    sighting = partial(_keep_sighting, workstream, str(first.repo["slug"]), fork_context(first.repo), head, actor)
+    sighting = partial(_keep_sighting, workstream, str(first.repo["slug"]), fork_context(first.repo), actor)
+    head = _read_head(first.repo, name, sighting)
     if first.binding.branch == name:  # nothing will change, so no binding row will say it
-        sighting()
-    with _refusal_keeps(sighting):
-        return _decide_change(workstream, head, first, actor)
+        sighting(head)
+    return _decide_change(workstream, head, first, actor)
 
 
 def _decide_change(workstream: str, head: Optional[IntegrationHead], first: _Current, actor: str) -> dict[str, Any]:

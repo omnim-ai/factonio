@@ -181,8 +181,9 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
 - Restacking or updating the base of a Change follows the same ownership: one that comes from a bound or paused
   Workstream's branch is refused, whichever Workstream is named.
 - Setting the same branch again repeats every check of the local branch against the fork and changes nothing. That the fork
-  had the branch is recorded once (`integration_sighting`), also by a repeated start or a refused request. It keeps the
-  `binding_revision`, approvals and Verification, and only stops a later publication from creating the branch again.
+  had the branch is recorded once (`integration_sighting`), also by a repeated start or a refused request, even when
+  fetching the branch then fails. It keeps the `binding_revision`, approvals and Verification, and only stops a later
+  publication from creating the branch again.
 - Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
   or clears it.
 
@@ -201,6 +202,9 @@ hermes factonio publish-change acme/app <branch> --target integration --workstre
   is not absent (`base_check_failed`), and one that was there before is not created again (`base_disappeared`).
   That covers every branch a binding, a repeated start, an owner's `--set` or an earlier publication saw there, even a
   failed one, or whose creation was never confirmed.
+- A `publish_intent` row is written before anything on the fork. If the Decision Trail cannot take it, the call is refused
+  with nothing written (`unrecorded`). While that attempt has no `publish_change` row (the Trail failed later, or the
+  command was interrupted), its integration branch and Change count as possibly created.
 - Only the verified commit is pushed, to the Unit's branch on the fork, never forced and never to `origin`. Neither branch
   may be the fork's or the upstream's default branch.
 - It counts as published once the Change was read back on the fork with the right repositories, branches and commit, and

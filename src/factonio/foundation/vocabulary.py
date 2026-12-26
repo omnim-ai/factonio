@@ -113,6 +113,9 @@ BINDING_SEED_KEY = "integration_seed"
 # `trail.db` decision name of a start or owner request that read the branch from the fork (reserved), with the keys of a
 # binding. It binds nothing: it only keeps that the fork had the branch, also when the request changed nothing or was refused.
 INTEGRATION_SIGHTING_DECISION = "integration_sighting"
+# `trail.db` decision name of a fork publication about to write there (reserved). The ``publish_change`` row with the same
+# ``attempt_id`` is its outcome; without one, everything it may have done counts as possibly done.
+PUBLISH_INTENT_DECISION = "publish_intent"
 # The two owner choices on a Design Card, each keyed by every spelling that records it (the orchestrator's legacy
 # ``design_approved`` / ``design_revision_requested`` included): one source for `design_awaiting` and the once-only rule.
 DESIGN_DECISION_CHOICES: dict[str, str] = {

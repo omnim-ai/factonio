@@ -992,8 +992,8 @@ class TestIntegrationWorkflowGuard(_RequestCase):
                     ws = fx.start("Mine", integration_branch=None)["workstream"]
                     tip = fx.advance("fork", "integ", "unit", start="main")
 
-                    def changed(entry: Any, branch: Any, fx: _Flow = fx, change: Any = change) -> Any:
-                        head = resolve(entry, branch)
+                    def changed(*args: Any, fx: _Flow = fx, change: Any = change) -> Any:
+                        head = resolve(*args)
                         if change is not None:
                             change(fx)
                         return head
@@ -1015,8 +1015,8 @@ class TestIntegrationWorkflowGuard(_RequestCase):
             for default, message in (("integ", "default branch changed meanwhile"), ("other", "default branch changed meanwhile"),
                                      (None, "default branch cannot be read")):
 
-                def changed(entry: Any, branch: Any, default: Optional[str] = default) -> Any:
-                    head = resolve(entry, branch)
+                def changed(*args: Any, default: Optional[str] = default) -> Any:
+                    head = resolve(*args)
                     fx.fork_default = default
                     return head
 

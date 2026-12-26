@@ -3,8 +3,9 @@ creation of the fork's integration branch, the exact push of the Unit and its Ch
 
 Everything is read and judged again (`_read`) before each write and once after the last push, so a write only follows a
 complete, current set of facts and its effect is confirmed by the next reading. The caller's lock (`delivery_held`) keeps
-bindings, registrations and other publications still meanwhile. Nothing here is ever undone: what a failed publication
-left on the fork is named in ``residual_refs``, and the next attempt continues from it."""
+bindings, registrations and other publications still meanwhile. Before the first write the attempt itself is recorded
+(`_begin`), so an outcome that never reaches the Trail leaves a possible effect there, never silence. Nothing here is ever
+undone: what a failed publication left on the fork is named in ``residual_refs``, and the next attempt continues from it."""
 
 from __future__ import annotations
 
@@ -15,8 +16,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, NoReturn, Optional
 
 from ..foundation.ports import ChangeSummary
-from ..foundation.vocabulary import BINDING_SEED_KEY
-from ..trail import get_decision, query_decisions_in_append_order
+from ..foundation.vocabulary import BINDING_SEED_KEY, PUBLISH_INTENT_DECISION
+from ..trail import get_decision, new_decision_id, query_decisions_in_append_order
 from ..trail.integration import branch_seen_on_fork
 from ..verification.delivery_target import DeliveryDecision, DeliveryRefused, DeliveryRoute, route_facts
 from ..verification.land_gate import approval_status, publish_authorization
@@ -73,30 +74,51 @@ class _Facts(NamedTuple):
 
 def publish_unit(decision: DeliveryDecision, current: Current, *, card_id: Optional[str] = None,
                  actor: Optional[str] = None) -> Result:
-    """Publish the Unit of a cleared ``decision`` and record the one ``publish_change`` row. ``current`` resolves its
-    registration and route again. ``refused`` means that nothing was written anywhere; ``published`` only that the Change
-    was read back on the fork at exactly the verified commit and recorded."""
+    """Publish the Unit of a cleared ``decision`` and record the one ``publish_change`` row, after a ``publish_intent`` row
+    once it may write. ``current`` resolves its registration and route again. ``refused`` means that nothing was written to
+    the fork; ``published`` only that the Change was read back there at exactly the verified commit and recorded."""
     route, terms = decision.route, dict(decision.terms)
     result = {**new_result(decision.head_sha, decision.change, route.base_branch, terms["draft"]), **route_facts(route),
               "repo": route.target_repo, "remote": route.remote, "base_sha": None, "base_seen": None, "base_created": False,
-              "reconciled": False, "unconfirmed": False, "residual_refs": [], "changes_before": None}
+              "reconciled": False, "unconfirmed": False, "residual_refs": [], "changes_before": None,
+              "attempt_id": None}
+
+    def begin(facts: _Facts) -> None:
+        _begin(result, facts, slug=route.slug, card_id=card_id, actor=actor)
 
     def finish(outcome: str, reason: str, error: Optional[str] = None) -> Result:
         return _finish(result, outcome, reason, error, slug=route.slug, card_id=card_id, actor=actor)
 
     try:
-        return _deliver(decision, current, result, finish)
+        return _deliver(decision, current, result, begin, finish)
     except _Stop as stop:
         return finish("error" if _wrote(result) else "refused", stop.check, str(stop))
-    except Exception as exc:  # whatever broke, what is already on the fork must be reported
-        if not _wrote(result):
-            raise
-        result["unconfirmed"] = True
-        return finish("error", "interrupted", f"The publication stopped after its first write ({type(exc).__name__}).")
+    except BaseException as exc:
+        if not _wrote(result):  # keep what it saw; an interrupted write is left to the intent row
+            result.update(ok=False, published=False)
+            finish("refused", "interrupted", f"The publication stopped before any write ({type(exc).__name__}).")
+        elif isinstance(exc, Exception):  # whatever broke, what is already on the fork must be reported
+            result["unconfirmed"] = True
+            return finish("error", "interrupted", f"The publication stopped after its first write ({type(exc).__name__}).")
+        raise
 
 
 def _wrote(result: Result) -> bool:
     return any(result[k] for k in ("base_created", "pushed", "created", "unconfirmed"))
+
+
+def _begin(result: Result, facts: _Facts, *, slug: str, card_id: Optional[str], actor: Optional[str]) -> None:
+    """Record what this call is about to do, as if every write may already have happened (``unconfirmed``), or refuse: an
+    effect that the Trail could not name later must not happen. Its outcome row settles it (`_attempts`)."""
+    result["attempt_id"] = new_decision_id()
+    change = facts.change
+    intent = {**result, "unconfirmed": True, "changes_before": sorted(facts.listed),
+              "change_id": change and change.change_id, "url": change and change.url}
+    if not record_publish(intent, outcome="started", reason="started", repo_slug=slug, workstream=result["workstream"],
+                          card_id=card_id, actor=actor, decision=PUBLISH_INTENT_DECISION):
+        result["recorded"] = False
+        raise _Stop("unrecorded", "The Decision Trail cannot record this publication, so nothing was written to "
+                                  f"{result['target_repo']}; publish again once it can.")
 
 
 def _finish(result: Result, outcome: str, reason: str, error: Optional[str], *, slug: str, card_id: Optional[str],
@@ -111,7 +133,7 @@ def _finish(result: Result, outcome: str, reason: str, error: Optional[str], *, 
     result["refused"] = outcome == "refused"
     recorded = record_publish(result, outcome=outcome, reason=reason, repo_slug=slug, workstream=result["workstream"],
                               card_id=card_id, actor=actor)
-    if not recorded and outcome != "refused":
+    if not recorded and result["attempt_id"] and result.get("recorded") is not False:
         what = result.get("error") or f"Change {result['change_id']} ({result['url']}) is open on {result['target_repo']}"
         result.update(ok=False, published=False, recorded=False, residual_refs=left, check=result.get("check", "unrecorded"),
                       error=f"{what} The Decision Trail could not record this, so it does not count as published; "
@@ -119,7 +141,8 @@ def _finish(result: Result, outcome: str, reason: str, error: Optional[str], *, 
     return result
 
 
-def _deliver(decision: DeliveryDecision, current: Current, result: Result, finish: Callable[..., Result]) -> Result:
+def _deliver(decision: DeliveryDecision, current: Current, result: Result, begin: Callable[[_Facts], None],
+             finish: Callable[..., Result]) -> Result:
     route, terms, sha = decision.route, dict(decision.terms), str(decision.head_sha)
 
     def read(*, settled: bool = True) -> _Facts:
@@ -129,9 +152,10 @@ def _deliver(decision: DeliveryDecision, current: Current, result: Result, finis
         return found
 
     facts = read(settled=False)
+    if facts.base_tip is None and read(settled=False) != facts:
+        raise _Stop("changed", f"The state of {route.target_repo} changed meanwhile; try again.")
+    begin(facts)
     if facts.base_tip is None:
-        if read(settled=False) != facts:
-            raise _Stop("changed", f"The state of {route.target_repo} changed meanwhile; try again.")
         _create_base(route, facts, result)
         facts = read()
     if facts.head_tip != sha:
@@ -148,9 +172,11 @@ def _deliver(decision: DeliveryDecision, current: Current, result: Result, finis
 
 def _open_change(decision: DeliveryDecision, facts: _Facts, result: Result, finish: Callable[..., Result]) -> Result:
     route, terms, sha = decision.route, dict(decision.terms), str(decision.head_sha)
-    result["changes_before"] = sorted(facts.listed)  # from here on this call may have opened a Change (`_unsettled`)
+    # From here on, until the forge answers, this call may have opened a Change (`_unsettled`).
+    result.update(changes_before=sorted(facts.listed), unconfirmed=True)
 
     def created(outcome: str, reason: str, error: Optional[str] = None) -> Result:
+        result["unconfirmed"] = False
         unknown = _unanswered(facts, route, sha, result) if outcome == "error" else ""
         return finish(outcome, reason, f"{error}{unknown}" if error else error)
 
@@ -278,13 +304,16 @@ def _is_ancestor(cwd: Path, old: str, new: str) -> bool:
 
 def _attempts(route: DeliveryRoute) -> list[Mapping[str, Any]]:
     """The evidence of every recorded publication, failed and refused ones included, against this integration branch on
-    this fork, whichever Workstream asked for it."""
+    this fork, whichever Workstream asked for it. What an intent saw always counts; what it may have done only until its
+    outcome is recorded."""
     try:
-        rows = query_decisions_in_append_order(("publish_change",), workstream=None)
+        rows = query_decisions_in_append_order(("publish_change", PUBLISH_INTENT_DECISION), workstream=None)
     except (sqlite3.Error, OSError):
         raise _Stop("state_unknown", "state_unknown: the recorded publications cannot be read.") from None
-    found = [{**row["evidence"], "published": row["result"] == "published"} for row in rows
-             if row["repo_slug"] == route.slug and isinstance(row["evidence"], Mapping)]
+    known = [(row, row["evidence"]) for row in rows if row["repo_slug"] == route.slug and isinstance(row["evidence"], Mapping)]
+    outcomes = {ev.get("attempt_id") for row, ev in known if row["decision"] != PUBLISH_INTENT_DECISION}
+    found = [{**ev, "published": row["result"] == "published", "unconfirmed": ev.get("unconfirmed") and not (
+              row["decision"] == PUBLISH_INTENT_DECISION and ev.get("attempt_id") in outcomes)} for row, ev in known]
     return [ev for ev in found if ev.get("base_branch") == route.base_branch
             and str(ev.get("target_repo")).lower() == route.target_repo.lower()]
 

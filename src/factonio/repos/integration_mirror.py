@@ -13,7 +13,7 @@ import subprocess
 import sys
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Iterator, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.git_cli import dirty_status_entries, held_ref_update, parse_worktrees_z, read_ref, run_git
 from ..foundation.ports import RepoIdentity
@@ -137,10 +137,12 @@ def _fetch_commit(cwd: Path, remote: str, branch: str, sha: str) -> None:
                                           "moved meanwhile; try again")
 
 
-def resolve_integration_head(entry: Mapping[str, Any], branch: Any) -> IntegrationHead:
+def resolve_integration_head(entry: Mapping[str, Any], branch: Any,
+                             seen: Callable[[IntegrationHead], None]) -> IntegrationHead:
     """Where the local mirror of ``branch`` belongs now: the fork's tip, or the upstream default's when the fork is
     confirmed not to have that branch. `IntegrationRefused` for a bad or default branch and for anything that cannot be
-    read. Remotes are only read, and no local ref moves."""
+    read. Remotes are only read, and no local ref moves. ``seen`` gets the fork's tip as soon as the fork showed it, before
+    the fetch that can still fail."""
     cwd = entry_checkout(entry)
     if cwd is None:
         raise IntegrationRefused("conflict", "the registered checkout is missing")
@@ -153,8 +155,10 @@ def resolve_integration_head(entry: Mapping[str, Any], branch: Any) -> Integrati
     remote = str(entry["integration_remote"])
     sha = _live_head(cwd, remote, name)
     if sha is not None:
+        head = IntegrationHead(name, sha, "fork", fork_default)
+        seen(head)
         _fetch_commit(cwd, remote, name, sha)
-        return IntegrationHead(name, sha, "fork", fork_default)
+        return head
     seed = _live_head(cwd, "origin", default)
     if seed is None:
         raise IntegrationRefused("conflict", f"the upstream default branch {default!r} does not exist on origin")
