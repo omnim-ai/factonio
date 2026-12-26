@@ -41,8 +41,11 @@ def workstreams_naming_branch(repo_slug: str, branch: str) -> dict[str, list[dic
 
 
 def branch_seen_on_fork(repo_slug: str, branch: str, fork_repo: str) -> bool:
-    """Whether any binding of ``repo_slug`` was read from ``branch`` on ``fork_repo``, or any other request saw it there or
-    may have: a lookup without its own recorded answer, whatever later ones found."""
+    """Whether any request of ``repo_slug`` saw ``branch`` on ``fork_repo`` or may have: a lookup without its own recorded
+    answer, whatever later ones found, or a binding not recorded as read from the upstream (older versions did not say)."""
+    bindings = _fork_rows(repo_slug, branch, fork_repo, BINDING_DECISIONS)
+    if any(evidence.get(BINDING_SEED_KEY) != "upstream" for evidence in bindings):
+        return True
     rows = _fork_rows(repo_slug, branch, fork_repo)
     answered = {evidence.get(LOOKUP_ID_KEY) for evidence in rows if evidence.get(LOOKUP_ANSWER_KEY)}
     return _sighted(rows) or any(evidence.get(LOOKUP_ID_KEY) not in (None, *answered) for evidence in rows)
@@ -52,11 +55,11 @@ def _sighted(rows: list[dict[str, Any]]) -> bool:
     return any(evidence.get(BINDING_SEED_KEY) == "fork" for evidence in rows)
 
 
-def _fork_rows(repo_slug: str, branch: str, fork_repo: str) -> list[dict[str, Any]]:
-    """The evidence of every binding, sighting and lookup of ``branch`` on ``fork_repo``."""
-    return [evidence for _, evidence in _rows_naming(
-        repo_slug, branch, (*BINDING_DECISIONS, INTEGRATION_SIGHTING_DECISION, INTEGRATION_LOOKUP_DECISION))
-        if isinstance(fork := evidence.get(BINDING_FORK_KEY), dict) and str(fork.get("repo")).lower() == fork_repo.lower()]
+def _fork_rows(repo_slug: str, branch: str, fork_repo: str, decisions: tuple[str, ...] = (
+        *BINDING_DECISIONS, INTEGRATION_SIGHTING_DECISION, INTEGRATION_LOOKUP_DECISION)) -> list[dict[str, Any]]:
+    """The evidence of every ``decisions`` row (binding, sighting or lookup) of ``branch`` on ``fork_repo``."""
+    return [evidence for _, evidence in _rows_naming(repo_slug, branch, decisions)
+            if isinstance(fork := evidence.get(BINDING_FORK_KEY), dict) and str(fork.get("repo")).lower() == fork_repo.lower()]
 
 
 def recorded_lookup(look: Callable[[], Optional[str]], failed: type[Exception], *, repo_slug: str, branch: str,

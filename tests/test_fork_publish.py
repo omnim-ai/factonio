@@ -472,6 +472,43 @@ class TestForkPublishGuard(_Case):
                 self.assertTrue(v.fx.start("Other")["ok"])
                 self._gone(v)
 
+    def _bound_elsewhere(self, v: _Fork, decision: str, *, slug: Optional[str] = None, **over: Any) -> None:
+        """Another Workstream's binding row as versions before ``integration_seed`` wrote it, and no lookup; ``over`` adds to it."""
+        from factonio.trail import log_decision
+
+        (own,) = _trail_rows("start_workstream", v.ws)
+        evidence = {key: own["evidence"][key] for key in ("integration_branch", "integration_fork")}
+        log_decision(decision, workstream="older", repo_slug=slug or v.fx.slug, phase="gate", result="bound", why="Bound earlier",
+                     evidence={**evidence, **over})
+
+    def test_a_base_of_a_binding_that_does_not_say_where_it_was_read_is_never_created_again(self) -> None:
+        cases: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("start_workstream", {}), ("integration_binding", {}), ("integration_binding", {"integration_seed": None}),
+            ("start_workstream", {"integration_seed": "fork"}))
+        for (forge, config), (decision, seed) in itertools.product(FORGES.items(), cases):
+            with self.subTest(decision, forge=forge, **seed), _fork(config) as v:
+                self._bound_elsewhere(v, decision, **seed)
+                res = self._refused(v, "base_disappeared")
+                self.assertEqual((res["base_created"], v.fork("integ")), (False, ""), res)
+                self.assertIn("restore it there", res["error"])
+                for change in (("--clear",), ("--set", "integ")):  # its own new binding does not erase the older one
+                    self.assertEqual(_run("integration-branch", v.ws, *change)[0], 0)
+                v.verified()
+                self._refused(v, "base_disappeared")
+                v.place("integ", v.integ)
+                self.assertIs(self._published(v, v.publish())["evidence"]["base_created"], False)
+
+    def test_a_base_that_other_bindings_never_read_from_this_fork_is_still_created(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _fork(config) as v:
+                (own,) = _trail_rows("start_workstream", v.ws)
+                for decision in ("start_workstream", "integration_binding"):
+                    self._bound_elsewhere(v, decision, integration_seed="upstream")
+                    self._bound_elsewhere(v, decision, integration_branch="other")
+                    self._bound_elsewhere(v, decision, slug="acme/unrelated")
+                    self._bound_elsewhere(v, decision, integration_fork={**own["evidence"]["integration_fork"], "repo": "else/app"})
+                self.assertIs(self._published(v, v.publish())["evidence"]["base_created"], True)
+
     def _repeat_start(self, v: _Fork) -> None:
         res = v.fx.start()
         self.assertEqual((res["ok"], res["workstream"]), (True, v.ws), res)

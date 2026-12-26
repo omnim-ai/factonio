@@ -359,12 +359,13 @@ def _refuse_disappeared(route: DeliveryRoute) -> None:
         raise _Stop("state_unknown", "state_unknown: the recorded integration branches cannot be read.") from None
     if seen or any(ev.get(sign) for ev in attempts for sign in _BASE_SIGNS):
         raise _Stop("base_disappeared", f"Base branch {route.base_branch!r} is not on {route.target_repo}, but was there before "
-                                        "or may have been (a lookup or creation without a recorded answer). It is not created "
-                                        "again: restore it there, then publish again.")
+                                        "or may have been (a lookup or creation without a recorded answer, or a binding that does "
+                                        "not say where it was read from). It is not created again: restore it there, then "
+                                        "publish again, or have the owner set an integration branch with a new name.")
     if binding is None or binding["evidence"].get(BINDING_SEED_KEY) != "upstream":
         raise _Stop("base_disappeared", f"Base branch {route.base_branch!r} is not on {route.target_repo}, and the binding of "
-                                        "this Workstream does not show that it never was. Restore it there, or clear and "
-                                        "set the integration branch again.")
+                                        "this Workstream does not show that it never was. Restore it there, then publish again, "
+                                        "or have the owner set an integration branch with a new name.")
 
 
 def _numbers(ev: Mapping[str, Any]) -> set[int]:

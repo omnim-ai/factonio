@@ -204,12 +204,14 @@ hermes factonio publish-change acme/app <branch> --target integration --workstre
   is its approval. The destination, remote and base come from the settings, so another `--base` or `--remote` is refused.
 - The first publication creates the integration branch on the fork, at the verified base commit and only while it is
   confirmed absent. If somebody creates it first, theirs stays and the call stops (`base_race`). A branch that cannot be read
-  is not absent (`base_check_failed`), and one that was there before, or may have been, is not created again
-  (`base_disappeared`): restore it on the fork. That covers every branch the Decision Trail records as seen there, by a
-  binding, a start, an owner's `--set` or a publication, even a failed one. It also covers a lookup without a recorded answer,
-  and a creation that timed out or lost its connection (`base_unconfirmed`), because the branch may still arrive. Only a push
-  that the fork certainly refused may be repeated (`base_create_failed`). A publication records its lookup before it asks
-  the fork, so what it saw still counts when it is killed or its `publish_change` row cannot be written.
+  is not absent (`base_check_failed`). One that was there before, or may have been, is not created again
+  (`base_disappeared`): restore it on the fork, or set an integration branch with a new name. Clearing and setting the same
+  branch again does not help, because its earlier records stay. The refusal covers every branch the Decision Trail records as
+  seen there, by a binding, a start, an owner's `--set` or a publication, even a failed one. It also covers a binding by an
+  older version, which did not record where the branch was read from, and a lookup without a recorded answer. A creation that
+  timed out or lost its connection (`base_unconfirmed`) counts too, because the branch may still arrive. Only a push that the
+  fork certainly refused may be repeated (`base_create_failed`). A publication records its lookup before it asks the fork, so
+  what it saw still counts when it is killed or its `publish_change` row cannot be written.
 - A `publish_intent` row is written before anything on the fork, and a second one before the Change is requested. If the
   Decision Trail cannot take a row, that step is not made (`unrecorded`). While the attempt has no `publish_change` row (the
   Trail failed later, or the command was interrupted), what its rows announced counts as possibly created.
