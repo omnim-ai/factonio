@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Sequence
 from unittest import mock
 
+from tests import BYTECODE_DIR
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -366,7 +367,10 @@ def drain_in_new_process(crash_after: str = "") -> list[str]:
     ``crash_after`` (``claim``, ``seed``, ``admission``, or the committed ``build``, ``amendment`` or ``handoff``) kills it without any
     cleanup right after that step: ``[]``. A check the drain could not record is an error."""
     path = os.pathsep.join([str(PLUGIN_ROOT / "src"), *filter(None, [os.environ.get("PYTHONPATH")])])
-    done = subprocess.run([sys.executable, "-B", "-c", _CHILD, _STEPS[crash_after]], env={**os.environ, "PYTHONPATH": path},
+    # Each restart imports unchanged code in a new interpreter. Keep compilation private to this test process.
+    env = {**os.environ, "PYTHONPATH": path, "PYTHONPYCACHEPREFIX": str(BYTECODE_DIR)}
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    done = subprocess.run([sys.executable, "-c", _CHILD, _STEPS[crash_after]], env=env,
                           capture_output=True, text=True, timeout=120, check=False)
     if done.returncode != (CRASHED if crash_after else 0):
         raise AssertionError(f"the drain exited {done.returncode}: {done.stderr[-2000:]}")
