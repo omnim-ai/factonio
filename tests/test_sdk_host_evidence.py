@@ -64,6 +64,12 @@ class TestProcessEvidence(unittest.TestCase):
                                ("plugin", "/home/plugins/other/__init__.py")):
                 self.refused(mode, "wrong source: the plugin process", lambda _, notes: notes[0]["origins"].update({name: path}))  # noqa: B023
 
+    def test_evidence_integrity_a_malformed_note_proves_no_process(self) -> None:
+        for mode in check.MODES:
+            for change in ({"origins": None}, {"parent_pid": "10"}, {"pid": None}, {"pid": True}):
+                self.refused(mode, "malformed", lambda _, notes: notes[0].update(change))  # noqa: B023
+            self.refused(mode, "malformed: pid", lambda _, notes: notes[1].pop("pid"))
+
     def test_a_configured_mode_is_not_proof_of_that_mode(self) -> None:
         for mode, other in (check.MODES, check.MODES[::-1]):
             probe, notes = _observed(other)
@@ -185,6 +191,20 @@ class TestVerdict(unittest.TestCase):
         self.assertEqual((missing.result, missing.observed, missing.blocks), (check.NO_EVIDENCE, "gone", ""))
         with self.assertRaises(KeyError):  # anything else is a broken check, never an outcome
             self.case(KeyError("x"))
+
+    def test_evidence_integrity_a_missing_part_hides_no_measured_failure(self) -> None:
+        def look(value: Any) -> Any:
+            return mock.Mock(side_effect=value) if isinstance(value, Exception) else lambda: value
+
+        gone, other, expected = check.EvidenceError("gone"), check.EvidenceError("also gone"), {"l": 1, "r": 2}
+        for left, right, result, observed in (
+                (1, 2, check.EXPECTED, expected), (gone, 2, check.NO_EVIDENCE, "gone"), (1, gone, check.NO_EVIDENCE, "gone"),
+                (gone, 3, check.UNEXPECTED, {"l": {check.NO_EVIDENCE: "gone"}, "r": 3}),
+                (True, gone, check.UNEXPECTED, {"l": True, "r": {check.NO_EVIDENCE: "gone"}}),
+                (gone, other, check.NO_EVIDENCE, "gone; also gone"), (gone, check.Refused("why"), check.UNEXPECTED, "why")):
+            with self.subTest(left=left, right=right):
+                found = check.case("host", "a", "", expected, lambda: check.parts(expected, {"l": look(left), "r": look(right)}))  # noqa: B023
+                self.assertEqual((found.result, found.observed), (result, observed))
 
     def test_only_every_planned_case_as_expected_is_complete(self) -> None:
         good, other = self.case(), self.case(section="package", name="b")
@@ -316,6 +336,48 @@ plugin = Plugin()
             with self.subTest(name), self.assertRaisesRegex(check.EvidenceError, reason):
                 self.fixture.discover(facade, "host")
 
+    def loaded(self, env: dict[str, str], error: Any) -> dict[str, Any]:
+        """What `probed` makes of a Hermes that gives this reason for not loading the plugin."""
+        origins = {name: str(self.fixture.hermes / name / "__init__.py") for name in ("hermes_cli", "hermes_sdk")}
+        result = {"network": [], "origins": origins, "plugins": {"factonio": {"source": "user", "enabled": False, "error": error}}}
+        (self.package / "tests" / "host_probe.py").write_text(f"import sys; open(sys.argv[1], 'w').write({json.dumps(result)!r})", encoding="utf-8")
+        plugin = self.root / "refused"
+        plugin.mkdir(exist_ok=True)
+        return self.fixture.probed(env, plugin, "host")[0]
+
+    def test_evidence_integrity_a_refused_load_keeps_its_reason_and_no_home(self) -> None:
+        outside = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="factonio-elsewhere-"))).resolve()
+        (outside / "real").mkdir()
+        (outside / "link").symlink_to(outside / "real")
+        for home in (outside / "real", outside / "link"):  # neither is in the runner's scratch
+            profile = home / ".hermes" / "profiles" / "factonio"
+            profile.mkdir(parents=True, exist_ok=True)
+            env = {**self.fixture.environment(), "HOME": str(home), "HERMES_HOME": str(profile)}
+            named = "<HOME>/.hermes/profiles/factonio"
+            for place, shown in ((profile, named), (profile.resolve(), named), (self.root, "<scratch>")):
+                with self.subTest(home=home.name, place=place):
+                    probe = self.loaded(env, f"cannot import name 'gone' from 'x' ({place}/{'d' * 150}/x.py): the useful reason")
+                    found = check.case("host", "a", "", 1, lambda: check.accepted(probe))  # noqa: B023
+                    state, diagnostics = check.verdict([found], Counter([("host", "a")]), [])
+                    self.assertEqual((found.result, state), (check.UNEXPECTED, "failed"))
+                    self.assertIn(f"cannot import name 'gone' from 'x' ({shown}/", found.observed)
+                    self.assertTrue(found.observed.endswith("the useful reason"))
+                    self.assertNotIn(str(outside), json.dumps([probe["plugins"], found.observed, diagnostics]))
+        apart = {**self.fixture.environment(), "HERMES_HOME": str(outside / "real")}
+        self.assertEqual(self.loaded(apart, f"no {outside}/real/x")["plugins"]["factonio"]["error"], "no <HERMES_HOME>/x")
+        self.assertIsNone(self.loaded(apart, None)["plugins"]["factonio"]["error"])
+
+    def test_evidence_integrity_a_malformed_result_is_no_evidence_and_no_crash(self) -> None:
+        plugin = self.root / "plugin"
+        plugin.mkdir()
+        for result, note in (([], ""), ({"network": None}, ""), ({"network": []}, ""), ({"network": []}, "1"), ({"network": []}, '{"pid": 1}'),
+                             ({"network": [], "origins": {}, "plugins": {"factonio": None}}, "")):
+            script = (f"import os, sys; open(sys.argv[1], 'w').write({json.dumps(result)!r}); "
+                      f"open(os.path.join(os.environ['HERMES_HOME'], '{check.NOTES}'), 'w').write({note!r})")
+            (self.package / "tests" / "host_probe.py").write_text(script, encoding="utf-8")
+            with self.subTest(result=result, note=note), self.assertRaisesRegex(check.EvidenceError, "malformed"):
+                self.fixture.probed(self.fixture.environment(), plugin, "host")
+
     def test_a_command_past_its_time_is_stopped_with_all_it_started(self) -> None:
         noted = self.root / "pid"
         child = f"import os, time; open({str(noted)!r}, 'w').write(str(os.getpid())); time.sleep(300)"
@@ -370,6 +432,16 @@ class TestCommand(unittest.TestCase):
         self.assertEqual(found["moved"]["diagnostics"], ["Factonio: changed during the run", "Hermes: changed during the run"])
         with mock.patch.object(check, "measure", side_effect=KeyError("x")):
             self.assertIn("the check itself broke: KeyError", self.report(Path("/h"))["diagnostics"][0])
+
+    def test_evidence_integrity_only_the_repeat_command_names_the_checkout(self) -> None:
+        def found(_: Any, hermes: Path, scratch: Path) -> dict[str, Any]:
+            return {"evidence": "no_result", "diagnostics": [f"cannot import name 'gone' ({hermes}/a.py, {scratch}/b.py, {check.ROOT}/c.py)"]}
+
+        hermes = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="h\u00e9rmes-"))).resolve()
+        with mock.patch.object(check, "measure", found):
+            report = self.report(hermes)
+        self.assertEqual(report["diagnostics"], ["cannot import name 'gone' (<hermes>/a.py, <scratch>/b.py, <factonio>/c.py)"])
+        self.assertIn(str(hermes), report["reproduce"])
 
     def broken(self, *cases: check.Case, by: Exception) -> dict[str, Any]:
         def run(*_: Any) -> Iterator[check.Case]:

@@ -196,7 +196,8 @@ def _observe() -> dict[str, Any]:
 
 
 def _settle() -> dict[str, Any]:
-    """What the store holds of each run, once the observer has nothing left to write."""
+    """What the store holds of each run, once the observer has nothing left to write. By the store's own key and with its board
+    and Card, because a run number alone does not say whose run it is."""
     observer, store = _module("metrics.worker_observation").OBSERVER, _module("metrics.observation_store")
     observer.flush(20.0)
     written = observer.queue.empty() and (observer.thread is None or not observer.thread.is_alive())
@@ -208,7 +209,8 @@ def _settle() -> dict[str, Any]:
         connection.close()
     state, found = store.read_run_summaries(keys)
     return {"written": written, "state": state, "read": len(found) == len(keys),
-            "runs": {str(run.run_id): {**{name: getattr(run, name) for name in COUNTS}, "complete": run.complete} for run in found.values()}}
+            "runs": {key: {**{name: getattr(run, name) for name in COUNTS}, "complete": run.complete, "source": [key, run.board, run.task_id, run.run_id]}
+                     for key, run in found.items()}}
 
 
 ACTIONS = {"prepare": _prepare, "start": _start, "stop": _stop, "start_run": _start_run, "end_run": _end_run,
