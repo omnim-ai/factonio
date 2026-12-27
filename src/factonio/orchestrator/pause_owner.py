@@ -9,11 +9,11 @@ import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, Optional
 
 from ..config.config import in_worker_context
 from ..foundation.shared_reads import StoreChangedError, guarded_ro
-from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, CardCreationRefused, CardStateUnknown,
+from ..foundation.store_kanban import (KANBAN_WORKSTREAM_COLUMN, BoardUnavailable, CardCreationRefused, CardStateUnknown,
                                        board_file, chunked_in_query, open_kanban_ro,
                                        resolve_kanban_db_path, sqlite_problem)
 from ..foundation.validators import validate_workstream_slug
@@ -214,10 +214,12 @@ HOLD_READ_LIMIT = 512
 _KEYED = f"idempotency_key >= '{PAUSE_HOLD_KEY_PREFIX}' AND idempotency_key < '{PAUSE_HOLD_KEY_PREFIX[:-1]};'"
 # A pause's hold Cards by key, each with its ``completed`` event, written under the board's write lock moments after
 # ``completed_at``: its id orders the release among the board's other events, until Hermes prunes it.
-_PAUSE_HOLDS_SQL = f"""SELECT h.idempotency_key, h.assignee, h.status, h.result, h.completed_at, e.id AS released_event, coalesce(e.created_at, h.completed_at) AS released_at
+_HOLDS_SQL = """SELECT h.id, h.idempotency_key, h.assignee, h.status, h.result, h.completed_at, e.id AS released_event, coalesce(e.created_at, h.completed_at) AS released_at
     FROM tasks h LEFT JOIN task_events e ON e.id = (SELECT id FROM task_events WHERE task_id = h.id AND kind = 'completed'
     AND created_at BETWEEN h.completed_at AND h.completed_at + 300 ORDER BY created_at, id LIMIT 1)
-    WHERE (h.idempotency_key = ? OR h.idempotency_key > ? AND h.idempotency_key < ?) AND +h.{KANBAN_WORKSTREAM_COLUMN} = ?"""
+    WHERE """
+_PAUSE_HOLDS_SQL = (f"{_HOLDS_SQL}(h.idempotency_key = ? OR h.idempotency_key > ? AND h.idempotency_key < ?) "
+                    f"AND +h.{KANBAN_WORKSTREAM_COLUMN} = ?")
 
 
 def open_hold_rows(conn: sqlite3.Connection, workstream: str, *, bounded: bool = False) -> list[dict[str, Any]]:
@@ -236,6 +238,44 @@ def pause_hold_rows(conn: sqlite3.Connection, workstream: str, pause_id: str) ->
     """The hold Cards of pause ``pause_id`` in any status (its key, or that key and ``:<n>``)."""
     key = f"{PAUSE_HOLD_KEY_PREFIX}{pause_id}"
     return [dict(r) for r in conn.execute(_PAUSE_HOLDS_SQL, (key, f"{key}:", f"{key};", workstream))]
+
+
+def row_board(row: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The board (real path of its `kanban.db`) a pause row recorded, ``None`` when it names none."""
+    evidence = row.get("evidence") if row is not None else None
+    board = evidence.get("board") if isinstance(evidence, Mapping) else None
+    return board if isinstance(board, str) and board else None
+
+
+def on_pause_board(conn: sqlite3.Connection, row: Mapping[str, Any]) -> bool:
+    """Whether ``conn`` is the board pause ``row`` holds: holds are created and released only there."""
+    board = row_board(row)
+    return board is None or board == board_file(conn)
+
+
+@contextlib.contextmanager
+def pause_board(conn: sqlite3.Connection, row: Mapping[str, Any]) -> Iterator[sqlite3.Connection]:
+    """``conn`` when it is the pause's board, else a read-only connection to the board the pause recorded."""
+    if on_pause_board(conn, row):
+        yield conn
+        return
+    try:
+        other = open_kanban_ro(str(row_board(row)), strict=True)
+    except sqlite3.Error as exc:
+        raise BoardUnavailable(f"the board that holds the pause is unreadable ({exc})") from None
+    if other is None:
+        raise BoardUnavailable("the board that holds the pause is missing")
+    with contextlib.closing(other):
+        other.row_factory = sqlite3.Row
+        yield other
+
+
+def seen_holds(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any]]:
+    """The Workstream's hold Cards, of any pause, among the first `HOLD_READ_LIMIT` Cards of the two sets above: what is found
+    is so, what is not found proves nothing."""
+    sets = " UNION ".join(f"SELECT * FROM (SELECT rowid FROM tasks WHERE {where} LIMIT {HOLD_READ_LIMIT})"
+                          for where in (_UNFINISHED, _KEYED))
+    return [dict(r) for r in conn.execute(f"{_HOLDS_SQL}h.rowid IN ({sets}) AND +h.{KANBAN_WORKSTREAM_COLUMN} = ?", (workstream,))]
 
 
 # --- Trail rows as resume facts ---------------------------------------------------------------------------------------

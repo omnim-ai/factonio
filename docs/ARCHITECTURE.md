@@ -216,27 +216,35 @@ Core) decide from the Card's board events, in the order the board wrote them. Th
 events from before them, back to the last refusal remembered. Cut, contradictory or malformed evidence proves nothing.
 
 - **One request per episode.** Only a proven exit from unclaimed Ready ends an episode, and the event it began with is its
-  identity. `ready_notices.db` keeps one row per board generation, Workstream and Card. The tick reserves the request there, and
-  after that commit reads the Card, its Workstream's pause and governing board and its subscriptions again. A change withdraws
-  the reservation unsent. Otherwise the request is made and never repeated: a crash or an unclear answer reads `unknown`. A
-  process that cannot address the driver (another profile, a classic CLI) leaves the request to one that can. A damaged row or
-  store is never a first use. It silences only the Cards it concerns.
-- **Unobserved gaps.** When over 512 events from before the window were written since the last refusal remembered, an exit among
-  them cannot be ruled out. If a request may have been made before, the finding reads `unknown`, nothing is sent and the reason
-  asks the PM to review a possible duplicate, until a proven exit. A Card nobody was asked about still gets its first request.
-  Only such a gap can change the key without a proven exit, and the reason then says that neither is proven.
-- **Unverified refusals.** When over 512 events written after a refusal carry times from before the window (a clock that stepped
-  back), what superseded it may be unread. It is then not shown as current and nothing is sent until the next refusal.
-- **Pause.** Status takes the pause summary and the scope of its Ready Cards from one read (`panel._governed`). The tick makes the
-  same read without the summary. A refusal counts only when the board wrote it after the owner's resume released the hold Card,
-  and not in that same second. The resume row is only intent. The store remembers the release's event id. When Hermes had already
-  pruned the event before any tick saw it, only a refusal after that tick counts.
-- **Read cost.** Hold Cards and the Workstream's pause and origin rows are found by index, so finished Cards and other Trail rows
-  cost nothing. Open holds are looked for in at most 512 unassigned open Cards, else 512 holds, else 512 Cards of the Workstream.
-  If none of these sets is complete, the tick treats the pause state as unknown and sends nothing. The pause summary, pause, resume and
-  Card creation then read all Cards of that one Workstream. Its status hides a refusal that this read excludes (paused, on another
-  board, or refused before the release), and shows any other with the pause state as unknown, never as open. The Trail's partial index `idx_decisions_governing` is part of a new store. The first tick with a request to
-  decide adds it to an older one, and no row.
+  identity. `ready_notices.db` keeps one row per board generation, Workstream and Card. The tick reserves the request there,
+  and after that commit reads the Card, its Workstream's pause and governing board and its subscriptions again. A change
+  withdraws the reservation unsent. Otherwise the request is made and never repeated: a crash or an unclear answer reads
+  `unknown`. A Card without a unique driver, or a process that cannot address it (another profile, a classic CLI), uses up
+  nothing: each new refusal checks the route again, and the first one with a route asks. A damaged row or store is never a
+  first use. It silences only the Cards it concerns.
+- **Unobserved gaps.** When over 512 events from before the window were written since the last refusal remembered, an exit
+  among them cannot be ruled out. The same holds when Hermes pruned that remembered refusal (`hermes kanban gc`). If a request
+  may have been made before, the finding reads `unknown`, nothing is sent and the reason asks the PM to review a possible
+  duplicate, until a proven exit. A Card nobody was asked about still gets its first request. Only such a gap can change the
+  key without a proven exit, and the reason then says that neither is proven.
+- **Unverified refusals.** When over 512 events written after a refusal carry times from before the window (a clock that
+  stepped back), what superseded it may be unread. It is then not shown as current and nothing is sent until the next refusal.
+- **Pause.** Status takes the pause summary and the scope of its Ready Cards from one read (`panel._governed`). The tick makes
+  the same read without the summary. A refusal counts only when the board wrote it after the owner's resume released the hold
+  Card, and not in that same second. The resume row is only intent. The store remembers the release's event id. When Hermes had
+  already pruned the event before any tick saw it, only a refusal after that tick counts.
+- **Read cost.** Hold Cards and the Workstream's pause and origin rows are found by index, so finished Cards and other Trail
+  rows cost nothing. Open holds are looked for in at most 512 unassigned open Cards, else 512 holds, else 512 Cards of the
+  Workstream. If none of these sets is complete, the tick treats the pause state as unknown and sends nothing. The pause
+  summary, pause, resume and Card creation then read all Cards of that one Workstream. Its status hides a refusal that this
+  read excludes (paused, on another board, or refused before the release), and shows any other with the pause state as unknown,
+  never as open. When the tick's read or status without a named Workstream meets that limit, or any read of the pause or its
+  summary fails, `pause.excluding_scope` still takes from the Trail's own rows what hides a refusal: another recorded board,
+  without opening it, a recorded pause, or the release. It never opens a scope. The Trail's partial index
+  `idx_decisions_governing` is part of a new store. The first tick with a request to decide adds it to an older one, and no
+  row. Until then status without a named Workstream does not search the Trail. It hides a refusal by the board in the
+  Workstream's first row and by the hold Cards among the first 512 of each hold search, and shows any other with the pause
+  state as unknown.
 - **Which Cards have a route.** Hermes accepts a session key only, and Factonio never builds one:
 
 | Subscription kept on the Card | Request |

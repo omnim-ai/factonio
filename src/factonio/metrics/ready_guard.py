@@ -22,9 +22,10 @@ MAX_EVENTS = 512  # events read per Card from before the window, and deciding on
 MAX_PAYLOAD = 256  # a longer payload is cut, so it proves nothing
 
 Notification = Literal["not_attempted", "unroutable", "refused", "unknown", "accepted"]
-# ``withdrawn``: not allowed yet, or reserved but provably never sent. ``elsewhere``: only another profile or host can address the driver.
+# ``withdrawn``: not allowed yet, or reserved but provably never sent. ``unroutable``: no driver this process can address.
 # Nobody was asked in either case, so somebody still may be. ``review``: an earlier request may or may not cover this refusal.
-Receipt = Literal["reserved", "withdrawn", "elsewhere", "review", "unroutable", "refused", "unknown", "accepted"]
+Receipt = Literal["reserved", "withdrawn", "review", "unroutable", "refused", "unknown", "accepted"]
+_UNASKED = ("withdrawn", "unroutable")
 
 # Events that say nothing about whether the Card is dispatchable. Any kind not listed here supersedes an older refusal. A
 # heartbeat needs a claim, which is its own event.
@@ -95,11 +96,12 @@ def _field(event: Event, name: str) -> Any:
     return data.get(name) if isinstance(data, dict) else None
 
 
-def look(events: Sequence[Event], unread: int, mark: Optional[Mark], now: float) -> Optional[Look]:
+def look(events: Sequence[Event], unread: int, mark: Optional[Mark], now: float, *, kept: bool = True) -> Optional[Look]:
     """The Card's current refusal: its newest deciding event, when that is a valid recent ``active_pr`` refusal, never one
     behind it. The board's event order says which is newest, the clock only whether it is recent. ``events``: those since
     ``mark``, newest first; from event ``unread`` down, some may be missing (0: none is), so a refusal below that may have been
-    superseded and is not current."""
+    superseded and is not current. ``kept``: the board still holds the refusal of ``mark``. Without it Hermes pruned events,
+    maybe an exit too, so only an exit that is left shows an end; the refusal read now is no less current."""
     guard = next((e for e in events if e.kind not in NEUTRAL), None)
     if guard is None or unread > guard.id or guard.kind != GUARD_EVENT or _field(guard, "reason") != GUARD_REASON \
             or type(guard.at) is not int or not 0 <= int(now) - guard.at <= WINDOW_S:
@@ -108,7 +110,7 @@ def look(events: Sequence[Event], unread: int, mark: Optional[Mark], now: float)
         e.kind in _EXITS or e.kind == "status" and _field(e, "status") in _ELSEWHERE)), None)
     if mark is None or began is not None:
         return Look(began or 0, guard.id, guard.at, True, True, began is not None or not unread)
-    unasked, known = mark.receipt in ("withdrawn", "elsewhere"), not unread or guard.id == mark.guard_id
+    unasked, known = mark.receipt in _UNASKED, kept and not unread or guard.id == mark.guard_id
     return Look(mark.episode, guard.id, guard.at, unasked or not known, unasked or known, known)
 
 
@@ -150,15 +152,15 @@ _ASK = ("PM: recheck its current state and gates, compare the actual work and ev
         "nothing: do not infer completion or rerun from it.")
 _NOTICE: dict[Notification, str] = {
     "not_attempted": "No request to the driving session has been attempted yet",
-    "unroutable": "No request was sent: this Card has no unique driving session the host can address",
+    "unroutable": "No request was sent: at the last check this Card had no unique driving session the host could address",
     "refused": "The host refused the one request to the driving session, and it is not repeated",
     "accepted": "The host accepted one request for the driving session, which confirms no receipt, action or resolution",
     "unknown": "Whether the driving session was asked is unknown, and it is not asked again",
 }
-_PUBLIC: dict[str, Notification] = {"withdrawn": "not_attempted", "elsewhere": "unroutable", "unroutable": "unroutable",
-                                    "refused": "refused", "accepted": "accepted"}
-_REVIEW = (" PM review: too much was written on this Card to show whether it left Ready since an earlier refusal. This may be the "
-           "same stall or a new one, and a changed key proves neither.")
+_PUBLIC: dict[str, Notification] = {"withdrawn": "not_attempted", "unroutable": "unroutable", "refused": "refused",
+                                    "accepted": "accepted"}
+_REVIEW = (" PM review: the events kept and read of this Card do not show whether it left Ready since an earlier refusal. This "
+           "may be the same stall or a new one, and a changed or unchanged key proves neither.")
 _DUPLICATE = (" An earlier request may already cover it, so another could be a duplicate. Before asking anyone, recheck the "
               "Card's state, its transitions since then, the earlier notice, its gates and its required handoff evidence.")
 

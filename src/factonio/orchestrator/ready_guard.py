@@ -75,8 +75,10 @@ def _look(conn: sqlite3.Connection, card_id: str, workstream: str, mark: Optiona
             return None
         since = (card_id, mark.guard_id if mark else 0, int(now) - rules.WINDOW_S, rules.MAX_EVENTS + 1)
         reads = [[rules.Event(*r) for r in conn.execute(_EVENTS_SQL + read, since)] for read in _READS]
+        kept = mark is None or conn.execute("SELECT 1 FROM task_events WHERE id = ? AND task_id = ? AND kind = ?",
+                                            (mark.guard_id, card_id, rules.GUARD_EVENT)).fetchone() is not None
     unread = max(rows[-1].id if len(rows) > rules.MAX_EVENTS else 0 for rows in reads)
-    return rules.look(sorted(reads[0] + reads[1], key=lambda e: e.id, reverse=True), unread, mark, now)
+    return rules.look(sorted(reads[0] + reads[1], key=lambda e: e.id, reverse=True), unread, mark, now, kept=kept)
 
 
 def _placed(notices: Optional[sqlite3.Connection], board: _Board, workstream: str, scope: rules.Scope,
@@ -95,23 +97,24 @@ def _placed(notices: Optional[sqlite3.Connection], board: _Board, workstream: st
     return scope._replace(release=(event, at))
 
 
-def _route(ctx: Any, conn: sqlite3.Connection, card: sqlite3.Row) -> tuple[rules.Receipt, str]:
-    """``("reserved", session key)`` when this process can address the Card's one driver, else what to remember."""
+def _route(ctx: Any, conn: sqlite3.Connection, card: sqlite3.Row) -> Optional[str]:
+    """The session key of the Card's one driver, when it has one and this process can address it."""
     try:
         subscriptions, notifier_profile = subscription_reads()
         subs, profile = subscriptions(conn, card["id"]), notifier_profile()
     except (ImportError, AttributeError):  # a host without these public reads
-        return "elsewhere", ""
+        return None
     owner = next((s.get("notifier_profile") for s in subs if s.get("platform") == "tui"), None)
     key = wake_session_key(card["session_id"], subs, owner)
     able = owner == profile and callable(getattr(ctx, "inject_message", None)) and honors_session_key(ctx)
-    return ("unroutable", "") if key is None else ("reserved", key) if able else ("elsewhere", "")
+    return key if able else None
 
 
 def _reserve(ctx: Any, conn: sqlite3.Connection, board: _Board, card: sqlite3.Row, scope_of: ScopeOf
              ) -> Optional[tuple[rules.Mark, str]]:
     """Remember the Card's refusal and, when its request is due, reserve that or why nobody is asked."""
-    receipt: rules.Receipt
+    receipt: rules.Receipt = "review"
+    key: Optional[str] = None
     card_id, workstream = card["id"], card["workstream"]
     with store.writing() as tx:
         mark = _mark(tx, conn, board, card_id, workstream)
@@ -121,20 +124,21 @@ def _reserve(ctx: Any, conn: sqlite3.Connection, board: _Board, card: sqlite3.Ro
         if mark and not found.due:
             store.put(tx, board.generation, card_id, workstream, mark._replace(guard_id=found.guard_id))
             return None
-        receipt, key = "review", ""
         if found.first:  # remembered even where nobody may be asked now: its episode keeps its identity
             scope = _placed(tx, board, workstream, scope_of(workstream), conn)
-            receipt, key = _route(ctx, conn, card) if rules.in_scope(found, scope) else ("withdrawn", "")
+            allowed = rules.in_scope(found, scope)
+            key = _route(ctx, conn, card) if allowed else None
+            receipt = "withdrawn" if not allowed else "unroutable" if key is None else "reserved"
         mark = rules.Mark(found.episode, found.guard_id, receipt)
         store.put(tx, board.generation, card_id, workstream, mark)
-    return (mark, key) if receipt == "reserved" else None
+    return None if key is None else (mark, key)
 
 
 def _still_due(ctx: Any, board: _Board, card_id: str, workstream: str, mark: rules.Mark, key: str, scope_of: ScopeOf) -> bool:
     """Every fact again, after the commit that may have waited: only what still holds is asked."""
     with closing(_open(board)) as conn, store.reading() as notices:
         card, scope = conn.execute(_CARD_SQL, (card_id,)).fetchone(), _placed(notices, board, workstream, scope_of(workstream))
-        if card is None or _route(ctx, conn, card) != ("reserved", key):
+        if card is None or _route(ctx, conn, card) != key:
             return False
         found = _look(conn, card_id, workstream, mark)
     return bool(found and found.first and found.episode == mark.episode and rules.in_scope(found, scope))

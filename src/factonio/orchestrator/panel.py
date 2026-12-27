@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -246,14 +247,18 @@ def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, A
 
 
 def _governed(workstream: str, board: Optional[str], *, summarize: bool = True) -> tuple[dict[str, Any], Scope]:
-    """`pause_fields` and the scope of the Workstream's held Ready Cards, from one read, so they never disagree."""
-    from .pause import governed_pause_snapshot
+    """`pause_fields` and the scope of the Workstream's held Ready Cards, from one read, so they never disagree. When
+    that fails, the pause is unknown and the scope keeps what excludes those Cards anyway (`pause.excluding_scope`)."""
+    from .pause import excluding_scope, governed_pause_snapshot
     from .pause_owner import pending_on_board
 
     try:
         summary, governing, scope = governed_pause_snapshot(workstream, board=board, summarize=summarize)
     except (StateUnknown, ValueError, sqlite3.Error, OSError) as exc:
-        return {"paused": None, "pause": None, "pause_error": str(exc)}, Scope("unknown")
+        scope = Scope("unknown")
+        with contextlib.suppress(StateUnknown, ValueError, sqlite3.Error, OSError):
+            scope = excluding_scope(workstream, board=board, bounded=not summarize)
+        return {"paused": None, "pause": None, "pause_error": str(exc)}, scope
     if summary is not None:  # an unreadable store is an unknown count, never zero
         summary["pending_decisions"] = pending_on_board(workstream, governing)
     return {"paused": summary is not None, "pause": summary}, scope
