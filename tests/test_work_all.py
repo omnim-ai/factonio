@@ -394,11 +394,12 @@ class TestAgreement(Route):
                     with self.subTest(name=name):
                         self.assertEqual(len(set(said)), 1, said)
 
-    def test_a_fact_that_could_not_be_read_makes_only_a_result_that_holds_it_partial(self) -> None:
+    def test_a_fact_that_could_not_be_read_makes_only_a_result_that_holds_or_may_hold_it_partial(self) -> None:
         with _store() as home:
             self.client = _client()[1]
             (home / "plugin-data" / "factonio" / "runs" / "ws-fin" / "spec.md").mkdir(parents=True)
-            self.assertEqual([self.get(q=q)["partial"] for q in ("ws-fin", "ws-", "ws-done")], [True, True, False])
+            self.assertEqual([self.get(q=q)["partial"] for q in ("ws-fin", "ws-", "ws-done")], [True, True, True])  # its plan may name the last
+            self.assertEqual([self.get(q=q, status="done")["partial"] for q in ("ws-fin", "ws-", "ws-done")], [False] * 3)
 
 
 class TestScale(Route):
