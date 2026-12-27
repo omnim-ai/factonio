@@ -69,6 +69,27 @@ class TestFacadeParity(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(sorted(trail.__all__), sorted(LEGACY_PUBLIC + ADDED_PUBLIC))
 
+    def test_no_logging_function_takes_a_store_creation_option(self):
+        """Close alone logs to an existing store only (#857): callers get no option for it, directly or forwarded."""
+        from factonio import trail
+        from factonio.trail.decisions import log_decision_superseding
+
+        with isolated_hermes_home() as home:
+            path = home / "absent" / "trail.db"
+            for log, kwargs in (
+                (trail.log_decision, {}), (trail.log_decision_idempotent, {}),
+                (trail.log_decision_once, {"existing": lambda _conn: None}),
+                (log_decision_superseding, {"chain": lambda _rows: None, "card_id": "t_probe"}),
+            ):
+                for create_store in (False, True):
+                    with self.subTest(log=log.__name__, create_store=create_store):
+                        with self.assertRaisesRegex(TypeError, "unexpected keyword argument 'create_store'"):
+                            log("note", why="probe", db_path=path, create_store=create_store, **kwargs)
+                        self.assertFalse(path.parent.exists())
+            row = trail.log_decision("note", why="probe", db_path=path)
+            self.assertEqual((row["decision"], row["why"], path.is_file()), ("note", "probe", True))
+            self.assertEqual([r["id"] for r in trail.query_decisions(db_path=path)], [row["id"]])
+
     def test_config_and_validators_names_import_from_facade(self):
         from factonio.config import config
         from factonio.foundation import validators

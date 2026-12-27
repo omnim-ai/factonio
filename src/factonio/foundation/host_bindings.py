@@ -58,7 +58,8 @@ def register_archive_gate(gate: ArchiveGate) -> None:
 
 
 def require_archive_board(workstream: str, here: str) -> None:
-    """The registered gate's check, before Archive changes anything; ``RuntimeError`` without one."""
+    """The registered gate's check, before Archive or Close with Archive changes anything;
+    ``RuntimeError`` without one."""
     if not _ARCHIVE_GATE:
         raise RuntimeError("no board gate is registered, so the board cannot be checked and nothing was archived")
     _ARCHIVE_GATE[0](workstream, here)
