@@ -128,6 +128,39 @@ The validator does not measure these, and they are not part of the 98. Fewer fin
 | `HERMES_*` variables that carry the Card, run, board, profile and session | `workers.py`, `store_kanban.py`, `agent_tools.py` | A worker mark alone is enough to refuse owner tools | A host-provided identity, as for worker identity |
 | Host sign-in for plugin routes, and `@hermes/plugin-sdk` in the Desktop UI | `dashboard/`, `src/desktop/` | The host refuses the request | Not part of the Python SDK migration |
 
+## Measured on real hosts
+
+`tests/check_sdk_host.py` installs the SDK trial in disposable homes and lets a real Hermes discover, load and call it, once in its own process (`plugins.isolation: in_process`) and once in the plugin host (`host`). It is opt-in and runs in no workflow. The advisory stays on 1.1.0; this check does not change its revision or its result.
+
+| | Hermes 1.1.0 (`064c0c9d`) | Hermes 1.1.1 (`4f198968`) |
+| --- | --- | --- |
+| The trial runs in Hermes's own process, or in a separate child process of it | shown, by process ID at load and at one hook call | the same |
+| Declared by the plugin, and registered by Hermes: three read tools with the reviewed schemas, three hooks, nothing else | both modes | both modes |
+| A stale manifest is refused and left as it is; a generated one matches | yes | yes |
+| A wrong declaration with a matching manifest of its own | Hermes accepts it, the fixed contract finds it in both modes | the same |
+| An added setup callback or redaction pattern | Hermes accepts it and its registrations do not show it; the plugin's own declaration does, in both modes | the same |
+| Trial: ordinary and strict validation | 15 checks pass; 1 finding | the same |
+| Unmodified package: ordinary and strict validation | 16 checks pass; exactly the 98 reviewed findings | the same |
+
+The switch stays blocked. From this check alone:
+
+- The package registers natively. It has the 98 findings, and `hermes plugins manifest --check` refuses it.
+- Hermes's static check does not take `plugin = trial(...)` for an SDK export, although Hermes loads it. That is the trial's one finding.
+- The validated trial package holds one Python file, and the strict finding names that file. The Factonio modules it loads from elsewhere still import native Hermes, and the validation reports nothing about them. Hermes does not list what it read, so this is what the package holds and what the result names, not a trace of the validator.
+
+Not measured here: tool availability and dispatch, worker refusals, stored counts, vetoes, and the inputs of the [observer gaps](#observer-gaps) on a real host. For those inputs `tests/test_sdk_host_native.py` only fixes what the native observer does. No worker, model turn, gateway, reload, upgrade or rollback ran.
+
+To repeat it on Linux with Git, uv and Python 3.14, from a clean checkout of this Repository:
+
+```bash
+H=$(mktemp -d)/hermes SHA=4f19896848cf7d09d934ec99c12f1c2e6c7de6ec  # or 064c0c9df2d1df27a813b5978bcd11fd757dcb2d
+git init -q "$H" && git -C "$H" fetch --depth=1 --no-tags https://github.com/NousResearch/hermes-agent.git "$SHA"
+git -C "$H" checkout -q --detach FETCH_HEAD && (cd "$H" && uv sync --locked --python 3.14 --group dev)
+"$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite baseline  # about four minutes
+```
+
+Only the setup needs the network. The report is one JSON document. `complete` means that everything came out as reviewed, blockers included. `failed` means that something changed, also when other evidence is missing. A trial that Hermes refuses to load, or that no longer imports, is `failed` and shows the reason. `no_result` means that evidence is missing or from other code. Ordinary validation, strict validation and the manifest check each have their own result. Each process gets a new home and none of the caller's environment except `PATH`.
+
 ## Evidence still missing
 
 Nothing here was tried on a live installation. Each item needs a real host, with the refusals shown beside the success.
