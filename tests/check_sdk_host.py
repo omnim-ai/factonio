@@ -1,6 +1,6 @@
 """What real Hermes hosts do with the SDK trial (#770). Opt-in, never part of the test suite or the advisory.
 
-    "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite baseline  # or reads, observers
+    "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite baseline  # or reads, observers, writes
 
 ``H`` is a clean Git checkout of one of `RELEASES` with its own locked environment; the checkout this file is in must be
 clean too. ``docs/hermes-dependencies.md`` has the setup and what was measured. Each run works on an export of the commit,
@@ -689,8 +689,14 @@ def _observers() -> Suite:
     return Suite(host_observers.observers, host_observers.PLAN, host_observers.UNMEASURED)
 
 
+def _writes() -> Suite:
+    from tests import host_writes  # it uses this module
+
+    return Suite(host_writes.writes, host_writes.PLAN, host_writes.UNMEASURED)
+
+
 SUITES: dict[str, Callable[[], Suite]] = {
-    "baseline": lambda: Suite(baseline, BASELINE_PLAN, BASELINE_UNMEASURED), "reads": _reads, "observers": _observers}
+    "baseline": lambda: Suite(baseline, BASELINE_PLAN, BASELINE_UNMEASURED), "reads": _reads, "observers": _observers, "writes": _writes}
 
 
 # --- command ----------------------------------------------------------------------------------------------------------

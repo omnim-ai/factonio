@@ -205,9 +205,44 @@ A plugin without the subscription, an observer that raises and a store that cann
 
 **A price lookup.** To price a completed request for an SDK subscriber, Hermes may ask the request's own address for its list of models. With an address in the event it tried to in both releases, before the trial was called. The native observer causes no such attempt. The network was refused, so nothing was sent. The suite therefore leaves the address out of its events. Whether a real turn has made the same lookup by then was not checked.
 
+### Conditional writes
+
+`--suite writes` asks one question: can a saved answer release exactly the wait it was given for, and nothing else? Native runs its own guarded release in the process that Hermes runs plugins in. The SDK is asked what it has for the same. Each side has its own disposable board, filled through public operations. The report keeps apart what a call said, which statements it tried, and what the stores held before and after. A separate process that can only read takes those looks. Each comparison covers every Card, run, event and comment and the Decision Trail, so a change to any other Card shows. Both releases gave the same results, and both pass Factonio's own check of supported Hermes sources.
+
+| Native guarded release | In both modes |
+| --- | --- |
+| The exact wait | one release and one event, confirmed by that event's number |
+| The same evidence again | refused, nothing changes |
+| Another Card, run, wait, answer, request or board, one at a time | refused before Hermes opens the board |
+| Four attempts at once, all past the checks | one release; the other three find nothing to update |
+| Another connection holds the writer for a second, or until the attempt gives up | it waits and releases once; or it is refused, and the next attempt releases |
+| After the checks, another client releases the Card, gives it another wait, or it asks again in a newer run | refused. What the other client left stays as it is |
+| SQLite refuses the event or the commit after the update | rolled back, and the next attempt releases |
+| The reply is lost after the commit | **unknown** to the caller, although the release is stored. A retry is refused and adds nothing |
+| The board is missing, or an equal copy takes its place before or after Hermes opens it | refused, and nothing is created |
+| The board is removed between the checks and Hermes's open | refused, but **Hermes creates an empty board there** ([#532](https://github.com/omnim-ai/factonio/issues/532)) |
+
+| Public SDK | In both modes |
+| --- | --- |
+| Services of a running call | no board service. `services.tools.call` can reach Hermes's board tools if the profile has them and the session was given them |
+| `kanban_show` on that path | answers, so the path works |
+| `kanban_unblock` | takes a Card and the name of a board. A run, a wait, an answer or the identity of the board's file is refused as an unknown parameter |
+| `kanban_unblock` without the grant, without the toolset, or in a Kanban run | not available |
+| `kanban_unblock` on a Card whose wait was replaced | **releases the later wait.** This Card exists only for that control. Hermes's own release does the same natively |
+| An equal copy in the board's place | **releases the Card in the copy** |
+| No board at the path, for a release and for a read | **creates an empty board**, then says that it does not know the Card |
+| A board name that does not exist | refused, nothing is created |
+| Notifications | a reassignment is told after its commit, without a wait. **A release is not told at all** |
+
+These differences block the switch. The SDK has no operation that checks the board, run and wait in the transaction that writes. So the native cases above were not run on the SDK side. The report lists each of them as not run, with the parameters that Hermes refused. One Card on the SDK's board needed such a release. No call named it, and it was unchanged at the end. Reading first and then calling `kanban_unblock` would not close the gap, because the wait can change in between.
+
+An empty board is not a release. The report shows a created file apart from any change to a Card.
+
 ### What was not measured
 
 The search for kept content covers only what the events of a scenario carry: marked text in a prompt, and in most of them also in a reply and a tool argument. No event has an address or key, so nothing is said about those. Two Cards with one run number, malformed records and events outside their run are controls in the offline tests, not something a real host was made to do.
+
+In `writes`, the competing clients are separate connections in the process that runs the plugins, not separate processes. The failures are a refused statement, a refused commit and a lost return, not a crash. The attempt that gives up on a writer has a shorter wait than a real one. In the plugin host, the SDK's board calls run in Hermes's own process, where only the stores show what they did. The answers are synthetic, and nothing here says who may give one. A board restored in place, with the same file and rows, was not tried: native does not detect it.
 
 A veto is shown as what Hermes's dispatch returns. That a turn ends with it was read in Hermes's code, not run. The launch label, child and fork are Hermes's own contexts, entered by the check, and the admission is a row on a disposable board. None of them proves a real dispatch. No worker, model turn, gateway, profile switch inside one process, reload, upgrade or rollback ran. The suite did not time how long Hermes keeps offering a tool after a late signal: it looks at once, and again after it has explicitly dropped Hermes's kept results. The 60 seconds are the rule in Hermes's registry, the same in both releases. A separate control with a simulated clock and a check that first succeeds and then refuses still got the tool offered at 31 seconds, and no longer at 62. In the plugin host, attempts are recorded in that process only; what Hermes's own process does shows only in the compared stores and files. The known Verify run is synthetic work in Factonio's own process-local store.
 
@@ -222,6 +257,7 @@ git -C "$H" checkout -q --detach FETCH_HEAD && (cd "$H" && uv sync --locked --py
 "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite baseline  # about four minutes
 "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite reads  # about as long
 "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite observers  # about five minutes
+"$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite writes  # about one minute
 ```
 
 Only the setup needs the network. The report is one JSON document. `complete` means that everything came out as reviewed, blockers included. `failed` means that something changed, also when other evidence is missing. A trial that Hermes refuses to load, or that no longer imports, is `failed` and shows the reason. `no_result` means that evidence is missing or from other code. When one side of a comparison gives no evidence, the other side is still measured. If that one is wrong the report is `failed`, and shows both. A malformed record of the probe or the witness is missing evidence for the cases that need it and for no others. Paths of the fixture and of both checkouts appear in the report under names such as `<HOME>`. Only the repeat command has the real path of the Hermes checkout, so replace it before you share a report. Ordinary validation, strict validation and the manifest check each have their own result. Each process gets a new home and none of the caller's environment except `PATH`.
@@ -231,6 +267,8 @@ Only the setup needs the network. The report is one JSON document. `complete` me
 Nothing here was tried on a live installation. Each item needs a real host, with the refusals shown beside the success.
 
 ### Conditional board writes
+
+Now [measured](#conditional-writes) on both releases, in both modes. Native does all of this except the first item. The public SDK does none of it, so the group stays native. A public operation would have to:
 
 - Open an existing board without ever creating one.
 - Check the board, Card, run and wait in the same transaction as the write.
