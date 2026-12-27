@@ -33,6 +33,8 @@ import { AllFilters, AllList } from './AllList'
 import { searchOf, useHistory } from './allData'
 import { useActiveIndex, useWorkActive } from './data'
 import type { ActiveIndex } from './data'
+import { DoneNote, DonePane, ReviewButton, useBulk } from './DoneReview'
+import type { Bulk } from './DoneReview'
 import { newPanes, openerFor, usePanes } from './panes'
 import type { Reads, Selection } from './panes'
 import { ReadNotes, heldQuery } from './ReadNotes'
@@ -207,12 +209,12 @@ const isFilter = (next: Partial<WsRoute>): boolean => next.ws === undefined && n
 interface Filters { readonly status: string | null; readonly repo: string | null }
 
 /** What changes the route: from the detail (`go`), from the list, and its filters, which never change what is selected. */
-function useMoves(ctx: PluginContext, { sel, view, visited }: { sel: Selection; view: View; visited: Visited }) {
+function useMoves(ctx: PluginContext, { sel, view, visited, onLeave }: { sel: Selection; view: View; visited: Visited; onLeave: () => void }) {
   const [route, goTo] = useWorkstreamsRoute()
   const { item } = useRoute()
   const { tell, setAll, all } = visited
   const filters: Filters = { status: route.status, repo: route.repo }
-  const leave = (to: Parameters<typeof navigatePage>[0]) => { answerEndsFor(ctx).forgetSettled(); navigatePage(to) }
+  const leave = (to: Parameters<typeof navigatePage>[0]) => { onLeave(); answerEndsFor(ctx).forgetSettled(); navigatePage(to) }
   const go: Go = next => {
     // Into a Unit of the shown Workstream and back is no leaving: what was just answered there stays said.
     if (sel === null || !('ws' in sel) || next.ws !== sel.ws) answerEndsFor(ctx).forgetSettled()
@@ -288,6 +290,12 @@ export function WorkView({ ctx }: { ctx: PluginContext }) {
   return <Work key={useRequestScope()} ctx={ctx} isSwitch={isOpen} />
 }
 
+interface ActiveProps extends Pick<Parameters<typeof ActiveList>[0], 'ctx' | 'query' | 'index' | 'repo' | 'onPick'> { isLive: boolean; row: string | null; picked: boolean; visited: Visited; bulk: Bulk }
+
+/** The Active list; while a review stands in the detail's place no row is current, and the fold it was opened from stays as it is. */
+const Active = ({ ctx, isLive, row, picked, visited, bulk, ...rest }: ActiveProps) => <ActiveList ctx={ctx} fresh={!rest.query.isError && isLive} current={bulk.isOpen ? null : row}
+  picked={picked ? row : null} keep={visited.list} review={count => <ReviewButton ctx={ctx} count={count} bulk={bulk} />} {...rest} />
+
 function Work({ ctx, isSwitch }: { ctx: PluginContext; isSwitch: boolean }) {
   const { repo, status, stage, section } = useRoute()
   const { query, paused, served } = useWorkActive(ctx, repo)
@@ -299,22 +307,25 @@ function Work({ ctx, isSwitch }: { ctx: PluginContext; isSwitch: boolean }) {
   const row = rowOf(sel, index, view)
   const [panes] = useState(newPanes)
   const { arrival } = visited
-  const moves = useMoves(ctx, { sel, view, visited })
+  const bulk = useBulk(ctx, arrival.visit.id, repo, panes.listRef)
+  const moves = useMoves(ctx, { sel, view, visited, onLeave: bulk.drop })
   const { route, go, onRepo } = moves
   useKeptForms(ctx)
   const { filters, list, read } = useAll(ctx, view === 'all', { moves, sel, row, visited, toRow: index => { panes.toRow(arrival, index) } })
   const reads = usePaneReads(ctx, sel, view === 'active' ? 'index' : 'history', view === 'active' ? query : read)
   usePanes({ selected, picked, movesList: view === 'all', rowOf: s => rowOf(s === null ? null : JSON.parse(s) as Selection, index, view), ...reads }, visited, panes)
-  return <div className="fc2-work" data-picked={picked ? 'true' : 'false'} data-view={view}>
+  return <div className="fc2-work" data-picked={String(picked || bulk.isOpen)} data-view={view}>
     <div key="list" ref={panes.listRef} className="fc2-work-list" tabIndex={-1} role="region" aria-label="Work list" onFocus={() => { visited.note({ inDetail: false }) }} onScroll={() => { panes.scrolled(arrival, 'list') }}>
       {view === 'limited' ? <Limited key="limited" ctx={ctx} sel={sel} route={route} go={go} onPick={id => moves.onPick({ item: id })} />
         : <Toolbar key="bar" ctx={ctx} view={view} index={index} repo={repo} onView={moves.onView} onRepo={onRepo}>{filters}</Toolbar>}
       <ListReads key="reads" ctx={ctx} view={view} query={query} paused={paused} repo={repo} selected={sel !== null} onAll={() => onRepo(null)} />
+      <DoneNote key="done" bulk={bulk} />
       {view === 'all' ? <div key="all">{list}</div> : null}
-      {view === 'active' ? <ActiveList key="active" ctx={ctx} query={query} fresh={!query.isError && !paused} index={index} repo={repo} current={row} picked={picked} keep={visited.list} onPick={r => moves.onPick(targetOf(r))} /> : null}
+      {view === 'active' ? <Active key="active" ctx={ctx} query={query} isLive={!paused} index={index} repo={repo} row={row} picked={picked} visited={visited} bulk={bulk} onPick={r => moves.onPick(targetOf(r))} /> : null}
     </div>
-    <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work" onFocus={() => { visited.note({ inDetail: true }) }} onScroll={() => { panes.scrolled(arrival, 'top') }}>
+    <div key="detail" ref={panes.detailRef} className="fc2-work-detail" hidden={bulk.isOpen} tabIndex={-1} role="region" aria-label="Selected work" onFocus={() => { visited.note({ inDetail: true }) }} onScroll={() => { panes.scrolled(arrival, 'top') }}>
       <Detail ctx={ctx} sel={sel} index={index} route={route} go={go} place={visited.place} onBack={() => moves.onPick({})} />
     </div>
+    <DonePane key="done" bulk={bulk} repo={repo} />
   </div>
 }

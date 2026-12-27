@@ -83,6 +83,7 @@ _decision_host = importlib.import_module(f"{_DASHBOARD}.dashboard.decision_host"
 _integration_branch = importlib.import_module(f"{_DASHBOARD}.dashboard.integration_branch")
 _worker_answer = importlib.import_module(f"{_DASHBOARD}.dashboard.worker_answer")
 _work = importlib.import_module(f"{_DASHBOARD}.dashboard.work")
+_work_done = importlib.import_module(f"{_DASHBOARD}.dashboard.work_done")
 _rejection_choice = importlib.import_module(f"{_DASHBOARD}.dashboard.rejection_choice")
 _runtime_decision_host = importlib.import_module(f"{_PKG_NAME}.runtime.decision_host")
 
@@ -792,8 +793,7 @@ def v2_workstreams(request: Request):
                   for s in matched}
         listed = [_projection_sidebar_state.attach(_projection_workstream_pause.with_pause(now_of(s), paused.get(s["workstream"])),
                                                    states[s["workstream"]]) for s in unpaused["workstreams"]]
-        return _v2_public(_schemas.WorkstreamListResponse, {**unpaused, "workstreams": listed,
-                                                            "sidebar_totals": _projection_sidebar_state.totals(list(states.values()))})
+        return _v2_public(_schemas.WorkstreamListResponse, {**unpaused, "workstreams": listed, "sidebar_totals": _projection_sidebar_state.totals(list(states.values()))})
 
     if read.focus is not None:
         return page()
@@ -898,8 +898,9 @@ def v2_inbox_recheck(item_id: str, request: Request, payload: Any = Depends(_v2_
 
 
 _worker_answer.mount(router, lambda wanted: _v2_store(lambda: _load_item(wanted)), _as_v2_error, _v2_query, _v2_error)
-_work.mount(router, _work.Reads(lambda: _v2_store(lambda: _inbox_read(None)), _v2_registry, _projection_workstreams.registered_full_name,
-                                _projection_workstreams.host_roots, _v2_attention_view))
+_reviewed = _work.mount(router, _work.Reads(lambda: _v2_store(lambda: _inbox_read(None)), _v2_registry, _projection_workstreams.registered_full_name,
+                                            _projection_workstreams.host_roots, _v2_attention_view, lambda name: _projection_workstreams.load_scope(only=name).views))
+_work_done.mount(router, _reviewed, _control_actions.mark_reviewed_done, _v2_unique_json_body, _v2_writes.documents_body)
 
 
 def _refuse_rejection_caller(request: Request) -> None:

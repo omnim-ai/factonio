@@ -30,6 +30,7 @@ from ..foundation.store_kanban import read_snapshot, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
 from ..metrics.card_scope import read_retry_records
+from ..metrics.workstream_closure import done_in_force
 from ..metrics.workstream_summary import (
     change_lifecycle,
     completion_durations,
@@ -50,7 +51,7 @@ from ..trail.reserved_rows import land_tries_on, round_links_on
 from ..verification.retry_charges import NO_RECORDS
 from . import actions as actions, ci_freshness, dependencies, framing, interventions, ledger, memo, owner_gate_reads, owner_gates, publish_bases, rejection_dismissal, retry_limit, sidebar, specialists, stack_parent, store, taxonomy
 from . import specialist_reruns, unit_history
-from .work_facts import last_activity, work_facts
+from .work_facts import last_activity, reviewed_digest, work_facts
 from .intervention_reads import load_blocks
 from .served import TITLE_MAX_CHARS, ServedLines, safe_lines, served_text
 from .workstream_reads import RetryRepo, load_retry_inputs, load_runs as _runs, load_stop_events, start_whys as _start_whys
@@ -438,7 +439,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(unit_rows, facts),
                     "sidebar": {**entries, "framing": {s["phase"]: s["status"] for s in own["framing_steps"]}, **sidebar.recorded(served, [u["key"] for u in details], views, facts)},
                     "stack_waits": dependencies.stack_waits(detail, [u["cards"] for u in unit_rows], rounds, facts.stacks),
-                    "work": {"undated_ms": undated_ms, "name_readable": facts.name_readable, **work_facts(unit_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
+                    "work": {"undated_ms": undated_ms, "name_readable": facts.name_readable, "done_id": facts.done_id, "reviewed": reviewed_digest(facts, unit_rows, closed), **work_facts(unit_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
                                        detail["dependency_plan"], detail["planned_units"], facts.spec_text, facts.spec_readable)}}
 
 
@@ -733,7 +734,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", name_readable="workstream_name" not in unread, stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, land_tries=tries.get(ws, ()), stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", name_readable="workstream_name" not in unread, done_id=done_in_force(snapshots.get(ws, {})), stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, land_tries=tries.get(ws, ()), stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
@@ -783,7 +784,7 @@ class ScopeRead(NamedTuple):
     views: list[WorkstreamView]
     running_count: int  # `metrics.scope_running_count`: workstream-less running cards included
     loose_replies: list[dict[str, Any]]  # `loose_replies` of the scope's workstream-less cards (none with ``only``)
-    flagged: list[dict[str, Any]]  # every open `trail --audit` row (`ledger.flagged_on`), the views' audits included
+    flagged: Optional[list[dict[str, Any]]]  # every open `trail --audit` row (`ledger.flagged_on`), the views' audits included; ``None`` with ``only``: not read
     focus: Optional[FocusRead] = None  # chat ``focus_session``'s scope from the same read, when one is given
     versions: tuple[tuple[str, Hashable], ...] = ()  # ``(name, memo version)`` of each of ``views``: equal, same views
     mark: Optional[Watermark] = None  # the watermark the read was taken at (before any of its store reads)
@@ -793,7 +794,8 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
                focus_session: Optional[str] = None, unreadable_trail_absent: bool = False) -> ScopeRead:
     """`project_view` pairs of every in-scope workstream with a live card (all, or chat ``session_id``'s; just
     ``only`` when given), memoized per workstream, plus the scope's running card count, the reply facts of its
-    workstream-less needs-input cards (`loose_replies`, unmemoized) and every open audit row, all from one read;
+    workstream-less needs-input cards (`loose_replies`, unmemoized) and every open audit row (``None`` with ``only``,
+    which audits that Workstream's rows alone), all from one read;
     with ``focus_session`` the same read also serves that chat session's scope (`FocusRead`).
     `StoreUnavailableError` (never an empty or partial result) when `kanban.db`, `trail.db` or `repos.json` is
     unreadable, including any ``sqlite3.Error`` mid-read; ``unreadable_trail_absent`` reads a `trail.db` that holds no
@@ -932,13 +934,14 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
                 roots = host_roots(registry)
                 grain = (mark.fingerprints()["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
-                flagged = _flagged(tconn, registry, mark, paths[1], token, fresh_extra)
+                flagged = _flagged(tconn, registry, mark, paths[1], token, fresh_extra) if only is None else None
+                audited = ledger.flagged_on(tconn, registry, only) if flagged is None else flagged  # one Workstream's: never shared
                 # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
                 scope_key = (mark, paths, roots, session_id, only, focus_session)
                 names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
                 fp, lin = mark.fingerprints(), mark.lineage()
                 extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
-                live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(flagged), spec_inputs(names_all)
+                live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(audited), spec_inputs(names_all)
                 questions = owner_gate_reads.load_questions(tconn, registry)
                 gate_tokens = owner_gate_reads.gate_tokens(names_all, registry, questions)
                 bases: dict[str, Hashable] = {
