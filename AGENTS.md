@@ -7,7 +7,7 @@
 - Do not edit `.factonio/harness.json` or `.factonio/verify.md` on routine changes.
 - Architecture: read `docs/ARCHITECTURE.md` (C4 L1/L2) first; run `python3 tools/generate_arch_map.py [--focus <component> | --json]` before planning or making cross-module/layer changes (never commit `--out` files).
 - One Domain Core: `src/factonio/` and `dashboard/` own domain logic, policy and validation. `src/desktop/pure/` is presentation only. Add server projections, never mirror Python logic in TypeScript.
-- Test changes: use [testing defaults](docs/testing.md).
+- Authors and repairers: read [testing defaults](docs/testing.md) first.
 
 ## Checks
 
