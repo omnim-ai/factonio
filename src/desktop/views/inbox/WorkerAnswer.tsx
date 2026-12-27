@@ -98,7 +98,7 @@ function Submit({ ctx, item, action, label, sending, describedBy, children }: Ac
   const locked = sending !== undefined || !action.enabled
   // Shown for one connection or profile, it sends nothing to another.
   const submit = () => { if (!locked && answerEndsFor(ctx) === shownIn) void submitAnswer(ctx, client, item, action, label) }
-  return <button ref={ref} type="button" className={`fc2-btn fc2-wa-send${action.kind === 'resume_worker' ? ' fc2-btn--pri' : ''}`} data-action={action.kind}
+  return <button ref={ref} type="button" className={`fc2-btn fc2-wa-send${action.kind === 'resume_worker' ? ' fc2-btn--pri' : ''}`} data-action={action.kind} data-offer={actionId(action)}
     aria-label={`${action.label}: ${label}`} aria-describedby={describedBy} disabled={!action.enabled} aria-disabled={locked ? 'true' : undefined}
     aria-busy={sending !== undefined && actionId(sending) === actionId(action) ? 'true' : undefined}
     onClick={submit}>{children}</button>

@@ -128,7 +128,7 @@ function ChoiceRow({ a, recommended, locked, onOpen, focus }: RowProps) {
   const ref = useFocusWhen<HTMLButtonElement>(focus)
   const id = `fc2-ra-${domSafe(choiceOf(a))}`
   const reason = a.enabled ? null : <p key="r" id={`${id}-why`} className="fc2-act-reason">{a.disabled_reason ?? 'Not available right now.'}</p>
-  return <div className="fc2-act fc2-ra-act" data-kind={a.kind} data-choice={choiceOf(a)} data-confirmation="confirm" data-state={a.enabled ? undefined : 'disabled'}>
+  return <div className="fc2-act fc2-ra-act" data-kind={a.kind} data-offer={actionId(a)} data-choice={choiceOf(a)} data-confirmation="confirm" data-state={a.enabled ? undefined : 'disabled'}>
     <button key="b" ref={ref} type="button" className={`fc2-btn${recommended && a.enabled ? ' fc2-btn--pri' : ''}`} data-action="open-confirm" aria-expanded="false"
       aria-describedby={a.enabled ? id : `${id} ${id}-why`} disabled={!a.enabled || locked} aria-busy={locked ? 'true' : 'false'} onClick={onOpen}>{a.label}</button>
     <div key="c" className="fc2-ra-cons">
@@ -146,7 +146,7 @@ type Focusable = HTMLButtonElement & HTMLInputElement & HTMLTextAreaElement
 function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }: FormProps) {
   const ref = useFocusWhen<Focusable>(focus)
   const input = a.inputs[0]
-  return <div className="fc2-act fc2-confirm" data-kind={a.kind} data-choice={choiceOf(a)} data-confirmation="confirm" role="group" aria-label={a.label}
+  return <div className="fc2-act fc2-confirm" data-kind={a.kind} data-offer={actionId(a)} data-choice={choiceOf(a)} data-confirmation="confirm" role="group" aria-label={a.label}
     onKeyDown={busy ? undefined : closeOnEscape(onCancel)}>
     <p key="c" className="fc2-act-consequence">{`${a.label}. ${a.consequence_label} ${TRAIL_NOTICE}`}</p>
     {input === undefined ? null : <InputField key="i" id={`fc2-ra-${domSafe(choiceOf(a))}-in`} input={input} value={text} error={error} onChange={onText} inputRef={ref} />}

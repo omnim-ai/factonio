@@ -1,5 +1,6 @@
 // A held confirmation that needs a reason (every owner countersign): its full target, what it accepts and why, then a
 // continuous 1 s hold or, without any timing, the head SHA typed beside its own Confirm. Both send the same request.
+import { actionId } from '../api/actions'
 import { useCarried } from '../api/carried'
 import { useState } from '../api/runtime'
 import type { ActionV2 } from '../types/api.generated'
@@ -78,7 +79,7 @@ export function ReasonedHold(p: Shared) {
     hold.forget()  // what became of an earlier hold says nothing of this request
     return complete()
   }
-  return <div ref={p.rootRef} className="fc2-act fc2-confirm" data-kind={action.kind} data-confirmation="hold_or_sha" data-density={density(compact)} role="group" aria-label={name ?? action.label} onKeyDown={hold.escape}>
+  return <div ref={p.rootRef} className="fc2-act fc2-confirm" data-kind={action.kind} data-offer={actionId(action)} data-confirmation="hold_or_sha" data-density={density(compact)} role="group" aria-label={name ?? action.label} onKeyDown={hold.escape}>
     <Target key="t" pins={action.pins} />
     <p key="c" className="fc2-act-consequence">{marked(action.consequence_label)}</p>
     {action.inputs.map((input, i) => <InputField key={input.name} id={domId(action, `in-${input.name}`)} input={input} value={f.values[input.name] ?? ''} error={f.fields[input.name]} inputRef={i === 0 ? f.inputRef : undefined} onChange={edit(input.name)} />)}

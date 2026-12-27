@@ -35,8 +35,8 @@ export interface AllPlace {
 type Folds = ReadonlyMap<string, ReadonlyMap<string, boolean>>
 const LIST = 'list'
 
-/** The control (its DOM id) Unit `unit` was opened with. */
-export interface Opener { readonly unit: string; readonly id: string | null }
+/** The control (its mark, `panes.ts`) Unit `unit` was opened with. */
+export interface Opener { readonly unit: string; readonly mark: string | null }
 
 interface Visit {
   /** Its history entry's id (another one at the same place is a new link) and place. */
@@ -45,7 +45,7 @@ interface Visit {
   /** The scroll of its detail, and of the list. */
   top: number
   list: number
-  /** The control of the detail that had focus last. */
+  /** The control of the detail that had focus last: its mark (`panes.ts`). */
   held: string | null
   /** The control of the list its selection was picked with. */
   pick: HTMLElement | null
@@ -93,11 +93,11 @@ type Where = Pick<Arrival, 'ws' | 'unit'>
 const isSameWs = (was: Where, { ws }: Where): boolean => ws !== null && was.ws === ws
 /** The Unit left when `at` is its Workstream. */
 const unitLeft = (was: Where, at: Where): string | null => (isSameWs(was, at) && at.unit === null ? was.unit : null)
-export const openerOf = (visit: Pick<Visit, 'ahead' | 'back'> | undefined, unit: string): Opener => [visit?.ahead, visit?.back].find(o => o?.unit === unit) ?? { unit, id: null }
+export const openerOf = (visit: Pick<Visit, 'ahead' | 'back'> | undefined, unit: string): Opener => [visit?.ahead, visit?.back].find(o => o?.unit === unit) ?? { unit, mark: null }
 
 /** What a link away from `was` opens, when that is a Unit of its Workstream; what was opened from there before is dropped. */
 const opened = (was: Arrival, at: Where, by: Opener | undefined): Opener | null =>
-  (isSameWs(was, at) && was.unit === null && at.unit !== null ? { unit: at.unit, id: by?.unit === at.unit ? by.id : null } : null)
+  (isSameWs(was, at) && was.unit === null && at.unit !== null ? { unit: at.unit, mark: by?.unit === at.unit ? by.mark : null } : null)
 
 const withFold = (folds: Folds, scope: string, name: string, open: boolean): Folds => new Map(folds).set(scope, new Map(folds.get(scope)).set(name, open))
 

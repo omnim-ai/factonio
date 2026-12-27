@@ -11,16 +11,21 @@ from typing import Any, Optional
 
 from tests.test_desktop_rail_chromium import _probe
 from tests.test_work_active import ERRORS_JS
-from tests.test_work_detail import FOLLOW_JS, HEAD, ORCHARD, REFRESH_JS, REPO_JS
+from tests.test_work_detail import FOLLOW_JS, HEAD, ORCHARD, REFRESH_JS, REPO_JS, REPORTS
 
 DONE_UNIT = "fc2-wunit-pr%3A7114"
 FOLDS = {"done": "[data-section=done-units]", "define": "[data-section=define]", "design": "[data-section=design]", "rounds": "[data-section=history]"}
+# Every control of the detail that can take focus, and one's name to this test: where it is, its tag, id and words, nothing the page marks it with.
+CONTROLS_JS = r"""window.__controls = () => [...document.querySelectorAll('.fc2-work-detail :is(a[href],button,input,select,textarea,summary,[tabindex])')].filter(e => !e.disabled && e.getClientRects().length > 0);
+window.__nameOf = e => { const d = document.querySelector('.fc2-work-detail'); if (e === d) return 'the pane'; if (!d?.contains(e)) return `outside: ${e.tagName}`;
+  return [__controls().indexOf(e), e.tagName, e.id, (e.getAttribute('aria-label') ?? e.textContent).trim().slice(0, 40)].join('|'); };"""
+AT_JS = "__nameOf(document.activeElement)"
 # The visit on show: its route, folds, both scrolls, what holds focus and whether that is in view, and what All shows.
 SEEN_JS = r"""(() => { const q = s => document.querySelector(s), a = document.activeElement, d = q('.fc2-work-detail'), l = q('.fc2-work-list'), box = a.getBoundingClientRect(), p = d.getBoundingClientRect();
   const fold = s => { const b = q(`.fc2-work-detail ${s} .fc2-disc-btn`); return b === null ? null : b.getAttribute('aria-expanded') === 'true'; };
   return { href: location.hash.split('?')[1] ?? '', focus: a.dataset.section ?? (a.id || a.className), seen: box.top >= p.top - 1 && box.bottom <= p.bottom + 1, edge: Math.min(Math.abs(box.top - p.top), Math.abs(box.bottom - p.bottom)) < 14,
     held: l.contains(a), top: Math.round(d.scrollTop), list: Math.round(l.scrollTop), folds: Object.fromEntries(Object.entries(%s).map(([k, s]) => [k, fold(s)])), q: q('[data-filter=q]')?.value ?? null, status: q('.fc2-work-bar [data-filter=status]')?.value ?? null,
-    repo: q('.fc2-work-bar [data-filter=repo]')?.value ?? null, rows: l.querySelectorAll('[data-week] [data-row]').length, total: q('[data-part=total]')?.textContent ?? null, errors: window.__pageErrors.length }; })()""" % json.dumps(FOLDS)
+    repo: q('.fc2-work-bar [data-filter=repo]')?.value ?? null, rows: l.querySelectorAll('[data-week] [data-row]').length, total: q('[data-part=total]')?.textContent ?? null, at: __nameOf(a), errors: window.__pageErrors.length }; })()""" % json.dumps(FOLDS)
 PICK_JS = "(s => { s.value = '%s'; s.dispatchEvent(new Event('change', { bubbles: true })); })(document.querySelector('.fc2-work-bar [data-filter=status]'))"
 VIEW_JS = "[...document.querySelectorAll('.fc2-work-bar .fc2-seg-btn')].find(b => b.dataset.value === '%s').click()"
 
@@ -32,7 +37,7 @@ class Page:
         self.page, self.url, self.wait = page, f"{base}/__harness/dashboard.html?tab=work&scene={scene}&width={width}", 150
         page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
         page.send("Page.enable")
-        page.send("Page.addScriptToEvaluateOnNewDocument", {"source": ERRORS_JS})
+        page.send("Page.addScriptToEvaluateOnNewDocument", {"source": f"{ERRORS_JS}\n{CONTROLS_JS}"})
 
     def start(self, name: str, route: str) -> None:
         self.page.goto(f"{self.url}&visit={name}#/factonio?{route}")
@@ -41,9 +46,12 @@ class Page:
     def look(self) -> Any:
         return self.page.evaluate(SEEN_JS)
 
-    def do(self, js: str) -> Any:
+    def run(self, js: str) -> None:
         self.page.evaluate(js)
         self.page.settle(self.wait)
+
+    def do(self, js: str) -> Any:
+        self.run(js)
         return self.look()
 
     def press(self, selector: str, center: bool = False) -> Any:
@@ -171,6 +179,151 @@ class TestFoldsInChromium(unittest.TestCase):
                 self.assertEqual(back, opened)
 
 
+# Focus each control in turn, open Ledger, go Back: what had focus, and what has it. `bare`: the controls of an action that do not say which.
+SWEEP_JS = r"""(async () => { const q = s => document.querySelector(s), rows = [], count = __controls().length;
+  const until = async f => { for (let i = 0; i < 300 && !f(); i++) await new Promise(r => setTimeout(r, 10)); await new Promise(r => setTimeout(r, 20)); };
+  const bare = __controls().filter(e => e.closest('.fc2-act') !== null && e.closest('[data-offer]') === null).map(__nameOf);
+  for (let i = 0; i < count; i++) {
+    __controls()[i]?.focus({ preventScroll: true });
+    const before = __nameOf(document.activeElement);
+    q('[role=tab][data-tab=ledger]').click();
+    await until(() => q('.fc2-work-detail') === null);
+    history.back();
+    await until(() => q('.fc2-work-detail') !== null && __controls().length >= count);
+    rows.push([before, __nameOf(document.activeElement)]);
+  }
+  return { rows, bare }; })()"""
+LEDGER_JS = "document.querySelector('[role=tab][data-tab=ledger]').click()"
+REJECTION, RETRY = "#fc2-ask-review_rejection-orchard-8200", "#fc2-ask-retry_limit_decision-orchard-8200"
+SIGN, DETAILS = f"{REJECTION} [data-action=open-confirm]", ".fc2-disc-btn:not([id])"
+# From now on `/v2/workstreams/signal-orchard` and the Inbox are served as `change` leaves them.
+SERVE_JS = r"""(() => { const base = window.__fcV2Scene; window.__fcV2Scene = Object.assign((route, query) => { const served = structuredClone(base(route, query)); (%s)(route, served); return served; }, base); })()"""
+LATER_ROUND = r"""(route, served) => { const later = a => { if (a.kind === 'countersign') a.pins = { ...a.pins, expected_head_sha: 'f'.repeat(40) }; };
+  if (route === '/v2/inbox') for (const i of served.items) i.actions.forEach(later);
+  if (route === '/v2/workstreams/signal-orchard') for (const u of served.units) u.actions.forEach(later); }"""
+WITHOUT_ROW = "(route, served) => { if (route === '/v2/workstreams/signal-orchard') served.units = served.units.filter(u => u.key !== 'pr:9200'); }"
+
+
+class TestFocusInChromium(unittest.TestCase):
+    """The `work-detail` scene: Back and Forward give focus to the control the visit was left on, and never to another."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.seen = _probe("real", lambda _mod, page, base: {w: cls._visit(Page(page, base, "work-detail", w)) for w in (1440, 650)})
+
+    @staticmethod
+    def _visit(p: Page) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+
+        def at(selector: str) -> str:
+            return str(p.page.evaluate(f"(e => {{ e.focus({{ preventScroll: true }}); return {AT_JS}; }})(document.querySelector({json.dumps(selector)}))"))
+
+        def now(*ways: str) -> list[str]:
+            return [str((p.do(f"history.{way}()"), p.page.evaluate(AT_JS))[1]) for way in ways]
+
+        def away(change: str = "0") -> str:
+            p.run(LEDGER_JS)
+            p.page.evaluate(change)
+            p.run(REFRESH_JS)
+            p.go("back")
+            p.page.settle(300)
+            return str(p.page.evaluate(AT_JS))
+
+        p.start("links", f"{ORCHARD}&stage=define")
+        out["links"] = []
+        for step in ("define", "design"):
+            if step == "design":
+                p.do(FOLLOW_JS % f"{ORCHARD}&stage=design")
+            p.do("(d => { d.scrollTop -= 40; })(document.querySelector('.fc2-work-detail'))")
+            left = p.look()
+            p.run(LEDGER_JS)
+            out["links"].append((step, left, *p.go("back")))
+        out["button"] = (at("#fc2-before-define-b"), away())
+
+        # Another Workstream, then a Unit of the first one, then a Unit from that one.
+        p.do(FOLLOW_JS % ORCHARD)
+        left = [at("[data-action=next-ask]")]
+        for route, selector in ((REPORTS, "[data-section=define]"), (f"{ORCHARD}&unit=pr%3A8200", f"{RETRY} {DETAILS}"), (f"{ORCHARD}&unit=pr%3A7114", "[data-action=open-pause]")):
+            p.do(FOLLOW_JS % route)
+            left.append(at(selector))
+        p.run(LEDGER_JS)
+        out["visits"] = (left, now("back", "back", "back", "back", "forward", "forward", "back"))
+
+        p.start("alike", ORCHARD)
+        p.do(f"for (const b of document.querySelectorAll('.fc2-work-detail {DETAILS}, .fc2-wunits-done .fc2-disc-btn')) b.click()")
+        out["alike"] = [(at(s), away()) for s in (f"{REJECTION} {DETAILS}", f"{RETRY} {DETAILS}", SIGN, '[data-unit="pr:9200"] [data-dep="18"]', '[data-unit="pr:9301"] [data-dep="18"]', ".fc2-wunits-done li:last-child [data-action=focus-dep]")]
+        p.press(SIGN)
+        out["form"] = (at(f"{REJECTION} [data-action=cancel]"), away())
+        out["row"] = (at('[data-unit="pr:9200"] [data-action=focus-dep]'), away(SERVE_JS % WITHOUT_ROW))
+        out["later"] = (at(SIGN), away(SERVE_JS % LATER_ROUND), p.page.evaluate(f"document.querySelector({json.dumps(SIGN)}) !== null"))
+        out["settled"] = (at(SIGN), away("window.__fcV2Scene('/countersign')"), p.page.evaluate(f"document.querySelector({json.dumps(SIGN)}) !== null"))
+        if p.page.evaluate("document.querySelector('.fc2-work-list').getClientRects().length > 0"):
+            at("[data-action=next-ask]")
+            p.press('[data-row="align-evening-reports"]')
+            out["list"] = p.go("back")[0]
+            p.do(FOLLOW_JS % "tab=work")  # the detail shown by default
+            out["default"] = (away(), at("[data-section=design]"), away())
+
+        p.start("sweep", ORCHARD)
+        out["sweep"] = {}
+        for name, route in (("Workstream", ORCHARD), ("open Unit", f"{ORCHARD}&unit=pr%3A8200"), ("completed Unit", f"{ORCHARD}&unit=pr%3A7114")):
+            p.do(FOLLOW_JS % route)
+            out["sweep"][name] = p.page.evaluate(SWEEP_JS)
+        return out
+
+    def test_a_section_a_link_led_to_has_focus_again_with_its_folds_and_scroll(self) -> None:
+        for width, seen in self.seen.items():
+            for step, left, back in seen["links"]:
+                with self.subTest(width=width, step=step):
+                    self.assertEqual((left["focus"], left["folds"][step]), (step, True))
+                    self.assertEqual({k: back[k] for k in ("focus", "folds", "top")}, {k: left[k] for k in ("focus", "folds", "top")})
+
+    def test_a_button_in_that_section_has_it_again_rather_than_the_section(self) -> None:
+        for width, seen in self.seen.items():
+            with self.subTest(width=width):
+                self.assertIn("|BUTTON|fc2-before-define-b|", seen["button"][0])
+                self.assertEqual(seen["button"][1], seen["button"][0])
+
+    def test_every_control_that_can_have_focus_gets_it_back(self) -> None:
+        for width, seen in self.seen.items():
+            for name, least in (("Workstream", 40), ("open Unit", 20), ("completed Unit", 7)):
+                with self.subTest(width=width, detail=name):
+                    rows = seen["sweep"][name]["rows"]
+                    self.assertGreaterEqual(len({before for before, _ in rows if before[0].isdigit()}), least)
+                    self.assertEqual([r for r in rows if r[0] != r[1]], [])
+                    self.assertEqual(seen["sweep"][name]["bare"], [], "an action's control names its offer (`data-offer`)")
+
+    def test_each_visit_has_its_own_control_whatever_it_was_left_for(self) -> None:
+        for width, seen in self.seen.items():
+            with self.subTest(width=width):
+                left, back = seen["visits"]
+                self.assertEqual(len(set(left)), 4, left)
+                self.assertEqual(back, [left[i] for i in (3, 2, 1, 0, 1, 2, 1)])
+
+    def test_of_controls_that_look_alike_the_one_left_has_it(self) -> None:
+        for width, seen in self.seen.items():
+            with self.subTest(width=width):
+                self.assertEqual(len({left for left, _ in seen["alike"]}), len(seen["alike"]))
+                self.assertEqual([back for _, back in seen["alike"]], [left for left, _ in seen["alike"]])
+
+    def test_the_pane_has_it_when_the_control_is_gone_or_is_another_decisions(self) -> None:
+        for width, seen in self.seen.items():
+            for case in ("form", "row", "later", "settled"):
+                with self.subTest(width=width, case=case):
+                    self.assertRegex(seen[case][0], r"^\d+\|BUTTON")
+                    self.assertEqual(seen[case][1], "the pane")
+            with self.subTest(width=width):
+                self.assertEqual((seen["later"][2], seen["settled"][2]), (True, False))
+
+    def test_the_list_keeps_focus_beside_the_detail(self) -> None:
+        self.assertEqual((self.seen[1440]["list"]["held"], self.seen[1440]["list"]["focus"]), (True, "fc2-wrow-align-evening-reports"))
+
+    def test_the_detail_shown_by_default_gives_focus_back_but_never_takes_it(self) -> None:
+        untouched, left, back = self.seen[1440]["default"]
+        self.assertEqual((untouched, back), ("outside: BODY", left))
+        self.assertIn("|DIV||Design", left)
+
+
 class TestAllPlaceInChromium(unittest.TestCase):
     """The `work-all` scene: the search, filters, pages, scroll and focus of All belong to the visit."""
 
@@ -234,7 +387,7 @@ class Model:
     PAGE = 50
 
     def __init__(self) -> None:
-        self.visits: list[dict[str, Any]] = [{"unit": None, "stage": None, "view": "active", "repo": "", "status": "", "shelf": "", "q": "", "pages": ("", 1), "folds": {}, "opener": None, "ahead": None, "top": 0}]
+        self.visits: list[dict[str, Any]] = [{"unit": None, "stage": None, "view": "active", "repo": "", "status": "", "shelf": "", "q": "", "pages": ("", 1), "folds": {}, "opener": None, "ahead": None, "top": 0, "held": None}]
         self.at = 0
 
     @property
@@ -260,6 +413,8 @@ class Model:
             to["opener"] = was
         ahead = to["unit"] if was["unit"] is None else None
         to["ahead"] = None
+        if "unit" in change:
+            to["held"] = None
         if left is not None and was["opener"] is not None:  # the Workstream is as it was when the Unit was opened
             own = {k: v for k, v in was["opener"]["folds"].items() if k.startswith("None ")}
             to["folds"] = {**{k: v for k, v in to["folds"].items() if not k.startswith("None ")}, **own}
@@ -298,7 +453,7 @@ class TestWalkInChromium(unittest.TestCase):
         now = m.now
         out = [("fold", n) for n in FOLDS if m.shows(n) is not None] * 2
         out += [("move", way) for way, ok in (("back", m.at > 0), ("forward", m.at + 1 < len(m.visits))) if ok] * 4
-        out += [("repo", "" if now["repo"] else "orchard"), ("view", "all" if now["view"] == "active" else "active"), ("section", "design"), ("section", "define"), ("scroll", "")]
+        out += [("repo", "" if now["repo"] else "orchard"), ("view", "all" if now["view"] == "active" else "active"), ("section", "design"), ("section", "define"), ("scroll", ""), *[("focus", "")] * 3]
         if now["unit"] is not None:
             return [*out, *[("crumb", "")] * 5]
         out += [("open", "pr:8200"), ("open", "pr:9300"), ("head", "pr:8200")]
@@ -321,11 +476,15 @@ class TestWalkInChromium(unittest.TestCase):
             m.link(unit=None, stage=arg)
         elif act == "scroll":
             p.do("(d => { d.scrollTop = Math.round((d.scrollHeight - d.clientHeight) / 3); })(document.querySelector('.fc2-work-detail'))")
+        elif act == "focus":  # a control without an id, by its place among them
+            p.do(f"(all => all[{arg} % all.length].focus({{ preventScroll: true }}))(__controls().filter(e => e.id === ''))")
         elif act == "crumb":
-            now["top"] = p.press(UP)["top"]
+            left = p.press(UP)
+            now.update(top=left["top"], held=left["at"])
             m.link(unit=None, stage=None)
         else:
-            now["top"] = p.press(unit(arg) if act == "open" else "#fc2-asked-pr\\%3A8200")["top"]
+            left = p.press(unit(arg) if act == "open" else "#fc2-asked-pr\\%3A8200")
+            now.update(top=left["top"], held=left["at"])
             m.link(unit=arg, stage=None)
 
     @staticmethod
@@ -361,6 +520,8 @@ class TestWalkInChromium(unittest.TestCase):
             total = int((seen["total"] or "0").split()[0])
             act, arg = rng.choice(cls._choices(m, width > 1000, seen["rows"], total))
             m.now["top"] = seen["top"]
+            m.now["held"] = seen["at"] if seen["at"][0].isdigit() else m.now["held"]
+            arg = str(rng.randrange(1000)) if act == "focus" else arg
             left = m.now["unit"]
             (cls._list if act in ("move", "repo", "view", "search", "status", "more") else cls._detail)(p, m, act, arg)
             trail.append(f"{act} {arg}".strip())
@@ -377,6 +538,8 @@ class TestWalkInChromium(unittest.TestCase):
                 got |= {"q": seen["q"], "status": seen["status"], "total": found, "rows": seen["rows"]}
             if act == "move" and not (seen["top"] == now["top"] or (left is not None and now["unit"] is None and (seen["edge"] or seen["held"]))):
                 wrong.append((trail[-12:], "scroll", seen["top"], now["top"]))
+            # What has focus after a move, but for the Unit just left (below) and a list that has it.
+            wrong += [(trail[-12:], "held", seen["at"], now["held"])] * (act == "move" and (left is None or now["unit"] is not None) and not seen["held"] and now["held"] not in (None, seen["at"]))
             led = left is not None and now["unit"] is None and act in ("move", "crumb") and not seen["held"]  # beside the detail the list keeps its focus
             if led and (m.shows("done") or not left.startswith("pr:71")) and not (seen["seen"] and seen["focus"].startswith(("fc2-wunit-", "fc2-asked-")) and seen["focus"].endswith(left[3:])):
                 wrong.append((trail[-12:], "focus", seen["focus"], left))
@@ -391,7 +554,7 @@ class TestWalkInChromium(unittest.TestCase):
             with self.subTest(width=width):
                 self.assertEqual(found["wrong"], [])
                 self.assertGreaterEqual(found["steps"], 50)
-                self.assertLessEqual({"fold", "move", "repo", "view", "section", "open", "crumb", *(("search", "status", "more") if width > 1000 else ())}, found["done"])
+                self.assertLessEqual({"fold", "focus", "move", "repo", "view", "section", "open", "crumb", *(("search", "status", "more") if width > 1000 else ())}, found["done"])
 
 
 if __name__ == "__main__":

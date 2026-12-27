@@ -4481,6 +4481,7 @@ function Opener({ p, busy, own, progress, failed, inputRef, onOpen }) {
     ref: p.rootRef,
     className: "fc2-act",
     "data-kind": p.action.kind,
+    "data-offer": actionId(p.action),
     "data-state": "closed",
     "data-confirmation": p.action.confirmation,
     "data-density": density(p.compact),
@@ -4537,6 +4538,7 @@ function Receipt({ ctx, action, compact, rootRef, handoffRef, settled }) {
     tabIndex: -1,
     className: "fc2-act fc2-receipt",
     "data-kind": action.kind,
+    "data-offer": actionId(action),
     "data-state": settled.phase,
     "data-density": density(compact),
     role: "group",
@@ -4568,6 +4570,7 @@ function Spent({ action, compact, name, rootRef, settled }) {
     ref: rootRef,
     className: "fc2-act",
     "data-kind": action.kind,
+    "data-offer": actionId(action),
     "data-state": "disabled",
     "data-density": density(compact),
     children: [
@@ -4817,6 +4820,7 @@ function ReasonedHold(p) {
     ref: p.rootRef,
     className: "fc2-act fc2-confirm",
     "data-kind": action.kind,
+    "data-offer": actionId(action),
     "data-confirmation": "hold_or_sha",
     "data-density": density(compact),
     role: "group",
@@ -4902,6 +4906,7 @@ function DisabledAction({ ctx, action, compact, name, focus, rootRef }) {
     ref: rootRef,
     className: "fc2-act",
     "data-kind": action.kind,
+    "data-offer": actionId(action),
     "data-state": "disabled",
     "data-density": density(compact),
     children: [
@@ -4939,6 +4944,7 @@ function PlainAction(p) {
     ref: p.rootRef,
     className: "fc2-act",
     "data-kind": action.kind,
+    "data-offer": actionId(action),
     "data-confirmation": "none",
     "data-density": density(compact),
     children: [
@@ -4996,6 +5002,7 @@ function ConfirmAction(p) {
     ref: p.rootRef,
     className: "fc2-act fc2-confirm",
     "data-kind": action.kind,
+    "data-offer": actionId(action),
     "data-confirmation": "confirm",
     "data-density": density(compact),
     role: "group",
@@ -5127,6 +5134,7 @@ function HoldAction(p) {
     ref: p.rootRef,
     className: "fc2-act",
     "data-kind": action.kind,
+    "data-offer": actionId(action),
     "data-confirmation": "hold_or_sha",
     "data-density": density(compact),
     children: [
@@ -5922,6 +5930,7 @@ function Choice({ ctx, item, choice, status, compact, children }) {
   return /* @__PURE__ */ jsxs10("div", {
     className: "fc2-rej",
     "data-rejection": item.id,
+    "data-offer": actionId(choice.action),
     "data-choice": String(choice.action.pins["choice"]),
     ...focus,
     children: [
@@ -6146,6 +6155,7 @@ function Submit({ ctx, item, action, label, sending, describedBy, children }) {
     type: "button",
     className: `fc2-btn fc2-wa-send${action.kind === "resume_worker" ? " fc2-btn--pri" : ""}`,
     "data-action": action.kind,
+    "data-offer": actionId(action),
     "aria-label": `${action.label}: ${label}`,
     "aria-describedby": describedBy,
     disabled: !action.enabled,
@@ -19945,6 +19955,7 @@ function ChoiceRow({ a, recommended, locked, onOpen, focus }) {
   return /* @__PURE__ */ jsxs63("div", {
     className: "fc2-act fc2-ra-act",
     "data-kind": a.kind,
+    "data-offer": actionId(a),
     "data-choice": choiceOf2(a),
     "data-confirmation": "confirm",
     "data-state": a.enabled ? undefined : "disabled",
@@ -19986,6 +19997,7 @@ function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }
   return /* @__PURE__ */ jsxs63("div", {
     className: "fc2-act fc2-confirm",
     "data-kind": a.kind,
+    "data-offer": actionId(a),
     "data-choice": choiceOf2(a),
     "data-confirmation": "confirm",
     role: "group",
@@ -21858,6 +21870,7 @@ function Form({ locked, ...p }) {
     ref: rootRef,
     className: "fc2-act fc2-confirm fc2-sr-rerun",
     "data-kind": action.kind,
+    "data-offer": actionId(action),
     "data-confirmation": "confirm",
     role: "group",
     "aria-label": `Rerun ${name}`,
@@ -21907,6 +21920,7 @@ function Closed({ host, terms, id }) {
   return /* @__PURE__ */ jsxs71("div", {
     className: "fc2-act fc2-sr-rerun",
     "data-kind": terms.action.kind,
+    "data-offer": actionId(terms.action),
     "data-state": "closed",
     children: [
       /* @__PURE__ */ jsx78("button", {
@@ -22653,8 +22667,8 @@ var nowhere = () => ({ isNew: true, isReturn: false, left: null, top: 0, visit: 
 var VISITS = 200;
 var isSameWs = (was, { ws }) => ws !== null && was.ws === ws;
 var unitLeft = (was, at) => isSameWs(was, at) && at.unit === null ? was.unit : null;
-var openerOf = (visit, unit) => [visit?.ahead, visit?.back].find((o) => o?.unit === unit) ?? { unit, id: null };
-var opened2 = (was, at, by) => isSameWs(was, at) && was.unit === null && at.unit !== null ? { unit: at.unit, id: by?.unit === at.unit ? by.id : null } : null;
+var openerOf = (visit, unit) => [visit?.ahead, visit?.back].find((o) => o?.unit === unit) ?? { unit, mark: null };
+var opened2 = (was, at, by) => isSameWs(was, at) && was.unit === null && at.unit !== null ? { unit: at.unit, mark: by?.unit === at.unit ? by.mark : null } : null;
 var withFold = (folds, scope, name, open) => new Map(folds).set(scope, new Map(folds.get(scope)).set(name, open));
 var settled = (all) => ({ ...all, asked: all.typed });
 var foldsWith = (folds, scope, own) => own === undefined ? folds : new Map(folds).set(scope, own);
@@ -22785,22 +22799,90 @@ function toTop(detail, kept) {
   if (detail !== null && !kept)
     detail.scrollTop = 0;
 }
+var NAMES = [
+  "id",
+  "href",
+  "data-ws",
+  "data-section",
+  "data-id",
+  "data-unit",
+  "data-planned",
+  "data-dep",
+  "data-ask",
+  "data-action",
+  "data-offer",
+  "data-choice",
+  "data-option",
+  "data-response",
+  "data-reviewer",
+  "data-attempt",
+  "data-round",
+  "data-read",
+  "data-name",
+  "data-disc",
+  "data-part",
+  "data-href"
+];
+var namesOf = (el, names) => names.flatMap((n) => el.hasAttribute(n) ? [n, el.getAttribute(n) ?? ""] : []);
+var saysOf = (el) => el.getAttribute("aria-label") ?? (el.matches("a,button,summary,p") ? el.textContent : "");
+function markOf(el, detail) {
+  const says = el.id === "" ? saysOf(el) : null;
+  const around = [];
+  for (let at = el.parentElement;at !== null && at !== detail; at = at.parentElement)
+    around.push(namesOf(at, el.id === "" ? NAMES : ["data-ws", "data-offer"]));
+  return `${el.tagName} ${JSON.stringify([says, namesOf(el, NAMES), ...around.filter((names) => names.length > 0)])}`;
+}
+function controlOf(detail, mark) {
+  if (detail === null || mark === null)
+    return null;
+  const [found, other] = [...detail.getElementsByTagName(mark.slice(0, mark.indexOf(" ")))].filter((el) => markOf(el, detail) === mark);
+  return other === undefined && found !== undefined ? found : null;
+}
+function markIn(detail) {
+  const el = holder(detail);
+  if (el === null || detail === null || el === detail)
+    return null;
+  const mark = markOf(el, detail);
+  return controlOf(detail, mark) === el ? mark : null;
+}
 var dom = (id) => id === null ? null : globalThis.document?.getElementById?.(id) ?? null;
 var rowDomId2 = (id) => `fc2-wrow-${encodeURIComponent(id)}`;
 var rowOn = (id) => id === null ? null : dom(rowDomId2(id));
 var unitDomId = (key) => `fc2-wunit-${encodeURIComponent(key)}`;
-var openerIn = (visit, left) => left === null ? null : dom(openerOf(visit, left).id) ?? dom(unitDomId(left));
-function restore({ left, top, visit }, el, focus) {
+var openerIn = (visit, left, detail) => left === null ? null : controlOf(detail, openerOf(visit, left).mark) ?? dom(unitDomId(left));
+function holdAgain(detail, mark, picked) {
+  const el = controlOf(detail, mark);
+  hold(el);
+  if (picked && (el === null || active() !== el))
+    hold(detail);
+}
+function keepHeld(detail, visit) {
+  const [el, mark] = [holder(detail), markIn(detail)];
+  if (detail === null || el === null || mark === null || typeof MutationObserver !== "function")
+    return;
+  const observer = new MutationObserver(() => {
+    if (el.isConnected)
+      return;
+    observer.disconnect();
+    setTimeout(() => {
+      if (visit.held === mark && focusIsFree())
+        holdAgain(detail, mark, true);
+    }, 0);
+  });
+  observer.observe(detail, { childList: true, subtree: true });
+  return () => observer.disconnect();
+}
+function restore({ left, top, visit }, el, focus, picked) {
   if (el === null)
     return true;
   el.scrollTop = top;
   if (!isShown(el))
     return true;
-  const opener = openerIn(visit, left);
+  const opener = openerIn(visit, left, el);
   if (opener !== null)
     reach(opener, focus);
   else if (focus)
-    hold(dom(visit.held) ?? el);
+    holdAgain(el, visit.held, picked || left !== null);
   return opener !== null || left === null || visit.ahead?.unit !== left;
 }
 var pickIn = (from) => from?.opener ?? null;
@@ -22814,7 +22896,7 @@ function moveList(list, { isReturn, visit }, was, movesList) {
 function moveDetail({ list, detail }, arrival, was, { selected, picked }) {
   const { isReturn, left } = arrival;
   if (left !== null || isReturn)
-    return restore(arrival, detail, (picked || left !== null) && !rests(list));
+    return restore(arrival, detail, !rests(list), picked);
   const stays = staysPut(picked, was !== null && was.selected === selected, detail);
   toTop(detail, stays);
   if (picked && selected !== null && !stays && !rests(list))
@@ -22849,11 +22931,12 @@ function usePanes(shown, { arrival, reveal, note }) {
   const { isOver } = arrival;
   useEffect(() => {
     if (isOver)
-      restore(arrival, detailRef.current, !rests(listRef.current));
+      restore(arrival, detailRef.current, !rests(listRef.current), true);
   }, [arrival, isOver]);
+  useEffect(() => arrival.isReturn ? keepHeld(detailRef.current, arrival.visit) : undefined, [arrival, isOver]);
   useEffect(() => {
     if (arrival.isNew && arrival.left === null)
-      nowRef.current.note({ top: detailRef.current?.scrollTop ?? 0 });
+      nowRef.current.note({ top: detailRef.current?.scrollTop ?? 0, held: markIn(detailRef.current) ?? arrival.visit.held });
   }, [arrival]);
   useEffect(() => {
     const [list, was] = [listRef.current, fromRef.current];
@@ -22873,8 +22956,8 @@ function usePanes(shown, { arrival, reveal, note }) {
     if (isShown(detailRef.current))
       note({ top: detailRef.current?.scrollTop ?? 0 });
   };
-  const onDetailFocus = () => note({ held: holder(detailRef.current)?.id || null });
-  const openerFor = (unit) => ({ unit, id: holder(detailRef.current)?.id || null });
+  const onDetailFocus = () => note({ held: markIn(detailRef.current) });
+  const openerFor = (unit) => ({ unit, mark: markIn(detailRef.current) });
   return { listRef, detailRef, onScroll, onDetailScroll, onDetailFocus, openerFor };
 }
 
