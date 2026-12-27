@@ -414,14 +414,13 @@ def _archive_outcome(path: Path, *, workstream: Optional[str], card_workstreams:
 
 
 def _record(decision: str, *, phase: str, repo_slug: str, why: str, fallback: str, evidence: dict[str, Any],
-            result: str, workstream: Optional[str], card_id: Optional[str], actor: str, create_store: bool = True) -> None:
+            result: str, workstream: Optional[str], card_id: Optional[str], actor: str) -> None:
     from ..trail import best_effort, record_transition
 
     with best_effort():
         record_transition(
             decision, repo_slug=repo_slug, phase=phase, why=scrub_loosening_hints(why, fallback)[:500],
             evidence=evidence, result=result, workstream=workstream or "", card_id=card_id or "", actor=actor,
-            create_store=create_store,
         )
 
 
@@ -693,7 +692,6 @@ class _CloseRun:
             why=f"{default}: {self.why}" if self.why and outcome in CLOSE_CHANGE_REASONS else default,
             fallback=f"close_change {outcome}", evidence=evidence, result=outcome,
             workstream=res.get("workstream"), card_id=res.get("card_id"), actor=self.actor,
-            create_store=False,  # a Trail created to log a close would pass a later board gate as naming no board
         )
 
 
