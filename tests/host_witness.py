@@ -32,6 +32,8 @@ SQL_READS = (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION
 SQL_NAMES = {sqlite3.SQLITE_INSERT: "insert", sqlite3.SQLITE_UPDATE: "update", sqlite3.SQLITE_DELETE: "delete"}
 PRAGMA_READS = ("table_info", "busy_timeout")
 TRANSPORT = "plugin-host-rpc"  # the thread that Hermes's plugin host starts to serve each request
+WORKER = ("HERMES_PROFILE", "HERMES_SESSION_SOURCE", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_TENANT")
+COUNTS = ("calls", "duration_sum", "output_sum", "ambiguous_output", "lost", "unclassified", "conflicts")
 UNWATCHED, CONNECT = "a database opened past sqlite3.connect", sqlite3.connect
 
 _recording: list[str] | None = None
@@ -57,12 +59,16 @@ def _record(text: str) -> None:
         _recording.append(text)
 
 
+def _note(event: str, **facts: Any) -> None:
+    with open(Path(os.environ["HERMES_HOME"]) / NOTES, "a", encoding="utf-8") as notes:
+        notes.write(json.dumps({"event": event, "pid": os.getpid(), "parent_pid": os.getppid(), **facts}) + "\n")
+
+
 def _audit(event: str, args: tuple[Any, ...]) -> None:
     if _recording is not None and (found := attempt(event, args)):
         _recording.append(found)
     if event in NETWORK:
-        with open(Path(os.environ["HERMES_HOME"]) / NOTES, "a", encoding="utf-8") as notes:
-            notes.write(json.dumps({"event": "network", "pid": os.getpid(), "parent_pid": os.getppid()}) + "\n")
+        _note("network")
         raise OSError("this fixture has no network")
 
 
@@ -170,8 +176,43 @@ def _without_trace() -> dict[str, Any]:
     return {}
 
 
+def _observe() -> dict[str, Any]:
+    """Note each time Factonio's native callback asks who the worker is, and each item its observer is offered. Says which
+    of the worker's variables this process has, and never what they hold."""
+    module = _module("metrics.worker_observation")
+    binding, offer = module.worker_binding, module.OBSERVER.offer
+
+    def bound(*args: Any) -> Any:
+        found = binding(*args)
+        _note("asked", identity=found is not None)
+        return found
+
+    def offered(item: Any) -> None:
+        _note("offered", kind=type(item[1]).__name__)
+        offer(item)
+
+    module.worker_binding, module.OBSERVER.offer = bound, offered
+    return {"variables": sorted(name for name in WORKER if os.environ.get(name))}
+
+
+def _settle() -> dict[str, Any]:
+    """What the store holds of each run, once the observer has nothing left to write."""
+    observer, store = _module("metrics.worker_observation").OBSERVER, _module("metrics.observation_store")
+    observer.flush(20.0)
+    written = observer.queue.empty() and (observer.thread is None or not observer.thread.is_alive())
+    observer.stopping = False
+    path, keys = store.observations_db_path(), []
+    if path.is_file():
+        connection = CONNECT(f"{path.as_uri()}?mode=ro", uri=True)
+        keys = [row[0] for row in connection.execute("SELECT run_key FROM runs")]
+        connection.close()
+    state, found = store.read_run_summaries(keys)
+    return {"written": written, "state": state, "read": len(found) == len(keys),
+            "runs": {str(run.run_id): {**{name: getattr(run, name) for name in COUNTS}, "complete": run.complete} for run in found.values()}}
+
+
 ACTIONS = {"prepare": _prepare, "start": _start, "stop": _stop, "start_run": _start_run, "end_run": _end_run,
-           "without_trace": _without_trace}
+           "without_trace": _without_trace, "observe": _observe, "settle": _settle}
 
 
 def handle(args: dict[str, Any], **_: Any) -> str:

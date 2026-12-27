@@ -175,9 +175,39 @@ Native restricts workers only when it registers its tools, so a late signal chan
 
 A tool declared without its availability check is offered to a worker, although the call is still refused. The check compares this too.
 
+### Observers, attribution and reasoning
+
+`--suite observers` lets the trial and the unmodified package live through the same events, each with a board and store of its own. The events go through the dispatch that a turn uses. Two more plugins subscribe, one before Factonio and one after it. For each event the report shows separately who was subscribed, whom Hermes called, whether it refused to build the event, what the callback decided, what its observer was offered and what a turn would get back. After each step it shows what the settled store has gained. Both releases gave the same results.
+
+| | In Hermes's own process | In the plugin host |
+| --- | --- | --- |
+| Turn start with text history | both are called, in order, and return nothing | the same |
+| Turn start with `NaN` or bytes in the history | native: called, returns nothing. **Trial: never called, and Hermes blocks the turn** | the same |
+| Another plugin refuses the turn, before or after Factonio | the veto stands, and both observers are still called | the same |
+| A completed request with a named provider | both count one, with its duration and output | **both are called and count none** |
+| The next one with `null` as provider | native counts it. **Trial: never called, counts none, and its run still says complete** | trial: never called. Neither counts |
+| No duration, or usage that is no mapping | native counts it, or reports it as lost. **Trial: never called, and neither counted nor lost** | trial: never called. Neither counts |
+| Missing, zero or malformed output count | the same: unknown, ambiguous or lost | neither counts |
+| Request before its turn start, sent twice, of another run, session, board or Card | the same: no credit, and none twice | neither counts |
+| Compaction into a new session, in place, or unexplained | the same: followed, kept or marked as uncertain | neither counts |
+| Turn start, compaction or request outside a launch that Hermes labels `kanban` | native counts by the environment. **Trial refuses the event, and does not count what depends on it** | the trial refuses it. Neither counts |
+| Delegated child, detached fork, or a process that a child started | no credit. The trial names the reason when Hermes marks them | the trial names the same reasons |
+
+These differences block the switch:
+
+- **The plugin host does not know the worker.** Hermes passes `HERMES_KANBAN_BOARD`, `HERMES_PROFILE` and `HERMES_TENANT` on to it, but not `HERMES_KANBAN_TASK`, `HERMES_KANBAN_RUN_ID` or `HERMES_SESSION_SOURCE`. The SDK still tells the trial the Card, source, session, profile and role. It has no run or board, so it cannot replace the missing evidence. Nothing is attributed, also by the package as it ships, and nothing says that something is missing. This has nothing to do with the events that Hermes refuses to build: those fail in both modes.
+- **Hermes refuses events that native takes.** See the [observer gaps](#observer-gaps). A run's own `complete` only covers what reached the observer. The check compares it with the requests that really finished, and that is how the missing one shows.
+- **The trial also needs Hermes's launch label.** That is stricter than native on purpose. A switch must first show that every event of a real worker has it.
+
+A plugin without the subscription, an observer that raises and a store that cannot be written each look different in the report. So a missing count is never explained by the wrong one of them.
+
+**Reasoning.** The trial asked Hermes's own model service, offline. For `anthropic/claude-opus-4-6` and `openai-codex/gpt-5.5` it answered with the general list that an invented route gets too. That proves no level. No provider in either release declares levels per model. A disposable provider that does was reported exactly, `low` and `high`, so the way through works in both modes. An empty answer, an unknown level and a failing provider prove nothing, and the same model name on another provider borrows nothing. An unset level stays apart from `none`, which Hermes leaves out of every answer. The questions started no work and changed no file.
+
+**A price lookup.** To price a completed request for an SDK subscriber, Hermes may ask the request's own address for its list of models. With an address in the event it tried to in both releases, before the trial was called. The native observer causes no such attempt. The network was refused, so nothing was sent. The suite therefore leaves the address out of its events. Whether a real turn has made the same lookup by then was not checked.
+
 ### What was not measured
 
-Stored counts, vetoes, and the inputs of the [observer gaps](#observer-gaps) on a real host. For those inputs `tests/test_sdk_host_native.py` only fixes what the native observer does. No worker, model turn, gateway, profile switch inside one process, reload, upgrade or rollback ran. The suite did not time how long Hermes keeps offering a tool after a late signal: it looks at once, and again after it has explicitly dropped Hermes's kept results. The 60 seconds are the rule in Hermes's registry, the same in both releases. A separate control with a simulated clock and a check that first succeeds and then refuses still got the tool offered at 31 seconds, and no longer at 62. In the plugin host, attempts are recorded in that process only; what Hermes's own process does shows only in the compared stores and files. The known Verify run is synthetic work in Factonio's own process-local store.
+A veto is shown as what Hermes's dispatch returns. That a turn ends with it was read in Hermes's code, not run. The launch label, child and fork are Hermes's own contexts, entered by the check, and the admission is a row on a disposable board. None of them proves a real dispatch. No worker, model turn, gateway, profile switch inside one process, reload, upgrade or rollback ran. The suite did not time how long Hermes keeps offering a tool after a late signal: it looks at once, and again after it has explicitly dropped Hermes's kept results. The 60 seconds are the rule in Hermes's registry, the same in both releases. A separate control with a simulated clock and a check that first succeeds and then refuses still got the tool offered at 31 seconds, and no longer at 62. In the plugin host, attempts are recorded in that process only; what Hermes's own process does shows only in the compared stores and files. The known Verify run is synthetic work in Factonio's own process-local store.
 
 ### Repeat it
 
@@ -189,6 +219,7 @@ git init -q "$H" && git -C "$H" fetch --depth=1 --no-tags https://github.com/Nou
 git -C "$H" checkout -q --detach FETCH_HEAD && (cd "$H" && uv sync --locked --python 3.14 --group dev)
 "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite baseline  # about four minutes
 "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite reads  # about as long
+"$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite observers  # about five minutes
 ```
 
 Only the setup needs the network. The report is one JSON document. `complete` means that everything came out as reviewed, blockers included. `failed` means that something changed, also when other evidence is missing. A trial that Hermes refuses to load, or that no longer imports, is `failed` and shows the reason. `no_result` means that evidence is missing or from other code. Ordinary validation, strict validation and the manifest check each have their own result. Each process gets a new home and none of the caller's environment except `PATH`.
@@ -218,14 +249,17 @@ Nothing here was tried on a live installation. Each item needs a real host, with
 
 ### Shared state
 
+- Load, reload and unload one installation, copied and linked, without a second registration.
 - Keep one identity, one set of permissions and one view of the stores for the root and worker profiles.
 - Show it across a restart, an upgrade and a rollback. A store per profile is not equivalent.
 
 ### Observer gaps
 
-Both come from [a comment on #770](https://github.com/omnim-ai/factonio/issues/770#issuecomment-8056294376) and were seen offline on `064c0c9d`. They keep the three observer hooks native.
+Both come from [a comment on #770](https://github.com/omnim-ai/factonio/issues/770#issuecomment-8056294376) and are now [measured](#observers-attribution-and-reasoning) on real hosts, in both modes. They keep the three observer hooks native.
 
 - **A passive observer can stop a turn.** With text history the neutral `turn.before_start` callback runs and changes nothing. With `NaN` or bytes in the history it never runs, and Hermes blocks the turn. The native hook lets all three through.
 - **A completed request can go missing.** With a named provider both paths count one request. With a null provider the native path counts one. The SDK rejects the event before delivery and counts none.
 
-Before a switch, a real host must show that observing alone never blocks a turn. It must also show that a lost completion is never reported as complete coverage. Both need the paired controls above. Inventing a provider or relaxing Hermes's refusal would not count. An unknown reasoning capability still authorizes nothing.
+Before a switch, a real host must show that observing alone never blocks a turn. It must also show that a lost completion is never reported as complete coverage. Both need the paired controls above. Inventing a provider or relaxing Hermes's refusal would not count. In the plugin host, Hermes itself must first say which Card, run and board an event belongs to, and refuse it for a child, a fork and a changed run. Copying the missing variables into that process would not count.
+
+An unknown reasoning capability still authorizes nothing. A route needs levels of its own from Hermes, shown beside an invented route that gets none.
