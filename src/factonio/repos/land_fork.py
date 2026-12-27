@@ -13,11 +13,12 @@ first, so a merged Change is only recorded and synchronized, never merged twice.
 from __future__ import annotations
 
 import sqlite3
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from ..foundation.ports import ChangeMerge, LandReq
-from ..foundation.vocabulary import scrub_loosening_hints
+from ..foundation.vocabulary import parse_iso, scrub_loosening_hints
 from ..trail import log_decision_once, new_decision_id, query_decisions_in_append_order, record_transition
 from ..trail.countersign import merged_landing
 from ..verification.delivery_target import DeliveryDecision, DeliveryRefused, DeliveryRoute, route_facts
@@ -247,7 +248,15 @@ def _land(decision: DeliveryDecision, current: Current, result: Result, note: No
         return _unconfirmed(result, note, f"{failure or 'The merge was requested'}; {exc}")
     if after.state != "merged":
         return _unconfirmed(result, note, failure or "The forge accepted the request, but does not report the Change merged")
-    result["unconfirmed"] = False
+    result.update(unconfirmed=False, merged=True)
+    if _releases(decision.route) and _displaced(decision.route, after, head) is None:
+        try:  # upstream can move after the last check: no forge pins a merge to a base commit
+            _, unproven = _merged_proof(fork, decision.route, after, head, result["verified_head_sha"])
+        except (IntegrationRefused, DeliveryRefused) as exc:
+            return _unconfirmed(result, note, f"{_ref(decision)} is merged, but what verifies it cannot be read: {exc}")
+        if unproven is not None:
+            result["verification"] = {"verified": False, "reason": unproven}
+            raise _unverified(decision, unproven)
     return _settle(decision, fork, after, head, result, note)
 
 
@@ -279,14 +288,16 @@ def _open(decision: DeliveryDecision, current: Current) -> _Fork:
     return _Fork(entry, {**entry, "repo": route.target_repo}, cwd, publication)
 
 
-def _prove(fork: _Fork, route: DeliveryRoute, change: int, base: Optional[str], *, moved_base: bool) -> Proven:
+def _prove(fork: _Fork, route: DeliveryRoute, change: int, base: Optional[str], *, moved_base: bool,
+           as_of: Optional[date] = None) -> Proven:
     """What proves this delivery now. A Unit's proof is about the published commit, a release's about the commit its governing
     round judged. Only a Unit's base can be held to the verified commit: the Merge Gate judges how far upstream moved.
-    ``base``: the upstream commit the journeys of a release must have been measured against (`release_hold`)."""
+    ``base``: the upstream commit the journeys of a release must have been measured against, ``as_of``: the day a merged Change
+    merged (`release_hold`)."""
     if _releases(route):
-        return release_proof(fork.entry, route, change, fork.publication, base)
+        return release_proof(fork.entry, route, change, fork.publication, base, as_of)
     verified = str(fork.publication.get("head_sha"))
-    refusal, proof = unit_evidence(route, verified, moved_base=moved_base, landing=fork.cwd)
+    refusal, proof = unit_evidence(route, verified, moved_base=moved_base, landing=fork.cwd, as_of=as_of)
     # `unit_evidence` already holds the round to the Repository's rigor.
     return Proven(refusal, verified, proof, UNPROVEN if refusal else {**UNPROVEN, "verify_state": "pass"})
 
@@ -351,12 +362,12 @@ def _target(route: DeliveryRoute, change: int) -> dict[str, Any]:
     return {"pr_number": change} if _releases(route) else {"branch": str(route.source_branch)}
 
 
-def _unsettled(route: DeliveryRoute, change: int, tip: Optional[str], head: str, proven: Proven, *, moved_base: bool
-               ) -> Optional[str]:
+def _unsettled(route: DeliveryRoute, change: int, tip: Optional[str], head: str, proven: Proven, *, moved_base: bool,
+               as_of: Optional[date] = None) -> Optional[str]:
     """Why a passing round does not cover the live state: a Unit's base that moved, or what holds a release at a live head
-    other than the verified one. ``tip``: the base commit its journeys are held to (`release_hold`)."""
+    other than the verified one. ``tip``: the base commit its journeys are held to, ``as_of`` the day (`release_hold`)."""
     if _releases(route):
-        return None if head == proven.head else release_hold(route, change, head, proven.opened, tip)
+        return None if head == proven.head else release_hold(route, change, head, proven.opened, tip, as_of)
     if moved_base or tip == proven.record["base_sha"]:
         return None
     return (f"integration branch {route.base_branch!r} is at {tip} on {route.target_repo}, but this Unit was verified against "
@@ -416,8 +427,8 @@ def _reconcile(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, resul
     route, head, change = decision.route, live.head_sha, result["change_id"]
     result.update(merged=True, reconciled=True, head_sha=head)
     judged, confirmed = _judged(route, change, head)
-    before = _base_before(fork, route, live) if _releases(route) and not confirmed else None
-    proven = None if confirmed else _prove(fork, route, change, before, moved_base=True)
+    proven, unproven = (None, None) if confirmed else _merged_proof(
+        fork, route, live, head, str(judged["verified_head_sha"]) if judged else head)
     verified = str(proven.head if proven else judged["verified_head_sha"] if judged else head)
     result["verified_head_sha"] = verified
     if decision.head_sha not in (head, verified):
@@ -425,26 +436,47 @@ def _reconcile(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, resul
     if judged and confirmed:
         result.update({k: judged.get(k) for k in ("base_sha", "verification", "attempt_id")})
     elif proven is not None:
-        unproven = proven.refusal or _unsettled(route, change, before, head, proven, moved_base=True)
-        if proven.head not in (head, judged["verified_head_sha"] if judged else head):
-            unproven = f"it was merged at {head}, but the verified commit is {proven.head}"
         result.update(base_sha=proven.record.get("base_sha"), verification=proven.record or {"verified": False, "reason": unproven})
         state, blocked = owed_review(route, _target(route, change), head, proven.record, result)
         unproven = unproven or (None if state in SPECIALIST_CLEAR_STATES else blocked)
         if unproven is not None:
-            raise _Refused("verify_state", f"{_ref(decision)} is already merged, but not by a verified landing: {unproven}. It "
-                                           f"does not settle the {_what(route)}")
+            raise _unverified(decision, unproven)
         same = judged is not None and judged["verification"].get("round_id") == proven.record.get("round_id")
         result["attempt_id"] = judged["attempt_id"] if judged and same else None  # an attempt of another round proves nothing
     return _settle(decision, fork, live, head, result, note)
+
+
+def _merged_proof(fork: _Fork, route: DeliveryRoute, live: ChangeMerge, head: str, verified: str
+                  ) -> tuple[Proven, Optional[str]]:
+    """What proves the merged Change ``live``, and why that does not cover its merge at ``head`` (``None``: it does), as of the
+    day of the merge and for a release against the upstream base right before it. ``verified``: the commit judged before."""
+    change, day = int(live.change_id), _merge_day(live.merged_at)
+    before = _base_before(fork, route, live) if _releases(route) else None
+    proven = _prove(fork, route, change, before, moved_base=True, as_of=day)
+    if proven.head not in (head, verified):
+        return proven, f"it was merged at {head}, but the verified commit is {proven.head}"
+    return proven, proven.refusal or _unsettled(route, change, before, head, proven, moved_base=True, as_of=day)
+
+
+def _merge_day(merged_at: Optional[str]) -> Optional[date]:
+    """The UTC day of a forge's ``merged_at``; ``None`` when it names none."""
+    try:
+        return parse_iso(merged_at or "").date()
+    except ValueError:
+        return None
+
+
+def _unverified(decision: DeliveryDecision, unproven: str) -> _Refused:
+    return _Refused("verify_state", f"{_ref(decision)} is already merged, but not by a verified landing: {unproven}. It does not "
+                                    f"settle the {_what(decision.route)}")
 
 
 def _base_before(fork: _Fork, route: DeliveryRoute, live: ChangeMerge) -> str:
     """The upstream base commit that the merge of ``live`` landed on, whoever asked for it: the one the forge names, else the
     first parent of the commit it landed as. The commits alone never tell which of them upstream already had. Without either
     it is the live tip. Both fallbacks can only be later than the true base, so in doubt earlier journeys count as stale.
-    shortcut: a rebase of several commits that GitHub names no base for (merge queue, 100 later merges) stays unsettled; read
-    more of its branch activity if that turns up."""
+    shortcut: a rebase or fast-forward of several commits that the forge names no base for (merge queue, 100 later merges or
+    pushes, not recorded yet) stays unsettled until it does; read more of its branch history if that turns up."""
     tip = _base_tip(fork.cwd, route)  # brings the merge into the object store
     return live.base_sha or (verify_commit(fork.cwd, f"{live.merge_sha}^1") if live.merge_sha else None) or tip
 

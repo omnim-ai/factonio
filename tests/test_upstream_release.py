@@ -13,14 +13,14 @@ import json
 import sqlite3
 import subprocess
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 from urllib.parse import unquote
 
 from tests._env import WORKER_ORIGINS, worker_origin
 from tests._repo_fixtures import _git, _set_repo_field, _trail_rows
-from tests.test_fork_land import _Land, LAND, OTHER
+from tests.test_fork_land import _Land, _now, LAND, OTHER
 from tests.test_fork_publish import _failed, _fork, _losing, _rejected, FORGES, PROJECTS, PUBLISH
 from tests.test_integration_delivery import _prompting
 from tests.test_integration_verify import _checks, PANEL, POLICY
@@ -28,12 +28,15 @@ from tests.test_integration_workflow import _Flow, _run, GITHUB
 from tests.test_journey_receipts import _hook_result, _journey
 
 
-def _journeys(base: str) -> Callable[..., dict[str, Any]]:
-    """Passing local checks whose journeys were measured today against ``base``."""
+def _journeys(base: str, review_by: Optional[date] = None) -> Callable[..., dict[str, Any]]:
+    """Passing local checks whose journeys were measured today against ``base``; with ``review_by`` one only passes under a
+    ceiling until that day."""
     from factonio.harness.journey_receipt import journey_receipt_fields
 
     day = datetime.now(timezone.utc).date().isoformat()
-    fields = journey_receipt_fields([_hook_result(_journey("app.cold"), as_of=day)], base)
+    ceiling = {} if review_by is None else {"verdict": "within_ceiling", "value_ms": 2500.0, "target_met": False,
+                                            "ceiling_ms": 3000, "review_by": review_by.isoformat()}
+    fields = journey_receipt_fields([_hook_result(_journey("app.cold", **ceiling), as_of=day)], base)
     return lambda *_, **__: {**_checks()(), **fields}
 
 
@@ -47,6 +50,7 @@ class _Release(_Land):
         self.books: dict[str, list[dict[str, Any]]] = {self.home: self.changes, self.upstream: [], "you/app": []}
         self.head = self.integ
         self.activity: list[dict[str, Any]] = []  # what GitHub records of each merge into the upstream, newest first
+        self.events: list[dict[str, Any]] = []  # what GitLab records of each push to the upstream, newest first
 
     # --- the forge ---
 
@@ -58,6 +62,9 @@ class _Release(_Land):
         if "POST" in args:
             self._ask(next(name for name, i in PROJECTS.items() if i == json.loads(kw["input_text"])["target_project_id"]))
             return self._open(args, json.loads(kw["input_text"]))
+        if "/events?" in path:
+            assert self._asked(args, path) == self.upstream and "action=pushed&" in path, path
+            return self._fault("events", self.on) or self._json(args, self.events)
         if "/pipelines/" not in path:  # those of the Change just read
             self._ask(self._asked(args, path))
         if path.count("/") == 1:
@@ -117,6 +124,13 @@ class _Release(_Land):
         self.origin = self.fx.remotes()[0]
         if self.repo == self.upstream:
             self.activity.insert(0, {"before": change["onto"], "after": change["merge"]})
+            self._pushed(change["onto"])
+
+    def _pushed(self, before: str) -> None:
+        self.origin = self.fx.remotes()[0]
+        self.events.insert(0, {"action_name": "pushed to", "push_data": {
+            "action": "pushed", "ref_type": "branch", "ref": "main", "commit_from": before,
+            "commit_to": self.fx.ref("main", self.fx.bares["origin"])}})
 
     def outside(self, shape: str) -> None:
         """Somebody merges the open release in the forge's web page. A fast-forward makes no commit, and GitLab names none."""
@@ -132,7 +146,7 @@ class _Release(_Land):
                 _git(seed, "cherry-pick", "--empty=drop", f"origin/main..{head}")
             tip = _git(seed, "rev-parse", "HEAD")
         _git(seed, "push", "-q", "origin", f"{tip}:refs/heads/main")
-        change.update(state="merged", sha=head, at="2026-12-26T12:00:00Z", merge=tip if shape == "rebase" else None)
+        change.update(state="merged", sha=head, at=_now(), merge=tip if shape == "rebase" else None)
         self._merged(change)
 
     # --- the caller's side ---
@@ -199,14 +213,16 @@ class _Release(_Land):
 
     def move_upstream(self, text: str = "elsewhere") -> str:
         """Somebody lands other work upstream."""
+        before = self.fx.ref("main", self.fx.bares["origin"])
         sha = self.fx.advance("origin", "main", text, start="origin/main")
-        self.origin = self.fx.remotes()[0]
+        self._pushed(before)
         return sha
 
     def take_first(self) -> None:
         """The upstream already gets the first commit of the integration branch, by itself."""
+        before = self.fx.ref("main", self.fx.bares["origin"])
         _git(self.fx.seed, "push", "-q", "origin", f"{self.integ}:refs/heads/main")
-        self.origin = self.fx.remotes()[0]
+        self._pushed(before)
 
     def copy_first(self) -> None:
         """As `take_first`, but upstream gets a copy of that commit."""
@@ -215,8 +231,9 @@ class _Release(_Land):
         _git(seed, "checkout", "-q", "--detach", "origin/main")
         with mock.patch.dict("os.environ", {"GIT_COMMITTER_NAME": "somebody"}):
             _git(seed, "cherry-pick", self.integ)
+        before = self.fx.ref("main", self.fx.bares["origin"])
         _git(seed, "push", "-q", "origin", "HEAD:refs/heads/main")
-        self.origin = self.fx.remotes()[0]
+        self._pushed(before)
 
     def rewrite(self, change: str = "", commits: str = "") -> str:
         """The fork's integration branch (``commits``: that range), rebased onto the upstream by somebody; with ``change`` its
@@ -811,12 +828,12 @@ class TestUpstreamReleaseProof(_Case):
                 self.assertIn("stale journey evidence", self._unlanded(v, "verify_state")["error"])
 
     @contextlib.contextmanager
-    def _measured(self, config: dict[str, str], commits: int = 1) -> Iterator[_Release]:
+    def _measured(self, config: dict[str, str], commits: int = 1, review_by: Optional[date] = None) -> Iterator[_Release]:
         """A published release whose combined round measured its journeys against the upstream of that moment."""
         with _releasing(config, verified=False) as v:
             if commits == 2:
                 v.add_work()
-            v.combined(run_mechanical_checks_fn=_journeys(v.fx.main))
+            v.combined(run_mechanical_checks_fn=_journeys(v.fx.main, review_by))
             self._published(v, v.publish())
             yield v
 
@@ -827,6 +844,102 @@ class TestUpstreamReleaseProof(_Case):
                 self.assertTrue(v.land()["unconfirmed"])
                 v.on.clear()
                 self._landed(v, v.land())
+
+    def test_a_merge_onto_an_upstream_that_just_moved_is_not_recorded_as_verified(self) -> None:
+        for forge, config in FORGES.items():
+            for race in (False, True):
+                with self.subTest(forge=forge, race=race), self._measured(config) as v:
+                    if race:
+                        v.on["merge"] = lambda v=v: (v.on.pop("merge"), v.move_upstream(), None)[-1]
+                        res = v.land()
+                        self.assertEqual((res["ok"], res["merged"], res["check"], res["verification"]["verified"]),
+                                         (False, True, "verify_state", False), res)
+                        self.assertIn("stale journey evidence", res["error"])
+                        self._stale(v)
+                    else:
+                        for _ in range(2):
+                            self._landed(v, v.land())
+                    self.assertEqual(len(v.merges), 1)
+
+    def test_a_merge_whose_proof_cannot_be_read_right_after_it_is_continued(self) -> None:
+        from factonio.repos.integration_mirror import IntegrationRefused
+
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), self._measured(config) as v:
+                with mock.patch("factonio.repos.land_fork._base_before", side_effect=IntegrationRefused("conflict", "offline")):
+                    res = v.land()
+                self.assertEqual((res["ok"], res["merged"], res["check"]), (False, True, "unconfirmed"), res)
+                self.assertEqual(v.recorded("land_change", "merged"), [])
+                self._landed(v, v.land())
+                self.assertEqual(len(v.merges), 1)
+
+    def test_a_journey_ceiling_is_judged_on_the_day_of_the_merge(self) -> None:
+        today = datetime.now(timezone.utc).date()
+        tomorrow = mock.patch("factonio.repos.publish_verify.utc_today", return_value=today + timedelta(days=1))
+
+        def lost(v: _Release) -> None:
+            v.after["merge"] = lambda: v.on.update(view=_failed) or _failed("timeout")
+            self.assertTrue(v.land()["unconfirmed"])
+            v.on.clear()
+
+        for forge, config in FORGES.items():
+            for name, merge, asked in (("own", lost, 1), ("somebody else's", lambda v: v.outside("squash"), 0)):
+                with self.subTest(name, forge=forge), self._measured(config, review_by=today) as v:
+                    merge(v)
+                    with tomorrow:
+                        self._landed(v, v.land())
+                    self.assertEqual(len(v.merges), asked)
+                with self.subTest(name, forge=forge, merged="after it expired"), self._measured(config, review_by=today) as v:
+                    merge(v)
+                    v.released["at"] = f"{today + timedelta(days=1)}T00:30:00Z"
+                    self._stale(v)
+                    v.released["at"] = f"{today + timedelta(days=1)}T00:30:00+01:00"  # still the last day in UTC
+                    self._landed(v, v.land())
+                with self.subTest(name, forge=forge, merged="on an unknown day"), self._measured(config, review_by=today) as v:
+                    merge(v)
+                    v.released["at"] = "soon"
+                    with tomorrow:
+                        self._stale(v)
+            with self.subTest("open", forge=forge), self._measured(config, review_by=today) as v, tomorrow:
+                self.assertIn("stale journey evidence", self._unlanded(v, "verify_state")["error"])
+            with self.subTest("moved upstream", forge=forge), self._measured(config, review_by=today) as v:
+                v.move_upstream()
+                v.outside("squash")
+                with tomorrow:
+                    self._stale(v)
+
+    def test_the_stored_diff_of_gitlab_never_tells_the_upstream_before_a_fast_forward(self) -> None:
+        for refreshed in (False, True):
+            for fresh in (False, True):
+                with self.subTest(refreshed=refreshed, fresh=fresh), self._measured(FORGES["gitlab"], 2) as v:
+                    v.take_first()
+                    self.assertIn("stale journey evidence", self._unlanded(v, "verify_state")["error"])
+                    if fresh:
+                        v.upstream_round(run_mechanical_checks_fn=_journeys(v.integ))
+                    v.outside("fast-forward")
+                    stored = v.integ if refreshed else v.fx.main
+                    real = v._mr
+                    with mock.patch.object(v, "_mr", lambda c, real=real, stored=stored: {
+                            **real(c), "diff_refs": {"head_sha": v.head, "base_sha": stored}}):
+                        for _ in range(2):
+                            if fresh:
+                                self._landed(v, v.land())
+                            else:
+                                self._stale(v)
+                    self.assertEqual(v.merges, [])
+
+    def test_a_fast_forward_that_gitlab_lists_no_push_of_waits_for_it(self) -> None:
+        for commits in (1, 2):
+            with self.subTest(commits=commits), self._measured(FORGES["gitlab"], commits) as v:
+                v.outside("fast-forward")
+                v.on["events"] = _failed
+                self._stale(v)
+                v.on.clear()
+                events, v.events = v.events, []
+                self._stale(v)
+                v.events = events
+                self._landed(v, v.land())
+                self.assertEqual(v.merges, [])
 
     def test_a_merge_by_somebody_else_is_held_to_the_upstream_before_it(self) -> None:
         shapes = {"github": (("squash", 2), ("rebase", 1), ("rebase", 2)),

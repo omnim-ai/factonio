@@ -11,6 +11,7 @@ import json
 import sqlite3
 import subprocess
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Optional
@@ -27,6 +28,11 @@ from tests.test_integration_workflow import GITHUB, _Flow, _run
 LAND, GATE = "factonio_land_change", "factonio_change_gate"
 OTHER = "f" * 40
 PAGE = {"pageInfo": {"hasNextPage": False, "endCursor": None}}
+
+
+def _now() -> str:
+    """The moment of a merge as a forge writes it."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class _Land(_Fork):
@@ -142,7 +148,7 @@ class _Land(_Fork):
         change["merge"] = _git(bare, "-c", "user.name=f", "-c", "user.email=f@f", "commit-tree", tree, "-p", base,
                                *([] if squash else ["-p", head]), "-m", "landed")
         _git(bare, "update-ref", f"refs/heads/{change['base']}", change["merge"])
-        change.update(state="merged", sha=head, at="2026-12-26T12:00:00Z")
+        change.update(state="merged", sha=head, at=_now())
 
     # --- the caller's side ---
 
@@ -671,6 +677,19 @@ class TestForkLandGuard(_Case):
                 res = v.land()
             self.assertEqual((res["ok"], res["check"], v.lands()), (False, "state_unknown", []), res)
             self._landed(v, v.land())
+
+    def test_a_merged_unit_is_held_to_its_journey_ceiling_on_the_day_of_the_merge(self) -> None:
+        from tests.test_upstream_release import _journeys
+
+        today = datetime.now(timezone.utc).date()
+        with _fork(GITHUB, present=True, verified=False, kind=_Land) as v, mock.patch("factonio.repos._run_gh", v.forge):
+            _set_repo_field(v.fx.slug, integration_merge_policy="auto")
+            v.verified(run_mechanical_checks_fn=_journeys(v.integ, today))
+            self.assertTrue(v.publish()["published"])
+            with mock.patch("factonio.repos.publish_verify.utc_today", return_value=today + timedelta(days=1)):
+                self.assertIn("stale journey evidence", self._refused(v, "verify_state")["error"])
+                v.merge(v.changes[0])
+                self._landed(v, v.land())
 
     def test_only_a_complete_row_of_an_earlier_landing_vouches_for_a_rebased_head(self) -> None:
         from factonio.trail import query_decisions_in_append_order

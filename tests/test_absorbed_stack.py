@@ -847,12 +847,7 @@ class TestMixedStack(_Case):
                 got = merge_from_mr(_mr(7, "feat/child", "feat/parent", SHA_A, merged_at="t", **extra))
                 self.assertEqual((got.merge_sha, got.is_cross_repository), (sha, cross))
         refs = {"head_sha": SHA_A, "base_sha": SHA_C}
-        for name, base, extra in (("fast-forward", SHA_C, {}), ("fast-forward named by its head", SHA_C, {"merge_commit_sha": SHA_A}),
-                                  ("the stored diff is of an older head", None, {"diff_refs": {**refs, "head_sha": SHA_B}}),
-                                  ("no stored diff", None, {"diff_refs": None}), ("squash", None, {"squash_commit_sha": SHA_B}),
-                                  ("merge", None, {"merge_commit_sha": SHA_B}), ("open", None, {"state": "opened"})):
-            with self.subTest("base before", merge=name):
-                self.assertEqual(merge_from_mr({**_mr(7, "a", "b", SHA_A), "diff_refs": refs, **extra}).base_sha, base)
+        self.assertIsNone(merge_from_mr({**_mr(7, "a", "b", SHA_A), "diff_refs": refs}).base_sha, "a stored diff attests no base")
         opened = merge_from_mr(_mr(7, "a", "b", SHA_A, "opened", merged_at="t", merge_commit_sha=SHA_B))
         self.assertEqual((opened.state, opened.merged_at, opened.merge_sha), ("open", None, None))
         listed = merge_from_view({"number": 7, "state": "OPEN", "mergeCommit": {"oid": SHA_B}, "mergedAt": "t"})
@@ -878,6 +873,27 @@ class TestMixedStack(_Case):
                 asked = [c.args[1] for c in gh_api.call_args_list]
                 self.assertEqual(asked, [["api", f"repos/{REPO}/activity?ref=refs%2Fheads%2Frelease%2F1&activity_type=pr_merge"
                                           "&per_page=100"]] if full and state == "MERGED" else [])
+        def pushed(start: Any, to: str, ref: str = "b", kind: str = "branch") -> dict[str, Any]:
+            return {"push_data": {"ref_type": kind, "ref": ref, "commit_from": start, "commit_to": to}}
+
+        ours, head = [pushed(SHA_A, SHA_C), pushed(SHA_C, SHA_B)], [pushed(SHA_C, SHA_A)]
+        for name, extra, answer, full, base in (
+                ("merge", {"merge_commit_sha": SHA_B}, ours, True, SHA_C), ("squash", {"squash_commit_sha": SHA_B}, ours, True, SHA_C),
+                ("fast-forward", {}, head, True, SHA_C), ("not asked", {}, head, False, None),
+                ("open", {"state": "opened"}, head, True, None), ("not named", {}, ours, True, None),
+                ("another branch", {}, [pushed(SHA_C, SHA_A, ref="c")], True, None),
+                ("a tag", {}, [pushed(SHA_C, SHA_A, kind="tag")], True, None),
+                ("pushed twice from one commit", {}, head * 2, True, SHA_C),
+                ("pushed from two commits", {}, [*head, pushed(SHA_B, SHA_A)], True, None),
+                ("no commit", {}, [pushed(None, SHA_A)], True, None), ("a new branch", {}, [pushed("0" * 40, SHA_A)], True, None),
+                ("no push", {}, [{"push_data": None}], True, None), ("unreadable", {}, {"message": "403"}, True, None)):
+            with self.subTest("base before", gitlab=name), \
+                    mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid, extra=extra: _mr(7, "a", "b", SHA_A, **extra)), \
+                    mock.patch.object(GitLabForgeAdapter, "_project_path", return_value=None), \
+                    mock.patch.object(GitLabForgeAdapter, "_api", return_value=_proc(json.dumps(answer))) as api:
+                self.assertEqual(GitLabForgeAdapter().inspect_merge(repo, 7, full=full).base_sha, base)
+                self.assertEqual([c.args[1] for c in api.call_args_list],
+                                 ["/events?action=pushed&per_page=100&page=1"] if full and name != "open" else [])
         self.assertRaises(ForgeError, LocalForgeAdapter().inspect_merge, RepoIdentity("local", None, "local/x", "x"), "b")
         landed = _mr(5, "feat/parent", "main", SHA_A, merged_at=PARENT_AT, squash_commit_sha=SHA_C)
         with mock.patch.object(GitLabForgeAdapter, "_mr", side_effect=[_mr(5, "feat/parent", "main", SHA_A, "opened"),

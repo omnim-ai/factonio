@@ -203,21 +203,17 @@ def _listed_mr(mr: Mapping[str, Any]) -> ChangeSummary:
 
 def merge_from_mr(mr: Mapping[str, Any]) -> ChangeMerge:
     """A `ChangeMerge` from one merge request: the commit the merge put on the target branch is its
-    ``merge_commit_sha``, else its ``squash_commit_sha`` (never the source ``sha``: a fast-forward attests none).
-    The base of a fast-forward is that of the stored diff at its head: GitLab renews an open diff when the target branch
-    gets any of its commits."""
+    ``merge_commit_sha``, else its ``squash_commit_sha`` (never the source ``sha``: a fast-forward attests none)."""
     state = _MR_STATES.get(text_field(mr, "state"))
     if state is None:
         raise ForgeError(f"glab api returned an unknown merge request state {mr.get('state')!r}")
     merged = state == "merged"
-    landed = _attested_commit(mr)
-    summary, refs = _mr_summary(mr), dict_field(mr, "diff_refs")
-    forwarded = merged and landed in (None, mr.get("sha")) and refs.get("head_sha") == mr.get("sha")
+    summary = _mr_summary(mr)
     return ChangeMerge(
         change_id=summary.change_id, state=state, head_branch=summary.head_branch, base_branch=summary.base_branch,
         head_sha=full_sha_or_none(mr.get("sha")) or "", merged_at=(text_field(mr, "merged_at") or None) if merged
-        else None, merge_sha=landed if merged else None, is_cross_repository=_mr_cross_project(mr), url=summary.url,
-        source_repo=summary.source_repo, base_sha=full_sha_or_none(refs.get("base_sha")) if forwarded else None,
+        else None, merge_sha=_attested_commit(mr) if merged else None, is_cross_repository=_mr_cross_project(mr),
+        url=summary.url, source_repo=summary.source_repo,
     )
 
 
@@ -382,9 +378,24 @@ class GitLabForgeAdapter:
         found = merge_from_mr(mr)
         if found.change_id != iid:
             raise ForgeError(f"glab api returned !{found.change_id}, not !{iid}")
-        if full and found.source_repo is None:
-            return replace(found, source_repo=self._project_path(repo, _project_id(mr.get("source_project_id"))))
-        return found
+        if not full:
+            return found
+        source = found.source_repo or self._project_path(repo, _project_id(mr.get("source_project_id")))
+        return replace(found, source_repo=source, base_sha=self._base_before(repo, found) if found.state == "merged" else None)
+
+    def _base_before(self, repo: RepoIdentity, merged: ChangeMerge) -> Optional[str]:
+        """Where the target branch was right before ``merged``: the start of the push that brought it to the landed commit, of
+        the newest 100 pushes to the project; ``None`` when they name none, or more than one. The ``diff_refs`` of the merge
+        request never tell: GitLab renews them some time after the branch moved."""
+        try:
+            events = self._paged(repo, "/events", {"action": "pushed"}, limit=PAGE_SIZE)
+        except ForgeError:
+            return None
+        landing = {"ref_type": "branch", "ref": merged.base_branch, "commit_to": merged.merge_sha or merged.head_sha}
+        starts = {full_sha_or_none(push.get("commit_from")) for push in (dict_field(e, "push_data") for e in events)
+                  if landing.items() <= push.items()}
+        base = starts.pop() if len(starts) == 1 else None
+        return base if base and base.strip("0") else None  # all zeros: the push created the branch
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
         iid = self._iid(change_id)
