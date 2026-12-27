@@ -28,7 +28,7 @@ from factonio.foundation.vocabulary import StateUnknown
 from tests import test_cli_and_tools as cli_tests
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests._env import WORKER_ORIGINS, isolated_hermes_home, worker_origin
-from tests._repo_fixtures import _commit, _complete, _git, _git_env, _trail_rows, seed_local_verification
+from tests._repo_fixtures import _commit, _complete, _git, _git_env, _no_plugin_scan, _trail_rows, seed_local_verification
 from tests.test_fork_registration import _client
 from tests.test_target_consent import GITLAB
 
@@ -129,7 +129,7 @@ class _Flow:
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
 
-        with connect_closing() as conn:
+        with _no_plugin_scan(), connect_closing() as conn:
             kb.complete_task(conn, card, result="ok", summary="done", force=True, metadata=handoff)
 
     def cards(self) -> list[Any]:
@@ -595,6 +595,18 @@ class _RequestCase(unittest.TestCase):
 
 
 class TestIntegrationWorkflowFlow(_RequestCase):
+    def test_completion_skips_plugin_loading_only_in_an_unconfigured_home(self) -> None:
+        from hermes_cli import kanban_db as kb
+
+        modes: list[Optional[str]] = []
+        with _flow() as fx, mock.patch.object(kb, "complete_task") as complete:
+            complete.side_effect = lambda *a, **k: modes.append(os.getenv("HERMES_SAFE_MODE"))
+            fx.finish("card")
+            self.assertNotIn("HERMES_SAFE_MODE", os.environ)
+            (fx.home / "config.yaml").write_text("plugins: {}\n", encoding="utf-8")
+            fx.finish("card")
+        self.assertEqual(modes, ["1", None])
+
     def test_start_seeds_an_absent_fork_branch_from_the_upstream_default_locally_only(self) -> None:
         for config in (GITHUB, GITLAB):
             with self.subTest(upstream=config["upstream"]), _flow(config) as fx:
