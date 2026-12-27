@@ -74,15 +74,16 @@ def review(index: work.WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: 
     return entries, None if entries else f"No finished Workstream{where} waits to be marked Done."
 
 
-def bind(secret: bytes, stores: Sequence[str], repo: Optional[str], entries: Sequence[Mapping[str, Any]]) -> str:
-    """The review of exactly ``entries``, in this order, under the ``repo`` filter, on ``stores``."""
-    said = json.dumps([list(stores), repo, [[e[k] for k in ENTRY_KEYS] for e in entries]])  # ASCII, whatever the text
-    return f"{repo or ''}:{hmac.new(secret, said.encode('ascii'), hashlib.sha256).hexdigest()}"
+def bind(secret: bytes, stores: Sequence[str], repo: Optional[str], entries: Sequence[Mapping[str, Any]], nonce: str) -> str:
+    """The review of exactly ``entries``, in this order, under the ``repo`` filter, on ``stores``. ``nonce``: this one reading."""
+    said = json.dumps([list(stores), repo, nonce, [[e[k] for k in ENTRY_KEYS] for e in entries]])  # ASCII, whatever the text
+    return f"{repo or ''}:{nonce}:{hmac.new(secret, said.encode('ascii'), hashlib.sha256).hexdigest()}"
 
 
 def is_bound(secret: bytes, stores: Sequence[str], given: str, entries: Sequence[Mapping[str, Any]]) -> bool:
-    """Whether `bind` made ``given`` for ``entries``; it names its own filter."""
-    made = bind(secret, stores, given.rpartition(":")[0] or None, entries)
+    """Whether `bind` made ``given`` for ``entries``; it names its own filter and reading."""
+    repo, _, nonce = given.rpartition(":")[0].rpartition(":")
+    made = bind(secret, stores, repo or None, entries, nonce)
     return hmac.compare_digest(made.encode("utf-8", "surrogatepass"), given.encode("utf-8", "surrogatepass"))
 
 

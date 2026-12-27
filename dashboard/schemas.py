@@ -44,7 +44,7 @@ __all__ = [
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
     "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
-    "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse", "WorkWeekV2", "WorkAllResponse", "WorkUnitRefV2", "WorkPlannedV2", "WorkViewV2",
+    "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse", "WorkWeekV2", "WorkAllResponse", "WorkDoneEntryV2", "WorkDoneReviewResponse", "WorkDoneRequest", "WorkDoneResultV2", "WorkDoneResponse", "WorkUnitRefV2", "WorkPlannedV2", "WorkViewV2",
     "PlanDecisionRequest", "PlanDecisionResponse", "PromiseApprovalRequest", "PromiseApprovalResponse", "MergeOnlyLimitRequest", "MergeOnlyLimitResponse",
 ]
 

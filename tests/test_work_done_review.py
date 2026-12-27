@@ -69,13 +69,13 @@ class TestReviewCore(unittest.TestCase):
         entries = self.review(_known("a"), _known("b"))[0]
         secret, stores = b"s", ("home", "k", "t")
         for repo in (None, "acme-api"):
-            given = work_done.bind(secret, stores, repo, entries)
+            given = work_done.bind(secret, stores, repo, entries, "n1")
             self.assertTrue(work_done.is_bound(secret, stores, given, entries))
             mac = given.rpartition(":")[2]
             for name, args in {
                     "secret": (b"x", stores, given, entries), "stores": (secret, ("home", "k", "u"), given, entries),
                     "order": (secret, stores, given, entries[::-1]), "short": (secret, stores, given, entries[:1]),
-                    "long": (secret, stores, given, [*entries, entries[0]]), "filter": (secret, stores, f"other:{mac}", entries),
+                    "long": (secret, stores, given, [*entries, entries[0]]), "filter": (secret, stores, f"other:n1:{mac}", entries), "another reading": (secret, stores, f"{repo or ''}:n2:{mac}", entries),
                     "bare": (secret, stores, mac, entries), "blank": (secret, stores, "", entries), "not ASCII": (secret, stores, "\u00e9\ud800", entries),
                     **{k: (secret, stores, given, [{**entries[0], k: "x"}, entries[1]]) for k in work_done.ENTRY_KEYS}}.items():
                 with self.subTest(repo=repo, name=name):
@@ -151,7 +151,9 @@ class TestReviewRoute(Route):
                     self.assertEqual([[e[k] for k in ("workstream", "title", "repo")] for e in body["entries"]], [[r[k] for k in ("workstream", "title", "repo")] for r in rows])
                     self.assertEqual((body["count"], len(rows), body["disabled_reason"]), (61, 61, None))
             self.assertNotEqual(self.review()["review"], self.review(repo="acme-api")["review"])
-            self.assertEqual(self.review(), self.review())
+            first, second = self.review(), self.review()
+            self.assertEqual(first["entries"], second["entries"])
+            self.assertNotEqual(first["review"], second["review"])  # each reading is its own
 
     def test_nothing_finished_or_a_part_unread_gives_no_review_and_says_why(self) -> None:
         with self.store() as home:
@@ -273,7 +275,7 @@ class TestScale(Route):
             index = work.WorkIndex([Counted(_known(f"w{i}", created=i)) for i in range(n)], [])
             Counted.reads = 0
             entries, _ = work_done.review(index, {f"w{i}": False for i in range(n)}, 2_000, None, False)
-            work_done.is_bound(b"s", (), work_done.bind(b"s", (), None, entries), entries)
+            work_done.is_bound(b"s", (), work_done.bind(b"s", (), None, entries, "n"), entries)
             self.assertEqual(len(entries), n)
             return Counted.reads
 

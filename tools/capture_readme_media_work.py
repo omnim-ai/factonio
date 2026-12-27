@@ -1,5 +1,5 @@
 """README capture harness: the Work index, history and `work_view` of every scene, and the dashboard's
-`?scene=work-active|work-detail|work-all`.
+`?scene=work-active|work-detail|work-all|work-done|work-done-partial|work-done-worker`.
 
 Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers).
 
@@ -18,6 +18,10 @@ Appended to `/__harness/mock-data.js` (it reuses that module's fixture helpers).
   an older backend serves `work_view: null` and keeps it.
 - `?scene=work-detail`: the same page, where Signal Orchard has a plan: open Units (two of one title), a queued one, one
   outside the plan, two planned entries, 18 settled Units, and a Unit at its Retry limit with rounds and an assessment.
+- `workDoneReview(query)` answers `GET /v2/work/done-review` with the Finished group of `workActive`. A confirmation sent in
+  any of these scenes is simulated: the page's own list changes, and nothing else.
+- `?scene=work-done`: the same page at the review of its 61 finished Workstreams. `?scene=work-done-partial`: at the receipt of
+  one that closed most of them, with every other outcome. `?scene=work-done-worker`: as a worker is served it.
 """
 
 from __future__ import annotations
@@ -68,6 +72,14 @@ function workActive(query) {
   const outside = slug === null ? [] : placed.filter(([g, r]) => g === 'needs_you' && !r.repo).map(([, r]) => r);
   return { groups, active_count: groups[0].count + groups[1].count, all_count: list.filter(w => mine(w.repo)).length, decision_count: wkDecisions(groups[0].rows),
     outside: { ...wkSection(outside), decision_count: wkDecisions(outside) }, partial: false };
+}
+
+/** `GET /v2/work/done-review` over what this page serves; `reason`: why nothing in it can be confirmed. */
+function workDoneReview(query, reason = null) {
+  const rows = workActive(query).groups.find(g => g.kind === 'finished').rows;
+  const entries = rows.map(r => ({ workstream: r.workstream, title: r.title, repo: r.repo, pin: wkHash(r).repeat(8) }));
+  const held = reason ?? (entries.length ? null : 'No finished Workstream waits to be marked Done.');
+  return { entries, count: entries.length, review: held === null ? `${new URLSearchParams(query).get('repo') ?? ''}:synthetic:${wkHash(entries).repeat(8)}` : null, disabled_reason: held };
 }
 
 const WK_STATUSES = ['needs_you', 'in_progress', 'attention', 'waiting', 'done'];
@@ -145,7 +157,7 @@ export function withWorkView(route, detail) {
     item_ids: items.filter(i => !keys.has(i.unit_key)).map(i => i.id), uncertain: note } };
 }
 
-// ===== v2 fixtures: `?scene=work-active`, `?scene=work-detail` and `?scene=work-all` =====
+// ===== v2 fixtures: `?scene=work-active` and the other scenes of its page =====
 const WA_WS = 'signal-orchard';
 const WA_UNIT = 'pr:8200';
 const WA_REPOS = ['orchard', 'atlas', 'harbor'];
@@ -227,15 +239,30 @@ function waWorkstream(i, open, scene) {
 }
 const waServed = ({ work_group: group, work_doubt: _doubt, ...w }) => ({ dependency_plan: null, ...w, finished: group === 'finished' && !w.paused && w.needs_you_count === 0 });
 
-/** `?scene=work-active|work-detail|work-all` on the dashboard: `{answer}` (its `__fcV2Scene`), else undefined. */
-const WA_SCENES = ['work-active', 'work-detail', 'work-all'];
+/** What became of the 4th, 6th, 9th, 12th and 15th entry in `work-done-partial`: `[outcome, reason]`; the rest are closed. */
+const WA_OUTCOMES = { 3: ['changed', 'It changed since the review. It is still finished: review it again.'], 5: ['already_done', null], 8: ['refused', '1 Card is not finished.'],
+  11: ['not_found', 'There is no such Workstream any more.'], 14: ['unreadable', "Factonio's stores could not be read or written, so it is not confirmed as Done. Check the Decision Trail."] };
+const WA_WORKER = 'Only the owner can mark work Done. Nothing can be confirmed from a worker.';
+
+/** A scene of this page on the dashboard: `{answer}` (its `__fcV2Scene`), else undefined. */
+const WA_SCENES = ['work-active', 'work-detail', 'work-all', 'work-done', 'work-done-partial', 'work-done-worker'];
 export function workActiveScene(scene) {
   if (!WA_SCENES.includes(scene)) return undefined;
   const settled = new Set();
   const paused = new Map();  // slug -> what a Pause or Resume sent here left
+  const became = new Map();  // slug -> what a confirmation sent here made of it
   const orchard = () => [waRetry().item, WA_REJECTION, WA_ASK].filter(i => !settled.has(i.kind));
   const items = () => [...orchard(), waPlan(waSlug(1)), WA_LEGEND, WA_HARNESS];
-  const all = () => Array.from({ length: 150 }, (_, i) => { const w = waWorkstream(i, orchard(), scene); const now = paused.get(w.workstream);
+  const held = scene === 'work-done-worker' ? WA_WORKER : null;
+  let reviewed = null;  // the entries of the review served last
+  const settle = (w) => { const { work_group: _group, ...open } = w; const how = became.get(w.workstream);
+    return ['done', 'already_done'].includes(how) ? { ...open, status: 'done', status_label: RAIL_LABEL.done, tone: RAIL_TONE.done } : how === 'refused' ? open : w; };
+  const confirm = () => { if (held) return wkRefuse(403, 'forbidden', 'Marking work Done is owner-only: it cannot be confirmed from a Factonio worker.');
+    const results = (reviewed ?? workDoneReview('').entries).map(({ workstream, title }, i) => { const [outcome, reason] = (scene === 'work-done-partial' && WA_OUTCOMES[i]) || ['done', null];
+      return { workstream, title, outcome, reason, decision_id: reason === null ? `d_synthetic_${i}` : null }; });
+    for (const r of results) became.set(r.workstream, r.outcome);
+    return { complete: results.every(r => r.reason === null), results }; };
+  const all = () => Array.from({ length: 150 }, (_, i) => waWorkstream(i, orchard(), scene)).filter(w => became.get(w.workstream) !== 'not_found').map(settle).map(w => { const now = paused.get(w.workstream);
     return now === undefined ? w : { ...w, paused: now, status_label: now ? 'Paused' : RAIL_LABEL[w.status], tone: now ? 'muted' : RAIL_TONE[w.status] }; });
   const detail = (w) => { const c = waRetry(); const open = w.workstream === WA_WS ? orchard() : [];
     const retry = open.some(i => i.kind === 'retry_limit_decision');
@@ -257,6 +284,8 @@ export function workActiveScene(scene) {
       return verb === 'pause' ? { ...said, already_paused: false, running: [], held: [], forge_operations: [] }
         : { ...said, already_resumed: false, resume_incomplete: false, released: [], unblocked: [], invalidated: [], started: [], incomplete: [], next_steps: [], warnings: [] };
     }
+    if (route === '/v2/work/done-review') { const review = workDoneReview(query, held); reviewed = review.entries; return review; }
+    if (route === '/v2/work/done') return confirm();
     if (route === '/countersign') return record('review_rejection', { ok: true, countersign: { id: 'd_synthetic' }, reconciled: null });
     if (route === '/retry-decision') return record('retry_limit_decision', { ok: true, decision_id: 'd_synthetic', choice: 'complete_fix', assessment_card_id: RL_ASSESS, workstream: WA_WS, unit: 'collect-readings', notified: true, message: 'Decision recorded.' });
     if (route === '/status') return { ...V2_STATUS, capabilities: [...V2_CAPABILITIES, 'workstream_pause', 'workstream_resume'], attention: { ...V2_ATTENTION, need_you_count: inbox.summary.need_you_count, running_count: 7, audit_count: 0, maintenance_count: 1, preview: inbox.summary.preview } };
@@ -279,7 +308,8 @@ export const workActiveSceneFixtures = () => WA_SCENES.flatMap(scene => {
   globalThis.__fcV2Scene = answer;
   try {
     return [['/status', 'StatusResponse'], ['/v2/work/active', 'WorkActiveResponse'], ['/v2/work/active?repo=orchard', 'WorkActiveResponse'], ['/v2/work/all', 'WorkAllResponse'], ['/v2/work/all?q=%2370421&tz=Europe%2FLisbon', 'WorkAllResponse'], ['/v2/inbox?scope=global', 'InboxResponse'],
-      ['/v2/workstreams?scope=global', 'WorkstreamListResponse'], ['/v2/repos', 'ReposResponse'], [`/v2/workstreams/${WA_WS}`, 'WorkstreamDetailResponse'], [`/v2/workstreams/${waSlug(20)}`, 'WorkstreamDetailResponse']]
+      ['/v2/work/done-review', 'WorkDoneReviewResponse'], ['/v2/work/done-review?repo=orchard', 'WorkDoneReviewResponse'], ['/v2/workstreams?scope=global', 'WorkstreamListResponse'], ['/v2/repos', 'ReposResponse'], [`/v2/workstreams/${WA_WS}`, 'WorkstreamDetailResponse'], [`/v2/workstreams/${waSlug(20)}`, 'WorkstreamDetailResponse'],
+      ...(scene === 'work-done-worker' ? [] : [['/v2/work/done', 'WorkDoneResponse']])]
       .map(([path, model]) => [`${scene} ${path}`, [model, v2Fixture(path)]]);
   } finally { globalThis.__fcV2Scene = before; }
 });

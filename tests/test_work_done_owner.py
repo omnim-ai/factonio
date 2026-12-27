@@ -395,13 +395,13 @@ class TestTampering(Owner):
             good = {"review": token, "entries": entries, "confirmed": True}
             first, rest = entries[0], entries[1:]
             unlisted = {**first, "workstream": "ws-run"}
-            repository, _, mac = token.rpartition(":")
+            repository, nonce, mac = token.split(":")
             conflict = {
                 "reordered": {"entries": entries[::-1]}, "shortened": {"entries": rest}, "extended": {"entries": [*entries, unlisted]},
                 "replaced": {"entries": [unlisted, *rest]}, "another pin": {"entries": [{**first, "pin": "0" * 64}, *rest]},
                 "swapped pins": {"entries": [{**first, "pin": rest[0]["pin"]}, {**rest[0], "pin": first["pin"]}, *rest[1:]]},
                 "another title": {"entries": [{**first, "title": "Mine"}, *rest]}, "another repo": {"entries": [{**first, "repo": None}, *rest]},
-                "another filter": {"review": f"acme-api:{mac}"}, "a made up review": {"review": f"{repository}:{'0' * 64}"},
+                "another filter": {"review": f"acme-api:{nonce}:{mac}"}, "a made up review": {"review": f"{repository}:{nonce}:{'0' * 64}"},
                 "no filter mark": {"review": mac}, "upper case": {"review": token.upper()}}
             malformed = {
                 "duplicated": {"entries": [*entries, first]}, "empty": {"entries": []}, "no list": {"entries": {}}, "names only": {"entries": ["fin-a"]},

@@ -75,7 +75,8 @@ DASHBOARD_HTML = f"""<!doctype html>
     // passing CI (`ciFreshnessScene`), in the Inspector at its Merge Gate.
     // `?scene=direct-gates`: one waiting Plan, Promise and Merge-only decision (`directGatesScene`), on the Work list.
     // `?tab=resources|settings&section=policy&scene=resources-live|stale|legacy|editor|policy-error` (`resourcesScene`).
-    // `?tab=work&scene=work-active|work-detail|work-all`: a long Work tab of invented Workstreams (`workActiveScene`).
+    // `?tab=work&scene=work-active|work-detail|work-all`: a long Work tab of invented Workstreams (`workActiveScene`);
+    // `work-done|work-done-partial|work-done-worker`: that page at its review for Mark Done, or at the receipt of one sent.
     const lanes = workActiveScene(qs.get('scene'))?.answer ?? cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? resourcesScene(qs.get('scene')) ?? retryLimit?.answer;
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
@@ -109,6 +110,13 @@ DASHBOARD_HTML = f"""<!doctype html>
     __mount(document.getElementById('page-mount'), () => regs.page.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
     await new Promise(r => setTimeout(r, 80));
+    // Each press waits for its control, at most 5 s.
+    const presses = {{ 'work-done': 2, 'work-done-partial': 3, 'work-done-worker': 2 }}[qs.get('scene')] ?? 0;
+    for (const control of ['[data-section=finished] .fc2-disc-btn', '[data-action=review-done]', '[data-action=confirm-done]:enabled'].slice(0, presses)) {{
+      for (let i = 0; i < 250 && !document.querySelector(control); i++) await new Promise(r => setTimeout(r, 20));
+      document.querySelector(control)?.click();
+    }}
+    if (presses) await new Promise(r => setTimeout(r, 200));
     if (drafting) {{
       document.querySelector('[data-action="add-evidence"]')?.click();
       await new Promise(r => setTimeout(r, 40));

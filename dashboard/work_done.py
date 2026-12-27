@@ -101,7 +101,7 @@ def router(read_index: Callable[[dict[str, Any]], tuple[Any, dict[str, Any], int
         repo = chosen(params, repos)
         entries, disabled = _done.review(*read_index(repos), repo, _config.in_worker_context())
         entries = validation.scrub_public(entries)  # bound as they are served
-        review = _done.bind(_SECRET, _stores(), repo.slug if repo else None, entries) if disabled is None else None
+        review = None if disabled is not None else _done.bind(_SECRET, _stores(), repo.slug if repo else None, entries, secrets.token_hex(8))
         return v2_public(_schemas.WorkDoneReviewResponse,
                          {"entries": entries, "count": len(entries), "review": review, "disabled_reason": disabled})
 
