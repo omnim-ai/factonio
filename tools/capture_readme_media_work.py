@@ -288,7 +288,7 @@ export function workActiveScene(scene) {
     if (route === '/v2/work/done') return confirm();
     if (route === '/countersign') return record('review_rejection', { ok: true, countersign: { id: 'd_synthetic' }, reconciled: null });
     if (route === '/retry-decision') return record('retry_limit_decision', { ok: true, decision_id: 'd_synthetic', choice: 'complete_fix', assessment_card_id: RL_ASSESS, workstream: WA_WS, unit: 'collect-readings', notified: true, message: 'Decision recorded.' });
-    if (route === '/status') return { ...V2_STATUS, capabilities: [...V2_CAPABILITIES, 'workstream_pause', 'workstream_resume'], attention: { ...V2_ATTENTION, need_you_count: inbox.summary.need_you_count, running_count: 7, audit_count: 0, maintenance_count: 1, preview: inbox.summary.preview } };
+    if (route === '/status') return { ...V2_STATUS, capabilities: [...V2_CAPABILITIES, 'v2_work_done', 'v2_work_done_review', 'workstream_pause', 'workstream_resume'], attention: { ...V2_ATTENTION, need_you_count: inbox.summary.need_you_count, running_count: 7, audit_count: 0, maintenance_count: 1, preview: inbox.summary.preview } };
     if (route === '/v2/repos') return { ...V2_REPOS, repos: WA_REPOS.map((slug, i) => ({ ...V2_REPOS.repos[i % V2_REPOS.repos.length], slug, repo: `synthetic/${slug}` })) };
     if (route === '/v2/workstreams') return page(new URLSearchParams(query));
     if (route === '/v2/inbox') return inbox;
