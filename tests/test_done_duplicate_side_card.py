@@ -9,9 +9,11 @@ import unittest
 from typing import Any, Optional
 
 from tests._env import isolated_hermes_home
+from tests._repeat_fixtures import unpinned_decisions
 from tests.test_orchestrator_unit_guards import _board, _run_cli
 from tests.test_workstream_done import API, REPO, WS, _client, _home, _merged, _rows, _seed, _status
 
+setUpModule = unpinned_decisions
 RECORD: dict[str, Any] = {
     "duplicate_of": "https://github.com/acme/svc/pull/560", "fix_commit": "32859f64",
     "verified_at": "origin/main 78afce81", "changed_files": [], "pr_opened": False,

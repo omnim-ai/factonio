@@ -189,8 +189,9 @@ def _guard_limit(workstream: str, board: Optional[str], repo: Row, unit: Optiona
     if allowance.assess or repeats:
         payload.update(assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, mode, repeats))
     card = f" on assessment Card {payload['assessment_task_id']}" if payload["assessment_task_id"] else ""
+    again = payload.get("ended", "")
     raise RetryLimitReached(f"{unit_label(unit)}: {refusal}. No specialist rerun was started (awaiting: "
-                            f"{payload['awaiting']}{card}).", payload)
+                            f"{payload['awaiting']}{card}).{again and f' {again}.'}", payload)
 
 
 def _commit(conn: Any, repo: Row, request: RerunRequest, actor: str, ctx: dict[str, Any], entry: Row,

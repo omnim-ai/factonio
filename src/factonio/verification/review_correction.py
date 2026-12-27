@@ -388,7 +388,7 @@ def _full_head(value: Any) -> Optional[str]:
     return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value) else None
 
 
-def _stamped_for(body: Any, unit: Optional[str]) -> bool:
+def stamped_for(body: Any, unit: Optional[str]) -> bool:
     """Is the header stamped exactly once for ``unit`` (``None``: no ``- Unit:`` line, not even a malformed one)?"""
     lines = [line for line in card_header_block(body).splitlines() if line.strip().startswith("- Unit:")]
     return not lines if unit is None else len(lines) == 1 and parse_unit_slug(body) == unit
@@ -402,7 +402,7 @@ def delivery_target(facts: FindingFacts, build: Mapping[str, Any]) -> Optional[R
     stamped_repo, stamped_workstream, _ = assessment_stamps(build.get("body"))
     repos |= {_claimed_repo(stamped_repo, facts.repo)} if stamped_repo is not None else set()
     if repos != {registered_repo(facts.repo)} or stamped_workstream not in (None, facts.workstream) \
-            or not _stamped_for(build.get("body"), facts.unit):
+            or not stamped_for(build.get("body"), facts.unit):
         return None
     if not numbers:
         local = local_target_from_metadata(meta)
@@ -497,7 +497,7 @@ def reports_target(facts: FindingFacts, card: Mapping[str, Any], target: ReviewT
     target, and its completion names no other one?"""
     run, meta = completed_run(facts.runs, card)
     kind = "change" if target.pr_number is not None else "branch"
-    return bool(run) and _stamped_for(card.get("body"), facts.unit) \
+    return bool(run) and stamped_for(card.get("body"), facts.unit) \
         and not _contradicts(meta, facts.repo, target) and facts.identities.get(str(card["id"])) == {
             "repo": str(facts.repo["repo"]).lower(), "workstream": facts.workstream, "round_id": None,
             "target": (kind, target.pr_number or target.branch, target.base_branch, target.head_sha)}
@@ -589,6 +589,11 @@ def replayed_route(body: Any, ids: Sequence[str], *, repo: Mapping[str, Any], wo
     default branch its own header names, whatever the default is now."""
     if assessment_stamps(body) != (repo["repo"], workstream, unit) or selected_finding_ids(body) != set(ids):
         raise selection_refusal("the idempotency key names a Card that was not created for this selection; use a new key")
+    return card_route(body)
+
+
+def card_route(body: Any) -> RetryRoute:
+    """The route a Build Card's trusted header states."""
     parent = header_stamp(_STACK_PARENT_RE, body)
     base = header_stamp(_TARGET_BASE_RE, body) or header_stamp(_DEFAULT_BRANCH_RE, body)
     return RetryRoute(base, header_stamp(SEED_BRANCH_RE, body), int(parent) if parent else None)
