@@ -445,6 +445,12 @@ contract: every label, state, eligibility and change notification a `/v2` client
   in Active, so a Workstream reads the same in both. The search reads only what a response serves. It matches before it
   pages, weeks start on Monday in the reader's time zone, and counts cover the whole result. A cursor holds a digest of its
   filters and one of the matching rows, so a page never follows other filters (`422`) or changed rows (`409`).
+- `work_done.py` (`GET /v2/work/done-review`, `POST /v2/work/done`) is the owner's review of the whole finished group. Each
+  entry's `pin` digests its row and its Workstream's own evidence, so a peer's change or closure leaves it as it is. The
+  served `review` is a keyed digest of the exact entries, the Repository filter and the stores, and `409` answers any
+  other. [workstream_done.py](../src/factonio/orchestrator/workstream_done.py) then marks each entry Done in a write
+  transaction of its own. There the entry is read again and compared with its pin, after
+  `manual_done_decision` allowed the closure. `dashboard/work_done.py` refuses a worker before the body is read.
 - `ci_freshness.py` (pure) serves each Unit's optional `ci_freshness` (`state`, `last_ok_ms`, `refresh_at_ms`) on
   both reads. Clock-free facts (stored Merge Gate snapshot, automatic refresh target, lifecycle) are memoized with the
   view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.

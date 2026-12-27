@@ -11,19 +11,23 @@ import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.store_kanban import WorkstreamOnOtherBoard, open_kanban_ro, real_board_path, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import StateUnknown
+from ..foundation.vocabulary import StateUnknown, scrub_public
 from ..metrics import thread_cards
 from ..metrics.workstream_closure import duplicate_side_units, manual_done_decision
 from ..metrics.workstream_summary import change_lifecycle, norm_phase, workstream_projection
 from ..trail import IdempotencyConflictError, log_decision_once
+from .common import facade
 from .pause_actions import require_archive_board
 
 DONE_ACTORS: tuple[str, ...] = ("cli", "human", "agent")
 WHY_MAX_CHARS = 500
+CONFIRMED: tuple[str, ...] = ("done", "already_done")
+UNCONFIRMED = "Factonio's stores could not be read or written, so it is not confirmed as Done. Check the Decision Trail."
+GONE = "There is no such Workstream any more."
 _ACTION = "marking it Done"
 
 
@@ -80,12 +84,18 @@ def _snapshot(workstream: str, path: Path, tconn: sqlite3.Connection) -> Optiona
     return (cards, meta, closure) if cards and isinstance(meta, Mapping) and closure else None
 
 
-def _decide(res: dict[str, Any], workstream: str, path: Path, row: dict[str, Any]
+# What an owner's review adds, asked with the open write transaction and the Cards just decided on:
+# ``None`` while the Workstream is exactly what was reviewed, else ``(outcome, reason)``.
+Reviewed = Callable[[sqlite3.Connection, Sequence[Mapping[str, Any]]], Optional[tuple[str, str]]]
+
+
+def _decide(res: dict[str, Any], workstream: str, path: Path, row: dict[str, Any], reviewed: Optional[Reviewed]
             ) -> Callable[[sqlite3.Connection], None]:
     """`log_decision_once` ``existing``: inside the write transaction, recheck the board (a first Card elsewhere may
     have claimed the Workstream since the preflight), then read the snapshot and decide. ``not_found``,
     a refusal or ``already_done`` raises `_Settled` (nothing written); ``write`` adds the repo and the observed
-    ``units`` / ``planned_units`` / ``card_ids`` to ``row`` (the appended row's late fields)."""
+    ``units`` / ``planned_units`` / ``card_ids`` to ``row`` (the appended row's late fields). ``reviewed`` is asked last: a
+    Card that appears after it is not among the row's ``card_ids`` either, so it reopens the Workstream."""
     def existing(tconn: sqlite3.Connection) -> None:
         require_archive_board(workstream, str(path), _ACTION, tconn)
         read = _snapshot(workstream, path, tconn)
@@ -101,13 +111,16 @@ def _decide(res: dict[str, Any], workstream: str, path: Path, row: dict[str, Any
         if verdict["action"] != "write":
             raise _Settled({**res, "refused": True, "error": verdict["error"],
                             "live_card_ids": verdict["live_card_ids"], "open_unit_keys": verdict["open_unit_keys"]})
+        differs = reviewed(tconn, cards) if reviewed is not None else None
+        if differs is not None:
+            raise _Settled({**res, "outcome": differs[0], "error": differs[1]})
         row["repo_slug"] = str(meta.get("repo") or "")
         row["evidence"].update(units=units, planned_units=meta.get("planned_units"), card_ids=verdict["card_ids"])
     return existing
 
 
 def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli", idempotency_key: Any = None,
-                         board: Optional[str] = None) -> dict[str, Any]:
+                         board: Optional[str] = None, reviewed: Optional[Reviewed] = None) -> dict[str, Any]:
     """Mark ``workstream`` Done: ``{ok, done, already_done, refused, not_found, db_error, workstream, decision_id,
     live_card_ids, open_unit_keys, error}``.
 
@@ -119,7 +132,9 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
     Before any of that, a replay included, the `kanban.db` used must be the board the Workstream lives on
     (`require_archive_board`): another one is ``refused`` (``blocked_by: other_board``, with ``board`` and
     ``workstream_board``), an unreadable Trail ``db_error`` (``blocked_by: state_unknown``).
-    Unknown workstream: ``not_found``; an unreadable store: ``db_error``. Every outcome but ``done`` writes nothing."""
+    Unknown workstream: ``not_found``; an unreadable store: ``db_error``. Every outcome but ``done`` writes nothing.
+    ``reviewed``, asked in that transaction once the rule would write, can only keep the Workstream open: its answer is
+    the result's ``outcome`` and ``error``. With it a Done result also says whether a stored outcome was ``replayed``."""
     res = _result(workstream)
     try:
         clean, clean_why = validate_workstream_slug(workstream), _clean_why(why)
@@ -133,8 +148,8 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
     try:
         path = real_board_path(resolve_kanban_db_path(board))  # the one file checked here and read below
         require_archive_board(clean, str(path), _ACTION)
-        stored, _ = log_decision_once(
-            "close_workstream", existing=_decide(res, clean, path, row), late=lambda: row, request_evidence=request,
+        stored, status = log_decision_once(
+            "close_workstream", existing=_decide(res, clean, path, row, reviewed), late=lambda: row, request_evidence=request,
             workstream=clean, phase="merge", actor=actor, why=clean_why or f"Workstream {clean} marked Done",
             result="done", idempotency_key=idempotency_key,
         )
@@ -151,4 +166,55 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
         return {**res, "error": str(exc)}
     except (sqlite3.Error, OSError):
         return {**res, "db_error": True, "error": "a Factonio store is unreadable or unwritable; nothing was recorded"}
-    return {**res, "ok": True, "done": True, "decision_id": stored["id"]}
+    replayed = {} if reviewed is None else {"replayed": status == "replayed"}
+    return {**res, "ok": True, "done": True, "decision_id": stored["id"], **replayed}
+
+
+class Checks(NamedTuple):
+    """What the caller knows of one target. ``differs`` answers `Reviewed` for its entry; ``repeated``, of a target this
+    review already closed, is its ``(outcome, reason, decision id)`` now. Both read the target again when asked."""
+
+    differs: Callable[[Mapping[str, Any], sqlite3.Connection, Sequence[Mapping[str, Any]]], Optional[tuple[str, str]]]
+    repeated: Callable[[str], tuple[str, Optional[str], Optional[str]]]
+    key: Callable[[str], str]  # its idempotency key under this review
+
+
+def _refusal(res: Mapping[str, Any]) -> str:
+    """The closure rule's refusal in the owner's words, else its own."""
+    live, units = len(res["live_card_ids"]), len(res["open_unit_keys"])
+    said = [f"{live} {'Card is' if live == 1 else 'Cards are'} not finished"] if live else []
+    if units:
+        said.append(f"{units} {'Unit has a Change that is' if units == 1 else 'Units have Changes that are'} neither merged nor closed")
+    return f"{'; '.join(said)}." if said else str(res["error"])
+
+
+def _reviewed_outcome(entry: Mapping[str, Any], checks: Checks) -> tuple[str, Optional[str], Optional[str]]:
+    """``(outcome, reason, decision id)`` of one target."""
+    name = entry["workstream"]
+    res = mark_workstream_done(name, actor="human", idempotency_key=checks.key(name),
+                               reviewed=lambda tconn, cards: checks.differs(entry, tconn, cards))
+    if "outcome" in res:
+        return res["outcome"], res["error"], None
+    if res["not_found"]:
+        return "not_found", GONE, None
+    if res["done"]:
+        if res.get("replayed") is True:
+            return checks.repeated(name)
+        return "already_done" if res["already_done"] else "done", None, res["decision_id"]
+    return ("refused", _refusal(res), None) if res["refused"] else ("unreadable", UNCONFIRMED, None)
+
+
+def mark_reviewed_done(entries: Sequence[Mapping[str, Any]], checks: Checks) -> dict[str, Any]:
+    """The owner's one confirmation of reviewed ``entries``: each is marked Done, or not, on its own, so one that fails, is
+    refused or changed leaves its peers alone. ``{complete, results}``: one result per entry, in their order;
+    ``complete`` when every one is confirmed Done."""
+    results = []
+    for entry in entries:
+        try:
+            outcome, reason, decision_id = _reviewed_outcome(entry, checks)
+        except Exception as exc:  # one target's failure is its own; its commit may have happened, so nothing is claimed
+            facade().logger.warning("factonio mark Done of %s not confirmed: %s", scrub_public(entry["workstream"]), type(exc).__name__)
+            outcome, reason, decision_id = "unreadable", UNCONFIRMED, None
+        results.append({"workstream": entry["workstream"], "title": entry["title"], "outcome": outcome, "reason": reason,
+                        "decision_id": decision_id})
+    return {"complete": all(r["outcome"] in CONFIRMED for r in results), "results": results}

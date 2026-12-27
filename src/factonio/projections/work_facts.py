@@ -14,6 +14,7 @@ from ..metrics.workstream_closure import SETTLED_CHANGE_STATES
 from ..metrics.workstream_summary import change_lifecycle
 from ..metrics.workstream_summary.core import list_or_empty, norm_phase
 from .dependencies import names_task_dag, planned_entries
+from .pins import cards_digest, digest
 from .workstream_units import WorkstreamFacts, epoch_ms
 
 Card = Mapping[str, Any]
@@ -92,10 +93,10 @@ def _is_started(unit: Mapping[str, Any]) -> bool:
 def work_facts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], snapshots: Any, live_checks: bool,
                plan: Optional[Mapping[str, Any]], planned_units: Optional[int], spec_text: Optional[str],
                spec_readable: bool, released: bool = True) -> dict[str, Any]:
-    """``{live, running, settled, unconfirmed, plan, planned}`` of one Workstream. ``live``: a Card is not finished or a check
+    """``{live, running, settled, unconfirmed, plan, planned, cards}`` of one Workstream. ``live``: a Card is not finished or a check
     runs; ``settled``: no combined release is owed (``released``: `delivery.is_settled`), at least one Unit started, and every
     started Unit and every other Change is confirmed merged or closed; ``unconfirmed``: a published Change whose state no
-    forge read confirmed; ``planned``: `planned_entries`."""
+    forge read confirmed; ``planned``: `planned_entries`; ``cards``: `cards_digest`."""
     started = sum(1 for u in units if _is_started(u))
     states = [(u["kind"], change_lifecycle(u, snapshots)) for u in units if _is_started(u) or u["kind"] in ("pr", "local")]
     return {"live": live_checks or any(c.get("status") not in INACTIVE_CARD_STATUSES for c in cards),
@@ -103,7 +104,17 @@ def work_facts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], snapsh
             "settled": released and started > 0 and all(state in SETTLED_CHANGE_STATES for _, state in states),
             "unconfirmed": any(kind == "pr" and state == "unknown" for kind, state in states),
             "plan": plan_state(plan, planned_units, started, spec_text, spec_readable),
-            "planned": planned_entries(plan, spec_text)}
+            "planned": planned_entries(plan, spec_text), "cards": cards_digest(cards)}
+
+
+def reviewed_digest(facts: WorkstreamFacts, units: Sequence[Mapping[str, Any]], closed: bool) -> str:
+    """A digest of what the owner's review of a finished Workstream rests on beside its row: its own store revision
+    (``version``: its last Card event and Decision Trail row), its Cards and their runs, each Unit's Change and settlement,
+    and its plan as written. Nothing of another Workstream, a Repository setting or the time of a read is in it."""
+    runs = [[card, [[r.get(k) for k in ("id", "outcome", "ended_at", "head_sha", "verdict")] for r in own]] for card, own in facts.runs.items()]
+    changes = [[u["key"], change_lifecycle(u, facts.meta.get("change_gates")), sorted(str(c.get("id")) for c in u["cards"])] for u in units]
+    return digest([facts.version, closed, facts.meta.get("mode"), facts.meta.get("planned_units"), facts.spec_text, facts.spec_readable,
+                   cards_digest(facts.cards), sorted(runs, key=lambda r: r[0]), sorted(changes, key=lambda c: c[0])])
 
 
 def is_finished(closed: bool, facts: Mapping[str, Any], lanes: Collection[str], dated: bool) -> bool:

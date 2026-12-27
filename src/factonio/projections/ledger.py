@@ -27,7 +27,7 @@ from ..foundation.vocabulary import (
     HOLDOUT_REDACTED, MECHANICAL_VERIFY_DECISIONS, contains_holdout_reference, scrub_host_paths, scrub_public,
 )
 from ..harness.public_evidence import public_receipt
-from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
+from ..trail.audit import audit_trail_on_conn, findings_stored_under, is_non_enacting_kind
 from ..trail.store import COLUMNS, decode_evidence, read_trail_snapshot, row_to_dict
 from .. import trail
 from . import memo, taxonomy
@@ -433,16 +433,20 @@ def path_prefixes(registered: Mapping[str, Mapping[str, Any]]) -> list[str]:
     return found
 
 
+def _kinds(findings: Iterable[Mapping[str, Any]]) -> dict[str, list[str]]:
+    flags: dict[str, set[str]] = {}
+    for finding in findings:
+        flags.setdefault(str(finding["decision_id"]), set()).add(str(finding["kind"]))
+    return {k: sorted(v) for k, v in flags.items()}
+
+
 def _audit_flags(conn: sqlite3.Connection) -> dict[str, list[str]]:
     """``{decision_id: finding kinds}`` of the current `trail --audit`, memoized per store revision."""
     max_rowid = trail_max_rowid(conn)
     version = (max_rowid, conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], trail_anchor(conn, max_rowid))
 
     def compute() -> dict[str, list[str]]:
-        flags: dict[str, set[str]] = {}
-        for finding in audit_trail_on_conn(conn)["findings"]:
-            flags.setdefault(str(finding["decision_id"]), set()).add(str(finding["kind"]))
-        return {k: sorted(v) for k, v in flags.items()}
+        return _kinds(audit_trail_on_conn(conn)["findings"])
 
     return memo.get_or_compute(("ledger_flags", _store_identity()), version, compute)
 
@@ -477,18 +481,29 @@ def _items(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...], *, sup: 
             yield (item["ts"], item["id"]), dict(public(scrub_public(item)))
 
 
-def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapping[str, Any]]
-               ) -> list[dict[str, Any]]:
+def _own_flags(conn: sqlite3.Connection, workstream: str) -> dict[str, list[str]]:
+    """`_audit_flags` of every row that can be served under ``workstream``: those that store it, and those under a name
+    only redaction can turn into it (`_prefilter`)."""
+    col = trail.workstream_column(conn, "decisions")
+    names = (  # one index step per distinct name, however many rows each has; selected in SQL, so none is decoded or bound
+        f"WITH RECURSIVE names(name) AS (SELECT min({col}) FROM decisions UNION ALL SELECT (SELECT min({col}) FROM decisions "
+        f"WHERE {col} > names.name) FROM names WHERE names.name IS NOT NULL) SELECT name FROM names WHERE name <> '' AND {_may_be('name')}")
+    return _kinds(findings_stored_under(conn, names, (workstream,)))
+
+
+def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapping[str, Any]],
+               workstream: Optional[str] = None) -> list[dict[str, Any]]:
     """Every row with a current `trail --audit` finding (oldest first) as a public ledger item plus its raw
     ``phase``, ``is_override`` (`is_override_row`) and ``is_reserved`` (a `trail.RESERVED_SYSTEM_DECISIONS` code),
     read over the caller's lent `trail.db` connection inside its read snapshot (an absent store or table is ``[]``;
-    any ``sqlite3.Error`` propagates)."""
+    any ``sqlite3.Error`` propagates). With ``workstream`` the same rows of that one alone (and any row whose stored name
+    needs redaction), read without the rest of the Trail: never a stand-in for every row."""
     if conn is None or not has_table(conn, "decisions"):
         return []
     present = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)")}
     if not {c for c in COLUMNS if c != "workstream"} | {trail.workstream_column(conn, "decisions")} <= present:
         raise sqlite3.DatabaseError("trail.db decisions lacks a column the audit reads")
-    flags = _audit_flags(conn)
+    flags = _audit_flags(conn) if workstream is None else _own_flags(conn, workstream)
     if not flags:
         return []
     public, slugs, saved = redactor(path_prefixes(registered)), frozenset(registered), saved_answer_ids(conn)
@@ -550,6 +565,12 @@ def _resolve_repo(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]
 _SQL_SLUG_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
+def _may_be(column: str) -> str:
+    """The SQL condition that ``column`` can publish as the slug bound to its one parameter (see `_prefilter`)."""
+    return (f"({column} = ? OR typeof({column}) <> 'text' OR {column} GLOB '*[^A-Za-z0-9._-]*'"
+            f" OR length(CAST({column} AS BLOB)) <> length({column}))")
+
+
 def _prefilter(query: LedgerQuery, col: str) -> tuple[str, tuple[str, ...]]:
     """``(sql_where, params)``: a superset of the ``workstream`` / ``repo`` filters of `matches` (which stays
     authoritative). A stored text made only of ``[A-Za-z0-9._-]`` publishes as itself or with a bracketed placeholder,
@@ -559,8 +580,7 @@ def _prefilter(query: LedgerQuery, col: str) -> tuple[str, tuple[str, ...]]:
     clauses, params = [], []
     for column, value in ((col, query.workstream), ("repo_slug", query.repo)):
         if value is not None and _SQL_SLUG_RE.fullmatch(value):
-            clauses.append(f"({column} = ? OR typeof({column}) <> 'text' OR {column} GLOB '*[^A-Za-z0-9._-]*'"
-                           f" OR length(CAST({column} AS BLOB)) <> length({column}))")
+            clauses.append(_may_be(column))
             params.append(value)
     return (" WHERE " + " AND ".join(clauses) if clauses else ""), tuple(params)
 

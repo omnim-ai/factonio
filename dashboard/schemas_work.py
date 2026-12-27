@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Optional
 from pydantic import Field, model_validator
 
 if TYPE_CHECKING:
-    from dashboard.schemas import InboxLaneV2, UnitDetailV2, WorkstreamStatusV2, _Wire
+    from dashboard.schemas import InboxLaneV2, UnitDetailV2, WorkstreamStatusV2, _Wire, _non_blank
 
 
 class ReleaseV2(_Wire):
@@ -144,4 +144,84 @@ class WorkAllResponse(_Wire):
             raise ValueError("counts cover the whole result")
         if self.has_more != (self.next_cursor is not None):
             raise ValueError("next_cursor is served exactly while there is more")
+        return self
+
+
+class WorkDoneEntryV2(_Wire):  # one finished Workstream as reviewed; pin: a digest of the state it was in
+    workstream: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    title: str = Field(min_length=1)
+    repo: Optional[str]
+    pin: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _clean(self) -> "WorkDoneEntryV2":
+        _non_blank(self.title, "title")
+        if self.repo is not None:
+            _non_blank(self.repo, "repo")
+        return self
+
+
+def _check_named_once(rows: "list[WorkDoneEntryV2] | list[WorkDoneResultV2]") -> None:
+    if len({r.workstream for r in rows}) != len(rows):
+        raise ValueError("every Workstream is listed once")
+
+
+class WorkDoneReviewResponse(_Wire):
+    """`GET /v2/work/done-review`: the whole Finished group. ``review`` confirms exactly these ``entries``; without one,
+    ``disabled_reason`` says why nothing can be confirmed."""
+
+    entries: list[WorkDoneEntryV2]
+    count: int
+    review: Optional[str]
+    disabled_reason: Optional[str]
+
+    @model_validator(mode="after")
+    def _whole(self) -> "WorkDoneReviewResponse":
+        _check_named_once(self.entries)
+        if self.count != len(self.entries) or (self.review is None) == (self.disabled_reason is None):
+            raise ValueError("count covers every entry, and either review or disabled_reason is served")
+        if self.review is not None and not self.entries:
+            raise ValueError("an empty review confirms nothing")
+        return self
+
+
+class WorkDoneRequest(_Wire):  # the served review and its entries, unchanged
+    review: str = Field(min_length=1, max_length=400)
+    entries: list[WorkDoneEntryV2] = Field(min_length=1)
+    confirmed: Literal[True]
+
+    @model_validator(mode="after")
+    def _distinct(self) -> "WorkDoneRequest":
+        _check_named_once(self.entries)
+        return self
+
+
+class WorkDoneResultV2(_Wire):  # reason: why it is not confirmed Done; decision_id: the Done decision in force, where there is one
+    workstream: str
+    title: str = Field(min_length=1)
+    outcome: Literal["done", "already_done", "changed", "refused", "not_found", "unreadable"]
+    reason: Optional[str]
+    decision_id: Optional[str]
+
+    @model_validator(mode="after")
+    def _said(self) -> "WorkDoneResultV2":
+        closed = self.outcome in ("done", "already_done")
+        if closed != (self.reason is None) or (self.outcome == "done" and self.decision_id is None):
+            raise ValueError("an open Workstream has a reason, a new closure its decision")
+        if not closed and self.decision_id is not None:
+            raise ValueError("an open Workstream has no Done decision")
+        return self
+
+
+class WorkDoneResponse(_Wire):
+    """`POST /v2/work/done`: one result per reviewed entry, in review order; ``complete``: every one is confirmed Done."""
+
+    complete: bool
+    results: list[WorkDoneResultV2] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _all(self) -> "WorkDoneResponse":
+        _check_named_once(self.results)
+        if self.complete != all(r.outcome in ("done", "already_done") for r in self.results):
+            raise ValueError("complete only when every result is confirmed Done")
         return self
