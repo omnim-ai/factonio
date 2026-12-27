@@ -19,6 +19,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._mechanical_verify import _feature_repo, _git, _register_repo
+from tests._repeat_fixtures import unpinned_decisions
 from tests._repo_fixtures import _complete, _get_task, _set_repo_field, _task_count, _trail_rows, known_workstream
 from tests.test_verify_panel import _cli, _tools
 
@@ -34,6 +35,7 @@ from factonio.verification import rounds as rn
 from factonio.verification import specialist_rerun as sr
 from factonio.verification.panel_parts import stamps as ps
 
+setUpModule = unpinned_decisions
 WS = "t-rerun"
 UNIT = "u1"
 SPECIALISTS = [
@@ -845,7 +847,7 @@ class TestLiveProof(_Case):
             with waiting(lambda: update_repo("acme/svc", max_retries=1)):
                 res = fx.tool(expected_attempt=2)
             self.assert_refused(res, "1 of 1 retries used", before)
-            self.assertEqual(res["awaiting"], "verify")
+            self.assertEqual((res["awaiting"], res["error"].endswith("(awaiting: verify).")), ("verify", True), res["error"])
             with waiting(lambda: update_repo("acme/svc", max_retries=3)):
                 self.assertEqual(fx.tool(expected_attempt=2)["retries"], 2)
             self.assertEqual((get_repo("acme/svc") or {})["max_retries"], 3)

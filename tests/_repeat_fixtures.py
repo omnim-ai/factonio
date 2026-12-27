@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import unittest
 from typing import Any, Callable, Optional, Sequence
+from unittest import mock
 
 from tests.test_findings_ledger import REPO, SHA1, SHA2, SHA3, _seed, card, run
 from factonio.verification import findings_ledger as fl, retry_assessment as ra  # its import puts src/ on the path
@@ -13,6 +14,14 @@ BLOCKER = {"rule": "r1", "kind": "code", "severity": "blocking", "location": "a.
            "observed": "o", "expected": "e"}
 Board = tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]  # Cards and run metadata by Card id
 Edit = Callable[[Board], None]
+
+
+def unpinned_decisions() -> None:
+    """``setUpModule`` of a suite whose hand-seeded boards record no review of a delivery: its owner decisions are ones from
+    before a decision kept its evidence, which keep the manual rules (`tests._retry_world` records whole ones)."""
+    patcher = mock.patch("factonio.orchestrator.retry_continuation.enroll_on")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def _open(*ids: str, status: str = "open") -> list[dict[str, str]]:

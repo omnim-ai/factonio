@@ -122,7 +122,7 @@ class Calls:
         return reply
 
 
-def main(out: Path, steps: Path | None = None) -> None:
+def main(out: Path, steps: Path | None = None, kind: type[Calls] = Calls) -> None:
     refused: list[str] = []
 
     def offline(event: str, _: Any) -> None:
@@ -145,7 +145,7 @@ def main(out: Path, steps: Path | None = None) -> None:
         "plugin_imported_here": f"hermes_plugins.{PLUGIN}" in sys.modules,
         **discovered(manager), "directives": manager.invoke_hook("pre_llm_call", **TURN)}
     if steps:
-        calls = Calls(Path(os.environ["HERMES_KANBAN_DB"]).parent, host)
+        calls = kind(Path(os.environ["HERMES_KANBAN_DB"]).parent, host)
         result["checked"] = [name for name in result["tools"] if calls.registry.get_entry(name).check_fn]
         result["steps"] = [getattr(calls, name)(*args) for name, *args in json.loads(steps.read_text(encoding="utf-8"))]
     out.write_text(json.dumps({**result, "network": refused}), encoding="utf-8")

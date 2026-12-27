@@ -10,7 +10,9 @@ import stat
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..foundation.run_files import DOCUMENT_MAX_BYTES, document_text
+from ..config.config import PLUGIN_ID, get_root_hermes_home_path
+from ..foundation.run_files import DOCUMENT_MAX_BYTES, confined_document, document_text
+from ..foundation.validators import safe_workstream_dirname
 from ..harness.checked_directory import publish_new_file
 
 DIGEST_MAX_BYTES = 1 << 26  # per file; a larger review input has no digest, so nothing can prove it unchanged
@@ -48,6 +50,22 @@ def read_run_document(path: Path) -> Optional[str]:
         return document_text(raw)
     except ValueError:
         return None
+
+
+class DocumentUnreadable(OSError):
+    """A run document that exists but cannot be read whole as text."""
+
+
+def spec_token(workstream: str) -> str:
+    """The identity of the current content of the Workstream's `spec.md`, read as the served plan reads it: ``absent``
+    without one; `DocumentUnreadable` when it cannot be read whole as text, so it is never taken for known or unchanged.
+    The run directory is never created."""
+    home = get_root_hermes_home_path()
+    text, token = confined_document(
+        home, home / "plugin-data" / PLUGIN_ID / "runs" / safe_workstream_dirname(workstream) / "spec.md")
+    if text is None and token != "absent":
+        raise DocumentUnreadable("the Workstream's spec.md cannot be read whole as text; repair it first")
+    return token
 
 
 def _starts_with(path: Path, prefix: bytes) -> bool:

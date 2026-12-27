@@ -1,6 +1,6 @@
 """What real Hermes hosts do with the SDK trial (#770). Opt-in, never part of the test suite or the advisory.
 
-    "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite baseline  # or reads
+    "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite baseline  # or reads, observers
 
 ``H`` is a clean Git checkout of one of `RELEASES` with its own locked environment; the checkout this file is in must be
 clean too. ``docs/hermes-dependencies.md`` has the setup and what was measured. Each run works on an export of the commit,
@@ -310,16 +310,18 @@ class Fixture:
         """What Hermes holds after real discovery of this plugin in a new home, and what the plugin noted."""
         return self.probed(self.environment(source), directory, mode)
 
-    def witness(self, home: Path) -> None:
-        """Install ``tests/host_witness.py`` as a plugin of its own."""
-        (home / "plugins" / WITNESS).mkdir()
-        shutil.copy(self.package / "tests" / "host_witness.py", home / "plugins" / WITNESS / "__init__.py")
-        (home / "plugins" / WITNESS / "plugin.yaml").write_text(MANIFEST.replace("factonio", WITNESS), encoding="utf-8")
+    def beside(self, home: Path, name: str, source: str) -> None:
+        """Install this file of ``tests/`` as a plugin of its own. One under ``model-providers`` is a provider."""
+        plugin, kind = home / "plugins" / name, "kind: model-provider\n" if "/" in name else ""
+        plugin.mkdir(parents=True)
+        shutil.copy(self.package / "tests" / source, plugin / "__init__.py")
+        (plugin / "plugin.yaml").write_text(MANIFEST.replace("factonio", plugin.name) + kind, encoding="utf-8")
 
     def probed(self, env: dict[str, str], directory: Path, mode: str, steps: Optional[list[Any]] = None,
-               settings: str = "") -> tuple[dict[str, Any], list[dict[str, Any]]]:
+               settings: str = "", probe_file: str = "host_probe.py",
+               others: Optional[dict[str, str]] = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """The same in the home that ``env`` names, whose plugins and configuration are replaced. With ``steps``, the
-        probe then takes them, beside the witness."""
+        probe then takes them, beside the witness and any ``others``, which are plugins and their files."""
         home = Path(env["HERMES_HOME"])
         plugin, noted = home / "plugins" / "factonio", home / NOTES
         out, planned = (Path(env["TMPDIR"]) / name for name in ("probe.json", "steps.json"))
@@ -327,16 +329,18 @@ class Fixture:
         for old in (noted, out):
             old.unlink(missing_ok=True)
         shutil.copytree(directory, plugin)
+        added = {} if steps is None else {WITNESS: "host_witness.py", **(others or {})}
+        for name, source in added.items():
+            self.beside(home, name, source)
         if steps is not None:
-            self.witness(home)
             planned.write_text(json.dumps(steps), encoding="utf-8")
         (home / "config.yaml").write_text(
-            f"plugins:\n  enabled: [factonio{f', {WITNESS}' if steps is not None else ''}]\n  isolation: {mode}\n"
+            f"plugins:\n  enabled: [{', '.join(['factonio', *added])}]\n  isolation: {mode}\n"
             f"  load_timeout_seconds: 300\nsecurity:\n  allow_lazy_installs: false\n{settings}", encoding="utf-8")
-        run = execute([sys.executable, "-B", str(self.package / "tests" / "host_probe.py"), str(out),
+        run = execute([sys.executable, "-B", str(self.package / "tests" / probe_file), str(out),
                        *([str(planned)] if steps is not None else [])], self.scratch, env)
         if run.exit != 0:
-            said = (run.stderr.strip().splitlines() or ["no output"])[-1].replace(str(self.scratch), "<scratch>")
+            said = (run.stderr.strip().splitlines() or ["no output"])[-1].replace(str(self.scratch), "<scratch>").replace(env["HOME"], "<HOME>")
             raise EvidenceError(f"no result from Hermes (exit {run.exit}): {said[:200]}")
         try:
             probe = json.loads(out.read_text(encoding="utf-8"))
@@ -625,8 +629,14 @@ def _reads() -> Suite:
     return Suite(host_reads.reads, host_reads.PLAN, host_reads.UNMEASURED)
 
 
+def _observers() -> Suite:
+    from tests import host_observers  # it uses this module
+
+    return Suite(host_observers.observers, host_observers.PLAN, host_observers.UNMEASURED)
+
+
 SUITES: dict[str, Callable[[], Suite]] = {
-    "baseline": lambda: Suite(baseline, BASELINE_PLAN, BASELINE_UNMEASURED), "reads": _reads}
+    "baseline": lambda: Suite(baseline, BASELINE_PLAN, BASELINE_UNMEASURED), "reads": _reads, "observers": _observers}
 
 
 # --- command ----------------------------------------------------------------------------------------------------------

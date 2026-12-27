@@ -13,8 +13,8 @@ A row carrying any schema-2 key is judged as schema 2 only, so a damaged one nev
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
-from typing import Any, Optional
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, NamedTuple, Optional
 
 from .vocabulary import contains_holdout_reference, is_host_path_value, is_utf8_text
 
@@ -92,3 +92,77 @@ def owner_direction(decision: Mapping[str, Any]) -> Any:
 def quoted(text: str) -> str:
     """``text`` as a Markdown quote, line for line: no line of it can start a heading, a stamp or a list entry."""
     return "\n".join(f"> {line}".rstrip() for line in text.splitlines())
+
+
+# --- a decision that does not count -------------------------------------------------------------------------------------
+
+# What follows once the decision on an assessment ended: that Card is never decided twice.
+DECIDE_AGAIN = ("archive the assessment Card on the Hermes Kanban board, then request the Build again: that starts a new "
+                "assessment to decide on")
+ARCHIVED_FIRST = "if its Build Card is archived, keep it archived and have the PM reconcile its delivery first"
+
+
+def decide_again(archived: Optional[str]) -> str:
+    """`DECIDE_AGAIN`, unless the reviewed Build Card was ``archived``: only a done Build is assessed, and a completed one is
+    never run again for that."""
+    return DECIDE_AGAIN if archived is None else (
+        f"keep the archived Build Card {archived} archived (running it again would repeat completed work) and have the PM "
+        "reconcile the delivery it already made; only then can an eligible fresh assessment and a new owner decision follow, "
+        "and neither starts by itself")
+
+
+class Ended(NamedTuple):
+    """A decision that authorizes nothing: what its evidence did not prove when it was recorded (``missing``) or, with
+    nothing missing, that its assessment ran again. ``unit`` and ``build_id``: the Unit and the Build it was made on."""
+
+    decision_id: str
+    missing: tuple[str, ...] = ()
+    unit: Optional[str] = None
+    build_id: Optional[str] = None
+
+
+def archived_build(ended: Ended, cards: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """The Build ``ended`` was decided on, when that Card is archived now."""
+    return next((str(c["id"]) for c in cards if str(c["id"]) == ended.build_id and c["status"] == "archived"), None)
+
+
+def owner_budget(budget: tuple[bool, str], decision: Any, ended: Mapping[str, Ended], unit: Optional[str],
+                 builds: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
+    """The plain ``budget`` of ``unit``, closed while no ``decision`` governs and the owner's newest one on its newest Build
+    ``ended``: no budget, not even a raised one, stands in for a new decision."""
+    mine = [e for e in ended.values() if e.unit == unit]
+    if not (budget[0] and decision is None and mine and builds) or mine[-1].build_id not in (None, str(builds[-1]["id"])):
+        return budget
+    return False, "the owner's decision on its newest Build does not count, and no budget stands in for a new one"
+
+
+def decided_before(ended: Optional[Ended], card_id: Any, archived: Optional[str] = None) -> str:
+    """Why assessment ``card_id``, whose decision ``ended``, waits for nobody and what starts a new one (``""`` without
+    such a decision)."""
+    if ended is None:
+        return ""
+    why = f"assessment Card {card_id} ran again after it" if not ended.missing else \
+        f"its evidence was incomplete when it was recorded ({'; '.join(ended.missing)}), which no later repair completes"
+    return f"the owner's decision {ended.decision_id} does not count, because {why}, and that Card is decided once; {decide_again(archived)}"
+
+
+def governing_rows(rows: Sequence[Mapping[str, Any]], pins: Mapping[str, Mapping[str, Any]], newest_run: Callable[[str], Any],
+                   gaps: Callable[[Mapping[str, Any]], Sequence[str]]) -> tuple[list[Any], dict[str, Ended]]:
+    """``(the ``retry_limit_decision`` rows that may still authorize work, {assessment Card: the decision on it that does
+    not})``. ``pins``: the evidence each was recorded on, by decision id; a row without (recorded before there were any)
+    keeps its earlier rules. One whose evidence has ``gaps`` never authorizes anything. A schema-1 one stops once its Card
+    ran again since the run it was recorded on, which ``newest_run`` of that Card tells. A reviewed row (schema 2) names its
+    own run, so a later one never replaces what it is read from. The newest row of a Unit alone governs: one that ended leaves
+    no older grant in force."""
+    kept, ended = [], dict[str, Ended]()
+    for row in rows:
+        on, evidence = pins.get(str(row["id"])), row["evidence"]
+        missing, unit = () if on is None else tuple(gaps(on)), evidence.get("unit")
+        if on is None or not missing and (evidence.get("schema") != 1
+                                          or on["assessment"]["run_id"] == newest_run(on["assessment"]["card_id"])):
+            kept.append(row)
+        else:
+            kept = [r for r in kept if r["evidence"].get("unit") != unit]
+            ended[str(evidence.get("assessment_card_id"))] = Ended(
+                str(row["id"]), missing, unit, ((on or {}).get("build") or {}).get("card_id"))
+    return kept, ended
