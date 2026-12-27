@@ -206,53 +206,42 @@ the one admission above, which proves them again, live.
 ### First action of a Retry decision
 
 Both recorders (`retry_limit.record_retry_decision` and `retry_review.record_reviewed_decision`) commit a `retry_limit_decision`
-together with one `retry_continuations` row. Its immutable pins are the evidence the owner decided on: board, start, assessment
-run and what it reported, newest repair Build, review, delivery, route and Specification. The assessment, its Build, the round
-and the round's reports must name one delivery, by the proof a reviewed decision needs (`promise_wait.retry_terms`). After
-merge-only Builds, the repair Build gives the scope and the newest reviewed head is the delivery. A decision is unproven when
-that proof is missing or contradicted or its Specification cannot be read as text. It keeps every fact that was proven, starts
-nothing by itself or by hand, and no later repair completes it. The agent tool's approval names the same evidence, so evidence
-replaced before the append records nothing. Its schedule is no authority. Hermes's public `on_kanban_dispatch_tick` runs one
-indexed lookup, and only a due row starts the board's one drain thread
-([orchestrator/retry_continuation.py](../src/factonio/orchestrator/retry_continuation.py)), never in a worker.
-[verification/retry_wake_notice.py](../src/factonio/verification/retry_wake_notice.py) (Pure Core) decides each row: used by a
-Card, unproven, stale, held or owed.
+together with one `retry_continuations` row. Its immutable pins are the evidence the owner decided on. The assessment, its Build,
+the round and the round's reports must name one delivery, by the proof a reviewed decision needs (`promise_wait.retry_terms`).
+After merge-only Builds, the repair Build gives the scope and the newest reviewed head is the delivery. A decision whose proof is
+missing or contradicted, or whose Specification cannot be read as text, starts nothing, by hand either, and no later repair
+completes it. Hermes's public `on_kanban_dispatch_tick` runs one indexed lookup, and only a due row starts the board's one drain
+thread ([orchestrator/retry_continuation.py](../src/factonio/orchestrator/retry_continuation.py)), never in a worker.
 
-[retry_pins.py](../src/factonio/orchestrator/retry_pins.py) `admit_first_action` gives the drain, a request by hand and a
-replayed key the same answer, under the same locks:
+[retry_pins.py](../src/factonio/orchestrator/retry_pins.py) keeps two questions apart for the drain, a request by hand, a replayed
+key and a later Build, under the same locks. The rules are those of
+[verification/retry_wake_notice.py](../src/factonio/verification/retry_wake_notice.py) (Pure Core).
 
-- **No schedule**: a decision recorded before schedules existed keeps the manual rules.
-- **Owed**: exactly the reviewed delivery, through the same guards and the single Card creation point.
-- **Used**: never again. A Card is the decision's by its stamp, its idempotency key or the Trail's record. One whose text or
-  recorded admission does not prove the delivery, scope and obligations is a conflict. A replay only reads the Card back.
-- **Later Build**: only a decision that allows several, under its own rejection and budget rules.
-- **Refused**: anything stale, unproven or unreadable. It is never treated as an ordinary request.
+- **What was started?** `settled_action` reads one exact first action, proven absence or a conflict. The Card commits in one board
+  transaction with a comment on the assessment Card that names it. A rollback leaves neither, and a deleted Card leaves the
+  comment, so only an attempt without that comment may be made again. The Trail's record of an attempt proves no commit. A Card
+  whose text or recorded admission does not prove the decision, delivery, scope and obligations is a conflict.
+- **May it start now?** `admit_first_action` allows the first action only after proven absence and on unchanged evidence, and a
+  later Build only after the proven first action of a decision that allows several. A decision recorded before schedules existed
+  keeps the manual rules. A reviewed decision outlives a later run of its assessment, for a request by hand only.
 
-One use by hand never starts by itself: a reviewed decision outlives a later run of its assessment while its own run and
-delivery still read as reviewed. An archived reviewed Build still proves its delivery. A newer round ends the decision.
+The last step of the Card's board transaction (`store_kanban.create_workstream_task`) is the action's `fence`. The Repository
+registration and the settings stay locked from before that transaction until it ends, in the order spawn lock, plan lock,
+settings, registry, board. The fence reads every pin again and then, last, the live delivery. A change rolls the Card back, and so
+does a Trail row, setting or Specification written during that last read. What was observed is stored on the schedule row
+(`admitted`) before the Card commits. Board writes wait for its one read of the forge
+(`forge.inspect_forge_change_identity`), which is stopped after 10 seconds. The Build's branch is created at the reviewed commit,
+also for a hosted Change. Git, the forge and the board share no transaction, so either can still move between that read and the
+commit. The Card then stays on the reviewed delivery, and its first check reports the `drift`, unless a worker already ran.
 
-The last step of the Card's own board transaction (`store_kanban.create_workstream_task`) is the action's `fence`. It reads
-every pin again and then, last, the live delivery. A change rolls the Card back, and so does a Trail row or Specification
-written during that last read. What was observed is stored on the schedule row (`admitted`) before the Card commits. Board
-writes wait for its one read of the forge, which asks only for the Change's state, head and base
-(`forge.inspect_forge_change_identity`) and is stopped after 10 seconds. A local branch is created at the reviewed commit, never
-at its source's tip. `kanban.db`, Git, the forge and `trail.db` share no transaction. So a forge or Git change can still come
-between that read and the commit. The Card then stays on the reviewed delivery. The check that first sees it reports the `drift`
-once, if no worker ran on it yet. Only the board proves a Card. One the Trail records but the board lost is never created again,
-by hand either. A retried request finds its own seeded branch by the decision's name.
-
-A hold, and the handoff of a `verification_problem`, need an open Workstream and a live delivery too. The proven driver of the
-assessment hears of a first action that no session asked for. Another subscriber on that Card does not replace it.
-
-Each changed outcome is one reserved `retry_continuation` row on the assessment Card. The first row that meets the target
-counts, later ones name it (`counted_in`). `hermes factonio trail --json` adds the `current_check` of the schedule to each row.
-A check settles its row only while the row is as it claimed it, so one that outlived its lease changes nothing. A recovery
-supersedes the escalation it ends. A proven completion route that could not be stored is retried on the same Card. Decisions
-without a row are not backfilled.
+A stale, unproven or conflicting outcome ends the automatic start. A first action by hand is still observed after it, without
+credit. A hold counts only when every other check would have let the action start. Each changed outcome is one reserved
+`retry_continuation` row on the assessment Card, and the first that meets the target counts. `hermes factonio trail --json` adds
+the schedule's `current_check`. Only the check that holds the claim starts work or settles the row.
 
 An assessment Card is decided once. `retry_decision.governing_rows` ends an unproven decision, and an unpinned (schema 1) one
-whose assessment ran again, for the guards and the read model alike. Both name the way on: archive the Card, then request the
-Build again.
+whose assessment ran again, for the guards and the read model alike. No older decision or raised budget stands in for it. Both
+name the way on: archive the Card, then request the Build again. An archived Build is first restored and verified again.
 
 ### Merge-only builds
 

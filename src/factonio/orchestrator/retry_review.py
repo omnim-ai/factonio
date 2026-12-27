@@ -121,7 +121,8 @@ def record_reviewed_decision(repo_slug: str, workstream: str, unit: Optional[str
     if pending["evidence"]["terms_digest"] != terms_digest:
         raise RetryDecisionConflict(MOVED_TERMS)
     decision_id = new_decision_id()
-    existing = enrolling(not_yet_decided(card_id, still_newest=unchanged), decision_id, pending["evidence"]["reviewed"])
+    existing = enrolling(not_yet_decided(card_id, still_newest=unchanged), decision_id, {
+        **pending["evidence"]["reviewed"], "assessment": {"card_id": card_id, "run_id": expected_run_id}})
     row, _ = log_decision_once(RETRY_LIMIT_DECISION, existing=existing, row_id=decision_id,
                                workstream=workstream, repo_slug=pending["repo_slug"], phase="build", card_id=card_id,
                                actor="human", why=reason, evidence={**pending["evidence"], **entry}, result="recorded")

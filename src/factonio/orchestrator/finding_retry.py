@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable, Mapping, NamedTuple, Optional
+from typing import Any, Mapping, NamedTuple, Optional
 
 from ..config.config import resolve_publish_policy
+from ..foundation.host_bindings import CardFence
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.validators import validate_default_branch
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change_base
@@ -32,12 +33,12 @@ NO_ROUTE = RetryRoute(None, None, None)
 
 class ReviewedStart(NamedTuple):
     """What binds the first Build of an owner decision to the revision it was made on: the ``token`` that names its seeded
-    branch, the reviewed commit a local one starts at, the ``fence`` its Card commits under, the assessment Card whose proven
+    branch, the reviewed commit that one starts at, the ``fence`` its Card commits under, the assessment Card whose proven
     driver hears of it when nobody else asked, and the decision."""
 
     token: str
     head_sha: str
-    fence: Callable[[str], None]
+    fence: CardFence
     source_card: str
     decision_id: str
 

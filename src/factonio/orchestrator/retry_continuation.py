@@ -11,6 +11,7 @@ shortcut: without dispatcher ticks nothing advances and the elapsed time still c
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import sqlite3
@@ -30,8 +31,8 @@ from ..trail.retry_continuations import CONTINUATION_DECISION, Continuation, cla
 from ..trail.store import parse_iso
 from ..verification.retry_wake_notice import (
     AMENDMENT_REASON, FIRST_ACTION, OWNER, ROUTE_OWED, Outcome, continued_unit, elapsed, failure, first_action_brief,
-    first_action_key, is_running, observed_drift, parse_continuation_stamp, pin_gaps, replaces_escalation, result_of, reviewed_gaps, routed,
-    schedule, target_label, timely, unproven, verification_handoff, way_on,
+    first_action_key, is_running, observed_drift, pin_gaps, replaces_escalation, result_of, reviewed_gaps, routed,
+    retired, schedule, target_label, timely, unproven, verification_handoff, way_on,
 )
 from .build import spawn_build_locked
 from .common import AutomaticStart, unit_field
@@ -40,8 +41,8 @@ from .pause_owner import WorkstreamArchived
 from .plan_checkpoint import PlanApprovalRequired, PlanStateUnknown
 from .retry_limit import RetryDecisionConflict, RetryLimitReached, spawn_amendment_locked
 from .retry_pins import (
-    ContinuationRefused, card_runs, evidence_digest, live_delivery, read_pins, registered, require_current, require_live_delivery,
-    settled_action,
+    ContinuationRefused, card_runs, evidence_digest, last_look, live_delivery, read_pins, registered, require_current,
+    settings_now, settled_action,
 )
 
 _log = logging.getLogger("factonio.retry_continuation")
@@ -108,9 +109,10 @@ def _refusal(exc: Exception, workstream: str, attempts: int) -> Outcome:
                    "refused" if type(exc) in (ValueError, RetryLimitReached) else "transient")
 
 
-def _start(item: Continuation, repo: dict[str, Any], board: Optional[str]) -> None:
+def _start(item: Continuation, repo: dict[str, Any], board: Optional[str], held: Optional[str] = None) -> None:
+    """Start the action, or with a hold that is ``held`` only ask every other check whether it could start."""
     pins, key = item.pins, item.decision_id
-    workstream, unit, start = pins["workstream"], pins["unit"], AutomaticStart(key, pins["assessment"]["card_id"])
+    workstream, unit, start = pins["workstream"], pins["unit"], AutomaticStart(key, pins["assessment"]["card_id"], item, held)
     brief = first_action_brief(pins, key)
     if FIRST_ACTION[pins["effect"]] == "amendment":
         spawn_amendment_locked(repo, workstream, unit, AMENDMENT_REASON[pins["choice"]], brief, None, None, board,
@@ -125,17 +127,18 @@ def _start(item: Continuation, repo: dict[str, Any], board: Optional[str]) -> No
 
 
 def _advance(item: Continuation, board: Optional[str]) -> tuple[Outcome, Any]:
-    """``(outcome, first action's Card)`` of one check under both locks; a refusal raises before anything is created."""
+    """``(outcome, first action's Card)`` of one check under both locks; a refusal raises before anything is created. A
+    decision whose automatic start ended is only observed."""
     pins = item.pins
     found, card = settled_action(board, pins, item.decision_id)
-    found = found or unproven(pins)
+    found = found or unproven(pins) or retired(item.outcome)
     if found is not None:
         return found, card
     repo = registered(pins)
     require_current(repo, pins, board=board)
     preflight_card_creation(pins["workstream"], board)
     if FIRST_ACTION[pins["effect"]] == "handoff":  # work for the PM: the gates of a Card hold it too
-        _require_eligible(repo, pins, board)
+        _require_eligible(pins, board)
         return Outcome("handoff", "verification_problem", "the owner found the fault in verification: no Build follows",
                        release="the verification evidence is repaired and the delivery is verified again"), None
     _start(item, repo, board)
@@ -143,21 +146,23 @@ def _advance(item: Continuation, board: Optional[str]) -> tuple[Outcome, Any]:
     return found or failure("the requested Card is not on the board", item.attempts + 1), card
 
 
-def _require_eligible(repo: Mapping[str, Any], pins: Mapping[str, Any], board: Optional[str]) -> None:
-    """Raises unless the Workstream is open and the reviewed delivery is live: what only creating a Card checks otherwise."""
+def _require_eligible(pins: Mapping[str, Any], board: Optional[str]) -> None:
+    """Raises unless the Workstream is open and, last, everything the decision rests on still holds: what only creating a
+    Card checks otherwise."""
     guard_closed_workstream(pins["workstream"], board, None)
-    require_live_delivery(repo, pins)
+    last_look(pins, settings_now(pins), board=board)
 
 
 def _held(item: Continuation, board: Optional[str], hold: Outcome) -> Outcome:
     """``hold``, or why the action could not start without it either. Asked once, when the hold is first seen: a hold that
-    cannot show the action was otherwise eligible stays one, without credit."""
+    cannot show the action was otherwise ready stays one, without credit."""
     if item.outcome == hold.key:
         return hold
     try:
-        repo = registered(item.pins)
-        require_current(repo, item.pins, board=board)
-        _require_eligible(repo, item.pins, board)
+        if FIRST_ACTION[item.pins["effect"]] == "handoff":
+            _require_eligible(item.pins, board)
+        else:
+            _start(item, registered(item.pins), board, hold.reason)
     except Exception as exc:
         why = _refusal(exc, str(item.pins["workstream"]), item.attempts + 1)
         return why if why.disposition == "stale" else hold._replace(eligible=False)
@@ -186,26 +191,24 @@ def check(item: Continuation, board: Optional[str]) -> tuple[Outcome, Any]:
 
 
 def _decide_again(item: Continuation, board: Optional[str], outcome: Outcome) -> Outcome:
-    """``outcome`` with the one step that works when a re-run of the assessment ended the decision, also for a request by
-    hand."""
-    if outcome.disposition not in ("stale", "unproven"):
+    """``outcome`` with the steps that work now, also for a request by hand, when it leaves the owner's decision unused: a
+    re-run of the assessment may have ended it, and an archived Build is not assessed again."""
+    if outcome.reason not in ("evidence_changed", "missing_proof"):
         return outcome
-    card_id = item.assessment_card_id
+    card_id, build = item.assessment_card_id, (item.pins.get("build") or {}).get("card_id")
     try:
         _, replaced = retry_decisions(str(item.pins["workstream"]), {card_id: card_runs(board, card_id)})
+        card = None if build is None else read_task_row(resolve_kanban_db_path(board), build, "status")
     except (ValueError, sqlite3.Error, OSError, StateUnknown):
         return outcome
-    return outcome._replace(release=way_on(item.pins, ended=True)) if card_id in replaced and replaced[card_id].decision_id == item.decision_id else outcome
+    ended = card_id in replaced and replaced[card_id].decision_id == item.decision_id
+    return outcome._replace(release=way_on(item.pins, ended=ended, archived=build if (card or {}).get("status") == "archived" else None))
 
 
-def _origin(card: Any) -> str:
-    stamp = None if card is None else parse_continuation_stamp(card["body"])
-    return "automatic" if card is None else stamp[0] if stamp else "unknown"
-
-
-def _card_facts(card: Any, board: Optional[str], source_card: str) -> dict[str, Any]:
-    """The Card as the board shows it at this check: a queued Card is not a running one, which needs an open run. An
-    one that no session of its own asked for also gets the completion route its creator may not have lived to record."""
+def _card_facts(card: Any, board: Optional[str], source_card: str, origin: Optional[str]) -> dict[str, Any]:
+    """The Card as the board shows it at this check: a queued Card is not a running one, which needs an open run. The proven
+    first action (``origin``: who started it) also gets the completion route its creator may not have lived to record; no
+    other Card does."""
     if card is None:
         return {}
     card_id = str(card["id"])
@@ -213,8 +216,10 @@ def _card_facts(card: Any, board: Optional[str], source_card: str) -> dict[str, 
     newest = runs[-1] if runs else {}
     facts = {"card_id": card_id, "status": card["status"], "created_at": card["created_at"],
              "running": is_running(card, newest), "run_id": newest.get("id")}
+    if origin is None:
+        return facts
     with open_board(board) as conn:
-        return {**facts, "completion_routing": ensure_route(conn, card_id, source_card, automatic=_origin(card) == "automatic")}
+        return {**facts, "completion_routing": ensure_route(conn, card_id, source_card, automatic=origin == "automatic")}
 
 
 def _counted(item: Continuation) -> Optional[str]:
@@ -235,10 +240,12 @@ def _drift(item: Continuation, outcome: Outcome, action: Mapping[str, Any]) -> O
     return observed_drift(item.pins, live)
 
 
-def _evidence(item: Continuation, outcome: Outcome, card: Any, action: dict[str, Any], now: float,
-              due_at: Optional[float]) -> dict[str, Any]:
-    pins, origin, counted = item.pins, _origin(card), _counted(item)
-    took = elapsed(parse_iso(item.recorded_at).timestamp(), now, None if card is None else float(card["created_at"]))
+def _evidence(item: Continuation, outcome: Outcome, card: Any, action: dict[str, Any], now: float, due_at: Optional[float],
+              origin: str, admitted: Mapping[str, Any]) -> dict[str, Any]:
+    pins, counted, observed = item.pins, _counted(item), None
+    with contextlib.suppress(KeyError, ValueError, TypeError, AttributeError):  # an admission that does not say when earns no credit
+        observed = parse_iso(admitted["observed_at"]).timestamp()
+    took = elapsed(parse_iso(item.recorded_at).timestamp(), now, None if card is None else float(card["created_at"]), observed)
     target = None if not pins.get("target") else target_label(pins["repo"]["repo"], pins["target"])
     extra: dict[str, Any] = {}
     if outcome.disposition == "handoff":
@@ -246,8 +253,7 @@ def _evidence(item: Continuation, outcome: Outcome, card: Any, action: dict[str,
     if pin_gaps(pins):
         extra["missing_proof"] = pin_gaps(pins)
     if card is not None:
-        now_on_record = retry_continuation(item.decision_id)
-        extra.update(admitted=now_on_record and now_on_record.admitted, drift=_drift(item, outcome, action))
+        extra.update(admitted=admitted or None, drift=_drift(item, outcome, action))
     return {"schema": 1, "decision_id": item.decision_id, "choice": pins.get("choice"), "effect": pins.get("effect"),
             "assessment": pins.get("assessment"), "reviewed_delivery": target, "reviewed_base": (pins.get("target") or {}).get("base_branch"),
             "review": pins.get("round"), **unit_field(pins.get("unit")),
@@ -260,8 +266,11 @@ def _evidence(item: Continuation, outcome: Outcome, card: Any, action: dict[str,
 def reconcile(item: Continuation, board: Optional[str]) -> Outcome:
     """Check one claimed decision and record what changed with its next check."""
     outcome, card = check(item, board)
+    recorded = None if card is None else retry_continuation(item.decision_id)
+    admitted: Mapping[str, Any] = (recorded and recorded.admitted) or {}
+    proven = str(admitted.get("origin")) if outcome.disposition == "queued" else None
     try:
-        action = _card_facts(card, board, item.assessment_card_id)
+        action = _card_facts(card, board, item.assessment_card_id, proven)
     except (sqlite3.Error, OSError, StateUnknown, ValueError) as exc:  # the Card exists: only its observation is retried
         action = {"card_id": str(card["id"])}
         outcome = failure(f"the created Card cannot be observed ({type(exc).__name__})", item.attempts + 1)._replace(
@@ -275,7 +284,8 @@ def reconcile(item: Continuation, board: Optional[str]) -> Outcome:
            row=scrub_public({
         "workstream": pins["workstream"], "repo_slug": (pins.get("repo") or {}).get("slug"), "phase": "build",
         "card_id": item.assessment_card_id, "why": outcome.detail,
-        "result": result_of(outcome), "evidence": _evidence(item, outcome, card, action, now, due_at)}))
+        "result": result_of(outcome), "evidence": _evidence(
+            item, outcome, card, action, now, due_at, proven or ("unknown" if outcome.disposition == "conflict" else "automatic"), admitted)}))
     return outcome
 
 

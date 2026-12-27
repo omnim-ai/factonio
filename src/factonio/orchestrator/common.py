@@ -24,10 +24,14 @@ def facade() -> ModuleType:
 
 
 class AutomaticStart(NamedTuple):
-    """The recorded decision that starts a Card without a calling session, and the assessment Card it was made on."""
+    """The recorded decision that starts a Card without a calling session, the assessment Card it was made on and the
+    schedule row as the check ``claimed`` it. ``held``: the reason of a hold that is known; every other check then runs and
+    nothing is created."""
 
     decision_id: str
     source_card: str
+    claimed: Any
+    held: Optional[str] = None
 
 
 def card_reporter(conn: Any, session_id: Optional[str], start: Optional[AutomaticStart], source_card: Optional[str] = None

@@ -6,15 +6,16 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import nullcontext
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import (
     PLUGIN_ID, WORKER_PROFILE, in_worker_context, kanban_spawn_lock, resolve_repo_max_retries,
     spec_file_path,
 )
-from ..foundation.host_bindings import AdmittedAmendment, retry_follow_up
+from ..foundation.host_bindings import AdmittedAmendment, CardFence, retry_follow_up
 from ..foundation.registries import resolve_repo_forge_id
-from ..foundation.retry_decision import DECIDE_AGAIN, decided_before
+from ..foundation.retry_decision import DECIDE_AGAIN, decided_before, owes_decision
 from ..foundation.store_kanban import (
     create_workstream_task, find_idempotent_task, open_board, preflight_card_creation, query_workstream_cards,
     read_task_row, resolve_kanban_db_path, state_unknown_boundary,
@@ -110,6 +111,10 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                               reruns=reruns, newest_rejected=directed and newest_build_rejected(
                                   builds, newest_round_verdicts(linked_cards(board, tasks), runs, unit=unit),
                                   unfinished_verify_cards(tasks, unit)))
+    if verdict["allowed"] and decision is None and builds and owes_decision(
+            retry_decisions(workstream, runs)[1], unit, builds[-1]["id"]):
+        verdict = {**verdict, "allowed": False, "limit": True, "reason": "the owner's decision on its newest Build does not count, "
+                   "and no budget stands in for a new one"}
     repeats = awaited_repeats(workstream, board, repo, unit, tasks, runs, builds, decision, verdict["allowed"])
     allowed = verdict["allowed"] and not repeats
     if start and not (allowed and verdict["decision_id"] == start.decision_id):
@@ -183,7 +188,9 @@ def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, A
     if not (repeats and card_id) and not can_assess(
             newest, has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit),
             unfinished=unfinished_verify_cards(tasks, unit)):
-        return {"awaiting": "verify"}
+        asked = str((build_assessment(tasks, unit, str(newest["id"])) or {}).get("id"))
+        return {"awaiting": "verify", "ended": decided_before(replaced.get(asked), asked, str(newest["id"]))
+                if newest["status"] == "archived" else ""}
     if card_id is None:
         ledger = render_findings_ledger(
             build_findings_ledger(linked, runs, receipts, unit=unit,
@@ -226,18 +233,18 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
 
 def _create_worker_card(repo: Mapping[str, Any], workstream: str, board: Optional[str], *, title: str, body: str,
                         key: Optional[str], skill: str, session_id: Optional[str], start: Optional[AutomaticStart] = None,
-                        source_card: Optional[str] = None, **workspace: Any) -> str:
+                        source_card: Optional[str] = None, fence: Optional[CardFence] = None, **workspace: Any) -> str:
     """Create one local-only worker Card of ``skill`` on the Workstream's board (the `define` phase models), subscribed
-    by `card_reporter`; ``workspace`` is its ``workspace_kind`` / ``workspace_path`` / ``goal_mode`` / ``fence``."""
+    by `card_reporter`; ``workspace`` is its ``workspace_kind`` / ``workspace_path`` / ``goal_mode``."""
     model = phase_model_kwargs("define", str(repo["slug"]))
     with open_board(board) as conn:
         session, subscribe = card_reporter(conn, session_id, start, source_card)
-        task_id = create_workstream_task(
-            conn, title=title[:120], body=body, assignee=WORKER_PROFILE, created_by=PLUGIN_ID, project_id="",
-            workstream=workstream, idempotency_key=key, skills=[skill], model_override=model["model_override"],
-            provider_override=model["provider_override"], reasoning_effort=model["reasoning_effort"],
-            session_id=session, board=board, completion_contract="local-only", **workspace,
-        )
+        with fence() if fence else nullcontext() as last:
+            task_id = create_workstream_task(
+                conn, title=title[:120], body=body, assignee=WORKER_PROFILE, created_by=PLUGIN_ID, project_id="",
+                workstream=workstream, idempotency_key=key, skills=[skill], model_override=model["model_override"],
+                provider_override=model["provider_override"], reasoning_effort=model["reasoning_effort"],
+                session_id=session, board=board, completion_contract="local-only", fence=last, **workspace)
         subscribe(task_id)
     return task_id
 
@@ -557,8 +564,10 @@ def _require_bound_replay(card_id: str, tasks: list[dict[str, Any]], workstream:
 def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optional[str], reason: str, brief: str,
                            idempotency_key: Optional[str], session_id: Optional[str], board: Optional[str], *,
                            start: Optional[AutomaticStart] = None) -> dict[str, Any]:
-    """`spawn_amendment` after input validation, holding `kanban_spawn_lock`; ``start`` when no session asks for it."""
-    preflight_card_creation(workstream, board)  # paused or unknown state: refused before any read or Card
+    """`spawn_amendment` after input validation, holding `kanban_spawn_lock`; ``start`` when no session asks for it (with a
+    known hold it only makes every other check)."""
+    if start is None or start.held is None:
+        preflight_card_creation(workstream, board)  # paused or unknown state: refused before any read or Card
     _, tasks, runs = guard_closed_workstream(workstream, board, None)  # amendments have no closed override
     decision, ledger = _amendment_target(workstream, board, repo, unit, reason, tasks, runs)
     decision_id = decision["id"] if decision else None
@@ -567,12 +576,14 @@ def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optio
                          "Card was created.")
     key = amendment_idempotency_key(workstream, unit, decision_id, idempotency_key)
     result = {"ok": True, "workstream": workstream, "reason": reason, "decision_id": decision_id, **unit_field(unit)}
-    admitted = retry_follow_up().admit_amendment(repo, decision_id, board=board, automatic=start is not None)
+    admitted = retry_follow_up().admit_amendment(repo, decision_id, board=board, start=start)
     existing = admitted.existing or (find_idempotent_task(resolve_kanban_db_path(board), key) if key is not None else None)
     if existing is not None:
         _require_bound_replay(existing, tasks, workstream, unit, reason, decision_id)
         return {**result, "task_id": existing, "replayed": True}
     body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger, admitted)
+    if start is not None and start.held is not None:
+        return result
     task_id = _create_worker_card(repo, workstream, board, title=f"[define] [amend] {unit or workstream}: {reason}",
                                   body=body, key=key, skill="factonio:define", session_id=session_id, start=start,
                                   source_card=admitted.source_card, fence=admitted.fence, workspace_kind="worktree", workspace_path=str(repo["path"]), goal_mode=True)

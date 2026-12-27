@@ -17,7 +17,8 @@ from ..config.config import (
     spec_file_path,
 )
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
-from ..repos.git_ops import drop_branch
+from ..repos.git_ops import LocalCreation
+from ..repos.integration_mirror import withdraw_local_mirror
 from ..foundation.store_kanban import (
     find_idempotent_task,
     open_board,
@@ -73,7 +74,7 @@ from .plan_checkpoint import (
 )
 from .plan_design import DESIGN_LINE, admit_build, design_files
 from .retry_limit import guard_retry_limit
-from .retry_pins import ContinuationRefused, admit_first_action, continued_build, replayed_first_action
+from .retry_pins import admit_first_action, continued_build, replayed_first_action
 from .verify_cards import ref_check_cwd, validate_local_branch
 
 _LEADING_BUILD_TAGS_RE = re.compile(r"^(?:\s*\[build\])+\s*", re.IGNORECASE)
@@ -160,29 +161,47 @@ def validate_seed_branch(
 
 def seed_worktree_branch(
     repo_path: str, project_slug: str, seed_source: str, seed_branch: Optional[str],
-    reviewed: Optional[ReviewedStart] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """``(seed result, branch kwargs)``: pre-seed a fresh local branch at ``seed_source`` for the card's worktree.
 
     A requested ``seed_branch`` that does not seed a new branch raises ``ValueError`` (no card is created); a
-    plain stacked spawn soft-fails to an unpinned branch. A ``reviewed`` local continuation starts at the reviewed commit.
+    plain stacked spawn soft-fails to an unpinned branch.
     """
-    if reviewed is not None and seed_branch is not None:
-        return {}, {"branch_name": seed_reviewed_branch(repo_path, project_slug, "retry", reviewed.token, reviewed.head_sha)}
     refusal = None if seed_branch is None else f"seed_branch {seed_branch!r} could not seed a Retry branch"
     candidate, seed = seed_card_branch(repo_path, project_slug, "stack" if seed_branch is None else "retry", seed_source,
-                                       refusal=refusal, token=reviewed.token if reviewed else None)
+                                       refusal=refusal)
     return seed, ({"branch_name": candidate} if seed.get("ok") else {})
 
 
-def _create_build(conn: Any, replay: Optional[str], reviewed: Optional[ReviewedStart], repo_path: str, **card: Any) -> str:
-    """`create_admitted_task` of a Build; a ``reviewed`` start commits only while what it was admitted on still holds, and a
-    refused one leaves no branch behind."""
+def _seed_build(repo: Mapping[str, Any], project_slug: str, integration: Optional[BuildBase], reviewed: Optional[ReviewedStart],
+                seed_source: Optional[str], seed_branch: Optional[str], target_base: str, created: list[LocalCreation]
+                ) -> tuple[Optional[dict[str, Any]], dict[str, Any]]:
+    """`seed_worktree_branch` of a new Build. A ``reviewed`` one starts at the reviewed commit, whatever it was delivered as."""
+    if reviewed is not None:
+        return None, {"branch_name": seed_reviewed_branch(str(repo["path"]), project_slug, "stack" if integration else "retry",
+                                                          reviewed.token, reviewed.head_sha, created)}
+    if integration is not None:
+        return None, {"branch_name": seed_bound_branch(repo, project_slug, seed_source or target_base)}
+    return (None, {}) if seed_source is None else seed_worktree_branch(str(repo["path"]), project_slug, seed_source, seed_branch)
+
+
+def _create_build(conn: Any, replay: Optional[str], reviewed: Optional[ReviewedStart], repo_path: str,
+                  created: list[LocalCreation], **card: Any) -> str:
+    """`create_admitted_task` of a Build; a ``reviewed`` start commits only while what it was admitted on still holds. One
+    that failed before that was settled committed nothing and takes back only the branch ``created`` for it that nobody
+    touched since."""
+    if reviewed is None:
+        return create_admitted_task(conn, replay, "Build", **card)
+    admitted: list[str] = []
     try:
-        return create_admitted_task(conn, replay, "Build", fence=reviewed.fence if reviewed else None, **card)
-    except ContinuationRefused:
-        if card.get("branch_name"):
-            drop_branch(Path(repo_path).expanduser(), card["branch_name"])
+        with reviewed.fence() as fence:
+            def last(board: Any, card_id: str) -> None:
+                fence(board, card_id)
+                admitted.append(card_id)
+            return create_admitted_task(conn, replay, "Build", fence=last, **card)
+    except Exception:
+        for made in created if not admitted else ():
+            withdraw_local_mirror(Path(repo_path).expanduser(), made)
         raise
 
 
@@ -193,7 +212,7 @@ def _first_build(workstream: str, board: Optional[str], repo: Mapping[str, Any],
     with pinned evidence continues exactly the reviewed delivery (`retry_pins.admit_first_action`); any other keeps
     ``selected``. An automatic ``start`` that is not that first Build is refused."""
     first = admit_first_action(repo, decision_id, board=board, asked=asked if selected is None else selected.route,
-                               automatic=start is not None)
+                               start=start)
     if first is None or decision_id is None:
         if start is not None:
             raise ValueError("the owner's decision has no first Build left to start; no Build Card was created")
@@ -203,7 +222,7 @@ def _first_build(workstream: str, board: Optional[str], repo: Mapping[str, Any],
                              stack_parent_pr=first.route.stack_parent_pr, integration=integration)
         if integration is not None:
             require_same_target(workstream, board, first.route.seed_branch, integration, runs, str(repo["repo"]))
-    return (selected or continued_build(repo, first, decision_id))._replace(reviewed=first.start), first.stamp
+    return continued_build(repo, first, decision_id, selected), first.stamp
 
 
 def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
@@ -255,7 +274,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
                              f"{integration.branch!r}; spawn the Build without retry_finding_ids.")
         if route.seed_branch is not None:
             require_same_target(workstream, board, route.seed_branch, integration, runs, str(repo["repo"]))
-    approved = admit_build(repo, workstream)
+    approved = None if start and start.held == "plan_approval" else admit_build(repo, workstream)
     limit = guard_retry_limit(workstream, board, repo, unit, tasks, runs, selected=selected is not None, start=start,
                               repair=lambda: "" if integration is not None else  # its Builds never update a Change
                               gate_repair(workstream, board, repo, unit, tasks, runs, asked))
@@ -399,10 +418,11 @@ def spawn_build_locked(
 ) -> dict[str, Any]:
     """`spawn_build_card` after input validation, holding `kanban_spawn_lock` and `plan_approval_lock` (so the owner's
     plan approval setting cannot change between its check and the Card). ``start``: the recorded
-    decision that starts this Build when no session asks for it."""
+    decision that starts this Build when no session asks for it (``{}``: a hold is known, and nothing else refuses it)."""
     from ..repos import ensure_worktrees_excluded
 
-    preflight_card_creation(workstream, board)  # paused or unknown state: refused before any guard or branch
+    if start is None or start.held is None:
+        preflight_card_creation(workstream, board)  # paused or unknown state: refused before any guard or branch
     integration = bound_build_base(repo, workstream, base_branch=base_branch, stack_parent_pr=stack_parent_pr)
     if seed_branch is not None:  # the owner may have cleared the binding since the check before the lock
         seed_branch = validate_seed_branch(repo, seed_branch, base_branch=base_branch, stack_parent_pr=stack_parent_pr,
@@ -476,17 +496,15 @@ def spawn_build_locked(
     )
     harness_path = str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if contract_section else None
     require_unit_stamp(body, clean_unit, "Generated Build card body")
+    if start is not None and start.held is not None:
+        return {}
 
     if approved:
         pin_approved_spec(workstream, approved)
     reviewed = selected.reviewed if selected else None
-    seed: Optional[dict[str, Any]] = None
-    branch_kwargs: dict[str, Any] = {}
-    if integration is not None and not replay:
-        branch_kwargs = {"branch_name": seed_reviewed_branch(repo_path, project_slug, "stack", reviewed.token, reviewed.head_sha)
-                         if reviewed else seed_bound_branch(repo, project_slug, seed_source or target_base)}
-    elif seed_source is not None and not replay:
-        seed, branch_kwargs = seed_worktree_branch(repo_path, project_slug, seed_source, seed_branch, reviewed)
+    created: list[LocalCreation] = []
+    seed, branch_kwargs = (None, {}) if replay else _seed_build(
+        repo, project_slug, integration, reviewed, seed_source, seed_branch, target_base, created)
     branch_seeded = bool(branch_kwargs)
     worktrees_excluded = False if replay else bool(ensure_worktrees_excluded(repo_path).get("excluded"))
 
@@ -498,6 +516,7 @@ def spawn_build_locked(
             replay,
             reviewed,
             repo_path,
+            created,
             title=card_title,
             body=body,
             assignee=WORKER_PROFILE,

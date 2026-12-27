@@ -29,6 +29,12 @@ REVIEWED: dict[str, Any] = {
 ADMITTED = rn.admission(PINS, "t_1", "manual")
 
 
+def judge(cards: Any, pins: Any = PINS, decision: str = DECISION, spawned: Any = (), section: str = "", admitted: Any = None,
+          marked: Any = None) -> Any:
+    """The outcome alone; ``marked`` ``None``: the assessment Card is gone, so only the rest of the history speaks."""
+    return rn.committed_action(rn.History(cards, marked, spawned, admitted), pins, decision, [section])[0]
+
+
 class TestActionOwedCore(unittest.TestCase):
     def test_a_missing_pin_is_unproven_and_a_changed_one_is_stale(self):
         self.assertEqual((rn.unproven(PINS), rn.continuation_step(PINS, PINS)), (None, None))
@@ -94,20 +100,20 @@ class TestActionOwedCore(unittest.TestCase):
         for effect, choice, want in (("one_build", "complete_fix", "queued"), ("directed_build", "spec_conflict", "queued"),
                                      ("amendment", "spec_conflict", "conflict"), ("none", "verification_problem", "conflict")):
             with self.subTest(effect):
-                found = rn.existing_action([card], {**PINS, "effect": effect, "choice": choice}, DECISION, [], "", ADMITTED)
+                found = judge([card], {**PINS, "effect": effect, "choice": choice}, DECISION, [], "", ADMITTED)
                 self.assertEqual((found.disposition, found.card_id), (want, "t_1"))
         for changed in ({"unit": None}, {"unit": "u2"}, {"workstream": "other"}, {"target": {**PINS["target"], "head_sha": "b" * 40}}):
             with self.subTest(changed=changed):
-                self.assertEqual(rn.existing_action([card], {**PINS, **changed}, DECISION, []).disposition, "conflict")
-        self.assertIsNone(rn.existing_action([card], PINS, "d_ffffffffffff", []))
+                self.assertEqual(judge([card], {**PINS, **changed}, DECISION, []).disposition, "conflict")
+        self.assertIsNone(judge([card], PINS, "d_ffffffffffff", []))
 
         def judged(made: dict[str, Any], pins: dict[str, Any] = PINS, section: str = "## Fix Inventory\nfix it\n") -> Any:
-            return rn.existing_action([made], pins, DECISION, [], section, {**rn.admission(pins, "t_1", "manual"), "observed_at": "t"})
+            return judge([made], pins, DECISION, [], section, {**rn.admission(pins, "t_1", "manual"), "observed_at": "t"})
         self.assertEqual(judged(card).reason, "first_action")
         for admitted in (None, {}, *({**ADMITTED, k: v} for k, v in (("card_id", "t_2"), ("origin", "automatic"), ("base_branch", "release"),
                                                                      ("delivery", f"feat/x@{'b' * 40}")))):
             with self.subTest(admitted=admitted):
-                self.assertEqual(rn.existing_action([card], PINS, DECISION, [], "", admitted).reason, "other_action")
+                self.assertEqual(judge([card], PINS, DECISION, [], "", admitted, ["t_1"]).reason, "other_action")
         gap = judged(card, {**PINS, "gaps": ["spec.md was unreadable"]})
         self.assertEqual((gap.disposition, gap.reason, DECIDE_AGAIN in gap.release), ("conflict", "other_action", True))
         for old, new in (("Seed branch: `feat/x`", "Seed branch: `main`"), ("Default branch: `main`", "Default branch: `other`"),
@@ -117,31 +123,35 @@ class TestActionOwedCore(unittest.TestCase):
                 self.assertEqual(judged({**card, "body": body.replace(old, new)}).reason, "other_action")
         self.assertEqual(judged({**card, "branch_name": "svc/retry-other"}).reason, "other_action")
         hosted = {**PINS, "target": {**PINS["target"], "pr_number": 7, "branch": None}, "route": {**PINS["route"], "seed_branch": None}}
-        change = {**card, "branch_name": None, "body": body.replace("- Seed branch: `feat/x`\n", "").replace("`feat/x@", f"`{REPO}#7@")}
-        self.assertEqual(judged(change, hosted).reason, "first_action", "a Change has no seeded branch")
+        change = {**card, "body": body.replace("- Seed branch: `feat/x`\n", "").replace("`feat/x@", f"`{REPO}#7@")}
+        self.assertEqual(judged(change, hosted).reason, "first_action")
+        self.assertEqual(judged({**change, "branch_name": None}, hosted).reason, "other_action", "it starts at the reviewed commit too")
         none_owed = {**card, "body": body.replace("- Mandatory findings: `t_d#1` `t_c#1`\n", "")}
         self.assertEqual([judged(none_owed, {**PINS, "owed": []}).reason, judged(none_owed).reason], ["first_action", "other_action"])
         bound = {**card, "body": body.replace("- Seed", "- Integration base branch: `integ` (local; fork `me/svc`)\n- Seed")}
         self.assertEqual([judged(bound, {**PINS, "route": {**PINS["route"], "base_branch": b}}).reason for b in ("integ", "main")],
                          ["first_action", "other_action"])
         erased = {**card, "body": body.replace("- Retry decision:", "- Earlier decision:")}
-        self.assertIsNone(judged(erased))
+        self.assertEqual(judged(erased).reason, "other_action", "its admission outlives its text")
         for known in ({"idempotency_key": rn.first_action_key(DECISION)},
                       {"idempotency_key": f"spawn-amendment:{WS}:u1:{DECISION}"}):
             self.assertEqual(judged({**erased, **known}).reason, "other_action", "its key outlives its text")
-        self.assertEqual(rn.existing_action([erased], PINS, DECISION, ["t_1"]).reason, "other_action")
-        self.assertEqual(rn.existing_action([card], PINS, DECISION, ["t_1", "t_9"]).card_id, "t_9", "one of them is lost")
-        for admitted in (None, {**ADMITTED, "card_id": "t_2"}):
-            self.assertFalse(rn.allows_later_build(card, {**PINS, "effect": "amendment"}, DECISION, admitted), "never admitted")
-        for effect, made, want in (("directed_build", card, True), ("amendment", card, True), ("one_build", card, False),
-                                   ("directed_build", erased, False), ("directed_build", None, False)):
-            self.assertIs(rn.allows_later_build(made, {**PINS, "effect": effect}, DECISION, ADMITTED), want)
-        self.assertEqual(rn.existing_action([card], PINS, DECISION, [], "", ADMITTED).reason, "first_action")
+        self.assertEqual(judge([erased], PINS, DECISION, ["t_1"]).reason, "other_action")
+        self.assertEqual(judge([card], PINS, DECISION, ["t_1", "t_9"]).card_id, "t_9", "one of them is lost")
+        for effect, found, want in (("directed_build", judged(card), True), ("amendment", judged(card), True),
+                                    ("one_build", judged(card), False), ("directed_build", judged(erased, PINS), False),
+                                    ("directed_build", judge([card]), False), ("amendment", judge([card]), False)):
+            self.assertIs(rn.allows_later_build(found, {**PINS, "effect": effect}), want)
+        self.assertEqual(judge([card], PINS, DECISION, [], "", ADMITTED).reason, "first_action")
         unstamped = {**card, "body": body.replace("- Retry continuation:", "- Note:")}
-        self.assertEqual(rn.existing_action([unstamped], PINS, DECISION, [], "", ADMITTED).reason, "other_action")
+        self.assertEqual(judge([unstamped], PINS, DECISION, [], "", ADMITTED).reason, "other_action")
         verify = {**card, "skills": '["factonio:verify-code"]'}
-        self.assertEqual(rn.existing_action([verify], PINS, DECISION, [], "", ADMITTED).reason, "other_action")
-        self.assertEqual(rn.existing_action([], PINS, "d_ffffffffffff", ["t_9"]).reason, "card_missing")
+        self.assertEqual(judge([verify], PINS, DECISION, [], "", ADMITTED).reason, "other_action")
+        self.assertEqual(judge([], PINS, "d_ffffffffffff", ["t_9"]).reason, "card_missing")
+        for cards, marked, want in (([], [], None), ([], ["t_1"], "card_missing"), ([], None, "card_missing"), ([card], ["t_1"], "first_action"),
+                                    ([card], [], "other_action"), ([card], ["t_1", "t_9"], "card_missing")):
+            with self.subTest("only the board tells a rollback from a deleted Card", cards=len(cards), marked=marked):
+                self.assertEqual(getattr(judge(cards, admitted=ADMITTED, marked=marked), "reason", None), want)
 
     def test_a_delivery_is_the_reviewed_one_only_at_its_whole_identity(self):
         local, sha = PINS["target"], "a" * 40
@@ -170,7 +180,8 @@ class TestActionOwedCore(unittest.TestCase):
                 with self.subTest(name, schema=schema):
                     row = {"id": "d_1", "evidence": {"schema": schema, "assessment_card_id": "t_a"}}
                     kept, stopped = governing_rows([row], {} if pins is None else {"d_1": pins}, lambda _, run=run: run, rn.pin_gaps)
-                    self.assertEqual((kept, stopped), ([row], {}) if ended is None else ([], {"t_a": Ended("d_1", ended)}))
+                    self.assertEqual((kept, stopped), ([row], {}) if ended is None else (
+                        [], {"t_a": Ended("d_1", ended, None, pins["build"]["card_id"])}))
         self.assertEqual(decided_before(None, "t_a"), "")
         for ended, says in ((Ended("d_1"), "ran again after it"), (Ended("d_1", ("the round",)), "(the round), which no later repair completes")):
             for part in (says, DECIDE_AGAIN, "d_1"):
@@ -204,8 +215,11 @@ class TestActionOwedCore(unittest.TestCase):
         for count in (1024, 1025, 10 ** 6):
             self.assertEqual(rn.schedule(rn.failure("x", count), count, 0.0), 3600.0, "an outage of any length")
             self.assertEqual(rn.schedule(rn.routed(rn.Outcome("queued", "r", "d"), "failed", count), count, 0.0), 3600.0)
-        self.assertEqual([rn.outcome_card(rn.Outcome("queued", "r", "d", card_id=c).key) for c in (None, "t_1")], [None, "t_1"])
-        self.assertIsNone(rn.outcome_card(""), "nothing was checked yet")
+        for ended in (rn.Outcome("stale", "r", "d"), rn.Outcome("conflict", "r", "d", card_id="t_1")):
+            again = rn.retired(ended.key)
+            self.assertEqual((again and again.key, again and again.card_id), (ended.key, ended.card_id))
+        for open_key in ("", "held:paused:-", "retrying:transient:-", "escalated:transient:-", "queued:first_action:t_1"):
+            self.assertIsNone(rn.retired(open_key))
         self.assertEqual(rn.schedule(rn.Outcome("held", "paused", "d"), 0, 10.0), 70.0)
         for final in ("queued", "handoff", "stale", "unproven", "conflict"):
             self.assertIsNone(rn.schedule(rn.Outcome(final, "r", "d"), 0, 10.0))
@@ -220,12 +234,14 @@ class TestActionOwedCore(unittest.TestCase):
                          [d in ("queued", "held") for d in rn.RESULTS])
 
     def test_a_card_second_is_read_as_late_as_it_can_be_and_disputed_clocks_prove_nothing(self):
-        for recorded, now, created, want in ((10.5, 13.25, None, 2.75), (10.5, 10.5, None, 0.0), (10.5, 10.4, None, None),
-                                             (10.5, 200.0, 129.0, 119.5), (10.5, 200.0, 130.0, 120.5), (10.5, 10.75, 10.0, 0.25),
-                                             (10.5, 200.0, 9.0, None), (10.0, 200.0, 9.0, None), (10.5, 20.0, 21.0, None),
-                                             (10.5, 20.0, 20.0, 9.5)):
-            with self.subTest(recorded=recorded, now=now, created=created):
-                self.assertEqual(rn.elapsed(recorded, now, created), want)
+        for recorded, now, created, observed, want in (
+                (10.5, 13.25, None, None, 2.75), (10.5, 10.5, None, None, 0.0), (10.5, 10.4, None, None, None),
+                (10.5, 200.0, 129.0, 129.2, 119.5), (10.5, 200.0, 130.0, 130.1, 120.5), (10.5, 10.75, 10.0, 10.6, 0.25),
+                (10.5, 200.0, 9.0, 12.0, None), (10.0, 200.0, 9.0, 12.0, None), (10.5, 20.0, 21.0, 19.0, None), (10.5, 20.0, 20.0, 20.0, 9.5),
+                (10.5, 200.0, 100.0, 131.5, 121.0), (10.5, 200.0, 100.0, None, None), (10.5, 200.0, 100.0, 9.0, None),
+                (10.5, 200.0, 100.0, 202.0, None)):
+            with self.subTest(recorded=recorded, now=now, created=created, observed=observed):
+                self.assertEqual(rn.elapsed(recorded, now, created, observed), want)
 
     def test_only_the_active_run_of_a_running_card_is_running(self):
         card, run = {"status": "running", "current_run_id": 4}, {"id": 4, "started_at": 5, "ended_at": None}
@@ -254,17 +270,11 @@ class TestActionOwedCore(unittest.TestCase):
                                (amendment(reason, stamps=""), "conflict")):
                 with self.subTest(choice=choice, want=want):
                     admitted = rn.admission(pins, "t_2", "automatic")
-                    self.assertEqual(rn.existing_action([card], pins, DECISION, [], "", admitted).disposition, want)
-            self.assertIsNone(rn.existing_action([amendment(reason, "d_ffffffffffff")], pins, DECISION, []))
+                    self.assertEqual(judge([card], pins, DECISION, [], "", admitted).disposition, want)
+            self.assertIsNone(judge([amendment(reason, "d_ffffffffffff")], pins, DECISION, []))
             for effect, wrong in (("none", choice), ("amendment", "complete_fix")):
-                self.assertEqual(rn.existing_action([amendment(reason)], {**pins, "effect": effect, "choice": wrong}, DECISION,
+                self.assertEqual(judge([amendment(reason)], {**pins, "effect": effect, "choice": wrong}, DECISION,
                                                     []).disposition, "conflict")
-
-    def test_the_oldest_stamped_card_is_the_first_action(self):
-        def stamped(cid: str, seq: int) -> dict[str, Any]:
-            return {"id": cid, "body": f"## C\n- Retry decision: `{DECISION}`\n", "created_at": 5, "seq": seq}
-        self.assertEqual(rn.first_action_card([stamped("t_new", 2), stamped("t_old", 1)], PINS, DECISION, [])["id"], "t_old")
-        self.assertIsNone(rn.first_action_card([], PINS, DECISION, []))
 
     def test_the_texts_name_the_unit_the_delivery_and_what_verification_owes(self):
         hosted = {**PINS, "unit": None, "target": {**PINS["target"], "branch": None, "pr_number": 7}}

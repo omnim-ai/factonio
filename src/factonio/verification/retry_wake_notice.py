@@ -4,8 +4,8 @@
   (`wake_notice`), read by the Thin Shell `orchestrator.retry_wake`. A wake is a courtesy, never proof of work.
 - **Continuation**: the one first action the decision owes, read by `orchestrator.retry_pins` for every request, automatic
   or by hand. Its pins are the evidence the owner decided on; incomplete ones (`pin_gaps`) never authorize anything, and
-  others only while they are true (`pin_changes`). `existing_action` says whether the action was used, whoever started it.
-  Only a Card its own `admission` names and that still proves what was approved is that action; any other is a conflict.
+  others only while they are true (`pin_changes`). `committed_action` is the one reading of what was already started, apart
+  from whether anything may start now: the exact action, nothing, or a conflict that neither starts nor allows more work.
   `delivery_change` is the one comparison of the reviewed delivery with what Git or the forge shows.
   `schedule` bounds rechecks: a policy hold is rechecked on a fixed cadence, a transient failure backs off and is
   escalated to the PM after `ESCALATE_AFTER` attempts, and everything else is final.
@@ -16,12 +16,10 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.retry_decision import DECIDE_AGAIN
+from ..foundation.retry_decision import decide_again
 from .delivery_target import stamped_integration
 from .panel import classify_phase_from_card
-from .retry_assessment import (
-    amendment_binding_failures, amendment_idempotency_key, parse_amendment_stamp, parse_retry_decision_stamp,
-)
+from .retry_assessment import amendment_binding_failures, parse_amendment_stamp, parse_retry_decision_stamp
 from .review_correction import (
     RetryRoute, assessment_stamps, card_route, header_stamp, parse_mandatory_findings, stamped_for,
 )
@@ -89,6 +87,7 @@ _PINNED: dict[str, str] = {
     "round": "a newer Verify round exists", "evidence": "the review evidence changed", "spec": "spec.md changed",
 }
 _REQUIRED = tuple(name for name in _PINNED if name != "integration") + ("workstream", "choice")
+_MARK_RE = re.compile(r"Retry decision `([^`\s]+)` started Card `([^`\s]+)`\.")
 _CONTINUATION_LABEL = "- Retry continuation:"
 _CHANGE_RE = re.compile(r"^- Current Change: (`[^`\n]+`)[ \t]*$", re.MULTILINE)
 _CONTINUATION_RE = re.compile(rf"^{_CONTINUATION_LABEL} `((?:automatic|manual)` of `[^`\n]+)`[ \t]*$", re.MULTILINE)
@@ -118,10 +117,11 @@ class Outcome(NamedTuple):
         return ":".join((self.disposition, self.reason, self.card_id or "-"))
 
 
-def outcome_card(key: str) -> Optional[str]:
-    """The Card an `Outcome.key` is about."""
-    card = key.rpartition(":")[2]
-    return None if card in ("", "-") else card
+def retired(key: str) -> Optional[Outcome]:
+    """The outcome ``key`` again when it ended the decision's automatic start: a later check only observes."""
+    disposition, reason, card = (key.split(":") + ["", ""])[:3]
+    return Outcome(disposition, reason, "the automatic start ended", card_id=None if card == "-" else card) \
+        if disposition in ("stale", "unproven", "conflict") else None
 
 
 def target_label(repo: str, target: Mapping[str, Any]) -> str:
@@ -175,10 +175,11 @@ def delivery_change(target: Mapping[str, Any], live: LiveDelivery) -> Optional[s
                       f"on {live.base_branch or 'missing'}, {live.state})")
 
 
-def admission(pins: Mapping[str, Any], card_id: str, origin: str) -> dict[str, Any]:
-    """What the last check before Card ``card_id`` commits must have observed for it to be the decision's action."""
+def admission(pins: Mapping[str, Any], card_id: str, origin: str, policy: Any = None) -> dict[str, Any]:
+    """What the last check before Card ``card_id`` commits must have observed for it to be the decision's action, and the
+    publish ``policy`` its Card was written for."""
     return {"card_id": card_id, "origin": origin, "delivery": target_label(pins["repo"]["repo"], pins["target"]),
-            "base_branch": pins["target"]["base_branch"]}
+            "base_branch": pins["target"]["base_branch"], "publish_policy": policy}
 
 
 def observed_drift(pins: Mapping[str, Any], live: Optional[LiveDelivery]) -> Optional[dict[str, Any]]:
@@ -205,8 +206,9 @@ def reviewed_gaps(pins: Mapping[str, Any], reviewed: Optional[Mapping[str, Any]]
         return []
     change, target, build = reviewed["change"], pins.get("target") or {}, pins.get("build") or {}
     where = "branch" if change["pr_number"] is None else "pr_number"
+    judged, run = reviewed.get("assessment"), pins.get("assessment")
     pairs = {
-        "effect": (reviewed["effect"], pins.get("effect")), "mode": (reviewed["mode"], pins.get("mode")),
+        "assessment run": (judged, judged and run), "effect": (reviewed["effect"], pins.get("effect")), "mode": (reviewed["mode"], pins.get("mode")),
         "Build": ((reviewed["build_card_id"], reviewed["build_run_id"]), (build.get("card_id"), build.get("run_id"))),
         "delivery": ((change["pr_number"], change[where], reviewed["reviewed_head_sha"]),
                      (target.get("pr_number"), target.get(where), target.get("head_sha"))),
@@ -234,6 +236,18 @@ def first_action_key(decision_id: str) -> str:
     return f"retry-continuation:{decision_id}"
 
 
+def commit_mark(decision_id: str, card_id: str) -> str:
+    """The comment on the assessment Card that commits with the first action's Card, so that it outlives that Card and is
+    never there without one."""
+    return f"Retry decision `{decision_id}` started Card `{card_id}`."
+
+
+def marked_card(comment: Any) -> Optional[tuple[str, str]]:
+    """``(decision, Card)`` of a `commit_mark`."""
+    found = _MARK_RE.fullmatch(str(comment))
+    return None if found is None else (found[1], found[2])
+
+
 def names_decision(card: Mapping[str, Any], decision_id: str) -> bool:
     """Is the Card's header stamped with the decision?"""
     return decision_id in (parse_retry_decision_stamp(card.get("body")), parse_amendment_stamp(card.get("body")))
@@ -250,17 +264,18 @@ def _build_binds(card: Mapping[str, Any], pins: Mapping[str, Any], decision_id: 
     return classify_phase_from_card(card) == "build" and parse_retry_decision_stamp(body) == decision_id \
         and (route if bound is None else route._replace(base_branch=bound[0])) == want \
         and sorted(owed) == sorted(pins.get("owed") or ()) \
-        and (want.seed_branch is None or decision_id[2:10] in str(card.get("branch_name")))
+        and decision_id[2:10] in str(card.get("branch_name"))
 
 
-def _binds(card: Mapping[str, Any], pins: Mapping[str, Any], decision_id: str, section: str,
+def _binds(card: Mapping[str, Any], pins: Mapping[str, Any], decision_id: str, sections: Sequence[str],
            admitted: Optional[Mapping[str, Any]]) -> bool:
-    """Does the Card prove exactly what was approved: its scope, delivery, obligations and the decision's ``section``, and
-    was it ``admitted`` on just that?"""
+    """Does the Card prove exactly what was approved: its scope, delivery, obligations and the ``sections`` it was given,
+    and was it ``admitted`` on just that?"""
     unit, body, repo = pins.get("unit"), str(card.get("body")), pins["repo"]["repo"]
     stamp = parse_continuation_stamp(body)
-    if stamp is None or admitted is None or section not in body or stamp[1] != target_label(repo, pins["target"]) \
-            or {k: v for k, v in admitted.items() if k != "observed_at"} != admission(pins, str(card["id"]), stamp[0]) \
+    if stamp is None or admitted is None or any(s not in body for s in sections) or stamp[1] != target_label(repo, pins["target"]) \
+            or {k: v for k, v in admitted.items() if k != "observed_at"} != admission(
+                pins, str(card["id"]), stamp[0], admitted.get("publish_policy")) \
             or assessment_stamps(body) != (repo, pins["workstream"], unit) or not stamped_for(body, unit):
         return False
     if FIRST_ACTION[pins["effect"]] == "build":
@@ -270,45 +285,44 @@ def _binds(card: Mapping[str, Any], pins: Mapping[str, Any], decision_id: str, s
             card, workstream=pins["workstream"], unit=unit, reason=AMENDMENT_REASON[pins["choice"]], decision_id=decision_id)
 
 
-def first_action_card(cards: Sequence[Mapping[str, Any]], pins: Mapping[str, Any], decision_id: str,
-                      recorded_cards: Sequence[str]) -> Optional[Mapping[str, Any]]:
-    """The oldest of ``cards`` (every status and assignee) that used the decision, else ``None``: by its stamp, or, when its
-    text was changed since, by the key it was created with or the Trail's record of it."""
-    keys = (first_action_key(decision_id), amendment_idempotency_key(str(pins.get("workstream")), pins.get("unit"), decision_id))
-    used = board_order([c for c in cards if names_decision(c, decision_id) or c.get("idempotency_key") in keys
-                        or str(c["id"]) in recorded_cards])
-    return used[0] if used else None
+class History(NamedTuple):
+    """All the stores say of the Cards a decision started: every Card of its Workstream (any status and assignee), those its
+    assessment Card names (`commit_mark`; ``None``: that Card is gone), those the Trail says were spawned for it and what
+    the last attempt was ``admitted`` on, which alone proves no commit."""
+
+    cards: Sequence[Mapping[str, Any]]
+    marked: Optional[Sequence[str]]
+    spawned: Sequence[str] = ()
+    admitted: Optional[Mapping[str, Any]] = None
 
 
-def existing_action(cards: Sequence[Mapping[str, Any]], pins: Mapping[str, Any], decision_id: str,
-                    recorded_cards: Sequence[str], section: str = "", admitted: Optional[Mapping[str, Any]] = None
-                    ) -> Optional[Outcome]:
-    """The outcome a Card already created under the decision settles (``None``: there is none). ``recorded_cards`` are
-    the Cards the Trail says were created for it: one the board no longer has is no permission to repeat it. ``section`` is
-    what the decision tells its Card, ``admitted`` what the last check before one committed observed (`admission`)."""
-    held = {str(c["id"]) for c in cards}
-    lost = [c for c in recorded_cards if c not in held]
-    if lost:
-        return Outcome("conflict", "card_missing", "the Decision Trail records a Card for this decision that the board "
-                       "no longer has; it is not created again", release="settle this decision by hand", card_id=str(lost[0]))
-    card = first_action_card(cards, pins, decision_id, recorded_cards)
-    if card is not None and not pin_gaps(pins) and _binds(card, pins, decision_id, section, admitted):
+def committed_action(seen: History, pins: Mapping[str, Any], decision_id: str, sections: Sequence[str] = ()
+                     ) -> tuple[Optional[Outcome], Optional[Mapping[str, Any]]]:
+    """``(outcome, Card)`` of what was started under the decision, whoever asked and whatever is allowed now. ``queued``: its
+    one first action, proven by the board, its admission and its text. ``(None, None)``: provably nothing, because the board
+    that would name a committed Card names none. Anything else is a conflict. ``sections`` are what its Card was given."""
+    held, tried = {str(c["id"]) for c in seen.cards}, str((seen.admitted or {}).get("card_id") or "")
+    named = [*(seen.marked or ()), *seen.spawned, *([tried] if tried and seen.marked is None else [])]
+    lost = next((c for c in named if c not in held), None)
+    if lost is not None:
+        return Outcome("conflict", "card_missing", "a Card was created for this decision that the board no longer has; it is not "
+                       "created again", release="settle this decision by hand", card_id=lost), None
+    used = board_order([c for c in seen.cards if names_decision(c, decision_id) or str(c["id"]) in named])
+    if not used:
+        return None, None
+    card, card_id = used[0], str(used[0]["id"])
+    if not pin_gaps(pins) and seen.marked in (None, [card_id]) and _binds(card, pins, decision_id, sections, seen.admitted):
         return Outcome("queued", "first_action", "the first action this decision allows exists", "the Kanban dispatcher",
-                       "follow the linked Card", str(card["id"]))
-    if card is not None:
-        return Outcome("conflict", "other_action", "a Card created under this decision does not prove the reviewed "
-                       "delivery, scope and obligations it was decided on; nothing else starts",
-                       release="settle that Card by hand" + (f", then {DECIDE_AGAIN}" if pin_gaps(pins) else ""), card_id=str(card["id"]))
-    return None
+                       "follow the linked Card", card_id), card
+    return Outcome("conflict", "other_action", "a Card created under this decision does not prove the reviewed delivery, scope "
+                   "and obligations it was decided on; nothing else starts", release="settle that Card by hand" + (
+                       f", then {way_on(pins)}" if pin_gaps(pins) else ""), card_id=card_id), card
 
 
-def allows_later_build(card: Optional[Mapping[str, Any]], pins: Mapping[str, Any], decision_id: str,
-                       admitted: Optional[Mapping[str, Any]]) -> bool:
-    """May a Build the Retry limit just allowed be a *later* one, after the decision's first action ``card``? Only under a
-    decision that allows more than one, whose rejection and budget rules then judge the new round by its own evidence, and
-    only after a Card that was ``admitted``."""
-    return card is not None and names_decision(card, decision_id) and (admitted or {}).get("card_id") == str(card["id"]) \
-        and pins.get("effect") in ("directed_build", "amendment")
+def allows_later_build(found: Optional[Outcome], pins: Mapping[str, Any]) -> bool:
+    """May a Build the Retry limit just allowed be a *later* one? Only after the proven first action of a decision that allows
+    more than one, whose rejection and budget rules then judge the new round by its own evidence."""
+    return found is not None and found.disposition == "queued" and pins.get("effect") in ("directed_build", "amendment")
 
 
 def continuation_step(pins: Mapping[str, Any], live: Mapping[str, Any]) -> Optional[Outcome]:
@@ -325,11 +339,12 @@ def unproven(pins: Mapping[str, Any]) -> Optional[Outcome]:
                    release=way_on(pins)) if gaps else None
 
 
-def way_on(pins: Mapping[str, Any], *, ended: bool = False) -> str:
-    """What still leads on once the pinned decision starts nothing; ``ended``: its assessment ran again already."""
+def way_on(pins: Mapping[str, Any], *, ended: bool = False, archived: Optional[str] = None) -> str:
+    """What still leads on once the pinned decision starts nothing; ``ended``: its assessment ran again already;
+    ``archived``: its reviewed Build, when that was archived since."""
     if ended or pin_gaps(pins):
-        return DECIDE_AGAIN
-    again = [] if pins.get("reviewed") else [f"run the assessment Card again to end this decision, then {DECIDE_AGAIN}"]
+        return decide_again(archived)
+    again = [] if pins.get("reviewed") else [f"run the assessment Card again to end this decision, then {decide_again(archived)}"]
     return "; or ".join(["restore what was reviewed and request the action by hand", *again])
 
 
@@ -370,12 +385,17 @@ def replaces_escalation(outcome: Outcome) -> bool:
     return outcome.disposition in ("queued", "handoff", "escalated")
 
 
-def elapsed(recorded: float, now: float, created: Optional[float]) -> Optional[float]:
-    """The longest time that can have passed from the recorded decision to its Card (``created``, a whole second) or, without
-    one, to ``now``; ``None`` when the clocks contradict that order."""
-    if now < recorded or created is not None and (created + 1 <= recorded or created > now):
+def elapsed(recorded: float, now: float, created: Optional[float], observed: Optional[float] = None) -> Optional[float]:
+    """The longest time that can have passed from the recorded decision to its Card, which exists only once its last check
+    ``observed`` the delivery, whatever second it was ``created`` in; or, without a Card, to ``now``. ``None`` when the clocks
+    contradict that order or do not say when it was."""
+    if now < recorded:
         return None
-    return (now if created is None else min(created + 1, now)) - recorded
+    if created is None:
+        return now - recorded
+    if observed is None or created + 1 <= recorded or created > now or not recorded - 1 < observed < now + 1:
+        return None
+    return max(min(created + 1, now), observed) - recorded
 
 
 def timely(outcome: Outcome, origin: str, elapsed_s: Optional[float]) -> bool:

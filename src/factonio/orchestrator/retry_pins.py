@@ -2,12 +2,14 @@
 
 `read_pins` gathers that evidence, pinned in the decision's own append transaction by `retry_continuation.pin_decision`: reads
 only, no forge, no Git process.
-`admit_first_action` is the one answer about a pinned decision for both spawn paths (`build.spawn_build_guards` and
-`retry_limit.spawn_amendment_locked`), so for a manual request, a replay and `retry_continuation`'s drain alike, under
-`kanban_spawn_lock`: not pinned (the older rules), owed (exactly the reviewed delivery), used (never again), a later Build
-the decision still allows, or refused. Whatever is stale, missing or unreadable refuses; it is never an ordinary request.
-Its `fence` is the last admission check: stored evidence first, then the live delivery, whose observation is kept
-(`retry_continuations.record_admission`) before the Card commits.
+Two questions are kept apart, for a manual request, a replay and `retry_continuation`'s drain alike, under `kanban_spawn_lock`.
+`settled_action` reads what was committed under the decision, whatever is allowed now. The board answers it: the first
+action's Card commits together with a comment on the assessment Card that names it, which outlives that Card. An admission in
+the Trail or a missing Card proves neither a commit nor a rollback. `admit_first_action` then says whether one may start now,
+for both spawn paths (`build.spawn_build_guards` and `retry_limit.spawn_amendment_locked`): only after proven absence, on
+unchanged evidence. Whatever is stale, missing or unreadable refuses; it is never an ordinary request. Its `fence` is the last
+admission check, with the registration and settings locked: stored evidence first, then the live delivery, whose observation is
+kept (`retry_continuations.record_admission`) before the Card commits.
 The rules are `verification.retry_wake_notice`'s.
 """
 
@@ -16,16 +18,18 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
-from ..config.config import resolve_publish_policy
+from ..config.config import PLUGIN_ID, load_settings, repos_store_lock, resolve_publish_policy, settings_lock
 from ..foundation.host_bindings import AdmittedAmendment
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, board_generation, load_runs_by_task, open_board_ro, query_workstream_cards, resolve_kanban_db_path,
+    KANBAN_WORKSTREAM_COLUMN, board_generation, host_add_comment, load_runs_by_task, open_board_ro, query_workstream_cards,
+    read_snapshot, resolve_kanban_db_path,
 )
 from ..foundation.vocabulary import SPECIALIST_PHASE, VERIFY_PHASES, StateUnknown, WORKSTREAM_BOARD_DECISION
 from ..repos.forge import FORGE_ERRORS, inspect_forge_change_identity
@@ -42,15 +46,15 @@ from ..verification.retry_assessment import (
     parse_amendment_stamp, parse_retry_decision_stamp, render_decision,
 )
 from ..verification.retry_wake_notice import (
-    FIRST_ACTION, LiveDelivery, Outcome, admission, allows_later_build, change_label, continuation_stamp_line, continuation_step,
-    delivery_change, existing_action, first_action_card, outcome_card, parse_continuation_stamp, pin_gaps, render_continuation,
-    rerun_only, reviewed_gaps, target_label, unproven,
+    FIRST_ACTION, History, LiveDelivery, Outcome, admission, allows_later_build, change_label, commit_mark, committed_action,
+    continuation_stamp_line, continuation_step, delivery_change, marked_card, parse_continuation_stamp, pin_gaps,
+    render_continuation, rerun_only, reviewed_gaps, target_label, unproven,
 )
 from ..verification.review_correction import (
     BASE_DECISIONS, REVIEWED_BASE, FindingFacts, RetryRoute, ReviewTarget, continuation_route, delivered_target, delivery_target, recorded_base,
     round_reviewed, round_target,
 )
-from .common import facade
+from .common import AutomaticStart, facade, publish_line
 from .finding_retry import NO_ROUTE, ReviewedStart, SelectedRetry, change_publication, finding_facts
 from .guards import StoreUnreadable, decision_section, mechanical_receipts, resolved_mode
 from .integration import bound_build_base, checkout_path, current_binding
@@ -64,8 +68,8 @@ LIVE_READ_S = 10.0  # one hosted identity read; the last one holds the board's w
 
 
 class FirstAction(NamedTuple):
-    """The admitted first action of a pinned decision: the reviewed delivery it continues, its header line (``""`` for one
-    by hand after a re-run of the assessment) and what binds its Card to that delivery until it is committed."""
+    """The admitted first action of a pinned decision: the reviewed delivery it continues, its header line and what binds its
+    Card to that delivery until it is committed."""
 
     pins: Mapping[str, Any]
     route: RetryRoute
@@ -258,13 +262,18 @@ def evidence_token(repo: Mapping[str, Any], workstream: str, unit: Optional[str]
 # --- the first action ---------------------------------------------------------------------------------------------------
 
 
-def every_card(board: Optional[str], workstream: str) -> list[dict[str, Any]]:
-    """Every Card of ``workstream`` in any status and of any assignee; raises when the board cannot be read."""
-    with open_board_ro(board) as conn:
-        return [dict(r) for r in conn.execute(
+def _board_history(board: Optional[str], workstream: str) -> tuple[list[dict[str, Any]], list[tuple[str, str, str]]]:
+    """``(every Card of ``workstream`` in any status and of any assignee, (commented Card, decision, Card) of each
+    `commit_mark` there)`` in one snapshot; raises when the board cannot be read."""
+    with open_board_ro(board) as conn, read_snapshot(conn):
+        cards = [dict(r) for r in conn.execute(
             f"SELECT rowid AS seq, id, title, body, skills, status, created_at, idempotency_key, branch_name, session_id, "
             f"current_run_id FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? ORDER BY created_at, rowid",
             (workstream,)).fetchall()]
+        comments = conn.execute(
+            f"SELECT c.task_id, c.body FROM task_comments c JOIN tasks t ON t.id = c.task_id WHERE t.{KANBAN_WORKSTREAM_COLUMN} = ? "
+            "AND c.author = ? ORDER BY c.id", (workstream, PLUGIN_ID)).fetchall()
+    return cards, [(str(r["task_id"]), *mark) for r in comments if (mark := marked_card(r["body"])) is not None]
 
 
 def card_runs(board: Optional[str], card_id: str) -> list[dict[str, Any]]:
@@ -277,16 +286,9 @@ def _spawned_under(row: Mapping[str, Any]) -> Any:
     return row["evidence"].get("retry_decision_id") or row["evidence"].get("decision_id")
 
 
-def recorded_cards(workstream: str, decision_id: str) -> list[str]:
-    """The Cards the Trail records as created under the decision: by their spawn, or by a check that found one."""
-    rows = query_decisions_in_append_order(SPAWNS, workstream=workstream)
-    item = retry_continuation(decision_id)
-    seen = None if item is None else outcome_card(item.outcome)
-    return [*(str(r["card_id"]) for r in rows if _spawned_under(r) == decision_id), *([] if seen is None else [seen])]
-
-
-def _told(pins: Mapping[str, Any], decision_id: str) -> str:
-    """The section the decision's Card carries, from the recorded decision and the accepted assessment alone."""
+def _told(pins: Mapping[str, Any], decision_id: str, policy: Any) -> list[str]:
+    """What the decision's Card carries, from the recorded decision, the accepted assessment and the reviewed delivery alone:
+    the decision's section and, for a Build, that delivery and how it is handed over under the publish ``policy``."""
     row = [r for r in query_decisions_in_append_order((RETRY_LIMIT_DECISION,), workstream=pins["workstream"])
            if str(r["id"]) == decision_id]
     decision = governing_decision(row, pins["unit"])
@@ -294,18 +296,31 @@ def _told(pins: Mapping[str, Any], decision_id: str) -> str:
         raise StoreUnreadable("the recorded Retry-limit decision cannot be read")
     said = pins["accepted"]["outcome"]
     if FIRST_ACTION[pins["effect"]] == "amendment":
-        return render_decision(decision, said)
+        return [render_decision(decision, said)]
     judged = [{"id": pins["assessment"]["run_id"], "metadata": said}]
-    return decision_section(decision, {decision["assessment_card_id"]: judged}, pins["mode"])
+    return [decision_section(decision, {decision["assessment_card_id"]: judged}, pins["mode"]),
+            render_continuation(pins, decision_id), _publication(pins, policy),
+            "" if pins["integration"] else publish_line(str(policy), None)]
+
+
+def _publication(pins: Mapping[str, Any], policy: Any) -> str:
+    target = ReviewTarget(**pins["target"])
+    return "" if target.pr_number is None else change_publication(
+        str(pins["repo"]["repo"]), target, pins["route"]["base_branch"], pushes=policy != "ask")
 
 
 def settled_action(board: Optional[str], pins: Mapping[str, Any], decision_id: str) -> tuple[Optional[Outcome], Any]:
-    """``(what an already created first action settles, its Card)``, both ``None`` when there is none."""
-    cards, recorded = every_card(board, pins["workstream"]), recorded_cards(pins["workstream"], decision_id)
-    card = first_action_card(cards, pins, decision_id, recorded)
-    told = "" if card is None or pin_gaps(pins) else _told(pins, decision_id)
+    """`committed_action` of the decision as the stores record it now: the one reading of it for every caller."""
     item = retry_continuation(decision_id)
-    return existing_action(cards, pins, decision_id, recorded, told, None if item is None else item.admitted), card
+    admitted = None if item is None else item.admitted
+    spawned = [str(r["card_id"]) for r in query_decisions_in_append_order(SPAWNS, workstream=pins["workstream"])
+               if _spawned_under(r) == decision_id]
+    cards, marks = _board_history(board, pins["workstream"])
+    source = None if item is None else item.assessment_card_id
+    marked = [card for on, decided, card in marks if (on, decided) == (source, decision_id)]
+    return committed_action(
+        History(cards, marked if any(str(c["id"]) == source for c in cards) else None, spawned, admitted), pins, decision_id,
+        [] if admitted is None or pin_gaps(pins) else _told(pins, decision_id, admitted.get("publish_policy")))
 
 
 def live_delivery(repo: Mapping[str, Any], pins: Mapping[str, Any]) -> LiveDelivery:
@@ -362,13 +377,29 @@ def _require_route(pins: Mapping[str, Any], asked: RetryRoute) -> RetryRoute:
     return route
 
 
-def _unlocked(pins: Mapping[str, Any]) -> tuple[Any, ...]:
-    """What identifies the stored evidence that a held board transaction does not keep from changing."""
-    return newest_row(pins["workstream"]), spec_token(pins["workstream"])
+def settings_now(pins: Mapping[str, Any]) -> tuple[Any, ...]:
+    """The Repository's whole entry and the plugin's settings: what every other admission check was judged by."""
+    return facade().get_repo(pins["repo"]["slug"]), load_settings(use_root=True)
+
+
+def last_look(pins: Mapping[str, Any], judged: tuple[Any, ...], *, board: Optional[str], by_hand: bool = False
+              ) -> tuple[datetime, Optional[int]]:
+    """``(when the reviewed delivery was last seen live, the Workstream's newest Trail row then)``: the stored evidence is
+    checked first, the live delivery last. The Trail and `spec.md` are not locked meanwhile, so whatever is recorded there
+    during that read starts over; so do settings other than those ``judged``."""
+    def stored() -> tuple[Any, ...]:
+        return settings_now(pins), newest_row(pins["workstream"]), spec_token(pins["workstream"])
+    current, before = registered(pins), stored()
+    require_current(current, pins, board=board, by_hand=by_hand)
+    require_live_delivery(current, pins)
+    observed = datetime.now(timezone.utc)
+    if stored() != before or before[0] != judged:
+        raise StoreUnreadable("something was recorded or a setting changed while this was checked; nothing was created. Ask again")
+    return observed, before[1]
 
 
 def admit_first_action(repo: Mapping[str, Any], decision_id: Optional[str], *, board: Optional[str], action: str = "build",
-                       asked: RetryRoute = NO_ROUTE, automatic: bool = False) -> Optional[FirstAction]:
+                       asked: RetryRoute = NO_ROUTE, start: Optional[AutomaticStart] = None) -> Optional[FirstAction]:
     """The first ``action`` of a pinned decision, once nothing was started under it, its evidence is unchanged, ``asked``
     does not contradict it and its delivery is live. ``None``, so the existing guards alone decide: a decision recorded
     without a schedule, or a later Build of one that allows several (`allows_later_build`). Everything else is
@@ -377,74 +408,70 @@ def admit_first_action(repo: Mapping[str, Any], decision_id: Optional[str], *, b
     item = None if decision_id is None else retry_continuation(decision_id)
     if item is None:
         return None
-    pins, key = item.pins, item.decision_id
-    found, card = settled_action(board, pins, key)
-    gap = unproven(pins)
-    if gap is None and found is not None and found.reason != "card_missing" and action == "build" \
-            and allows_later_build(card, pins, key, item.admitted):
+    pins, key, source = item.pins, item.decision_id, item.assessment_card_id
+    found = settled_action(board, pins, key)[0]
+    if action == "build" and allows_later_build(found, pins):
         return None
-    refused = found or gap
+    refused = found or unproven(pins)
     if refused is not None:
         raise ContinuationRefused(refused)
     if FIRST_ACTION[pins["effect"]] != action:
         raise ValueError(f"the owner's Retry-limit decision {key} allows no {action} as its first action; nothing was created")
-    again = require_current(repo, pins, board=board, by_hand=not automatic)
-    route, origin = _require_route(pins, asked), "automatic" if automatic else "manual"
+    registered(pins)
+    judged = settings_now(pins)
+    if judged[0] != repo:
+        raise StoreUnreadable("the Repository's settings changed meanwhile; nothing was created. Ask again")
+    again = require_current(repo, pins, board=board, by_hand=start is None)
+    route, origin = _require_route(pins, asked), "manual" if start is None else "automatic"
     require_live_delivery(repo, pins)
 
-    def fence(card_id: str) -> None:
-        """Everything above once more, as the last step of the Card's own board transaction, which board writes wait for:
-        the stored evidence first, the live delivery last. The Trail and `spec.md` are not locked meanwhile, so whatever is
-        recorded there during that read starts over. Git and the forge may move after it: the Card stays on what was
-        observed, and that observation is on record before the Card commits."""
-        current, stored = registered(pins), _unlocked(pins)
-        require_current(current, pins, board=board, by_hand=again)
-        require_live_delivery(current, pins)
-        observed_at = datetime.now(timezone.utc).isoformat()
-        if _unlocked(pins) != stored:
-            raise StoreUnreadable("something was recorded while the reviewed delivery was read; nothing was created. Ask again")
-        record_admission(key, {**admission(pins, card_id, origin), "observed_at": observed_at})
-    start = ReviewedStart(key[2:10], pins["target"]["head_sha"], fence, item.assessment_card_id, key)
-    stamp = "" if again else continuation_stamp_line(origin, target_label(pins["repo"]["repo"], pins["target"]))
-    return FirstAction(pins, route, stamp, start)
+    @contextmanager
+    def fence() -> Iterator[Callable[[Any, str], None]]:
+        """Everything above once more, as the last step of the Card's own board transaction, which board writes wait for. The
+        registration and the settings stay locked until that commits. Git and the forge may move after the last look: the
+        Card stays on what was observed, and that is on record before the Card commits."""
+        def last(conn: Any, card_id: str) -> None:
+            host_add_comment()(conn, source, PLUGIN_ID, commit_mark(key, card_id))
+            observed, newest = last_look(pins, judged, board=board, by_hand=again)
+            admitted = {**admission(pins, card_id, origin, resolve_publish_policy(repo=dict(repo))), "observed_at": observed.isoformat()}
+            record_admission(key, admitted, pins["workstream"], newest, start and start.claimed)
+        with settings_lock(), repos_store_lock():
+            yield last
+    return FirstAction(pins, route, continuation_stamp_line(origin, target_label(pins["repo"]["repo"], pins["target"])),
+                       ReviewedStart(key[2:10], pins["target"]["head_sha"], fence, source, key))
 
 
-def admit_amendment(repo: Mapping[str, Any], decision_id: Optional[str], *, board: Optional[str], automatic: bool
-                    ) -> AdmittedAmendment:
+def admit_amendment(repo: Mapping[str, Any], decision_id: Optional[str], *, board: Optional[str],
+                    start: Optional[AutomaticStart] = None) -> AdmittedAmendment:
     """What the amendment of a decision continues, or the Card a pinned one already started, archived or not.
     ``ValueError`` when what it started is another Card or is gone. An unpinned decision has neither."""
     item = None if decision_id is None else retry_continuation(decision_id)
     found = None if item is None else settled_action(board, item.pins, item.decision_id)[0]
     if found is not None and found.disposition == "queued":
         return AdmittedAmendment(found.card_id)
-    first = admit_first_action(repo, decision_id, board=board, action="amendment", automatic=automatic)
+    first = admit_first_action(repo, decision_id, board=board, action="amendment", start=start)
     return AdmittedAmendment() if first is None else AdmittedAmendment(
         None, first.stamp, first.start.fence,
         change_label(first.pins["repo"]["repo"], first.pins["target"]), first.start.source_card)
-
-
-def _used_by(card: Mapping[str, Any], workstream: str) -> Optional[str]:
-    """The decision a Card was created under: by its stamp, else by the Trail's record of its spawn."""
-    body = card.get("body")
-    return parse_retry_decision_stamp(body) or parse_amendment_stamp(body) or next(
-        (str(d) for r in query_decisions_in_append_order(SPAWNS, workstream=workstream)
-         if str(r["card_id"]) == str(card["id"]) and (d := _spawned_under(r))), None)
 
 
 def replayed_first_action(card_id: str, workstream: str, unit: Optional[str], *, board: Optional[str], asked: RetryRoute
                           ) -> Optional[RetryRoute]:
     """The route of the Card ``card_id`` a replayed key names when it is a pinned decision's first action: it is then only
     read back, for exactly the same request. ``None`` for any other Card; ``ValueError`` when it proves no such action or
-    ``asked`` or ``unit`` contradicts it."""
-    card = next((c for c in every_card(board, workstream) if str(c["id"]) == card_id), None)
-    decision_id = None if card is None else _used_by(card, workstream)
+    ``asked`` or ``unit`` contradicts it. The Card's own stamp, its `commit_mark` or its spawn row names the decision."""
+    cards, marks = _board_history(board, workstream)
+    body = next((c["body"] for c in cards if str(c["id"]) == card_id), None)
+    named = [parse_retry_decision_stamp(body), parse_amendment_stamp(body), *(d for _, d, card in marks if card == card_id),
+             *(_spawned_under(r) for r in query_decisions_in_append_order(SPAWNS, workstream=workstream) if str(r["card_id"]) == card_id)]
+    decision_id = next((str(d) for d in named if d), None)
     item = None if decision_id is None else retry_continuation(decision_id)
     if item is None:
-        if card is not None and parse_continuation_stamp(card["body"]) is not None:
+        if parse_continuation_stamp(body) is not None:
             raise ValueError(f"the idempotency_key names Card {card_id}, whose Retry decision cannot be proven; nothing was created")
         return None
     found, first = settled_action(board, item.pins, item.decision_id)
-    if found is None or str(first["id"] if first else "") != card_id:
+    if found is None or card_id != str((first or {}).get("id")) and card_id not in [c for _, d, c in marks if d == decision_id]:
         return None
     if found.disposition != "queued":
         raise ContinuationRefused(found)
@@ -453,12 +480,11 @@ def replayed_first_action(card_id: str, workstream: str, unit: Optional[str], *,
     return _require_route(item.pins, asked)
 
 
-def continued_build(repo: Mapping[str, Any], first: FirstAction, decision_id: str) -> SelectedRetry:
-    """The parts of the Build Card that continues the reviewed delivery."""
-    target = ReviewTarget(**first.pins["target"])
-    pushes = resolve_publish_policy(repo=dict(repo)) != "ask"
-    return SelectedRetry(first.route, "", render_continuation(first.pins, decision_id), "" if target.pr_number is None else
-                         change_publication(str(repo["repo"]), target, first.route.base_branch, pushes=pushes))
+def continued_build(repo: Mapping[str, Any], first: FirstAction, decision_id: str, selected: Optional[SelectedRetry]) -> SelectedRetry:
+    """The parts of the Build Card that continues the reviewed delivery, with those of the ``selected`` findings."""
+    more = selected or SelectedRetry(first.route)
+    return more._replace(route=first.route, section=render_continuation(first.pins, decision_id) + more.section,
+                         publication=_publication(first.pins, resolve_publish_policy(repo=dict(repo))), reviewed=first.start)
 
 
 def registered(pins: Mapping[str, Any]) -> dict[str, Any]:

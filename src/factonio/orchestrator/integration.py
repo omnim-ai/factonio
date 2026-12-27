@@ -14,7 +14,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import validate_default_branch
 from ..foundation.vocabulary import BINDING_KEY
 from ..repos import integration_view
-from ..repos.git_ops import LocalCreation, create_branch_at, seed_local_branch, verify_commit
+from ..repos.git_ops import LocalCreation, fetch_refspec, seed_local_branch, verify_commit
 from ..repos.pause_gate import recorded_workstream, records_change, workstream_binding
 from ..repos.repo_fields import INTEGRATION_FIELDS
 from ..verification.delivery_target import DeliveryBinding, integration_stamp, stamped_integration
@@ -85,31 +85,34 @@ def _card_branch(project_slug: str, kind: str, token: Optional[str] = None) -> s
     return f"{project_slug}/{kind}-{token or uuid.uuid4().hex[:8]}"
 
 
-def seed_card_branch(repo_path: str, project_slug: str, kind: str, source: str, *, refusal: Optional[str],
-                     token: Optional[str] = None) -> tuple[str, dict[str, Any]]:
+def seed_card_branch(repo_path: str, project_slug: str, kind: str, source: str, *, refusal: Optional[str]
+                     ) -> tuple[str, dict[str, Any]]:
     """``(name, seed_stacked_branch result)`` of a fresh local ``kind`` branch at ``source`` for a Card's worktree. When
-    nothing was seeded, ``refusal`` is raised as a ``ValueError`` with the reason; ``None`` leaves that to the caller.
-    ``token`` names the branch, so an interrupted request that comes back takes the branch it had seeded."""
+    nothing was seeded, ``refusal`` is raised as a ``ValueError`` with the reason; ``None`` leaves that to the caller."""
     from ..repos import seed_stacked_branch
 
-    name = _card_branch(project_slug, kind, token)
+    name = _card_branch(project_slug, kind)
     seed = seed_stacked_branch(repo_path, source, name)
-    if token and seed.get("already_exists"):
-        seed = {**seed, "seeded": True}
     if refusal is not None and not seed.get("seeded"):
         raise ValueError(f"{refusal}: {seed.get('reason')}")
     return name, seed
 
 
-def seed_reviewed_branch(repo_path: str, project_slug: str, kind: str, token: str, head_sha: str) -> str:
-    """The local branch of a decision's first Build, at exactly the reviewed commit wherever the reviewed branch is now. An
-    interrupted request that comes back takes the one it had made; ``ValueError`` (no Card) when it cannot be made."""
+def seed_reviewed_branch(repo_path: str, project_slug: str, kind: str, token: str, head_sha: str,
+                         created: list[LocalCreation]) -> str:
+    """The local branch of a decision's first Build, at exactly the reviewed commit wherever the reviewed branch or Change is
+    now; a commit this checkout lacks is fetched by its id. An interrupted request that comes back takes the branch it had
+    made; one made now adds its receipt to ``created``. ``ValueError`` (no Card) when it cannot be made: no other start
+    stands in for it, and a branch of that name at another commit stays as it is."""
     cwd, name = Path(repo_path).expanduser(), validate_default_branch(_card_branch(project_slug, kind, token))
-    if verify_commit(cwd, f"refs/heads/{name}") != head_sha:
-        try:
-            create_branch_at(cwd, name, head_sha)
-        except (RuntimeError, OSError, subprocess.SubprocessError):
-            raise ValueError(f"No Build was created: local branch {name!r} could not start at the reviewed commit") from None
+    try:
+        if verify_commit(cwd, head_sha) is None and not (fetch_refspec(cwd, "origin", head_sha) and verify_commit(cwd, head_sha)):
+            raise ValueError("the checkout lacks that commit and origin did not give it")
+        if verify_commit(cwd, f"refs/heads/{name}") != head_sha:
+            seed_local_branch(cwd, name, name, created, at=head_sha)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"No Build was created: local branch {name!r} could not start at the reviewed commit {head_sha}: "
+                         f"{exc}") from None
     return name
 
 

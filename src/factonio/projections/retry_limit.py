@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.retry_decision import Ended, is_reviewed
+from ..foundation.retry_decision import Ended, is_reviewed, owes_decision
 from ..foundation.vocabulary import ASSESS_PHASE, HOLDOUT_REDACTED
 from ..metrics.workstream_summary import block_display
 from ..verification.findings_ledger import (
@@ -404,7 +404,8 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
                               tasks=inp.tasks, runs=inp.runs) if inp.repo is not None else None
     directed = decision is not None and decision_effect(inp.mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(inp.tasks, decision, ctx.workstream, unit),
-                              budget=build_budget(entry, limit), runs=inp.runs, mode=inp.mode,
+                              budget=(False, "") if decision is None and owes_decision(inp.ended, unit, builds[-1]["id"])
+                              else build_budget(entry, limit), runs=inp.runs, mode=inp.mode,
                               reruns=0 if decision is None else epoch_charges(inp.records, ctx.workstream, unit,
                                                                               str(decision["id"])),
                               newest_rejected=directed and newest_build_rejected(

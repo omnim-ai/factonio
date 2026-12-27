@@ -26,7 +26,6 @@ from tests.test_findings_ledger import REPO, WS
 from factonio import trail as store  # the imports above put src/ on the path
 from factonio.config.config import spec_file_path
 from factonio.orchestrator import retry_continuation as rc
-from factonio.orchestrator.retry_limit import RetryLimitReached
 from factonio.trail import retry_continuations as rq
 from factonio.verification import retry_wake_notice as rn
 
@@ -75,18 +74,6 @@ class TestFirstAction(WorldCase):
                                   seen["action"]["status"], seen["action"]["running"], seen["reviewed_delivery"]),
                                  ("queued", "automatic", True, card["id"], "ready", False, f"{BRANCH}@{w.head}"))
 
-    def test_a_reviewed_decision_directs_its_first_action_by_the_instructions_alone(self):
-        quote = "> Remove the cache module.\n> - Keep the public name.\n"
-        for kwargs in ({"mode": "quick", "choice": "spec_conflict"}, {"unit": None, "choice": "different_approach"},
-                       {"hosted": True}, {}):
-            with self.subTest(**kwargs), retry_world(**kwargs) as w:
-                before = w.cards()
-                w.commit(reviewed=True)
-                self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
-                body = rows(FINDINGS, min(w.cards() - before))[0]["body"]
-                self.assertEqual((quote in body, WHY in body), (w.choice != "complete_fix", False))
-                self.assertEqual("re-read a on every request" in body, w.choice == "complete_fix", "the reviewed inventory")
-
     def test_reviewed_terms_that_contradict_the_evidence_start_nothing(self):
         from factonio.orchestrator import retry_review
 
@@ -94,14 +81,15 @@ class TestFirstAction(WorldCase):
         with retry_world() as w, mock.patch.object(retry_review, "review_retry_terms", lambda *a, **k: other_base(real(*a, **k))):
             before = w.cards()
             w.commit(reviewed=True)
-            self.assertEqual([(o.reason, "the base is not" in o.detail) for o in rc.drain(None)], [("missing_proof", True)])
+            self.assertEqual([(o.reason, all(f"the {name} is not" in o.detail for name in ("base", "assessment run")))
+                              for o in rc.drain(None)], [("missing_proof", True)])
             self.assertEqual(w.cards(), before)
 
     def test_a_verification_problem_is_one_pm_handoff_and_never_a_card(self):
         with retry_world(unit=None, choice="verification_problem") as w:
             before, tips = w.cards(), w.branches()
             w.commit()
-            self.assertEqual(drain_in_new_process(), ["handoff"])
+            drain_in_new_process(crash_after="handoff")  # recorded, but nobody heard of it
             w.make_due()
             self.assertEqual((rc.drain(None), w.cards(), w.branches()), ([], before, tips))
             (row,) = observations(w.decision_id)
@@ -111,38 +99,6 @@ class TestFirstAction(WorldCase):
             self.assertIs(row["evidence"]["within_target"], False, "a timely handoff alone is neither a Card nor a hold")
             self.assertEqual((len(hand["affected_findings"]), hand["repair_needed"]), (2, "Re-run the check with a cold cache"))
             self.assertIn(f"Verify `{BRANCH}@{w.head}` again", hand["recheck"])
-
-    def test_a_hosted_change_is_continued_only_while_it_is_open_at_its_reviewed_head_and_base(self):
-        moved = ({"head_sha": "d" * 40}, {"baseRefName": "release"}, {"state": "CLOSED"})
-        for fields in ({}, *moved):
-            with self.subTest(fields=fields), retry_world(hosted=True) as w:
-                before, tips = w.cards(), w.branches()
-                w.commit()
-                w.publish(**fields)
-                out = rc.drain(None)
-                self.assertEqual(w.branches(), tips, "a Change is updated, never replaced by a branch")
-                if fields:
-                    self.assertEqual(([o.reason for o in out], w.cards()), (["delivery_moved"], before))
-                    continue
-                self.assertEqual([o.disposition for o in out], ["queued"])
-                (new,) = w.cards() - before
-                body = rows(FINDINGS, new)[0]["body"]
-                self.assertIn(f"- Retry continuation: `automatic` of `{REPO}#7@{w.head}`\n", body)
-                self.assertNotIn("gh pr create", body)
-
-    def test_completion_reports_go_only_to_the_proven_driver(self):
-        for driver, routed in (("local", True), ("tui", True), ("none", False), ("ambiguous", False)):
-            with self.subTest(driver), retry_world(driver=driver) as w, \
-                    mock.patch.dict("os.environ", {"HERMES_SESSION_CHAT_ID": "somebody-else"}):
-                before = w.cards()
-                w.commit()
-                self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
-                (new,) = w.cards() - before
-                subs = rows("SELECT platform, chat_id FROM kanban_notify_subs WHERE task_id = ?", new)
-                self.assertEqual(subs, [{"platform": driver, "chat_id": SESSION}] if routed else [])
-                self.assertEqual(rows(FINDINGS, new)[0]["session_id"], SESSION if routed else None)
-                self.assertEqual(self.last(w)["action"]["completion_routing"], "recorded" if routed else "none proven")
-
 
 class TestInterruptionAndOverlap(WorldCase):
     def test_a_crash_after_any_step_is_recovered_without_a_second_action(self):
@@ -162,25 +118,6 @@ class TestInterruptionAndOverlap(WorldCase):
                 self.assertEqual(rows("SELECT chat_id FROM kanban_notify_subs WHERE task_id = ?", made), [{"chat_id": SESSION}])
                 self.assertEqual(w.charged(), 2, "its one Build is one more charged Retry")
                 self.assert_one_action(w, before)
-
-    def test_a_manual_request_first_is_the_first_action_even_archived(self):
-        from hermes_cli import kanban_db
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        for choice in ("complete_fix", "different_approach"):
-            for archived in (False, True):
-                with self.subTest(choice=choice, archived=archived), retry_world(choice=choice) as w:
-                    before = w.cards()
-                    w.commit()
-                    made = w.by_hand(idempotency_key="my-key")["task_id"]
-                    self.assertIn(f"- Retry continuation: `manual` of `{BRANCH}@{w.head}`\n", rows(FINDINGS, made)[0]["body"])
-                    if archived:
-                        with connect_closing() as conn:
-                            self.assertTrue(kanban_db.archive_task(conn, made))
-                    self.assertEqual(drain_in_new_process(), ["queued"])
-                    seen = self.last(w)
-                    self.assertEqual((seen["action"]["card_id"], seen["origin"], seen["within_target"]), (made, "manual", False))
-                    self.assert_one_action(w, before)
 
     def test_concurrent_drains_and_manual_requests_make_one_card(self):
         for choice in ("complete_fix", "different_approach"):
@@ -217,16 +154,6 @@ class TestStaleAuthority(WorldCase):
         self.assertIs(self.last(w)["within_target"], False)
         return self.last(w)
 
-    def test_a_rerun_of_the_same_assessment_card_transfers_no_authority(self):
-        with retry_world() as w:
-            w.commit()
-            w.rerun()
-            builds = w.builds()
-            with self.assertRaises(RetryLimitReached):  # not by hand either
-                w.by_hand()
-            self.assertEqual(w.builds(), builds)
-            self.assert_starts_nothing(w, "evidence_changed")
-
     def test_changed_deliveries_reviews_and_registrations_start_nothing(self):
         def rewind(w: world.RetryWorld) -> None:
             _git(w.repo, "branch", "-f", BRANCH, "main")
@@ -240,11 +167,15 @@ class TestStaleAuthority(WorldCase):
             world._complete(w.build_id, {"repo": REPO, "branch": BRANCH, "base_branch": "main", "head_sha": w.head})
 
         cases = {
+            "a re-run assessment": (lambda w: w.rerun(), "evidence_changed"),
             "an advanced branch": (lambda w: w.advance("a = 9\n"), "delivery_moved"),
             "a rewound branch": (rewind, "delivery_moved"),
             "a missing branch": (lambda w: _git(w.repo, "branch", "-D", BRANCH), "delivery_moved"),
             "a newer round": (verified_again, "evidence_changed"),
             "a newer Build run on the same head": (build_ran_again, "evidence_changed"),
+            "a corrected outcome": (lambda w: w.correct_assessment("Another repair"), "evidence_changed"),
+            "a corrected inventory": (lambda w: world.edit("UPDATE task_runs SET metadata = replace(metadata, 're-read a', 'drop a') "
+                                                           "WHERE task_id = ?", w.assessment_id), "evidence_changed"),
             "an edited assessment": (lambda w: world.edit("UPDATE tasks SET body = body || 'x' WHERE id = ?", w.assessment_id),
                                      "evidence_changed"),
             "another registered Repository": (lambda w: _set_repo_field("acme-svc", repo="acme/other"), "repository_changed"),
@@ -256,20 +187,16 @@ class TestStaleAuthority(WorldCase):
                 w.commit()
                 change(w)
                 self.assert_starts_nothing(w, reason)
+                state = w.cards(), w.branches()
+                with self.assertRaises(ValueError):  # not by hand either
+                    w.by_hand()
+                self.assertEqual((w.cards(), w.branches()), state)
 
     def test_evidence_that_changes_while_recording_is_never_pinned_in_place_of_what_was_accepted(self):
         with retry_world() as w:
             w.commit(before_append=w.rerun)
             self.assertIn("changed while the decision was recorded", self.assert_starts_nothing(w, "missing_proof") and
                           observations(w.decision_id)[-1]["why"])
-
-    def test_a_board_drains_only_its_own_decisions(self):
-        with retry_world() as w:
-            w.commit()
-            self.assertIsNone(rq.claim("/another/kanban.db", time.time(), 1.0))
-            self.assertFalse(rq.due_now("/another/kanban.db", time.time()))
-            self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
-
 
 class TestWaitsAndFailures(WorldCase):
     def test_a_pause_is_a_visible_hold_and_its_release_starts_only_the_amendment(self):
@@ -321,7 +248,7 @@ class TestWaitsAndFailures(WorldCase):
 def other_base(terms: dict[str, Any]) -> dict[str, Any]:
     reviewed = terms["evidence"]["reviewed"]
     return {**terms, "evidence": {**terms["evidence"], "reviewed": {
-        **reviewed, "change": {**reviewed["change"], "base_branch": "release"}}}}
+        **reviewed, "assessment": {"card_id": "t_x", "run_id": 9999}, "change": {**reviewed["change"], "base_branch": "release"}}}}
 
 
 def enroll_many(count: int, *, settled: bool = False, due_at: float = 1.0) -> list[str]:
@@ -363,6 +290,7 @@ class TestStoreAndIdleWork(unittest.TestCase):
         with isolated_hermes_home(stores=True):
             late, early = enroll_many(1, due_at=5.0) + enroll_many(1, due_at=2.0)
             board = os.path.realpath(os.environ["HERMES_KANBAN_DB"])
+            self.assertEqual((rq.claim("/another/kanban.db", 10.0, 1.0), rq.due_now("/another/kanban.db", 10.0)), (None, False))
             got = [rq.claim(board, 10.0 + n, 90.0) for n in range(3)]
             self.assertEqual([g and g.decision_id for g in got], [early, late, None])
             self.assertEqual(rq.claim(board, 101.0, 90.0).decision_id, early, "a lease that ended is due again")

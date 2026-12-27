@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import Any, Callable, Mapping, NamedTuple, Optional
+from typing import Any, Callable, ContextManager, Mapping, NamedTuple, Optional
 
 Listener = Callable[[dict[str, Any]], None]
 ARENA_SPAWN_LISTENERS: list[Listener] = []
@@ -47,6 +47,11 @@ def admit_design_cards(repo: Mapping[str, Any], workstream: str) -> Optional[Adm
     return _DESIGN_GATE[0](repo, workstream)
 
 
+# Entered around the creation of a decision's first Card, it holds what that Card is allowed on until the Card is committed;
+# what it yields is `store_kanban.create_workstream_task`'s ``fence``.
+CardFence = Callable[[], ContextManager[Callable[[Any, str], None]]]
+
+
 class AdmittedAmendment(NamedTuple):
     """The amendment of an owner decision: the ``existing`` Card it already started, else what a new one carries: the header
     line and ``change`` of the reviewed delivery, the ``fence`` it commits under and the ``source_card`` whose proven driver
@@ -54,7 +59,7 @@ class AdmittedAmendment(NamedTuple):
 
     existing: Optional[str] = None
     continues: str = ""
-    fence: Optional[Callable[[str], None]] = None
+    fence: Optional[CardFence] = None
     change: Optional[str] = None
     source_card: Optional[str] = None
 
@@ -62,7 +67,7 @@ class AdmittedAmendment(NamedTuple):
 class RetryFollowUp(NamedTuple):
     """`orchestrator.retry_pins`, bound by the package: the recorder and the amendment spawn it checks are what it is built
     on, so they cannot import it. ``pin(repo, workstream, unit, choice, board=)`` reads the evidence a decision is about to be
-    recorded on; ``admit_amendment(repo, decision_id, board=, automatic=)`` admits the amendment one starts."""
+    recorded on; ``admit_amendment(repo, decision_id, board=, start=)`` admits the amendment one starts."""
 
     pin: Callable[..., Callable[..., Any]]
     admit_amendment: Callable[..., AdmittedAmendment]

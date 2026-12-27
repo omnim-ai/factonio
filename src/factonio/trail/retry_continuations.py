@@ -7,13 +7,14 @@ are immutable and only ``outcome``, ``attempts``, ``due_at`` and ``admitted`` mo
 one reserved ``retry_continuation`` row on the assessment Card together with the next check; an unchanged one only moves
 the schedule. Either happens only while the row is still as its check read or leased it, so a check that outlived its
 lease never undoes what a later one settled. `record_admission` keeps what the last check of a first action observed, written
-before its Card commits: a Card it does not name was never admitted. Decisions recorded before this table existed have no row and are never backfilled.
+before its Card commits: a Card it does not name was never admitted, and one it names may still have been rolled back. Decisions recorded before this table existed have no row and are never backfilled.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
@@ -142,11 +143,19 @@ def newest_row(workstream: str, *, db_path: Optional[Path] = None) -> Optional[i
     return None if found is None else found[0]
 
 
-def record_admission(decision_id: str, admitted: Mapping[str, Any], *, db_path: Optional[Path] = None) -> None:
-    """Keep what the last check before the first action's Card commits observed. A later attempt replaces it: the Card of
-    the earlier one was rolled back."""
-    _write(lambda conn: conn.execute("UPDATE retry_continuations SET admitted_json = ? WHERE decision_id = ?",
-                                     (json.dumps(dict(admitted), sort_keys=True), decision_id)), db_path)
+def record_admission(decision_id: str, admitted: Mapping[str, Any], workstream: str, newest: Optional[int],
+                     claimed: Optional[Continuation] = None, db_path: Optional[Path] = None) -> None:
+    """Keep what the last check before the first action's Card commits observed; ``ValueError``, writing nothing, when the
+    Workstream has a later row than ``newest`` or an automatic start no longer holds the row as it ``claimed`` it. One by hand
+    makes a settled row due again, so that a check observes its Card."""
+    held, values = ("", ()) if claimed is None else (
+        " AND outcome = ? AND attempts = ? AND due_at = ?", (claimed.outcome, claimed.attempts, claimed.due_at))
+    kept = _write(lambda conn: conn.execute(
+        "UPDATE retry_continuations SET admitted_json = ?, due_at = COALESCE(due_at, ?) WHERE decision_id = ? AND "
+        "(SELECT MAX(rowid) FROM decisions WHERE workstream = ?) IS ?" + held,
+        (json.dumps(dict(admitted), sort_keys=True), time.time(), decision_id, workstream, newest, *values)).rowcount, db_path)
+    if kept != 1:
+        raise ValueError("something was recorded or another check took over meanwhile; nothing was created. Ask again")
 
 
 def _reschedule(conn: sqlite3.Connection, item: Continuation, outcome: str, attempts: int,

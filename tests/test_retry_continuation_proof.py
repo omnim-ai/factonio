@@ -8,6 +8,7 @@ Git ref and counts what is left: Cards, branches, charged Retries, subscriptions
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import itertools
 import json
 import sqlite3
@@ -19,16 +20,19 @@ from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._retry_world import (
-    BRANCH, CODE, SESSION, ContinuationCase, RetryWorld, drain_in_new_process, edit, observations, retry_world, rows, trail,
+    BRANCH, CODE, SESSION, ContinuationCase, RetryWorld, drain_in_new_process, edit, host, observations, retry_world, rows, trail,
 )
 from tests._harness_fixtures import _git
+from tests._repo_fixtures import _set_repo_field
 from tests.test_findings_ledger import REPO, WS
 from tests.test_orchestrator_unit_guards import _run_cli
+from tests.test_retry_limit import _complete
 from factonio import trail as store  # src/ is on the path by now
-from factonio.config.config import spec_file_path
-from factonio.foundation.retry_decision import DECIDE_AGAIN
+from factonio.config.config import repos_store_lock_path, spec_file_path
+from factonio.foundation.retry_decision import decide_again
 from factonio.orchestrator import build, finding_retry, retry_pins, spawn_build_card, spawn_verification_pair
 from factonio.orchestrator import retry_continuation as rc
+from factonio.repos import remove_repo
 from factonio.trail import trail_db_path
 from factonio.verification import retry_wake_notice as rn
 
@@ -45,11 +49,7 @@ def body_of(card_id: str) -> str:
 
 def correct(card_id: str, **fields: Any) -> None:
     """The host's public edit of a Card."""
-    from hermes_cli.kanban_db import edit_task
-    from hermes_cli.kanban_db_connect import connect_closing
-
-    with connect_closing() as conn:
-        assert edit_task(conn, card_id, **fields)
+    assert host(lambda kb, conn: kb.edit_task(conn, card_id, **fields))
 
 
 def rewrite(card_id: str, old: str, new: str) -> None:
@@ -58,12 +58,16 @@ def rewrite(card_id: str, old: str, new: str) -> None:
     correct(card_id, body=text.replace(old, new))
 
 
+def edit_trail(sql: str, *params: Any) -> None:
+    with contextlib.closing(sqlite3.connect(trail_db_path())) as conn, conn:
+        conn.execute(sql, params)
+
+
 def subscribe(card_id: str, chat: str) -> None:
-    from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli.kanban_db_notify import add_notify_sub
 
-    with connect_closing() as conn:
-        add_notify_sub(conn, task_id=card_id, platform="local", chat_id=chat, notifier_profile="default", delivery_mode="notify+wake")
+    host(lambda kb, conn: add_notify_sub(conn, task_id=card_id, platform="local", chat_id=chat, notifier_profile="default",
+                                         delivery_mode="notify+wake"))
 
 
 class ProofCase(ContinuationCase):
@@ -77,6 +81,18 @@ class ProofCase(ContinuationCase):
         w.make_due()
         return [(o.disposition, o.reason) for o in rc.drain(None)]
 
+    def assert_used(self, w: RetryWorld, lost: bool, archived: bool = False) -> None:
+        """A request by hand, whatever its key, creates nothing: an existing amendment is returned, all else is refused."""
+        state = self.state(w)
+        for key in (None, "fresh-key", f"retry-continuation:{w.decision_id}"):
+            builds = w.mode == "quick" or w.choice == "complete_fix"
+            own = key is not None and key != "fresh-key" and not archived  # the automatic start's own key reads its Card back
+            with self.assertRaisesRegex(ValueError, "not created again" if lost else "") if lost or builds and not own \
+                    else contextlib.nullcontext():
+                self.by_hand(w, idempotency_key=key)
+        self.drain(w)
+        self.assertEqual(self.state(w), state)
+
     def made(self, w: RetryWorld, before: set[str]) -> str:
         (card_id,) = w.cards() - before
         return card_id
@@ -85,39 +101,13 @@ class ProofCase(ContinuationCase):
 class TestCorrectedEvidence(ProofCase):
     """A correction of the decided assessment, on its same run, ends what was approved for every caller alike."""
 
-    @staticmethod
-    def inventory(w: RetryWorld) -> None:
-        meta = w.outcome()
-        correct(w.assessment_id, result="corrected", metadata={**meta, "inventory": [{**i, "fix": OTHER} for i in meta["inventory"]]})
-
-    def test_neither_order_creates_work_or_spends_a_retry(self):
-        changes: dict[str, Callable[[RetryWorld], Any]] = {
-            "recommendation": lambda w: w.correct_assessment(OTHER), "inventory": self.inventory}
-        for kwargs in EFFECTS:
-            for name, change in changes.items():
-                if name == "inventory" and kwargs:
-                    continue
-                for reviewed in (False, True):
-                    for first in ("by hand", "automatic"):
-                        with self.subTest(name, first=first, reviewed=reviewed, **kwargs), retry_world(**kwargs) as w:
-                            w.commit(reviewed=reviewed)
-                            change(w)
-                            state = self.state(w)
-                            if first == "automatic":
-                                self.assertEqual(self.drain(w), [("stale", "evidence_changed")])
-                            with self.assertRaisesRegex(ValueError, "the assessment was edited"):
-                                self.by_hand(w)
-                            self.drain(w)
-                            self.assertEqual((self.state(w), self.last(w)["reason"], self.last(w)["within_target"]),
-                                             (state, "evidence_changed", False))
-
     def test_an_unchanged_request_by_hand_is_the_reviewed_action_and_a_restored_one_too(self):
         for kwargs in EFFECTS:
-            for restored in (False, True):
-                with self.subTest(restored=restored, **kwargs), retry_world(**kwargs) as w:
+            for case in ("", "restored", "archived", "deleted"):
+                with self.subTest(case, **kwargs), retry_world(**kwargs) as w:
                     w.commit()
                     cards, tips, charged, _ = self.state(w)
-                    if restored:
+                    if case == "restored":
                         w.correct_assessment(OTHER)
                         w.correct_assessment(w.outcome()["recommendation"])
                     self.by_hand(w)
@@ -125,6 +115,13 @@ class TestCorrectedEvidence(ProofCase):
                     self.assertIn(f"- Retry continuation: `manual` of `{BRANCH}@{w.head}`\n", body_of(made))
                     self.assertEqual([t for n, t in w.branches().items() if n not in tips], [w.head] if builds else [])
                     self.assertEqual(w.charged(), charged + builds)
+                    if case == "deleted":
+                        host(lambda kb, conn, made=made: kb.delete_task(conn, made))
+                        self.assertEqual((self.drain(w), w.schedule()["due_at"]), ([("conflict", "card_missing")], None))
+                        self.assert_used(w, lost=True)
+                        continue
+                    if case == "archived":
+                        host(lambda kb, conn, made=made: kb.archive_task(conn, made))
                     self.assertEqual(self.drain(w), [("queued", "first_action")])
                     self.assertEqual((self.last(w)["origin"], self.last(w)["within_target"]), ("manual", False))
 
@@ -139,9 +136,13 @@ class TestCorrectedEvidence(ProofCase):
                 w.rerun()
                 cards, tips, *_ = self.state(w)
                 if change is None:
-                    self.by_hand(w)
-                    self.assertIn("re-read a on every request", body_of(self.made(w, cards)))
+                    self.by_hand(w, idempotency_key="k")
+                    made = self.made(w, cards)
+                    self.assertIn("re-read a on every request", body_of(made))
                     self.assertEqual([t for n, t in w.branches().items() if n not in tips], [w.head], "from the reviewed commit")
+                    self.assertEqual((self.by_hand(w, idempotency_key="k"), w.cards() - cards), (made, {made}), "its replay")
+                    self.assertEqual((self.drain(w), self.last(w)["origin"], self.last(w)["within_target"]),
+                                     ([("queued", "first_action")], "manual", False))
                     continue
                 change(w)
                 state = self.state(w)
@@ -194,21 +195,8 @@ class TestDamagedCard(ProofCase):
                 for again in (None, "my-key", "new-key"):
                     with self.assertRaises(ValueError):
                         self.by_hand(w, idempotency_key=again)
-                self.assertEqual(self.drain(w)[0][0], "stale" if key else "conflict")
+                self.assertEqual(self.drain(w)[0][0], "conflict")
                 self.assertEqual(self.state(w)[:2], state[:2])
-
-    def test_an_intact_winner_stays_used_when_archived(self):
-        with retry_world() as w:
-            w.commit()
-            drain_in_new_process("build")
-            before = w.cards()
-            edit("UPDATE tasks SET status = 'archived' WHERE title LIKE '[build]%' AND status = 'ready'")
-            for key in (None, f"retry-continuation:{w.decision_id}"):
-                with self.assertRaises(ValueError):
-                    self.by_hand(w, idempotency_key=key)
-            self.assertEqual(self.drain(w), [("queued", "first_action")])
-            self.assertEqual(w.cards(), before)
-
 
 FORGES: tuple[Any, ...] = (False, True, "gitlab")
 MOVES: dict[str, Callable[[RetryWorld], Any]] = {
@@ -257,7 +245,7 @@ class TestFinalObservation(ProofCase):
                 mock.patch.stopall()
                 seen = self.last(w)
                 self.assertIn(f"of `{where(w)}`\n", body_of(made), "bound to what was reviewed")
-                self.assertEqual([t for n, t in w.branches().items() if n not in tips], [w.head] if builds and w.local else [])
+                self.assertEqual([t for n, t in w.branches().items() if n not in tips], [w.head] if builds else [])
                 self.assertEqual((seen["disposition"], seen["within_target"], w.charged()), ("queued", first == "automatic", charged + builds))
                 self.assertEqual([seen["admitted"][k] for k in ("card_id", "delivery", "base_branch")], [made, where(w), "main"])
                 reviewed, now = seen["drift"]["reviewed"], seen["drift"]["observed"]
@@ -304,17 +292,12 @@ class TestFinalObservation(ProofCase):
     def test_only_the_recorded_admission_proves_a_card(self):
         for kwargs in EFFECTS:
             action = "amendment" if kwargs and "mode" not in kwargs else "build"
-            for crash, kept in (("admission", ""), (action, None), (action, '{"card_id": "t_other"}')):
-                with self.subTest(crash, kept=kept, **kwargs), retry_world(**kwargs) as w:
+            for kept in (None, '{"card_id": "t_other"}'):
+                with self.subTest(kept=kept, **kwargs), retry_world(**kwargs) as w:
                     w.commit()
                     cards = w.cards()
-                    drain_in_new_process(crash)
-                    if crash == "admission":  # lost right before the commit: there is no Card, and one follows
-                        self.assertEqual((w.cards(), self.drain(w)), (cards, [("queued", "first_action")]))
-                        self.assertEqual(self.last(w)["admitted"]["card_id"], self.made(w, cards))
-                        continue
-                    with contextlib.closing(sqlite3.connect(trail_db_path())) as conn, conn:
-                        conn.execute("UPDATE retry_continuations SET admitted_json = ?", (kept,))
+                    drain_in_new_process(action)
+                    edit_trail("UPDATE retry_continuations SET admitted_json = ?", kept)
                     made, state = self.made(w, cards), self.state(w)[:3]
                     with self.assertRaises(ValueError):
                         self.by_hand(w)
@@ -343,8 +326,33 @@ class TestIncompleteEvidence(ProofCase):
                 self.drain(w)
                 seen = self.last(w)
                 self.assertEqual((self.state(w), seen["disposition"], seen["within_target"]), (state, "unproven", False))
-                self.assertEqual([seen[k] for k in ("reviewed_delivery", "reviewed_base", "release")], [where(w), "main", DECIDE_AGAIN])
+                self.assertEqual([seen[k] for k in ("reviewed_delivery", "reviewed_base", "release")],
+                                 [where(w), "main", decide_again(w.build_id if change is archive_build else None)])
                 self.assertTrue(seen["review"] and "spec.md cannot be read whole" in str(seen["missing_proof"]))
+
+    def test_no_budget_stands_in_for_the_decision_and_the_named_recovery_works_archived_or_not(self):
+        from plugins.kanban.dashboard.plugin_api import _set_status_direct  # what the board's own drag to Ready calls
+
+        for archived in (False, True):
+            with self.subTest(archived=archived), retry_world() as w:
+                with w.unreadable_spec():
+                    w.commit()
+                _set_repo_field("acme-svc", max_retries=5)
+                if archived:
+                    archive_build(w)
+                state = self.state(w)
+                with self.assertRaisesRegex(ValueError, "no budget stands in for a new one.*" + ("restore the archived Build" if archived else "")):
+                    self.by_hand(w)
+                self.assertEqual(self.state(w), state)
+                if archived:
+                    self.assertTrue(host(lambda kb, conn, w=w: _set_status_direct(conn, w.build_id, "ready")))
+                    target = {"branch": BRANCH, "base_branch": "main"}
+                    _complete(w.build_id, {"repo": REPO, "head_sha": w.head, **target})
+                    w.verified(w.build_id, "r3", target)
+                host(lambda kb, conn, w=w: kb.archive_task(conn, w.assessment_id))
+                with self.assertRaises(ValueError) as refused:
+                    self.by_hand(w)
+                self.assertNotIn(refused.exception.retry_limit["assessment_task_id"], (None, w.assessment_id))
 
     def test_work_that_exists_under_it_is_a_conflict_and_a_lost_card_is_not_repeated(self):
         for lost in (False, True):
@@ -417,16 +425,19 @@ class TestReviewProof(ProofCase):
     def test_a_later_reviewed_head_is_the_delivery_every_card_names(self):
         def later(w: RetryWorld) -> dict[str, Any]:
             w.head = w.advance("a = 77\n")
+            w.publish()
             return {}
-        for kwargs in EFFECTS:
-            with self.subTest(**kwargs), retry_world(review=later, **kwargs) as w:
+        for kwargs, hosted in itertools.product(EFFECTS, FORGES):
+            with self.subTest(hosted=hosted, **kwargs), retry_world(review=later, hosted=hosted, **kwargs) as w:
                 w.commit(reviewed=True)
-                before = w.cards()
+                before, tips = w.cards(), w.branches()
                 self.assertEqual(self.drain(w), [("queued", "first_action")])
                 body = body_of(self.made(w, before))
-                self.assertIn(f"of `{BRANCH}@{w.head}`\n", body)
-                if "- Current Change:" in body:
-                    self.assertIn(f"- Current Change: `{BRANCH}@{w.head}`\n", body)
+                self.assertIn(f"of `{where(w)}`\n", body)
+                amends = "- Current Change:" in body
+                if amends:
+                    self.assertIn(f"- Current Change: `{where(w) if w.local else f'{REPO}#7'}`\n", body)
+                self.assertEqual([t for n, t in w.branches().items() if n not in tips], [] if amends else [w.head])
 
     def test_a_missing_base_starts_nothing_and_a_remote_one_is_enough(self):
         for name, keep in (("gone", False), ("remote only", True)):
@@ -439,6 +450,124 @@ class TestReviewProof(ProofCase):
                 self.assertEqual(self.drain(w), [("queued", "first_action") if keep else ("stale", "delivery_moved")])
                 if not keep:
                     self.assertEqual(self.state(w), state)
+
+
+class TestCommittedAction(ProofCase):
+    """What was started is read from the board alone and apart from whether anything may start now."""
+
+    def test_only_a_rolled_back_card_is_created_again(self):
+        def unrelated(made: str) -> None:
+            host(lambda kb, conn: kb.add_comment(conn, kb.create_task(conn, title="else", tenant=WS), "u", "hi"))
+        ends: dict[str, tuple[Optional[Callable[[str], Any]], tuple[str, str]]] = {
+            "rolled back": (None, ("queued", "first_action")), "rolled back, others active": (unrelated, ("queued", "first_action")),
+            "lost reply": (None, ("queued", "first_action")), "archived": (lambda c: host(lambda kb, conn: kb.archive_task(conn, c)), ("queued", "first_action")),
+            "deleted": (lambda c: host(lambda kb, conn: kb.delete_task(conn, c)), ("conflict", "card_missing"))}
+        for kwargs, (name, (change, want)) in itertools.product(EFFECTS, ends.items()):
+            with self.subTest(name, **kwargs), retry_world(**kwargs) as w:
+                w.commit()
+                before, rolled = w.cards(), name.startswith("rolled")
+                drain_in_new_process("admission" if rolled else "amendment" if kwargs and "mode" not in kwargs else "build")
+                tried = json.loads(trail("SELECT admitted_json FROM retry_continuations")[0]["admitted_json"])["card_id"]
+                self.assertEqual(w.cards() - before, set() if rolled else {tried})
+                if change is not None:
+                    change(tried)
+                cards = w.cards()
+                self.assertEqual((self.drain(w), len(w.cards() - cards), self.last(w)["within_target"]), ([want], int(rolled), want[0] == "queued"))
+                if name == "lost reply":  # its check knows the Card by now; losing it then is no rollback either
+                    self.assertEqual(trail("SELECT id FROM decisions WHERE card_id = ?", tried), [], "no spawn row was written")
+                    host(lambda kb, conn, tried=tried: kb.delete_task(conn, tried))
+                self.assert_used(w, name in ("lost reply", "deleted"), archived=name == "archived")
+
+    def test_a_registration_or_setting_that_changes_during_the_last_read_starts_nothing(self):
+        def removed(w: RetryWorld) -> None:
+            self.assertTrue(remove_repo(REPO)["ok"])
+        changes = (removed, lambda w: _set_repo_field("acme-svc", publish_policy="ask" if w.forge else "auto"))
+        for kwargs, change, first in itertools.product(EFFECTS, changes, ("automatic", "by hand")):
+            with self.subTest(first=first, removed=change is removed, **kwargs), retry_world(**kwargs) as w:
+                w.commit()
+                state, real, reads = (w.cards(), w.branches()), retry_pins.require_live_delivery, list[int]()
+
+                def read(*args: Any, w: RetryWorld = w, change: Any = change, real: Any = real, reads: list[int] = reads) -> None:
+                    real(*args)
+                    reads.append(1)
+                    if len(reads) == 2:
+                        self.assertTrue(self.locked_out(), "another process waits until the Card is committed")
+                        change(w)
+                with mock.patch.object(retry_pins, "require_live_delivery", read):
+                    if first == "automatic":
+                        self.assertEqual(self.drain(w), [("retrying", "transient")])
+                        self.assertIs(self.last(w)["within_target"], False)
+                    else:
+                        with self.assertRaises(ValueError):
+                            self.by_hand(w)
+                self.assertEqual(((w.cards(), w.branches()), len(reads)), (state, 2))
+
+    @staticmethod
+    def locked_out() -> bool:
+        with open(repos_store_lock_path(), "a", encoding="utf-8") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        return False
+
+    def test_a_later_build_follows_only_a_proven_first_action(self):
+        damages: dict[str, Any] = {"control": None, "re-run": None, "lost": (), "delivery": (f"{BRANCH}@", "feat/other@"), "section": ("## Owner Direction", "## Notes")}
+        for (name, damage), amends in itertools.product(damages.items(), (False, True)):
+            kwargs = {"choice": "spec_conflict"} if amends else {"mode": "quick", "choice": "different_approach"}
+            with self.subTest(name, **kwargs), retry_world(**kwargs) as w:
+                w.commit(reviewed=True)
+                before = w.cards()
+                if name == "re-run":  # its first action was requested on a newer assessment run
+                    w.rerun()
+                    self.by_hand(w)
+                self.drain(w)
+                first = self.made(w, before)
+                if amends:
+                    _complete(first, {"phase": "define"})
+                else:
+                    w.head = w.advance("a = 50\n")
+                    target = {"branch": BRANCH, "base_branch": "main"}
+                    _complete(first, {"repo": REPO, "head_sha": w.head, **target})
+                    w.verified(first, "r9", target)
+                if name == "lost":
+                    host(lambda kb, conn, first=first: kb.delete_task(conn, first))
+                elif damage is not None:
+                    rewrite(first, *(("- Current Change:", "- Older Change:") if amends and name == "section" else damage))
+                cards, charged = w.cards(), w.charged()
+                with self.assertRaises(ValueError) if damage is not None else contextlib.nullcontext():
+                    spawn_build_card(REPO, WS, "Next", "Fix", unit=w.unit, seed_branch=BRANCH, base_branch="main")
+                self.assertEqual((len(w.cards() - cards), w.charged() - charged), (1, 1) if damage is None else (0, 0))
+
+    def test_work_by_hand_after_the_automatic_start_ended_is_observed_without_credit(self):
+        for kwargs, hosted, checked in itertools.product(EFFECTS, FORGES, (False, True)):
+            with self.subTest(hosted=hosted, checked=checked, **kwargs), retry_world(hosted=hosted, **kwargs) as w:
+                w.commit()
+                before, head = w.cards(), w.head
+                MOVES["head"](w)
+                if checked:
+                    self.assertEqual(self.drain(w), [("stale", "delivery_moved")])
+                _git(w.repo, "branch", "-f", BRANCH, head) if w.local else w.publish(head_sha=head)
+                if checked:
+                    self.assertEqual((self.drain(w), w.cards()), ([], before), "nothing starts by itself again")
+                made = self.by_hand(w)
+                MOVES["head"](w)
+                self.assertEqual([o.disposition for o in rc.drain(None)] or self.drain(w), ["queued"])
+                seen = self.last(w)
+                self.assertEqual((seen["action"]["card_id"], seen["origin"], seen["within_target"], bool(seen["drift"])), (made, "manual", False, True))
+                self.assertEqual((w.cards() - before, w.schedule()["due_at"]), ({made}, None))
+
+    def test_an_overtaken_check_starts_nothing(self):
+        with retry_world() as w:
+            w.commit()
+            state, real = self.state(w), retry_pins.require_live_delivery
+
+            def slow(*args: Any) -> None:
+                real(*args)
+                edit_trail("UPDATE retry_continuations SET outcome = 'stale:evidence_changed:-', due_at = NULL")
+            with mock.patch.object(retry_pins, "require_live_delivery", slow):
+                rc.drain(None)
+            self.assertEqual((self.state(w), w.schedule()["outcome"]), (state, "stale:evidence_changed:-"))
 
 
 class TestReplay(ProofCase):
@@ -473,16 +602,22 @@ class TestReplay(ProofCase):
 class TestCompletionRoute(ProofCase):
     def test_the_proven_driver_hears_whoever_won_and_an_explicit_caller_keeps_its_own(self):
         for kwargs in ({}, {"choice": "different_approach"}):
-            for driver, caller, chats, routing in (("local", None, [SESSION], "recorded"), ("local", "me", ["me"], "caller"),
-                                                   ("none", None, [], "none proven"), ("ambiguous", None, [], "none proven")):
-                with self.subTest(driver, caller=caller, **kwargs), retry_world(driver=driver, **kwargs) as w:
+            for driver, caller, chats, routing in (
+                    ("local", None, [SESSION], "recorded"), ("local", "me", ["me"], "caller"), ("tui", "", [SESSION], "recorded"),
+                    ("local", "", [SESSION], "recorded"), *((d, c, [], "none proven") for d in ("none", "ambiguous") for c in (None, ""))):
+                with self.subTest(driver, caller=caller, **kwargs), retry_world(driver=driver, **kwargs) as w, \
+                        mock.patch.dict("os.environ", {"HERMES_SESSION_CHAT_ID": "somebody-else"} if caller == "" else {}):
                     w.commit()
                     before = w.cards()
-                    self.by_hand(w, session_id=caller)
+                    if caller != "":  # "": nobody asks, the drain starts it
+                        self.by_hand(w, session_id=caller)
+                    else:
+                        self.drain(w)
                     made = self.made(w, before)
                     self.drain(w)
                     self.assertEqual([s["chat_id"] for s in rows(SUBS, made)], chats)
-                    self.assertEqual((self.last(w)["action"]["completion_routing"], self.last(w)["origin"]), (routing, "manual"))
+                    self.assertEqual((self.last(w)["action"]["completion_routing"], self.last(w)["origin"]), (routing, "automatic" if caller == "" else "manual"))
+                    self.assertTrue(caller != "" or rows("SELECT session_id FROM tasks WHERE id = ?", made)[0]["session_id"] == (chats or [None])[0])
 
     def test_another_subscriber_is_not_the_driver(self):
         with retry_world() as w:
@@ -563,28 +698,28 @@ class TestHonestObservation(ProofCase):
             w.forge.prs.clear()
             self.assertEqual(self.drain(w), [("held", "paused")])
             self.assertIs(self.last(w)["within_target"], False, "nobody could say the Change is still there")
-
-    def test_a_delivery_that_moves_during_the_pause_starts_nothing_after_it(self):
         with retry_world() as w:
             w.commit()
-            pause_id = w.pause()
-            self.assertEqual(self.drain(w), [("held", "paused")])
-            w.advance("a = 44\n")
-            w.resume(pause_id)
-            before = w.cards()
-            self.assertEqual((self.drain(w), w.cards()), ([("stale", "delivery_moved")], before))
-            self.assertEqual([o["evidence"]["within_target"] for o in observations(w.decision_id)], [True, False])
+            _set_repo_field("acme-svc", publish_policy="auto")  # refuses the seed branch: releasing the hold would start nothing
+            w.pause()
+            state = self.state(w)
+            self.assertEqual((self.drain(w), self.last(w)["within_target"], self.state(w)), ([("held", "paused")], False, state))
 
-    def test_a_decision_counts_once_by_its_first_observation(self):
-        with retry_world() as w:
-            w.commit()
-            pause_id = w.pause()
-            self.drain(w)
-            w.resume(pause_id)
-            self.assertEqual(self.drain(w), [("queued", "first_action")])
-            held, queued = observations(w.decision_id)
-            self.assertEqual([(o["evidence"]["within_target"], o["evidence"]["counted_in"]) for o in (held, queued)],
-                             [(True, None), (False, held["id"])])
+    def test_a_decision_counts_once_by_its_first_observation_and_a_move_during_the_pause_starts_nothing(self):
+        for moved in (False, True):
+            with self.subTest(moved=moved), retry_world() as w:
+                w.commit()
+                pause_id = w.pause()
+                self.assertEqual(self.drain(w), [("held", "paused")])
+                if moved:
+                    w.advance("a = 44\n")
+                w.resume(pause_id)
+                before = w.cards()
+                self.assertEqual(self.drain(w), [("stale", "delivery_moved") if moved else ("queued", "first_action")])
+                held, then = observations(w.decision_id)
+                self.assertEqual([(o["evidence"]["within_target"], o["evidence"]["counted_in"]) for o in (held, then)],
+                                 [(True, None), (False, held["id"])])
+                self.assertEqual(len(w.cards() - before), int(not moved))
 
     def test_the_public_trail_shows_the_next_check_of_now_without_new_rows(self):
         with retry_world() as w:
@@ -644,20 +779,13 @@ class TestUnreadableProof(ProofCase):
                     with self.unreadable(owner, name, error):
                         seen = [self.drain(w)[0][0] for _ in range(rn.ESCALATE_AFTER)]
                         self.assertEqual(w.schedule()["attempts"], rn.ESCALATE_AFTER)
+                        if not cards:
+                            with self.assertRaises(ValueError):  # a request by hand waits for the proof too
+                                self.by_hand(w)
                     self.assertEqual((seen, len(w.cards() - before)), (["retrying"] * (rn.ESCALATE_AFTER - 1) + ["escalated"], cards))
                     self.assertEqual((self.last(w)["responsible"], self.last(w)["within_target"]), (rn.PM, False))
                     self.assertEqual(self.drain(w), [("queued", "first_action")])
                     self.assertEqual((len(w.cards() - before), w.charged(), w.schedule()["due_at"]), (1, charged + 1, None))
-
-    def test_a_request_by_hand_waits_for_the_proof_too(self):
-        with retry_world() as w:
-            w.commit()
-            state = self.state(w)
-            with self.unreadable(finding_retry, "query_decisions_in_append_order", OSError("gone")), self.assertRaises(ValueError):
-                self.by_hand(w)
-            self.assertEqual(self.state(w), state)
-            self.assertEqual(self.drain(w), [("queued", "first_action")])
-
 
 if __name__ == "__main__":
     unittest.main()

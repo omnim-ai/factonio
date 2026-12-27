@@ -632,7 +632,7 @@ def preflight_card_creation(workstream: str, board: Optional[str] = None) -> Non
 
 def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Optional[str] = None,
                            resume_of: Optional[str] = None, pause_hold: bool = False,
-                           fence: Optional[Callable[[str], None]] = None, **kwargs: Any) -> str:
+                           fence: Optional[Callable[[Any, str], None]] = None, **kwargs: Any) -> str:
     """Hermes ``kanban_db.create_task`` for one Workstream (Hermes spells the kwarg ``tenant``): the only Card
     creation point in Factonio. `_require_card_creation` runs first, so a Card exists only under `kanban_spawn_lock`
     and never for a paused Workstream or one whose state is unknown. Exemptions: ``pause_hold=True`` (an unassigned,
@@ -642,8 +642,8 @@ def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Opti
     ``reasoning_effort`` is re-normalized strictly and omitted when unset, so any Hermes version works; a set effort
     on a Hermes whose ``create_task`` cannot accept it raises ``ValueError`` before the Card is created.
 
-    ``fence`` gets the new Card's id and runs last inside the creating transaction: no other board write can land between it and the commit, and
-    whatever it raises rolls the Card back.
+    ``fence`` gets the connection and the new Card's id and runs last inside the creating transaction: what it writes on the
+    board commits with the Card, no other board write lands in between, and whatever it raises rolls both back.
     """
     from hermes_cli import kanban_db as kb
 
@@ -665,7 +665,7 @@ def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Opti
             if _CARD_ORIGIN and not exempt:
                 _CARD_ORIGIN[0](conn, workstream)
             if fence is not None:
-                fence(str(task_id))
+                fence(conn, str(task_id))
     _thread_list(_CREATED).append(str(task_id))
     return task_id
 

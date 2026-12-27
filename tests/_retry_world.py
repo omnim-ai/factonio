@@ -74,6 +74,14 @@ class ContinuationCase(unittest.TestCase):
         return observations(w.decision_id)[-1]["evidence"]
 
 
+def host(call: Callable[[Any, Any], Any]) -> Any:
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        return call(kanban_db, conn)
+
+
 def edit(sql: str, *params: Any) -> None:
     with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
         conn.execute(sql, params)
@@ -194,17 +202,15 @@ class RetryWorld:
         return self.assessment_id
 
     def _follow(self, driver: str) -> None:
-        from hermes_cli.kanban_db_connect import connect_closing
         from hermes_cli.kanban_db_notify import add_notify_sub
 
         if driver == "none":
             return
         edit("UPDATE tasks SET session_id = ? WHERE id = ?", SESSION, self.assessment_id)
         platforms = {"local": ("local",), "tui": ("tui",), "ambiguous": ("local", "tui")}[driver]
-        with connect_closing() as conn:
-            for platform in platforms:
-                add_notify_sub(conn, task_id=self.assessment_id, platform=platform, chat_id=SESSION,
-                               notifier_profile="default", delivery_mode="notify+wake")
+        for platform in platforms:
+            host(lambda kb, conn, platform=platform: add_notify_sub(
+                conn, task_id=self.assessment_id, platform=platform, chat_id=SESSION, notifier_profile="default", delivery_mode="notify+wake"))
 
     # --- the committed decision and what follows it ---
 
@@ -283,12 +289,8 @@ class RetryWorld:
 
     def correct_assessment(self, recommendation: str) -> None:
         """The host's public correction of the finished assessment: same Card, same run, another recommendation."""
-        from hermes_cli.kanban_db import edit_task
-        from hermes_cli.kanban_db_connect import connect_closing
-
-        with connect_closing() as conn:
-            assert edit_task(conn, self.assessment_id, result="corrected",
-                             metadata={**self.outcome(), "recommendation": recommendation})
+        said = {**self.outcome(), "recommendation": recommendation}
+        assert host(lambda kb, conn: kb.edit_task(conn, self.assessment_id, result="corrected", metadata=said))
 
     def run_id(self) -> int:
         """The assessment Card's newest run."""
@@ -332,7 +334,7 @@ class RetryWorld:
 CRASHED = 86
 DRAIN_LOG = "factonio.retry_continuation"  # what a drain survives, it logs there as a warning
 _STEPS = {"": "", "claim": "factonio.orchestrator.retry_continuation:claim",
-          "seed": "factonio.orchestrator.build:seed_worktree_branch", "build": "factonio.orchestrator.build:create_admitted_task",
+          "seed": "factonio.orchestrator.build:seed_reviewed_branch", "build": "factonio.orchestrator.build:create_admitted_task",
           "amendment": "factonio.orchestrator.retry_limit:_create_worker_card",
           "admission": "factonio.orchestrator.retry_pins:record_admission",
           "handoff": "factonio.orchestrator.retry_continuation:settle"}
