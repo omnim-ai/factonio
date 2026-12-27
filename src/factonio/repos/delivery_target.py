@@ -6,7 +6,7 @@ from __future__ import annotations
 from functools import partial
 from typing import Any, Mapping, Optional
 
-from ..config.config import get_repo
+from ..config.config import get_repo, resolve_merge_policy, resolve_publish_policy
 from ..foundation.ports import ForgeError
 from ..foundation.store_kanban import forge_gate_refusal
 from ..foundation.validators import (
@@ -32,6 +32,7 @@ from . import land_fork, publish_change, publish_fork
 from .land_fork import recorded_publication
 from .pause_gate import (
     UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, governing_binding, require_active_fork_owners,
+    require_active_release_owners,
 )
 from .pr_gate import head_repository
 from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo
@@ -154,12 +155,15 @@ def resolve_delivery_route(entry: Mapping[str, Any], operation: str, args: Mappi
             require_active_fork_owners(reg.repo, str(repo), change, str(publication.get("source_branch")))
     remote = _explicit(args, "remote")
     direct_push = operation == "publish" and bind.state == "unbound" and forge != "local"
-    return delivery_route(reg, bind, DeliveryRequest(
+    route = delivery_route(reg, bind, DeliveryRequest(
         operation=operation, change=args.get("branch") if operation == "publish" else change, workstream=named,
         target=target, from_integration=args.get("from_integration", False), base_branch=args.get("base_branch"),
         remote=remote, publication=publication,
         push=_push(entry, "origin" if remote is None else remote) if direct_push else None,
         stacked=bool(args.get("allow_stacked_merge") or args.get("stack_change_ids"))))
+    if route.stage == "release" and operation != "inspect":
+        require_active_release_owners(reg.repo, route.source_repo, change, str(route.source_branch))
+    return route
 
 
 def _explicit(args: Mapping[str, Any], name: str) -> Any:
@@ -189,36 +193,40 @@ def _current_route(decision: DeliveryDecision) -> tuple[dict[str, Any], Delivery
     entry = get_repo(decision.route.slug)
     if entry is None:
         raise DeliveryRefused("repo", "the Repository is no longer registered")
-    return entry, resolve_delivery_route(entry, decision.route.operation, {**dict(decision.terms), "target": decision.route.target},
-                                         workstream=decision.route.workstream, upstream_policy="ask")
+    route = decision.route
+    call = {**dict(decision.terms), "target": route.target}
+    if route.stage == "release" and route.operation == "publish":
+        call["from_integration"] = True
+    return entry, resolve_delivery_route(entry, route.operation, call, workstream=route.workstream,
+                                         upstream_policy=_upstream_policy(entry, route.operation))
+
+
+def _upstream_policy(entry: Mapping[str, Any], operation: str) -> str:
+    """The effective upstream policy now, ``ask`` when the stored one is unusable."""
+    try:
+        return resolve_publish_policy(repo=entry) if operation == "publish" else resolve_merge_policy(repo=entry)
+    except ValueError:
+        return "ask"
 
 
 def deliver_bound(decision: DeliveryDecision, *, card_id: Optional[str] = None, actor: Optional[str] = None
                   ) -> dict[str, Any]:
-    """The shared dispatch of a consented decision for a bound Workstream: a Unit is published to the fork
-    (`publish_fork.publish_unit`) and landed there (`land_fork.land_unit`). The combined release is not implemented yet, so it
-    refuses before any Git or forge write and reports the exact route and head it was given.
-
-    shortcut: the release refuses here, replace when that delivery ships."""
+    """The shared dispatch of a consented decision for a bound Workstream: a Unit on the fork or the
+    combined release upstream is published (`publish_fork.publish_bound`) or landed (`land_fork.land_bound`)."""
     route = decision.route
-    if route.stage != "unit":
-        return {"ok": False, "refused": True, "check": "integration_unavailable", "head_sha": decision.head_sha,
-                "change": decision.change, **route_facts(route),
-                "error": f"{route.operation} with target={route.target} is not available yet for a Workstream with an "
-                         "integration branch; nothing was pushed, created or merged"}
     publish = route.operation == "publish"
     with delivery_held(None) as unheld:
         if unheld is not None:
             effects = ("published", "pushed", "created") if publish else ("merged", "queued", "local_synced")
             return {"ok": False, "refused": True, **dict.fromkeys(effects, False), **route_facts(route), **unheld}
-        deliver = publish_fork.publish_unit if publish else land_fork.land_unit
+        deliver = publish_fork.publish_bound if publish else land_fork.land_bound
         return deliver(decision, _current_route, card_id=card_id, actor=actor)
 
 
 def inspect_bound(route: DeliveryRoute, change_id: Any, **inspection: Any) -> dict[str, Any]:
-    """The Merge Gate of a bound Workstream's Change on its fork (`land_fork.inspect_unit`)."""
+    """The Merge Gate of a bound Workstream's Change on its target repository (`land_fork.inspect_change`)."""
     change = validate_change_id(change_id, forge=route.forge)
-    return land_fork.inspect_unit(get_repo(route.slug) or {}, route, int(change), **inspection)
+    return land_fork.inspect_change(get_repo(route.slug) or {}, route, int(change), **inspection)
 
 
 def inspect_fork_change(repo_slug: str, change_id: int, target_repo: str) -> dict[str, Any]:

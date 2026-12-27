@@ -31,6 +31,7 @@ from tests.test_target_consent import GITLAB
 PUBLISH = "factonio_publish_change"
 FORGES = {"github": GITHUB, "gitlab": GITLAB}
 ZERO = "0" * 40
+PROJECTS = {GITLAB["fork_repo"]: 20, GITLAB["upstream"].removeprefix("https://gitlab.com/"): 10, "you/app": 21}  # GitLab's ids
 PROVENANCE = ("repo", "branch", "base_branch", "head_sha", "base_sha", "change_id", "url", "target", "target_repo", "source_repo",
               "source_branch", "host", "workstream", "binding_revision")
 
@@ -69,7 +70,7 @@ class _Fork(_Verify):
     something; ``after`` runs once the effect happened."""
 
     def __init__(self, fx: _Flow, present: bool) -> None:
-        self.fx = fx
+        self.fx, self.repo = fx, fx.config["fork_repo"]  # ``repo``: the one the forge is asked about
         fx.advance("origin", "integ", "decoy", start="main")  # an upstream branch of the same name counts for nothing
         self.integ = fx.advance("fork", "integ", "collected", start="main") if present else fx.main
         self.ws = str(fx.start()["workstream"])
@@ -136,33 +137,39 @@ class _Fork(_Verify):
         return self.fx.forge(args, **kw)
 
     def _create(self, args: list[str], body: Optional[str]) -> Any:
-        self.creates.append((args, body))
-        found = self._fault("create", self.on)
-        if found is not None:
-            return found
         gitlab = args[0] == "mr"
         head, base = (args[args.index(flag) + 1] for flag in
                       (("--source-branch", "--target-branch") if gitlab else ("--head", "--base")))
         assert self.fork(head) and self.fork(base), "both branches are there before the Change"
         repo = args[args.index("--repo") + 1]
         assert repo.removeprefix("https://gitlab.com/") == self.fx.config["fork_repo"], repo
-        made = self.change(head, base, "--draft" in args)
+        return self._made(args, body, head, base, "--draft" in args)
+
+    def _made(self, args: list[str], asked: Optional[str], head: str, base: str, draft: bool,
+              answer: Optional[Callable[[dict[str, Any]], Any]] = None) -> Any:
+        """One requested creation, with its faults; the forge answers it with the Change's URL unless ``answer`` says how."""
+        self.creates.append((args, asked))
+        found = self._fault("create", self.on)
+        if found is not None:
+            return found
+        made = self.change(head, base, draft)
         late = self._fault("create", self.after)
-        return late if late is not None else subprocess.CompletedProcess(args, 0, self.url(made), "")
+        if late is not None:
+            return late
+        return answer(made) if answer else subprocess.CompletedProcess(args, 0, self.url(made), "")
 
     def url(self, change: dict[str, Any]) -> str:
-        repo = self.fx.config["fork_repo"]
-        return f"https://gitlab.com/{repo}/-/merge_requests/{change['id']}" if self.fx.config is GITLAB else \
-            f"https://github.com/{repo}/pull/{change['id']}"
+        return f"https://gitlab.com/{self.repo}/-/merge_requests/{change['id']}" if self.fx.config is GITLAB else \
+            f"https://github.com/{self.repo}/pull/{change['id']}"
 
     def _read(self, args: list[str]) -> Any:
         if args[0] == "api":
             path, query = urlsplit(args[-1]).path, parse_qs(urlsplit(args[-1]).query)
-            assert unquote(path) == f"projects/{self.fx.config['fork_repo']}/merge_requests", path
+            assert unquote(path) == f"projects/{self.repo}/merge_requests", path
             rows = [self._mr(c) for c in self.changes if c["head"] == query["source_branch"][0]
                     and query.get("target_branch", [c["base"]])[0] == c["base"] and query["state"][0] in ("all", "opened" if c["state"] == "open" else c["state"])]
         else:
-            assert args[args.index("--repo") + 1] == self.fx.config["fork_repo"], args
+            assert args[args.index("--repo") + 1] == self.repo, args
             if args[1] == "view":
                 rows = self._pr(next(c for c in self.changes if str(c["id"]) == args[2]))
             else:
@@ -176,13 +183,13 @@ class _Fork(_Verify):
         source = c["source"]
         return {"number": c["id"], "headRefName": c["head"], "baseRefName": c["base"], "headRefOid": self._sha(c), "title": "T",
                 "url": self.url(c), "isDraft": c["draft"], "state": c["state"].upper(),
-                "isCrossRepository": source != self.fx.config["fork_repo"],
+                "isCrossRepository": source != self.repo,
                 "headRepository": source and {"nameWithOwner": source}, "headRepositoryOwner": None}
 
     def _mr(self, c: dict[str, Any]) -> dict[str, Any]:
         return {"iid": c["id"], "source_branch": c["head"], "target_branch": c["base"], "sha": self._sha(c), "title": "T",
                 "web_url": self.url(c), "draft": c["draft"], "state": "opened" if c["state"] == "open" else c["state"],
-                "source_project_id": 20 if c["source"] == self.fx.config["fork_repo"] else 21, "target_project_id": 20}
+                "source_project_id": PROJECTS.get(c["source"], 22), "target_project_id": PROJECTS[self.repo]}
 
     # --- the caller's side ---
 
@@ -358,11 +365,6 @@ class TestForkPublishGuard(_Case):
             }.items():
                 with self.subTest(name):
                     self._refused(v, None, **over)
-
-    def test_the_combined_release_stays_unavailable(self) -> None:
-        with _fork() as v:
-            self._refused(v, "integration_unavailable", target="upstream", from_integration=True, branch="integ",
-                          expected_head_sha=v.integ)
 
     def test_a_remote_that_now_reaches_the_upstream_is_refused(self) -> None:
         with _fork() as v:

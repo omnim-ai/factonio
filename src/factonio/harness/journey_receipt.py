@@ -211,11 +211,13 @@ def with_journey_fields(receipt: dict[str, Any], fields: Mapping[str, Any]) -> d
     return receipt
 
 
-def journey_receipt_errors(receipt: Any, *, as_of: date, base_sha: Optional[str]) -> list[str]:
+def journey_receipt_errors(receipt: Any, *, as_of: date, base_sha: Optional[str],
+                           merged_on: Optional[date] = None) -> list[str]:
     """Why a journey ``receipt`` may not be reused or landed on the host UTC day ``as_of`` against the currently
     resolved base commit ``base_sha`` (``None``: unresolvable, which fails closed): malformed journey fields, a
     measurement against another base commit or from a later day, an expired ``journey_valid_through``, or a failed
-    journey. ``[]`` for a legacy receipt without journey fields."""
+    journey. A Change that merged already is held to its ceilings on that UTC day, ``merged_on``, but can be measured after
+    it. ``[]`` for a legacy receipt without journey fields."""
     if not is_journey_receipt(receipt):
         return []
     errors = journey_receipt_shape_errors(receipt)
@@ -229,9 +231,10 @@ def journey_receipt_errors(receipt: Any, *, as_of: date, base_sha: Optional[str]
     if receipt["journey_as_of"] > as_of.isoformat():
         errors.append(f"journey evidence dated {receipt['journey_as_of']} is later than today {as_of.isoformat()}")
     through = receipt.get("journey_valid_through")
-    if through is not None and through < as_of.isoformat():
-        errors.append(f"stale journey evidence: a journey ceiling was valid through {through}, before today "
-                      f"{as_of.isoformat()}")
+    due = (merged_on or as_of).isoformat()
+    if through is not None and through < due:
+        errors.append(f"stale journey evidence: a journey ceiling was valid through {through}, before "
+                      f"{'the merge on' if merged_on else 'today'} {due}")
     failed = [r["id"] for r in receipt["journey_results"] if r["verdict"] == "failed"]
     if failed:
         errors.append(f"journey evidence failed for {', '.join(failed)}")
