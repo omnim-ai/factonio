@@ -189,6 +189,18 @@ class TestGitHubAdapter(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ForgeError):
                 Script((GRAPHQL, bad)).run(self.gh.inspect_change_base, self.repo, 7)
 
+    def test_inspect_merge_is_one_command_that_keeps_to_the_limit_it_is_given(self) -> None:
+        view = {"number": 7, "state": "OPEN", "headRefOid": SHA, "headRefName": "feat", "baseRefName": "main"}
+        for adapter, repo, step, own in ((self.gh, self.repo, (PR_VIEW, view), 30),
+                                         (GitLabForgeAdapter(), GitLabForgeAdapter().parse_spec("grp/svc"),
+                                          (GLAB_API, _mr(target_branch="main")), 60)):
+            for given, limit in (({}, own), ({"timeout": 2.5}, 2.5)):
+                with self.subTest(adapter.id, **given):
+                    script = Script(step)
+                    live = script.run(adapter.inspect_merge, repo, 7, **given)
+                    self.assertEqual((live.state, live.head_sha, live.base_branch), ("open", SHA, "main"))
+                    self.assertEqual([kw["timeout"] for _, kw in script.calls], [limit])
+
     def test_inspect_change_fails_closed_on_bad_payloads(self) -> None:
         ok = {"state": "OPEN", "headRefOid": SHA}
         cases = [

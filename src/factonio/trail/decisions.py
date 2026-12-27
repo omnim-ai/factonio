@@ -96,8 +96,8 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Bound to a Card's current block by run id (`projections.interventions`): only Factonio's own request tool and
     # the read-only blocker re-check write them, so no note can forge or supersede an owner-facing intervention.
     "intervention_request", "blocker_recheck",
-    # Owner-only: written by `hermes factonio pause` / `resume` (`orchestrator.pause`); the newest decides the pause.
-    *WORKSTREAM_PAUSE_DECISIONS,
+    # Owner-only: written by `hermes factonio pause` / `resume` (`orchestrator.pause`); the newest decides the pause. What followed a Retry-limit decision (`trail.retry_continuations`).
+    *WORKSTREAM_PAUSE_DECISIONS, "retry_continuation",
     # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
     WORKSTREAM_BOARD_DECISION,
     # Owner-opened disposable probes, their one owner choice and its continuation outcome (`trail.decision_host`); the owner's plan and binding choices; merge-only cap questions and answers; the owner's answer to a worker's question.
@@ -148,7 +148,7 @@ def log_decision(
     ``idempotency_key`` see `log_decision_idempotent` (a replay returns the stored row). A Workstream's row appends
     only to an existing `trail.db` with the complete schema (only Workstream start's `bootstrap_store` creates one for
     a Workstream): a missing or damaged store is `TrailUnavailable` (``state_unknown``). A row with no Workstream (a
-    Repository-level owner write such as the specialist policy) creates a missing store, as before pause existed. ``row_id``: a fresh `new_decision_id`.
+    Repository-level owner write such as the specialist policy) creates a missing store; a ``close_change`` row never does. ``row_id``: a fresh `new_decision_id`.
     """
     row, _ = _append_decision(
         decision, workstream=workstream, repo_slug=repo_slug, phase=phase, card_id=card_id, actor=actor, why=why,
@@ -271,8 +271,8 @@ def _append_decision(
         _public(actor) or "orchestrator", _public(text), _public(why), evidence_json, _public(result), sup,
     )
 
-    def _append() -> tuple[dict[str, Any], str]:
-        with closing(facade()._connect(db_path, retry=False, create=not values[2])) as conn:
+    def _append() -> tuple[dict[str, Any], str]:  # a store created to log a Close would open the board gate (no board)
+        with closing(facade()._connect(db_path, retry=False, create=not values[2] and text != "close_change")) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row_values = values if chain is None else _chain_head(conn, values, chain)

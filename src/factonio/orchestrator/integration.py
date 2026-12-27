@@ -3,6 +3,7 @@ only, except the fresh local branch of `seed_card_branch`; `orchestrator.integra
 
 from __future__ import annotations
 
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
@@ -13,7 +14,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import validate_default_branch
 from ..foundation.vocabulary import BINDING_KEY
 from ..repos import integration_view
-from ..repos.git_ops import LocalCreation, seed_local_branch, verify_commit
+from ..repos.git_ops import LocalCreation, fetch_refspec, seed_local_branch, verify_commit
 from ..repos.pause_gate import recorded_workstream, records_change, workstream_binding
 from ..repos.repo_fields import INTEGRATION_FIELDS
 from ..verification.delivery_target import DeliveryBinding, integration_stamp, stamped_integration
@@ -80,8 +81,8 @@ def bound_build_base(repo: Mapping[str, Any], workstream: str, *, base_branch: O
     return base
 
 
-def _card_branch(project_slug: str, kind: str) -> str:
-    return f"{project_slug}/{kind}-{uuid.uuid4().hex[:8]}"
+def _card_branch(project_slug: str, kind: str, token: Optional[str] = None) -> str:
+    return f"{project_slug}/{kind}-{token or uuid.uuid4().hex[:8]}"
 
 
 def seed_card_branch(repo_path: str, project_slug: str, kind: str, source: str, *, refusal: Optional[str]
@@ -95,6 +96,24 @@ def seed_card_branch(repo_path: str, project_slug: str, kind: str, source: str, 
     if refusal is not None and not seed.get("seeded"):
         raise ValueError(f"{refusal}: {seed.get('reason')}")
     return name, seed
+
+
+def seed_reviewed_branch(repo_path: str, project_slug: str, kind: str, token: str, head_sha: str,
+                         created: list[LocalCreation]) -> str:
+    """The local branch of a decision's first Build, at exactly the reviewed commit wherever the reviewed branch or Change is
+    now; a commit this checkout lacks is fetched by its id. An interrupted request that comes back takes the branch it had
+    made; one made now adds its receipt to ``created``. ``ValueError`` (no Card) when it cannot be made: no other start
+    stands in for it, and a branch of that name at another commit stays as it is."""
+    cwd, name = Path(repo_path).expanduser(), validate_default_branch(_card_branch(project_slug, kind, token))
+    try:
+        if verify_commit(cwd, head_sha) is None and not (fetch_refspec(cwd, "origin", head_sha) and verify_commit(cwd, head_sha)):
+            raise ValueError("the checkout lacks that commit and origin did not give it")
+        if verify_commit(cwd, f"refs/heads/{name}") != head_sha:
+            seed_local_branch(cwd, name, name, created, at=head_sha)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"No Build was created: local branch {name!r} could not start at the reviewed commit {head_sha}: "
+                         f"{exc}") from None
+    return name
 
 
 def seed_bound_branch(repo: Mapping[str, Any], project_slug: str, source: str,

@@ -7,8 +7,10 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -1657,6 +1659,7 @@ def _focus_module() -> Any:
 # A stand-in browser for `--remote-debugging-pipe`: answers one CDP command read on fd 3 with a reply on fd 4, or
 # (`FAKE_CHROME_FAIL` set) reports a startup error on stderr and exits 3 before reading anything.
 _FAKE_BROWSER = """import json, os, signal, sys, time
+signal.signal(signal.SIGTERM, lambda *_: (open(sys.argv[0] + ".asked", "w").close(), sys.exit(0)))
 if os.environ.get("FAKE_CHROME_HELPER") and os.fork() == 0:  # a helper that ignores SIGTERM and keeps writing the profile
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     os.close(3)
@@ -1676,7 +1679,7 @@ while b"\\0" not in buf:
     buf += os.read(3, 4096)
 msg = json.loads(buf.split(b"\\0", 1)[0])
 os.write(4, json.dumps({"id": msg["id"], "result": {"product": "Fake/1"}}).encode() + b"\\0")
-os.read(3, 1)
+time.sleep(60)
 """
 
 
@@ -1686,9 +1689,6 @@ class TestCdpPipeLaunch(unittest.TestCase):
     its exit status and stderr instead of a bare broken pipe."""
 
     def setUp(self) -> None:
-        import shutil
-        import tempfile
-
         self.mod = _focus_module()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -1755,11 +1755,13 @@ class TestCdpPipeLaunch(unittest.TestCase):
 
     def test_close_kills_every_helper_and_removes_the_profile_it_was_writing(self):
         for fail in (False, True):  # a normal run and a browser that dies at startup leaving its helper behind
-            with self.subTest(fail=fail), mock.patch.object(self.mod, "GROUP_EXIT_TIMEOUT_S", 1.0):
+            with self.subTest(fail=fail):
                 profile, helper = self._helper_run(fail)
                 self.assertFalse(profile.exists())
                 with self.assertRaises(ProcessLookupError):
                     os.kill(helper, 0)
+                # Asked to exit with its helpers already gone, Chrome waits 5 s for one of them.
+                self.assertFalse(Path(f"{self.browser}.asked").exists())
 
     def test_close_surfaces_a_process_group_that_outlives_sigkill_and_keeps_its_profile(self):
         pid_file = self.browser.parent / "helper.pid"
@@ -1803,8 +1805,6 @@ class TestFocusProbeCli(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_both_renderers_pass_prints_and_writes_one_report_and_exits_0(self):
-        import tempfile
-
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "nested" / "focus.json"
             code, out, err = self.run_main("--out", str(dest))

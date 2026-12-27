@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from unittest import mock
 
+from tests import BYTECODE_DIR
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _commit_all, _git, _make_repo
 
@@ -74,9 +75,10 @@ def _tree(top: Path) -> dict[str, tuple[int, int, int]]:
 
 class _Hermes:
     """A disposable HERMES_HOME with the plugin enabled, plus a registered throwaway git fixture repo whose
-    committed v3 harness has one no-op hook, a `dep_cache` setup step and a ``FIXTURE_CACHE_DIR`` tool cache."""
+    committed v3 harness has one no-op hook, a `dep_cache` setup step and a ``FIXTURE_CACHE_DIR`` tool cache. The repo is
+    registered by the CLI handler in this process, or by a real `hermes factonio add` with ``real_add``."""
 
-    def __init__(self, home: Path, fixtures: Path) -> None:
+    def __init__(self, home: Path, fixtures: Path, real_add: bool) -> None:
         self.home = home
         (home / "plugins").mkdir()
         (home / "plugins" / "factonio").symlink_to(PLUGIN_ROOT)
@@ -97,15 +99,23 @@ class _Hermes:
         (repo / "deps.lock").write_text("v1", encoding="utf-8")
         (repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
         _commit_all(repo, "harness")
-        code, res = self.run("add", "--local", "--path", str(repo))
+        add = ("add", "--local", "--path", str(repo))
+        code, res = self.run(*add) if real_add else self._run_in_process(*add)
         assert code == 0 and res["ok"], res
         self.slug = res["repo"]["slug"]
 
     def env(self, **extra: str) -> dict[str, str]:
         """The test environment without any ``HERMES_*`` variable (no worker marker), pointed at this home."""
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_") and k != "PYTHONDONTWRITEBYTECODE"}
         return {**env, "HERMES_HOME": str(self.home), "HERMES_KANBAN_DB": str(self.home / "kanban.db"),
-                "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONDONTWRITEBYTECODE": "1", **extra}
+                "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONPYCACHEPREFIX": str(BYTECODE_DIR), **extra}
+
+    def _run_in_process(self, *argv: str) -> tuple[int, Any]:
+        """As `run`, through the same parser and handler but without starting Hermes."""
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env(), clear=True), contextlib.redirect_stdout(out):
+            code = _in_process_cli(*argv, "--json")
+        return code, json.loads(out.getvalue())
 
     def run(self, *argv: str, **extra: str) -> tuple[int, Any]:
         """``hermes factonio <argv> --json`` in a real subprocess: ``(exit code, parsed stdout)``."""
@@ -162,13 +172,13 @@ def _offline_path(root: Path) -> str:
 
 
 @contextlib.contextmanager
-def _hermes() -> Iterator[_Hermes]:
+def _hermes(*, real_add: bool = False) -> Iterator[_Hermes]:
     """The subprocesses' HERMES_HOME lives outside `isolated_hermes_home` (which holds the fixture repo) so its
     cleanup can wait for detached Hermes helpers; both are removed unconditionally."""
     with isolated_hermes_home() as fixtures:
         home = Path(tempfile.mkdtemp(prefix="factonio-owner-cli-"))
         try:
-            yield _Hermes(home, fixtures)
+            yield _Hermes(home, fixtures, real_add)
         finally:
             _remove_home(home)
 
@@ -411,7 +421,7 @@ class TestOwnerContextCli(unittest.TestCase):
             self.assertEqual((code, listed["specialist_policy"]["reviewers"]), (0, []))
 
     def test_approve_setup_check_and_lock_safe_prune(self) -> None:
-        with _hermes() as h:
+        with _hermes(real_add=True) as h:
             code, res = h.run("harness", "check", h.slug, "--run-hooks")
             self.assertEqual(code, 1, res)  # unapproved: no hook runs
             self.assertFalse(res["ok"])

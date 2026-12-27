@@ -46,9 +46,11 @@ from factonio.projections.served import served_text  # noqa: E402
 from factonio.projections.workstream_units import epoch_ms  # noqa: E402
 from factonio.trail.reserved_rows import NO_LINKS, TrailLinks  # noqa: E402
 from factonio.verification.retry_charges import RetryRecords  # noqa: E402
+from tests._repeat_fixtures import unpinned_decisions  # noqa: E402
 from tests.test_v2_retry_history import _decided, _done_runs, _iso, _receipt, _reviewer  # noqa: E402
 from tests.test_v2_workstreams import OTHER_SHA, SHA, T0, _card, _gate, _pr, _schemas, _verified_pr_unit  # noqa: E402
 
+setUpModule = unpinned_decisions
 KEY = "pr:acme/api#7"
 STAGES = ["build", "mechanical_verification", "ai_verification", "merge_gate"]
 DIFF = {"added": 120, "removed": 4, "files": 3, "generated": 20, "head_sha": SHA}

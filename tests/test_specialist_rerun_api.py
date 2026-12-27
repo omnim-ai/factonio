@@ -16,6 +16,7 @@ from unittest import mock
 from tests import test_specialist_rerun as rr
 from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, worker_origin
 from tests._mechanical_verify import _feature_repo, _git, approve_test_repo
+from tests._repeat_fixtures import unpinned_decisions
 from tests._repo_fixtures import _complete, _set_repo_field, _task_count, _trail_rows
 from tests.test_v2_workstreams import API, _client
 from tests.test_verify_panel import _cli
@@ -26,6 +27,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.foundation.ports import ChangeBase  # noqa: E402
 from factonio.projections import memo, specialist_reruns  # noqa: E402
 
+setUpModule = unpinned_decisions
 RERUN = "/specialists/rerun"
 PINS = {"repo", "workstream", "unit", "change_id", "round_id", "expected_attempt", "reviewer_id", "expected_head_sha",
         "base_branch", "policy_revision"}

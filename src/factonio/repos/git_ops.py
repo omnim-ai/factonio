@@ -706,11 +706,11 @@ def new_creation(branch: str, sha: str) -> LocalCreation:
     return LocalCreation(branch, sha, f"factonio:create:{uuid.uuid4().hex}")
 
 
-def seed_local_branch(cwd: Path, branch: str, source: str, created: list[LocalCreation]) -> None:
-    """Create the fresh ``branch`` at the tip of the local branch ``source`` and add its receipt to ``created``, also when
-    Git could not confirm it. ``ValueError`` when it was not, or may not have been, created."""
+def seed_local_branch(cwd: Path, branch: str, source: str, created: list[LocalCreation], *, at: Optional[str] = None) -> None:
+    """Create the fresh ``branch`` at the tip of the local branch ``source``, or ``at`` that commit, and add its receipt to
+    ``created``, also when Git could not confirm it. ``ValueError`` when it was not, or may not have been, created."""
     try:
-        sha = verify_commit(cwd, f"refs/heads/{source}")
+        sha = at or verify_commit(cwd, f"refs/heads/{source}")
         if sha is None:
             raise ValueError(f"local branch {source!r} is missing")
         made = new_creation(branch, sha)

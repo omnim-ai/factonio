@@ -606,7 +606,8 @@ class TestSuiteSelection(unittest.TestCase):
         )} | {store + "TestStoreControls"}
         self.assertFalse(everyday & costly)
         self.assertTrue({journey + "TestColdSidebarProposal", journey + "TestColdSidebarStrictBound",
-                         store + "TestCodec", store + "TestRestart", "tests.test_owner_cli_e2e"} <= everyday)
+                         store + "TestCodec", store + "TestRestart"} <= everyday)
+        self.assertGreater(len([t for t in everyday if t.startswith("tests.test_owner_cli_e2e.")]), 1)
         self.assertEqual(set(self.resolve("--full")), everyday | costly)
         self.assertIn(store + "TestStoreControls", self.resolve(store[:-1]))
         self.assertCountEqual(self.resolve(*sorted(costly)), costly)
@@ -671,6 +672,34 @@ class TestSuiteSelection(unittest.TestCase):
 
 
 class TestTimings(unittest.TestCase):
+    def test_fork_guard_batches_preserve_cases_failures_and_timings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests/__init__.py").touch()
+            body = "import unittest\n" + _cases("TestForkPublishGuard", 9) + _cases("Other", 1)
+            _write_module(root / "tests", "test_fork_publish", body)
+            mod = "tests.test_fork_publish"
+            targets, _ = rt.expand_targets(root, [mod], strict=True)
+            code, results, _ = rt.run_suite(root, targets, workers=2, record=True)
+            self.assertEqual(code, 0, [r.output for r in results])
+            self.assertEqual(sorted(r.tests_ran for r in results), [1, 1, 4, 4])
+            out = root / "timings.json"
+            rt._write_timings(out, targets, results, [])
+            data = json.loads(out.read_text())
+            expected = [f"{mod}.TestForkPublishGuard.test_{i}" for i in range(9)] + [mod + ".Other.test_0"]
+            self.assertEqual(data["ran"], sorted(expected))
+            self.assertEqual(len(data["seconds"]), len(results))
+            self.assertEqual(sorted(t for group in data["seconds"] for t in group.split()), sorted(targets))
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                rt._write_timings(out, targets, results[:-1], [])
+            self.assertFalse(out.exists())
+            _write_module(root / "tests", "test_fork_publish", body.replace("test_2(self):\n        pass", "test_2(self): self.fail()"))
+            selected = [expected[i] for i in (0, 2, 4)]
+            failed, batch, _ = rt.run_suite(root, selected, workers=1)
+            self.assertEqual((failed, len(batch), batch[0].tests_ran), (1, 1, 3))
+            self.assertIn("test_2", batch[0].output)
+
     def test_timings_record_real_skips_and_filtered_probes_without_changing_the_run(self):
         body = ("import io, unittest\nclass Probe(unittest.TestCase):\n    def test_a(self): pass\n"
                 "class ProbeNext(unittest.TestCase):\n    def test_a(self): pass\n"
