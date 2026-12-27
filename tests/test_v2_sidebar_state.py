@@ -12,6 +12,7 @@ import unittest
 from typing import Any, Optional
 from unittest import mock
 
+from tests import test_v2_ci_freshness as cf
 from tests import test_v2_retry_limit as rl
 from tests import test_v2_sidebar as sb
 from tests import test_v2_workstream_pause as wp
@@ -22,7 +23,7 @@ from tests._repo_fixtures import published_bases
 from tests.test_v2_retry_history import _decided, _done_runs, _receipt, _reviewer
 from tests.test_v2_workstreams import OTHER_SHA, SHA, T0, _card, _gate, _pr, _schemas
 
-from factonio.projections import ci_freshness, inbox, sidebar_state, workstream_pause
+from factonio.projections import ci_freshness, inbox, memo, sidebar_state, workstream_pause
 from factonio.projections import workstreams as ws
 from factonio.trail.gate_snapshots import build_gate_snapshot, write_gate_snapshot
 from factonio.trail.reserved_rows import LandTry
@@ -609,11 +610,23 @@ class _Landing:
 
     # --- what is then true of the Unit ---
 
+    def speaks(self) -> int:
+        """The Change that says what the Unit is doing: that of its newest Build, or, once that one was closed and nothing newer was
+        started, the newest one that is not seen to have ended."""
+        built = [c["pr"]["number"] for c in self.cards if c["phase"] == "build" and c["unit"] == "u1" and c["pr"]]
+        others = [n for n in reversed(built) if n not in self.ends]
+        return others[0] if others and self.newest["status"] != "running" and self.ends.get(built[-1]) == "closed" else self.number
+
+    def head_of(self, number: int) -> str:
+        """The commit of the last Build of ``number`` that ended, or of the newest Build."""
+        heads = [c["pr"]["head_sha"] for c in self.cards if c["phase"] == "build" and (c["pr"] or {}).get("number") == number]
+        return self.head if number == self.number else str(heads[-1])
+
     def mine(self) -> list[LandTry]:
-        return [t for t in self.tries if t.head_sha == self.head]
+        return [t for t in self.tries if t.head_sha == self.head_of(self.speaks())]
 
     def good_since(self, ts: str) -> list[str]:
-        return [what for at, what, _ in self.reads[self.number] if what is not None and sb._iso(at) > ts]
+        return [what for at, what, _ in self.reads[self.speaks()] if what is not None and sb._iso(at) > ts]
 
     def unanswered(self) -> bool:
         sent = next((t for t in reversed(self.mine()) if t.unconfirmed or t.result == "queued"), None)
@@ -627,16 +640,17 @@ class _Landing:
         return not later or self.last() not in (None, "elsewhere", *self.HOLDS)
 
     def over(self) -> Optional[str]:
-        """How the Unit ended: its newest Build decides while it works or its own Change is open, then any merge, then the close."""
+        """How the Unit ended: not while its newest Build works, its newest Change is open, or that one was closed and another is open.
+        Then any merge says so, then the close."""
         built = [c["pr"]["number"] for c in self.cards if c["phase"] == "build" and c["unit"] == "u1" and c["pr"]]
         if self.ends.get(self.number) == "merged" and self.newest["pr"]:
             return "merged"
-        if self.newest["status"] == "running" or built[-1] not in self.ends:
+        if self.newest["status"] == "running" or built[-1] not in self.ends or self.ends[built[-1]] == "closed" and set(built) - self.ends.keys():
             return None
         return "merged" if "merged" in self.ends.values() else "closed"
 
     def last(self) -> Optional[str]:
-        return self.reads[self.number][-1][1] if self.reads[self.number] else "unread"
+        return self.reads[self.speaks()][-1][1] if self.reads[self.speaks()] else "unread"
 
 
 class TestEveryLanding(unittest.TestCase):
@@ -690,8 +704,8 @@ class TestEveryLanding(unittest.TestCase):
                     self._check_pause(_by_unit(read), _by_unit(walk.read(paused=True)))
                     phrases[state["phrase"]] += 1
                     if event == "failed_read" and _said(state) != _said(before) and before["phrase"] not in ("CI not read yet", "Checking CI"):
-                        # Never more certain. What the owner could merge before, nobody can now: then its retry is seen to run.
-                        self.assertIn(state["phrase"], ("Lost sight of CI", "Can’t tell if it merged", *["Building"] * (before["mark"] == "you")), before)
+                        # Never more certain. What the owner could merge before, nobody can now: then its retry or a merge is seen.
+                        self.assertIn(state["phrase"], ("Lost sight of CI", "Can’t tell if it merged", *["Building", "Merging", "Merged"] * (before["mark"] == "you")), before)
         for phrase in ("Merging", "Can’t tell if it merged", "Lost sight of CI", "Checking CI", "CI not read yet", "CI running", "CI · 1 of 2", "The merge was refused",
                        "Approve the merge", "Answer the worker", "Accept or dismiss the rejection", "Building", "Conflicts with its base", "CI failed", "Ready to merge",
                        "Merged", "Closed, not merged"):
@@ -779,6 +793,234 @@ class TestReviewedCases(unittest.TestCase):
                 self.assertEqual(_said(rl._Api().unit()["sidebar"]["state"]), want)
 
 
+class TestAnOpenChangeBesideAClosedRetry(unittest.TestCase):
+    """A Unit whose newest Change was closed is not over while another of its Changes is open: it says what that one is doing."""
+
+    SAYS = {"OPEN": None, "CLOSED": ("closed", "Closed, not merged"), "MERGED": ("done", "Merged")}
+    DOING = {7: ({**RUNS}, ("move", "CI · 1 of 2")), 8: (CONFLICTS, ("stop", "Conflicts with its base")), 9: (CHANGES, ("stop", "Changes requested on the pull request"))}
+
+    def _unit_of(self, *changes: dict[str, Any], tries: tuple[LandTry, ...] = (), paused: bool = False, reject: bool = False) -> dict[str, Any]:
+        """One Unit with a verified round on each of #7, #8 and #9 in turn, and what the last read of each found."""
+        cards = [{**c, "id": f"{c['id']}{n}", "parents": [f"{p}{n}" for p in c["parents"]], "pr": _pr(7 + n),
+                  **{k: c[k] + 1000 * n for k in ("created_at", "started_at", "completed_at")},
+                  "verdict": "reject" if reject and n == 0 and c["phase"] == "verify-code" else c["verdict"]}
+                 for n in range(len(changes)) for c in sb._verified()[0]]
+        receipts = [_receipt(T0 + 1000 * n + 60, decision=f"d{n}", number=7 + n) for n in range(len(changes))]
+        gates = [_snapshot(T0 + 5000, 7 + n, SHA, found, None) for n, found in enumerate(changes)]
+        return _read(cards, now=int(T0 + 5010) * 1000, receipts=receipts, land_tries=list(tries), paused=paused, gate_targets=[fx._target(change_id=n) for n in (7, 8, 9)],
+                     meta={"mechanical_verifications": receipts[-1:], "change_gates": gates, "planned_units": 1}, **TestMergeTries.AUTO)
+
+    def _check(self, read: dict[str, Any], want: tuple[str, str]) -> None:
+        """Every entry and the header say ``want``, the Unit is counted once, and nothing says it is over unless it is."""
+        [unit] = _by_unit(read).values()
+        over = want[0] in ("done", "closed")
+        self.assertEqual(_said(unit["state"]), want)
+        self.assertEqual(_tally(read), {m: int(m == want[0]) for m in TALLIED})
+        self.assertEqual(_said(read["sidebar"]["state"]), ("open", "Left open") if over else want)
+        self.assertEqual((bool(read["sidebar"]["rows"]), read["sidebar"]["merged_count"], unit["group"]), (over, int(want[0] == "done"), want[0] if over else "current"))
+
+    def test_every_way_up_to_three_changes_of_a_unit_stand(self):
+        """From the Specification: the newest Change decides while it is open or once it merged. When it was closed the newest one still
+        open does, else a merge, else the close. Each open Change is at something else, so the words tell which one speaks."""
+        for ends in (e for n in (1, 2, 3) for e in itertools.product(self.SAYS, repeat=n)):
+            with self.subTest(ends=ends):
+                still = [n for n, end in enumerate(ends, 7) if end == "OPEN"]
+                by_newest = {"OPEN": "OPEN", "MERGED": "MERGED", "CLOSED": next((e for e in ("OPEN", "MERGED") if e in ends), "CLOSED")}[ends[-1]]
+                want = self.SAYS[by_newest] or self.DOING[still[-1]][1]
+                self._check(self._unit_of(*(self.DOING[n][0] if end == "OPEN" else {"state": end} for n, end in enumerate(ends, 7))), want)
+
+    def test_the_older_change_says_what_it_says_alone(self):
+        queued = (LandTry("acme/api", 7, SHA, "queued", sb._iso(T0 + 5001), False),)
+        lost = (LandTry("acme/api", 7, SHA, "refused", sb._iso(T0 + 5001), True),)
+        for name, found, tries, want in (
+                ("CI runs", RUNS, (), ("move", "CI · 1 of 2")), ("CI failed", FAILS, (), ("stop", "CI failed")), ("conflicts", CONFLICTS, (), ("stop", "Conflicts with its base")),
+                ("queued merge", {}, queued, ("move", "Merging")), ("unanswered merge", {}, lost, ("stop", "Can’t tell if it merged")), ("clean", {}, (), ("unknown", "Ready to merge"))):
+            for paused in (False, True):
+                with self.subTest(name, paused=paused):
+                    alone, beside = (self._unit_of(found, *more, tries=tries, paused=paused) for more in ((), ({"state": "CLOSED"},)))
+                    [state], [also] = ([u["state"] for u in _by_unit(r).values()] for r in (alone, beside))
+                    self.assertEqual({**also, "reason": str(also["reason"]).replace(sidebar_state.RETRY_CLOSED, sidebar_state.NO_RETRY)}, {**state, "reason": str(state["reason"])})
+                    if not paused:
+                        self._check(beside, want)
+
+    def test_a_rejected_change_whose_retry_was_closed_is_stopped_and_says_so(self):
+        [unit] = _by_unit(self._unit_of({}, {"state": "CLOSED"}, reject=True)).values()
+        self.assertEqual((_said(unit["state"]), unit["state"]["reason"]), (("stop", "AI checks rejected it"), sidebar_state.RETRY_CLOSED))
+
+    def test_a_change_nobody_has_read_is_not_known_to_have_ended(self):
+        cards = [*_built(), *sb._stamped([_card("t_b2", "build", "done", T0 + 1000, pr=_pr(8))])]
+        read = _read(cards, gate_targets=[fx._target(), fx._target(change_id=8)], meta={"change_gates": [_snapshot(T0 + 2000, 8, SHA, {"state": "CLOSED"}, None)]})
+        self.assertEqual({_said(u["sidebar"]["state"]) for u in read["units"]}, {("unknown", "CI not read yet")})
+
+    def test_a_branch_older_than_a_closed_pull_request_is_its_past(self):
+        local = {"local_target": {"repo": "acme/api", "branch": "feat/a", "head_sha": SHA, "base_branch": "main"}}
+        cards = sb._stamped([_card("t_b1", "build", "done", T0, **local), _card("t_b2", "build", "done", T0 + 1000, pr=_pr(8))])
+        read = _read(cards, gate_targets=[fx._target(change_id=8)], meta={"change_gates": [_snapshot(T0 + 2000, 8, SHA, {"state": "CLOSED"}, None)]})
+        self.assertEqual([_said(u["sidebar"]["state"]) for u in read["units"]], [("closed", "Closed, not merged")] * 2)
+
+    def test_both_mounted_reads_say_what_the_open_one_is_doing(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        closed, moves = ("closed", "Closed, not merged"), ("move", "CI · 0 of 1")
+        for ends, want in ((("OPEN",), moves), (("OPEN", "CLOSED"), moves), (("CLOSED", "CLOSED"), closed)):
+            memo.clear()
+            with self.subTest(ends=ends), cf.seeded(changes=()) as home:
+                with connect_closing(db_path=home / "kanban.db") as conn:
+                    for n in range(7, 7 + len(ends)):
+                        with mock.patch("time.time", return_value=cf.T0.timestamp() - 600 + n * 10):
+                            build = kb.create_task(conn, title=f"[build] #{n}", assignee="factonio", tenant="ws-ci", skills=["factonio:build"],
+                                                   initial_status="running", body="- Unit: `u1`\n- Repository: `acme/sample`\n")
+                            assert kb.complete_task(conn, build, summary="Built", fire_lifecycle_hook=False,
+                                                    metadata={"repo": "acme/sample", "pr_number": n, "head_sha": cf.HEAD})
+                for n, end in enumerate(ends, 7):
+                    cf.capture(cf.T0, cf.RUNNING if n == 7 else cf.PASSING, change_id=n, state=end)
+                client = cf._Reads().client
+                with mock.patch("factonio.projections.ci_freshness.now_ms", return_value=cf.ms(cf.T0) + 1000):
+                    listed, detail = (client.get(f"{cf.API}/v2/workstreams{path}").json() for path in ("", "/ws-ci"))
+                [row] = listed["workstreams"]
+                self.assertEqual((row["sidebar"], [u["sidebar"] for u in row["units"]]), (detail["sidebar"], [u["sidebar"] for u in detail["units"]]))
+                self.assertEqual([_said(u["sidebar"]["state"]) for u in row["units"]], [want] * len(ends))
+                rows = [_said(r["state"]) for r in row["sidebar"]["rows"]]
+                self.assertEqual((("open", "Left open") in rows, row["sidebar"]["header_mark"] == "move", listed["sidebar_totals"]["tallies"]["active"]["move"]),
+                                 (False, True, 1) if want == moves else (True, False, 0))
+
+
+class TestOneNeed(unittest.TestCase):
+    """A Card that works for a Unit beside its rounds and asks the owner something is one situation: a row that needs the owner."""
+
+    def _asks(self, *kinds: Optional[str], policy: Any = None, paused: bool = False, **gate: Any) -> dict[str, Any]:
+        """A verified Unit with a required reviewer per ``kinds``, each blocked for that reason."""
+        cards, kw = sb._verified(**gate)
+        ids = [f"t_s{n}" for n in range(len(kinds))]
+        kw["specialist_reviews"] = {KEY: _decided("blocked", [{**_reviewer(f"sec{n}", "required", "pending"), "card_id": cid} for n, cid in enumerate(ids)])}
+        cards += sb._stamped([_card(cid, "verify-specialist", "blocked", T0 + 90, block_kind=kind) for cid, kind in zip(ids, kinds, strict=True)])
+        return _read(cards, paused=paused, **(TestMergeTries.AUTO if policy is None else policy), **kw)
+
+    def test_a_blocked_reviewer_that_asks_is_counted_as_the_owners_only(self):
+        asks, stops = ("you", "Answer the worker"), ("stop", "sec0 is blocked")
+        for kinds, want, tally in (((None,), stops, {"stop": 1}), (("needs_input",), asks, {"you": 1}), (("needs_input", "needs_input"), asks, {"you": 2}),
+                                   ((None, "needs_input"), asks, {"you": 1})):
+            for paused in (False, True):
+                with self.subTest(kinds=kinds, paused=paused):
+                    read = self._asks(*kinds, paused=paused)
+                    said = _unit(read)
+                    self.assertEqual(_said(said), ("park", "Paused by you") if paused and want == stops else want)
+                    self.assertEqual({m: n for m, n in _tally(read).items() if n}, {} if paused and want == stops else tally)
+                    self.assertEqual(len([r for r in read["sidebar"]["rows"] if r["item_id"]]), kinds.count("needs_input"))  # each question keeps its row
+                    self.assertNotIn("stopped", str(read["sidebar"]["state"]["reason"]))
+
+    def test_a_question_of_another_unit_and_a_need_of_its_own_count_beside_it(self):
+        read = self._asks("needs_input")
+        other = sb._stamped([_card("t_o", "build", "blocked", T0 + 5, pr=_pr(9))], "u2")
+        cards, kw = sb._verified()
+        kw["specialist_reviews"] = {KEY: _decided("blocked", [{**_reviewer("sec", "required", "pending"), "card_id": "t_s"}])}
+        asks = sb._stamped([_card("t_s", "verify-specialist", "blocked", T0 + 90, block_kind="needs_input")])
+        self.assertEqual({m: n for m, n in _tally(_read([*cards, *asks, *other], **TestMergeTries.AUTO, **kw)).items() if n}, {"you": 1, "stop": 1})
+        cards[1] = {**cards[1], "verdict": "reject"}
+        both = _read([*cards, *asks], **TestMergeTries.AUTO, **kw)
+        self.assertEqual((_said(_unit(both)), _tally(both)["you"]), (("you", "Accept or dismiss the rejection"), 2))
+        self.assertEqual(_tally(read)["you"], 1)
+
+    def test_a_merged_unit_stays_merged_beside_a_question_still_open(self):
+        read = self._asks("needs_input", state="merged")
+        self.assertEqual((_said(_unit(read)), read["sidebar"]["merged_count"], _tally(read)["you"]), (("done", "Merged"), 1, 1))
+
+    def test_a_blocked_assessment_that_asks_is_counted_as_the_owners_only(self):
+        with rl._home():
+            assessment = rl._assessed(rl._tools())
+            for kind, want in ((None, ("stop", 1, 0)), ("needs_input", ("you", 0, 1))):
+                rl._set(assessment, "blocked", kind=kind)
+                detail = rl._Api().detail()
+                [unit] = detail["units"]
+                marks = [f for r in (*detail["sidebar"]["rows"], unit["sidebar"]) for f in r["filters"]]
+                self.assertEqual((unit["sidebar"]["state"]["mark"], marks.count("stop"), marks.count("you")), want)
+
+
+class _Visits:
+    """How often anything looked at an entry of a wrapped collection. It gives the same answers."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def _each(self, entries: Any) -> Any:
+        for entry in entries:
+            self.count += 1
+            yield entry
+
+    def rows(self, entries: Any) -> Any:
+        visits = self
+
+        class Rows(list):  # type: ignore[type-arg]
+            def __iter__(self) -> Any:
+                return visits._each(super().__iter__())
+        return Rows(entries)
+
+    def index(self, entries: Any) -> Any:
+        visits = self
+
+        class Index(dict):  # type: ignore[type-arg]
+            def __iter__(self) -> Any:
+                return visits._each(super().__iter__())
+
+            def items(self) -> Any:
+                return visits._each(super().items())
+
+            def __getitem__(self, key: Any) -> Any:
+                visits.count += 1
+                return super().__getitem__(key)
+
+            def get(self, key: Any, default: Any = None) -> Any:
+                visits.count += 1
+                return super().get(key, default)
+        return Index(entries)
+
+
+class TestIndexedReads(unittest.TestCase):
+    """What a Workstream's states cost grows with its Units, Inbox items and landing tries, never with their product."""
+
+    SIZES = (8, 16, 32, 64)
+
+    def _visits(self, n: int, **card: Any) -> tuple[dict[str, int], dict[str, Any]]:
+        """The visits while ``n`` Units, each with one Build, a try to land and a Retry-limit view, are read."""
+        ask = card.get("status") == "blocked"
+        cards = [_card(f"t_b{i}", "build", card.get("status", "done"), T0 + i, pr=_pr(7 + i), unit=f"u{i}", repo_stamp="acme/api", **({"block_kind": "needs_input"} if ask else {}))
+                 for i in range(n)]
+        gates = [] if ask else [_snapshot(1_798_761_600, 7 + i, SHA, {"state": "CLOSED"}, None) for i in range(n)]
+        units, items, tries, views = (_Visits() for _ in range(4))
+        states, recorded = sidebar_state.states, ws.sidebar.recorded
+
+        def counted(source: Any, paused: Any) -> Any:
+            facts = {**source.facts["sidebar"], "leads": units.index(source.facts["sidebar"]["leads"])}
+            return states(source._replace(items=items.rows(source.items), facts={**source.facts, "sidebar": facts}), paused)
+
+        def read(rows: Any, keys: Any, _: Any, facts: Any) -> Any:
+            return recorded(rows, keys, views.index({f"t_b{i}": {"live": None, "item": None, "detail": {"amendment": None}} for i in range(n)}), facts)
+
+        with mock.patch.object(sidebar_state, "states", counted), mock.patch.object(ws.sidebar, "recorded", read):
+            served = _read(cards, gate_targets=[fx._target(change_id=7 + i) for i in range(n)], meta={"change_gates": gates},
+                           land_tries=tries.rows(LandTry("acme/api", 7 + i, SHA, "queued", sb._iso(T0 + 9), False) for i in range(n)))
+        return {"units": units.count, "items": items.count, "tries": tries.count, "views": views.count}, served
+
+    def test_twice_the_units_or_questions_is_at_most_twice_the_visits(self):
+        for name, card, mark in (("closed Units", {}, "closed"), ("owner prompts", {"status": "blocked"}, "you")):
+            before: dict[str, int] = {}
+            for n in self.SIZES:
+                visits, read = self._visits(n, **card)
+                self.assertEqual([u["sidebar"]["state"]["mark"] for u in read["units"]], [mark] * n)
+                self.assertEqual(_tally(read)["you"], n if mark == "you" else 0)
+                for what, count in visits.items():
+                    with self.subTest(name, n=n, what=what):
+                        self.assertLessEqual(count, 2 * before.get(what, count))
+                before = visits
+
+    def test_the_first_question_in_inbox_order_is_the_units(self):
+        cards = [*_built(), *sb._stamped([_card(f"t_v{n}", "verify-code", "blocked", T0 + 10 + n, pr=_pr(), parents=["t_b1"], block_kind="needs_input", title=f"Ask {n}") for n in (1, 2)])]
+        read = _read(cards)
+        first = next(i for i in read["items"] if i["lane"] == "needs_you")
+        self.assertEqual((_unit(read), _tally(read)["you"]), (first["sidebar"], 1))
+
+
 class TestEveryCombination(unittest.TestCase):
     """Every combination of the facts that decide a state together, over real projection output. What each must say is told from the
     facts put in, never from what was served."""
@@ -827,6 +1069,8 @@ class TestEveryCombination(unittest.TestCase):
                     want = ("you", "Answer the worker")
                 elif over is not None:
                     want = over
+                elif ends == ("OPEN", "CLOSED") and build not in ("ready", "running"):  # what #7 is doing, whose Build passed
+                    want = ("move", "AI checks · 0 of 2") if older == "run" else ("move", "CI · 1 of 2") if ci == "running" else ("unknown", "Ready to merge")
                 elif build in ("ready", "running", "blocked"):
                     want = {"ready": ("wait", "Waits for a worker"), "running": ("move", "Building"), "blocked": ("stop", "Build is blocked")}[build]
                 elif ai == "queued" and paused and ci == "running":
@@ -845,13 +1089,16 @@ class TestEveryCombination(unittest.TestCase):
 
     @staticmethod
     def _over(ends: tuple[str, ...], linked: bool, build: str, ai: str, older: str) -> Optional[tuple[str, str]]:
-        """What a Unit says once its newest Change ended, unless a newer Build of it is queued or running; a Card that runs still does."""
+        """What a Unit says once its newest Change ended, unless a newer Build of it is queued or running, or that Change was closed and
+        the other one is open; a Card that runs still does."""
         if linked and ends[-1] == "MERGED":
             return "done", "Merged"
         if ends[-1] == "OPEN" or build in ("ready", "running") and not (linked and build == "running"):
             return None
         if build == "running":
             return "move", "Building"
+        if ends == ("OPEN", "CLOSED"):
+            return None
         if ai in ("one runs", "run"):
             return "move", "AI checks"
         return ("done", "Merged") if "MERGED" in ends else ("move", "AI checks") if older == "run" else ("closed", "Closed, not merged")
@@ -889,7 +1136,8 @@ class TestEveryCombination(unittest.TestCase):
         return ("stop", "The merge was refused") if tries else ("unknown", "Ready to merge")
 
     def test_a_pause_holds_only_what_nothing_running_moves(self):
-        """Crossed: the AI checks x local checks x CI x, once the AI checks passed, a required reviewer."""
+        """Crossed: the AI checks x local checks x CI x, once the AI checks passed, a required reviewer; each also with a closed retry on
+        another Change, beside which the open one says the same."""
         live = {**_receipt(T0 + 60, decision="", live=True), "hooks": [{"name": "a", "kind": "test", "optional": False, "status": "running"}]}
         local = {"passed": [], "run": [live], "hand off": [{**live, "handoff": True}]}
         ci: dict[str, Any] = {"unread": {}, "being read": {}, "pass": _ci("pass"), "runs": _ci("pass", "running"), "fails": _ci("fail"), "lost": _ci(ok=False)}
@@ -906,8 +1154,11 @@ class TestEveryCombination(unittest.TestCase):
             receipts = [_receipt(T0 + 60, decision="d1")] if ai != "none" else []
             gates = ci[seen_ci].get("meta", {}).get("change_gates", [])
             with self.subTest(ai=ai, checks=checks, ci=seen_ci, review=review):
-                plain, paused = (_unit(_read(cards, paused=held, receipts=[*receipts, *local[checks]], reading=(("acme-api", 7, None),) * (seen_ci == "being read"), meta={
-                    "mechanical_verifications": [r for r in (local[checks] or receipts) if not r.get("handoff")], "change_gates": gates}, **TestMergeTries.AUTO, **kw)) for held in (False, True))
+                closed = _snapshot(T0 + 2000, 8, SHA, {"state": "CLOSED"}, None)
+                plain, paused, retried = (_unit(_read(board, paused=held, receipts=[*receipts, *local[checks]], reading=(("acme-api", 7, None),) * (seen_ci == "being read"), meta={
+                    "mechanical_verifications": [r for r in (local[checks] or receipts) if not r.get("handoff")], "change_gates": [*gates, closed]}, gate_targets=[fx._target(), fx._target(change_id=8)],
+                    **TestMergeTries.AUTO, **kw)) for board, held in ((cards, False), (cards, True), ([*cards, *self._round("t_z", 8, T0 + 1000, "done")], False)))
+                self.assertEqual(str(retried).replace(sidebar_state.RETRY_CLOSED, sidebar_state.NO_RETRY), str(plain))  # a later retry that was closed changes nothing
                 runs = ai in ("one runs", "run") or review == "running" or checks != "passed" or seen_ci in ("runs", "being read")
                 queued = ai == "queued" or review == "ready"
                 if runs or queued:

@@ -8,8 +8,9 @@ Publish availability `publish_rules.UNAVAILABLE_WORDS`, Define and Design `frami
 `work_facts`. `states` runs at the read boundary, after the clock, stack and pause overlays, and the list and the detail both
 serve it, so they agree.
 
-A Unit is decided once, by the entry that holds its newest Build (`sidebar.with_sidebar` ``leads``), and each of its entries says
-that. How it ended is told from all of them (`_ended`).
+A Unit is decided once, by one entry (`sidebar.with_sidebar` ``leads``), and each of its entries says that: the one that holds its
+newest Build, or, once the Change that one is on was closed, one whose Change is still open. How it ended is told from all of them
+(`_ended`).
 Only a forge read that succeeded answers anything: a failed one never ends a doubt, and never starts or keeps a claim of its own.
 
 Needs you outranks stopped, then moving, then waiting. ``stop`` is unfinished work nothing is seen to move, never a timeout.
@@ -50,6 +51,7 @@ _FRAMING = {"define": "Defining", "design": "Designing"}
 _WORKING = {"build": "Building", "verify-specialist": "Reviewers", "Assessing": "Assessing the failed rounds", "Amending": "Amending the Specification"}
 IDLE = "Nothing is running."
 NO_RETRY = "No retry has started."
+RETRY_CLOSED = "Its retry was closed."
 UNREAD = "CI of this commit has not been read yet."
 UNLISTED = "Not all of its checks are listed."
 AGED = "As last read; it is due to be read again."
@@ -94,6 +96,7 @@ class _Unit(NamedTuple):
     landing: Optional[Row]
     reviews: Mapping[str, Optional[str]]  # the status of each reviewer's Card
     titles: Mapping[str, str]
+    unmoved: str = NO_RETRY  # what to say of a failure nothing runs beside
     paused: bool = False  # only what runs moves it: its queued Cards are held
 
 
@@ -227,9 +230,9 @@ def _failed(unit: _Unit) -> Optional[State]:
         # The Merge Gate ends when CI was last read, which is not when it failed.
         since = None if failed == ["merge_gate"] else unit.stages[stage]["ended_ms"]
         aged = _aged(unit) if "merge_gate" in failed else None
-        return _state("stop", phrase, _said(_failing(unit, failed[-1]), aged, beside or NO_RETRY), since)
+        return _state("stop", phrase, _said(_failing(unit, failed[-1]), aged, beside or unit.unmoved), since)
     if unit.stages["ai_verification"]["status"] == "warn" and unit.row["countersign"] is None:
-        return _state("stop", "AI checks were inconclusive", beside or NO_RETRY, unit.stages["ai_verification"]["ended_ms"])
+        return _state("stop", "AI checks were inconclusive", beside or unit.unmoved, unit.stages["ai_verification"]["ended_ms"])
     blocking = [r for r in _reviewers(unit) if r["blocks"]]
     if unit.stages["ai_verification"]["status"] not in ("pass", "warn") or not blocking or any(r["state"] in ("pending", "queued") for r in blocking):
         return None
@@ -320,17 +323,16 @@ def _merged(row: Row) -> State:
 
 
 def _ended(key: str, rows: Mapping[str, Row], extra: Row) -> Optional[State]:
-    """How the Unit whose lead entry is ``key`` ended, or what still runs of it then; ``None`` while its newest Build is queued or
-    the Change that one is on has not ended. A merge of any of its Changes outlives a later one that was closed."""
+    """How the Unit of the entries ``rows``, led by ``key``, ended, or what still runs of it then; ``None`` while its newest Build is
+    queued or the Change of its lead has not ended. A merge of any of its Changes outlives a later one that was closed."""
     lead, change = rows[key], rows[extra["changes"][key]]["change"] or {}
     if lead["activity"] == "merged":
         return _merged(lead)
     newest = lead["rounds"][-1]["cards"] if lead["rounds"] else ()
     if change.get("state") not in ("merged", "closed") or any(c["phase"] == "build" and c["status"] in QUEUED for c in newest):
         return None
-    mine = [k for k in rows if extra["leads"][k] == key]
-    merged = next((rows[k] for k in mine if rows[k]["activity"] == "merged"), None)
-    working = extra["working"][key] or [w for k in mine if merged is None for w in extra["working"][k]]
+    merged = next((row for row in rows.values() if row["activity"] == "merged"), None)
+    working = extra["working"][key] or [w for k in rows if merged is None for w in extra["working"][k]]
     if working:
         phase, since = working[-1]
         return _state("move", _WORKING.get(phase, "AI checks"), None, since)
@@ -367,24 +369,40 @@ class Source(NamedTuple):
     reading: Collection[str] = ()  # the entries whose Change is being read right now (`ci_freshness.reading`)
 
 
-def _unit_states(source: Source, ended: Mapping[str, Optional[State]], paused: bool = False) -> dict[str, State]:
-    """The one state of each Unit, by the key of its lead entry. What any of its entries needs from the owner comes first, then how
-    it ``ended``."""
+def _needs(source: Source, ended: Mapping[str, Optional[State]]) -> tuple[dict[str, Row], set[str]]:
+    """What each Unit first needs from the owner, by its lead entry: of its entries, else of a reviewer, assessment or amendment
+    that works for it while it is not merged. The second are the Units of the latter: that item is a row of the Workstream, which
+    counts it."""
+    leads, helps = source.facts["sidebar"]["leads"], source.facts["sidebar"]["helps"]
+    own, asked = dict[str, Row](), dict[str, Row]()
+    for item in (i for i in source.items if i["lane"] == "needs_you"):
+        helped = leads.get(helps.get(item["card_id"]))
+        if item["unit_key"] in leads:
+            own.setdefault(leads[item["unit_key"]], item)
+        elif helped is not None and (ended[helped] or {}).get("mark") != "done":
+            asked.setdefault(helped, item)
+    return {**asked, **own}, asked.keys() - own.keys()
+
+
+def _unit_states(source: Source, ended: Mapping[str, Optional[State]], needs: Mapping[str, Row], paused: bool = False) -> dict[str, State]:
+    """The one state of each Unit, by the key of its lead entry. What it ``needs`` from the owner comes first, then how it ``ended``."""
     detail, extra = source.detail, source.facts["sidebar"]
     leads, rows = extra["leads"], {u["key"]: u for u in detail["units"]}
     titles = {key: row["title"] for key, row in rows.items()}
+    verifying, reading, cut = set(extra["verifying"]), set(source.reading), set(extra["cut"])
     out: dict[str, State] = {}
     for key, row in ((k, r) for k, r in rows.items() if leads[k] == k):
-        need = next((i for i in source.items if i["lane"] == "needs_you" and leads.get(i["unit_key"]) == key), None)
-        if need is not None:
+        if (need := needs.get(key)) is not None:
             sent = (extra["landing"].get(need["unit_key"]) or {}).get("sent_ms") if need["kind"] == "land_change" else None
             lost = sent is not None and not _answered(rows[need["unit_key"]], sent)
             out[key] = {**need["sidebar"], **({"reason": UNCONFIRMED} if lost else {})}
         elif (over := ended[key]) is not None:
             out[key] = over
         else:
-            unit = _Unit(row, {s["stage"]: s for s in row["sidebar"]["stages"]}, key in extra["verifying"], key in source.reading,
-                         key in extra["cut"], extra["landing"].get(key), extra["reviews"][key], titles)
+            alone = extra["alone"].get(key)
+            row = row if alone is None else {**row, "sidebar": alone}
+            unit = _Unit(row, {s["stage"]: s for s in row["sidebar"]["stages"]}, key in verifying, key in reading, key in cut,
+                         extra["landing"].get(key), extra["reviews"][key], titles, NO_RETRY if alone is None else RETRY_CLOSED)
             out[key] = _unit_state(unit)
             if paused and (going := _unit_state(unit._replace(paused=True)))["mark"] != "move":
                 out[key] = _parked(out[key], "move")
@@ -431,7 +449,8 @@ def _shared_rows(source: Source, states: Mapping[str, State]) -> tuple[list[tupl
     for cause, keys in held.items():
         if len(keys) < 2:
             continue
-        first, spoken = states[keys[0]], spoken | set(keys)
+        spoken.update(keys)
+        first = states[keys[0]]
         since = min((s for k in keys if (s := states[k]["since_ms"]) is not None), default=None)
         out.append((f"shared:{':'.join(cause)}", _state(first["mark"], first["phrase"], f"Holds {len(keys)} Units.", since, keys)))
     return out, spoken
@@ -487,13 +506,15 @@ def _summary(states: Sequence[State]) -> State:
 def states(source: Source, paused: Optional[bool]) -> dict[str, Any]:
     """``{sidebar, units, tally}`` of one Workstream: its own ``sidebar``, the ``state``, ``group`` and ``filters`` of each entry,
     which are its Unit's, and how many situations are under each filter. A Unit counts once however many entries it has, and
-    not at all when a shared row speaks for it."""
+    not at all when a row speaks for it: a shared cause, or the question of a reviewer that works for it."""
     detail, closed, leads = source.detail, source.facts["closed"] is True, source.facts["sidebar"]["leads"]
-    entries = {u["key"]: u for u in detail["units"]}
-    ended = {key: _ended(key, entries, source.facts["sidebar"]) for key in entries if leads[key] == key}
-    units = _unit_states(source, ended)
+    entries: dict[str, dict[str, Row]] = {}  # of each Unit, by its lead
+    for u in detail["units"]:
+        entries.setdefault(leads[u["key"]], {})[u["key"]] = u
+    ended = {key: _ended(key, mine, source.facts["sidebar"]) for key, mine in entries.items()}
+    needs, spoken = _needs(source, ended)
+    units = _unit_states(source, ended, needs)
     rows: list[tuple[str, State]] = []
-    spoken: set[str] = set()
     if closed:
         left = _state("open", "Not finished", "Its Workstream is Done.")
         units = {key: s if s["mark"] in ("done", "closed") else left for key, s in units.items()}
@@ -501,12 +522,12 @@ def states(source: Source, paused: Optional[bool]) -> dict[str, Any]:
     else:
         loose = [i for i in source.items if i["lane"] == "needs_you" and i["unit_key"] not in leads]
         rows += [(i["id"], i["sidebar"]) for i in loose] + _framing_rows(detail)
-        shared, spoken = _shared_rows(source, units)
-        rows += shared
+        shared, held = _shared_rows(source, units)
+        rows, spoken = rows + shared, spoken | held
         if not rows and (tail := _tail(source, units)) is not None:
             rows.append(("workstream", tail))
         if paused:
-            units, rows = _unit_states(source, ended, paused=True), [(i, _parked(s)) for i, s in rows]
+            units, rows = _unit_states(source, ended, needs, paused=True), [(i, _parked(s)) for i, s in rows]
             count = detail["running_count"]
             finishing = f"{count} Card{' is' if count == 1 else 's are'} still finishing." if count else None
             rows.insert(0, ("pause", _state("park", "Paused by you", finishing)))

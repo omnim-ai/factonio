@@ -79,6 +79,7 @@ class _Scope(NamedTuple):
     assessments: Mapping[str, Sequence[tuple[str, str]]]
     retries: Mapping[str, Row]  # `retry_limit.unit_views`
     changes: Mapping[str, UnitInput]  # newest Build id of a Unit -> its entry that has a Change, wherever that Build is
+    leads: Mapping[str, Optional[UnitInput]]  # newest Build id of a Unit -> the entry that holds its newest Build still on the board
 
 
 class _Current(NamedTuple):
@@ -126,9 +127,18 @@ def _newest(unit: UnitInput, scope: _Scope) -> Optional[str]:
 
 
 def _lead(unit: UnitInput, scope: _Scope) -> UnitInput:
-    """The one entry that speaks for the Unit of ``unit``: it holds its newest Build that is still on the board."""
-    held = (scope.held.get(at[2]) for at in reversed(scope.builds[str(unit.row["key"])]))
-    return next((h for h in held if h is not None and _newest(h, scope) == _newest(unit, scope)), unit)
+    """The one entry that holds the newest Build of the Unit of ``unit`` that is still on the board."""
+    return scope.leads.get(_newest(unit, scope) or "") or unit
+
+
+def _speaker(unit: UnitInput, scope: _Scope, unsettled: Mapping[str, UnitInput]) -> UnitInput:
+    """The one entry that says what the Unit of ``unit`` is doing: its `_lead`, or, once the pull request that one is on was closed
+    and no Build of it is queued or runs, the entry of the newest one not known to have ended (``unsettled``, by newest Build)."""
+    lead = _lead(unit, scope)
+    change, build = (_linked(lead, scope) or lead).detail["change"] or {}, unit_plan(lead.row)[-1].build or {}
+    if change.get("state") != "closed" or build.get("status") in (*QUEUED, "running"):
+        return lead
+    return unsettled.get(_newest(lead, scope) or "", lead)
 
 
 def _linked(unit: UnitInput, scope: _Scope) -> Optional[UnitInput]:
@@ -515,31 +525,49 @@ def _unit(unit: UnitInput, scope: _Scope) -> dict[str, Any]:
 
 def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Optional[int], panels: Panels,
                  countersigns: CountersignIndex, idents: Mapping[str, Ident], stamped: Stamped, retries: Mapping[str, Row]
-                 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+                 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """``(each Unit's detail with its ``sidebar``, in order; by its own served key, that of the entry that speaks for each one
-    (`_lead`, ``leads``) and of the one whose Change it is on (``changes``))`` (``idents``, ``stamped``: `Retirements.units` and
-    ``.builds``; ``retries``: `retry_limit.unit_views`)."""
+    (`_speaker`, ``leads``) and of the one whose Change it is on (``changes``), and the ``sidebar`` as before any later retry of each
+    speaker that does not hold the newest Build (``alone``))`` (``idents``, ``stamped``: `Retirements.units` and ``.builds``;
+    ``retries``: `retry_limit.unit_views`)."""
     board = (*facts.builds, *(facts.retry.tasks if facts.retry is not None else ()), *facts.cards)
     plans = [(u, unit_plan(u.row)) for u in units]
     held = {str(r.build.get("id")): u for u, plan in plans for r in plan if r.build is not None}
     named = _unit_builds(units, facts, idents, stamped)
-    changes = {named[str(u.row["key"])][-1][2]: u for u, plan in sorted(plans, key=lambda p: chrono_key(p[1][-1].build or {}))
-               if u.detail["change"] is not None and named[str(u.row["key"])]}  # several: the one built last
+    linked = [(named[str(u.row["key"])][-1][2], u) for u, plan in sorted(plans, key=lambda p: chrono_key(p[1][-1].build or {}))
+              if u.detail["change"] is not None and named[str(u.row["key"])]]
+    changes = dict(linked)  # several: the one built last
+    # A local branch older than a pull request of its Unit is that one's past, not another Change.
+    unsettled = {newest: u for newest, u in linked if u.row["kind"] == "pr" and u.detail["change"]["state"] not in _SETTLED}
+    leads: dict[str, Optional[UnitInput]] = {}
+    for found in named.values():
+        if found and found[-1][2] not in leads:
+            entries = (held.get(at[2]) for at in reversed(found))
+            leads[found[-1][2]] = next((h for h in entries if h is not None and named[str(h.row["key"])][-1:] == found[-1:]), None)
     builds = (*(c for u in units for c in u.row["cards"] if norm_phase(c) == "build"), *facts.builds)
     status = {str(b.get("id")): b.get("status") for b in builds}
     scope = _Scope(facts, allowed, panels, countersigns, {str(c.get("id")): c for c in facts.cards},
-                   {str(c.get("id")): chrono_key(c) for c in board}, named, status, held, assessments_after(facts.retry), retries, changes)
+                   {str(c.get("id")): chrono_key(c) for c in board}, named, status, held, assessments_after(facts.retry), retries, changes, leads)
+    speakers = {u.detail["key"]: _speaker(u, scope, unsettled) for u in units}
     return [{**u.detail, "sidebar": _unit(u, scope)} for u in units], {
-        "leads": {u.detail["key"]: _lead(u, scope).detail["key"] for u in units},
-        "changes": {u.detail["key"]: (_linked(u, scope) or u).detail["key"] for u in units}}
+        "leads": {key: s.detail["key"] for key, s in speakers.items()},
+        "changes": {u.detail["key"]: (_linked(u, scope) or u).detail["key"] for u in units},
+        "alone": {u.detail["key"]: _alone(u, scope) for u in units if speakers[u.detail["key"]] is u and _lead(u, scope) is not u}}
 
 
-def _at_work(unit: Row, retries: Mapping[str, Row], cards: Mapping[str, Card], facts: WorkstreamFacts) -> list[tuple[str, Optional[int]]]:
-    """``(phase, since when)`` of each Card of the Unit that really runs; an assessment or amendment by its badge."""
-    review, ids = unit["specialist_review"] or {}, {str(c.get("id")) for c in unit["cards"]}
+def _alone(unit: UnitInput, scope: _Scope) -> dict[str, Any]:
+    """The ``sidebar`` of ``unit`` as if its Unit had no Build after its own newest one."""
+    key, own = str(unit.row["key"]), chrono_key(unit_plan(unit.row)[-1].build or {})
+    return _unit(unit, scope._replace(builds={key: [at for at in scope.builds[key] if at <= own]}))
+
+
+def _at_work(unit: Row, views: Sequence[Row], cards: Mapping[str, Card], facts: WorkstreamFacts) -> list[tuple[str, Optional[int]]]:
+    """``(phase, since when)`` of each Card of the Unit that really runs; an assessment or amendment by its badge (``views``: its
+    `retry_limit.unit_views`)."""
+    review = unit["specialist_review"] or {}
     mine = [(norm_phase(c), c) for c in unit["cards"]] + [
         ("verify-specialist", cards.get(str(r["card_id"]), {})) for r in review.get("reviewers") or ()] + [
-        (live["badge"], cards.get(live["card_id"], {})) for build, v in retries.items() if build in ids and (live := v["live"]) is not None]
+        (live["badge"], cards.get(live["card_id"], {})) for v in views if (live := v["live"]) is not None]
     return [(str(phase), attempt_timer(facts.attempts.get(str(c["id"]), (None, None)))[1]) for phase, c in mine if c.get("status") == "running"]
 
 
@@ -557,19 +585,26 @@ def _landing(tries: Sequence[LandTry]) -> dict[str, Optional[int]]:
 def recorded(units: Sequence[Row], keys: Sequence[str], retries: Mapping[str, Row], facts: WorkstreamFacts) -> dict[str, Any]:
     """What `sidebar_state.states` needs beyond the detail and `with_sidebar`, by served Unit key: the Units whose Verify passed its
     checks and is creating its Cards (``verifying``), those whose last read listed only some CI checks (``cut``), the recorded
-    tries to land each at its head (``landing``), its Cards that run (``working``) and its reviewers' Card statuses (``reviews``)."""
-    landing, working, reviews, verifying, cut = dict[str, Any](), dict[str, Any](), dict[str, Any](), [], []
+    tries to land each at its head (``landing``), its Cards that run (``working``) and its reviewers' Card statuses (``reviews``);
+    and by Card id the Unit a reviewer, assessment or amendment works for (``helps``): the Inbox knows none for those."""
+    landing, working, reviews, helps, verifying, cut = dict[str, Any](), dict[str, Any](), dict[str, Any](), dict[str, str](), [], []
     cards = {str(c.get("id")): c for c in facts.cards}
+    tried: dict[tuple[Any, ...], list[LandTry]] = {}
+    for t in facts.land_tries:
+        if epoch_ms(t.ts) is not None:
+            tried.setdefault((t.head_sha, t.change_id, t.repo), []).append(t)
     for unit, key in zip(units, keys, strict=True):
         last, gate = unit_plan(unit)[-1], unit_gate_snapshot(unit, facts.meta.get("change_gates"))
         if live_run(last, facts.evidence.receipts, handoff=True) is not None:
             verifying.append(key)
         if gate is not None and (gate["snapshot"].get("ci") or {}).get("checks_truncated") is True:
             cut.append(key)
-        named = (last.head, unit["number"], str(unit["repo"]).lower())
-        tries = [t for t in facts.land_tries if (t.head_sha, t.change_id, t.repo) == named and epoch_ms(t.ts) is not None]
-        if tries:
+        if tries := tried.get((last.head, unit["number"], str(unit["repo"]).lower())):
             landing[key] = _landing(tries)
-        working[key] = _at_work(unit, retries, cards, facts)
-        reviews[key] = {r["id"]: cards.get(str(r["card_id"]), {}).get("status") for r in (unit["specialist_review"] or {}).get("reviewers") or ()}
-    return {"landing": landing, "verifying": verifying, "cut": cut, "working": working, "reviews": reviews}
+        views = [v for c in unit["cards"] if (v := retries.get(str(c.get("id")))) is not None]
+        working[key] = _at_work(unit, views, cards, facts)
+        reviewers = (unit["specialist_review"] or {}).get("reviewers") or ()
+        reviews[key] = {r["id"]: cards.get(str(r["card_id"]), {}).get("status") for r in reviewers}
+        helps.update({str(cid): key for cid in (*(r["card_id"] for r in reviewers), *((v["item"] or {}).get("card_id") for v in views),
+                                                *((v["detail"]["amendment"] or {}).get("id") for v in views)) if cid})
+    return {"landing": landing, "verifying": verifying, "cut": cut, "working": working, "reviews": reviews, "helps": helps}
