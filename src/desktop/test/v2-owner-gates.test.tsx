@@ -283,18 +283,43 @@ describe('a plan receipt with its decision', () => {
     }
   })
 
-  test('a refusal keeps its own words; no answer, or one Factonio did not write, is an unknown write and never a receipt', async () => {
-    const unknown = 'We couldn\u2019t confirm whether your choice was recorded. Check Plan status before trying again.'
+  /** The Inspector after a confirmed `kind` whose post fails: its alert, its notices, its Refresh and how often it posted. */
+  const failed = async (kind: string, failure: unknown, why?: string) => {
+    env.notifications.length = 0
+    serve(ITEMS, detailOf([...PLANS, PROMISE]))
+    const s = surface('the Inspector', () => Promise.reject(failure))
+    s.press(kind, 'open-confirm')
+    if (why !== undefined) s.type(kind, why)
+    s.press(kind, 'confirm')
+    await settle()
+    const control = s.control(kind)
+    return [normText(get(control, byAttr('role', 'alert'))), said(), find(control, byAttr('data-action', 'recheck-recorded')), posted(s)]
+  }
+  const refused = (code: unknown, message: unknown) => ({ detail: { code, message } })
+
+  test('a refusal keeps its own words, inline and in the notice of a stale one', async () => {
     const refusal = 'The plan could not be read. This attempt recorded nothing.'
-    for (const [failure, shown] of [[{ status: 503, body: { detail: { code: 'store_unavailable', message: refusal } } }, refusal], [new Error('socket hang up'), unknown], [{ status: 502, body: '' }, unknown]] as const) {
-      serve([item('plan_decision', PLANS)], detailOf(PLANS))
-      const s = surface('the Inspector', () => Promise.reject(failure))
-      s.press('plan_decision', 'open-confirm')
-      s.press('plan_decision', 'confirm')
-      await settle()
-      const control = s.control('plan_decision')
-      expect([normText(get(control, byAttr('role', 'alert'))), find(control, byAttr('data-action', 'recheck-recorded')), posted(s)]).toEqual([shown, null, 1])
+    for (const [status, code] of [[503, 'store_unavailable'], [409, 'conflict'], [404, 'not_found'], [403, 'forbidden'], [422, 'invalid_request']] as const) {
+      const notices = status === 409 || status === 404 ? [['error', refusal]] : []
+      const body = refused(code, refusal)
+      for (const failure of [{ status, body }, new Error(`${status}: ${JSON.stringify(body)}`)]) {
+        expect(await failed('plan_decision', failure)).toEqual([refusal, notices, null, 1])
+      }
     }
+  })
+
+  test('no answer, or one without a Factonio refusal, is an unknown write whatever its status, and never a receipt', async () => {
+    const unknown = 'We couldn\u2019t confirm whether your choice was recorded. Check Plan status before trying again.'
+    const bare = [408, 418, 500, 502, 503].flatMap(status => [new Error(`${status}: `), { status, body: '' }])
+    const foreign = ['<html>down</html>', '{"detail":', { detail: 'Service Unavailable' }, refused(' ', 'Down.'), refused('store_unavailable', ' '), { detail: { error: 'Down.' } }].map(body => ({ status: 503, body }))
+    for (const failure of [new Error('socket hang up'), new Error('502: Bad Gateway'), new Error("Error invoking remote method 'hermes:api': Error: 503: "), ...bare, ...foreign]) {
+      expect([failure, await failed('plan_decision', failure)]).toEqual([failure, [unknown, [], null, 1]])
+    }
+    for (const status of [404, 409]) expect(await failed('plan_decision', new Error(`${status}: `))).toEqual([unknown, [['error', unknown]], null, 1])
+  })
+
+  test('another decision without a Factonio refusal still names its HTTP status', async () => {
+    expect(await failed('promise_approval', new Error('503: '), 'It is right.')).toEqual(['Factonio answered HTTP 503.', [], null, 1])
   })
 })
 
