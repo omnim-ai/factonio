@@ -10,9 +10,7 @@ refuses them by design; ``FACTONIO_REQUIRE_OWNER_CLI_TESTS=1`` (set in CI) turns
 from __future__ import annotations
 
 import argparse
-import atexit
 import contextlib
-import functools
 import io
 import json
 import os
@@ -30,6 +28,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from unittest import mock
 
+from tests import BYTECODE_DIR
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _commit_all, _git, _make_repo
 
@@ -62,15 +61,6 @@ sys.stdin.read()
 RELAY = "import json, subprocess, sys; sys.exit(subprocess.run(json.loads(sys.argv[1]), env=json.loads(sys.argv[2])).returncode)"
 OWNER_ONLY_SKIP = ("owner-context CLI e2e runs outside Kanban worker context (enforced in CI via "
                    "FACTONIO_REQUIRE_OWNER_CLI_TESTS=1)")
-
-
-@functools.cache
-def _bytecode_dir() -> str:
-    """Where every Hermes start in this process keeps its compiled Python, outside both checkouts: without it each start
-    compiles Hermes again, which takes twice as long as the command itself."""
-    path = tempfile.mkdtemp(prefix="factonio-owner-cli-bytecode-")
-    atexit.register(shutil.rmtree, path, ignore_errors=True)
-    return path
 
 
 def _tree(top: Path) -> dict[str, tuple[int, int, int]]:
@@ -118,7 +108,7 @@ class _Hermes:
         """The test environment without any ``HERMES_*`` variable (no worker marker), pointed at this home."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_") and k != "PYTHONDONTWRITEBYTECODE"}
         return {**env, "HERMES_HOME": str(self.home), "HERMES_KANBAN_DB": str(self.home / "kanban.db"),
-                "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONPYCACHEPREFIX": _bytecode_dir(), **extra}
+                "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONPYCACHEPREFIX": str(BYTECODE_DIR), **extra}
 
     def _run_in_process(self, *argv: str) -> tuple[int, Any]:
         """As `run`, through the same parser and handler but without starting Hermes."""

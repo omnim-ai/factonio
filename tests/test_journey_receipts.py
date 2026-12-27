@@ -244,6 +244,19 @@ class TestJourneyReceiptFreshness(unittest.TestCase):
                           "2026-12-21"])
         self.assertEqual(self._errors(_fields(_hook_result(_journey("a"))), as_of=TODAY + timedelta(days=3650)), [])
 
+    def test_a_change_that_merged_is_held_to_its_ceilings_that_day_and_can_be_measured_later(self):
+        receipt = _fields(_hook_result(_journey("a", ceiling_ms=3000, review_by="2026-12-20")))
+        measured = date.fromisoformat(receipt["journey_as_of"])
+
+        def errors(as_of: date, merged_on: date) -> list[str]:
+            return jr.journey_receipt_errors(receipt, as_of=as_of, base_sha=BASE, merged_on=merged_on)
+
+        self.assertEqual(errors(date(2026, 12, 25), date(2026, 12, 20)), [])
+        self.assertEqual(errors(date(2026, 12, 25), date(2026, 12, 21)),
+                         ["stale journey evidence: a journey ceiling was valid through 2026-12-20, before the merge on 2026-12-21"])
+        self.assertEqual(errors(measured, measured - timedelta(days=1)), [])
+        self.assertIn("is later than today", errors(measured - timedelta(days=1), measured)[0])
+
     def test_a_day_change_alone_never_expires_and_a_ceiling_holds_through_its_review_by(self):
         next_day = TODAY + timedelta(days=1)
         self.assertEqual(self._errors(_fields(_hook_result(_journey("a"))), as_of=next_day), [])
