@@ -258,7 +258,7 @@ class TestStoresAndRaces(Owner):
         real = shell._workstreams.load_scope
         for error in (shell._watermark.StoreUnavailableError("locked"), sqlite3.OperationalError("database is locked"), RuntimeError("/home/owner/x")):
             with self.subTest(error=type(error).__name__), self.store() as home:
-                def read(*args: Any, only: Optional[str] = None, **kw: Any) -> Any:
+                def read(*args: Any, only: Optional[str] = None, error: Exception = error, **kw: Any) -> Any:
                     if only == "fin-b":
                         raise error
                     return real(*args, only=only, **kw)
@@ -290,7 +290,7 @@ class TestStoresAndRaces(Owner):
         for change, outcome in ((lambda home: _insert(home, "fin-b", [_build("t_race", None, status="todo")]), "refused"),
                                 (lambda _home: trail.log_decision("note", workstream="fin-b", why="Wait."), "changed")):
             with self.subTest(outcome=outcome), self.store() as home:
-                def raced(*args: Any, **kw: Any) -> Any:
+                def raced(*args: Any, change: Any = change, **kw: Any) -> Any:
                     if kw["workstream"] == "fin-b":
                         change(home)
                     return real(*args, **kw)
