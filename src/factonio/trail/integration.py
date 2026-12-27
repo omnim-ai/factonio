@@ -8,7 +8,7 @@ import sqlite3
 from contextlib import closing, suppress
 from datetime import datetime
 from functools import partial
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional
 
 from ..foundation.vocabulary import (
     BINDING_DECISIONS, BINDING_FORK_KEY, BINDING_KEY, BINDING_SEED_KEY, INTEGRATION_LOOKUP_DECISION,
@@ -29,35 +29,6 @@ def binding_rows_on(conn: sqlite3.Connection, workstream: str) -> list[dict[str,
                         "ORDER BY rowid", (workstream, *BINDING_DECISIONS)).fetchall()
     return [{"id": str(r["id"]), "repo_slug": str(r["repo_slug"] or ""), "evidence": evidence_object(r["evidence_json"])}
             for r in rows]
-
-
-def binding_rows_by_workstream(conn: sqlite3.Connection, workstreams: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
-    """`binding_rows_on` of each of ``workstreams``, from one query."""
-    found: dict[str, list[dict[str, Any]]] = {name: [] for name in workstreams}
-    for row in _rows_of(conn, workstreams, BINDING_DECISIONS):
-        found[str(row["workstream"])].append({k: row[k] for k in ("id", "repo_slug", "evidence")})
-    return found
-
-
-def delivery_rows_on(conn: sqlite3.Connection, workstreams: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
-    """Every Verify round, publication and landing of ``workstreams`` with readable evidence, in append order, whatever was
-    recorded since: ``id``, ``decision``, ``result`` and ``evidence``."""
-    found: dict[str, list[dict[str, Any]]] = {name: [] for name in workstreams}
-    for row in _rows_of(conn, workstreams, ("spawn_verify", "publish_change", "land_change")):
-        if row["evidence"] is not None:
-            found[str(row["workstream"])].append(row)
-    return found
-
-
-def _rows_of(conn: sqlite3.Connection, workstreams: Sequence[str], decisions: Sequence[str]) -> list[dict[str, Any]]:
-    if not workstreams:
-        return []
-    col, marks = workstream_column(conn, "decisions"), ", ".join("?" for _ in decisions)
-    rows = conn.execute(f"SELECT id, {col} AS workstream, repo_slug, decision, result, evidence_json FROM decisions WHERE {col} IN "
-                        f"({', '.join('?' for _ in workstreams)}) AND decision IN ({marks}) ORDER BY rowid",
-                        (*workstreams, *decisions)).fetchall()
-    return [{"id": str(r["id"]), "workstream": r["workstream"], "repo_slug": str(r["repo_slug"] or ""), "decision": r["decision"],
-             "result": r["result"], "evidence": evidence_object(r["evidence_json"])} for r in rows]
 
 
 def workstreams_naming_branch(repo_slug: str, branch: str) -> dict[str, list[dict[str, Any]]]:

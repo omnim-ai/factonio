@@ -18,6 +18,7 @@ import json
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
+from ..foundation.vocabulary import on_fork
 from ..metrics.workstream_summary.core import dissent_lead, verdict_tone
 from . import actions, interventions, rejection_dismissal, retry_limit, taxonomy, worker_answers
 from .served import TITLE_MAX_CHARS, served_text
@@ -323,9 +324,11 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
                              context=detail["title"], actions_=acts, reason=DESIGN_REASON,
                              unit_key=card["unit_key"], card_id=card["card_id"], created_ms=card["created_ms"],
                              roots=roots, **base))
-    for unit in detail["units"]:
-        out += unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]),
-                          (facts.get("rejections") or {}).get(unit["key"]))
+    release = (detail.get("release") or {}).get("review")
+    for unit in [*detail["units"], *([release] if release else [])]:
+        items = unit_items(unit, detail, base, roots, (facts.get("retry") or {}).get(unit["key"]),
+                           (facts.get("rejections") or {}).get(unit["key"]))
+        out += items if unit is not release else [{**i, "unit_key": None} for i in items]  # the Workstream's, no Unit
     if facts.get("closed") is True:
         return [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON, "reason": None}
                 for i in out]
@@ -465,7 +468,7 @@ def countersign_refresh_targets(views: Iterable[WorkstreamView]) -> list[Mapping
         pins = {(_lower(a["pins"]["repo"]), a["pins"]["change_id"]) for i in workstream_items(view)
                 if i["kind"] in ("review_rejection", "specialist_rejection") for a in i["actions"]
                 if a["kind"] in ("countersign", "countersign_specialists")}
-        out += [t for t in view[1]["gate_targets"] if (_lower(t["repo_slug"]), t["change_id"]) in pins]
+        out += [t for t in view[1]["gate_targets"] if not on_fork(t) and (_lower(t["repo_slug"]), t["change_id"]) in pins]
     return out
 
 
@@ -473,8 +476,9 @@ def rejection_of(views: Iterable[WorkstreamView], wanted: str) -> Optional[Mappi
     """The `rejection_dismissal.resolve` decision behind the served inbox item ``wanted`` (``{}`` for an item without
     one), else ``None`` when no Workstream serves that item now."""
     for view in views:
+        release = ((view[0].get("release") or {}).get("review") or {}).get("key")
         for item in workstream_items(view):
             if item["id"] == wanted:
-                held = (view[1].get("rejections") or {}).get(item["unit_key"]) or {}
+                held = (view[1].get("rejections") or {}).get(item["unit_key"] or release) or {}
                 return held.get(item["kind"]) or {}
     return None

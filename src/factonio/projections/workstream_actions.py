@@ -6,56 +6,31 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Collection, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Collection, Mapping, Optional, Sequence
 
-from ..foundation.vocabulary import HOLDOUT_REDACTED
+from ..foundation.vocabulary import HOLDOUT_REDACTED, on_fork
 from ..metrics.workstream_summary import (
-    can_publish,
     chrono_key,
     countersign_target,
     design_awaiting,
-    local_target_landed,
     norm_phase,
-    publish_target,
     unit_change,
     unit_head,
     unit_rounds,
-    verified_base,
 )
 from ..metrics.workstream_summary.core import unit_slug
 from ..repos.publish_rules import unavailable_reason
 from . import actions
 from .covered_failures import covered_checks, review_line, summary
 from .served import served_text
-from .workstream_units import (Card, Policy, WorkstreamFacts, gate_green, safe_card_id, served_panel_id, specialist_hold,
-                               unit_plan)
+from .workstream_units import (Card, Policy, WorkstreamFacts, land_block_reason as land_block_reason, publish_candidate, safe_card_id,
+                               served_panel_id, unit_plan)
 
 
 _PENDING_STATUSES = frozenset({"running", "ready", "todo"})
 
 
 # --- actions --------------------------------------------------------------------------------------------------
-
-
-def land_block_reason(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], merge_policy: str
-                      ) -> Optional[str]:
-    """Why the unit cannot be landed from here, else ``None`` (verified or its failing round countersigned by the
-    owner, Merge Gate green at head, policy ``ask``)."""
-    if unit["state"] not in ("done", "countersigned"):
-        return f"The unit is not ready to land ({unit['badge']})."
-    if gate is None:
-        return "No Merge Gate snapshot at the unit's head yet."
-    if (state := gate["snapshot"].get("state")) in ("merged", "closed"):
-        return f"The Change was {state} on the forge."
-    if gate["stale"]:
-        return "The Merge Gate snapshot is not pinned to the unit's current head."
-    if not gate_green(gate):
-        return "The Merge Gate is not green."
-    if specialist_hold(unit):
-        return "A required specialist review blocks landing."
-    if merge_policy != "ask":
-        return "merge_policy is auto: Factonio lands this change itself."
-    return None
 
 
 def unit_policy(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Policy:
@@ -79,24 +54,6 @@ def _land(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: Wor
     return [actions.land_change_action(
         repo=slug or str(unit["repo"]), change_id=unit["number"], expected_head_sha=head, method=method,
         workstream=facts.workstream, disabled_reason=land_block_reason(unit, gate, merge_policy))]
-
-
-class PublishCandidate(NamedTuple):
-    """What a locally verified Unit would publish: its newest publishable Card, exact target and verified base."""
-
-    card: Card
-    repo: str
-    branch: str
-    head_sha: str
-    base: Optional[str]  # `verified_base`
-
-
-def publish_candidate(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> Optional[PublishCandidate]:
-    for card in sorted(unit["cards"], key=chrono_key, reverse=True) if unit["state"] == "human" else ():
-        target = publish_target(card)
-        if target and can_publish(card, facts.cards, panels) and not local_target_landed(card, unit.get("merged_prs", ())):
-            return PublishCandidate(card, *target, verified_base(card, facts.cards))
-    return None
 
 
 def publish_targets(units: Sequence[Mapping[str, Any]], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
@@ -297,7 +254,7 @@ def refresh_target(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[
     not local-only, not merged), else ``None``."""
     repo = str(unit.get("repo") or "").strip().lower()
     for target in facts.gate_targets if unit["kind"] == "pr" else ():
-        if target["change_id"] == unit["number"] and not target.get("merged") and repo in (
+        if target["change_id"] == unit["number"] and not target.get("merged") and not on_fork(target) and repo in (
                 str(target["repo"]).strip().lower(), str(target["repo_slug"]).strip().lower()):
             return target
     return None
@@ -328,7 +285,8 @@ def unit_actions(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], fac
     `unit_rounds`, when already computed)."""
     if unit["merged"]:
         return []
-    return [*_land(unit, gate, facts), *_publish(unit, facts, panels),
+    direct = "offers" not in unit  # else decided by `delivery.resolve`, which a bound or unknown Workstream never escapes
+    return [*([*_land(unit, gate, facts), *_publish(unit, facts, panels)] if direct else unit["offers"]),
             *_countersign(unit, facts, panels, rounds, retired),
             *_revoke(unit, facts), *_refresh_gate(unit, facts), *_recheck_panel(unit, facts, panels)]
 

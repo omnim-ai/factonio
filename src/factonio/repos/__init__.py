@@ -62,8 +62,8 @@ if TYPE_CHECKING:
     from .close_archive import archive_workstream, close_pr
     from .base_refresh import kick_base_refresh
     from .delivery_target import (
-        bind_live_branches, deliver_bound, inspect_bound, inspect_fork_change, publish_pr, require_push_target,
-        resolve_delivery_route,
+        bind_live_branches, deliver_bound, first_base_refusal, fork_context, inspect_bound, inspect_fork_change, publish_pr,
+        recorded_publication, require_push_target, resolve_delivery_route, workstream_binding,
     )
     from .integration_fork import integration_view, resolve_integration_fork
     from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
@@ -141,8 +141,8 @@ else:
         "..foundation.vocabulary": "INACTIVE_CARD_STATUSES WORKTREE_BUCKETS scrub_loosening_hints",
         ".close_archive": "archive_workstream close_pr",
         ".base_refresh": "kick_base_refresh",
-        ".delivery_target": "bind_live_branches deliver_bound inspect_bound inspect_fork_change publish_pr "
-        "require_push_target resolve_delivery_route",
+        ".delivery_target": "bind_live_branches deliver_bound first_base_refusal fork_context inspect_bound inspect_fork_change publish_pr "
+        "recorded_publication require_push_target resolve_delivery_route workstream_binding",
         ".gate_refresh": "kick_gate_refresh_if_due refresh_change_gate",
         ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded seed_stacked_branch "
         "verify_patch_continuity _run_gh=run_gh_default _run_git=run_git_default _run_git_ro=run_git_ro_default",
@@ -182,6 +182,8 @@ __all__ = [
     "INTEGRATION_FIELDS",
     "OWNER_ONLY_REPO_FIELDS",
     "integration_view",
+    "first_base_refusal",
+    "fork_context",
     "bind_live_branches",
     "require_push_target",
     "resolve_delivery_route",
@@ -219,6 +221,8 @@ __all__ = [
     "parse_status_z",
     "prune_safe_worktrees",
     "publish_pr",
+    "recorded_publication",
+    "workstream_binding",
     "rebase_change",
     "refresh_change_gate",
     "remove_repo",

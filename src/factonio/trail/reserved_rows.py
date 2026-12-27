@@ -16,7 +16,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple, Optional, TypeVar
 
 from ..foundation.vocabulary import (
-    DESIGN_DECISION_CHOICES, MECHANICAL_VERIFY_DECISION, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION,
+    BINDING_DECISIONS, DESIGN_DECISION_CHOICES, MECHANICAL_VERIFY_DECISION, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION,
     SPECIALIST_RESULT_DECISION, stored_text,
 )
 from .audit import evidence_object
@@ -223,3 +223,35 @@ def specialist_result_id(conn: sqlite3.Connection, card_id: str, run_id: Any) ->
     rows = conn.execute("SELECT id, evidence_json FROM decisions WHERE decision = ? AND card_id = ? ORDER BY rowid",
                         (SPECIALIST_RESULT_DECISION, card_id)).fetchall()
     return next((str(r["id"]) for r in rows if (evidence_object(r["evidence_json"]) or {}).get("run_id") == run_id), None)
+
+
+# --- deliveries through an integration branch ------------------------------------------------------------------------------
+
+
+def binding_rows_by_workstream(conn: sqlite3.Connection, workstreams: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+    """`integration.binding_rows_on` of each of ``workstreams``, from one query."""
+    found: dict[str, list[dict[str, Any]]] = {name: [] for name in workstreams}
+    for row in _rows_of(conn, workstreams, BINDING_DECISIONS):
+        found[str(row["workstream"])].append({k: row[k] for k in ("id", "repo_slug", "evidence")})
+    return found
+
+
+def delivery_rows_on(conn: sqlite3.Connection, workstreams: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+    """Every Verify round, publication and landing of ``workstreams`` with readable evidence, in append order, whatever was
+    recorded since: ``id``, ``decision``, ``result`` and ``evidence``."""
+    found: dict[str, list[dict[str, Any]]] = {name: [] for name in workstreams}
+    for row in _rows_of(conn, workstreams, ("spawn_verify", "publish_change", "land_change")):
+        if row["evidence"] is not None:
+            found[str(row["workstream"])].append(row)
+    return found
+
+
+def _rows_of(conn: sqlite3.Connection, workstreams: Sequence[str], decisions: Sequence[str]) -> list[dict[str, Any]]:
+    if not workstreams:
+        return []
+    col, marks = workstream_column(conn, "decisions"), ", ".join("?" for _ in decisions)
+    rows = conn.execute(f"SELECT id, {col} AS workstream, repo_slug, decision, result, evidence_json FROM decisions WHERE {col} IN "
+                        f"({', '.join('?' for _ in workstreams)}) AND decision IN ({marks}) ORDER BY rowid",
+                        (*workstreams, *decisions)).fetchall()
+    return [{"id": str(r["id"]), "workstream": r["workstream"], "repo_slug": str(r["repo_slug"] or ""), "decision": r["decision"],
+             "result": r["result"], "evidence": evidence_object(r["evidence_json"])} for r in rows]

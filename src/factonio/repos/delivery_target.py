@@ -31,10 +31,12 @@ from .integration_fork import integration_policy, resolve_integration_fork
 from . import land_fork, publish_change, publish_fork
 from .land_fork import recorded_publication
 from .pause_gate import (
-    UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, governing_binding, require_active_fork_owners,
+    UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, fork_context as fork_context, governing_binding, require_active_fork_owners,
     require_active_release_owners,
+    workstream_binding as workstream_binding,
 )
 from .pr_gate import head_repository
+from .publish_fork import first_base_refusal as first_base_refusal
 from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo
 
 _LIVE_ERRORS: tuple[type[BaseException], ...] = (GateQueryError, *FORGE_ERRORS)

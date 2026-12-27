@@ -160,4 +160,7 @@ def with_pause_held(view: Row, paused: Optional[bool]) -> dict[str, Any]:
             r if r["rerun_action"] is None else {**r, "rerun_action": None, "rerun_disabled_reason": reason}
             for r in review["reviewers"]]}}
 
+    release = view.get("release")
+    if release and release["review"]:
+        view = {**view, "release": {**release, "review": held(release["review"])}}
     return {**view, "units": [held(u) for u in view["units"]]}

@@ -22,7 +22,7 @@ const DEFAULTS = {
 const repoDefaults = { ...DEFAULTS, merge_policy: pf('ask', 'global', null, 'ask') }
 const act = (o: Partial<ActionV2>): ActionV2 => ({
   kind: 'x', label: 'X', consequence_label: 'Does X.', enabled: true, disabled_reason: null, endpoint: '/x', method: 'POST', pins: {}, inputs: [],
-  confirmation: 'confirm', accepts_idempotency_key: false, ...o,
+  confirmation: 'confirm', accepts_idempotency_key: false, terms: null, ...o,
 })
 const APPROVE = act({ kind: 'approve_harness', label: 'Approve harness', consequence_label: 'Approves the reviewed digest.', endpoint: '/repos/acme-api/harness/approve', pins: { expected_digest: DIGEST }, confirmation: 'hold_or_sha' })
 const REVOKE = act({ kind: 'revoke_harness', label: 'Revoke harness approval', consequence_label: 'Revokes the approval.', endpoint: '/repos/acme-api/harness/approve', pins: { revoke: true } })
@@ -31,7 +31,7 @@ const WORKER_REASON = 'Harness approval is owner-only.'
 const API: RepoV2 = {
   slug: 'acme-api', repo: 'acme/api', forge: 'github', host: null, url: null, default_branch: 'main', has_required_checks: true,
   ...repoDefaults, merge_method: pf('rebase', 'repo', 'rebase', 'squash'), publish_policy: pf('ask', 'invalid', 'sometimes', 'ask'), max_retries: pf(5, 'repo', 5, 3),
-  models: {}, specialist_policy_summary: null,
+  models: {}, specialist_policy_summary: null, integration_remote: null, integration_repo: null, integration_supported: true, integration_publish_policy: pf('ask'), integration_merge_policy: pf('ask'),
   harness: {
     present: true, approved: false, reason: 'the harness commands changed since the approval', live_digest: DIGEST, approved_digest: '0123abcd9999',
     approved_digests: ['0123abcd9999'], approved_at: '2026-12-01T10:00:00Z', approved_by: 'tozes', commands: ['bun test', 'bunx oxlint .'], added_commands: ['bunx oxlint .'],

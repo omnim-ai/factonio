@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 from fastapi import HTTPException, Request, Response
 
-from . import bootstrap, validation
+from . import bootstrap, delivery_actions, validation
 
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
 _design = importlib.import_module(f"{bootstrap.PKG_NAME}.metrics.design_decision")
@@ -90,6 +90,7 @@ DESIGN_REPLAYED = ("This Design decision was already recorded; no new wake was s
 
 PUBLISH_FIELDS = (
     "repo", "branch", "expected_head_sha", "title", "body", "base_branch", "draft", "workstream", "card_id", "confirmed",
+    "target", "target_repo", "binding_revision", "from_integration",
 )
 
 
@@ -127,6 +128,10 @@ def publish_change(payload: Any) -> Any:
     entry = validation.registered_repo(str(repo))
     if not isinstance(entry, dict) or not entry.get("repo"):
         raise HTTPException(status_code=404, detail=validation.scrub_public(f"Repository {repo!r} is not registered."))
+    if delivery_actions.names_target(body):
+        call = {"repo": repo, "branch": branch, "expected_head_sha": sha, "title": title, "draft": bool(draft),
+                **({} if pr_body is None else {"body": pr_body})}
+        return delivery_actions.deliver(entry, "publish", body, call, card_id)
     full_repo, repo_slug = str(entry["repo"]), str(entry.get("slug") or "")
     status = _metrics.local_branch_verification_status(
         validation.kanban_db(), repo=full_repo, branch=str(branch), head_sha=sha, workstream=workstream
@@ -175,7 +180,7 @@ def publish_change(payload: Any) -> Any:
 
 LAND_FIELDS = (
     "repo", "change_id", "expected_head_sha", "method", "delete_branch", "allow_patch_continuity",
-    "allow_stacked_merge", "fetch", "workstream", "card_id", "confirmed",
+    "allow_stacked_merge", "fetch", "workstream", "card_id", "confirmed", *delivery_actions.SCOPE_FIELDS,
 )
 
 
@@ -197,7 +202,7 @@ def _require_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
     return change_id
 
 
-REFRESH_GATE_FIELDS = ("expected_head_sha", "workstream", "confirmed")
+REFRESH_GATE_FIELDS = ("expected_head_sha", "workstream", "confirmed", *delivery_actions.SCOPE_FIELDS)
 
 
 _CHANGE_NUMBER_RE = re.compile(r"[1-9][0-9]{0,9}")
@@ -218,7 +223,10 @@ def refresh_change_gate(slug: str, change_id: str, payload: Any) -> Any:
     if not isinstance(entry, dict) or not entry.get("slug"):
         raise HTTPException(status_code=404, detail=validation.scrub_public(f"Repository not registered: {slug}"))
     _require_remote_forge(entry)
-    ok, snapshot, error = _repos.refresh_change_gate(str(entry["slug"]), int(change_id), source="manual_refresh")
+    scoped = any(name in body for name in delivery_actions.SCOPE_FIELDS)
+    fork = delivery_actions.refresh_scope(entry, body, int(change_id)) if scoped else None
+    ok, snapshot, error = _repos.refresh_change_gate(str(entry["slug"]), int(change_id), source="manual_refresh",
+                                                     **({} if fork is None else {"target_repo": fork}))
     head = (snapshot or {}).get("head_sha")
     matches = None if expected is None or head is None else head == expected.lower()
     if ok and snapshot is not None:
@@ -258,6 +266,9 @@ def land_change(payload: Any) -> Any:
         ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False), ("fetch", False))}
     workstream = validation.validate_workstream_slug(body["workstream"]) if "workstream" in body else None
     card_id = validation.require_clean_str(body, "card_id")
+    if any(name in body for name in delivery_actions.SCOPE_FIELDS):
+        call = {"repo": repo, "change_id": change_id, "expected_head_sha": str(sha_raw).lower(), "method": method, **flags}
+        return delivery_actions.deliver(entry, "land", body, call, card_id)
     try:
         res = _repos.land_change(
             str(entry["slug"]), change_id, expected_head_sha=str(sha_raw).lower(), method=method,

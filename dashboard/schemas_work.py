@@ -9,7 +9,18 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Optional
 from pydantic import Field, model_validator
 
 if TYPE_CHECKING:
-    from dashboard.schemas import InboxLaneV2, WorkstreamStatusV2, _Wire
+    from dashboard.schemas import InboxLaneV2, UnitDetailV2, WorkstreamStatusV2, _Wire
+
+
+class ReleaseV2(_Wire):
+    """The one combined release of a bound Workstream, never one of its Units: from the fork's integration branch into the
+    upstream default branch. Its action is among the Workstream's ``actions``."""
+
+    source_repo: str; source_branch: str; target_repo: str; base_branch: str
+    state: Literal["waiting", "verifying", "verified", "published", "merged"]  # waiting: nothing of it is verified yet
+    publish_policy: Optional[Literal["ask", "auto"]]; merge_policy: Optional[Literal["ask", "auto"]]  # null: invalid
+    hold: Optional[str]  # why it waits, or what happens to it automatically
+    review: Optional[UnitDetailV2]  # the checks, gate and review of its newest Card group
 
 
 class WorkUnitRefV2(_Wire):  # one started Unit of the detail's own ``units``, by key

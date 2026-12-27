@@ -104,6 +104,7 @@ if TYPE_CHECKING:
         validate_user_decision as validate_user_decision,
         workstream_modes_from_trail as workstream_modes_from_trail,
         workstream_repos_from_trail as workstream_repos_from_trail,
+        workstream_repos_on_conn as workstream_repos_on_conn,
     )
     from .closure_marks import workstream_closure_marks_from_trail as workstream_closure_marks_from_trail
     from .reserved_rows import (
@@ -224,7 +225,7 @@ else:
         "merged_prs_from_trail new_decision_id published_changes_from_trail query_decisions query_decisions_by_name "
         "query_decisions_by_name_safe query_decisions_in_append_order query_decisions_safe receipt_history_from_trail "
         "record_transition summarize_trail trail_payload validate_user_decision workstream_modes_from_trail "
-        "workstream_repos_from_trail",
+        "workstream_repos_from_trail workstream_repos_on_conn",
         ".closure_marks": "workstream_closure_marks_from_trail",
         ".reserved_rows": "decision_seq design_decided keyed_decision merge_only_card_ids merge_only_rows merge_only_rows_on "
         "rerun_rounds retry_decided_id retry_decided_locked specialist_reruns specialist_reruns_on",
@@ -347,4 +348,5 @@ __all__ = [
     "design_decided",
     "workstream_modes_from_trail",
     "workstream_repos_from_trail",
+    "workstream_repos_on_conn",
 ]

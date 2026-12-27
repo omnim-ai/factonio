@@ -25,6 +25,25 @@ class ActionInputV2(_Wire):
     _text = field_validator("name", "label")(staticmethod(_non_blank_text))
 
 
+class DeliveryTermsV2(_Wire):
+    """Both endpoints and the full commit of a delivery through an integration branch, to show before it is confirmed.
+    ``creates_base``: publishing first creates the fork's integration branch."""
+
+    source_repo: str; source_branch: str; target: Literal["integration", "upstream"]; target_repo: str; base_branch: str
+    head_sha: str; creates_base: bool = False; change_id: Optional[int] = None; method: Optional[str] = None
+
+
+class IntegrationFieldsV2(_Wire):
+    """The integration branch of a Workstream, as named status shows it (all absent from an older backend). ``unknown`` is
+    never direct delivery: nothing can be delivered until ``integration_error`` is resolved."""
+
+    integration_remote: Optional[str] = None; integration_repo: Optional[str] = None; integration_branch: Optional[str] = None
+    integration_publish_policy: Optional[Literal["ask", "auto"]] = None  # effective; null: the stored value is invalid
+    integration_merge_policy: Optional[Literal["ask", "auto"]] = None
+    binding_revision: Optional[str] = None; integration_state: Optional[Literal["bound", "unbound", "unknown"]] = None
+    integration_error: Optional[str] = None
+
+
 class ActionV2(_Wire):
     """A server-decided `/v2` action: POST ``{**pins, **inputs, "confirmed": true}`` to ``endpoint``, plus an
     ``idempotency_key`` iff ``accepts_idempotency_key``."""
@@ -34,7 +53,7 @@ class ActionV2(_Wire):
     endpoint: str  # relative to /api/plugins/factonio
     method: Literal["POST", "PATCH"]; pins: dict[str, str | int | bool | list[str] | None]
     inputs: list[ActionInputV2]; confirmation: Literal["none", "hold_or_sha", "confirm"]
-    accepts_idempotency_key: bool
+    accepts_idempotency_key: bool; terms: Optional[DeliveryTermsV2] = None  # of a bound Workstream's delivery only
 
     _text = field_validator("kind", "label", "consequence_label")(staticmethod(_non_blank_text))
     _relative_endpoint = field_validator("endpoint")(staticmethod(_check_endpoint))
