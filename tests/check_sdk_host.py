@@ -1,6 +1,6 @@
 """What real Hermes hosts do with the SDK trial (#770). Opt-in, never part of the test suite or the advisory.
 
-    "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite baseline
+    "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite baseline  # or reads
 
 ``H`` is a clean Git checkout of one of `RELEASES` with its own locked environment; the checkout this file is in must be
 clean too. ``docs/hermes-dependencies.md`` has the setup and what was measured. Each run works on an export of the commit,
@@ -51,6 +51,7 @@ ADAPTER = "factonio.entrypoints.agent_tools_sdk"
 ENVIRONMENT = ("PATH", "HOME", "HERMES_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_WORKSPACES_ROOT", "TMPDIR",
                "XDG_CACHE_HOME", "HERMES_DISABLE_LAZY_INSTALLS", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH")
 NOTES = "trial-notes.jsonl"
+WITNESS = "witness"
 
 EvidenceError = advisory.EvidenceError
 
@@ -117,6 +118,14 @@ def accepted(probe: dict[str, Any]) -> None:
         raise Refused(f"Hermes did not load the plugin: {plugin['error'] or 'not enabled' if plugin else 'not discovered'}")
 
 
+def network_use(probe: dict[str, Any], notes: list[dict[str, Any]]) -> list[str]:
+    """The processes that refused a use of the network. A process is all that is known: not which code in it tried."""
+    known = {probe.get("plugin_host_pid"): "the plugin host", probe.get("pid"): "the Hermes process"}
+    pids = {*([probe.get("pid")] if probe["network"] else []), *(note.get("pid") for note in notes if note["event"] == "network")}
+    return sorted("a process that did not identify itself" if pid is None else f"{known.get(pid, 'another process')} (pid {pid})"
+                  for pid in pids)
+
+
 def relation(mode: str, probe: dict[str, Any], notes: list[dict[str, Any]], roots: dict[str, Path]) -> dict[str, Any]:
     """Which process loaded and ran the plugin, by the process IDs that it and Hermes gave. Refuses any other mode, a
     missing or second load, and any other source."""
@@ -148,7 +157,9 @@ def registered(probe: dict[str, Any]) -> dict[str, Any]:
 
 
 def declared(notes: list[dict[str, Any]]) -> dict[str, Any]:
-    """Everything the exported plugin declares, in the same shape, as its own process read it."""
+    """What the exported plugin's public properties hold, in the same shape, as its own process read them. Of a tool: its
+    name, toolset, schema, summary, emoji, required environment and default platforms. Not whether it has an availability
+    check, which the ``reads`` suite looks at, nor which function it runs."""
     found = [note["declared"] for note in notes if note["event"] == "loaded" and "declared" in note]
     if len(found) != 1:
         raise EvidenceError("the plugin process did not say what the plugin declares")
@@ -297,14 +308,33 @@ class Fixture:
 
     def discover(self, directory: Path, mode: str, source: Optional[Path] = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """What Hermes holds after real discovery of this plugin in a new home, and what the plugin noted."""
-        env = self.environment(source)
+        return self.probed(self.environment(source), directory, mode)
+
+    def witness(self, home: Path) -> None:
+        """Install ``tests/host_witness.py`` as a plugin of its own."""
+        (home / "plugins" / WITNESS).mkdir()
+        shutil.copy(self.package / "tests" / "host_witness.py", home / "plugins" / WITNESS / "__init__.py")
+        (home / "plugins" / WITNESS / "plugin.yaml").write_text(MANIFEST.replace("factonio", WITNESS), encoding="utf-8")
+
+    def probed(self, env: dict[str, str], directory: Path, mode: str, steps: Optional[list[Any]] = None,
+               settings: str = "") -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """The same in the home that ``env`` names, whose plugins and configuration are replaced. With ``steps``, the
+        probe then takes them, beside the witness."""
         home = Path(env["HERMES_HOME"])
-        plugin, out, noted = home / "plugins" / "factonio", home / "probe.json", home / NOTES
+        plugin, noted = home / "plugins" / "factonio", home / NOTES
+        out, planned = (Path(env["TMPDIR"]) / name for name in ("probe.json", "steps.json"))
+        shutil.rmtree(home / "plugins", ignore_errors=True)
+        for old in (noted, out):
+            old.unlink(missing_ok=True)
         shutil.copytree(directory, plugin)
+        if steps is not None:
+            self.witness(home)
+            planned.write_text(json.dumps(steps), encoding="utf-8")
         (home / "config.yaml").write_text(
-            f"plugins:\n  enabled: [factonio]\n  isolation: {mode}\n  load_timeout_seconds: 300\n"
-            "security:\n  allow_lazy_installs: false\n", encoding="utf-8")
-        run = execute([sys.executable, "-B", str(self.package / "tests" / "host_probe.py"), str(out)], self.scratch, env)
+            f"plugins:\n  enabled: [factonio{f', {WITNESS}' if steps is not None else ''}]\n  isolation: {mode}\n"
+            f"  load_timeout_seconds: 300\nsecurity:\n  allow_lazy_installs: false\n{settings}", encoding="utf-8")
+        run = execute([sys.executable, "-B", str(self.package / "tests" / "host_probe.py"), str(out),
+                       *([str(planned)] if steps is not None else [])], self.scratch, env)
         if run.exit != 0:
             said = (run.stderr.strip().splitlines() or ["no output"])[-1].replace(str(self.scratch), "<scratch>")
             raise EvidenceError(f"no result from Hermes (exit {run.exit}): {said[:200]}")
@@ -313,8 +343,8 @@ class Fixture:
             notes = [json.loads(line) for line in noted.read_text(encoding="utf-8").splitlines()] if noted.exists() else []
         except (OSError, ValueError) as exc:
             raise EvidenceError(f"unreadable result from Hermes: {type(exc).__name__}") from exc
-        if probe["network"] or any(note["event"] == "network" for note in notes):
-            raise EvidenceError("something tried to use the network")
+        if used := network_use(probe, notes):
+            raise EvidenceError(f"something tried to use the network in {', '.join(used)}; which code did is not known")
         for found in probe["plugins"].values():
             found["error"] = found["error"] and found["error"].replace(str(self.scratch), "<scratch>")
         probe["plugin_root"] = str(plugin)
@@ -358,7 +388,7 @@ BASELINE_PLAN = Counter([
         *(f"regenerated: {name}" for name in (*CONTROLS, *EXTRAS)), "trial ordinary validation", "trial strict validation",
         "trial scope", "shipping ordinary validation", "shipping strict validation", "shipping manifest"))])
 BASELINE_UNMEASURED = (
-    "tool availability and dispatch, worker refusals and effects",
+    "tool availability and dispatch, worker refusals and effects: see --suite reads",
     "attribution, stored counts, vetoes, NaN, bytes and null inputs and reasoning on a real host: only their native controls "
     "in tests/test_sdk_host_native.py exist",
     "a real worker launch, dispatcher admission, model turn, gateway, reload, upgrade or rollback",
@@ -492,7 +522,8 @@ def _mode_cases(fixture: Fixture, contract: Any, mode: str, trial: Path, wrong: 
     yield case(mode, "process identity", "the trial, loaded and called by Hermes", RELATIONS[mode], seen.identity)
     processes[mode] = seen.run[2] if seen.run else None
     reviewed = {"tools": contract.NAMES, "hooks": contract.HOOKS, "other": [], "differences": []}
-    yield case(mode, "declaration", "all that the exported plugin declares, and how it differs from the fixed contract", reviewed,
+    yield case(mode, "declaration", "the exported plugin's public properties, and how they differ from the fixed contract: tools without their "
+               "availability checks and functions, hooks and every other kind", reviewed,
                lambda: seen.compared(declared(seen.first()[1])))
     yield case(mode, "registration", "what Hermes registered for it, and how that differs from the fixed contract", reviewed,
                lambda: seen.compared(registered(seen.first()[0])))
@@ -588,7 +619,14 @@ class Suite:
     unmeasured: tuple[str, ...]
 
 
-SUITES = {"baseline": Suite(baseline, BASELINE_PLAN, BASELINE_UNMEASURED)}
+def _reads() -> Suite:
+    from tests import host_reads  # it uses this module
+
+    return Suite(host_reads.reads, host_reads.PLAN, host_reads.UNMEASURED)
+
+
+SUITES: dict[str, Callable[[], Suite]] = {
+    "baseline": lambda: Suite(baseline, BASELINE_PLAN, BASELINE_UNMEASURED), "reads": _reads}
 
 
 # --- command ----------------------------------------------------------------------------------------------------------
@@ -649,7 +687,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     hermes = args.hermes.resolve()
     scratch = advisory.bench_discovery.disposable_root()
     try:
-        found = measure(SUITES[args.suite], hermes, scratch)
+        found = measure(SUITES[args.suite](), hermes, scratch)
     except Exception as exc:  # a broken run is no evidence, and says so in the same form
         found = {"evidence": "no_result", "diagnostics": [_broke(exc)]}
     finally:
@@ -661,4 +699,6 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from tests import check_sdk_host  # the copy that the suites import, so that there is one of each class
+
+    sys.exit(check_sdk_host.main())

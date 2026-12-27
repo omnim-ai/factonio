@@ -142,21 +142,53 @@ The validator does not measure these, and they are not part of the 98. Fewer fin
 | Trial: ordinary and strict validation | 15 checks pass; 1 finding | the same |
 | Unmodified package: ordinary and strict validation | 16 checks pass; exactly the 98 reviewed findings | the same |
 
-The switch stays blocked. From this check alone:
+The switch stays blocked. From this part alone:
 
 - The package registers natively. It has the 98 findings, and `hermes plugins manifest --check` refuses it.
 - Hermes's static check does not take `plugin = trial(...)` for an SDK export, although Hermes loads it. That is the trial's one finding.
 - The validated trial package holds one Python file, and the strict finding names that file. The Factonio modules it loads from elsewhere still import native Hermes, and the validation reports nothing about them. Hermes does not list what it read, so this is what the package holds and what the result names, not a trace of the validator.
 
-Not measured here: tool availability and dispatch, worker refusals, stored counts, vetoes, and the inputs of the [observer gaps](#observer-gaps) on a real host. For those inputs `tests/test_sdk_host_native.py` only fixes what the native observer does. No worker, model turn, gateway, reload, upgrade or rollback ran.
+"Declared by the plugin" covers its public properties. For a tool that is the name, toolset, schema, summary, emoji, required environment and default platforms. It leaves out the availability check, which the next part looks at, and the function behind the tool.
 
-To repeat it on Linux with Git, uv and Python 3.14, from a clean checkout of this Repository:
+### Reads and worker refusals
+
+`--suite reads` puts the trial and then the unmodified package on the same disposable boards and lets Hermes's registry dispatch every call. A second plugin in the same process, `tests/host_witness.py`, reports which domain function a call reached and what it attempted, also when nothing of it remains. Both releases gave the same results.
+
+| | In Hermes's own process | In the plugin host |
+| --- | --- | --- |
+| Status by session, widening, omitted and explicit `all`, a known and an unknown Verify run | same whole replies as native | the same |
+| Panels: split, passed, unfinished, missing. Arenas: open, judged, missing, unreadable | same whole replies as native; nothing recorded, notified or queued | the same |
+| Wrong types, extra fields, `record` left out or not `false`, a requested judge or notification | refused before the domain, with no effect; native records, queues or creates a judge for some of them | the same |
+| `kanban.db` is not a database | same replies as native: status answers as if the board were empty | the same |
+| Worker profile or Kanban run from the start | trial: not offered, and a direct call is refused. Native: not registered | trial: the same. **Native in a Kanban run outside the worker profile: offered and answered** |
+| `HERMES_KANBAN_TASK` set after discovery | trial: a direct call is refused at once, but **the tools stay offered** until Hermes checks again | the same |
+| `HERMES_PROFILE=factonio` set after discovery | the same | trial: **still offered and answered** |
+| The plugin host is killed | does not apply | a transport failure without effects. Hermes starts another, which answers and refuses as before |
+
+These differences block the switch. None of them is a permission:
+
+- **A late worker profile name is not seen in the plugin host.** Its environment is a copy from when it started. The trial learns of a late Kanban run only because the SDK's `process_role` asks Hermes's own process.
+- **Availability lags behind.** Hermes keeps the last result of an availability check. The refusal inside the tool is what holds, so it must stay.
+- **The native package does not see a Kanban run in the plugin host.** Hermes leaves `HERMES_KANBAN_TASK` out of that process, where the package looks for it. This is about the package as it ships, with `plugins.isolation: host`. Factonio's own workers also run in the worker profile, which is seen.
+
+Native restricts workers only when it registers its tools, so a late signal changes nothing for it in either mode. A status read that names a Workstream takes the board's write lock for a moment and rolls back, in the trial as in native. That is Factonio's own health check of the board; nothing is written.
+
+A tool declared without its availability check is offered to a worker, although the call is still refused. The check compares this too.
+
+### What was not measured
+
+Stored counts, vetoes, and the inputs of the [observer gaps](#observer-gaps) on a real host. For those inputs `tests/test_sdk_host_native.py` only fixes what the native observer does. No worker, model turn, gateway, profile switch inside one process, reload, upgrade or rollback ran. How long Hermes keeps offering a tool after a late signal was not timed. In the plugin host, attempts are recorded in that process only; what Hermes's own process does shows only in the compared stores and files. The known Verify run is synthetic work in Factonio's own process-local store.
+
+### Repeat it
+
+On Linux with Git, uv and Python 3.14, from a clean checkout of this Repository:
 
 ```bash
 H=$(mktemp -d)/hermes SHA=4f19896848cf7d09d934ec99c12f1c2e6c7de6ec  # or 064c0c9df2d1df27a813b5978bcd11fd757dcb2d
 git init -q "$H" && git -C "$H" fetch --depth=1 --no-tags https://github.com/NousResearch/hermes-agent.git "$SHA"
 git -C "$H" checkout -q --detach FETCH_HEAD && (cd "$H" && uv sync --locked --python 3.14 --group dev)
 "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite baseline  # about four minutes
+"$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite reads  # about as long
 ```
 
 Only the setup needs the network. The report is one JSON document. `complete` means that everything came out as reviewed, blockers included. `failed` means that something changed, also when other evidence is missing. A trial that Hermes refuses to load, or that no longer imports, is `failed` and shows the reason. `no_result` means that evidence is missing or from other code. Ordinary validation, strict validation and the manifest check each have their own result. Each process gets a new home and none of the caller's environment except `PATH`.
