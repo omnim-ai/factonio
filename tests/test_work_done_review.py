@@ -16,6 +16,7 @@ from tests.test_v2_workstreams import API, _client
 from tests.test_work_active import DAG, _build, _entry, _insert, _item, _merge, _start, _store
 
 from factonio.config import config  # isort: skip
+from factonio.foundation import vocabulary  # isort: skip
 from factonio.orchestrator import workstream_done  # isort: skip
 from factonio.projections import memo, pins, work, work_done  # isort: skip
 
@@ -102,6 +103,39 @@ class TestReviewCore(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(work_done.judge(reviewed, now, "c-a"), want)
         self.assertEqual(work_done.judge(reviewed, _stand(_known("a")), "other"), ("changed", work_done.CARDS_CHANGED))
+
+    def test_a_target_closed_before_is_reopened_only_when_it_was_read_and_is_open(self) -> None:
+        for name, now, want in (
+                ("gone", None, ("not_found", work_done.GONE)), ("closed", _stand(_known("a", closed=True)), None),
+                ("closed, a part unread", _stand(_known("a", closed=True, plan="unreadable"), None), None),
+                ("open", _stand(_known("a")), ("changed", work_done.REOPENED)), ("at work", _stand(_known("a", live=True)), ("changed", work_done.REOPENED)),
+                ("pause unread", _stand(_known("a"), None), ("unreadable", "Its pause state could not be read.")),
+                ("plan unread", _stand(_known("a", plan="unreadable")), ("unreadable", "Its plan could not be read.")),
+                ("name unread", _stand(_known("a", name_readable=False)), ("unreadable", "Its name could not be read."))):
+            with self.subTest(name=name):
+                self.assertEqual(work_done.judge_repeat(now), want)
+
+    def test_each_target_gets_its_own_answer_and_an_unexpected_error_is_logged_by_its_kind_alone(self) -> None:
+        """What `mark_reviewed_done` makes of each closure; the closure itself is replaced, so no store is opened."""
+        kept = {"gone": ("not_found", work_done.GONE), "open": ("changed", work_done.REOPENED), "closed": None}
+
+        def close(name: str, **_: Any) -> dict[str, Any]:
+            if name.startswith("holdout") or name == "broken":
+                raise RuntimeError("/home/owner/holdout/kestrel.md")
+            return {**workstream_done._result(name), "ok": True, "done": True, "decision_id": f"d-{name}", "replayed": name != "new"}
+
+        names = ("gone", "broken", "open", "holdout/kestrel.md", "closed", "new")
+        checks = workstream_done.Checks(lambda *_: None, kept.__getitem__, str)
+        with mock.patch.object(workstream_done, "mark_workstream_done", close), self.assertLogs("factonio.orchestrator", "WARNING") as logs:
+            body = workstream_done.mark_reviewed_done([{"workstream": n, "title": n} for n in names], checks)
+        unconfirmed = ("unreadable", workstream_done.UNCONFIRMED, None)
+        self.assertEqual([(r["outcome"], r["reason"], r["decision_id"]) for r in body["results"]], [
+            ("not_found", work_done.GONE, None), unconfirmed, ("changed", work_done.REOPENED, None), unconfirmed,
+            ("already_done", None, "d-closed"), ("done", None, "d-new")])
+        self.assertFalse(body["complete"])
+        said = [r.getMessage() for r in logs.records]
+        self.assertEqual((len(said), said[0], [r.exc_info for r in logs.records]), (2, "factonio mark Done of broken not confirmed: RuntimeError", [None, None]))
+        self.assertEqual(vocabulary.scrub_public(said), said)
 
     def test_the_cards_of_two_reads_are_compared_by_what_they_hold_not_their_order(self) -> None:
         a, b = {"id": "a", "status": "done", "title": "A", "created_at": 1, "completed_at": 2}, {"id": "b", "status": "done"}

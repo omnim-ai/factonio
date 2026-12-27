@@ -7,7 +7,7 @@ Usage:
     # ... through the host's real React reconciler instead of the shim (after `bun install`):
     python3 tools/capture_readme_media.py --serve-only --port 18432 --react real
 
-    # Capture the README PNGs plus every QA preview; each intervention and Insights scene's data-qa-overflow must be empty:
+    # Capture the README PNGs plus every QA preview; each measured scene's data-qa-overflow must be empty:
     python3 tools/capture_readme_media.py --capture --only sidebar,dashboard,inbox --out /tmp/media --qa-dir /tmp/media/qa
 
     # Build GIFs from captured frame directories (requires ffmpeg):
@@ -421,10 +421,6 @@ QA_STATIC_CAPTURES = {
         # All by week with its search, wide and in one column.
         ("dashboard-work-all.png", "dashboard.html?tab=work&scene=work-all&status=all", 1440, 900),
         ("dashboard-work-all-650-light.png", "dashboard.html?tab=work&scene=work-all&status=all&theme=light", 650, 850),
-        # The review of every finished Workstream, its mixed receipt, and what a worker is served.
-        ("dashboard-work-done.png", "dashboard.html?tab=work&scene=work-done", 1440, 900),
-        ("dashboard-work-done-partial-650-light.png", "dashboard.html?tab=work&scene=work-done-partial&theme=light", 650, 850),
-        ("dashboard-work-done-worker.png", "dashboard.html?tab=work&scene=work-done-worker", 1440, 900),
         # Unit dependencies on the Work tab (`?scene=dependencies*`): each at 1440 px dark and 1024 px light.
         *((f"dashboard-{s}{suffix}.png", f"dashboard.html?scene={s}{query}", w, 1400)
           for s in WORK_DEPS_SCENES for suffix, query, w in (("", "", 1440), ("-1024-light", "&theme=light", 1024))),
@@ -463,6 +459,15 @@ DEPENDENCIES_QA = {
     "sidebar": tuple((f"sidebar-{w}-{scene}{'-light' if light else ''}.png", f"sidebar.html?pane={w}&scene={scene}{'&theme=light' if light else ''}",
                       w + 780, 3000) for scene in DEPENDENCIES_SCENES for w in (260, 320, 560) for light in (False, True)),
 }
+# The review of every finished Workstream, its mixed receipt, and what a worker is served: `data-qa-overflow` also names a
+# control the scene could not press.
+WORK_DONE_QA = {
+    "dashboard": (
+        ("dashboard-work-done.png", "dashboard.html?tab=work&scene=work-done", 1440, 900),
+        ("dashboard-work-done-partial-650-light.png", "dashboard.html?tab=work&scene=work-done-partial&theme=light", 650, 850),
+        ("dashboard-work-done-worker.png", "dashboard.html?tab=work&scene=work-done-worker", 1440, 900),
+    ),
+}
 _QA_OVERFLOW_RE = re.compile(r'\bdata-qa-overflow="([^"]*)"')
 
 
@@ -495,8 +500,8 @@ def qa_overflow(chrome: str, pages: Sequence[QaPage], base: str | None = None) -
 
 
 def _capture_interventions(chrome: str, base: str, targets: list[str], qa_dir: Path) -> dict[str, str | None]:
-    """Capture every intervention, Insights and dependency scene variant of `targets` into `qa_dir`; return each one's `data-qa-overflow`."""
-    pages = [v for t in targets for v in (*INTERVENTION_QA.get(t, ()), *INSIGHTS_QA.get(t, ()), *DEPENDENCIES_QA.get(t, ()))]
+    """Capture every intervention, Insights, dependency and Mark Done review scene variant of `targets` into `qa_dir`; return each one's `data-qa-overflow`."""
+    pages = [v for t in targets for v in (*INTERVENTION_QA.get(t, ()), *INSIGHTS_QA.get(t, ()), *DEPENDENCIES_QA.get(t, ()), *WORK_DONE_QA.get(t, ()))]
     for name, page, width, height in pages:
         capture_url(chrome, f"{base}/__harness/{page}", qa_dir / name, width, height, scale=2)
         print(f"Wrote QA preview {qa_dir / name}")

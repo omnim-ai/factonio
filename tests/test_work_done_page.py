@@ -5,10 +5,16 @@ Replies are held and released on purpose and every step waits for what it needs.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
+from unittest import mock
 
+from tests.test_desktop_plugin import _capture_module
 from tests.test_desktop_rail_chromium import _probe
 from tests.test_work_active import ERRORS_JS, OUTLINE_JS, PANE_RING_JS
 from tests.test_work_visits import LEDGER_JS
@@ -329,3 +335,42 @@ class TestOnceConfirmed(unittest.TestCase):
                 self.assertEqual((seen[f"{name} after"]["title"], seen[f"{name} after"]["posts"]), (None, 1))
             self.assertEqual((seen["refused"]["said"], seen["refused"]["confirm"], seen["refused"]["words"], seen["refused"]["posts"]), ("Said with 409.", None, [], 1))
             self.assertEqual((seen["refused after"]["focus"], seen["refused after"]["finished"]), ("review-done", "61"))
+
+
+class TestCaptureScenes(unittest.TestCase):
+    """The capture tool's own pictures of the review: one taken before its controls were there is an error, not a picture."""
+
+    def capture(self, control: str = "") -> tuple[int, dict[str, Any], str]:
+        """``(exit code, qa-overflow.json, stderr)`` of the scenes, with ``control`` renamed so that no page has it."""
+        mod = _capture_module("capture_readme_media_work_done")
+        try:
+            mod.find_chrome()
+        except FileNotFoundError as exc:
+            raise unittest.SkipTest(str(exc)) from exc
+        route = "/__harness/dashboard.html"
+        kind, html = mod.VIRTUAL_ROUTES[route]
+        if control:
+            self.assertEqual(html.count(f"'{control}'"), 1)
+            html = html.replace(f"'{control}'", "'[data-action=no-such-control]'")
+        none: dict[str, Any] = {name: {} for name in ("STATIC_CAPTURES", "PUBLISHED_EXTRA_CAPTURES", "QA_STATIC_CAPTURES", "INTERVENTION_QA", "INSIGHTS_QA", "DEPENDENCIES_QA")}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(mod, **none), mock.patch.dict(mod.VIRTUAL_ROUTES, {route: (kind, html)}), \
+                mock.patch("sys.argv", ["capture", "--capture", "--only", "dashboard", "--out", tmp, "--qa-dir", tmp]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = mod.main()
+            return code, json.loads((Path(tmp) / "qa-overflow.json").read_text(encoding="utf-8")), err.getvalue()
+
+    def test_the_three_scenes_pass(self) -> None:
+        names = ("dashboard-work-done.png", "dashboard-work-done-partial-650-light.png", "dashboard-work-done-worker.png")
+        code, report, err = self.capture()
+        self.assertEqual((code, report, "Error:" in err), (0, dict.fromkeys(names, ""), False))
+
+    def test_a_control_that_never_appears_fails_the_capture_by_its_name(self) -> None:
+        for name, control, scenes in (("finished", "[data-section=finished] .fc2-disc-btn", 3), ("review-done", "[data-action=review-done]", 3),
+                                      ("confirm-done", "[data-action=confirm-done]:enabled", 1)):
+            with self.subTest(name=name):
+                code, report, err = self.capture(control)
+                failed = {scene: found for scene, found in report.items() if found != ""}
+                self.assertEqual((code, len(report), len(failed)), (1, 3, scenes))
+                for scene, found in failed.items():
+                    self.assertEqual(found.split(",")[0], f"{name}:missing")
+                    self.assertIn(f"Error: {scene} data-qa-overflow is", err)

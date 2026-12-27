@@ -15,18 +15,18 @@ from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.store_kanban import WorkstreamOnOtherBoard, open_kanban_ro, real_board_path, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import StateUnknown
+from ..foundation.vocabulary import StateUnknown, scrub_public
 from ..metrics import thread_cards
 from ..metrics.workstream_closure import duplicate_side_units, manual_done_decision
 from ..metrics.workstream_summary import change_lifecycle, norm_phase, workstream_projection
 from ..trail import IdempotencyConflictError, log_decision_once
+from .common import facade
 from .pause_actions import require_archive_board
 
 DONE_ACTORS: tuple[str, ...] = ("cli", "human", "agent")
 WHY_MAX_CHARS = 500
 CONFIRMED: tuple[str, ...] = ("done", "already_done")
 UNCONFIRMED = "Factonio's stores could not be read or written, so it is not confirmed as Done. Check the Decision Trail."
-REOPENED = "It was marked Done from this review and reopened since. It was not closed again."
 GONE = "There is no such Workstream any more."
 _ACTION = "marking it Done"
 
@@ -171,11 +171,11 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
 
 
 class Checks(NamedTuple):
-    """What the caller knows of one target. ``differs`` answers `Reviewed` for its entry; it and ``is_closed`` read the target
-    again when asked."""
+    """What the caller knows of one target. ``differs`` answers `Reviewed` for its entry; ``kept_open``, of a target this
+    review already closed, ``None`` while it is still closed. Both read the target again when asked."""
 
     differs: Callable[[Mapping[str, Any], sqlite3.Connection, Sequence[Mapping[str, Any]]], Optional[tuple[str, str]]]
-    is_closed: Callable[[str], bool]
+    kept_open: Callable[[str], Optional[tuple[str, str]]]
     key: Callable[[str], str]  # its idempotency key under this review
 
 
@@ -199,8 +199,9 @@ def _reviewed_outcome(entry: Mapping[str, Any], checks: Checks) -> tuple[str, Op
         return "not_found", GONE, None
     if res["done"]:
         replayed = res.get("replayed") is True
-        if replayed and not checks.is_closed(name):
-            return "changed", REOPENED, None
+        kept_open = checks.kept_open(name) if replayed else None
+        if kept_open is not None:
+            return *kept_open, None
         return "already_done" if replayed or res["already_done"] else "done", None, res["decision_id"]
     return ("refused", _refusal(res), None) if res["refused"] else ("unreadable", UNCONFIRMED, None)
 
@@ -213,7 +214,8 @@ def mark_reviewed_done(entries: Sequence[Mapping[str, Any]], checks: Checks) -> 
     for entry in entries:
         try:
             outcome, reason, decision_id = _reviewed_outcome(entry, checks)
-        except Exception:  # one target's failure is its own; its commit may have happened, so nothing is claimed
+        except Exception as exc:  # one target's failure is its own; its commit may have happened, so nothing is claimed
+            facade().logger.warning("factonio mark Done of %s not confirmed: %s", scrub_public(entry["workstream"]), type(exc).__name__)
             outcome, reason, decision_id = "unreadable", UNCONFIRMED, None
         results.append({"workstream": entry["workstream"], "title": entry["title"], "outcome": outcome, "reason": reason,
                         "decision_id": decision_id})

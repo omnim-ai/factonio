@@ -25,6 +25,7 @@ PARTIAL_REASON = ("Some plans, pause states or names could not be read, so this 
 CONFLICT = "This is not a review Factonio served, or it is no longer valid. Nothing was written. Review the list again."
 CARDS_CHANGED = "Its Cards changed since the review. Review it again."
 GONE = "There is no such Workstream any more."
+REOPENED = "It was marked Done from this review and reopened since. It was not closed again."
 
 
 class Standing(NamedTuple):
@@ -85,3 +86,13 @@ def judge(reviewed: Mapping[str, Any], now: Optional[Standing], cards: str) -> O
     if now.pin != reviewed["pin"]:
         return "changed", _what_changed(reviewed, now)
     return None if now.cards == cards else ("changed", CARDS_CHANGED)
+
+
+def judge_repeat(now: Optional[Standing]) -> Optional[tuple[str, str]]:
+    """``(outcome, reason)`` of a target this review already closed, else ``None``: it is still closed. Only one that is there, was
+    read and is open was reopened."""
+    if now is None:
+        return "not_found", GONE
+    if now.closed:
+        return None
+    return ("changed", REOPENED) if now.unread is None else ("unreadable", now.unread)

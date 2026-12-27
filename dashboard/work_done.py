@@ -65,8 +65,8 @@ def mount(router: APIRouter, reviewed: Any, mark: Callable[..., dict[str, Any]],
             verdict: Optional[tuple[str, str]] = _done.judge(entry, reviewed.standing(entry["workstream"], trail_conn=tconn), _pins.cards_digest(cards))
             return verdict
 
-        def is_closed(name: str) -> bool:
-            now = reviewed.standing(name)
-            return now is not None and now.closed
+        def kept_open(name: str) -> Optional[tuple[str, str]]:
+            verdict: Optional[tuple[str, str]] = _done.judge_repeat(reviewed.standing(name))
+            return verdict
 
-        return v2_public(_schemas.WorkDoneResponse, mark(entries, differs, is_closed, lambda name: _done.target_key(review, name)))
+        return v2_public(_schemas.WorkDoneResponse, mark(entries, differs, kept_open, lambda name: _done.target_key(review, name)))

@@ -287,6 +287,24 @@ class TestStoresAndRaces(Owner):
                 [left] = self.review()["entries"]
                 self.assertEqual(self.outcomes(self.confirm(self.review())), {left["workstream"]: ("done", None)})
 
+    def test_an_unexpected_error_on_one_target_is_logged_by_its_kind_alone(self) -> None:
+        api = _api()
+        real = api._projection_workstreams.load_scope
+
+        def read(*args: Any, only: Optional[str] = None, **kw: Any) -> Any:
+            if only == "fin-b":
+                raise RuntimeError("/home/owner/holdout/kestrel.md")
+            return real(*args, only=only, **kw)
+
+        with self.store() as home:
+            review = self.review()
+            with mock.patch.object(api._projection_workstreams, "load_scope", read), self.assertLogs("factonio.orchestrator", "WARNING") as logs:
+                said = self.outcomes(self.confirm(review))
+            self.assertEqual([r.getMessage() for r in logs.records], ["factonio mark Done of fin-b not confirmed: RuntimeError"])
+            self.assertEqual([r.exc_info for r in logs.records], [None])
+            self.assertEqual(said.pop("fin-b"), ("unreadable", workstream_done.UNCONFIRMED))
+            self.assertEqual((set(said.values()), _closures(home)["fin-b"]), ({("done", None)}, 0))
+
     def test_a_store_nothing_can_be_read_from_confirms_nothing(self) -> None:
         with self.store() as home:
             review = self.review()
@@ -385,12 +403,59 @@ class TestRepeats(Owner):
             for _ in range(2):
                 body = self.confirm(review)
                 said = self.outcomes(body)
-                self.assertEqual(said.pop("fin-b"), ("changed", workstream_done.REOPENED))
+                self.assertEqual(said.pop("fin-b"), ("changed", work_done.REOPENED))
                 self.assertEqual((body["complete"], {o for o, _ in said.values()}), (False, {"already_done"}))
             self.assertEqual(set(_closures(home).values()), {1})
             self.assertEqual([e["workstream"] for e in self.review()["entries"]], ["fin-b"])
             self.assertTrue(self.confirm(self.review())["complete"])
             self.assertEqual(_closures(home)["fin-b"], 2)
+
+    def test_a_repeat_tells_gone_open_closed_and_unread_apart(self) -> None:
+        api = _api()
+        real = api._projection_workstreams.load_scope
+
+        def read(*args: Any, only: Optional[str] = None, **kw: Any) -> Any:
+            if only == "fin-d":
+                raise api._work._watermark.StoreUnavailableError("locked")
+            return real(*args, only=only, **kw)
+
+        with self.store("fin-a", "fin-b", "fin-c", "fin-d") as home:
+            review = self.review()
+            ids = {r["workstream"]: r["decision_id"] for r in self.confirm(review)["results"]}
+            with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+                conn.execute("DELETE FROM tasks WHERE id = 't_fin-a'")
+            for name, number in (("fin-b", 978), ("fin-c", 979)):  # both reopened, and the plan of the second is unreadable
+                _insert(home, name, [_build(f"t_more_{name}", number)])
+                _merge(name, number)
+            (home / "plugin-data" / "factonio" / "runs" / "fin-c" / "spec.md").mkdir(parents=True)
+            before = _dump(home)
+            with mock.patch.object(api._projection_workstreams, "load_scope", read):
+                body = self.confirm(review)
+            self.assertEqual({r["workstream"]: (r["outcome"], r["reason"], r["decision_id"]) for r in body["results"]}, {
+                "fin-a": ("not_found", work_done.GONE, None), "fin-b": ("changed", work_done.REOPENED, None),
+                "fin-c": ("unreadable", "Its plan could not be read.", None), "fin-d": ("unreadable", workstream_done.UNCONFIRMED, None),
+                "ws-fin": ("already_done", None, ids["ws-fin"])})
+            self.assertEqual((body["complete"], _dump(home)), (False, before))
+
+    def test_a_repeat_with_only_a_missing_workstream_is_not_complete(self) -> None:
+        with self.store() as home:
+            review = self.review()
+            self.assertTrue(self.confirm(review)["complete"])
+            with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn, conn:
+                conn.execute("DELETE FROM tasks WHERE id = 't_fin-b'")
+            before = _dump(home)
+            body = self.confirm(review)
+            said = self.outcomes(body)
+            self.assertEqual((said.pop("fin-b"), set(said.values())), (("not_found", work_done.GONE), {("already_done", None)}))
+            self.assertEqual((body["complete"], _dump(home)), (False, before))
+
+    def test_a_repeat_without_its_board_is_refused_not_read_as_gone(self) -> None:
+        with self.store() as home:
+            review = self.review()
+            self.confirm(review)
+            (home / "kanban.db").rename(home / "away.db")
+            res = self.post({"review": review["review"], "entries": review["entries"], "confirmed": True})
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (409, "conflict"))
 
     def test_a_done_marked_by_hand_and_reopened_is_not_closed_by_the_older_review(self) -> None:
         with self.store() as home:

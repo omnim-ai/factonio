@@ -110,11 +110,14 @@ DASHBOARD_HTML = f"""<!doctype html>
     __mount(document.getElementById('page-mount'), () => regs.page.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
     await new Promise(r => setTimeout(r, 80));
-    // Each press waits for its control, at most 5 s.
+    // Each press waits for its control, at most 5 s. Until it is there the page says `<name>:missing`, which stays when it never is.
     const presses = {{ 'work-done': 2, 'work-done-partial': 3, 'work-done-worker': 2 }}[qs.get('scene')] ?? 0;
-    for (const control of ['[data-section=finished] .fc2-disc-btn', '[data-action=review-done]', '[data-action=confirm-done]:enabled'].slice(0, presses)) {{
+    const missing = [];
+    for (const [name, control] of [['finished', '[data-section=finished] .fc2-disc-btn'], ['review-done', '[data-action=review-done]'], ['confirm-done', '[data-action=confirm-done]:enabled']].slice(0, presses)) {{
+      document.body.dataset.qaOverflow = `${{name}}:missing`;
       for (let i = 0; i < 250 && !document.querySelector(control); i++) await new Promise(r => setTimeout(r, 20));
-      document.querySelector(control)?.click();
+      if (!document.querySelector(control)) {{ missing.push(`${{name}}:missing`); break; }}
+      document.querySelector(control).click();
     }}
     if (presses) await new Promise(r => setTimeout(r, 200));
     if (drafting) {{
@@ -124,9 +127,13 @@ DASHBOARD_HTML = f"""<!doctype html>
       await new Promise(r => setTimeout(r, 80));
     }}
     // Controls clipped by the Work columns, a horizontally scrolling column and clipped card text land in data-qa-overflow
-    // (no card rendered: `fc2-iv:missing`; a dependencies scene without its Units: `units:missing`); `?qa=1` measures
-    // every card disclosure open.
-    if (cards || deps) {{
+    // (no card rendered: `fc2-iv:missing`; a dependencies scene without its Units: `units:missing`; a review for Mark Done
+    // without its names: `fc2-work-done:missing`); `?qa=1` measures every card disclosure open.
+    if (presses) {{
+      const found = await qaOverflow(['.fc2-work-list', '.fc2-work-done'], () => new Promise(r => setTimeout(r, 80)));
+      if (!document.querySelector('.fc2-work-done [data-ws]')) found.push('fc2-work-done:missing');
+      document.body.dataset.qaOverflow = [...missing, ...found].join(',');
+    }} else if (cards || deps) {{
       const settle = () => new Promise(r => setTimeout(r, 80));
       await settle();
       const found = await qaOverflow(['.fc2-work-list', '.fc2-work-detail'], settle, qs.get('qa') === '1');
