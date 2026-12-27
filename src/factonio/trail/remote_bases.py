@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
+from ..foundation.validators import is_full_sha
 from .live_progress import atomic_write_json, read_regular_json, real_dir
 
 TARGET_KEYS: tuple[str, ...] = ("forge", "host", "repo", "checkout", "remote", "base")
@@ -43,11 +44,12 @@ def _load(path: Path) -> Optional[Observation]:
     state = raw.get("state") if isinstance(raw, dict) else None
     if not isinstance(raw, dict) or not isinstance(state, str) or state not in STATES or type(raw.get("started_ms")) is not int:
         return None
-    return {"state": state, "started_ms": raw["started_ms"]}
+    sha = raw.get("sha")
+    return {"state": state, "started_ms": raw["started_ms"], "sha": sha if state == "present" and is_full_sha(sha) else None}
 
 
 def read_remote_bases() -> dict[str, Observation]:
-    """Every stored observation ``{state, started_ms}`` by `base_key`; corrupt or irregular files are skipped."""
+    """Every stored observation ``{state, started_ms, sha}`` (``sha``: the commit seen, when recorded) by `base_key`; corrupt or irregular files are skipped."""
     directory = remote_bases_dir()
     if not real_dir(directory):
         return {}
@@ -58,7 +60,7 @@ def read_remote_bases() -> dict[str, Observation]:
     return {n[:-5]: found for n in names if (found := _load(directory / n)) is not None}
 
 
-def record_remote_base(target: Mapping[str, Any], state: str, started_ms: int) -> bool:
+def record_remote_base(target: Mapping[str, Any], state: str, started_ms: int, sha: Optional[str] = None) -> bool:
     """Store what a check begun at ``started_ms`` observed, unless a check begun later is already stored (a late
     result never replaces a newer one, in this process or another). ``False`` when it was not stored."""
     if state not in STATES:
@@ -73,7 +75,7 @@ def record_remote_base(target: Mapping[str, Any], state: str, started_ms: int) -
             if held is not None and started_ms <= held["started_ms"] <= now_ms \
                     and (started_ms < held["started_ms"] or state == "present"):
                 return False
-            atomic_write_json(directory, f"{key}.json", {"state": state, "started_ms": started_ms}, prefix=".base-")
+            atomic_write_json(directory, f"{key}.json", {"state": state, "started_ms": started_ms, "sha": sha}, prefix=".base-")
             _prune(directory, now_ms / 1000 - KEEP_S)
         finally:
             os.close(fd)

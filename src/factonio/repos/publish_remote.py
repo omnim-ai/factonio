@@ -10,12 +10,14 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
 
-from ..config.config import get_repo
+from ..config.config import get_repo, list_repos
 from ..foundation.git_cli import git_err
 from ..foundation.validators import is_network_remote_url
 from ..trail import record_remote_base
+from ..trail.integration import record_sighting
 from . import publish_rules as core
 from .forge import entry_checkout, repo_identity
+from .git_ops import lookup_remote_branch
 from .repo_origin import remote_names_repo
 
 LOOKUP_TIMEOUT_S = 20
@@ -31,6 +33,15 @@ def base_target(entry: Mapping[str, Any], remote: str, base: str) -> dict[str, A
     ident = repo_identity(entry)
     return {"forge": ident.forge, "host": ident.host, "repo": ident.path.lower(), "checkout": str(entry.get("path") or ""),
             "remote": remote, "base": base}
+
+
+def fork_target(entry: Mapping[str, Any], branch: str) -> Optional[dict[str, Any]]:
+    """The observation target of ``branch`` on the integration fork ``entry`` names; ``None`` without one."""
+    fork, remote = entry.get("integration_repo"), entry.get("integration_remote")
+    if not (isinstance(fork, str) and fork and isinstance(remote, str) and remote):
+        return None
+    target = base_target({**entry, "repo": fork}, remote, branch)
+    return None if target["forge"] == "local" else target
 
 
 def _urls(cwd: Path, remote: str, *flags: str) -> list[str]:
@@ -90,27 +101,47 @@ def push_commit(cwd: Path, destination: str, remote: str, sha: str, branch: str,
 def check_base(entry: Mapping[str, Any], cwd: Path, remote: str, base: str) -> tuple[str, Optional[str]]:
     """``(state, destination)`` of ``refs/heads/<base>`` on the push destination right now, recorded for the `/v2`
     reads. Read-only, bounded and never interactive; every failure is ``unknown``."""
-    started_ms, ref = int(time.time() * 1000), f"refs/heads/{base}"
-    state, destination = core.UNKNOWN, None
+    started_ms = int(time.time() * 1000)
+    state, sha, destination = core.UNKNOWN, None, None
     try:
         destination = push_destination(entry, cwd, remote)
         if destination is not None:
-            proc = _facade._run_git(["ls-remote", "--exit-code", "--", destination, ref], cwd=cwd, timeout=LOOKUP_TIMEOUT_S)
-            state = core.lookup_state(proc.returncode, proc.stdout or "", ref)
+            state, sha = lookup_remote_branch(cwd, destination, base, LOOKUP_TIMEOUT_S)
     except _GIT_ERRORS:
         pass
-    record_remote_base(base_target(entry, remote, base), state, started_ms)
+    record_remote_base(base_target(entry, remote, base), state, started_ms, sha)
     return state, destination
 
 
 def recheck_base(target: Mapping[str, Any]) -> None:
-    """`check_base` of a `base_target` read earlier; nothing when the Repository is registered differently since (the
-    next read names its current target)."""
+    """`check_base` of a `base_target` or `fork_target` read earlier; nothing when the Repository is registered
+    differently since (the next read names its current target)."""
     started_ms, entry = int(time.time() * 1000), get_repo(target["repo"])
     if entry is None or base_target(entry, target["remote"], target["base"]) != dict(target):
+        _recheck_fork(target, started_ms)
         return
     cwd = entry_checkout(entry)
     if cwd is None:
         record_remote_base(target, core.UNKNOWN, started_ms)
     else:
         check_base(entry, cwd, target["remote"], target["base"])
+
+
+def _recheck_fork(target: Mapping[str, Any], started_ms: int) -> None:
+    """Observe an integration branch on its fork. One seen there is first recorded in the Trail, because a publication
+    creates only a branch that nobody ever saw; when that fails, the observation stays ``unknown``."""
+    for slug, entry in list_repos().items():
+        if not isinstance(entry, Mapping) or fork_target(entry, target["base"]) != dict(target):
+            continue
+        cwd, state, sha = entry_checkout(entry), core.UNKNOWN, None
+        try:
+            destination = None if cwd is None else push_destination({**entry, "repo": target["repo"]}, cwd, target["remote"])
+            if cwd is not None and destination is not None:
+                state, sha = lookup_remote_branch(cwd, destination, target["base"], LOOKUP_TIMEOUT_S)
+        except _GIT_ERRORS:
+            pass
+        fork = {k: target[k] for k in ("forge", "host", "remote", "repo")}
+        if sha is not None and not record_sighting(repo_slug=str(slug), branch=target["base"], fork=fork, sha=sha):
+            state, sha = core.UNKNOWN, None
+        record_remote_base(target, state, started_ms, sha)
+        return

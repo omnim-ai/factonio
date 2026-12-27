@@ -366,6 +366,10 @@ def _base_tip(cwd: Path, destination: str, route: DeliveryRoute, result: Result)
 
 
 def _attempts(route: DeliveryRoute) -> list[Mapping[str, Any]]:
+    return _attempts_on(route.slug, str(route.base_branch), route.target_repo)
+
+
+def _attempts_on(slug: str, base: str, fork_repo: str) -> list[Mapping[str, Any]]:
     """The evidence of every recorded publication, failed and refused ones included, against this integration branch on
     this fork, whichever Workstream asked for it. What an intent (``intent``) saw always counts; what it may have done only
     until its outcome is recorded."""
@@ -373,32 +377,44 @@ def _attempts(route: DeliveryRoute) -> list[Mapping[str, Any]]:
         rows = query_decisions_in_append_order(("publish_change", PUBLISH_INTENT_DECISION), workstream=None)
     except (sqlite3.Error, OSError):
         raise _Stop("state_unknown", "state_unknown: the recorded publications cannot be read.") from None
-    known = [(row, row["evidence"]) for row in rows if row["repo_slug"] == route.slug and isinstance(row["evidence"], Mapping)]
+    known = [(row, row["evidence"]) for row in rows if row["repo_slug"] == slug and isinstance(row["evidence"], Mapping)]
     outcomes = {ev.get("attempt_id") for row, ev in known if row["decision"] != PUBLISH_INTENT_DECISION}
     found = [{**ev, "published": row["result"] == "published", "intent": intent,
               "unconfirmed": ev.get("unconfirmed") and not (intent and ev.get("attempt_id") in outcomes)}
              for row, ev in known for intent in (row["decision"] == PUBLISH_INTENT_DECISION,)]
-    return [ev for ev in found if ev.get("base_branch") == route.base_branch
-            and str(ev.get("target_repo")).lower() == route.target_repo.lower()]
+    return [ev for ev in found if ev.get("base_branch") == base and str(ev.get("target_repo")).lower() == fork_repo.lower()]
 
 
 def _refuse_disappeared(route: DeliveryRoute) -> None:
     """Only the fork's first integration branch is created. One that any binding, other request or earlier publication
     saw there, or may have seen or created there, was removed since; a binding that does not say where it was read from
     leaves it unknown."""
-    attempts = _attempts(route)
+    _refuse_seen_base(route.slug, str(route.base_branch), route.target_repo, str(route.binding_revision))
+
+
+def first_base_refusal(slug: str, base: str, fork_repo: str, revision: str) -> Optional[str]:
+    """Why a publication would not create the missing integration branch ``base`` on the fork, else ``None``. Local reads."""
     try:
-        binding = get_decision(str(route.binding_revision))
-        seen = branch_seen_on_fork(route.slug, str(route.base_branch), route.target_repo)
+        _refuse_seen_base(slug, base, fork_repo, revision)
+    except _Stop as stop:
+        return str(stop)
+    return None
+
+
+def _refuse_seen_base(slug: str, base: str, fork_repo: str, revision: str) -> None:
+    attempts = _attempts_on(slug, base, fork_repo)
+    try:
+        binding = get_decision(revision)
+        seen = branch_seen_on_fork(slug, base, fork_repo)
     except (sqlite3.Error, OSError):
         raise _Stop("state_unknown", "state_unknown: the recorded integration branches cannot be read.") from None
     if seen or any(ev.get(sign) for ev in attempts for sign in _BASE_SIGNS):
-        raise _Stop("base_disappeared", f"Base branch {route.base_branch!r} is not on {route.target_repo}, but was there before "
+        raise _Stop("base_disappeared", f"Base branch {base!r} is not on {fork_repo}, but was there before "
                                         "or may have been (a lookup or creation without a recorded answer, or a binding that does "
                                         "not say where it was read from). It is not created again: restore it there, then "
                                         "publish again, or have the owner set an integration branch with a new name.")
     if binding is None or binding["evidence"].get(BINDING_SEED_KEY) != "upstream":
-        raise _Stop("base_disappeared", f"Base branch {route.base_branch!r} is not on {route.target_repo}, and the binding of "
+        raise _Stop("base_disappeared", f"Base branch {base!r} is not on {fork_repo}, and the binding of "
                                         "this Workstream does not show that it never was. Restore it there, then publish again, "
                                         "or have the owner set an integration branch with a new name.")
 
