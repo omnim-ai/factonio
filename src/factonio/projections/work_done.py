@@ -1,6 +1,6 @@
 """The owner's review of every finished Workstream and what its confirmation may close (Pure Core).
 
-`review` is the Finished group of `work.active_view`, whole and in its order. Each entry carries a pin: a digest of the row
+`work.done_review` is the Finished group of `work.active_view`, whole and in its order. Each entry carries a pin: a digest of the row
 as reviewed and of its Workstream's own evidence (`work_facts.reviewed_digest`), so a change elsewhere, or a peer's own
 closure, leaves it as it is. `bind` ties the exact ordered entries to the Repository filter, the stores and a secret only the
 server has: `is_bound` is the one authority on whether a confirmed review was served here. `judge` compares one target, read
@@ -16,7 +16,7 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from . import work
+from .pins import digest
 
 ENTRY_KEYS: tuple[str, ...] = ("workstream", "title", "repo", "pin")
 WORKER_REASON = "Only the owner can mark work Done. Nothing can be confirmed from a worker."
@@ -35,43 +35,8 @@ class Standing(NamedTuple):
     pin: str
     closed: bool
     plan: str
-    cards: str  # `work_facts.cards_digest`
+    cards: str  # `pins.cards_digest`
     unread: Optional[str]  # what of it could not be read, in words
-
-
-def _digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
-
-
-def _unread(entry: work.Entry, paused: Optional[bool]) -> Optional[str]:
-    facts = entry["facts"]
-    for failed, what in ((paused is None, "Its pause state"), (facts["plan"] == "unreadable", "Its plan"),
-                         (not facts["name_readable"], "Its name")):
-        if failed:
-            return f"{what} could not be read."
-    return None
-
-
-def standing(entry: work.Entry, paused: Optional[bool], now_ms: int) -> Standing:
-    row, _ = work.history_row(entry, {entry["workstream"]: paused}, now_ms)
-    return Standing(row, work.group_of(entry, paused, now_ms), _digest([entry["facts"]["reviewed"], row]), entry["closed"],
-                    entry["facts"]["plan"], entry["facts"]["cards"], _unread(entry, paused))
-
-
-def review(index: work.WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: int, repo: Optional[work.RepoFilter],
-           is_worker: bool) -> tuple[list[dict[str, Any]], Optional[str]]:
-    """``(entries, why nothing here can be confirmed)`` of the Finished group under ``repo``."""
-    view = work.active_view(index, paused, now_ms, repo)
-    by_name = {e["workstream"]: e for e in index.workstreams}
-    [rows] = [g["rows"] for g in view["groups"] if g["kind"] == "finished"]
-    shown = [standing(by_name[r["workstream"]], paused.get(r["workstream"]), now_ms) for r in rows]
-    entries = [{"workstream": s.row["workstream"], "title": s.row["title"], "repo": s.row["repo"], "pin": s.pin} for s in shown]
-    if is_worker:
-        return entries, WORKER_REASON
-    if view["partial"] or any(s.unread is not None for s in shown):
-        return entries, PARTIAL_REASON
-    where = "" if repo is None else " in this Repository"
-    return entries, None if entries else f"No finished Workstream{where} waits to be marked Done."
 
 
 def bind(secret: bytes, stores: Sequence[str], repo: Optional[str], entries: Sequence[Mapping[str, Any]], nonce: str) -> str:
@@ -89,7 +54,7 @@ def is_bound(secret: bytes, stores: Sequence[str], given: str, entries: Sequence
 
 def target_key(given: str, workstream: str) -> str:
     """The idempotency key of one Workstream's closure under one review."""
-    return f"work-done-{_digest([given, workstream])}"
+    return f"work-done-{digest([given, workstream])}"
 
 
 def _what_changed(reviewed: Mapping[str, Any], now: Standing) -> str:

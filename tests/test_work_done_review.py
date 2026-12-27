@@ -16,8 +16,8 @@ from tests.test_v2_workstreams import API, _client
 from tests.test_work_active import DAG, _build, _entry, _insert, _item, _merge, _start, _store
 
 from factonio.config import config  # isort: skip
-from factonio.orchestrator import reviewed_done  # isort: skip
-from factonio.projections import memo, work, work_done, work_facts  # isort: skip
+from factonio.orchestrator import workstream_done  # isort: skip
+from factonio.projections import memo, pins, work, work_done  # isort: skip
 
 REVIEW, DONE = f"{API}/v2/work/done-review", f"{API}/v2/work/done"
 IN_WORKER = config.in_worker_context  # the real check: `_store` answers it for an owner
@@ -29,13 +29,13 @@ def _known(name: str, *items: dict[str, Any], **kw: Any) -> dict[str, Any]:
 
 
 def _stand(entry: dict[str, Any], paused: Optional[bool] = False) -> work_done.Standing:
-    return work_done.standing(entry, paused, 2_000)
+    return work.standing(entry, paused, 2_000)
 
 
 class TestReviewCore(unittest.TestCase):
     def review(self, *entries: dict[str, Any], paused: Optional[dict[str, Any]] = None, repo: Optional[work.RepoFilter] = None, is_worker: bool = False) -> Any:
         states = {**{e["id"]: False for e in entries}, **(paused or {})}
-        return work_done.review(work.WorkIndex(list(entries), []), states, 2_000, repo, is_worker)
+        return work.done_review(work.WorkIndex(list(entries), []), states, 2_000, repo, is_worker)
 
     def test_it_is_the_finished_group_in_its_order(self) -> None:
         entries, reason = self.review(_known("b", created=5), _known("a", created=5), _known("new", created=9), _known("busy", live=True),
@@ -105,17 +105,17 @@ class TestReviewCore(unittest.TestCase):
 
     def test_the_cards_of_two_reads_are_compared_by_what_they_hold_not_their_order(self) -> None:
         a, b = {"id": "a", "status": "done", "title": "A", "created_at": 1, "completed_at": 2}, {"id": "b", "status": "done"}
-        same = work_facts.cards_digest([a, b])
-        self.assertEqual(work_facts.cards_digest([b, {**a, "model": "x"}]), same)
+        same = pins.cards_digest([a, b])
+        self.assertEqual(pins.cards_digest([b, {**a, "model": "x"}]), same)
         for change in ({"status": "todo"}, {"title": "B"}, {"created_at": 2}, {"completed_at": None}, {"id": "c"}):
             with self.subTest(change=change):
-                self.assertNotEqual(work_facts.cards_digest([{**a, **change}, b]), same)
+                self.assertNotEqual(pins.cards_digest([{**a, **change}, b]), same)
 
     def test_a_refusal_counts_what_is_open(self) -> None:
         for live, units, want in ((1, 0, "1 Card is not finished."), (2, 1, "2 Cards are not finished; 1 Unit has a Change that is neither merged nor closed."),
                                   (0, 2, "2 Units have Changes that are neither merged nor closed."), (0, 0, "Its own words.")):
             with self.subTest(want=want):
-                self.assertEqual(reviewed_done._refusal({"live_card_ids": ["t"] * live, "open_unit_keys": ["u"] * units, "error": "Its own words."}), want)
+                self.assertEqual(workstream_done._refusal({"live_card_ids": ["t"] * live, "open_unit_keys": ["u"] * units, "error": "Its own words."}), want)
 
 
 class Route(unittest.TestCase):
@@ -216,7 +216,7 @@ class TestWorker(Route):
             real = json.dumps({"review": served["review"], "entries": served["entries"], "confirmed": True}).encode()
             stores = [home / "kanban.db", home / "plugin-data" / "factonio" / "trail.db"]
             before = [p.read_bytes() for p in stores]
-            shell = _client()[0]._work.work_done
+            shell = _client()[0]._v2_writes
             for origin in WORKER_ORIGINS:
                 for name, body in {**self.BODIES, "the served review": real}.items():
                     for query in ("", "?x=1"):
@@ -274,7 +274,7 @@ class TestScale(Route):
         def cost(n: int) -> int:
             index = work.WorkIndex([Counted(_known(f"w{i}", created=i)) for i in range(n)], [])
             Counted.reads = 0
-            entries, _ = work_done.review(index, {f"w{i}": False for i in range(n)}, 2_000, None, False)
+            entries, _ = work.done_review(index, {f"w{i}": False for i in range(n)}, 2_000, None, False)
             work_done.is_bound(b"s", (), work_done.bind(b"s", (), None, entries, "n"), entries)
             self.assertEqual(len(entries), n)
             return Counted.reads

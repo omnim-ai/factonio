@@ -20,7 +20,7 @@ from tests.test_v2_workstreams import API, _client
 from tests.test_work_active import DAG, REPO, _build, _insert, _merge, _start, _store
 
 from factonio import trail  # isort: skip
-from factonio.orchestrator import reviewed_done, workstream_done  # isort: skip
+from factonio.orchestrator import workstream_done  # isort: skip
 from factonio.projections import memo, work_done  # isort: skip
 
 REVIEW, DONE = f"{API}/v2/work/done-review", f"{API}/v2/work/done"
@@ -64,9 +64,9 @@ def _forge(workstream: str, number: int, state: str) -> None:
     assert capture_gate_snapshot(gate, repo_slug="acme-api", forge="github", change_id=number, url=url, now=datetime.now(timezone.utc)), workstream
 
 
-def _shell() -> Any:
-    """`dashboard/work_done.py` as the plugin loaded it."""
-    return _client()[0]._work.work_done
+def _api() -> Any:
+    """`dashboard/plugin_api.py` as loaded."""
+    return _client()[0]
 
 
 def _card(home: Path, workstream: str, **row: Any) -> None:
@@ -254,9 +254,9 @@ class TestChangedSince(Owner):
 
 class TestStoresAndRaces(Owner):
     def test_a_store_that_fails_for_one_target_leaves_its_peers_alone_and_the_next_request_reads_it_again(self) -> None:
-        shell = _shell()
-        real = shell._workstreams.load_scope
-        for error in (shell._watermark.StoreUnavailableError("locked"), sqlite3.OperationalError("database is locked"), RuntimeError("/home/owner/x")):
+        api = _api()
+        real = api._projection_workstreams.load_scope
+        for error in (api._work._watermark.StoreUnavailableError("locked"), sqlite3.OperationalError("database is locked"), RuntimeError("/home/owner/x")):
             with self.subTest(error=type(error).__name__), self.store() as home:
                 def read(*args: Any, only: Optional[str] = None, error: Exception = error, **kw: Any) -> Any:
                     if only == "fin-b":
@@ -264,9 +264,9 @@ class TestStoresAndRaces(Owner):
                     return real(*args, only=only, **kw)
 
                 review = self.review()
-                with mock.patch.object(shell._workstreams, "load_scope", read):
+                with mock.patch.object(api._projection_workstreams, "load_scope", read):
                     said = self.outcomes(self.confirm(review))
-                self.assertEqual(said.pop("fin-b"), ("unreadable", reviewed_done.UNCONFIRMED))
+                self.assertEqual(said.pop("fin-b"), ("unreadable", workstream_done.UNCONFIRMED))
                 self.assertEqual(set(said.values()), {("done", None)})
                 self.assertNotIn("fin-b", _closures(home))
                 [left] = self.review()["entries"]
@@ -303,9 +303,9 @@ class TestStoresAndRaces(Owner):
                 self.assertNotIn("fin-b", _closures(home))
 
     def test_the_reviewed_state_is_read_inside_the_write_transaction(self) -> None:
-        shell = _shell()
+        api = _api()
         held: list[bool] = []
-        real = shell._workstreams.load_scope
+        real = api._projection_workstreams.load_scope
 
         def read(*args: Any, only: Optional[str] = None, **kw: Any) -> Any:
             if only is not None:
@@ -320,7 +320,7 @@ class TestStoresAndRaces(Owner):
         with self.store() as home:
             path = _trail_db(home)
             review = self.review()
-            with mock.patch.object(shell._workstreams, "load_scope", read):
+            with mock.patch.object(api._projection_workstreams, "load_scope", read):
                 self.confirm(review)
             self.assertEqual(held, [True] * 4)
 
@@ -370,7 +370,7 @@ class TestRepeats(Owner):
             for _ in range(2):
                 body = self.confirm(review)
                 said = self.outcomes(body)
-                self.assertEqual(said.pop("fin-b"), ("changed", reviewed_done.REOPENED))
+                self.assertEqual(said.pop("fin-b"), ("changed", workstream_done.REOPENED))
                 self.assertEqual((body["complete"], {o for o, _ in said.values()}), (False, {"already_done"}))
             self.assertEqual(set(_closures(home).values()), {1})
             self.assertEqual([e["workstream"] for e in self.review()["entries"]], ["fin-b"])
@@ -428,7 +428,7 @@ class TestTampering(Owner):
             self.assertTrue(self.confirm(review)["complete"])  # the same review, untouched, still holds
 
     def test_a_review_of_another_profile_or_process_is_refused(self) -> None:
-        shell = _shell()
+        api = _api()
         with self.store():
             review = self.review()
         with self.store() as home:
@@ -436,7 +436,7 @@ class TestTampering(Owner):
             body = {"review": review["review"], "entries": review["entries"], "confirmed": True}
             self.assertEqual(self.post(body).status_code, 409)
             mine = self.review()
-            with mock.patch.object(shell, "_SECRET", b"another process"):
+            with mock.patch.object(api._work, "_SECRET", b"another process"):
                 self.assertEqual(self.post({**mine, "confirmed": True} | {"count": 1}).status_code, 422)
                 self.assertEqual(self.post({"review": mine["review"], "entries": mine["entries"], "confirmed": True}).status_code, 409)
             self.assertEqual(_dump(home), before)

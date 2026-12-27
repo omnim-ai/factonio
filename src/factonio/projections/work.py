@@ -14,7 +14,8 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from . import inbox, taxonomy
+from . import inbox, taxonomy, work_done
+from .pins import digest
 from .work_facts import is_finished, search_text
 from .workstream_pause import PAUSED_LABEL
 
@@ -273,3 +274,35 @@ def work_view(detail: Mapping[str, Any], facts: Mapping[str, Any], items: Sequen
     settled = facts["closed"] is True or (paused is False and detail.get("finished") is True)
     return {**groups, "planned": [dict(p) for p in facts["work"]["planned"]], "item_ids": [i["id"] for i in own],
             "uncertain": None if settled else doubt({"latest_activity_ms": detail["latest_activity_ms"], "facts": facts["work"]}, paused, now_ms)}
+
+
+def _unread(entry: Entry, paused: Optional[bool]) -> Optional[str]:
+    facts = entry["facts"]
+    for failed, what in ((paused is None, "Its pause state"), (facts["plan"] == "unreadable", "Its plan"),
+                         (not facts["name_readable"], "Its name")):
+        if failed:
+            return f"{what} could not be read."
+    return None
+
+
+def standing(entry: Entry, paused: Optional[bool], now_ms: int) -> work_done.Standing:
+    """One Workstream as Work shows it now, with the pin a review of it carries."""
+    row, _ = history_row(entry, {entry["workstream"]: paused}, now_ms)
+    return work_done.Standing(row, group_of(entry, paused, now_ms), digest([entry["facts"]["reviewed"], row]), entry["closed"],
+                              entry["facts"]["plan"], entry["facts"]["cards"], _unread(entry, paused))
+
+
+def done_review(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: int, repo: Optional[RepoFilter],
+                is_worker: bool) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """``(entries, why nothing here can be confirmed)`` of the Finished group under ``repo``."""
+    view = active_view(index, paused, now_ms, repo)
+    by_name = {e["workstream"]: e for e in index.workstreams}
+    [rows] = [g["rows"] for g in view["groups"] if g["kind"] == "finished"]
+    shown = [standing(by_name[r["workstream"]], paused.get(r["workstream"]), now_ms) for r in rows]
+    entries = [{"workstream": s.row["workstream"], "title": s.row["title"], "repo": s.row["repo"], "pin": s.pin} for s in shown]
+    if is_worker:
+        return entries, work_done.WORKER_REASON
+    if view["partial"] or any(s.unread is not None for s in shown):
+        return entries, work_done.PARTIAL_REASON
+    where = "" if repo is None else " in this Repository"
+    return entries, None if entries else f"No finished Workstream{where} waits to be marked Done."

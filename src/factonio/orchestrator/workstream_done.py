@@ -11,7 +11,7 @@ import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.store_kanban import WorkstreamOnOtherBoard, open_kanban_ro, real_board_path, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
@@ -24,6 +24,10 @@ from .pause_actions import require_archive_board
 
 DONE_ACTORS: tuple[str, ...] = ("cli", "human", "agent")
 WHY_MAX_CHARS = 500
+CONFIRMED: tuple[str, ...] = ("done", "already_done")
+UNCONFIRMED = "Factonio's stores could not be read or written, so it is not confirmed as Done. Check the Decision Trail."
+REOPENED = "It was marked Done from this review and reopened since. It was not closed again."
+GONE = "There is no such Workstream any more."
 _ACTION = "marking it Done"
 
 
@@ -164,3 +168,53 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
         return {**res, "db_error": True, "error": "a Factonio store is unreadable or unwritable; nothing was recorded"}
     replayed = {} if reviewed is None else {"replayed": status == "replayed"}
     return {**res, "ok": True, "done": True, "decision_id": stored["id"], **replayed}
+
+
+class Checks(NamedTuple):
+    """What the caller knows of one target. ``differs`` answers `Reviewed` for its entry; it and ``is_closed`` read the target
+    again when asked."""
+
+    differs: Callable[[Mapping[str, Any], sqlite3.Connection, Sequence[Mapping[str, Any]]], Optional[tuple[str, str]]]
+    is_closed: Callable[[str], bool]
+    key: Callable[[str], str]  # its idempotency key under this review
+
+
+def _refusal(res: Mapping[str, Any]) -> str:
+    """The closure rule's refusal in the owner's words, else its own."""
+    live, units = len(res["live_card_ids"]), len(res["open_unit_keys"])
+    said = [f"{live} {'Card is' if live == 1 else 'Cards are'} not finished"] if live else []
+    if units:
+        said.append(f"{units} {'Unit has a Change that is' if units == 1 else 'Units have Changes that are'} neither merged nor closed")
+    return f"{'; '.join(said)}." if said else str(res["error"])
+
+
+def _reviewed_outcome(entry: Mapping[str, Any], checks: Checks) -> tuple[str, Optional[str], Optional[str]]:
+    """``(outcome, reason, decision id)`` of one target."""
+    name = entry["workstream"]
+    res = mark_workstream_done(name, actor="human", idempotency_key=checks.key(name),
+                               reviewed=lambda tconn, cards: checks.differs(entry, tconn, cards))
+    if "outcome" in res:
+        return res["outcome"], res["error"], None
+    if res["not_found"]:
+        return "not_found", GONE, None
+    if res["done"]:
+        replayed = res.get("replayed") is True
+        if replayed and not checks.is_closed(name):
+            return "changed", REOPENED, None
+        return "already_done" if replayed or res["already_done"] else "done", None, res["decision_id"]
+    return ("refused", _refusal(res), None) if res["refused"] else ("unreadable", UNCONFIRMED, None)
+
+
+def mark_reviewed_done(entries: Sequence[Mapping[str, Any]], checks: Checks) -> dict[str, Any]:
+    """The owner's one confirmation of reviewed ``entries``: each is marked Done, or not, on its own, so one that fails, is
+    refused or changed leaves its peers alone. ``{complete, results}``: one result per entry, in their order;
+    ``complete`` when every one is confirmed Done."""
+    results = []
+    for entry in entries:
+        try:
+            outcome, reason, decision_id = _reviewed_outcome(entry, checks)
+        except Exception:  # one target's failure is its own; its commit may have happened, so nothing is claimed
+            outcome, reason, decision_id = "unreadable", UNCONFIRMED, None
+        results.append({"workstream": entry["workstream"], "title": entry["title"], "outcome": outcome, "reason": reason,
+                        "decision_id": decision_id})
+    return {"complete": all(r["outcome"] in CONFIRMED for r in results), "results": results}
