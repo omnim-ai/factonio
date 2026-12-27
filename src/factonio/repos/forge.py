@@ -12,7 +12,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..foundation.ports import ChangeBase, ChangeId, ChangeState, ForgeAdapter, ForgeError, RepoIdentity
+from ..foundation.ports import ChangeBase, ChangeId, ChangeMerge, ChangeState, ForgeAdapter, ForgeError, RepoIdentity
 from ..foundation.registries import FORGE_REGISTRY, resolve_repo_forge_id
 from ..trail import capture_gate_snapshot
 from ..foundation.validators import is_local_only_entry, validate_change_id
@@ -90,6 +90,16 @@ def inspect_forge_change_base(entry: Mapping[str, Any], change_id: Any) -> Chang
     """Live `ChangeBase` of ``change_id`` on the entry's forge. Raises one of `FORGE_ERRORS`."""
     ident = repo_identity(entry)
     return repo_forge(entry).inspect_change_base(ident, validate_change_id(change_id, forge=ident.forge))
+
+
+def inspect_forge_change_identity(entry: Mapping[str, Any], change_id: Any, *, timeout: float) -> ChangeMerge:
+    """Live state, head and base of ``change_id``, in one forge command of at most ``timeout`` seconds: no checks, reviews,
+    threads or pages. Raises one of `FORGE_ERRORS`, also when the forge names no full head or no base."""
+    ident = repo_identity(entry)
+    live = repo_forge(entry).inspect_merge(ident, validate_change_id(change_id, forge=ident.forge), timeout=timeout)
+    if not live.head_sha or not live.base_branch:
+        raise ForgeError("the forge did not name the Change's head and base")
+    return live
 
 
 def capture_gate_result(entry: Optional[Mapping[str, Any]], full_repo: str, change_id: Any, gate: Mapping[str, Any], *,
