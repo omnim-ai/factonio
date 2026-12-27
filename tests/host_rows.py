@@ -48,13 +48,21 @@ def store(path: Path) -> dict[str, Any] | None:
                 "integrity": [row[0] for row in conn.execute("PRAGMA integrity_check")]}
 
 
+def journal(path: Path) -> str | None:
+    """The journal mode that the file is in."""
+    if not path.exists():
+        return None
+    with reading(path.resolve()) as conn:
+        return str(conn.execute("PRAGMA journal_mode").fetchone()[0])
+
+
 def look(board: str, trail: str) -> dict[str, Any]:
     """Both stores, the board's files that a fixture has set aside, and the names of all databases in the home, so that one made
     elsewhere shows too."""
     home = Path(board).parent
     names = (path.relative_to(home).as_posix() for path in home.rglob("*.db"))
     aside = {path.name: store(path) for end in ASIDE if (path := Path(board).with_suffix(end)).exists()}
-    return {"board": store(Path(board)), "aside": aside, "trail": store(Path(trail)), "databases": sorted(name for name in names if not name.startswith("plugins/"))}
+    return {"board": store(Path(board)), "journal": journal(Path(board)), "aside": aside, "trail": store(Path(trail)), "databases": sorted(name for name in names if not name.startswith("plugins/"))}
 
 
 if __name__ == "__main__":

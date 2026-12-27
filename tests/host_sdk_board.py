@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import platform
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +34,8 @@ def _public(value: object) -> list[str]:
 def board_facts(call: ToolCall) -> dict[str, Any]:
     """Synthetic."""
     listed = [tool.name for tool in call.services.inventory().tools if tool.toolset == "kanban"]
-    return {"pid": os.getpid(), "parent_pid": os.getppid(), "origin": hermes_sdk.__file__, "services": _public(call.services),
+    return {"pid": os.getpid(), "parent_pid": os.getppid(), "origin": hermes_sdk.__file__, "python": platform.python_version(),
+            "sqlite": sqlite3.sqlite_version, "services": _public(call.services),
             "session": _public(call.session), "tools": _public(call.services.tools), "card": call.session.kanban_task_id,
             "role": call.services.process_role, "listed": sorted(listed)}
 

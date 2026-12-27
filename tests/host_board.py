@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any
 
@@ -26,16 +26,20 @@ NOTES = "trial-notes.jsonl"
 ROWS = Path(__file__).with_name("host_rows.py")
 
 
-def looked(move: Callable[..., None]) -> Callable[..., dict[str, Any]]:
-    """A step of the fixture's own. One that fails leaves the stores as they show, and the later steps still follow."""
-    @wraps(move)
-    def between(self: Board, *args: Any) -> dict[str, Any]:
-        before = self.look()
-        with contextlib.suppress(OSError, sqlite3.Error):
-            move(self, *args)
-        return {"before": before, "after": self.look()}
+def told(fact: Callable[..., Any]) -> Callable[..., Any]:
+    """A step that finds something out. One that fails is missing evidence, and the later steps still follow."""
+    @wraps(fact)
+    def asked(*args: Any) -> Any:
+        with contextlib.suppress(Exception):
+            return fact(*args)
+        return None
 
-    return between
+    return asked
+
+
+def looked(move: Callable[..., None]) -> Callable[..., dict[str, Any]]:
+    """A step of the fixture's own. One that fails leaves the stores as they show."""
+    return wraps(move)(lambda self, *args: {"before": self.look(), "after": (told(move)(self, *args), self.look())[1]})
 
 
 class Board(host_probe.Calls):
@@ -43,20 +47,20 @@ class Board(host_probe.Calls):
         super().__init__(home, host)
         self.board, self.trail = home / "kanban.db", home / "plugin-data" / "factonio" / "trail.db"
 
+    @told
     def look(self) -> Any:
         """The stores now, or ``None`` where they could not be read."""
-        with contextlib.suppress(subprocess.TimeoutExpired, ValueError):
-            run = subprocess.run([sys.executable, "-B", str(ROWS), str(self.board), str(self.trail)], capture_output=True, text=True, timeout=60)
-            return json.loads(run.stdout) if run.returncode == 0 else None
-        return None
+        run = subprocess.run([sys.executable, "-B", str(ROWS), str(self.board), str(self.trail)], capture_output=True, text=True, timeout=60)
+        return json.loads(run.stdout) if run.returncode == 0 else None
 
-    def watched(self, call: Any) -> dict[str, Any]:
-        """The call, with its statements in the witness's journal and all else that it attempted in ``seen``."""
+    def watched(self, call: Callable[[], str]) -> dict[str, Any]:
+        """The call between two looks and between the witness's start and stop. Each of the five is made whatever became of the
+        others, and one that failed is ``None``."""
         before = self.look()
-        found = self.watch(call)
-        if isinstance(found["seen"], list):
-            found["seen"] = [item for item in found["seen"] if not str(item).startswith("sql ")]
-        return {**found, "before": before, "after": self.look()}
+        started, reply, stopped = (told(step)() for step in (partial(self.witness, "start_writes"), lambda: json.loads(call()), partial(self.witness, "stop_writes")))
+        pids = [found.get("pid") if isinstance(found, dict) else None for found in (started, stopped)]
+        return {"reply": reply, "pid": pids[1], "watched": type(pids[1]) is int and pids[0] == pids[1], "before": before, "after": self.look(),
+                **{name: (stopped or {}).get(name) for name in ("seen", "journal")}}
 
     def attempt(self, wait: dict[str, Any], during: str) -> dict[str, Any]:
         """One native attempt in the process that runs the plugins."""
@@ -71,14 +75,17 @@ class Board(host_probe.Calls):
         """A model's call of an SDK tool, in a session that has these other tools too."""
         return self.watched(lambda: self.model_call(tool, args, session_id="sess-synthetic", enabled_tools=[tool, *granted]))
 
+    @told
     def facts(self, tool: str, args: dict[str, Any]) -> Any:
         return json.loads(self.registry.dispatch(tool, args, session_id="sess-synthetic"))
 
+    @told
     def contract(self) -> dict[str, list[str]]:
         """Every board tool that Hermes brings, and all the arguments it declares."""
         names = [name for name in self.registry.get_all_tool_names() if self.registry.get_entry(name).toolset == "kanban"]
         return {name: sorted(self.registry.get_schema(name)["parameters"]["properties"]) for name in sorted(names)}
 
+    @told
     def announced(self) -> list[dict[str, Any]]:
         """The Kanban events that reached the SDK plugin so far."""
         path = Path(os.environ["HERMES_HOME"]) / NOTES

@@ -5,8 +5,7 @@ It is installed beside the unmodified package, so both run in one process, and i
 still the ones that run: the decision, the guard and the transaction are the package's and Hermes's own. Other clients are
 real connections that use Hermes's public board operations.
 
-What each connection did is the witness's to tell. This only says whose it is: the thread of each attempt, the number of the
-connection that Hermes opened for it, and the numbers of those that the other clients used.
+What each connection did is the witness's to tell. This only says whose it is, by thread and by the witness's number of it.
 """
 
 from __future__ import annotations
@@ -110,19 +109,23 @@ class Attempt:
     def __init__(self, wait: dict[str, Any], during: str, rows: str, trail: str) -> None:
         self.guard, self.during, self.rows, self.trail = _guard(), during, rows, trail
         self.wait = self.guard.SavedWait(**wait)
-        self.client, self.between = Client(wait["board"]), None
+        self.client = Client(wait["board"])
+        self.between: dict[str, Any] | None = None  # where no look was to be made
         self.opened: dict[int, list[Any]] = {}  # by thread
         self.ready, self.holding, self.begun = threading.Event(), threading.Event(), threading.Event()
         self.count = CROWD if during == "a crowd" else 1
         self.started, self.crowd = threading.Barrier(self.count), threading.Barrier(self.count)
 
     def look(self) -> None:
-        """The stores once the other client is done and before the attempt goes on."""
-        spec = importlib.util.spec_from_file_location("host_rows", self.rows)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        self.between = module.look(self.wait.board, self.trail)
+        """The stores once the other client is done. It is made inside the attempt, which must go on also when it fails."""
+        try:
+            spec = importlib.util.spec_from_file_location("host_rows", self.rows)
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self.between = module.look(self.wait.board, self.trail)
+        except Exception as exc:
+            self.between = {"failed": type(exc).__name__}
 
     def other(self, name: str) -> Hook:
         def change(_: Any) -> None:

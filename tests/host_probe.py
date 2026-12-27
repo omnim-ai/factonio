@@ -16,7 +16,7 @@ import signal
 import sqlite3
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -115,29 +115,21 @@ class Calls:
         self.run = reply.get("run", self.run)
         return reply
 
-    def watch(self, call: Callable[[], str]) -> dict[str, Any]:
-        """What one call answered, and what one witness saw between its start and its end. A call that raises or answers with
-        no JSON has no reply, and all else about it is still told."""
-        started = self.witness("start")
-        try:
-            reply = json.loads(call())
-        except Exception:  # whatever it was, the witness must stop and the stores be read
-            reply = None
-        stopped = self.witness("stop")
-        journal = {"journal": stopped["journal"]} if "journal" in stopped else {}
-        return {"reply": reply, "pid": stopped.get("pid"), "watched": type(stopped.get("pid")) is int and started.get("pid") == stopped["pid"],
-                "seen": stopped.get("seen"), "approvals": stopped.get("approvals"), **journal}
-
     def call(self, tool: str, args: Any, session: str = "sess_a", via: str = "registry") -> dict[str, Any]:
         if isinstance(args, dict) and args.get("verify_run_id") == "<run>":  # it has no name before this process starts it
             args = {**args, "verify_run_id": self.run}
         context = {"session_id": session, "task_id": "task-synthetic"}
-        # A model's own call has argument coercion and tool hooks before the registry.
-        dispatch = self.model_call if via == "model call" else self.registry.dispatch
         before = stored(self.home)
-        found = self.watch(lambda: dispatch(tool, args, **context))
+        started = self.witness("start")
+        if via == "model call":  # the way of a model's own call: argument coercion and tool hooks before the registry
+            reply = self.model_call(tool, args, **context)
+        else:
+            reply = self.registry.dispatch(tool, args, **context)
+        stopped = self.witness("stop")
         after = stored(self.home)
-        return {**found, "changed": sorted(name for name in {*before, *after} if before.get(name) != after.get(name))}
+        return {"reply": json.loads(reply), "pid": stopped.get("pid"), "watched": "pid" in started and "pid" in stopped,
+                "seen": stopped.get("seen"), "approvals": stopped.get("approvals"),
+                "changed": sorted(name for name in {*before, *after} if before.get(name) != after.get(name))}
 
     def offered(self, *tools: str) -> list[str]:
         """The tools among these that Hermes would now show to a model."""

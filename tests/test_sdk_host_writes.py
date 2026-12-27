@@ -1,13 +1,14 @@
 """The ``writes`` suite of ``tests/check_sdk_host.py`` never takes a stale, unproven or unaccounted write for a result (#770).
 
 Its real host runs are opt-in and need a Hermes with the SDK. What decides about them, and the whole native half with its real
-connections, is tested here on any host.
+connections, is tested here on any host. Only synthetic tables are written with SQL. A board changes by Hermes's public operations.
 """
 
 from __future__ import annotations
 
 import contextlib
 import copy
+import itertools
 import json
 import os
 import sqlite3
@@ -25,192 +26,143 @@ from unittest import mock
 from tests import check_sdk_host as check
 from tests import host_board, host_guard, host_rows, host_witness, host_writes
 from tests.host_reads import built
+from tests.host_writes import BEGIN, BOARD
 
 PROBE = {"pid": 10, "plugin_host_pid": 20}
 SAID = {"state": "released", "reason": "released", "landing": "ready", "event_id": 2}
+REFUSED = {"state": "refused", "reason": "run_mismatch", "landing": None, "event_id": None}
+WAIT = {"block_event_id": 1, "run_id": 1, "comment_id": 1, "request_id": "d"}
+CANARY = "canary-7f3 /synthetic/canary"
 
 
 def _look(**changes: Any) -> dict[str, Any]:
     """Two waiting Cards."""
-    rows = {"tasks": [{"id": card, "status": "blocked", "block_kind": "needs_input"} for card in ("a", "b")],
-            "task_events": [{"id": 1, "task_id": "a", "kind": "blocked"}], "task_runs": [{"id": 1, "task_id": "a", "status": "blocked"}],
-            "task_comments": [{"id": 1, "task_id": "a", "body": "Use both."}], "task_links": []}
-    return {"board": {"file": "1:1", "rows": rows, "given": {"task_events": 1}, "schema": "s", "integrity": ["ok"]}, "aside": {}, "trail": {"file": "1:2", "rows": {"decisions": [{"id": "d"}]}},
-            "databases": ["kanban.db"], **changes}
+    rows = {"tasks": [{"id": card, "status": "blocked", "block_kind": "needs_input"} for card in ("<a>", "<b>")],
+            "task_events": [{"id": 1, "task_id": "<a>", "kind": "blocked", "run_id": 1}], "task_runs": [{"id": 1, "task_id": "<a>", "status": "blocked"}],
+            "task_comments": [{"id": 1, "task_id": "<a>", "body": "Use both."}], "task_links": []}
+    return {"board": {"file": "1:1", "rows": rows, "given": {"task_events": 1}, "schema": "s", "integrity": ["ok"]}, "journal": "wal", "aside": {},
+            "trail": {"file": "1:2", "rows": {"decisions": [{"id": "d"}]}}, "databases": [BOARD], **changes}
 
 
-def _after(card: str = "a", event: int = 2, status: str = "ready") -> dict[str, Any]:
+def _after(card: str = "<a>", event: int = 2, status: str = "ready", **fields: Any) -> dict[str, Any]:
     """The same after a release."""
     look = _look()
     rows = look["board"]["rows"]
-    rows["task_events"].append({"id": event, "task_id": card, "kind": "unblocked"})
+    rows["task_events"].append({"id": event, "task_id": card, "kind": "unblocked", "run_id": None, **fields})
+    look["board"]["given"]["task_events"] = event
     next(row for row in rows["tasks"] if row["id"] == card)["status"] = status
     return look
 
 
-def _did(connection: int, *words: str, thread: int = 1) -> list[dict[str, Any]]:
-    """Statements of one connection, as the witness's journal has them."""
-    return [{"connection": connection, "thread": thread, "store": "<home>/kanban.db", "did": word} for word in words]
+FREED = {"cards": {"<a>": {"status": ["blocked", "ready"], "events": ["unblocked"]}}}
 
 
-def _one(said: Any = None, thread: int = 1, opened: Any = (1,)) -> dict[str, Any]:
-    return {"said": said or SAID, "thread": thread, "opened": [*opened]}
+def _did(connection: int, *words: str, thread: int = 1, at: int = 1, store: str = "<home>/kanban.db") -> list[dict[str, Any]]:
+    """Calls on one connection, one after another, as the witness's journal has them."""
+    return [{"connection": connection, "thread": thread, "store": store, "did": word.removesuffix(" failed"), "failed": "Error" * word.endswith(" failed"),
+             "start": at + 2 * index, "end": at + 2 * index + 1} for index, word in enumerate(words)]
 
 
-def _step(after: Any = None, said: Any = None, between: Any = None, tried: Any = host_writes.WROTE, **changes: Any) -> dict[str, Any]:
-    """One watched native attempt, all on one connection."""
-    reply = {"pid": 20, "attempts": [_one(said)], "clients": [], "between": between}
-    return {"reply": reply, "watched": True, "pid": 20, "seen": [], "journal": _did(1, *tried), "before": _look(), "after": after or _after(), **changes}
+def _asked(answer: Any, after: Any = None, tried: Any = (), **changes: Any) -> dict[str, Any]:
+    """One watched call of an SDK tool."""
+    return {"reply": {"pid": 20, "answer": answer}, "watched": True, "pid": 20, "seen": [], "journal": _did(1, *tried), "before": _look(), "after": after or _look(), **changes}
 
 
-def _asked(answer: Any, after: Any = None, tried: Any = (), seen: Any = ()) -> dict[str, Any]:
-    return {**_step(after or _look(), tried=tried, seen=[*seen]), "reply": {"pid": 20, "answer": answer}}
+def _case(expected: Any, observe: Callable[[], Any]) -> check.Case:
+    return check.case("host", "a", "", expected, observe)
 
 
-def _expected(said: str, gained: Any = None, tried: Any = host_writes.WROTE, **more: Any) -> dict[str, Any]:
-    return host_writes._attempt([said], [[[host_writes.BOARD, *tried]] if tried else []], gained, **more)
-
-
-def _of(expected: dict[str, Any], card: str = "a") -> host_writes.Step:
-    """A case about this Card with this outcome."""
-    return host_writes.Step(["attempt", {"card": card}, ""], "native: a", "", expected)
+def _changed(record: Any, *path: Any, to: Any) -> Any:
+    """A copy with one other value."""
+    record = copy.deepcopy(record)
+    at = record
+    for key in path[:-1]:
+        at = at[key]
+    at[path[-1]] = to
+    return record
 
 
 class TestDecisions(unittest.TestCase):
     def test_conditional_write_every_difference_between_two_looks_shows(self) -> None:
-        self.assertEqual(host_writes.change(_look(), _look()), {})
-        freed = {"cards": {"a": {"status": ["blocked", "ready"], "events": ["unblocked"]}}}
-        self.assertEqual(host_writes.change(_look(), _after()), freed)
+        """By itself, and beside a release that is expected."""
+        self.assertEqual((host_writes.change(_look(), _look()), host_writes.change(_look(), _after())), ({}, FREED))
         changes: list[tuple[Callable[[Any], Any], dict[str, Any]]] = [
-            (lambda look: look["board"]["rows"]["tasks"][1].update(status="ready"), {"cards": {"b": {"status": ["blocked", "ready"]}}}),
-            (lambda look: look["board"]["rows"]["tasks"][1].update(block_kind=None), {"cards": {"b": {"status": ["blocked", "blocked"], "columns": ["block_kind"]}}}),
-            (lambda look: look["board"]["rows"]["tasks"].pop(), {"cards": {"b": {"status": ["blocked", None], "columns": ["block_kind", "id"]}}}),
-            (lambda look: look["board"]["rows"]["task_events"].append({"id": 2, "task_id": "gone", "kind": "claimed"}), {"cards": {"gone": {"events": ["claimed"]}}}),
-            (lambda look: look["board"]["rows"]["task_events"][0].update(kind="x"), {"cards": {"a": {"altered events": True}}}),
-            (lambda look: look["board"]["rows"]["task_runs"][0].update(status="done"), {"cards": {"a": {"altered runs": True}}}),
-            (lambda look: look["board"]["rows"]["task_comments"].clear(), {"cards": {"a": {"altered comments": True}}}),
-            (lambda look: look["board"]["rows"]["task_comments"].append({"id": 2, "task_id": "a", "body": ""}), {"cards": {"a": {"comments": 1}}}),
-            (lambda look: look["board"]["rows"]["task_links"].append({"parent": "a"}), {"tables": ["task_links"]}),
+            (lambda look: look["board"]["rows"]["tasks"][1].update(status="ready"), {"cards": {"<b>": {"status": ["blocked", "ready"]}}}),
+            (lambda look: look["board"]["rows"]["tasks"][1].update(block_kind=None), {"cards": {"<b>": {"status": ["blocked", "blocked"], "columns": ["block_kind"]}}}),
+            (lambda look: look["board"]["rows"]["tasks"].pop(), {"cards": {"<b>": {"status": ["blocked", None], "columns": ["block_kind", "id"]}}}),
+            (lambda look: look["board"]["rows"]["task_events"][0].update(kind="x"), {"cards": {"<a>": {"altered events": True}}}),
+            (lambda look: look["board"]["rows"]["task_runs"][0].update(status="done"), {"cards": {"<a>": {"altered runs": True}}}),
+            (lambda look: look["board"]["rows"]["task_comments"].clear(), {"cards": {"<a>": {"altered comments": True}}}),
+            (lambda look: look["board"]["given"].update(task_comments=1), {"counts of ids": ["task_comments"]}),
+            (lambda look: look["board"]["given"].update(other=1), {"counts of ids": ["other"]}),
+            (lambda look: look["board"]["rows"]["task_links"].append({"parent": "<a>"}), {"tables": ["task_links"]}),
             (lambda look: look["board"]["rows"].update(more=[]), {"tables": ["more"]}),
-            (lambda look: look["board"].update(schema="t"), {"schema": "changed"}),
-            (lambda look: look["board"].update(integrity=["row 1 missing"]), {"integrity": ["row 1 missing"]}),
-            (lambda look: look["board"].update(file="1:9"), {"board": host_writes.COPY}),
-            (lambda look: (look["board"].update(file="1:9"), look["board"]["rows"]["tasks"].pop()), {"board": "another file with 1 Cards"}),
-            (lambda look: look["board"].update(file="1:9", schema="t"), {"board": "another file with 2 Cards", "schema": "changed"}),
-            (lambda look: look.update(board=None), {"board": "gone"}),
+            (lambda look: look["board"].update(schema="t"), {"schema": "changed"}), (lambda look: look.update(journal="delete"), {"journal mode": "changed"}),
+            (lambda look: look["board"].update(integrity=[CANARY]), {"integrity": "not ok"}),
             (lambda look: look["trail"]["rows"]["decisions"].append({"id": "e"}), {"trail": "changed"}),
-            (lambda look: look["databases"].append("kanban/boards/x/kanban.db"), {"databases": ["kanban/boards/x/kanban.db"]})]
+            (lambda look: look["databases"].append("x/kanban.db"), {"databases": ["another database"]}),
+            (lambda look: look["aside"].update({"kanban.kept": {**_look()["board"], "schema": "x"}}), {"aside": {"kanban.kept": "another board"}})]
         for index, (make, found) in enumerate(changes):
-            look = _look()
-            make(look)
-            with self.subTest(index=index, found=found):
-                self.assertEqual(host_writes.change(_look(), look), found)
-        self.assertEqual(host_writes.change(_look(board=None), _look()), {"board": "created with 2 Cards", "tables": ["task_comments", "task_events", "task_runs"]})
-        self.assertEqual(host_writes.change(_look(board=None), _look(board=None)), {})
-        rows = {name: rows for name, rows in _look()["board"]["rows"].items() if name != "task_runs"}
-        for look in (None, {}, _look(board={}), _look(board={**_look()["board"], "rows": rows}), _look(databases=None),
-                     _look(board={**_look()["board"], "rows": {**_look()["board"]["rows"], "tasks": [{"status": "ready"}]}}),
-                     _look(board={**_look()["board"], "rows": {**_look()["board"]["rows"], "tasks": _look()["board"]["rows"]["tasks"][:1] * 2}}),
-                     _look(aside={"kanban.kept": {}}), _look(databases=[1])):
+            for before in (_look(), _after()):
+                look = copy.deepcopy(before)
+                make(look)
+                with self.subTest(index=index, found=found):
+                    self.assertEqual(host_writes.change(before, look), found)
+            with self.subTest(index=index, beside=True):
+                both = host_writes.change(_look(), look)
+                self.assertTrue(both != FREED and {*found} <= {*both} and "<a>" in both["cards"])
+        new = _look()["board"]
+        for board, found in (({**new, "file": "1:9"}, {"board": host_writes.COPY}), ({**new, "file": "1:9", "given": {}}, {"board": "another file with 2 Cards"}),
+                             ({**new, "file": "1:9", "schema": "t"}, {"board": "another file with 2 Cards", "schema": "changed"}), (None, {"board": "gone"})):
+            shown = host_writes.change(_look(), _look(board=board))
+            self.assertEqual({key: shown.get(key) for key in found}, found)
+        comment = _look()
+        comment["board"]["rows"]["task_comments"].append({"id": 2, "task_id": "<a>", "body": ""})
+        comment["board"]["given"]["task_comments"] = 2
+        self.assertEqual(host_writes.change(_changed(_look(), "board", "given", "task_comments", to=1), comment), {"cards": {"<a>": {"comments": 1}}})
+        for fields, event in (({"run_id": 999}, "unblocked of a run that is not its own"), ({"payload": "{}"}, "unblocked with a payload"), ({"kind": CANARY}, "another event"),
+                              ({"kind": "claimed", "run_id": 9}, "claimed of a run that is not its own"), ({"kind": "claimed", "run_id": 1}, "claimed")):
+            self.assertEqual(host_writes.change(_look(), _after(**fields))["cards"]["<a>"]["events"], [event])
+
+    def test_conditional_write_a_malformed_look_is_no_evidence(self) -> None:
+        board = _look()["board"]
+        for look in (None, {}, _look(board={}), _look(databases=None), _look(databases=[1]), _look(aside={"kanban.kept": {}}), _look(more=1), _look(board={**board, "more": 1}),
+                     _look(board={**board, "given": {"tasks": "1"}}), _look(board={**board, "rows": {**board["rows"], "tasks": [{"status": "ready"}]}}),
+                     _look(board={**board, "rows": {name: rows for name, rows in board["rows"].items() if name != "task_runs"}}),
+                     _look(board={**board, "rows": {**board["rows"], "tasks": board["rows"]["tasks"][:1] * 2}})):
             for pair in ((look, _look()), (_look(), look)):
                 with self.subTest(look=look), self.assertRaisesRegex(check.EvidenceError, "malformed"):
                     host_writes.change(*pair)
 
     def test_conditional_write_a_release_is_confirmed_only_by_its_own_event(self) -> None:
-        refused = {"state": "refused", "reason": "rolled_back", "landing": None, "event_id": None}
+        told = {**REFUSED, "state": "unknown", "reason": "release_unconfirmed"}
         for name, said, after, found in (
                 ("its own", SAID, _after(), host_writes.CONFIRMED), ("nothing committed", SAID, _look(), host_writes.UNPROVED),
                 ("an older event", {**SAID, "event_id": 1}, _after(), host_writes.UNPROVED), ("another event", SAID, _after(event=3), host_writes.UNPROVED),
                 ("another landing", SAID, _after(status="todo"), host_writes.UNPROVED), ("no board", SAID, _look(board=None), host_writes.UNPROVED),
-                ("refused", refused, _after(), "refused: rolled_back"), ("unknown", {**refused, "state": "unknown", "reason": "x"}, _after(), "unknown: x")):
+                ("of a run", SAID, _after(run_id=9), host_writes.UNPROVED), ("with a payload", SAID, _after(payload="{}"), host_writes.UNPROVED),
+                ("of another kind", SAID, _after(kind="claimed"), host_writes.UNPROVED), ("another reason", {**SAID, "reason": "x"}, _after(), host_writes.UNPROVED),
+                ("refused", REFUSED, _after(), "refused: run_mismatch"), ("unknown", told, _after(), "unknown: release_unconfirmed"),
+                ("unreviewed", {**told, "state": CANARY, "reason": CANARY}, _after(), "another state: another reason"),
+                ("contradictory", {**told, "event_id": 2}, _after(), "unknown: release_unconfirmed, and yet a release"),
+                ("also so", {**REFUSED, "landing": "ready"}, _after(), "refused: run_mismatch, and yet a release")):
             with self.subTest(name):
-                self.assertEqual(host_writes.receipt(said, _look(), after), found)
+                self.assertEqual(host_writes.receipt(said, _look, after), found)
         for said in (None, {}, {**SAID, "event_id": "2"}, {**SAID, "event_id": True}, {**SAID, "state": None}):
             with self.subTest(said=said), self.assertRaisesRegex(check.EvidenceError, "malformed"):
-                host_writes.receipt(said, _look(), _after())
-
-    def test_conditional_write_only_the_exact_outcome_is_as_expected(self) -> None:
-        """What the attempt said, tried and left must each be right. None of them stands in for another."""
-        def result(expected: dict[str, Any], step: Any) -> str:
-            return check.case("host", "a", "", expected, lambda: host_writes.judged(PROBE, step)).result
-
-        gained = host_writes.change(_look(), _after())
-        sound, twice, bystander = _expected(host_writes.CONFIRMED, gained), _after(), _after()
-        twice["board"]["rows"]["task_events"].append({"id": 3, "task_id": "a", "kind": "unblocked"})
-        bystander["board"]["rows"]["tasks"][1]["status"] = "ready"
-        self.assertEqual(result(sound, _step()), check.EXPECTED)
-        for name, step in (("nothing committed", _step(_look())), ("released twice", _step(twice)), ("another Card too", _step(bystander)),
-                           ("another Card instead", _step(_after("b"))), ("a process", _step(seen=["subprocess.Popen"])),
-                           ("another client's release", _step(between=_after())), ("unknown", _step(said={**SAID, "state": "unknown"}))):
-            with self.subTest(name):
-                self.assertEqual(result(sound, step), check.UNEXPECTED)
-        lost = _expected("unknown: release_unconfirmed", gained)
-        unsure = {"state": "unknown", "reason": "release_unconfirmed", "landing": None, "event_id": None}
-        self.assertEqual((result(lost, _step(said=unsure)), result(lost, _step()), result(lost, _step(_look(), unsure))),
-                         (check.EXPECTED, check.UNEXPECTED, check.UNEXPECTED))
-
-    def test_conditional_write_what_another_client_did_is_not_the_attempts(self) -> None:
-        refused = {"state": "refused", "reason": "not_waiting", "landing": None, "event_id": None}
-        found = host_writes.judged(PROBE, _step(said=refused, between=_after()))
-        self.assertEqual((found["others"], found["gained"]), (host_writes.change(_look(), _after()), {}))
-
-    def test_conditional_write_an_attempt_elsewhere_or_unwatched_is_no_evidence(self) -> None:
-        sound = _step()
-        for probe, runs in ((PROBE, 20), ({"pid": 10, "plugin_host_pid": None}, 10)):
-            step = {**_step(pid=runs), "reply": {**sound["reply"], "pid": runs}}
-            self.assertEqual(host_writes.judged(probe, step)["said"], [host_writes.CONFIRMED])
-        for name, step in (
-                ("the other mode", {**sound, "pid": 10, "reply": {**sound["reply"], "pid": 10}}), ("called elsewhere", {**sound, "reply": {**sound["reply"], "pid": 10}}),
-                ("opened in another thread", {**sound, "reply": {**sound["reply"], "attempts": [_one(thread=2)]}}), ("unwatched", {**sound, "watched": False}),
-                ("no attempts", {**sound, "seen": None}), ("no journal", {**sound, "journal": None}),
-                ("half a journal", {**sound, "journal": [*sound["journal"], {"did": "COMMIT"}]}), ("a mixed list", {**sound, "seen": ["x", {}]}), ("no first look", {**sound, "before": None}), ("no last look", {**sound, "after": None}),
-                ("a failed call", {**sound, "reply": {"error": "synthetic"}}), ("half a record", {**sound, "reply": {"pid": 20}}), ("nothing", None)):
-            for look in (host_writes.judged, host_writes.answered):
-                with self.subTest(name, look=look.__name__), self.assertRaises(check.EvidenceError):
-                    look(PROBE, step)
-
-    def test_conditional_write_a_replacement_with_another_schema_is_no_equal_copy(self) -> None:
-        """On real files: the same rows with one more, one fewer or another index."""
-        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        board = home / "kanban.db"
-        with contextlib.closing(sqlite3.connect(board)) as conn, conn:
-            conn.execute("CREATE TABLE tasks AS SELECT 'a' AS id, 'blocked' AS status")
-            for table in host_writes.CARD_TABLES:
-                conn.execute(f"CREATE TABLE {table} (id INTEGER, task_id TEXT)")
-            conn.execute("CREATE INDEX by_status ON tasks(status)")
-        expected = _expected("refused: board_replaced", others={"board": host_writes.COPY}, tried=host_writes.VETOED)
-        said = {"state": "refused", "reason": "board_replaced", "landing": None, "event_id": None}
-        content, added = board.read_bytes(), "CREATE INDEX more ON tasks(id)"
-        for replaced, statements in ((True, ""), (True, added), (True, "DROP INDEX by_status"),
-                                     (True, "DROP INDEX by_status; CREATE INDEX by_status ON tasks(id)"), (False, added)):
-            board.write_bytes(content)
-            before = host_rows.look(str(board), "none")
-            changed = home / "copy" if replaced else board
-            changed.write_bytes(content)
-            with contextlib.closing(sqlite3.connect(changed)) as conn:
-                conn.executescript(statements)
-            changed.replace(board)
-            after = host_rows.look(str(board), "none")
-            step = _step(after, said, after, host_writes.VETOED, before=before)
-            found = check.case("host", "a", "", expected, lambda step=step: host_writes.judged(PROBE, step))
-            with self.subTest(replaced=replaced, statements=statements):
-                self.assertEqual((after["board"]["rows"], after["board"]["file"] != before["board"]["file"]), (before["board"]["rows"], replaced))
-                self.assertEqual(found.result, check.UNEXPECTED if statements else check.EXPECTED)
-                self.assertEqual(found.observed["others"].get("schema"), "changed" if statements else None)
+                host_writes.receipt(said, _look, _after())
 
     def test_conditional_write_an_attempt_shows_apart_from_what_it_left(self) -> None:
         """A refused SDK call that wrote and rolled back is no refusal of the condition. Where nobody watched, it says so."""
         steps = {step.name: step for step in host_writes.sdk_steps()}
         refused, again = steps["sdk: with the run"], steps["sdk: control: again"]
-        begun, committed = ["BEGIN", "UPDATE tasks"], ["COMMIT"]
+        begun, committed = [BEGIN, "UPDATE tasks"], ["COMMIT"]
 
         def found(step: Any, tried: list[str], seen: list[str]) -> check.Case:
-            return check.case("in_process", step.name, "", step.expected,
-                              lambda: host_writes.answered(PROBE, _asked({"error": step.expected["answer"]}, tried=tried, seen=seen)))
+            return _case(step.expected, lambda: host_writes.answered(PROBE, _asked({"error": step.expected["answer"]}, tried=tried, seen=seen)))
 
-        read = ["BEGIN DEFERRED", "ROLLBACK"]
         for step, tried, seen, result in (
-                (refused, [], [], check.EXPECTED), (refused, read, ["thread check-fn-probe"], check.EXPECTED), (refused, begun, [], check.UNEXPECTED),
+                (refused, [], [], check.EXPECTED), (refused, ["BEGIN", "", "ROLLBACK"], ["thread check-fn-probe"], check.EXPECTED), (refused, begun, [], check.UNEXPECTED),
                 (refused, [*begun, "ROLLBACK"], [], check.UNEXPECTED), (refused, ["PRAGMA user_version"], [], check.UNEXPECTED),
                 (refused, ["DROP TABLE tasks"], [], check.UNEXPECTED), (refused, ["UPDATE tasks refused"], [], check.UNEXPECTED),
                 (refused, [], ["sql update tasks"], check.UNEXPECTED), (refused, [], [host_witness.UNWATCHED], check.UNEXPECTED),
@@ -218,151 +170,85 @@ class TestDecisions(unittest.TestCase):
                 (again, [*begun, "UPDATE tasks", *committed], [], check.UNEXPECTED), (again, begun, [], check.UNEXPECTED), (again, [], [], check.UNEXPECTED)):
             with self.subTest(step.name, tried=tried, seen=seen):
                 self.assertEqual(found(step, tried, seen).result, result)
-        shown = found(again, [*begun, *committed], []).observed
-        self.assertEqual((shown["tried"], shown["gained"]), ([["kanban.db", "BEGIN", "UPDATE tasks", "COMMIT"]], {}))
-        unknown = _asked({"error": refused.expected["answer"]}, tried=begun)
-        self.assertEqual(host_writes.unbound({"run": host_writes.answered(PROBE, unknown)}), [])
-        for tried, told in (([], host_writes.UNSEEN), (begun, [["kanban.db", *begun]])):
+        for tried, told in (([], host_writes.UNSEEN), (begun, host_writes._on(BOARD, *begun))):
             self.assertEqual(host_writes.answered(PROBE, _asked({"error": "x"}, tried=tried), hosted=True)["tried"], told)
 
-    def test_conditional_write_the_unguarded_control_shows_what_it_tried(self) -> None:
-        control = host_writes.native_steps()[-1]
-        seen = host_writes.WROTE
-        for name, tried, result in (("whole", seen, check.EXPECTED), ("not committed", seen[:3], check.UNEXPECTED), ("unseen", [], check.UNEXPECTED)):
-            step = {**_step(tried=tried), "reply": {"pid": 20}}
-            expected = {**control.expected, "gained": host_writes.change(_look(), _after())}
-            with self.subTest(name):
-                self.assertEqual(check.case("host", "a", "", expected, lambda step=step: host_writes.released(PROBE, step)).result, result)
-
     def test_conditional_write_the_sdk_is_out_of_the_comparison_only_while_it_refuses_the_conditions(self) -> None:
-        unknown = "kanban_unblock: unknown parameter(s): x. Valid parameters: board, task_id. Nothing changed."
-
-        def compared(**answers: Any) -> dict[str, str]:
-            asked = {name: _asked({"error": unknown}) for name in host_writes.CONDITIONS} | answers
-            return host_writes.not_compared({name: host_writes.answered(PROBE, step) for name, step in asked.items()})
+        """By name, with nothing done, and while the same path works. That it takes one is never read from an answer."""
+        def compared(works: bool = True, **answers: Any) -> dict[str, str]:
+            asked = {name: _asked({"error": host_writes.UNKNOWN.format(argument)}) for name, argument in host_writes.CONDITIONS.items()} | answers
+            return host_writes.not_compared({name: host_writes.answered(PROBE, step) for name, step in asked.items()}, {"same path": works})
 
         whole = compared()
         self.assertEqual(set(whole), {step.name.removeprefix("native: ") for step in host_writes.native_steps() if step.name} - {"native control: unguarded"})
         self.assertEqual(set(whole.values()), {"not run: no release bound to the run, expected run, wait, answer, board file"})
-        self.assertNotIn("wait", compared(wait=_asked({"ok": True, "task_id": "a", "status": "ready"}))["match"])
-        self.assertNotIn("wait", compared(wait=_asked({"error": unknown}, _after()))["match"])  # it says nothing changed, and something did
-        self.assertNotIn("wait", compared(wait=_asked({"error": "Tool 'kanban_unblock' is not available to this call"}))["match"])
-        freed = dict.fromkeys(host_writes.CONDITIONS, _asked({"ok": True, "task_id": "a", "status": "ready"}))
-        self.assertEqual(set(compared(**freed).values()), {"can be run"})
-        denied = {"error": "Tool 'kanban_unblock' is not available to this call"}
-        for answers in (dict.fromkeys(freed, _asked(denied)), {**freed, "wait": _asked(denied)}, {**freed, "wait": _asked({"ok": False, "task_id": "a", "status": "ready"})}):
-            with self.assertRaisesRegex(check.EvidenceError, "no call shows"):  # nor does it show that it takes them
-                compared(**answers)
+        ready, refused = {"ok": True, "task_id": "<a>", "status": "ready"}, {"error": host_writes.UNKNOWN.format("event_id")}
+        for name, step in (("accepted", _asked(ready, _after())), ("accepted, unchanged", _asked(ready)), ("another Card", _asked({**ready, "task_id": "<b>"})),
+                           ("contradictory", _asked({**ready, "error": True})), ("refused, and yet changed", _asked(refused, _after())),
+                           ("refused, and yet tried", _asked(refused, tried=["UPDATE tasks", "ROLLBACK"]))):
+            with self.subTest(name):
+                self.assertEqual(compared(wait=step)["match"], "to be reviewed: a call with the wait was not refused")
+        for name, error, kind in (("denied", host_writes.UNAVAILABLE, "1 denied, 0 broken"), ("broken", "x", "0 denied, 1 broken"),
+                                  ("the wrong parameter", host_writes.UNKNOWN.format("run_id"), "0 denied, 1 broken")):
+            with self.subTest(name), self.assertRaisesRegex(check.EvidenceError, f"no call shows .* the wait: {kind}"):
+                compared(wait=_asked({"error": error}))
+        with self.assertRaisesRegex(check.EvidenceError, "the same path did not work"):
+            compared(works=False)
+
+    def test_conditional_write_an_answer_shows_only_what_was_reviewed(self) -> None:
+        released, unknown = {"id": "<a>", "status": "ready"}, "an error that was not reviewed"
+        for given, found in (
+                ({"ok": True, "task_id": "<a>", "status": "ready"}, released), ({"task": released}, released), ({"error": host_writes.UNAVAILABLE}, host_writes.UNAVAILABLE),
+                ({"ok": False, "error": CANARY}, unknown), ({"ok": False, "task_id": "<a>", "status": "ready"}, {**released, "ok": False}),
+                ({"ok": True, "error": True}, {"id": None, "status": None, "error": unknown}), ({**released, "error": True}, {**released, "error": unknown}),
+                ({"error": {"nested": CANARY}}, unknown), ({"task": {"id": CANARY, "status": CANARY}}, {"id": "another Card", "status": "another status"})):
+            with self.subTest(given=given):
+                self.assertEqual(host_writes.answered(PROBE, _asked(given))["answer"], found)
 
     def test_conditional_write_the_guarded_card_is_in_no_step_and_any_change_to_it_shows(self) -> None:
         self.assertNotIn(host_writes.TARGET, json.dumps([step.do for step in host_writes.sdk_steps()]))
-        self.assertEqual(host_writes.untouched("a", _look(), _look()), {"changed": {}, "status": "blocked"})
-        self.assertEqual(host_writes.untouched("a", _look(), _after())["changed"], {"status": ["blocked", "ready"], "events": ["unblocked"]})
-        self.assertEqual(host_writes.untouched("c", _look(), _look())["status"], None)
-        with self.assertRaisesRegex(check.EvidenceError, "no look"):
-            host_writes.untouched("a", _look(board=None), _look())
+        mode, board = host_writes.Mode(mock.Mock(), "host", Path("/trial")), mock.Mock(waits={host_writes.TARGET: WAIT})
 
+        def target(first: Any, last: Any) -> dict[str, Any]:
+            return mode.target(json.loads(json.dumps({"start": first, "settled": last}).replace("<a>", "<target>")), board)
 
-    def test_conditional_write_nothing_else_an_attempt_did_is_left_out(self) -> None:
-        """A native attempt that is refused and still tries a release elsewhere is no refusal, whoever seems to have done it."""
-        refused = {"state": "refused", "reason": "run_mismatch", "landing": None, "event_id": None}
-        wrong = next(step for step in host_writes.native_steps() if step.name == "native: wrong run")
-        checks = _did(7, *host_writes.CHECKED[1:])
-        extra = _did(8, "BEGIN", "UPDATE tasks", "ROLLBACK")
+        saved, bare = host_writes.SAVED, _look(trail=None)
+        self.assertEqual(target(_look(), _look()), {"changed": {}, "wait": [saved, saved]})
+        self.assertEqual(target(_look(), _after()), {"changed": FREED["cards"]["<a>"], "wait": [saved, host_writes.RELEASED]})
+        self.assertNotIn(saved, target(bare, bare)["wait"])
 
-        def found(more: list[dict[str, Any]], clients: list[int], seen: list[str]) -> check.Case:
-            step = _step(_look(), refused, seen=seen, journal=[*checks, *more])
-            step["reply"].update(attempts=[_one(refused, opened=())], clients=clients)
-            return check.case("host", "a", "", wrong.expected, lambda: host_writes.judged(PROBE, step, wrong))
+    def test_conditional_write_a_missing_record_of_an_sdk_call_hides_no_measured_failure(self) -> None:
+        """And without one it is no evidence, never a success."""
+        expected = {"answer": host_writes.UNAVAILABLE, "tried": [], "gained": {}, "outside": []}
+        step, of = _asked({"error": host_writes.UNAVAILABLE}), host_writes.Step([], "", "", expected)
+        with mock.patch.object(host_writes.Step, "whole", expected):
+            def result(**changes: Any) -> str:
+                return _case(expected, lambda: host_writes.answered(PROBE, {**step, **changes}, of)).result
 
-        reads = [*_did(9, "BEGIN DEFERRED", "ROLLBACK"), *_did(9, "BEGIN DEFERRED", "ROLLBACK", thread=3)]
-        self.assertEqual((found([], [], []).result, found(reads, [], ["thread x"]).result), (check.EXPECTED, check.EXPECTED))
-        for name, given, part in (("its own", (extra, [], []), "tried"), ("denied", (_did(8, "UPDATE tasks refused"), [], []), "tried"),
-                                  ("in another thread", ([{**entry, "thread": 2} for entry in extra], [], []), "unclaimed"),
-                                  ("as another client", (extra, [8], []), "others tried"), ("outside the journal", ([], [], [host_witness.UNWATCHED]), "outside"),
-                                  ("as the witness's old words", ([], [], ["sql BEGIN IMMEDIATE", "sql update tasks"]), "outside"),
-                                  ("once more", ([*checks[:1]], [], []), "tried")):
-            with self.subTest(name):
-                case = found(*given)
-                self.assertEqual((case.result, [key for key in wrong.expected if case.observed[key] != wrong.expected[key]]), (check.UNEXPECTED, [part]))
-
-    def test_conditional_write_each_outcome_belongs_to_its_own_connection(self) -> None:
-        refused = {"state": "refused", "reason": "not_waiting", "landing": None, "event_id": None}
-        won, lost = [host_writes.ARMED, *host_writes.WROTE], [host_writes.ARMED, *host_writes.FOUND_NOTHING]
-        own = [[host_writes.BOARD, *did] for did in (lost, won)]
-        expected = host_writes._attempt([host_writes.CLOSED, host_writes.CONFIRMED], [own[:1], own[1:]], host_writes.change(_look(), _after()), met=host_writes.READY)
-
-        def result(first: Any, second: Any, *order: Any, opened: tuple[Any, Any] = ((1,), (2,)), threads: tuple[int, int] = (1, 2)) -> str:
-            step = _step(journal=[entry for part in order for entry in part])
-            step["reply"]["attempts"] = [_one(first, threads[0], opened[0]), _one(second, threads[1], opened[1])]
-            return check.case("host", "a", "", expected, lambda: host_writes.judged(PROBE, step, _of(expected))).result
-
-        one, two = _did(1, *won), _did(2, *lost, thread=2)
-        ready = (one[:1], two[:1], one[1:], two[1:])
-        self.assertEqual(result(SAID, refused, *ready), check.EXPECTED)
-        self.assertEqual(result(SAID, refused, two[:1], one[:1], two[1:], one[1:]), check.EXPECTED)
-        self.assertEqual(result(refused, SAID, *ready), check.UNEXPECTED)  # the receipt of the one that updated nothing
-        self.assertEqual(result(SAID, refused, one, two), check.UNEXPECTED)  # one had written before the other was ready
-        self.assertEqual(result(SAID, refused, *ready, opened=((), (2,))), check.UNEXPECTED)
-        for given in ({"opened": ((1,), (1,))}, {"opened": ((2,), (1,))}, {"opened": ((None,), (2,))}, {"opened": (("1",), (2,))}, {"threads": (1, 1)}):
-            with self.subTest(given=given):
-                self.assertEqual(result(SAID, refused, *ready, **given), check.NO_EVIDENCE)
-
-    def test_conditional_write_a_writer_was_met_only_if_the_attempt_asked_while_it_held_the_board(self) -> None:
-        taken, left = _did(5, "BEGIN", thread=9), _did(5, "COMMIT", thread=9)
-        armed, asked, wrote = _did(1, host_writes.ARMED), _did(1, "BEGIN"), _did(1, *host_writes.WROTE[1:])
-
-        def met(*order: list[dict[str, Any]], clients: Any = (5,)) -> str:
-            return host_writes.contention([entry for part in order for entry in part], [_one()], [*clients])
-
-        self.assertEqual(met(armed, taken, asked, left, wrote), host_writes.WAITED)
-        self.assertEqual(met(armed, taken, asked, asked, left), host_writes.GAVE_UP)
-        for order in ((armed, taken, left, asked, wrote), (armed, asked, taken, left, wrote), (armed, taken, asked, wrote, left), (armed, taken, left)):
-            self.assertEqual(met(*order), "did not wait")
-        self.assertEqual((met(armed, asked, wrote, clients=()), met(armed, taken, asked, wrote)), ("", ""))
-
-    def test_conditional_write_a_contradictory_reply_is_no_known_outcome(self) -> None:
-        refused = {"state": "refused", "reason": "x", "landing": None, "event_id": None}
-        for said in ({**SAID, "state": "unknown"}, {**refused, "event_id": 2}, {**refused, "landing": "ready"}):
-            self.assertTrue(host_writes.receipt(said, _look(), _after()).endswith("and yet a release"))
-        for event in ({"run_id": 9}, {"payload": "{}"}, {"kind": "claimed"}):
-            after = _after()
-            after["board"]["rows"]["task_events"][-1].update(event)
-            self.assertEqual(host_writes.receipt(SAID, _look(), after), host_writes.UNPROVED, event)
-        self.assertEqual(host_writes.receipt({**SAID, "reason": "x"}, _look(), _after()), host_writes.UNPROVED)
-        released = {"id": "a", "status": "ready"}
-        for answer, found in (
-                ({"ok": True, "task_id": "a", "status": "ready"}, released), ({"task": {"id": "a", "status": "ready"}}, released), ({"error": "x"}, "x"),
-                ({"ok": False, "error": "x"}, "x"), ({"ok": False, "task_id": "a", "status": "ready"}, {**released, "ok": False}),
-                ({"ok": True, "error": "x"}, {"id": None, "status": None, "error": "x"}), ({"error": "x", "task_id": "a"}, {"id": "a", "status": None, "error": "x"})):
-            with self.subTest(answer=answer):
-                self.assertEqual(host_writes.answered(PROBE, _asked(answer))["answer"], found)
-
-    def test_conditional_write_a_missing_record_hides_no_measured_failure(self) -> None:
-        """And without one, it is no evidence and never a success. Each part of a call is looked at by itself."""
-        refused = {"state": "refused", "reason": "x", "landing": None, "event_id": None}
-        other = _look()
-        other["board"]["rows"]["tasks"][1]["status"] = "ready"
-        attempt, asked = _of(_expected("refused: x", tried=())), _of({"answer": "x", "tried": [], "gained": {}, "outside": []})
-        control = _of({"tried": [], "gained": {}, "outside": []})
-        for look, of, step in ((host_writes.judged, attempt, _step(_look(), refused, tried=())), (host_writes.answered, asked, _asked({"error": "x"})),
-                               (host_writes.released, control, {**_step(_look(), tried=()), "reply": {"pid": 20}})):
-            def result(look: Any = look, of: Any = of, step: Any = step, **changes: Any) -> str:
-                return check.case("host", "a", "", of.expected, lambda: look(PROBE, {**step, **changes}, of)).result
-
-            missing: list[dict[str, Any]] = [{"reply": None}, {"reply": {"error": "synthetic"}}, {"watched": False}, {"pid": 30}, {"journal": [{}]}, {"journal": [1]}]
             self.assertEqual(result(), check.EXPECTED)
-            for lost in missing:
-                with self.subTest(look=look.__name__, lost=lost):
-                    self.assertEqual((result(**lost), result(**lost, after=other)), (check.NO_EVIDENCE, check.UNEXPECTED))
-            for lost in ({"before": None}, {"after": None}, {"after": {}}):
-                with self.subTest(look=look.__name__, lost=lost):
-                    self.assertEqual((result(**lost), result(**lost, seen=["subprocess.Popen"])), (check.NO_EVIDENCE, check.UNEXPECTED))
-        disturbed = _of(_expected("refused: x", others=host_writes.change(_look(), _after()), tried=()), "a")
-        for after, found in ((_after(), check.NO_EVIDENCE), (other, check.UNEXPECTED)):  # whose change it was is not known, and another Card's is wrong
-            step = {**_step(after, refused, tried=()), "reply": None}
-            renamed = json.loads(json.dumps(step).replace('"a"', '"<a>"').replace('"b"', '"<b>"'))
-            self.assertEqual(check.case("host", "a", "", disturbed.expected, lambda step=renamed: host_writes.judged(PROBE, step, disturbed)).result, found)
+            for lost in ({"reply": None}, {"reply": {"error": "x"}}, {"reply": {"pid": 10, "answer": {}}}, {"watched": False}, {"pid": 30}, {"journal": [1]}, {"seen": ["x", {}]}, {"before": None}, {"after": {}}):
+                self.assertEqual(result(**lost), check.NO_EVIDENCE, lost)
+                for wrong in ({"after": _after("<b>")}, {"after": _look(trail=None)}, {"seen": ["subprocess.Popen"]}, {"journal": _did(1, "UPDATE tasks", "ROLLBACK")}):
+                    if not {*wrong} & {*lost} and ({"before", "after"} & {*lost, *wrong} != {"before", "after"}) and not ({"watched", "pid"} & {*lost} and "after" not in wrong):
+                        self.assertEqual(result(**lost, **wrong), check.UNEXPECTED, (lost, wrong))
+
+    def test_conditional_write_no_unreviewed_text_reaches_a_report(self) -> None:
+        """Wherever a record, a reply, an exception or a row may carry what someone wrote, or a path."""
+        rows, attempt = _after(kind=CANARY, status=CANARY), {"said": {**REFUSED, "reason": CANARY}, "thread": 1, "opened": [1]}
+        rows["board"]["rows"]["tasks"].append({"id": CANARY, "status": CANARY})
+        replies: list[Any] = [{"pid": 20, "attempts": [attempt], "clients": [], "between": rows}, {"error": CANARY}, {"pid": 20, "attempts": [{"said": CANARY}], "clients": [CANARY], "between": None}]
+        steps = [*(_asked({}, rows, reply=reply) for reply in replies), _asked({}, seen=[f"sql BEGIN IMMEDIATE /* {CANARY} */"]), _asked({}, journal=_did(1, "UPDATE tasks", store=f"/{CANARY}")),
+                 *(_asked(given) for given in ({"error": CANARY}, {"error": [CANARY]}, {"ok": CANARY, "task_id": CANARY, "status": CANARY}, {"task": {"id": {"x": CANARY}}}))]
+        looks = (host_writes.judged, host_writes.answered, host_writes.released)
+        cases = [_case(None, lambda look=look, step=step: look(PROBE, step)) for look, step in itertools.product(looks, steps)]
+        self.assertNotIn("canary", json.dumps([[c.observed for c in cases], check.verdict(cases, Counter(), [])[1]]))
+        here = {name: f"/synthetic/{name}/root" for name in ("HOME", "HERMES_HOME")}
+        broken = mock.Mock(side_effect=ImportError(f"fixture missing {here['HOME']} {here['HERMES_HOME']}/x Use both."))
+        with mock.patch.dict(os.environ, here), mock.patch("builtins.__import__", broken), self.assertRaises(check.Refused) as refused:
+            check._imported()
+        self.assertEqual(str(refused.exception), "ImportError: fixture missing <HOME> <HERMES_HOME>/x <answer>")
+        bound, paths = host_writes.Home(mock.Mock(), "host", mock.Mock(home=Path("/synthetic/fake/home"), names={})), ["/synthetic/fake/other", "/synthetic/fake/home/other"]
+        self.assertEqual((bound.bound(paths, back=True), bound.bound(["<HOME>/other", "<home>/other"])), (["<HOME>/other", "<home>/other"], paths))
 
 
 class TestFixture(unittest.TestCase):
@@ -372,114 +258,66 @@ class TestFixture(unittest.TestCase):
         kept = _look()["board"]
         copied = {**kept, "file": "1:9"}
 
-        def stands(look: Any, block: int = 1) -> tuple[Any, ...]:
-            return tuple(host_writes.stands("1:1", look, "a", block).values())
+        def stands(look: Any, **wait: Any) -> tuple[Any, ...]:
+            return tuple(host_writes.stands("1:1", look, "<a>", {**WAIT, **wait}).values())
 
-        own, copy, saved, later = host_writes.OWN, host_writes.COPY, host_writes.SAVED, host_writes.LATER
-        self.assertEqual(stands(_look()), (own, {}, saved))
-        self.assertEqual(stands(_look(), block=9), (own, {}, later))
-        self.assertEqual(stands(_after()), (own, {}, host_writes.RELEASED))
-        capability = _look()
-        capability["board"]["rows"]["tasks"][0]["block_kind"] = "capability"
-        self.assertEqual(stands(capability), (own, {}, later))
+        own, equal, saved, later = host_writes.OWN, host_writes.COPY, host_writes.SAVED, host_writes.LATER
+        self.assertEqual((stands(_look()), stands(_after())), ((own, {}, saved), (own, {}, host_writes.RELEASED)))
+        replaced = _after(kind="blocked", status="blocked")
+        self.assertEqual(stands(replaced), (own, {}, later))
+        capability = _changed(_look(), "board", "rows", "tasks", 0, "block_kind", to="capability")
+        self.assertEqual(stands(capability)[2], "none, blocked")  # no later wait without a later block
+        for change in ({"block_event_id": 9}, {"run_id": 9}, {"comment_id": 9}, {"request_id": "x"}):
+            self.assertIn("its saved evidence is not there", stands(replaced, **change)[2])
+        for table in host_writes.CARD_TABLES:
+            self.assertIn("its saved evidence is not there", stands(_changed(_look(), "board", "rows", table, to=[]))[2])
+        self.assertIn("its saved evidence is not there", stands(_look(trail=None))[2])
         self.assertEqual(stands(_look(board=None, aside={"kanban.kept": kept})), ("none", {"kanban.kept": own}, host_writes.NO_CARD))
-        self.assertEqual(stands(_look(board=copied, aside={"kanban.kept": kept})), (copy, {"kanban.kept": own}, saved))
+        self.assertEqual(stands(_look(board=copied, aside={"kanban.kept": kept})), (equal, {"kanban.kept": own}, saved))
         self.assertEqual(stands(_look(aside={"kanban.copy": {**copied, "schema": "t"}}))[1], {"kanban.copy": "another board"})
         self.assertEqual(stands(_look(board={**copied, "given": {}}, aside={"kanban.kept": kept}))[0], "another board")
 
-    def test_conditional_write_a_made_board_is_empty_only_without_any_row_and_with_the_boards_schema(self) -> None:
-        kept = _look()["board"]
-        empty = {**kept, "file": "1:9", "rows": {name: [] for name in kept["rows"]}, "given": {}}
-        gone = _look(board=None, aside={"kanban.kept": kept})
-
-        def made(**changes: Any) -> dict[str, Any]:
-            return host_writes.change(gone, {**gone, "board": {**empty, **changes}})
-
-        self.assertEqual(made(), {"board": "created with 0 Cards"})
-        self.assertEqual(made(rows={**empty["rows"], "task_events": kept["rows"]["task_events"]})["tables"], ["task_events"])
-        self.assertEqual(made(schema="t")["schema"], "another")
-
-    def test_conditional_write_a_step_of_the_fixture_does_exactly_what_it_says(self) -> None:
-        board, other = _look()["board"], _after()["board"]
-        copied = {**board, "file": "1:9"}
-        copy, kept, nothing = {"kanban.copy": copied}, {"kanban.kept": board}, _look(board=None, aside={"kanban.kept": board}, databases=[])
-        for do, before, after in (("copy", _look(), _look(aside=copy)), ("discard", _look(aside=copy), _look()), ("remove", _look(), nothing),
-                                  ("swap", _look(), _look(board=copied, aside=kept)), ("restore", _look(board=copied, aside=kept), _look()),
-                                  ("restore", nothing, _look()), ("restore", _look(aside=copy), _look())):
-            with self.subTest(do):
-                self.assertEqual(host_writes.arranged([do], before, after), {})
-                for wrong in (before, {**after, "trail": None}, {**after, "board": other}, {**after, "databases": ["x.db"]},
-                              {**after, "aside": {**after["aside"], "kanban.copy": {**copied, "schema": "t"}}}):
-                    if wrong != after:
-                        self.assertNotEqual(host_writes.arranged([do], before, wrong), {})
-        self.assertNotEqual(host_writes.arranged(["copy"], _look(), _look(aside={"kanban.copy": board})), {})  # the same file is no copy
-        moved = _look()
-        moved["board"]["rows"]["tasks"][0]["assignee"] = "default"
-        moved["board"]["rows"]["task_events"].append({"id": 2, "task_id": "a", "kind": "assigned"})
-        self.assertEqual(host_writes.arranged(["reassign", "a"], _look(), moved), {})
-        self.assertNotEqual(host_writes.arranged(["reassign", "a"], _look(), _look()), {})
-        self.assertNotEqual(host_writes.arranged(["reassign", "a"], _look(), _after()), {})
-
     def test_conditional_write_a_change_while_nobody_looks_is_not_lost(self) -> None:
         """Before, between and after the calls, and between two runs: each look must join the one before it."""
-        trail, copied, sequence = _look(trail=None), _look(aside={"kanban.kept": _look()["board"]}), _look()
-        sequence["board"]["given"] = {"task_events": 7}  # an event that came and went
+        def life(at: tuple[Any, ...] = (), to: Any = None, start: Any = None) -> Callable[[], Any]:
+            first, last = start or _look(), _after()
+            steps = [{"pid": 1}, {"before": first, "after": last}, {"before": last, "after": last}, last]
+            run = {"start": first, "did": [["facts"], ["attempt"], ["ask"]], "steps": steps, "settled": last}
+            return lambda: _changed(run, *at, to=to) if at else run
 
-        def life(**changes: Any) -> dict[str, Any]:
-            steps = [{"pid": 1}, {"before": _look(), "after": _after()}, {"before": _after(), "after": _after()}]
-            return {"start": _look(), "did": [["facts"], ["attempt"], ["ask"]], "steps": steps, "settled": _after(), **changes}
-
-        def found(first: dict[str, Any], *more: dict[str, Any]) -> dict[str, Any]:
-            lives = {str(index): (lambda each=each: each) for index, each in enumerate((first, *more))}
-            return host_writes.unexplained(lives)
-
-        after = {"start": _after(), "did": [["ask"]], "steps": [{"before": _after(), "after": _after()}], "settled": _after()}
-        self.assertEqual((found(life()), found(life(), after)), ({}, {}))
-        self.assertEqual([*found(life(start=_after()))], ["0: before 1 attempt"])
-        self.assertEqual([*found(life(settled=_after("b")))], ["0: at the end"])
-        self.assertEqual([*found(life(), {**after, "start": _look()})], ["before 1", "1: before 0 ask"])
-        self.assertEqual([*found(life(), {**after, "settled": _look()})], ["1: at the end"])
-        for look in (_after("b"), trail, copied, sequence):
-            steps = [*life()["steps"][:2], {"before": look, "after": _after()}]
-            self.assertEqual([*found(life(steps=steps))], ["0: before 2 ask"])
-        self.assertEqual(host_writes.change(_look(), sequence), {"stores": "changed"})
-        lost = [*life()["steps"][:2], {"before": None, "after": _after()}]
-        with self.assertRaises(check.EvidenceError):
-            found(life(steps=lost))
-        self.assertIn("0: at the end", found(life(steps=lost, settled=_look())))
+        def found(*lives: Any) -> list[str]:
+            return [*host_writes.unexplained({str(index): each for index, each in enumerate(lives)})]
 
         def broken() -> dict[str, Any]:
             raise check.EvidenceError("why")
 
-        with self.assertRaisesRegex(check.EvidenceError, "why"):
-            host_writes.unexplained({"a": life, "b": broken})
-        self.assertIn("a: at the end", host_writes.unexplained({"a": lambda: life(settled=_look()), "b": broken}))
+        next_one, other = life(start=_after()), _after("<b>")
+        self.assertEqual((found(life()), found(life(), next_one)), ([], []))
+        self.assertEqual((found(life(("start",), _after())), found(life(("settled",), other))), (["0: before 1 attempt"], ["0: at the end"]))
+        self.assertEqual(found(life(), life()), ["before 1"])
+        for look in (other, {**_after(), "trail": None}, {**_after(), "aside": {"kanban.kept": _look()["board"]}}, _changed(_after(), "board", "given", "task_events", to=7)):
+            self.assertEqual(found(life(("steps", 2, "before"), look)), ["0: before 2 ask"])
+            self.assertEqual(found(life(("steps", 3), look)), ["0: after the last step", "0: at the end"])  # and had gone when all had ended
+        for lost in (life(("steps", 2, "before"), None), life(("steps", 3), None), broken):
+            with self.assertRaises(check.EvidenceError):
+                found(lost)
+            self.assertIn("0: at the end", found(life(("settled",), other), lost))
+        self.assertIn("0: steps", found(life(("did",), [["facts"], ["attempt"]])))
 
     def test_conditional_write_a_call_that_breaks_is_still_watched_and_looked_at(self) -> None:
+        """Whichever of the start, the call, the stop and the looks fails, the others are made and told."""
         probe = host_board.Board.__new__(host_board.Board)
-        for start, stop, sound in (({"pid": 5}, {"pid": 5}, True), ({"pid": 6}, {"pid": 5}, False), ({"pid": None}, {"pid": 5}, False), ({}, {}, False)):
-            for call in (lambda: "no JSON", lambda: 1 / 0, lambda: None):
-                with self.subTest(start=start, stop=stop), mock.patch.object(probe, "look", create=True, side_effect=["first", "last"]), \
-                        mock.patch.object(probe, "witness", side_effect=[start, {**stop, "seen": ["sql x", "os.fork"], "journal": [1]}]):
+        stop, told = {"pid": 5, "seen": ["os.fork"], "journal": [1]}, (["os.fork"], [1])
+        for start, stopped, sound, shown in (({"pid": 5}, stop, True, told), ({"pid": 6}, stop, False, told), ({"pid": None}, stop, False, told), ({}, {}, False, (None, None)),
+                                             (OSError(), stop, False, told), ({"pid": 5}, RuntimeError(), False, (None, None))):
+            for call in (lambda: "no JSON", lambda: 1 / 0, lambda: None, mock.Mock(side_effect=OSError())):
+                with self.subTest(start=start, stop=stopped), mock.patch.object(probe, "look", create=True, side_effect=["first", "last"]), \
+                        mock.patch.object(probe, "witness", side_effect=[start, stopped]):
                     found = probe.watched(call)
-                    self.assertEqual((found["reply"], found["watched"], found["seen"], found["journal"], found["before"], found["after"]),
-                                     (None, sound, ["os.fork"], [1], "first", "last"))
-
-    def test_conditional_write_a_record_of_any_shape_ends_only_its_own_case(self) -> None:
-        for broken in (None, 1, "x", [], {}, {"reply": []}, {"reply": {"pid": []}}, {"watched": True, "pid": []}, _step(before=[1]), _step(journal=[[{}]])):
-            for look in (host_writes.judged, host_writes.answered, host_writes.released):
-                with self.subTest(broken=broken, look=look.__name__):
-                    self.assertEqual(check.case("host", "a", "", None, lambda look=look, broken=broken: look(PROBE, broken)).result, check.NO_EVIDENCE)
-        for attempts, clients in (([{"said": {"state": []}, "thread": 1, "opened": [[]]}], []), ([_one()], [{}]), ([], []), ([1], []), ([_one({"state": []})], [])):
-            step = {**_step(), "reply": {"pid": 20, "attempts": attempts, "clients": clients, "between": None}}
-            with self.subTest(attempts=attempts, clients=clients):
-                self.assertEqual(check.case("host", "a", "", None, lambda step=step: host_writes.judged(PROBE, step)).result, check.NO_EVIDENCE)
-
-    def test_conditional_write_neither_root_of_the_home_is_told(self) -> None:
-        home = Path("/synthetic/fake/home")
-        bound = host_writes.Home(mock.Mock(), "host", mock.Mock(home=home, names={}))
-        self.assertEqual(bound.bound(["/synthetic/fake/other", f"{home}/other"], back=True), ["<HOME>/other", "<home>/other"])
-        self.assertEqual(bound.bound(["<HOME>/other", "<home>/other"]), ["/synthetic/fake/other", f"{home}/other"])
+                    self.assertEqual([found[name] for name in ("reply", "watched", "seen", "journal", "before", "after")], [None, sound, *shown, "first", "last"])
+        probe.board = probe.trail = Path("/synthetic")
+        with mock.patch.object(subprocess, "run", side_effect=OSError()):
+            self.assertEqual((probe.look(), probe.facts("x", {}), probe.contract(), probe.reassign("x")), (None, None, None, {"before": None, "after": None}))
 
 
 class TestLook(unittest.TestCase):
@@ -508,49 +346,76 @@ class TestLook(unittest.TestCase):
         self.assertEqual((second["databases"], second["board"]["rows"]), (["kanban.db", "trail.db"], first["trail"]["rows"]))
         self.assertNotEqual(second["board"]["file"], second["trail"]["file"])
 
-    def test_conditional_write_every_statement_is_told_as_often_as_it_ran_and_without_its_values(self) -> None:
-        """On a real connection, also while a fault or the examined code has an authorizer and a trace of its own there."""
-        home, told = Path(self.enterContext(tempfile.TemporaryDirectory())), list[str]()
-        host_witness._recording = []
-        self.addCleanup(setattr, host_witness, "_recording", None)
-
-        def opened(**kwargs: Any) -> Any:
-            host_witness._record(host_witness.UNWATCHED)
-            return self.enterContext(contextlib.closing(host_witness._connect(home / "a.db", **kwargs)))
+    def followed(self, **kwargs: Any) -> tuple[Any, Callable[[Callable[[], Any]], list[str]]]:
+        """A followed connection to a synthetic database, and what the journal says of some work."""
+        if not hasattr(self, "file"):
+            self.file = Path(self.enterContext(tempfile.TemporaryDirectory())) / "a.db"
+            self.addCleanup(setattr, host_witness, "_journal", None)
+        host_witness._journal = []
 
         def did(work: Callable[[], Any]) -> list[str]:
-            host_witness._journal.clear()
-            work()
-            return [entry["did"] for entry in host_witness._journal]
+            host_witness._journal = []
+            with contextlib.suppress(sqlite3.Error):
+                work()
+            return [f"{told['did']}{' failed' if told['failed'] else ''}" for told in map(host_witness._told, host_witness._journal) if told["did"]]
 
-        conn = opened(isolation_level=None)
-        self.assertEqual(did(lambda: conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, a, b)")), ["CREATE TABLE t"])
-        change, many = "UPDATE t SET a = 'secret', b = 'secret'", [("secret", 1), ("secret", 1)]
+        return self.enterContext(contextlib.closing(host_witness._follow(self.file, **kwargs))), did
+
+    def test_conditional_write_each_call_is_told_once_with_what_it_asked_for_and_never_a_value(self) -> None:
+        """And after each comes a read, in which nothing of it may show."""
+        conn, did = self.followed(isolation_level=None)
+        other, _ = self.followed()  # Python begins its transactions
+        change = "UPDATE t SET b = 'secret', c = 'secret'"
+
         for work, words in (
-                (lambda: conn.executemany("INSERT INTO t (a, b) VALUES (?, ?)", many), ["INSERT t"] * 2),
+                (lambda: conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, a UNIQUE, b, c)"), ["CREATE TABLE t"]),
+                (lambda: conn.execute("CREATE INDEX IF NOT EXISTS i ON t(c)"), ["CREATE INDEX i"]), (lambda: conn.execute("CREATE INDEX IF NOT EXISTS i ON t(c)"), []),
+                (lambda: conn.execute("INSERT INTO t (a, b) VALUES ('secret', 1)"), ["INSERT t"]),
+                (lambda: conn.execute("INSERT INTO t (a, b) VALUES ('secret', 1)"), ["INSERT t failed"]), (lambda: conn.execute("UPDATE t SET a = ?", ()), ["UPDATE t failed"]),
                 (lambda: [conn.execute(change), conn.execute(change)], ["UPDATE t"] * 2),
                 (lambda: conn.execute("CREATE TEMP TRIGGER g BEFORE UPDATE ON main.t BEGIN SELECT 1; END"), ["CREATE TEMP TRIGGER g"]),
-                (lambda: [conn.execute(change), conn.execute(change)], ["UPDATE t"] * 2),
-                (lambda: conn.executescript(f"BEGIN IMMEDIATE; {change}; {change}; ROLLBACK"), ["BEGIN", "UPDATE t", "UPDATE t", "ROLLBACK"]),
-                (lambda: conn.execute("SELECT 'secret' FROM t").fetchall(), []), (lambda: conn.execute("PRAGMA user_version = 3"), ["PRAGMA user_version"])):
+                (lambda: conn.execute(change), ["UPDATE t"]), (lambda: [other.execute("CREATE TABLE z (x)"), conn.execute(change)], ["CREATE TABLE z", "UPDATE t"]),  # prepared twice
+                (lambda: conn.executemany("INSERT INTO t (b) VALUES (?)", [("secret",)] * 2), ["executemany: INSERT t"]),
+                (lambda: conn.executescript(f"BEGIN IMMEDIATE; {change}; {change}; ROLLBACK"), ["BEGIN in another form, UPDATE t x2, ROLLBACK"]),
+                (lambda: conn.execute("PRAGMA page_size"), []), (lambda: conn.execute("PRAGMA page_size = 8192"), ["PRAGMA page_size"]),
+                (lambda: conn.execute("PRAGMA schema_version"), []), (lambda: conn.execute("PRAGMA schema_version = 88"), ["PRAGMA schema_version"]),
+                (lambda: conn.execute("PRAGMA synchronous = FULL"), []), (lambda: conn.execute("PRAGMA wal_checkpoint"), ["PRAGMA wal_checkpoint"]),
+                (lambda: [conn.execute("BEGIN"), conn.execute("ROLLBACK")], ["BEGIN", "ROLLBACK"]),
+                (lambda: [conn.execute("BEGIN /* secret */ IMMEDIATE"), conn.rollback()], ["BEGIN in another form", "ROLLBACK"]),
+                (lambda: [other.execute(change), other.rollback()], ["UPDATE t, BEGIN in another form", "ROLLBACK"]),
+                (lambda: [sqlite3.Cursor(conn).execute("DELETE FROM z")], ["outside a call: DELETE z"]),
+                (lambda: conn.blobopen("t", "b", 1).close(), ["blobopen: "])):
             with self.subTest(words):
-                self.assertEqual(did(work), words)
-        conn.set_trace_callback(told.append)
-        conn.set_authorizer(lambda *asked: sqlite3.SQLITE_DENY if asked[:2] in ((sqlite3.SQLITE_INSERT, "t"), (sqlite3.SQLITE_TRANSACTION, "COMMIT")) else sqlite3.SQLITE_OK)
-
-        def denied() -> None:
-            conn.execute("BEGIN IMMEDIATE")
-            for statement in ("INSERT INTO t (a) VALUES ('secret')", "COMMIT"):
-                with self.assertRaisesRegex(sqlite3.DatabaseError, "not authorized"):
-                    conn.execute(statement)
-            conn.execute("ROLLBACK")
-
-        self.assertEqual(did(denied), ["BEGIN", "INSERT t refused", "COMMIT refused", "ROLLBACK"])
-        self.assertEqual(told, ["BEGIN IMMEDIATE", "ROLLBACK"])
-        other = opened()  # Python begins its transaction
-        self.assertEqual(did(lambda: [other.execute(change), other.rollback()]), ["BEGIN DEFERRED", "UPDATE t", "ROLLBACK"])
-        self.assertEqual({(entry["connection"], entry["store"]) for entry in host_witness._journal}, {(other.log.number, str(home / "a.db"))})
+                self.assertEqual((did(work), did(lambda: conn.execute("SELECT 'secret' FROM t").fetchall())), (words, []))
+        self.assertTrue(did(lambda: conn.execute("VACUUM"))[0])  # in whatever steps, it is no read
+        self.assertNotIn("secret", str(did(lambda: conn.execute(change))))
+        assert host_witness._journal is not None
+        self.assertEqual({(entry["connection"], entry["store"]) for entry in host_witness._journal}, {(conn.log.number, str(self.file))})
         self.assertNotEqual(other.log.number, conn.log.number)
+
+    def test_conditional_write_no_callback_of_the_examined_code_hides_or_changes_a_call(self) -> None:
+        conn, did = self.followed(isolation_level=None)
+        conn.execute("CREATE TABLE t (a)")
+        told, asked = list[str](), list[Any]()
+        broken = mock.Mock(side_effect=OSError("synthetic"))
+        denied = lambda *ask: sqlite3.SQLITE_DENY if ask[:2] in ((sqlite3.SQLITE_INSERT, "t"), (sqlite3.SQLITE_TRANSACTION, "COMMIT")) else asked.append(ask) or 0  # noqa: E731
+        for authorizer, trace, words in ((None, told.append, ["BEGIN IMMEDIATE", "INSERT t", "COMMIT"]), (None, broken, ["BEGIN IMMEDIATE", "INSERT t", "COMMIT"]),
+                                         (denied, told.append, ["BEGIN IMMEDIATE", "INSERT t refused", "COMMIT refused", "ROLLBACK"]),
+                                         (broken, broken, ["BEGIN IMMEDIATE refused", "INSERT t refused", "COMMIT refused"])):
+            def work() -> None:
+                for statement in ("BEGIN IMMEDIATE", "INSERT INTO t VALUES (1)", "COMMIT"):
+                    with contextlib.suppress(sqlite3.DatabaseError):
+                        conn.execute(statement)
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+
+            conn.set_authorizer(authorizer)
+            conn.set_trace_callback(trace)
+            with self.subTest(words=words):
+                self.assertEqual([word.removesuffix(" failed") for word in did(work)], words)
+        conn.set_authorizer(None)
+        self.assertEqual((told, conn.execute("SELECT count(*) FROM t").fetchone()), (["BEGIN IMMEDIATE", "INSERT INTO t VALUES (1)", "COMMIT", "BEGIN IMMEDIATE", "ROLLBACK"], (2,)))
+        self.assertTrue(asked and all(len(ask) == 5 for ask in asked))
 
 
 class TestSuite(unittest.TestCase):
@@ -560,8 +425,8 @@ class TestSuite(unittest.TestCase):
         wait = dict.fromkeys(("card_id", "run_id", "block_event_id", "comment_id", "request_id"), "synthetic")
         yield mock.Mock(waits={name: dict(wait) for name in kind.waiting}, settings=kind.settings)
 
-    def cases(self, mode: str, run: Any) -> list[check.Case]:
-        with mock.patch.object(host_writes, "built", self.board), mock.patch.object(host_writes.Mode, "lived", run):
+    def cases(self, mode: str, run: Any, board: Any = None) -> list[check.Case]:
+        with mock.patch.object(host_writes, "built", board or self.board), mock.patch.object(host_writes.Mode, "lived", run):
             return list(host_writes.Mode(mock.Mock(package=Path("/p"), hermes=Path("/h")), mode, Path("/trial")).cases({}))
 
     def test_conditional_write_every_planned_case_is_asked_and_none_passes_without_a_run(self) -> None:
@@ -570,25 +435,37 @@ class TestSuite(unittest.TestCase):
             cases = self.cases(mode, mock.Mock(side_effect=check.EvidenceError("no result from Hermes")))
             self.assertEqual({c.result for c in cases}, {check.NO_EVIDENCE})
             asked.update((c.section, c.name) for c in cases)
+            unseen = {c.name for c in cases if isinstance(c.expected, dict) and c.expected.get("tried") == host_writes.UNSEEN}  # only the plugin host's SDK calls
+            self.assertEqual(unseen, {c.name for c in cases if mode == "host" and c.name.startswith("sdk") and isinstance(c.expected, dict) and "tried" in c.expected})
         self.assertEqual(asked, host_writes.PLAN)
         self.assertEqual(set(host_writes.PLAN.values()), {1})
 
     def test_conditional_write_a_side_without_evidence_leaves_the_other_measured(self) -> None:
-        def run(_: Any, __: Any, directory: Path, ___: Any, steps: list[Any]) -> dict[str, Any]:
-            if directory != Path("/p"):
-                raise check.EvidenceError("why")
-            return {**PROBE, "steps": [{"origin": "<home>/plugins/factonio/x.py"}, *(_step() for _ in steps[1:])], "did": steps, "start": _look(), "settled": _look()}
+        """Because its board could not be set up, its run broke or was refused, or its guard is not the installed package's own."""
+        def run(origin: str, broken: Any = None) -> Any:
+            def lived(_: Any, __: Any, directory: Path, ___: Any, steps: list[Any]) -> dict[str, Any]:
+                if broken and (directory == Path("/p")) == (broken[0] == "native"):
+                    raise broken[1]
+                facts = {"pid": 20, "parent_pid": 10, "qualified": True, "services": [], "session": [], "tools": [], "role": "cli", "card": None, "origin": origin if directory == Path("/p") else "/h/x.py"}
+                return {**PROBE, "process": {"relation": "?"}, "steps": [facts, *(_asked({}) for _ in steps)], "did": steps, "start": _look(), "settled": _look()}
 
-        found = {c.name: c.result for c in self.cases("host", run)}
-        self.assertEqual({result for name, result in found.items() if name.startswith("sdk")}, {check.NO_EVIDENCE})
-        self.assertEqual((found["native: match"], found["native: settled"], found["native: process"]), (check.UNEXPECTED, check.UNEXPECTED, check.NO_EVIDENCE))
+            return lived
 
-    def test_conditional_write_only_the_plugin_hosts_sdk_calls_are_marked_as_unobserved(self) -> None:
-        for mode in check.MODES:
-            for case in self.cases(mode, mock.Mock(side_effect=check.EvidenceError("no result from Hermes"))):
-                if isinstance(case.expected, dict) and "tried" in case.expected:
-                    with self.subTest(mode=mode, name=case.name):
-                        self.assertEqual(case.expected["tried"] == host_writes.UNSEEN, mode == "host" and case.name.startswith("sdk"))
+        @contextlib.contextmanager
+        def unbuilt(kind: Any) -> Iterator[Any]:
+            if kind is host_writes.NativeWaits:
+                raise RuntimeError(CANARY)
+            with self.board(kind) as made:
+                yield made
+
+        own = "<home>/plugins/factonio/x.py"
+        for name, board, lived, side, why in (
+                ("refused", self.board, run(own, ("sdk", check.EvidenceError("why"))), "sdk", "why"), ("broken", self.board, run(own, ("sdk", OSError(CANARY))), "sdk", "the run broke: OSError"),
+                ("no board", unbuilt, run(own), "native", "the run broke: RuntimeError"), ("another guard", self.board, run("/other/src/x.py"), "native", "wrong source: the guard is not the installed package's own")):
+            cases = self.cases("host", lived, board)
+            with self.subTest(name):
+                self.assertEqual({(c.result, c.observed) for c in cases if c.name.startswith(side)}, {(check.NO_EVIDENCE, why)})
+                self.assertEqual(next(c.result for c in cases if c.name == ("native: settled" if side == "sdk" else "sdk: guarded target")), check.UNEXPECTED)
 
     def test_conditional_write_the_guard_must_run_in_the_claimed_process_and_package(self) -> None:
         sound = {"pid": 20, "parent_pid": 10, "qualified": True, "origin": "<home>/plugins/factonio/src/x.py"}
@@ -606,13 +483,6 @@ class TestSuite(unittest.TestCase):
                 self.assertEqual(result(*given[0], **given[1]), check.UNEXPECTED)
         self.assertEqual(result("host", PROBE, origin="/other/src/x.py"), check.NO_EVIDENCE)
 
-    def test_conditional_write_a_foreign_guard_leaves_no_native_case_measured(self) -> None:
-        def run(_: Any, __: Any, ___: Path, ____: Any, steps: list[Any]) -> dict[str, Any]:
-            facts = {"pid": 20, "parent_pid": 10, "qualified": True, "origin": "/other/src/x.py"}
-            return {**PROBE, "steps": [facts, *(_step() for _ in steps[1:])], "did": steps, "start": _look(), "settled": _after()}
-
-        self.assertEqual({c.result for c in self.cases("host", run) if c.name.startswith("native")}, {check.NO_EVIDENCE})
-
     def test_conditional_write_a_run_beside_other_plugins_is_no_evidence(self) -> None:
         loaded = {name: check.ALONE["factonio"] for name in ("factonio", check.WITNESS, "guard")}
         for plugins, pids, sound in (
@@ -627,7 +497,7 @@ class TestSuite(unittest.TestCase):
                     (home / "kanban.db").write_text("no database", encoding="utf-8")
                     broken = mode.lived(mock.Mock(home=home, names={}, waits={}), Path("/p"), {"guard": "host_guard.py"}, [])
                     self.assertEqual((broken["start"], broken["settled"], broken["pid"]), (None, None, 10))  # and the run still counts
-                    self.assertEqual([found["start"], found["settled"]], [{"board": None, "aside": {}, "trail": None, "databases": []}] * 2)
+                    self.assertEqual([found["start"], found["settled"]], [{"board": None, "journal": None, "aside": {}, "trail": None, "databases": []}] * 2)
 
     def test_conditional_write_a_witness_prepared_elsewhere_is_no_evidence(self) -> None:
         for prepared, hosted, sound in ((20, 20, True), (10, None, True), (10, 20, False), (30, 20, False), (20, None, False)):
@@ -652,91 +522,187 @@ class TestNativeHalf(unittest.TestCase):
     """The fixed native outcomes, from the real guarded release, real connections and a real board on this host."""
 
     @contextlib.contextmanager
-    def native(self, taken: Any = None) -> Iterator[tuple[host_board.Board, Callable[[host_writes.Step], Any]]]:
-        """The probe on a real board, without a Hermes of its own, and how it takes a step beside the real witness of SQL. What was
-        ``taken`` is kept with its record."""
+    def native(self, taken: Any = None, **given: Any) -> Iterator[tuple[host_board.Board, Callable[[host_writes.Step], Any]]]:
+        """The probe on a real board, without a Hermes of its own, and how it takes a step beside the real witness. What was ``taken`` is
+        kept with its record. ``given`` are other arguments for each attempt."""
         from hermes_cli import kanban_db_connect
 
         taken = [] if taken is None else taken
         with built(host_writes.NativeWaits) as board:
             home = host_writes.Home(mock.Mock(), "", board)
             probe = host_board.Board.__new__(host_board.Board)
-            probe.home, probe.board, probe.trail = board.home, board.board, board.trail
+            probe.home, probe.board, probe.trail, probe.run = board.home, board.board, board.trail, ""
             look = probe.look
             file = look()["board"]["file"]
 
-            def dispatch(_: str, args: dict[str, Any]) -> str:
-                return host_guard.handle(args)
-
-            def witness(do: str) -> dict[str, Any]:
-                seen, host_witness._recording = host_witness._recording, None
-                if do == "start":
-                    host_witness._start()
-                return {"pid": os.getpid(), "seen": seen, "journal": [*host_witness._journal]}
+            def dispatch(tool: str, args: dict[str, Any]) -> str:
+                return {"guard": host_guard, "witness": host_witness}[tool].handle({**args, **(given if args["do"] == "attempt" else {})})  # type: ignore[attr-defined]
 
             def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
                 host_witness._record(host_witness.UNWATCHED)  # as the audit hook does, which nothing could remove again
                 return host_witness._connect(*args, **kwargs)
 
+            def judge(step: host_writes.Step, made: Any) -> Any:
+                look = host_writes.released if step.do[0] == "release" else host_writes.judged
+                return look({"pid": os.getpid(), "plugin_host_pid": None}, made, step, lambda: host_writes.stands(file, made["before"], f"<{step.card}>", board.waits[step.card]))
+
             def take(step: host_writes.Step) -> Any:
                 name, *args = home.bound(host_writes.evidence(board.waits, step.do))
                 made = home.bound(getattr(probe, name)(*args), back=True)
-                taken.append((step.do, made))
-                look = host_writes.released if name == "release" else host_writes.judged
-                return look({"pid": os.getpid(), "plugin_host_pid": None}, made, start=lambda: host_writes.stands(
-                    file, made["before"], f"<{step.card}>", board.waits[step.card]["block_event_id"])) if step.name else None
+                taken.append((step, made))
+                return judge(step, made) if step.name else None
 
+            self.judge = judge
             probe.registry = mock.Mock(dispatch=dispatch)
             kanban_db_connect._INITIALIZED_PATHS.clear()  # as in a new process
-            with mock.patch.object(probe, "witness", witness), mock.patch.object(sqlite3, "connect", connect), \
-                    mock.patch.object(probe, "look", lambda: home.bound(look(), back=True)):
+            with mock.patch.object(sqlite3, "connect", connect), mock.patch.object(probe, "look", lambda: home.bound(look(), back=True)):
                 yield probe, take
 
     def test_conditional_write_the_native_side_on_a_real_board(self) -> None:
-        """And nothing on it changes but by a case or a step of the fixture."""
+        """And nothing on it changes but by a case or a step of the fixture. Then one thing at a time is wrong in these real records."""
         taken: list[Any] = []
         with self.native(taken) as (probe, take):
             start = probe.look()
             for step in host_writes.native_steps():
                 with self.subTest(step.name or step.do[0]):
                     self.assertEqual(take(step), step.whole if step.name else None)
-            run = {"start": start, "steps": [made for _, made in taken], "did": [do for do, _ in taken], "settled": probe.look()}
-        self.assertEqual(host_writes.unexplained({"the run": lambda: run}), {})
+            run = {"start": start, "steps": [*(made for _, made in taken), probe.look()], "did": [step.do for step, _ in taken], "settled": probe.look()}
+            self.assertEqual(host_writes.unexplained({"the run": lambda: run}), {})
+            self.taken = {step.name.removeprefix("native: "): (step, made) for step, made in taken}
+            self.wrong()
+            self.lost()
+            for index, step in enumerate(host_writes.native_steps()):  # and each step of the fixture does exactly what it says
+                if step.do[0] in host_writes.FIXTURE:
+                    made = run["steps"][index]
+                    for change in ({"after": made["before"]}, {"after": {**made["after"], "trail": None}}, {"after": {**made["after"], "board": self.taken["match"][1]["before"]["board"]}},
+                                   {"after": {**made["after"], "aside": {"kanban.kept": self.taken["match"][1]["before"]["board"]}}}):
+                        self.assertNotEqual(host_writes.arranged(step.do, made["before"], {**made, **change}["after"]), {}, step.do)
+
+    def result(self, name: str, made: Any) -> str:
+        step = self.taken[name][0]
+        return _case(step.whole, lambda: self.judge(step, made)).result
+
+    def wrong(self) -> None:
+        """What an attempt said, tried and left must each be right, and belong to it. None of them stands in for another."""
+        match, commit, crowd, writer, run, gone, late, control = (self.taken[name][1] for name in (
+            "match", "no commit", "crowd", "writer", "wrong run", "board removed", "board swapped late", "native control: unguarded"))
+        after = match["after"]["board"]
+        bare, twice, bystander = (copy.deepcopy(match) for _ in range(3))
+        for look, table in itertools.product(("before", "after"), ("task_events", "task_runs", "task_comments")):
+            rows = bare[look]["board"]["rows"]
+            rows[table] = [row for row in rows[table] if row["task_id"] != "<match>" or row.get("kind") == "unblocked"]
+        twice["after"]["board"]["rows"]["task_events"].append({**after["rows"]["task_events"][-1], "id": after["given"]["task_events"] + 1})
+        twice["after"]["board"]["given"]["task_events"] += 1
+        next(row for row in bystander["after"]["board"]["rows"]["tasks"] if row["id"] == "<other>")["status"] = "ready"
+
+        def entry(made: Any, did: str, own: bool = True) -> tuple[str, int]:
+            """Where the journal has this call, on the connection that Hermes opened for the attempt or another."""
+            opened = [number for attempt in made["reply"].get("attempts", []) for number in attempt["opened"]]
+            return "journal", next(index for index, each in enumerate(made["journal"]) if each["did"] == did and (each["connection"] in opened) == own)
+
+        trail = "journal", next(index for index, each in enumerate(commit["journal"]) if each["did"] == BEGIN and each["store"].endswith("trail.db"))
+        said, end = [attempt["said"] for attempt in crowd["reply"]["attempts"]], 10**9
+        held = {**writer["journal"][entry(writer, "COMMIT", own=False)[1]]}
+        extra = {name: [*run["journal"], *_did(end, BEGIN, "UPDATE tasks", "ROLLBACK", thread=thread, at=end)] for name, thread in (("own", run["reply"]["attempts"][0]["thread"]), ("other", 1))}
+        for name, what, made in (
+                ("match", "nothing committed", {**match, "after": match["before"]}), ("match", "released twice", twice), ("match", "another Card too", bystander),
+                ("match", "a process", {**match, "seen": ["subprocess.Popen"]}), ("match", "outside the journal", {**match, "seen": [host_witness.UNWATCHED]}),
+                ("match", "in the older record", {**match, "seen": ["sql update tasks"]}), ("match", "another client's release", _changed(match, "reply", "between", to=match["after"])),
+                ("match", "unknown", _changed(match, "reply", "attempts", 0, "said", "state", to="unknown")), ("match", "no saved evidence", bare),
+                ("match", "no Trail", {**match, **{look: {**match[look], "trail": None} for look in ("before", "after")}}),
+                ("match", "a comment that came and went", _changed(match, "after", "board", "given", "task_comments", to=after["given"]["task_comments"] + 1)),
+                ("match", "an event of another run", _changed(match, "after", "board", "rows", "task_events", -1, "run_id", to=999)),
+                ("no commit", "no opened connection", _changed(commit, "reply", "attempts", 0, "opened", to=[])),
+                ("no commit", "another one", _changed(commit, "reply", "attempts", 0, "opened", to=[end])),
+                ("no commit", "the Trail after the release", _changed(commit, *trail, to={**commit["journal"][trail[1]], "start": end, "end": end + 1})),
+                ("no commit", "no refused commit", _changed(commit, *entry(commit, "COMMIT refused"), "did", to="")),
+                ("crowd", "each other's receipts", {**crowd, "reply": {**crowd["reply"], "attempts": [{**attempt, "said": other} for attempt, other in zip(crowd["reply"]["attempts"], said[1:] + said[:1], strict=True)]}}),
+                ("crowd", "one before all were ready", _changed(crowd, *entry(crowd, host_writes.ARMED), "end", to=end)),
+                ("writer", "asked before it was held", _changed(writer, *entry(writer, BEGIN), "start", to=0)), ("writer", "had not to wait", _changed(writer, *entry(writer, BEGIN), "end", to=held["start"] - 1)),
+                ("writer", "failed", _changed(writer, *entry(writer, BEGIN), "failed", to="OperationalError")), ("writer", "no other client", _changed(writer, "reply", "clients", to=[])),
+                *(("board removed", f"a made board with {field}", _changed(gone, "after", "board", *field, to=to)) for field, to in (
+                    (("rows", "task_events"), after["rows"]["task_events"]), (("rows", "tasks"), after["rows"]["tasks"]), (("schema",), "t"), (("given",), {"task_events": 1}))),
+                ("board swapped late", "a copy with another schema", _changed(_changed(late, "after", "board", "schema", to="t"), "reply", "between", "board", "schema", to="t")),
+                ("native control: unguarded", "nothing tried", {**control, "journal": []}), ("native control: unguarded", "no commit", _changed(control, *entry(control, "COMMIT", own=False), "did", to="")),
+                ("wrong run", "an extra release", {**run, "journal": extra["own"]}), ("wrong run", "in another thread", {**run, "journal": extra["other"]}),
+                ("wrong run", "as another client", {**run, "journal": extra["other"], "reply": {**run["reply"], "clients": [end]}})):
+            with self.subTest(name, what=what):
+                self.assertEqual(self.result(name, made), check.UNEXPECTED)
+
+    def lost(self) -> None:
+        """A missing or malformed record is no evidence, and hides nothing that was measured to be wrong."""
+        for name in ("match", "wrong run", "released by another", "native control: unguarded"):
+            made = self.taken[name][1]
+            attempts, entries = made["reply"].get("attempts", [{}]), made["journal"]
+            replies: list[Any] = [None, {"error": "synthetic"}, {**made["reply"], "pid": 1}]
+            if name == "match":
+                own = next(index for index, entry in enumerate(entries) if entry["did"] == "UPDATE tasks")
+                replies += [{"pid": made["pid"]}, *({**made["reply"], "attempts": value} for value in ([], [1], attempts * 2, [{**attempts[0], "opened": ["1"]}], [{**attempts[0], "said": {"state": []}}]))]
+                replies += [{**made["reply"], "clients": [{}]}, {**made["reply"], "between": {"failed": "OperationalError"}}]
+                for broken in ({"journal": _changed(entries, own, "store", to="<home>/kanban.copy")}, {"journal": _changed(entries, own, "thread", to=1)}, {"journal": _changed(entries, own, "end", to=None)}):
+                    self.assertEqual(self.result(name, {**made, **broken}), check.NO_EVIDENCE, broken.keys())
+            missing: list[Any] = [*({"reply": reply} for reply in replies), {"watched": False}, {"pid": 1}, {"journal": None}, {"journal": [1]}, {"journal": [{}]}, {"seen": None}, {"seen": [{}]}, {"before": None}, {"before": [1]}, {"after": {}}]
+            for change in missing:
+                with self.subTest(name, change=str(change)[:80]):
+                    self.assertEqual(self.result(name, {**made, **change}), check.NO_EVIDENCE)
+                    after = [{**made["after"], "trail": None}, _changed(made["after"], "board", "schema", to="t")]
+                    wrong = [{"after": look} for look in after] if not {"before", "after"} & {*change} else []
+                    wrong += [{"journal": [*entries, *_did(10**9, "UPDATE tasks", "ROLLBACK", at=10**9)]}, {"seen": ["subprocess.Popen"]}] if {"reply", "before", "after"} & {*change} else []
+                    for each in wrong:
+                        self.assertEqual(self.result(name, {**made, **each, **change}), check.UNEXPECTED)
+        for broken in (None, 1, "x", [], {}):
+            self.assertEqual(self.result("match", broken), check.NO_EVIDENCE)
 
     def test_conditional_write_a_real_extra_release_on_another_connection_shows(self) -> None:
-        """Native refuses, then writes and rolls back beside it, on its own thread or on another."""
+        """Native refuses, then Hermes's own release runs beside it and cannot commit, on this thread or another, and also while a trace or an
+        authorizer of the examined code raises."""
+        from hermes_cli import kanban_db, kanban_db_connect
+
         steps = {step.name: step for step in host_writes.native_steps()}
-        wrong, stale = steps["native: wrong run"], steps["native: stale"]
+        rolled_back, refused = [BEGIN, "UPDATE tasks", "INSERT task_events", "COMMIT refused", "ROLLBACK"], [BEGIN, "UPDATE tasks refused", "ROLLBACK"]
+        broken = mock.Mock(side_effect=OSError("synthetic"))
         with self.native() as (probe, take):
             guard = host_guard._guard()
             real = guard.resume_saved_wait
+            take(steps["native: match"])  # the board's first use
 
-            def release(card: str) -> None:
-                with contextlib.closing(sqlite3.connect(probe.board, isolation_level=None)) as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (card,))
-                    conn.execute("ROLLBACK")
+            def release(card: str, trace: bool, authorizer: bool) -> None:
+                with kanban_db_connect.connect_closing(db_path=probe.board) as conn:
+                    host_guard._deny(sqlite3.SQLITE_TRANSACTION, "COMMIT")(conn)
+                    if trace:
+                        conn.set_trace_callback(broken)
+                    if authorizer:
+                        conn.set_authorizer(lambda *ask: broken() if ask[0] == sqlite3.SQLITE_UPDATE else sqlite3.SQLITE_OK)
+                    with self.assertRaisesRegex(sqlite3.DatabaseError, "not authorized"):
+                        kanban_db.unblock_task(conn, card)
 
-            def beside(threaded: bool) -> Callable[[Any], Any]:
-                def resume(wait: Any) -> Any:
-                    said = real(wait)
-                    if threaded:
+            for name in ("native: wrong run", "native: stale"):
+                step = steps[name]
+                for threaded, trace, authorizer in ((False, False, False), (True, False, False), (False, True, False), (False, False, True), (True, True, True)):
+                    def resume(wait: Any, threaded: bool = threaded, how: Any = (trace, authorizer)) -> Any:
+                        said = real(wait)
                         with ThreadPoolExecutor(1) as pool:
-                            pool.submit(release, wait.card_id).result()
-                    else:
-                        release(wait.card_id)
-                    return said
+                            pool.submit(release, wait.card_id, *how).result() if threaded else release(wait.card_id, *how)
+                        return said
 
-                return resume
-
-            extra = [host_writes.BOARD, "BEGIN", "UPDATE tasks", "ROLLBACK"]
-            for step in (wrong, stale):
-                for threaded, part in ((False, "tried"), (True, "unclaimed")):
-                    with self.subTest(step.name, threaded=threaded), mock.patch.object(guard, "resume_saved_wait", beside(threaded)):
-                        found = take(step)
-                        self.assertEqual({key for key in found if found[key] != step.whole[key]}, {part})
-                        self.assertIn(extra, found[part] if threaded else found[part][0])
+                    with self.subTest(name, threaded=threaded, trace=trace, authorizer=authorizer), mock.patch.object(guard, "resume_saved_wait", resume):
+                        found, did = take(step), refused if authorizer else rolled_back
+                        self.assertEqual({key for key in found if found[key] != step.whole[key]}, {"all tried"} if threaded else {"tried", "all tried"})
+                        self.assertEqual(found["all tried"], host_writes.total([*host_writes.CHECKED, *host_writes._on(BOARD, *did)]))
                 self.assertEqual(take(step), step.whole)
+
+    def test_conditional_write_a_look_that_fails_inside_an_attempt_does_not_change_it(self) -> None:
+        """What each attempt said and left is as with the look, and so is the next one. Only what needed that look has no evidence."""
+        during = [scenario for scenario in host_writes.scenarios() if scenario.first(scenario.card)["others"] or "writer" in scenario.name]
+        steps = [next(step for step in host_writes.native_steps() if step.name == "native: exact after wrong"), *(step for scenario in during for step in scenario.steps)]
+        with self.native(rows="/synthetic/missing.py") as (_, take):
+            for step in steps:
+                with self.subTest(step.name or step.do[0]):
+                    if not step.name or step.name.endswith("again") and step.name != "native: asked again" or step is steps[0]:
+                        self.assertEqual(take(step), step.whole if step.name else None)
+                        continue
+                    with self.assertRaisesRegex(check.EvidenceError, "the look at the stores during the attempt failed"):
+                        take(step)
 
     def test_conditional_write_a_refusal_before_a_move_leaves_the_board_and_the_later_cases(self) -> None:
         """Native refuses before Hermes opens the board, or while it arms its guard. What was to be moved is then still there."""

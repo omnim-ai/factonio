@@ -21,6 +21,7 @@ import argparse
 import contextlib
 import json
 import os
+import pwd
 import shlex
 import shutil
 import signal
@@ -52,6 +53,7 @@ ENVIRONMENT = ("PATH", "HOME", "HERMES_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN
                "XDG_CACHE_HOME", "HERMES_DISABLE_LAZY_INSTALLS", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH")
 NOTES = "trial-notes.jsonl"
 WITNESS = "witness"
+MARKERS = ("Use both.", "Which cases")  # the synthetic answer and question of `tests.test_guarded_resume`
 
 EvidenceError = advisory.EvidenceError
 
@@ -119,6 +121,15 @@ def without_paths(text: str, roots: list[tuple[str, Path]]) -> str:
     for name, root in roots:
         for path in sorted({str(root), str(root.resolve())}, key=len, reverse=True):
             text = text.replace(path, f"<{name}>")
+    return text
+
+
+def private(text: str, roots: list[tuple[str, Path]]) -> str:
+    """``text`` without these directories, the homes of this process and its user, and what the fixtures' owner was asked and answered."""
+    homes = [(name, Path(os.environ[name])) for name in ("HERMES_HOME", "HOME") if os.environ.get(name)] + [("user", Path(pwd.getpwuid(os.getuid()).pw_dir))]
+    text = without_paths(text, [*roots, *(home for home in homes if len(home[1].parts) > 1)])
+    for marker in MARKERS:
+        text = text.replace(marker, "<answer>")
     return text
 
 
@@ -648,7 +659,7 @@ def _imported() -> str:
     try:
         from factonio.entrypoints import agent_tools_sdk
     except Exception as exc:
-        raise Refused(f"{type(exc).__name__}: {exc}") from exc
+        raise Refused(private(f"{type(exc).__name__}: {exc}", [])) from exc
     return agent_tools_sdk.__name__
 
 
@@ -763,7 +774,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     # What named a path in a way of its own, such as an import error. Only the command below may say where the checkout is.
-    found = json.loads(without_paths(json.dumps(found, ensure_ascii=False), [("scratch", scratch), ("hermes", hermes), ("factonio", ROOT)]))
+    found = json.loads(private(json.dumps(found, ensure_ascii=False), [("scratch", scratch), ("hermes", hermes), ("factonio", ROOT)]))
     command = shlex.join([str(hermes / ".venv/bin/python"), "-B", "tests/check_sdk_host.py", "--hermes", str(hermes),
                           "--suite", args.suite])
     print(json.dumps({"suite": args.suite, "cutover": "blocked", "reproduce": command, **found}, indent=2))
