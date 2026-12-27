@@ -219,8 +219,8 @@ events from before them, back to the last refusal remembered. Cut, contradictory
   identity. `ready_notices.db` keeps one row per board generation, Workstream and Card. The tick reserves the request there,
   and after that commit reads the Card, its Workstream's pause and governing board and its subscriptions again. A change
   withdraws the reservation unsent. Otherwise the request is made and never repeated: a crash or an unclear answer reads
-  `unknown`. A Card without a unique driver, or a process that cannot address it (another profile, a classic CLI), uses up
-  nothing: each new refusal checks the route again, and the first one with a route asks. A damaged row or store is never a
+  `unknown`. A Card without a unique driver uses up nothing, nor does a process that cannot address it (another profile, a
+  classic CLI). Each new refusal checks the route again, and the first one with a route asks. A damaged row or store is never a
   first use. It silences only the Cards it concerns.
 - **Unobserved gaps.** When over 512 events from before the window were written since the last refusal remembered, an exit
   among them cannot be ruled out. The same holds when Hermes pruned that remembered refusal (`hermes kanban gc`). If a request
@@ -238,9 +238,9 @@ events from before them, back to the last refusal remembered. Cut, contradictory
   Workstream. If none of these sets is complete, the tick treats the pause state as unknown and sends nothing. The pause
   summary, pause, resume and Card creation then read all Cards of that one Workstream. Its status hides a refusal that this
   read excludes (paused, on another board, or refused before the release), and shows any other with the pause state as unknown,
-  never as open. When the tick's read or status without a named Workstream meets that limit, or any read of the pause or its
-  summary fails, `pause.excluding_scope` still takes from the Trail's own rows what hides a refusal: another recorded board,
-  without opening it, a recorded pause, or the release. It never opens a scope. The Trail's partial index
+  never as open. The tick, and status without a named Workstream, stop at that limit. Then, or when any read of the pause or
+  its summary fails, `pause.excluding_scope` still takes what hides a refusal from the Trail's own rows. That is another
+  recorded board (which it does not open), a recorded pause, or the release. It never opens a scope. The Trail's partial index
   `idx_decisions_governing` is part of a new store. The first tick with a request to decide adds it to an older one, and no
   row. Until then status without a named Workstream does not search the Trail. It hides a refusal by the board in the
   Workstream's first row and by the hold Cards among the first 512 of each hold search, and shows any other with the pause
