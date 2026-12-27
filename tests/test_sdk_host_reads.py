@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import json
 import os
 import sqlite3
@@ -24,10 +25,12 @@ from unittest import mock
 
 from tests import check_sdk_host as check
 from tests import host_probe, host_reads, host_witness
+from tests import test_sdk_native_reads as pins
 from tests._repo_fixtures import _tools
 
 STATUS, PANEL, ARENA = host_reads.STATUS, host_reads.PANEL, host_reads.ARENA
 ROOT = Path(__file__).resolve().parents[1]
+DIGEST = hashlib.sha256(b"x").hexdigest()
 WITHHELD = {"error": f"{STATUS} is not available in the factonio worker profile or a Kanban worker run."}
 
 
@@ -179,6 +182,58 @@ class TestProbe(unittest.TestCase):
         self.assertEqual(calls, [({"verify_run_id": "vr_1"}, "sess_b")])
         self.assertEqual(found, {"reply": {"ok": True}, "pid": 5, "watched": True, "seen": [], "approvals": 0,
                                  "changed": ["a.db:t", "broken.db", "new"]})
+
+
+class TestSnapshots(unittest.TestCase):
+    """The native pins and the host probe look at a home in ways of their own, and put names in for ids and paths alike."""
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.root / ".hermes"
+        (self.home / "plugins" / "p").mkdir(parents=True)
+        for name in ("kept", "plugins/p/x", "z-wal", "z-shm", "z-journal"):
+            (self.home / name).write_text("x", encoding="utf-8")
+        with contextlib.closing(sqlite3.connect(self.home / "a.db")) as conn, conn:
+            conn.execute("CREATE TABLE u (n, v)")
+            conn.execute("CREATE TABLE t (n, v)")
+            conn.executemany("INSERT INTO t VALUES (?, ?)", [(2, 1.0), (1, None), (1, b"\x00")])
+        self.native = pins._Case()
+        self.native.home = self.home
+
+    def test_each_snapshot_keeps_its_root_exclusions_rows_and_order(self) -> None:
+        self.assertEqual(list(self.native.stored().items()), [
+            (".hermes/a.db:u", []), (".hermes/a.db:t", [{"n": 2, "v": 1.0}, {"n": 1, "v": None}, {"n": 1, "v": b"\x00"}]),
+            (".hermes/kept", [DIGEST]), (".hermes/plugins/p/x", [DIGEST]), (".hermes/z-journal", [DIGEST])])
+        self.assertEqual(list(host_probe.stored(self.home).items()), [
+            ("a.db:u", "[]"), ("a.db:t", "[(2, 1.0), (1, None), (1, b'\\x00')]"), ("kept", DIGEST)])
+
+    def test_what_is_no_database_or_cannot_be_read_differs_by_side(self) -> None:
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("synthetic")):
+            for look in (self.native.stored, lambda: host_probe.stored(self.home)):
+                with self.assertRaisesRegex(PermissionError, "synthetic"):
+                    look()
+        (self.home / "a.db").write_text("not a database", encoding="utf-8")
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.native.stored()
+        self.assertEqual(host_probe.stored(self.home), {"a.db": hashlib.sha256(b"not a database").hexdigest(), "kept": DIGEST})
+
+    def test_the_probe_beside_no_package_sees_the_same(self) -> None:
+        script = ("import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import host_probe; "
+                  "print(json.dumps([host_probe.stored(Path(sys.argv[2])), [n for n in sys.modules if n.partition('.')[0] in ('tests', 'factonio')]]))")
+        run = subprocess.run([sys.executable, "-B", "-c", script, str(ROOT / "tests"), str(self.home)], cwd=self.root, capture_output=True,
+                             text=True, timeout=60, env={"PATH": os.environ["PATH"]})
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertEqual(json.loads(run.stdout), [host_probe.stored(self.home), []])
+
+    def test_names_stand_for_ids_and_paths_with_their_types_and_only_the_host_knows_its_home(self) -> None:
+        names = {"runs": f"{self.home}/data/runs", "open": "ar_1"}
+        self.native.names = names
+        home = host_reads.Home(mock.Mock(), "", mock.Mock(home=self.home, names=names))
+        named = {"a": ["<runs>/<open>/x", 1, 1.0, True, None], "<open>": "<home>/y"}
+        self.assertEqual(repr(self.native.bound(named)), repr({"a": [f"{self.home}/data/runs/ar_1/x", 1, 1.0, True, None], "ar_1": "<home>/y"}))
+        held = {"a": [f"{self.home}/data/runs/ar_1/x", 1, 1.0, True, None], "ar_1": f"{self.home}/y"}
+        self.assertEqual(repr(home.bound(named)), repr(held))
+        self.assertEqual(repr(home.bound(held, back=True)), repr(named))
 
 
 class TestHome(unittest.TestCase):
