@@ -183,7 +183,7 @@ def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, A
     if not (repeats and card_id) and not can_assess(
             newest, has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit),
             unfinished=unfinished_verify_cards(tasks, unit)):
-        return {"awaiting": "verify", "ended": newest["status"] == "archived" and decided_before(ended, asked.get("id"), str(newest["id"]))}
+        return {"awaiting": "verify", "ended": decided_before(ended if newest["status"] == "archived" else None, asked.get("id"), str(newest["id"]))}
     if card_id is None:
         ledger = render_findings_ledger(
             build_findings_ledger(linked, runs, receipts, unit=unit,

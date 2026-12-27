@@ -847,7 +847,7 @@ class TestLiveProof(_Case):
             with waiting(lambda: update_repo("acme/svc", max_retries=1)):
                 res = fx.tool(expected_attempt=2)
             self.assert_refused(res, "1 of 1 retries used", before)
-            self.assertEqual(res["awaiting"], "verify")
+            self.assertEqual((res["awaiting"], res["error"].endswith("(awaiting: verify).")), ("verify", True), res["error"])
             with waiting(lambda: update_repo("acme/svc", max_retries=3)):
                 self.assertEqual(fx.tool(expected_attempt=2)["retries"], 2)
             self.assertEqual((get_repo("acme/svc") or {})["max_retries"], 3)
