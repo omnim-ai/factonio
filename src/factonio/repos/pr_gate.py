@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -13,6 +14,7 @@ from ..harness import check_formal_specs_at_commit
 from ..summaries import enqueue_best_effort
 from ..foundation.validators import normalize_repo, validate_branch_field, validate_default_branch
 from ..foundation.vocabulary import on_fork, scrub_loosening_hints
+from ..trail.gate_snapshots import SnapshotUnsaved
 from ..verification.deferred_criteria import CHECK_CONCLUSIONS
 from ..verification.land_gate import base_refusal
 from .git_ops import (
@@ -35,6 +37,7 @@ from .forge import (
     repo_forge,
     repo_forge_id,
 )
+from .delivery_proof import retain_read
 from .change_diff import github_diff, measure_diff
 from .integration_mirror import IntegrationRefused, fetch_commit
 from .registry import registered_checkout
@@ -391,10 +394,22 @@ def inspect_pr_gate(
     )
     gate = _public(read if bound is None else bind_gate(read, bound), raw_conclusions)
     if source is not None:
-        capture_change_gate_snapshot(repo_spec, pr_number, gate, source=source)
+        gate = _captured(repo_spec, pr_number, gate, source, bound)
     if record_trail:
         record_change_gate(repo_spec, pr_number, gate, workstream=workstream, card_id=card_id, actor=actor)
     return {**gate, REPAIR_EVIDENCE: read.get(REPAIR_EVIDENCE)} if repair_evidence else gate
+
+
+def _captured(repo_spec: str, pr_number: int, gate: dict[str, Any], source: str, bound: Optional[BoundChange]) -> dict[str, Any]:
+    """``gate`` once its snapshot is persisted. A ``bound`` Change that is merged settles a delivery by what is kept of it, so
+    that one is no success when it cannot be."""
+    settles = bound is not None and gate.get("ok") is True and gate.get("state") == "MERGED"
+    try:
+        capture_change_gate_snapshot(repo_spec, pr_number, gate, source=source, strict=settles)
+    except SnapshotUnsaved:
+        return {**gate, "ok": False, "ready_to_merge": False,
+                "error": "The Change is merged, but that could not be saved here. Inspect it again once it can."}
+    return gate
 
 
 def split_conclusions(gate: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
@@ -425,19 +440,21 @@ def _public(gate: dict[str, Any], raw_conclusions: bool) -> dict[str, Any]:
 
 
 def capture_change_gate_snapshot(repo_spec: str, change_id: Any, gate: dict[str, Any], *,
-                                 source: str) -> Optional[dict[str, Any]]:
+                                 source: str, strict: bool = False) -> Optional[dict[str, Any]]:
     """Resolve ``repo_spec`` and persist ``gate`` best-effort as the Change's Merge Gate snapshot
     (`forge.capture_gate_result`); never raises or alters ``gate``. Returns the persisted snapshot (``None``: not
-    persisted). One of the integration fork is kept apart from the same number upstream."""
+    persisted). One of the integration fork is kept apart from the same number upstream. What a merged one says of a delivery
+    through that fork is kept with it (`delivery_proof.retain_read`); ``strict`` raises `SnapshotUnsaved` when a store fails."""
     try:
-        entry = get_repo(repo_spec)
+        entry = registered = get_repo(repo_spec)
         if entry and on_fork(gate):
             entry = {**entry, "repo": gate["target_repo"]}
         full_repo = str(entry["repo"]) if entry else normalize_repo(repo_spec)[0]
     except (KeyError, ValueError) as exc:
         logger.debug("factonio gate snapshot: capture skipped: %s", exc)
         return None
-    return capture_gate_result(entry, full_repo, change_id, gate, source=source)
+    keep = None if registered is None else partial(retain_read, registered)
+    return capture_gate_result(entry, full_repo, change_id, gate, source=source, keep=keep, strict=strict)
 
 
 def _paginate_threads(

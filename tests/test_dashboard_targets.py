@@ -524,7 +524,7 @@ class TestDashboardTargetsFlow(_Case):
             landed = [{**unit, "change_id": n, "head_sha": at, "landed_sha": to} for n, at, to in units]
             return Delivery(DeliveryBinding("bound", branch=branch), fork_repo="me/app", published=[{"evidence": opened}],
                             landed=[{"evidence": ev} for ev in (*landed, release)],
-                            contained=lambda at, commits: frozenset(commits & set(has)) if at == "r" else frozenset()).settled([])
+                            contained=lambda at, commits: frozenset(commits & set(has)) if "r" in at else frozenset()).settled([])
 
         one, two = (7, "u", "m"), (8, "v", "n")
         for head, units, has, said in (("r", [one], "", False), ("r", [one], "m", True), ("m", [one], "", True), ("u", [one], "", True),
@@ -595,7 +595,10 @@ class TestDashboardTargetsFlow(_Case):
                     v.deliver(name, number)
                 v.merged_upstream(7, v.release())
                 self.assertTrue(self._finished(v))
-                self.assertEqual(asked(v), 1)
+                self.assertEqual(asked(v), 0)  # what the release contains was kept when it merged
+                with mock.patch("factonio.projections.delivery.proven_in", return_value=frozenset()):  # as in an older Trail
+                    self.assertEqual(asked(v), 1)
+                    self.assertTrue(self._finished(v))
 
     def test_only_commits_of_this_checkout_are_proven_to_be_contained(self) -> None:
         from factonio.repos.publish_remote import contained_commits

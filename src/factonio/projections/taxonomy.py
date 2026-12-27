@@ -78,6 +78,7 @@ DECISION_TYPES: tuple[DecisionType, ...] = (
     DecisionType("update_repo", "Repository settings updated", "human", "key"),
     DecisionType("integration_binding", "Integration branch changed", "human", "key"),
     DecisionType("publish_intent", "Publication to the fork begun", "system", "routine"),
+    DecisionType("delivery_containment", "Release proven to contain fork merges", "system", "routine"),
     DecisionType("integration_lookup", "Integration branch looked up on the fork", "system", "routine"),
     DecisionType("integration_sighting", "Integration branch seen on the fork", "system", "routine"),
     DecisionType("note", "Note", "human", "routine"),

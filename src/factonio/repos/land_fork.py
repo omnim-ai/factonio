@@ -13,6 +13,7 @@ first, so a merged Change is only recorded and synchronized, never merged twice.
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
@@ -28,6 +29,7 @@ from .bound_proof import (
     UNPROVEN, UPSTREAM_REMOTE as UPSTREAM_REMOTE, Proven, governing_round, owed_review as owed_review, release_hold,
     release_proof, unit_evidence as unit_evidence,
 )
+from .delivery_proof import retain_landing
 from .forge import FORGE_ERRORS, entry_checkout, format_change_ref, repo_forge, repo_identity
 from .git_ops import is_ancestor, sync_local_default_branch, verify_commit
 from .integration_mirror import IntegrationRefused, fetch_commit, live_head, read_fork_default, refresh_local_mirror
@@ -126,16 +128,21 @@ def _verified_base(route: DeliveryRoute, change: int, publication: Mapping[str, 
 
 def inspect_change(entry: Mapping[str, Any], route: DeliveryRoute, change_id: int, *, verified_head_sha: Optional[str] = None,
                    source: Optional[str] = "change_gate", record_trail: bool = True, card_id: Optional[str] = None,
-                   actor: Optional[str] = None) -> dict[str, Any]:
+                   actor: Optional[str] = None, as_published: bool = False) -> dict[str, Any]:
     """The Merge Gate of ``change_id`` on the target repository for the Workstream of ``route``. It changes nothing there; a
-    ready one still needs its proof and the target's merge policy to land. Only a published release has a gate."""
+    ready one still needs its proof and the target's merge policy to land. Only a published release has a gate.
+    ``as_published``: one that went to an earlier integration branch is held against that one, which may be gone by now."""
     try:
         cwd = _checkout(entry)
         read_fork_default(entry)
         publication = recorded_publication(route.workstream, route.target, route.target_repo, change_id) or {}
         if _releases(route) and publication.get("binding_revision") != route.binding_revision:
             raise DeliveryRefused("publication", "no publication of this Change is recorded under the current integration branch")
-        bound = _bound_change({**entry, "repo": route.target_repo}, route, _base_tip(cwd, route),
+        earlier = as_published and publication.get("base_branch") not in (None, route.base_branch)
+        if earlier:
+            route = replace(route, base_branch=publication["base_branch"])
+        bound = _bound_change({**entry, "repo": route.target_repo}, route,
+                              str(publication.get("base_sha")) if earlier else _base_tip(cwd, route),
                               publication.get("source_branch"),
                               _verified_base(route, change_id, publication, verified_head_sha))
     except (IntegrationRefused, DeliveryRefused) as exc:
@@ -527,13 +534,23 @@ def _settle(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, head: st
     if result["delete_branch"] and not _releases(route):  # the Unit's local branch only: every other branch stays
         result["worktree_cleanup"] = guarded_cleanup(fork.entry, route.source_branch, lambda: housekeep_branch(
             fork.entry, str(route.source_branch), result["verified_head_sha"], trigger="land", delete_branch=True))
-    if note("merged"):
+    if _retained(fork, result) and note("merged"):
         result["ok"] = True
     else:
         result.update(trail_recorded=False, check="unrecorded", error=(
             f"{_ref(decision)} is merged, but the Decision Trail could not record it, so the {_what(route)} is not settled. Land it "
             "again once it can: that only records it."))
     return result
+
+
+def _retained(fork: _Fork, result: Result) -> bool:
+    """Whether the Trail keeps what this landing shows of the releases that contain it, or that it contains. The merged row waits
+    for that, so landing again records both."""
+    try:
+        retain_landing(fork.entry, result)
+    except (sqlite3.Error, OSError):
+        return False
+    return True
 
 
 def _sync(fork: _Fork, route: DeliveryRoute, result: Result) -> None:

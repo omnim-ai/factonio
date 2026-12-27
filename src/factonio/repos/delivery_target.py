@@ -242,4 +242,4 @@ def inspect_fork_change(repo_slug: str, change_id: int, target_repo: str) -> dic
         return {"ok": False, "error": str(exc)}
     if route.target_repo.lower() != target_repo.lower():
         return {"ok": False, "error": "the integration fork changed"}
-    return inspect_bound(route, change_id, source=None, record_trail=False)
+    return inspect_bound(route, change_id, source=None, record_trail=False, as_published=True)

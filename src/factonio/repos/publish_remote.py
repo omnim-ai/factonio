@@ -157,15 +157,31 @@ def _recheck_fork(target: Mapping[str, Any], started_ms: int) -> None:
         return
 
 
-def contained_commits(entry: Mapping[str, Any], head: str, commits: Iterable[str]) -> frozenset[str]:
-    """Those of ``commits`` that ``head`` contains, from one Git call in the checkout of ``entry`` whatever their number. None
-    when that call fails, as it does when the checkout lacks ``head`` or any of them: what cannot be looked at is not proven
+def contained_commits(entry: Mapping[str, Any], heads: str | frozenset[str], commits: Iterable[str]) -> frozenset[str]:
+    """Those of ``commits`` that one of ``heads`` contains, from one Git call in the checkout of ``entry`` whatever their number.
+    A head that the checkout lacks proves nothing. None when it lacks any of ``commits``: what cannot be looked at is not proven
     to be contained."""
     asked, cwd = frozenset(commits), entry_checkout(entry)
-    if cwd is None or not asked or not all(is_full_sha(sha) for sha in (head, *asked)):
+    tips = frozenset([heads]) if isinstance(heads, str) else heads
+    if cwd is None or not asked or not tips or not all(is_full_sha(sha) for sha in (*tips, *asked)):
         return frozenset()
+    outside = _rev_list(cwd, *sorted(asked), *(f"^{tip}" for tip in sorted(tips)))
+    if outside is None and (known := present_commits(entry, tips)) and known != tips:
+        outside = _rev_list(cwd, *sorted(asked), *(f"^{tip}" for tip in sorted(known)))
+    return frozenset() if outside is None else asked - outside
+
+
+def present_commits(entry: Mapping[str, Any], commits: Iterable[str]) -> frozenset[str]:
+    """Those of ``commits`` that the checkout of ``entry`` has, from one Git call."""
+    asked, cwd = frozenset(sha for sha in commits if is_full_sha(sha)), entry_checkout(entry)
+    if cwd is None or not asked:
+        return frozenset()
+    return asked & (_rev_list(cwd, "--no-walk", "--ignore-missing", *sorted(asked)) or frozenset())
+
+
+def _rev_list(cwd: Path, *args: str) -> Optional[frozenset[str]]:
     try:
-        proc = _facade._run_git_ro(["--no-replace-objects", "rev-list", *sorted(asked), f"^{head}", "--"], cwd=cwd)
+        proc = _facade._run_git_ro(["--no-replace-objects", "rev-list", *args, "--"], cwd=cwd)
     except _GIT_ERRORS:
-        return frozenset()
-    return asked.difference((proc.stdout or "").split()) if proc.returncode == 0 else frozenset()
+        return None
+    return frozenset((proc.stdout or "").split()) if proc.returncode == 0 else None

@@ -12,6 +12,7 @@ from fastapi import HTTPException, Request, Response
 from . import bootstrap, delivery_actions, validation
 
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
+_gate_refresh = importlib.import_module(f"{bootstrap.PKG_NAME}.repos.gate_refresh")
 _design = importlib.import_module(f"{bootstrap.PKG_NAME}.metrics.design_decision")
 _design_op = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator.design_decision")
 _metrics = importlib.import_module(f"{bootstrap.PKG_NAME}.metrics")
@@ -225,13 +226,15 @@ def refresh_change_gate(slug: str, change_id: str, payload: Any) -> Any:
     _require_remote_forge(entry)
     scoped = any(name in body for name in delivery_actions.SCOPE_FIELDS)
     fork = delivery_actions.refresh_scope(entry, body, int(change_id)) if scoped else None
-    ok, snapshot, error = _repos.refresh_change_gate(str(entry["slug"]), int(change_id), source="manual_refresh",
-                                                     **({} if fork is None else {"target_repo": fork}))
+    result = _repos.refresh_change_gate(str(entry["slug"]), int(change_id), source="manual_refresh",
+                                        **({} if fork is None else {"target_repo": fork}))
+    ok, snapshot, error = result
     head = (snapshot or {}).get("head_sha")
     matches = None if expected is None or head is None else head == expected.lower()
     if ok and snapshot is not None:
         return validation.scrub_public({"ok": True, "snapshot": snapshot, "head_sha_matches": matches})
-    raise HTTPException(status_code=502, detail=validation.scrub_public({
+    unsaved = scoped and isinstance(result, _gate_refresh.UnsavedRefresh)  # an unscoped request keeps its one status
+    raise HTTPException(status_code=503 if unsaved else 502, detail=validation.scrub_public({
         "ok": False, "error": error or "Merge Gate refresh failed", "snapshot": snapshot, "head_sha_matches": matches,
     }))
 

@@ -2,7 +2,8 @@
 decision (`orchestrator.retry_limit.not_yet_decided`) and a Design decision (`orchestrator.design_decision`, #635); and
 the merge-only Build records, i.e. the admitted ``spawn_build`` rows, the owner questions asked past the cap and their
 answers, whose rules are `verification.merge_only`'s; and the specialist attempt records, whose rules are
-`verification.rounds`'. All are system decisions, so no note can forge or supersede one."""
+`verification.rounds`'; and the deliveries through an integration branch, whose rules are `verification.delivery_history`'s
+(`record_containment` is the one write). All are system decisions, so no note can forge or supersede one."""
 
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple, Optional, TypeVar
 
 from ..foundation.vocabulary import (
-    BINDING_DECISIONS, DESIGN_DECISION_CHOICES, FORK_BRANCH_DECISIONS, MECHANICAL_VERIFY_DECISION, MERGE_ONLY_CHOICE,
+    BINDING_DECISIONS, CONTAINMENT_DECISION, DESIGN_DECISION_CHOICES, FORK_BRANCH_DECISIONS, MECHANICAL_VERIFY_DECISION, MERGE_ONLY_CHOICE,
     MERGE_ONLY_REQUEST, PUBLISH_INTENT_DECISION, RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION, stored_text,
 )
 from .audit import evidence_object
@@ -240,6 +241,41 @@ def delivery_rows_on(conn: sqlite3.Connection, workstreams: Sequence[str]) -> di
     """Every Verify round, publication and landing of ``workstreams`` with readable evidence, in append order, whatever was
     recorded since: ``seq``, ``id``, ``ts``, ``decision``, ``result`` and ``evidence``."""
     return _group_readable_rows(conn, workstreams, ("spawn_verify", "publish_change", "land_change"))
+
+
+_REGISTRATION = ("publish_change", "land_change", CONTAINMENT_DECISION)
+
+
+def registration_rows_on(conn: sqlite3.Connection, slugs: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+    """Every publication, landing and proof of what a release contains of the Repositories ``slugs`` with readable evidence, in
+    append order and of whatever Workstream, from one query."""
+    return _group_readable_rows(conn, slugs, _REGISTRATION, by="repo_slug")
+
+
+def registration_rows(slug: str, *, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
+    """`registration_rows_on` of one Repository, read-only; ``sqlite3.Error`` or ``OSError`` when it cannot be read."""
+    return _read_reserved_rows(lambda conn: registration_rows_on(conn, [slug])[slug], [], db_path)
+
+
+def newest_delivery_on(conn: sqlite3.Connection, slugs: Sequence[str]) -> dict[str, int]:
+    """The place of the newest successful `registration_rows_on` row of each of ``slugs`` that has one, from one query."""
+    if not slugs:
+        return {}
+    marks = ", ".join("?" for _ in slugs), ", ".join("?" for _ in _REGISTRATION)
+    rows = conn.execute(f"SELECT repo_slug, MAX(rowid) FROM decisions WHERE repo_slug IN ({marks[0]}) AND decision IN ({marks[1]}) "
+                        "AND result IN ('published', 'merged', 'recorded') GROUP BY repo_slug", (*slugs, *_REGISTRATION)).fetchall()
+    return {str(r[0]): int(r[1]) for r in rows}
+
+
+def record_containment(slug: str, evidence: Mapping[str, Any], why: str) -> None:
+    """Keep one proof of what a release of ``slug`` contains, once; ``sqlite3.Error`` or ``OSError`` when the Trail cannot."""
+    def kept(conn: sqlite3.Connection) -> Optional[str]:
+        rows = conn.execute("SELECT id, evidence_json FROM decisions WHERE decision = ? AND repo_slug = ? ORDER BY rowid",
+                            (CONTAINMENT_DECISION, slug)).fetchall()
+        return next((str(r["id"]) for r in rows if evidence_object(r["evidence_json"]) == evidence), None)
+
+    facade().log_decision_once(CONTAINMENT_DECISION, existing=kept, repo_slug=slug, phase="merge", result="recorded", why=why,
+                               evidence=evidence)
 
 
 def fork_base_rows_on(conn: sqlite3.Connection, slugs: Sequence[str]) -> dict[str, list[dict[str, Any]]]:

@@ -132,6 +132,8 @@ FORK_BRANCH_DECISIONS: tuple[str, ...] = (*BINDING_DECISIONS, INTEGRATION_SIGHTI
 # `trail.db` decision name of a fork publication about to write there (reserved). The ``publish_change`` row with the same
 # ``attempt_id`` is its outcome; without one, everything it may have done counts as possibly done.
 PUBLISH_INTENT_DECISION = "publish_intent"
+# `trail.db` decision name of the proof that a merged release contains merges of the fork (reserved), taken while Git has both.
+CONTAINMENT_DECISION = "delivery_containment"
 # The two owner choices on a Design Card, each keyed by every spelling that records it (the orchestrator's legacy
 # ``design_approved`` / ``design_revision_requested`` included): one source for `design_awaiting` and the once-only rule.
 DESIGN_DECISION_CHOICES: dict[str, str] = {

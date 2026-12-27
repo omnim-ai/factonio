@@ -9,7 +9,7 @@ import tempfile
 import threading
 from functools import partial
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, Optional
 
 try:  # POSIX cross-process advisory locking; absent on Windows.
     import fcntl as _fcntl
@@ -948,6 +948,14 @@ def resolve_merge_method(
         field = f"repos.{entry.get('slug') or repo_slug or '?'}.merge_method"
         return strict_merge_method(entry["merge_method"], source=field)
     return resolve_default_merge_method()
+
+
+def safe_resolve_repo_value(resolve: Callable[..., str], entry: Mapping[str, Any]) -> Optional[str]:
+    """``resolve(repo=entry)`` of one of the resolvers here, ``None`` when what is stored is not valid."""
+    try:
+        return str(resolve(repo=entry))
+    except ValueError:
+        return None
 
 
 def resolve_land_method(

@@ -270,12 +270,14 @@ def with_attention(detail: Mapping[str, Any], unit_items: Mapping[str, Mapping[s
 def _merge_gate(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: WorkstreamFacts
                 ) -> Optional[dict[str, Any]]:
     """The served `merge_gate_view` plus ``ready_to_land``: ``True`` for a merged Unit, else exactly the land
-    precondition (`land_block_reason` under policy ``ask``, so readiness never depends on who lands it)."""
+    precondition (`land_block_reason` under policy ``ask``, so readiness never depends on who lands it) and, for a combined
+    release, all that holds its landing (`delivery.resolve`)."""
     view = merge_gate_view(unit, settled_gate_snapshot(unit, facts.meta.get("change_gates")) if unit["merged"] else gate,
                            unit_policy(unit, facts)[1])
     if view is None:
         return None
-    return {**view, "ready_to_land": bool(unit["merged"]) or land_block_reason(unit, gate, "ask") is None}
+    held = unit.get("land_held") or land_block_reason(unit, gate, "ask") is not None
+    return {**view, "ready_to_land": bool(unit["merged"]) or not held}
 
 
 def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any,
@@ -728,7 +730,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     for ws in names:
         mine = by_ws.get(ws, [])
         if reads is not None:
-            reads[ws] = ((*gates.get(ws, ()), *delivered[ws].gate_targets), metrics.summary_read_set(mine, ws, keys.get(ws)))
+            reads[ws] = ((*gates.get(ws, ()), *delivered[ws].read_targets), metrics.summary_read_set(mine, ws, keys.get(ws)))
         facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
@@ -808,6 +810,7 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
     its Publish rests on reads as now (`publish_bases.versions`: a change or expiry re-keys only those), the digest of the
     specialist reviews it decided, re-decided for its exact targets per read (`specialists.review_versions`: a
     round, rostered Card or countersign of the same target in any workstream re-keys it), the host roots, the
+    newest delivery of its Repository when that has a fork (`delivery.release_tokens`), the
     workstream's owner gates (`owner_gate_reads.gate_tokens`: its plan's files and its open merge-only questions, which
     another workstream's admission can close), its open audit rows (a correction anywhere in the trail that closes one re-keys it) and the
     workstream's active live Mechanical Verification progress (read once per request, already filtered for a dead
@@ -941,9 +944,10 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(flagged), spec_inputs(names_all)
                 questions = owner_gate_reads.load_questions(tconn, registry)
                 gate_tokens = owner_gate_reads.gate_tokens(names_all, registry, questions)
+                released = delivery.release_tokens(tconn, names_all, registry)
                 bases: dict[str, Hashable] = {
                     n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
-                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], gate_tokens[n])
+                        json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], gate_tokens[n], released.get(n))
                     for n in names_all}
                 grained, published = _grain_versions(bases, grain), publish_bases.load(registry)
                 based = publish_bases.versions(grained, published)

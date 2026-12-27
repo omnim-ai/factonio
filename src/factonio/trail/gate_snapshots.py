@@ -23,9 +23,10 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Iterable, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
@@ -90,6 +91,10 @@ _MERGEABLE = {"MERGEABLE": True, "CONFLICTING": False}
 # ---------------------------------------------------------------------------------------------------------------
 # Pure core
 # ---------------------------------------------------------------------------------------------------------------
+
+
+class SnapshotUnsaved(RuntimeError):
+    """What a successful gate read said, or what has to be kept with it, could not be saved."""
 
 
 class _Invalid(ValueError):
@@ -257,14 +262,18 @@ def _norm_identity(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_MERGE_SOURCE = {"source_repo": "head_repository", "source_branch": "head_branch"}  # what a gate calls each
+
+
 def _norm_merge(raw: Any) -> Optional[dict[str, Any]]:
     if raw is None:
         return None
     _req(isinstance(raw, Mapping))
     shas = {k: raw.get(k) for k in ("merge_commit_sha", "head_sha")}
     _req(all(sha is None or is_full_sha(sha) for sha in shas.values()))
+    source = {k: _opt_text(raw.get(k)) for k in _MERGE_SOURCE if raw.get(k) is not None}  # absent: not said (also older ones)
     return {"merged_at": _opt_iso(raw.get("merged_at")), "base_branch": _opt_text(raw.get("base_branch")),
-            **{k: sha and sha.lower() for k, sha in shas.items()}}
+            **{k: sha and sha.lower() for k, sha in shas.items()}, **source}
 
 
 def readiness_confirmed(has_required_checks: Optional[bool], ci: Mapping[str, Any], reviews: Mapping[str, Any],
@@ -381,7 +390,8 @@ def _merge(gate: Mapping[str, Any], fields: Mapping[str, Any], kept: Any) -> Opt
         return None
     at, sha, before = gate.get("merged_at"), gate.get("merge_commit_sha"), kept or {}
     read = {"merged_at": at if parse_iso_utc(at) is not None else None, "merge_commit_sha": sha if is_full_sha(sha) else None,
-            "head_sha": fields["head_sha"], "base_branch": fields["base_branch"]}
+            "head_sha": fields["head_sha"], "base_branch": fields["base_branch"],
+            **{k: text if _clean_text(text := gate.get(name)) else None for k, name in _MERGE_SOURCE.items()}}
     found = {k: v or before.get(k) for k, v in read.items()}
     return found if any(found.values()) else None
 
@@ -535,9 +545,12 @@ def gate_snapshot_tokens(targets: Iterable[Any]) -> tuple[tuple[str, tuple[int, 
 def capture_gate_snapshot(
     gate: Any, *, repo_slug: Any, forge: Any, change_id: Any, url: Optional[str] = None,
     entry_has_required_checks: Any = None, source: str = "change_gate", now: Optional[datetime] = None,
+    keep: Optional[Callable[[dict[str, Any]], Any]] = None, strict: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Best-effort: build and atomically persist the snapshot of one remote gate result. Never raises and never alters
-    ``gate``; ``None`` for the local forge, an unusable target or a failed write."""
+    ``gate``; ``None`` for the local forge, an unusable target or a failed write. ``keep`` first saves what must outlive the
+    snapshot of a merged Change; when that fails the snapshot is not written either, so the Change is read again. With
+    ``strict`` a store that fails raises `SnapshotUnsaved`."""
     if forge not in GATE_FORGES or not isinstance(gate, Mapping) or gate_snapshot_key(repo_slug, change_id) is None:
         return None
     try:
@@ -549,8 +562,12 @@ def capture_gate_snapshot(
         )
         if snapshot is None:
             return None
+        if keep is not None and snapshot["state"] == "merged":
+            keep(snapshot)
         write_gate_snapshot(snapshot)
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
         logger.debug("factonio gate snapshot: capture skipped: %s", exc)
+        if strict and isinstance(exc, (OSError, sqlite3.Error)):
+            raise SnapshotUnsaved("the Merge Gate snapshot could not be saved") from exc
         return None
     return snapshot

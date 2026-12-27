@@ -115,7 +115,7 @@ def deliver(entry: dict[str, Any], operation: str, body: dict[str, Any], call: d
     if route.policy != "ask":
         _refuse(409, operation, "stale_terms", f"{route.policy_field} is {route.policy} now, so Factonio does this itself. Nothing "
                                                "was written.")
-    if operation == "land" and call["method"] != _merge_method(entry):
+    if operation == "land" and call["method"] != _config.safe_resolve_repo_value(_config.resolve_merge_method, entry):
         _refuse(409, operation, "stale_terms", "The Repository's merge method changed since it was shown. Nothing was written.")
     decision = _policy.delivery_decision(entry, call, route, pins["workstream"])
     if decision is None:
@@ -127,13 +127,6 @@ def deliver(entry: dict[str, Any], operation: str, body: dict[str, Any], call: d
             "ok": False, "check": "state_unknown", "error": f"{_STORE_LOST} What this request did is not confirmed; confirm it "
                                                             "again to continue from the live state."})) from None
     return _answer(res, operation)
-
-
-def _merge_method(entry: dict[str, Any]) -> Optional[str]:
-    try:
-        return str(_config.resolve_merge_method(repo=entry))
-    except ValueError:
-        return None
 
 
 def _answer(res: dict[str, Any], operation: str) -> Any:
