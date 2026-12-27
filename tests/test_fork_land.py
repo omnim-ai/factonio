@@ -11,10 +11,12 @@ import json
 import sqlite3
 import subprocess
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Optional
 from unittest import mock
+from urllib.parse import quote
 
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests._env import WORKER_ORIGINS, worker_origin
@@ -28,6 +30,11 @@ OTHER = "f" * 40
 PAGE = {"pageInfo": {"hasNextPage": False, "endCursor": None}}
 
 
+def _now() -> str:
+    """The moment of a merge as a forge writes it."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 class _Land(_Fork):
     """A `_Fork` whose Changes can be gated and merged. ``facts`` is what the forge says about them; ``on`` / ``after`` also
     take ``merge``, ``gate`` and ``view``. ``merges`` holds the argv of every merge request."""
@@ -37,6 +44,7 @@ class _Land(_Fork):
         self.gate_tool, self.land_tool = ask_suite._tool(GATE), ask_suite._tool(LAND)
         self.facts: dict[str, Any] = {}
         self.merges: list[list[str]] = []
+        self.seen: dict[str, Any] = {}  # the Change read last
 
     # --- the forge ---
 
@@ -53,6 +61,9 @@ class _Land(_Fork):
         if "/pipelines/" in path or "/merge_requests/" in path:
             return self._gitlab(args, path)
         return super().forge(args, **kw)
+
+    def _bare(self) -> Path:
+        return self.fx.bares["fork" if self.repo == self.fx.config["fork_repo"] else "origin"]
 
     def _json(self, args: list[str], body: Any) -> Any:
         return subprocess.CompletedProcess(args, 0, json.dumps(body), "")
@@ -72,7 +83,7 @@ class _Land(_Fork):
         return str(self.facts.get("ci", "pass"))
 
     def _gitlab(self, args: list[str], path: str) -> Any:
-        assert path.startswith(("projects/me%2Fteam%2Fapp/", "projects/20/")), path
+        assert path.startswith((f"projects/{quote(self.repo, safe='')}/", "projects/20/")), path
         name = path.split("?")[0].rsplit("/", 1)[1]
         if name == "approvals":
             return self._json(args, {"approved": self.facts.get("approved", True)})
@@ -84,17 +95,18 @@ class _Land(_Fork):
             return self._json(args, rows[(at - 1) * 100:at * 100])
         if name == "jobs":
             return self._json(args, [{"name": "test", "status": {"pass": "success", "fail": "failed", "pending": "running"}[
-                self._ci()], "commit": {"id": self._sha(self.changes[0])}}])
+                self._ci()], "commit": {"id": self._sha(self.seen)}}])
         if name == "pipelines":
             return self._json(args, [])
         return self._fault("view", self.on) or self._json(args, self._mr(self._numbered(name)))
 
     def _numbered(self, number: Any) -> dict[str, Any]:
-        return next(c for c in self.changes if str(c["id"]) == str(number))
+        self.seen = next(c for c in self.changes if str(c["id"]) == str(number))
+        return self.seen
 
     def _graphql(self, args: list[str]) -> Any:
         values = dict(a.split("=", 1) for a in args if "=" in a)
-        assert f"{values['owner']}/{values['name']}" == self.fx.config["fork_repo"], values
+        assert f"{values['owner']}/{values['name']}" == self.repo, values
         found = self._fault("gate", self.on)
         if found is not None:
             return found
@@ -106,7 +118,8 @@ class _Land(_Fork):
         threads: dict[str, Any] = {**PAGE, "nodes": [thread] if self.facts.get("thread") and last else []}
         if self.facts.get("thread") and not last:  # the open thread is on the last page
             threads["pageInfo"] = {"hasNextPage": True, "endCursor": "next"}
-        node = {**self._pr(change), "mergeStateStatus": "CLEAN", "reviewThreads": threads,
+        tip = self.fx.ref(change["base"], self._bare())
+        node = {**self._pr(change), "baseRef": {"target": {"oid": tip}}, "mergeStateStatus": "CLEAN", "reviewThreads": threads,
                 "mergeable": {True: "MERGEABLE", False: "CONFLICTING", None: "UNKNOWN"}[self.facts.get("mergeable", True)],
                 "reviewDecision": "APPROVED" if self.facts.get("approved", True) else "CHANGES_REQUESTED",
                 "commits": {"nodes": [{"commit": {"oid": self._sha(change), "statusCheckRollup": {
@@ -129,12 +142,13 @@ class _Land(_Fork):
 
     def merge(self, change: dict[str, Any], squash: bool = True) -> None:
         """What the forge does for a merge request, or somebody in its web page."""
-        bare, head, base = self.fx.bares["fork"], self._sha(change), self.fork(change["base"])
+        bare, head = self._bare(), self._sha(change)
+        base = self.fx.ref(change["base"], bare)
         tree = _git(bare, "merge-tree", "--write-tree", base, head)
         change["merge"] = _git(bare, "-c", "user.name=f", "-c", "user.email=f@f", "commit-tree", tree, "-p", base,
                                *([] if squash else ["-p", head]), "-m", "landed")
         _git(bare, "update-ref", f"refs/heads/{change['base']}", change["merge"])
-        change.update(state="merged", sha=head, at="2026-12-26T12:00:00Z")
+        change.update(state="merged", sha=head, at=_now())
 
     # --- the caller's side ---
 
@@ -663,6 +677,41 @@ class TestForkLandGuard(_Case):
                 res = v.land()
             self.assertEqual((res["ok"], res["check"], v.lands()), (False, "state_unknown", []), res)
             self._landed(v, v.land())
+
+    def test_a_merged_unit_is_held_to_its_journey_ceiling_on_the_day_of_the_merge(self) -> None:
+        from tests.test_upstream_release import _journeys
+
+        today = datetime.now(timezone.utc).date()
+        with _fork(GITHUB, present=True, verified=False, kind=_Land) as v, mock.patch("factonio.repos._run_gh", v.forge):
+            _set_repo_field(v.fx.slug, integration_merge_policy="auto")
+            v.verified(run_mechanical_checks_fn=_journeys(v.integ, today))
+            self.assertTrue(v.publish()["published"])
+            with mock.patch("factonio.repos.publish_verify.utc_today", return_value=today + timedelta(days=1)):
+                self.assertIn("stale journey evidence", self._refused(v, "verify_state")["error"])
+                v.merge(v.changes[0])
+                self._landed(v, v.land())
+
+    def test_a_merged_unit_verified_again_on_a_later_day_is_recorded(self) -> None:
+        from tests.test_upstream_release import _journeys
+
+        tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _fork(config, present=True, verified=False, kind=_Land) as v, \
+                    mock.patch("factonio.repos._run_gh", v.forge):
+                _set_repo_field(v.fx.slug, integration_merge_policy="auto")
+                v.verified(run_mechanical_checks_fn=_journeys(v.integ))
+                self.assertTrue(v.publish()["published"])
+                v.move_base()
+                _git(v.fx.checkout, "fetch", "-q", str(v.fx.bares["fork"]), "integ:integ")
+                v.merge(v.changes[0])
+                self.assertIn("stale journey evidence", v.land()["error"])
+                with mock.patch("factonio.orchestrator.mechanical_verify.utc_today", return_value=tomorrow):
+                    v.finish(v.verify(run_mechanical_checks_fn=_journeys(v.fx.ref("integ"), day=tomorrow)))
+                self.assertIn("later than today", v.land()["error"])
+                with mock.patch("factonio.repos.publish_verify.utc_today", return_value=tomorrow):
+                    for _ in range(2):
+                        self._landed(v, v.land())
+                self.assertEqual(v.merges, [])
 
     def test_only_a_complete_row_of_an_earlier_landing_vouches_for_a_rebased_head(self) -> None:
         from factonio.trail import query_decisions_in_append_order

@@ -344,8 +344,10 @@ def build_change_gate_parser(p: Any) -> Any:
     p.add_argument("--verified-sha", default=None, help="HEAD the verdicts were given on (patch continuity).")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
     p.add_argument("--target", choices=list(DELIVERY_TARGETS), default=None,
-                   help="'integration' reads the Change on the configured fork (needs --workstream; not with --stack).")
-    p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail; required with --target integration.")
+                   help="'integration' reads the Change on the configured fork, 'upstream' the combined release of a "
+                        "Workstream with an integration branch (both need --workstream; not with --stack).")
+    p.add_argument("--workstream", default=None,
+                   help="Workstream for the Decision Trail; required for one with an integration branch.")
     return p
 
 
@@ -410,7 +412,7 @@ def _print_pr_gate(res: dict[str, Any]) -> None:
     if not res.get("ok"):
         print(f"Error: {res.get('error')}")
         sys.exit(1)
-    print(f"{_pr_gate_verdict(res)}: {res['repo']}#{res['change_id']} ({res['state']}, head={str(res['head_sha'])[:10]})")
+    print(f"{_pr_gate_verdict(res)}: {res.get('target_repo') or res['repo']}#{res['change_id']} ({res['state']}, head={str(res['head_sha'])[:10]})")
     print(f"  Checks: passed={len(res['checks']['passed'])} failed={len(res['checks']['failed'])} pending={len(res['checks']['pending'])}")
     print(
         f"  Review: decision={res.get('review_decision') or 'NONE'} "
@@ -528,11 +530,17 @@ def build_publish_change_parser(p: Any) -> Any:
                                  "non-hidden, non-symlink file inside it).")
     p.add_argument("--base", dest="base_branch", default=None, help="Change base branch (default: the Repository default).")
     p.add_argument("--draft", action="store_true", help="Open the Change as a draft.")
-    p.add_argument("--remote", default=None, help="Git remote to push to (default: origin; the configured fork with --target integration).")
+    p.add_argument("--remote", default=None, help="Git remote to push to (default: origin; the configured fork with --target "
+                        "integration; nothing is pushed with --from-integration).")
     p.add_argument("--target", choices=list(DELIVERY_TARGETS), default=None,
                    help="'integration' publishes a verified Unit to the configured fork, onto its Workstream's integration "
-                        "branch (needs --workstream; omit --base and --remote).")
-    p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail; required with --target integration.")
+                        "branch; 'upstream' with --from-integration opens its combined release (both need --workstream; "
+                        "omit --base and --remote).")
+    p.add_argument("--from-integration", action="store_true",
+                   help="With --target upstream: open the one Change of the fork's integration branch into the default "
+                        "branch. The fork must already be at --expected-head-sha.")
+    p.add_argument("--workstream", default=None,
+                   help="Workstream for the Decision Trail; required for one with an integration branch.")
     p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
     return p
 
@@ -544,11 +552,12 @@ def _named_delivery(args: Any, tool: str, call: dict[str, Any], effects: tuple[s
     the first of them; ``required`` says what a valid ``call`` needs. ``body_file`` is read only for a bound route."""
     from ..repos import deliver_bound
     from ..repos.publish_body import read_confined_body_file
+    from .agent_tools import effective_tool_policy
     from .agent_tools_delivery import resolve_call
     from .agent_tools_policy import delivery_decision, registered_entry
 
     refused = {"ok": False, "refused": True, **dict.fromkeys(effects, False), "target": args.target}
-    found = resolve_call(tool, call, args.workstream, lambda *_: "auto")
+    found = resolve_call(tool, call, args.workstream, effective_tool_policy)
     if found.refusal is not None:
         return {**refused, "check": found.refusal.check, "error": f"Refused before any {before}: {found.refusal}."}
     entry = registered_entry(args.repo)
@@ -591,7 +600,7 @@ def run_land_change(args: Any) -> dict[str, Any]:
 
 def _named_publication(args: Any) -> Optional[dict[str, Any]]:
     call = _given(args, "repo", "branch", "target", "expected_head_sha", "title", "base_branch", "remote", "body") | {
-        "draft": bool(args.draft)}
+        "draft": bool(args.draft), **({"from_integration": True} if args.from_integration else {})}
     return _named_delivery(
         args, "factonio_publish_change", call, ("published", "pushed", "created"), before="write", body_file=args.body_file,
         required="a full --expected-head-sha and single-line branch, title and Workstream")
@@ -600,7 +609,7 @@ def _named_publication(args: Any) -> Optional[dict[str, Any]]:
 def run_publish_change(args: Any) -> dict[str, Any]:
     from ..repos import publish_pr
 
-    named = None if args.target is None else _named_publication(args)
+    named = _named_publication(args) if args.target is not None or args.from_integration else None
     return named if named is not None else publish_pr(
         args.repo, args.branch, expected_head_sha=args.expected_head_sha, title=args.title, body=args.body,
         body_file=args.body_file, base_branch=args.base_branch, draft=bool(args.draft),
@@ -610,7 +619,7 @@ def run_publish_change(args: Any) -> dict[str, Any]:
 def print_publish(res: dict[str, Any]) -> None:
     if res.get("published"):
         state = "draft " if res.get("draft") else ""
-        print(f"Published {state}change {res['repo']}#{res['change_id']}: {res['url'] or '(no URL)'}")
+        print(f"Published {state}change {res.get('target_repo') or res['repo']}#{res['change_id']}: {res['url'] or '(no URL)'}")
         print(f"  {res['branch']} -> {res['base_branch']} at {res['head_sha']}")
         return
     label = "Refused" if res.get("refused") else "Error"
@@ -631,8 +640,8 @@ def build_land_change_parser(p: Any) -> Any:
     p.add_argument("--allow-stacked-merge", action="store_true", help="Land a stacked Change into its parent branch.")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
     p.add_argument("--target", choices=list(DELIVERY_TARGETS), default=None,
-                   help="'integration' lands a published Unit on the configured fork, onto its Workstream's integration branch "
-                        "(needs --workstream).")
+                   help="'integration' lands a published Unit on the configured fork, onto its Workstream's integration "
+                        "branch; 'upstream' lands that Workstream's published combined release (both need --workstream).")
     p.add_argument("--workstream", default=None,
                    help="Workstream for the Decision Trail; when several reviewed this Change, also the one whose "
                         "Verify round must pass.")
