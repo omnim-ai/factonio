@@ -5,6 +5,7 @@ request log. The refresh schedule's timing and every draft rule are unit-tested 
 from __future__ import annotations
 
 import json
+import time
 import unittest
 from typing import Any
 
@@ -66,6 +67,14 @@ def _list(**pools: int) -> str:
     return json.dumps({"revision": revision, "can_edit": True, "name_hint": "N", "capacity_hint": "C", "resources": rows})
 
 
+# Wait for the effect of one action. Focus can stay outside the surface when reopening Settings.
+EDIT = "s.actions['review-pools'] && s.focus === 'Name, pool 1'"
+REVIEW = "s.actions['confirm-pools']"
+CONFLICT = "s?.actions['keep-draft']"
+INVALID_NAME = "s.invalid[0]?.[0] === 'Name, pool 3' && s.focus === 'Name, pool 3'"
+STALE = "s?.states.includes('stale')"
+
+
 class _Session:
     """One page driven like a user."""
 
@@ -77,31 +86,53 @@ class _Session:
         self.page.goto(f"{self.base}/__harness/dashboard.html?{query}")
         if not host_nav:  # measure the page itself, without the mock host's own navigation column
             self.page.evaluate("document.head.insertAdjacentHTML('beforeend', '<style>.hd-nav{display:none!important}</style>')")
-        return self.read(300)
+        if "resources-legacy" in query:
+            return self.until("s?.states.includes('unsupported')")
+        if query.startswith(EDITOR):
+            return self.until("s?.tab === 'Settings' && s.actions['edit-pools']")
+        return self.until("s?.tab === 'Resources' && s.states.includes('content')")
 
-    def read(self, ms: int = 0) -> dict[str, Any]:
+    def until(self, ready: str) -> dict[str, Any]:
+        """Poll only observations; return the very snapshot that met the condition."""
+        end = time.monotonic() + 8
+        probe = f"(s => [!!({ready}), s])(document.querySelector('.fc2-res') ? {READ_JS} : null)"
+        while True:
+            done, state = self.page.evaluate(probe)
+            if done:
+                return state or {}
+            if time.monotonic() >= end:
+                raise AssertionError(f"Timed out waiting for {ready}: {state}")
+            time.sleep(0.02)
+
+    def read(self, ms: int) -> dict[str, Any]:
+        """A fixed observation window, e.g. to catch an unintended second activation."""
         self.page.settle(ms)
         return dict(self.page.evaluate(READ_JS))
 
-    def click(self, action: str, ms: int = 400) -> dict[str, Any]:
+    def click(self, action: str, ready: str) -> dict[str, Any]:
         self.page.evaluate(f"document.querySelector('.fc2-page [data-action={action}]').click()")
-        return self.read(ms)
+        return self.until(ready)
+
+    def remove(self) -> None:
+        count = self.page.evaluate("document.querySelectorAll('.fc2-res-row').length")
+        self.click("remove-pool", f"s.inputs.length === {2 * (count - 1)}")
 
     def mouse(self, x: float, y: float, count: int = 1) -> None:
         """One real left click at a point; `count` 2 is the second click of a double-click."""
         for kind in ("mousePressed", "mouseReleased"):
             self.page.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": count})
 
-    def section(self, value: str, ms: int = 400) -> dict[str, Any]:
-        """Open a Settings section by keyboard: `list` (no resource surface) or `policy`."""
-        self.page.evaluate(f"document.querySelector('.fc2-seg-btn[data-value={value}]').focus()")
-        self.page.press("Enter", ms)
-        return self.read() if value == "policy" else {}
+    def section(self, value: str, ready: str) -> dict[str, Any]:
+        """Leave for the list (no resource surface), or wait for the fresh policy reading."""
+        button = f"document.querySelector('.fc2-seg-btn[data-value={value}]')"
+        self.page.evaluate(f"{button}.focus()")
+        self.page.press("Enter", 0)
+        return self.until(f"{button}.ariaPressed === 'true' && ({ready})")
 
-    def press(self, *keys: str, ms: int = 400) -> dict[str, Any]:
-        for key in keys:
-            self.page.press(key, 60)
-        return self.read(ms)
+    def watch_key(self, key: str) -> dict[str, Any]:
+        """Watch for unintended writes after a key press, including a delayed reply."""
+        self.page.press(key, 60)
+        return self.read(400)
 
     def type(self, text: str) -> None:
         """Replace the focused input's text."""
@@ -111,96 +142,102 @@ class _Session:
     def focus(self, label: str) -> None:
         self.page.evaluate(f"document.querySelector('.fc2-res [aria-label={json.dumps(label)}]').focus()")
 
-    def run(self, js: str, ms: int = 100) -> dict[str, Any]:
-        self.page.evaluate(js)
-        return self.read(ms)
-
 
 def _board(s: _Session) -> dict[str, Any]:
     out = {"live": s.open(f"{BOARD}&scene=resources-live")}
     out["legacy"] = s.open(f"{BOARD}&scene=resources-legacy")
     out["legacy-settings"] = s.open(f"{EDITOR}&scene=resources-legacy")
     s.open(f"{BOARD}&scene=resources-stale")
-    out["stale"] = s.click("refresh-resources")
+    out["stale"] = s.click("refresh-resources", STALE)
     s.page.evaluate("document.querySelector('.fc2-res [data-action=retry]').focus()")
-    out["recovered"] = s.press("Enter")
+    s.page.press("Enter", 0)
+    out["recovered"] = s.until("s.status === 'Resources refreshed.' && s.focus === 'refresh-resources'")
     # Leave by keyboard (Settings opens its Repositories section, no resource surface), wait past a poll, come back.
     s.page.evaluate("document.querySelector('[role=tab][aria-selected=true]').focus(); 0")
-    s.page.press("ArrowRight", 200)
+    s.page.press("ArrowRight", 0)
+    s.until("s === null && document.querySelector('[role=tab][aria-selected=true]').innerText === 'Settings'")
     count = "[document.querySelector('[role=tab][aria-selected=true]').innerText, window.__harnessRequests.filter(r => r.path === '/v2/resources').length]"
     out["left"] = s.page.evaluate(count)
     s.page.settle(6_000)
     out["away"] = s.page.evaluate(count)
-    out["back"] = s.press("ArrowLeft")
+    s.page.press("ArrowLeft", 0)
+    out["back"] = s.until(f"s?.tab === 'Resources' && s.states.includes('content') && s.reads > {out['left'][1]}")
     out["polled"] = s.read(5_500)
     return out
 
 
 def _edit(s: _Session) -> dict[str, Any]:
     out = {"start": s.open(f"{EDITOR}&scene=resources-editor")}
-    out["open"] = s.click("edit-pools")
-    out["added"] = s.click("add-pool")
+    out["open"] = s.click("edit-pools", EDIT)
+    out["added"] = s.click("add-pool", "s.focus === 'Name, pool 3'")
     s.type("Linux")
-    s.page.press("Tab", 60)
+    s.page.press("Tab", 0)
+    s.until("s.focus === 'Capacity, pool 3'")
     s.type("8")
-    out["enter"] = s.press("Enter")
-    out["invalid"] = s.click("review-pools")
+    out["enter"] = s.watch_key("Enter")
+    out["invalid"] = s.click("review-pools", INVALID_NAME)
     s.type("linux")
     s.focus("Capacity, pool 1")
     s.type("6.5")
-    out["inexact"] = s.click("review-pools")
+    out["inexact"] = s.click("review-pools", "s.invalid[0]?.[0] === 'Capacity, pool 1' && s.focus === 'Capacity, pool 1'")
     s.type("6")
     s.focus("Remove pool 2")
-    out["removed"] = s.press("Enter")
-    out["review"] = s.click("review-pools")
-    out["review-enter"] = s.press("Enter")
-    out["back"] = s.press("Tab", "Enter")
-    out["again"] = s.click("review-pools")
-    out["saved"] = s.run("for (let i = 0; i < 3; i++) document.querySelector('.fc2-res [data-action=confirm-pools]').click()", 500)
-    s.click("edit-pools")
+    s.page.press("Enter", 0)
+    out["removed"] = s.until("s.inputs.length === 4 && s.focus === 'Name, pool 2'")
+    out["review"] = s.click("review-pools", "s.actions['confirm-pools'] && s.focus === 'fc2-res-review-h'")
+    out["review-enter"] = s.watch_key("Enter")
+    s.page.press("Tab", 0)
+    s.until("s.focus === 'back-to-edit'")
+    s.page.press("Enter", 0)
+    out["back"] = s.until(EDIT)
+    out["again"] = s.click("review-pools", REVIEW)
+    s.page.evaluate("for (let i = 0; i < 3; i++) document.querySelector('.fc2-res [data-action=confirm-pools]').click()")
+    out["saved"] = s.read(500)  # all three activations have had time to write
+    s.click("edit-pools", EDIT)
     for _ in range(2):
-        s.click("remove-pool", 60)
-    out["clear"] = s.click("review-pools")
-    out["cancelled"] = s.click("cancel-pools")
+        s.remove()
+    out["clear"] = s.click("review-pools", REVIEW)
+    out["cancelled"] = s.click("cancel-pools", "s.focus === 'edit-pools'")
     return out
 
 
 def _safety(s: _Session) -> dict[str, Any]:
     out: dict[str, Any] = {}
     s.open(f"{EDITOR}&scene=resources-policy-error")
-    s.click("edit-pools")
+    s.click("edit-pools", EDIT)
     s.type("chrome")
-    out["review"] = s.click("review-pools")
+    out["review"] = s.click("review-pools", REVIEW)
     s.page.evaluate("document.querySelector('.fc2-res [data-action=confirm-pools]').focus()")
-    out["policy-failed"] = s.click("recheck-doctor")
-    out["policy-back"] = s.press("Enter")
+    out["policy-failed"] = s.click("recheck-doctor", "s.actions.retry && s.focus === 'retry'")
+    s.page.press("Enter", 0)
+    out["policy-back"] = s.until("s.actions['review-pools'] && s.status.includes('Host list unchanged')")
     s.open(f"{EDITOR}&scene=resources-policy-error")
-    s.click("edit-pools")
-    s.click("review-pools")
+    s.click("edit-pools", EDIT)
+    s.click("review-pools", REVIEW)
     out["policy-event"] = s.read(5_000)
     # The next scheduled read fails under an open review; Retry then finds another host list.
     s.open(f"{EDITOR}&scene=resources-editor")
-    s.run(HOST_JS.format(list=_list(browser=4, gpu=2)))
-    s.click("edit-pools")
+    s.page.evaluate(HOST_JS.format(list=_list(browser=4, gpu=2)))
+    s.click("edit-pools", EDIT)
     s.type("chrome")
-    s.run("document.querySelector('.fc2-res [data-action=review-pools]').click(); window.__list = null", 0)
-    out["reviewed"] = s.read(400)
+    s.page.evaluate("document.querySelector('.fc2-res [data-action=review-pools]').click(); window.__list = null")
+    out["reviewed"] = s.until(REVIEW)
     out["read-failed"] = s.read(6_000)
     s.page.evaluate(f"window.__list = {_list(browser=4, gpu=2, macos=1)}")
-    out["conflict"] = s.click("retry")
-    out["kept"] = s.click("keep-draft")
+    out["conflict"] = s.click("retry", CONFLICT)
+    out["kept"] = s.click("keep-draft", "s.actions['review-pools'] && s.focus === 'review-pools'")
     return out
 
 
 def _draft(s: _Session, pools: int, removed: int, width: int = 1060) -> None:
     """Open the editor on `pools` pools of one slot each and drop the first `removed` of them from the draft."""
     s.open(f"{EDITOR}&scene=resources-editor", width, 2000)
-    s.run(HOST_JS.format(list=_list(**{f"p{i}": 1 for i in range(pools)})))
-    s.section("list")
-    s.section("policy")
-    s.click("edit-pools", 60)
+    s.page.evaluate(HOST_JS.format(list=_list(**{f"p{i}": 1 for i in range(pools)})))
+    s.section("list", "s === null")
+    s.section("policy", f"s?.actions['edit-pools'] && s.pools.length === {pools} && s.pools[0] === 'p0 1 slot'")
+    s.click("edit-pools", "s.actions['review-pools']")
     for _ in range(removed):
-        s.click("remove-pool", 60)
+        s.remove()
 
 
 def _double_click(s: _Session, delay: int, below: int, then: str) -> dict[str, Any]:
@@ -219,7 +256,7 @@ def _double_click(s: _Session, delay: int, below: int, then: str) -> dict[str, A
         out["then"] = s.read(400)
     else:
         s.page.evaluate("document.querySelector('.fc2-res [data-action=confirm-pools]')?.focus()")
-        out["then"] = s.press(then)
+        out["then"] = s.watch_key(then)
     return out
 
 
@@ -245,20 +282,20 @@ def _swap(s: _Session, press: str, width: int, pools: int, removed: int, target:
 
     def reach(capacity: int) -> None:
         if press == "back-to-edit":
-            s.click("review-pools")
+            s.click("review-pools", REVIEW)
         if press == "keep-draft":  # the host list gains (then changes) pool z; reopening the section reads it
             s.page.evaluate(f"window.__list = {_list(**{f'p{i}': 1 for i in range(pools)}, z=capacity)}; 0")
-            s.section("list")
-            s.section("policy")
+            s.section("list", "s === null")
+            s.section("policy", CONFLICT)
 
     # Rehearse the first click to learn where the two controls overlap, then return to the same layout.
     reach(1)
     (before,) = s.page.evaluate(BOXES_JS.format(press))
-    s.click(press)
+    s.click(press, REVIEW if press == "review-pools" else "s.actions['review-pools']")
     shared = [[max(before[0], b[0]), max(before[1], b[1]), min(before[2], b[2]), min(before[3], b[3])] for b in s.page.evaluate(BOXES_JS.format(target))]
     left, top, right, bottom = max(shared, key=lambda b: min(b[2] - b[0], b[3] - b[1]))
     if press == "review-pools":
-        s.click("back-to-edit")
+        s.click("back-to-edit", "s.actions['review-pools']")
     reach(2)
     x, y = (left + right) / 2, (top + bottom) / 2
     out: dict[str, Any] = {"pressed": s.page.evaluate(UNDER_JS.format(x, y) + "?.dataset.action")}
@@ -272,7 +309,7 @@ def _swap(s: _Session, press: str, width: int, pools: int, removed: int, target:
         out["then"] = s.read(400)
     else:
         s.page.evaluate(UNDER_JS.format(x, y) + "?.focus()")
-        out["then"] = s.press(then)
+        out["then"] = s.watch_key(then)
     return out
 
 
@@ -287,27 +324,28 @@ def _after(s: _Session) -> dict[str, Any]:
     out: dict[str, Any] = {case: _double_click(s, *case) for case in DOUBLE_CLICKS}
     # Leave while the save runs and come back after its answer.
     s.open(f"{EDITOR}&scene=resources-editor")
-    s.click("edit-pools")
-    s.click("remove-pool")
-    s.click("review-pools")
-    s.click("confirm-pools", 0)
-    s.section("list", 600)
-    out["returned"] = s.section("policy")
+    s.click("edit-pools", EDIT)
+    s.remove()
+    s.click("review-pools", REVIEW)
+    s.page.evaluate("document.querySelector('.fc2-res [data-action=confirm-pools]').click()")
+    s.section("list", "s === null")
+    s.page.settle(600)  # let the answer arrive off-page
+    out["returned"] = s.section("policy", "s?.status === 'Host pools saved.' && s.pools[0] === 'gpu 2 slots'")
     out["returned-focus"] = s.page.evaluate("document.activeElement.dataset.value")
     # Stay in the section, but move to a control outside the surface while the preview, then the save, runs.
-    s.run(HOST_JS.format(list=_list(gpu=2)))
+    s.page.evaluate(HOST_JS.format(list=_list(gpu=2)))
     s.page.evaluate(WRITE_JS.format(ms=300))
-    s.click("edit-pools")
+    s.click("edit-pools", "s.actions['review-pools']")
     for step in ("review-pools", "confirm-pools"):
         s.page.evaluate(f"document.querySelector('.fc2-res [data-action={step}]').focus()")
-        s.press("Enter", ms=0)
+        s.page.press("Enter", 60)
         s.page.evaluate("document.querySelector('.fc2-page [data-action=recheck-doctor]').focus()")
         out[f"moved {step}"] = s.read(600)
-    s.run(HOST_JS.format(list="null"))
-    s.section("list")
-    out["failed"] = s.section("policy")
+    s.page.evaluate(HOST_JS.format(list="null"))
+    s.section("list", "s === null")
+    out["failed"] = s.section("policy", STALE)
     s.page.evaluate(f"window.__list = {_list(other=9)}")
-    out["retried"] = s.click("retry")
+    out["retried"] = s.click("retry", "s.status === 'Resources refreshed.' && s.pools[0] === 'other 9 slots'")
     return out
 
 
@@ -316,15 +354,15 @@ def _fit(s: _Session) -> dict[str, Any]:
     for theme in ("dark", "light"):
         for width in (360, 1060):
             s.open(f"{BOARD}&scene=resources-stale&theme={theme}", width)
-            s.click("refresh-resources")
+            s.click("refresh-resources", STALE)
             out[f"board {theme} {width}"] = s.page.evaluate(FIT_JS)
             s.open(f"{EDITOR}&scene=resources-editor&theme={theme}", width)
-            s.click("edit-pools")
-            s.click("add-pool")
+            s.click("edit-pools", EDIT)
+            s.click("add-pool", "s.focus === 'Name, pool 3'")
             s.type("a" * 60)
             s.focus("Capacity, pool 3")
             s.type("8")
-            s.click("review-pools")
+            s.click("review-pools", INVALID_NAME)
             out[f"editor {theme} {width}"] = s.page.evaluate(FIT_JS)
     return out
 
@@ -336,19 +374,19 @@ def _shell(s: _Session) -> dict[str, Any]:
         for width in (360, 390, 480):
             s.open(f"{EDITOR}&scene=resources-editor&theme={theme}", width, 1000, host_nav=True)
             nav = s.page.evaluate("document.querySelector('.hd-nav').offsetWidth")
-            s.click("edit-pools")
+            s.click("edit-pools", EDIT)
             s.focus("Name, pool 1")
             s.type("chromium")
-            s.click("add-pool")
+            s.click("add-pool", "s.focus === 'Name, pool 3'")
             s.type("Linux")
             s.focus("Capacity, pool 3")
             s.type("8")
-            read = s.click("review-pools")
+            read = s.click("review-pools", INVALID_NAME)
             out[f"{theme} {width}"] = {"nav": nav, "read": read, "fit": s.page.evaluate(FIT_JS), "rows": s.page.evaluate(ROWS_JS)}
             # The same names in the conflict panel, the narrowest place the host list is shown.
-            s.run(HOST_JS.format(list=_list(browser=4, gpu=2, macos=1)))
-            s.section("list")
-            s.section("policy")
+            s.page.evaluate(HOST_JS.format(list=_list(browser=4, gpu=2, macos=1)))
+            s.section("list", "s === null")
+            s.section("policy", CONFLICT)
             out[f"{theme} {width}"]["listed"] = s.page.evaluate("[...document.querySelectorAll('.fc2-res-pairs code')].map(e => [e.textContent, e.getClientRects().length, e.offsetHeight])")
             out[f"{theme} {width}"]["conflict"] = s.page.evaluate(FIT_JS)["clipped"]
     return out

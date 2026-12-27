@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from tests import BYTECODE_DIR
 from tests._env import PLUGIN_CONFIG, PLUGIN_ROOT, isolated_hermes_home, profile_free_temp_root
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -70,14 +71,19 @@ out = {}
 '''
 
 
-def run_fresh(body: str, *, home: Path, **env: str) -> dict[str, Any]:
+def run_fresh(body: str, *, home: Path, cold: bool = False, **env: str) -> dict[str, Any]:
     """``out`` of ``body`` after the prelude, from a new interpreter whose only Hermes home is ``home``."""
     clean = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_")}
+    # -B alone still reads existing bytecode. Cold and revision tests need a separate, unwritten prefix.
+    clean.pop("PYTHONDONTWRITEBYTECODE", None)
+    clean["PYTHONPYCACHEPREFIX"] = str(home / "cold-bytecode" if cold else BYTECODE_DIR)
+    if cold:
+        clean["PYTHONDONTWRITEBYTECODE"] = "1"
     proc = subprocess.run(
-        [sys.executable, "-B", "-c", _PRELUDE + body + "\nprint('\\n' + json.dumps(out))"], capture_output=True,
+        [sys.executable, "-c", _PRELUDE + body + "\nprint('\\n' + json.dumps(out))"], capture_output=True,
         text=True, timeout=120, check=False,
         env={**clean, "HOME": str(home), "HERMES_HOME": str(home / ".hermes"), "HERMES_DISABLE_LAZY_INSTALLS": "1",
-             "HERMES_KANBAN_DB": str(home / ".hermes" / "kanban.db"), "PYTHONDONTWRITEBYTECODE": "1", **env})
+             "HERMES_KANBAN_DB": str(home / ".hermes" / "kanban.db"), **env})
     if proc.returncode:
         raise AssertionError(proc.stderr[-4000:])
     return dict(json.loads(proc.stdout.splitlines()[-1]))
@@ -93,8 +99,8 @@ class _FreshHome(unittest.TestCase):
         (plugins / "factonio").symlink_to(PLUGIN_ROOT)
         (self.home / ".hermes" / "config.yaml").write_text(PLUGIN_CONFIG, encoding="utf-8")
 
-    def fresh(self, body: str, **env: str) -> dict[str, Any]:
-        return run_fresh(body, home=self.home, **env)
+    def fresh(self, body: str, *, cold: bool = False, **env: str) -> dict[str, Any]:
+        return run_fresh(body, home=self.home, cold=cold, **env)
 
 
 class TestEagerWork(_FreshHome):
@@ -112,7 +118,7 @@ text = io.StringIO()
 with contextlib.redirect_stdout(text):
     info["handler_fn"](parser.parse_args(["list", "--json"]))
 out["list"] = json.loads(text.getvalue()); out["added"] = sorted(mods() - set(out["eager"]))
-''')
+''', cold=True)
         extra = {m for m in out["eager"] if not f"{m}.".startswith(EAGER_PACKAGES)} - EAGER_MODULES
         self.assertEqual(extra, set(), "registration must not load these: import them on first use")
         self.assertEqual(out["added"], [])
@@ -133,6 +139,21 @@ out["packs"] = r.STACK_PACK_REGISTRY.has("python"); out["parsers"] = r.REPORT_PA
 
 
 class TestRepeatedAndConcurrentUse(_FreshHome):
+    def test_fresh_processes_reuse_compilation_outside_the_checkout(self) -> None:
+        body = 'out["cache"] = sys.pycache_prefix; out["pid"] = os.getpid(); out["disabled"] = sys.dont_write_bytecode'
+        first, second = self.fresh(body), self.fresh(body)
+        self.assertNotEqual(first["pid"], second["pid"])
+        self.assertTrue(first["cache"])
+        self.assertEqual(first["cache"], second["cache"])
+        self.assertFalse(first["disabled"] or second["disabled"])
+        cache = Path(first["cache"]).resolve()
+        self.assertFalse(cache.is_relative_to(PLUGIN_ROOT))
+        self.assertFalse(cache.is_relative_to(self.home))
+        self.assertTrue(any(cache.rglob("*.pyc")))
+        cold = self.fresh(body, cold=True)
+        self.assertTrue(cold["disabled"])
+        self.assertFalse(Path(cold["cache"]).exists())
+
     def test_rediscovery_keeps_one_inventory_and_working_first_use(self) -> None:
         out = self.fresh('''
 runs = []
@@ -482,7 +503,7 @@ def has_b_module():
         (home / ".hermes" / "plugins").mkdir(parents=True)
         (home / ".hermes" / "plugins" / "factonio").symlink_to(home / "checkout")
         (home / ".hermes" / "config.yaml").write_text(PLUGIN_CONFIG, encoding="utf-8")
-        return home, run_fresh(self.CLAIM, home=home)
+        return home, run_fresh(self.CLAIM, home=home, cold=True)
 
     def test_cold_worker_gates(self) -> None:
         with self.subTest("updated right after registration, before any call"):
@@ -499,10 +520,10 @@ env = {k: v for k, v in os.environ.items() if k not in ("HERMES_KANBAN_TASK", "H
 out["owner"] = subprocess.run([sys.executable, "-B", "-c", OWNER], env=env, capture_output=True, text=True).stdout
 out["push"].append(gate(m, "terminal", push, "p2"))
 m = load(True); out["reloaded"] = complete("again")
-''', home=home, **env)
+''', home=home, cold=True, **env)
             fresh = run_fresh(self.WORKER + '''
 m = load(); out["complete"] = complete(); out["tool"] = merge_gate(); out["b_module"] = has_b_module()
-''', home=home, **env)
+''', home=home, cold=True, **env)
             self.assertTrue(running["cold"])
             for blocked in running["complete"]:
                 self.assertEqual(len(blocked), 1)
@@ -530,7 +551,7 @@ out["complete"] = complete(); out["push"] = gate(m, "terminal", dict(command="gi
 out["land"] = gate(m, "factonio_land_change", dict(repo="acme/x"), "c3"); out["tool"] = merge_gate()
 out["block"] = gate(m, "kanban_block", dict(kind="needs_input", reason="stuck"), "c4")
 out["loaded"] = sorted(mods() - before)
-''', home=home, **env)
+''', home=home, cold=True, **env)
             self.assertTrue(out["hooks"])
             for name in ("profile_only", "complete", "push"):
                 self.assertEqual(len(out[name]), 1, name)
