@@ -21,7 +21,7 @@ from ..config import config
 from ..foundation.validators import MISSING, PRESENT, is_full_sha
 from ..foundation.vocabulary import format_change_ref, on_fork
 from ..metrics.workstream_closure import SETTLED_CHANGE_STATES
-from ..metrics.workstream_summary import change_lifecycle, publish_target, unit_gate_snapshot
+from ..metrics.workstream_summary import WorkstreamProjection, change_lifecycle, publish_target, unit_gate_snapshot
 from ..metrics.workstream_summary.core import local_round_current, low_text
 from ..metrics.workstream_summary.holds import change_snapshot, unit_gate_hold
 from ..repos import binding_fields, first_base_refusal, fork_base_seen, fork_context
@@ -559,6 +559,17 @@ def _served(why: Optional[str], facts: WorkstreamFacts) -> Optional[str]:
 
 
 # --- pure: Units and the release ----------------------------------------------------------------------------------------
+
+
+def without_past_rounds(facts: WorkstreamFacts, project: Callable[[Sequence[Any]], WorkstreamProjection]) -> WorkstreamProjection:
+    """`workstream_projection` of the Cards without the combined rounds of an earlier integration branch: these are neither a Unit
+    nor the release now, and hold nothing."""
+    summary, units, panels = project(facts.cards)
+    past = {id(c) for u in units if (facts.delivery or DIRECT).was_combined(u) for c in u["cards"]}
+    if not past:
+        return summary, units, panels
+    state = project([c for c in facts.cards if id(c) not in past])[0]["state"]
+    return {**summary, "state": state}, [u for u in units if not any(id(c) in past for c in u["cards"])], panels
 
 
 def resolve(units: Sequence[Row], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:

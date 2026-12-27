@@ -382,13 +382,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     """``(detail, attention facts)`` of one workstream from one `workstream_projection` (pure)."""
     rows = facts.meta.get("governing_trail")
     # Each Unit's rounds and their attributed receipts decide its status, actions and detail (`build_unit`).
-    project = partial(workstream_projection, facts.workstream, meta={**facts.meta, UNIT_EVIDENCE: facts.evidence}, trail_rows=rows,
-                      arenas=facts.arenas)
-    summary, units, panels = project(facts.cards)
-    past = {id(c) for u in units if (facts.delivery or delivery.DIRECT).was_combined(u) for c in u["cards"]}
-    if past:  # rounds of an earlier integration branch: neither a Unit nor the release now, and they hold nothing
-        units = [u for u in units if not any(id(c) in past for c in u["cards"])]
-        summary = {**summary, "state": project([c for c in facts.cards if id(c) not in past])[0]["state"]}
+    summary, units, panels = delivery.without_past_rounds(facts, partial(
+        workstream_projection, facts.workstream, meta={**facts.meta, UNIT_EVIDENCE: facts.evidence}, trail_rows=rows, arenas=facts.arenas))
     rounds, retired = unit_round_facts(units, facts)  # one retirement decision: both countersigns, counts, items
     views = retry_limit.unit_views(facts.retry, facts.workstream, facts.cards, facts.attempts, facts.host_roots)
     spent = specialist_reruns.budget(facts, views)
