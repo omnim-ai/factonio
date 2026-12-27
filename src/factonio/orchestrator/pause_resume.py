@@ -325,7 +325,7 @@ def _hold_committed(conn: sqlite3.Connection, workstream: str, pause_id: str, ho
     """Re-read the hold Card after ``complete_task`` raised ``failure`` or returned false: completed, the release
     committed and ``failure`` (Hermes's post-commit work) is a warning; open, it raises; unreadable, `ReleaseUnknown`."""
     try:
-        committed = pause_id in released_hold_pauses(conn, workstream)
+        committed = pause_id in released_hold_pauses(conn, workstream, pause_id)
     except Exception as exc:
         raise ReleaseUnknown(f"completing the hold Card {hold_id} failed ({failure or 'refused'}) and whether it "
                              f"committed cannot be read ({exc})", workstream) from None
@@ -346,7 +346,7 @@ def _after_release(conn: sqlite3.Connection, workstream: str, pause_id: str, res
         for hold_id in rest:
             kanban_db.complete_task(conn, hold_id, result=HOLD_RELEASED_RESULT, summary=summary)
         left = open_holds(workstream_tasks(conn, workstream))
-        released = pause_id in released_hold_pauses(conn, workstream)
+        released = pause_id in released_hold_pauses(conn, workstream, pause_id)
     except Exception as exc:
         return [{"read": "the board kanban.db after the release", "error": str(exc)}]
     if not released:

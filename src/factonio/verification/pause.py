@@ -133,6 +133,13 @@ def released_pauses(holds: Iterable[Mapping[str, Any]]) -> set[str]:
     return {hold_pause(h) for h in holds if is_hold(h) and h["result"] == HOLD_RELEASED_RESULT and h["completed_at"]}
 
 
+def released_at(holds: Iterable[Mapping[str, Any]]) -> Optional[int]:
+    """When the pause of ``holds`` (its hold Cards, each with its board ``released_at``) ended: the last completion the
+    owner's resume made. The resume row is only intent. ``None`` when there is none or a time is malformed."""
+    times = [h["released_at"] for h in holds if released_pauses([h])]
+    return max(times) if times and all(type(t) is int for t in times) else None
+
+
 def settled_state(workstream: str, row: Optional[Mapping[str, Any]], holds: tuple[Collection[str], Collection[str]],
                   pause_of: Callable[[str], Optional[Mapping[str, Any]]], open_hold_ids: Sequence[str]
                   ) -> dict[str, Any]:
@@ -607,7 +614,7 @@ __all__ = [
     "FORGE_DECISIONS", "HOLD_RELEASED_RESULT", "NO_LONGER_DUE", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION",
     "RESUME_WORKSTREAM_DECISION", "RESUMING_RESULT", "SUPERSEDED_REASON", "TERMINAL_STATUSES", "VERIFY_CARD_PHASES", "build_handoff", "build_target", "card_phase", "forge_window_start",
     "forge_operations", "forge_write_intent", "hold_pause", "incomplete_result", "is_hold", "open_hold_pauses", "open_holds",
-    "released_pauses", "settled_state", "invalidated_reason", "missing_reviewers", "unknown_result",
+    "released_at", "released_pauses", "settled_state", "invalidated_reason", "missing_reviewers", "unknown_result",
     "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
     "pause_state", "pending_step", "counted", "published_build", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
     "round_lane_ids", "verification_key",

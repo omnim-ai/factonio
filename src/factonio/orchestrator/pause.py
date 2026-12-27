@@ -66,15 +66,10 @@ from ..verification.pause import (
     hold_pause,
     is_hold,
     listed_state,
-    open_hold_pauses,
-    open_holds,
-    pause_refusal,
-    released_pauses,
-    resumed_pause_id,
-    review_href,
-    settled_state,
+    open_hold_pauses, open_holds, pause_refusal,
+    released_at, released_pauses, resumed_pause_id, review_href, settled_state,
 )
-from .pause_owner import WorkstreamArchived, archived, listed_holds
+from .pause_owner import WorkstreamArchived, archived, listed_holds, open_hold_rows, pause_hold_rows
 
 _COLS = (f"id, title, status, assignee, body, skills, idempotency_key, branch_name, workspace_path, created_at, "
          f"started_at, completed_at, result, {KANBAN_WORKSTREAM_COLUMN} AS workstream")
@@ -94,12 +89,13 @@ def workstream_tasks(conn: sqlite3.Connection, workstream: str) -> list[dict[str
     return [dict(r) for r in rows]
 
 
-def _every_card_id(conn: sqlite3.Connection, workstream: str) -> list[str]:
-    """Every Card of ``workstream`` in any status, archived ones included: the Workstream's history exists on the
-    board whether or not its Cards are still live."""
+def _has_history(conn: sqlite3.Connection, workstream: str) -> bool:
+    """Whether ``workstream`` has a Card in any status, archived ones included, that this very spawn did not create."""
+    mine = created_in_this_hold()
     with board_errors(workstream):
-        rows = conn.execute(f"SELECT id FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ?", (workstream,)).fetchall()
-    return [str(r[0]) for r in rows]
+        rows = conn.execute(f"SELECT id FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? LIMIT ?",
+                            (workstream, len(mine) + 1)).fetchall()
+    return any(str(r[0]) not in mine for r in rows)
 
 
 def work_cards(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -116,14 +112,11 @@ def pause_holds(tasks: Iterable[Mapping[str, Any]], pause_id: str) -> list[str]:
             and hold_pause(t) == pause_id]
 
 
-def released_hold_pauses(conn: sqlite3.Connection, workstream: str) -> set[str]:
-    """The pause decision id of every hold Card the owner's resume completed (`release_holds`: ``done`` with
+def released_hold_pauses(conn: sqlite3.Connection, workstream: str, pause_id: str) -> set[str]:
+    """``{pause_id}`` when the owner's resume completed a hold Card of that pause (`release_holds`: ``done`` with
     `HOLD_RELEASED_RESULT`, archived later or not). A hold archived or completed any other way, or a missing one,
     releases no resume."""
-    rows = conn.execute(f"SELECT idempotency_key, assignee, result, completed_at FROM tasks WHERE "
-                        f"{KANBAN_WORKSTREAM_COLUMN} = ? AND idempotency_key LIKE ?",
-                        (workstream, f"{HOLD_KEY_PREFIX}%")).fetchall()
-    return released_pauses(dict(r) for r in rows)
+    return released_pauses(pause_hold_rows(conn, workstream, pause_id))
 
 
 def held_ids(conn: sqlite3.Connection, tasks: list[dict[str, Any]]) -> list[str]:
@@ -193,23 +186,35 @@ def _read_board(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any
 
 
 def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
-    """``{paused, decision, board}`` of ``workstream`` from its newest pause / resume row, checked against board
-    ``conn``; `StateUnknown` when it cannot be established. Cards this very spawn created under its lock hold are not
-    the Workstream's history. While a resume that recorded its row has not finished (`pause_state`), ``decision`` is
+    """``{paused, decision, board, released_at}`` of ``workstream`` from its newest pause / resume row, checked against
+    board ``conn``, of which it reads hold Cards only; `StateUnknown` when it cannot be established. Cards this very
+    spawn created under its lock hold are not the Workstream's history. While a resume that recorded its row has not finished (`pause_state`), ``decision`` is
     the pause it resumes and ``resuming`` its resume row. ``board`` is the board the Workstream lives on
-    (`recorded_board`), ``None`` for a Workstream the Trail has never seen."""
-    tasks = _read_board(conn, workstream)
+    (`recorded_board`), ``None`` for a Workstream the Trail has never seen, and ``released_at`` when the resume released
+    its pause (`verification.pause.released_at`)."""
+    with board_errors(workstream):
+        open_now = open_holds(open_hold_rows(conn, workstream))
     row, known, origin_board, has_origin = pause_row(workstream)
-    if not known and set(_every_card_id(conn, workstream)) - created_in_this_hold():
-        unknown = CardStateUnknown if open_holds(tasks) else WorkstreamUnrecorded
+    if not known and _has_history(conn, workstream):
+        unknown = CardStateUnknown if open_now else WorkstreamUnrecorded
         raise unknown(f"workstream {workstream!r} has Cards but no Decision Trail entries", workstream)
     board = recorded_board(row, origin_board, has_origin)
     resumed = resumed_pause_id(row) if row is not None else None
-    holds = _holds_of(conn, row, tasks) if row is not None and resumed else (set(), set())
-    state = settled_state(workstream, row, holds, partial(decision_row, workstream=workstream), open_holds(tasks))
+    holds = _holds_of(conn, row, resumed) if row is not None and resumed else []
+    state = settled_state(workstream, row, (open_hold_pauses(holds), released_pauses(holds)),
+                          partial(decision_row, workstream=workstream), open_now)
     if "unknown" in state:
         raise CardStateUnknown(state["unknown"], workstream)
-    return {**state, "board": board}
+    return {**state, "board": board, "released_at": released_at(holds)}
+
+
+@contextmanager
+def checked_state(workstream: str, board: Optional[str] = None) -> Iterator[tuple[sqlite3.Connection, dict[str, Any]]]:
+    """``(board connection, read_state)`` by the store checks of pause, resume and Card creation, read-only: a store that
+    refuses writes is unknown too."""
+    with board_errors(workstream), open_board_ro(board) as conn:
+        require_writable(workstream)
+        yield conn, read_state(conn, workstream)
 
 
 def recorded_board(row: Optional[Mapping[str, Any]], origin_board: Optional[str], has_origin: bool) -> Optional[str]:
@@ -281,14 +286,11 @@ def require_own_board(conn: sqlite3.Connection, workstream: str, state: Mapping[
         raise WorkstreamOnOtherBoard(workstream, str(state["board"]), here, action)
 
 
-def _holds_of(conn: sqlite3.Connection, row: Mapping[str, Any], tasks: list[dict[str, Any]]
-              ) -> tuple[set[str], set[str]]:
-    """``(open_hold_pauses, released_hold_pauses)`` on the board resume ``row`` recorded (``conn`` itself, or
-    read-only when another)."""
+def _holds_of(conn: sqlite3.Connection, row: Mapping[str, Any], pause_id: str) -> list[dict[str, Any]]:
+    """The hold Cards of ``pause_id`` on the board resume ``row`` recorded (``conn`` itself, or read-only when another)."""
     workstream = str(row["workstream"])
     with _pause_board(conn, row) as held_on, board_errors(workstream):
-        return (open_hold_pauses(tasks if held_on is conn else _read_board(held_on, workstream)),
-                released_hold_pauses(held_on, workstream))
+        return pause_hold_rows(held_on, workstream, pause_id)
 
 
 def card_refusal(conn: sqlite3.Connection, workstream: str, resume_of: Optional[str],
@@ -556,11 +558,8 @@ def governed_pause_snapshot(workstream: str, *, board: Optional[str] = None
     ``decision_id``, ``paused_at_ms``, ``actor``, ``why``, ``running``, ``held``, ``forge_operations``,
     ``review_href`` (no ``pending_decisions``), its Cards read on the governing board: the real path of the board the
     pause recorded, whichever board the caller names, where the caller counts the pending decisions too. Reads only;
-    `StateUnknown` when the state cannot be established, by the same store checks as pause, resume and Card creation
-    (a store that refuses writes is unknown too)."""
-    with board_errors(workstream), open_board_ro(board) as conn:
-        require_writable(workstream)
-        state = read_state(conn, workstream)
+    `StateUnknown` when the state cannot be established (`checked_state`)."""
+    with checked_state(workstream, board) as (conn, state):
         row = state["decision"]
         if not state["paused"]:
             return None, None

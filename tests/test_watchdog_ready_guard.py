@@ -12,12 +12,16 @@ import contextlib
 import io
 import json
 import os
+import re
 import sqlite3
+import statistics
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -35,6 +39,7 @@ DRIVER = "ses_driver_a"
 PR_COMMENT = "Opened https://github.com/acme/api/pull/7 from /home/worker/private-path"
 CONFIG = "plugins:\n  entries:\n    factonio:\n      allow_gateway_injection: true\n"
 START = 1_800_000_000
+EVENT_SQL = "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)"
 ORDINARY = frozenset({"kind", "reason", "run_id", "key"})
 
 
@@ -139,6 +144,23 @@ class Rig:
     def events(self, card: str, board: str = "default") -> list[str]:
         return [e.kind for e in self.kb("list_events", card, board=board)]
 
+    def event(self, card: str, kind: str, payload: Optional[str], count: int = 1, at: Optional[float] = None) -> None:
+        with contextlib.closing(sqlite3.connect(self.path())) as conn, conn:
+            conn.executemany(EVENT_SQL, [(card, kind, payload, int(self.now if at is None else at))] * count)
+
+    def comments(self, card: str, count: int = 513) -> None:
+        for _ in range(count):
+            self.kb("add_comment", card, "worker", "incidental")
+
+    def drag(self, card: str, *statuses: str) -> None:
+        """The dashboard's own moves, for which Hermes fires no hook."""
+        from hermes_cli.kanban_db_connect import connect_closing
+        from plugins.kanban.dashboard import plugin_api
+
+        with connect_closing(board="default") as conn:
+            for status in statuses:
+                assert plugin_api._set_status_direct(conn, card, status)
+
     # -- ticks and the public status --------------------------------------------------------------------------------------
 
     def tick(self, seconds: float = 60, board: str = "default", **kw: Any) -> Any:
@@ -176,6 +198,79 @@ class Rig:
     def notice(self, card: str, workstream: str = WS) -> Optional[str]:
         found = self.status(card, workstream)
         return None if found is None else found["notification"]
+
+
+class Meter:
+    """The SQLite work of every connection opened while it is on: steps, rows, characters returned and statements."""
+
+    def __init__(self, stack: contextlib.ExitStack) -> None:
+        self.on = False
+        self.reset()
+        meter, connect = self, sqlite3.connect
+
+        class Cursor(sqlite3.Cursor):
+            def _count(self, rows: list[Any]) -> list[Any]:
+                meter.rows += len(rows)
+                meter.chars += sum(len(v) for row in rows for v in tuple(row) if isinstance(v, (str, bytes)))
+                return rows
+
+            def fetchall(self) -> list[Any]:
+                return self._count(super().fetchall())
+
+            def fetchone(self) -> Any:
+                row = super().fetchone()
+                self._count([] if row is None else [row])
+                return row
+
+            def __next__(self) -> Any:
+                return self._count([super().__next__()])[0]
+
+        class Connection(sqlite3.Connection):
+            def execute(self, *args: Any) -> Any:
+                return self.cursor(Cursor).execute(*args)
+
+        def counted(path: Any, *args: Any, **kw: Any) -> Any:
+            if not self.on:
+                return connect(path, *args, **kw)
+            conn = connect(path, *args, factory=Connection, **kw)
+            conn.set_progress_handler(self._step, 1)
+            conn.set_trace_callback(lambda sql: self.statements.append((str(path), sql)))
+            return conn
+
+        stack.enter_context(mock.patch("sqlite3.connect", counted))
+
+    def _step(self) -> None:
+        self.steps += 1
+
+    def reset(self) -> None:
+        self.steps, self.rows, self.chars = 0, 0, 0
+        self.statements: list[tuple[str, str]] = []
+
+    def around(self, stack: contextlib.ExitStack, module: Any, name: str) -> None:
+        """Count while ``module.name`` runs, whoever calls it."""
+        real = getattr(module, name)
+
+        def run(*args: Any, **kw: Any) -> Any:
+            self.on = True
+            try:
+                return real(*args, **kw)
+            finally:
+                self.on = False
+        stack.enter_context(mock.patch.object(module, name, run))
+
+    def cost(self, run: Callable[[], Any]) -> dict[str, int]:
+        self.reset()
+        run()
+        return {"steps": self.steps, "rows": self.rows, "chars": self.chars}
+
+    def plans(self) -> dict[str, list[str]]:
+        """The plan of each distinct read of the last `cost`, by the tables it names."""
+        out = {}
+        for path, sql in self.statements:
+            if sql.startswith("SELECT") and "sqlite_master" not in sql:
+                with contextlib.closing(sqlite3.connect(path, uri=path.startswith("file:"))) as conn:
+                    out[re.sub(r"'(?:[^']|'')*'|\b\d{4,}\b", "?", sql)] = [r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+        return out
 
 
 def dump(path: Path) -> list[str]:
@@ -277,6 +372,98 @@ class ReadyGuardHistory(_Case):
                     card, payload, START + 100)
             self.none_held(card, f"never behind the governing {payload!r}")
         self.assertEqual(len(rig.requests), 1)
+
+    def test_neutral_traffic_keeps_a_current_refusal_its_key_and_its_one_request(self):
+        rig, seen = self.rig, {}
+        for route in ("keyed", "local"):
+            with self.subTest(route):
+                card, rig.requests = rig.card(route), []
+                rig.tick()
+                before, asked = rig.status(card), len(rig.requests)
+                rig.comments(card)
+                rig.kb("add_attachment", card, filename="log.txt", stored_path="/x/log.txt")
+                for kind in sorted(rules.NEUTRAL):
+                    rig.event(card, kind, "{}", 200)
+                rig.observe(card)
+                self.assertEqual(rig.status(card), before)
+                rig.restart(self.stack)
+                rig.observe(card)
+                self.assertEqual((rig.status(card), len(rig.requests)), (before, asked))
+                rig.now += 300
+                self.assertEqual(rig.status(card), before)
+                rig.now += 1
+                self.none_held(card, "expired, whatever was said since")
+                rig.tick()  # a new refusal, with more than is read since the last one: the same episode, never asked again
+                after = rig.status(card)
+                self.assertEqual((after["key"], after["notification"], len(rig.requests)), (before["key"], "unknown", asked))
+                seen[route] = {"before": before["notification"], "requests": asked}
+                rig.sql("UPDATE tasks SET status = 'done' WHERE id = ?", card)
+        self.assertEqual(seen, {"keyed": {"before": "accepted", "requests": 1}, "local": {"before": "unroutable", "requests": 0}})
+        show("history", case="513 comments, an attachment and 1000 neutral events", **seen)
+
+    def test_neutral_traffic_never_hides_what_superseded_the_refusal(self):
+        rig, seen = self.rig, {}
+
+        def reassigned(card: str) -> None:
+            assert rig.kb("assign_task", card, "someone") and rig.kb("assign_task", card, "factonio")
+
+        changes: dict[str, tuple[Callable[[str], Any], bool]] = {  # the change, and whether it leaves Ready provably
+            "reassigned": (reassigned, False), "dragged": (lambda c: rig.drag(c, "triage", "ready"), True),
+            "claimed": (lambda c: (rig.kb("claim_task", c), rig.reopen(c, "transient")), True),
+            "another guard": (lambda c: rig.event(c, "respawn_guarded", '{"reason": "recent_success"}'), False),
+            "malformed refusal": (lambda c: rig.event(c, "respawn_guarded", "not json"), False),
+            "malformed status": (lambda c: rig.event(c, "status", '{"status": "todo"'), False)}
+        for name, (change, leaves) in changes.items():
+            for count in (20, 513):
+                with self.subTest(name, comments=count):
+                    card, other = rig.card(), rig.card(pr=False)
+                    rig.sql("UPDATE tasks SET status = 'todo' WHERE id = ?", other)  # the tick starts no worker for it
+                    rig.requests = []
+                    rig.tick()
+                    before = rig.status(card)
+                    rig.sql("UPDATE tasks SET status = 'ready' WHERE id = ?", other)
+                    rig.event(card, "commented", "{}", count)
+                    change(other)
+                    rig.event(card, "commented", "{}", count)
+                    self.assertEqual(rig.status(card), before, "the same change of another Card")
+                    change(card)
+                    rig.event(card, "commented", "{}", count)
+                    self.none_held(card, "superseded")
+                    rig.observe(card)
+                    self.assertEqual(len(rig.requests), 1)
+                    rig.sql("UPDATE tasks SET status = 'done' WHERE id = ?", other)
+                    rig.kb("add_comment", card, "worker", PR_COMMENT)  # Hermes forgets the old one after a reassignment
+                    rig.tick()
+                    after = rig.status(card)
+                    new = leaves and count == 20  # past what is read, an exit cannot be proven: no second request
+                    self.assertEqual((after["key"] != before["key"], len(rig.requests)), (new, 1 + new))
+                    seen[f"{name}, {count} comments"] = {"requests": len(rig.requests), "after": after["notification"]}
+                    rig.sql("UPDATE tasks SET status = 'done' WHERE id = ?", card)
+        show("history", case="superseded among neutral events", **seen)
+
+    def test_the_search_behind_neutral_traffic_never_passes_unusable_evidence(self):
+        rig, card = self.rig, self.rig.card()
+        rig.tick()
+        rig.event(card, "commented", "{}", 513)
+        self.assertEqual(rig.notice(card), "accepted")
+        rig.event(card, "assigned", None, at=rig.now - 1)  # written later, stamped earlier: the clock stepped back
+        rig.event(card, "commented", "{}", 513)
+        self.none_held(card, "the later event governs")
+        rig.tick()
+        self.assertIsNotNone(rig.status(card))
+        rig.event(card, "commented", "{}", 513)
+        rig.event(card, "assigned", None, at=rig.now + 50)
+        rig.event(card, "commented", "{}", 513, at=rig.now + 60)
+        self.none_held(card, "a deciding event may hide behind neutral ones from the future")
+
+    def test_when_the_window_is_searched(self):
+        def unseen(at: Any, *, kind: str = "commented", count: int = rules.MAX_EVENTS + 1) -> bool:
+            events = [rules.Event(n, "commented", None, START) for n in range(count, 1, -1)]
+            return rules.decision_unseen([*events, rules.Event(1, kind, None, at)], START + 0.9)
+
+        self.assertEqual([unseen(START - age) for age in (-1, 0, 300, 301)], [False, True, True, False])
+        self.assertEqual([unseen(START, kind="assigned"), unseen(START, count=rules.MAX_EVENTS), unseen("x"), unseen(float(START))],
+                         [False] * 4)
 
 
 class ReadyGuardRouting(_Case):
@@ -537,8 +724,6 @@ class ReadyGuardLifecycle(_Case):
                 self.assertEqual((len(calls), self.rig.requests), (2, []))
 
     def test_pause_silences_and_resume_needs_a_new_refusal(self):
-        from factonio import trail
-
         rig, card = self.rig, self.rig.card()
         with mock.patch.object(rig.manager, "_hooks", {}):
             rig.tick()
@@ -546,9 +731,10 @@ class ReadyGuardLifecycle(_Case):
         states = {}
         for name, seconds, state in (("paused", 10, {"paused": True, "board": board}), ("resumed", 20, {"paused": False, "board": board}),
                                      ("elsewhere", 20, {"paused": False, "board": "/elsewhere/kanban.db"}),
-                                     ("unowned", 20, {"paused": False, "board": None})):
-            row = {"ts": trail.store.iso(trail.store.datetime.fromtimestamp(START + 60 + seconds, trail.store.timezone.utc))}
-            with mock.patch("factonio.orchestrator.pause.read_state", return_value={**state, "decision": row}):
+                                     ("unowned", 20, {"paused": False, "board": None}),
+                                     ("unproven release", None, {"paused": False, "board": board})):
+            released = {"decision": {"id": "d_1"}, "released_at": None if seconds is None else START + 60 + seconds}
+            with mock.patch("factonio.orchestrator.pause.read_state", return_value={**state, **released}):
                 rig.observe(card)
                 from factonio.orchestrator.panel import governing_scope
 
@@ -557,7 +743,7 @@ class ReadyGuardLifecycle(_Case):
                                    board="b", workstream=WS, card_id=card)
                 states[name] = [scope.state, rules.in_scope(found, scope)]
         self.assertEqual(states, {"paused": ["closed", False], "resumed": ["open", False], "elsewhere": ["closed", False],
-                                  "unowned": ["unknown", False]})
+                                  "unowned": ["unknown", False], "unproven release": ["unknown", False]})
         self.assertEqual(rig.requests, [])
         rig.tick()
         self.assertEqual(len(rig.requests), 1)
@@ -577,6 +763,65 @@ class ReadyGuardLifecycle(_Case):
         self.assertEqual(len(rig.requests), 1)
         rig.tick()
         self.assertEqual((len(rig.requests), rig.notice(card)), (2, "accepted"), "the hold took it out of Ready")
+
+    def test_only_a_refusal_after_the_hold_was_released_counts(self):
+        """The Card runs at the pause and comes back to Ready under it, so the dispatcher refuses it all along."""
+        from hermes_cli import kanban_db
+
+        from factonio.orchestrator import pause_actions, pause_resume
+
+        from factonio.trail.store import iso
+
+        rig, seen = self.rig, {}
+        self.stack.enter_context(mock.patch(  # the Trail on the rig's clock too, so the resume row's own time is comparable
+            "factonio.trail.decisions.now_iso", lambda: iso(datetime.fromtimestamp(rig.now, timezone.utc))))
+        interrupted = mock.patch.object(pause_resume, "release_holds", side_effect=RuntimeError("board write failed"))
+        parents = kanban_db._parents_satisfied
+
+        def refuse(card: str) -> None:
+            self.assertEqual(rig.tick(1).respawn_guarded, [(card, "active_pr")])
+
+        for name in ("before the resume", "during an interrupted resume", "while the release waits", "in the release's second"):
+            with self.subTest(name):
+                card, rig.requests = rig.card(pr=False), []
+                self.assertIsNotNone(rig.kb("claim_task", card))
+                rig.kb("add_comment", card, "worker", PR_COMMENT)
+                self.assertTrue(pause_actions.pause_workstream(WS)["paused"])
+                self.assertTrue(rig.kb("reclaim_task", card, reason="worker lost"))
+                if name == "before the resume":
+                    refuse(card)
+                with interrupted:
+                    self.assertTrue(pause_resume.resume_workstream(WS)["resume_incomplete"])
+                if name == "during an interrupted resume":
+                    refuse(card)
+                    self.none_held(card, "still paused")
+                    rig.now += 1
+                waited: list[str] = []
+
+                def wait(conn: Any, task_id: str, card: str = card, waited: list[str] = waited) -> bool:
+                    """The hold's completion took its time, and now waits for another writer: the dispatcher."""
+                    if not waited:
+                        waited.append(task_id)
+                        rig.now += 5
+                        refuse(card)
+                    return parents(conn, task_id)
+
+                with mock.patch.object(kanban_db, "_parents_satisfied", wait) if name == "while the release waits" \
+                        else contextlib.nullcontext():
+                    self.assertFalse(pause_resume.resume_workstream(WS)["paused"])
+                self.assertEqual(len(waited), name == "while the release waits")
+                if name == "in the release's second":
+                    self.assertEqual(rig.tick(0).respawn_guarded, [(card, "active_pr")])
+                rig.now += 1
+                self.none_held(card, "nothing refused it since the release")
+                rig.observe(card)
+                before = len(rig.requests)
+                refuse(card)
+                rig.tick()
+                seen[name] = {"before a new refusal": before, "after": len(rig.requests), "status": rig.notice(card)}
+                self.assertEqual(seen[name], {"before a new refusal": 0, "after": 1, "status": "accepted"})
+                rig.sql("UPDATE tasks SET status = 'done' WHERE id = ?", card)
+        show("lifecycle", case="refused around the release of the hold", requests=seen)
 
     def test_without_a_usable_store_or_provable_history_the_pm_still_sees_it(self):
         from factonio.config.ready_notices import notices_db_path
@@ -716,6 +961,80 @@ class ReadyGuardScope(_Case):
         with mock.patch.object(ready_guard, "open_kanban_ro", side_effect=AssertionError("no board read")):
             ready_guard.observe(rig.ctx, SimpleNamespace(respawn_guarded=[]), board="default", dry_run=False, scope_of=mock.Mock())
             self.assertEqual(ready_guard.status_findings(rig.path(), [{**served[0], "status": "running"}], scope_of=mock.Mock()), {})
+
+    @staticmethod
+    def _fill(rig: Rig, card: str, name: str, count: int) -> None:
+        """``count`` rows of history the Card's finding does not depend on."""
+        body, trail_db = "ordinary completed Card body" * 100, rig.home / "plugin-data/factonio/trail.db"
+        cards = ("INSERT INTO tasks (id, title, status, assignee, tenant, created_at, completed_at, result, idempotency_key, body) "
+                 "VALUES (?, 'history', 'done', ?, ?, 1, 2, 'resumed', ?, ?)")
+        rows = "INSERT INTO decisions (id, ts, workstream, decision, why) VALUES (?, ?, ?, 'note', ?)"
+        path, sql, values = {
+            "completed Cards": (rig.path(), cards, lambda n: (f"t_h{n}", "factonio", WS, None, body)),
+            "released holds of other pauses": (rig.path(), cards, lambda n: (f"t_h{n}", None, WS, f"factonio-pause:d_{n}", "")),
+            "Trail rows of the Workstream": (trail_db, rows, lambda n: (f"d_h{n}", f"2099-01-01T00:00:00.{n:06d}Z", WS, body)),
+            "Trail rows elsewhere": (trail_db, rows, lambda n: (f"d_h{n}", f"2099-01-01T00:00:00.{n:06d}Z", OTHER, body)),
+            "older neutral events": (rig.path(), EVENT_SQL, lambda n: (card, "commented", "{}", START - 90_000)),
+            "comments since the refusal": (rig.path(), EVENT_SQL, lambda n: (card, "commented", "{}", int(rig.now))),
+        }[name]
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+            conn.executemany(sql, map(values, range(count)))
+
+    def _measure(self, name: str, count: int, plans: dict[str, list[str]]) -> dict[str, Any]:
+        """The work of the first refusal's tick (a repeated one, after it, for a burst) and of the status finding."""
+        from factonio.orchestrator import pause_actions, pause_resume, ready_guard
+        from factonio.orchestrator.panel import governing_scope
+
+        with contextlib.ExitStack() as stack:
+            rig = Rig(stack)
+            meter = Meter(stack)
+            for reader in ("observe", "status_findings"):
+                meter.around(stack, ready_guard, reader)
+            card, burst = rig.card(), name == "comments since the refusal"
+            self.assertTrue(pause_actions.pause_workstream(WS)["paused"])
+            self.assertFalse(pause_resume.resume_workstream(WS)["paused"])  # its released hold is read from now on
+            if burst:
+                rig.tick()
+            self._fill(rig, card, name, count)
+            served = [{"id": card, "status": "ready", "workstream": WS}]
+            out: dict[str, Any] = {}
+            for reader, run, again in (
+                    ("tick", (lambda: rig.observe(card)) if burst else rig.tick, lambda: rig.observe(card)),
+                    ("status", lambda: rig.notice(card), lambda: ready_guard.status_findings(
+                        rig.path(), served, scope_of=lambda ws: governing_scope(ws, "default")))):
+                out[reader] = meter.cost(run)
+                plans.update(meter.plans())
+                taken = []
+                for _ in range(9):
+                    began = time.perf_counter()
+                    again()
+                    taken.append(time.perf_counter() - began)
+                out[reader]["warm_ms"] = round(statistics.median(taken) * 1000, 2)
+            self.assertEqual((len(rig.requests), rig.notice(card)), (1, "accepted"), "control: the path did its work")
+            return out
+
+    def test_the_whole_added_path_does_not_grow_with_history(self):
+        """Every connection counts: board, Trail, health checks and store."""
+        plans: dict[str, list[str]] = {}
+        base = self._measure("completed Cards", 0, plans)
+        show("scope", case="no history", work=base)
+        for name, count in (("completed Cards", 1000), ("completed Cards", 4000), ("released holds of other pauses", 1000),
+                            ("older neutral events", 20_000), ("Trail rows of the Workstream", 4000), ("Trail rows elsewhere", 4000)):
+            work = self._measure(name, count, plans)
+            show("scope", case=name, count=count, work=work)
+            # The capped event read runs in both snapshots of a first tick, whatever lies beyond it.
+            capped = 2 * (rules.MAX_EVENTS + 1) if name == "older neutral events" else 0
+            for reader, before in base.items():
+                with self.subTest(name, count=count, reader=reader):
+                    self.assertTrue(before["steps"] > 100 and before["rows"] > 5 and before["chars"] > 100, before)
+                    self.assertLess(work[reader]["steps"], before["steps"] + 60 + 15 * capped)
+                    self.assertLess(work[reader]["chars"], before["chars"] + 500 + 10 * capped)
+        burst = {count: self._measure("comments since the refusal", count, plans) for count in (513, 5130)}
+        show("scope", case="comments since the refusal", work=burst, query_plans=plans)
+        self.assertGreater(burst[513]["status"]["rows"], rules.MAX_EVENTS)
+        self.assertEqual(burst[513]["status"]["rows"], burst[5130]["status"]["rows"], "passed over in SQLite, never returned")
+        self.assertTrue({"decisions", "tasks", "task_events"} <= {w for sql in plans for w in re.findall(r"\w+", sql)}, plans)
+        self.assertEqual([(sql, p) for sql, plan in plans.items() for p in plan if re.match(r"SCAN (?!\(|CONSTANT)", p)], [])
 
     def test_it_writes_nothing_else_and_calls_no_model_or_forge(self):
         from factonio.summaries import set_plugin_llm

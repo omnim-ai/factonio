@@ -206,6 +206,32 @@ def listed_holds(path: Path, names: list[str]) -> tuple[Optional[str], Optional[
         return None, None
 
 
+# Every status but the terminal ones, as ranges of Hermes's ``(assignee, status)`` index: hold Cards are unassigned, so
+# neither finished Cards nor assigned ones are read. A status Hermes adds later still counts as open.
+_OPEN = ("status < 'archived'", "status > 'archived' AND status < 'done'", "status > 'done'")
+_OPEN_HOLDS_SQL = ("SELECT id, idempotency_key, assignee, status FROM tasks WHERE ("
+                   + " OR ".join(f"(assignee {none} AND {s})" for none in ("IS NULL", "= ''") for s in _OPEN)
+                   + f") AND +{KANBAN_WORKSTREAM_COLUMN} = ? AND +idempotency_key LIKE ?")
+# A pause's hold Cards by key. Hermes takes ``completed_at`` before it waits for the write lock, the ``completed`` event's
+# time under it, so only the event's shows that a refusal came after the release.
+_PAUSE_HOLDS_SQL = (f"SELECT idempotency_key, assignee, status, result, completed_at, max(completed_at, coalesce((SELECT "
+                    f"max(e.created_at) FROM task_events e WHERE e.task_id = tasks.id AND e.kind = 'completed' AND "
+                    f"e.created_at >= tasks.completed_at), completed_at)) AS released_at FROM tasks WHERE "
+                    f"(idempotency_key = ? OR (idempotency_key > ? AND idempotency_key < ?)) "
+                    f"AND +{KANBAN_WORKSTREAM_COLUMN} = ?")
+
+
+def open_hold_rows(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any]]:
+    """The Workstream's open hold Cards on ``conn``, without reading its other Cards."""
+    return [dict(r) for r in conn.execute(_OPEN_HOLDS_SQL, (workstream, f"{PAUSE_HOLD_KEY_PREFIX}%"))]
+
+
+def pause_hold_rows(conn: sqlite3.Connection, workstream: str, pause_id: str) -> list[dict[str, Any]]:
+    """The hold Cards of pause ``pause_id`` in any status (its key, or that key and ``:<n>``)."""
+    key = f"{PAUSE_HOLD_KEY_PREFIX}{pause_id}"
+    return [dict(r) for r in conn.execute(_PAUSE_HOLDS_SQL, (key, f"{key}:", f"{key};", workstream))]
+
+
 # --- Trail rows as resume facts ---------------------------------------------------------------------------------------
 
 

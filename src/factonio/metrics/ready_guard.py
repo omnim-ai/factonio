@@ -20,13 +20,13 @@ KIND = "ready_active_pr"
 GUARD_REASON = "active_pr"
 GUARD_EVENT = "respawn_guarded"
 WINDOW_S = 300  # a refusal older than this is stale
-MAX_EVENTS = 512  # newest events read per Card; a longer gap leaves the episode unproven
+MAX_EVENTS = 512  # newest events read per Card; a longer gap leaves the episode unproven unless it is remembered
 
 Notification = Literal["not_attempted", "unroutable", "refused", "unknown", "accepted"]
 Receipt = Literal["reserved", "unroutable", "refused", "unknown", "accepted"]
 
 # Events that say nothing about whether the Card is dispatchable. Any kind not listed here supersedes an older refusal.
-_NEUTRAL = frozenset({"commented", "attached", "attachment_removed", "edited", "reprioritized"})
+NEUTRAL = frozenset({"commented", "attached", "attachment_removed", "edited", "reprioritized"})
 # Events that prove the Card was not unclaimed Ready (``status`` counts by its payload). Anything else ends no episode.
 _EXITS = frozenset({
     "created", "imported", "claimed", "spawned", "reclaimed", "crashed", "timed_out", "stale", "gave_up", "blocked",
@@ -58,7 +58,7 @@ class Mark(NamedTuple):
 
 
 class Scope(NamedTuple):
-    """The Workstream's governing state on this board. ``resumed_at``: when its last pause ended, if it had one."""
+    """The Workstream's governing state on this board. ``resumed_at``: when its last pause was released, if it had one."""
 
     state: Literal["open", "closed", "unknown"]  # closed: paused, or its Cards live on another board
     resumed_at: Optional[float] = None
@@ -95,9 +95,16 @@ def _exits(event: Event) -> bool:
     return event.kind in _EXITS
 
 
+def decision_unseen(events: Sequence[Event], now: float) -> bool:
+    """May a left-out event decide? ``events`` as read, newest first: all neutral, and the oldest one inside the window. An
+    older one shows that the whole window was read; a future or malformed one, that a later event may be left out."""
+    return (len(events) > MAX_EVENTS and all(e.kind in NEUTRAL for e in events)
+            and type(events[-1].at) is int and 0 <= int(now) - events[-1].at <= WINDOW_S)
+
+
 def _current_guard(events: Sequence[Event], now: float) -> Optional[Event]:
     """The newest deciding event when it is a valid recent ``active_pr`` refusal; never one behind it."""
-    newest = next((e for e in events if e.kind not in _NEUTRAL), None)
+    newest = next((e for e in events if e.kind not in NEUTRAL), None)
     if newest is None or newest.kind != GUARD_EVENT or _payload(newest).get("reason") != GUARD_REASON:
         return None
     return newest if type(newest.at) is int and 0 <= int(now) - newest.at <= WINDOW_S else None
@@ -106,7 +113,8 @@ def _current_guard(events: Sequence[Event], now: float) -> Optional[Event]:
 def look(events: Sequence[Event], mark: Optional[Mark], now: float, *, board: str, workstream: str, card_id: str
          ) -> Optional[Look]:
     """The current refusal of one Card, ``None`` without one. ``events``: its newest ones, at most ``MAX_EVENTS + 1``,
-    reaching back past ``mark`` when there is one; the extra one shows that older events were left out."""
+    reaching back past ``mark`` when there is one, and the decision `decision_unseen` asked for; more than ``MAX_EVENTS``
+    show that older events were left out. The remembered refusal itself needs no history: nothing lies between."""
     whole = len(events) <= MAX_EVENTS
     ordered = sorted(events, key=lambda e: e.id, reverse=True)
     guard = _current_guard(ordered, now)
@@ -115,7 +123,8 @@ def look(events: Sequence[Event], mark: Optional[Mark], now: float, *, board: st
     seen = mark.guard_id if mark is not None else 0
     left = next((e.id for e in ordered if seen < e.id < guard.id and _exits(e)), None)
     if mark is not None and left is None:
-        return Look(mark.episode, guard.id, guard.at, not whole, whole)
+        proven = whole or guard.id <= seen
+        return Look(mark.episode, guard.id, guard.at, not proven, proven)
     identity = json.dumps([KIND, board, workstream, card_id, left or 0])
     return Look(hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32], guard.id, guard.at, True,
                 whole or left is not None)

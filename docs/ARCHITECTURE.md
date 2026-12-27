@@ -209,12 +209,18 @@ Hermes keeps a Ready Card unstarted while a recent comment links a pull request,
 callback passes those Cards to [orchestrator/ready_guard.py](../src/factonio/orchestrator/ready_guard.py) before its own scan
 throttle. The tick only names candidates. The rules in [metrics/ready_guard.py](../src/factonio/metrics/ready_guard.py) (Pure
 Core) decide from the Card's newest board events, at most 513 per Card. A refusal counts for 300 seconds, and any later deciding
-event supersedes it. Only a proven exit from unclaimed Ready ends an episode.
+event supersedes it. Only a proven exit from unclaimed Ready ends an episode. When comments and other neutral events fill those
+513, one more indexed read finds the latest deciding event of the last 300 seconds. It returns one row and its work grows only with
+the Card's events in that window. It keeps a current finding visible, but proves no new episode, so it never allows a request.
 
 - **One request per episode.** `ready_notices.db` keeps one row per board generation, Workstream and Card. The transaction that
   reserves the request reads the Card, its Workstream's pause and governing board (`panel.governing_scope`) and its subscriptions
   again, and commits before the send. A crash or an unclear answer then reads `unknown`, and nothing is sent twice. Without the
   store, or when the episode's start cannot be proven, nothing is sent.
+- **Pause.** `panel.governing_scope` and the pause summary share one checked read, `pause.checked_state`. A refusal counts only
+  after the owner's resume released the hold Card, not from the resume row, which is only intent. The read finds hold Cards by
+  index and the Workstream's pause and origin rows by the Trail's partial index `idx_decisions_governing`, so finished Cards and
+  other Trail rows cost nothing. A `trail.db` without that index gives the same answers, slower, until its next write adds it.
 - **Status.** `workstream_status` projects the same rules read-only, so the finding appears even when no request was possible. It
   goes away when the refusal is stale, superseded or paused.
 - **Which Cards have a route.** Hermes accepts a session key only, and Factonio never builds one:

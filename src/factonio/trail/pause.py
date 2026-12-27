@@ -30,6 +30,8 @@ from .store import (
 )
 
 _LATEST_SQL = "SELECT * FROM decisions WHERE decision IN ({decisions}) AND {ws} IN ({names}) ORDER BY ts DESC, rowid DESC"
+_NEWEST_SQL = ("SELECT * FROM (SELECT *, rowid AS seq FROM decisions WHERE {ws} = ? AND decision = '{decision}' "
+               "ORDER BY ts DESC, rowid DESC LIMIT 1)")
 _CHUNK = 400  # well under SQLite's bound-variable limit
 T = TypeVar("T")
 
@@ -45,6 +47,16 @@ def _require_store(path: Path, *, write_probe: bool = False) -> None:
 
 def _decision_params() -> tuple[str, list[str]]:
     return ", ".join("?" for _ in WORKSTREAM_PAUSE_DECISIONS), list(WORKSTREAM_PAUSE_DECISIONS)
+
+
+def newest_on(conn: sqlite3.Connection, workstream: str, decisions: tuple[str, ...]) -> Optional[sqlite3.Row]:
+    """The Workstream's newest row named in ``decisions`` (constants `store.GOVERNING_INDEX` covers, so the rest of its
+    Trail is not read)."""
+    col = workstream_column(conn, "decisions")
+    sql = " UNION ALL ".join(_NEWEST_SQL.format(ws=col, decision=name) for name in decisions)
+    row: Optional[sqlite3.Row] = conn.execute(f"{sql} ORDER BY ts DESC, seq DESC LIMIT 1",
+                                              [workstream] * len(decisions)).fetchone()
+    return row
 
 
 def latest_on(conn: sqlite3.Connection, names: list[str]) -> dict[str, dict[str, Any]]:
@@ -118,7 +130,8 @@ def pause_row(workstream: str, *, db_path: Optional[Path] = None
             col = workstream_column(conn, "decisions")
             known = conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone()
             board, has_origin = origin_board_on(conn, workstream)
-            return latest_on(conn, [workstream]).get(workstream), known is not None, board, has_origin
+            row = newest_on(conn, workstream, WORKSTREAM_PAUSE_DECISIONS)
+            return None if row is None else row_to_dict(row), known is not None, board, has_origin
 
 
 def origin_board_on(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[str], bool]:
@@ -131,9 +144,7 @@ def origin_board_on(conn: sqlite3.Connection, workstream: str) -> tuple[Optional
 
 def origin_on(conn: sqlite3.Connection, workstream: str) -> Optional[sqlite3.Row]:
     """The Workstream's newest origin row (its start entry, or the board its first Card recorded) on ``conn``."""
-    col = workstream_column(conn, "decisions")
-    return conn.execute(f"SELECT * FROM decisions WHERE decision IN (?, ?) AND {col} = ? ORDER BY ts DESC, rowid DESC "
-                        "LIMIT 1", (*ORIGIN_DECISIONS, workstream)).fetchone()
+    return newest_on(conn, workstream, ORIGIN_DECISIONS)
 
 
 def decision_row(decision_id: str, workstream: str, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
