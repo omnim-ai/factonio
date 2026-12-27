@@ -7,12 +7,14 @@ result is normalized into `ports` shapes; policy, trail rows and the Information
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import subprocess
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 from urllib.parse import quote, urlencode
 
 from ...foundation.git_cli import run_glab
@@ -64,6 +66,7 @@ from .common import (
     require_ok,
     same_repo_path,
     shell_command,
+    sole_start,
     text_field,
     validated_close,
     validated_land,
@@ -293,12 +296,16 @@ class GitLabForgeAdapter:
         endpoint = f"{project or self._project(repo)}{path}"
         return self._glab(repo, ["api", "--method", method, endpoint, *fields], timeout=60)
 
+    def _page(self, repo: RepoIdentity, path: str, query: Mapping[str, str], page: int, *,
+              project: Optional[str] = None) -> subprocess.CompletedProcess:
+        params = urlencode({**query, "per_page": str(PAGE_SIZE), "page": str(page)})
+        return self._api(repo, f"{path}?{params}", project=project)
+
     def _paged(self, repo: RepoIdentity, path: str, query: Mapping[str, str], *, limit: int = 0,
                project: Optional[str] = None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for page in range(1, MAX_PAGES + 1):
-            params = urlencode({**query, "per_page": str(PAGE_SIZE), "page": str(page)})
-            batch = json_list(self._api(repo, f"{path}?{params}", project=project), f"glab api {path}")
+            batch = json_list(self._page(repo, path, query, page, project=project), f"glab api {path}")
             rows += batch
             if len(batch) < PAGE_SIZE or (limit and len(rows) >= limit):
                 return rows[:limit] if limit else rows
@@ -389,15 +396,26 @@ class GitLabForgeAdapter:
         all pushes to the project around that day; ``None`` when they name none, or more than one. The ``diff_refs`` of the merge
         request never tell: GitLab renews them some time after the branch moved."""
         days = {name: day for name, day in zip(("after", "before"), days_around(merged.merged_at), strict=True) if day}
+        landing = {"ref_type": "branch", "ref": merged.base_branch, "commit_to": merged.merge_sha or merged.head_sha}
         try:
-            events = self._paged(repo, "/events", {"action": "pushed", **days})
+            return sole_start([push.get("commit_from") for push in self._pushes(repo, days) if landing.items() <= push.items()])
         except ForgeError:
             return None
-        landing = {"ref_type": "branch", "ref": merged.base_branch, "commit_to": merged.merge_sha or merged.head_sha}
-        starts = {full_sha_or_none(push.get("commit_from")) for push in (dict_field(e, "push_data") for e in events)
-                  if landing.items() <= push.items()}
-        base = starts.pop() if len(starts) == 1 else None
-        return base if base and base.strip("0") else None  # all zeros: the push created the branch
+
+    def _pushes(self, repo: RepoIdentity, days: Mapping[str, str]) -> Iterator[dict[str, Any]]:
+        """Every push to the project within ``days``, however many pages that takes. A page that cannot be read, or that came
+        before, raises `ForgeError`."""
+        seen_pages: set[str] = set()
+        for page in itertools.count(1):
+            proc = self._page(repo, "/events", {"action": "pushed", **days}, page)
+            rows = json_list(proc, "glab api events", strict=True)
+            digest = sha256(proc.stdout.encode()).hexdigest()
+            if digest in seen_pages:
+                raise ForgeError(f"glab api events page {page} repeats an earlier one")
+            seen_pages.add(digest)
+            yield from (dict_field(row, "push_data") for row in rows)
+            if len(rows) < PAGE_SIZE:
+                return
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
         iid = self._iid(change_id)

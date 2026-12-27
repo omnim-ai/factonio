@@ -7,7 +7,7 @@ import json
 import shlex
 import subprocess
 from datetime import timedelta
-from typing import Any, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from ...foundation.ports import (
     ChangeId,
@@ -21,7 +21,7 @@ from ...foundation.ports import (
     LandResult,
     RepoIdentity,
 )
-from ...foundation.validators import require_clean_str, validate_change_id, validate_full_sha
+from ...foundation.validators import full_sha_or_none, require_clean_str, validate_change_id, validate_full_sha
 from ...foundation.vocabulary import CLOSE_CHANGE_REASONS, MERGE_METHODS, parse_iso
 
 
@@ -54,9 +54,10 @@ def json_object(proc: subprocess.CompletedProcess, what: str) -> dict[str, Any]:
     return data
 
 
-def json_list(proc: subprocess.CompletedProcess, what: str) -> list[dict[str, Any]]:
+def json_list(proc: subprocess.CompletedProcess, what: str, *, strict: bool = False) -> list[dict[str, Any]]:
+    """The objects of a decoded JSON list; anything else in it is dropped, or raises `ForgeError` when ``strict``."""
     data = json_output(proc, what)
-    if not isinstance(data, list):
+    if not isinstance(data, list) or (strict and not all(isinstance(item, dict) for item in data)):
         raise ForgeError(f"{what} returned an unexpected payload")
     return [item for item in data if isinstance(item, dict)]
 
@@ -82,6 +83,14 @@ def forge_sha(value: Any, what: str) -> str:
         return validate_full_sha(value, what)
     except ValueError as exc:
         raise ForgeError(str(exc)) from None
+
+
+def sole_start(starts: Iterable[Any]) -> Optional[str]:
+    """The one commit that every record of a landing says its branch was at before; ``None`` when they differ, or when one names
+    no commit (all zeros: the branch was created)."""
+    found = {full_sha_or_none(start) for start in starts}
+    start = found.pop() if len(found) == 1 else None
+    return start if start and start.strip("0") else None
 
 
 def days_around(merged_at: Optional[str]) -> tuple[str, str]:

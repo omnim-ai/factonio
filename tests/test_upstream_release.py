@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import json
 import sqlite3
 import subprocess
@@ -21,7 +22,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from tests._env import WORKER_ORIGINS, worker_origin
 from tests._repo_fixtures import _git, _set_repo_field, _trail_rows
 from tests.test_fork_land import _Land, _now, LAND, OTHER
-from tests.test_fork_publish import _failed, _fork, _losing, _rejected, FORGES, PROJECTS, PUBLISH
+from tests.test_fork_publish import _failed, _fork, _losing, _rejected, FORGES, PROJECTS, PUBLISH, ZERO
 from tests.test_integration_delivery import _prompting
 from tests.test_integration_verify import _checks, PANEL, POLICY
 from tests.test_integration_workflow import _Flow, _run, GITHUB
@@ -38,6 +39,12 @@ def _journeys(base: str, review_by: Optional[date] = None, day: Optional[date] =
                                             "ceiling_ms": 3000, "review_by": review_by.isoformat()}
     fields = journey_receipt_fields([_hook_result(_journey("app.cold", **ceiling), as_of=as_of)], base)
     return lambda *_, **__: {**_checks()(), **fields}
+
+
+def _push(ref: str, before: Any, after: str) -> dict[str, Any]:
+    """What GitLab records of one push to a branch."""
+    return {"action_name": "pushed to", "push_data": {"action": "pushed", "ref_type": "branch", "ref": ref, "commit_from": before,
+                                                      "commit_to": after}}
 
 
 class _Release(_Land):
@@ -65,7 +72,9 @@ class _Release(_Land):
             assert self._asked(args, path) == self.upstream and "action=pushed&" in path, path
             asked = parse_qs(urlsplit(path).query)
             size, page = int(asked["per_page"][0]), int(asked["page"][0])
-            return self._fault("events", self.on) or self._json(args, self.events[(page - 1) * size:page * size])
+            first = (page - 1) * size
+            rows = [{"id": len(self.events) - at, **e} for at, e in enumerate(self.events[first:first + size], first)]
+            return self._fault("events", self.on) or self._json(args, rows)
         if "/pipelines/" not in path:  # those of the Change just read
             self._ask(self._asked(args, path))
         if path.count("/") == 1:
@@ -111,14 +120,8 @@ class _Release(_Land):
         return named.removeprefix("https://gitlab.com/") if args[0] != "api" else self.repo
 
     def _open(self, args: list[str], asked: dict[str, Any]) -> Any:
-        self.creates.append((args, asked["title"]))
-        found = self._fault("create", self.on)
-        if found is not None:
-            return found
-        made = self.change(asked["source_branch"], asked["target_branch"], asked["title"].startswith("Draft: "))
-        late = self._fault("create", self.after)
-        return late if late is not None else self._json(args, self._mr(made)) if args[0] == "api" else \
-            subprocess.CompletedProcess(args, 0, self.url(made), "")
+        return self._made(args, asked["title"], asked["source_branch"], asked["target_branch"], asked["title"].startswith("Draft: "),
+                          (lambda made: self._json(args, self._mr(made))) if args[0] == "api" else None)
 
     def _mr(self, c: dict[str, Any]) -> dict[str, Any]:
         found = super()._mr(c)
@@ -139,9 +142,7 @@ class _Release(_Land):
 
     def _pushed(self, before: str) -> None:
         self.origin = self.fx.remotes()[0]
-        self.events.insert(0, {"action_name": "pushed to", "push_data": {
-            "action": "pushed", "ref_type": "branch", "ref": "main", "commit_from": before,
-            "commit_to": self.fx.ref("main", self.fx.bares["origin"])}})
+        self.events.insert(0, _push("main", before, self.fx.ref("main", self.fx.bares["origin"])))
 
     def outside(self, shape: str) -> None:
         """Somebody merges the open release in the forge's web page. A fast-forward makes no commit, and GitLab names none."""
@@ -967,20 +968,86 @@ class TestUpstreamReleaseProof(_Case):
                 self.assertEqual(v.merges, [])
 
     def test_later_history_never_hides_the_upstream_before_a_merge(self) -> None:
-        for forge, upstream in (("github", "unmoved"), ("gitlab", "unmoved"), ("github", "moved")):
-            with self.subTest(forge=forge, upstream=upstream), self._measured(FORGES[forge], 2) as v:
-                if upstream == "moved":
-                    v.move_upstream()
-                v.outside("rebase" if forge == "github" else "fast-forward")
-                v.activity[:0] = [{"before": OTHER, "after": OTHER}] * 250
-                v.events[:0] = [{"push_data": {"action": "pushed", "ref_type": "branch", "ref": "other", "commit_from": OTHER,
-                                               "commit_to": v.head}}] * 250
-                for _ in range(2):
-                    if upstream == "moved":
+        # GitHub's last count puts the merge first on page 501. GitLab's put its push last on a full page 50, then on page 51.
+        for forge, counts in (("github", (99, 100, 250, 49_999, 50_000)), ("gitlab", (99, 100, 250, 4_998, 4_999, 5_000))):
+            for later in counts:
+                for moved in (False, True) if later == counts[-1] else (False,):
+                    with self.subTest(forge=forge, later=later, moved=moved), self._buried(forge, later, moved) as v:
+                        for _ in range(2):
+                            if moved:
+                                self._stale(v)
+                            else:
+                                self._landed(v, v.land())
+                        self.assertEqual(v.merges, [])
+
+    @contextlib.contextmanager
+    def _buried(self, forge: str, later: int, moved: bool = False) -> Iterator[_Release]:
+        """A release of two commits that somebody merged without a merge commit, before ``later`` others; ``moved``: onto an
+        upstream that its journeys were not measured against."""
+        with self._measured(FORGES[forge], 2) as v:
+            if moved:
+                v.take_first()
+            v.outside("rebase" if forge == "github" else "fast-forward")
+            v.activity[:0] = [{"before": OTHER, "after": OTHER}] * later
+            v.events[:0] = [_push("other", OTHER, v.head)] * later
+            yield v
+
+    def test_history_that_cannot_be_followed_to_the_merge_names_no_upstream(self) -> None:
+        def on_page(v: _Release, name: str, number: int, answer: Any) -> None:
+            asked = itertools.count(1)
+            v.on[name] = lambda: answer if next(asked) == number else None
+
+        def looping(v: _Release, name: str) -> None:
+            asked = itertools.count(1)
+
+            def same() -> Any:
+                self.assertLess(next(asked), 9, "the search goes round in circles")
+                rows = json.dumps([_push("other", OTHER, v.head)] * 100)
+                head = 'HTTP/2.0 200 OK\nLink: <https://api.github.com/x?after=100>; rel="next"\n\n' if name == "activity" else ""
+                return subprocess.CompletedProcess([], 0, head + rows, "")
+
+            v.on[name] = same
+
+        for forge, name, head in (("github", "activity", "HTTP/2.0 200 OK\n\n"), ("gitlab", "events", "")):
+            with self.subTest(forge=forge), self._buried(forge, 250) as v:
+                for broken in (_failed(), *(subprocess.CompletedProcess([], 0, head + body, "") for body in ("{", "{}", "[1]"))):
+                    with self.subTest(broken=broken.stdout or broken.stderr):
+                        on_page(v, name, 2, broken)
                         self._stale(v)
-                    else:
-                        self._landed(v, v.land())
+                with self.subTest("the same page again"):
+                    looping(v, name)
+                    self._stale(v)
+                v.on.clear()
+                self._landed(v, v.land())
                 self.assertEqual(v.merges, [])
+
+    def test_a_merge_with_two_starts_or_none_names_no_upstream(self) -> None:
+        for forge, later in (("github", 0), ("gitlab", 250)):
+            for start in (OTHER, ZERO, "soon", None):
+                with self.subTest("a second start", forge=forge, start=start), self._buried(forge, 0) as v:
+                    # GitLab's second record of the landing is on a later page.
+                    v.activity.append({**v.activity[0], "before": start})
+                    v.events += [*[_push("other", OTHER, v.head)] * later, _push("main", start, v.head)]
+                    self._stale(v)
+                    v.activity.pop()
+                    v.events.pop()
+                    self._landed(v, v.land())
+            for start in (ZERO, "soon", None):
+                with self.subTest("no start", forge=forge, start=start), self._buried(forge, 0) as v:
+                    v.activity[0]["before"] = v.events[0]["push_data"]["commit_from"] = start
+                    self._stale(v)
+
+    def test_the_search_of_github_ends_only_past_the_days_of_the_merge(self) -> None:
+        with self._buried("github", 0) as v:
+            day = datetime.now(timezone.utc).date()
+            older = {"before": OTHER, "after": OTHER, "timestamp": f"{day - timedelta(days=9)}T12:00:00Z"}
+            landing, asked = v.activity[0], []
+            v.on["activity"] = lambda: asked.append(1)
+            v.activity[:] = [older] * 350
+            self._stale(v)
+            self.assertEqual(len(asked), 1, "nothing before that page can be the merge")
+            v.activity[:] = [*[older] * 99, {**older, "timestamp": f"{day}T12:00:00Z"}, landing]
+            self._landed(v, v.land())
 
     def test_a_merge_by_somebody_else_is_held_to_the_upstream_before_it(self) -> None:
         shapes = {"github": (("squash", 2), ("rebase", 1), ("rebase", 2)),

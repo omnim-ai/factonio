@@ -137,19 +137,26 @@ class _Fork(_Verify):
         return self.fx.forge(args, **kw)
 
     def _create(self, args: list[str], body: Optional[str]) -> Any:
-        self.creates.append((args, body))
-        found = self._fault("create", self.on)
-        if found is not None:
-            return found
         gitlab = args[0] == "mr"
         head, base = (args[args.index(flag) + 1] for flag in
                       (("--source-branch", "--target-branch") if gitlab else ("--head", "--base")))
         assert self.fork(head) and self.fork(base), "both branches are there before the Change"
         repo = args[args.index("--repo") + 1]
         assert repo.removeprefix("https://gitlab.com/") == self.fx.config["fork_repo"], repo
-        made = self.change(head, base, "--draft" in args)
+        return self._made(args, body, head, base, "--draft" in args)
+
+    def _made(self, args: list[str], asked: Optional[str], head: str, base: str, draft: bool,
+              answer: Optional[Callable[[dict[str, Any]], Any]] = None) -> Any:
+        """One requested creation, with its faults; the forge answers it with the Change's URL unless ``answer`` says how."""
+        self.creates.append((args, asked))
+        found = self._fault("create", self.on)
+        if found is not None:
+            return found
+        made = self.change(head, base, draft)
         late = self._fault("create", self.after)
-        return late if late is not None else subprocess.CompletedProcess(args, 0, self.url(made), "")
+        if late is not None:
+            return late
+        return answer(made) if answer else subprocess.CompletedProcess(args, 0, self.url(made), "")
 
     def url(self, change: dict[str, Any]) -> str:
         return f"https://gitlab.com/{self.repo}/-/merge_requests/{change['id']}" if self.fx.config is GITLAB else \
