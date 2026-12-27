@@ -111,6 +111,7 @@
         "src/factonio/verification/decision_host.py",
         "src/factonio/verification/deferred_criteria.py",
         "src/factonio/verification/define_outputs.py",
+        "src/factonio/verification/delivery_history.py",
         "src/factonio/verification/findings_ledger.py",
         "src/factonio/verification/pause.py",
         "src/factonio/verification/merge_only.py",
