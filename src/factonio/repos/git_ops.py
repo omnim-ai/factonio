@@ -389,26 +389,6 @@ def verify_patch_continuity(
     }
 
 
-def _single_patch_ids(cwd: Path, commits: bytes) -> list[bytes]:
-    """The sorted `git patch-id` of each listed commit that has one; a merge, a root and an empty commit have none."""
-    patches = _exact_git(cwd, *_EXACT_DIFF, "--stdin", *_EXACT_PATCH, stdin=commits)
-    return sorted(line.split()[0] for line in _exact_git(cwd, "patch-id", "--verbatim", stdin=patches).splitlines())
-
-
-def rebased_onto(cwd: Path, landed: str, head: str) -> Optional[str]:
-    """The commit below the copies of the commits of ``head``, when a rebase put exactly those, each with an equal patch, on
-    one line that ends at ``landed``. ``None`` for a squash, a merge commit or anything this checkout cannot compare."""
-    try:
-        own = _exact_git(cwd, "rev-list", "--no-merges", f"{landed}..{head}", "--")
-        count = len(own.splitlines())
-        copies = _exact_git(cwd, "rev-list", "--first-parent", f"--max-count={count}", landed, "--")
-        ids = _single_patch_ids(cwd, own)
-        copied = count > 0 and len(ids) == count and ids == _single_patch_ids(cwd, copies)
-        return verify_commit(cwd, f"{landed}~{count}") if copied else None
-    except (RuntimeError, OSError, subprocess.SubprocessError):
-        return None
-
-
 # CI definition paths when the caller names no forge (`ports.ForgeAdapter.workflow_globs` otherwise).
 DEFAULT_WORKFLOW_GLOBS: tuple[str, ...] = (".github/workflows/*", ".gitlab-ci.yml")
 _LOCKFILE_NAMES_B = frozenset(n.encode("ascii") for n in {

@@ -291,6 +291,9 @@ hermes factonio land-change acme/app <number> --target upstream --workstream <wo
   is enough, unless specialists are required: they must pass at the live commit.
 - If Mechanical Verification ran for the Change at the verified or live commit, its latest result must pass. Journey evidence
   must be measured against the current upstream commit: when upstream moved since, verify the Change again.
+- When somebody else merged the Change, landing only records it, by the same rules. Journey evidence is then held to the
+  upstream commit right before that merge, also after an earlier landing attempt. GitHub does not name that commit for a merge
+  queue or after 100 later merges. A rebase of several commits with journey evidence then stays unrecorded.
 - The merge is pinned to the live commit and confirmed as [on the fork](#landing-a-unit-on-the-fork). Every branch stays on
   the fork and locally. The local default branch is fast-forwarded where that is safe.
 

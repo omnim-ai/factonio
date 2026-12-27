@@ -846,6 +846,13 @@ class TestMixedStack(_Case):
             with self.subTest(name):
                 got = merge_from_mr(_mr(7, "feat/child", "feat/parent", SHA_A, merged_at="t", **extra))
                 self.assertEqual((got.merge_sha, got.is_cross_repository), (sha, cross))
+        refs = {"head_sha": SHA_A, "base_sha": SHA_C}
+        for name, base, extra in (("fast-forward", SHA_C, {}), ("fast-forward named by its head", SHA_C, {"merge_commit_sha": SHA_A}),
+                                  ("the stored diff is of an older head", None, {"diff_refs": {**refs, "head_sha": SHA_B}}),
+                                  ("no stored diff", None, {"diff_refs": None}), ("squash", None, {"squash_commit_sha": SHA_B}),
+                                  ("merge", None, {"merge_commit_sha": SHA_B}), ("open", None, {"state": "opened"})):
+            with self.subTest("base before", merge=name):
+                self.assertEqual(merge_from_mr({**_mr(7, "a", "b", SHA_A), "diff_refs": refs, **extra}).base_sha, base)
         opened = merge_from_mr(_mr(7, "a", "b", SHA_A, "opened", merged_at="t", merge_commit_sha=SHA_B))
         self.assertEqual((opened.state, opened.merged_at, opened.merge_sha), ("open", None, None))
         listed = merge_from_view({"number": 7, "state": "OPEN", "mergeCommit": {"oid": SHA_B}, "mergedAt": "t"})
@@ -858,6 +865,19 @@ class TestMixedStack(_Case):
             self.assertRaisesRegex(ForgeError, "not !7", GitLabForgeAdapter().inspect_merge, repo, 7)
         with mock.patch.object(GitHubForgeAdapter, "_pr_view", lambda self, r, ref, f: {"number": 8, "state": "OPEN"}):
             self.assertRaisesRegex(ForgeError, "not #7", GitHubForgeAdapter().inspect_merge, repo, 7)
+        view = {"number": 7, "state": "MERGED", "baseRefName": "release/1", "mergeCommit": {"oid": SHA_B}}
+        rows = [{"before": SHA_A, "after": SHA_C}, {"before": SHA_C, "after": SHA_B}]
+        for name, state, answer, full, base in (("named", "MERGED", rows, True, SHA_C), ("not asked", "MERGED", rows, False, None),
+                                                ("open", "OPEN", rows, True, None), ("not named", "MERGED", rows[:1], True, None),
+                                                ("no commit", "MERGED", [{"before": "x", "after": SHA_B}], True, None),
+                                                ("unreadable", "MERGED", {"message": "Not Found"}, True, None)):
+            with self.subTest("base before", github=name), \
+                    mock.patch.object(GitHubForgeAdapter, "_pr_view", return_value={**view, "state": state}), \
+                    mock.patch.object(GitHubForgeAdapter, "_gh", return_value=_proc(json.dumps(answer))) as gh_api:
+                self.assertEqual(GitHubForgeAdapter().inspect_merge(repo, 7, full=full).base_sha, base)
+                asked = [c.args[1] for c in gh_api.call_args_list]
+                self.assertEqual(asked, [["api", f"repos/{REPO}/activity?ref=refs%2Fheads%2Frelease%2F1&activity_type=pr_merge"
+                                          "&per_page=100"]] if full and state == "MERGED" else [])
         self.assertRaises(ForgeError, LocalForgeAdapter().inspect_merge, RepoIdentity("local", None, "local/x", "x"), "b")
         landed = _mr(5, "feat/parent", "main", SHA_A, merged_at=PARENT_AT, squash_commit_sha=SHA_C)
         with mock.patch.object(GitLabForgeAdapter, "_mr", side_effect=[_mr(5, "feat/parent", "main", SHA_A, "opened"),

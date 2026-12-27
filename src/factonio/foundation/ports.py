@@ -172,9 +172,8 @@ class LandResult:
 
 @dataclass(frozen=True)
 class ChangeMerge(ChangeEndpoints):
-    """How one Change merged, as its forge attests it: ``merged_at`` (the forge's timestamp text) and ``merge_sha`` (the
-    full commit the merge put on ``base_branch``) are ``None`` when the forge does not attest them; an unknown
-    ``is_cross_repository`` is ``None`` (callers treat that as a fork)."""
+    """How one Change merged. ``None`` is what its forge does not attest: ``merged_at`` (its timestamp text), ``merge_sha`` (the
+    full commit put on ``base_branch``), ``base_sha`` (where that was before) and ``is_cross_repository`` (treat it as a fork)."""
 
     change_id: ChangeId
     state: str
@@ -185,6 +184,7 @@ class ChangeMerge(ChangeEndpoints):
     merge_sha: Optional[str] = None
     is_cross_repository: Optional[bool] = None
     url: Optional[str] = None
+    base_sha: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -287,8 +287,8 @@ class ForgeAdapter(Protocol):
         base_branch: Optional[str] = None,
     ) -> ChangeState: ...
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, name_source: bool = ...) -> ChangeMerge:
-        """One read of how ``change_id`` merged; `ForgeError` when it cannot be read. ``name_source``: as `list_changes`."""
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, full: bool = ...) -> ChangeMerge:
+        """One read of how ``change_id`` merged; `ForgeError` when it cannot be read. ``full``: also facts that need another read."""
         ...
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase: ...

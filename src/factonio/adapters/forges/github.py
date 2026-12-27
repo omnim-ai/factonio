@@ -11,6 +11,7 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
+from urllib.parse import quote
 
 from ...foundation.git_cli import run_gh
 from ...foundation.ports import (
@@ -277,12 +278,23 @@ class GitHubForgeAdapter:
             target_repo=_target_repo(repo, text_field(data, "url"), number),
         )
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, name_source: bool = False) -> ChangeMerge:
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, full: bool = False) -> ChangeMerge:
         number = validate_change_id(change_id)
         found = merge_from_view(self._pr_view(repo, str(number), _MERGE_FIELDS))
         if found.change_id != number:
             raise ForgeError(f"gh pr view returned #{found.change_id}, not #{number}")
-        return found
+        return replace(found, base_sha=self._base_before(repo, found)) if full and found.merge_sha else found
+
+    def _base_before(self, repo: RepoIdentity, merged: ChangeMerge) -> Optional[str]:
+        """Where the base branch was right before ``merged``, of the newest 100 pull requests merged into it; ``None`` when
+        GitHub does not name it there. The pull request's own ``baseRefOid`` can be older."""
+        ref = quote(f"refs/heads/{merged.base_branch}", safe="")
+        args = ["api", f"repos/{repo.path}/activity?ref={ref}&activity_type=pr_merge&per_page=100"]
+        try:
+            rows = json_list(self._gh(repo, args), "gh api activity")
+        except ForgeError:
+            return None
+        return next((full_sha_or_none(r.get("before")) for r in rows if r.get("after") == merged.merge_sha), None)
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
         pull = self._queried_pull(repo, change_id, _BASE_QUERY)

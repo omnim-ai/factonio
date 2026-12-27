@@ -95,15 +95,14 @@ def _readable(found: LandingRound) -> LandingRound:
 
 def release_hold(route: DeliveryRoute, change: int, head: str, opened: Optional[str], base: Optional[str]) -> Optional[str]:
     """What recorded at ``head`` holds the release although its governing round passes: a failing Mechanical Verification or
-    a journey receipt that is stale against ``base``, the upstream base commit (``None``: a landing judged this merge before
-    it was requested, so its journeys are not judged again). While the combined round ``opened`` governs, those of the
-    integration branch count too, and so does a later combined round of ``head`` that does not pass."""
+    a journey receipt that is stale against ``base``, the upstream base commit. While the combined round ``opened`` governs,
+    those of the integration branch count too, and so does a later combined round of ``head`` that does not pass."""
     repo, base_branch, branch = route.registered_repo, route.base_branch, str(route.source_branch)
     failing = failing_receipt(repo, change, head, base_branch)
     if failing is None and opened is not None:
         stage = VerifyStage("combined", route.binding_revision, base_branch)
         failing = failing_receipt(repo, branch, head, base_branch, (str(route.workstream), None, stage))
-    named: tuple[Any, ...] = () if base is None else (change,) if opened is None else (change, branch)
+    named: tuple[Any, ...] = (change,) if opened is None else (change, branch)
     stale = (journey_receipt_refusal(repo, name, [head], base_branch, None, base_sha=base) for name in named)
     return failing or next(filter(None, stale), None) or (None if opened is None else _later_problem(route, head, opened))
 
