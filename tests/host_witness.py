@@ -10,12 +10,13 @@ Nothing of Factonio is imported before the examined plugin has loaded.
 from __future__ import annotations
 
 import importlib
+import itertools
 import json
 import os
 import sqlite3
 import sys
 import threading
-from functools import wraps
+from functools import cache, wraps
 from pathlib import Path
 from typing import Any
 
@@ -31,12 +32,21 @@ SQL_READS = (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION
              sqlite3.SQLITE_TRANSACTION)  # `_transaction` tells a write transaction from a read one
 SQL_NAMES = {sqlite3.SQLITE_INSERT: "insert", sqlite3.SQLITE_UPDATE: "update", sqlite3.SQLITE_DELETE: "delete"}
 PRAGMA_READS = ("table_info", "busy_timeout")
+# How a statement is told in the journal: by what SQLite's authorizer asks about it, so nothing here parses SQL.
+ROWS = {sqlite3.SQLITE_INSERT: "INSERT", sqlite3.SQLITE_UPDATE: "UPDATE", sqlite3.SQLITE_DELETE: "DELETE"}
+SCHEMA = {getattr(sqlite3, f"SQLITE_{verb}_{kind}"): f"{verb} {kind.replace('_', ' ')}" for verb in ("CREATE", "DROP") for kind in (
+    "INDEX", "TABLE", "TEMP_INDEX", "TEMP_TABLE", "TEMP_TRIGGER", "TEMP_VIEW", "TRIGGER", "VIEW", "VTABLE")}
+REINDEX = "REINDEX"
+SETTINGS = ("database_list", "schema_version", "page_count", "integrity_check", "journal_mode", "journal_size_limit", "synchronous", "wal_autocheckpoint",
+            "foreign_keys", "secure_delete", "cell_size_check", "table_xinfo", "function_list", *PRAGMA_READS)  # asked or set at each open
 TRANSPORT = "plugin-host-rpc"  # the thread that Hermes's plugin host starts to serve each request
 WORKER = ("HERMES_PROFILE", "HERMES_SESSION_SOURCE", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_TENANT")
 COUNTS = ("calls", "duration_sum", "output_sum", "ambiguous_output", "lost", "unclassified", "conflicts")
 UNWATCHED, CONNECT = "a database opened past sqlite3.connect", sqlite3.connect
 
 _recording: list[str] | None = None
+_journal: list[dict[str, Any]] = []
+_numbers = itertools.count(1)
 _runs: dict[str, threading.Event] = {}
 
 
@@ -83,10 +93,110 @@ def _transaction(statement: str) -> None:
         _record(f"sql {statement}")
 
 
+def _word(action: int, first: Any, second: Any) -> str:
+    """What SQLite asks about one step of a statement, unless it only reads. Never a value or a file's name."""
+    if action in ROWS or action in SCHEMA:
+        return f"{ROWS.get(action) or SCHEMA[action]} {first}"
+    if action == sqlite3.SQLITE_TRANSACTION:
+        return str(first)
+    if action == sqlite3.SQLITE_PRAGMA:
+        return "" if first in SETTINGS else f"PRAGMA {first}"
+    if action in SQL_READS:
+        return ""
+    names = {sqlite3.SQLITE_SAVEPOINT: f"SAVEPOINT {first}", sqlite3.SQLITE_ALTER_TABLE: f"ALTER TABLE {second}", sqlite3.SQLITE_REINDEX: REINDEX}
+    return names.get(action, f"SQLite action {action}")
+
+
+class Log:
+    """Every statement of one connection, in the journal that all of them share: one entry each time it runs or is refused."""
+
+    def __init__(self, database: Any) -> None:
+        self.number, self.store = next(_numbers), os.fsdecode(database).removeprefix("file://").partition("?")[0]
+        self.asks: Any = None  # another authorizer or trace, which is called and never takes the place of this one
+        self.tells: Any = None
+        self.words: list[str] | None = None  # of the statement that SQLite now prepares
+        self.outer: list[str] | None = None  # and of the one for which Python first begins a transaction
+        self.last, self.many = "", False  # what ran last, and whether one statement now runs for many rows of values
+
+    def add(self, word: str) -> None:
+        if _recording is not None and word:
+            _journal.append({"connection": self.number, "thread": threading.get_ident(), "store": self.store, "did": word})
+
+    def asked(self, action: int, first: Any, second: Any, *more: Any) -> int:
+        _statement(action, first)
+        word, answer = _word(action, first, second), sqlite3.SQLITE_OK if self.asks is None else self.asks(action, first, second, *more)
+        if answer != sqlite3.SQLITE_OK:  # so it never runs
+            self.add(f"{word or 'a read'} refused")
+            self.words = None
+        else:
+            if action == sqlite3.SQLITE_TRANSACTION:
+                self.outer, self.words = self.words, None
+            self.words = [*(self.words or []), word]
+        return int(answer)
+
+    def ran(self, statement: str) -> None:
+        """SQLite calls this as a statement starts, and again for each trigger that it runs. One that was not prepared for this is
+        no new one, unless it runs for many rows of values, where each row and each trigger counts. A statement about which
+        SQLite asks nothing, such as making what is already there, does nothing."""
+        _transaction(statement)
+        if self.tells is not None:
+            self.tells(statement)
+        if self.words is not None:
+            self.last, self.words, self.outer = self.told(statement, self.words), self.outer, None
+        elif not self.many:
+            return
+        self.add(self.last)
+
+    @staticmethod
+    def told(statement: str, words: list[str]) -> str:
+        """One statement's own words. Those about SQLite's tables only say how it changes a schema, where it does."""
+        own = [word for word in dict.fromkeys(words) if word]
+        if any(word.startswith((*SCHEMA.values(), "ALTER TABLE")) for word in own):
+            own = [word for word in own if word != REINDEX and " sqlite_" not in word]
+        if own == ["BEGIN"] and statement.upper().rstrip("; ").split()[1:2] not in (["IMMEDIATE"], ["EXCLUSIVE"]):
+            return "BEGIN DEFERRED"
+        return ", ".join(own)
+
+
+class Cursor(sqlite3.Cursor):
+    def executemany(self, *args: Any) -> Any:
+        log = self.connection.log  # type: ignore[attr-defined]
+        log.many = True
+        try:
+            return super().executemany(*args)
+        finally:
+            log.many = False
+
+
+class Watched:
+    """Before a connection's own class: it stays watched, also when the examined code or a fault sets an authorizer or a trace."""
+
+    log: Log  # it does not know the connection, which so still closes with its last reference
+
+    def set_authorizer(self, authorizer_callback: Any) -> None:
+        self.log.asks = authorizer_callback
+
+    def set_trace_callback(self, trace_callback: Any) -> None:
+        self.log.tells = trace_callback
+
+    def cursor(self, factory: Any = Cursor) -> Any:
+        return super().cursor(factory)  # type: ignore[misc]
+
+    def executemany(self, *args: Any) -> Any:
+        return self.cursor().executemany(*args)
+
+
+@cache
+def _watched(kind: type[sqlite3.Connection]) -> type[sqlite3.Connection]:
+    return type("Watched", (Watched, kind), {})
+
+
 def _connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
-    connection = CONNECT(*args, **kwargs)
-    connection.set_authorizer(_statement)
-    connection.set_trace_callback(_transaction)
+    kind = _watched(kwargs.get("factory", sqlite3.Connection))
+    connection: Any = CONNECT(*args, **{**kwargs, "factory": kind, "cached_statements": 0})  # so that each run is prepared, and asked about
+    connection.log = Log(args[0] if args else kwargs["database"])
+    sqlite3.Connection.set_authorizer(connection, connection.log.asked)
+    sqlite3.Connection.set_trace_callback(connection, connection.log.ran)
     if _recording is not None:
         _recording.remove(UNWATCHED)
     return connection
@@ -124,6 +234,7 @@ def _prepare() -> dict[str, Any]:
 def _start() -> dict[str, Any]:
     global _recording
     _recording = []
+    _journal.clear()
     return {}
 
 
@@ -131,7 +242,7 @@ def _stop() -> dict[str, Any]:
     global _recording
     seen, _recording = _recording, None
     tools = _module("entrypoints.agent_tools")
-    return {"seen": seen, "approvals": len(tools._PENDING_ESCALATIONS) + len(tools._AUTHORIZED_ESCALATIONS)}
+    return {"seen": seen, "journal": [*_journal], "approvals": len(tools._PENDING_ESCALATIONS) + len(tools._AUTHORIZED_ESCALATIONS)}
 
 
 def _start_run() -> dict[str, Any]:

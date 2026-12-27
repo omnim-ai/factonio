@@ -1,7 +1,7 @@
 """`host_probe` for the ``writes`` suite: its steps are calls that could change a board, each between two looks at it.
 
 Every look is made by a process of its own (``tests/host_rows.py``), so it shares no connection, cache or stand-in with the
-call. The moves of the board's file are the fixture's, made while nothing has it open.
+call. The moves of the board's file are the fixture's, made while nothing has it open, and each is between two looks as well.
 """
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ import os
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -24,18 +26,36 @@ NOTES = "trial-notes.jsonl"
 ROWS = Path(__file__).with_name("host_rows.py")
 
 
+def looked(move: Callable[..., None]) -> Callable[..., dict[str, Any]]:
+    """A step of the fixture's own. One that fails leaves the stores as they show, and the later steps still follow."""
+    @wraps(move)
+    def between(self: Board, *args: Any) -> dict[str, Any]:
+        before = self.look()
+        with contextlib.suppress(OSError, sqlite3.Error):
+            move(self, *args)
+        return {"before": before, "after": self.look()}
+
+    return between
+
+
 class Board(host_probe.Calls):
     def __init__(self, home: Path, host: Any) -> None:
         super().__init__(home, host)
         self.board, self.trail = home / "kanban.db", home / "plugin-data" / "factonio" / "trail.db"
 
     def look(self) -> Any:
-        run = subprocess.run([sys.executable, "-B", str(ROWS), str(self.board), str(self.trail)], capture_output=True, text=True, timeout=60)
-        return json.loads(run.stdout) if run.returncode == 0 else None
+        """The stores now, or ``None`` where they could not be read."""
+        with contextlib.suppress(subprocess.TimeoutExpired, ValueError):
+            run = subprocess.run([sys.executable, "-B", str(ROWS), str(self.board), str(self.trail)], capture_output=True, text=True, timeout=60)
+            return json.loads(run.stdout) if run.returncode == 0 else None
+        return None
 
     def watched(self, call: Any) -> dict[str, Any]:
+        """The call, with its statements in the witness's journal and all else that it attempted in ``seen``."""
         before = self.look()
         found = self.watch(call)
+        if isinstance(found["seen"], list):
+            found["seen"] = [item for item in found["seen"] if not str(item).startswith("sql ")]
         return {**found, "before": before, "after": self.look()}
 
     def attempt(self, wait: dict[str, Any], during: str) -> dict[str, Any]:
@@ -65,25 +85,36 @@ class Board(host_probe.Calls):
         notes = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         return [{key: note[key] for key in ("hook", "card", "run", "fields")} for note in notes if note["event"] == "kanban"]
 
-    def reassign(self, card: str) -> bool:
+    @looked
+    def reassign(self, card: str) -> None:
         """Hermes's own public operation, in Hermes's own process."""
         from hermes_cli.kanban_db import assign_task
         from hermes_cli.kanban_db_connect import connect_closing
 
         with connect_closing(db_path=self.board) as conn:
-            return bool(assign_task(conn, card, "default"))
+            assign_task(conn, card, "default")
 
+    @looked
     def copy(self) -> None:
         """An equal board in another file."""
+        self._copy()
+
+    def _copy(self) -> None:
         with contextlib.closing(sqlite3.connect(self.board)) as source, contextlib.closing(sqlite3.connect(self.board.with_suffix(".copy"))) as made:
             source.backup(made)
 
+    @looked
     def discard(self) -> None:
         self.board.with_suffix(".copy").unlink()
 
+    @looked
     def remove(self) -> None:
+        self._set_aside()
+
+    def _set_aside(self) -> None:
         self.board.rename(self.board.with_suffix(".kept"))
 
+    @looked
     def restore(self) -> None:
         """The first file again, without what was in its place. An attempt that ended before the move has left it there."""
         self.board.with_suffix(".copy").unlink(missing_ok=True)
@@ -92,10 +123,11 @@ class Board(host_probe.Calls):
                 self.board.with_name(self.board.name + end).unlink(missing_ok=True)
             kept.rename(self.board)
 
+    @looked
     def swap(self) -> None:
         """An equal board at the same path."""
-        self.copy()
-        self.remove()
+        self._copy()
+        self._set_aside()
         self.board.with_suffix(".copy").rename(self.board)
 
 

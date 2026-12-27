@@ -4,6 +4,9 @@ It is installed beside the unmodified package, so both run in one process, and i
 `resume_saved_wait`. ``during`` names what happens to one attempt at the edges of Hermes's two public functions, which are
 still the ones that run: the decision, the guard and the transaction are the package's and Hermes's own. Other clients are
 real connections that use Hermes's public board operations.
+
+What each connection did is the witness's to tell. This only says whose it is: the thread of each attempt, the number of the
+connection that Hermes opened for it, and the numbers of those that the other clients used.
 """
 
 from __future__ import annotations
@@ -23,23 +26,12 @@ from typing import Any
 
 NATIVE = "hermes_plugins.factonio.src.factonio"  # what Hermes calls the package when it loads natively
 CROWD = 4
-TOLD = {"BEGIN": 0, "COMMIT": 0, "ROLLBACK": 0, "UPDATE": 1, "INSERT": 2, "DELETE": 2}  # and where each names its table
 Hook = Callable[..., Any]
 
 
 def _guard() -> Any:
     package = NATIVE if NATIVE in sys.modules else "factonio"
     return importlib.import_module(f"{package}.orchestrator.guarded_resume")
-
-
-def told(statement: str, tried: list[str]) -> None:
-    """Add a statement that writes or bounds a transaction, by its verb and table and never by its values. SQLite names one
-    again for each trigger it runs, and Hermes repeats a refused ``BEGIN``: one after its equal is left out."""
-    words = statement.replace("(", " ").split()
-    verb = words[0].upper() if words else ""
-    if verb in TOLD:
-        found = f"{verb} {words[TOLD[verb]]}" if TOLD[verb] else verb
-        tried += [found] if tried[-1:] != [found] else []
 
 
 @contextlib.contextmanager
@@ -52,17 +44,29 @@ def unscanned() -> Iterator[None]:
         del os.environ["HERMES_SAFE_MODE"]
 
 
+def number(conn: Any) -> Any:
+    """What the witness calls this connection, or ``None`` for one that it does not watch."""
+    return getattr(getattr(conn, "log", None), "number", None)
+
+
 class Client:
     """Another client of the same board, on a connection of its own for each operation."""
 
     def __init__(self, board: str) -> None:
-        self.board = Path(board)
+        self.board, self.used = Path(board), list[Any]()
+
+    @contextlib.contextmanager
+    def connected(self) -> Iterator[Any]:
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing(db_path=self.board) as conn:
+            self.used.append(number(conn))
+            yield conn
 
     def do(self, name: str, *args: Any, **kw: Any) -> Any:
         from hermes_cli import kanban_db
-        from hermes_cli.kanban_db_connect import connect_closing
 
-        with unscanned(), connect_closing(db_path=self.board) as conn:
+        with unscanned(), self.connected() as conn:
             if not (done := getattr(kanban_db, name)(conn, *args, **kw)):
                 raise RuntimeError(f"the other client could not {name}")
             return done
@@ -85,9 +89,9 @@ class Client:
     @contextlib.contextmanager
     def writing(self) -> Iterator[None]:
         """Hold the board's writer and write nothing."""
-        from hermes_cli.kanban_db_connect import connect_closing, write_txn
+        from hermes_cli.kanban_db_connect import write_txn
 
-        with connect_closing(db_path=self.board) as conn, write_txn(conn):
+        with self.connected() as conn, write_txn(conn):
             yield
 
 
@@ -101,17 +105,16 @@ def _lose(_: Any) -> None:
 
 
 class Attempt:
-    """One attempt, or several at once, and what each did on its own connection."""
+    """One attempt, or several at once, each in a thread of its own."""
 
     def __init__(self, wait: dict[str, Any], during: str, rows: str, trail: str) -> None:
         self.guard, self.during, self.rows, self.trail = _guard(), during, rows, trail
         self.wait = self.guard.SavedWait(**wait)
-        self.client, self.pids = Client(wait["board"]), set[int]()
-        self.tried: list[list[str]] = []
-        self.between: Any = None
-        self.ready, self.holding = threading.Event(), threading.Event()
-        self.waited: Any = None
-        self.crowd = threading.Barrier(CROWD)
+        self.client, self.between = Client(wait["board"]), None
+        self.opened: dict[int, list[Any]] = {}  # by thread
+        self.ready, self.holding, self.begun = threading.Event(), threading.Event(), threading.Event()
+        self.count = CROWD if during == "a crowd" else 1
+        self.started, self.crowd = threading.Barrier(self.count), threading.Barrier(self.count)
 
     def look(self) -> None:
         """The stores once the other client is done and before the attempt goes on."""
@@ -139,8 +142,9 @@ class Attempt:
 
         return change
 
-    def meet(self, _: Any) -> None:
-        """Go on once the other writer has the board."""
+    def meet(self, conn: Any) -> None:
+        """Go on once the other writer has the board, and tell that writer when this one asks for it."""
+        conn.set_trace_callback(lambda statement: self.begun.set() if statement.startswith("BEGIN IMMEDIATE") else None)
         self.ready.set()
         self.holding.wait(60)
 
@@ -170,10 +174,7 @@ class Attempt:
             def connecting(**kw: Any) -> Any:
                 at("opening")
                 with connect(**kw) as conn:
-                    tried: list[str] = []
-                    self.tried.append(tried)
-                    self.pids.add(os.getpid())
-                    conn.set_trace_callback(lambda statement: told(statement, tried))
+                    self.opened[threading.get_ident()].append(number(conn))
                     yield conn
 
             def calling(conn: Any, card: str) -> bool:
@@ -186,23 +187,38 @@ class Attempt:
 
         return qualified
 
+    @staticmethod
+    def until(event: threading.Event, running: Any) -> None:
+        """An attempt that has already ended will not come to it."""
+        while not event.wait(0.05) and not running.done():
+            pass
+
     def held(self, pool: ThreadPoolExecutor) -> Any:
-        """The attempt has passed every check and meets another writer, who leaves before it gives up, or after."""
-        running = pool.submit(self.guard.resume_saved_wait, self.wait)
-        self.ready.wait(60)
+        """The attempt has passed every check and asks for the board while another writer has it, who leaves a second later, or
+        once the attempt has given up."""
+        running = pool.submit(self.one)
+        self.until(self.ready, running)
         with self.client.writing():
             self.holding.set()
+            self.until(self.begun, running)
             with contextlib.suppress(TimeoutError):
                 running.result(1 if self.during == "a writer" else 60)
-            self.waited = self.ready.is_set() and not running.done()
             self.look()
         return running.result(60)
 
+    def one(self) -> dict[str, Any]:
+        """What one attempt said, and where it ran. None ends before all have started, so no two share a thread."""
+        thread = threading.get_ident()
+        self.opened[thread] = []
+        self.started.wait(60)
+        said = self.guard.resume_saved_wait(self.wait)
+        return {"said": {name: getattr(said, name) for name in ("state", "reason", "landing", "event_id")}, "thread": thread, "opened": self.opened[thread]}
+
     def outcomes(self) -> list[Any]:
-        with ThreadPoolExecutor(CROWD) as pool:
+        with ThreadPoolExecutor(self.count) as pool:
             if self.during.startswith("a writer"):
                 return [self.held(pool)]
-            return list(pool.map(self.guard.resume_saved_wait, [self.wait] * (CROWD if self.during == "a crowd" else 1)))
+            return [running.result() for running in [pool.submit(self.one) for _ in range(self.count)]]
 
     def made(self) -> dict[str, Any]:
         real, patience = self.guard._qualified_host, self.guard._WAIT_MS
@@ -210,11 +226,10 @@ class Attempt:
         if self.during == "a writer that stays":
             self.guard._WAIT_MS = 50  # Hermes tries several times; how long each try waits decides nothing
         try:
-            said = self.outcomes()
+            attempts = self.outcomes()
         finally:
             self.guard._qualified_host, self.guard._WAIT_MS = real, patience
-        return {"said": [{name: getattr(outcome, name) for name in ("state", "reason", "landing", "event_id")} for outcome in said],
-                "tried": self.tried, "ran_in": sorted(self.pids), "between": self.between, "waited": self.waited}
+        return {"attempts": attempts, "clients": self.client.used, "between": self.between}
 
 
 def handle(args: dict[str, Any], **_: Any) -> str:

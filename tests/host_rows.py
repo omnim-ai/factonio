@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import Any
 
 
+ASIDE = (".copy", ".kept")  # an equal board, and the board itself while something else is in its place
+
+
 def reading(path: Path, row: Any = None) -> contextlib.closing[sqlite3.Connection]:
     """A connection to this file, by its absolute path, that makes its rows this way. It can neither write nor create."""
     conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
@@ -29,7 +32,8 @@ def rows(conn: sqlite3.Connection, names: Iterable[str], order: str = "") -> dic
 
 
 def store(path: Path) -> dict[str, Any] | None:
-    """Which file it is, the rows of each table, a digest of the schema and SQLite's own check. ``None`` where there is no file."""
+    """Which file it is, the rows of each table, the last ids given out, a digest of the schema and SQLite's own check. ``None``
+    where there is no file."""
     if not path.exists():
         return None
     held = path.stat()
@@ -37,17 +41,20 @@ def store(path: Path) -> dict[str, Any] | None:
         conn.execute("BEGIN")  # one snapshot for all of it
         schema = [tuple(row) for row in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")]
         names = [name for kind, name, *_ in schema if kind == "table" and not name.startswith("sqlite_")]
-        return {"file": f"{held.st_dev}:{held.st_ino}",
+        given = [name for _, name, *_ in schema if name == "sqlite_sequence"]
+        return {"file": f"{held.st_dev}:{held.st_ino}", "given": {name: last for table in rows(conn, given).values() for name, last in map(tuple, table)},
                 "rows": {name: [dict(row) for row in found] for name, found in rows(conn, names, "ORDER BY rowid").items()},
                 "schema": hashlib.sha256(repr(schema).encode()).hexdigest(),
                 "integrity": [row[0] for row in conn.execute("PRAGMA integrity_check")]}
 
 
 def look(board: str, trail: str) -> dict[str, Any]:
-    """Both stores, and the names of all databases in the home, so that one made elsewhere shows too."""
+    """Both stores, the board's files that a fixture has set aside, and the names of all databases in the home, so that one made
+    elsewhere shows too."""
     home = Path(board).parent
     names = (path.relative_to(home).as_posix() for path in home.rglob("*.db"))
-    return {"board": store(Path(board)), "trail": store(Path(trail)), "databases": sorted(name for name in names if not name.startswith("plugins/"))}
+    aside = {path.name: store(path) for end in ASIDE if (path := Path(board).with_suffix(end)).exists()}
+    return {"board": store(Path(board)), "aside": aside, "trail": store(Path(trail)), "databases": sorted(name for name in names if not name.startswith("plugins/"))}
 
 
 if __name__ == "__main__":

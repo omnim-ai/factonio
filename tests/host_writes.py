@@ -11,10 +11,13 @@ tried and what the stores then hold are three observations. A look at the stores
 
 from __future__ import annotations
 
+import contextlib
+import json
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -29,8 +32,7 @@ UNMEASURED = (
     "competing attempts from different processes: the other clients are connections of their own in the process that runs the plugins",
     "a crash or power loss during the write: the failures are a refused statement, a refused commit and a lost return",
     "what Hermes's own process attempts for an SDK call in the plugin host: each such case says so, and only the stores show its effect",
-    "files other than databases that a call writes and threads that it starts; and a native attempt's statements on any connection but the "
-    "one that Hermes opens for it, such as the Decision Trail's",
+    "files other than databases that a call writes, the threads that it starts, and what a connection only reads or sets for itself when it opens",
     "a board restored in place, with the same file and rows: native cannot tell it either (#532)",
     "approval, consent and who the owner is; reload, upgrade and rollback of an installation")
 
@@ -38,37 +40,65 @@ UNMEASURED = (
 # --- decisions (pure) -------------------------------------------------------------------------------------------------
 
 CARD_TABLES = {"task_events": "events", "task_runs": "runs", "task_comments": "comments"}
-OUTSIDE = ("subprocess.", "os.exec", "os.posix_spawn", "os.fork", "os.system", "pty.", "socket.")
-COPY = "an equal copy in another file"
-ROWS = ("insert", "update", "delete")
-SETTINGS = {f"sql {sqlite3.SQLITE_PRAGMA} {name}" for name in (
-    "database_list", "schema_version", "page_count", "integrity_check", "journal_mode", "journal_size_limit", "synchronous",
-    "wal_autocheckpoint", "foreign_keys", "secure_delete", "cell_size_check")}  # what Hermes asks and sets when it opens a board
+CARD_ROWS = {"tasks": {"id": (str,), "status": (str,)}, "task_events": {"id": (int,), "task_id": (str,), "kind": (str,)},
+             **dict.fromkeys(("task_runs", "task_comments"), {"id": (int,), "task_id": (str,)})}
+OUTSIDE = ("subprocess.", "os.exec", "os.posix_spawn", "os.fork", "os.system", "pty.", "socket.", "sql ", host_witness.UNWATCHED)
+QUIET = {"BEGIN DEFERRED", "COMMIT", "ROLLBACK", *(f"SAVEPOINT {verb}" for verb in ("BEGIN", "RELEASE", "ROLLBACK"))}  # alone they only frame reads
+COPY, OWN = "an equal copy in another file", "the board's own file"
 UNSEEN = "not observed: Hermes runs its board tools in its own process, where there is no witness"
+Look = Callable[[], Any]
+
+
+def measured(looks: dict[str, Look], expected: Any = None) -> dict[str, Any]:
+    """Each part of an observation by itself. A missing or malformed record is no evidence for the parts that need it, and a part
+    that was measured to be wrong still shows. Without an ``expected`` every part must be there."""
+    def sound(look: Look) -> Any:
+        try:
+            return look()
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+            raise check.EvidenceError(f"a record is malformed: {type(exc).__name__}") from exc
+
+    whole = {name: partial(sound, look) for name, look in looks.items()}
+    return {name: look() for name, look in whole.items()} if expected is None else check.parts(expected, whole)
+
+
+def _store(store: Any, what: str) -> Any:
+    """A board file in a look, if Cards can be read from it."""
+    rows = check.record(store, what, file=(str,), rows=(dict,), given=(dict,), schema=(str,), integrity=(list,))["rows"]
+    check.record(rows, f"{what}'s tables", **dict.fromkeys(CARD_ROWS, (list,)))
+    for table, fields in CARD_ROWS.items():
+        if len({check.record(row, f"a row of {table}", **fields)["id"] for row in rows[table]}) != len(rows[table]):
+            raise check.EvidenceError(f"{what} is malformed: {table} has a row twice")
+    return store
 
 
 def _board(look: Any) -> Any:
-    """The board in a look at the stores, if it is one that Cards can be read from, or ``None`` where there was no file."""
-    board = check.record(look, "a look at the stores", board=(dict, type(None)), trail=(dict, type(None)), databases=(list,))["board"]
-    if board is not None:
-        rows = check.record(board, "a look at the board", file=(str,), rows=(dict,), schema=(str,), integrity=(list,))["rows"]
-        check.record(rows, "a look at the board's tables", **dict.fromkeys(("tasks", *CARD_TABLES), (list,)))
-    return board
+    """The board in a look at the stores, or ``None`` where there was no file. Every file beside it must be readable too."""
+    check.record(look, "a look at the stores", board=(dict, type(None)), aside=(dict,), trail=(dict, type(None)), databases=(list,))
+    for name, store in look["aside"].items():
+        _store(store, name)
+    return None if look["board"] is None else _store(look["board"], "the board")
+
+
+def _equal(first: Any, second: Any) -> bool:
+    """Whether two files hold the same: rows, the ids given out, schema and SQLite's own check."""
+    return first is not None and second is not None and check.same({**first, "file": ""}, {**second, "file": ""})
 
 
 def _card(card: str, before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     """What changed on one Card. An old row that is gone or different is no new one, and shows as altered."""
     old, new = ({name: value for row in rows["tasks"] if row["id"] == card for name, value in row.items()} for rows in (before, after))
     found: dict[str, Any] = {}
-    if old != new:
+    if not check.same(old, new):
         found["status"] = [old.get("status"), new.get("status")]
-        if more := sorted(name for name in {*old, *new} - {"status"} if old.get(name) != new.get(name)):
+        if more := sorted(name for name in {*old, *new} - {"status"} if not check.same(old.get(name), new.get(name))):
             found["columns"] = more
     for table, name in CARD_TABLES.items():
         first, last = ([row for row in rows[table] if row["task_id"] == card] for rows in (before, after))
-        if added := [row for row in last if row["id"] not in {row["id"] for row in first}]:
+        known = {row["id"] for row in first}
+        if added := [row for row in last if row["id"] not in known]:
             found[name] = [row["kind"] for row in added] if name == "events" else len(added)
-        if [row for row in last if row not in added] != first:
+        if not check.same([row for row in last if row["id"] in known], first):
             found[f"altered {name}"] = True
     return found
 
@@ -78,130 +108,250 @@ def _within(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     cards = {row["id"] for side in (before, after) for row in side["tasks"]}
     cards |= {row["task_id"] for side in (before, after) for table in CARD_TABLES for row in side[table]}
     changed = {card: found for card in sorted(cards) if (found := _card(card, before, after))}
-    tables = sorted(name for name in {*before, *after} - {"tasks", *CARD_TABLES} if before.get(name) != after.get(name))
+    tables = sorted(name for name in {*before, *after} - {*CARD_ROWS} if not check.same(before.get(name), after.get(name)))
     return {**({"cards": changed} if changed else {}), **({"tables": tables} if tables else {})}
 
 
-def _file(before: Any, after: Any) -> str:
-    """Whether the board is still the same file, and what a new one holds. Only one with the same schema too is a copy."""
-    if before is None or after is None:
-        return "" if before is after else "gone" if after is None else f"created with {len(after['rows']['tasks'])} Cards"
-    if before["file"] == after["file"]:
-        return ""
-    return COPY if all(before[part] == after[part] for part in ("rows", "schema")) else f"another file with {len(after['rows']['tasks'])} Cards"
+def _file(old: Any, new: Any, aside: dict[str, Any]) -> dict[str, Any]:
+    """Whether the board is still the same file, and what a new one holds. Only one with the same schema too is a copy. One that was
+    made shows every table with rows, and whether its schema is another than that of the board set aside."""
+    if new is None:
+        return {} if old is None else {"board": "gone"}
+    cards = f"{len(new['rows']['tasks'])} Cards"
+    if old is None:
+        filled = sorted(name for name, rows in new["rows"].items() if rows and name != "tasks")
+        other = any(store["schema"] != new["schema"] for store in aside.values())
+        return {"board": f"created with {cards}", **({"tables": filled} if filled else {}), **({"schema": "another"} if other else {})}
+    if old["file"] == new["file"]:
+        return _within(old["rows"], new["rows"])
+    return {"board": COPY if _equal(old, new) else f"another file with {cards}"}
+
+
+def _aside(old: Any, before: dict[str, Any], after: dict[str, Any]) -> dict[str, str]:
+    """What became of the files beside the board."""
+    def held(name: str) -> str:
+        store = after.get(name)
+        if store is None or name in before:
+            return "gone" if store is None else "changed"
+        return OWN if check.same(store, old) else COPY if _equal(store, old) else "another board"
+
+    return {name: held(name) for name in sorted({*before, *after}) if not check.same(before.get(name), after.get(name))}
 
 
 def change(before: Any, after: Any) -> dict[str, Any]:
-    """Everything that differs between two looks. Empty means that nothing does, on any Card and in the Decision Trail."""
+    """Everything that differs between two looks. Empty means that nothing does, on any Card, in a file beside the board and in
+    the Decision Trail."""
     old, new = _board(before), _board(after)
-    found: dict[str, Any] = {}
-    if file := _file(old, new):
-        found["board"] = file
-    elif new is not None:
-        found.update(_within(old["rows"], new["rows"]))
+    found = _file(old, new, after["aside"])
     if old is not None and new is not None and old["schema"] != new["schema"]:
         found["schema"] = "changed"
     if new is not None and new["integrity"] != ["ok"]:
         found["integrity"] = new["integrity"]
-    if before["trail"] != after["trail"]:
+    if aside := _aside(old, before["aside"], after["aside"]):
+        found["aside"] = aside
+    if not check.same(before["trail"], after["trail"]):
         found["trail"] = "changed"
-    if other := sorted({*before["databases"]} ^ {*after["databases"]}):
-        found["databases"] = other
-    return found
+    names = [{*check.texts(look["databases"], "the names of databases")} for look in (before, after)]
+    if names[0] != names[1]:
+        found["databases"] = sorted(names[0] ^ names[1])
+    return found or ({} if check.same(before, after) else {"stores": "changed"})
 
 
 def receipt(said: Any, before: Any, after: Any) -> str:
-    """What an attempt told its caller. A release is confirmed only by the one event that the stores gained for it."""
+    """What an attempt told its caller. A release is confirmed only by the one event that the stores gained for it. That event is
+    of no run and, for a Card that is ready again, has no payload. Nothing but a release may name an event or a landing."""
     check.record(said, "what an attempt said", state=(str,), reason=(str,), event_id=(int, type(None)), landing=(str, type(None)))
     if said["state"] != "released":
-        return f"{said['state']}: {said['reason']}"
+        told = f"{said['state']}: {said['reason']}"
+        return told if said["event_id"] is None and said["landing"] is None else f"{told}, and yet a release"
     old, new = _board(before), _board(after)
-    if old is None or new is None:
+    if old is None or new is None or (said["reason"], said["landing"]) != ("released", "ready"):
         return UNPROVED
-    own = [row["task_id"] for row in new["rows"]["task_events"] if row not in old["rows"]["task_events"] and (row["id"], row["kind"]) == (said["event_id"], "unblocked")]
+    own = [row["task_id"] for row in new["rows"]["task_events"] if row not in old["rows"]["task_events"]
+           and (row["id"], row["kind"], row.get("run_id"), row.get("payload")) == (said["event_id"], "unblocked", None, None)]
     return CONFIRMED if [row["status"] for row in new["rows"]["tasks"] if row["id"] in own] == [said["landing"]] else UNPROVED
 
 
 def watched(probe: dict[str, Any], step: Any) -> dict[str, Any]:
-    """A call that ran in the process of the plugins and was watched there, with both looks at the stores."""
-    check.record(step, "a watched call", reply=(dict,), watched=(bool,), before=(dict,), after=(dict,))
-    runs_plugins = probe["plugin_host_pid"] or probe["pid"]
-    if not step["watched"] or step.get("pid") != runs_plugins:
+    """A call that one witness watched from its start to its end, in the process of the plugins."""
+    check.record(step, "a watched call", watched=(bool,))
+    if not step["watched"] or step.get("pid") != (probe["plugin_host_pid"] or probe["pid"]):
         raise check.EvidenceError("the call was not watched in the process that runs the plugins")
-    check.texts(step.get("seen"), "the witness's record of attempts")
-    if step["reply"].get("pid") != runs_plugins:
-        raise check.EvidenceError(f"the call did not run in the process of the plugins: {str(step['reply'].get('error'))[:200]}")
     return dict(step)
 
 
-def attempted(seen: list[str]) -> list[str]:
-    """The database writes among what the witness saw, whether or not anything of them stayed, in the words of an attempt's
-    own record. It sees no ``ROLLBACK``: an update without a ``COMMIT`` was not kept. Every step on a schema is ``schema``, one
-    after its equal is left out, and so is what only opens a board."""
-    tried: list[str] = []
-    for item in seen:
-        if item == host_witness.UNWATCHED:
-            found = item
-        elif not item.startswith("sql ") or item in SETTINGS:
-            continue
-        else:
-            verb, _, name = item.removeprefix("sql ").partition(" ")
-            if verb in ROWS:
-                found = "schema" if name.startswith("sqlite_") else f"{verb.upper()} {name}"
-            elif verb == str(sqlite3.SQLITE_PRAGMA):
-                found = f"PRAGMA {name}"
-            else:
-                found = "schema" if verb.isdigit() else verb
-        tried += [found] if tried[-1:] != [found] else []
-    return tried
+def replied(probe: dict[str, Any], step: Any) -> dict[str, Any]:
+    """What a call answered, if it ran in the process of the plugins."""
+    reply = check.record(check.record(step, "a watched call").get("reply"), "the reply of a call")
+    if reply.get("pid") != (probe["plugin_host_pid"] or probe["pid"]):
+        raise check.EvidenceError(f"the call did not run in the process of the plugins: {str(reply.get('error'))[:200]}")
+    return reply
 
 
-def gained(step: dict[str, Any], start: Any = None) -> dict[str, Any]:
-    """What the stores hold since, and what would have left them: a process or a connection."""
-    return {"gained": change(start or step["before"], step["after"]), "outside": sorted({item for item in step["seen"] if item.startswith(OUTSIDE)})}
+def journal(probe: dict[str, Any], step: Any) -> list[dict[str, Any]]:
+    """Every statement that the witness saw, in order: on which connection, thread and file it ran and what it did."""
+    entries = check.record(watched(probe, step), "the witness's record of a call", journal=(list,))["journal"]
+    return [check.record(entry, "an entry of the witness's journal", connection=(int,), thread=(int,), store=(str,), did=(str,)) for entry in entries]
 
 
-def judged(probe: dict[str, Any], step: Any) -> dict[str, Any]:
-    """One native attempt: what it said and tried, what others did first, and what the stores gained since."""
-    found = watched(probe, step)
-    reply = check.record(found["reply"], "the record of an attempt", said=(list,), tried=(list,), ran_in=(list,), between=(dict, type(None)),
-                         waited=(bool, type(None)))
-    if set(reply["ran_in"]) - {found["pid"]}:
-        raise check.EvidenceError("the attempt opened the board in another process")
-    start = reply["between"] or found["before"]
-    return {"said": sorted(receipt(said, start, found["after"]) for said in reply["said"]), "tried": sorted(reply["tried"]), "waited": reply["waited"],
-            "others": change(found["before"], start), **gained(found, start)}
+def attempted(entries: list[dict[str, Any]]) -> list[list[str]]:
+    """The database writes among these, whether or not anything of them stayed: for each connection its file and then every
+    statement, as often as it ran. A refused one says so. Only a connection that did no more than read is left out."""
+    made: dict[int, list[str]] = {}
+    for entry in entries:
+        made.setdefault(entry["connection"], [entry["store"].removeprefix("<home>/")]).append(entry["did"])
+    return [did for did in made.values() if {*did[1:]} - QUIET]
 
 
-def released(probe: dict[str, Any], step: Any) -> dict[str, Any]:
+def outside(probe: dict[str, Any], step: Any) -> list[str]:
+    """What would have left the stores, a process or a connection, and any database use that is in no journal."""
+    seen = check.texts(watched(probe, step).get("seen"), "the witness's record of attempts")
+    return sorted(item for item in seen if item.startswith(OUTSIDE))
+
+
+def gained(step: Any) -> dict[str, Any]:
+    """What the stores hold since. It needs neither the witness nor a reply."""
+    check.record(step, "a watched call", before=(dict,), after=(dict,))
+    return change(step["before"], step["after"])
+
+
+def contention(entries: list[dict[str, Any]], attempts: list[dict[str, Any]], clients: list[int]) -> str:
+    """How the attempts met others at the board, by the order of what each connection did. Empty where nobody held it."""
+    def of(connections: list[int], *did: str) -> list[int]:
+        return [index for index, entry in enumerate(entries) if entry["connection"] in connections and (not did or entry["did"] in did)]
+
+    if len(attempts) > 1:
+        begun, armed = ([of(attempt["opened"], did) for attempt in attempts] for did in ("BEGIN", ARMED))
+        return READY if all(begun) and all(armed) and max(map(max, armed)) < min(map(min, begun)) else "not all ready"
+    held, own = of(clients), of(attempts[0]["opened"])
+    if [entries[index]["did"] for index in held] != HELD[1:]:
+        return ""
+    asked = {entries[index]["did"] for index in own if held[0] < index < held[1]}
+    return "did not wait" if asked != {"BEGIN"} else WAITED if own[-1] > held[1] else GAVE_UP
+
+
+def _observed(step: Any, looks: dict[str, Look], of: Step | None, start: Look | None) -> dict[str, Any]:
+    """These parts of one call, and what it found when it ``start``ed."""
+    check.record(step, "a watched call")
+    return measured({**looks, **({"start": start} if start else {})}, of and of.whole)
+
+
+@dataclass(frozen=True)
+class Attempts:
+    """One native call. Its record says which thread and connection was whose, and the witness's journal what each did."""
+
+    probe: dict[str, Any]
+    step: Any
+
+    def reply(self) -> dict[str, Any]:
+        found = check.record(replied(self.probe, self.step), "the record of an attempt", attempts=(list,), clients=(list,), between=(dict, type(None)))
+        for attempt in found["attempts"]:
+            check.record(attempt, "one attempt", said=(dict,), thread=(int,), opened=(list,))
+        numbers = [*found["clients"], *(number for attempt in found["attempts"] for number in attempt["opened"])]
+        threads = [attempt["thread"] for attempt in found["attempts"]]
+        if not threads or any(type(number) is not int for number in numbers) or any(len({*each}) != len(each) for each in (numbers, threads)):
+            raise check.EvidenceError("the record of an attempt does not say which thread and connection was whose")
+        return found
+
+    def journal(self) -> list[dict[str, Any]]:
+        return journal(self.probe, self.step)
+
+    def own(self, attempt: dict[str, Any]) -> list[list[str]]:
+        """What this attempt's thread did, on any connection but another client's."""
+        entries, clients = self.journal(), self.reply()["clients"]
+        if any(entry["connection"] in attempt["opened"] and entry["thread"] != attempt["thread"] for entry in entries):
+            raise check.EvidenceError("another thread used the connection of an attempt")
+        return attempted([entry for entry in entries if entry["thread"] == attempt["thread"] and entry["connection"] not in clients])
+
+    def ordered(self) -> list[dict[str, Any]]:
+        """In an order that does not depend on which was faster. What each said stays with what it did."""
+        def key(attempt: dict[str, Any]) -> list[str]:
+            state = str(attempt["said"].get("state"))
+            with contextlib.suppress(check.EvidenceError):
+                return [state, json.dumps(self.own(attempt))]
+            return [state]
+
+        return sorted(self.reply()["attempts"], key=key)
+
+    def first(self) -> Any:
+        """The stores once the other client was done, or as they were."""
+        return self.reply()["between"] or self.step["before"]
+
+    def clients(self) -> list[list[str]]:
+        numbers = self.reply()["clients"]
+        return attempted([entry for entry in self.journal() if entry["connection"] in numbers])
+
+    def unclaimed(self) -> list[list[str]]:
+        known, clients = {attempt["thread"] for attempt in self.reply()["attempts"]}, self.reply()["clients"]
+        return attempted([entry for entry in self.journal() if entry["thread"] not in known and entry["connection"] not in clients])
+
+    def gained(self, of: Step | None) -> dict[str, Any]:
+        """Since the other client was done. Without a record of that, every change is the attempt's where no other client was to
+        make one. Else one to this Card may be either's, and still no other Card may change."""
+        try:
+            between = self.reply()["between"]
+        except check.EvidenceError:
+            if of is None:
+                raise
+            if not of.expected["others"]:
+                return gained(self.step)
+            if others := {card: found for card, found in gained(self.step).get("cards", {}).items() if card != f"<{of.card}>"}:
+                return {"cards": others}
+            raise
+        return change(between, self.step["after"]) if between else gained(self.step)
+
+
+def judged(probe: dict[str, Any], step: Any, of: Step | None = None, start: Look | None = None) -> dict[str, Any]:
+    """One native attempt, or several at once: what each said and tried, what others tried and did first, and what the stores
+    gained since."""
+    call = Attempts(probe, step)
+    return _observed(step, {
+        "said": lambda: [receipt(attempt["said"], call.first(), step["after"]) for attempt in call.ordered()],
+        "tried": lambda: [call.own(attempt) for attempt in call.ordered()],
+        "met": lambda: contention(call.journal(), call.reply()["attempts"], call.reply()["clients"]), "others tried": call.clients,
+        "others": lambda: change(step["before"], call.first()), "gained": lambda: call.gained(of), "unclaimed": call.unclaimed,
+        "outside": lambda: outside(probe, step)}, of, start)
+
+
+def released(probe: dict[str, Any], step: Any, of: Step | None = None, start: Look | None = None) -> dict[str, Any]:
     """The control without the guard."""
-    found = watched(probe, step)
-    return {"tried": attempted(found["seen"]), **gained(found)}
+    return _observed(step, {"tried": lambda: replied(probe, step) and attempted(journal(probe, step)), "gained": lambda: gained(step),
+                            "outside": lambda: outside(probe, step)}, of, start)
 
 
-def answered(probe: dict[str, Any], step: Any) -> dict[str, Any]:
-    """One SDK call: the other tool's answer, what the witness saw it try, and what the stores gained."""
-    found = watched(probe, step)
-    answer = check.record(found["reply"], "the SDK plugin's record of a call", answer=(dict,))["answer"]
-    task = answer["task"] if isinstance(answer.get("task"), dict) else answer
-    return {"answer": answer["error"] if "error" in answer else {"id": task.get("id", task.get("task_id")), "status": task.get("status")},
-            "tried": attempted(found["seen"]), **gained(found)}
+def answer(reply: dict[str, Any]) -> Any:
+    """The other tool's own answer. One that contradicts itself, a failure that names a result, shows whole."""
+    said = check.record(reply, "the SDK plugin's record of a call", answer=(dict,))["answer"]
+    task = said["task"] if isinstance(said.get("task"), dict) else said
+    found = {"id": task.get("id", task.get("task_id")), "status": task.get("status")}
+    if "error" in said and said.get("ok") is not True and not any(found.values()):
+        return said["error"]
+    return {**found, **{name: said[name] for name in ("ok", "error") if name in said and said[name] is not True}}
 
 
-def hosted(found: dict[str, Any]) -> dict[str, Any]:
-    """An SDK call in the plugin host. That the witness there saw no write says nothing about Hermes's own process."""
-    return {**found, "tried": found["tried"] or UNSEEN}
+def answered(probe: dict[str, Any], step: Any, of: Step | None = None, start: Look | None = None, hosted: bool = False) -> dict[str, Any]:
+    """One SDK call: the other tool's answer, what the witness saw it try, and what the stores gained. In the plugin host, that
+    the witness saw no write says nothing about Hermes's own process."""
+    def tried() -> Any:
+        return replied(probe, step) and attempted(journal(probe, step)) or (UNSEEN if hosted else [])
+
+    return _observed(step, {"answer": lambda: answer(replied(probe, step)), "tried": tried, "gained": lambda: gained(step),
+                            "outside": lambda: outside(probe, step)}, of, start)
 
 
 def unbound(answers: dict[str, dict[str, Any]]) -> list[str]:
     """The conditions that the public release refuses to take, by what became of each on a Card that is there for this."""
-    return [name for name, found in answers.items() if "unknown parameter(s)" in str(found["answer"]) and not (found["gained"] or found["tried"])]
+    return [name for name, found in answers.items() if "unknown parameter(s)" in str(found["answer"]) and not found["gained"] and found["tried"] in ([], UNSEEN)]
 
 
 def not_compared(answers: dict[str, dict[str, Any]]) -> dict[str, str]:
-    """The native scenarios, all of which need every one of these conditions, and why the SDK cannot run them."""
+    """The native cases, all of which need every one of these conditions, and why the SDK cannot run them. That it can takes a
+    release with each condition: a call that was denied or failed shows neither."""
     missing = unbound(answers)
-    return dict.fromkeys([scenario.name for scenario in scenarios()], f"not run: no release bound to the {', '.join(missing)}" if missing else "can be run")
+    taken = [name for name, found in answers.items() if isinstance(found["answer"], dict) and found["answer"].keys() == {"id", "status"} and found["answer"]["status"] == "ready"]
+    if not missing and len(taken) != len(answers):
+        raise check.EvidenceError("no call shows whether the public release takes these conditions")
+    return dict.fromkeys(guarded(), f"not run: no release bound to the {', '.join(missing)}" if missing else "can be run")
 
 
 def untouched(card: str, first: Any, last: Any) -> dict[str, Any]:
@@ -212,13 +362,96 @@ def untouched(card: str, first: Any, last: Any) -> dict[str, Any]:
     return {"changed": _card(card, old["rows"], new["rows"]), "status": next((row["status"] for row in new["rows"]["tasks"] if row["id"] == card), None)}
 
 
+def stands(file: str, look: Any, card: str, block: int) -> dict[str, Any]:
+    """What a call finds: which file is where, and whether the Card still waits with the ``blocked`` event of its saved evidence.
+    ``file`` is the board's own."""
+    board, aside = _board(look), look["aside"]
+    first = next((store for store in (board, *aside.values()) if store and store["file"] == file), None)
+
+    def which(store: Any) -> str:
+        return "none" if store is None else OWN if store["file"] == file else COPY if _equal(store, first) else "another board"
+
+    row = next((row for row in board["rows"]["tasks"] if row["id"] == card), None) if board else None
+    wait = NO_CARD
+    if board and row:
+        last = max((event["id"] for event in board["rows"]["task_events"] if event["task_id"] == card and event["kind"] in ("blocked", "unblocked")), default=0)
+        saved = (row["status"], row.get("block_kind"), last) == ("blocked", "needs_input", block)
+        wait = SAVED if saved else LATER if row["status"] == "blocked" else f"none, {row['status']}"
+    return {"board": which(board), "aside": {name: which(store) for name, store in aside.items()}, "wait": wait}
+
+
+def arranged(do: list[Any], before: Any, after: Any) -> dict[str, Any]:
+    """What a step of the fixture's own did otherwise than it must: where each file is then, and that it holds what it held."""
+    found, old = change(before, after), before["board"]
+    if do[0] == "reassign":
+        return {} if check.same(found, {"cards": {do[1]: REASSIGNED}}) else {"instead": found}
+    copy, kept = (before["aside"].get(name) for name in ("kanban.copy", "kanban.kept"))
+    places = {"copy": (old, "equal", kept), "discard": (old, None, kept), "remove": (None, copy, old), "swap": ("equal", None, old),
+              "restore": (kept or old, None, None)}[do[0]]
+
+    def right(store: Any, wanted: Any) -> bool:
+        return _equal(store, old) and store["file"] != old["file"] if wanted == "equal" else check.same(store, wanted)
+
+    now = (after["board"], after["aside"].get("kanban.copy"), after["aside"].get("kanban.kept"))
+    beside = [{**look, "board": None, "aside": None, "databases": [name for name in look["databases"] if name != "kanban.db"]} for look in (before, after)]
+    return {} if all(map(right, now, places)) and check.same(*beside) else {"instead": found}
+
+
+def unexplained(lives: dict[str, Look]) -> dict[str, Any]:
+    """What changed while no case looked: each look at the stores against the one before it, from before the first process starts
+    until the last has ended, and what the fixture's own steps did. Empty means that the cases account for everything."""
+    looks: dict[str, Look] = {}
+    last: Look | None = None
+
+    def part(life: Look, name: str, index: int | None = None) -> Look:
+        return lambda: check.record(life() if index is None else life()["steps"][index], "a run or its step", **{name: (dict,)})[name]
+
+    for name, life in lives.items():
+        start, settled = part(life, "start"), part(life, "settled")
+        if last:
+            looks[f"before {name}"] = lambda old=last, new=start: change(old(), new())
+        last, steps = start, []
+        with contextlib.suppress(check.Refused, check.EvidenceError):  # then each look of it says why
+            steps = life()["did"]
+        for index, do in enumerate(steps):
+            if do[0] in (*CALLS, *FIXTURE):
+                before, after = part(life, "before", index), part(life, "after", index)
+                looks[f"{name}: before {index} {do[0]}"] = lambda old=last, new=before: change(old(), new())
+                if do[0] in FIXTURE:
+                    looks[f"{name}: {index} {do[0]}"] = lambda do=do, old=before, new=after: arranged(do, old(), new())
+                last = after
+        looks[f"{name}: at the end"] = lambda old=last, new=settled: change(old(), new())
+        last = settled
+    return {name: found for name, found in measured(looks, dict.fromkeys(looks, {})).items() if found}
+
+
 # --- the native side ----------------------------------------------------------------------------------------------------
 
 CONFIRMED, UNPROVED, CLOSED = "released: its own event", "released: no such event", "refused: not_waiting"
+CALLS, FIXTURE = ("attempt", "release", "ask"), ("copy", "discard", "remove", "restore", "swap", "reassign")  # steps between two looks
+SAVED, LATER, RELEASED, NO_CARD = "the saved one", "a later one", "none, ready", "no such Card"  # what a Card waits for
+WAITED, GAVE_UP, READY = "asked while it was held, went on after", "asked while it was held, gave up", "all ready before any began"
+BOARD, TRAIL = "kanban.db", "plugin-data/factonio/trail.db"
+ARMED = "CREATE TEMP TRIGGER factonio_exact_wait"  # native's guard, on the connection that Hermes opened for it
+CHECKED, PROVED, HELD = [BOARD, "BEGIN", "ROLLBACK"], [TRAIL, "BEGIN"], [BOARD, "BEGIN", "COMMIT"]
 WROTE, VETOED = ["BEGIN", "UPDATE tasks", "INSERT task_events", "COMMIT"], ["BEGIN", "UPDATE tasks", "ROLLBACK"]
 FOUND_NOTHING = ["BEGIN", "UPDATE tasks", "COMMIT"]  # Hermes's own condition, a blocked Card, met no row
+TABLES = [f"CREATE TABLE {name}" for name in (
+    "tasks", "task_links", "task_comments", "task_events", "task_runs", "task_attachments", "kanban_notify_subs")]
+INDEXES = [f"CREATE INDEX idx_{name}" for name in (
+    "tasks_status", "links_child", "links_parent", "comments_task", "events_task", "runs_task", "runs_status", "attachments_task", "notify_task")]
+LATER_INDEXES = [f"CREATE INDEX idx_{name}" for name in ("tasks_assignee_status", "tasks_tenant", "tasks_idempotency", "tasks_session_id", "events_run")]
+MIGRATED = ["BEGIN", "COMMIT", *["UPDATE task_events"] * 3]
+OPENED = [*TABLES, *MIGRATED]  # Hermes, on the first use of a board's file in a process, before it returns the connection
+MADE = [*TABLES, *INDEXES, "ALTER TABLE tasks", *LATER_INDEXES, *MIGRATED, "CREATE INDEX idx_events_non_heartbeat"]  # and where there was no file
+# Another client: a Card that no run holds is blocked, a run takes the Card, and that run blocks it.
+BLOCKED = ["BEGIN", "UPDATE tasks", "INSERT task_runs", "INSERT task_events", "COMMIT"]
+CLAIMED = ["BEGIN", "UPDATE tasks", "INSERT task_runs", "UPDATE tasks", "INSERT task_events", "COMMIT"]
+BLOCKED_RUN = ["BEGIN", "UPDATE tasks", "UPDATE task_runs", "UPDATE tasks", "INSERT task_events", "COMMIT"]
 CREATED = ("Hermes makes an empty board where the saved one was removed between native's checks and the open (#532). Nothing is released, but "
            "native has no open that never creates")
+STANDS = {"board": OWN, "aside": {}, "wait": SAVED}
+REASSIGNED = {"status": ["blocked", "blocked"], "columns": ["assignee"], "events": ["assigned"]}
 REPLACED = {"status": ["blocked", "blocked"], "columns": ["block_kind"], "events": ["unblocked", "blocked"], "runs": 1}
 NEWER = {"events": ["unblocked", "blocked", "unblocked", "claimed", "blocked"], "runs": 2}
 
@@ -232,22 +465,43 @@ class Step:
     given: str = ""
     expected: Any = None
     blocks: str = ""
+    start: dict[str, Any] = field(default_factory=dict)  # what differs from `STANDS` when it begins
+
+    @property
+    def card(self) -> str:
+        """The Card that it is about, by its name."""
+        return str(self.do[2]["args"]["task_id"][1:-1] if self.do[0] == "ask" else self.do[1]["card"])
+
+    @property
+    def whole(self) -> dict[str, Any]:
+        return {**self.expected, "start": {**STANDS, **self.start}}
 
 
-def _attempt(said: list[str], tried: list[Any], gained: Any = None, others: Any = None, waited: Any = None) -> dict[str, Any]:
-    return {"said": said, "tried": tried, "waited": waited, "others": others or {}, "gained": gained or {}, "outside": []}
+def _attempt(said: list[str], tried: list[Any], gained: Any = None, others: Any = None, met: str = "", clients: Any = None) -> dict[str, Any]:
+    return {"said": said, "tried": tried, "met": met, "others tried": clients or [], "others": others or {}, "gained": gained or {}, "unclaimed": [],
+            "outside": []}
 
 
 def _freed(card: str) -> dict[str, Any]:
     return {"cards": {f"<{card}>": {"status": ["blocked", "ready"], "events": ["unblocked"]}}}
 
 
-def _released(card: str) -> dict[str, Any]:
-    return _attempt([CONFIRMED], [WROTE], _freed(card))
+def _armed(*did: str, first: bool = False, proved: bool = False) -> list[list[str]]:
+    """What an attempt tries that comes to its release: the lock check, the board that Hermes opens for it and, once the wait is proved, the
+    Decision Trail that it holds meanwhile."""
+    return [CHECKED, [BOARD, *(OPENED if first else []), ARMED, *did], *([PROVED] if proved else [])]
 
 
-def _refused(reason: str, *tried: Any, **more: Any) -> Callable[[str], dict[str, Any]]:
-    return lambda _: _attempt([f"refused: {reason}"], list(tried), **more)
+def _released(card: str, first: bool = False) -> dict[str, Any]:
+    return _attempt([CONFIRMED], [_armed(*WROTE, first=first, proved=True)], _freed(card))
+
+
+def _refused(reason: str, *tried: list[str], **more: Any) -> Callable[[str], dict[str, Any]]:
+    return lambda _: _attempt([f"refused: {reason}"], [list(tried)], **more)
+
+
+def _others(*did: list[str]) -> list[list[str]]:
+    return [[BOARD, *each] for each in did]
 
 
 @dataclass(frozen=True)
@@ -262,6 +516,8 @@ class Scenario:
     prepare: tuple[str, ...] = ()
     restore: bool = False
     blocks: str = ""
+    start: dict[str, Any] = field(default_factory=dict)
+    left: str = SAVED  # what the Card waits for after it
 
     @property
     def card(self) -> str:
@@ -270,39 +526,47 @@ class Scenario:
     @property
     def steps(self) -> list[Step]:
         return [*(Step([step]) for step in self.prepare),
-                Step(["attempt", {"card": self.card}, self.during], f"{NATIVE}: {self.name}", self.given, self.first(self.card), self.blocks),
+                Step(["attempt", {"card": self.card}, self.during], f"{NATIVE}: {self.name}", self.given, self.first(self.card), self.blocks, self.start),
                 *([Step(["restore"])] if self.restore else []),
-                Step(["attempt", {"card": self.card}, ""], f"{NATIVE}: {self.name}, again", "the same evidence once more", self.again(self.card))]
+                Step(["attempt", {"card": self.card}, ""], f"{NATIVE}: {self.name}, again", "the same evidence once more", self.again(self.card),
+                     start={"wait": self.left})]
 
 
 def scenarios() -> list[Scenario]:
-    closed, gone = _refused("not_waiting"), {"board": "gone", "databases": ["kanban.db"]}
+    closed, reopened = _refused("not_waiting", CHECKED), partial(_released, first=True)
+    aside, copied = {"kanban.kept": OWN}, {"aside": {"kanban.copy": COPY}}
+    gone, swapped = {"board": "gone", "aside": aside, "databases": [BOARD]}, {"board": COPY, "aside": {"kanban.copy": "gone", **aside}}
     return [
-        Scenario("match", "the exact wait", "", _released, closed),
+        Scenario("match", "the exact wait", "", _released, closed, left=RELEASED),
         Scenario("crowd", "four attempts that have all passed the checks before any of them writes", "a crowd",
-                 lambda card: _attempt([CLOSED] * 3 + [CONFIRMED], [*[FOUND_NOTHING] * 3, WROTE], _freed(card)), closed),
+                 lambda card: _attempt([CLOSED] * 3 + [CONFIRMED], [*[_armed(*FOUND_NOTHING)] * 3, _armed(*WROTE, proved=True)], _freed(card), met=READY),
+                 closed, left=RELEASED),
         Scenario("writer", "another connection holds the board's writer for a second after the checks", "a writer",
-                 lambda card: _attempt([CONFIRMED], [WROTE], _freed(card), waited=True), closed),
+                 lambda card: {**_released(card), "met": WAITED, "others tried": [HELD]}, closed, left=RELEASED),
         Scenario("long writer", "another connection holds the writer until the attempt gives up", "a writer that stays",
-                 _refused("unavailable", ["BEGIN"], waited=False), _released),
+                 _refused("unavailable", *_armed(*["BEGIN"] * 6), met=GAVE_UP, clients=[HELD]), _released),
         Scenario("released by another", "another client releases the Card after the checks", "released",
-                 lambda card: _attempt([CLOSED], [FOUND_NOTHING], others=_freed(card)), closed),
+                 lambda card: _attempt([CLOSED], [_armed(*FOUND_NOTHING)], others=_freed(card), clients=_others(WROTE)), closed, left=RELEASED),
         Scenario("replaced", "after the checks the Card is released and waits for something else", "replaced",
-                 lambda card: _attempt([CLOSED], [VETOED], others={"cards": {f"<{card}>": REPLACED}}), closed),
+                 lambda card: _attempt([CLOSED], [_armed(*VETOED)], others={"cards": {f"<{card}>": REPLACED}}, clients=_others(WROTE, BLOCKED)), closed, left=LATER),
         Scenario("asked again", "after the checks the Card comes to wait for an answer again, in a newer run", "asked again",
-                 lambda card: _attempt(["refused: run_mismatch"], [VETOED], others={"cards": {f"<{card}>": NEWER}}), _refused("run_mismatch")),
-        Scenario("no event", "SQLite refuses the event after the Card was updated", "no event", _refused("rolled_back", VETOED), _released),
-        Scenario("no commit", "SQLite refuses the commit", "no commit", _refused("rolled_back", [*WROTE[:3], "ROLLBACK"]), _released),
+                 lambda card: _attempt(["refused: run_mismatch"], [_armed(*VETOED)], others={"cards": {f"<{card}>": NEWER}},
+                                       clients=_others(WROTE, BLOCKED, WROTE, CLAIMED, BLOCKED_RUN)), _refused("run_mismatch", CHECKED), left=LATER),
+        Scenario("no event", "SQLite refuses the event after the Card was updated", "no event",
+                 _refused("rolled_back", *_armed(*WROTE[:2], "INSERT task_events refused", "ROLLBACK", proved=True)), _released),
+        Scenario("no commit", "SQLite refuses the commit", "no commit",
+                 _refused("rolled_back", *_armed(*WROTE[:3], "COMMIT refused", "ROLLBACK", proved=True)), _released),
         Scenario("lost reply", "the caller loses the reply after the commit", "a lost reply",
-                 lambda card: _attempt(["unknown: release_unconfirmed"], [WROTE], _freed(card)), closed),
-        Scenario("missing board", "the board is gone before the attempt, and back for the next", "", _refused("unavailable"), _released, ("remove",), True),
+                 lambda card: {**_released(card), "said": ["unknown: release_unconfirmed"]}, closed, left=RELEASED),
+        Scenario("missing board", "the board is gone before the attempt, and back for the next", "", _refused("unavailable"), _released, ("remove",), True,
+                 start={"board": "none", "aside": aside, "wait": NO_CARD}),
         Scenario("board removed", "the board goes between the checks and Hermes's open, and is back for the next", "removed",
-                 _refused("board_replaced", [], gained={"board": "created with 0 Cards", "databases": ["kanban.db"]}, others=gone), _released,
+                 _refused("board_replaced", CHECKED, [BOARD, *MADE], gained={"board": "created with 0 Cards", "databases": [BOARD]}, others=gone), reopened,
                  restore=True, blocks=CREATED),
         Scenario("board swapped", "an equal copy takes the board's place between the checks and Hermes's open; the board is back for the next", "swapped",
-                 _refused("board_replaced", [], others={"board": COPY}), _released, ("copy",), True),
+                 _refused("board_replaced", CHECKED, [BOARD, *OPENED], others=swapped), reopened, ("copy",), True, start=copied),
         Scenario("board swapped late", "the same once Hermes has the board open", "swapped when open",
-                 _refused("board_replaced", VETOED, others={"board": COPY}), _released, ("copy",), True)]
+                 _refused("board_replaced", *_armed(*VETOED), others=swapped), _released, ("copy",), True, start=copied)]
 
 
 # One field of the evidence at a time, from another wait on the same board, and native's reason.
@@ -312,19 +576,26 @@ WRONG = {"Card": ("card_id", "card_mismatch"), "run": ("run_id", "run_mismatch")
 
 def native_steps() -> list[Step]:
     """The whole life of the native board. Each case accounts for every Card on it."""
-    def wrong(name: str, change: dict[str, Any], given: str, reason: str) -> Step:
-        return Step(["attempt", {"card": "exact", **change}, ""], f"{NATIVE}: wrong {name}", given, _attempt([f"refused: {reason}"], []))
+    def wrong(name: str, change: dict[str, Any], given: str, reason: str, *tried: list[str], **start: Any) -> Step:
+        return Step(["attempt", {"card": "exact", **change}, ""], f"{NATIVE}: wrong {name}", given, _refused(reason, *tried)("exact"), start=start)
 
     return [
-        *(wrong(name, {"from": ["other", key]}, f"the exact evidence, but the {name} of another wait on this board", reason)
+        *(wrong(name, {"from": ["other", key]}, f"the exact evidence, but the {name} of another wait on this board", reason, CHECKED)
           for name, (key, reason) in WRONG.items()),
         wrong("board identity", {"generation": "0"}, "the exact evidence, but another identity for the board's file", "board_replaced"),
-        Step(["copy"]), wrong("board", {"board": "<home>/kanban.copy"}, "the exact evidence, but the path of an equal board", "board_replaced"), Step(["discard"]),
-        Step(["attempt", {"card": "exact"}, ""], f"{NATIVE}: exact after wrong", "the exact evidence, after all of these", _released("exact")),
+        Step(["copy"]), wrong("board", {"board": "<home>/kanban.copy"}, "the exact evidence, but the path of an equal board", "board_replaced", aside={"kanban.copy": COPY}),
+        Step(["discard"]),
+        Step(["attempt", {"card": "exact"}, ""], f"{NATIVE}: exact after wrong", "the exact evidence, after all of these", _released("exact", first=True)),
         *(step for scenario in scenarios() for step in scenario.steps),
-        Step(["attempt", {"card": "stale"}, ""], f"{NATIVE}: stale", "evidence of a wait that was replaced before the attempt", _attempt([CLOSED], [])),
+        Step(["attempt", {"card": "stale"}, ""], f"{NATIVE}: stale", "evidence of a wait that was replaced before the attempt", _refused("not_waiting", CHECKED)("stale"),
+             start={"wait": LATER}),
         Step(["release", {"card": "stale"}], f"{NATIVE} control: unguarded", "Hermes's own release of that Card, which knows no wait",
-             {"tried": WROTE, "gained": _freed("stale"), "outside": []})]
+             {"tried": _others(WROTE), "gained": _freed("stale"), "outside": []}, start={"wait": LATER})]
+
+
+def guarded() -> list[str]:
+    """The native cases that need a release bound to its evidence."""
+    return [step.name.removeprefix(f"{NATIVE}: ") for step in native_steps() if step.name and step.do[0] == "attempt"]
 
 
 # --- the SDK side -------------------------------------------------------------------------------------------------------
@@ -358,7 +629,6 @@ MAKES = "a board tool called through the SDK makes an empty board where there is
 OTHER_FILE = "the public release takes whatever file is at the board's path"
 SILENT = "Hermes tells SDK subscribers nothing of a release, and what it does tell names no wait"
 IN_RUN = "facts in a Kanban run"
-OPENED = ["schema", "BEGIN", "COMMIT", "UPDATE task_events"]  # Hermes, on the first use of a board's file
 
 
 def _ask(tool: str, args: dict[str, Any], granted: bool = True) -> list[Any]:
@@ -366,21 +636,23 @@ def _ask(tool: str, args: dict[str, Any], granted: bool = True) -> list[Any]:
 
 
 def _denied(answer: str, *tried: str, **gained: Any) -> dict[str, Any]:
-    return {"answer": answer, "tried": [*tried], "gained": gained, "outside": []}
+    return {"answer": answer, "tried": _others([*tried]) if tried else [], "gained": gained, "outside": []}
 
 
 def _took(card: str, status: str, gained: Any, *tried: str) -> dict[str, Any]:
-    return {"answer": {"id": f"<{card}>", "status": status}, "tried": [*tried], "gained": gained, "outside": []}
+    return {"answer": {"id": f"<{card}>", "status": status}, "tried": _others([*tried]) if tried else [], "gained": gained, "outside": []}
 
 
 def sdk_steps() -> list[Step]:
     """The whole life of the SDK's board, with what is tried where the witness sees it. The Card ``target`` is on it and in no step."""
-    def call(name: str, given: str, do: list[Any], expected: Any, blocks: str = "") -> Step:
-        return Step(do, f"{SDK}: {name}", given, expected, blocks)
+    def call(name: str, given: str, do: list[Any], expected: Any, blocks: str = "", **start: Any) -> Step:
+        return Step(do, f"{SDK}: {name}", given, expected, blocks, start)
 
     def unblock(card: str, **more: Any) -> list[Any]:
         return _ask(UNBLOCK, {"task_id": f"<{card}>", **more})
 
+    aside: dict[str, Any] = {"aside": {"kanban.kept": OWN}}
+    nothing = {"board": "none", "wait": NO_CARD, **aside}
     made, unknown = {"board": "created with 0 Cards", "databases": ["kanban.db"]}, "could not unblock <{}> (not blocked or unknown)"
     return [
         call("same path", f"{SHOW} of a waiting Card through services.tools.call", _ask(SHOW, {"task_id": "<plain>"}), _took("plain", "blocked", {})),
@@ -391,20 +663,21 @@ def sdk_steps() -> list[Step]:
         Step(["environment", "HERMES_KANBAN_TASK", "<plain>"]),
         call("in a Kanban run", f"{UNBLOCK} in the worker's own run of that Card", unblock("plain"), _denied(UNAVAILABLE)),
         Step(["facts", "board_facts", {}], IN_RUN), Step(["environment", "HERMES_KANBAN_TASK", None]),
-        call("control: unconditional", f"{UNBLOCK} of a Card whose wait was replaced", unblock("stale"), _took("stale", "ready", _freed("stale"), *WROTE), UNCONDITIONAL),
-        call("control: again", "the same call once more", unblock("stale"), _denied(unknown.format("stale"), *FOUND_NOTHING)),
+        call("control: unconditional", f"{UNBLOCK} of a Card whose wait was replaced", unblock("stale"), _took("stale", "ready", _freed("stale"), *WROTE), UNCONDITIONAL,
+             wait=LATER),
+        call("control: again", "the same call once more", unblock("stale"), _denied(unknown.format("stale"), *FOUND_NOTHING), wait=RELEASED),
         call("board by name", f"{UNBLOCK} with the name of the board", unblock("named", board="default"), _took("named", "ready", _freed("named"), *WROTE)),
         call("unknown board", f"{UNBLOCK} with a name that no board has", unblock("plain", board="nowhere"),
              _denied(f"{UNBLOCK}: kanban board 'nowhere' does not exist; create it with `hermes kanban boards create nowhere`")),
         Step(["swap"]),
         call("board swapped", f"{UNBLOCK} while an equal copy is in the board's place", unblock("swapped"),
-             _took("swapped", "ready", _freed("swapped"), *OPENED, *WROTE), OTHER_FILE),
+             _took("swapped", "ready", _freed("swapped"), *OPENED, *WROTE), OTHER_FILE, board=COPY, **aside),
         Step(["restore"]), Step(["remove"]),
         call("missing board", f"{UNBLOCK} while the board is gone", unblock("plain"),
-             _denied(unknown.format("plain"), *OPENED, "schema", *FOUND_NOTHING, **made), MAKES),
+             _denied(unknown.format("plain"), *MADE, *FOUND_NOTHING, **made), MAKES, **nothing),
         Step(["restore"]), Step(["remove"]),
         call("missing board, a read", f"{SHOW} while the board is gone", _ask(SHOW, {"task_id": "<plain>"}),
-             _denied("task <plain> not found", *OPENED, "schema", **made), MAKES),
+             _denied("task <plain> not found", *MADE, **made), MAKES, **nothing),
         Step(["restore"])]
 
 
@@ -461,26 +734,50 @@ class Mode:
         return check.case(self.mode, name, given, expected, observe, blocks)
 
     def lived(self, board: Any, directory: Path, others: dict[str, str], steps: list[list[Any]]) -> dict[str, Any]:
-        """The probe's result, and what the stores hold once every process of it is gone."""
+        """The probe's result with the steps that it did, and what the stores hold before its process starts and once every
+        process of it is gone."""
         home = Home(self.fixture, self.mode, board, {"probe_file": "host_board.py", "others": others})
-        found = home.run(directory, [*(evidence(board.waits, step) for step in steps), ["look"]])
+
+        def look() -> Any:
+            with contextlib.suppress(OSError, sqlite3.Error):
+                return home.bound(host_rows.look(str(board.home / BOARD), str(board.home / TRAIL)), back=True)
+            return None
+
+        start = look()
+        found = home.run(directory, [evidence(board.waits, step) for step in steps] + [["look"]])
         if found["plugins"] != dict.fromkeys(("factonio", check.WITNESS, *others), check.ALONE["factonio"]):
             raise check.EvidenceError(f"Hermes loaded other plugins than it was given: {found['plugins']}")
-        settled = host_rows.look(str(board.home / "kanban.db"), str(board.home / "plugin-data" / "factonio" / "trail.db"))
-        return {**found, "settled": home.bound(settled, back=True)}
+        own, hosted = found["pid"], found["plugin_host_pid"]
+        if type(own) is not int or (hosted is not None if self.mode == "in_process" else type(hosted) is not int or hosted == own):
+            raise check.EvidenceError(f"not run as {self.mode}: Hermes {own}, plugin host {hosted}")
+        return {**found, "did": steps, "start": start, "settled": look()}
 
-    def settled(self, side: Once, name: str) -> check.Case:
-        return self.case(f"{name}: settled", "what the stores hold after every process has ended, against the last look before", {},
-                         lambda: change(side()["steps"][-1], side()["settled"]))
+    def settled(self, name: str, lives: dict[str, Look]) -> check.Case:
+        return self.case(f"{name}: settled", "every look at the stores against the one before it, before, between and after the calls and processes, "
+                         "and what the fixture itself moved", {}, lambda: unexplained(lives))
+
+    def found(self, side: Once, index: int, board: Any, step: Step) -> dict[str, Any]:
+        """What this call found when it started, from the look before it."""
+        def first() -> Any:
+            start = _board(side()["start"])
+            return stands(start["file"], side()["steps"][index]["before"], f"<{step.card}>", board.waits[step.card]["block_event_id"])
+
+        return {"of": step, "start": first}
 
     def native(self, board: Any) -> Iterator[check.Case]:
         steps = native_steps()
-        side = Once(lambda: self.lived(board, self.fixture.package, {"guard": "host_guard.py"}, [["facts", "guard", {"do": "facts"}], *(step.do for step in steps)]))
+
+        def lived() -> dict[str, Any]:
+            """No call counts if the guard is not the installed package's own."""
+            found = self.lived(board, self.fixture.package, {"guard": "host_guard.py"}, [["facts", "guard", {"do": "facts"}], *(step.do for step in steps)])
+            if not check.record(found["steps"][0], "the guard's process", origin=(str,))["origin"].startswith("<home>/plugins/factonio/"):
+                raise check.WrongSource("wrong source: the guard is not the installed package's own")
+            return found
+
+        side = Once(lived)
 
         def process() -> dict[str, Any]:
-            facts = check.record(side()["steps"][0], "the guard's process", pid=(int,), parent_pid=(int,), qualified=(bool,), origin=(str,))
-            if not facts["origin"].startswith("<home>/plugins/factonio/"):
-                raise check.WrongSource("wrong source: the guard is not the installed package's own")
+            facts = check.record(side()["steps"][0], "the guard's process", pid=(int,), parent_pid=(int,), qualified=(bool,))
             hosted, own = side()["plugin_host_pid"], side()["pid"]
             seen = {"in_process": hosted is None and facts["pid"] == own, "host": hosted is not None and (facts["pid"], facts["parent_pid"]) == (hosted, own)}
             return {"relation": check.RELATIONS[self.mode] if seen[self.mode] else "another", "qualified host": facts["qualified"]}
@@ -490,31 +787,42 @@ class Mode:
         for index, step in enumerate(steps, 1):
             if step.name:
                 look = released if step.do[0] == "release" else judged
-                yield self.case(step.name, step.given, step.expected, lambda i=index, f=look: f(side(), side()["steps"][i]), step.blocks)
-        yield self.settled(side, NATIVE)
+                yield self.case(step.name, step.given, step.whole,
+                                lambda i=index, f=look, s=step: f(side(), side()["steps"][i], **self.found(side, i, board, s)), step.blocks)
+        yield self.settled(NATIVE, {"the run": side})
 
     def facts(self, found: dict[str, Any], index: int) -> dict[str, Any]:
         """What the SDK plugin says of the call that it runs in."""
-        facts = check.record(found["steps"][index], "the SDK plugin's facts", pid=(int,), services=(list,), session=(list,), tools=(list,), role=(str,),
-                             card=(str, type(None)), origin=(str,))
+        self.provenance(found, found["steps"][index])
+        return check.record(found["steps"][index], "the SDK plugin's facts", services=(list,), session=(list,), tools=(list,), role=(str,), card=(str, type(None)))
+
+    def provenance(self, found: dict[str, Any], facts: Any) -> None:
+        check.record(facts, "the SDK plugin's process", pid=(int,), origin=(str,))
         check.from_roots("the SDK plugin", {"hermes_sdk": facts["origin"]}, {"hermes_sdk": self.fixture.hermes})
         if facts["pid"] != (found["plugin_host_pid"] or found["pid"]):
             raise check.EvidenceError("the SDK plugin did not run in the process of the plugins")
-        return facts
 
     def sdk(self, board: Any, processes: dict[str, Any]) -> Iterator[check.Case]:
         steps, plugin = sdk_steps(), {"board": "host_sdk_board.py"}
-        first: list[list[Any]] = [["facts", "board_facts", {}], ["contract"], ["reassign", "<plain>"], ["announced"], ["look"]]
-        side = Once(lambda: self.lived(board, self.trial, plugin, [*first, *(step.do for step in steps), ["announced"]]))
+        hosted = self.mode == "host"
+        first: list[list[Any]] = [["facts", "board_facts", {}], ["contract"], ["reassign", "<plain>"], ["announced"]]
+
+        def lived(does: list[list[Any]]) -> dict[str, Any]:
+            """No call counts if the SDK plugin used another SDK."""
+            found = self.lived(board, self.trial, plugin, [first[0], *does])
+            self.provenance(found, found["steps"][0])
+            return found
+
+        side = Once(lambda: lived([*first[1:], *(step.do for step in steps), ["announced"]]))
         at = {step.name: index for index, step in enumerate(steps, len(first))}
 
         def answer(name: str) -> dict[str, Any]:
-            return answered(side(), side()["steps"][at[name]])
+            return answered(side(), side()["steps"][at[name]], hosted=hosted)
 
-        def asked(name: str, given: str, expected: dict[str, Any], observe: Callable[[], dict[str, Any]], blocks: str = "") -> check.Case:
-            if self.mode == "host":
-                return self.case(name, given, {**expected, "tried": UNSEEN}, lambda: hosted(observe()), blocks)
-            return self.case(name, given, expected, observe, blocks)
+        def asked(step: Step, run: Once, index: int) -> check.Case:
+            step = replace(step, expected={**step.expected, "tried": UNSEEN}) if hosted else step
+            return self.case(step.name, step.given, step.whole,
+                             lambda: answered(run(), run()["steps"][index], hosted=hosted, **self.found(run, index, board, step)), step.blocks)
 
         def caller(index: int) -> list[Any]:
             return [self.facts(side(), index)[name] for name in ("card", "role")]
@@ -531,22 +839,24 @@ class Mode:
                         lambda: check.record(side()["steps"][1], "Hermes's board tools"), NO_CONDITION)
         for step in steps:
             if step.name.startswith(SDK):
-                yield asked(step.name, step.given, step.expected, lambda name=step.name: answer(name), step.blocks)
+                yield asked(step, side, at[step.name])
         yield self.case(f"{SDK}: notifications", "the Kanban events that have reached the SDK plugin after a reassignment, and after every release as well",
                         {"reassigned": TOLD, "released": TOLD}, lambda: {"reassigned": side()["steps"][3], "released": side()["steps"][-2]}, SILENT)
         yield self.case(f"{SDK}: not compared", "the native scenarios, which need a release bound to what the public one refused above",
-                        dict.fromkeys([scenario.name for scenario in scenarios()], f"not run: no release bound to the {', '.join(CONDITIONS)}"),
+                        dict.fromkeys(guarded(), f"not run: no release bound to the {', '.join(CONDITIONS)}"),
                         lambda: not_compared({name: answer(f"{SDK}: with the {name}") for name in CONDITIONS}), NO_CONDITION)
         yield self.case(f"{SDK}: guarded target", "the Card whose wait would need the conditional release, over the whole run",
-                        {"changed": {}, "status": "blocked"}, lambda: untouched(f"<{TARGET}>", side()["steps"][4], side()["settled"]))
-        yield self.settled(side, SDK)
+                        {"changed": {}, "status": "blocked"}, lambda: untouched(f"<{TARGET}>", side()["start"], side()["settled"]))
 
         def without() -> dict[str, Any]:
             board.settings = ""
-            found = self.lived(board, self.trial, plugin, [_ask(UNBLOCK, {"task_id": "<plain>"})])
-            return answered(found, found["steps"][0])
+            return lived([last.do])
 
-        yield asked(f"{SDK}: without the toolset", f"{UNBLOCK}, granted to the session, in a profile that has no board tools", _denied(UNAVAILABLE), without)
+        last = Step(_ask(UNBLOCK, {"task_id": "<plain>"}), f"{SDK}: without the toolset", f"{UNBLOCK}, granted to the session, in a profile that has no board "
+                    "tools", _denied(UNAVAILABLE))
+        again = Once(without)
+        yield asked(last, again, 1)
+        yield self.settled(SDK, {"the run": side, "without the toolset": again})
 
     def cases(self, processes: dict[str, Any]) -> Iterator[check.Case]:
         with built(NativeWaits) as board:
