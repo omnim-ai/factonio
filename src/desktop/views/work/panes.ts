@@ -22,7 +22,7 @@ function reach(el: HTMLElement | null, block: ScrollLogicalPosition = 'nearest')
 }
 /** What in `pane`, always one of the view's own two, matches `selector`. */
 const within = (pane: HTMLElement, selector: string): HTMLElement[] => [...pane.getElementsByTagName('*')].filter(e => e.matches(selector)) as HTMLElement[]
-const focusOn = (el: HTMLElement | null): void => { reach(el); hold(el) }
+export const focusOn = (el: HTMLElement | null): void => { reach(el); hold(el) }
 
 /** Focus is in `el`, and `el` is on screen. */
 const rests = (el: HTMLElement | null): boolean => holds(el) && isShown(el)

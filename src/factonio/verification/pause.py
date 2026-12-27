@@ -25,6 +25,7 @@ from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     PAUSE_HOLD_KEY_PREFIX,
     PAUSE_WORKSTREAM_DECISION,
+    RESUME_CARD_KEY_PREFIX,
     RESUME_WORKSTREAM_DECISION,
     SPECIALIST_PHASE,
     VERIFY_PHASES,
@@ -131,6 +132,44 @@ def released_pauses(holds: Iterable[Mapping[str, Any]]) -> set[str]:
     """The pause decision id of every hold Card the owner's resume completed (``done`` with `HOLD_RELEASED_RESULT`,
     archived later or not). A hold archived or completed any other way, or a missing one, releases no resume."""
     return {hold_pause(h) for h in holds if is_hold(h) and h["result"] == HOLD_RELEASED_RESULT and h["completed_at"]}
+
+
+def work_cards(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [t for t in tasks if not is_hold(t)]
+
+
+def holdable(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [t for t in work_cards(tasks) if t["status"] not in TERMINAL_STATUSES and t["status"] != "running"]
+
+
+def pause_holds(tasks: Iterable[Mapping[str, Any]], pause_id: str) -> list[str]:
+    """The open hold Cards of pause ``pause_id``."""
+    return [str(t["id"]) for t in tasks if is_hold(t) and t["status"] not in TERMINAL_STATUSES
+            and hold_pause(t) == pause_id]
+
+
+def is_verify_card(task: Mapping[str, Any]) -> bool:
+    return card_phase(task) in VERIFY_CARD_PHASES
+
+
+def unfinished_verify_cards(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Every Verify Card of the Workstream that is neither ``done`` nor ``archived``, in creation order."""
+    return [t for t in work_cards(tasks) if t["status"] not in TERMINAL_STATUSES and is_verify_card(t)]
+
+
+def started_cards(tasks: Iterable[Mapping[str, Any]], pause_id: str) -> list[dict[str, Any]]:
+    """``{card_id, phase}`` of the unfinished Verify Cards keyed to a resume of ``pause_id``. Each resume run archives
+    every earlier one before it creates its own, so these are the running resume's Cards."""
+    prefix = f"{RESUME_CARD_KEY_PREFIX}{pause_id}:"
+    return [{"card_id": str(t["id"]), "phase": card_phase(t)} for t in unfinished_verify_cards(tasks)
+            if str(t.get("idempotency_key") or "").startswith(prefix)]
+
+
+def unheld_cards(held: Iterable[str], tasks: list[dict[str, Any]]) -> list[str]:
+    """The Cards of ``tasks`` that are neither running nor finished and not among ``held``: after a hold, any such
+    Card could start once the pause is recorded."""
+    covered = set(held)
+    return [str(t["id"]) for t in holdable(tasks) if str(t["id"]) not in covered]
 
 
 def settled_state(workstream: str, row: Optional[Mapping[str, Any]], holds: tuple[Collection[str], Collection[str]],
@@ -610,7 +649,8 @@ __all__ = [
     "released_pauses", "settled_state", "invalidated_reason", "missing_reviewers", "unknown_result",
     "round_ids_of", "is_landed", "mv_failed_keys", "needs_live_head", "newest_builds", "pause_refusal",
     "pause_state", "pending_step", "counted", "published_build", "recorded_head", "resume_plan", "resumed_pause_id", "round_card_ids",
-    "round_lane_ids", "verification_key",
+    "round_lane_ids", "verification_key", "work_cards", "holdable", "unheld_cards", "pause_holds", "is_verify_card",
+    "unfinished_verify_cards", "started_cards",
 ]
 
 

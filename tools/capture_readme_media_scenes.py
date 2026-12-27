@@ -75,7 +75,8 @@ DASHBOARD_HTML = f"""<!doctype html>
     // passing CI (`ciFreshnessScene`), in the Inspector at its Merge Gate.
     // `?scene=direct-gates`: one waiting Plan, Promise and Merge-only decision (`directGatesScene`), on the Work list.
     // `?tab=resources|settings&section=policy&scene=resources-live|stale|legacy|editor|policy-error` (`resourcesScene`).
-    // `?tab=work&scene=work-active|work-detail|work-all`: a long Work tab of invented Workstreams (`workActiveScene`).
+    // `?tab=work&scene=work-active|work-detail|work-all`: a long Work tab of invented Workstreams (`workActiveScene`);
+    // `work-done|work-done-partial|work-done-worker`: that page at its review for Mark Done, or at the receipt of one sent.
     const lanes = workActiveScene(qs.get('scene'))?.answer ?? cards?.answer ?? deps?.answer ?? laneScene(qs.get('scene'), 'dashboard') ?? insightsScene(qs.get('scene')) ?? resourcesScene(qs.get('scene')) ?? retryLimit?.answer;
     if (lanes) window.__fcV2Scene = lanes;
     // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
@@ -109,6 +110,16 @@ DASHBOARD_HTML = f"""<!doctype html>
     __mount(document.getElementById('page-mount'), () => regs.page.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
     await new Promise(r => setTimeout(r, 80));
+    // Each press waits for its control, at most 5 s. Until it is there the page says `<name>:missing`, which stays when it never is.
+    const presses = {{ 'work-done': 2, 'work-done-partial': 3, 'work-done-worker': 2 }}[qs.get('scene')] ?? 0;
+    const missing = [];
+    for (const [name, control] of [['finished', '[data-section=finished] .fc2-disc-btn'], ['review-done', '[data-action=review-done]'], ['confirm-done', '[data-action=confirm-done]:enabled']].slice(0, presses)) {{
+      document.body.dataset.qaOverflow = `${{name}}:missing`;
+      for (let i = 0; i < 250 && !document.querySelector(control); i++) await new Promise(r => setTimeout(r, 20));
+      if (!document.querySelector(control)) {{ missing.push(`${{name}}:missing`); break; }}
+      document.querySelector(control).click();
+    }}
+    if (presses) await new Promise(r => setTimeout(r, 200));
     if (drafting) {{
       document.querySelector('[data-action="add-evidence"]')?.click();
       await new Promise(r => setTimeout(r, 40));
@@ -116,9 +127,13 @@ DASHBOARD_HTML = f"""<!doctype html>
       await new Promise(r => setTimeout(r, 80));
     }}
     // Controls clipped by the Work columns, a horizontally scrolling column and clipped card text land in data-qa-overflow
-    // (no card rendered: `fc2-iv:missing`; a dependencies scene without its Units: `units:missing`); `?qa=1` measures
-    // every card disclosure open.
-    if (cards || deps) {{
+    // (no card rendered: `fc2-iv:missing`; a dependencies scene without its Units: `units:missing`; a review for Mark Done
+    // without its names: `fc2-work-done:missing`); `?qa=1` measures every card disclosure open.
+    if (presses) {{
+      const found = await qaOverflow(['.fc2-work-list', '.fc2-work-done'], () => new Promise(r => setTimeout(r, 80)));
+      if (!document.querySelector('.fc2-work-done [data-ws]')) found.push('fc2-work-done:missing');
+      document.body.dataset.qaOverflow = [...missing, ...found].join(',');
+    }} else if (cards || deps) {{
       const settle = () => new Promise(r => setTimeout(r, 80));
       await settle();
       const found = await qaOverflow(['.fc2-work-list', '.fc2-work-detail'], settle, qs.get('qa') === '1');

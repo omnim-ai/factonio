@@ -254,12 +254,14 @@ def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, A
     return {"paused": summary is not None, "pause": summary}
 
 
-def listed_paused(workstreams: Sequence[str], board: Optional[str] = None) -> dict[str, Optional[bool]]:
+def listed_paused(workstreams: Sequence[str], board: Optional[str] = None,
+                  trail_conn: Optional[sqlite3.Connection] = None) -> dict[str, Optional[bool]]:
     """``{workstream: paused}`` of a `/v2` list page as `pause_fields` reads each (``None`` for every one while a store
     fails its checks), from one health-checked batch read (`pause.listed_states`) whatever the number of paused
-    Workstreams: no per-Workstream read and no pause summary. Reads only; never raises."""
+    Workstreams: no per-Workstream read and no pause summary. Reads only; never raises.
+    ``trail_conn``: a caller's open write transaction to read in (`pause.listed_states`)."""
     names = list(dict.fromkeys(workstreams))
-    listed = _listed_states(names, board)
+    listed = _listed_states(names, board, trail_conn)
     return {ws: None if listed is None else listed.get(ws) for ws in names}
 
 
@@ -271,12 +273,12 @@ def detail_pause_fields(workstream: str, board: Optional[str] = None) -> dict[st
     return pause_fields(workstream, board) if paused else {"paused": paused, "pause": None}
 
 
-def _listed_states(names: list[str], board: Optional[str]) -> Optional[dict[str, Optional[bool]]]:
+def _listed_states(names: list[str], board: Optional[str], trail_conn: Optional[sqlite3.Connection]) -> Optional[dict[str, Optional[bool]]]:
     from .pause import listed_states
 
     for _ in range(2):  # a write landing under an idle store's immutable read is read again once
         try:
-            return listed_states(names, board=board) if names else {}
+            return listed_states(names, board=board, trail_conn=trail_conn) if names else {}
         except StoreChangedError:
             continue
         except (StateUnknown, ValueError, sqlite3.Error, OSError):

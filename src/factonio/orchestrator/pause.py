@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
@@ -38,7 +38,7 @@ from ..foundation.shared_reads import guarded_ro
 from ..foundation.store_kanban import BoardUnavailable, WorkstreamOnOtherBoard, board_health
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX, StateUnknown
-from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, RESUME_WORKSTREAM_DECISION, WORKSTREAM_BOARD_DECISION
+from ..foundation.vocabulary import RESUME_WORKSTREAM_DECISION, WORKSTREAM_BOARD_DECISION
 from ..metrics.kpi import card_expected_head
 from ..trail import log_decision_once, query_decisions_by_name
 from ..trail.pause import (decision_row, histories_on, latest_on, origin_board_on, origin_on, pause_row, require_writable,
@@ -58,21 +58,25 @@ from ..trail.store import (
 from ..verification.panel import card_targets, parse_json_dict
 from ..verification.pause import (
     FORGE_DECISIONS,
-    TERMINAL_STATUSES,
     VERIFY_CARD_PHASES,
     card_phase,
     forge_operations,
     forge_window_start,
-    hold_pause,
-    is_hold,
+    holdable,
+    is_verify_card as is_verify_card,
     listed_state,
     open_hold_pauses,
     open_holds,
+    pause_holds as pause_holds,
     pause_refusal,
     released_pauses,
     resumed_pause_id,
     review_href,
     settled_state,
+    started_cards as started_cards,
+    unfinished_verify_cards as unfinished_verify_cards,
+    unheld_cards as unheld_cards,
+    work_cards,
 )
 from .pause_owner import WorkstreamArchived, archived, listed_holds
 
@@ -102,20 +106,6 @@ def _every_card_id(conn: sqlite3.Connection, workstream: str) -> list[str]:
     return [str(r[0]) for r in rows]
 
 
-def work_cards(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    return [t for t in tasks if not is_hold(t)]
-
-
-def holdable(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    return [t for t in work_cards(tasks) if t["status"] not in TERMINAL_STATUSES and t["status"] != "running"]
-
-
-def pause_holds(tasks: Iterable[Mapping[str, Any]], pause_id: str) -> list[str]:
-    """The open hold Cards of pause ``pause_id``."""
-    return [str(t["id"]) for t in tasks if is_hold(t) and t["status"] not in TERMINAL_STATUSES
-            and hold_pause(t) == pause_id]
-
-
 def released_hold_pauses(conn: sqlite3.Connection, workstream: str) -> set[str]:
     """The pause decision id of every hold Card the owner's resume completed (`release_holds`: ``done`` with
     `HOLD_RELEASED_RESULT`, archived later or not). A hold archived or completed any other way, or a missing one,
@@ -132,23 +122,6 @@ def held_ids(conn: sqlite3.Connection, tasks: list[dict[str, Any]]) -> list[str]
 
     linked = {str(c) for hold in open_holds(tasks) for c in kanban_db.child_ids(conn, hold)}
     return [str(t["id"]) for t in holdable(tasks) if str(t["id"]) in linked]
-
-
-def is_verify_card(task: Mapping[str, Any]) -> bool:
-    return card_phase(task) in VERIFY_CARD_PHASES
-
-
-def unfinished_verify_cards(tasks: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """Every Verify Card of the Workstream that is neither ``done`` nor ``archived``, in creation order."""
-    return [t for t in work_cards(tasks) if t["status"] not in TERMINAL_STATUSES and is_verify_card(t)]
-
-
-def started_cards(tasks: Iterable[Mapping[str, Any]], pause_id: str) -> list[dict[str, Any]]:
-    """``{card_id, phase}`` of the unfinished Verify Cards keyed to a resume of ``pause_id``. Each resume run archives
-    every earlier one before it creates its own, so these are the running resume's Cards."""
-    prefix = f"{RESUME_CARD_KEY_PREFIX}{pause_id}:"
-    return [{"card_id": str(t["id"]), "phase": card_phase(t)} for t in unfinished_verify_cards(tasks)
-            if str(t.get("idempotency_key") or "").startswith(prefix)]
 
 
 def row_board(row: Optional[Mapping[str, Any]]) -> Optional[str]:
@@ -433,13 +406,6 @@ def hold_cards(conn: sqlite3.Connection, workstream: str, decision_id: str) -> d
     return refused
 
 
-def unheld_cards(held: Iterable[str], tasks: list[dict[str, Any]]) -> list[str]:
-    """The Cards of ``tasks`` that are neither running nor finished and not among ``held``: after a hold, any such
-    Card could start once the pause is recorded."""
-    covered = set(held)
-    return [str(t["id"]) for t in holdable(tasks) if str(t["id"]) not in covered]
-
-
 def undo_hold(conn: sqlite3.Connection, holds: Iterable[str]) -> None:
     """Unlink every Card under each of ``holds`` (Hermes re-gates them), then archive the hold Card; raises
     ``RuntimeError`` unless the board then shows each hold archived with no Card under it."""
@@ -576,23 +542,28 @@ def governed_pause_snapshot(workstream: str, *, board: Optional[str] = None
             "forge_operations": forge, "review_href": review_href(workstream)}, governing
 
 
-def listed_states(workstreams: Sequence[str], *, board: Optional[str] = None) -> dict[str, Optional[bool]]:
+def listed_states(workstreams: Sequence[str], *, board: Optional[str] = None,
+                  trail_conn: Optional[sqlite3.Connection] = None) -> dict[str, Optional[bool]]:
     """`governed_pause_snapshot`'s answer (`listed_state`) for every row of a `/v2` list page, never per Workstream: the
     store checks once, one chunked hold Card query on this board and each other board a row's pause recorded, and one
-    Trail snapshot (the rows and the pauses resumes name), read `guarded_ro`. A failed check or read raises."""
+    Trail snapshot (the rows and the pauses resumes name), read `guarded_ro`. A failed check or read raises.
+    ``trail_conn``: the caller's own open write transaction, read instead; it holds the lock the write check would
+    wait for."""
     names, path = list(workstreams), resolve_kanban_db_path(board)
     board_health(path)
-    require_writable()
+    if trail_conn is None:
+        require_writable()
     here, holds = listed_holds(path, names)
     if holds is None:
         raise BoardUnavailable(f"the board {path.name} is missing or unreadable")
-    with guarded_ro(resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable)) as trail_conn, \
-            read_trail_snapshot(trail_conn):
-        if trail_conn is None:
+    lent = nullcontext(trail_conn) if trail_conn is not None else guarded_ro(
+        resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable))
+    with lent as conn, read_trail_snapshot(conn):
+        if conn is None:
             return dict.fromkeys(names)
-        histories, known = histories_on(trail_conn, names)
+        histories, known = histories_on(conn, names)
         heads = {ws: rows[0] for ws, rows in histories.items() if rows}
-        pauses = rows_by_id_on(trail_conn, {str(resumed_pause_id(r)) for r in heads.values() if resumed_pause_id(r)})
+        pauses = rows_by_id_on(conn, {str(resumed_pause_id(r)) for r in heads.values() if resumed_pause_id(r)})
     on = {ws: row_board(r) or here for ws, r in heads.items()}
     held = {b: holds if b == here else listed_holds(Path(str(b)), names)[1] for b in {*on.values(), here}}
     held_on = {ws: None if (h := held[on.get(ws, here)]) is None else h.get(ws, []) for ws in names}

@@ -56,6 +56,16 @@ def done_row_current(cards: Sequence[Mapping[str, Any]], marks: Mapping[str, Any
     return done_at is not None and not _reopened(cards, marks, done_at)
 
 
+def done_in_force(inputs: Mapping[str, Any]) -> Optional[str]:
+    """The id of the ``close_workstream`` row in force (`done_row_current`) for the `workstream_closure` ``inputs``."""
+    marks = inputs.get("marks") or {}
+    return marks.get("marked_done_id") if done_row_current(_rows(inputs.get("cards")), marks) else None
+
+
+def _rows(cards: Any) -> list[Mapping[str, Any]]:
+    return [c for c in cards or () if isinstance(c, Mapping)]
+
+
 def workstream_closure(
     mode: Optional[str],
     cards: Any,
@@ -157,14 +167,13 @@ def manual_done_decision(inputs: Mapping[str, Any], units: Sequence[Mapping[str,
     Done row observing ``card_ids`` (every snapshot card) at ``now``, else ``refuse`` with the rule's reason."""
     out: dict[str, Any] = {"action": "refuse", "decision_id": None, "card_ids": [], "error": None,
                            "live_card_ids": [], "open_unit_keys": []}
-    cards = [c for c in inputs.get("cards") or () if isinstance(c, Mapping)]
+    cards = _rows(inputs.get("cards"))
     refusal = manual_done_refusal(cards, units)
     if refusal is not None:
         return {**out, **refusal}
     marks = inputs.get("marks") or {}
     if workstream_closure(**inputs)["closed"] is True:
-        current = done_row_current(cards, marks)
-        return {**out, "action": "already_done", "decision_id": marks.get("marked_done_id") if current else None}
+        return {**out, "action": "already_done", "decision_id": done_in_force(inputs)}
     card_ids = sorted(c["id"] for c in cards if isinstance(c.get("id"), str))
     candidate = {**marks, "marked_done_at": now, "marked_done_id": None, "card_ids": card_ids}
     if workstream_closure(**{**inputs, "marks": candidate})["closed"] is True:
