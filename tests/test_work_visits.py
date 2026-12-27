@@ -507,7 +507,7 @@ class TestReturnsInChromium(Cases):
         both["the section alone"] = ((featured["focus"], featured["stage"] in STAGES), (REVIEW, True))
         before = None
         for stage in STAGES:
-            r.page.evaluate("document.querySelector('.fc2-work-detail [data-action=crumb-ws]').focus()")
+            r.page.evaluate("document.querySelector('.fc2-work-detail [data-action=crumb-ws]').focus({ preventScroll: true })")
             seen = led(r, FOLLOW_JS % f"{REVIEW_LINK}&stage={stage}", REVIEW)
             both[f"{stage}, followed on the open page"] = (at(seen)[:2], (REVIEW, stage))
             r.do(f"document.querySelector('.fc2-work-detail').scrollTop = {200 + 20 * STAGES.index(stage)}")
