@@ -107,8 +107,8 @@ _FULL_ONLY = frozenset({
 })
 
 # Measured seconds per target (median of CI `-v` shard logs, under coverage on 4-core runners). Targets
-# missing from it are estimated: a class target pro-rates its module's entry by test count, anything else
-# weighs its file size at _BYTES_PER_SECOND (about the median CI ratio).
+# missing from it are estimated: a class or method target takes its case share of the nearest measured class or
+# module, anything else weighs its file size at _BYTES_PER_SECOND (about the median CI ratio).
 DURATIONS_FILE = Path(__file__).resolve().with_name("test_durations.json")
 _BYTES_PER_SECOND = 3000
 _EXPAND_TIMEOUT_S = 120
@@ -302,23 +302,34 @@ def load_durations(path: Path = DURATIONS_FILE) -> dict[str, float]:
     return seconds
 
 
+def _owning_module(target: str) -> str:
+    """``tests.<mod>`` of a class or method target."""
+    return ".".join(target.split(".")[:2])
+
+
 def estimate_seconds(
     targets: list[str], sizes: dict[str, int], test_counts: dict[str, int], table: dict[str, float],
 ) -> dict[str, float]:
-    """Seconds per target: its ``table`` entry, else its module's entry (or file size at ``_BYTES_PER_SECOND``),
-    pro-rated for a class target ``test_counts`` lists by its share of that module's listed tests."""
+    """Seconds per target: its ``table`` entry, else for a ``test_counts`` target its case share of the measured
+    class it splits or of its whole module, else its own file size at ``_BYTES_PER_SECOND``.
+
+    A module weighs its entry or file size, shared over all its listed cases: measured siblings keep their share.
+    """
     totals: dict[str, int] = {}
     for target in dict.fromkeys(targets):
         if target in test_counts:
-            module = target.rsplit(".", 1)[0]
-            totals[module] = totals.get(module, 0) + test_counts[target]
+            for scope in {target.rsplit(".", 1)[0], _owning_module(target)}:
+                totals[scope] = totals.get(scope, 0) + test_counts[target]
 
     def seconds(target: str) -> float:
         if target in table:
             return table[target]
-        module = target.rsplit(".", 1)[0] if target in test_counts else target
-        whole = table.get(module, sizes.get(module, 0) / _BYTES_PER_SECOND)
-        return whole * test_counts[target] / max(totals[module], 1) if target in test_counts else whole
+        if target not in test_counts:
+            return sizes.get(target, 0) / _BYTES_PER_SECOND
+        enclosing = target.rsplit(".", 1)[0]
+        scope = enclosing if enclosing in table else _owning_module(target)
+        whole = table.get(scope, sizes.get(scope, 0) / _BYTES_PER_SECOND)
+        return whole * test_counts[target] / max(totals[scope], 1)
 
     return {target: seconds(target) for target in targets}
 
