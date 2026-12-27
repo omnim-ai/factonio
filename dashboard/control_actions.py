@@ -90,6 +90,12 @@ def mark_workstream_done(workstream: str, payload: Any) -> Any:
     raise HTTPException(status_code=code, detail=validation.scrub_public(detail))
 
 
+def mark_reviewed_done(entries: Any, *checks: Callable[..., Any]) -> dict[str, Any]:
+    """`POST /v2/work/done`: `orchestrator.workstream_done.mark_reviewed_done` under its `Checks`."""
+    result: dict[str, Any] = _workstream_done.mark_reviewed_done(entries, _workstream_done.Checks(*checks))
+    return result
+
+
 def _owner_pause_action(workstream: str, payload: Any, action: Callable[..., dict[str, Any]],
                         public: Callable[[Any], dict[str, Any]], verb: str) -> Any:
     """`POST /workstreams/{workstream}/pause` and `/resume` (the orchestrator's owner actions, actor ``human``): ``403`` in a

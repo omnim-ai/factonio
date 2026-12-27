@@ -31,8 +31,10 @@ export const INSPECTOR_ONLY_ACTIONS: ReadonlySet<string> = new Set(['record_retr
  * state): the executor shows nothing and refetches nothing for their 404 / 409. Recorded, they only leave the pending
  * counts and lists; that surface keeps its own locks and receipt. */
 export const SELF_SETTLED_ACTIONS: ReadonlySet<string> = new Set(['record_retry_decision'])
-/** Kinds whose own surface says what became of them, and refreshes after a stale refusal (`specialistRerun.ts`). */
-const SELF_ANNOUNCED_ACTIONS: ReadonlySet<string> = new Set(['rerun_specialist'])
+/** The confirmation of a review of finished Workstreams (`workDone.ts`): made here, never served in a list. */
+export const MARK_WORK_DONE = 'mark_work_done'
+/** Kinds whose own surface says what became of them, and refreshes after a stale refusal (`specialistRerun.ts`, `workDone.ts`). */
+const SELF_ANNOUNCED_ACTIONS: ReadonlySet<string> = new Set(['rerun_specialist', MARK_WORK_DONE])
 const refreshesOnStale = (action: Pick<ActionV2, 'kind'>, error: Pick<V2ClientError, 'status'>): boolean =>
   isStaleState(error) && !SELF_SETTLED_ACTIONS.has(action.kind) && !SELF_ANNOUNCED_ACTIONS.has(action.kind)
 /** The owner's answer to a worker's question and its resume: drawn only beside the question (`WorkerAnswer`). */
@@ -102,7 +104,7 @@ const UNAVAILABLE = 'This action is not available right now.'
 export const isStaleState = (error: Pick<V2ClientError, 'status'>): boolean => error.status === 404 || error.status === 409
 
 /** Refetch every `/v2` query; resolves when the host says so, never rejects. */
-const refreshAll = (client: Pick<QueryClient, 'invalidateQueries'> | null): Promise<unknown> =>
+export const refreshAll = (client: Pick<QueryClient, 'invalidateQueries'> | null): Promise<unknown> =>
   client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined) ?? Promise.resolve()
 
 /** Refetch every `/v2` query after a stale-state refusal; the message also goes to a notice, so it stays

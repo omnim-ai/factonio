@@ -631,6 +631,20 @@ def audit_trail_on_conn(
     }
 
 
+def findings_stored_under(conn: sqlite3.Connection, names: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+    """The `audit_trail_on_conn` findings of the rows whose stored workstream the query ``names`` (with ``params``) selects,
+    read from those rows and what supersedes them alone: a row elsewhere can supersede one of them, never resolve one
+    (`_audit_scope`), as long as ``names`` selects every value that reads as the same text."""
+    own = f"{workstream_column(conn, 'decisions')} IN ({names})"
+    with read_trail_snapshot(conn):
+        rows = conn.execute(f"SELECT rowid AS _seq, * FROM decisions WHERE {own} ORDER BY ts ASC, rowid ASC", params).fetchall()
+        superseded = {i for (i,) in conn.execute(
+            f"SELECT id FROM decisions d WHERE {own} AND EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id)", params)}
+        picked = {seq for (seq,) in conn.execute(
+            f"SELECT rowid FROM decisions WHERE {own} AND ({_RESOLVER_WHERE.removeprefix(' WHERE ')})", (*params, *_RESOLVER_PARAMS))}
+    return _streamed_findings(conn, superseded, [r for r in rows if r["id"] not in superseded], picked)
+
+
 # Change numbers are bounded to 18 digits so ``int()`` never hits the 4300-digit conversion limit; the URL is the
 # forge's own (GitHub ``/pull/<n>`` or GitLab ``/-/merge_requests/<n>``, nested group paths included).
 _REPO_PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")

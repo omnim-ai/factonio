@@ -5,7 +5,7 @@ import type { PluginContext, PluginRestOptions, QueryKey } from '@hermes/plugin-
 import type {
   EventsResponse, EvidenceDraftResponse, InboxResponse, InsightsContributorResponse, InsightsDetailResponse, InsightsPerformanceResponse, InsightsResponse, InterventionDetailResponse, InterventionMessageV2, LedgerResponse, PolicyResponse, RepoDetailV2, RepoHarnessV2, ReposResponse,
   ResourceConfirmRequest, ResourcePreviewRequest, ResourceReplacementResponse, ResourcesResponse,
-  StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkActiveResponse, WorkAllResponse, WorkstreamDetailResponse, WorkstreamListResponse,
+  StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkActiveResponse, WorkAllResponse, WorkDoneReviewResponse, WorkstreamDetailResponse, WorkstreamListResponse,
 } from '../types/api.generated'
 
 // --- query keys --------------------------------------------------------------------------------
@@ -126,6 +126,7 @@ export const QUERY_PARAMS = {
   events: ['since', 'wait'],
   workstreams: ['scope', 'session_id', 'focus_session', 'limit', 'before', 'status', 'repo'],
   workActive: ['repo'],
+  workDoneReview: ['repo'],
   workAll: ['repo', 'status', 'q', 'tz', 'limit', 'before'],
   inbox: ['scope', 'session_id', 'focus_session'],
   inboxItem: ['prior_before', 'decisions_before'],
@@ -164,6 +165,7 @@ export const getEvents = (ctx: Rest, query?: EventsQuery, opts?: PluginRestOptio
 export const getWorkstreams = (ctx: Rest, query?: WorkstreamsQuery) =>
   ctx.rest<WorkstreamListResponse>(withQuery('/v2/workstreams', QUERY_PARAMS.workstreams, query))
 export const getWorkActive = (ctx: Rest, query?: { repo?: string }) => ctx.rest<WorkActiveResponse>(withQuery('/v2/work/active', QUERY_PARAMS.workActive, query))
+export const getWorkDoneReview = (ctx: Rest, query?: { repo?: string }) => ctx.rest<WorkDoneReviewResponse>(withQuery('/v2/work/done-review', QUERY_PARAMS.workDoneReview, query))
 export const getWorkAll = (ctx: Rest, query?: WorkAllQuery) => ctx.rest<WorkAllResponse>(withQuery('/v2/work/all', QUERY_PARAMS.workAll, query))
 export const getWorkstream = (ctx: Rest, workstream: string, opts?: PluginRestOptions) =>
   ctx.rest<WorkstreamDetailResponse>(`/v2/workstreams/${seg(workstream)}`, opts)

@@ -1,6 +1,7 @@
 // The Active list of `Work` (`GET /v2/work/active`): Needs you, then In progress, as two-line rows, then the quiet counted
 // folds. Every Workstream is one row; a row selects it. Groups, order and words are served.
 import type { PluginContext, UseQueryResult } from '@hermes/plugin-sdk'
+import type { ReactNode } from 'react'
 import { Disclosure } from '../../components/Disclosure'
 import type { Keep } from '../../components/Disclosure'
 import type { GlyphKind } from '../../components/Glyph'
@@ -90,23 +91,26 @@ interface ListProps extends RowsProps {
   readonly keep: Keep
   /** The index was read well and its updates are live. */
   readonly fresh: boolean
-  /** The current row was picked, not just shown by default. */
-  readonly picked: boolean
+  /** The row that was picked, not just shown by default. */
+  readonly picked: string | null
+  /** The way from the Finished group of so many rows to its review. */
+  readonly review: (count: number) => ReactNode
 }
 
-function Fold({ kind, title, rows, keep, picked, ...rest }: Omit<ListProps, 'index' | 'repo' | 'fresh'> & { kind: string; title: string; rows: readonly WorkRowV2[] }) {
+function Fold({ kind, title, rows, keep, picked, review, ...rest }: Omit<ListProps, 'index' | 'repo' | 'fresh'> & { kind: string; title: string; rows: readonly WorkRowV2[] }) {
   if (rows.length === 0) return null
-  const open = keep.fold(kind) ?? (picked && rows.some(r => r.id === rest.current))
+  const open = keep.fold(kind) ?? (picked !== null && rows.some(r => r.id === picked))
   return <section className="fc2-wfold" data-section={kind}>
     <Disclosure id={`fc2-wk-${kind}`} open={open} onToggle={() => keep.onFold(kind, !open)}
       summary={<><span key="t" className="fc2-wfold-title">{title}</span><span key="n" className="fc2-wrow-n">{String(rows.length)}</span></>}>
       {kind === 'finished' ? <p key="w" className="fc2-help fc2-wfold-why">{'Their Changes have settled. They stay open until marked Done.'}</p> : null}
+      {kind === 'finished' ? <div key="d">{review(rows.length)}</div> : null}
       <Rows key="r" rows={rows} one={kind === 'finished'} {...rest} />
     </Disclosure>
   </section>
 }
 
-function Groups({ index, repo, fresh, keep, picked, ...rest }: ListProps) {
+function Groups({ index, repo, fresh, keep, picked, review, ...rest }: ListProps) {
   const needs = index.group('needs_you')
   const moving = index.group('in_progress').rows
   return <>
@@ -115,7 +119,7 @@ function Groups({ index, repo, fresh, keep, picked, ...rest }: ListProps) {
     <Group key="outside" id="outside" title="Needs you, Repository unknown" note={`${counted(index.outside)}, outside this filter`} rows={index.outside.rows} {...rest} />
     <Group key="moving" id="in-progress" title="In progress" note={String(moving.length)} rows={moving} {...rest} />
     <div key="folds" className="fc2-wfolds">
-      {FOLDS.map(([kind, title]) => <Fold key={kind} kind={kind} title={title} rows={index.group(kind).rows} keep={keep} picked={picked} {...rest} />)}
+      {FOLDS.map(([kind, title]) => <Fold key={kind} kind={kind} title={title} rows={index.group(kind).rows} keep={keep} picked={picked} review={review} {...rest} />)}
     </div>
   </>
 }
