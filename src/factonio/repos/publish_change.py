@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from ..config.config import get_repo, single_line
 from ..foundation.git_cli import git_err
@@ -38,10 +38,12 @@ from .pr_gate import comment_id
 from .pause_gate import forge_pause_refusal
 from .publish_body import read_confined_body_file
 from .publish_remote import check_base, push_commit
-from .publish_verify import local_round_id, local_verification_refusal
+from .publish_verify import local_round_id, local_verification_refusal, local_verify_outcome, verify_state_outcome
+from .round_scope import LandingRound
 from .specialist_clearance import SpecialistClearance
-from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
-from ..verification.land_gate import approval_status, publish_authorization
+from .specialist_gate import recorded_subject, review_applies, specialist_review, specialist_row_evidence
+from ..verification.land_gate import GateDecision, approval_status, publish_authorization
+from ..verification.rounds import SubjectClaim
 from . import publish_rules as remote_core
 
 
@@ -197,22 +199,65 @@ def _publish_barrier_refusal(finish: _Finish, title: str, body_text: str) -> Opt
     return None
 
 
+class _Judged(NamedTuple):
+    decision: GateDecision
+    refusal: Optional[str]  # of the local verification
+    status: dict[str, Any]
+    review: dict[str, Any]
+
+
+def _judge_publication(full_repo: str, branch: str, sha: str, target_base: str, workstream: Optional[str], *,
+                       head: Any, consent: dict[str, Any], clearance: SpecialistClearance) -> _Judged:
+    """`publish_authorization` of ``branch``, now at ``head``: the exact ``(repo, branch, sha)`` passed local verification
+    against ``target_base``, its specialist review is clear and ``consent`` (publish policy and approval) allows it."""
+    refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
+    round_id = local_round_id(status, branch=branch, workstream=workstream)
+    review = clearance.decide(lambda: specialist_review(full_repo, {"branch": branch}, live_head=head,
+                                                        target_base=target_base, verify_round_id=round_id))
+    decision = publish_authorization(head_status="exact" if head == sha else "stale", local_verified=refusal is None,
+                                     specialist_state=review["state"], **consent)
+    return _Judged(decision, refusal, status, review)
+
+
+def awaits_publish_consent(full_repo: str, branch: str, sha: str, target_base: str, workstream: str, *,
+                           head: Optional[str]) -> bool:
+    """Whether the owner's consent is all that publishing ``sha`` under ``ask`` still needs. Nothing is approved here."""
+    judged = _judge_publication(full_repo, branch, sha, target_base, workstream, head=head,
+                                consent={"publish_policy": "ask", "approval": "none"}, clearance=SpecialistClearance())
+    return judged.decision.check == "publish_policy"
+
+
+def round_passed(entry: Mapping[str, Any], target: dict[str, Any], claim: SubjectClaim, found: LandingRound) -> bool:
+    """Whether the Verify round ``found.row``, which decides ``target`` for ``claim`` now, passed by the rules publishing
+    and landing use, its required specialists included."""
+    row, repo = found.row or {}, str(entry["repo"])
+    head, base = str(row["evidence"]["head_sha"]).lower(), row["evidence"].get("base_branch")
+    outcome = verify_state_outcome(repo, target["pr_number"], head_sha=head, found=found, pinned=True) \
+        if "pr_number" in target else local_verify_outcome(repo, target["branch"], head, base, claim.workstream, claim)
+    if outcome.refusal is not None:
+        return False
+    decided, _, reviewers = recorded_subject(entry, target, claim)
+    return decided["id"] == row["id"] and all(r["state"] == "pass" for r in reviewers if r["role"] == "required")
+
+
+def publish_hold(full_repo: str, branch: str, workstream: str) -> Optional[str]:
+    """Why ``workstream`` may not publish ``branch`` for now (`forge_pause_refusal`): paused, bound elsewhere or unknown."""
+    paused = forge_pause_refusal(workstream, full_repo, branch, "publishing")
+    return None if paused is None else str(paused["error"])
+
+
 def _publish_authorization_refusal(
     finish: _Finish, result: dict[str, Any], *, full_repo: str, branch: str, sha: str, target_base: str,
     workstream: Optional[str], consent: dict[str, Any], clearance: SpecialistClearance,
 ) -> Optional[dict[str, Any]]:
-    """Refuse unless `publish_authorization` allows: the exact ``(repo, branch, head_sha)`` passed local verification
-    against ``target_base`` and the ``consent`` facts (publish policy and approval) authorize the publish."""
-    refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
+    """Refuse unless `_judge_publication` allows the publish."""
+    decision, refusal, status, review = _judge_publication(
+        full_repo, branch, sha, target_base, workstream, head=result.get("head_sha"), consent=consent,
+        clearance=clearance)
     result["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id",
                                                           "base_branch")}
-    head, round_id = result.get("head_sha"), local_round_id(status, branch=branch, workstream=workstream)
-    review = clearance.decide(lambda: specialist_review(full_repo, {"branch": branch}, live_head=head,
-                                                        target_base=target_base, verify_round_id=round_id))
     if review_applies(review):
         result["specialist_review"] = review
-    decision = publish_authorization(head_status="exact" if result.get("head_sha") == sha else "stale",
-                                     local_verified=refusal is None, specialist_state=review["state"], **consent)
     if decision.allowed:
         return None
     if decision.check == "local_verification" and refusal is not None:

@@ -81,6 +81,7 @@ if TYPE_CHECKING:
         run_mechanical_verify_local,
     )
     from ..metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
+    from ..projections.workstreams import load_views as load_views
     from ..projections.workstreams import needs_you_total as needs_you_total  # seam: the pause owner actions' count
     from ..foundation.store_kanban import (
         auto_subscribe_task,
@@ -191,7 +192,7 @@ else:
         "..harness": "DEFAULT_HOOK_TIMEOUT HARNESS_DIR_NAME HOOK_KINDS REQUIRED_SECTIONS VERIFY_MD_NAME "
         "discover_harness normalize_setup_receipt resolve_holdout_scope run_mechanical_verify_local",
         "..metrics": "capture_metrics_snapshot merged_prs_from_trail thread_cards workstream_modes_from_trail",
-        "..projections.workstreams": "needs_you_total",
+        "..projections.workstreams": "load_views needs_you_total",
         "..foundation.store_kanban": "auto_subscribe_task find_idempotent_task query_workstream_cards "
         "resolve_calling_session_id resolve_kanban_db_path",
         "..summaries": "enqueue_best_effort stable_unit_key unit_entity_key",

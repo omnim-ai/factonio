@@ -30,6 +30,8 @@ KINDS = frozenset({"live", "artifact"})
 DISPLAYS = frozenset({"text", "image", "download"})
 MAX_ERROR_BYTES = 4096
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+PUBLISHED, REPLACED, ARCHIVED, DONE = "published", "replaced", "archived", "done"
+END_REASONS = frozenset({PUBLISHED, REPLACED, ARCHIVED, DONE})
 INTERRUPTED = "The preview job stopped before reporting a result."
 
 START, RETRY, STOP, RETRY_CLEANUP, CLEAR = "start", "retry", "stop", "retry-cleanup", "clear"
@@ -105,7 +107,10 @@ class UnitRef:
 @dataclass(frozen=True)
 class Candidate:
     """The exact publish candidate under review. ``unit_key`` is the public key it was shown under, which can change:
-    display data, never an identity. ``base`` is ``None`` when its verification recorded none."""
+    display data, never an identity. ``base`` is ``None`` when its verification recorded none. ``run`` is the Build run
+    that delivered it and ``since`` the newest recorded decision that concerned its previews when it was offered: they
+    place the review among later deliveries and decisions, so an end missed when it happened is still found and never
+    reaches a later review."""
 
     unit_key: str
     build: str
@@ -114,6 +119,8 @@ class Candidate:
     head_sha: str
     approval_digest: str
     kind: str
+    run: Optional[int] = None
+    since: Optional[str] = None
 
     def __post_init__(self) -> None:
         _line(self.unit_key, "unit_key")
@@ -125,6 +132,10 @@ class Candidate:
         _require(validate_full_sha(self.head_sha, "head_sha") == self.head_sha, "head_sha")
         _match(_SHA256_RE, self.approval_digest, "approval_digest")
         _choice(self.kind, KINDS, "kind")
+        if self.run is not None:
+            _int(self.run, "run", 1)
+        if self.since is not None:
+            _line(self.since, "since")
 
 
 @dataclass(frozen=True)
@@ -223,6 +234,31 @@ class Review:
         return next((a for a in self.attempts if a.preview_id == preview_id), None)
 
 
+@dataclass(frozen=True)
+class End:
+    """Why the review named by ``key`` is over for good. It is written once and never changes."""
+
+    key: tuple[str, ...]
+    reason: str
+    generation: int = 1
+
+    def __post_init__(self) -> None:
+        _require(bool(self.key) and all(isinstance(part, str) for part in self.key), "end key")
+        _choice(self.reason, END_REASONS, "end reason")
+        _int(self.generation, "generation", 1, 1)
+
+
+def attempt_end(ref: UnitRef, preview_id: str) -> tuple[str, ...]:
+    """The `End.key` of exactly one attempt."""
+    return *ref.key, preview_id
+
+
+def publication_end(repo: str, workstream: str, branch: str, base: Optional[str], head_sha: str) -> tuple[str, ...]:
+    """The `End.key` of one confirmed publication, for when the attempts it ends cannot be named. A blank ``workstream``
+    is every one that reviews it."""
+    return PUBLISHED, repo.lower(), workstream, branch, base or "", head_sha
+
+
 def encode(review: Review) -> dict[str, Any]:
     return {"schema": SCHEMA, **asdict(review), "cleanup": [asdict(a) for a in review.cleanup]}
 
@@ -242,11 +278,26 @@ def _attempt(raw: Any) -> Attempt:
                   artifact=None if artifact is None else _build(Artifact, artifact))
 
 
-def decode(raw: Any) -> Review:
-    """The `Review` a stored object describes; ``ValueError`` for any other shape. Nothing is coerced or defaulted."""
+def encode_end(end: End) -> dict[str, Any]:
+    return {"schema": SCHEMA, **asdict(end)}
+
+
+def _body(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict) or type(raw.get("schema")) is not int or raw["schema"] != SCHEMA:
         raise ValueError("preview record has an unsupported schema")
-    body = {k: v for k, v in raw.items() if k != "schema"}
+    return {k: v for k, v in raw.items() if k != "schema"}
+
+
+def decode_end(raw: Any) -> End:
+    body = _body(raw)
+    if not isinstance(body.get("key"), list):
+        raise ValueError("preview end key must be a list")
+    return _build(End, body, key=tuple(body["key"]))
+
+
+def decode(raw: Any) -> Review:
+    """The `Review` a stored object describes; ``ValueError`` for any other shape. Nothing is coerced or defaulted."""
+    body = _body(raw)
     current, cleanup = body.get("current"), body.get("cleanup")
     if not isinstance(cleanup, list):
         raise ValueError("preview cleanup must be a list")
@@ -259,6 +310,24 @@ def decode(raw: Any) -> Review:
 
 def same_revision(a: Candidate, b: Candidate) -> bool:
     return (a.branch, a.head_sha) == (b.branch, b.head_sha)
+
+
+def same_request(a: Candidate, b: Candidate) -> bool:
+    """Whether both name one Publish request: everything but the display key and what was recorded before."""
+    return replace(a, unit_key=b.unit_key, since=b.since) == b
+
+
+def endable(review: Review) -> tuple[Attempt, ...]:
+    """The attempts a lifecycle event can still end: active, or offering a retry now or once clean."""
+    return tuple(a for a in review.attempts if a.state in (STARTING, READY) or a.start_error is not None)
+
+
+def replaced_by(candidate: Candidate, *, head_sha: str, run: Optional[int], recorded_after: bool) -> bool:
+    """Whether a verified delivery of the same Unit replaces ``candidate``: another revision, from a later Build run.
+    Where a Build run is unknown, the order in which the two Verify rounds were recorded decides."""
+    if head_sha == candidate.head_sha:
+        return False
+    return recorded_after if run is None or candidate.run is None else run > candidate.run
 
 
 def approved(candidate: Candidate, granted: Collection[str]) -> bool:

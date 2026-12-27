@@ -123,6 +123,11 @@ def clear_preview(ref: UnitRef, preview_id: str, *, version: int, confirm: bool)
     return review
 
 
+def material_paths(preview_id: str) -> tuple[Path, Path]:
+    """``(data directory, result manifest)`` of an attempt."""
+    return space.data_dir(preview_id), space.result_path(preview_id)
+
+
 def recover_previews() -> None:
     """Report every run proven dead and remove what settled attempts left behind. Nothing is started or repeated.
     `PreviewStoreUnavailable` when the records cannot all be read."""

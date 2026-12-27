@@ -3,6 +3,7 @@ live branches an approved landing names, and dispatch a direct publish or a cons
 
 from __future__ import annotations
 
+import sys
 from functools import partial
 from typing import Any, Mapping, Optional
 
@@ -30,12 +31,14 @@ from .git_ops import gh_call_kwargs, repo_host, validate_remote
 from .integration_fork import integration_policy, resolve_integration_fork
 from . import land_fork, publish_change, publish_fork
 from .land_fork import recorded_publication
+from .publish_change import awaits_publish_consent as awaits_publish_consent, publish_hold as publish_hold  # re-exported
 from .pause_gate import (
     UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, governing_binding, require_active_fork_owners,
 )
 from .pr_gate import head_repository
 from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo
 
+_facade = sys.modules[__package__]
 _LIVE_ERRORS: tuple[type[BaseException], ...] = (GateQueryError, *FORGE_ERRORS)
 _DEFAULT_HOSTS = {"github": DEFAULT_GITHUB_HOST, "gitlab": DEFAULT_GITLAB_HOST}
 
@@ -167,6 +170,13 @@ def _explicit(args: Mapping[str, Any], name: str) -> Any:
     return None if name not in args else "" if args[name] is None else args[name]
 
 
+def _end_reviews(done: dict[str, Any], repo: Any, workstream: Optional[str]) -> dict[str, Any]:
+    """``done``, once the previews of exactly the revision of the registered ``repo`` it confirms as published are over."""
+    if done.get("published"):
+        _facade.after_publish(str(repo or done["repo"]), done["branch"], done["base_branch"], done["head_sha"], workstream)
+    return done
+
+
 def _moved_consent(repo_spec: str, branch: str, workstream: Optional[str], approved: str) -> Optional[dict[str, Any]]:
     return consent_refusal(workstream, (get_repo(repo_spec) or {}).get("repo"), branch, approved, "publish_policy")
 
@@ -181,7 +191,8 @@ def publish_pr(repo_spec: str, branch: str, *, approved_binding: Optional[str] =
     with delivery_held(refuse) as stale:
         if stale is not None:
             return {"ok": False, "refused": True, "published": False, "pushed": False, "created": False, **stale}
-        return publish_change.publish_pr(repo_spec, branch, workstream=workstream, **publication)
+        done = publish_change.publish_pr(repo_spec, branch, workstream=workstream, **publication)
+    return _end_reviews(done, None, workstream)
 
 
 def _current_route(decision: DeliveryDecision) -> tuple[dict[str, Any], DeliveryRoute]:
@@ -212,7 +223,8 @@ def deliver_bound(decision: DeliveryDecision, *, card_id: Optional[str] = None, 
             effects = ("published", "pushed", "created") if publish else ("merged", "queued", "local_synced")
             return {"ok": False, "refused": True, **dict.fromkeys(effects, False), **route_facts(route), **unheld}
         deliver = publish_fork.publish_unit if publish else land_fork.land_unit
-        return deliver(decision, _current_route, card_id=card_id, actor=actor)
+        done = deliver(decision, _current_route, card_id=card_id, actor=actor)
+    return _end_reviews(done, route.registered_repo, route.workstream) if publish else done
 
 
 def inspect_bound(route: DeliveryRoute, change_id: Any, **inspection: Any) -> dict[str, Any]:
