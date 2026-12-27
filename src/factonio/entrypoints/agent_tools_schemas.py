@@ -14,8 +14,8 @@ _TARGET_SCHEMA: dict[str, Any] = {
     "enum": list(DELIVERY_TARGETS),
     "description": "Omit for direct delivery to the registered Repository. A Workstream with an integration branch must "
     "name 'integration' (the configured fork, under the integration_* policies) or 'upstream' (under the Repository's "
-    "own policies). A verified Unit is published, gated and landed with 'integration'; the combined 'upstream' delivery "
-    "is refused until it is available.",
+    "own policies). A verified Unit is published, gated and landed with 'integration', the combined release "
+    "of the integration branch with 'upstream'.",
 }
 
 
@@ -250,7 +250,9 @@ PUBLISH_CHANGE_DESCRIPTION = (
     "is exactly expected_head_sha and passed local verification, push that SHA, open the Change on the "
     "Repository's forge (GitHub PR / GitLab MR), and confirm it live. With target=integration the verified Unit goes to "
     "the configured fork instead, onto the Workstream's integration branch, which the first publication creates there; "
-    "repeating a call continues from what an earlier one left and never opens a second Change."
+    "repeating a call continues from what an earlier one left and never opens a second Change. With target=upstream and "
+    "from_integration=true it pushes nothing and opens one Change from the fork's integration branch, which must already "
+    "be at expected_head_sha, into the default branch."
 )
 
 
@@ -273,7 +275,7 @@ PUBLISH_CHANGE_PARAMETERS: dict[str, Any] = {
         "from_integration": {
             "type": "boolean",
             "default": False,
-            "description": "With target=upstream: publish the combined integration branch.",
+            "description": "With target=upstream: publish the combined integration branch, named by `branch`.",
         },
         "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream); "
                        "required for one with an integration branch."},

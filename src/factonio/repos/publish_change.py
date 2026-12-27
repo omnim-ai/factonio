@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional
 
 from ..config.config import get_repo, single_line
 from ..foundation.git_cli import git_err
-from ..foundation.ports import ChangeCreatedError, CreateChangeReq
+from ..foundation.ports import ChangeCreatedError, CreateChangeReq, RepoIdentity
 from ..foundation.validators import (
     normalize_repo,
     validate_branch_field,
@@ -59,7 +59,7 @@ _PUBLISH_EVIDENCE_KEYS = (
 _TARGET_EVIDENCE_KEYS = (
     "target", "target_repo", "source_repo", "source_branch", "host", "workstream", "binding_revision", "base_sha",
     "verification", "base_seen", "base_created", "reconciled", "residual_refs", "unconfirmed", "changes_before",
-    "attempt_id",
+    "attempt_id", "from_integration",
 )
 
 
@@ -489,14 +489,15 @@ def _resolve_publish_checkout(
 
 def create_via_forge(
     finish: _Finish, result: dict[str, Any], body_text: str, entry: dict[str, Any], *, target_base: str,
-    clean_branch: str, clean_title: str, draft: bool, sha: str,
+    clean_branch: str, clean_title: str, draft: bool, sha: str, source: Optional[RepoIdentity] = None,
 ) -> dict[str, Any]:
     """Open the Change through the entry's Forge Adapter, which reads it back at the exact head SHA, branches and
-    repositories (every GitLab Change, and a GitHub one on the integration fork)."""
+    repositories (every GitLab Change, and a GitHub one of a bound Workstream). ``source``: the fork holding the branch, when
+    that is not the entry's own repository."""
     try:
         summary = repo_forge(entry).create_change(CreateChangeReq(
             repo=repo_identity(entry), head_branch=clean_branch, base_branch=target_base, head_sha=sha,
-            title=clean_title, body=body_text, draft=draft, checkout=entry_checkout(entry),
+            title=clean_title, body=body_text, draft=draft, checkout=entry_checkout(entry), source_repo=source,
         ))
     except ChangeCreatedError as exc:
         result.update(created=True, url=exc.url, change_id=exc.change_id)
@@ -515,8 +516,10 @@ def finish_published(finish: _Finish, result: dict[str, Any], entry: dict[str, A
                      sha: str) -> dict[str, Any]:
     """The confirmed publish (pushed, open Change read back at exactly ``sha``): release the clean owned worktrees
     holding ``branch`` at ``sha`` (the local branch is kept) into ``worktree_cleanup``, which never flips ``ok`` /
-    ``published``, then write the one ``published`` row carrying it."""
+    ``published``, then write the one ``published`` row carrying it. A release keeps the integration branch in use."""
     result.update(head_sha=sha, ok=True, published=True)
+    if result.get("from_integration"):
+        return finish("published", "published")
     result["worktree_cleanup"] = _facade._guarded_cleanup(entry, branch, lambda: _facade._branch_housekeeping(
         entry, branch, sha, trigger="publish", delete_branch=False))
     return finish("published", "published")

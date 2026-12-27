@@ -69,6 +69,11 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 5. Then CI, `factonio_change_gate(repo, change_id, verified_head_sha=...)`, and the Repository's `merge_policy` (§5).
 6. **Merge Gate criteria** (`forge_checks`, `forge_review`) defer by rule (`deferred_criteria`): no `run_hint`. On a deferral-only `inconclusive` (`inconclusive_cause`), amend the acceptance contract (reference), re-verify the same SHA. Never archive a `reject` / `inconclusive` Verify card to unblock publishing.
 
+### 4c. Integration Branch (bound Workstream)
+
+1. Per Unit: local Verify (§4b), then publish, gate and land with `target="integration"`, `workstream`. On `hold`, the owner fast-forwards the local branch first.
+2. After all Units: Verify the integration branch against the default branch, then `factonio_publish_change(..., target="upstream", from_integration=true)`; gate and land with `target="upstream"`. Unit passes never replace this round. A moved head needs a new Verify of that Change.
+
 ### 5. Merge Gate
 
 1. When both Verdicts are `pass` (or panel `consensus: pass`), call `factonio_change_gate(repo, change_id)`.

@@ -46,7 +46,7 @@ from .agent_tools_policy import (
     MAX_PENDING_ESCALATIONS,
     needs_approval,
     OWNER_SURFACE,
-    OWNER_UNIT_SURFACE,
+    OWNER_BOUND_SURFACE,
     POLICY_GATED_TOOLS,
     registered_entry,
     strict_flag,
@@ -353,10 +353,11 @@ def _resolved(tool_name: str, args: dict[str, Any]) -> ResolvedCall:
 
 
 def _owner_hint(tool_name: str, route: Optional[DeliveryRoute] = None) -> str:
-    """Where the owner does it directly; nothing for a bound route that no owner surface delivers yet."""
+    """Where the owner does it directly."""
     if route is None or not route.bound:
         return f" The owner runs {OWNER_SURFACE[tool_name]}."
-    return f" The owner runs {OWNER_UNIT_SURFACE[tool_name]}." if route.stage == "unit" else ""
+    release = " --from-integration" if route.stage == "release" and route.operation == "publish" else ""
+    return f" The owner runs {OWNER_BOUND_SURFACE[tool_name].format(target=f'--target {route.target}{release}')}."
 
 
 def _blocked(tool_name: str, reason: str, route: Optional[DeliveryRoute] = None) -> dict[str, Any]:
