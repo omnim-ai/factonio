@@ -226,14 +226,19 @@ No CLI, route or UI calls it yet. It offers a preview only for a Publish the Wor
 the owner alone (`publish_change.awaits_publish_consent`, the judgment publication itself uses). It re-resolves that on
 every choice and every access to the result, and it refuses a worker. A preview is never a Verdict or publish consent.
 
-[preview_lifecycle.py](../src/factonio/repos/preview_lifecycle.py) decides when a review is over: its exact revision was
-published, a later delivery of its Unit passed Verify, or its Workstream was archived or marked Done. Publication, Archive
-and Done are read from their own Decision Trail rows. A pass can be taken back by a later round, rerun or failing receipt, so
-the round that replaced a review is recorded once as `preview_replacement`, before the preview is retired. No gate reads that
-row. Past rounds are never judged again: only the ones that decide now are, by the publishing and landing rules. Each attempt
-stores its Build's run and the newest such decision at its start, so an end is matched to the attempts before it and never to
-a later one. Publish, Archive, Done, a finished check, the next Verify (before its Mechanical Verification and again before its
-Cards) or specialist rerun, each dispatch tick and every read settle it. Its failures never reach those callers.
+[preview_lifecycle.py](../src/factonio/repos/preview_lifecycle.py) decides when a review is over. Its exact revision was
+published, upstream or to its integration fork. Or a later delivery of its Unit passed Verify. Or its Workstream was archived
+(also by Close with Archive) or marked Done. Publication, Archive and Done are read from their own Decision Trail rows. A
+board on which every Card is archived counts too, but only the board that holds the reviewed Build. A pass can be taken back
+by a later round, rerun or failing receipt, so the round that replaced a review is recorded once as `preview_replacement`. No
+gate reads that row. Past rounds are never judged again: only the ones that decide now are, by the publishing and landing
+rules. Each attempt stores its Build's run and the newest such decision at its start. So an end is matched to the attempts
+before it and never to a later one.
+
+An observed end is also recorded in `preview-ends/`, by exact attempt and with its reason. Then the attempt is retired. The
+Trail row, that record and the retirement do not depend on each other: any one of them keeps the end. Publish, Archive, Done,
+a finished check, each dispatch tick and every read settle missed ends. So do a specialist rerun and the next Verify, before
+its Mechanical Verification and again before its Cards. A failure here never reaches those callers.
 
 ### Storage write ownership
 
@@ -248,6 +253,7 @@ Cards) or specialist rerun, each dispatch tick and every read settle it. Its fai
 | `pr-gates/` | `<HERMES_HOME>/plugin-data/factonio/pr-gates/` | [trail/gate_snapshots.py](../src/factonio/trail/gate_snapshots.py) atomic per-Change files, captured by every remote Merge Gate inspection and [`repos/gate_refresh.py`](../src/factonio/repos/gate_refresh.py) | `GET /cards` (`change_gates`), read-only; `GET /v2/events` `os.stat` fingerprints only |
 | `publish-bases/` | `<HERMES_HOME>/plugin-data/factonio/publish-bases/` | [trail/remote_bases.py](../src/factonio/trail/remote_bases.py) atomic per-target observations of a remote base branch, written by the live Publish check and [`repos/base_refresh.py`](../src/factonio/repos/base_refresh.py) | `/v2` Workstream reads (Publish availability), read-only; `GET /v2/events` `os.stat` fingerprints only |
 | `previews/` (publish preview reviews) | `<root HERMES_HOME>/plugin-data/factonio/previews/` (`0700`, files `0600`, never through a symlink) | [config/preview_store.py](../src/factonio/config/preview_store.py): one strict-JSON record per Repository, Workstream and Unit, replaced atomically under one short `flock`; every change is a transition of the pure [verification/preview.py](../src/factonio/verification/preview.py), which owns the record's schema and is passed in as its codec. It stores pins, never a command or a host path | The same store, lock-free; an unreadable record is an error, never an empty review |
+| `preview-ends/` (why publish preview reviews are over) | `<root HERMES_HOME>/plugin-data/factonio/preview-ends/` (as `previews/`) | [repos/preview_lifecycle.py](../src/factonio/repos/preview_lifecycle.py) through the same store: one record per ended attempt, written once and kept. If the reviews cannot be read after a confirmed Publish, one record names the published revision instead | `preview_lifecycle` only; an unreadable record withholds the review |
 | `traces/factory-traces.jsonl` (live OTLP file sink, opt-in) | `<root HERMES_HOME>/plugin-data/factonio/traces/` (`0700`, file `0600`) or the owner's `otlp_file_path` | [runtime/otlp_sinks.py](../src/factonio/runtime/otlp_sinks.py): one `flock`ed `O_APPEND` JSON line per written decision / Card run event, only when `otlp_export` is `file` or `both`; never written through a symlink | The owner's OTLP tooling |
 | Repository checkouts and Worktrees | `<repos_root>/<owner>/<name>` and its Worktrees | [`repos/`](../src/factonio/repos/__init__.py) operations and Build workers | Mechanical Verification copies at `head_sha` |
 | `work/` (throwaway checkouts) | `<root HERMES_HOME>/plugin-data/factonio/work/` (`0700`; system temp fallback unless it and `plugin-data/factonio/` are both owned, writable, real directories, `work/` with no group/other bits and `plugin-data/factonio/` with no group/other write bits) | [harness/work_root.py](../src/factonio/harness/work_root.py): one owner-`flock`ed `prove-*` run dir per `prove-red` run (and `mv-*` when no slot is usable), removed when it ends; dead owners' dirs swept on the next run; Mechanical Verification reuses a `flock`-held `mv-slots/<sha256(approval_key)[:16]>/slot-<n>/` (lowest free of 8), emptied before use and before its lock is released, never swept; [harness/storage.py](../src/factonio/harness/storage.py) `harness check` diagnostics only `lstat` it and clone one `.factonio-cow-probe-*` file into it, removed at once | That run's setup, hooks and read-only probes only; `harness check` `storage` |

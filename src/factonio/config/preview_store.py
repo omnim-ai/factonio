@@ -1,9 +1,10 @@
-"""The private store of publish previews: one JSON record per Unit under
-`<root HERMES_HOME>/plugin-data/factonio/previews/` (``0700``, files ``0600``, never through a symlink).
+"""The private stores of publish previews: one JSON record per Unit under
+`<root HERMES_HOME>/plugin-data/factonio/previews/` and one per ended attempt under `preview-ends/` beside it (``0700``,
+files ``0600``, never through a symlink), so a fault of either leaves the other usable.
 
 This module owns persistence only. What a record means, and which change is allowed, is decided by the Pure Core
-`verification.preview`, whose `decode` and `encode` the caller passes in: this layer cannot import it. A record is named
-by a digest of its Unit's identity, replaced atomically under one `flock` and read without it. Anything unexpected is
+`verification.preview`, whose codecs the caller passes in: this layer cannot import it. A record is named
+by a digest of its key, replaced atomically under one `flock` and read without it. Anything unexpected is
 `PreviewStoreUnavailable`, never an empty store.
 """
 
@@ -24,7 +25,7 @@ from ..foundation.store_kanban import get_root_hermes_home_path
 from ..foundation.validators import no_duplicate_keys
 from ..foundation.vocabulary import PLUGIN_ID
 
-Key = tuple[str, str, str]  # registered Repository, Workstream, stable Unit identity
+Key = tuple[str, ...]  # registered Repository, Workstream, stable Unit identity, and what else names the record
 
 MAX_RECORD_BYTES = 4 * 1024 * 1024
 _RECORD_RE = re.compile(r"[0-9a-f]{64}\.json")
@@ -55,9 +56,9 @@ def new_preview_id() -> str:
     return secrets.token_hex(16)
 
 
-def previews_dir() -> Path:
+def previews_dir(folder: str = "previews") -> Path:
     """The store directory (never created by a read)."""
-    return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "previews"
+    return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / folder
 
 
 def _record_name(key: Key) -> str:
@@ -74,9 +75,8 @@ def _require_private(fd: int, is_kind: Callable[[int], bool]) -> None:
 
 
 @contextmanager
-def _directory(*, create: bool) -> Iterator[Optional[int]]:
+def _directory(path: Path, *, create: bool) -> Iterator[Optional[int]]:
     """A descriptor of the verified store directory; ``None`` when it does not exist."""
-    path = previews_dir()
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
         with suppress(FileExistsError):
@@ -164,10 +164,10 @@ def _fail_closed() -> Iterator[None]:
 
 
 class PreviewStore(Generic[R]):
-    """Records of one type, given its strict codec (``decode`` raises ``ValueError`` for anything malformed)."""
+    """Records of one type in ``folder``, given its strict codec (``decode`` raises ``ValueError`` for anything malformed)."""
 
-    def __init__(self, decode: Callable[[Any], R], encode: Callable[[R], dict[str, Any]]) -> None:
-        self._decode, self._encode = decode, encode
+    def __init__(self, decode: Callable[[Any], R], encode: Callable[[R], dict[str, Any]], folder: str = "previews") -> None:
+        self._decode, self._encode, self._folder = decode, encode, folder
 
     def _read(self, directory: int, name: str) -> Optional[R]:
         raw = _load(directory, name)
@@ -175,16 +175,16 @@ class PreviewStore(Generic[R]):
             return None
         record = self._decode(raw)
         if _record_name(record.key) != name:
-            raise ValueError("record belongs to another Unit")
+            raise ValueError("record belongs to another key")
         return record
 
     def read(self, key: Key) -> Optional[R]:
-        with _fail_closed(), _directory(create=False) as directory:
+        with _fail_closed(), _directory(previews_dir(self._folder), create=False) as directory:
             return None if directory is None else self._read(directory, _record_name(key))
 
     def read_all(self) -> list[R]:
         """Every record; one unreadable record fails the whole read, so no outstanding cleanup is silently missing."""
-        with _fail_closed(), _directory(create=False) as directory:
+        with _fail_closed(), _directory(previews_dir(self._folder), create=False) as directory:
             names = [] if directory is None else sorted(n for n in os.listdir(directory) if _RECORD_RE.fullmatch(n))
             found = [self._read(directory, n) for n in names if directory is not None]
             return [r for r in found if r is not None]
@@ -194,7 +194,7 @@ class PreviewStore(Generic[R]):
         transition: it runs under the lock, so it never spawns, waits or calls this store. What it raises reaches the
         caller with nothing written, and so does a result of the same generation, which means no change."""
         name = _record_name(key)
-        with _fail_closed(), _directory(create=True) as directory:
+        with _fail_closed(), _directory(previews_dir(self._folder), create=True) as directory:
             if directory is None:
                 raise OSError("the store directory vanished")
             with _locked(directory):
@@ -210,7 +210,7 @@ class PreviewStore(Generic[R]):
             new = change(old)
             before = 0 if old is None else old.generation
             if new.key != key or new.generation < before or (new.generation == before and old not in (None, new)):
-                raise ValueError("a preview change must keep its Unit and advance the generation")
+                raise ValueError("a preview change must keep its key and advance the generation")
             if new.generation == before:
                 return new, None
             payload = json.dumps(self._encode(new), allow_nan=False).encode("ascii")

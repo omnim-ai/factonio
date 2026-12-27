@@ -30,6 +30,8 @@ KINDS = frozenset({"live", "artifact"})
 DISPLAYS = frozenset({"text", "image", "download"})
 MAX_ERROR_BYTES = 4096
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+PUBLISHED, REPLACED, ARCHIVED, DONE = "published", "replaced", "archived", "done"
+END_REASONS = frozenset({PUBLISHED, REPLACED, ARCHIVED, DONE})
 INTERRUPTED = "The preview job stopped before reporting a result."
 
 START, RETRY, STOP, RETRY_CLEANUP, CLEAR = "start", "retry", "stop", "retry-cleanup", "clear"
@@ -232,6 +234,31 @@ class Review:
         return next((a for a in self.attempts if a.preview_id == preview_id), None)
 
 
+@dataclass(frozen=True)
+class End:
+    """Why the review named by ``key`` is over for good. It is written once and never changes."""
+
+    key: tuple[str, ...]
+    reason: str
+    generation: int = 1
+
+    def __post_init__(self) -> None:
+        _require(bool(self.key) and all(isinstance(part, str) for part in self.key), "end key")
+        _choice(self.reason, END_REASONS, "end reason")
+        _int(self.generation, "generation", 1, 1)
+
+
+def attempt_end(ref: UnitRef, preview_id: str) -> tuple[str, ...]:
+    """The `End.key` of exactly one attempt."""
+    return *ref.key, preview_id
+
+
+def publication_end(repo: str, workstream: str, branch: str, base: Optional[str], head_sha: str) -> tuple[str, ...]:
+    """The `End.key` of one confirmed publication, for when the attempts it ends cannot be named. A blank ``workstream``
+    is every one that reviews it."""
+    return PUBLISHED, repo.lower(), workstream, branch, base or "", head_sha
+
+
 def encode(review: Review) -> dict[str, Any]:
     return {"schema": SCHEMA, **asdict(review), "cleanup": [asdict(a) for a in review.cleanup]}
 
@@ -251,11 +278,26 @@ def _attempt(raw: Any) -> Attempt:
                   artifact=None if artifact is None else _build(Artifact, artifact))
 
 
-def decode(raw: Any) -> Review:
-    """The `Review` a stored object describes; ``ValueError`` for any other shape. Nothing is coerced or defaulted."""
+def encode_end(end: End) -> dict[str, Any]:
+    return {"schema": SCHEMA, **asdict(end)}
+
+
+def _body(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict) or type(raw.get("schema")) is not int or raw["schema"] != SCHEMA:
         raise ValueError("preview record has an unsupported schema")
-    body = {k: v for k, v in raw.items() if k != "schema"}
+    return {k: v for k, v in raw.items() if k != "schema"}
+
+
+def decode_end(raw: Any) -> End:
+    body = _body(raw)
+    if not isinstance(body.get("key"), list):
+        raise ValueError("preview end key must be a list")
+    return _build(End, body, key=tuple(body["key"]))
+
+
+def decode(raw: Any) -> Review:
+    """The `Review` a stored object describes; ``ValueError`` for any other shape. Nothing is coerced or defaulted."""
+    body = _body(raw)
     current, cleanup = body.get("current"), body.get("cleanup")
     if not isinstance(cleanup, list):
         raise ValueError("preview cleanup must be a list")

@@ -437,6 +437,23 @@ class TestSchemaCore(unittest.TestCase):
             with self.assertRaises(ValueError, msg=ref):
                 pv.UnitRef(*ref)
 
+    def test_an_end_is_strict_and_names_one_attempt(self) -> None:
+        end = pv.End(pv.attempt_end(REF, A), pv.REPLACED)
+        self.assertEqual(end.key, (*REF.key, A))
+        raw = json.loads(json.dumps(pv.encode_end(end)))
+        self.assertEqual(pv.decode_end(raw), end)
+        for broken in ({**raw, "schema": 2}, {**raw, "schema": True}, {**raw, "key": "abc"}, {**raw, "key": []},
+                       {**raw, "key": [1]}, {**raw, "reason": "stopped"}, {**raw, "reason": None}, {**raw, "generation": 2},
+                       {**raw, "generation": 0}, {**raw, "more": 1}, {k: v for k, v in raw.items() if k != "reason"}, [], None):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                pv.decode_end(broken)
+
+    def test_a_publication_is_named_by_everything_that_was_published(self) -> None:
+        args = ("Acme/Svc", "w", "feat/x", "main", "a" * 40)
+        key = pv.publication_end(*args)
+        self.assertEqual(key, ("published", "acme/svc", *args[1:]))
+        self.assertEqual(pv.publication_end("r", "", "b", None, "s"), ("published", "r", "", "b", "", "s"))
+
 
 # Runs one transition in its own process: `<action> <id>`, after every sibling is ready (``go`` appears).
 CHILD = """

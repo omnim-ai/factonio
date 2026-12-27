@@ -31,6 +31,7 @@ from .preview_recipe import (
 
 T = TypeVar("T")
 STORE: PreviewStore[preview.Review] = PreviewStore(preview.decode, preview.encode)
+ENDS: PreviewStore[preview.End] = PreviewStore(preview.decode_end, preview.encode_end, "preview-ends")
 # shortcut: a longer output is cut to its last whole lines before it is redacted; raise it if diagnoses miss context.
 MAX_REDACTED_CHARS = 256 * 1024
 NOT_PREPARED = "The preview could not be prepared on this host."

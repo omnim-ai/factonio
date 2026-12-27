@@ -1,13 +1,16 @@
 """When a publish preview's review is over for good (#473): its exact revision was published, a later verified delivery
 of its Unit replaced it, or its Workstream was archived or marked Done.
 
-Publication, Archive and Done are found in their own records. A pass is not that durable: a later round, rerun or failing
-receipt takes it back. So `settle` records the round that replaced a review (``preview_replacement``) before it retires
-anything, and Verify and a rerun settle before they are admitted. Past rounds are never judged again: only the ones that
-decide now are. Each attempt records the Build run it reviews and the newest decision before it (`preview.Candidate`), so
-whatever was missed or failed is found by the next read, Verify or dispatch tick, also after a restart, and never reaches
-an attempt started later. `preview_host.retire_preview` makes the end permanent and owes one cleanup. A failure here never
-reaches the decision that ended the review, and evidence that cannot be read ends nothing.
+Publication, Archive and Done are found in their own Decision Trail rows. A pass is not that durable: a later round, rerun
+or failing receipt takes it back, so the round that replaced a review is recorded (``preview_replacement``), and Verify and
+a rerun settle before they are admitted. Past rounds are never judged again: only the ones that decide now are. Each
+attempt records the Build run it reviews and the newest decision before it (`preview.Candidate`), so whatever was missed is
+found by the next read, Verify or dispatch tick, also after a restart, and never reaches an attempt started later.
+
+An end once observed is written twice besides that row: the exact attempt and its reason in a store of its own (`ENDS`),
+and its retirement (`preview_host.retire_preview`), which makes it permanent and owes one cleanup. Neither waits for the
+other or for the Trail, so any one of them is enough. A failure here never reaches the decision that ended the review,
+and evidence that cannot be read ends nothing.
 """
 
 from __future__ import annotations
@@ -15,22 +18,22 @@ from __future__ import annotations
 import contextlib
 import logging
 import sqlite3
-from contextlib import closing
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 from ..config.config import get_repo
 from ..config.preview_store import PreviewStoreUnavailable
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, load_runs_by_task, open_board_ro
 from ..foundation.validators import full_sha_or_none
-from ..foundation.vocabulary import PREVIEW_REPLACEMENT_DECISION, WORKER_PROFILE, StateUnknown, workstream_archived
-from ..trail import log_decision_idempotent, published_changes_from_trail, query_decisions_in_append_order
-from ..trail.store import query_trail_ro, resolve_db_path, trail_db_exists
+from ..foundation.vocabulary import (
+    CLOSE_CHANGE_REASONS, PREVIEW_REPLACEMENT_DECISION, WORKER_PROFILE, StateUnknown, workstream_archived,
+)
+from ..trail import log_decision_idempotent, query_decisions_in_append_order
 from ..verification import preview
-from ..verification.preview import Candidate, Review, UnitRef
+from ..verification.preview import Attempt, Candidate, End, Review, UnitRef
 from ..verification.rounds import SubjectClaim
 from .build_records import run_handoffs
 from .preview_host import recover_previews, retire_preview
-from .preview_run import STORE
+from .preview_run import ENDS, STORE
 from .publish_verify import local_verify_outcome, verify_state_outcome
 from .round_scope import read_landing_round
 from .specialist_gate import SpecialistStoreUnavailableError, recorded_subject
@@ -39,8 +42,17 @@ logger = logging.getLogger("factonio.preview_lifecycle")
 
 Row = Mapping[str, Any]
 ROUND = "spawn_verify"
-CLOSED: Mapping[str, str] = {"close_workstream": "done", "archive_workstream": "archived"}  # with the result that closes
+CLOSURES = ("close_workstream", "archive_workstream", "close_change")
 UNCERTAIN = (StateUnknown, SpecialistStoreUnavailableError, PreviewStoreUnavailable, sqlite3.Error, OSError, ValueError)
+
+
+@contextlib.contextmanager
+def _guarded(what: str) -> Iterator[None]:
+    """Neither another review nor the caller's own decision depends on this one: what fails now is logged by type."""
+    try:
+        yield
+    except Exception as exc:
+        logger.warning("factonio preview %s: %s", what, type(exc).__name__)
 
 
 # --- evidence ----------------------------------------------------------------------------------------------------
@@ -55,12 +67,25 @@ def delivery_run(build: str, head_sha: str) -> Optional[int]:
     return max(found, default=None)
 
 
+def _closure(row: Row) -> Optional[str]:
+    """How the decision ``row`` closed its whole Workstream, ``None`` when it did not. Close does only when it completed
+    with Archive of the Workstream, not of the Change's own Cards."""
+    if row["decision"] == "close_change":
+        whole = row["evidence"].get("archive_workstream") is True and row["result"] in CLOSE_CHANGE_REASONS
+        return preview.ARCHIVED if whole else None
+    return {("close_workstream", "done"): preview.DONE,
+            ("archive_workstream", "archived"): preview.ARCHIVED}.get((row["decision"], row["result"]))
+
+
+def _names(entry: Row) -> set[str]:
+    return {str(entry["slug"]), str(entry["repo"])}
+
+
 def _decisions(entry: Row, workstream: str, unit: str) -> list[dict[str, Any]]:
     """What was recorded, in append order, that can end a review of ``unit``: its Verify rounds, the ones known to have
-    replaced a review, and the Done and Archive decisions of its Workstream."""
-    repos = {str(entry["slug"]), str(entry["repo"])}
-    return [r for r in query_decisions_in_append_order((ROUND, PREVIEW_REPLACEMENT_DECISION, *CLOSED), workstream=workstream)
-            if r["decision"] in CLOSED or (r["repo_slug"] in repos and r["evidence"].get("unit") == unit)]
+    replaced a review, and the Done, Archive and Close decisions of its Workstream."""
+    return [r for r in query_decisions_in_append_order((ROUND, PREVIEW_REPLACEMENT_DECISION, *CLOSURES), workstream=workstream)
+            if r["decision"] in CLOSURES or (r["repo_slug"] in _names(entry) and r["evidence"].get("unit") == unit)]
 
 
 def _entry(ref: UnitRef) -> dict[str, Any]:
@@ -75,24 +100,26 @@ def last_decision(ref: UnitRef) -> Optional[str]:
     return next((str(r["id"]) for r in reversed(_decisions(_entry(ref), ref.workstream, ref.unit))), None)
 
 
-def _archived(workstream: str) -> bool:
+def _archived(workstream: str, build: str) -> bool:
+    """Whether every Card of ``workstream`` is archived on the board this process reads. Only a board that holds the
+    reviewed ``build`` Card says so: another one may have a Workstream of the same name."""
     with open_board_ro() as conn:
         rows = conn.execute(f"SELECT id, assignee, status, {KANBAN_WORKSTREAM_COLUMN} AS workstream FROM tasks "
                             f"WHERE {KANBAN_WORKSTREAM_COLUMN} = ?", (workstream,)).fetchall()
-    return workstream_archived(workstream, [dict(r) for r in rows])
+    return any(r["id"] == build for r in rows) and workstream_archived(workstream, [dict(r) for r in rows])
 
 
-def _published(repo: str, workstream: str, candidate: Candidate) -> bool:
-    path = resolve_db_path(None)
-    if not trail_db_exists(path):
-        return False
-    with closing(query_trail_ro(path)) as conn:
-        changes = published_changes_from_trail([workstream], conn=conn)[workstream]
-    return any(c["repo"].lower() == repo.lower() and _same_target(candidate, c["branch"], c["base_branch"], c["head_sha"])
-               for c in changes)
+def _published(entry: Row, workstream: str, candidate: Candidate) -> bool:
+    """Whether a publication of exactly ``candidate`` was confirmed, on the Repository or on its integration fork. A row
+    without a Workstream belongs to every one that reviews it."""
+    rows = query_decisions_in_append_order(("publish_change",), workstream=None)
+    return any(r["result"] == "published" and not r["is_superseded"] and r["repo_slug"] in _names(entry)
+               and str(r["workstream"] or "").strip() in ("", workstream)
+               and _same_target(candidate, *(r["evidence"].get(k) for k in ("branch", "base_branch", "head_sha")))
+               for r in rows)
 
 
-def _same_target(candidate: Candidate, branch: str, base: Optional[str], head_sha: str) -> bool:
+def _same_target(candidate: Candidate, branch: Any, base: Any, head_sha: Any) -> bool:
     return (candidate.branch, candidate.base, candidate.head_sha) == (branch, base, head_sha)
 
 
@@ -156,7 +183,8 @@ def _replaced(entry: Row, candidate: Candidate, rows: list[dict[str, Any]], seen
         if preview.replaced_by(candidate, head_sha=head, run=run, recorded_after=i > own) \
                 and (row["id"] in kept or _passed(entry, row)):
             if keep and row["id"] not in kept:
-                _keep(entry, row)
+                with _guarded("replacement not recorded"):  # the end is, and the retirement follows
+                    _keep(entry, row)
             return True
     return False
 
@@ -176,24 +204,61 @@ def _keep_passes(workstream: str) -> None:
 # --- ends --------------------------------------------------------------------------------------------------------
 
 
-def review_ended(ref: UnitRef, candidate: Candidate, *, keep: bool = False) -> bool:
-    """Whether the review of ``candidate`` is over for good; ``keep`` records an end that evidence could still lose. One of
-    `UNCERTAIN` when it cannot be established."""
+def review_ended(ref: UnitRef, candidate: Candidate, *, keep: bool = False) -> Optional[str]:
+    """Why (`preview.END_REASONS`) the review of ``candidate`` is over for good, ``None`` while it is not; ``keep`` records
+    a pass that evidence could still lose. One of `UNCERTAIN` when it cannot be established."""
     entry = _entry(ref)
-    if _archived(ref.workstream) or _published(str(entry["repo"]), ref.workstream, candidate):
-        return True
+    if _published(entry, ref.workstream, candidate):
+        return preview.PUBLISHED
+    if _archived(ref.workstream, candidate.build):
+        return preview.ARCHIVED
     rows = _decisions(entry, ref.workstream, ref.unit)
     seen = next((i for i, row in enumerate(rows, 1) if row["id"] == candidate.since), 0)
-    return any(r["result"] == CLOSED.get(r["decision"]) and not r["is_superseded"] for r in rows[seen:]) \
-        or _replaced(entry, candidate, rows, seen, keep=keep)
+    closed = next((c for r in rows[seen:] if not r["is_superseded"] and (c := _closure(r))), None)
+    if closed is not None:
+        return closed
+    if _replaced(entry, candidate, rows, seen, keep=keep):
+        return preview.REPLACED
+    return _recorded(*(preview.publication_end(str(entry["repo"]), workstream, candidate.branch, candidate.base,
+                                               candidate.head_sha) for workstream in (ref.workstream, "")))
+
+
+def _recorded(*keys: tuple[str, ...]) -> Optional[str]:
+    return next((end.reason for end in map(ENDS.read, keys) if end is not None), None)
+
+
+def _record(key: tuple[str, ...], reason: str) -> None:
+    """shortcut: one small file per ended attempt is kept for good; remove those of settled attempts if they add up."""
+    with _guarded("end not recorded"):
+        ENDS.update(key, lambda old: old or End(key, reason))
+
+
+def _why_ended(ref: UnitRef, attempt: Attempt) -> Optional[str]:
+    """`review_ended`, or the end this very attempt was recorded with, also while the evidence cannot be read."""
+    key = preview.attempt_end(ref, attempt.preview_id)
+    try:
+        return review_ended(ref, attempt.candidate, keep=True) or _recorded(key)
+    except UNCERTAIN:
+        reason = _recorded(key)
+        if reason is None:
+            raise
+        return reason
+
+
+def _end(review: Review, over: Mapping[str, str]) -> Review:
+    """``review`` once the attempts ``over`` (preview id to reason) are retired, each end recorded before any retirement
+    can fail."""
+    for preview_id, reason in over.items():
+        _record(preview.attempt_end(review.ref, preview_id), reason)
+    for preview_id in over:
+        review = retire_preview(review.ref, preview_id)
+    return review
 
 
 def settle(review: Review) -> Review:
     """``review`` once every attempt whose end was already decided is retired; one of `UNCERTAIN` as `review_ended`."""
-    for attempt in preview.endable(review):
-        if review_ended(review.ref, attempt.candidate, keep=True):
-            review = retire_preview(review.ref, attempt.preview_id)
-    return review
+    found = {a.preview_id: _why_ended(review.ref, a) for a in preview.endable(review)}
+    return _end(review, {preview_id: reason for preview_id, reason in found.items() if reason is not None})
 
 
 def settle_previews(workstream: Optional[str] = None) -> None:
@@ -208,26 +273,26 @@ def settle_previews(workstream: Optional[str] = None) -> None:
                 _keep_passes(workstream)
     for review in reviews:
         if workstream in (None, review.ref.workstream):
-            try:
+            with _guarded("not settled"):
                 settle(review)
-            except Exception as exc:  # another review, and the caller's own decision, must not depend on this one
-                logger.warning("factonio preview not settled: %s", type(exc).__name__)
 
 
 def after_publish(repo: str, branch: str, base: str, head_sha: str, workstream: Optional[str]) -> None:
     """End the reviews of exactly the revision just confirmed as published. This does not rest on the ``publish_change``
-    row, whose write is best effort; without a ``workstream`` it belongs to every one that reviews it, as that row does."""
+    row, whose write is best effort; without a ``workstream`` it belongs to every one that reviews it, as that row does.
+    It never raises: the Change is published whatever becomes of its preview."""
     named = (workstream or "").strip()
     try:
-        for review in STORE.read_all():
-            if named not in ("", review.ref.workstream) or \
-                    str((get_repo(review.ref.repo) or {}).get("repo")).lower() != repo.lower():
-                continue
-            for attempt in preview.endable(review):
-                if _same_target(attempt.candidate, branch, base, head_sha):
-                    retire_preview(review.ref, attempt.preview_id)
-    except Exception as exc:  # the Change is published whatever becomes of its preview
+        reviews = STORE.read_all()
+    except UNCERTAIN as exc:
         logger.warning("factonio preview not ended after publish: %s", type(exc).__name__)
+        _record(preview.publication_end(repo, named, branch, base, head_sha), preview.PUBLISHED)
+        return
+    for review in reviews:
+        with _guarded("not ended after publish"):
+            if named in ("", review.ref.workstream) and str(_entry(review.ref)["repo"]).lower() == repo.lower():
+                _end(review, {a.preview_id: preview.PUBLISHED for a in preview.endable(review)
+                              if _same_target(a.candidate, branch, base, head_sha)})
 
 
 # --- Kanban observers --------------------------------------------------------------------------------------------
@@ -244,7 +309,5 @@ def on_dispatch_tick(**kwargs: Any) -> None:
     if kwargs.get("dry_run"):
         return
     settle_previews()
-    try:
+    with _guarded("recovery skipped"):  # a hook never breaks the dispatcher
         recover_previews()
-    except Exception as exc:  # a hook never breaks the dispatcher
-        logger.warning("factonio preview recovery skipped: %s", type(exc).__name__)

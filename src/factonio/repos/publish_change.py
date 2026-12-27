@@ -718,8 +718,5 @@ def publish_pr(
                                           clearance=clearance)
     if stop is not None:
         return stop
-    done = _publish_write(finish, result, body_text, entry, cwd, clearance, full_repo=full_repo, remote=clean_remote,
+    return _publish_write(finish, result, body_text, entry, cwd, clearance, full_repo=full_repo, remote=clean_remote,
                           target_base=target_base, clean_branch=clean_branch, clean_title=clean_title, draft=draft, sha=sha)
-    if done["published"]:
-        _facade.after_publish(full_repo, clean_branch, target_base, sha, workstream)
-    return done

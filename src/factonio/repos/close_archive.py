@@ -977,4 +977,7 @@ def close_pr(
     if stop is not None:
         return stop
     res["worktree_cleanup"] = _isolated_cleanup(lambda: _close_cleanup(run, entry or get_repo(full_repo), run.path, board))
-    return run.finish(clean["reason"], "closed")
+    done = run.finish(clean["reason"], "closed")
+    if clean["archive_workstream"]:
+        _facade.settle_previews(res["workstream"])
+    return done

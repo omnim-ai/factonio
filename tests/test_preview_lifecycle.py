@@ -9,7 +9,9 @@ from __future__ import annotations
 import contextlib
 import os
 import time
-from typing import Any, Iterator, Optional
+import unittest
+from dataclasses import replace
+from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests import _env
@@ -17,7 +19,9 @@ from tests._env import write_spec
 from tests._harness_fixtures import _commit_all, _git, _write
 from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
 from tests._repo_fixtures import PublishGh, _complete, _set_repo_field, known_workstream
-from tests.test_archive_board import _add, _Boards, _state
+from tests.test_archive_board import _add, _board, _Boards, _state
+from tests.test_close_archive import FakeGh
+from tests.test_fork_publish import _failed, _fork, _Fork, _losing
 from tests.test_integration_verify import _checks
 from tests.test_preview_host import HostCase
 from tests.test_specialist_rerun import _Forge
@@ -30,8 +34,8 @@ from factonio.orchestrator import publish_preview as previews, spawn_verificatio
 from factonio.orchestrator.mechanical_verify import run_mechanical_verify
 from factonio.orchestrator.specialist_rerun import rerun_specialist
 from factonio.orchestrator.workstream_done import mark_workstream_done
-from factonio.repos import archive_workstream, preview_host as host, preview_lifecycle as lifecycle, publish_pr
-from factonio.repos.preview_run import STORE
+from factonio.repos import archive_workstream, close_pr, preview_host as host, preview_lifecycle as lifecycle, publish_pr
+from factonio.repos.preview_run import ENDS, STORE
 from factonio.repos.publish_remote import base_target
 from factonio.verification import preview as pv
 
@@ -96,6 +100,20 @@ class LifecycleCase(HostCase):
         broken = mock.patch.object(lifecycle, seam, side_effect=OSError("no space")) if seam == "retire_preview" else \
             mock.patch.object(STORE, seam, side_effect=PreviewStoreUnavailable())
         with broken:
+            yield
+
+    @contextlib.contextmanager
+    def losing(self, *writes: str) -> Iterator[None]:
+        """Each of ``writes`` fails: the Trail's best-effort ``row`` of a decision, its ``pass`` row of a replacement, the
+        ``end`` of the exact attempt, its retirement (``retire``), or every use of the reviews (``reviews``)."""
+        faults: dict[str, Callable[[], Any]] = {
+            "row": lambda: mock.patch("factonio.trail.record_transition", return_value=None),
+            "pass": lambda: mock.patch.object(lifecycle, "log_decision_idempotent", side_effect=OSError("disk full")),
+            "end": lambda: mock.patch.object(ENDS, "update", side_effect=PreviewStoreUnavailable()),
+            "retire": self.failing, "reviews": lambda: self.failing("read_all")}
+        with contextlib.ExitStack() as stack:
+            for write in writes:
+                stack.enter_context(faults[write]())
             yield
 
     @contextlib.contextmanager
@@ -185,6 +203,7 @@ class LifecycleCase(HostCase):
         found = self.stored(preview_id)
         self.assertEqual(found.state if found else None, "ready")
         self.assertEqual(self.logged(f"stopped.{preview_id}"), [])
+        self.assertIsNone(ENDS.read(pv.attempt_end(REF, preview_id)))
 
 
 class TestAdmission(LifecycleCase):
@@ -475,6 +494,45 @@ class TestReplacement(LifecycleCase):
         self.deliver(self.revise("other"), unit="two", branch="feat/two")
         self.assertUntouched(preview_id)
 
+    def assertHiddenPassEnds(self, *lost: str) -> None:
+        """B, on a branch of its own and without a recipe, passed and its next round hid the pass while ``lost`` failed."""
+        preview_id = self.ready()
+        _git(self.repo, "checkout", "-q", "-b", "feat/y")
+        (self.repo / ".factonio" / "harness.json").unlink()
+        b = self.revise("b")
+        with self.losing(*lost):
+            self.verify(self.deliver(b, branch="feat/y"), b, branch="feat/y")
+        _git(self.repo, "checkout", "-q", "feat/x")
+        self.assertEqual(self.stored(preview_id).state, "ready" if "retire" in lost else "cleaning")  # type: ignore[union-attr]
+        self.assertEndedOnce(preview_id)
+        self.deliver(self.a)
+        self.assertUntouched(self.ready())
+
+    def test_replacement_hidden_by_its_next_round_stays_ended(self) -> None:
+        self.assertHiddenPassEnds()
+
+    def test_replacement_hidden_after_its_record_was_lost_stays_ended(self) -> None:
+        self.assertHiddenPassEnds("pass")
+
+    def test_replacement_hidden_after_both_records_were_lost_stays_ended(self) -> None:
+        self.assertHiddenPassEnds("pass", "end")
+
+    def test_replacement_hidden_after_its_record_and_retirement_were_lost_stays_ended(self) -> None:
+        self.assertHiddenPassEnds("pass", "retire")
+
+    def test_replacement_hidden_after_its_end_and_retirement_were_lost_stays_ended(self) -> None:
+        self.assertHiddenPassEnds("end", "retire")
+
+    def test_replacement_unverified_ends_nothing_while_every_write_fails(self) -> None:
+        preview_id = self.ready()
+        _git(self.repo, "checkout", "-q", "-b", "feat/y")
+        b = self.revise("b")
+        with self.losing("pass", "end", "retire"):
+            self.verify(self.deliver(b, "pass", "reject", branch="feat/y"), b, branch="feat/y")
+        _git(self.repo, "checkout", "-q", "feat/x")
+        self.assertUntouched(preview_id)
+        self.assertIsNotNone(self.url(preview_id))
+
 
 class TestClosure(LifecycleCase):
     def test_closure_a_confirmed_publish_ends_exactly_that_review(self) -> None:
@@ -504,6 +562,52 @@ class TestClosure(LifecycleCase):
         preview_id = self.ready()
         with mock.patch("factonio.trail.record_transition", return_value=None):
             self.assertTrue(self.publish(self.a)["published"])
+        self.assertEndedOnce(preview_id)
+
+    def test_closure_a_confirmed_publish_survives_any_two_lost_writes(self) -> None:
+        for lost in (("row",), ("retire",), ("row", "end"), ("row", "retire"), ("end", "retire"), ("row", "reviews")):
+            with self.subTest(lost=lost):
+                preview_id = self.ready()
+                self.assertUntouched(preview_id)  # whatever was recorded of the attempts before it
+                with self.losing(*lost):
+                    self.assertFalse(self.publish(self.a, view_rc=1)["published"])
+                self.assertUntouched(preview_id)
+                with self.losing(*lost):
+                    res = self.publish(self.a)
+                self.assertEqual((res["ok"], res["published"], res.get("error")), (True, True, None))
+                rows = trail.query_decisions(limit=500)
+                self.assertEndedOnce(preview_id)
+                self.assertEqual(trail.query_decisions(limit=500), rows)  # the publication is not repeated
+                self.a = self.revise(f"after {lost}")
+                self.deliver(self.a)
+
+    def test_closure_a_recorded_end_needs_no_evidence_and_an_unreadable_one_withholds(self) -> None:
+        preview_id = self.ready()
+        with mock.patch.object(ENDS, "read", side_effect=PreviewStoreUnavailable()):
+            self.assertRaises(previews.PreviewUnavailable, self.url, preview_id)
+        self.assertUntouched(preview_id)
+        with self.losing("row", "retire"):
+            self.assertTrue(self.publish(self.a)["published"])
+        with mock.patch.object(lifecycle, "query_decisions_in_append_order", side_effect=OSError("gone")):
+            tick()
+        self.assertEqual(len(self.queue), 1)
+        self.assertEndedOnce(preview_id)
+
+    def test_closure_every_attempt_of_a_unit_is_recorded_before_a_retirement_can_fail(self) -> None:
+        preview_id, owed = self.ready(), "b" * 32
+
+        def owing(old: Optional[pv.Review]) -> pv.Review:
+            """An older attempt beside it, whose failed start would offer a retry once it is cleaned up."""
+            assert old is not None and old.current is not None
+            failed = replace(old.current, preview_id=owed, state="cleanup_failed", url=None, start_error="a", cleanup_error="b")
+            return replace(old, generation=old.generation + 1, cleanup=(failed,))
+
+        STORE.update(REF.key, owing)
+        with self.losing("row", "retire"):
+            self.assertTrue((res := archive_workstream(WS))["ok"], res)
+        self.build(self.a, unit="two", branch="feat/two")
+        tick()
+        self.assertIsNone(self.stored(owed).start_error)  # type: ignore[union-attr]
         self.assertEndedOnce(preview_id)
 
     def test_closure_archive_ends_the_review_only_once_it_is_complete(self) -> None:
@@ -562,6 +666,67 @@ class TestClosure(LifecycleCase):
         self.assertEndedOnce(preview_id)
         self.assertEqual(_state(boards)["other"], before["other"])
 
+    def assertCloseEnds(self, *lost: str) -> None:
+        """Close of a sibling Unit's Change ends the review only with Archive of the whole Workstream."""
+        for number, unit in ((21, "two"), (22, "three")):
+            self.build(self.a, unit=unit, branch=f"feat/{unit}", pr_number=number,
+                       published_pr=f"https://github.com/acme/svc/pull/{number}")
+        preview_id = self.ready()
+        with mock.patch("factonio.repos._run_gh", FakeGh({21: "OPEN", 22: "OPEN"})):
+            self.assertTrue((res := close_pr("acme/svc", 21))["ok"], res)
+            self.assertUntouched(preview_id)
+            self.assertIsNotNone(self.url(preview_id))
+            with self.losing(*lost):
+                self.assertTrue((res := close_pr("acme/svc", 22, archive_workstream=True))["ok"], res)
+        self.assertIn(self.build_a, res["archived_card_ids"])
+        self.assertEqual(len(self.queue), 0 if "retire" in lost else 1)
+        self.build(self.a, unit="four", branch="feat/four")  # new work before anything looked again
+        self.assertEndedOnce(preview_id)
+        self.deliver(self.a)
+        self.assertUntouched(self.ready())
+
+    def test_closure_close_with_archive_ends_the_review_of_a_sibling(self) -> None:
+        self.assertCloseEnds()
+
+    def test_closure_close_with_archive_survives_a_failed_retirement(self) -> None:
+        self.assertCloseEnds("end", "retire")
+
+    def test_closure_close_with_archive_survives_a_lost_record_and_retirement(self) -> None:
+        self.assertCloseEnds("row", "retire")
+
+    def archive_by_hand(self, board: Optional[str] = None) -> None:
+        """Every Card of the Workstream on ``board``, through Hermes alone: no decision is recorded."""
+        from hermes_cli import kanban_db as kb
+
+        with _board(board) as conn:
+            for (card,) in conn.execute("SELECT id FROM tasks WHERE tenant = ? AND status != 'archived'", (WS,)).fetchall():
+                self.assertTrue(kb.archive_task(conn, card))
+
+    def test_closure_a_same_named_workstream_archived_on_another_board_ends_nothing(self) -> None:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_boards import create_board
+
+        preview_id = self.ready()
+        create_board("other")
+        _add("other", ws=WS)
+        self.archive_by_hand("other")
+        there = {"HERMES_KANBAN_DB": str(kb.kanban_db_path(board="other"))}
+        for _ in range(2):
+            with mock.patch.dict(os.environ, there):  # a worker of that board, then a tick while it is selected
+                completed(_add("other", ws="unrelated-w"))
+                tick()
+            self.assertUntouched(preview_id)
+            self.assertIsNotNone(self.url(preview_id))
+        self.assertEqual(mark_workstream_done(WS, board="other").get("blocked_by"), "other_board")
+        self.assertUntouched(preview_id)
+        self.archive_by_hand()
+        with mock.patch.dict(os.environ, there):
+            tick()
+        self.assertEqual(self.queue, [])
+        tick()  # on the board of the review itself
+        self.assertEqual(len(self.queue), 1)
+        self.assertEndedOnce(preview_id)
+
     def retire_build(self) -> None:
         """Done refuses an unpublished Unit: its Build is archived, which alone is no archive of the Workstream."""
         from hermes_cli import kanban_db as kb
@@ -591,6 +756,50 @@ class TestClosure(LifecycleCase):
         later = self.ready()
         self.assertUntouched(later)
         self.assertIsNotNone(self.url(later))
+
+
+class TestForkClosure(unittest.TestCase):
+    """The same end for a Unit published to its integration fork: a real route and push, the forge a double."""
+
+    @contextlib.contextmanager
+    def reviewed(self) -> Iterator[tuple[_Fork, Callable[[], tuple[str, int]]]]:
+        """A bound Unit and what became of its ready review: ``(state, cleanups handed over)``."""
+        with _fork() as v:
+            ref, preview_id = pv.UnitRef(v.fx.slug, v.ws, "one"), "a" * 32
+            candidate = pv.Candidate("local:one", "t_1", v.unit[0], "integ", v.unit[1], "c" * 64, "live")
+            ready = pv.Attempt(preview_id, candidate, "ready", 1, 1, port=4000, url="http://127.0.0.1:4000/")
+            STORE.update(ref.key, lambda _old: pv.Review(ref, 1, 1, ready))
+            with mock.patch.object(host, "granted_digests", return_value={"c" * 64}), \
+                    mock.patch.object(host, "_open_run", return_value=True) as opened:
+                yield v, lambda: (STORE.read(ref.key).find(preview_id).state, opened.call_count)  # type: ignore[union-attr]
+
+    def test_closure_a_fork_publish_ends_the_review_only_once_confirmed(self) -> None:
+        with self.reviewed() as (v, review):
+            v.on["create"] = _failed
+            self.assertFalse(v.publish()["published"])
+            self.assertEqual(review(), ("ready", 0))
+            v.on.clear()
+            v.change(v.unit[0], "integ")  # the request without an answer did open it
+            with _losing("publish_change", results=("published",)):
+                self.assertFalse(v.publish()["published"])
+            lifecycle.settle_previews()
+            self.assertEqual(review(), ("ready", 0))
+            self.assertTrue(v.publish()["published"])
+            self.assertEqual(review(), ("cleaning", 1))
+            lifecycle.settle_previews()
+            self.assertEqual((review(), len(v.creates)), (("cleaning", 1), 1))
+
+    def test_closure_a_fork_publish_missed_or_half_recorded_is_found_later(self) -> None:
+        missed = mock.patch("factonio.repos.after_publish")  # the process ended before it could act
+        unretired = mock.patch.object(lifecycle, "retire_preview", side_effect=OSError("no space"))
+        for fault in (missed, unretired):
+            with self.subTest(fault=fault.attribute), self.reviewed() as (v, review):
+                with fault:
+                    self.assertTrue(v.publish()["published"])
+                self.assertEqual(review(), ("ready", 0))
+                for _ in range(2):
+                    lifecycle.settle_previews()
+                    self.assertEqual(review(), ("cleaning", 1))
 
 
 class TestCleanup(LifecycleCase):
