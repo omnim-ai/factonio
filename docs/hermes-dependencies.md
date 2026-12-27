@@ -207,7 +207,7 @@ A plugin without the subscription, an observer that raises and a store that cann
 
 ### Conditional writes
 
-`--suite writes` asks one question: can a saved answer release exactly the wait it was given for, and nothing else? Native runs its own guarded release in the process that Hermes runs plugins in. The SDK is asked what it has for the same. Each side has its own disposable board, filled through public operations. The report keeps apart what a call said, which statements it tried, and what the stores held before and after. A separate process that can only read takes those looks. Each comparison covers every Card, run, event and comment and the Decision Trail, so a change to any other Card shows. Both releases gave the same results, and both pass Factonio's own check of supported Hermes sources.
+`--suite writes` asks one question: can a saved answer release exactly the wait it was given for, and nothing else? Native runs its own guarded release in the process that Hermes runs plugins in. The SDK is asked what it has for the same. Each side has its own disposable board, filled through public operations. The report keeps apart what a call said, which database writes it tried, and what the stores held before and after. A separate process that can only read takes those looks. A board in another file counts as an equal copy only if its rows and its schema are both the same. Each comparison covers every Card, run, event and comment and the Decision Trail, so a change to any other Card shows. Both releases gave the same results, and both pass Factonio's own check of supported Hermes sources.
 
 | Native guarded release | In both modes |
 | --- | --- |
@@ -232,7 +232,21 @@ A plugin without the subscription, an observer that raises and a store that cann
 | An equal copy in the board's place | **releases the Card in the copy** |
 | No board at the path, for a release and for a read | **creates an empty board**, then says that it does not know the Card |
 | A board name that does not exist | refused, nothing is created |
-| Notifications | a reassignment is told after its commit, without a wait. **A release is not told at all** |
+| Notifications | a reassignment is told, without a wait. **A release is not told at all** |
+
+What a call tried is seen only where the witness runs, in the process of the plugins:
+
+| Writes that were tried | In Hermes's own process | In the plugin host |
+| --- | --- | --- |
+| Hermes's own release without the guard, natively | an update and an event, committed | the same |
+| `kanban_unblock` that releases a Card | the same | **not observed** |
+| `kanban_unblock` once more on the same Card | an update that finds no row, committed. The stores do not change | **not observed** |
+| `kanban_unblock` with a run, a wait, an answer or a file identity, without the grant, or in a Kanban run | none | **not observed** |
+| `kanban_show` of a Card on the board | none | **not observed** |
+
+In the plugin host, Hermes runs its board tools in its own process. So there only the answer and the unchanged stores show that a condition was refused. An attempt that was rolled back would not show.
+
+That a reassignment is told after its commit was read in the code of both releases: `assign_task` notifies once its write transaction has ended. The suite does not measure that order.
 
 These differences block the switch. The SDK has no operation that checks the board, run and wait in the transaction that writes. So the native cases above were not run on the SDK side. The report lists each of them as not run, with the parameters that Hermes refused. One Card on the SDK's board needed such a release. No call named it, and it was unchanged at the end. Reading first and then calling `kanban_unblock` would not close the gap, because the wait can change in between.
 
@@ -242,7 +256,7 @@ An empty board is not a release. The report shows a created file apart from any 
 
 The search for kept content covers only what the events of a scenario carry: marked text in a prompt, and in most of them also in a reply and a tool argument. No event has an address or key, so nothing is said about those. Two Cards with one run number, malformed records and events outside their run are controls in the offline tests, not something a real host was made to do.
 
-In `writes`, the competing clients are separate connections in the process that runs the plugins, not separate processes. The failures are a refused statement, a refused commit and a lost return, not a crash. The attempt that gives up on a writer has a shorter wait than a real one. In the plugin host, the SDK's board calls run in Hermes's own process, where only the stores show what they did. The answers are synthetic, and nothing here says who may give one. A board restored in place, with the same file and rows, was not tried: native does not detect it.
+In `writes`, the competing clients are separate connections in the process that runs the plugins, not separate processes. The failures are a refused statement, a refused commit and a lost return, not a crash. The attempt that gives up on a writer has a shorter wait than a real one. In the plugin host, the SDK's board calls run in Hermes's own process, where only the stores show what they did, and each such case says that its attempts were not observed. A native attempt's statements are those on the connection that Hermes opens for it, not those of its checks on the Decision Trail. Files other than databases and started threads are not compared. The answers are synthetic, and nothing here says who may give one. A board restored in place, with the same file and rows, was not tried: native does not detect it.
 
 A veto is shown as what Hermes's dispatch returns. That a turn ends with it was read in Hermes's code, not run. The launch label, child and fork are Hermes's own contexts, entered by the check, and the admission is a row on a disposable board. None of them proves a real dispatch. No worker, model turn, gateway, profile switch inside one process, reload, upgrade or rollback ran. The suite did not time how long Hermes keeps offering a tool after a late signal: it looks at once, and again after it has explicitly dropped Hermes's kept results. The 60 seconds are the rule in Hermes's registry, the same in both releases. A separate control with a simulated clock and a check that first succeeds and then refuses still got the tool offered at 31 seconds, and no longer at 62. In the plugin host, attempts are recorded in that process only; what Hermes's own process does shows only in the compared stores and files. The known Verify run is synthetic work in Factonio's own process-local store.
 

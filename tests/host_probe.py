@@ -16,9 +16,14 @@ import signal
 import sqlite3
 import sys
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from tests import host_rows
+else:  # beside the other files of the exported ``tests/``, which is no package there
+    import host_rows
 
 PLUGIN = "factonio"
 NETWORK = ("socket.connect", "socket.getaddrinfo")
@@ -56,10 +61,8 @@ def files(root: Path, transient: tuple[str, ...]) -> Iterator[tuple[str, Path]]:
 
 def tables(path: Path, row: Any = None) -> dict[str, list[Any]]:
     """The rows of each table, made with this row factory. Raises what SQLite says of a file that is no database."""
-    with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
-        conn.row_factory = row
-        names = [found[0] for found in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-        return {name: conn.execute(f'SELECT * FROM "{name}"').fetchall() for name in names}
+    with host_rows.reading(path, row) as conn:
+        return host_rows.rows(conn, [found[0] for found in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")])
 
 
 def digest(path: Path) -> str:
@@ -112,21 +115,24 @@ class Calls:
         self.run = reply.get("run", self.run)
         return reply
 
+    def watch(self, call: Callable[[], str]) -> dict[str, Any]:
+        """What one call answered, and what the witness saw between its start and its end."""
+        started = self.witness("start")
+        reply = call()
+        stopped = self.witness("stop")
+        return {"reply": json.loads(reply), "pid": stopped.get("pid"), "watched": "pid" in started and "pid" in stopped,
+                "seen": stopped.get("seen"), "approvals": stopped.get("approvals")}
+
     def call(self, tool: str, args: Any, session: str = "sess_a", via: str = "registry") -> dict[str, Any]:
         if isinstance(args, dict) and args.get("verify_run_id") == "<run>":  # it has no name before this process starts it
             args = {**args, "verify_run_id": self.run}
         context = {"session_id": session, "task_id": "task-synthetic"}
+        # A model's own call has argument coercion and tool hooks before the registry.
+        dispatch = self.model_call if via == "model call" else self.registry.dispatch
         before = stored(self.home)
-        started = self.witness("start")
-        if via == "model call":  # the way of a model's own call: argument coercion and tool hooks before the registry
-            reply = self.model_call(tool, args, **context)
-        else:
-            reply = self.registry.dispatch(tool, args, **context)
-        stopped = self.witness("stop")
+        found = self.watch(lambda: dispatch(tool, args, **context))
         after = stored(self.home)
-        return {"reply": json.loads(reply), "pid": stopped.get("pid"), "watched": "pid" in started and "pid" in stopped,
-                "seen": stopped.get("seen"), "approvals": stopped.get("approvals"),
-                "changed": sorted(name for name in {*before, *after} if before.get(name) != after.get(name))}
+        return {**found, "changed": sorted(name for name in {*before, *after} if before.get(name) != after.get(name))}
 
     def offered(self, *tools: str) -> list[str]:
         """The tools among these that Hermes would now show to a model."""

@@ -1,7 +1,7 @@
 """One look at a disposable board and Decision Trail, for the ``writes`` suite of `check_sdk_host`.
 
 ``python3 -B host_rows.py BOARD TRAIL`` prints it from a process of its own, which has nothing of Hermes, Factonio or the
-witness. It only reads: a store that is missing stays missing.
+witness. It only reads: a store that is missing stays missing. `host_probe` shares how it opens a store and reads tables.
 """
 
 from __future__ import annotations
@@ -11,8 +11,21 @@ import hashlib
 import json
 import sqlite3
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+
+
+def reading(path: Path, row: Any = None) -> contextlib.closing[sqlite3.Connection]:
+    """A connection to this file, by its absolute path, that makes its rows this way. It can neither write nor create."""
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    conn.row_factory = row
+    return contextlib.closing(conn)
+
+
+def rows(conn: sqlite3.Connection, names: Iterable[str], order: str = "") -> dict[str, list[Any]]:
+    """All rows of each of these tables, in the order that this clause asks for or in SQLite's own."""
+    return {name: conn.execute(f'SELECT * FROM "{name}" {order}').fetchall() for name in names}
 
 
 def store(path: Path) -> dict[str, Any] | None:
@@ -20,12 +33,12 @@ def store(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     held = path.stat()
-    with contextlib.closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
+    with reading(path.resolve(), sqlite3.Row) as conn:
         conn.execute("BEGIN")  # one snapshot for all of it
         schema = [tuple(row) for row in conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")]
         names = [name for kind, name, *_ in schema if kind == "table" and not name.startswith("sqlite_")]
-        return {"file": f"{held.st_dev}:{held.st_ino}", "rows": {name: [dict(row) for row in conn.execute(f'SELECT * FROM "{name}" ORDER BY rowid')] for name in names},
+        return {"file": f"{held.st_dev}:{held.st_ino}",
+                "rows": {name: [dict(row) for row in found] for name, found in rows(conn, names, "ORDER BY rowid").items()},
                 "schema": hashlib.sha256(repr(schema).encode()).hexdigest(),
                 "integrity": [row[0] for row in conn.execute("PRAGMA integrity_check")]}
 

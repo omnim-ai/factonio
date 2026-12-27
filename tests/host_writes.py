@@ -11,6 +11,7 @@ tried and what the stores then hold are three observations. A look at the stores
 
 from __future__ import annotations
 
+import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from tests import check_sdk_host as check
-from tests import host_rows
+from tests import host_rows, host_witness
 from tests import test_guarded_resume as pins
 from tests.host_reads import Home, Once, built
 
@@ -27,7 +28,9 @@ UNMEASURED = (
     "a real answer by an owner, a worker launch, a dispatcher, a wake or a client: the waits are synthetic and nothing starts",
     "competing attempts from different processes: the other clients are connections of their own in the process that runs the plugins",
     "a crash or power loss during the write: the failures are a refused statement, a refused commit and a lost return",
-    "what Hermes's own process attempts for an SDK call in the plugin host: there only the stores show it",
+    "what Hermes's own process attempts for an SDK call in the plugin host: each such case says so, and only the stores show its effect",
+    "files other than databases that a call writes and threads that it starts; and a native attempt's statements on any connection but the "
+    "one that Hermes opens for it, such as the Decision Trail's",
     "a board restored in place, with the same file and rows: native cannot tell it either (#532)",
     "approval, consent and who the owner is; reload, upgrade and rollback of an installation")
 
@@ -37,6 +40,11 @@ UNMEASURED = (
 CARD_TABLES = {"task_events": "events", "task_runs": "runs", "task_comments": "comments"}
 OUTSIDE = ("subprocess.", "os.exec", "os.posix_spawn", "os.fork", "os.system", "pty.", "socket.")
 COPY = "an equal copy in another file"
+ROWS = ("insert", "update", "delete")
+SETTINGS = {f"sql {sqlite3.SQLITE_PRAGMA} {name}" for name in (
+    "database_list", "schema_version", "page_count", "integrity_check", "journal_mode", "journal_size_limit", "synchronous",
+    "wal_autocheckpoint", "foreign_keys", "secure_delete", "cell_size_check")}  # what Hermes asks and sets when it opens a board
+UNSEEN = "not observed: Hermes runs its board tools in its own process, where there is no witness"
 
 
 def _board(look: Any) -> Any:
@@ -75,12 +83,12 @@ def _within(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
 
 
 def _file(before: Any, after: Any) -> str:
-    """Whether the board is still the same file, and what a new one holds."""
+    """Whether the board is still the same file, and what a new one holds. Only one with the same schema too is a copy."""
     if before is None or after is None:
         return "" if before is after else "gone" if after is None else f"created with {len(after['rows']['tasks'])} Cards"
     if before["file"] == after["file"]:
         return ""
-    return COPY if before["rows"] == after["rows"] else f"another file with {len(after['rows']['tasks'])} Cards"
+    return COPY if all(before[part] == after[part] for part in ("rows", "schema")) else f"another file with {len(after['rows']['tasks'])} Cards"
 
 
 def change(before: Any, after: Any) -> dict[str, Any]:
@@ -91,8 +99,8 @@ def change(before: Any, after: Any) -> dict[str, Any]:
         found["board"] = file
     elif new is not None:
         found.update(_within(old["rows"], new["rows"]))
-        if old["schema"] != new["schema"]:
-            found["schema"] = "changed"
+    if old is not None and new is not None and old["schema"] != new["schema"]:
+        found["schema"] = "changed"
     if new is not None and new["integrity"] != ["ok"]:
         found["integrity"] = new["integrity"]
     if before["trail"] != after["trail"]:
@@ -126,6 +134,28 @@ def watched(probe: dict[str, Any], step: Any) -> dict[str, Any]:
     return dict(step)
 
 
+def attempted(seen: list[str]) -> list[str]:
+    """The database writes among what the witness saw, whether or not anything of them stayed, in the words of an attempt's
+    own record. It sees no ``ROLLBACK``: an update without a ``COMMIT`` was not kept. Every step on a schema is ``schema``, one
+    after its equal is left out, and so is what only opens a board."""
+    tried: list[str] = []
+    for item in seen:
+        if item == host_witness.UNWATCHED:
+            found = item
+        elif not item.startswith("sql ") or item in SETTINGS:
+            continue
+        else:
+            verb, _, name = item.removeprefix("sql ").partition(" ")
+            if verb in ROWS:
+                found = "schema" if name.startswith("sqlite_") else f"{verb.upper()} {name}"
+            elif verb == str(sqlite3.SQLITE_PRAGMA):
+                found = f"PRAGMA {name}"
+            else:
+                found = "schema" if verb.isdigit() else verb
+        tried += [found] if tried[-1:] != [found] else []
+    return tried
+
+
 def gained(step: dict[str, Any], start: Any = None) -> dict[str, Any]:
     """What the stores hold since, and what would have left them: a process or a connection."""
     return {"gained": change(start or step["before"], step["after"]), "outside": sorted({item for item in step["seen"] if item.startswith(OUTSIDE)})}
@@ -145,20 +175,27 @@ def judged(probe: dict[str, Any], step: Any) -> dict[str, Any]:
 
 def released(probe: dict[str, Any], step: Any) -> dict[str, Any]:
     """The control without the guard."""
-    return gained(watched(probe, step))
+    found = watched(probe, step)
+    return {"tried": attempted(found["seen"]), **gained(found)}
 
 
 def answered(probe: dict[str, Any], step: Any) -> dict[str, Any]:
-    """One SDK call: the other tool's answer, and what the stores gained."""
+    """One SDK call: the other tool's answer, what the witness saw it try, and what the stores gained."""
     found = watched(probe, step)
     answer = check.record(found["reply"], "the SDK plugin's record of a call", answer=(dict,))["answer"]
     task = answer["task"] if isinstance(answer.get("task"), dict) else answer
-    return {"answer": answer["error"] if "error" in answer else {"id": task.get("id", task.get("task_id")), "status": task.get("status")}, **gained(found)}
+    return {"answer": answer["error"] if "error" in answer else {"id": task.get("id", task.get("task_id")), "status": task.get("status")},
+            "tried": attempted(found["seen"]), **gained(found)}
+
+
+def hosted(found: dict[str, Any]) -> dict[str, Any]:
+    """An SDK call in the plugin host. That the witness there saw no write says nothing about Hermes's own process."""
+    return {**found, "tried": found["tried"] or UNSEEN}
 
 
 def unbound(answers: dict[str, dict[str, Any]]) -> list[str]:
     """The conditions that the public release refuses to take, by what became of each on a Card that is there for this."""
-    return [name for name, found in answers.items() if "unknown parameter(s)" in str(found["answer"]) and not found["gained"]]
+    return [name for name, found in answers.items() if "unknown parameter(s)" in str(found["answer"]) and not (found["gained"] or found["tried"])]
 
 
 def not_compared(answers: dict[str, dict[str, Any]]) -> dict[str, str]:
@@ -287,7 +324,7 @@ def native_steps() -> list[Step]:
         *(step for scenario in scenarios() for step in scenario.steps),
         Step(["attempt", {"card": "stale"}, ""], f"{NATIVE}: stale", "evidence of a wait that was replaced before the attempt", _attempt([CLOSED], [])),
         Step(["release", {"card": "stale"}], f"{NATIVE} control: unguarded", "Hermes's own release of that Card, which knows no wait",
-             {"gained": _freed("stale"), "outside": []})]
+             {"tried": WROTE, "gained": _freed("stale"), "outside": []})]
 
 
 # --- the SDK side -------------------------------------------------------------------------------------------------------
@@ -319,24 +356,25 @@ NO_CONDITION = f"{UNBLOCK} takes a Card and the name of a board. No public SDK o
 UNCONDITIONAL = "through the SDK's only way to release a Card, a caller that means an earlier wait releases the later one"
 MAKES = "a board tool called through the SDK makes an empty board where there is none, and only then says that it does not know the Card"
 OTHER_FILE = "the public release takes whatever file is at the board's path"
-SILENT = "Hermes tells SDK subscribers nothing of a release, and what it does tell comes after the commit and names no wait"
+SILENT = "Hermes tells SDK subscribers nothing of a release, and what it does tell names no wait"
 IN_RUN = "facts in a Kanban run"
+OPENED = ["schema", "BEGIN", "COMMIT", "UPDATE task_events"]  # Hermes, on the first use of a board's file
 
 
 def _ask(tool: str, args: dict[str, Any], granted: bool = True) -> list[Any]:
     return ["ask", "board_call", {"tool": tool, "args": args}, *([tool] if granted else [])]
 
 
-def _denied(answer: str, **gained: Any) -> dict[str, Any]:
-    return {"answer": answer, "gained": gained, "outside": []}
+def _denied(answer: str, *tried: str, **gained: Any) -> dict[str, Any]:
+    return {"answer": answer, "tried": [*tried], "gained": gained, "outside": []}
 
 
-def _took(card: str, status: str, gained: Any) -> dict[str, Any]:
-    return {"answer": {"id": f"<{card}>", "status": status}, "gained": gained, "outside": []}
+def _took(card: str, status: str, gained: Any, *tried: str) -> dict[str, Any]:
+    return {"answer": {"id": f"<{card}>", "status": status}, "tried": [*tried], "gained": gained, "outside": []}
 
 
 def sdk_steps() -> list[Step]:
-    """The whole life of the SDK's board. The Card ``target`` is on it and in no step."""
+    """The whole life of the SDK's board, with what is tried where the witness sees it. The Card ``target`` is on it and in no step."""
     def call(name: str, given: str, do: list[Any], expected: Any, blocks: str = "") -> Step:
         return Step(do, f"{SDK}: {name}", given, expected, blocks)
 
@@ -353,17 +391,20 @@ def sdk_steps() -> list[Step]:
         Step(["environment", "HERMES_KANBAN_TASK", "<plain>"]),
         call("in a Kanban run", f"{UNBLOCK} in the worker's own run of that Card", unblock("plain"), _denied(UNAVAILABLE)),
         Step(["facts", "board_facts", {}], IN_RUN), Step(["environment", "HERMES_KANBAN_TASK", None]),
-        call("control: unconditional", f"{UNBLOCK} of a Card whose wait was replaced", unblock("stale"), _took("stale", "ready", _freed("stale")), UNCONDITIONAL),
-        call("control: again", "the same call once more", unblock("stale"), _denied(unknown.format("stale"))),
-        call("board by name", f"{UNBLOCK} with the name of the board", unblock("named", board="default"), _took("named", "ready", _freed("named"))),
-        call("unknown board", f"{UNBLOCK} with a name that no board has", unblock("plain", board="nowhere"), 
+        call("control: unconditional", f"{UNBLOCK} of a Card whose wait was replaced", unblock("stale"), _took("stale", "ready", _freed("stale"), *WROTE), UNCONDITIONAL),
+        call("control: again", "the same call once more", unblock("stale"), _denied(unknown.format("stale"), *FOUND_NOTHING)),
+        call("board by name", f"{UNBLOCK} with the name of the board", unblock("named", board="default"), _took("named", "ready", _freed("named"), *WROTE)),
+        call("unknown board", f"{UNBLOCK} with a name that no board has", unblock("plain", board="nowhere"),
              _denied(f"{UNBLOCK}: kanban board 'nowhere' does not exist; create it with `hermes kanban boards create nowhere`")),
         Step(["swap"]),
-        call("board swapped", f"{UNBLOCK} while an equal copy is in the board's place", unblock("swapped"), _took("swapped", "ready", _freed("swapped")), OTHER_FILE),
+        call("board swapped", f"{UNBLOCK} while an equal copy is in the board's place", unblock("swapped"),
+             _took("swapped", "ready", _freed("swapped"), *OPENED, *WROTE), OTHER_FILE),
         Step(["restore"]), Step(["remove"]),
-        call("missing board", f"{UNBLOCK} while the board is gone", unblock("plain"), _denied(unknown.format("plain"), **made), MAKES),
+        call("missing board", f"{UNBLOCK} while the board is gone", unblock("plain"),
+             _denied(unknown.format("plain"), *OPENED, "schema", *FOUND_NOTHING, **made), MAKES),
         Step(["restore"]), Step(["remove"]),
-        call("missing board, a read", f"{SHOW} while the board is gone", _ask(SHOW, {"task_id": "<plain>"}), _denied("task <plain> not found", **made), MAKES),
+        call("missing board, a read", f"{SHOW} while the board is gone", _ask(SHOW, {"task_id": "<plain>"}),
+             _denied("task <plain> not found", *OPENED, "schema", **made), MAKES),
         Step(["restore"])]
 
 
@@ -470,6 +511,11 @@ class Mode:
         def answer(name: str) -> dict[str, Any]:
             return answered(side(), side()["steps"][at[name]])
 
+        def asked(name: str, given: str, expected: dict[str, Any], observe: Callable[[], dict[str, Any]], blocks: str = "") -> check.Case:
+            if self.mode == "host":
+                return self.case(name, given, {**expected, "tried": UNSEEN}, lambda: hosted(observe()), blocks)
+            return self.case(name, given, expected, observe, blocks)
+
         def caller(index: int) -> list[Any]:
             return [self.facts(side(), index)[name] for name in ("card", "role")]
 
@@ -485,7 +531,7 @@ class Mode:
                         lambda: check.record(side()["steps"][1], "Hermes's board tools"), NO_CONDITION)
         for step in steps:
             if step.name.startswith(SDK):
-                yield self.case(step.name, step.given, step.expected, lambda name=step.name: answer(name), step.blocks)
+                yield asked(step.name, step.given, step.expected, lambda name=step.name: answer(name), step.blocks)
         yield self.case(f"{SDK}: notifications", "the Kanban events that have reached the SDK plugin after a reassignment, and after every release as well",
                         {"reassigned": TOLD, "released": TOLD}, lambda: {"reassigned": side()["steps"][3], "released": side()["steps"][-2]}, SILENT)
         yield self.case(f"{SDK}: not compared", "the native scenarios, which need a release bound to what the public one refused above",
@@ -500,7 +546,7 @@ class Mode:
             found = self.lived(board, self.trial, plugin, [_ask(UNBLOCK, {"task_id": "<plain>"})])
             return answered(found, found["steps"][0])
 
-        yield self.case(f"{SDK}: without the toolset", f"{UNBLOCK}, granted to the session, in a profile that has no board tools", _denied(UNAVAILABLE), without)
+        yield asked(f"{SDK}: without the toolset", f"{UNBLOCK}, granted to the session, in a profile that has no board tools", _denied(UNAVAILABLE), without)
 
     def cases(self, processes: dict[str, Any]) -> Iterator[check.Case]:
         with built(NativeWaits) as board:

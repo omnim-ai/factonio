@@ -35,11 +35,8 @@ class Board(host_probe.Calls):
 
     def watched(self, call: Any) -> dict[str, Any]:
         before = self.look()
-        started = self.witness("start")
-        reply = json.loads(call())
-        stopped = self.witness("stop")
-        return {"reply": reply, "watched": "pid" in started and "pid" in stopped, "pid": stopped.get("pid"), "seen": stopped.get("seen"),
-                "before": before, "after": self.look()}
+        found = self.watch(call)
+        return {**found, "before": before, "after": self.look()}
 
     def attempt(self, wait: dict[str, Any], during: str) -> dict[str, Any]:
         """One native attempt in the process that runs the plugins."""
@@ -88,10 +85,12 @@ class Board(host_probe.Calls):
         self.board.rename(self.board.with_suffix(".kept"))
 
     def restore(self) -> None:
-        """The first file again, without what was in its place."""
-        for path in (self.board, *(self.board.with_name(self.board.name + end) for end in ("-wal", "-shm")), self.board.with_suffix(".copy")):
-            path.unlink(missing_ok=True)
-        self.board.with_suffix(".kept").rename(self.board)
+        """The first file again, without what was in its place. An attempt that ended before the move has left it there."""
+        self.board.with_suffix(".copy").unlink(missing_ok=True)
+        if (kept := self.board.with_suffix(".kept")).exists():
+            for end in ("", "-wal", "-shm"):
+                self.board.with_name(self.board.name + end).unlink(missing_ok=True)
+            kept.rename(self.board)
 
     def swap(self) -> None:
         """An equal board at the same path."""

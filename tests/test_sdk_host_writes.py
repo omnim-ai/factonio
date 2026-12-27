@@ -22,7 +22,7 @@ from typing import Any
 from unittest import mock
 
 from tests import check_sdk_host as check
-from tests import host_board, host_guard, host_rows, host_writes
+from tests import host_board, host_guard, host_rows, host_witness, host_writes
 from tests.host_reads import built
 
 PROBE = {"pid": 10, "plugin_host_pid": 20}
@@ -53,8 +53,8 @@ def _step(after: Any = None, said: Any = None, between: Any = None, **changes: A
     return {"reply": reply, "watched": True, "pid": 20, "seen": ["sql update tasks"], "before": _look(), "after": after or _after(), **changes}
 
 
-def _asked(answer: Any, after: Any = None) -> dict[str, Any]:
-    return {**_step(after or _look()), "reply": {"pid": 20, "answer": answer}}
+def _asked(answer: Any, after: Any = None, seen: Any = ()) -> dict[str, Any]:
+    return {**_step(after or _look(), seen=[*seen]), "reply": {"pid": 20, "answer": answer}}
 
 
 class TestDecisions(unittest.TestCase):
@@ -77,6 +77,7 @@ class TestDecisions(unittest.TestCase):
             (lambda look: look["board"].update(integrity=["row 1 missing"]), {"integrity": ["row 1 missing"]}),
             (lambda look: look["board"].update(file="1:9"), {"board": host_writes.COPY}),
             (lambda look: (look["board"].update(file="1:9"), look["board"]["rows"]["tasks"].pop()), {"board": "another file with 1 Cards"}),
+            (lambda look: look["board"].update(file="1:9", schema="t"), {"board": "another file with 2 Cards", "schema": "changed"}),
             (lambda look: look.update(board=None), {"board": "gone"}),
             (lambda look: look["trail"]["rows"]["decisions"].append({"id": "e"}), {"trail": "changed"}),
             (lambda look: look["databases"].append("kanban/boards/x/kanban.db"), {"databases": ["kanban/boards/x/kanban.db"]})]
@@ -144,6 +145,70 @@ class TestDecisions(unittest.TestCase):
             for look in (host_writes.judged, host_writes.answered):
                 with self.subTest(name, look=look.__name__), self.assertRaises(check.EvidenceError):
                     look(PROBE, step)
+
+    def test_conditional_write_a_replacement_with_another_schema_is_no_equal_copy(self) -> None:
+        """On real files: the same rows with one more, one fewer or another index."""
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        board = home / "kanban.db"
+        with contextlib.closing(sqlite3.connect(board)) as conn, conn:
+            conn.execute("CREATE TABLE tasks (id TEXT, status TEXT)")
+            conn.execute("INSERT INTO tasks VALUES ('a', 'blocked')")
+            for table in host_writes.CARD_TABLES:
+                conn.execute(f"CREATE TABLE {table} (id INTEGER, task_id TEXT)")
+            conn.execute("CREATE INDEX by_status ON tasks(status)")
+        expected = next(s for s in host_writes.scenarios() if s.name == "board swapped late").first("a")
+        said = {"state": "refused", "reason": "board_replaced", "landing": None, "event_id": None}
+        content, added = board.read_bytes(), "CREATE INDEX more ON tasks(id)"
+        for replaced, statements in ((True, ""), (True, added), (True, "DROP INDEX by_status"),
+                                     (True, "DROP INDEX by_status; CREATE INDEX by_status ON tasks(id)"), (False, added)):
+            board.write_bytes(content)
+            before = host_rows.look(str(board), "none")
+            changed = home / "copy" if replaced else board
+            changed.write_bytes(content)
+            with contextlib.closing(sqlite3.connect(changed)) as conn:
+                conn.executescript(statements)
+            changed.replace(board)
+            after = host_rows.look(str(board), "none")
+            step = _step(after, said, after, before=before)
+            step["reply"]["tried"] = [host_writes.VETOED]
+            found = check.case("host", "a", "", expected, lambda step=step: host_writes.judged(PROBE, step))
+            with self.subTest(replaced=replaced, statements=statements):
+                self.assertEqual((after["board"]["rows"], after["board"]["file"] != before["board"]["file"]), (before["board"]["rows"], replaced))
+                self.assertEqual(found.result, check.UNEXPECTED if statements else check.EXPECTED)
+                self.assertEqual(found.observed["others"].get("schema"), "changed" if statements else None)
+
+    def test_conditional_write_an_attempt_shows_apart_from_what_it_left(self) -> None:
+        """A refused SDK call that wrote and rolled back is no refusal of the condition. Where nobody watched, it says so."""
+        steps = {step.name: step for step in host_writes.sdk_steps()}
+        refused, again = steps["sdk: with the run"], steps["sdk: control: again"]
+        begun, committed = ["sql BEGIN IMMEDIATE", "sql update tasks", "sql update tasks"], ["sql COMMIT"]
+
+        def found(step: Any, seen: list[str]) -> check.Case:
+            return check.case("in_process", step.name, "", step.expected,
+                              lambda: host_writes.answered(PROBE, _asked({"error": step.expected["answer"]}, seen=seen)))
+
+        settings = ["thread check-fn-probe", "sql 19 journal_mode"]
+        for step, seen, result in ((refused, [], check.EXPECTED), (refused, settings, check.EXPECTED), (refused, begun, check.UNEXPECTED),
+                                   (refused, ["sql 19 user_version"], check.UNEXPECTED), (refused, ["sql 11 tasks"], check.UNEXPECTED),
+                                   (refused, [host_witness.UNWATCHED], check.UNEXPECTED), (refused, ["subprocess.Popen"], check.UNEXPECTED),
+                                   (again, [*begun, *committed], check.EXPECTED), (again, begun, check.UNEXPECTED), (again, [], check.UNEXPECTED)):
+            with self.subTest(step.name, seen=seen):
+                self.assertEqual(found(step, seen).result, result)
+        shown = found(again, [*begun, *committed]).observed
+        self.assertEqual((shown["tried"], shown["gained"]), (["BEGIN", "UPDATE tasks", "COMMIT"], {}))
+        unknown = _asked({"error": refused.expected["answer"]}, seen=begun)
+        self.assertEqual(host_writes.unbound({"run": host_writes.answered(PROBE, unknown)}), [])
+        self.assertEqual(host_writes.hosted({"tried": []}), {"tried": host_writes.UNSEEN})
+        self.assertEqual(host_writes.hosted({"tried": ["BEGIN"]}), {"tried": ["BEGIN"]})
+
+    def test_conditional_write_the_unguarded_control_shows_what_it_tried(self) -> None:
+        control = host_writes.native_steps()[-1]
+        seen = ["sql BEGIN IMMEDIATE", "sql update tasks", "sql insert task_events", "sql COMMIT"]
+        for name, tried, result in (("whole", seen, check.EXPECTED), ("not committed", seen[:3], check.UNEXPECTED), ("unseen", [], check.UNEXPECTED)):
+            step = {**_step(seen=tried), "reply": {"pid": 20}}
+            expected = {**control.expected, "gained": host_writes.change(_look(), _after())}
+            with self.subTest(name):
+                self.assertEqual(check.case("host", "a", "", expected, lambda step=step: host_writes.released(PROBE, step)).result, result)
 
     def test_conditional_write_the_sdk_is_out_of_the_comparison_only_while_it_refuses_the_conditions(self) -> None:
         unknown = "kanban_unblock: unknown parameter(s): x. Valid parameters: board, task_id. Nothing changed."
@@ -234,6 +299,13 @@ class TestSuite(unittest.TestCase):
         self.assertEqual({result for name, result in found.items() if name.startswith("sdk")}, {check.NO_EVIDENCE})
         self.assertEqual((found["native: match"], found["native: settled"], found["native: process"]), (check.UNEXPECTED, check.UNEXPECTED, check.NO_EVIDENCE))
 
+    def test_conditional_write_only_the_plugin_hosts_sdk_calls_are_marked_as_unobserved(self) -> None:
+        for mode in check.MODES:
+            for case in self.cases(mode, mock.Mock(side_effect=check.EvidenceError("no result from Hermes"))):
+                if isinstance(case.expected, dict) and "tried" in case.expected:
+                    with self.subTest(mode=mode, name=case.name):
+                        self.assertEqual(case.expected["tried"] == host_writes.UNSEEN, mode == "host" and case.name.startswith("sdk"))
+
     def test_conditional_write_the_guard_must_run_in_the_claimed_process_and_package(self) -> None:
         sound = {"pid": 20, "parent_pid": 10, "qualified": True, "origin": "<home>/plugins/factonio/src/x.py"}
 
@@ -273,26 +345,58 @@ class TestSuite(unittest.TestCase):
 class TestNativeHalf(unittest.TestCase):
     """The fixed native outcomes, from the real guarded release, real connections and a real board on this host."""
 
-    def test_conditional_write_the_native_side_on_a_real_board(self) -> None:
+    @contextlib.contextmanager
+    def native(self) -> Iterator[tuple[host_board.Board, Callable[[host_writes.Step], Any]]]:
+        """The probe on a real board, without a Hermes of its own, and how it takes a step beside the real witness of SQL."""
         with built(host_writes.NativeWaits) as board:
             home = host_writes.Home(mock.Mock(), "", board)
-            probe = host_board.Board.__new__(host_board.Board)  # the moves of its file, without a Hermes of its own
+            probe = host_board.Board.__new__(host_board.Board)
             probe.home, probe.board, probe.trail = board.home, board.board, board.trail
 
             def dispatch(_: str, args: dict[str, Any]) -> str:
                 return host_guard.handle(args)
 
+            def witness(do: str) -> dict[str, Any]:
+                seen, host_witness._recording = host_witness._recording, [] if do == "start" else None
+                return {"pid": os.getpid(), "seen": seen}
+
+            def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+                host_witness._record(host_witness.UNWATCHED)  # as the audit hook does, which nothing could remove again
+                return host_witness._connect(*args, **kwargs)
+
+            def take(step: host_writes.Step) -> Any:
+                name, *args = home.bound(host_writes.evidence(board.waits, step.do))
+                made = home.bound(getattr(probe, name)(*args), back=True)
+                look = host_writes.released if name == "release" else host_writes.judged
+                return look({"pid": os.getpid(), "plugin_host_pid": None}, made) if step.name else None
+
             probe.registry = mock.Mock(dispatch=dispatch)
-            answers = {"start": {"pid": os.getpid()}, "stop": {"pid": os.getpid(), "seen": []}}
-            here = {"pid": os.getpid(), "plugin_host_pid": None}
-            with mock.patch.object(probe, "witness", answers.__getitem__):
-                for step in host_writes.native_steps():
-                    name, *args = home.bound(host_writes.evidence(board.waits, step.do))
-                    made = home.bound(getattr(probe, name)(*args), back=True)
-                    if step.name:
-                        look = host_writes.released if name == "release" else host_writes.judged
-                        with self.subTest(step.name):
-                            self.assertEqual(look(here, made), step.expected)
+            with mock.patch.object(probe, "witness", witness), mock.patch.object(sqlite3, "connect", connect):
+                yield probe, take
+
+    def test_conditional_write_the_native_side_on_a_real_board(self) -> None:
+        with self.native() as (_, take):
+            for step in host_writes.native_steps():
+                with self.subTest(step.name or step.do[0]):
+                    self.assertEqual(take(step), step.expected)
+
+    def test_conditional_write_a_refusal_before_a_move_leaves_the_board_and_the_later_cases(self) -> None:
+        """Native refuses before Hermes opens the board, or while it arms its guard. What was to be moved is then still there."""
+        moves = [scenario for scenario in host_writes.scenarios() if scenario.restore and scenario.during]
+        for at, reason in (("_qualified_host", "host_unsupported"), ("_Guard.arm", "guard_unproven")):
+            with self.subTest(at), self.native() as (probe, take):
+                guard, first = host_guard._guard(), probe.look()
+                with mock.patch(f"{guard.__name__}.{at}", side_effect=guard._Refused(reason)):
+                    for step in (step for scenario in moves for step in scenario.steps):
+                        found = take(step)
+                        if step.name:
+                            self.assertEqual((found["said"], found == step.expected), ([f"refused: {reason}"], False), step.name)
+                        if step.do == ["restore"]:
+                            self.assertEqual(host_writes.change(first, probe.look()), {})
+                            self.assertEqual([path.name for path in probe.home.glob("kanban.*") if path.suffix in (".kept", ".copy")], [])
+                self.assertEqual(probe.look(), first)
+                for step in moves[-1].steps:  # and once native accepts the host again, the same moves and the same wait still work
+                    self.assertEqual(take(step), step.expected)
 
 
 if __name__ == "__main__":
