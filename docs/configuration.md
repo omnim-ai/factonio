@@ -118,7 +118,7 @@ hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an ali
 
 ## Integration fork (owner-only)
 
-Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. A Workstream with an [integration branch](#integration-branch-of-a-workstream) [publishes its Units there](#publishing-a-unit-to-the-fork). Landing them on the fork and the combined upstream Change are not available yet. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
+Register a fork where verified Units can be collected before one upstream Change. The upstream Repository stays the registered one. A Workstream with an [integration branch](#integration-branch-of-a-workstream) [publishes its Units there](#publishing-a-unit-to-the-fork) and [lands them there](#landing-a-unit-on-the-fork). The combined upstream Change is not available yet. A direct `factonio_publish_change` is refused unless its remote pushes to only the registered Repository, whatever the remote is called or fetches from, because the upstream `publish_policy` covers neither the fork nor any other repository. An `origin` that pushes to a filesystem path stays allowed wherever registration accepts that `origin` (a path `origin` is refused on GitHub Enterprise), and the approval names the path.
 
 ```bash
 git -C ~/dev/app remote add fork git@github.com:me/app.git   # the remote must exist first
@@ -191,6 +191,34 @@ hermes factonio integration-branch <workstream> --set billing   # owner-only; --
   whose Trail is still empty, records no lookup.
 - Changing the fork settings afterwards makes the branch `unknown`, which blocks Builds and delivery until the owner sets
   or clears it.
+
+### Landing a Unit on the fork
+
+```bash
+hermes factonio change-gate acme/app <number> --target integration --workstream <workstream>
+hermes factonio land-change acme/app <number> --target integration --workstream <workstream> \
+  --expected-head-sha <sha>   # or factonio_change_gate / factonio_land_change with target and workstream
+```
+
+- `<number>` is the Change on the fork. The gate only reads the fork and never counts as approval.
+- The agent tool follows `integration_merge_policy`, whatever the other policies say. The owner's own command is its approval.
+- The Change must be the published one: from the Unit's branch on the fork into exactly the integration branch, open, not a
+  draft, mergeable, with passing CI, clear reviews and no open thread. `--allow-stacked-merge` is refused.
+- The Unit needs its publication and a passing local round under the current binding. Without `--allow-patch-continuity` the
+  live commit must be the verified one and the integration branch still at the base it was verified against.
+- With `--allow-patch-continuity`, a clean rebase of the verified commit may land when both patches are equal. That covers
+  file names and modes, the place of each change, whitespace, line endings, binary contents and submodule commits. Your Git
+  settings do not change the comparison. `--expected-head-sha` and any approval must name the live commit, which the merge is pinned to.
+- Landing is refused while any Workstream that owns the Unit's branch is paused, not only the one you name. It is also refused
+  when the owners cannot be established.
+- The merge uses the Repository's `merge_method`. Both branches stay on the fork. Unless `--keep-branch` is given, only the
+  Unit's local branch and worktree are cleaned up.
+- A merge the forge does not confirm is `unconfirmed`, not landed. Run the command again: it reads the live state first and
+  never merges twice. A merge found that way does not settle the Unit when a newer round rejected its commit.
+- The local integration branch is never moved. When it is behind, the result has `merged: true`, `local_synced: false` and a
+  `hold` with the Git command that fast-forwards it. Run that, then land again to confirm
+  `local_synced: true`. Later Units need the updated branch.
+- A landing settles its Unit and leaves the Workstream open.
 
 ### Publishing a Unit to the fork
 

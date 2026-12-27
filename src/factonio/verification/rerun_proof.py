@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Optional
 
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, on_fork
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, landed_as, on_fork
 from .formal import validate_mechanical_verify_receipt
 from .specialist_rerun import FULL_VERIFY
 
@@ -32,9 +32,9 @@ def landing_problem(landings: Iterable[Row], ids: Sequence[Any], head: str) -> O
     """Why an active ``land_change`` row makes the review of ``head`` read-only: a landing of one of ``ids`` (the Change or
     branch) merged it, or handed it to its forge's merge queue, and that write is out of our hands."""
     for row in landings:
-        ev = row["evidence"]
-        if row["result"] in ("merged", "queued") and str(ev.get("head_sha") or "").lower() == head \
-                and any(type(ev.get("change_id")) is type(i) and ev["change_id"] == i for i in ids):
+        change, landed = landed_as(row["evidence"])
+        if row["result"] in ("merged", "queued") and str(landed or "").lower() == head \
+                and any(type(change) is type(i) and change == i for i in ids):
             return f"this head is already {'landed' if row['result'] == 'merged' else 'queued to merge'} ({row['id']}); " \
                    "its review is read-only"
     return None

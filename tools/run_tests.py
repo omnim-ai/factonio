@@ -67,10 +67,12 @@ _PRIORITY_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY
 
 # Modules large enough to dominate a worker or CI shard on their own; split per TestCase class.
 _EXPAND_MODULES: frozenset[str] = frozenset({
+    "tests.test_fork_land",
     "tests.test_journey_dogfood",
     "tests.test_projection_store",
     "tests.test_mechanical_checks",
     "tests.test_mechanical_verify_gate",
+    "tests.test_owner_cli_e2e",
     "tests.test_harness_gates_and_baselines",
     "tests.test_verify_harness",
     "tests.test_watchdog_metrics_api",

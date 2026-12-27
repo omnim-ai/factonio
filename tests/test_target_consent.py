@@ -340,19 +340,21 @@ class TestTargetConsentFlow(unittest.TestCase):
     def test_the_merge_gate_reports_the_governing_restriction_and_never_authorizes_landing(self) -> None:
         with _delivery(merge_policy="auto") as fx:
             fx.gate._AUTHORIZED_ESCALATIONS.append(("sentinel", 1e12))
-            with mock.patch("factonio.repos.inspect_change_gate", return_value={"ok": True, "ready_to_merge": True}) as gate:
+            ready = {"ok": True, "ready_to_merge": True}
+            with mock.patch("factonio.repos.inspect_change_gate", return_value=dict(ready)) as gate, \
+                    mock.patch("factonio.repos.inspect_bound", return_value=dict(ready)) as fork:
                 direct = ask_suite._tool(GATE)(fx.args({"repo": "acme/app", "change_id": 9, "workstream": FREE}))
                 bound = {t: ask_suite._tool(GATE)(fx.args({"repo": "acme/app", "change_id": 7, "workstream": WS,
                                                            "target": t})) for t in ("integration", "upstream")}
-            self.assertEqual(gate.call_count, 1)
+            self.assertEqual((gate.call_count, fork.call_count), (1, 1))
             self.assertEqual((direct["ready_to_merge"], direct["merge_restriction"]), (True, {
                 "target": "upstream", "target_repo": "acme/app", "policy_field": "merge_policy", "policy": "auto",
                 "approval_required": False, "authorized": False}))
             self.assertEqual(bound["integration"]["merge_restriction"], {
                 "target": "integration", "target_repo": "me/app", "policy_field": "integration_merge_policy",
                 "policy": "ask", "approval_required": True, "authorized": False})
-            self.assertEqual([(r["ok"], r["refused"], r["ready_to_merge"]) for r in bound.values()],
-                             [(False, True, False)] * 2)
+            self.assertEqual([(r["ok"], r.get("refused"), r["ready_to_merge"]) for r in bound.values()],
+                             [(True, None, True), (False, True, False)], "the combined release cannot be read yet")
             self.assertEqual((fx.gate._PENDING_ESCALATIONS, fx.gate._AUTHORIZED_ESCALATIONS),
                              ({}, [("sentinel", 1e12)]))
             self.assertFalse(fx.run(LAND, LAND_UNIT)["ok"], "reading the gate is not consent")
@@ -822,7 +824,7 @@ class TestTargetConsentGuard(unittest.TestCase):
         fail = mock.Mock(side_effect=AssertionError("no Git or forge call is allowed"))
         with _delivery() as fx:
             for tool, args, facts in ((PUBLISH, RELEASE, ["upstream", "acme/app", "main", SHA, fx.revision]),
-                                      (LAND, LAND_UNIT, ["integration", "me/app", "integ", SHA, fx.revision])):
+                                      (LAND, LAND_RELEASE, ["upstream", "acme/app", "main", SHA, fx.revision])):
                 with self.subTest(tool=tool):
                     fx.approve(tool, args)
                     with mock.patch("factonio.repos._run_gh", fail), mock.patch("factonio.repos._run_git", fail):

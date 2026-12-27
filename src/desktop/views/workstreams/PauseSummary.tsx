@@ -9,6 +9,7 @@ import { useStatusQuery } from '../../api/live'
 import { pageHref } from '../../api/routes'
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
+import { focusIsFree } from '../../components/actionParts'
 import { fmtAgo, plural, shortSha } from '../../pure/formatters'
 import type { PauseForgeOperationV2, PauseRunningV2, ResumeResponse, TaxonomyResponse, WorkstreamDetailResponse, WorkstreamPauseV2 } from '../../types/api.generated'
 import { NavLink } from '../rail/NavLink'
@@ -32,10 +33,11 @@ export function usePausePanel() {
     open: (kind: PauseKind, refocus: () => void) => { openerRef.current = refocus; setAnswer(null); setConfirm(kind) },
     cancel: () => { setConfirm(null); setBack(n => n + 1) },
     done: (a: PauseAnswer) => {
-      setConfirm(null)
+      setConfirm(c => (c === a.kind ? null : c))  // another one opened meanwhile stays
       if (a.kind === 'resume') setAnswer(a.result)
       else setFocusHead(true)
     },
+    toHead: () => setFocusHead(true),
     headFocused: () => setFocusHead(false),
     closeResult: () => setAnswer(null),
   }
@@ -128,7 +130,11 @@ function Summary({ ctx, detail, pause, panel, offered }: SummaryProps) {
   const resume = usePauseAction(ctx, detail.workstream, 'resume')
   const head = useRef<HTMLHeadingElement | null>(null)
   const button = useRef<HTMLButtonElement | null>(null)
-  useEffect(() => { if (panel.focusHead) { focusOn(head.current); panel.headFocused() } })
+  useEffect(() => {
+    if (!panel.focusHead) return
+    if (focusIsFree()) focusOn(head.current)  // never from where the owner went meanwhile
+    panel.headFocused()
+  })
   const who = [pause.actor, fmtAgo(new Date(pause.paused_at_ms).toISOString())].filter(Boolean).join(' \u00b7 ')
   return <section className="fc2-pause" data-state="paused" aria-labelledby="fc2-pause-h">
     <div key="h" className="fc2-pause-head">

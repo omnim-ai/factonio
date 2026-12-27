@@ -24,7 +24,7 @@ from ..projections.interventions import parse_run_id
 from ..trail import log_decision
 from .agent_tools_common import json_err, json_ok, passthrough, present, strict_int, ToolSpec
 from .agent_tools_delivery import (
-    approved_landing, dispatch_delivery, domain_refuses, inspected_restriction, promptable, resolve_call, ResolvedCall,
+    approved_landing, bound_gate, dispatch_delivery, domain_refuses, inspected_restriction, promptable, resolve_call, ResolvedCall,
 )
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
@@ -46,7 +46,7 @@ from .agent_tools_policy import (
     MAX_PENDING_ESCALATIONS,
     needs_approval,
     OWNER_SURFACE,
-    OWNER_UNIT_PUBLISH,
+    OWNER_UNIT_SURFACE,
     POLICY_GATED_TOOLS,
     registered_entry,
     strict_flag,
@@ -179,10 +179,9 @@ _SPAWN_MERGE_ONLY_BUILD_TOOL = ToolSpec(
 def _tool_change_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     """The read-only gate plus ``merge_restriction``: what consent landing still needs, never consent itself."""
     found = inspected_restriction(args, _trail_context(args)["workstream"], effective_tool_policy)
-    unavailable = found.pop("unavailable", None)
-    if unavailable is not None:
-        return {"ok": False, "refused": True, "ready_to_merge": False, "error": unavailable, **found}
-    return {**_inspect_gate(args, **kwargs), **found}
+    trail = _domain_trail_kwargs(args, kwargs.get("plugin_ctx"))
+    bound = bound_gate(found, args, card_id=trail["card_id"], actor=trail["actor"])
+    return bound if bound is not None else {**_inspect_gate(args, **kwargs), **found}
 
 
 def _inspect_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -357,7 +356,7 @@ def _owner_hint(tool_name: str, route: Optional[DeliveryRoute] = None) -> str:
     """Where the owner does it directly; nothing for a bound route that no owner surface delivers yet."""
     if route is None or not route.bound:
         return f" The owner runs {OWNER_SURFACE[tool_name]}."
-    return f" The owner runs {OWNER_UNIT_PUBLISH}." if (route.operation, route.stage) == ("publish", "unit") else ""
+    return f" The owner runs {OWNER_UNIT_SURFACE[tool_name]}." if route.stage == "unit" else ""
 
 
 def _blocked(tool_name: str, reason: str, route: Optional[DeliveryRoute] = None) -> dict[str, Any]:

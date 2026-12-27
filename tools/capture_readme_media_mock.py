@@ -900,12 +900,12 @@ export function v2Fixture(path) {
   const draft = new URLSearchParams(query).get('draft');
   if (V2_DRAFT_STATES.includes(draft) && V2_DRAFT_ROUTES[route]) return servedPayload(v2DraftScene(draft)(route));
   const rail = v2RailFixture(route, query);
-  if (rail !== undefined) return servedPayload(rail);
+  if (rail !== undefined) return withWorkView(route, servedPayload(rail));
   if (route === '/v2/work/active') return workActive(query);
   if (/^\/v2\/inbox\/[^/]+$/u.test(route)) return inboxDetail(decodeURIComponent(route.slice('/v2/inbox/'.length)));
   const answer = V2_ROUTES[route];
   if (answer === undefined && /^\/v2\/workstreams\/[^/]+$/u.test(route)) return httpReject(404, 'No live workstream with that name.');
-  return answer ? servedPayload(answer(query)) : undefined;
+  return answer ? withWorkView(route, servedPayload(answer(query))) : undefined;
 }
 
 /** `GET /v2/inbox/{item_id}` of an item the page's inbox reads serve, without a scene detail: the item and its ids

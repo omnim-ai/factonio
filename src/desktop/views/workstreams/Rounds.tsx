@@ -6,6 +6,7 @@ import { Badge } from '../../components/Badge'
 import { Glyph } from '../../components/Glyph'
 import { EarlierRuns } from '../../components/RunHistory'
 import { capitalized, displayView } from '../../components/Spine'
+import { taxonomyLabel } from '../../api/v2'
 import { fmtDur, plural } from '../../pure/formatters'
 import type { CardV2, RoundV2 } from '../../types/api.generated'
 
@@ -58,15 +59,15 @@ function RoundHead({ round }: { round: RoundV2 }) {
   return <div className="fc2-round-head">
     <span key="n" className="fc2-round-name">{`Round ${round.index}`}</span>
     {round.duration_seconds === null ? null : <span key="d" className="fc2-help">{fmtDur(round.duration_seconds)}</span>}
-    {Object.entries(round.verdicts).map(([phase, verdict]) => <Badge key={phase} tone="muted">{`${phase}: ${verdict}`}</Badge>)}
+    {Object.entries(round.verdicts).map(([phase, verdict]) => <Badge key={phase} tone="muted">{`${taxonomyLabel(null, 'card_phases', phase)}: ${verdict}`}</Badge>)}
   </div>
 }
 
 /** An entry that is not a round (the Retry assessment), placed just after round `after` (unknown: after the newest). */
 export interface Entry { readonly after: number | null; readonly node: ReactNode }
 
-/** Rounds oldest → newest (served order), each with the cards `keep` selects; `entry` between them. */
-export function RoundList({ rounds, keep = () => true, entry = null }: { rounds: readonly RoundV2[]; keep?: (card: CardV2) => boolean; entry?: Entry | null }) {
+/** Rounds oldest → newest (served order) unless `newestFirst`, each with the cards `keep` selects; `entry` between them. */
+export function RoundList({ rounds, keep = () => true, entry = null, newestFirst = false }: { rounds: readonly RoundV2[]; keep?: (card: CardV2) => boolean; entry?: Entry | null; newestFirst?: boolean }) {
   const items: ReactNode[] = rounds.map(r => <li key={String(r.index)} className="fc2-round" data-round={String(r.index)}>
     <RoundHead key="h" round={r} />
     <ul key="c" className="fc2-cards">{r.cards.filter(keep).map(c => [<PastRow key={`${c.id}/past`} card={c} />, <CardRow key={c.id} card={c} />])}</ul>
@@ -75,7 +76,7 @@ export function RoundList({ rounds, keep = () => true, entry = null }: { rounds:
     const at = rounds.findIndex(r => r.index === entry.after)
     items.splice(at < 0 ? items.length : at + 1, 0, entry.node)
   }
-  return <ol className="fc2-rounds">{items}</ol>
+  return <ol className="fc2-rounds" reversed={newestFirst || undefined}>{newestFirst ? items.reverse() : items}</ol>
 }
 
 /** Every round of the unit, oldest to newest, and its Retry assessment `entry` when one is served. */

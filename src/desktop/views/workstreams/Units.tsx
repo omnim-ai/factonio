@@ -10,7 +10,7 @@ import { domId } from '../rail/UnitSpine'
 import { noUnitsCopy } from '../rail/WorkstreamMenu'
 import type { Go } from './route'
 import type { Named } from './UnitRow'
-import { ReasonLine, UnitList, UnitRow, byUnitKey, stateWords } from './UnitRow'
+import { ReasonLine, UnitList, UnitRow, byUnitKey, rowState } from './UnitRow'
 
 export const INVESTIGATE = 'investigate'
 
@@ -59,7 +59,7 @@ function PlanRow({ ctx, ws, node, unit, units, taxonomy, go, focus, onFocus }: R
       {unit === undefined ? <span className="fc2-dep-plain">{node.title}</span> : <UnitTitle ctx={ctx} node={node} unit={unit} units={units} go={go} />}
     </td>
     <td key="c" className="fc2-dep-change">{unit === undefined ? null : <ChangeLink ctx={ctx} unit={unit} />}</td>
-    <td key="s" className="fc2-dep-state">{unit === undefined ? (node.unit_key === null ? 'Planned' : '') : stateWords(unit.state)}</td>
+    <td key="s" className="fc2-dep-state">{unit === undefined ? (node.unit_key === null ? 'Planned' : '') : rowState(unit)}</td>
     <td key="d" className="fc2-dep-on"><DependsOn node={node} onFocus={onFocus} /></td>
   </tr>
 }

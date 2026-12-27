@@ -122,6 +122,7 @@ from .commands_workstreams import (
     print_prune,
     print_publish,
     print_restack_one,
+    run_land_change,
     run_publish_change,
 )
 
@@ -360,16 +361,11 @@ def _parser_land_change(sub: Any) -> Any:
 
 def _handle_land_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _refuse_in_worker("land-change", as_json)
-    from ..repos import RepoNotFoundError, land_change
+    from ..repos import RepoNotFoundError
 
     try:
-        res = land_change(
-            args.repo, args.change_id, expected_head_sha=validate_full_sha(args.expected_head_sha),
-            method=args.method, delete_branch=not args.keep_branch,
-            allow_patch_continuity=bool(args.allow_patch_continuity),
-            allow_stacked_merge=bool(args.allow_stacked_merge), fetch=bool(args.fetch),
-            workstream=args.workstream, card_id=args.card_id, actor="cli",
-        )
+        args.expected_head_sha = validate_full_sha(args.expected_head_sha)
+        res = run_land_change(args)
     except (RepoNotFoundError, ValueError) as exc:
         emit_error_and_exit(exc, as_json)
     if as_json:

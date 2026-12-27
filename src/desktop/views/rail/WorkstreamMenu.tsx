@@ -1,6 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
 import { isStaleState, refreshStale } from '../../api/actions'
+import { onPage, useCarried } from '../../api/carried'
 import { usePendingLocks, useRefusals } from '../../api/locks'
 import { inspectorHref } from '../../api/routes'
 import { host, useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
@@ -153,7 +154,7 @@ const Confirm = ({ action, ws, eligible, onAnswer, onDone, onCancel }: InlinePro
   : <ActionConfirm action={action} ws={ws} onDone={onDone} onCancel={onCancel} eligible={eligible} />)
 
 function Menu({ ctx, ws, inWorkstreams = false, onPause }: MenuProps) {
-  const [menu, setMenu] = useState<MenuState>('closed')
+  const [menu, setMenu] = useCarried<MenuState>(ctx, onPause === undefined ? null : onPage(`menu ${ws.workstream}`), 'closed')
   const [outcome, setOutcome] = useState<PauseAnswer | null>(null)
   const { offered, inline } = useMenuActions(ctx, ws, onPause !== undefined)
   const button = useRef<HTMLButtonElement | null>(null)
@@ -161,8 +162,12 @@ function Menu({ ctx, ws, inWorkstreams = false, onPause }: MenuProps) {
   useEffect(() => { menuRef.current = menu })
   const refocus = () => { try { button.current?.focus() } catch { /* focus is best-effort */ } }
   const close = () => { setMenu('closed'); refocus() }
-  // A request settling after its confirmation was dismissed (Cancel, then another action) leaves the menu as it is.
-  const closeFrom = (kind: MenuState) => () => { if (menuRef.current === kind) close() }
+  // A request settling after its confirmation was dismissed (Cancel, then another action) leaves the menu as it is, also the
+  // one shown in this one's place since.
+  const closeFrom = (kind: MenuState) => () => {
+    setMenu(m => (m === kind ? 'closed' : m))
+    if (menuRef.current === kind) refocus()
+  }
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key !== 'Escape') return
     e.preventDefault()

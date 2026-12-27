@@ -5,7 +5,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
 import { useActionExecutor } from '../../api/actions'
-import { useCarried } from '../../api/carried'
+import { onPage, useCarried } from '../../api/carried'
 import { copyText, useFocusWhen } from '../../api/host'
 import type { Go } from '../../api/host'
 import { laneOf } from '../../api/lanes'
@@ -136,7 +136,7 @@ const lineOf = (item: InboxItemV2, choice: RejectionChoiceV2) =>
 /** The open handoff of one served `version`: a changed round closes it, so stale terms are never on show. In the sidebar it
  * stays open where a refresh moves its row, and takes the focus only as the owner opens it. */
 function useHandoff(ctx: PluginContext, itemId: string, rail: boolean, version: string) {
-  const [openFor, setOpenFor] = useCarried<{ readonly version: string; readonly go: Go } | null>(ctx, rail ? `handoff ${itemId}` : null, null)
+  const [openFor, setOpenFor] = useCarried<{ readonly version: string; readonly go: Go } | null>(ctx, rail ? `handoff ${itemId}` : onPage(`handoff ${itemId}`), null)
   return [openFor?.version === version ? openFor.go : null, (open: boolean) => setOpenFor(open ? { version, go: {} } : null)] as const
 }
 
