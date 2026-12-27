@@ -1,11 +1,13 @@
 """`POST /v2/work/done` for an admitted owner, over the real router and disposable stores: one confirmation closes exactly what
 was reviewed, says what became of each name, and never closes twice or closes again what new work reopened. A worker's
-refusal and the review itself: `tests.test_work_done_review`."""
+refusal and the review itself: `tests.test_work_done_review`. Skipped in a Kanban worker; CI (``FACTONIO_REQUIRE_OWNER_CLI_TESTS=1``)
+fails instead."""
 
 from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sqlite3
 import threading
 import unittest
@@ -20,9 +22,11 @@ from tests.test_v2_workstreams import API, _client
 from tests.test_work_active import DAG, REPO, _build, _insert, _merge, _start, _store
 
 from factonio import trail  # isort: skip
+from factonio.config import config  # isort: skip
 from factonio.orchestrator import workstream_done  # isort: skip
 from factonio.projections import memo, work_done  # isort: skip
 
+IN_WORKER = config.in_worker_context  # the real check: `_store` answers it for an owner
 REVIEW, DONE = f"{API}/v2/work/done-review", f"{API}/v2/work/done"
 NAMES = ("fin-a", "fin-b", "fin-c")
 STILL = "It is still finished: review it again."
@@ -81,6 +85,12 @@ DEFINE = {"title": "[define] More", "skill": "factonio:define"}
 
 class Owner(unittest.TestCase):
     client: Any
+
+    def setUp(self) -> None:
+        if IN_WORKER():
+            if os.environ.get("FACTONIO_REQUIRE_OWNER_CLI_TESTS") == "1":
+                self.fail("FACTONIO_REQUIRE_OWNER_CLI_TESTS=1 requires running outside Kanban worker context")
+            self.skipTest("an owner confirms outside Kanban worker context (enforced in CI)")
 
     @contextlib.contextmanager
     def store(self, *names: str) -> Iterator[Path]:
@@ -452,8 +462,48 @@ class TestManyNames(Owner):
             closed = _closures(home)
             self.assertEqual({n: closed[n] for n in names}, dict.fromkeys(names, 1))
 
+    def test_a_confirm_projects_each_reviewed_workstream_alone_whatever_else_there_is(self) -> None:
+        def cost(finished: int, busy: int) -> tuple[int, int, int]:
+            with self.store(*(f"fin-{i}" for i in range(finished))) as home:
+                for i in range(busy):
+                    _start(f"busy-{i}")
+                    _insert(home, f"busy-{i}", [_build(f"t_b{i}", None, status="running")])
+                memo.clear()
+                body = self.review()
+                api, names, statements = _client()[0], list[str](), [0]
+                scope, real, connect = api._projection_workstreams, api._projection_workstreams._project_batch, sqlite3.connect
 
-class TestExistingCallers(unittest.TestCase):
+                def project(own: list[str], *args: Any) -> Any:
+                    names.extend(own)
+                    return real(own, *args)
+
+                def opened(*args: Any, **kw: Any) -> Any:
+                    conn = connect(*args, **kw)
+                    conn.set_trace_callback(lambda _: statements.__setitem__(0, statements[0] + 1))
+                    return conn
+
+                with mock.patch.object(scope, "_project_batch", project), mock.patch.object(sqlite3, "connect", opened):
+                    res = self.client.post(DONE, json={"review": body["review"], "entries": body["entries"], "confirmed": True})
+                self.assertTrue(res.json().get("complete"), res.text)
+                self.assertTrue(set(names) <= {e["workstream"] for e in body["entries"]})
+                return len(names), statements[0], len(body["entries"])
+
+        (_, few, a), (_, more, b), (_, crowded, c) = cost(4, 0), cost(16, 0), cost(16, 60)
+        self.assertEqual((a, b, c), (5, 17, 17))
+        per_name = (more - few) / 12
+        self.assertLess(abs(few - a * per_name), 2 * per_name)  # each name costs the same at both sizes
+        self.assertLess(crowded - more, per_name)  # and nothing for each other Workstream
+
+    def test_a_title_a_response_hides_part_of_is_confirmed_as_it_was_served(self) -> None:
+        with self.store() as home:
+            trail.record_transition("start_workstream", workstream="hid", phase="build", why="Read holdout/kestrel.md first", result="spawned")
+            _insert(home, "hid", [_build("t_h", 77)])
+            _merge("hid", 77)
+            memo.clear()
+            self.assertTrue(self.confirm(self.review())["complete"])
+
+
+class TestExistingCallers(Owner):
     def test_a_mark_done_without_a_review_answers_as_before(self) -> None:
         with _store() as home:
             res = workstream_done.mark_workstream_done("ws-fin", actor="cli", idempotency_key="k1")

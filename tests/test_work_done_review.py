@@ -202,9 +202,7 @@ class TestReviewRoute(Route):
             memo.clear()
             body = self.review()
             self.assertEqual((body["count"], "kestrel" in json.dumps(body)), (2, False))
-            self.assertIsNotNone(body["review"])
-            res = self.client.post(DONE, json={"review": body["review"], "entries": body["entries"], "confirmed": True})
-            self.assertEqual((res.status_code, res.json()["complete"]), (200, True), res.text)
+            self.assertTrue(_client()[0]._reviewed.is_served(body["review"], body["entries"]))
 
 
 class TestWorker(Route):
@@ -236,14 +234,11 @@ class TestWorker(Route):
 
 
 class TestScale(Route):
-    def _seed(self, home: Path, finished: int, busy: int = 0) -> None:
+    def _seed(self, home: Path, finished: int) -> None:
         for i in range(finished):
             _start(f"fin-{i}")
             _insert(home, f"fin-{i}", [_build(f"t_f{i}", 300 + i)])
             _merge(f"fin-{i}", 300 + i)
-        for i in range(busy):
-            _start(f"busy-{i}")
-            _insert(home, f"busy-{i}", [_build(f"t_b{i}", None, status="running")])
         memo.clear()
 
     def test_the_review_reads_what_active_reads_whatever_the_size(self) -> None:
@@ -280,32 +275,3 @@ class TestScale(Route):
             return Counted.reads
 
         self.assertEqual(cost(400) - cost(300), cost(200) - cost(100))
-
-    def test_a_confirm_projects_each_reviewed_workstream_alone_whatever_else_there_is(self) -> None:
-        def cost(finished: int, busy: int) -> tuple[int, int, int]:
-            with self.store() as home:
-                self._seed(home, finished, busy)
-                body = self.review()
-                api, names, statements = _client()[0], list[str](), [0]
-                scope, real, connect = api._projection_workstreams, api._projection_workstreams._project_batch, sqlite3.connect
-
-                def project(own: list[str], *args: Any) -> Any:
-                    names.extend(own)
-                    return real(own, *args)
-
-                def opened(*args: Any, **kw: Any) -> Any:
-                    conn = connect(*args, **kw)
-                    conn.set_trace_callback(lambda _: statements.__setitem__(0, statements[0] + 1))
-                    return conn
-
-                with mock.patch.object(scope, "_project_batch", project), mock.patch.object(sqlite3, "connect", opened):
-                    res = self.client.post(DONE, json={"review": body["review"], "entries": body["entries"], "confirmed": True})
-                self.assertTrue(res.json().get("complete"), res.text)
-                self.assertTrue(set(names) <= {e["workstream"] for e in body["entries"]})
-                return len(names), statements[0], len(body["entries"])
-
-        (_, few, a), (_, more, b), (_, crowded, c) = cost(4, 0), cost(16, 0), cost(16, 60)
-        self.assertEqual((a, b, c), (5, 17, 17))
-        per_name = (more - few) / 12
-        self.assertLess(abs(few - a * per_name), 2 * per_name)  # each name costs the same at both sizes
-        self.assertLess(crowded - more, per_name)  # and nothing for each other Workstream
