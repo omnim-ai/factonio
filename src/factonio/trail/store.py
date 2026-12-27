@@ -39,6 +39,7 @@ from ..foundation.store_kanban import (
     sqlite_problem,
     store_health,
 )
+from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS
 from ..foundation.vocabulary import PLUGIN_ID, StateUnknown, contains_holdout_reference, trail_phase_filter_values
 from ..foundation.vocabulary import parse_iso as parse_iso  # re-export for trail callers
 
@@ -288,6 +289,10 @@ BEGIN SELECT RAISE(ABORT, 'a Retry continuation keeps the evidence it was record
     """CREATE TRIGGER IF NOT EXISTS trg_retry_continuations_no_delete BEFORE DELETE ON retry_continuations
 BEGIN SELECT RAISE(ABORT, 'retry_continuations: DELETE is not allowed'); END""",
 )
+
+# The rows that name a Workstream's board or pause. No part of the versioned schema (`trail.pause.add_governing_index`).
+GOVERNING_INDEX = ("CREATE INDEX IF NOT EXISTS idx_decisions_governing ON decisions(decision, workstream, ts) WHERE "
+                   + " OR ".join(f"decision = '{name}'" for name in (*ORIGIN_DECISIONS, *WORKSTREAM_PAUSE_DECISIONS)))
 
 # Pre-v4 name of the Workstream column of `decisions` and `metric_snapshots` (read-only compatibility only).
 LEGACY_WORKSTREAM_COLUMN = "tenant"
@@ -625,6 +630,7 @@ def open_store(path: Path, *, create: bool = False) -> sqlite3.Connection:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA_SQL)
             _migrate(conn)
+            conn.execute(GOVERNING_INDEX)
     except BaseException:
         conn.close()
         raise

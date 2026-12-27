@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import ancestor_environs, in_worker_context
+from ..foundation.host_bindings import honors_session_key
 from ..foundation.validators import validate_idempotency_key
 from ..summaries import get_plugin_host, inject_session_notice
 from ..trail import decision_host as store
@@ -332,11 +333,8 @@ def result_text(probe_id: str, receipt: Mapping[str, Any]) -> str:
 
 
 def _keyed_route(key: str) -> Optional[str]:
-    """``key`` when the host routes an injection by it, else ``None`` (no attempt; recorded not delivered). A classic
-    CLI host queues every injection into its own REPL whatever key it names, and reports ``session_surface()``
-    ``cli``; a host that cannot say is treated the same."""
-    surface = getattr(get_plugin_host(), "session_surface", None)
-    return key if callable(surface) and surface() != "cli" else None
+    """``key`` when the host routes an injection by it, else ``None`` (no attempt; recorded not delivered)."""
+    return key if honors_session_key(get_plugin_host()) else None
 
 
 def _wake(probe: _Probe, receipt: Mapping[str, Any]) -> Optional[dict[str, Any]]:

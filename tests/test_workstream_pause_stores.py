@@ -364,5 +364,64 @@ class TestWorkstreamHistory(unittest.TestCase):
             self.assertTrue(other["ok"], other)
 
 
+class TestTheStateReadIsTargeted(unittest.TestCase):
+    """`read_state` finds its hold Cards and Trail rows by index: with every other row there, the answers stay the same."""
+
+    def test_open_holds_are_the_unassigned_unfinished_ones_in_every_status(self):
+        from hermes_cli.kanban_constants import VALID_STATUSES
+
+        from factonio.orchestrator.pause import workstream_tasks
+        from factonio.foundation.vocabulary import StateUnknown
+        from factonio.orchestrator.pause_owner import open_hold_rows
+        from factonio.verification.pause import TERMINAL_STATUSES, open_holds
+
+        statuses = sorted({*VALID_STATUSES, "a_future_status", "e_future_status"})
+        with isolated_hermes_home(stores=True), _board() as conn:
+            for n, status in enumerate(statuses):
+                for who, key, ws in ((None, "factonio-pause:d_1", WS), ("", "factonio-pause:d_2:1", WS), (None, None, WS),
+                                     ("factonio", "factonio-pause:d_3", WS), (None, "factonio-pause:d_4", OTHER)):
+                    conn.execute("INSERT INTO tasks (id, title, status, assignee, idempotency_key, tenant, created_at) "
+                                 "VALUES (?, 'x', ?, ?, ?, ?, 1)", (f"t_{n}_{who}_{key}_{ws}", status, who, key, ws))
+            found = open_holds(open_hold_rows(conn, WS))
+            self.assertEqual(sorted(found), sorted(open_holds(workstream_tasks(conn, WS))))
+            self.assertEqual(len(found), 2 * len(set(statuses) - TERMINAL_STATUSES))
+            for limit in (1, len(statuses) * 4, 10_000):  # none of the three sets is complete, then the last is, then all are
+                with mock.patch("factonio.orchestrator.pause_owner.HOLD_READ_LIMIT", limit):
+                    self.assertEqual(sorted(open_holds(open_hold_rows(conn, WS))), sorted(found), "an owner's action reads on")
+                    if limit > 1:
+                        self.assertEqual(sorted(open_holds(open_hold_rows(conn, WS, bounded=True))), sorted(found))
+                    else:
+                        with self.assertRaises(StateUnknown):
+                            open_hold_rows(conn, WS, bounded=True)
+
+    def test_a_store_without_the_index_reads_the_same_until_it_is_added(self):
+        from factonio import trail
+        from factonio.trail.pause import add_governing_index, newest_on, pause_row
+
+        def on_disk(statement: str = "") -> str:
+            """The plan of `newest_on`, on a fresh connection as every reader's is, after ``statement``."""
+            seen: list[str] = []
+            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
+                conn.execute(statement)
+                conn.row_factory = sqlite3.Row
+                conn.set_trace_callback(seen.append)
+                newest_on(conn, WS, ("pause_workstream", "resume_workstream"))
+                return " ".join(r[3] for sql in seen[-2:] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall())
+
+        with isolated_hermes_home(stores=True):
+            for decision in ("start_workstream", "pause_workstream", "resume_workstream", "note"):
+                trail.log_decision(decision, workstream=WS, evidence={"board": f"/{decision}"})
+            trail.log_decision("pause_workstream", workstream=OTHER)
+            old, before = on_disk("DROP INDEX idx_decisions_governing"), pause_row(WS)
+            self.assertEqual((before[0] or {})["decision"], "resume_workstream")
+            self.assertEqual(before[1:], (True, "/start_workstream", True))
+            self.assertNotIn("idx_decisions_governing", old + on_disk(), "a read adds nothing")
+            add_governing_index()
+            self.assertEqual(on_disk().count("USING INDEX idx_decisions_governing (decision=? AND workstream=?)"), 2)
+            self.assertEqual(pause_row(WS), before)
+            with contextlib.closing(trail._connect()) as conn:
+                self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0], "6")
+
+
 if __name__ == "__main__":
     unittest.main()

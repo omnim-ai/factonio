@@ -63,18 +63,18 @@ def current_board() -> str:
         return "default"
 
 
-def resolve_kanban_db_path(board: Optional[str] = None) -> Path:
+def resolve_kanban_db_path(board: Optional[str] = None, *, strict: bool = False) -> Path:
     """Hermes's active `kanban.db`: Hermes ``kanban_db_path(board=)`` (which honors ``HERMES_KANBAN_DB``
-    and boards), else ``HERMES_KANBAN_DB``, else ``<root HERMES_HOME>/kanban.db``."""
+    and boards), else ``HERMES_KANBAN_DB``, else ``<root HERMES_HOME>/kanban.db`` (``strict``: raises)."""
     try:
         from hermes_cli.kanban_db import kanban_db_path
 
         return Path(kanban_db_path(board=board))
     except Exception:
+        if strict:
+            raise
         pinned = os.environ.get("HERMES_KANBAN_DB", "").strip()
-        if pinned:
-            return Path(pinned)
-        return get_root_hermes_home_path() / "kanban.db"
+        return Path(pinned) if pinned else get_root_hermes_home_path() / "kanban.db"
 
 
 def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = False,
