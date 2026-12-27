@@ -1,0 +1,745 @@
+"""Ready Cards held for ``active_pr``: the registered dispatch observer, the one keyed request and the status finding.
+
+Every case runs offline on disposable on-disk boards: Hermes's own dispatcher refuses the Card (starting a worker fails the
+test), its real hook delivery calls the callback `register()` installs, and requests leave through the real
+``PluginContext.inject_message``. Only its transport is a recorder, or in one case Hermes's own TUI queue; neither shows
+that anybody read a request. One clock drives Hermes and Factonio. Each group prints what it observed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import unittest
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.metrics import ready_guard as rules  # noqa: E402
+
+WS, OTHER = "acme-api-i9", "acme-web-i4"
+DRIVER = "ses_driver_a"
+PR_COMMENT = "Opened https://github.com/acme/api/pull/7 from /home/worker/private-path"
+CONFIG = "plugins:\n  entries:\n    factonio:\n      allow_gateway_injection: true\n"
+START = 1_800_000_000
+ORDINARY = frozenset({"kind", "reason", "run_id", "key"})
+
+
+def show(group: str, **seen: Any) -> None:
+    print(f"\n[{group}] {json.dumps(seen, sort_keys=True)}", flush=True)
+
+
+class Rig:
+    """One isolated Hermes home with Factonio's watchdog registered on a real plugin manager."""
+
+    def __init__(self, stack: contextlib.ExitStack) -> None:
+        self.home = stack.enter_context(isolated_hermes_home(stores=True))
+        (self.home / "config.yaml").write_text(CONFIG, encoding="utf-8")
+        self.now = float(START)
+        self.requests: list[dict[str, Any]] = []
+        self.answer: Any = True
+        stack.enter_context(mock.patch("time.time", lambda: self.now))
+        stack.enter_context(mock.patch("hermes_cli.kanban_db_dispatch._profile_exists_fn", return_value=None))
+        self.restart(stack)
+        self.start(WS)
+
+    def restart(self, stack: contextlib.ExitStack) -> None:
+        """A new gateway process as far as Factonio can tell: another manager, context and empty in-memory state."""
+        from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+        import factonio
+
+        self.manager = PluginManager()
+        self.ctx = PluginContext(PluginManifest(name="factonio", key="factonio"), self.manager)
+        self.manager.set_gateway_message_injector(self, self._transport)
+        factonio._register_watchdog(self.ctx)
+        for name in ("has_hook", "invoke_hook"):
+            stack.enter_context(mock.patch(f"hermes_cli.plugins.{name}", getattr(self.manager, name)))
+
+    def _transport(self, **target: Any) -> Any:
+        self.requests.append({"at": int(self.now), "key": target["session_key"], "text": target["content"]})
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+    # -- the board, by public Hermes operations -------------------------------------------------------------------------
+
+    def path(self, board: str = "default") -> Path:
+        from hermes_cli.kanban_db import kanban_db_path
+
+        return Path(kanban_db_path(board=board))
+
+    def kb(self, name: str, *args: Any, board: str = "default", **kw: Any) -> Any:
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing(board=board) as conn:
+            return getattr(kanban_db, name)(conn, *args, **kw)
+
+    def sql(self, statement: str, *values: Any, board: str = "default") -> None:
+        with contextlib.closing(sqlite3.connect(self.path(board))) as conn, conn:
+            conn.execute(statement, values)
+
+    def start(self, workstream: str, board: str = "default") -> None:
+        from factonio import trail
+
+        trail.record_transition("start_workstream", workstream=workstream, phase="build", why="seed", result="spawned",
+                                evidence={"board": os.path.realpath(self.path(board))})
+
+    def card(self, route: str = "keyed", *, skill: str = "factonio:build", workstream: str = WS, board: str = "default",
+             driver: str = DRIVER, pr: bool = True) -> str:
+        """A Ready Card created from a chat session of the given kind through Factonio's own reporter."""
+        from gateway.session_context import clear_session_vars, set_session_vars
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.orchestrator.common import card_reporter
+
+        # What `tui_gateway.server._set_session_context` and the gateway's session authority bind for a turn.
+        bound = {"keyed": {"session_key": driver, "session_id": driver},
+                 "local": {"platform": "local", "chat_id": f"local-{driver}", "session_key": f"agent:main:local:dm:local-{driver}"},
+                 "none": {}}[route]
+        tokens = set_session_vars(**bound)
+        try:
+            with connect_closing(board=board) as conn:
+                session, subscribe = card_reporter(conn, None, None)
+                card = str(kanban_db.create_task(conn, title="[card] private title", assignee="factonio", tenant=workstream,
+                                                 skills=[skill], session_id=session))
+                subscribe(card)
+        finally:
+            clear_session_vars(tokens)
+        if pr:
+            self.kb("add_comment", card, "worker", PR_COMMENT, board=board)
+        return card
+
+    def build_that_lost_its_worker(self, route: str = "keyed") -> str:
+        card = self.card(route, pr=False)
+        assert self.kb("claim_task", card) is not None
+        self.kb("add_comment", card, "worker", PR_COMMENT)
+        self.reopen(card)
+        return card
+
+    def reopen(self, card: str, kind: str = "needs_input") -> None:
+        assert self.kb("block_task", card, reason="waiting", kind=kind)
+        assert self.kb("unblock_task", card)
+
+    def events(self, card: str, board: str = "default") -> list[str]:
+        return [e.kind for e in self.kb("list_events", card, board=board)]
+
+    # -- ticks and the public status --------------------------------------------------------------------------------------
+
+    def tick(self, seconds: float = 60, board: str = "default", **kw: Any) -> Any:
+        """One real `dispatch_once`, ``seconds`` later."""
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli.kanban_db_dispatch import dispatch_once
+
+        self.now += seconds
+        with connect_closing(board=board) as conn:
+            return dispatch_once(conn, board=board, spawn_fn=mock.Mock(side_effect=AssertionError("no worker may start")), **kw)
+
+    def observe(self, *cards: str, board: Optional[str] = "default", reason: Any = "active_pr", dry_run: bool = False) -> None:
+        """A tick's hook delivered (again, or late) without a dispatch."""
+        result = SimpleNamespace(respawn_guarded=[(c, reason) for c in cards], skipped_locked=False)
+        self.manager.invoke_hook("on_kanban_dispatch_tick", board=board, profile_name="default", dry_run=dry_run,
+                                 outcome="ok", result=result)
+
+    def status(self, card: str, workstream: str = WS) -> Optional[dict[str, Any]]:
+        """The Card's finding, the same from ``factonio status --json``, its text marker and ``factonio_status``."""
+        from factonio.entrypoints.agent_tools_workflow import tool_status
+        from factonio.entrypoints.commands_workstreams import handle_status
+
+        out = {}
+        for as_json in (True, False):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                handle_status(SimpleNamespace(workstream=workstream), as_json, PLUGIN_ROOT)
+            out[as_json] = buf.getvalue()
+        found = {c["id"]: c["watchdog_finding"] for c in json.loads(out[True])["cards"]}[card]
+        line = next(ln for ln in out[False].splitlines() if ln.strip().startswith(card))
+        assert ("[watchdog: ready_active_pr]" in line) == (found is not None and found["kind"] == rules.KIND), line
+        assert found == {c["id"]: c["watchdog_finding"] for c in tool_status({"workstream": workstream})["cards"]}[card]
+        return found
+
+    def notice(self, card: str, workstream: str = WS) -> Optional[str]:
+        found = self.status(card, workstream)
+        return None if found is None else found["notification"]
+
+
+def dump(path: Path) -> list[str]:
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        return list(conn.iterdump())
+
+
+class _Case(unittest.TestCase):
+    def setUp(self) -> None:
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.rig = Rig(self.stack)
+
+    def none_held(self, card: str, why: str) -> None:
+        self.assertIsNone(self.rig.status(card), why)
+
+
+class ReadyGuardHistory(_Case):
+    def _long_refusal(self, card: str, ticks: int) -> dict[str, Any]:
+        rig = self.rig
+        first, keys = None, set()
+        for n in range(ticks):
+            result = rig.tick()
+            self.assertEqual((result.respawn_guarded, result.spawned), ([(card, "active_pr")], []))
+            first = first or int(rig.now)
+            if n in (0, 1, ticks // 2, ticks - 1):
+                keys.add(rig.status(card)["key"])
+        self.assertEqual(rig.events(card).count("respawn_guarded"), ticks)
+        self.assertEqual([r["at"] for r in rig.requests], [first], "asked on the first refusing tick, then never again")
+        self.assertEqual(len(keys), 1)
+        return {"refusals": ticks, "first_refusal": first, "requests": len(rig.requests), "asked_at": rig.requests[0]["at"],
+                "text": rig.requests[0]["text"], "status": rig.status(card)}
+
+    def test_403_refusals_of_a_build_that_was_blocked_and_unblocked(self):
+        card = self.rig.build_that_lost_its_worker()
+        show("history", case="build", **self._long_refusal(card, 403))
+
+    def test_401_refusals_of_an_assessment(self):
+        card = self.rig.card(skill="factonio:assess")
+        show("history", case="assessment", **self._long_refusal(card, 401))
+
+    def test_the_shared_scan_throttle_and_other_boards_do_not_delay_it(self):
+        from hermes_cli.kanban_db import create_board
+
+        rig = self.rig
+        create_board("busy")
+        rig.start(OTHER, "busy")
+        noisy = [rig.card(workstream=OTHER, board="busy", driver="ses_busy") for _ in range(3)]
+        rig.tick(board="busy")  # takes the watchdog's shared scan slot
+        card = rig.card()
+        rig.tick(1)
+        asked = [r for r in rig.requests if r["key"] == DRIVER]
+        self.assertEqual([r["at"] for r in asked], [int(rig.now)])
+        self.assertEqual(len(rig.requests), len(noisy) + 1)
+        self.assertEqual(rig.notice(card), "accepted")
+
+    def test_a_missed_first_tick_is_caught_from_fresh_evidence(self):
+        rig, card = self.rig, self.rig.card()
+        with mock.patch.object(rig.manager, "_hooks", {}):  # the observer is away for one refusal
+            rig.tick()
+        first = rig.now
+        self.assertEqual((rig.notice(card), rig.requests), ("not_attempted", []))
+        rig.tick()
+        self.assertLessEqual(rig.requests[0]["at"] - first, 300)
+        self.assertEqual(len(rig.requests), 1)
+
+    def test_ordinary_waits_links_and_predictions_are_no_refusal(self):
+        rig, linked = self.rig, self.rig.card()
+        self.none_held(linked, "a link alone")
+        predicted = rig.tick(dry_run=True)
+        self.assertEqual(predicted.respawn_guarded, [(linked, "active_pr")])
+        self.none_held(linked, "a dry run")
+        rig.observe(linked)
+        self.none_held(linked, "a tick's report without the board's event")
+        for reason in ("recent_success", "blocker_auth", "rate_limit_cooldown"):
+            rig.now += 1
+            rig.sql("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'respawn_guarded', ?, ?)",
+                    linked, json.dumps({"reason": reason}), int(rig.now))
+            rig.observe(linked)
+            self.none_held(linked, reason)
+        self.assertEqual(rig.requests, [])
+        self.assertFalse((rig.home / "plugin-data/factonio/ready_notices.db").exists() and dump(
+            rig.home / "plugin-data/factonio/ready_notices.db")[-1].startswith("INSERT"))
+
+    def test_a_refusal_counts_for_300_seconds_and_nothing_older_is_revived(self):
+        rig, card = self.rig, self.rig.card()
+        rig.tick()
+        seen = {}
+        for age in (0, 300, 301):
+            rig.now = START + 60 + age
+            seen[age] = rig.notice(card)
+        self.assertEqual(seen, {0: "accepted", 300: "accepted", 301: None})
+        show("history", case="freshness", status_by_age=seen)
+        rig.now = START + 59
+        self.none_held(card, "a refusal from the future is not evidence")
+        for payload in ("not json", '{"reason": ["active_pr"]}', None, '["active_pr"]', '{"reason": "recent_success"}'):
+            rig.now = START + 100
+            rig.sql("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'respawn_guarded', ?, ?)",
+                    card, payload, START + 100)
+            self.none_held(card, f"never behind the governing {payload!r}")
+        self.assertEqual(len(rig.requests), 1)
+
+
+class ReadyGuardRouting(_Case):
+    def _subscribe(self, card: str, **sub: Any) -> None:
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli.kanban_db_notify import add_notify_sub
+
+        with connect_closing(board="default") as conn:
+            add_notify_sub(conn, task_id=card, **{"notifier_profile": "default", **sub})
+
+    def test_which_subscription_shapes_get_a_request(self):
+        """The five recorded Cards of #889 kept a ``local`` notify+wake subscription (four) or none (one)."""
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli.kanban_db_notify import list_notify_subs
+
+        rig = self.rig
+        cards = {"keyed": rig.card(), "none": rig.card("none"), "local": rig.card("local")}
+        with connect_closing(board="default") as conn:
+            kept = {name: [(s["platform"], s["delivery_mode"]) for s in list_notify_subs(conn, c)] for name, c in cards.items()}
+        self.assertEqual(kept, {"keyed": [("tui", "notify")], "none": [], "local": [("local", "notify+wake")]})
+        cards["keyed, and a viewer elsewhere"] = rig.card(driver="ses_b")
+        self._subscribe(cards["keyed, and a viewer elsewhere"], platform="telegram", chat_id="555", chat_type="dm")
+        cards["two TUI sessions"] = rig.card()
+        self._subscribe(cards["two TUI sessions"], platform="tui", chat_id="ses_second")
+        cards["local chat equal to the creator"] = rig.card("none")
+        rig.sql("UPDATE tasks SET session_id = 'agent:main:local:dm:x' WHERE id = ?", cards["local chat equal to the creator"])
+        self._subscribe(cards["local chat equal to the creator"], platform="local", chat_id="agent:main:local:dm:x")
+        cards["another creator"] = rig.card()
+        rig.sql("UPDATE tasks SET session_id = 'ses_else' WHERE id = ?", cards["another creator"])
+        for name, change in {"another profile": "notifier_profile = 'other'", "threaded": "thread_id = '9'",
+                             "messaging": "platform = 'telegram'"}.items():
+            cards[name] = rig.card()
+            rig.sql(f"UPDATE kanban_notify_subs SET {change} WHERE task_id = ?", cards[name])
+        rig.tick()
+        table = {name: {"recipients": [r["key"] for r in rig.requests if c in r["text"]], "status": rig.notice(c)}
+                 for name, c in cards.items()}
+        show("routing", shapes=table)
+        sent = {"keyed": [DRIVER], "keyed, and a viewer elsewhere": ["ses_b"]}
+        self.assertEqual(table, {name: {"recipients": sent.get(name, []), "status": "accepted" if name in sent else "unroutable"}
+                                 for name in cards})
+        self._subscribe(cards["none"], platform="tui", chat_id=DRIVER)
+        rig.tick()
+        self.assertEqual(len(rig.requests), len(sent), "a later subscriber starts no episode")
+
+    def test_the_supported_route_reaches_the_named_live_session_of_hermes(self):
+        """The host's own TUI / Desktop prompt queue; an idle gateway slot beside it stays empty."""
+        from tui_gateway import server
+
+        rig = self.rig
+        sessions = {f"ui-{key}": {"session_key": key, "history": [], "history_lock": threading.Lock(), "running": True,
+                                  "agent": SimpleNamespace(), "transport": None, "last_active": 1.0}
+                    for key in (DRIVER, "ses_sibling")}
+        self.stack.enter_context(mock.patch.object(server, "_sessions", sessions))
+        server.install_tui_message_injector(rig.manager)
+        self.stack.callback(server.clear_tui_message_injector, rig.manager)
+        self.stack.enter_context(mock.patch.object(server, "_current_profile_name", return_value="default"))
+        card = rig.card()
+        rig.tick()
+        queued = {key: (sessions[f"ui-{key}"].get("queued_prompt") or {}).get("text") for key in (DRIVER, "ses_sibling")}
+        self.assertIn(card, queued[DRIVER])
+        self.assertEqual((queued["ses_sibling"], rig.requests), (None, []))
+        self.assertEqual(rig.notice(card), "accepted")
+        show("routing", case="live TUI queue", queued={"driver": queued[DRIVER], "sibling": queued["ses_sibling"]})
+
+    def test_the_hosts_answer_is_reported_without_overclaiming_and_never_retried(self):
+        rig, seen = self.rig, {}
+        for name, answer in {"True": True, "False": False, "None": None, "1": 1, "error": RuntimeError("secret detail")}.items():
+            rig.answer, rig.requests = answer, []
+            card = rig.card()
+            with mock.patch("hermes_cli.plugins_context.PluginContext.inject_message", autospec=True,
+                            side_effect=lambda _ctx, text, role, session_key: rig._transport(content=text, session_key=session_key)):
+                for _ in range(3):
+                    rig.tick()
+            found = rig.status(card)
+            seen[name] = found["notification"]
+            self.assertEqual(len([r for r in rig.requests if card in r["text"]]), 1, name)
+            self.assertIn("PM: recheck", found["reason"])
+            self.assertNotIn("secret", json.dumps(found))
+        self.assertEqual(seen, {"True": "accepted", "False": "refused", "None": "unknown", "1": "unknown", "error": "unknown"})
+        show("routing", answers=seen)
+
+    def test_a_host_that_ignores_the_key_or_may_not_inject_gets_no_message(self):
+        rig, repl = self.rig, SimpleNamespace(_agent_running=False, _pending_input=mock.Mock(), _interrupt_queue=mock.Mock())
+        rig.manager._cli_ref = repl
+        card = rig.card()
+        rig.tick()
+        self.assertEqual((rig.notice(card), repl._pending_input.mock_calls, rig.requests), ("unroutable", [], []))
+        rig.manager._cli_ref = None
+        (rig.home / "config.yaml").write_text("{}\n", encoding="utf-8")
+        denied = rig.card()
+        rig.tick()
+        self.assertEqual((rig.notice(denied), rig.requests), ("refused", []))
+
+
+class ReadyGuardLifecycle(_Case):
+    def test_overlapping_observers_ask_once(self):
+        rig, card = self.rig, self.rig.card()
+        with mock.patch.object(rig.manager, "_hooks", {}):
+            rig.tick()
+        barrier = threading.Barrier(6)
+
+        def run() -> None:
+            from factonio.orchestrator.panel import governing_scope
+            from factonio.orchestrator import ready_guard
+
+            barrier.wait()
+            ready_guard.observe(rig.ctx, SimpleNamespace(respawn_guarded=[(card, "active_pr")]), board="default",
+                                dry_run=False, scope_of=lambda ws: governing_scope(ws, "default"))
+        threads = [threading.Thread(target=run) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual((len(rig.requests), rig.notice(card)), (1, "accepted"))
+        show("lifecycle", case="6 overlapping observers", requests=len(rig.requests))
+
+    def test_a_crash_between_reservation_and_answer_reads_unknown_in_another_process(self):
+        rig, card = self.rig, self.rig.card()
+        with mock.patch("factonio.config.ready_notices.settle", side_effect=OSError("crash")):
+            rig.tick()
+        before = rig.status(card)
+        self.assertEqual((len(rig.requests), before["notification"]), (1, "unknown"))
+        rig.restart(self.stack)
+        for _ in range(3):
+            rig.tick()
+        code = ("import json, sys, time\ntime.time = lambda: float(sys.argv[1])\n"
+                "from factonio.orchestrator import workstream_status\n"
+                "print(json.dumps([c['watchdog_finding'] for c in workstream_status(workstream=sys.argv[2])['cards']]))")
+        done = subprocess.run([sys.executable, "-c", code, str(rig.now), WS], capture_output=True, text=True, timeout=120,
+                              env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((json.loads(done.stdout), len(rig.requests)), ([before], 1))
+        show("lifecycle", case="crash, restart, other process", requests=len(rig.requests), status=before)
+
+    def test_every_proven_exit_starts_one_new_episode(self):
+        rig, card = self.rig, self.rig.build_that_lost_its_worker()
+        rig.tick()
+        keys = [rig.status(card)["key"]]
+
+        def claimed() -> None:
+            self.assertIsNotNone(rig.kb("claim_task", card))
+            rig.observe(card)
+            self.none_held(card, "claimed")
+            rig.reopen(card, "transient")
+
+        # The second one comes and goes between two ticks of the same second, without a run.
+        for leave, seconds in ((claimed, 60), (lambda: rig.reopen(card, "capability"), 0)):
+            leave()
+            rig.observe(card)
+            self.none_held(card, "an earlier refusal never counts for the new episode")
+            rig.tick(seconds)
+            rig.tick()
+            keys.append(rig.status(card)["key"])
+            self.assertEqual((len(rig.requests), rig.notice(card)), (len(keys), "accepted"))
+        self.assertEqual(len(set(keys)), 3)
+        show("lifecycle", case="recurrence", keys=keys, requests=[r["at"] for r in rig.requests])
+
+    def test_silence_comments_reassignment_and_another_guard_start_none(self):
+        rig, card = self.rig, self.rig.card()
+        rig.tick()
+        key = rig.status(card)["key"]
+        for _ in range(30):
+            rig.kb("add_comment", card, "worker", "incidental")
+        self.assertEqual(rig.status(card)["key"], key, "comments decide nothing")
+        rig.now += 7200
+        self.none_held(card, "stale")
+        rig.tick()
+        rig.sql("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'respawn_guarded', ?, ?)",
+                card, '{"reason": "recent_success"}', int(rig.now))
+        self.none_held(card, "another guard governs")
+        rig.kb("assign_task", card, "factonio")
+        rig.tick()
+        self.assertEqual((rig.status(card)["key"], len(rig.requests)), (key, 1))
+
+    def test_what_counts_as_an_exit_and_as_after_a_resume(self):
+        def look(*kinds: tuple[str, Optional[str]], mark: Optional[rules.Mark] = None) -> rules.Look:
+            events = [rules.Event(n, kind, payload, START) for n, (kind, payload) in enumerate(kinds, 1)]
+            found = rules.look(events, mark, START, board="b", workstream=WS, card_id="t_1")
+            assert found is not None
+            return found
+
+        guard = ("respawn_guarded", '{"reason": "active_pr"}')
+        mark = rules.Mark("old", 1, START, "accepted")
+        for payload, left in (('{"status": "todo"}', True), ('{"status": "ready"}', False), ("{}", False), (None, False)):
+            self.assertEqual(look(guard, ("status", payload), guard, mark=mark).due, left, payload)
+        self.assertFalse(look(guard, ("a_future_kind", None), guard, mark=mark).due, "an unknown event proves no exit")
+        many = [guard] * rules.MAX_EVENTS
+        self.assertFalse(look(*many, guard).proven, "older events were left out")
+        self.assertTrue(look(("unblocked", None), *many).proven, "its start is among the events read")
+        for resumed_at, allowed in ((START - 1, True), (START, False), (START + 1, False)):
+            self.assertEqual(rules.in_scope(look(guard), rules.Scope("open", resumed_at)), allowed)
+
+    def test_a_late_answer_never_settles_a_newer_episode(self):
+        from factonio.config import ready_notices as store
+
+        rig, card, held = self.rig, self.rig.card(), []
+        with mock.patch.object(store, "settle", side_effect=lambda *late: held.append(late)):
+            rig.tick()
+            rig.reopen(card)
+            rig.tick()
+        self.assertEqual(rig.notice(card), "unknown")
+        store.settle(*held[0][:2], "refused")
+        self.assertEqual(rig.notice(card), "unknown", "the first episode's answer")
+        store.settle(*held[1])
+        self.assertEqual(rig.notice(card), "accepted")
+
+    def test_a_change_while_waiting_for_the_reservation_stops_the_request(self):
+        from factonio.config import ready_notices as store
+        from factonio.orchestrator import pause_actions
+
+        real = store.writing
+        changes: dict[str, Callable[[str], Any]] = {
+            "claimed": lambda c: self.rig.kb("claim_task", c), "completed": lambda c: self.rig.kb("complete_task", c, result="x"),
+            "archived": lambda c: self.rig.kb("archive_task", c), "paused": lambda c: pause_actions.pause_workstream(WS)}
+        for name, change in changes.items():
+            card, calls = self.rig.card(), []
+
+            @contextlib.contextmanager
+            def contended(card: str = card, calls: list[int] = calls, change: Callable[[str], Any] = change) -> Iterator[Any]:
+                calls.append(1)
+                if len(calls) == 2:  # the reservation's own wait for the lock
+                    change(card)
+                with real() as conn:
+                    yield conn
+            with self.subTest(name), mock.patch.object(store, "writing", contended):
+                self.rig.tick()
+                self.assertEqual((len(calls), self.rig.requests), (2, []))
+
+    def test_pause_silences_and_resume_needs_a_new_refusal(self):
+        from factonio import trail
+
+        rig, card = self.rig, self.rig.card()
+        with mock.patch.object(rig.manager, "_hooks", {}):
+            rig.tick()
+        board = os.path.realpath(rig.path())
+        states = {}
+        for name, seconds, state in (("paused", 10, {"paused": True, "board": board}), ("resumed", 20, {"paused": False, "board": board}),
+                                     ("elsewhere", 20, {"paused": False, "board": "/elsewhere/kanban.db"}),
+                                     ("unowned", 20, {"paused": False, "board": None})):
+            row = {"ts": trail.store.iso(trail.store.datetime.fromtimestamp(START + 60 + seconds, trail.store.timezone.utc))}
+            with mock.patch("factonio.orchestrator.pause.read_state", return_value={**state, "decision": row}):
+                rig.observe(card)
+                from factonio.orchestrator.panel import governing_scope
+
+                scope = governing_scope(WS, "default")
+                found = rules.look([rules.Event(9, "respawn_guarded", '{"reason": "active_pr"}', START + 60)], None, rig.now,
+                                   board="b", workstream=WS, card_id=card)
+                states[name] = [scope.state, rules.in_scope(found, scope)]
+        self.assertEqual(states, {"paused": ["closed", False], "resumed": ["open", False], "elsewhere": ["closed", False],
+                                  "unowned": ["unknown", False]})
+        self.assertEqual(rig.requests, [])
+        rig.tick()
+        self.assertEqual(len(rig.requests), 1)
+
+    def test_a_real_pause_hides_the_finding_and_a_real_resume_waits_for_the_dispatcher(self):
+        from factonio.orchestrator import pause_actions, pause_resume
+
+        rig, card = self.rig, self.rig.card()
+        rig.tick()
+        self.assertTrue(pause_actions.pause_workstream(WS)["paused"])
+        rig.observe(card)
+        self.none_held(card, "paused")
+        rig.now += 5
+        resumed = pause_resume.resume_workstream(WS)
+        self.assertFalse(resumed["paused"], resumed)
+        self.none_held(card, "nothing refused it since the resume")
+        self.assertEqual(len(rig.requests), 1)
+        rig.tick()
+        self.assertEqual((len(rig.requests), rig.notice(card)), (2, "accepted"), "the hold took it out of Ready")
+
+    def test_without_a_usable_store_or_provable_history_the_pm_still_sees_it(self):
+        from factonio.config.ready_notices import notices_db_path
+
+        rig, card = self.rig, self.rig.card()
+        notices_db_path().write_bytes(b"not a database, and longer than one SQLite header" * 40)
+        rig.tick()
+        self.assertEqual((rig.notice(card), rig.requests), ("unknown", []))
+        notices_db_path().unlink()
+        with mock.patch.object(rules, "MAX_EVENTS", 3):  # an episode longer than what is read
+            for _ in range(5):
+                with mock.patch.object(rig.manager, "_hooks", {}):
+                    rig.tick()
+            self.assertEqual(rig.notice(card), "unknown")
+            rig.tick()
+            rig.tick()
+            self.assertEqual((rig.notice(card), rig.requests), ("unknown", []))
+        show("lifecycle", case="unprovable", requests=0, status=rig.status(card))
+
+    def test_an_unreadable_pause_state_allows_no_request_but_keeps_the_finding(self):
+        rig, card = self.rig, self.rig.card()
+        trail_db = rig.home / "plugin-data/factonio/trail.db"
+        trail_db.rename(trail_db.with_suffix(".away"))
+        rig.tick()
+        found = rig.status(card)
+        self.assertEqual((found["notification"], rig.requests), ("not_attempted", []))
+        self.assertIn("cannot be read", found["reason"])
+        trail_db.with_suffix(".away").rename(trail_db)
+        rig.tick()
+        self.assertEqual((rig.notice(card), len(rig.requests)), ("accepted", 1))
+
+
+class ReadyGuardScope(_Case):
+    def test_boards_workstreams_and_cards_stay_apart_even_with_equal_ids(self):
+        from hermes_cli.kanban_db import create_board
+
+        rig = self.rig
+        create_board("second")
+        rig.start(OTHER, "second")
+        card = rig.card()
+        twin = rig.card(workstream=OTHER, board="second", driver="ses_other")
+        for table, column in (("tasks", "id"), ("task_events", "task_id"), ("task_comments", "task_id"),
+                              ("kanban_notify_subs", "task_id")):
+            rig.sql(f"UPDATE {table} SET {column} = ? WHERE {column} = ?", card, twin, board="second")
+        rig.tick()
+        self.assertEqual([r["key"] for r in rig.requests], [DRIVER], "the second board has not refused its Card")
+        rig.observe(card, board="second")
+        self.assertEqual(len(rig.requests), 1)
+        rig.tick(1, board="second")
+        self.assertEqual([r["key"] for r in rig.requests], [DRIVER, "ses_other"])
+        self.assertIn(f"Board second, Workstream {OTHER}, Card {card}:", rig.requests[1]["text"])
+        for board in ("no-such-board", "../default", 7):
+            rig.observe(card, board=board)  # never read as the default board
+        foreign = rig.card(workstream=OTHER)  # this Workstream lives on the other board
+        rig.tick()
+        self.assertEqual(len(rig.requests), 2)
+        self.assertIsNone(rig.status(foreign, OTHER))
+        show("scope", recipients=["driver" if r["key"] == DRIVER else "other driver" for r in rig.requests])
+
+    def test_only_unclaimed_ready_factonio_cards_count(self):
+        rig, card = self.rig, self.rig.card()
+        rig.tick()
+        for change in ("assignee = 'someone'", "claim_lock = 'host:1'", "worker_pid = 42", "status = 'done'",
+                       "status = 'archived'", "status = 'todo'", "tenant = NULL"):
+            with self.subTest(change):
+                before = rig.kb("get_task", card)
+                rig.sql(f"UPDATE tasks SET {change} WHERE id = ?", card)
+                self.assertEqual(self._held(card), {})
+                rig.sql("UPDATE tasks SET assignee = ?, claim_lock = NULL, worker_pid = NULL, status = 'ready', tenant = ? "
+                        "WHERE id = ?", before.assignee, WS, card)
+        self.assertEqual(self._held(card, OTHER), {}, "served under another Workstream")
+        rig.sql("INSERT INTO task_runs (id, task_id, profile, status, started_at) VALUES (900, ?, 'factonio', 'running', 1)", card)
+        rig.sql("UPDATE tasks SET current_run_id = 900 WHERE id = ?", card)
+        self.assertEqual(self._held(card), {}, "a live run")
+        rig.sql("UPDATE task_runs SET ended_at = 2 WHERE id = 900")
+        self.assertEqual(list(self._held(card)), [card], "a retired run is no claim")
+
+    def _held(self, card: str, workstream: str = WS) -> dict[str, Any]:
+        from factonio.orchestrator.ready_guard import status_findings
+
+        return status_findings(self.rig.path(), [{"id": card, "status": "ready", "workstream": workstream}],
+                               scope_of=lambda _ws: rules.Scope("open"))
+
+    def test_requests_findings_and_logs_carry_public_names_only(self):
+        rig, card = self.rig, self.rig.build_that_lost_its_worker()
+        with self.assertLogs("factonio.ready_guard", "DEBUG") as logs:
+            rig.tick()
+            with mock.patch("factonio.config.ready_notices.writing", side_effect=OSError("/home/secret/ses_driver_a")):
+                rig.tick()
+        found = rig.status(card)
+        text = rig.requests[0]["text"]
+        self.assertEqual(set(found), ORDINARY | {"notification"})
+        self.assertEqual((found["kind"], found["run_id"]), ("ready_active_pr", None))
+        self.assertRegex(found["key"], r"^[0-9a-f]{32}$")
+        self.assertTrue(text.startswith(f"[Factonio] Board default, Workstream {WS}, Card {card}: "), text)
+        for private in ("github.com", "/home", "private", DRIVER, "http", str(rig.home)):
+            self.assertNotIn(private, json.dumps([found, text, logs.output]))
+        for name in ("a b", "x\ny", "../x", "", "holdout"):
+            self.assertIsNone(rules.request_text("default", name, card))
+        show("scope", request=text, finding=found, logs=logs.output)
+
+    def test_reads_do_not_grow_with_history(self):
+        from factonio.orchestrator import ready_guard
+
+        steps, opened = [0], ready_guard.open_kanban_ro
+
+        def counted(*args: Any, **kw: Any) -> Any:
+            conn = opened(*args, **kw)
+            conn.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1), 1)
+            return conn
+
+        def cost(run: Callable[[], Any]) -> int:
+            steps[0] = 0
+            with mock.patch.object(ready_guard, "open_kanban_ro", counted):
+                run()
+            return steps[0]
+
+        rig, card = self.rig, self.rig.card()
+        rig.tick()
+        served = [{"id": card, "status": "ready", "workstream": WS}]
+        look = {"tick": lambda: rig.observe(card), "status": lambda: ready_guard.status_findings(
+            rig.path(), served, scope_of=lambda _ws: rules.Scope("open"))}
+        small = {name: cost(run) for name, run in look.items()}
+        with contextlib.closing(sqlite3.connect(rig.path())) as conn, conn:
+            conn.executemany("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'respawn_guarded', ?, ?)",
+                             [(owner, '{"reason": "active_pr"}', START - 90_000 + n)
+                              for owner in (card, "t_elsewhere") for n in range(20_000)])
+        rig.tick()
+        large = {name: cost(run) for name, run in look.items()}
+        show("scope", sqlite_steps={"short history": small, "40000 more events": large})
+        for name, before in small.items():
+            self.assertGreater(before, 0, "the counter works")
+            self.assertLess(large[name], before + 400, name)
+        with mock.patch.object(ready_guard, "_EVENTS_SQL", ready_guard._EVENTS_SQL.replace("created_at >= ?", "abs(created_at) >= ?")
+                               .replace("ORDER BY created_at DESC", "ORDER BY abs(created_at) DESC")):
+            self.assertGreater(cost(look["status"]), 100_000, "control: an unindexed read is noticed")
+        with mock.patch.object(ready_guard, "open_kanban_ro", side_effect=AssertionError("no board read")):
+            ready_guard.observe(rig.ctx, SimpleNamespace(respawn_guarded=[]), board="default", dry_run=False, scope_of=mock.Mock())
+            self.assertEqual(ready_guard.status_findings(rig.path(), [{**served[0], "status": "running"}], scope_of=mock.Mock()), {})
+
+    def test_it_writes_nothing_else_and_calls_no_model_or_forge(self):
+        from factonio.summaries import set_plugin_llm
+        from tests.test_watchdog_liveness import _add_task
+
+        rig = self.rig
+        (rig.home / "config.yaml").write_text(CONFIG + "auxiliary:\n" + "".join(
+            f"  factonio_{slot}:\n    provider: openrouter\n    model: cheap-1\n" for slot in ("watchdog", "summary")), encoding="utf-8")
+        llm = mock.Mock()
+        set_plugin_llm(llm)
+        self.addCleanup(set_plugin_llm, None)
+        card = rig.card()
+        with mock.patch.object(rig.manager, "_hooks", {}):
+            rig.tick()
+        trail_db = rig.home / "plugin-data/factonio/trail.db"
+        before = dump(rig.path()), dump(trail_db)
+        with mock.patch.object(rig.ctx, "emit") as emit, mock.patch("subprocess.Popen", side_effect=AssertionError("no process")):
+            rig.observe(card)
+            self.assertEqual(len(rig.requests), 1)
+            notices = dump(rig.home / "plugin-data/factonio/ready_notices.db")
+            for _ in range(3):
+                self.assertEqual(rig.notice(card), "accepted")
+        self.assertEqual((dump(rig.path()), dump(trail_db)), before, "neither the board nor the Trail changed")
+        self.assertEqual(dump(rig.home / "plugin-data/factonio/ready_notices.db"), notices, "status wrote nothing")
+        self.assertEqual((emit.mock_calls, llm.mock_calls, len(rig.requests)), ([], [], 1))
+        # Control: the unrelated alert still goes through the scan, the model and the event, with its own shape.
+        _add_task(rig.path(), "t_stale", now=rig.now, started_ago=3600, heartbeat_ago=3000, workstream=WS)
+        rig.now += 400
+        with mock.patch.object(rig.ctx, "emit") as emit:
+            rig.observe()
+        self.assertEqual([c.args[1]["task_id"] for c in emit.mock_calls], ["t_stale"])
+        self.assertGreater(len(llm.mock_calls), 0)
+        self.assertEqual(set(rig.status("t_stale")), ORDINARY)
+        show("scope", side_effects={"board_rows": 0, "trail_rows": 0, "events": 0, "model_calls": 0, "processes": 0},
+             control={"events": 1, "model_calls": len(llm.mock_calls)})
+
+    def test_a_failing_guard_leaves_the_watchdog_scan_alone(self):
+        from tests.test_watchdog_liveness import _add_task
+
+        rig, card = self.rig, self.rig.card()
+        _add_task(rig.path(), "t_stale", now=rig.now, started_ago=3600, heartbeat_ago=3000, workstream=WS)
+        with mock.patch("factonio.orchestrator.ready_guard.board_generation", side_effect=RuntimeError("boom")), \
+                mock.patch.object(rig.ctx, "emit") as emit:
+            rig.observe(card)
+        self.assertEqual([c.args[1]["task_id"] for c in emit.mock_calls], ["t_stale"])
+
+    def test_control_the_same_board_without_the_observer_asks_nobody(self):
+        rig, card = self.rig, self.rig.card()
+        with mock.patch("factonio.orchestrator.ready_guard.observe"):
+            for _ in range(6):
+                rig.tick()
+        self.assertEqual((rig.requests, rig.notice(card)), ([], "not_attempted"))
+        rig.tick()
+        self.assertEqual(len(rig.requests), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

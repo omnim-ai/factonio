@@ -642,7 +642,7 @@ def _uses(source: str, name: str) -> list[int]:
 # The pause state is read in one place (#476): only the gate's module and the owner actions read the Trail's pause rows,
 # only these modules reach the gate's state read (Card creation, owner pause / resume, status and the /v2 reads through
 # status's readers), and no hook `register()` installs is a pause callback, so nothing on a tick, claim or completion
-# reads or acts on it.
+# acts on it (the watchdog's Ready Card check reads it through status's reader).
 PAUSE_STATE_READERS: dict[str, frozenset[str]] = {
     "trail.pause": frozenset({"orchestrator.pause", "orchestrator.pause_actions", "orchestrator.pause_owner",
                               "orchestrator.pause_resume"}),
@@ -1396,7 +1396,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("observability", "build_progress", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
-              "status_watchdog_finding", "workstream_card_attention"),
+              "status_watchdog_finding", "watchdog_ready_guard", "workstream_card_attention"),
     **_domain("orchestrator", "fork_land", "fork_publish", "integration_verify", "integration_workflow", "integration_delivery", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
               "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",

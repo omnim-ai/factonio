@@ -132,3 +132,10 @@ def get_plugin_host() -> Any:
     """The bound host plugin context, else ``None``."""
     with _PLUGIN_LLM_LOCK:
         return _PLUGIN_LLM.get("host")
+
+
+def honors_session_key(host: Any) -> bool:
+    """Does ``host`` route an injection by the session key it names? A classic CLI host queues every one into its own REPL
+    whatever the key, and reports ``session_surface()`` ``cli``; a host that cannot say is treated the same."""
+    surface = getattr(host, "session_surface", None)
+    return callable(surface) and surface() != "cli"

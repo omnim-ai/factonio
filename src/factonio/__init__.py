@@ -287,16 +287,17 @@ def _register_prompt_section(ctx: Any) -> None:
 
 
 def _register_watchdog(ctx: Any) -> None:
-    """In-process Kanban dispatch-tick watchdog."""
+    """In-process Kanban dispatch-tick watchdog: the Ready Cards this tick refused, then the throttled scan."""
 
     def _on_tick(**kwargs: Any) -> None:
+        from .orchestrator import ready_guard
+        from .orchestrator.panel import governing_scope
         from .runtime.watchdog import run_watchdog_tick
 
-        run_watchdog_tick(
-            ctx,
-            board=kwargs.get("board"),
-            dry_run=bool(kwargs.get("dry_run", False)),
-        )
+        board, dry_run = kwargs.get("board"), bool(kwargs.get("dry_run", False))
+        ready_guard.observe(ctx, kwargs.get("result"), board=board, dry_run=dry_run,
+                            scope_of=lambda workstream: governing_scope(workstream, board))
+        run_watchdog_tick(ctx, board=board, dry_run=dry_run)
 
     ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
 

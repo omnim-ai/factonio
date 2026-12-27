@@ -14,6 +14,7 @@ from ..config.config import (
 from ..metrics import capture_metrics_snapshot, thread_cards
 from ..metrics.build_progress_evidence import build_progress_for_cards
 from ..metrics.card_activity import default_runs_root
+from ..metrics.ready_guard import Scope
 from ..foundation.shared_reads import StoreChangedError
 from ..foundation.store_kanban import resolve_kanban_db_path
 from ..foundation.vocabulary import StateUnknown
@@ -21,6 +22,7 @@ from ..runtime.watchdog import status_findings
 from ..summaries import enqueue_best_effort
 from ..trail import query_decisions_by_name, record_transition
 from ..verification.panel import recorded_panel_roster
+from . import ready_guard
 from .common import facade
 from .integration import integration_fields
 
@@ -254,6 +256,16 @@ def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, A
     return {"paused": summary is not None, "pause": summary}
 
 
+def governing_scope(workstream: str, board: Optional[str]) -> Scope:
+    """`pause.governed_scope` for the held Ready Cards of the dispatch tick and status: ``unknown`` instead of raising."""
+    from .pause import governed_scope
+
+    try:
+        return governed_scope(workstream, board=board)
+    except (StateUnknown, ValueError, sqlite3.Error, OSError):
+        return Scope("unknown")
+
+
 def listed_paused(workstreams: Sequence[str], board: Optional[str] = None) -> dict[str, Optional[bool]]:
     """``{workstream: paused}`` of a `/v2` list page as `pause_fields` reads each (``None`` for every one while a store
     fails its checks), from one health-checked batch read (`pause.listed_states`) whatever the number of paused
@@ -295,9 +307,10 @@ def workstream_status(
     db_path = resolve_kanban_db_path(board)
     data = thread_cards(db_path, session_id=session_id, workstream=workstream)
     findings = status_findings(db_path, runs_root=default_runs_root())
+    held = ready_guard.status_findings(db_path, data.get("cards", []), scope_of=lambda ws: governing_scope(ws, board))
     progress = build_progress_for_cards(db_path, data.get("cards", []))
     for card in data.get("cards", []):
-        card["watchdog_finding"] = findings.get(str(card.get("id")))
+        card["watchdog_finding"] = findings.get(str(card.get("id"))) or held.get(str(card.get("id")))
         card["build_progress"] = progress.get(str(card.get("id")))
     panel_ids = sorted({str(c["panel_id"]) for c in data.get("cards", []) if c.get("panel_id")})
     panels: list[dict[str, Any]] = []
