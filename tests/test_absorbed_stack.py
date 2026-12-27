@@ -813,7 +813,7 @@ def land_gitlab(test: Any, home: Path, child: dict[str, Any], *, parent: Optiona
     with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
             mock.patch.object(GitLabForgeAdapter, "_api", api), \
             mock.patch.object(GitLabForgeAdapter, "source_branch_exists", return_value=True), \
-            mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid: mrs[iid]):
+            mock.patch.object(GitLabForgeAdapter, "_mr", lambda adapter, repo, iid, **_: mrs[iid]):
         rc, out, err = _cli()("land-change", REPO, "5", "--expected-head-sha", stack.head, "--method", "squash",
                               "--workstream", WS, "--json")
     test.assertEqual(rc, 0, (out, err))
@@ -856,9 +856,9 @@ class TestMixedStack(_Case):
                     lambda: merge_from_mr(_mr(7, "a", "b", SHA_A, "weird"))):
             self.assertRaises(ForgeError, bad)
         repo = RepoIdentity("gitlab", None, REPO, "acme-sample")
-        with mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid: _mr(8, "a", "b", SHA_A)):
+        with mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid, **_: _mr(8, "a", "b", SHA_A)):
             self.assertRaisesRegex(ForgeError, "not !7", GitLabForgeAdapter().inspect_merge, repo, 7)
-        with mock.patch.object(GitHubForgeAdapter, "_pr_view", lambda self, r, ref, f: {"number": 8, "state": "OPEN"}):
+        with mock.patch.object(GitHubForgeAdapter, "_pr_view", lambda self, r, ref, f, **_: {"number": 8, "state": "OPEN"}):
             self.assertRaisesRegex(ForgeError, "not #7", GitHubForgeAdapter().inspect_merge, repo, 7)
         view = {"number": 7, "state": "MERGED", "baseRefName": "release/1", "mergeCommit": {"oid": SHA_B},
                 "mergedAt": "2026-12-17T00:00:00Z"}
@@ -900,7 +900,7 @@ class TestMixedStack(_Case):
                 ("no commit", {}, [pushed(None, SHA_A)], True, None), ("a new branch", {}, [pushed("0" * 40, SHA_A)], True, None),
                 ("no push", {}, [{"push_data": None}], True, None), ("unreadable", {}, {"message": "403"}, True, None)):
             with self.subTest("base before", gitlab=name), \
-                    mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid, extra=extra: _mr(7, "a", "b", SHA_A, **extra)), \
+                    mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid, extra=extra, **_: _mr(7, "a", "b", SHA_A, **extra)), \
                     mock.patch.object(GitLabForgeAdapter, "_project_path", return_value=None), \
                     mock.patch.object(GitLabForgeAdapter, "_api", return_value=_proc(json.dumps(answer))) as api:
                 self.assertEqual(GitLabForgeAdapter().inspect_merge(repo, 7, full=full).base_sha, base)
@@ -910,7 +910,7 @@ class TestMixedStack(_Case):
         for name, second, base in (("on the next page", head, SHA_C), ("on both pages, from two commits", [pushed(SHA_B, SHA_A)], None)):
             pages = [[*(head if base is None else ours[:1]), *ours[:1] * 99], second]
             with self.subTest("base before", gitlab=name), \
-                    mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid: _mr(7, "a", "b", SHA_A, **at)), \
+                    mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid, **_: _mr(7, "a", "b", SHA_A, **at)), \
                     mock.patch.object(GitLabForgeAdapter, "_project_path", return_value=None), \
                     mock.patch.object(GitLabForgeAdapter, "_api", side_effect=[_proc(json.dumps(p)) for p in pages]) as api:
                 self.assertEqual(GitLabForgeAdapter().inspect_merge(repo, 7, full=True).base_sha, base)

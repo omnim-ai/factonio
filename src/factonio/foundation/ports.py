@@ -287,8 +287,8 @@ class ForgeAdapter(Protocol):
         base_branch: Optional[str] = None,
     ) -> ChangeState: ...
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, full: bool = ...) -> ChangeMerge:
-        """One read of how ``change_id`` merged; `ForgeError` when it cannot be read. ``full``: also facts that need another read."""
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, full: bool = ..., timeout: Optional[float] = None) -> ChangeMerge:
+        """How ``change_id`` stands and merged, by one command of ``timeout`` seconds at most (``full``: and more reads); or `ForgeError`."""
         ...
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase: ...

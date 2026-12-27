@@ -292,9 +292,9 @@ class GitLabForgeAdapter:
         return f"projects/{quote(repo.path, safe='')}"
 
     def _api(self, repo: RepoIdentity, path: str, *fields: str, method: str = "GET",
-             project: Optional[str] = None) -> subprocess.CompletedProcess:
+             project: Optional[str] = None, timeout: float = 60) -> subprocess.CompletedProcess:
         endpoint = f"{project or self._project(repo)}{path}"
-        return self._glab(repo, ["api", "--method", method, endpoint, *fields], timeout=60)
+        return self._glab(repo, ["api", "--method", method, endpoint, *fields], timeout=timeout)
 
     def _page(self, repo: RepoIdentity, path: str, query: Mapping[str, str], page: int, *,
               project: Optional[str] = None) -> subprocess.CompletedProcess:
@@ -311,8 +311,8 @@ class GitLabForgeAdapter:
                 return rows[:limit] if limit else rows
         raise ForgeError(f"glab api {path} exceeds {MAX_PAGES} pages")
 
-    def _mr(self, repo: RepoIdentity, iid: int) -> dict[str, Any]:
-        return json_object(self._api(repo, f"/merge_requests/{iid}"), "glab api merge_requests")
+    def _mr(self, repo: RepoIdentity, iid: int, *, timeout: float = 60) -> dict[str, Any]:
+        return json_object(self._api(repo, f"/merge_requests/{iid}", timeout=timeout), "glab api merge_requests")
 
     def _iid(self, change_id: ChangeId) -> int:
         return int(validate_change_id(change_id, forge=self.id))
@@ -380,9 +380,10 @@ class GitLabForgeAdapter:
             raise ForgeError(f"glab api projects did not resolve {repo.path!r} (id {data.get('id')!r}, path {path!r})")
         return project_id
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, full: bool = False) -> ChangeMerge:
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, full: bool = False,
+                      timeout: Optional[float] = None) -> ChangeMerge:
         iid = self._iid(change_id)
-        mr = self._mr(repo, iid)
+        mr = self._mr(repo, iid, timeout=timeout or 60)
         found = merge_from_mr(mr)
         if found.change_id != iid:
             raise ForgeError(f"glab api returned !{found.change_id}, not !{iid}")

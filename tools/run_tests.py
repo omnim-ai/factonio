@@ -72,6 +72,7 @@ _EXPAND_MODULES: frozenset[str] = frozenset({
     "tests.test_projection_store",
     "tests.test_mechanical_checks",
     "tests.test_mechanical_verify_gate",
+    "tests.test_owner_cli_e2e",
     "tests.test_harness_gates_and_baselines",
     "tests.test_verify_harness",
     "tests.test_watchdog_metrics_api",

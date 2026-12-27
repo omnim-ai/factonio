@@ -869,7 +869,7 @@ class TestGuardedResume(unittest.TestCase):
         self._refuses(wait, "trail_unsupported")
         with contextlib.closing(sqlite3.connect(self.trail)) as conn, conn:
             self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone(), ("4",))
-            conn.execute("UPDATE schema_meta SET value = '5' WHERE key = 'schema_version'")
+            conn.execute("UPDATE schema_meta SET value = '6' WHERE key = 'schema_version'")
         self._releases(wait)
 
     def test_guard_fault_another_hermes_source_is_refused(self):
