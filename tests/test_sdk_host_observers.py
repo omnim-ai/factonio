@@ -15,8 +15,10 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from collections import Counter
+from dataclasses import replace
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -150,6 +152,149 @@ class TestNativeHalf(unittest.TestCase):
                 self.assertEqual(found["held"], [])
                 if scenario.completed:
                     self.assertEqual(host_observers.reconciled(scenario.completed, found["runs"]), scenario.native)
+
+    def late(self, scenario: host_observers.Scenario) -> list[dict[str, Any]]:
+        """What each moment gains when the board is made and the events are sent an hour after the scenario was made."""
+        real = time.time
+        with mock.patch.object(time, "time", lambda: real() + 3600):
+            return [moment["gained"] for moment in self.live(scenario)["moments"]]
+
+    def test_evidence_integrity_a_late_start_keeps_a_valid_completion_in_its_run(self) -> None:
+        self.assertEqual(self.late(host_observers._providers()[0]), [host_observers.ONE] * 2)
+
+    def test_evidence_integrity_a_completion_outside_its_run_earns_nothing(self) -> None:
+        for ago in (5000.0, -7200.0):  # before the run started, and still to come
+            start = host_observers.CLOCK - ago
+            outside = host_observers._call("a", payload={"started_at": start, "ended_at": start + 2.0})
+            moments = [host_observers.Moment("outside", "", (host_observers._turn(), outside)), host_observers.Moment("inside", "", (host_observers._call("b"),))]
+            with self.subTest(ago=ago):
+                self.assertEqual(self.late(host_observers.Scenario("s", moments)), [{}, host_observers.ONE])
+
+
+def _settled(calls: int = 0, **changes: Any) -> dict[str, Any]:
+    """A settled store as the witness reports it, with this many requests of run 1."""
+    run = {**HELD, "calls": calls, "duration_sum": 2.0 * calls, "output_sum": 120 * calls, "source": ["k", pins.BOARD, pins.TASK, 1], **changes}
+    return {"written": True, "state": "ok" if calls else "missing", "read": True, "runs": {"k": run} if calls else {}}
+
+
+class TestRecords(unittest.TestCase):
+    """What one malformed record spoils, and what it leaves standing."""
+
+    def test_evidence_integrity_a_malformed_settlement_is_no_evidence(self) -> None:
+        self.assertEqual(list(host_observers.settled(_settled(1))), ["1"])
+        for step in ("text", None, {}, {**_settled(), "runs": None}, {**_settled(), "runs": {"k": None}}, {**_settled(), "runs": {"k": HELD}},
+                     _settled(1, source=["other", pins.BOARD, pins.TASK, 1]), _settled(1, source=["k", pins.BOARD, pins.TASK, True]),
+                     _settled(1, lost="0"), _settled(1, complete=None)):
+            with self.subTest(step=step), self.assertRaises(check.EvidenceError):
+                host_observers.settled(step)
+
+    def test_evidence_integrity_only_what_the_events_carried_is_claimed_absent(self) -> None:
+        turn, call = host_observers._turn(), host_observers._call("a")
+        self.assertEqual([host_observers.supplied([event.step]) for event in (turn, call)], [["PROMPT-TEXT-123"], list(host_observers.CONTENT)])
+        carried = json.dumps([event.payload for scenario in host_observers.scenarios() for moment in scenario.moments for event in moment.events])
+        for text in (pins.SECRET, "api.example.test"):  # with an address Hermes would look for prices, so none can be claimed absent
+            self.assertNotIn(text, carried)
+        mode = host_observers.Mode(mock.Mock(), "host", {})
+        with mock.patch.object(mode, "lived", return_value={"held": [], "moments": [{"events": [], "gained": {}}]}):
+            for events, result, claims in (((turn,), check.EXPECTED, "a prompt"), ((turn, call), check.EXPECTED, "a prompt, a reply, a tool argument"),
+                                           ((replace(turn, payload={}),), check.NO_EVIDENCE, "")):
+                *_, found = mode.scenario(host_observers.Scenario("s", [host_observers.Moment("m", "", events)]))
+                self.assertEqual((found.result, found.given.rpartition(": ")[2]), (result, claims))
+
+    def test_evidence_integrity_a_kept_text_is_found(self) -> None:
+        events = host_events.Events.__new__(host_events.Events)
+        events.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (events.home / "plugin-data").mkdir()
+        (events.home / "plugin-data" / "leak").write_text("a PROMPT-TEXT-123", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(events.home)}):
+            self.assertEqual((events.holding("PROMPT-TEXT-123"), events.holding("RESPONSE-TEXT-456")), (["leak"], []))
+
+    def records(self, side: str) -> list[Any]:
+        """What a sound run of `_providers`'s first scenario returns: the first answer, the empty store, a turn, a request, the
+        store, a request that Hermes does not show the trial, the store, and the files with content."""
+        def event(kind: str) -> dict[str, Any]:
+            own = {"event": "delivered", "outcome": "offered"} if side == TRIAL else {"event": "asked", "identity": True}
+            return _step(_called("before"), own, {"event": "offered", "kind": kind}, _called("later"))
+
+        unseen = _step(_called("before"), _called("later"), rejected=[host_observers.NULL_PROVIDER])
+        return [{"variables": host_observers.EVERY}, _settled(), event("TurnMarker"), event("CallFact"), _settled(1),
+                *([unseen, _settled(1)] if side == TRIAL else [event("CallFact"), _settled(2)]), []]
+
+    def cases(self, changes: dict[str, dict[int, Any]]) -> dict[str, check.Case]:
+        """The cases of that scenario when these records of a side are others."""
+        loaded = dict.fromkeys(("factonio", check.WITNESS, *host_observers.NEIGHBOURS), check.ALONE["factonio"])
+
+        def run(directory: Path, *_: Any) -> dict[str, Any]:
+            side = NATIVE if directory == Path("/p") else TRIAL
+            return {"plugins": loaded, "steps": [changes.get(side, {}).get(index, record) for index, record in enumerate(self.records(side))]}
+
+        mode = host_observers.Mode(mock.Mock(package=Path("/p")), "in_process", {"observing": Path("/trial")})
+        with mock.patch.object(host_observers.Home, "run", side_effect=run):
+            return {found.name.rpartition(": ")[2]: found for found in mode.scenario(host_observers._providers()[0])}
+
+    def test_evidence_integrity_a_malformed_record_spoils_only_what_needs_it(self) -> None:
+        self.assertEqual({found.result for found in self.cases({}).values()}, {check.EXPECTED})
+        needed = [{"named", "null"}, {"named", "reconciled"}, {"named"}, {"named"}, {"named", "null"}, {"null"}, {"null", "reconciled"}, {"no content"}]
+        for index, spoiled in enumerate(needed):
+            for value in (None, "text", {}, {"error": "synthetic"}, [1]):
+                for side in (TRIAL, NATIVE):
+                    with self.subTest(index=index, value=value, side=side):
+                        found = self.cases({side: {index: value}})
+                        self.assertEqual({name: one.result for name, one in found.items()},
+                                         {name: check.NO_EVIDENCE if name in spoiled else check.EXPECTED for name in found})
+
+    def test_evidence_integrity_a_measured_mismatch_stands_beside_a_malformed_first_record(self) -> None:
+        malformed, uncounted = {0: {"error": "synthetic"}}, {4: _settled(), 6: _settled()}
+        for side, other in ((TRIAL, NATIVE), (NATIVE, TRIAL)):
+            for changes in ({side: malformed, other: uncounted}, {side: {**malformed, **uncounted}}):
+                found = self.cases(changes)
+                with self.subTest(changes=changes):
+                    self.assertEqual([found[name].result for name in ("named", "reconciled", "no content")], [check.UNEXPECTED, check.UNEXPECTED, check.EXPECTED])
+                    self.assertIn("first answer is malformed", json.dumps(found["named"].observed))
+                    self.assertEqual(check.verdict(list(found.values()), Counter((one.section, one.name) for one in found.values()), [])[0], "failed")
+
+
+class TestAttribution(unittest.TestCase):
+    """A run number alone does not say whose run it is."""
+
+    def setUp(self) -> None:
+        from factonio.metrics import observation_store, worker_observation
+
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "observations.db"
+        self.enterContext(mock.patch.object(observation_store, "observations_db_path", return_value=self.path))
+        self.enterContext(mock.patch.object(worker_observation, "OBSERVER", worker_observation.Observer()))
+
+    def store(self, key: str, card: str, *calls: str) -> dict[str, dict[str, Any]]:
+        """Real observations of run 1 of this Card, and what the witness then makes of the whole store."""
+        from factonio.metrics import observation, observation_store
+
+        context = observation.RunContext(key * 64, pins.BOARD, card, 1, pins.WS, "build", host_observers.CLOCK - 1000, None)
+        observation_store.record_calls(context, [pins._fact(name, host_observers.CLOCK) for name in calls], now=host_observers.CLOCK, db_path=self.path)
+        return host_observers.settled(json.loads(json.dumps(host_witness._settle())))
+
+    def test_evidence_integrity_two_cards_with_one_run_number_keep_their_own_counts(self) -> None:
+        other = f"1 of t_other on {pins.BOARD}"
+        first = self.store("b", "t_other", "b", "c")
+        self.assertEqual({run: held["calls"] for run, held in first.items()}, {other: 2})
+        self.assertEqual(host_observers.reconciled(1, first)["calls"], 0)  # nothing borrowed
+        both = self.store("a", pins.TASK, "a")
+        self.assertEqual({run: held["calls"] for run, held in both.items()}, {other: 2, "1": 1})
+        self.assertEqual(host_observers.gained(first, both), host_observers.ONE)
+        self.assertEqual(host_observers.reconciled(1, both)["calls"], 1)
+
+    def test_evidence_integrity_runs_that_nothing_tells_apart_have_no_counts(self) -> None:
+        self.store("a", pins.TASK, "a")
+        with self.assertRaisesRegex(check.EvidenceError, "more than one run 1,"):  # the Card was made anew
+            self.store("c", pins.TASK, "d")
+
+    def test_evidence_integrity_a_run_exchanged_between_two_looks_gains_nothing(self) -> None:
+        before = self.store("a", pins.TASK, "a")
+        for file in self.path.parent.iterdir():
+            file.unlink()
+        after = self.store("c", pins.TASK, "a", "d")
+        self.assertEqual(host_observers.gained(before, before), {})
+        with self.assertRaisesRegex(check.EvidenceError, "not the ones"):
+            host_observers.gained(before, after)
 
 
 class TestSuite(unittest.TestCase):

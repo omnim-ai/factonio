@@ -23,9 +23,9 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 from tests import check_sdk_host as check
-from tests import host_beside, host_events
+from tests import host_beside, host_events, host_witness
 from tests import test_insights_observation as pins
-from tests.host_reads import Home, Once
+from tests.host_reads import Home, Once, attempted
 from tests.test_insights_observation import CHILD, MAIN, ROTATED, TASK, TURN, TURN2
 from tests.test_sdk_host_native import HISTORIES, PROVIDERS
 
@@ -36,7 +36,8 @@ SECOND = MAIN + "b"  # the session that run 2 admitted
 LAUNCH = "launch:kanban"
 STORE_FAILS = "control: a store that fails"
 SETTLE = ["witness", "settle"]
-CONTENT = ("PROMPT-TEXT-123", "RESPONSE-TEXT-456", "TOOL-ARGS-789", pins.SECRET, "api.example.test")
+CONTENT = {"PROMPT-TEXT-123": "a prompt", "RESPONSE-TEXT-456": "a reply", "TOOL-ARGS-789": "a tool argument"}
+CLOCK = time.time()  # of every event and board here, so that a run still covers its events when it starts long after they were made
 # What became of an event in the callback. The first ones are the trial's own reports.
 OFFERED, CONFLICT = "offered", "SDK and native evidence differ"
 NO_SDK, NO_NATIVE = "no SDK worker evidence", "no native worker evidence"
@@ -47,6 +48,7 @@ UNMEASURED = (
     "a model turn: what Hermes's hook dispatch returns is shown, and what a turn does with a veto is read from Hermes's code",
     "a real delegated child, fork or compaction: only Hermes's own context for one, and the event it sends",
     "correct counts of the SDK path in the plugin host: without an identity nothing gets that far",
+    "whether a request's address or key is kept: no event of this suite has one",
     "what a provider really accepts as reasoning effort: no route is called and no work starts",
     "several workers in one process, a queue that overflows, and an unload while events arrive",
     "writes, wake, approvals, shared state, reload, upgrade and rollback")
@@ -63,7 +65,8 @@ def vetoes(directives: list[Any]) -> list[str]:
 
 def seen(step: dict[str, Any], side: str) -> dict[str, Any]:
     """How far one event got, each stage from its own evidence."""
-    notes, order = step["notes"], []
+    check.record(step, "the record of an event", subscribed=(list,), notes=(list,), rejected=(list,), directives=(list,))
+    notes, order = [_noted(note) for note in step["notes"]], []
     own = {TRIAL: "delivered", NATIVE: "asked"}[side]
     for note in notes:
         order += [note["plugin"]] if note["event"] == "called" else ["factonio"] if note["event"] == own else []
@@ -78,21 +81,82 @@ def seen(step: dict[str, Any], side: str) -> dict[str, Any]:
             "offered": offered, "returned": step["directives"], "vetoes": vetoes(step["directives"])}
 
 
+NOTED: dict[str, dict[str, tuple[type, ...]]] = {
+    "called": {"plugin": (str,)}, "delivered": {"outcome": (str,)}, "asked": {"identity": (bool,)}, "offered": {"kind": (str,)}}
+
+
+def _noted(note: Any) -> dict[str, Any]:
+    event = check.record(note, "a note of an event", event=(str,))["event"]
+    return check.record(note, f"the note {event!r}" if event in NOTED else "a note of an event", **NOTED.get(event, {}))
+
+
+def supplied(steps: list[Any]) -> list[str]:
+    """The marked texts that the events among these steps really carry."""
+    payloads = [json.dumps(step[2]) for step in steps if step[0] == "event"]
+    return [text for text in CONTENT if any(text in payload for payload in payloads)]
+
+
+def _owner(key: str, held: dict[str, Any]) -> str:
+    """The run number, if the run is one of this suite's own Card, or else the board and Card with it."""
+    if "source" not in held and key.isdecimal():
+        return key  # named by its number alone, which the witness never does
+    source = held.get("source")
+    if type(source) is not list or [type(item) for item in source] != [str, str, str, int] or source[0] != key:
+        raise check.EvidenceError("the record of a run is malformed: source")
+    _, board, card, run = source
+    return str(run) if (board, card) == (pins.BOARD, TASK) else f"{run} of {card} on {board}"
+
+
 def settled(step: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """The runs of a store that was written out and could be read whole. A store that does not exist holds none."""
+    """The runs of a store that was written out and could be read whole. A store that does not exist holds none. Two runs that
+    their board, Card and number do not tell apart have no counts of their own."""
+    check.record(step, "the settled store")
     if step.get("written") is not True or step.get("read") is not True or step.get("state") not in ("ok", "missing"):
         raise check.EvidenceError(f"the observations were not settled: {json.dumps({k: step.get(k) for k in ('written', 'state', 'read')})}")
-    runs: dict[str, dict[str, Any]] = step["runs"]
+    runs: dict[str, dict[str, Any]] = {}
+    for key, held in check.record(step, "the settled store", runs=(dict,))["runs"].items():
+        check.record(held, "the record of a run", complete=(bool,), **dict.fromkeys(host_witness.COUNTS, (int, float)))
+        if (name := _owner(key, held)) in runs:
+            raise check.EvidenceError(f"the store holds more than one run {name}, so its counts have no certain owner")
+        runs[name] = held
     return runs
 
 
 def gained(before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """What each run's counts grew by; a count that did not change is left out."""
-    changes = {run: {name: value - before.get(run, {}).get(name, 0) for name, value in counts.items() if name != "complete"}
+    changes = {run: {name: value - before.get(run, {}).get(name, 0) for name, value in counts.items() if name not in ("complete", "source")}
                for run, counts in after.items()}
     if missing := set(before) - set(after):
         raise check.EvidenceError(f"runs {sorted(missing)} are gone from the store")
+    if other := sorted(run for run, counts in before.items() if counts.get("source") != after[run].get("source")):
+        raise check.EvidenceError(f"runs {other} are not the ones that the store held before")
     return {run: grown for run, counts in changes.items() if (grown := {name: value for name, value in counts.items() if value})}
+
+
+def kept(look: Callable[[], Any]) -> Any:
+    """What this shows, or why it shows nothing, for whoever needs it: see `taken`."""
+    try:
+        return look()
+    except check.EvidenceError as exc:
+        return exc
+
+
+def taken(value: Any) -> Any:
+    if isinstance(value, check.EvidenceError):
+        raise value
+    return value
+
+
+def judged(expected: dict[str, Any], moment: dict[str, Any]) -> dict[str, Any]:
+    """One side of a moment: each event and the gain by itself, as in `check.parts`."""
+    def named(found: dict[str, Any]) -> dict[str, Any]:
+        return {**{f"event {index}": event for index, event in enumerate(found["events"], 1)}, "gained": found["gained"]}
+
+    if len(moment["events"]) != len(expected["events"]):
+        return moment
+    looks = {name: lambda v=value: taken(v) for name, value in named(moment).items()}
+    *events, gained = check.parts(named(expected), looks).values()
+    return {"events": events, "gained": gained}
 
 
 def reconciled(intended: int, runs: dict[str, dict[str, Any]], run: str = "1") -> dict[str, Any]:
@@ -152,7 +216,7 @@ def _call(name: str, turn: str = TURN, session: str = MAIN, provider: str = "nam
           kind: str = "CallFact", **changes: Any) -> Event:
     """A completed request; ``payload`` changes single fields of the native characterization's. It names no address: to
     price the request for an SDK observer, Hermes may ask that address for its models."""
-    made = {**pins._call(name, session=session, turn=turn, ago=500), "assistant_message": {"role": "assistant", "content": "PROMPT-TEXT-123"},
+    made = {**pins._call(name, session=session, turn=turn, ago=500, now=CLOCK), "assistant_message": {"role": "assistant", "content": "PROMPT-TEXT-123"},
             "provider": PROVIDERS[provider], "base_url": None, **(payload or {})}
     return Event(REQUESTS, made, kind, **{"refusal": "" if provider == "named" else NULL_PROVIDER, **changes})
 
@@ -367,7 +431,7 @@ def _controls() -> list[Scenario]:
 
 
 def scenarios() -> list[Scenario]:
-    """Made anew for each use, because the requests carry the time."""
+    """Made anew for each use, because sending an event may change it."""
     return [_histories(), _refusals(), *_providers(), _usage(), _changes(), _lineage(), _unproved(), _children(), *_controls()]
 
 
@@ -467,7 +531,7 @@ def worker_board() -> Iterator[Any]:
     with tempfile.TemporaryDirectory(prefix="factonio-observers-") as tmp:
         home = Path(tmp).resolve() / ".hermes"
         (home / "profiles" / "factonio").mkdir(parents=True)
-        pins._seed(home / "kanban.db", time.time(), runs=((1, MAIN, None), (2, SECOND, None)))
+        pins._seed(home / "kanban.db", CLOCK, runs=((1, MAIN, None), (2, SECOND, None)))
         yield SimpleNamespace(home=home, names={}, settings="")
 
 
@@ -493,43 +557,56 @@ class Mode:
         return check.Case(self.mode, name, given, expected, observed, result, blocks if result == check.EXPECTED else "")
 
     def run(self, directory: Path, steps: list[Any], others: dict[str, str], environment: Optional[dict[str, str]] = None) -> dict[str, Any]:
-        """One worker's life in new homes: the probe's result, without the preparation's own steps."""
+        """One worker's life in new homes: the probe's result, without the preparation's own steps. What is wrong with one of
+        these is kept for those that need it: the witness's answer for `variables`, the first look at the store for `start`."""
         with worker_board() as board:
             home = Home(self.fixture, self.mode, board, {"probe_file": "host_events.py", "others": others})
             changes = {**pins._env(), "HERMES_HOME": "<home>/profiles/factonio", **(environment or {})}
-            found = home.run(directory, [["witness", "observe"], SETTLE, *steps, ["holding", *CONTENT]], changes)
+            found = home.run(directory, [["witness", "observe"], SETTLE, *steps, ["holding", *supplied(steps)]], changes)
         if found["plugins"] != dict.fromkeys(("factonio", check.WITNESS, *others), check.ALONE["factonio"]):
             raise check.EvidenceError(f"Hermes loaded other plugins than it was given: {json.dumps(found['plugins'])}")
         first, empty, *done, held = found["steps"]
-        if settled(empty):
+        if not isinstance(start := kept(lambda: settled(empty)), check.EvidenceError) and start:
             raise check.EvidenceError("the store was not empty at the start")
-        return {**found, "variables": first["variables"], "steps": done, "held": held}
+        variables = kept(lambda: check.texts(check.record(first, "the witness's first answer", variables=(list,))["variables"], "the worker's variables"))
+        return {**found, "variables": variables, "start": start, "steps": done, "held": held}
 
     def lived(self, scenario: Scenario, side: str) -> dict[str, Any]:
         """What happened to each moment of a scenario on one side."""
         steps = [step.step if isinstance(step, Event) else step for moment in scenario.moments for step in (*moment.steps, SETTLE)]
         directory = self.fixture.package if side == NATIVE else self.facades[scenario.facade]
         found = self.run(directory, steps, NEIGHBOURS if scenario.neighbours else {}, scenario.environment)
-        done, before, moments = iter(found["steps"]), dict[str, Any](), []
+        done, before, moments = iter(found["steps"]), found.get("start", {}), []
+        watching, sound = found.get("variables"), not isinstance(before, check.EvidenceError)
         for moment in scenario.moments:
             made = [(step, next(done)) for step in moment.steps]
-            after = settled(next(done))
-            moments.append({"events": [seen(result, side) for step, result in made if isinstance(step, Event)], "gained": gained(before, after)})
+            after = kept(lambda: settled(next(done)))
+            moments.append({"events": [kept(lambda r=result: (taken(watching), seen(r, side))[1]) for step, result in made if isinstance(step, Event)],
+                            "gained": kept(lambda b=before, a=after: gained(taken(b), taken(a)))})
             before = after
-        return {**found, "moments": moments, "runs": before}
+        # Totals are the scenario's own only in a store that was seen empty.
+        return {**found, "moments": moments, "runs": before if sound else found["start"]}
 
     def scenario(self, scenario: Scenario) -> Iterator[check.Case]:
         sides = {side: Once(lambda s=side: self.lived(scenario, s)) for side in (TRIAL, NATIVE)}
         for index, moment in enumerate(scenario.moments):
             expected = {side: {"events": [event.expected(side, scenario.neighbours) for event in moment.events], "gained": getattr(moment, side)}
                         for side in sides}
-            yield self.pair(f"{scenario.name}: {moment.name}", moment.given, expected, lambda side, i=index: sides[side]()["moments"][i], moment.blocks)
+            yield self.pair(f"{scenario.name}: {moment.name}", moment.given, expected,
+                            lambda side, i=index, e=expected: judged(e[side], sides[side]()["moments"][i]), moment.blocks)
         if scenario.completed:
             yield self.pair(f"{scenario.name}: reconciled", "the requests of run 1 that finished, against its settled counts",
                             {TRIAL: scenario.trial, NATIVE: scenario.native},
-                            lambda side: reconciled(scenario.completed, sides[side]()["runs"]), scenario.blocks)
-        yield self.pair(f"{scenario.name}: no content", "the files of Factonio and of this check that hold a prompt, reply, tool argument, key or address",
-                        {TRIAL: [], NATIVE: []}, lambda side: sides[side]()["held"])
+                            lambda side: reconciled(scenario.completed, taken(sides[side]()["runs"])), scenario.blocks)
+        sent = supplied([event.step for moment in scenario.moments for event in moment.events])
+        yield self.pair(f"{scenario.name}: no content", f"the files of Factonio and of this check that hold what its events carried: {', '.join(CONTENT[text] for text in sent)}",
+                        {TRIAL: [], NATIVE: []}, lambda side: self.unheld(sent, sides[side]()["held"]))
+
+    @staticmethod
+    def unheld(sent: list[str], held: Any) -> list[str]:
+        if not sent:
+            raise check.EvidenceError("the events carried no text to look for")
+        return check.texts(held, "the list of files with content")
 
     def identity(self, processes: dict[str, Any]) -> Iterator[check.Case]:
         """Which process this is, and what the trial and native know of the worker there."""
@@ -539,13 +616,15 @@ class Mode:
         processes[self.mode] = trial.made.get("process")
         yield self.pair("worker variables", "the worker's variables that are set in the process that runs the plugin",
                         dict.fromkeys((TRIAL, NATIVE), PASSED_ON if self.mode == "host" else EVERY),
-                        lambda side: {TRIAL: trial, NATIVE: native}[side]()["variables"], NOBODY if self.mode == "host" else "")
+                        lambda side: taken({TRIAL: trial, NATIVE: native}[side]()["variables"]), NOBODY if self.mode == "host" else "")
 
         def known(index: int) -> dict[str, Any]:
-            notes = [note for note in trial()["steps"][index]["notes"] if note["event"] == "identity"]
+            step = check.record(trial()["steps"][index], "the record of an event", notes=(list,))
+            notes = [note for note in map(_noted, step["notes"]) if note["event"] == "identity"]
             if len(notes) != 1:
                 raise check.EvidenceError(f"the trial compared the worker {len(notes)} times instead of once")
-            return {"sdk": notes[0]["sdk"], "native": notes[0]["native"]}
+            note = check.record(notes[0], "the note 'identity'", sdk=(dict,), native=(dict, type(None)))
+            return {"sdk": note["sdk"], "native": note["native"]}
 
         bound = None if self.mode == "host" else BOUND
         yield self.case("identity in a launch", "what the SDK and native say of the worker at a turn start inside the launch",
@@ -559,7 +638,7 @@ class Mode:
             asked[0], ["stored"], ["witness", "start"], *asked, ["witness", "stop"], ["stored"]], {"model-providers/synthetic": "host_provider.py"}))
 
         def answer(index: int) -> dict[str, Any]:
-            found = dict(answers()["steps"][3 + index])
+            found = dict(check.record(answers()["steps"][3 + index], "the answer about a route"))
             if found.pop("pid", None) != (answers()["plugin_host_pid"] or answers()["pid"]):
                 raise check.EvidenceError("the question was not asked in the plugin's process")
             return found
@@ -571,6 +650,7 @@ class Mode:
 
         def work() -> dict[str, Any]:
             _, before, _, *_, stopped, after = answers()["steps"]
+            attempted(stopped)
             return {"attempted": stopped["seen"], "approvals": stopped["approvals"], "changed": sorted(name for name in {*before, *after} if before.get(name) != after.get(name))}
 
         yield self.case("reasoning: no work", "what the questions attempted in the plugin's process and changed in the home",

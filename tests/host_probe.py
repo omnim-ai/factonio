@@ -102,7 +102,13 @@ class Calls:
         self.run = ""
 
     def witness(self, do: str) -> dict[str, Any]:
-        reply: dict[str, Any] = json.loads(self.registry.dispatch("witness", {"do": do}))
+        """The witness's answer. One that is no record is an empty one, so that what needs it is missing and the rest goes on."""
+        try:
+            reply = json.loads(self.registry.dispatch("witness", {"do": do}))
+        except ValueError:
+            reply = None
+        if not isinstance(reply, dict):
+            return {}
         self.run = reply.get("run", self.run)
         return reply
 

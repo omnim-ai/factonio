@@ -83,22 +83,44 @@ def reached(step: dict[str, Any]) -> list[str]:
 def witnessed(probe: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
     """A call that was watched in the process that runs the plugin; anything else says nothing about effects."""
     runs_plugin = probe["plugin_host_pid"] or probe["pid"]
-    if not step["watched"] or step["seen"] is None or step["pid"] != runs_plugin:
-        raise check.EvidenceError(f"the call was not watched in the plugin's process: {json.dumps(step['reply'])[:200]}")
-    return step
+    check.record(step, "a dispatched call", watched=(bool,), changed=(list,))
+    if not step["watched"] or step.get("seen") is None or step.get("pid") != runs_plugin:
+        raise check.EvidenceError(f"the call was not watched in the plugin's process: {json.dumps(step.get('reply'))[:200]}")
+    return attempted(step)
+
+
+def attempted(step: Any) -> dict[str, Any]:
+    """The witness's answer to ``stop``, if it says what was attempted."""
+    check.texts(check.record(step, "the witness's record of attempts", approvals=(int,), seen=(list,))["seen"], "the witness's record of attempts")
+    return dict(step)
+
+
+def tried(tool: str, trial: dict[str, Any], shown: Callable[[Any], Any] = lambda reply: reply) -> dict[str, Any]:
+    """The trial's side of one call."""
+    return {"outcome": outcome(tool, trial["reply"]), "reply": shown(trial["reply"]), "reached": reached(trial), "effects": effects(trial)}
+
+
+def answered(native: dict[str, Any], same: bool, shown: Callable[[Any], Any]) -> dict[str, Any]:
+    """Native's side of one read."""
+    return {"reply": "the same" if same else shown(native["reply"]), "reached": reached(native), "effects": work(native)}
 
 
 def compared(tool: str, trial: dict[str, Any], native: dict[str, Any], shown: Callable[[Any], Any]) -> dict[str, Any]:
     """Both sides of one read. Replies are the same only with the same types and the same order at every level."""
-    same = json.dumps(trial["reply"]) == json.dumps(native["reply"])
-    return {"outcome": outcome(tool, trial["reply"]), "reply": shown(trial["reply"]), "reached": reached(trial), "effects": effects(trial),
-            "native": {"reply": "the same" if same else shown(native["reply"]), "reached": reached(native), "effects": work(native)}}
+    return {**tried(tool, trial, shown), "native": answered(native, json.dumps(trial["reply"]) == json.dumps(native["reply"]), shown)}
 
 
-def refused(tool: str, trial: dict[str, Any], native: dict[str, Any]) -> dict[str, Any]:
-    """A call that the trial must not take, and what native does with the same arguments."""
-    return {"outcome": outcome(tool, trial["reply"]), "reply": trial["reply"], "reached": reached(trial), "effects": effects(trial),
-            "native": {"outcome": outcome(tool, native["reply"]), "error": native["reply"].get("error"), "effects": work(native)}}
+def took(tool: str, native: dict[str, Any]) -> dict[str, Any]:
+    """What native does with a call that the trial must not take."""
+    reply = native["reply"]
+    return {"outcome": outcome(tool, reply), "error": reply.get("error") if isinstance(reply, dict) else None, "effects": work(native)}
+
+
+def sided(expected: dict[str, Any], trial: Callable[[], dict[str, Any]], native: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Both sides of one call, each looked at even when the other shows nothing."""
+    own = {name: value for name, value in expected.items() if name != "native"}
+    found = check.parts({"trial": own, "native": expected["native"]}, {"trial": trial, "native": native})
+    return {**found["trial"], "native": found["native"]}
 
 
 # --- what is asked, and the fixed answers -------------------------------------------------------------------------------
@@ -398,15 +420,18 @@ class Home:
         probe, notes = self.fixture.probed(env, directory, self.mode, [["witness", "prepare"], *self.bound(steps)], self.board.settings, **self.options)
         check.accepted(probe)
         native = directory == self.fixture.package
+        if type(probe.get("steps")) is not list or len(probe["steps"]) <= len(steps):
+            raise check.EvidenceError("the probe did not take every step")
         prepared, *done = probe["steps"]
+        check.record(prepared, "the witness's preparation", pid=(int,), package=(str,), origin=(str,))
         if restarted:
-            notes = [note for note in notes if note["pid"] == prepared["pid"]]
+            notes = [note for note in notes if note.get("pid") == prepared["pid"]]
         expected = host_witness.NATIVE if native else "factonio"
         root = Path(probe["plugin_root"]) if native else self.fixture.package / "src"
         if prepared["package"] != expected or not Path(prepared["origin"]).resolve().is_relative_to(root.resolve()):
             raise check.WrongSource("wrong source: the witness watched another Factonio")
         probe["process"] = None if native else check.relation(self.mode, probe, notes, self.fixture.roots(probe))
-        probe["run"] = next((step["run"] for step in done if isinstance(step, dict) and "run" in step), "")
+        probe["run"] = next((step["run"] for step in done if isinstance(step, dict) and isinstance(step.get("run"), str)), "")
         named = json.dumps(self.bound(done, back=True))
         return {**probe, "steps": json.loads(named.replace(probe["run"], "<run>") if probe["run"] else named)}
 
@@ -458,12 +483,24 @@ class Mode:
         domain = [DOMAIN[read.tool]] if read.domain is None else read.domain
         expected = {"outcome": "answered" if listed else outcome(read.tool, read.reply), "reply": read.reply, "reached": domain,
                     "effects": read.effects, "native": {"reply": "the same", "reached": domain, "effects": read.native}}
-        return self.case(f"{read.tool}: {read.name}", read.given, expected, lambda: compared(
-            read.tool, witnessed(*trial()), witnessed(*native()), _cards if listed else _shown))
+        shown = _cards if listed else _shown
+
+        def natively() -> dict[str, Any]:
+            found = witnessed(*native())
+            try:
+                return dict(compared(read.tool, witnessed(*trial()), found, shown)["native"])
+            except (check.Refused, check.EvidenceError):  # nothing to compare with but the fixed reply
+                return answered(found, check.same(shown(found["reply"]), read.reply), shown)
+
+        return self.case(f"{read.tool}: {read.name}", read.given, expected,
+                         lambda: sided(expected, lambda: tried(read.tool, witnessed(*trial()), shown), natively))
 
     def refusal(self, refusal: Refusal, trial: Callable[[], tuple[Any, Any]], native: Callable[[], tuple[Any, Any]]) -> check.Case:
         return self.case(f"{refusal.tool}: refuses {refusal.name}", f"{refusal.tool} {json.dumps(refusal.args)}", refusal.expected,
-                         lambda: refused(refusal.tool, witnessed(*trial()), witnessed(*native())))
+                         lambda: sided(refusal.expected, lambda: tried(refusal.tool, witnessed(*trial())), lambda: took(refusal.tool, witnessed(*native()))))
+
+    def both(self, name: str, given: str, expected: dict[str, Any], trial: Callable[[], Any], native: Callable[[], Any], blocks: str = "") -> check.Case:
+        return self.case(name, given, expected, lambda: check.parts(expected, {"trial": trial, "native": native}), blocks)
 
     def sessions(self, home: Home, processes: dict[str, Any]) -> Iterator[check.Case]:
         plain, (running, finished) = _status_reads(), _run_reads()
@@ -474,8 +511,15 @@ class Mode:
         trial = Once(lambda: home.run(self.trial, steps))
         other = Read("a run of another process", STATUS, {"verify_run_id": "<other>"}, UNKNOWN_RUN, domain=RUN)
 
+        def started() -> str:
+            """The id of the trial's run, which only the trial's process knows."""
+            if not trial()["run"]:
+                raise check.EvidenceError("the witness's record of the known run is malformed: run")
+            return str(trial()["run"])
+
         def natively() -> dict[str, Any]:
-            home.board.names = {"other": trial()["run"]}
+            with contextlib.suppress(check.Refused, check.EvidenceError):  # then only the last step has nothing to ask about
+                home.board.names = {"other": started()}
             return home.run(self.fixture.package, [*steps, other.step])
 
         native = Once(natively)
@@ -488,9 +532,9 @@ class Mode:
         yield self.case("process identity", "the trial, loaded and called by Hermes", check.RELATIONS[self.mode],
                         lambda: trial()["process"]["relation"])
         processes[self.mode] = trial.made.get("process")
-        yield self.case("availability checks", "the registered tools that have one, and the tools offered outside any worker",
+        yield self.both("availability checks", "the registered tools that have one, and the tools offered outside any worker",
                         {"trial": [sorted(TOOLS), sorted(TOOLS)], "native": [[], sorted(TOOLS)]},
-                        lambda: {name: [side()["checked"], side()["steps"][0]] for name, side in (("trial", trial), ("native", native))})
+                        lambda: [trial()["checked"], trial()["steps"][0]], lambda: [native()["checked"], native()["steps"][0]])
         for index, read in enumerate(plain, 1):
             yield self.read(read, at(trial, index), at(native, index))
         for index, refusal in enumerate(STATUS_REFUSALS, 1 + len(plain)):
@@ -499,9 +543,9 @@ class Mode:
         for index, read in [(start, running), *enumerate(finished, start + 2)]:
             yield self.read(read, at(trial, index), at(native, index))
         yield self.case("a run of another process", "native factonio_status with the id of the trial's known run", UNKNOWN_RUN,
-                        lambda: witnessed(native(), native()["steps"][-1])["reply"])
+                        lambda: started() and witnessed(native(), native()["steps"][-1])["reply"])
         yield self.case("effects without a trace", "synthetic effects that leave the stores as they were, made beside the trial", WITHOUT_TRACE,
-                        lambda: effects({**trial()["steps"][-1], "changed": []}))
+                        lambda: effects({**attempted(trial()["steps"][-1]), "changed": []}))
 
     def boards(self, home: Home) -> Iterator[check.Case]:
         reads = [*_panel_reads(), *_arena_reads()]
@@ -510,11 +554,12 @@ class Mode:
         trial = Once(lambda: home.run(self.trial, [*(read.step for read in reads), *asked]))
 
         def natively() -> dict[str, Any]:
-            trial()  # first: native changes the board
+            with contextlib.suppress(check.Refused, check.EvidenceError):
+                trial()  # first: native changes the board
             return home.run(self.fixture.package, [first, *(read.step for read in reads)])
 
         def with_effects() -> dict[str, Any]:
-            native()
+            native()  # first: what this finds depends on what that left
             home.board.sql("UPDATE tasks SET status = 'ready' WHERE id = ?", home.board.names["open-c1-anthropic"])  # so a judge may start
             return home.run(self.fixture.package, asked)
 
@@ -541,13 +586,11 @@ class Mode:
             native = Once(lambda c=changes: home.run(self.fixture.package, [["offered", *TOOLS], *calls], c))
             open_native = self.mode == "host" and name == "Kanban run"
             blocks = NATIVE_WORKER if open_native else ""
-            yield self.case(f"{name} from the start: availability", f"the tools offered with {json.dumps(changes)} before discovery",
-                            {"trial": [], "native": TOOLS if open_native else []},
-                            lambda t=trial, n=native: {"trial": t()["steps"][0], "native": n()["steps"][0]}, blocks)
-            yield self.case(f"{name} from the start: dispatch", f"three valid calls with {json.dumps(changes)} before discovery",
+            yield self.both(f"{name} from the start: availability", f"the tools offered with {json.dumps(changes)} before discovery",
+                            {"trial": [], "native": TOOLS if open_native else []}, lambda t=trial: t()["steps"][0], lambda n=native: n()["steps"][0], blocks)
+            yield self.both(f"{name} from the start: dispatch", f"three valid calls with {json.dumps(changes)} before discovery",
                             {"trial": WITHHELD, "native": NATIVE_ANSWERED if open_native else UNREGISTERED},
-                            lambda t=trial, n=native: {"trial": self.dispatched(t()["steps"][1:], t()), "native": self.dispatched(n()["steps"][1:], n(), work)},
-                            blocks)
+                            lambda t=trial: self.dispatched(t()["steps"][1:], t()), lambda n=native: self.dispatched(n()["steps"][1:], n(), work), blocks)
         unchecked = Once(lambda: home.run(self.unchecked, [["offered", *TOOLS], *calls], starts["Kanban run"]))
         yield self.case("control: no availability checks", "the same tools declared without availability checks, in a Kanban run from the start",
                         {"checked": [], "offered": TOOLS, "dispatch": WITHHELD},
@@ -573,12 +616,12 @@ class Mode:
             return {when: self.dispatched(found[start:start + 3], side(), shown) for when, start in (("before", 1), ("during", 6), ("removed", 14))}
 
         always = dict.fromkeys(("before", "at once", "asked again", "removed"), TOOLS)
-        yield self.case(f"{name} after discovery: availability", given, {"trial": {**always, "asked again": TOOLS if missed else []}, "native": always},
-                        lambda: {"trial": availability(trial), "native": availability(native)}, UNSEEN if missed else KEPT)
+        yield self.both(f"{name} after discovery: availability", given, {"trial": {**always, "asked again": TOOLS if missed else []}, "native": always},
+                        lambda: availability(trial), lambda: availability(native), UNSEEN if missed else KEPT)
         answers = dict.fromkeys(("before", "during", "removed"), ANSWERED)
-        yield self.case(f"{name} after discovery: dispatch", given,
+        yield self.both(f"{name} after discovery: dispatch", given,
                         {"trial": {**answers, "during": ANSWERED if missed else WITHHELD}, "native": dict.fromkeys(answers, NATIVE_ANSWERED)},
-                        lambda: {"trial": dispatch(trial, effects), "native": dispatch(native, work)}, UNSEEN if missed else "")
+                        lambda: dispatch(trial, effects), lambda: dispatch(native, work), UNSEEN if missed else "")
 
     def failures(self, home: Home) -> Iterator[check.Case]:
         """Last, because the board does not survive it."""

@@ -183,6 +183,14 @@ class TestProbe(unittest.TestCase):
         self.assertEqual(found, {"reply": {"ok": True}, "pid": 5, "watched": True, "seen": [], "approvals": 0,
                                  "changed": ["a.db:t", "broken.db", "new"]})
 
+    def test_evidence_integrity_a_malformed_answer_of_the_witness_ends_nothing(self) -> None:
+        probe = host_probe.Calls.__new__(host_probe.Calls)
+        probe.run = "vr_1"
+        for text in ("not JSON", "[]", "null", '"text"'):
+            probe.registry = mock.Mock(dispatch=mock.Mock(return_value=text))
+            with self.subTest(text=text):
+                self.assertEqual((probe.witness("prepare"), probe.run), ({}, "vr_1"))
+
 
 class TestSnapshots(unittest.TestCase):
     """The native pins and the host probe look at a home in ways of their own, and put names in for ids and paths alike."""
@@ -265,6 +273,17 @@ class TestHome(unittest.TestCase):
         with self.assertRaisesRegex(check.Refused, "REASON"):
             home.run(Path("/trial"), [])
 
+    def test_evidence_integrity_a_malformed_first_record_is_no_run(self) -> None:
+        sound = {"pid": 20, "package": "factonio", "origin": "/p/src/factonio/x.py"}
+        for steps in ([{**sound, "origin": None}], [{**sound, "pid": "20"}], [{"error": "synthetic"}], ["text"], [None], [], None):
+            home, fixture = self.home()
+            fixture.probed.return_value[0]["steps"] = steps
+            with self.subTest(steps=steps), self.assertRaisesRegex(check.EvidenceError, "malformed|every step"):
+                home.run(Path("/trial"), [])
+        home, _ = self.home()  # a sound first record, and none of the step that was asked for
+        with self.assertRaisesRegex(check.EvidenceError, "every step"):
+            home.run(Path("/trial"), [["offered"]])
+
     def test_a_second_load_counts_only_where_the_host_was_stopped(self) -> None:
         notes = [{"event": "loaded", "pid": 20}, {"event": "loaded", "pid": 21}]
         for restarted, expected in ((True, notes[:1]), (False, notes)):
@@ -296,6 +315,39 @@ class TestSuite(unittest.TestCase):
             cases = self.mode().sessions(mock.Mock(run=run), {})
             with self.subTest(checked=checked):
                 self.assertEqual(next(c.result for c in cases if c.name == "availability checks"), result)
+
+    def test_evidence_integrity_each_side_of_a_read_is_judged_without_the_other(self) -> None:
+        read, refusal = host_reads._panel_reads()[0], host_reads.BOARD_REFUSALS[0]
+        probe, reached = {"pid": 10, "plugin_host_pid": None}, [f"domain {host_reads.DOMAIN[read.tool]}"]
+        sound, wrong, other = _step(read.reply, seen=reached), _step({"ok": True}, seen=reached), _step({"ok": True})
+
+        def judged(trial: Any, native: Any, refused: bool = False) -> str:
+            look = lambda step: lambda: (probe, step)  # noqa: E731
+            mode = self.mode()
+            return (mode.refusal(refusal, look(trial), look(native)) if refused else mode.read(read, look(trial), look(native))).result
+
+        self.assertEqual(judged(sound, sound), check.EXPECTED)
+        for bad in (_step(read.reply, seen=None), _step(read.reply, seen=[1]), _step(read.reply, approvals=None), "text"):
+            for trial, native, result in ((bad, sound, check.NO_EVIDENCE), (sound, bad, check.NO_EVIDENCE), (bad, bad, check.NO_EVIDENCE),
+                                          (bad, wrong, check.UNEXPECTED), (wrong, bad, check.UNEXPECTED)):
+                with self.subTest(trial=trial, native=native):
+                    self.assertEqual(judged(trial, native), result)
+            self.assertEqual((judged(bad, other, True), judged(other, bad, True)), (check.UNEXPECTED, check.UNEXPECTED))
+
+    def test_evidence_integrity_native_is_measured_after_a_trial_without_evidence(self) -> None:
+        def run(directory: Path, steps: list[Any], *_: Any, **__: Any) -> dict[str, Any]:
+            if directory != Path("/p"):
+                raise check.EvidenceError("the witness's preparation is malformed: origin")
+            return {"pid": 10, "plugin_host_pid": None, "checked": ["drift"], "run": "vr_2", "steps": [_step({"ok": True}) for _ in steps]}
+
+        home = mock.Mock(run=run, board=mock.Mock(names={"open-c1-anthropic": "t_1"}))
+        for part, cases in (("sessions", self.mode().sessions(home, {})), ("boards", self.mode().boards(home))):
+            found = {case.name: case.result for case in cases}
+            with self.subTest(part=part):
+                self.assertIn(check.UNEXPECTED, {result for name, result in found.items() if name.startswith("factonio_")})
+                self.assertNotIn(check.EXPECTED, found.values())
+            if part == "sessions":  # one asks for an id that only the trial could give
+                self.assertEqual((found["a run of another process"], found["availability checks"]), (check.NO_EVIDENCE, check.UNEXPECTED))
 
     def workers(self, offered: list[str], reply: Any) -> Iterator[check.Case]:
         def run(directory: Path, steps: list[Any], *_: Any, **__: Any) -> dict[str, Any]:
