@@ -53,7 +53,7 @@ def _client() -> Any:
 
 
 def _row(row_id: str, ts: str, decision: str = "note", *, actor: str = "orchestrator", why: str = "w",
-         evidence: Optional[dict[str, Any]] = None, result: str = "", workstream: str = "", repo: str = "",
+         evidence: Optional[dict[str, Any]] = None, result: str = "", workstream: Any = "", repo: str = "",
          card: str = "", phase: str = "build", supersedes: Optional[str] = None) -> tuple[Any, ...]:
     return (row_id, ts, workstream, repo, phase, card, actor, decision, why, json.dumps({"x": 1} if evidence is None else evidence),
             result, supersedes)
@@ -64,6 +64,18 @@ def _insert(rows: Iterable[tuple[Any, ...]]) -> None:
 
     with closing(store.connect()) as conn:
         conn.executemany(INSERT, list(rows))
+        conn.commit()
+
+
+def _untype_workstreams() -> None:
+    """Let the store's Workstream column keep an integer, a real and NULL as they are: its TEXT affinity turns a number into
+    text, and NOT NULL refuses the last."""
+    from factonio.trail import store
+
+    with closing(store.connect()) as conn:
+        conn.execute("PRAGMA writable_schema=ON")
+        conn.execute("UPDATE sqlite_master SET sql = replace(sql, 'workstream TEXT NOT NULL', 'workstream') WHERE name = 'decisions'")
+        conn.execute("PRAGMA writable_schema=RESET")
         conn.commit()
 
 
@@ -118,27 +130,64 @@ def _assert_v2_error(case: unittest.TestCase, res: Any, status: int, code: str) 
 
 
 class TestOneWorkstreamsFlags(unittest.TestCase):
+    """The audit rows one Workstream's read finds are the ones the audit of everything serves under its name."""
+
+    # What a row can store as its Workstream. Some read as the same text (7 and "7"), which the audit takes for one scope.
+    TEXT = ("ws-a", "ws-b", "ws-a\x1b[1m", "\x07ws-b", "ws-\x00a", " ws-a", "ws-a ", "WS-A", "ws-a/x", "7", "1.5", "b'ws-a'", "")
+    OTHER = (b"ws-a", b"\xff\x00bad", b"", 7, 0, 1.5, float("inf"))
+    ASKED = ("ws-a", "ws-b", "ws-c", "WS-A", "7", "1.5", "0", "inf", "Inf")
+
+    def compare(self, conn: sqlite3.Connection) -> int:
+        whole, seen = ledger.audit_by_workstream(ledger.flagged_on(conn, {})), 0
+        self.assertLessEqual(set(whole), set(self.ASKED))
+        for name in self.ASKED:
+            own = ledger.audit_by_workstream(ledger.flagged_on(conn, {}, name)).get(name, [])
+            self.assertEqual(own, whole.get(name, []), name)
+            seen += len(own)
+        return seen
+
     def test_they_are_the_rows_the_whole_audit_serves_under_its_name(self):
-        rng, names = random.Random(909), ("ws-a", "ws-b", "ws-a\x1b[1m", "\x07ws-b", " ws-a", "ws-a/x", "")
-        seen = 0
-        for case in range(25):
-            with self.subTest(case=case), isolated_hermes_home():
+        rng, seen, kept = random.Random(909), 0, set[str]()
+        for case in range(45):
+            kind = ("typed", "untyped", "legacy")[case % 3]
+            names: tuple[Any, ...] = (*self.TEXT, *self.OTHER, *((None,) if kind == "untyped" else ()))
+            with self.subTest(case=case, kind=kind), isolated_hermes_home():
                 rows: list[tuple[Any, ...]] = []
-                for n in range(40):
+                for n in range(60):
                     rows.append(_row(
                         f"d_{n}", _ts(rng.randrange(30)), rng.choice(("note", "approve", "archive_workstream", "override_gate")), workstream=rng.choice(names),
                         why=rng.choice(("w", "")), result=rng.choice(("", "blocked", "fail", "pass", "resolved", "archived", "error")),
                         phase=rng.choice(("build", "verify", "escape")), card=rng.choice(("", "t_1", "t_2")), repo=rng.choice(("r", "s")),
                         evidence=rng.choice(({}, {"x": 1}, {"change_id": 7}, {"pr_number": 8}, {"archived_card_ids": ["t_1"], "change_ids": [7]})),
                         supersedes=f"d_{rng.randrange(n)}" if n and rng.random() < 0.2 else None))
+                if kind == "untyped":
+                    _untype_workstreams()
                 _insert(rows)
+                if kind == "legacy":
+                    _to_legacy_tenant_store()
                 with ledger.open_trail() as conn:
-                    whole = ledger.audit_by_workstream(ledger.flagged_on(conn, {}))
-                    for name in ("ws-a", "ws-b", "ws-c"):
-                        own = ledger.audit_by_workstream(ledger.flagged_on(conn, {}, name)).get(name, [])
-                        self.assertEqual(own, whole.get(name, []))
-                        seen += len(own)
-        self.assertGreater(seen, 100)
+                    kept.update(t for (t,) in conn.execute(f"SELECT typeof({ledger.trail.workstream_column(conn, 'decisions')}) FROM decisions"))
+                    seen += self.compare(conn)
+        self.assertGreater(seen, 200)
+        self.assertEqual(kept, {"text", "blob", "integer", "real", "null"})
+
+    def test_more_odd_names_than_one_statement_takes_parameters(self):
+        odd = [f(n) for n in range(400) for f in (lambda n: f"ws {n}", lambda n: f"ws-{n}".encode(), lambda n: f"ws-a{chr(7) * (n + 1)}")]
+        with isolated_hermes_home():
+            _insert(_row(f"d_{n}", _ts(n), "approve", phase="verify", workstream=name) for n, name in enumerate([*odd, "ws-a", "ws-b"]))
+            with ledger.open_trail() as conn:
+                conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+                self.assertEqual(self.compare(conn), 402)  # 400 stored names publish as "ws-a"
+
+    def test_a_name_that_is_not_utf_8_text_fails_both_reads(self):
+        for stored in (b"ws-\xff", b"\xff\x00bad"):
+            with self.subTest(stored=stored), isolated_hermes_home():
+                _insert([_row("d_1", _ts(1), "approve", phase="verify", workstream="ws-a")])
+                with closing(sqlite3.connect(ledger.trail.trail_db_path())) as conn, conn:
+                    conn.execute("INSERT INTO decisions(id, ts, workstream, decision) VALUES ('d_2', ?, CAST(? AS TEXT), 'note')", (_ts(2), stored))
+                for name in (None, "ws-a", "ws-b"):
+                    with ledger.open_trail() as conn, self.assertRaisesRegex(sqlite3.OperationalError, "Could not decode to UTF-8"):
+                        ledger.flagged_on(conn, {}, name)
 
 
 class TestCursorAndQuery(unittest.TestCase):

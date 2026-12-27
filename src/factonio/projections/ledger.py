@@ -475,11 +475,10 @@ def _own_flags(conn: sqlite3.Connection, workstream: str) -> dict[str, list[str]
     """`_audit_flags` of every row that can be served under ``workstream``: those that store it, and those under a name
     only redaction can turn into it (`_prefilter`)."""
     col = trail.workstream_column(conn, "decisions")
-    names = [r[0] for r in conn.execute(  # one index step per distinct name, however many rows each has
+    names = (  # one index step per distinct name, however many rows each has; selected in SQL, so none is decoded or bound
         f"WITH RECURSIVE names(name) AS (SELECT min({col}) FROM decisions UNION ALL SELECT (SELECT min({col}) FROM decisions "
-        f"WHERE {col} > names.name) FROM names WHERE names.name IS NOT NULL) SELECT name FROM names WHERE name <> ''")]
-    may_be = [n for n in names if n == workstream or not _SQL_SLUG_RE.fullmatch(n)]
-    return _kinds(findings_stored_under(conn, may_be))
+        f"WHERE {col} > names.name) FROM names WHERE names.name IS NOT NULL) SELECT name FROM names WHERE name <> '' AND {_may_be('name')}")
+    return _kinds(findings_stored_under(conn, names, (workstream,)))
 
 
 def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapping[str, Any]],
@@ -556,6 +555,12 @@ def _resolve_repo(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]
 _SQL_SLUG_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
+def _may_be(column: str) -> str:
+    """The SQL condition that ``column`` can publish as the slug bound to its one parameter (see `_prefilter`)."""
+    return (f"({column} = ? OR typeof({column}) <> 'text' OR {column} GLOB '*[^A-Za-z0-9._-]*'"
+            f" OR length(CAST({column} AS BLOB)) <> length({column}))")
+
+
 def _prefilter(query: LedgerQuery, col: str) -> tuple[str, tuple[str, ...]]:
     """``(sql_where, params)``: a superset of the ``workstream`` / ``repo`` filters of `matches` (which stays
     authoritative). A stored text made only of ``[A-Za-z0-9._-]`` publishes as itself or with a bracketed placeholder,
@@ -565,8 +570,7 @@ def _prefilter(query: LedgerQuery, col: str) -> tuple[str, tuple[str, ...]]:
     clauses, params = [], []
     for column, value in ((col, query.workstream), ("repo_slug", query.repo)):
         if value is not None and _SQL_SLUG_RE.fullmatch(value):
-            clauses.append(f"({column} = ? OR typeof({column}) <> 'text' OR {column} GLOB '*[^A-Za-z0-9._-]*'"
-                           f" OR length(CAST({column} AS BLOB)) <> length({column}))")
+            clauses.append(_may_be(column))
             params.append(value)
     return (" WHERE " + " AND ".join(clauses) if clauses else ""), tuple(params)
 

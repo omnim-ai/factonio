@@ -12,6 +12,7 @@ from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import WORKER_ORIGINS, worker_origin
+from tests.test_v2_trail_ledger import _untype_workstreams
 from tests.test_v2_workstreams import API, _client
 from tests.test_work_active import DAG, _build, _entry, _insert, _item, _merge, _start, _store
 
@@ -270,7 +271,7 @@ class TestWorker(Route):
                     self.assertEqual((body["count"], body["review"], body["disabled_reason"]), (1, None, work_done.WORKER_REASON))
 
 
-def _row(home: Path, name: str, workstream: str, *, decision: str = "note", phase: str = "build", result: str = "", evidence: str = '{"note": "y"}',
+def _row(home: Path, name: str, workstream: Any, *, decision: str = "note", phase: str = "build", result: str = "", evidence: str = '{"note": "y"}',
          supersedes: Optional[str] = None, count: int = 1) -> None:
     """``count`` Decision Trail rows ``name``-0.. as stored, whatever a writer would refuse."""
     with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
@@ -325,6 +326,35 @@ class TestOneWorkstreamsRead(Route):
                 "own": ["own-escalated-0", "own-open-0"], "settled": [], "elsewhere": [], "corrected": ["corrected-fix-0"], "styled": ["styled-was-0"], "clean": []})
             self.assertEqual({e["workstream"]: e["pin"] for e in self.review()["entries"]}, {
                 n: api._reviewed.standing(n).pin for n in (*self.AUDITED, "ws-fin")})
+
+    def test_a_row_under_any_stored_name_leaves_each_read_as_the_read_of_everything(self) -> None:
+        """The detail route, and the check of a target inside its write transaction, with one more such row each time."""
+        stored = (b"plain", b"\xff\x00bad", b"own", 7, 1.5, None, "", "OWN", " own", "own ", "own\x1b[0m", "ow\x00n")
+        with self.store() as home:
+            _untype_workstreams()
+            self.seed(home)
+            api = _client()[0]
+            load = api._projection_workstreams.load_scope
+            for i, value in enumerate(stored):
+                _row(home, f"odd{i}", value, decision="approve", phase="verify")
+                _row(home, f"odd{i}-stopped", value, result="blocked")
+                memo.clear()
+                whole = {v[0]["workstream"]: v for v in load(None).views}
+                for name in ("own", "clean"):
+                    with self.subTest(stored=value, name=name):
+                        memo.clear()
+                        res = self.client.get(f"{API}/v2/workstreams/{name}")
+                        self.assertEqual(res.status_code, 200, res.text)
+                        self.assertEqual(res.json()["audit_count"], len(whole[name][1]["audit"]))
+                        self.assertEqual(load(only=name).views, [whole[name]])
+                        with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db", isolation_level=None)) as conn:
+                            conn.row_factory = sqlite3.Row
+                            conn.execute("BEGIN IMMEDIATE")
+                            self.assertIsNotNone(workstream_done._snapshot(name, home / "kanban.db", conn))
+                            self.assertEqual(api._reviewed.standing(name, trail_conn=conn).group, "finished")
+                            conn.execute("ROLLBACK")
+            shown = {a["id"] for a in whole["own"][1]["audit"] if a["id"].startswith("odd")}
+            self.assertEqual(shown, {f"odd{i}{s}-0" for i in (10, 11) for s in ("", "-stopped")})  # only redaction turns these into "own"
 
     def test_its_audit_rows_are_never_taken_for_all_of_them(self) -> None:
         with self.store() as home:
