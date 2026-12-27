@@ -46,12 +46,16 @@ _CARDS_SQL = (f"SELECT t.id, t.status, t.assignee, t.{WORKSTREAM_SELECT}, t.sess
               "t.current_run_id IS NOT NULL AND r.ended_at IS NULL AS run_live "
               "FROM tasks t LEFT JOIN task_runs r ON r.id = t.current_run_id WHERE t.id IN ({placeholders})")
 _PAYLOAD = f"CASE WHEN kind IN ('{rules.GUARD_EVENT}', 'status') THEN substr(payload, 1, 256) END"
-# Walks ``idx_events_task`` from its newest end, so a Card's older history is never read.
-_EVENTS_SQL = (f"SELECT id, kind, {_PAYLOAD}, created_at FROM task_events WHERE task_id = ? AND created_at >= ? "
-               "ORDER BY created_at DESC, id DESC LIMIT ?")
+_DECIDES = f"kind NOT IN ({', '.join(repr(k) for k in sorted(rules.NEUTRAL))})"
 # The latest deciding event of the window (``max(id)`` picks its row; ``+`` keeps the walk on ``idx_events_task``'s range).
 _DECISION_SQL = (f"SELECT max(+id), kind, {_PAYLOAD}, created_at FROM task_events WHERE task_id = ? AND created_at >= ? "
-                 f"AND created_at <= ? AND kind NOT IN ({', '.join(repr(k) for k in sorted(rules.NEUTRAL))})")
+                 f"AND created_at <= ? AND {_DECIDES}")
+# By event id, on Hermes's ``idx_events_non_heartbeat``: a deciding event written after that one, whatever time it carries,
+# and the newest ones before it. A heartbeat alone supersedes nothing here: it needs a claim, which is its own event.
+_LATER_SQL = (f"SELECT id, kind, {_PAYLOAD}, created_at FROM task_events WHERE task_id = ? AND id > ? "
+              f"AND kind != 'heartbeat' AND {_DECIDES} ORDER BY id LIMIT 1")
+_BEFORE_SQL = (f"SELECT id, kind, {_PAYLOAD}, created_at FROM task_events WHERE task_id = ? AND id > ? AND id < ? "
+               "AND kind != 'heartbeat' ORDER BY id DESC LIMIT ?")
 
 
 def _now() -> float:
@@ -92,13 +96,13 @@ def _candidates(conn: sqlite3.Connection, ids: Sequence[str]) -> list[dict[str, 
 
 
 def _events(conn: sqlite3.Connection, card_id: str, mark: Optional[rules.Mark], now: float) -> list[rules.Event]:
-    """The Card's newest events, plus the window's latest deciding one when neutral traffic pushed it out of them."""
-    since = 0 if mark is None else mark.guard_at - rules.WINDOW_S
-    events = [rules.Event(*r) for r in conn.execute(_EVENTS_SQL, (card_id, since, rules.MAX_EVENTS + 1))]
-    if rules.decision_unseen(events, now):
-        row = conn.execute(_DECISION_SQL, (card_id, int(now) - rules.WINDOW_S, int(now))).fetchone()
-        events += [rules.Event(*row)] if row[0] is not None else []
-    return events
+    """The window's latest deciding event with one written after it, if any, else with those before it back to ``mark``."""
+    row = conn.execute(_DECISION_SQL, (card_id, int(now) - rules.WINDOW_S, int(now))).fetchone()
+    if row[0] is None:
+        return []
+    others = conn.execute(_LATER_SQL, (card_id, row[0])).fetchall() or conn.execute(
+        _BEFORE_SQL, (card_id, 0 if mark is None else mark.guard_id, row[0], rules.MAX_EVENTS)).fetchall()
+    return [rules.Event(*r) for r in (row, *others)]
 
 
 def _held(conn: sqlite3.Connection, board: _Board, ids: Sequence[str], marks: Callable[[], Marks], clock: Clock) -> list[_Held]:
@@ -154,8 +158,9 @@ def _reserve(ctx: Any, board: _Board, card_id: str, scope_of: ScopeOf, clock: Cl
         if not rules.in_scope(item.look, scopes.get(item.card["workstream"], rules.Scope("unknown"))):
             return None
         text = rules.request_text(board.label, item.card["workstream"], card_id)
-        key = _route(ctx, conn, item.card) if item.look.proven and text is not None else None
-        row = item.row("unknown" if not item.look.proven else "unroutable" if key is None else "reserved")
+        first = rules.may_ask(item.look, item.mark)
+        key = _route(ctx, conn, item.card) if first and text is not None else None
+        row = item.row("unknown" if not first else "unroutable" if key is None else "reserved")
         store.put(tx, board.generation, row)
     return None if key is None or text is None else (row, key, text)
 

@@ -534,7 +534,7 @@ def _rename_legacy_workstream_columns(conn: sqlite3.Connection) -> None:
         conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_workstream_ts ON {table}(workstream, ts)")
 
 
-def _is_current(conn: sqlite3.Connection) -> bool:
+def is_current(conn: sqlite3.Connection) -> bool:
     """At `SCHEMA_VERSION` with `GOVERNING_INDEX`, or newer: nothing for `_migrate` to do."""
     version = _schema_version(conn)
     return version > int(SCHEMA_VERSION) or (version == int(SCHEMA_VERSION) and conn.execute(
@@ -548,7 +548,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     column of `decisions` and `metric_snapshots` to `workstream`, both in place (rows and the append-only triggers are
     preserved); v5 adds the append-only `decision_idempotency` table and v6 `retry_continuations`. `GOVERNING_INDEX` is
     added to any of them."""
-    if _is_current(conn):
+    if is_current(conn):
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -567,7 +567,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 """,
                 (SCHEMA_VERSION, now_iso()),
             )
-        if not _is_current(conn):
+        if not is_current(conn):
             conn.execute(GOVERNING_INDEX)
         conn.commit()
     except BaseException:
@@ -579,7 +579,7 @@ def _initialized(conn: sqlite3.Connection) -> bool:
     """Already WAL at the current schema version: no exclusive init step (or init lock) needed."""
     try:
         wal = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
-        return wal and _is_current(conn)
+        return wal and is_current(conn)
     except sqlite3.OperationalError as exc:
         if _is_transient(exc):
             raise
@@ -630,7 +630,7 @@ def open_store(path: Path, *, create: bool = False) -> sqlite3.Connection:
                                    check=_schema_problem, busy_s=busy_ms / 1000, write_probe=False)
             if problem is not None:
                 raise StoreProblem(path.name, problem)
-            if not _is_current(conn):
+            if not is_current(conn):
                 with _init_guard(path):
                     _migrate(conn)  # a complete older schema, migrated in place; never an initialization
             return conn

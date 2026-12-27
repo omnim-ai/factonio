@@ -212,13 +212,13 @@ _OPEN = ("status < 'archived'", "status > 'archived' AND status < 'done'", "stat
 _OPEN_HOLDS_SQL = ("SELECT id, idempotency_key, assignee, status FROM tasks WHERE ("
                    + " OR ".join(f"(assignee {none} AND {s})" for none in ("IS NULL", "= ''") for s in _OPEN)
                    + f") AND +{KANBAN_WORKSTREAM_COLUMN} = ? AND +idempotency_key LIKE ?")
-# A pause's hold Cards by key. Hermes takes ``completed_at`` before it waits for the write lock, the ``completed`` event's
-# time under it, so only the event's shows that a refusal came after the release.
-_PAUSE_HOLDS_SQL = (f"SELECT idempotency_key, assignee, status, result, completed_at, max(completed_at, coalesce((SELECT "
-                    f"max(e.created_at) FROM task_events e WHERE e.task_id = tasks.id AND e.kind = 'completed' AND "
-                    f"e.created_at >= tasks.completed_at), completed_at)) AS released_at FROM tasks WHERE "
-                    f"(idempotency_key = ? OR (idempotency_key > ? AND idempotency_key < ?)) "
-                    f"AND +{KANBAN_WORKSTREAM_COLUMN} = ?")
+# A pause's hold Cards by key, each with its ``completed`` event. That is written under the board's write lock, so its id
+# orders the release among the board's other events. Hermes may prune it from an old finished Card; ``completed_at`` stays.
+_PAUSE_HOLDS_SQL = (f"SELECT idempotency_key, assignee, status, result, completed_at, e.id AS released_event, "
+                    f"coalesce(e.created_at, completed_at) AS released_at FROM tasks LEFT JOIN task_events e ON e.id = "
+                    f"(SELECT id FROM task_events WHERE task_id = tasks.id AND kind = 'completed' AND kind != 'heartbeat' "
+                    f"ORDER BY id DESC LIMIT 1) WHERE (idempotency_key = ? OR (idempotency_key > ? AND "
+                    f"idempotency_key < ?)) AND +{KANBAN_WORKSTREAM_COLUMN} = ?")
 
 
 def open_hold_rows(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any]]:

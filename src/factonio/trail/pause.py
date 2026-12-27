@@ -20,6 +20,10 @@ from typing import Any, Callable, Iterable, Optional, TypeVar
 from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS
 from ..config.config import StoreProblem
 from .store import (
+    TrailUnavailable,
+    best_effort,
+    connect,
+    is_current,
     query_trail_ro,
     read_trail_snapshot,
     resolve_db_path,
@@ -57,6 +61,20 @@ def newest_on(conn: sqlite3.Connection, workstream: str, decisions: tuple[str, .
     row: Optional[sqlite3.Row] = conn.execute(f"{sql} ORDER BY ts DESC, seq DESC LIMIT 1",
                                               [workstream] * len(decisions)).fetchone()
     return row
+
+
+def require_indexed(workstream: Optional[str] = None, *, migrate: bool = False, db_path: Optional[Path] = None) -> None:
+    """`TrailUnavailable` unless `newest_on` finds its rows by index. A store from before `store.GOVERNING_INDEX` gets it
+    when a writer next opens it; with ``migrate`` this opens it so, and appends nothing."""
+    path = resolve_db_path(db_path)
+    with store_errors(workstream):
+        with closing(query_trail_ro(path)) as conn:
+            if is_current(conn):
+                return
+        if not migrate:
+            raise TrailUnavailable(f"the Decision Trail {path.name} waits for its next writer to add an index", workstream)
+        with best_effort():  # on the dispatch thread: a busy store waits for the next tick
+            connect(path, retry=False).close()
 
 
 def latest_on(conn: sqlite3.Connection, names: list[str]) -> dict[str, dict[str, Any]]:

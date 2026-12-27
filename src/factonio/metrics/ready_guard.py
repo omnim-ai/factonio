@@ -20,7 +20,7 @@ KIND = "ready_active_pr"
 GUARD_REASON = "active_pr"
 GUARD_EVENT = "respawn_guarded"
 WINDOW_S = 300  # a refusal older than this is stale
-MAX_EVENTS = 512  # newest events read per Card; a longer gap leaves the episode unproven unless it is remembered
+MAX_EVENTS = 512  # events read per Card up to its refusal; past them, whether it left Ready in between is unproven
 
 Notification = Literal["not_attempted", "unroutable", "refused", "unknown", "accepted"]
 Receipt = Literal["reserved", "unroutable", "refused", "unknown", "accepted"]
@@ -57,16 +57,23 @@ class Mark(NamedTuple):
     receipt: str
 
 
+class Release(NamedTuple):
+    """What ended the Workstream's last pause. ``event``: that board event, ``None`` when Hermes no longer keeps it."""
+
+    event: Optional[int]
+    at: int
+
+
 class Scope(NamedTuple):
-    """The Workstream's governing state on this board. ``resumed_at``: when its last pause was released, if it had one."""
+    """The Workstream's governing state on this board, with the release of its last pause, if it had one."""
 
     state: Literal["open", "closed", "unknown"]  # closed: paused, or its Cards live on another board
-    resumed_at: Optional[float] = None
+    release: Optional[Release] = None
 
 
 class Look(NamedTuple):
-    """A current refusal. ``due``: its episode has no decided request yet, or cannot be told from an earlier one
-    (``proven`` false), which is remembered but never asked about."""
+    """A current refusal. ``due``: its episode has no decided request yet, or cannot be told from the remembered one.
+    ``proven``: the events read show that it is the remembered episode, or where it began."""
 
     episode: str
     guard_id: int
@@ -95,15 +102,9 @@ def _exits(event: Event) -> bool:
     return event.kind in _EXITS
 
 
-def decision_unseen(events: Sequence[Event], now: float) -> bool:
-    """May a left-out event decide? ``events`` as read, newest first: all neutral, and the oldest one inside the window. An
-    older one shows that the whole window was read; a future or malformed one, that a later event may be left out."""
-    return (len(events) > MAX_EVENTS and all(e.kind in NEUTRAL for e in events)
-            and type(events[-1].at) is int and 0 <= int(now) - events[-1].at <= WINDOW_S)
-
-
 def _current_guard(events: Sequence[Event], now: float) -> Optional[Event]:
-    """The newest deciding event when it is a valid recent ``active_pr`` refusal; never one behind it."""
+    """The newest deciding event when it is a valid recent ``active_pr`` refusal; never one behind it. The board's event
+    order says which is newest, the clock only whether it is recent."""
     newest = next((e for e in events if e.kind not in NEUTRAL), None)
     if newest is None or newest.kind != GUARD_EVENT or _payload(newest).get("reason") != GUARD_REASON:
         return None
@@ -112,9 +113,9 @@ def _current_guard(events: Sequence[Event], now: float) -> Optional[Event]:
 
 def look(events: Sequence[Event], mark: Optional[Mark], now: float, *, board: str, workstream: str, card_id: str
          ) -> Optional[Look]:
-    """The current refusal of one Card, ``None`` without one. ``events``: its newest ones, at most ``MAX_EVENTS + 1``,
-    reaching back past ``mark`` when there is one, and the decision `decision_unseen` asked for; more than ``MAX_EVENTS``
-    show that older events were left out. The remembered refusal itself needs no history: nothing lies between."""
+    """The current refusal of one Card, ``None`` without one. ``events``: its newest deciding one and those before it, back
+    to ``mark`` when there is one; more than ``MAX_EVENTS`` show that older events were left out. The remembered refusal
+    itself needs no history: nothing lies between."""
     whole = len(events) <= MAX_EVENTS
     ordered = sorted(events, key=lambda e: e.id, reverse=True)
     guard = _current_guard(ordered, now)
@@ -130,9 +131,19 @@ def look(events: Sequence[Event], mark: Optional[Mark], now: float, *, board: st
                 whole or left is not None)
 
 
+def may_ask(found: Look, mark: Optional[Mark]) -> bool:
+    """Would a request for this episode certainly be its first? Yes when nothing is remembered of the Card, because every
+    request is remembered before it is made; otherwise only when the episode is proven."""
+    return mark is None or found.proven
+
+
 def in_scope(found: Look, scope: Scope) -> bool:
-    """May this refusal be acted on: the Workstream is open here, and the Card was refused after any pause ended?"""
-    return scope.state == "open" and (scope.resumed_at is None or found.guard_at > scope.resumed_at)
+    """May this refusal be acted on: the Workstream is open here, and the Card was refused after any pause ended? The
+    board's event order decides that, whatever the clock did, but the release's own second never counts."""
+    if scope.state != "open" or scope.release is None:
+        return scope.state == "open"
+    event, at = scope.release
+    return found.guard_at > at if event is None else found.guard_id > event and found.guard_at != at
 
 
 def is_shown(found: Look, scope: Scope) -> bool:
@@ -170,7 +181,7 @@ def request_text(board: str, workstream: str, card_id: str) -> Optional[str]:
 
 def notification_of(found: Look, mark: Optional[Mark], *, readable: bool) -> Notification:
     """What became of the episode's request. ``readable``: the store of receipts could be read."""
-    if not readable or not found.proven:
+    if not readable or not may_ask(found, mark):
         return "unknown"
     if found.due or mark is None:
         return "not_attempted"

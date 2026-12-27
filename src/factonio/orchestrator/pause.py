@@ -41,8 +41,8 @@ from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX, St
 from ..foundation.vocabulary import RESUME_CARD_KEY_PREFIX, RESUME_WORKSTREAM_DECISION, WORKSTREAM_BOARD_DECISION
 from ..metrics.kpi import card_expected_head
 from ..trail import log_decision_once, query_decisions_by_name
-from ..trail.pause import (decision_row, histories_on, latest_on, origin_board_on, origin_on, pause_row, require_writable,
-                           rows_by_id_on)
+from ..trail.pause import (decision_row, histories_on, latest_on, origin_board_on, origin_on, pause_row, require_indexed,
+                           require_writable, rows_by_id_on)
 from ..trail.store import (
     WorkstreamUnrecorded,
     bootstrap_store,
@@ -67,7 +67,7 @@ from ..verification.pause import (
     is_hold,
     listed_state,
     open_hold_pauses, open_holds, pause_refusal,
-    released_at, released_pauses, resumed_pause_id, review_href, settled_state,
+    release_of, released_pauses, resumed_pause_id, review_href, settled_state,
 )
 from .pause_owner import WorkstreamArchived, archived, listed_holds, open_hold_rows, pause_hold_rows
 
@@ -180,18 +180,13 @@ def board_errors(workstream: str) -> Iterator[None]:
         raise CardStateUnknown(f"the board kanban.db is {store_problem(exc)} ({exc})", workstream) from None
 
 
-def _read_board(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any]]:
-    with board_errors(workstream):
-        return workstream_tasks(conn, workstream)
-
-
 def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
-    """``{paused, decision, board, released_at}`` of ``workstream`` from its newest pause / resume row, checked against
+    """``{paused, decision, board, release}`` of ``workstream`` from its newest pause / resume row, checked against
     board ``conn``, of which it reads hold Cards only; `StateUnknown` when it cannot be established. Cards this very
     spawn created under its lock hold are not the Workstream's history. While a resume that recorded its row has not
     finished (`pause_state`), ``decision`` is the pause it resumes and ``resuming`` its resume row. ``board`` is the
     board the Workstream lives on (`recorded_board`), ``None`` for a Workstream the Trail has never seen, and
-    ``released_at`` when the resume released its pause (`verification.pause.released_at`)."""
+    ``release`` what ended the pause that was resumed (`verification.pause.release_of`)."""
     with board_errors(workstream):
         open_now = open_holds(open_hold_rows(conn, workstream))
     row, known, origin_board, has_origin = pause_row(workstream)
@@ -205,14 +200,18 @@ def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
                           partial(decision_row, workstream=workstream), open_now)
     if "unknown" in state:
         raise CardStateUnknown(state["unknown"], workstream)
-    return {**state, "board": board, "released_at": released_at(holds)}
+    return {**state, "board": board, "release": release_of(holds)}
 
 
 @contextmanager
-def checked_state(workstream: str, board: Optional[str] = None) -> Iterator[tuple[sqlite3.Connection, dict[str, Any]]]:
+def checked_state(workstream: str, board: Optional[str] = None, *, migrate: Optional[bool] = None
+                  ) -> Iterator[tuple[sqlite3.Connection, dict[str, Any]]]:
     """``(board connection, read_state)`` by the store checks of pause, resume and Card creation, read-only: a store that
-    refuses writes is unknown too."""
+    refuses writes is unknown too. With ``migrate`` given, a Trail without its governing index is never searched
+    (`trail.pause.require_indexed`): it is unknown (false), or gets the index first (true)."""
     with board_errors(workstream), open_board_ro(board) as conn:
+        if migrate is not None:
+            require_indexed(workstream, migrate=migrate)
         require_writable(workstream)
         yield conn, read_state(conn, workstream)
 
@@ -564,7 +563,7 @@ def governed_pause_snapshot(workstream: str, *, board: Optional[str] = None
         if not state["paused"]:
             return None, None
         with _pause_board(conn, row) as held_on:
-            tasks = _read_board(held_on, workstream)
+            tasks = workstream_tasks(held_on, workstream)
             held = held_ids(held_on, tasks)
             running = running_cards(held_on, tasks)
         governing = row_board(row) or board_file(conn)

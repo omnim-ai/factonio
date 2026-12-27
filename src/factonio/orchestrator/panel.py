@@ -14,7 +14,7 @@ from ..config.config import (
 from ..metrics import capture_metrics_snapshot, thread_cards
 from ..metrics.build_progress_evidence import build_progress_for_cards
 from ..metrics.card_activity import default_runs_root
-from ..metrics.ready_guard import Scope
+from ..metrics.ready_guard import Release, Scope
 from ..foundation.shared_reads import StoreChangedError
 from ..foundation.store_kanban import board_file, resolve_kanban_db_path
 from ..foundation.vocabulary import StateUnknown
@@ -256,23 +256,27 @@ def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, A
     return {"paused": summary is not None, "pause": summary}
 
 
-def governing_scope(workstream: str, board: Optional[str]) -> Scope:
+def governing_scope(workstream: str, board: Optional[str], *, migrate: bool = False) -> Scope:
     """Whether the Workstream lives on ``board`` and is not paused, for its held Ready Cards (dispatch tick and status), by
     the read `pause.governed_pause_snapshot` makes. ``unknown`` when no Trail row names its board, the state cannot be
-    established or a resume does not show when it released the pause; never raises for any."""
+    established or a resume does not show when it released the pause; never raises for any. A Trail from before its
+    governing index is not searched row by row: the tick (``migrate``) opens it as every writer does, which adds the
+    index once, and until some writer did, status reads ``unknown``."""
     from .pause import checked_state
 
     try:
-        with checked_state(workstream, board) as (conn, state):
+        with checked_state(workstream, board, migrate=migrate) as (conn, state):
             here = board_file(conn)
     except (StateUnknown, ValueError, sqlite3.Error, OSError):
         return Scope("unknown")
-    released = state["released_at"]
+    release = state["release"]
     if state["board"] is None or here is None:
         return Scope("unknown")
     if state["paused"] or state["board"] != here:
         return Scope("closed")
-    return Scope("unknown") if state["decision"] is not None and released is None else Scope("open", released)
+    if release is None:
+        return Scope("open" if state["decision"] is None else "unknown")
+    return Scope("open", Release(*release))
 
 
 def listed_paused(workstreams: Sequence[str], board: Optional[str] = None) -> dict[str, Optional[bool]]:
