@@ -447,6 +447,40 @@ class TestDashboardTargetsGuardHistory(_Case):
                     self._lost(v, "integ")
                     self.assertEqual(self._states(v), (["merged"] * 2, "merged", True))
 
+    def test_a_unit_and_its_release_read_at_the_same_time_are_proven(self) -> None:
+        import threading
+
+        from factonio.repos.gate_refresh import refresh_change_gate
+        from factonio.trail import gate_snapshots
+
+        write, both = gate_snapshots.write_gate_snapshot, threading.Barrier(2)
+
+        def together(snapshot: Any) -> Any:
+            with contextlib.suppress(threading.BrokenBarrierError):
+                both.wait(2)  # neither waits here for the other once only one at a time can be
+            return write(snapshot)
+
+        with _forge_clock(60), _board() as v:
+            self._plan(v, 2)
+            v.ready_to_land()
+            self._merged_outside(v)
+            v.follow("integ")
+            v.deliver("two", 8)
+            v.release()
+            v._ask(v.upstream)
+            v.merge(v.changes[0])
+            done: list[bool] = []
+            reads = [threading.Thread(target=lambda fork=fork: done.append(refresh_change_gate(v.fx.slug, 7, target_repo=fork)[0]))
+                     for fork in ("me/app", None)]
+            with mock.patch("factonio.trail.gate_snapshots.write_gate_snapshot", together):
+                for read in reads:
+                    read.start()
+                for read in reads:
+                    read.join(60)
+            self.assertEqual((done, [m["change_id"] for m in self._proven()]), ([True] * 2, [7]))
+            self._lost(v, "integ")
+            self.assertTrue(self._states(v)[2])
+
     def test_another_branch_or_repository_delivers_for_nobody_here(self) -> None:
         with _forge_clock(60), _board() as v:
             self._plan(v, 1)

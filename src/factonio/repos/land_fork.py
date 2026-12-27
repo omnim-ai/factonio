@@ -534,7 +534,7 @@ def _settle(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, head: st
     if result["delete_branch"] and not _releases(route):  # the Unit's local branch only: every other branch stays
         result["worktree_cleanup"] = guarded_cleanup(fork.entry, route.source_branch, lambda: housekeep_branch(
             fork.entry, str(route.source_branch), result["verified_head_sha"], trigger="land", delete_branch=True))
-    if _retained(fork, result) and note("merged"):
+    if _kept(fork, result, note):
         result["ok"] = True
     else:
         result.update(trail_recorded=False, check="unrecorded", error=(
@@ -543,14 +543,14 @@ def _settle(decision: DeliveryDecision, fork: _Fork, live: ChangeMerge, head: st
     return result
 
 
-def _retained(fork: _Fork, result: Result) -> bool:
-    """Whether the Trail keeps what this landing shows of the releases that contain it, or that it contains. The merged row waits
-    for that, so landing again records both."""
+def _kept(fork: _Fork, result: Result, note: Note) -> bool:
+    """Whether the Trail has the merged row, and before it what this landing shows of the releases that contain it, or that it
+    contains: without that the row waits too, so landing again records both."""
     try:
-        retain_landing(fork.entry, result)
+        with retain_landing(fork.entry, result):
+            return note("merged")
     except (sqlite3.Error, OSError):
         return False
-    return True
 
 
 def _sync(fork: _Fork, route: DeliveryRoute, result: Result) -> None:

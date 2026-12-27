@@ -1,35 +1,43 @@
 """Keeps in the Trail what each merged release of a registration contains, while Git still has the commits (shell over
-`verification.delivery_history`). It runs before a merge on either target is itself kept, as a ``land_change`` row or a merged
-gate snapshot: when it fails (``sqlite3.Error``, ``OSError``) that merge stays unrecorded too, so the next look does both."""
+`verification.delivery_history`). Both context managers do so before their body keeps the merge itself, as a ``land_change`` row
+or a merged gate snapshot: when that fails (``sqlite3.Error``, ``OSError``) the merge stays unrecorded too, so the next look does
+both."""
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from contextlib import contextmanager
+from typing import Any, Iterator, Mapping, Sequence
 
 from ..trail import read_gate_snapshots_for_targets
-from ..trail.reserved_rows import record_containment, registration_rows
+from ..trail.reserved_rows import deliveries_held, record_containment, registration_rows
 from ..verification.delivery_history import History, change_key, counts_for, history_of, landed_in, proof_evidence, published_in
 from .publish_remote import contained_commits, present_commits
 
 Row = Mapping[str, Any]
 
 
-def retain_landing(entry: Row, evidence: Row) -> None:
-    """Before a ``land_change`` row with ``evidence`` says merged."""
-    rows = registration_rows(str(entry["slug"]))
-    _retain(entry, history_of(rows, _stored_gates(entry, rows), evidence))
+@contextmanager
+def retain_landing(entry: Row, evidence: Row) -> Iterator[None]:
+    """Around the ``land_change`` row with ``evidence`` that says merged."""
+    with deliveries_held():
+        rows = registration_rows(str(entry["slug"]))
+        _retain(entry, history_of(rows, _stored_gates(entry, rows), evidence))
+        yield
 
 
-def retain_read(entry: Row, snapshot: Row) -> bool:
-    """Before the ``snapshot`` of a merged Change is kept; whether that is a Change some Workstream delivers through a fork."""
-    if not entry.get("integration_repo"):
-        return False
-    rows, key = registration_rows(str(entry["slug"])), change_key(snapshot)
-    if not any(ev.get("target") and change_key(ev) == key for ev in published_in(rows)):
-        return False
-    others = [s for s in _stored_gates(entry, rows) if change_key(s) != key]
-    _retain(entry, history_of(rows, [*others, snapshot]))
-    return True
+@contextmanager
+def retain_read(entry: Row, snapshot: Row) -> Iterator[None]:
+    """Around the write of the ``snapshot`` of a merged Change. Nothing for one that no Workstream delivers through a fork."""
+    key = change_key(snapshot)
+    if not entry.get("integration_repo") or not any(
+            ev.get("target") and change_key(ev) == key for ev in published_in(registration_rows(str(entry["slug"])))):
+        yield
+        return
+    with deliveries_held():
+        rows = registration_rows(str(entry["slug"]))
+        others = [s for s in _stored_gates(entry, rows) if change_key(s) != key]
+        _retain(entry, history_of(rows, [*others, snapshot]))
+        yield
 
 
 def _stored_gates(entry: Row, rows: Sequence[Row]) -> list[dict[str, Any]]:

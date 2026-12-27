@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple, Optional, TypeVar
@@ -21,7 +22,7 @@ from ..foundation.vocabulary import (
     MERGE_ONLY_REQUEST, PUBLISH_INTENT_DECISION, RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION, stored_text,
 )
 from .audit import evidence_object
-from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry, workstream_column
+from .store import enrich, facade, fcntl, query_trail_ro, resolve_db_path, trail_db_exists, with_retry, workstream_column
 
 _T = TypeVar("_T")
 
@@ -265,6 +266,19 @@ def newest_delivery_on(conn: sqlite3.Connection, slugs: Sequence[str]) -> dict[s
     rows = conn.execute(f"SELECT repo_slug, MAX(rowid) FROM decisions WHERE repo_slug IN ({marks[0]}) AND decision IN ({marks[1]}) "
                         "AND result IN ('published', 'merged', 'recorded') GROUP BY repo_slug", (*slugs, *_REGISTRATION)).fetchall()
     return {str(r[0]): int(r[1]) for r in rows}
+
+
+@contextmanager
+def deliveries_held() -> Iterator[None]:
+    """One at a time, in any process, looks at the kept merges and then keeps its own: so of two that end together, the later
+    one sees the earlier. ``OSError`` when the lock cannot be taken."""
+    fd = os.open(resolve_db_path(None).with_name("delivery-history.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def record_containment(slug: str, evidence: Mapping[str, Any], why: str) -> None:

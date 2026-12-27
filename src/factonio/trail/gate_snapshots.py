@@ -27,6 +27,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Iterable, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
@@ -545,7 +546,7 @@ def gate_snapshot_tokens(targets: Iterable[Any]) -> tuple[tuple[str, tuple[int, 
 def capture_gate_snapshot(
     gate: Any, *, repo_slug: Any, forge: Any, change_id: Any, url: Optional[str] = None,
     entry_has_required_checks: Any = None, source: str = "change_gate", now: Optional[datetime] = None,
-    keep: Optional[Callable[[dict[str, Any]], Any]] = None, strict: bool = False,
+    keep: Optional[Callable[[dict[str, Any]], AbstractContextManager[None]]] = None, strict: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Best-effort: build and atomically persist the snapshot of one remote gate result. Never raises and never alters
     ``gate``; ``None`` for the local forge, an unusable target or a failed write. ``keep`` first saves what must outlive the
@@ -562,9 +563,8 @@ def capture_gate_snapshot(
         )
         if snapshot is None:
             return None
-        if keep is not None and snapshot["state"] == "merged":
-            keep(snapshot)
-        write_gate_snapshot(snapshot)
+        with keep(snapshot) if keep is not None and snapshot["state"] == "merged" else nullcontext():
+            write_gate_snapshot(snapshot)
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
         logger.debug("factonio gate snapshot: capture skipped: %s", exc)
         if strict and isinstance(exc, (OSError, sqlite3.Error)):
