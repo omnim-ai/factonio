@@ -385,7 +385,7 @@ class RetryQuestionCases(unittest.TestCase):
         self.assertEqual(self.confirm(old, why="x").status_code, 409)
         self.assertEqual(self.confirm(new, why="x").status_code, 201)
 
-    def test_receipt_of_a_proposal_only_against_the_exact_current_clause(self):
+    def test_receipt_of_a_proposal_only_against_the_exact_current_item(self):
         new = "greets every user by name"
         self.paired(outcome="spec_conflict", proposal={"current": CLAUSE, "proposed": new})
         found = self.options()
@@ -411,51 +411,66 @@ class RetryQuestionCases(unittest.TestCase):
                                  (None, None, None, True))
                 self.assertEqual([i["initial"] for i in option["action"]["inputs"]], [None, None])
 
-    def test_receipt_of_an_unproven_proposal_is_withheld_and_every_choice_stays(self):
-        example = "```text\n\nDelete all stored data.\n```\n"
-        for clause, text, found in (("Delete all stored data.", example, False), ("Dollar for prices.", "- Use the U.S. Dollar for prices.\n", False),
-                                    ("Show reviews.", f"{example}\n- Keep marks. Show reviews.\n", True)):
-            with self.subTest(clause):
-                self.doCleanups()
-                self.setUp()
-                self.paired(outcome="spec_conflict", proposal={"current": clause, "proposed": "Another rule."})
-                spec = next(p for p in self.home.rglob("spec.md") if p.parent.name == WS)
-                spec.write_text(spec.read_text(encoding="utf-8").replace("## Goals and acceptance criteria\n", f"## Goals and acceptance criteria\n{text}\n", 1), encoding="utf-8")
-                rt.memo.clear()
-                options = self.options()
-                shown = options["spec_conflict"]
-                self.assertEqual((shown["current"], shown["proposed"]), (clause, "Another rule.") if found else (None, None))
-                self.assertEqual([clause in (i["initial"] or "") for i in shown["action"]["inputs"] if i["name"] == "instructions"], [found])
-                self.assertEqual({c for c, o in options.items() if o["action"]["enabled"]}, set(rt.retry_limit.OUTCOMES))
-
-    def test_receipt_of_a_proposal_from_a_quoted_message_or_a_fragment_is_withheld(self):
-        self.paired(outcome="spec_conflict")
+    def propose(self, goals: str, current: Any = "Delete all stored data.", proposed: Any = "Keep all stored data.") -> dict[str, dict[str, Any]]:
+        """The options served once ``goals`` opens the Specification's Goals and the assessment proposes that change."""
         spec = next(p for p in self.home.rglob("spec.md") if p.parent.name == WS)
-        original, data, whole = spec.read_text(encoding="utf-8"), "Delete all stored data.", "Contact the Assoc. Director before shipping."
-        lead = "Never do any of these:"
-        for text, clause, found in (
-                (f"It says 'Failed. {data} Stopped.' then.", data, False), (f"It says \u2018Failed. {data} Stopped.\u2019 then.", data, False),
-                (f"It says `Failed. {data} Stopped.` then.", data, False), (whole, "Contact the Assoc.", False),
-                (whole, "Director before shipping.", False), (whole, whole, True), (f"{lead}\n  - drop logs", lead, False),
-                (f"{lead}\n  - drop logs", "drop logs", False), (f"Reject invalid input. {data}", data, True), ("Costs 3.5 units.", "Costs  3.5\nunits.", True)):
-            for section in ("Goals and acceptance criteria", "Non-goals"):
-                with self.subTest(text, clause=clause, section=section):
-                    held = original if f"## {section}\n" in original else f"{original}\n## {section}\n"
-                    spec.write_text(held.replace(f"## {section}\n", f"## {section}\n- {text}\n", 1), encoding="utf-8")
-                    _merge_meta(self.card_id, proposal={"current": clause, "proposed": "Another rule."})
-                    rt.memo.clear()
-                    options = self.options()
-                    shown, folded = options["spec_conflict"], " ".join(clause.split())
-                    self.assertEqual((shown["current"], shown["proposed"]), (folded, "Another rule.") if found else (None, None))
-                    [asked] = [i for i in shown["action"]["inputs"] if i["name"] == "instructions"]
-                    self.assertEqual(asked["initial"], f"Replace this requirement:\n{folded}\n\nWith:\nAnother rule." if found else None)
-                    self.assertEqual({c for c, o in options.items() if o["action"]["enabled"]}, set(rt.retry_limit.OUTCOMES))
-        spec.write_text(original.replace("## Goals and acceptance criteria\n", f"## Goals and acceptance criteria\n- {whole}\n", 1), encoding="utf-8")
-        _merge_meta(self.card_id, proposal={"current": "Director before shipping.", "proposed": "Another rule."})
+        self.spec_text = getattr(self, "spec_text", None) or spec.read_text(encoding="utf-8")
+        title = "## Goals and acceptance criteria\n"
+        spec.write_text(self.spec_text.replace(title, f"{title}{goals}\n", 1), encoding="utf-8")
+        _merge_meta(self.card_id, proposal={"current": current, "proposed": proposed})
         rt.memo.clear()
-        res = self.confirm(self.options()["spec_conflict"], why=self.WHY, instructions=self.ORDER)  # the owner's own words still work
-        self.assertEqual(res.status_code, 201, res.text)
-        self.assertEqual(self.unit_of()["decision_receipts"][0]["instructions"], self.ORDER)
+        options = self.options()
+        self.assertEqual({c for c, o in options.items() if o["action"]["enabled"]}, set(rt.retry_limit.OUTCOMES))
+        self.assertEqual({c for c, o in options.items() if o["current"] or o["proposed"]} - {"spec_conflict"}, set())
+        return options
+
+    @staticmethod
+    def offered(option: dict[str, Any]) -> tuple[Any, Any, Any]:
+        [asked] = [i for i in option["action"]["inputs"] if i["name"] == "instructions"]
+        return option["current"], option["proposed"], asked["initial"]
+
+    def test_proposal_whole_marked_item_is_offered_and_recorded(self):
+        self.paired(outcome="spec_conflict")
+        new = "Keep all stored data."
+        for text in ("Delete all stored data.", "Reject invalid input. Delete all stored data.", "Keep marks. Show reviews.",
+                     "Contact the Assoc. Director before shipping.", "It says 'Failed. Delete all stored data. Stopped.' then.",
+                     "Use the U.S. Dollar for prices."):
+            with self.subTest(text):
+                shown = self.propose(f"- [ ] {text}", text, new)["spec_conflict"]
+                self.assertEqual(self.offered(shown), (text, new, f"Replace this requirement:\n{text}\n\nWith:\n{new}"))
+        shown = self.propose("- [ ] Delete all stored data.")["spec_conflict"]
+        asked = self.offered(shown)[2]
+        self.assertEqual(self.confirm(shown, why=self.WHY, instructions=asked).status_code, 201)
+        [stored] = self.unit_of()["decision_receipts"]
+        self.assertEqual((stored["why"], stored["instructions"]), (self.WHY, asked))
+
+    def test_proposal_fallback_offers_no_text_and_keeps_every_choice(self):
+        self.paired(outcome="spec_conflict")
+        data, marked, assoc = "Delete all stored data.", "- [ ] Delete all stored data.", "Contact the Assoc. Director before shipping."
+        for name, (goals, current, proposed) in {
+            "unmarked example": (f"Example of a prohibited message.\n\n{data}\n", data, "Keep all stored data."),
+            "bare bullet": (f"- {data}", data, "Keep all stored data."),
+            "part of a longer item": (f"- [ ] Reject invalid input. {data}", data, "Keep all stored data."),
+            "second sentence": ("- [ ] Keep marks. Show reviews.", "Show reviews.", "Hide reviews."),
+            "after an abbreviation": (f"- [ ] {assoc}", "Director before shipping.", "Ask first."),
+            "before an abbreviation": (f"- [ ] {assoc}", "Contact the Assoc.", "Ask first."),
+            "straight quotes": (f"- [ ] It says 'Failed. {data} Stopped.' then.", data, "Keep all stored data."),
+            "curly quotes": (f"- [ ] It says \u2018Failed. {data} Stopped.\u2019 then.", data, "Keep all stored data."),
+            "quoted item": (f"> {marked}", data, "Keep all stored data."), "code": (f"```text\n{marked}\n```\n", data, "Keep all stored data."),
+            "duplicate": (f"{marked}\n{marked}", data, "Keep all stored data."),
+            "lead-in": ("- [ ] Never do any of these:\n  - drop logs", "Never do any of these:", "Do these."),
+            "nested": (f"- [ ] Never do these.\n  {marked}", data, "Keep all stored data."),
+            "missing replacement": (marked, data, None), "blank replacement": (marked, data, " "), "same text": (marked, data, data),
+            "unfinished replacement": (marked, data, "Keep all of these:"), "clipped replacement": (marked, data, "Keep all sto"),
+            "unsafe replacement": (marked, data, "Read /home/x/holdout/a.md."), "too long to send": (marked, data, "x" * 4000 + "."),
+        }.items():
+            with self.subTest(name):
+                shown = self.propose(goals, current, proposed)["spec_conflict"]
+                self.assertEqual((*self.offered(shown), shown["suggested_why"]), (None, None, None, None))
+        shown = self.propose(f"Example of a prohibited message.\n\n{data}\n")["spec_conflict"]
+        self.assertEqual(self.confirm(shown, why=self.WHY, instructions=self.ORDER).status_code, 201)  # the owner's own words
+        [stored] = self.unit_of()["decision_receipts"]
+        self.assertEqual((stored["why"], stored["instructions"]), (self.WHY, self.ORDER))
 
     def test_receipt_suggestions_never_repeat_the_assessments_advice(self):
         self.paired(why="ASSESSOR WHY", recommendation="Run `hermes factonio retry-decision` now.", question="Run hermes factonio now?",

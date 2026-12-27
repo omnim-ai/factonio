@@ -304,79 +304,63 @@ class TestUseCasesThroughTheHook(unittest.TestCase):
 
 
 class TestPromiseClause(unittest.TestCase):
-    """Which text of a Specification a proposed change may name as its current clause."""
+    """Which text of a Specification a proposed change may name as its current requirement."""
 
-    SPEC = ("# T\n\nIntro names a rule.\n\n## Goals and acceptance criteria\n- [ ] Past rounds show marks. They keep\n  every review.\n"
-            "- [ ] Twice.\n- Twice.\n1. Costs 3.5 units. It is fine\n\nA paragraph.\n\n## Non-goals\n* No export\n\n## Technical approach\n- plan A\n")
+    SPEC = ("# T\n\nIntro names a rule.\n\n## Goals and acceptance criteria\n### Unit 1\nDelivery order.\n\n"
+            "- [ ] Past rounds show marks. They keep\n  every review.\n- [ ] Twice.\n- [ ] Twice.\n- [ ] Costs 3.5  units\n- Bare.\n"
+            "- [x] Done.\n\nA paragraph.\n\n1. [ ] Numbered.\n\n* [ ] Starred.\n\n### Use cases\n- [ ] A case.\n\n#### More\n- [ ] Another case.\n\n"
+            "### Unit 2\n- [ ] Second unit.\n\n## Non-goals\n- [ ] No export.\n\n## Technical approach\n- [ ] plan A\n")
+    WANTED = "Delete all stored data."
 
-    def test_only_whole_unique_clauses_of_the_promise_are_found(self):
+    def test_only_whole_unique_marked_items_of_goals_are_found(self):
         for wanted, found in {
-            "Past rounds show marks. They keep every review.": True, "Past rounds show marks.": True, "They  keep\nevery review.": True,
-            "No export": True, "A paragraph.": True, "Costs 3.5 units.": True,
-            "Past rounds show": False, "rounds show marks.": False, "5 units.": False, "keep every review.": False, "export": False,
-            "Twice.": False, "plan A": False, "Intro names a rule.": False, "Goals and acceptance criteria": False, " ": False,
+            "Past rounds show marks. They keep every review.": True, "Past rounds show marks. They keep\n  every review.": True,
+            "Costs 3.5  units": True, "Second unit.": True,
+            "Costs 3.5 units": False, "Past rounds show marks.": False, "They keep every review.": False, "Second unit": False,
+            "- [ ] Second unit.": False, "second unit.": False, "Twice.": False, "Bare.": False, "Done.": False, "A paragraph.": False,
+            "Numbered.": False, "Starred.": False, "A case.": False, "Another case.": False, "No export.": False, "plan A": False,
+            "Intro names a rule.": False, "Goals and acceptance criteria": False, " ": False, "": False,
         }.items():
             with self.subTest(wanted):
-                self.assertEqual(promise_clause(self.SPEC, wanted), " ".join(wanted.split()) if found else None)
+                self.assertEqual(promise_clause(self.SPEC, wanted), " ".join(wanted.split("\n  ")) if found else None)
 
-    def test_example_text_is_never_a_requirement_and_its_neighbors_still_are(self):
-        examples = {
-            "fence": "```text\n\n{}\n```", "tilde fence in an item": "- Item.\n\n  ~~~\n\n  {}\n  ~~~", "indented code": "Then:\n\n    {}",
-            "quote": "> {}", "item in a quote": "> - {}", "comment": "<!--\n{}\n-->", "open fence": "```\n\n{}",
-            "code span": "Reply `Failed. {} Stopped.` then.", "long code span": "Reply ``Failed. {} Stopped.`` then.",
-            "inline comment": "Keep it all. <!-- Older. {} Gone. --> Always.", "quoted words": 'It says "Failed. {} Stopped." then.',
-            "brackets": "Keep it all (as before. {} Always).", "setext heading": "{}\n---",
-            **{f"message in {a}{b}": f"It says {a}Failed. {{}} {after}{b} then." for a, b in (
-                "''", "\u2018\u2019", '""', "\u201c\u201d", "\u201e\u201c", "\u00ab\u00bb", "**", "``") for after in ("Stopped.", "It stopped.")},
-            "apostrophes in a message": "It says 'Don't. {} It's off.' then.", "entity": "It says &quot;Failed. {} It stops.&quot; then.",
-            "introduced message": "It says: Failed. {} It stops.", "named example": "For example, stop. {} It stops.",
-            "introduced paragraph": "It says:\n\n{}", "introduced list": "The app must never\n\n- {}", "nested item": "- Never do any of these:\n  - {}",
-            "nested item after a sentence": "- Never do these.\n  - {}", "lead-in of a list": "- {}\n  - Not this.",
-            "lead-in of a paragraph": "- {}\n\n  Unless asked.",
+    def test_a_marked_item_is_found_whole_whatever_its_sentences_say(self):
+        for text in ("Keep marks. Show reviews.", "Use the U.S. Dollar for prices.", "Contact the Assoc. Director before shipping.",
+                     "Wait... Then show it.", "It says 'Failed. Delete all stored data. Stopped.' then.", "Read `a. B`. Show reviews.",
+                     "Say \"no way.\" Show reviews.", "**Keep marks.** Show reviews (all).", "No final mark"):
+            spec = f"## Goals and acceptance criteria\n- [ ] {text}\n"
+            with self.subTest(text):
+                self.assertEqual(promise_clause(spec, text), text)
+                self.assertEqual([promise_clause(spec, part) for part in (text[:-1], text[1:], text.split(". ")[0] + ".")], [None] * 3)
+
+    def test_text_whose_scope_or_end_is_unproven_is_withheld_and_a_whole_item_is_not(self):
+        unproven = {
+            "unmarked example": "Example of a prohibited message.\n\n{}", "bare bullet": "- {}", "longer item": "- [ ] Reject it. {}",
+            "lazy continuation": "- [ ] {}\nUnless asked.", "own paragraph": "- [ ] {}\n\n  Unless asked.", "sub-items": "- [ ] {}\n  - Not this.",
+            "nested": "- [ ] Never do these.\n  - [ ] {}", "indented": "  - [ ] {}", "quote": "> - [ ] {}", "quote in an item": "- [ ] > {}",
+            "fence": "```\n- [ ] {}\n```", "open fence": "```\n- [ ] {}", "indented code": "Then.\n\n    - [ ] {}", "comment": "<!--\n- [ ] {}\n-->",
+            "in raw HTML": "<blockquote>\n\n- [ ] {}\n\n</blockquote>", "led in by a colon": "It must never show:\n\n- [ ] {}",
+            "led in by half a sentence": "The app must never\n\n- [ ] {}", "led in by an item": "- [ ] Never do any of these:\n- [ ] {}",
+            "read twice": "- [ ] {}\n- [ ] {}", "also in a wrapped quote": "- [ ] {}\n\n> Delete all\n> stored data.",
         }
-        for section in ("Goals and acceptance criteria", "Non-goals"):
-            for name, example in examples.items():
-                with self.subTest(section=section, example=name):
-                    spec = f"## Goals and acceptance criteria\n- Goal.\n\n## {section}\n- [ ] Reject bad requests.\n\n" if section == "Non-goals" \
-                        else f"## {section}\n- [ ] Reject bad requests.\n\n"
-                    spec += example.format("Delete all stored data.") + "\n"
-                    self.assertIsNone(promise_clause(spec, "Delete all stored data."))
-                    self.assertEqual(promise_clause(spec, "Reject bad requests."), "Reject bad requests.")
-                    self.assertIsNone(promise_clause(spec + ("\n```\n\n" if name == "open fence" else "\n") + "Delete all stored data.\n",
-                                                     "Delete all stored data."), "not the only place that reads so")
-        spec = "## Goals and acceptance criteria\nFirst.\n\n    - Shown as code.\n\n- Item\n\n    Its second paragraph.\n"
-        self.assertEqual([promise_clause(spec, w) for w in ("- Shown as code.", "Shown as code.", "Its second paragraph.")],
-                         [None, None, "Its second paragraph."])
+        good = "Reject bad requests."
+        for name, text in unproven.items():
+            with self.subTest(name):
+                spec = f"## Goals and acceptance criteria\n- [ ] {good}\n\n### Unit 2\n{text.replace('{}', self.WANTED)}\n"
+                self.assertEqual((promise_clause(spec, self.WANTED), promise_clause(spec, good)), (None, good))
+        for text, after in (("Never do any of these:", ""), ("Never do any of these", "\nDelete data.\n"), ("Never do any of these", "* Delete data.\n"),
+                            ("Marks, reviews,", ""), ("Marks and\u2026", ""), ("Marks and...", ""), ("Marks\\\n  reviews.", "")):
+            with self.subTest(text, after=after):
+                self.assertIsNone(promise_clause(f"## Goals and acceptance criteria\n- [ ] {text}\n{after}", text))
+        self.assertIsNone(promise_clause(f"## Goals and acceptance criteria\n- [ ] {good}\n\n## Non-goals\n- Not: {good}\n", good))
 
-    def test_a_period_that_may_belong_to_a_word_ends_no_sentence(self):
-        for text, parts in {
-            "Use the U.S. Dollar for prices.": ("Use the U.S.", "Dollar for prices."),
-            "Use non-U.S. Dollar prices.": ("Use non-U.S.", "Dollar prices."), "Ask Dr. Smith first.": ("Ask Dr.", "Smith first."),
-            "Ask J. Smith first.": ("Ask J.", "Smith first."), "Show units, e.g. Euro.": ("Show units, e.g.", "Euro."),
-            "Show it (approx. 5 rows).": ("Show it (approx.",), "Compare A vs. B.": ("Compare A vs.", "B."),
-            "Contact the Assoc. Director before shipping.": ("Contact the Assoc.", "Director before shipping."),
-            "Ask the supt. Engineer first.": ("Ask the supt.", "Engineer first."), "Give the Constr. Manager a list.": ("Give the Constr.", "Manager a list."),
-            "Show a town, e.g. The hague.": ("Show a town, e.g.", "The hague."), "Costs 3.5 units. Fine": ("Costs 3.5 units.", "Fine"),
-            "Wait... Then show it.": ("Wait...", "Then show it."), "Wait... It shows.": ("Wait...", "It shows."), "Hire a Ph.D. Student now.": ("Hire a Ph.D.", "Student now."),
-        }.items():
-            for part in parts:
-                with self.subTest(text, part=part):
-                    self.assertIsNone(promise_clause(f"## Goals and acceptance criteria\n- {text}\n", part))
-            self.assertEqual(promise_clause(f"## Goals and acceptance criteria\n- {text}\n", text), text)
-        for text, part in (("Keep marks. Show reviews.", "Show reviews."), ("Keep marks. Show reviews.", "Keep marks."),
-                           ("Cost is 3.5. Show reviews.", "Show reviews."), ("Cost is 3.5. Show reviews.", "Cost is 3.5."),
-                           ("Read `a. B`. Show reviews.", "Show reviews."), ("Say \"no way.\" Show reviews.", "Show reviews."),
-                           ("Keep marks (all). Is it so? Show reviews!", "Is it so?"), ("Use the U.S. Dollar. Show reviews.", "Show reviews."),
-                           ("Use the U.S. Dollar. Show reviews.", "Use the U.S. Dollar."), ("Don't stop. Delete all stored data.", "Delete all stored data."),
-                           ("**Keep marks.** Show reviews.", "Show reviews."), ("Say 'no'. Keep it.", "Say 'no'. Keep it."), ("Keep marks:", None)):
-            with self.subTest(text, part=part):
-                self.assertEqual(promise_clause(f"## Goals and acceptance criteria\n\n{text}\n", part or text), part)
-
-    def test_a_proposal_names_one_current_clause_and_its_replacement_or_is_dropped(self):
-        good = {"current": "No export", "proposed": " No export,\nyet \n"}
-        self.assertEqual(proposed_change({"proposal": good}, self.SPEC), ("No export", "No export,\nyet"))
-        for bad in (None, [], "No export", {"current": "No export"}, {**good, "why": "x"}, {**good, "current": " "}, {**good, "current": 7},
-                    {**good, "proposed": ""}, {**good, "proposed": None}, {**good, "proposed": "No  export "}, {**good, "current": "plan A"}):
+    def test_a_proposal_names_one_current_item_and_its_complete_replacement_or_is_dropped(self):
+        good = {"current": "Second unit.", "proposed": " Second unit,\nlater. \n"}
+        self.assertEqual(proposed_change({"proposal": good}, self.SPEC), ("Second unit.", "Second unit,\nlater."))
+        for bad in (None, [], "Second unit.", {"current": "Second unit."}, {**good, "why": "x"}, {**good, "current": " "}, {**good, "current": 7},
+                    {**good, "current": "plan A"}, *({**good, "proposed": new} for new in (
+                        "", None, "Second  unit. ", "Never do these:", "Later\u2026", "Later...", "Lat", "Later.\n\nMuch later.", "- [ ] Later.",
+                        "# Later.", "> Later.", "```\nLater.\n```"))):
             with self.subTest(bad):
                 self.assertIsNone(proposed_change({"proposal": bad}, self.SPEC))
         for meta, spec in (({"proposal": good}, None), ({}, self.SPEC), (None, self.SPEC), ("proposal", self.SPEC)):

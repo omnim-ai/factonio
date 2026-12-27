@@ -6,8 +6,8 @@ again inside the append, so an option's ``terms_digest`` is what `POST /retry-de
 proven serve no review at all; the unpinned legacy actions are not touched. Nothing here is a permission.
 
 The assessment's optional evidence (``question``, ``problem``, ``proposal``) is worker text: shown only when it is one
-safe plain line, or as a proposal only against the Specification's exact current clause; otherwise it is left out and
-every other choice stays.
+safe plain line, or as a proposal only against one whole marked acceptance item of the Specification; otherwise it is left
+out and every other choice stays.
 """
 
 from __future__ import annotations

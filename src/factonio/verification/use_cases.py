@@ -8,8 +8,8 @@ order, each value with a letter or digit. Every other line there is ignored. Fro
 section no raw line holds a fence marker (three backticks or tildes), ``<`` or ``&``, so no code block, HTML, comment or
 entity can hide or fake an entry.
 
-The same module owns the promise those headings bound (Goals and Non-goals): its digest (`promise_digest`) and the exact
-clause a proposed change replaces (`promise_clause`, `proposed_change`).
+The same module owns the promise those headings bound (Goals and Non-goals): its digest (`promise_digest`) and the marked
+acceptance item a proposed change replaces (`promise_clause`, `proposed_change`).
 """
 
 from __future__ import annotations
@@ -17,8 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import unicodedata
-from typing import Any, Iterator, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 USE_CASE_LABELS = ("Starting state:", "Action:", "Expected:")
 USE_CASE_SHAPE = "- Starting state: the state before. Action: what happens. Expected: the observable result."
@@ -93,28 +92,10 @@ def has_use_cases(text: str) -> bool:
 
 # --- The promise: Goals and Non-goals -----------------------------------------------------------------------------
 
-_CHECKBOX_RE = re.compile(r"\A\[[ xX]\]\s+")
-# A sentence inside a paragraph or list item counts as a requirement of its own only on positive evidence, so a period alone
-# proves nothing (`Assoc.`, `U.S.`). What a cut needs is in `_cut`; anything these patterns do not settle is withheld.
-_ASIDE_RE = re.compile(  # code, a quote, emphasis or brackets, each closed: its text is never a requirement of its own
-    r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)|\"[^\"]*\"|\u201c[^\u201c\u201d]*\u201d|(\*+)[^*]+\2|(?<!\w)_[^_]+_(?!\w)|\([^()]*\)|\[[^\[\]]*\]")
-_APOSTROPHE_RE = re.compile(r"(?<=[A-Za-z])['\u2019](?=[a-z])")
-_EXAMPLE_RE = re.compile(r":(?:\s|\Z)|&#?\w+;|\bexample|\be\.g\.|\bsuch as\b", re.IGNORECASE)
-_STOP_RE = re.compile(r"(?<!\.)(?<!\.[^\W\d])[.!?]\Z")
-_OPENING_RE = re.compile(  # a subject and its verb phrase, or a command with its object: never the rest of a name
-    r"(?:It|They|These|Those|This|The|You|We|There|Every|Each|Nothing|Never|Always|If|When|Is|Are|Does|Do) [a-z]|"
-    r"(?:Add|Allow|Ask|Block|Check|Count|Create|Delete|Disclose|Draw|Explain|Hide|Keep|List|Log|Offer|Open|Preserve|Read|Record|"
-    r"Refuse|Reject|Remove|Report|Require|Return|Run|Save|Send|Serve|Show|Stop|Store|Use|Validate|Verify|Warn|Write) "
-    r"(?:(?:a|all|an|any|each|every|it|its|no|only|the|their|them|these|this|those)\b|[a-z]+s[.!?](?:\s|\Z))")
-_COLON_RE = re.compile(r":[\"')\]`*_\u201d\u2019]*\Z")
-_ENDED_RE = re.compile(r"[.!?][\"')\]`*_\u201d\u2019]*\Z")
-_LED_BLOCKS = ("bullet_list", "ordered_list", "fence", "code_block", "blockquote")
-
-
-class _Text(NamedTuple):
-    text: str  # white space folded, without its list mark and checkbox
-    required: bool  # a whole requirement: no example, quote, HTML, lead-in or part of a longer list item
-    plain: bool  # no inline HTML, so its sentences can be told apart
+_MARK = "- [ ] "  # the Define template's acceptance checkbox, unindented: the only evidence that a text is one requirement
+_WRAP_RE = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*")
+_UNFINISHED_RE = re.compile(r"(?:[:,\u2026]|\.\.)[^\w\s]*\Z")  # more was to follow
+_ENDED_RE = re.compile(r"[.!?][^\w\s]*\Z")
 
 
 def _promise_range(headings: Sequence[Heading], title: str, line_count: int) -> range:
@@ -146,87 +127,88 @@ def promise_digest(spec_text: str) -> Optional[str]:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _leads(block: Any, following: Any) -> bool:
-    """Is ``block`` a paragraph that only introduces what follows it (a colon, or a list or example before it ended)?"""
-    if block is None or block.type != "paragraph":
-        return False
-    text = block.children[0].content
-    return _COLON_RE.search(text) is not None or following is not None and following.type in _LED_BLOCKS \
-        and _ENDED_RE.search(text) is None
-
-
-def _texts(parent: Any, whole: bool) -> Iterator[tuple[int, _Text]]:
-    """``(first line, text)`` of every text block in ``parent`` but headings. ``whole``: could it hold a requirement?"""
-    blocks, item = parent.children, parent.type == "list_item"
-    for before, block, after in zip([None, *blocks], blocks, [*blocks[1:], None], strict=False):
-        own = whole and not _leads(before, block)
-        if block.type == "paragraph":
-            text = block.children[0].content
-            yield block.map[0], _Text(
-                " ".join((_CHECKBOX_RE.sub("", text) if item and before is None else text).split()),
-                own and not _leads(block, after) and not (item and after is not None),
-                all(child.type != "html_inline" for child in block.children[0].token.children or ()))
-        elif block.children and block.type != "heading":
-            yield from _texts(block, own and block.type != "blockquote" and not (item and block.type in _LED_BLOCKS))
-        elif not block.children and block.content:
-            yield block.map[0], _Text(" ".join(block.content.split()), False, False)
-
-
-def _promise_texts(spec_text: str) -> list[_Text]:
-    """Every text block under the headings of Goals and Non-goals, as the CommonMark parser bounds it."""
+def _blocks(text: str) -> list[Any]:
     from markdown_it.tree import SyntaxTreeNode
 
+    return list(SyntaxTreeNode(_tokens(text)).children)
+
+
+def _paragraph(blocks: Sequence[Any]) -> Optional[str]:
+    """The source text of ``blocks`` when they are exactly one paragraph, its line wraps read as spaces (a backslash line
+    break is no wrap)."""
+    text = blocks[0].children[0].content if len(blocks) == 1 and blocks[0].type == "paragraph" else "\\\n"
+    return None if "\\\n" in text else _WRAP_RE.sub(" ", text)
+
+
+def _complete(text: str) -> bool:
+    """Is ``text`` one whole paragraph of its own: no list, quote, code or heading, and nothing left to follow?"""
+    return _paragraph(_blocks(text)) is not None and _UNFINISHED_RE.search(text) is None
+
+
+def _introduces(block: Any) -> bool:
+    text = _paragraph([block]) if block is not None else None
+    return text is not None and (_ENDED_RE.search(text) is None or _UNFINISHED_RE.search(text) is not None)
+
+
+def _list_items(before: Any, block: Any, after: Any, lines: Sequence[str]) -> list[str]:
+    """The complete marked items of the top-level list ``block`` that neither continue the text before them nor are
+    continued by the block after the list."""
+    out, led = [], _introduces(before)
+    for item in block.children:
+        text = _paragraph(item.children)
+        last = item is block.children[-1] and after is not None and after.type != "heading"
+        if text is not None and not led and lines[item.map[0]].startswith(_MARK) and _complete(text[4:]) \
+                and not (last and _ENDED_RE.search(text) is None):
+            out.append(text[4:])
+        led = led or text is not None and _UNFINISHED_RE.search(text) is not None
+    return out
+
+
+def _marked_items(spec_text: str) -> list[str]:
+    """The text of every complete top-level ``- [ ] `` item of Goals, outside its use cases and before any raw HTML (which
+    may enclose what follows it)."""
+    lines, tokens = LINE_BREAK_RE.split(spec_text), _tokens(spec_text)
+    goals = _promise_range(markdown_headings(spec_text), GOALS_TITLE, len(lines))
+    html = next((tok.map[0] for tok in tokens if tok.type == "html_block"), len(lines))
+    blocks, out, cases = _blocks(spec_text), [], 0
+    for before, block, after in zip([None, *blocks], blocks, [*blocks[1:], None], strict=False):
+        if block.type == "heading" and (not cases or int(block.tag[1:]) <= cases):
+            cases = int(block.tag[1:]) if block.children[0].content == _USE_CASES_TITLE else 0
+        elif block.type == "bullet_list" and not cases and block.map[0] in goals and block.map[0] < html:
+            out += _list_items(before, block, after, lines)
+    return out
+
+
+def _mentions(spec_text: str, text: str) -> int:
+    """How often the promise (Goals and Non-goals, examples and headings too) reads ``text``, white space folded."""
     headings, count = markdown_headings(spec_text), len(LINE_BREAK_RE.split(spec_text))
-    sections = [_promise_range(headings, title, count) for title in (GOALS_TITLE, NON_GOALS_TITLE)]
-    return [text for line, text in _texts(SyntaxTreeNode(_tokens(spec_text)), True) if any(line in lines for lines in sections)]
-
-
-def _prose(text: str) -> Optional[str]:
-    """``text`` with every aside blanked at its length (a quote or emphasis keeps its own end mark), or ``None`` when an
-    unpaired mark or an introduced example leaves open which of its sentences are requirements."""
-    def blank(aside: re.Match[str]) -> str:
-        stop = _ENDED_RE.search(aside[0]) if aside[0][0] in "\"\u201c*_" else None
-        return "_" * (len(aside[0]) - 1) + (stop[0][0] if stop else "_")
-
-    prose = _APOSTROPHE_RE.sub("_", _ASIDE_RE.sub(blank, text))
-    unpaired = any(mark in "\"'`*" or unicodedata.category(mark) in ("Pi", "Pf", "Ps", "Pe") for mark in prose)
-    return None if unpaired or _EXAMPLE_RE.search(prose) else prose
-
-
-def _cut(left: str, right: str) -> bool:
-    """Do two sentences surely part between ``left`` and ``right``: an end mark, then words only a new sentence opens with?"""
-    return right[:1] == " " and _STOP_RE.search(left) is not None and _OPENING_RE.match(right[1:]) is not None
+    promise = [_promise_range(headings, title, count) for title in (GOALS_TITLE, NON_GOALS_TITLE)]
+    return sum(" ".join(tok.content.split()).count(" ".join(text.split())) for tok in _tokens(spec_text)
+               if tok.content and tok.map and any(tok.map[0] in lines for lines in promise))
 
 
 def promise_clause(spec_text: str, wanted: str) -> Optional[str]:
-    """The clause of ``spec_text``'s promise (Goals and Non-goals) that reads exactly ``wanted``, white space folded: a
-    whole list item or paragraph, or sentences of one that are surely whole (`_cut`). ``None`` when the promise does not
-    hold it exactly once (examples and quotes count), or when it may be an example, a lead-in or part of a longer
-    requirement. `ImportError` as for `promise_digest`."""
-    clause = " ".join(wanted.split())
-    texts = [t for t in _promise_texts(spec_text) if clause and clause in t.text]
-    if len(texts) != 1 or texts[0].text.count(clause) != 1 or not texts[0].required:
-        return None
-    if texts[0].text == clause:
-        return clause
-    prose, start = _prose(texts[0].text) if texts[0].plain else None, texts[0].text.index(clause)
-    if prose is None:
-        return None
-    end = start + len(clause)
-    opens = start == 0 or _cut(prose[:start - 1], prose[start - 1:])
-    return clause if opens and (end == len(prose) or _cut(prose[:end], prose[end:])) else None
+    """The one complete marked acceptance item (`_marked_items`) that reads exactly ``wanted``, only line wraps apart, or
+    ``None`` when there is none or the promise reads so anywhere else. Which part of a longer text is a requirement is
+    never inferred. `ImportError` as for `promise_digest`."""
+    clause = _WRAP_RE.sub(" ", wanted.strip())
+    return clause if clause in _marked_items(spec_text) and _mentions(spec_text, clause) == 1 else None
 
 
 def proposed_change(metadata: Any, spec_text: Optional[str]) -> Optional[tuple[str, str]]:
-    """``(current clause, its complete replacement)`` of an assessment's optional ``proposal``, only while ``current`` is
-    one whole clause of the Specification's promise now (`promise_clause`); anything else proposes nothing, and never
-    invalidates the outcome beside it."""
+    """``(current item, its complete replacement)`` of an assessment's optional ``proposal``, only while ``current`` is
+    one whole marked acceptance item now (`promise_clause`) and ``proposed`` can stand in its place: one complete, different
+    paragraph that ends as a sentence if ``current`` does. Anything else proposes nothing, and never invalidates the outcome
+    beside it."""
     proposal = metadata.get("proposal") if isinstance(metadata, Mapping) else None
     if not isinstance(proposal, Mapping) or set(proposal) != {"current", "proposed"} or spec_text is None \
             or not all(isinstance(text, str) and text.strip() for text in proposal.values()):
         return None
+    new = proposal["proposed"].strip()
     try:
-        current, new = promise_clause(spec_text, proposal["current"]), proposal["proposed"].strip()
-    except ImportError:  # no CommonMark parser: the clause cannot be checked
+        current = promise_clause(spec_text, proposal["current"])
+        if current is None or not _complete(new) or " ".join(new.split()) == " ".join(current.split()):
+            return None
+    except ImportError:  # no CommonMark parser: neither text can be checked
         return None
-    return None if current is None or " ".join(new.split()) == current else (current, new)
+    return None if _ENDED_RE.search(current) and not _ENDED_RE.search(new) else (current, new)
