@@ -445,7 +445,7 @@ class TestReturnsInChromium(Cases):
             out[f"pressed by {how}"] = ((back["focus"], back["top"]), (PANE, 500))
         fails()
         p.page.evaluate(f"document.querySelector({json.dumps(RETRY)}).focus({{ preventScroll: true }})")
-        assert (tab(back=True), tab(back=False)) == (False, True)
+        assert (tab(back=False), tab(back=True)) == (False, True)  # the other way round scrolls the list, which ends the wait
         back = p.again(RETRY)
         out["Tab away and back"] = ((back["focus"], back["top"]), (PANE, 500))
         for how in NO_PRESS:
