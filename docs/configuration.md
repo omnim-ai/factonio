@@ -273,7 +273,8 @@ hermes factonio land-change acme/app <number> --target upstream --workstream <wo
   (`base_missing`).
 - It needs a passing combined local round: the integration branch at exactly this commit, against the current upstream
   default branch, under the current binding. Passes of its Units do not add up to one. Every required
-  [specialist](#specialist-reviewers) must pass at that commit too.
+  [specialist](#specialist-reviewers) must pass at that commit too. Its journey evidence must be [fresh](#receipt-freshness)
+  against the live upstream commit on the day of each publication, a repeated one included (`local_verification`).
 - The agent tools follow the Repository's own `publish_policy` and `merge_policy`, never the `integration_*` ones. Under `ask`,
   publishing and landing each need their own approval. The owner's own command is its approval.
 - Both steps are refused while any Workstream that owns the integration branch is paused, or when the owners cannot be
@@ -1002,6 +1003,7 @@ A journey receipt holds for its exact head and the base commit it was measured a
   - It records a failed journey.
 - The current base commit is `refs/heads/<base>` in the registered checkout for a local branch.
   - For reuse and landing of a numbered Change it is the forge's `<base>` read live (`git ls-remote origin`), so an unfetched `origin/<base>` never passes stale evidence.
+- Opening a [release upstream](#releasing-the-integration-branch-upstream) refuses in the same four cases.
 - A refused reuse simply runs Mechanical Verification again. A refused landing stays refused (no countersign covers it) until Mechanical Verification is rerun for the head and records a fresh passing journey receipt.
 - The check is scoped to the Change it judges.
   - A receipt row whose `evidence_json` is not a UTF-8 JSON object names no Change. It never counts as proof, never hides an older readable receipt and never blocks another Change or a legacy landing.

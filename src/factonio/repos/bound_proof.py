@@ -38,13 +38,15 @@ class Proven(NamedTuple):
 
 
 def unit_evidence(route: DeliveryRoute, sha: str, *, moved_base: bool = False, landing: Optional[Path] = None,
-                  merged_on: Optional[date] = None) -> tuple[Optional[str], dict[str, Any]]:
-    """`unit_proof` of the Unit of ``route`` at ``sha``. ``landing`` (the checkout) also asks for what only a landing owes: no
-    stale journey receipt at ``sha``, with ``merged_on`` as in `release_hold`."""
+                  upstream_tip: Optional[str] = None, merged_on: Optional[date] = None) -> tuple[Optional[str], dict[str, Any]]:
+    """`unit_proof` of the source branch of ``route`` at ``sha``. ``landing`` (the checkout) or ``upstream_tip`` (the upstream base
+    commit now, for publishing a release) also asks for no stale journey receipt at ``sha``, with ``merged_on`` as in
+    `release_hold`."""
     source, base = str(route.source_branch), str(route.base_branch)
     refusal, proof = unit_proof(route.registered_repo, source, sha, base, str(route.workstream), moved_base=moved_base)
-    if refusal is None and landing is not None:
-        refusal = journey_receipt_refusal(route.registered_repo, source, [sha], base, landing, merged_on=merged_on)
+    if refusal is None and (landing is not None or upstream_tip is not None):
+        refusal = journey_receipt_refusal(route.registered_repo, source, [sha], base, landing, base_sha=upstream_tip,
+                                          merged_on=merged_on)
     return refusal, proof
 
 

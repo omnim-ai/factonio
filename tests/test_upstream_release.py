@@ -498,6 +498,31 @@ class TestUpstreamReleaseGuard(_Case):
                 prepare(v)
                 self._unpublished(v, "local_verification")
 
+    def test_stale_journeys_of_a_passing_round_stop_the_publication(self) -> None:
+        today = datetime.now(timezone.utc).date()
+        tomorrow = mock.patch("factonio.repos.publish_verify.utc_today", return_value=today + timedelta(days=1))
+
+        def refused(v: _Release, creates: int) -> None:
+            res = self._unpublished(v, "local_verification")
+            self.assertIn("stale journey evidence", res["error"])
+            self.assertIs(res["verification"]["verified"], False)
+            self.assertEqual((len(v.creates), len(v.recorded("publish_change", "published"))), (creates, creates))
+
+        for forge, config in FORGES.items():
+            with self.subTest("expired", forge=forge), _releasing(config, verified=False) as v:
+                v.combined(run_mechanical_checks_fn=_journeys(v.fx.main, review_by=today))
+                with tomorrow:
+                    refused(v, 0)
+                self._published(v, v.publish())  # its last day
+                with tomorrow:
+                    refused(v, 1)
+                self._landed(v, v.land())
+                self.assertEqual((len(v.creates), len(v.merges)), (1, 1))
+            with self.subTest("no journeys", forge=forge), _releasing(config) as v, tomorrow:
+                self._published(v, v.publish())
+                self._landed(v, v.land())
+                self.assertEqual((len(v.creates), len(v.merges)), (1, 1))
+
     def test_required_specialists_block_publishing_and_landing(self) -> None:
         for forge, config in FORGES.items():
             with self.subTest(forge=forge), _releasing(config, verified=False, reviewers=POLICY) as v:

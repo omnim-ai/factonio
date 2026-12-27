@@ -262,7 +262,7 @@ def _read(decision: DeliveryDecision, current: Current, result: Result) -> _Fact
     shadow_refusal(_stop, cwd, sha)
     target_entry = {**entry, "repo": route.target_repo}
     upstream_tip = _upstream_tip(target_entry, cwd, route, result) if _releases(route) else None
-    base_sha = _proven_base(route, sha, consent, result)
+    base_sha = _proven_base(route, sha, consent, result, upstream_tip)
     shadow_refusal(_stop, cwd, base_sha)
     _refuse_fork_default(entry, decision.change, None if _releases(route) else base)
     destination = push_destination({**entry, "repo": route.source_repo}, cwd, str(route.remote))
@@ -283,10 +283,11 @@ def _read(decision: DeliveryDecision, current: Current, result: Result) -> _Fact
                   frozenset(c.change_id for c in listed))
 
 
-def _proven_base(route: DeliveryRoute, sha: str, consent: dict[str, Any], result: Result) -> str:
-    """The base commit ``sha`` was verified against, once its proof and the ``consent`` facts allow publishing it."""
-    refusal, proof = unit_evidence(route, sha)
-    result["verification"] = proof or {"verified": False, "reason": refusal}
+def _proven_base(route: DeliveryRoute, sha: str, consent: dict[str, Any], result: Result, upstream_tip: Optional[str]) -> str:
+    """The base commit ``sha`` was verified against, once its proof and the ``consent`` facts allow publishing it. A release
+    also owes journey evidence that is current today against ``upstream_tip``, as its landing does."""
+    refusal, proof = unit_evidence(route, sha, upstream_tip=upstream_tip)
+    result["verification"] = proof if refusal is None else {**proof, "verified": False, "reason": refusal}
     state, blocked = owed_review(route, {"branch": route.source_branch}, sha, proof, result)
     allowed = publish_authorization(head_status="exact", local_verified=refusal is None, specialist_state=state, **consent)
     if not allowed.allowed:
