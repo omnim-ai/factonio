@@ -2,6 +2,7 @@
 // oldest first. Nothing served is `Not recorded`; an attempt without findings never reads as passed.
 import type { ReactNode } from 'react'
 import { Disclosure } from '../../components/Disclosure'
+import type { Keep } from '../../components/Disclosure'
 import { trailMs } from '../../pure/formatters'
 import type { SpecialistAttemptV2, SpecialistReviewerV2 } from '../../types/api.generated'
 
@@ -92,10 +93,10 @@ function Attempt({ a, of }: { a: SpecialistAttemptV2; of: string }) {
 }
 
 /** `Previous attempts (N)`, closed; only when there are any. `of`: the reviewer, and its round for an earlier one. */
-export function PreviousAttempts({ id, r, of }: { id: string; r: SpecialistReviewerV2; of: string }) {
+export function PreviousAttempts({ id, r, of, keep }: { keep: Keep; id: string; r: SpecialistReviewerV2; of: string }) {
   const previous = attemptsOf(r).filter(a => a.attempt !== controllingOf(r))
   if (previous.length === 0) return null
-  return <Disclosure id={`${id}-attempts`} summary={<span className="fc2-help">{`Previous attempts (${previous.length})`}<span key="o" className="fc2-sr-only">{` of ${of}`}</span></span>}>
+  return <Disclosure id={`${id}-attempts`} keep={keep} summary={<span className="fc2-help">{`Previous attempts (${previous.length})`}<span key="o" className="fc2-sr-only">{` of ${of}`}</span></span>}>
     <ol className="fc2-sr-atts">{previous.map(a => <Attempt key={String(a.attempt)} a={a} of={of} />)}</ol>
   </Disclosure>
 }

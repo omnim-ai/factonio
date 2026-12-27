@@ -3,6 +3,7 @@ import type { QueueReasonV2, TaxonomyResponse, UnitSummaryV2 } from '../../types
 import { DoneSection, doneMix, splitDone } from '../../components/DoneSection'
 import { ReasonSentence, parentLink } from '../../components/QueueReason'
 import { Spine, spineName, unitSpine } from '../../components/Spine'
+import type { Keep } from '../../components/Disclosure'
 
 /** A served unit `state` code as words (`gate_wait` → `gate wait`). */
 export const stateWords = (state: string): string => state.replace(/_/g, ' ')
@@ -76,6 +77,7 @@ interface UnitListProps {
   doneId: string
   current: (key: string) => boolean
   onOpen: (key: string) => void
+  keep?: Keep
 }
 
 /**
@@ -84,7 +86,7 @@ interface UnitListProps {
  * `closed` ones (collapsed while mixed, expanded when all are done; none, no control). A new mix remounts it at its
  * default; a refresh keeps the choice.
  */
-export function UnitList({ ctx, units, byKey, taxonomy, doneId, current, onOpen }: UnitListProps) {
+export function UnitList({ ctx, units, byKey, taxonomy, doneId, current, onOpen, keep }: UnitListProps) {
   const { rest, done } = splitDone(units)
   const mix = doneMix(units)
   const rows = (list: readonly ListedUnit[], key: string) => <ul key={key} className="fc2-units">
@@ -92,6 +94,6 @@ export function UnitList({ ctx, units, byKey, taxonomy, doneId, current, onOpen 
   </ul>
   return <>
     {rest.length > 0 ? rows(rest, 'rest') : null}
-    {mix === 'none' ? null : <DoneSection key={`done:${mix}`} id={doneId} count={done.length} defaultOpen={mix === 'all'}>{rows(done, 'done')}</DoneSection>}
+    {mix === 'none' ? null : <DoneSection key={`done:${mix}`} id={doneId} count={done.length} defaultOpen={mix === 'all'} keep={keep?.within(`done ${mix} ${doneId}`)}>{rows(done, 'done')}</DoneSection>}
   </>
 }

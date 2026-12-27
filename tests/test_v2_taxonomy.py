@@ -58,6 +58,17 @@ class TestTaxonomy(unittest.TestCase):
                   "note", "correction", "accept_risk"}
         self.assertEqual(seeded - set(codes), set())
 
+    def test_a_list_query_has_a_bounded_limit_and_a_known_status(self):
+        self.assertEqual(taxonomy.parse_list_filters({}), (50, None))
+        self.assertEqual(taxonomy.parse_list_filters({"limit": "1", "status": "needs_you"}), (1, "needs_you"))
+        self.assertEqual(taxonomy.parse_list_filters({"limit": "200", "status": "done"}), (200, "done"))
+        limit, status = "limit must be an integer 1..200.", "status must be one of needs_you, attention, in_progress, waiting, done."
+        for params, message in (*(({"limit": bad}, limit) for bad in ("", "0", "05", "201", "1.0", "-1", " 5", "\u0661", "9" * 5000)),
+                                *(({"status": bad}, status) for bad in ("", "paused", "Done"))):
+            with self.subTest(params=str(params)[:40]), self.assertRaises(ValueError) as refused:
+                taxonomy.parse_list_filters(params)
+            self.assertEqual(str(refused.exception), message)
+
     def test_a_duplicate_claim_fails_at_index_time(self):
         dup = (taxonomy.DecisionType("a", "A", "human", "key", ("b",)), taxonomy.DecisionType("b", "B", "human", "key"))
         with self.assertRaisesRegex(ValueError, "'b' is claimed by both 'a' and 'b'"):

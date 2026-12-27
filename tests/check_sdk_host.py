@@ -78,6 +78,50 @@ class Case:
     blocks: str = ""  # why this outcome, although expected, keeps the cutover blocked
 
 
+def same(observed: Any, expected: Any) -> bool:
+    """Equal with the same JSON types: 1, 1.0 and true differ."""
+    return json.dumps(observed, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def record(value: Any, what: str, **fields: tuple[type, ...]) -> dict[str, Any]:
+    """What the probe, the witness or a plugin wrote down, if it holds these fields with exactly these JSON types. Names the
+    wrong fields and never what they hold."""
+    if not isinstance(value, dict):
+        raise EvidenceError(f"{what} is malformed: no record")
+    if wrong := sorted(name for name, kinds in fields.items() if name not in value or type(value[name]) not in kinds):
+        raise EvidenceError(f"{what} is malformed: {', '.join(wrong)}")
+    return value
+
+
+def texts(value: Any, what: str) -> list[str]:
+    if type(value) is not list or any(type(item) is not str for item in value):
+        raise EvidenceError(f"{what} is malformed: no list of texts")
+    return value
+
+
+def parts(expected: dict[str, Any], looks: dict[str, Callable[[], Any]]) -> dict[str, Any]:
+    """Each part by its own look, whatever happens to the others. A part without evidence shows why in its place. It leaves
+    the whole without evidence, unless a part that was measured is wrong: that failure must not be lost."""
+    found, missing = dict[str, Any](), dict[str, str]()
+    for name, look in looks.items():
+        try:
+            found[name] = look()
+        except EvidenceError as exc:
+            missing[name] = str(exc)
+            found[name] = {NO_EVIDENCE: missing[name]}
+    if missing and all(same(found[name], expected[name]) for name in looks if name not in missing):
+        raise EvidenceError(*dict.fromkeys(missing.values()))
+    return found
+
+
+def without_paths(text: str, roots: list[tuple[str, Path]]) -> str:
+    """``text`` with a name for each of these directories, in this order, also where a link leads to one."""
+    for name, root in roots:
+        for path in sorted({str(root), str(root.resolve())}, key=len, reverse=True):
+            text = text.replace(path, f"<{name}>")
+    return text
+
+
 def case(section: str, name: str, given: str, expected: Any, observe: Callable[[], Any], blocks: str = "") -> Case:
     """One observation against its fixed expectation. What cannot be observed is no evidence, whatever was expected."""
     try:
@@ -86,8 +130,8 @@ def case(section: str, name: str, given: str, expected: Any, observe: Callable[[
         return Case(section, name, given, expected, str(exc), UNEXPECTED)
     except EvidenceError as exc:
         return Case(section, name, given, expected, "; ".join(map(str, exc.args)), NO_EVIDENCE)
-    same = json.dumps(observed, sort_keys=True) == json.dumps(expected, sort_keys=True)  # 1, 1.0 and true differ
-    return Case(section, name, given, expected, observed, EXPECTED if same else UNEXPECTED, blocks if same else "")
+    good = same(observed, expected)
+    return Case(section, name, given, expected, observed, EXPECTED if good else UNEXPECTED, blocks if good else "")
 
 
 def verdict(cases: list[Case], plan: Counter[tuple[str, str]], problems: list[str]) -> tuple[str, list[str]]:
@@ -132,7 +176,8 @@ def relation(mode: str, probe: dict[str, Any], notes: list[dict[str, Any]], root
     loads = [note for note in notes if note["event"] == "loaded"]
     if len(loads) != 1:
         raise EvidenceError(f"the plugin recorded {len(loads)} loads instead of one")
-    load, ran_in = loads[0], {note["pid"] for note in notes}
+    load = record(loads[0], "the plugin's own load", parent_pid=(int,), origins=(dict,))
+    ran_in = {record(note, "a note of the plugin process", pid=(int,))["pid"] for note in notes}
     if missing := {"hermes_cli", "hermes_sdk", "plugin", ADAPTER} - set(load["origins"]):
         raise EvidenceError(f"the plugin process did not say where it got {', '.join(sorted(missing))}")
     from_roots("Hermes", probe["origins"], roots)
@@ -163,7 +208,7 @@ def declared(notes: list[dict[str, Any]]) -> dict[str, Any]:
     found = [note["declared"] for note in notes if note["event"] == "loaded" and "declared" in note]
     if len(found) != 1:
         raise EvidenceError("the plugin process did not say what the plugin declares")
-    return dict(found[0])
+    return record(found[0], "what the plugin declares", hooks=(list,), middleware=(list,), other=(list,), tools=(dict,))
 
 
 def repeatable(probe: dict[str, Any], notes: list[dict[str, Any]]) -> Any:
@@ -340,20 +385,29 @@ class Fixture:
         run = execute([sys.executable, "-B", str(self.package / "tests" / probe_file), str(out),
                        *([str(planned)] if steps is not None else [])], self.scratch, env)
         if run.exit != 0:
-            said = (run.stderr.strip().splitlines() or ["no output"])[-1].replace(str(self.scratch), "<scratch>").replace(env["HOME"], "<HOME>")
+            said = self.shown((run.stderr.strip().splitlines() or ["no output"])[-1], env)
             raise EvidenceError(f"no result from Hermes (exit {run.exit}): {said[:200]}")
         try:
             probe = json.loads(out.read_text(encoding="utf-8"))
             notes = [json.loads(line) for line in noted.read_text(encoding="utf-8").splitlines()] if noted.exists() else []
         except (OSError, ValueError) as exc:
             raise EvidenceError(f"unreadable result from Hermes: {type(exc).__name__}") from exc
+        record(probe, "the result from Hermes", network=(list,))
+        for note in notes:
+            record(note, "a note of the plugin process", event=(str,))
         if used := network_use(probe, notes):
             raise EvidenceError(f"something tried to use the network in {', '.join(used)}; which code did is not known")
+        record(probe, "the result from Hermes", plugins=(dict,), origins=(dict,))
         for found in probe["plugins"].values():
-            found["error"] = found["error"] and found["error"].replace(str(self.scratch), "<scratch>")
+            error = record(found, "a plugin in the result from Hermes", error=(str, type(None)))["error"]
+            found["error"] = error and self.shown(error, env)
         probe["plugin_root"] = str(plugin)
         from_roots("Hermes", probe["origins"], self.roots(probe))
         return probe, notes
+
+    def shown(self, text: str, env: dict[str, str]) -> str:
+        """``text`` without where this machine keeps the installation that ``env`` names. Its home need not be in ``scratch``."""
+        return without_paths(text, [("scratch", self.scratch), *((name, Path(env[name])) for name in ("HOME", "HERMES_HOME")), ("hermes", self.hermes)])
 
     def roots(self, probe: dict[str, Any]) -> dict[str, Path]:
         return {"hermes_cli": self.hermes, "hermes_sdk": self.hermes, "factonio": self.package / "src",
@@ -490,8 +544,8 @@ class _Mode:
 
     def neutral(self) -> dict[str, Any]:
         probe, notes, _ = self.first()
-        return {"directives": probe["directives"],
-                "reports": [[note["hook"], note["outcome"]] for note in notes if note["event"] == "delivered"]}
+        delivered = [record(note, "the note 'delivered'", hook=(str,), outcome=(str,)) for note in notes if note["event"] == "delivered"]
+        return {"directives": probe["directives"], "reports": [[note["hook"], note["outcome"]] for note in delivered]}
 
     def repeated(self) -> bool:
         before, again = self.first(), self.fixture.trial(self.facade, self.mode)
@@ -702,6 +756,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         found = {"evidence": "no_result", "diagnostics": [_broke(exc)]}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+    # What named a path in a way of its own, such as an import error. Only the command below may say where the checkout is.
+    found = json.loads(without_paths(json.dumps(found, ensure_ascii=False), [("scratch", scratch), ("hermes", hermes), ("factonio", ROOT)]))
     command = shlex.join([str(hermes / ".venv/bin/python"), "-B", "tests/check_sdk_host.py", "--hermes", str(hermes),
                           "--suite", args.suite])
     print(json.dumps({"suite": args.suite, "cutover": "blocked", "reproduce": command, **found}, indent=2))

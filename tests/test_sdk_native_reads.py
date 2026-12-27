@@ -5,7 +5,6 @@ real disposable stores: the fixed baseline for the Python SDK reads. ``-k`` take
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import sqlite3
 import unittest
@@ -13,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from tests import host_probe
 from tests._env import isolated_hermes_home
 from tests._harness_fixtures import _git
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
@@ -195,28 +195,18 @@ class _Case(unittest.TestCase):
             conn.execute(statement, values)
 
     def bound(self, expected: Any) -> Any:
-        text = json.dumps(expected)
-        for name, value in self.names.items():
-            text = text.replace(f"<{name}>", value)
-        return json.loads(text)
+        return host_probe.renamed(expected, self.names.items())
 
     def stored(self) -> dict[str, list[Any]]:
         """Every row of every table and every other file's digest under the home, but SQLite's transient sidecars."""
         found: dict[str, list[Any]] = {}
-        root = self.home.parent
-        for path in sorted(p for p in root.rglob("*") if p.is_file() and not p.name.endswith(("-wal", "-shm"))):
-            name = str(path.relative_to(root))
-            found.update(self._tables(name, path) if path.suffix == ".db"
-                         else {name: [hashlib.sha256(path.read_bytes()).hexdigest()]})
+        for name, path in host_probe.files(self.home.parent, ("-wal", "-shm")):
+            found.update(self._tables(name, path) if path.suffix == ".db" else {name: [host_probe.digest(path)]})
         return found
 
     @staticmethod
     def _tables(name: str, path: Path) -> dict[str, list[Any]]:
-        with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
-            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-            return {f"{name}:{table}": [dict(row) for row in conn.execute(f'SELECT * FROM "{table}"')]
-                    for table in tables}
+        return {f"{name}:{table}": [dict(row) for row in rows] for table, rows in host_probe.tables(path, sqlite3.Row).items()}
 
     def call(self, args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         """The decoded reply and what the call added anywhere; it may alter or remove nothing, nor start a process."""

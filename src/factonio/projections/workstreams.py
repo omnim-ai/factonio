@@ -151,10 +151,8 @@ STATUS_TONES: dict[str, str] = {"needs_you": "warn", "attention": "bad", "in_pro
 STAGE_STATES: tuple[str, ...] = ("pending", "running", "pass", "fail", "warn", "skipped", "needs_input")
 SCOPES: tuple[str, ...] = ("global", "session")
 LIST_PARAMS: tuple[str, ...] = ("scope", "session_id", "limit", "before", "status", "repo", "focus_session")
-LIMIT_DEFAULT, LIMIT_MAX = 50, 200
 READ_ATTEMPTS = 3  # a store replaced (or, not WAL, changed) under the read is re-read, then fails closed (503)
 _CURSOR_MAX_CHARS = 512
-_LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
 _DONE_STATES = frozenset({"done", "merged", "countersigned"})
 
 
@@ -442,7 +440,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     return detail, {**attention, "gates": gates, "closed": closed, "publish_targets": delivery.base_targets(reviewed, facts) if facts.delivery and facts.delivery.bound else publish_targets(reviewed, facts, panels), "retry": items, "retry_reasons": reasons, "rejections": {
         _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(own_rows, facts),
                     "stack_waits": dependencies.stack_waits(detail, own_cards, own_rounds, facts.stacks),
-                    "work": {"undated_ms": undated_ms, **work_facts(own_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
+                    "work": {"undated_ms": undated_ms, "name_readable": facts.name_readable, **work_facts(own_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
                                        detail["dependency_plan"], detail["planned_units"], facts.spec_text, facts.spec_readable,
                                        delivery.is_settled(facts, detail["release"]))}}
 
@@ -504,7 +502,7 @@ def summary_of(detail: Mapping[str, Any], needs: Sequence[Mapping[str, Any]],
 class ListQuery:
     scope: str = "global"
     session_id: Optional[str] = None
-    limit: int = LIMIT_DEFAULT
+    limit: int = taxonomy.LIST_LIMIT_DEFAULT
     before: Optional[tuple[int, str]] = None
     status: Optional[str] = None
     repo: Optional[str] = None  # registered repository full name (``owner/name``), lowercase
@@ -560,13 +558,8 @@ def parse_focus(params: Mapping[str, str], scope: str) -> Optional[str]:
 def parse_list_query(params: Mapping[str, str], registry: Mapping[str, Any]) -> ListQuery:
     """`GET /v2/workstreams` query (already restricted to `LIST_PARAMS`); ``ValueError`` names the bad parameter."""
     scope, session = parse_scope(params)
-    limit = params.get("limit", str(LIMIT_DEFAULT))
-    if not _LIMIT_RE.fullmatch(limit) or int(limit) > LIMIT_MAX:
-        raise ValueError(f"limit must be an integer 1..{LIMIT_MAX}.")
-    status = params.get("status")
-    if status is not None and status not in STATUSES:
-        raise ValueError(f"status must be one of {', '.join(STATUSES)}.")
-    return ListQuery(scope, session, int(limit), decode_page_cursor(params["before"]) if "before" in params else None,
+    limit, status = taxonomy.parse_list_filters(params)
+    return ListQuery(scope, session, limit, decode_page_cursor(params["before"]) if "before" in params else None,
                      status, registered_full_name(params["repo"], registry) if "repo" in params else None,
                      parse_focus(params, scope))
 
@@ -711,9 +704,9 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     `specialists.with_reviews` decided over ``index`` (`specialists.rosters`); ``published``: the read's remote bases; ``questions``: its open
     merge-only questions."""
     gates: dict[str, list[dict[str, Any]]] = {}
-    keys, snapshots = dict[str, Any](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
+    keys, unread, snapshots = dict[str, Any](), set[str](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live,
-                                  gate_targets=gates, summary_keys=keys, status_shares=shares, closure_inputs=snapshots)
+                                  gate_targets=gates, summary_keys=keys, summary_unread=unread, status_shares=shares, closure_inputs=snapshots)
     whys, (runs, seq) = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
     stops = load_stop_events(kconn, cards)
@@ -740,7 +733,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, delivery=delivered[ws], gate_targets=[*facts.gate_targets, *delivered[ws].gate_targets], gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, delivery=delivered[ws], gate_targets=[*facts.gate_targets, *delivered[ws].gate_targets], gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", name_readable="workstream_name" not in unread, stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
