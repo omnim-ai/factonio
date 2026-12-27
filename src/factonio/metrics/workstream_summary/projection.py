@@ -9,7 +9,7 @@ import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any, Iterable, Optional, Sequence, Union
 
 from ...foundation.validators import WORKSTREAM_RE
@@ -89,6 +89,14 @@ def _framing(scope: Scope, shared: Sequence[Card], has_units: bool,
         return {"define": define, "design": "skipped" if has_units and define else None}
     awaiting = any(design_awaiting(c, scope.cards, trail_rows) for c in design_cards)
     return {"define": define, "design": "awaiting" if awaiting else _shared_step(scope, design_cards)}
+
+
+def framing_without(cards: Sequence[Card], meta: Mapping[str, Any], trail_rows: Optional[Sequence[Mapping[str, Any]]], has_units: bool,
+                    left_out: Collection[str]) -> dict[str, Optional[str]]:
+    """The ``framing`` words of a Workstream whose Cards ``left_out`` are no framing of its own, by the same rules."""
+    merged_prs = list_or_empty(meta.get("merged_prs"))
+    scope = Scope(cards, merged_prs, countersigned_card_ids(cards, trail_rows, compute_panels(cards, trail_rows), merged_prs))
+    return _framing(scope, [c for c in cards if norm_phase(c) not in UNIT_PHASES and str(c.get("id")) not in left_out], has_units, trail_rows)
 
 
 def _ws_state(scope: Scope) -> str:

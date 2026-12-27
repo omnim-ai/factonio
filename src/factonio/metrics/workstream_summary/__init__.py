@@ -65,6 +65,7 @@ from .units import (
     workstream_unresolved_attention,
 )
 from .projection import (
+    framing_without as framing_without,
     WorkstreamProjection as WorkstreamProjection,
     attention_subtitle as attention_subtitle,
     completion_durations,

@@ -8,13 +8,13 @@ Publish availability `publish_rules.UNAVAILABLE_WORDS`, Define and Design `frami
 `work_facts`. `states` runs at the read boundary, after the clock, stack and pause overlays, and the list and the detail both
 serve it, so they agree.
 
-A Unit is decided once, by one entry (`sidebar.with_sidebar` ``leads``), and each of its entries says that: the one that holds its
-newest Build, or, once the Change that one is on was closed, one whose Change is still open. How it ended is told from all of them
-(`_ended`).
+A Unit is decided once, however many entries it has, and each of them says that (`_decide`). First what still applies: its current
+Build or Retry-limit step displaces what failed before, else one of its Changes decides (`sidebar.with_sidebar` ``units``). Then
+urgency, over that and over everything that is seen to run for the Unit: the most urgent is its mark, and the reason names the rest.
 Only a forge read that succeeded answers anything: a failed one never ends a doubt, and never starts or keeps a claim of its own.
 
 Needs you outranks stopped, then moving, then waiting. ``stop`` is unfinished work nothing is seen to move, never a timeout.
-Missing evidence is said in words, or is ``unknown``; an age nobody recorded is ``None``.
+Missing evidence is said in words, or is ``unknown``, and that nothing runs is never claimed; an age nobody recorded is ``None``.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ _ASKS = {"approve_design": "Approve the design", "publish_change": "Approve publ
 _UNSURE = {"review_rejection": "Accept or dismiss an inconclusive result", "specialist_rejection": "Decide on an inconclusive review"}
 _REPLIES = {"decision": "Answer a question", "blocker": "Unblock the worker"}  # by intervention type
 # What failed, by stage, when it is the only one.
-_FAILED = {"build": "Build is blocked", "mechanical_verification": "Mechanical checks failed", "ai_verification": "AI checks rejected it",
+_FAILED = {"mechanical_verification": "Mechanical checks failed", "ai_verification": "AI checks rejected it",
            "merge_gate": "CI failed"}
 _CHECKERS = {"mechanical_verification": "Mechanical", "ai_verification": "AI", "merge_gate": "CI"}
 _REVIEW_ENDS = {"reject": "{} rejected it", "crashed": "{} crashed", "malformed": "{} gave no readable result",
@@ -47,12 +47,14 @@ _HELD = {("branch", "Conflicts"): "Conflicts with its base", ("reviews", "Change
          ("branch", "Behind"): "Behind its base"}
 _UNPUBLISHABLE = {(badge, tone): line for badge, tone, line in UNAVAILABLE_WORDS.values()}  # a verified Unit whose Publish is unavailable
 _FRAMING = {"define": "Defining", "design": "Designing"}
-# What still runs of a Unit whose Change ended, by the phase of its Card (`sidebar.recorded` ``working``); any other is an AI check.
-_WORKING = {"build": "Building", "verify-specialist": "Reviewers", "Assessing": "Assessing the failed rounds", "Amending": "Amending the Specification"}
-IDLE = "Nothing is running."
-NO_RETRY = "No retry has started."
+# What runs for a Unit (`sidebar.recorded` ``working``; any other phase is an AI check): its name beside something more urgent, and its phrase.
+_WORKING = {"Assessing": ("The assessment", "Assessing the failed rounds"), "Amending": ("The amendment", "Amending the Specification"), "build": ("Build", "Building"),
+            "mechanical": ("Mechanical checks", "Mechanical checks"), "verify-specialist": ("Reviewers", "Reviewers"), "handoff": ("Verify", "Starting Verify")}
+_AI = ("AI", "AI checks")
+_PLURAL = ("Mechanical checks", "Reviewers")
+PAUSED = "Paused by you"
 RETRY_CLOSED = "Its retry was closed."
-UNREAD = "CI of this commit has not been read yet."
+UNREAD = "CI has not been read since its last Build."
 UNLISTED = "Not all of its checks are listed."
 AGED = "As last read; it is due to be read again."
 UNCONFIRMED = "The merge was sent, then the forge stopped answering."
@@ -64,7 +66,9 @@ def _state(mark: str, phrase: str, reason: Optional[str] = None, since_ms: Optio
 
 
 def _said(*parts: Optional[str]) -> Optional[str]:
-    return " ".join(p for p in parts if p) or None
+    """The sentences of a reason, or ``None``; a single one stays as it was served."""
+    said = [p for p in parts if p]
+    return " ".join([*(p if p.endswith((".", "?", "!")) else f"{p}." for p in said[:-1]), *said[-1:]]) or None
 
 
 # --- one Inbox item -----------------------------------------------------------------------------------------------
@@ -86,18 +90,28 @@ def item_state(item: Row, asked_ms: Optional[int] = None) -> Optional[State]:
 
 
 class _Unit(NamedTuple):
-    """The detail of the entry a Unit's newest Build is on, and what else is known of it."""
+    """What still applies to one Unit: the entry that decides, and what else is known of the Unit."""
 
     row: Row
-    stages: Mapping[str, Row]  # its sidebar's, by stage
+    facts: Row  # its `sidebar.with_sidebar` ``units``
+    stages: Mapping[str, Row]  # of the entry that decides, by stage
+    live: Mapping[str, Optional[int]]  # the phases that really run, wherever in the Unit, and since when
+    elsewhere: Sequence[str]  # other CI just seen to run: of an earlier Change, or of the commit a new Build replaces
     verifying: bool  # its Verify passed its checks and is creating its Cards
     reading: bool  # its Change is being read right now
     cut: bool  # the last read listed only some of its CI checks
     landing: Optional[Row]
-    reviews: Mapping[str, Optional[str]]  # the status of each reviewer's Card
+    reviews: Mapping[str, Sequence[Any]]  # the Card of each reviewer: its id and status
     titles: Mapping[str, str]
-    unmoved: str = NO_RETRY  # what to say of a failure nothing runs beside
-    paused: bool = False  # only what runs moves it: its queued Cards are held
+    merge: Optional[State] = None  # `_landing`, while that is what decides
+
+
+class _Move(NamedTuple):
+    """One thing that moves a Unit; ``name``: what it is called beside a more urgent state (``None``: nothing is known to run yet)."""
+
+    state: State
+    name: Optional[str] = None
+    queued: bool = False  # only its queued Card says so, which a pause holds
 
 
 def _tally(rows: Sequence[Any], done: Callable[[Any], bool]) -> str:
@@ -116,9 +130,12 @@ def _checks(unit: _Unit) -> list[Row]:
 
 
 def _reviewers(unit: _Unit) -> list[Row]:
-    """Its reviewers; a pending one whose Card is blocked is ``blocked``: that will not end by itself."""
-    return [{**r, "state": "blocked"} if r["state"] == "pending" and unit.reviews.get(r["id"]) == "blocked" else r
-            for r in unit.row["sidebar"]["reviewers"]["items"] or ()]
+    """Its reviewers; one that is pending is what its Card is, and ``unseen`` without one."""
+    def stands(r: Row) -> str:
+        status = unit.reviews.get(r["id"], (None, None))[1]
+        return str(r["state"]) if r["state"] not in ("pending", "queued") else "blocked" if status == "blocked" else \
+            "running" if status == "running" else "queued" if status in QUEUED else "unseen"
+    return [{**r, "state": stands(r)} for r in unit.facts["reviewers"]]
 
 
 def _failing(unit: _Unit, stage: str) -> Optional[str]:
@@ -165,101 +182,161 @@ def _ci(unit: _Unit) -> Optional[State]:
     return _state("unknown", "Can’t tell if CI ended", _said(UNLISTED, _aged(unit))) if cell is None else None
 
 
-def _beside(unit: _Unit) -> Optional[str]:
-    """What still runs beside a Unit's trouble. The Merge Gate is ``running`` also while CI has run nothing yet."""
-    stage = next((name for name, s in unit.stages.items() if s["status"] == "running"), None)
-    if stage is None or stage == "merge_gate" and (_ci(unit) or {}).get("mark") != "move":
+def _still(names: Sequence[str]) -> Optional[str]:
+    """What else runs, each named once."""
+    said = [n if n in ("AI",) or n.startswith("CI") or not at else n[0].lower() + n[1:] for at, n in enumerate(dict.fromkeys(names))]
+    if not said:
         return None
-    return f"{_CHECKERS.get(stage, 'Build')} is still running."
+    return f"{', '.join(said[:-1])}{' and ' if said[1:] else ''}{said[-1]} {'are' if said[1:] or said[0] in _PLURAL else 'is'} still running."
 
 
-def _running(unit: _Unit) -> Optional[State]:
-    """The first thing seen to run in the current round, or queued to: not under a pause, which holds every queued Card."""
-    stage = next((s for s in unit.stages.values() if s["status"] == "running"), None)
-    name, since = (stage["stage"], stage["started_ms"]) if stage is not None else (None, None)
-    if name == "build":
-        return _state("move", "Building", None, since)
-    if name == "mechanical_verification":
+def _verify_moves(unit: _Unit) -> list[_Move]:
+    """The local checks, AI checks and reviewers of the round that decides, and its Verify handing off or waiting for a worker."""
+    out, ai = list[_Move](), unit.stages["ai_verification"]
+    if unit.stages["mechanical_verification"]["status"] == "running":
         run = unit.row["rounds"][-1]["mechanical"] if unit.row["rounds"] else None
         count = f" · {run['harness_passed']} of {run['harness_total']}" if run is not None and run["harness_total"] else ""
-        return _state("move", f"Mechanical checks{count}", None, since)
-    if name == "ai_verification":
+        out.append(_Move(_state("move", f"Mechanical checks{count}", None, unit.stages["mechanical_verification"]["started_ms"]), "Mechanical checks"))
+    if ai["status"] == "running":
         panel = unit.row["panel"]
-        return _state("move", f"AI panel · {panel['decided_lanes']} of {panel['expected_lanes']}" if panel is not None
-                      else "AI checks" + _tally(_checks(unit), lambda c: c["status"] == "done"), None, since)
+        out.append(_Move(_state("move", f"AI panel · {panel['decided_lanes']} of {panel['expected_lanes']}" if panel is not None
+                                else "AI checks" + _tally(_checks(unit), lambda c: c["status"] == "done"), None, ai["started_ms"]), "AI"))
     reviewers = _reviewers(unit)
-    if any(r["state"] in ("pending", "queued") and (not unit.paused or unit.reviews.get(r["id"]) == "running") for r in reviewers):
+    if busy := {r["state"] for r in reviewers} & {"running", "queued"}:
         since = min((r["anchor_epoch_ms"] for r in reviewers if r["anchor_epoch_ms"] is not None), default=None)
-        return _state("move", "Reviewers" + _tally(reviewers, lambda r: r["state"] not in ("pending", "queued", "not_started", "blocked")), None, since)
-    queued = not unit.paused and unit.stages["ai_verification"]["status"] == "pending" and any(c["display_status"] == "queued" for c in _checks(unit))
+        count = _tally(reviewers, lambda r: r["state"] not in ("running", "queued", "unseen", "not_started", "blocked"))
+        out.append(_Move(_state("move", f"Reviewers{count}", None, since), "Reviewers", busy == {"queued"}))
+    queued = ai["status"] == "pending" and any(c["status"] in QUEUED for c in _checks(unit))
     if unit.stages["build"]["status"] == "pass" and (unit.verifying or queued):
-        return _state("move", "Starting Verify", None, unit.stages["mechanical_verification"]["ended_ms"])
-    return _ci(unit) if name == "merge_gate" else None
+        out.append(_Move(_state("move", "Starting Verify", None, unit.stages["mechanical_verification"]["ended_ms"]), "Verify", not unit.verifying))
+    return out
 
 
-def _limit(unit: _Unit) -> Optional[State]:
-    """The Retry-limit step the Unit is at (`retry_limit.FEATURED`)."""
-    step = unit.row["retry_limit"]
-    if step is None or not step["featured"]:
+def _moves(unit: _Unit) -> tuple[list[_Move], list[_Move]]:
+    """What moves the Unit now: of what decides, the furthest behind first, and whatever else really runs for it."""
+    count, now = unit.facts["round"], list[_Move]()
+    step = next((phase for phase in ("Assessing", "Amending") if phase in unit.live), None)
+    if step is not None:
+        name, phrase = _WORKING[step]
+        rounds = "" if count is None or step == "Amending" else f"Assessing {count} failed round{'' if count == 1 else 's'}"
+        now.append(_Move(_state("move", rounds or phrase, None, unit.live[step]), name))
+    if unit.facts["build"] == "running":
+        now.append(_Move(_state("move", "Building", None, unit.stages["build"]["started_ms"]), "Build"))
+    if unit.facts["build"] is None and unit.facts["ended"] is None:
+        now += _verify_moves(unit)
+        merge = unit.merge
+        if merge is not None and merge["mark"] == "move":
+            now.append(_Move(merge, "The merge"))
+        ci = _ci(unit) if merge is None or merge["mark"] == "move" and _answered(unit.row, merge["since_ms"] or 0) else None
+        if ci is not None and ci["mark"] == "move":
+            now.append(_Move(ci, None if ci["phrase"] == "Checking CI" else "CI"))
+    named, left = {m.name for m in now if not m.queued}, dict[str, _Move]()
+    for phase, since in unit.live.items():
+        name, phrase = _WORKING.get(phase, _AI)
+        if name not in named:
+            left.setdefault(name, _Move(_state("move", phrase, None, since), name))
+    return now, list(left.values())
+
+
+def _at_step(unit: _Unit) -> bool:
+    """Whether the Unit is at a Retry-limit step, which displaces what failed before. One that no Card carries yet counts only while the newest
+    Change goes on, and once all of them ended only an assessment or amendment does."""
+    step, ended = unit.facts["step"], unit.facts["ended"]
+    if step is None or unit.facts["delivered"]:
+        return False
+    if step["state"] == "not_started":
+        return not (ended or unit.facts["closed_retry"] or unit.facts["retired_ms"])
+    return not ended or step["state"] in ("assessment", "amendment")
+
+
+def _step(unit: _Unit) -> Optional[State]:
+    """What the Retry-limit step of the Unit waits for or stopped at; ``None`` while it runs."""
+    step = unit.facts["step"]
+    if unit.live.keys() & {"Assessing", "Amending"}:
         return None
-    state, status, count = step["state"], step["status"], unit.row["sidebar"]["rounds"]["current"]
+    state, amending = step["state"], step["state"] == "amendment"
     if state == "stopped":
         return _state("park", "Parked by you", step["sentence"], (step["decision"] or {}).get("decided_ms"))
     if state == "owner_decision":
-        return _state("stop", "The Retry assessment gave no usable result", step["sentence"])
-    amending = state == "amendment"
-    since = min(unit.row["live_anchors_ms"], default=None)
-    if unit.row["badge"] in ("Assessing", "Amending"):
-        rounds = "the failed rounds" if count is None else f"{count} failed round{'' if count == 1 else 's'}"
-        return _state("move", "Amending the Specification" if amending else f"Assessing {rounds}", None, since)
-    if status in ("fail", "needs_input"):
+        usable = (step["assessment"] or {}).get("outcome") is not None  # then only an offer lets the owner choose, and the Inbox has none
+        return _state("stop", "The Retry choice is not offered" if usable else "The Retry assessment gave no usable result", step["sentence"])
+    if step["status"] in ("fail", "needs_input"):
         return _state("stop", "The amendment is blocked" if amending else "The Retry assessment is blocked", step["sentence"])
     return _state("wait", "Waits for its amendment" if amending else "Waits for an assessment", step["sentence"])
 
 
-def _failed(unit: _Unit) -> Optional[State]:
-    """What failed or came out unusable in the current round, whatever still runs beside it."""
-    failed = [name for name, s in unit.stages.items() if s["status"] == "fail"]
-    beside = _beside(unit)
-    if failed:
-        stage, builds = failed[0], [c for r in unit.row["rounds"][-1:] for c in r["cards"] if c["phase"] == "build"]
-        crashed = stage == "build" and any(c["crash_stop"] for c in builds)
-        alone = "An AI check is blocked" if stage == "ai_verification" and unit.row["stage_hints"].get(stage) == "blocked" else _FAILED[stage]
-        phrase = "Build crashed" if crashed else alone if len(failed) == 1 or stage == "build" else \
-            f"{' and '.join(_CHECKERS[s] for s in failed)} checks failed"
-        # The Merge Gate ends when CI was last read, which is not when it failed.
-        since = None if failed == ["merge_gate"] else unit.stages[stage]["ended_ms"]
-        aged = _aged(unit) if "merge_gate" in failed else None
-        return _state("stop", phrase, _said(_failing(unit, failed[-1]), aged, beside or unit.unmoved), since)
-    if unit.stages["ai_verification"]["status"] == "warn" and unit.row["countersign"] is None:
-        return _state("stop", "AI checks were inconclusive", beside or unit.unmoved, unit.stages["ai_verification"]["ended_ms"])
-    blocking = [r for r in _reviewers(unit) if r["blocks"]]
-    if unit.stages["ai_verification"]["status"] not in ("pass", "warn") or not blocking or any(r["state"] in ("pending", "queued") for r in blocking):
+def _failed(unit: _Unit, asked: Optional[str]) -> Optional[State]:
+    """The stages that failed in the round that decides, but the one the owner is ``asked`` about."""
+    failed = [name for name, s in unit.stages.items() if s["status"] == "fail" and not (name == "ai_verification" and asked == "review_rejection")
+              and not (name == "merge_gate" and unit.merge is not None)]  # a merge under way is newer than what that said
+    if not failed:
         return None
-    # A review that ended badly says more than one that never started.
-    worst = next((r for r in blocking if r["state"] in _REVIEW_ENDS), blocking[0])
-    ended = _REVIEW_ENDS.get(worst["state"])
-    phrase = (ended or "{} never reviewed it").format(worst["name"])
-    return _state("stop", phrase, _said("Required before the merge.", beside or IDLE))
+    stage = failed[0]
+    alone = "An AI check is blocked" if stage == "ai_verification" and unit.row["stage_hints"].get(stage) == "blocked" else _FAILED[stage]
+    phrase = alone if len(failed) == 1 else f"{' and '.join(_CHECKERS[s] for s in failed)} checks failed"
+    # The Merge Gate ends when CI was last read, which is not when it failed.
+    since = None if failed == ["merge_gate"] else unit.stages[stage]["ended_ms"]
+    return _state("stop", phrase, _said(_failing(unit, failed[-1]), _aged(unit) if "merge_gate" in failed else None), since)
 
 
-def _queued(unit: _Unit) -> Optional[State]:
-    """Why a Unit that is not verified waits. A Build that passed without a Verify is stopped: nobody holds it."""
-    why, rounds, cards = unit.row["queue_reason"] or {}, unit.row["rounds"], unit.row["rounds"][-1]["cards"] if unit.row["rounds"] else []
-    since = rounds[-1]["started_ms"] if rounds else None
+def _review_trouble(unit: _Unit, asks: Optional[str]) -> Optional[State]:
+    """The required reviewer that holds the merge once the AI checks passed, but the one whose Card ``asks`` the owner."""
+    blocking = [r for r in _reviewers(unit) if r["blocks"] and (asks is None or unit.reviews.get(r["id"], (None,))[0] != asks)]
+    if unit.stages["ai_verification"]["status"] not in ("pass", "warn"):
+        return None
+    # A review that ended badly says more than one that never started, and that is not known while another still goes on.
+    worst = next((r for r in blocking if r["state"] in _REVIEW_ENDS), None)
+    if worst is None and (not blocking or any(r["state"] in ("running", "queued", "unseen") for r in blocking)):
+        return None
+    worst = worst or blocking[0]
+    return _state("stop", (_REVIEW_ENDS.get(worst["state"]) or "{} never reviewed it").format(worst["name"]), "Required before the merge.")
+
+
+def _trouble(unit: _Unit, need: Optional[Row] = None) -> Optional[State]:
+    """What holds the round that decides, whatever runs beside it: the first of what failed, naming the others. ``need``: what the owner is
+    asked, which is not said again."""
+    asked, inconclusive = need["kind"] if need is not None else None, unit.stages["ai_verification"]["status"] == "warn"
+    found = [_failed(unit, asked),
+             _state("stop", "AI checks were inconclusive", None, unit.stages["ai_verification"]["ended_ms"])
+             if inconclusive and unit.row["countersign"] is None and asked != "review_rejection" else None,
+             None if asked == "specialist_rejection" else _review_trouble(unit, need["card_id"] if need is not None else None), _hold(unit)]
+    states = [s for s in found if s is not None]
+    if not states:
+        return None
+    return {**states[0], "reason": _said(states[0]["reason"], *(f"{s['phrase']}." for s in states[1:]), RETRY_CLOSED if unit.facts["closed_retry"] else None)}
+
+
+def _hold(unit: _Unit) -> Optional[State]:
+    """What the last read of the Change that can still be used says holds its merge. Being behind matters only once its checks passed."""
+    row = unit.row
+    if row["merge_gate"] is None or row["merge_gate"]["stale"] or (row["ci_freshness"] or {"state": "fresh"})["state"] not in ("fresh", "expired") \
+            or unit.merge is not None:
+        return None
+    phrase = _held(row)
+    if phrase is None or phrase == _HELD["branch", "Behind"] and unit.stages["ai_verification"]["status"] not in ("pass", "warn", "skipped"):
+        return None
+    return _state("stop", phrase, _said(UNLISTED if _cells(row).get("ci") is None else None, _aged(unit)))
+
+
+def _waits(unit: _Unit) -> Optional[State]:
+    """The Unit or Change it is known to wait for."""
+    why = unit.row["queue_reason"] or {}
     if why.get("kind") == "upstream_unit":
-        names = [unit.titles.get(key, key) for key in why["on"]]
+        names, since = [unit.titles.get(key, key) for key in why["on"]], unit.row["rounds"][-1]["started_ms"] if unit.row["rounds"] else None
         return _state("wait", f"Waits for “{names[0]}”{f' and {len(names) - 1} more' if len(names) > 1 else ''}", None, since)
     if why.get("kind") == "stack_parent":
         return _state("wait", f"Waits for {why['parent']['ref']} to merge", None, unit.stages["build"]["ended_ms"])
-    if unit.stages["build"]["status"] == "pass" and unit.stages["ai_verification"]["status"] == "pending":
-        began = unit.stages["mechanical_verification"]["status"] != "pending" or unit.row["state"] == "gate_wait"
-        return _state("stop", "Verify has not resumed" if began else "Verify never started", f"Build passed. {IDLE}", unit.stages["build"]["ended_ms"])
-    if any(c["status"] == "ready" for c in cards):
-        return _state("wait", "Waits for a worker", None, since)
-    if unit.stages["build"]["status"] == "pending" and cards:
-        return _state("stop", "Queued, no reason recorded", IDLE, since)
     return None
+
+
+def _build(unit: _Unit) -> Optional[State]:
+    """What its current Build waits for or stopped at; ``None`` while it runs or asks the owner."""
+    status, build = unit.facts["build"], unit.stages["build"]
+    if status not in QUEUED:
+        crashed = any(c["crash_stop"] for r in unit.row["rounds"][-1:] for c in r["cards"] if c["phase"] == "build")
+        return _state("stop", "Build crashed" if crashed else "Build is blocked", None, build["ended_ms"]) if build["status"] == "fail" else None
+    since = unit.row["rounds"][-1]["started_ms"] if unit.row["rounds"] else None
+    return _waits(unit) or (_state("wait", "Waits for a worker", None, since) if status == "ready" else _state("stop", "Queued, no reason recorded", None, since))
 
 
 def _answered(row: Row, sent_ms: int) -> bool:
@@ -282,29 +359,30 @@ def _landing(unit: _Unit) -> Optional[State]:
     return _state("move", "Merging", "The forge accepted the merge and has not finished it.", queued)
 
 
-def _verified(unit: _Unit) -> State:
-    """A Unit whose checks passed and that has not landed."""
-    row = unit.row
-    line = _UNPUBLISHABLE.get((row["badge"], row["tone"]))
-    # The Merge Gate of an open Change has the badge ``Checking`` too: only a disabled Publish says there is none yet.
-    if line is not None and any(a["kind"] == "publish_change" and not a["enabled"] for a in row["actions"]):
-        phrase = line.rpartition(" · ")[2]
-        missing = row["tone"] == "warn"
-        return _state("stop" if missing else "unknown", phrase, "Verified locally. No pull request yet.")
-    ci = _ci(unit)
-    return ci if ci is not None and ci["mark"] != "unknown" else _at_gate(unit, ci)
+def _idle(unit: _Unit) -> State:
+    """What a Unit that nothing failed or moves is at. A Build that passed without a Verify is stopped: nobody holds it."""
+    build, checks, ai = (unit.stages[s]["status"] for s in ("build", "mechanical_verification", "ai_verification"))
+    row, ci, waits = unit.row, _ci(unit) if unit.row["change"] is not None else None, _waits(unit)
+    if ai in ("pass", "warn", "skipped"):
+        line = _UNPUBLISHABLE.get((row["badge"], row["tone"]))
+        # The Merge Gate of an open Change has the badge ``Checking`` too: only a disabled Publish says there is none yet.
+        if line is not None and any(a["kind"] == "publish_change" and not a["enabled"] for a in row["actions"]):
+            return _state("stop" if row["tone"] == "warn" else "unknown", line.rpartition(" · ")[2], "Verified locally. No pull request yet.")
+        return ci or _at_gate(unit)
+    if (known := ci or waits) is not None:
+        return known
+    if build == "pass" and ai == "pending" and checks != "unknown":
+        began = checks != "pending" or row["state"] == "gate_wait"
+        return _state("stop", "Verify has not resumed" if began else "Verify never started", "Build passed.", unit.stages["build"]["ended_ms"])
+    return _state("unknown", "Can’t tell what it is doing", "Its records are incomplete.")
 
 
-def _at_gate(unit: _Unit, ci: Optional[State]) -> State:
-    """What the last read of its Merge Gate says holds a verified Unit; ``ci``: what that read leaves unknown of CI."""
+def _at_gate(unit: _Unit) -> State:
+    """What the last read of its Merge Gate leaves a verified Unit at."""
     cells, gate, tried, aged = _cells(unit.row), unit.row["merge_gate"], unit.landing, _aged(unit)
-    if held := _held(unit.row):
-        return _state("stop", held, _said(IDLE if ci is None else ci["reason"], aged if ci is None else None))
-    if ci is not None:
-        return ci
     if gate is not None and gate["ready_to_land"]:
         if tried is not None and tried["refused_ms"] is not None:
-            return _state("stop", "The merge was refused", _said(IDLE, aged), tried["refused_ms"])
+            return _state("stop", "The merge was refused", aged, tried["refused_ms"])
         return _state("unknown", "Ready to merge", _said("Nothing says a merge has started.", aged))
     if cells.get("ci") == "Running":
         return _state("unknown", "No CI result yet", _said("CI has run no check of this commit.", aged))
@@ -313,47 +391,66 @@ def _at_gate(unit: _Unit, ci: Optional[State]) -> State:
     return _state("unknown", "Can’t tell what it waits for", "Its checks passed. Nothing says what holds it.")
 
 
-def _merged(row: Row) -> State:
+def _merged(row: Row, reviewers: Sequence[Row]) -> State:
     """What its owner accepted to merge it: a result of the countersigned round, or a reviewer's."""
     results = next((r["verdicts"].values() for r in reversed(row["rounds"]) if r["verdicts"]), ()) if row["countersign"] else ()
-    reviews = [r["state"] for r in row["sidebar"]["reviewers"]["items"] or () if r["accepted"]]
+    reviews = [r["state"] for r in reviewers if r["accepted"]]
     over = {verdict_tone(v) for v in (*results, *reviews)} - {"pass"}
     what = "a rejection" if "reject" in over else "an inconclusive result" if "warn" in over else "a missing review"
     return _state("done", f"Merged over {what}" if over else "Merged", "You accepted it." if over else None, (row["change"] or {}).get("merged_ms"))
 
 
-def _ended(key: str, rows: Mapping[str, Row], extra: Row) -> Optional[State]:
-    """How the Unit of the entries ``rows``, led by ``key``, ended, or what still runs of it then; ``None`` while its newest Build is
-    queued or the Change of its lead has not ended. A merge of any of its Changes outlives a later one that was closed."""
-    lead, change = rows[key], rows[extra["changes"][key]]["change"] or {}
-    if lead["activity"] == "merged":
-        return _merged(lead)
-    newest = lead["rounds"][-1]["cards"] if lead["rounds"] else ()
-    if change.get("state") not in ("merged", "closed") or any(c["phase"] == "build" and c["status"] in QUEUED for c in newest):
-        return None
-    merged = next((row for row in rows.values() if row["activity"] == "merged"), None)
-    working = extra["working"][key] or [w for k in rows if merged is None for w in extra["working"][k]]
-    if working:
-        phase, since = working[-1]
-        return _state("move", _WORKING.get(phase, "AI checks"), None, since)
-    return _merged(merged) if merged is not None else _state("closed", "Closed, not merged")
+def _stands(unit: _Unit, moved: bool, queued: Optional[State]) -> Optional[State]:
+    """What the Unit is at apart from what moves it, by what displaces what: a merge nobody confirmed, its current Build, its Retry-limit
+    step, how it ended, what failed, and, only when nothing of it is ``moved``, what it was left at. ``queued``: what a pause holds of it."""
+    if unit.merge is not None and unit.merge["mark"] == "stop":
+        return unit.merge
+    if unit.facts["build"] is not None:
+        return _build(unit)
+    if _at_step(unit):
+        return _step(unit)
+    if unit.facts["ended"] is not None:
+        return _merged(unit.row, unit.facts["reviewers"]) if unit.facts["ended"] == "merged" else _state("closed", "Closed, not merged")
+    return _trouble(unit) or (_waits(unit) if moved else queued or _idle(unit))
 
 
-def _unit_state(unit: _Unit) -> State:
-    if landing := _landing(unit):  # newer than what the Merge Gate last said
-        unit = unit._replace(stages={**unit.stages, "merge_gate": {**unit.stages["merge_gate"], "status": "pending"}})
-        if landing["mark"] == "stop":
-            return {**landing, "reason": _said(landing["reason"], _beside(unit))}
-    if found := _limit(unit) or _failed(unit) or _running(unit) or landing:
-        return found
-    building = unit.stages["build"]["status"] in ("pending", "running")
-    if not building and unit.stages["ai_verification"]["status"] == "pending" and unit.row["change"] is not None and (ci := _ci(unit)):
-        return ci
-    if queued := _queued(unit):
-        return queued
-    if building or unit.stages["ai_verification"]["status"] not in ("pass", "warn", "skipped"):
-        return _state("unknown", "Can’t tell what it is doing", "Its records are incomplete.")
-    return _verified(unit)
+def _asks(unit: _Unit, need: Row) -> State:
+    """What the Unit needs from the owner, and what else holds it. A question while it is at a Build or a step is about that."""
+    state: State = need["sidebar"]
+    if need["kind"] == "land_change" and unit.merge is not None and unit.merge["mark"] == "stop":
+        return {**state, "reason": unit.merge["reason"]}
+    alone = unit.facts["build"] is not None or unit.facts["ended"] is not None or _at_step(unit)
+    trouble = None if alone else _trouble(unit, need)
+    return state if trouble is None else {**state, "reason": _said(state["reason"], f"{trouble['phrase']}.")}
+
+
+class _Decision(NamedTuple):
+    state: State  # its reason says all but what else runs
+    running: Sequence[str]  # what else runs, by name
+    stands: Optional[State]  # what it is at when that is its state, whether or not a pause holds it
+    delivered: bool
+
+
+def _decide(unit: _Unit, need: Optional[Row], paused: bool) -> _Decision:
+    """The one state of a Unit. A pause holds what waits, what stopped and what only a queued Card would move before urgency is compared;
+    what really runs, and what the owner is asked, it leaves."""
+    current, left = _moves(unit)
+    held = next(({**m.state, "mark": "wait"} for m in current if m.queued), None) if paused else None
+    current = [m for m in current if not (paused and m.queued)]
+    moves = [*current, *left]
+    stands = _stands(unit, bool(current), held)
+    first = moves[0] if moves and not unit.facts["delivered"] else None
+    at, stands = stands, _parked(stands) if paused and stands is not None else stands
+    delivered = stands is not None and stands["mark"] == "done" and first is None
+    if need is not None:
+        state, first, at = _asks(unit, need), None, None
+    elif first is not None and (stands is None or stands["mark"] != "stop"):
+        also = stands["reason"] if stands is not None and stands["phrase"] == PAUSED else f"{stands['phrase']}." if stands is not None and stands["mark"] == "wait" else None
+        state, at = {**first.state, "reason": _said(first.state["reason"], also)}, None
+    else:
+        state, first = stands or _state("unknown", "Can’t tell what it is doing", "Its records are incomplete."), None
+    names = [m.name for m in moves if m is not first and m.name is not None and not m.queued]
+    return _Decision(state, [*names, *unit.elsewhere], at, delivered)
 
 
 # --- one Workstream ----------------------------------------------------------------------------------------------
@@ -369,62 +466,66 @@ class Source(NamedTuple):
     reading: Collection[str] = ()  # the entries whose Change is being read right now (`ci_freshness.reading`)
 
 
-def _needs(source: Source, ended: Mapping[str, Optional[State]]) -> tuple[dict[str, Row], set[str]]:
+def _needs(source: Source, delivered: Collection[str]) -> tuple[dict[str, Row], dict[str, str]]:
     """What each Unit first needs from the owner, by its lead entry: of its entries, else of a reviewer, assessment or amendment
-    that works for it while it is not merged. The second are the Units of the latter: that item is a row of the Workstream, which
-    counts it."""
+    that works for it, unless it is ``delivered``. The second are the latter Units by the id of that item: it is a row of the
+    Workstream, which counts it."""
     leads, helps = source.facts["sidebar"]["leads"], source.facts["sidebar"]["helps"]
     own, asked = dict[str, Row](), dict[str, Row]()
     for item in (i for i in source.items if i["lane"] == "needs_you"):
         helped = leads.get(helps.get(item["card_id"]))
         if item["unit_key"] in leads:
             own.setdefault(leads[item["unit_key"]], item)
-        elif helped is not None and (ended[helped] or {}).get("mark") != "done":
+        elif helped is not None and helped not in delivered:
             asked.setdefault(helped, item)
-    return {**asked, **own}, asked.keys() - own.keys()
+    return {**asked, **own}, {item["id"]: key for key, item in asked.items() if key not in own}
 
 
-def _unit_states(source: Source, ended: Mapping[str, Optional[State]], needs: Mapping[str, Row], paused: bool = False) -> dict[str, State]:
-    """The one state of each Unit, by the key of its lead entry. What it ``needs`` from the owner comes first, then how it ``ended``."""
-    detail, extra = source.detail, source.facts["sidebar"]
-    leads, rows = extra["leads"], {u["key"]: u for u in detail["units"]}
+def _running_ci(row: Row) -> Optional[str]:
+    """CI of a Change that no longer decides, by its number, only while its last read is current: an old one proves nothing still runs."""
+    if (row["ci_freshness"] or {}).get("state") != "fresh" or not any(c["group"] == "ci" and c["state"] == "running" for c in row["checks"]):
+        return None
+    return f"CI of {'!' if row['change']['forge'] == 'gitlab' else '#'}{row['change']['change_id']}"
+
+
+def _applying(source: Source) -> dict[str, _Unit]:
+    """What still applies to each Unit, by the key of its lead entry."""
+    extra, rows = source.facts["sidebar"], {u["key"]: u for u in source.detail["units"]}
     titles = {key: row["title"] for key, row in rows.items()}
     verifying, reading, cut = set(extra["verifying"]), set(source.reading), set(extra["cut"])
-    out: dict[str, State] = {}
-    for key, row in ((k, r) for k, r in rows.items() if leads[k] == k):
-        if (need := needs.get(key)) is not None:
-            sent = (extra["landing"].get(need["unit_key"]) or {}).get("sent_ms") if need["kind"] == "land_change" else None
-            lost = sent is not None and not _answered(rows[need["unit_key"]], sent)
-            out[key] = {**need["sidebar"], **({"reason": UNCONFIRMED} if lost else {})}
-        elif (over := ended[key]) is not None:
-            out[key] = over
-        else:
-            alone = extra["alone"].get(key)
-            row = row if alone is None else {**row, "sidebar": alone}
-            unit = _Unit(row, {s["stage"]: s for s in row["sidebar"]["stages"]}, key in verifying, key in reading, key in cut,
-                         extra["landing"].get(key), extra["reviews"][key], titles, NO_RETRY if alone is None else RETRY_CLOSED)
-            out[key] = _unit_state(unit)
-            if paused and (going := _unit_state(unit._replace(paused=True)))["mark"] != "move":
-                out[key] = _parked(out[key], "move")
-            elif paused:
-                out[key] = going
+    out: dict[str, _Unit] = {}
+    for lead, facts in extra["units"].items():
+        by, live = facts["by"], dict[str, Optional[int]]()
+        for phase, since in {card: what for key in facts["entries"] for card, what in extra["working"][key].items()}.values():
+            known = [at for at in (since, live.get(phase)) if at is not None]
+            live[phase] = min(known, default=None)
+        row = rows[by]
+        if facts["retired_ms"] is not None and row["ci_freshness"] is not None and ((row["merge_gate"] or {}).get("snapshot_ms") or 0) < facts["retired_ms"]:
+            row = {**row, "ci_freshness": {**row["ci_freshness"], "state": "missing"}}  # that read is as old as the results the archived Build retired
+        passed = [key for key in facts["entries"] if key != by or facts["build"] is not None]
+        if any(key in verifying for key in passed):
+            live["handoff"] = None
+        unit = _Unit(row, facts, {s["stage"]: s for s in facts["stages"]}, live, [name for key in passed if (name := _running_ci(rows[key]))],
+                     by in verifying, by in reading, by in cut, extra["landing"].get(by), extra["reviews"][by], titles)
+        out[lead] = unit if facts["build"] is not None or facts["ended"] is not None else unit._replace(merge=_landing(unit))
     return out
 
 
-def _framing_rows(detail: Row) -> list[tuple[str, State]]:
-    """Define and Design where they run, wait or stopped; one that needs the owner is its Inbox item's row."""
+def _framing_rows(detail: Row, statuses: Mapping[str, str]) -> list[tuple[str, State]]:
+    """Define and Design where they run, wait or stopped; one that needs the owner is its Inbox item's row. ``statuses``: of each phase without
+    the amendments of its Units, which are those Units' own."""
     out = []
     for step in detail["framing_steps"]:
-        phase, label, latest = step["phase"], step["label"], step["latest"]
+        phase, label, latest, status = step["phase"], step["label"], step["latest"], statuses[step["phase"]]
         if step["need"] is not None or latest is None:
             continue
-        if step["status"] == "running":
+        if status == "running":
             count = max((a["candidate_count"] for a in detail["arenas"] if a["target"] == phase), default=0)
             word = "Investigating" if detail["mode"] == "investigate" else _FRAMING[phase]
             state = _state("move", f"{word} · {count} candidates" if count > 1 else word, None, step["started_ms"])
-        elif step["status"] in ("fail", "warn"):
-            state = _state("stop", f"{label} {'is blocked' if step['status'] == 'fail' else 'gave no usable result'}", IDLE, step["ended_ms"])
-        elif step["status"] == "pending":
+        elif status in ("fail", "warn"):
+            state = _state("stop", f"{label} {'is blocked' if status == 'fail' else 'gave no usable result'}", None, step["ended_ms"])
+        elif status == "pending":
             state = _state("wait", f"{label} waits for a worker")
         else:
             continue
@@ -432,19 +533,19 @@ def _framing_rows(detail: Row) -> list[tuple[str, State]]:
     return out
 
 
-def _shared_rows(source: Source, states: Mapping[str, State]) -> tuple[list[tuple[str, State]], set[str]]:
+def _shared_rows(source: Source, units: Mapping[str, _Unit], states: Mapping[str, State]) -> tuple[list[tuple[str, State]], set[str]]:
     """One row per cause that holds several Units (one missing base branch, one Unit or Change they all wait for), and the
     Units such a row speaks for: each keeps its own state but is counted there once. A Change is named by its URL: two
     Repositories can each have a #5."""
     held, leads = dict[tuple[str, ...], list[str]](), source.facts["sidebar"]["leads"]
     spoken: set[str] = set()
-    for unit in (u for u in source.detail["units"] if u["key"] in states):
-        state, why = states[unit["key"]], unit["queue_reason"] or {}
+    for lead, unit in ((u["key"], units[u["key"]].row) for u in source.detail["units"] if u["key"] in states):
+        state, why = states[lead], unit["queue_reason"] or {}
         bases = [a["pins"] for a in unit["actions"] if a["kind"] == "publish_change" and not a["enabled"]]
         if state["mark"] == "stop" and bases and (unit["badge"], unit["tone"]) in _UNPUBLISHABLE:
-            held.setdefault(("base", str(bases[0]["repo"]).lower(), str(bases[0].get("base_branch"))), []).append(unit["key"])
+            held.setdefault(("base", str(bases[0]["repo"]).lower(), str(bases[0].get("base_branch"))), []).append(lead)
         elif state["mark"] == "wait" and why.get("kind") in ("upstream_unit", "stack_parent"):
-            held.setdefault((why["kind"], *sorted({leads[key] for key in why["on"]}), *([why["parent"]["url"]] if why.get("parent") else [])), []).append(unit["key"])
+            held.setdefault((why["kind"], *sorted({leads[key] for key in why["on"]}), *([why["parent"]["url"]] if why.get("parent") else [])), []).append(lead)
     out = []
     for cause, keys in held.items():
         if len(keys) < 2:
@@ -468,7 +569,7 @@ def _tail(source: Source, states: Mapping[str, State]) -> Optional[State]:
     if not total and detail["mode"] == "investigate":
         return _state("open", "Report ready", "It is not marked Done.")
     if work["plan"] == "left" or not total or _not_started(detail, total):
-        return _state("stop", "Next Unit never started" if total else "No Unit has started", IDLE, since)
+        return _state("stop", "Next Unit never started" if total else "No Unit has started", None, since)
     ended = "merged" if all(s["mark"] == "done" for s in states.values()) else "finished"
     known = f"{'The one known Unit is' if total == 1 else f'All {total} known Units are'} {ended}."
     why = {"complete": "It is not marked Done.", "unreadable": "Its plan could not be read, so it may not be finished."}.get(
@@ -482,10 +583,9 @@ def _closed(detail: Row) -> State:
     return _state("done", "Report ready" if detail["mode"] == "investigate" else "Done")
 
 
-def _parked(state: State, *also: str) -> State:
-    """A state of a paused Workstream: what only waits or stopped is held by the pause, and so are the marks ``also``."""
-    held = state["mark"] in ("stop", "wait", *also)
-    return {**state, "mark": "park", "phrase": "Paused by you", "reason": f"{state['phrase']}."} if held else state
+def _parked(state: State) -> State:
+    """A state of a paused Workstream: what only waits or stopped is held by the pause."""
+    return {**state, "mark": "park", "phrase": PAUSED, "reason": f"{state['phrase']}."} if state["mark"] in ("stop", "wait") else state
 
 
 def _not_started(detail: Row, started: int) -> Optional[int]:
@@ -495,12 +595,14 @@ def _not_started(detail: Row, started: int) -> Optional[int]:
     return None if detail["planned_units"] is None else max(0, detail["planned_units"] - started)
 
 
-def _summary(states: Sequence[State]) -> State:
-    """The most urgent state, whose reason also counts the other kinds of trouble and motion beside it."""
-    first = min(states, key=lambda s: MARKS.index(s["mark"]))
+def _summary(said: Sequence[tuple[State, Sequence[str]]], running: Sequence[str]) -> State:
+    """The most urgent state, whose reason also counts the other kinds of trouble and motion beside it and names once what else runs
+    beside each (``running``: also beside the Units a row speaks for), but for a Unit already counted as moving."""
+    first, beside = min(said, key=lambda s: MARKS.index(s[0]["mark"]))
     words = {"you": "needing you", "stop": "stopped", "move": "moving", "wait": "waiting"}
-    others = [f"{n} {word}" for mark, word in words.items() if mark != first["mark"] and (n := sum(1 for s in states if s["mark"] == mark))]
-    return {**first, "reason": _said(first["reason"], f"Also {', '.join(others)}." if others else None)}
+    others = [f"{n} {word}" for mark, word in words.items() if mark != first["mark"] and (n := sum(1 for s, _ in said if s["mark"] == mark))]
+    names = [*beside, *(name for s, more in said if s["mark"] != "move" for name in more), *running]
+    return {**first, "reason": _said(first["reason"], f"Also {', '.join(others)}." if others else None, _still(names))}
 
 
 def states(source: Source, paused: Optional[bool]) -> dict[str, Any]:
@@ -508,12 +610,13 @@ def states(source: Source, paused: Optional[bool]) -> dict[str, Any]:
     which are its Unit's, and how many situations are under each filter. A Unit counts once however many entries it has, and
     not at all when a row speaks for it: a shared cause, or the question of a reviewer that works for it."""
     detail, closed, leads = source.detail, source.facts["closed"] is True, source.facts["sidebar"]["leads"]
-    entries: dict[str, dict[str, Row]] = {}  # of each Unit, by its lead
-    for u in detail["units"]:
-        entries.setdefault(leads[u["key"]], {})[u["key"]] = u
-    ended = {key: _ended(key, mine, source.facts["sidebar"]) for key, mine in entries.items()}
-    needs, spoken = _needs(source, ended)
-    units = _unit_states(source, ended, needs)
+    applying = _applying(source)
+    decided = {key: _decide(unit, None, paused is True) for key, unit in applying.items()}
+    delivered = {key for key, found in decided.items() if found.delivered}
+    needs, asking = _needs(source, delivered)
+    decided.update({key: _decide(applying[key], need, paused is True) for key, need in needs.items()})
+    units = {key: {**found.state, "reason": _said(found.state["reason"], _still(found.running))} for key, found in decided.items()}
+    spoken = set(asking.values())  # the Units a row speaks for
     rows: list[tuple[str, State]] = []
     if closed:
         left = _state("open", "Not finished", "Its Workstream is Done.")
@@ -521,27 +624,28 @@ def states(source: Source, paused: Optional[bool]) -> dict[str, Any]:
         rows.append(("workstream", _closed(detail)))
     else:
         loose = [i for i in source.items if i["lane"] == "needs_you" and i["unit_key"] not in leads]
-        rows += [(i["id"], i["sidebar"]) for i in loose] + _framing_rows(detail)
-        shared, held = _shared_rows(source, units)
+        rows += [(i["id"], i["sidebar"]) for i in loose] + _framing_rows(detail, source.facts["sidebar"]["framing"])
+        shared, held = _shared_rows(source, applying, {key: found.stands for key, found in decided.items() if found.stands is not None})
         rows, spoken = rows + shared, spoken | held
         if not rows and (tail := _tail(source, units)) is not None:
             rows.append(("workstream", tail))
         if paused:
-            units, rows = _unit_states(source, ended, needs, paused=True), [(i, _parked(s)) for i, s in rows]
-            count = detail["running_count"]
+            rows, count = [(i, _parked(s)) for i, s in rows], detail["running_count"]
             finishing = f"{count} Card{' is' if count == 1 else 's are'} still finishing." if count else None
-            rows.insert(0, ("pause", _state("park", "Paused by you", finishing)))
+            rows.insert(0, ("pause", _state("park", PAUSED, finishing)))
         elif paused is None:
             rows.append(("pause", _state("unknown", "Can’t tell if this is paused")))
     asked = {i["id"] for i in source.items}
     served: list[dict[str, Any]] = [{"id": rid, "item_id": rid if rid in asked else None, "state": s, "filters": [m for m in TALLIED if m == s["mark"]]} for rid, s in rows]
     placed: dict[str, dict[str, Any]] = {key: {"state": s, "group": s["mark"] if s["mark"] in ("done", "closed") else "current",
                     "filters": [m for m in TALLIED if m == s["mark"] and key not in spoken]} for key, s in units.items()}
-    top = _summary([s for _, s in rows] + [s for key, s in units.items() if key not in spoken]) if rows or units else \
+    said = [(decided[asking[rid]].state, decided[asking[rid]].running) if rid in asking else (s, ()) for rid, s in rows]
+    said += [(s, ()) if closed else (decided[key].state, decided[key].running) for key, s in units.items() if key not in spoken]
+    top = _summary(said, [name for key in sorted(spoken) for name in decided[key].running]) if said else \
         _state("unknown", "Can’t tell what it is doing", "Its records are incomplete.")
     under = [f for r in (*served, *placed.values()) for f in r["filters"]]
     return {"units": {u["key"]: placed[leads[u["key"]]] for u in detail["units"]}, "tally": {m: under.count(m) for m in TALLIED}, "sidebar": {
-        "state": top, "header_mark": top["mark"], "merged_count": sum(1 for s in ended.values() if s is not None and s["mark"] == "done"),
+        "state": top, "header_mark": top["mark"], "merged_count": len(delivered),
         "not_started_count": _not_started(detail, len(units)), "rows": served,
         "group": "done" if closed else "left_open" if top["mark"] == "open" else "active", "filters": [m for m in TALLIED if m in under]}}
 

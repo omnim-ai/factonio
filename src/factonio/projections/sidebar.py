@@ -131,16 +131,6 @@ def _lead(unit: UnitInput, scope: _Scope) -> UnitInput:
     return scope.leads.get(_newest(unit, scope) or "") or unit
 
 
-def _speaker(unit: UnitInput, scope: _Scope, unsettled: Mapping[str, UnitInput]) -> UnitInput:
-    """The one entry that says what the Unit of ``unit`` is doing: its `_lead`, or, once the pull request that one is on was closed
-    and no Build of it is queued or runs, the entry of the newest one not known to have ended (``unsettled``, by newest Build)."""
-    lead = _lead(unit, scope)
-    change, build = (_linked(lead, scope) or lead).detail["change"] or {}, unit_plan(lead.row)[-1].build or {}
-    if change.get("state") != "closed" or build.get("status") in (*QUEUED, "running"):
-        return lead
-    return unsettled.get(_newest(lead, scope) or "", lead)
-
-
 def _linked(unit: UnitInput, scope: _Scope) -> Optional[UnitInput]:
     """The Unit's entry with a Change, for one that names none."""
     return scope.changes.get(_newest(unit, scope) or "") if unit.detail["change"] is None else None
@@ -526,19 +516,14 @@ def _unit(unit: UnitInput, scope: _Scope) -> dict[str, Any]:
 def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Optional[int], panels: Panels,
                  countersigns: CountersignIndex, idents: Mapping[str, Ident], stamped: Stamped, retries: Mapping[str, Row]
                  ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """``(each Unit's detail with its ``sidebar``, in order; by its own served key, that of the entry that speaks for each one
-    (`_speaker`, ``leads``) and of the one whose Change it is on (``changes``), and the ``sidebar`` as before any later retry of each
-    speaker that does not hold the newest Build (``alone``))`` (``idents``, ``stamped``: `Retirements.units` and ``.builds``;
-    ``retries``: `retry_limit.unit_views`)."""
+    """``(each Unit's detail with its ``sidebar``, in order; by its own served key, that of the entry which holds the newest Build of
+    its Unit (``leads``), and by that one what decides the Unit's state (``units``: `_applicable`))`` (``idents``, ``stamped``:
+    `Retirements.units` and ``.builds``; ``retries``: `retry_limit.unit_views`)."""
     board = (*facts.builds, *(facts.retry.tasks if facts.retry is not None else ()), *facts.cards)
-    plans = [(u, unit_plan(u.row)) for u in units]
+    plans = sorted(((u, unit_plan(u.row)) for u in units), key=lambda p: chrono_key(p[1][-1].build or {}))
     held = {str(r.build.get("id")): u for u, plan in plans for r in plan if r.build is not None}
     named = _unit_builds(units, facts, idents, stamped)
-    linked = [(named[str(u.row["key"])][-1][2], u) for u, plan in sorted(plans, key=lambda p: chrono_key(p[1][-1].build or {}))
-              if u.detail["change"] is not None and named[str(u.row["key"])]]
-    changes = dict(linked)  # several: the one built last
-    # A local branch older than a pull request of its Unit is that one's past, not another Change.
-    unsettled = {newest: u for newest, u in linked if u.row["kind"] == "pr" and u.detail["change"]["state"] not in _SETTLED}
+    changes = {named[str(u.row["key"])][-1][2]: u for u, _ in plans if u.detail["change"] is not None and named[str(u.row["key"])]}  # several: the one built last
     leads: dict[str, Optional[UnitInput]] = {}
     for found in named.values():
         if found and found[-1][2] not in leads:
@@ -548,27 +533,98 @@ def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Op
     status = {str(b.get("id")): b.get("status") for b in builds}
     scope = _Scope(facts, allowed, panels, countersigns, {str(c.get("id")): c for c in facts.cards},
                    {str(c.get("id")): chrono_key(c) for c in board}, named, status, held, assessments_after(facts.retry), retries, changes, leads)
-    speakers = {u.detail["key"]: _speaker(u, scope, unsettled) for u in units}
-    return [{**u.detail, "sidebar": _unit(u, scope)} for u in units], {
-        "leads": {key: s.detail["key"] for key, s in speakers.items()},
-        "changes": {u.detail["key"]: (_linked(u, scope) or u).detail["key"] for u in units},
-        "alone": {u.detail["key"]: _alone(u, scope) for u in units if speakers[u.detail["key"]] is u and _lead(u, scope) is not u}}
+    details = {u.detail["key"]: {**u.detail, "sidebar": _unit(u, scope)} for u in units}
+    groups: dict[str, list[UnitInput]] = {}  # the entries of each Unit by the key of its lead, oldest Build first
+    for unit, _ in plans:
+        groups.setdefault(_lead(unit, scope).detail["key"], []).append(unit)
+    return list(details.values()), {"leads": {u.detail["key"]: key for key, group in groups.items() for u in group}, "units": {
+        key: _applicable(group, details, scope) for key, group in groups.items()}}
 
 
-def _alone(unit: UnitInput, scope: _Scope) -> dict[str, Any]:
-    """The ``sidebar`` of ``unit`` as if its Unit had no Build after its own newest one."""
-    key, own = str(unit.row["key"]), chrono_key(unit_plan(unit.row)[-1].build or {})
-    return _unit(unit, scope._replace(builds={key: [at for at in scope.builds[key] if at <= own]}))
+# --- what still applies to a Unit -------------------------------------------------------------------------------
 
 
-def _at_work(unit: Row, views: Sequence[Row], cards: Mapping[str, Card], facts: WorkstreamFacts) -> list[tuple[str, Optional[int]]]:
-    """``(phase, since when)`` of each Card of the Unit that really runs; an assessment or amendment by its badge (``views``: its
-    `retry_limit.unit_views`)."""
+def _deciding(lead: UnitInput, group: Sequence[UnitInput], scope: _Scope) -> tuple[UnitInput, Optional[str], Optional[str]]:
+    """``(the entry whose evidence decides, how its Change ended when that settles the Unit, the board status of a Build that comes
+    before all of that)``. A Build still to run or running displaces what came before it, and so does a blocked one until the Change
+    it is on ends or a merge delivered the Unit. Else a merge of the newest Change settles it, then the newest pull request not known to
+    have ended decides, then any other merge, then the close. One that nobody has read is not known to have ended."""
+    plan, newest = unit_plan(lead.row), _linked(lead, scope) or lead
+    build = _governing(lead, plan, scope)[0] or plan[-1].build or {}  # not the last on that row: another Repository's Unit can share its branch
+    state, merged = (newest.detail["change"] or {}).get("state"), any((u.detail["change"] or {}).get("state") == "merged" for u in group)
+    if build.get("status") in (*QUEUED, "running"):
+        works = newest is not lead or state != "merged"
+    else:
+        works = card_stage(build) in ("fail", "needs_input") and (state not in _SETTLED or newest is not lead and not merged)
+    if works:
+        return lead, None, str(build.get("status"))
+    if state not in _SETTLED:
+        return lead, None, None
+    if state == "closed":
+        # A local branch older than a pull request of its Unit is that one's past, not another Change.
+        changed = [(u, u.detail["change"]["state"]) for u in reversed(group) if u.detail["change"] is not None]
+        unsettled = next((u for u, ended in changed if u.row["kind"] == "pr" and ended not in _SETTLED), None)
+        if unsettled is not None:
+            own = unit_plan(unsettled.row)[-1].build or {}
+            return unsettled, None, str(own.get("status")) if own.get("status") in (*QUEUED, "running") or card_stage(own) in ("fail", "needs_input") else None
+        newest, state = next(((u, ended) for u, ended in changed if ended == "merged"), (newest, state))
+    return newest, state, None
+
+
+def _retired_at(unit: UnitInput, scope: _Scope) -> Optional[Chrono]:
+    """The newest archived Build of the Unit after the newest one on ``unit``, unless a Card of ``unit`` was made since: it retired what
+    ``unit`` had come to, though nobody will run it."""
+    own = chrono_key(unit_plan(unit.row)[-1].build or {})
+    found = next((at for at in reversed(scope.builds[str(unit.row["key"])]) if at > own and scope.status.get(at[2]) == "archived"), None)
+    return None if found is None or any(chrono_key(c) > found for c in unit.row["cards"]) else found
+
+
+def _own_evidence(unit: UnitInput, scope: _Scope, retired: bool) -> dict[str, Any]:
+    """The stages and reviewers of the Change of ``unit`` itself, which a later Build of its Unit elsewhere clears from its entry.
+    ``retired``: its results are history, so they stay ``unknown``, and only what never had one is still not reached."""
+    plan, key = unit_plan(unit.row), str(unit.row["key"])
+    own = chrono_key(plan[-1].build or {})
+    alone = scope._replace(builds={key: [at for at in scope.builds[key] if at <= own]})
+    now = _current(unit, plan, alone)
+    stages, reviewers = [_served_stage(s) for s in _stages(unit, now, alone)], _reviewers(unit, now, alone)["items"] or []
+    if retired:
+        checked = {"ai_verification": bool(plan[-1].active), "mechanical_verification": stages[1]["status"] not in (*_PASSED, "pending", "running")}
+        stages, reviewers = [{**s, "status": UNKNOWN} if checked.get(s["stage"]) else s for s in stages], []
+    return {"stages": stages, "reviewers": reviewers}
+
+
+def _applicable(group: Sequence[UnitInput], details: Mapping[str, Row], scope: _Scope) -> dict[str, Any]:
+    """What decides the state of the Unit of the entries ``group`` (oldest Build first), by served key: its ``entries`` whose workers
+    count, the one that decides (``by``) with its ``stages`` and ``reviewers``, how the Unit ``ended``, whether a later retry was closed
+    (``closed_retry``), the status of its current ``build``, when an archived Build ``retired`` its results, and the Retry-limit
+    ``step`` the Unit is at, which `retry_limit.view_of` hides once the entry that holds it ended."""
+    lead = _lead(group[-1], scope)
+    by, ended, build = _deciding(lead, group, scope)
+    retired = _retired_at(by, scope) if build is None and ended is None else None
+    side, view = details[by.detail["key"]]["sidebar"], _view(lead, scope)
+    evidence = _own_evidence(by, scope, retired is not None) if by is not lead or retired is not None else \
+        {"stages": side["stages"], "reviewers": side["reviewers"]["items"] or []}
+    newest = (_linked(lead, scope) or lead) if ended is not None else by
+    entries = group[group.index(by) + 1:] if ended == "merged" and by is not newest else group  # what is left of a merged Change does not reopen it
+    return {"entries": [u.detail["key"] for u in entries], "by": by.detail["key"], "ended": ended, "delivered": ended == "merged" and by is newest,
+            "closed_retry": ended is None and by is not lead, "build": build, "retired_ms": None if retired is None else epoch_ms(retired[0]),
+            "step": view["detail"] if view is not None and view["detail"]["featured"] else None,
+            "round": details[lead.detail["key"]]["sidebar"]["rounds"]["current"], **evidence}
+
+
+def _at_work(unit: Row, views: Sequence[Row], cards: Mapping[str, Card], reviewing: Mapping[str, Sequence[Card]], facts: WorkstreamFacts) -> dict[str, list[Any]]:
+    """By Card id ``[phase, since when]`` of each Card of the entry that really runs, an assessment or amendment by its badge (``views``:
+    its `retry_limit.unit_views`), a reviewer also of an earlier round, which its newest review no longer lists (``reviewing``: by Build),
+    and of a local check run of any of its rounds."""
     review = unit["specialist_review"] or {}
     mine = [(norm_phase(c), c) for c in unit["cards"]] + [
         ("verify-specialist", cards.get(str(r["card_id"]), {})) for r in review.get("reviewers") or ()] + [
+        ("verify-specialist", c) for build in unit["cards"] for c in reviewing.get(str(build.get("id")), ())] + [
         (live["badge"], cards.get(live["card_id"], {})) for v in views if (live := v["live"]) is not None]
-    return [(str(phase), attempt_timer(facts.attempts.get(str(c["id"]), (None, None)))[1]) for phase, c in mine if c.get("status") == "running"]
+    out: dict[str, list[Any]] = {str(c["id"]): [str(phase), attempt_timer(facts.attempts.get(str(c["id"]), (None, None)))[1]]
+                                 for phase, c in mine if c.get("status") == "running"}
+    runs = [live[1] for r in unit_plan(unit) if (live := live_run(r, facts.evidence.receipts)) is not None]
+    return {**out, **{f"checks:{run.get('started_at')}": ["mechanical", epoch_ms(run.get("started_at"))] for run in runs}}
 
 
 def _landing(tries: Sequence[LandTry]) -> dict[str, Optional[int]]:
@@ -583,12 +639,16 @@ def _landing(tries: Sequence[LandTry]) -> dict[str, Optional[int]]:
 
 
 def recorded(units: Sequence[Row], keys: Sequence[str], retries: Mapping[str, Row], facts: WorkstreamFacts) -> dict[str, Any]:
-    """What `sidebar_state.states` needs beyond the detail and `with_sidebar`, by served Unit key: the Units whose Verify passed its
+    """What `sidebar_state.states` needs beyond the detail and `with_sidebar`, by served entry key: those whose Verify passed its
     checks and is creating its Cards (``verifying``), those whose last read listed only some CI checks (``cut``), the recorded
-    tries to land each at its head (``landing``), its Cards that run (``working``) and its reviewers' Card statuses (``reviews``);
+    tries to land each at its head (``landing``), what runs (``working``) and the id and status of each reviewer's Card (``reviews``);
     and by Card id the Unit a reviewer, assessment or amendment works for (``helps``): the Inbox knows none for those."""
     landing, working, reviews, helps, verifying, cut = dict[str, Any](), dict[str, Any](), dict[str, Any](), dict[str, str](), [], []
     cards = {str(c.get("id")): c for c in facts.cards}
+    reviewing: dict[str, list[Card]] = {}
+    for card in facts.cards:
+        for parent in (card.get("parents") or ()) if card.get("status") == "running" and norm_phase(card) == "verify-specialist" else ():
+            reviewing.setdefault(str(parent), []).append(card)
     tried: dict[tuple[Any, ...], list[LandTry]] = {}
     for t in facts.land_tries:
         if epoch_ms(t.ts) is not None:
@@ -602,9 +662,9 @@ def recorded(units: Sequence[Row], keys: Sequence[str], retries: Mapping[str, Ro
         if tries := tried.get((last.head, unit["number"], str(unit["repo"]).lower())):
             landing[key] = _landing(tries)
         views = [v for c in unit["cards"] if (v := retries.get(str(c.get("id")))) is not None]
-        working[key] = _at_work(unit, views, cards, facts)
+        working[key] = _at_work(unit, views, cards, reviewing, facts)
         reviewers = (unit["specialist_review"] or {}).get("reviewers") or ()
-        reviews[key] = {r["id"]: cards.get(str(r["card_id"]), {}).get("status") for r in reviewers}
+        reviews[key] = {r["id"]: [r["card_id"], cards.get(str(r["card_id"]), {}).get("status")] for r in reviewers}
         helps.update({str(cid): key for cid in (*(r["card_id"] for r in reviewers), *((v["item"] or {}).get("card_id") for v in views),
                                                 *((v["detail"]["amendment"] or {}).get("id") for v in views)) if cid})
     return {"landing": landing, "verifying": verifying, "cut": cut, "working": working, "reviews": reviews, "helps": helps}
