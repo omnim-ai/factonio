@@ -424,7 +424,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "status_label": STATUS_LABELS[status], "status_reason": status_reason(status, summary),
         "tone": STATUS_TONES[status],
         "units": [details[i] for i in own], **delivery.served_fields(facts),
-        "release": delivery.release_view([unit_rows[i] for i in released], [details[i] for i in released], facts),
+        "release": delivery.release_view([served[i] for i in released], [details[i] for i in released], facts),
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in own_rows if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
@@ -443,7 +443,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(own_rows, facts),
                     "stack_waits": dependencies.stack_waits(detail, own_cards, own_rounds, facts.stacks),
                     "work": {"undated_ms": undated_ms, **work_facts(own_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
-                                       detail["dependency_plan"], detail["planned_units"], facts.spec_text, facts.spec_readable)}}
+                                       detail["dependency_plan"], detail["planned_units"], facts.spec_text, facts.spec_readable,
+                                       delivery.is_settled(facts, detail["release"]))}}
 
 
 def _gates(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]], replies: Sequence[Mapping[str, Any]],

@@ -48,6 +48,11 @@ class IntegrationRefused(ValueError):
         super().__init__(message)
         self.kind = kind
 
+    @property
+    def check(self) -> str:
+        """The ``check`` of a delivery this refuses: a remote or a store that could not be read is no conflict."""
+        return {"forge": "remote_check_failed", "unavailable": "state_unknown"}.get(self.kind, "fork")
+
 
 class IntegrationHead(NamedTuple):
     """The commit the local mirror of ``branch`` must hold, already in the object store, where it was read, and the fork's

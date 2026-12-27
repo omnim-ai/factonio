@@ -8,10 +8,10 @@ import sqlite3
 from contextlib import closing, suppress
 from datetime import datetime
 from functools import partial
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from ..foundation.vocabulary import (
-    BINDING_DECISIONS, BINDING_FORK_KEY, BINDING_KEY, BINDING_SEED_KEY, INTEGRATION_LOOKUP_DECISION,
+    BINDING_DECISIONS, BINDING_FORK_KEY, BINDING_KEY, BINDING_SEED_KEY, FORK_BRANCH_DECISIONS, INTEGRATION_LOOKUP_DECISION,
     INTEGRATION_SIGHTING_DECISION, LOOKUP_ANSWER_KEY, LOOKUP_ID_KEY, StateUnknown,
 )
 from .audit import evidence_object
@@ -43,10 +43,20 @@ def workstreams_naming_branch(repo_slug: str, branch: str) -> dict[str, list[dic
 def branch_seen_on_fork(repo_slug: str, branch: str, fork_repo: str) -> bool:
     """Whether any request of ``repo_slug`` saw ``branch`` on ``fork_repo`` or may have: a lookup without its own recorded
     answer, whatever later ones found, or a binding not recorded as read from the upstream (older versions did not say)."""
-    bindings = _fork_rows(repo_slug, branch, fork_repo, BINDING_DECISIONS)
+    return _was_seen(_fork_rows(repo_slug, branch, fork_repo, BINDING_DECISIONS), _fork_rows(repo_slug, branch, fork_repo))
+
+
+def branch_seen_in(rows: Iterable[Mapping[str, Any]], branch: str, fork_repo: str) -> bool:
+    """`branch_seen_on_fork` of one Repository, from its rows already read (`reserved_rows.fork_base_rows_on`)."""
+    named = [(row["decision"], row["evidence"]) for row in rows if row["decision"] in FORK_BRANCH_DECISIONS
+             and row["evidence"].get(BINDING_KEY) == branch and _on_repo(row["evidence"], fork_repo)]
+    return _was_seen([evidence for decision, evidence in named if decision in BINDING_DECISIONS],
+                     [evidence for _, evidence in named])
+
+
+def _was_seen(bindings: list[dict[str, Any]], rows: list[dict[str, Any]]) -> bool:
     if any(evidence.get(BINDING_SEED_KEY) != "upstream" for evidence in bindings):
         return True
-    rows = _fork_rows(repo_slug, branch, fork_repo)
     answered = {evidence.get(LOOKUP_ID_KEY) for evidence in rows if evidence.get(LOOKUP_ANSWER_KEY)}
     return _sighted(rows) or any(evidence.get(LOOKUP_ID_KEY) not in (None, *answered) for evidence in rows)
 
@@ -55,11 +65,15 @@ def _sighted(rows: list[dict[str, Any]]) -> bool:
     return any(evidence.get(BINDING_SEED_KEY) == "fork" for evidence in rows)
 
 
-def _fork_rows(repo_slug: str, branch: str, fork_repo: str, decisions: tuple[str, ...] = (
-        *BINDING_DECISIONS, INTEGRATION_SIGHTING_DECISION, INTEGRATION_LOOKUP_DECISION)) -> list[dict[str, Any]]:
+def _on_repo(evidence: Mapping[str, Any], fork_repo: str) -> bool:
+    fork = evidence.get(BINDING_FORK_KEY)
+    return isinstance(fork, dict) and str(fork.get("repo")).lower() == fork_repo.lower()
+
+
+def _fork_rows(repo_slug: str, branch: str, fork_repo: str, decisions: tuple[str, ...] = FORK_BRANCH_DECISIONS
+               ) -> list[dict[str, Any]]:
     """The evidence of every ``decisions`` row (binding, sighting or lookup) of ``branch`` on ``fork_repo``."""
-    return [evidence for _, evidence in _rows_naming(repo_slug, branch, decisions)
-            if isinstance(fork := evidence.get(BINDING_FORK_KEY), dict) and str(fork.get("repo")).lower() == fork_repo.lower()]
+    return [evidence for _, evidence in _rows_naming(repo_slug, branch, decisions) if _on_repo(evidence, fork_repo)]
 
 
 def recorded_lookup(look: Callable[[], Optional[str]], failed: type[Exception], *, repo_slug: str, branch: str,

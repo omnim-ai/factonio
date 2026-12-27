@@ -62,10 +62,10 @@ if TYPE_CHECKING:
     from .close_archive import archive_workstream, close_pr
     from .base_refresh import kick_base_refresh
     from .delivery_target import (
-        bind_live_branches, deliver_bound, first_base_refusal, fork_context, inspect_bound, inspect_fork_change, publish_pr,
-        recorded_publication, require_push_target, resolve_delivery_route, workstream_binding,
+        bind_live_branches, deliver_bound, first_base_refusal, fork_base_seen, fork_context, inspect_bound, inspect_fork_change,
+        publish_pr, recorded_publication, require_push_target, resolve_delivery_route, workstream_binding,
     )
-    from .integration_fork import integration_view, resolve_integration_fork
+    from .integration_fork import binding_fields, integration_view, resolve_integration_fork
     from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
     from .git_ops import (
         assess_trunk_drift,
@@ -141,12 +141,12 @@ else:
         "..foundation.vocabulary": "INACTIVE_CARD_STATUSES WORKTREE_BUCKETS scrub_loosening_hints",
         ".close_archive": "archive_workstream close_pr",
         ".base_refresh": "kick_base_refresh",
-        ".delivery_target": "bind_live_branches deliver_bound first_base_refusal fork_context inspect_bound inspect_fork_change publish_pr "
-        "recorded_publication require_push_target resolve_delivery_route workstream_binding",
+        ".delivery_target": "bind_live_branches deliver_bound first_base_refusal fork_base_seen fork_context inspect_bound "
+        "inspect_fork_change publish_pr recorded_publication require_push_target resolve_delivery_route workstream_binding",
         ".gate_refresh": "kick_gate_refresh_if_due refresh_change_gate",
         ".git_ops": "assess_trunk_drift compute_patch_id ensure_worktrees_excluded seed_stacked_branch "
         "verify_patch_continuity _run_gh=run_gh_default _run_git=run_git_default _run_git_ro=run_git_ro_default",
-        ".integration_fork": "integration_view resolve_integration_fork",
+        ".integration_fork": "binding_fields integration_view resolve_integration_fork",
         ".pr_gate": "inspect_pr_gate inspect_stack_gate _graphql_sleep=graphql_sleep_default "
         "_PR_GATE_QUERY=PR_GATE_QUERY _GateQueryError=GateQueryError _gate_graphql=gate_graphql",
         ".publish_merge": "inspect_change_gate land_change merge_pr",
@@ -181,8 +181,10 @@ __all__ = [
     "EDITABLE_REPO_FIELDS",
     "INTEGRATION_FIELDS",
     "OWNER_ONLY_REPO_FIELDS",
+    "binding_fields",
     "integration_view",
     "first_base_refusal",
+    "fork_base_seen",
     "fork_context",
     "bind_live_branches",
     "require_push_target",

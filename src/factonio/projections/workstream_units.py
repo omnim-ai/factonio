@@ -200,12 +200,13 @@ def round_clock(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> tuple
 class PublishBases:
     """The remote base observations of one read. ``remotes``: lowercase registered Repository -> its observation target
     without a base; ``forks``: registry slug -> the same of its integration fork; ``states`` and ``tips``: `trail.base_key`
-    -> the state it reads as at the read, and the commit seen while that is ``present``."""
+    -> the state it reads as at the read, and the commit seen while that is ``present``; ``missed``: when it was seen ``missing``."""
 
     remotes: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     states: Mapping[str, str] = field(default_factory=dict)
     forks: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     tips: Mapping[str, str] = field(default_factory=dict)
+    missed: Mapping[str, int] = field(default_factory=dict)
 
     def fork_target(self, slug: str, branch: str) -> Optional[dict[str, Any]]:
         remote = self.forks.get(slug)
@@ -390,10 +391,12 @@ def gate_green(gate: Optional[Mapping[str, Any]]) -> bool:
 
 def land_block_reason(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], merge_policy: str
                       ) -> Optional[str]:
-    """Why the unit cannot be landed from here, else ``None`` (verified or its failing round countersigned by the
-    owner, Merge Gate green at head, policy ``ask``)."""
+    """Why the unit cannot be landed from here, else ``None`` (verified or, but for a combined ``release``, its failing
+    round countersigned by the owner, Merge Gate green at head, policy ``ask``)."""
     if unit["state"] not in ("done", "countersigned"):
         return f"The unit is not ready to land ({unit['badge']})."
+    if unit.get("release") and unit["state"] == "countersigned":  # as `repos.bound_proof.release_proof`
+        return "A release lands only on a passing round, and a countersign is none: verify it again."
     if gate is None:
         return "No Merge Gate snapshot at the unit's head yet."
     if (state := gate["snapshot"].get("state")) in ("merged", "closed"):

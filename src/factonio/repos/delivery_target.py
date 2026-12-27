@@ -36,7 +36,7 @@ from .pause_gate import (
     workstream_binding as workstream_binding,
 )
 from .pr_gate import head_repository
-from .publish_fork import first_base_refusal as first_base_refusal
+from .publish_fork import first_base_refusal as first_base_refusal, fork_base_seen as fork_base_seen
 from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo
 
 _LIVE_ERRORS: tuple[type[BaseException], ...] = (GateQueryError, *FORGE_ERRORS)

@@ -127,6 +127,8 @@ INTEGRATION_SIGHTING_DECISION = "integration_sighting"
 # Without an answer the branch counts as possibly seen.
 INTEGRATION_LOOKUP_DECISION = "integration_lookup"
 LOOKUP_ID_KEY, LOOKUP_ANSWER_KEY = "lookup_id", "answer"
+# Every row, apart from the publications, that may say that an integration branch is or was on the fork.
+FORK_BRANCH_DECISIONS: tuple[str, ...] = (*BINDING_DECISIONS, INTEGRATION_SIGHTING_DECISION, INTEGRATION_LOOKUP_DECISION)
 # `trail.db` decision name of a fork publication about to write there (reserved). The ``publish_change`` row with the same
 # ``attempt_id`` is its outcome; without one, everything it may have done counts as possibly done.
 PUBLISH_INTENT_DECISION = "publish_intent"

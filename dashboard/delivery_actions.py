@@ -25,7 +25,7 @@ _TERM_FIELDS = ("target", "target_repo", "binding_revision", "from_integration")
 _EFFECTS = {"publish": ("published", "pushed", "created"), "land": ("merged", "queued", "local_synced"), "inspect": ()}
 # Refusals that say a governing store could not be read or written, and those that say the forge did not answer.
 _STORE_CHECKS = frozenset({"state_unknown", "unrecorded"})
-_FORGE_CHECKS = frozenset({"base_check_failed", "branch_check_failed", "change_check_failed"})
+_FORGE_CHECKS = frozenset({"base_check_failed", "branch_check_failed", "change_check_failed", "remote_check_failed"})
 _STORE_LOST = "A store that governs this Workstream is unavailable."
 
 

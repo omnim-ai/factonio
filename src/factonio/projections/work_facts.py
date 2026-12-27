@@ -80,15 +80,16 @@ def _is_started(unit: Mapping[str, Any]) -> bool:
 
 def work_facts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], snapshots: Any, live_checks: bool,
                plan: Optional[Mapping[str, Any]], planned_units: Optional[int], spec_text: Optional[str],
-               spec_readable: bool) -> dict[str, Any]:
+               spec_readable: bool, released: bool = True) -> dict[str, Any]:
     """``{live, running, settled, unconfirmed, plan, planned}`` of one Workstream. ``live``: a Card is not finished or a check
-    runs; ``settled``: at least one Unit started, and every started Unit and every other Change is confirmed merged or
-    closed; ``unconfirmed``: a published Change whose state no forge read confirmed; ``planned``: `planned_entries`."""
+    runs; ``settled``: no combined release is owed (``released``: `delivery.is_settled`), at least one Unit started, and every
+    started Unit and every other Change is confirmed merged or closed; ``unconfirmed``: a published Change whose state no
+    forge read confirmed; ``planned``: `planned_entries`."""
     started = sum(1 for u in units if _is_started(u))
     states = [(u["kind"], change_lifecycle(u, snapshots)) for u in units if _is_started(u) or u["kind"] in ("pr", "local")]
     return {"live": live_checks or any(c.get("status") not in INACTIVE_CARD_STATUSES for c in cards),
             "running": live_checks or any(c.get("status") == "running" for c in cards),
-            "settled": started > 0 and all(state in SETTLED_CHANGE_STATES for _, state in states),
+            "settled": released and started > 0 and all(state in SETTLED_CHANGE_STATES for _, state in states),
             "unconfirmed": any(kind == "pr" and state == "unknown" for kind, state in states),
             "plan": plan_state(plan, planned_units, started, spec_text, spec_readable),
             "planned": planned_entries(plan, spec_text)}

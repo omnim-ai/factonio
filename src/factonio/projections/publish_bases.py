@@ -12,7 +12,7 @@ from typing import Any, Hashable, Iterable, Mapping, NamedTuple
 
 from ..repos.publish_remote import base_target, fork_target
 from ..trail import base_key, read_remote_bases
-from ..repos.publish_rules import PRESENT, UNKNOWN, observed_state
+from ..repos.publish_rules import MISSING, PRESENT, UNKNOWN, observed_state
 from . import memo
 from .workstream_units import PublishBases
 
@@ -33,7 +33,8 @@ def load(registry: Mapping[str, Any]) -> PublishBases:
             forks[str(slug)] = fork
     seen = read_remote_bases()
     states = {key: observed_state(found, now_ms) for key, found in seen.items()}
-    return PublishBases(remotes, states, forks, {k: str(f["sha"]) for k, f in seen.items() if f["sha"] and states[k] == PRESENT})
+    return PublishBases(remotes, states, forks, {k: str(f["sha"]) for k, f in seen.items() if f["sha"] and states[k] == PRESENT},
+                        {k: f["started_ms"] for k, f in seen.items() if states[k] == MISSING})
 
 
 class _Record(NamedTuple):
@@ -49,7 +50,8 @@ _RECORDS_MAX = 16 * memo.MAX_ENTRIES  # outlives every memoized view: a view wit
 
 
 def _states(bases: PublishBases, keys: Iterable[str]) -> tuple[str, ...]:
-    return tuple(f"{bases.states.get(k, UNKNOWN)} {bases.tips.get(k, '')}" for k in keys)
+    """A branch missing again may have been there in between, which decides whether it may still be created: each look counts."""
+    return tuple(f"{bases.states.get(k, UNKNOWN)} {bases.tips.get(k) or bases.missed.get(k, '')}" for k in keys)
 
 
 def versions(unders: Mapping[str, Hashable], bases: PublishBases) -> dict[str, Hashable]:

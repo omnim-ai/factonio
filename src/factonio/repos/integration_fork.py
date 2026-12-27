@@ -8,6 +8,8 @@ from typing import Any, Mapping, Optional
 
 from ..foundation.ports import RepoIdentity
 from ..foundation.registries import FORGE_REGISTRY, resolve_repo_forge_id
+from ..foundation.vocabulary import BINDING_KEY
+from ..verification.delivery_target import DeliveryBinding
 from .repo_fields import (
     INTEGRATION_FIELDS, INTEGRATION_NAME_FIELDS, INTEGRATION_POLICY_FIELDS, validate_integration_policy,
     validate_integration_remote, validate_integration_repo,
@@ -24,6 +26,17 @@ def integration_policy(entry: Mapping[str, Any], field: str) -> str:
     if policy is None:
         raise ValueError(f"the stored {field} is null; set ask or auto, or clear it")
     return policy
+
+
+def binding_fields(bind: DeliveryBinding, entry: Optional[Mapping[str, Any]]) -> dict[str, Optional[str]]:
+    """The fork settings and binding to show for the Workstream of ``bind``, whose registered Repository is ``entry``.
+    ``integration_state`` is ``unknown``, with ``integration_error``, whenever it cannot be established."""
+    state, reason = bind.state, bind.reason
+    if entry is None or bind.repo_slug not in (None, entry["slug"]):
+        state, reason = "unknown", reason or "the Workstream's Repository is not registered"
+    view = integration_view(entry) if entry is not None else dict.fromkeys(INTEGRATION_FIELDS)
+    return {**view, BINDING_KEY: bind.branch, "binding_revision": bind.revision, "integration_state": state,
+            "integration_error": reason if state == "unknown" else None}
 
 
 def integration_view(entry: Mapping[str, Any]) -> dict[str, Optional[str]]:
