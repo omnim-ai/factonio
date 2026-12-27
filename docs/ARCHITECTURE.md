@@ -474,8 +474,10 @@ contract: every label, state, eligibility and change notification a `/v2` client
   A Retry choice and the built-in review it was assessed on share a question only when `proven_pair` matches their
   Repository, Change, full revision, Build and deciding runs, and the assessment read those very runs. Everything else
   stays its own question. It changes no item, action or total and grants nothing. What the round came to is
-  `promise_wait.judge`: a check that ended without a Verdict is never a pass. Question text repeats a recorded line only
-  when `served.plain_line` finds no marked code or tool in it, else it says that no readable detail is there. Only a `done` or `review` Design is offered its two decisions: a `blocked` or
+  `promise_wait.judge`: a check, or a newer run of one, that ended without a Verdict is never a pass. Question text is
+  composed from recorded results (`covered_failures.stands_against`, the Merge Gate, `overruled_passes`). It never repeats a
+  finding, a reason, an assessment's words or a message, because nothing tells advice from a symptom: it names the check and
+  says whether Details holds the notes. A title or a structured request's headline names its subject. Only a `done` or `review` Design is offered its two decisions: a `blocked` or
   `triage` one carries prose, which proves no hand-off. The status alone does not
   prove there is something to review. On each Inbox read, `design_review.py` checks the newest run. It must name
   `DESIGN.md` and a preview that is another file in the Card's own directory. Both must be there with no recorded change after it ended, to the
@@ -485,13 +487,14 @@ contract: every label, state, eligibility and change notification a `/v2` client
   proves they are the ones handed over. The offered actions do not depend on it.
 - `retry_options.py` (pure) serves a Unit's `retry_review`: each Retry choice on the exact terms `retry_terms` digests,
   from the rows `decision_reads.py` reads in the same snapshot, beside the unpinned legacy `actions[]`. Its memo token
-  names only the rows that state the base of an assessed Change, so other work replaces no waiting view. `complete_fix` is
-  closed there while the fix list is not shown whole.
+  names only the rows that state the base of an assessed Change, so other work replaces no waiting view, and one pass over
+  those rows (`review_correction.BaseHistory`) serves every waiting Workstream. `full_inventory` is the exact fix list, apart
+  from the clipped preview in `retry_limit`. When part of it is withheld it is `null` and only `complete_fix` is closed.
   `decision_receipts.py` (pure) serves the stored decisions back: the latest Retry decision made on each Unit, its overrides
   in force and each Design decision of the Workstream (`design_receipts`). `RetryInputs.stored` holds every recorded decision,
   `decisions` only those that still authorize work and `ended` those that no longer do. A receipt reads `stored`. It
-  follows the Build its own record names, whatever the registry, mode or newest Build is now. A damaged or unplaceable record
-  makes the list unavailable. A receipt never says that work started.
+  follows the Build its own record names, whatever the registry, mode or newest Build is now. A damaged or unplaceable record,
+  or one its own stored bindings contradict, makes the list unavailable. An override names the Workstream it was recorded for. A receipt never says that work started.
 - `interventions.py` (pure) gives every inbox item its `intervention`. It binds an `intervention_request` or
   `role_drift` Trail row to a needs-input Card's newest block event only when both carry the same run id, so a request
   from an earlier run never resurfaces. Each `intervention` carries a `request_key` (an opaque digest, the same for every

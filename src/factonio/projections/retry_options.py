@@ -5,9 +5,9 @@ The terms are `verification.promise_wait.retry_terms`', computed from the same f
 again inside the append, so an option's ``terms_digest`` is what `POST /retry-decision` confirms. Terms that cannot be
 proven serve no review at all; the unpinned legacy actions are not touched. Nothing here is a permission.
 
-The assessment's optional evidence (``question``, ``problem``, ``proposal``) is worker text: shown only when it is one
-safe plain line, or as a proposal only against one whole marked acceptance item of the Specification; otherwise it is left
-out and every other choice stays.
+What the question says comes from the recorded results alone (`question_lines`). The assessment's own words, like a review's,
+stay where they are attributed: a ``proposal`` is shown only against one whole marked acceptance item of the Specification,
+and ``full_inventory`` is the exact fix list ``complete_fix`` binds, whole or not at all.
 """
 
 from __future__ import annotations
@@ -17,19 +17,20 @@ import json
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.retry_decision import INSTRUCTED_CHOICES, Ended, owner_text_failure
-from ..verification.promise_wait import Judged, RetryFacts, retry_terms
+from ..foundation.vocabulary import is_utf8_text
+from ..verification.promise_wait import RetryFacts, choice_terms, retry_basis
 from ..verification.retry_assessment import decision_effect, parse_repeated_blockers
 from ..verification.retry_charges import NO_RECORDS, RetryRecords
 from ..verification.use_cases import proposed_change
 from . import actions
-from .served import QUESTION_LINE_MAX, first_of, plain_line, served_reason
+from .covered_failures import report_failures, stands_against
+from .served import served_reason
 
-QUESTION_MAX = 120
 SUGGESTED_BY = "Retry assessment"
 QUESTION = "How should this change continue?"
 _FRESH = " No Build starts until that is done; then Retries start again{limit}."
 CONSEQUENCES: Mapping[str, str] = {
-    "complete_fix": "One more Build fixes every listed problem ({n}) and keeps the requirement. If its review fails, work "
+    "complete_fix": "One more Build must fix every listed problem ({n}) and keep the requirement. If its review fails, work "
                     "waits for you again.",
     "different_approach": "The Specification is first amended to take the approach you describe; what it promises stays."
                           + _FRESH,
@@ -51,8 +52,8 @@ RECOMMENDED_WHY: Mapping[str, str] = {
     "spec_conflict": "The assessment places the problem in this requirement, so another Build against its current text "
                      "would not solve it.",
 }
-NOT_SHOWN_WHOLE = ("The fix list is shortened here, so it cannot be reviewed in full before this Build. The assessment Card "
-                   "holds the full list.")
+WITHHELD = ("Part of the fix list cannot be shown safely, so it cannot be reviewed in full before this Build. The assessment Card "
+            "holds the full list.")
 
 
 class RetryInputs(NamedTuple):
@@ -87,9 +88,15 @@ class Review(NamedTuple):
     scope: dict[str, Any]  # what the review was proven for: `sidebar_questions.proven_pair` reads it
 
 
-def _exact(text: str, roots: Sequence[str]) -> bool:
-    """Can ``text`` be shown, sent back and stored unchanged?"""
-    return owner_text_failure("text", text) is None and served_reason(text, len(text), roots) == text
+def _shown_whole(text: str, roots: Sequence[str]) -> bool:
+    return is_utf8_text(text) and served_reason(text, len(text), roots) == text
+
+
+def _full_inventory(items: Sequence[Mapping[str, Any]], roots: Sequence[str]) -> Optional[list[dict[str, Any]]]:
+    """Every row of a complete fix list with its exact text, or ``None`` when there is none or any of it is withheld."""
+    rows = [{"finding_ids": list(i["finding_ids"]), **{k: i[k] for k in ("location", "violation", "fix")}} for i in items]
+    texts = [t for row in rows for t in (*row["finding_ids"], row["location"], row["violation"], row["fix"])]
+    return rows if rows and all(_shown_whole(t, roots) for t in texts) else None
 
 
 def _proposal(meta: Mapping[str, Any], spec_text: Optional[str], roots: Sequence[str]
@@ -100,7 +107,8 @@ def _proposal(meta: Mapping[str, Any], spec_text: Optional[str], roots: Sequence
     if pair is None:
         return None, None, None
     asked = f"Replace this requirement:\n{pair[0]}\n\nWith:\n{pair[1]}"
-    return (*pair, asked) if _exact(asked, roots) else (None, None, None)
+    sendable = owner_text_failure("text", asked) is None and _shown_whole(asked, roots)
+    return (*pair, asked) if sendable else (None, None, None)
 
 
 def _facts(inp: RetryInputs, workstream: str, unit: Optional[str], used: int) -> Optional[RetryFacts]:
@@ -125,7 +133,7 @@ def _option(base: dict[str, Any], digest: str, inp: RetryInputs, meta: Mapping[s
             roots: Sequence[str], rejected: bool) -> dict[str, Any]:
     choice = base["pins"]["choice"]
     directed, limit = decision_effect(inp.mode, choice) == "directed_build", inp.max_retries
-    current, proposed, asked = _proposal(meta, inp.spec_text, roots) if choice == "spec_conflict" and not directed \
+    current, proposed, asked = _proposal(meta, inp.spec_text, roots) if choice == "spec_conflict" and not directed and base["enabled"] \
         else (None, None, None)
     label = DIRECTED_LABEL if directed else INSTRUCTION_LABELS.get(choice, "")
     text = (DIRECTED if directed else CONSEQUENCES[choice]).format(
@@ -139,31 +147,33 @@ def _option(base: dict[str, Any], digest: str, inp: RetryInputs, meta: Mapping[s
 
 
 def review(inp: RetryInputs, workstream: str, unit: Optional[str], card: Mapping[str, Any], legacy: Sequence[dict[str, Any]],
-           *, meta: Mapping[str, Any], violations: int, shown: bool, used: int, roots: Sequence[str] = ()) -> Optional[Review]:
+           *, meta: Mapping[str, Any], inventory: Sequence[Mapping[str, Any]], used: int, roots: Sequence[str] = ()) -> Optional[Review]:
     """The `Review` of assessment ``card``, one option per served ``legacy`` action (their eligibility is kept), or
     ``None`` when its exact target cannot be proven, a store was not read or a decision on it is already stored.
-    ``violations``: its complete inventory, which ``complete_fix`` binds; the option is closed unless it is ``shown`` whole."""
+    ``inventory``: its complete fix list, which ``complete_fix`` binds; that option is closed unless all of it can be shown."""
     facts = _facts(inp, workstream, unit, used)
     if facts is None or not legacy or any(str(r.get("card_id")) == str(card["id"]) for r in inp.stored):
         return None
     try:
-        terms = [retry_terms(facts, card, a["pins"]["choice"]) for a in legacy]
+        basis = retry_basis(facts, card)
+        terms = [choice_terms(facts, basis, a["pins"]["choice"]) for a in legacy]
     except ValueError:
         return None
-    judged: Judged = terms[0]["judged"]
-    offers = [{**a, "enabled": False, "disabled_reason": NOT_SHOWN_WHOLE}
-              if a["enabled"] and a["pins"]["choice"] == "complete_fix" and not shown else a for a in legacy]
-    served = [_option(a, t["digest"], inp, meta, violations, roots, judged.result == "reject" and used > 0)
+    whole = _full_inventory(inventory, roots)
+    offers = [{**a, "enabled": False, "disabled_reason": WITHHELD}
+              if a["enabled"] and a["pins"]["choice"] == "complete_fix" and whole is None else a for a in legacy]
+    served = [_option(a, t["digest"], inp, meta, len(inventory), roots, basis.judged.result == "reject" and used > 0)
               for a, t in zip(offers, terms, strict=True)]
     raw = ["factonio-retry-review", 1, [o["action"]["pins"] for o in served]]
-    reviewed = terms[0]["reviewed"]
+    reviewed = basis.reviewed
     change = reviewed["change"]
     return Review({"review_key": hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest(),
-                   "options": served},
+                   "options": served, "full_inventory": whole},
                   {"repo": facts.repo["slug"], "unit": unit, "build_card_id": reviewed["build_card_id"],
                    "change_id": change["branch"] if change["pr_number"] is None else change["pr_number"],
-                   "head_sha": reviewed["reviewed_head_sha"], **judged._asdict(),
-                   "reviews": [{k: str(r[k]) for k in ("card_id", "run_id", "lane", "verdict")} for r in terms[0]["reports"]]})
+                   "head_sha": reviewed["reviewed_head_sha"], **basis.judged._asdict(),
+                   "against": stands_against(report_failures(basis.against, facts.repo, roots)), "overruled": list(basis.overruled),
+                   "reviews": [{k: str(r[k]) for k in ("card_id", "run_id", "lane", "verdict")} for r in basis.reports]})
 
 
 # --- What the question says ------------------------------------------------------------------------------------------
@@ -202,15 +212,24 @@ def _why_now(card: Mapping[str, Any], used: int, limit: Optional[int]) -> str:
     return "Work is paused until you decide."
 
 
-def question_lines(card: Mapping[str, Any], meta: Mapping[str, Any], found: Optional[Review], *, used: int,
-                   limit: Optional[int], usable: bool, roots: Sequence[str] = ()) -> dict[str, Optional[str]]:
-    """``{question, happened, remaining, why_now}`` of the choice on ``card``. ``remaining`` is ``None`` when the
-    assessment states nothing that can be shown: the review's own findings are the next best evidence."""
-    asked = plain_line(meta.get("question"), QUESTION_MAX, roots) if usable else None
-    problem = plain_line(meta.get("problem"), QUESTION_LINE_MAX, roots) if usable else None
-    listed = meta.get("inventory") if usable and isinstance(meta.get("inventory"), list) else []
-    lines = [plain_line(row.get("violation"), QUESTION_LINE_MAX, roots) for row in listed or [] if isinstance(row, Mapping)]
-    return {"question": asked if asked is not None and asked.endswith("?") else QUESTION,
-            "happened": _happened(None if found is None else found.scope, used),
-            "remaining": problem or first_of([line for line in lines if line is not None]),
+NOT_SAID = "No recorded check says what is still open. The assessment is in Details."
+NOT_PROVEN = "No single reviewed revision is on record. The assessment is in Details."
+NOT_READ = "The newest results are not the ones this assessment read. They are in Details."
+NO_RESULT = "A review of this round recorded no result."
+FALSE_PASS = "Late reviews can show a false pass: round {n} is shown as passed, but a review of that revision that ended later rejected it."
+
+
+def _remaining(scope: Optional[Mapping[str, Any]]) -> str:
+    if scope is None:
+        return NOT_PROVEN
+    out = [*(FALSE_PASS.format(n=n) for n in scope["overruled"][-1:]), NOT_READ if not scope["read"] else scope["against"],
+           NO_RESULT if not scope["complete"] or scope["result"] == "none" else ""]
+    return " ".join(filter(None, out)) or NOT_SAID
+
+
+def question_lines(card: Mapping[str, Any], found: Optional[Review], *, used: int, limit: Optional[int]) -> dict[str, str]:
+    """``{question, happened, remaining, why_now}`` of the choice on ``card``, from what the reviews recorded and the budget.
+    Neither the assessment's words nor a finding's are repeated: both can be advice, and Details holds them."""
+    scope = None if found is None else found.scope
+    return {"question": QUESTION, "happened": _happened(scope, used), "remaining": _remaining(scope),
             "why_now": _why_now(card, used, limit)}

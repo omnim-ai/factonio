@@ -20,13 +20,12 @@ import hashlib
 import json
 import os
 import sqlite3
-import stat
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
 from ..config.config import PLUGIN_ID
-from ..foundation.confined_fs import observed_absent, open_parent
+from ..foundation.confined_fs import observed_absent, open_regular
 from ..foundation.store_kanban import chunked_in_query, get_root_hermes_home_path
 from ..foundation.validators import safe_workstream_dirname
 from ..verification.panel_parts.stamps import card_header_block
@@ -112,24 +111,14 @@ def _look(root: Path, rel: str) -> Optional[_Seen]:
     """The regular file ``rel`` below ``root``, no symlink followed; ``None`` when none is there, `OSError` when that
     cannot be told."""
     try:
-        parent, leaf = open_parent(root, rel)
-        try:
-            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
-        finally:
-            os.close(parent)
+        with open_regular(root, rel) as (fd, found):
+            head = os.read(fd, _HEAD_BYTES)
     except OSError as exc:
         if observed_absent(exc):
             return None
         raise
-    try:
-        found = os.fstat(fd)
-        if not stat.S_ISREG(found.st_mode):
-            return None
-        head = os.read(fd, _HEAD_BYTES)
-        return _Seen(not head.strip(), int(found.st_ctime), (
-            found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns, hashlib.sha256(head).hexdigest()))
-    finally:
-        os.close(fd)
+    return _Seen(not head.strip(), int(found.st_ctime), (
+        found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns, hashlib.sha256(head).hexdigest()))
 
 
 def check(fact: Mapping[str, Any], root: Path) -> Fact:

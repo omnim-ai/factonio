@@ -195,8 +195,7 @@ class _Result(NamedTuple):
     served: dict[str, Any]  # `RetryAssessmentV2`
     usable: bool
     outcome: Optional[str]
-    violations: int  # the full inventory's size (0 without a complete one)
-    shown: bool  # the served inventory is that whole one: nothing left out, cut or withheld
+    full: list[Any]  # the complete inventory (empty without one), of which ``served`` holds a preview
     recommendation: Optional[str]
     failures: dict[str, list[str]]  # choice -> `retry_choice_failures`
 
@@ -223,7 +222,7 @@ def _result(ctx: _Ctx, card: Card, unit: Optional[str], builds: Sequence[Card]) 
     served = {"card": _card(ctx, card), "after_round": _after_round(ctx, card, builds), "outcome": outcome,
               "outcome_label": outcome_name(outcome, ctx.inp.mode) if outcome else None, "why": why, "recommendation": rec,
               "inventory": inventory, "text_truncated": cut or why_cut or rec_cut}
-    return _Result(served, usable, outcome, len(full), not cut and HOLDOUT_REDACTED not in str(inventory), rec, failures)
+    return _Result(served, usable, outcome, full, rec, failures)
 
 
 _QUIET: dict[str, tuple[str, str, str]] = {
@@ -238,7 +237,7 @@ def _found(result: Optional[_Result], mode: Optional[str]) -> Optional[tuple[str
     outcome); ``None`` without a usable result."""
     if result is None or not result.usable or result.outcome is None:
         return None
-    return _lower(result.outcome, mode), result.violations if result.outcome == "complete_fix" else None
+    return _lower(result.outcome, mode), len(result.full) if result.outcome == "complete_fix" else None
 
 
 def _assessment_words(card: Optional[Card], result: Optional[_Result], used: int, mode: Optional[str],
@@ -298,7 +297,7 @@ def _words(state: str, *, card: Optional[Card], result: Optional[_Result], decis
         return _QUIET[state]
     if state in ("assessment", "owner_decision"):
         return _assessment_words(card, result, used, mode, block)
-    return _decided_words(state, decision, result.violations if result else 0, limit,
+    return _decided_words(state, decision, len(result.full) if result else 0, limit,
                           amended, mode, block)
 
 
@@ -347,7 +346,7 @@ def _choice_reason(choice: str, result: _Result, newest: bool, mode: Optional[st
 
 def _consequence(choice: str, result: _Result, inp: RetryInputs) -> str:
     text = DIRECTED_CONSEQUENCES[choice] if owner_reason_required(inp.mode, choice) else CONSEQUENCES[choice]
-    return text.format(n=result.violations, limit=inp.max_retries)
+    return text.format(n=len(result.full), limit=inp.max_retries)
 
 
 def _ended_words(ctx: _Ctx, card_id: Any, usable: bool) -> tuple[str, str]:
@@ -480,11 +479,10 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
     review = None
     if item is not None and card is not None and result is not None and state == "owner_decision":
         meta = _outcome_metadata(ctx, card, unit)
-        review = retry_options.review(ctx.inp, ctx.workstream, unit, card, acts, meta=meta, violations=result.violations,
-                                      shown=result.shown, used=used, roots=ctx.roots)
+        review = retry_options.review(ctx.inp, ctx.workstream, unit, card, acts, meta=meta, inventory=result.full,
+                                      used=used, roots=ctx.roots)
         item.update(review_key=review.served["review_key"] if review else None, scope=review.scope if review else None,
-                    lines=retry_options.question_lines(card, meta, review, used=used, limit=limit, usable=result.usable,
-                                                       roots=ctx.roots))
+                    lines=retry_options.question_lines(card, review, used=used, limit=limit))
     return {"build_id": str(builds[-1]["id"]), "detail": detail, "actions": acts, "item": item, "blocked_reason": reason,
             "review": review.served if review is not None else None,
             "live": None if live is None else {"badge": "Assessing" if state == "assessment" else "Amending",

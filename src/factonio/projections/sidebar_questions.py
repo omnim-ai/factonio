@@ -4,6 +4,9 @@ Every pending item is in exactly one question, as its ``item_id`` or as its ``re
 changes. Only a Retry choice and the built-in review it was assessed on share a question, and only when `proven_pair`
 shows they are the same Repository, Change, full revision, Build and deciding runs. Anything else, required specialists
 included, stays its own question. A question is copy and a grouping, never a permission.
+
+What a question says is composed from recorded results and identities. A title or a request's headline is quoted as the
+name of its subject; a message, a finding or an advice is never repeated: Details holds it.
 """
 
 from __future__ import annotations
@@ -13,16 +16,15 @@ from typing import Any, Optional
 
 from ..verification.findings_ledger import BUILT_IN_LANES
 from ..verification.panel import verdict_bucket
-from .served import MISSING, QUESTION_LINE_MAX, REVIEWABLE, STALE, UNKNOWN, first_of, plain_line, plain_name
+from .served import MISSING, REVIEWABLE, STALE, UNKNOWN, quoted, served_text
 
 Item = Mapping[str, Any]
 Fact = Mapping[str, Any]
 Lines = dict[str, str]
 View = tuple[Mapping[str, Any], Mapping[str, Any]]  # `workstreams.project_view`
-NO_DETAIL = "The recorded reviews give no readable detail of what still fails."
-NOT_SAID = "The assessment gives no readable detail of what is still open."
-NO_RESULT = "A review of this round recorded no result."
-_NO_TEXT = "The request has no text that can be shown here. Open it for the full record."
+UNKNOWN_CHECK = "Which check stands against the change could not be read. Open it for the full record."
+UNANSWERED = "The Merge Gate reads ready, but a newer check of this change recorded no result."
+_NO_TITLE = "Its title cannot be shown here. Open it for the full record."
 _UNPROVEN = {MISSING: "A design step ended without material you can review.",
              STALE: "The design material is not what was handed over for review."}
 _UNCHECKED: Fact = {"state": UNKNOWN, "why": "The files of this design were not checked.", "run_id": None, "notes": None, "previews": [],
@@ -31,7 +33,7 @@ _REVIEWS = {"review_rejection": "review", "specialist_rejection": "required spec
 _GATES: Mapping[str, tuple[str, str, str]] = {  # kind -> (question, happened, why_now)
     "publish_change": ("Publish this verified branch?", "The branch passed verification.",
                        "It stays on this machine until you publish it."),
-    "land_change": ("Land this change?", "The change is ready and its Merge Gate is green.", "It lands only when you say so."),
+    "land_change": ("Land this change?", "The Merge Gate of this change is green.", "It lands only when you say so."),
     "approve_harness": ("Approve this Repository\u2019s Harness?", "The current Harness is not approved.",
                         "Its automated checks do not run until you approve it."),
     "plan_decision": ("Start work on this plan?", "The plan is finished.",
@@ -71,15 +73,6 @@ def proven_pair(scope: Optional[Fact], rejection: Optional[Fact]) -> bool:
 # --- what each question says ---------------------------------------------------------------------------------------
 
 
-def _said(*values: Any) -> Optional[str]:
-    return next((line for value in values if (line := plain_line(value, QUESTION_LINE_MAX, ())) is not None), None)
-
-
-def _still_fails(rejection: Optional[Fact]) -> str:
-    """The recorded findings of ``rejection`` that read as a plain problem, or that there is none."""
-    return first_of([] if rejection is None else rejection["symptoms"]) or NO_DETAIL
-
-
 def _review_lines(item: Item, rejection: Optional[Fact]) -> Lines:
     name = _REVIEWS[item["kind"]]
     unclear = str(item["reason"]).partition(":")[0].endswith(" inconclusive")  # the overall result; lanes and names follow
@@ -87,12 +80,12 @@ def _review_lines(item: Item, rejection: Optional[Fact]) -> Lines:
     where = "" if index is None else f" in round {index}"
     return {"question": f"Accept this {'inconclusive' if unclear else 'failed'} {name}?",
             "happened": f"The {name} {'was inconclusive' if unclear else 'rejected the change'}{where}.",
-            "remaining": _still_fails(rejection),
+            "remaining": UNKNOWN_CHECK if rejection is None else rejection["against"],
             "why_now": "The change cannot land on this result unless you accept it."}
 
 
 def _design_lines(item: Item, detail: Optional[Fact], review: Fact) -> Lines:
-    title = plain_name(item["title"], QUESTION_LINE_MAX) or "the design"
+    title = quoted(item["title"]) or "the design"
     planned = None if detail is None or detail["units"] else detail["planned_units"]
     waits = "Build" if not planned else f"Build of the {planned} planned Units" if planned > 1 else "Build of the planned Unit"
     if review["state"] != REVIEWABLE:
@@ -108,16 +101,18 @@ def _design_lines(item: Item, detail: Optional[Fact], review: Fact) -> Lines:
 def _reply_lines(item: Item) -> Lines:
     brief = item["intervention"]
     question, happened, why_now = _ASKED.get(brief["type"], _MESSAGE)
-    return {"question": _said(brief["headline"]) or question, "happened": happened,
-            "remaining": _said(brief["why"], item["context"]) or _NO_TEXT, "why_now": why_now}
+    return {"question": brief["headline"] or question, "happened": happened, "why_now": why_now,
+            "remaining": f"{quoted(item['title']) or 'This work'} waits for your reply. The worker\u2019s message is in Details."}
 
 
-def _gate_lines(item: Item) -> Lines:
+def _gate_lines(item: Item, retry: Optional[Fact]) -> Lines:
     question, happened, why_now = _GATES[item["kind"]]
     if item["kind"] == "plan_decision" and "on hold" in str(item["reason"]):
         happened = "The plan is finished and you put it on hold."
+    if item["kind"] == "land_change" and unanswered(retry):
+        happened = UNANSWERED
     pins = item["actions"][0]["pins"] if item["actions"] else {}
-    title, branch = plain_name(item["title"], QUESTION_LINE_MAX) or _NO_TEXT, plain_name(pins.get("branch"), QUESTION_LINE_MAX)
+    title, branch = quoted(item["title"]) or _NO_TITLE, served_text(pins.get("branch"))
     if item["kind"] == "publish_change" and branch is not None:
         title = f"Branch {branch} of {pins['repo']}"
     elif item["kind"] == "land_change" and pins.get("change_id") is not None:
@@ -125,34 +120,36 @@ def _gate_lines(item: Item) -> Lines:
     return {"question": question, "happened": happened, "why_now": why_now, "remaining": title}
 
 
-def _still_open(item: Item, detail: Optional[Fact], scope: Optional[Fact], held: Fact, paired: bool) -> str:
-    """What is left for a Retry choice whose assessment says nothing that can be shown: the findings of the paired review
-    or of the required specialists that alone stand against it, a check without a result, or what fails on the current
-    Merge Gate of the assessed revision."""
-    if paired:
-        return _still_fails(held.get("review_rejection"))
-    if scope is None:
-        return NOT_SAID
-    special = held.get("specialist_rejection")
-    if scope["specialist"] and special is not None and special["target"]["head_sha"] == scope["head_sha"]:
-        return _still_fails(special)
-    if not scope["complete"]:
-        return NO_RESULT
+def unanswered(retry: Optional[Fact]) -> bool:
+    """Did a check of the assessed round, or a newer run of one, end without a Verdict (`promise_wait.judge`)?"""
+    scope = (retry or {}).get("scope")
+    return scope is not None and not scope["complete"]
+
+
+def _retry_lines(item: Item, detail: Optional[Fact], retry: Fact) -> Lines:
+    """The choice's `retry_options.question_lines`, led by what fails now on the Merge Gate of exactly the assessed revision:
+    after passed reviews that alone is open; beside a failing one only CI says something the review does not."""
+    lines, scope = retry["lines"], retry["scope"]
     gate = next((u["merge_gate"] for u in (detail or {}).get("units", ()) if u["key"] == item["unit_key"]), None)
-    current = scope["result"] == "pass" and gate is not None and not gate["stale"] and gate["head_sha"] == scope["head_sha"]
-    failing = [c["label"] for c in gate["cells"] if c["state"] == "bad"] if current and gate is not None else []
-    return f"Not passing on the Merge Gate: {', '.join(failing)}." if failing else NOT_SAID
+    if scope is None or gate is None or gate["stale"] or gate["head_sha"] != scope["head_sha"]:
+        return dict(lines)
+    passed = scope["result"] == "pass" and scope["read"]
+    failing = [c["label"] for c in gate["cells"] if c["state"] == "bad" and (passed or c["key"] == "ci")]
+    if not failing:
+        return dict(lines)
+    said = f"Not passing on the Merge Gate: {', '.join(failing)}."
+    return {**lines, "remaining": said if passed and not scope["overruled"] else f"{said} {lines['remaining']}"}
 
 
-def _lines(item: Item, detail: Optional[Fact], retry: Optional[Fact], held: Fact, paired: bool, design: Optional[Fact]) -> Lines:
+def _lines(item: Item, detail: Optional[Fact], retry: Optional[Fact], held: Fact, design: Optional[Fact]) -> Lines:
     kind = item["kind"]
     if kind == "retry_limit_decision" and retry is not None:
-        return {**retry["lines"], "remaining": retry["lines"]["remaining"] or _still_open(item, detail, retry["scope"], held, paired)}
+        return _retry_lines(item, detail, retry)
     if kind in _REVIEWS:
         return _review_lines(item, held.get(kind))
     if design is not None:
         return _design_lines(item, detail, design)
-    return _gate_lines(item) if kind in _GATES else _reply_lines(item)
+    return _gate_lines(item, retry) if kind in _GATES else _reply_lines(item)
 
 
 # --- the index -----------------------------------------------------------------------------------------------------
@@ -168,16 +165,16 @@ def index(items: Sequence[Item], views: Sequence[View], designs: Mapping[str, Fa
     def fact(item: Item, name: str) -> Any:
         return (seen.get(item["workstream"], ({}, {}))[1].get(name) or {}).get(item["unit_key"])
 
-    reviews: dict[tuple[Any, Any], list[Item]] = {}
+    sides: dict[tuple[Any, Any], dict[str, list[Item]]] = {}
     for item in pending:
-        if item["kind"] == "review_rejection":
-            reviews.setdefault((item["workstream"], item["unit_key"]), []).append(item)
+        if item["kind"] in ("retry_limit_decision", "review_rejection"):
+            sides.setdefault((item["workstream"], item["unit_key"]), {}).setdefault(item["kind"], []).append(item)
     partner = dict[str, Item]()
-    for item in pending:
-        mine = reviews.get((item["workstream"], item["unit_key"]), [])
-        if item["kind"] == "retry_limit_decision" and len(mine) == 1 and proven_pair(
-                (fact(item, "retry") or {}).get("scope"), (fact(item, "rejections") or {}).get("review_rejection")):
-            partner[item["id"]] = mine[0]
+    for side in sides.values():
+        choices, reviews = side.get("retry_limit_decision", []), side.get("review_rejection", [])
+        if len(choices) == len(reviews) == 1 and proven_pair(  # with two on either side none is guessed
+                (fact(choices[0], "retry") or {}).get("scope"), (fact(choices[0], "rejections") or {}).get("review_rejection")):
+            partner[choices[0]["id"]] = reviews[0]
     joined = {i["id"] for i in partner.values()}
     questions = []
     for item in pending:
@@ -187,7 +184,7 @@ def index(items: Sequence[Item], views: Sequence[View], designs: Mapping[str, Fa
         other = partner.get(item["id"])
         design = designs.get(str(item["card_id"]), _UNCHECKED) if item["kind"] == "approve_design" else None
         questions.append({"item_id": item["id"], "review_item_id": None if other is None else other["id"],
-                          **_lines(item, seen.get(item["workstream"], (None, None))[0], retry, held, other is not None, design),
+                          **_lines(item, seen.get(item["workstream"], (None, None))[0], retry, held, design),
                           "review_key": retry.get("review_key") if item["kind"] == "retry_limit_decision" and retry else None,
                           "design_review": None if design is None else {k: design[k] for k in ("state", "run_id", "notes", "previews", "revision")}})
     return {"count": len(questions), "outside_count": None, "questions": questions}

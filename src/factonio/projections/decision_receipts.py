@@ -4,7 +4,8 @@ made on it and every override in force) and ``design_receipts`` of the Workstrea
 A receipt is read from its persisted Trail row by the exact binding that row records, so it outlives the question it
 answered and never depends on a reply, a notification, the registry, the mode or what was started since. It permits nothing. ``why`` is the owner's own text with
 withheld lines marked, or ``None`` when the row does not say the owner wrote it. ``None`` for a whole list means the
-decisions could not be read, never that there are none.
+decisions could not be read, never that there are none: a record that is malformed, or that what was stored with it
+contradicts, is unavailable and never replaced by an older one or by the target of the Unit that shows it.
 """
 
 from __future__ import annotations
@@ -15,9 +16,12 @@ from ..foundation.retry_decision import claims_review
 from ..foundation.validators import is_full_sha
 from ..metrics.design_decision import effective_rows
 from ..metrics.workstream_summary import norm_phase
+from ..verification.panel import parse_json_dict
+from ..verification.promise_wait import unit_builds
 from ..verification.retry_assessment import assessed_build_id, valid_retry_decision
 from ..verification.review_correction import assessment_stamps
 from .actions import WHY_MAX_LENGTH
+from .retry_options import RetryInputs
 from .served import served_reason, served_text
 from .workstream_units import WorkstreamFacts, safe_card_id
 
@@ -45,15 +49,44 @@ def _owner_wrote(row: Row, pins: Row) -> bool:
     return row.get("actor") == "cli" or pins.get("effect") == "directed_build"
 
 
-def _sound_scope(scope: Row) -> bool:
-    """Does a reviewed row hold every part of the target its receipt names?"""
-    change, ids = scope.get("change"), scope.get("review_card_ids")
-    if not isinstance(change, Mapping) or not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
-        return False
-    number, branch, round_ = change.get("pr_number"), change.get("branch"), scope.get("round")
-    named = type(number) is int and number > 0 if number is not None else isinstance(branch, str) and bool(branch.strip())
-    return named and is_full_sha(scope.get("reviewed_head_sha")) and type(round_) is int and round_ > 0 \
-        and safe_card_id(scope.get("build_card_id")) is not None
+def _typed_target(change_id: Any, base: Any, head: Any, ids: Any) -> bool:
+    """Has every part of a recorded target the type a receipt serves?"""
+    named = change_id > 0 if type(change_id) is int else isinstance(change_id, str) and bool(change_id.strip())
+    return named and (base is None or isinstance(base, str) and bool(base.strip())) and is_full_sha(head) \
+        and isinstance(ids, list) and all(isinstance(i, str) for i in ids)
+
+
+def _change_of(scope: Any) -> Any:
+    """The typed Change a reviewed scope names (a number, else a branch), ``None`` unless the whole target is sound."""
+    change, round_ = _part(scope, "change"), _part(scope, "round")
+    number = _part(change, "pr_number")
+    named = _part(change, "branch") if number is None else number if type(number) is int else None
+    return named if type(round_) is int and round_ > 0 and safe_card_id(_part(scope, "build_card_id")) is not None and _typed_target(
+        named, _part(change, "base_branch"), _part(scope, "reviewed_head_sha"), _part(scope, "review_card_ids")) else None
+
+
+def _part(value: Any, *keys: str) -> Any:
+    for key in keys:
+        value = value.get(key) if isinstance(value, Mapping) else None
+    return value
+
+
+def _agrees(ev: Row, pins: Row, card: Optional[Row], inp: RetryInputs, workstream: str) -> bool:
+    """Do the bindings stored with a decision (its pins, its assessment Card, the Build run it names, the reviews it lists)
+    name what its evidence ``ev`` names? One that is gone says nothing, and nothing is compared with what is registered,
+    eligible or newest now."""
+    scope, build = ev.get("reviewed"), _part(ev, "reviewed", "build_card_id")
+    delivered = next((parse_json_dict(r.get("metadata")) for r in inp.runs.get(str(build), ()) if r.get("id") == _part(scope, "build_run_id")), {})
+    heads = {str(head).lower() for i in _part(scope, "review_card_ids") or () for r in inp.runs.get(i, ())
+             if (head := parse_json_dict(r.get("metadata")).get("head_sha")) is not None}
+    builds = [str(b["id"]) for b in unit_builds(inp.tasks, ev.get("unit"))]
+    stored = [(("workstream",), workstream), *(((key,), pins.get(key)) for key in ("workstream", "unit", "choice")),
+              (("assessment_card_id",), _part(pins, "assessment", "card_id")), (("expected_run_id",), _part(pins, "assessment", "run_id")),
+              (("reviewed", "build_card_id"), _part(pins, "build", "card_id")), (("reviewed", "build_run_id"), _part(pins, "build", "run_id")),
+              (("reviewed", "build_card_id"), assessed_build_id(card)), (("reviewed", "round"), builds.index(build) + 1 if build in builds else None),
+              *((("reviewed", "change", key), delivered.get(key)) for key in ("pr_number", "head_sha"))]
+    return (not heads or str(_part(scope, "reviewed_head_sha")).lower() in heads) and all(
+        said is None or read is None or said == read for said, read in ((_part(ev, *keys), read) for keys, read in stored))
 
 
 def _retry_receipt(row: Row, workstream: str, recorded: Row, roots: Sequence[str]) -> Receipt:
@@ -73,28 +106,26 @@ def _retry_receipt(row: Row, workstream: str, recorded: Row, roots: Sequence[str
         review_ids=scope["review_card_ids"])
 
 
-def _recorded_build(row: Row, recorded: Row, card: Optional[Row]) -> tuple[bool, Optional[str]]:
-    """``(is the row one whole decision, the Build it was made on)``, from what was stored with it and its assessment Card
-    (``None``: gone), never from what is registered or newest now."""
+def _recorded_build(row: Row, pins: Optional[Row], card: Optional[Row], inp: RetryInputs, workstream: str) -> tuple[bool, list[str]]:
+    """``(is the row one whole decision, the Builds its records name)``: exactly one when it is, from what was stored with it
+    and its assessment Card (``None``: gone), never from what is registered or newest now."""
     ev = row["evidence"]
-    unit = ev.get("unit")
-    sound = valid_retry_decision(row, unit) and (
-        card is None or assessment_stamps(card.get("body"))[1:] == (ev.get("workstream"), unit))
-    if claims_review(ev):
-        return sound and _sound_scope(ev["reviewed"]), str(ev["reviewed"].get("build_card_id")) if sound else None
-    build = recorded.get("build")
-    pinned = build.get("card_id") if isinstance(build, Mapping) else None
-    found = pinned if isinstance(pinned, str) else assessed_build_id(card)
-    return sound and found is not None, found
+    unit, reviewed = ev.get("unit"), claims_review(ev)
+    named = [str(b) for b in (_part(ev, "reviewed", "build_card_id"), _part(pins, "build", "card_id"), assessed_build_id(card)) if b]
+    sound = bool(named) and pins != {} and valid_retry_decision(row, unit) and (not reviewed or _change_of(ev["reviewed"]) is not None) \
+        and (card is None or assessment_stamps(card.get("body"))[1:] == (ev.get("workstream"), unit))
+    return (True, named[:1]) if sound and _agrees(ev, pins or {}, card, inp, workstream) else (False, named)
 
 
 def _same_change(row: Row, unit: Row) -> Optional[bool]:
     """Was the decision made on the Change of the served ``unit``? ``None``: the row does not say."""
-    scope = row["evidence"].get("reviewed")
-    if not isinstance(scope, Mapping) or not _sound_scope(scope):
-        return None
-    number = scope["change"].get("pr_number")
-    return bool(unit["number"] == number if number is not None else unit["key"] == f"local:{scope['change']['branch']}")
+    change = _change_of(row["evidence"].get("reviewed"))
+    return None if change is None else bool(change == _shown_change(unit, change))
+
+
+def _shown_change(unit: Row, like: Any) -> Any:
+    """The number, or for a branch name the local branch, of the served ``unit``."""
+    return unit["number"] if type(like) is int else str(unit["key"]).removeprefix("local:")
 
 
 def _retry_receipts(facts: WorkstreamFacts, units: Sequence[Row]) -> dict[int, Optional[Receipt]]:
@@ -107,13 +138,11 @@ def _retry_receipts(facts: WorkstreamFacts, units: Sequence[Row]) -> dict[int, O
     holder = {str(c.get("id")): n for n, unit in enumerate(units) for c in unit["cards"]}
     out: dict[int, Optional[Receipt]] = {}
     for row in inp.stored:
-        ev, recorded = row["evidence"], inp.pins.get(str(row["id"]), {})
-        if ev.get("workstream", facts.workstream) != facts.workstream:
-            continue
-        sound, build = _recorded_build(row, recorded, tasks.get(str(ev.get("assessment_card_id"))))
-        receipt = _retry_receipt(row, facts.workstream, recorded, facts.host_roots) if sound else None
-        if build in holder:
-            out[holder[build]] = receipt
+        ev, recorded = row["evidence"], inp.pins.get(str(row["id"]))
+        sound, named = _recorded_build(row, recorded, tasks.get(str(ev.get("assessment_card_id"))), inp, facts.workstream)
+        receipt = _retry_receipt(row, facts.workstream, recorded or {}, facts.host_roots) if sound else None
+        if held := {holder[b] for b in named if b in holder}:
+            out.update(dict.fromkeys(held, receipt))
             continue
         near = {holder[b["id"]] for b in facts.builds if b["unit"] == ev["unit"] and b["id"] in holder} \
             if "unit" in ev else set(range(len(units)))
@@ -129,32 +158,38 @@ def _round_of(ids: set[str], panel: Any, rounds: Sequence[Sequence[Row]]) -> Opt
         str(c.get("id")) in ids or panel is not None and c.get("panel_id") == panel for c in cards)), default=None)
 
 
-def _review_override(row: Row, facts: WorkstreamFacts, unit_key: str, rounds: Sequence[Sequence[Row]]) -> Receipt:
-    ev = row.get("evidence") or {}
-    ids, panel = [str(i) for i in ev.get("verify_card_ids") or ()], ev.get("panel_id")
-    return _receipt(row, "review_override", "countersign", facts.workstream, facts.host_roots, unit=unit_key,
-                    change_id=ev.get("change_id"), base_branch=ev.get("base_branch"), head_sha=ev.get("head_sha"),
-                    round=_round_of(set(ids), panel, rounds), review_ids=[*ids, *([panel] if panel else [])])
-
-
-def _specialist_override(row: Row, facts: WorkstreamFacts, unit_key: str, review: Row) -> Receipt:
-    ev = row.get("evidence") or {}
-    return _receipt(row, "specialist_override", "countersign_specialists", facts.workstream, facts.host_roots, unit=unit_key,
-                    change_id=ev.get("change_id"), base_branch=ev.get("base_branch"), head_sha=ev.get("head_sha"),
-                    round=(review.get("round") or {}).get("index"),
-                    review_ids=[str(r["id"]) for r in ev.get("reviewers") or ()])
+def _override(row: Optional[Row], special: bool, unit: Row, key: str, facts: WorkstreamFacts, rounds: Sequence[Sequence[Row]]
+              ) -> Optional[Receipt]:
+    """The receipt of the override ``row`` in force on ``unit`` with the target the row itself records, which may be another
+    Workstream's; ``None`` when it is not here, malformed or contradicts the round it covers."""
+    ev = row.get("evidence") if row is not None else None
+    if row is None or not isinstance(ev, Mapping) or not isinstance(row.get("workstream"), str):
+        return None
+    review = unit.get("specialist_review") or {}
+    given = ev.get("reviewers") if special else ev.get("verify_card_ids")
+    ids: Any = [_part(r, "id") for r in given] if special and isinstance(given, list) else given
+    change, panel = ev.get("change_id"), None if special else ev.get("panel_id")
+    if not _typed_target(change, ev.get("base_branch"), ev.get("head_sha"), ids) or not isinstance(panel, (str, type(None))) \
+            or change != _shown_change(unit, change):
+        return None
+    round_ = review.get("round") or {}
+    if special and (ev.get("round_id"), str(ev["head_sha"]).lower(), sorted(ids)) != (
+            round_.get("id"), review.get("head_sha"), sorted(review.get("failing_reviewer_ids") or ())):
+        return None
+    index = round_.get("index") if special else _round_of(set(ids), panel, rounds)
+    return _receipt(row, *(("specialist_override", "countersign_specialists") if special else ("review_override", "countersign")),
+                    row["workstream"], facts.host_roots, unit=key if row["workstream"] == facts.workstream else None, change_id=change,
+                    base_branch=ev.get("base_branch"), head_sha=ev["head_sha"], round=index, review_ids=[*ids, *([panel] if panel else [])])
 
 
 def _overrides(unit: Row, key: str, facts: WorkstreamFacts, rounds: Sequence[Sequence[Row]], rows: Mapping[str, Row]
                ) -> Optional[list[Receipt]]:
-    """The overrides in force on ``unit``; ``None`` when one is and its stored row is not here."""
+    """The overrides in force on ``unit``; ``None`` when one is and its stored row cannot be served."""
     review = unit.get("specialist_review") or {}
-    builtin = str(unit["countersign_id"]) if unit["countersigned"] else None
-    special = str(review["countersign_id"]) if review.get("state") == "countersigned" else None
-    if any(found is not None and found not in rows for found in (builtin, special)):
-        return None
-    return [*([_review_override(rows[builtin], facts, key, rounds)] if builtin is not None else []),
-            *([_specialist_override(rows[special], facts, key, review)] if special is not None else [])]
+    signed = [(False, unit["countersign_id"])] if unit["countersigned"] else []
+    signed += [(True, review["countersign_id"])] if review.get("state") == "countersigned" else []
+    out = [_override(rows.get(str(found)), special, unit, key, facts, rounds) for special, found in signed]
+    return None if None in out else [receipt for receipt in out if receipt is not None]
 
 
 def with_receipts(details: Sequence[dict[str, Any]], units: Sequence[Row], facts: WorkstreamFacts,

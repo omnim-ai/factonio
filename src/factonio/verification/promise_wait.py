@@ -6,8 +6,8 @@
 - **Reviewed Retry decision** (`retry_terms`): everything one choice was offered on, as one digest. It is an identity to
   compare under the append lock, never a permission: `retry_assessment` still decides whether the choice can be recorded.
 - **What the assessed round came to** (`judge`), and whether its assessment read those reviews. A Verdict list alone proves no
-  result: a check that ended without one leaves no report, so every check the governing Panel or the recorded round expects is
-  counted. Neither a gate nor a permission.
+  result: a check that ended without one leaves no report, so every check the governing Panel or the recorded round expects
+  is counted, and so is a newer check or run that ended without one. Neither a gate nor a permission.
 """
 
 from __future__ import annotations
@@ -18,7 +18,8 @@ import re
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from .findings_ledger import (
-    BUILT_IN_LANES, EVIDENCE_HEADING, card_lane, newest_round_has_evidence, review_reports, unfinished_verify_cards, unit_builds,
+    BUILT_IN_LANES, EVIDENCE_HEADING, card_lane, newest_round_has_evidence, review_reports, unfinished_verify_cards,
+    unit_builds as unit_builds,
     unit_cards, unit_receipts,
 )
 from .panel import aggregate_panel_verdicts, classify_phase_from_card, parse_panel_tag, parse_unit_slug, verdict_bucket
@@ -72,9 +73,9 @@ _SOURCE_RE = re.compile(r'^- source: Card `([^`\n]+)`, run "([^"\n]+)"', re.MULT
 
 class Judged(NamedTuple):
     result: str  # ``reject``, ``inconclusive``, ``pass`` or ``none`` (no review recorded a result)
-    complete: bool  # every expected built-in check recorded a Verdict
+    complete: bool  # every expected built-in check recorded a Verdict, and no newer check or run ended without one
     specialist: bool  # only required specialists stand against the round: the built-in checks do not
-    read: bool  # the assessment read the very built-in runs that decide
+    read: bool  # the assessment read the very runs that decide
 
 
 def assessment_read(card: Mapping[str, Any], report: Report) -> bool:
@@ -100,12 +101,14 @@ def _roster(cards: Sequence[Mapping[str, Any]], unit: Optional[str], number: int
 
 def _all_reported(roster: Sequence[Mapping[str, Any]], governs: Mapping[str, Report], said: Mapping[str, Any],
                   row: Optional[Mapping[str, Any]]) -> bool:
-    """Has every check that counts a Verdict: each member of a governing Panel, each lane without a governing report and
-    each check the recorded round ``row`` started that no later check of its lane replaced?"""
+    """Has every check that counts a Verdict: each member of a governing Panel, each check newer than the governing report of
+    its lane (or in a lane without one), recorded in a round yet or not, and each check the recorded round ``row`` started
+    that no later check of its lane replaced?"""
     order = {c["card_id"]: n for n, c in enumerate(roster)}
     panels = {r["panel_id"] for r in governs.values()} - {None}
     evidence = {} if row is None else row["evidence"]
-    if any(c["card_id"] not in said and (c["panel_id"] in panels or c["lane"] not in governs) for c in roster):
+    if any(c["card_id"] not in said and (c["panel_id"] in panels or c["lane"] not in governs or n > order.get(
+            governs[c["lane"]]["card_id"], -1)) for n, c in enumerate(roster)):
         return False
 
     def replaced(card_id: str, lane: str) -> bool:
@@ -128,20 +131,45 @@ def _built_in(roster: Sequence[Mapping[str, Any]], governs: Mapping[str, Report]
     return "pass" if complete and buckets == {"pass"} and agreed else "inconclusive"
 
 
-def judge(card: Mapping[str, Any], cards: Sequence[Mapping[str, Any]], unit: Optional[str], number: int, governing: Governing,
-          row: Optional[Mapping[str, Any]]) -> Judged:
+def _newest_reported(report: Report, runs: Mapping[Any, Any]) -> bool:
+    """Is the run ``report`` selects its Card's newest one? A later one without a Verdict leaves the old Verdict selected."""
+    newest = newest_run_id(runs.get(report["card_id"]))
+    return newest is None or str(newest) == str(report["run_id"])
+
+
+def judge(card: Mapping[str, Any], cards: Sequence[Mapping[str, Any]], runs: Mapping[Any, Any], unit: Optional[str], number: int,
+          governing: Governing, row: Optional[Mapping[str, Any]]) -> Judged:
     """The result of the Unit's round ``number`` that assessment ``card`` assessed, from its ``governing`` reports, its
-    Cards and its recorded round ``row``. A later passing companion check does not make a failing review unread."""
+    Cards with their ``runs`` and its recorded round ``row``. A proven rejection stands beside a check without a result. A
+    later passing companion check does not make a failing review unread."""
     built = [(r, lanes) for r, lanes in governing if r["lane"] in BUILT_IN_LANES]
     governs, said = {lane: r for r, lanes in built for lane in lanes}, {r["card_id"]: r["verdict"] for r, _ in built}
     roster = _roster(cards, unit, number)
-    complete = _all_reported(roster, governs, said, row)
+    complete = all(_newest_reported(r, runs) for r, _ in governing) and _all_reported(roster, governs, said, row)
     result = _built_in(roster, governs, said, complete)
-    others = {verdict_bucket(r["verdict"]) for r, _ in governing if r["lane"] not in BUILT_IN_LANES} - {"pass"}
+    rulings = [r for r, _ in governing if r["lane"] not in BUILT_IN_LANES and verdict_bucket(r["verdict"]) != "pass"]
+    others = {verdict_bucket(r["verdict"]) for r in rulings}
     specialist = bool(others) and result in ("pass", "none")
-    against = [r for r, _ in built if verdict_bucket(r["verdict"]) != "pass"]
+    against = rulings if specialist else [r for r, _ in built if verdict_bucket(r["verdict"]) != "pass"]
     return Judged(("reject" if "reject" in others else "inconclusive") if specialist else result, complete, specialist,
                   all(assessment_read(card, r) for r in against or [r for r, _ in built]))
+
+
+def overruled_passes(reports: Sequence[Report], number: int) -> list[int]:
+    """The rounds before ``number`` whose governing built-in ``reports`` (`review_reports`) all pass although another review
+    of the same check and revision, which ended later, rejected it: the round shows a pass that no longer stands."""
+    def late(old: Report, new: Report) -> bool:
+        ends = [r["run"].get("ended_at") for r in (old, new)]
+        return old["lane"] == new["lane"] and old["head_sha"] is not None and old["head_sha"] == new["head_sha"] \
+            and all(type(at) in (int, float) for at in ends) and ends[0] < ends[1]
+
+    out = []
+    for n in range(1, number):
+        shown = [r for r, lanes in round_lanes(reports, n) if lanes and r["lane"] in BUILT_IN_LANES]
+        if shown and all(verdict_bucket(r["verdict"]) == "pass" for r in shown) and any(
+                late(old, new) for old in shown for new in reports if new["round"] == n and verdict_bucket(new["verdict"]) == "reject"):
+            out.append(n)
+    return out
 
 
 # --- The terms of a reviewed Retry decision ------------------------------------------------------------------------------
@@ -234,33 +262,57 @@ def _reviewed_head(facts: RetryFacts, build: Mapping[str, Any], target: ReviewTa
     return reviewed.head_sha
 
 
-def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict[str, Any]:
-    """``{digest, reviewed, reports, judged}`` of the owner's ``choice`` on the finished assessment ``card``: ``reviewed`` is the
-    exact scope to show and store, ``digest`` the identity of all of it with the full option evidence, budget and
-    Specification, ``reports`` the governing `review_reports` behind it (required specialists have their own
-    ``lane``) and ``judged`` what they came to (`judge`). Neither is stored.
-    `TermsReplaced` when the assessment is stale, any other ``ValueError`` when its target cannot be proven.
+class Basis(NamedTuple):
+    """What every choice on one assessment rests on, read and proven once (`retry_basis`)."""
+
+    reviewed: Mapping[str, Any]  # the exact scope, without the choice's own effect
+    reports: Sequence[Report]  # the governing `review_reports` (required specialists have their own ``lane``)
+    judged: Judged
+    against: Sequence[Report]  # those the assessment read that did not pass (a specialist's only when no built-in one failed)
+    overruled: Sequence[int]  # `overruled_passes`
+    evidence: Sequence[Any]  # the rest of what the digest covers
+
+
+def retry_basis(facts: RetryFacts, card: Mapping[str, Any]) -> Basis:
+    """The `Basis` of the finished assessment ``card``: `TermsReplaced` when it is stale, any other ``ValueError`` when its
+    target cannot be proven.
 
     The round's evidence is every review the assessment's ledger lists. A specialist ruling keeps its own gate: no Retry
     choice accepts or clears one."""
     build, number = _assessed_build(facts, card)
     target, base, base_records = _delivery(facts, build)
     row = _round_row(facts, build)
-    governing = [g for g in round_lanes(review_reports(facts.cards, facts.runs, unit=facts.unit), number) if g[1]]
+    said = review_reports(facts.cards, facts.runs, unit=facts.unit)
+    governing = [g for g in round_lanes(said, number) if g[1]]
     reports = [r for r, _ in governing]
     build_id, runs = str(build["id"]), facts.runs.get(card["id"])
     reviewed = {
-        "effect": decision_effect(facts.mode, choice), "mode": facts.mode, "build_card_id": build_id,
+        "mode": facts.mode, "build_card_id": build_id,
         "build_run_id": completed_run(facts.runs, build)[0].get("id"), "round": number,
         "round_id": None if row is None else str(row["id"]),
         "review_card_ids": [r["card_id"] for r in reports],
         "change": {"pr_number": target.pr_number, "branch": target.branch, "base_branch": base, "head_sha": target.head_sha},
         "reviewed_head_sha": _reviewed_head(facts, build, target, base, reports, row)}
+    judged = judge(card, facts.cards, facts.runs, facts.unit, number, governing, row)
+    against = [r for r in reports if (r["lane"] in BUILT_IN_LANES) != judged.specialist and verdict_bucket(r["verdict"]) != "pass"
+               and assessment_read(card, r)]
+    return Basis(reviewed, reports, judged, against, overruled_passes(said, number), [
+        assessment_idempotency_key(facts.workstream, facts.unit, build_id), str(card["id"]), newest_run_id(runs),
+        assessment_metadata(runs), ledger_open_code_ids(card.get("body")),
+        [[r["card_id"], r["run_id"], r["lane"], r["verdict"], r["head_sha"]] for r in reports],
+        [str(r["id"]) for r in unit_receipts(facts.receipts, facts.unit)],
+        base_records, facts.retries_used, facts.max_retries, facts.spec])
+
+
+def choice_terms(facts: RetryFacts, basis: Basis, choice: str) -> dict[str, Any]:
+    """``{digest, reviewed}`` of the owner's ``choice`` on ``basis``: ``reviewed`` is the exact scope to show and store,
+    ``digest`` the identity of all of it with the full option evidence, budget and Specification."""
+    reviewed = {"effect": decision_effect(facts.mode, choice), **basis.reviewed}
     raw = ["factonio-retry-terms", 1, facts.repo["slug"], facts.repo["repo"], facts.workstream, facts.unit, choice, reviewed,
-           assessment_idempotency_key(facts.workstream, facts.unit, build_id), str(card["id"]), newest_run_id(runs),
-           assessment_metadata(runs), ledger_open_code_ids(card.get("body")),
-           [[r["card_id"], r["run_id"], r["lane"], r["verdict"], r["head_sha"]] for r in reports],
-           [str(r["id"]) for r in unit_receipts(facts.receipts, facts.unit)],
-           base_records, facts.retries_used, facts.max_retries, facts.spec]
-    return {"digest": hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest(), "reviewed": reviewed,
-            "reports": reports, "judged": judge(card, facts.cards, facts.unit, number, governing, row)}
+           *basis.evidence]
+    return {"digest": hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest(), "reviewed": reviewed}
+
+
+def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict[str, Any]:
+    """The `choice_terms` of one ``choice`` on assessment ``card``, on its own `retry_basis`."""
+    return choice_terms(facts, retry_basis(facts, card), choice)

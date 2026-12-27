@@ -519,6 +519,36 @@ _BASE_FIELDS = ("base_branch", "old_base_branch", "target_base", "target_branch"
 _UNREAD: Any = object()  # the Change may be on a base the row does not name
 
 
+def _base_claims(row: Mapping[str, Any]) -> list[tuple[Mapping[str, Any], bool]]:
+    """Each part of one Trail ``row`` that can name a numbered Change, with whether it moves that Change."""
+    ev = _mapping(row["evidence"])
+    nested = [_mapping(ev.get(key)) for key in ("specialists", "round", "terms")]
+    children = _items(_mapping(ev.get("child_protection")).get("children"))
+    return [(ev, row["decision"] == "restack_change"), *((_mapping(child), True) for child in children),
+            *(({**ev, **part, **_mapping(part.get("target")), **_mapping(part.get("change"))}, False) for part in nested)]
+
+
+def _claimed_numbers(claim: Mapping[str, Any]) -> tuple[Any, ...]:
+    return claim.get("pr_number"), claim.get("change_id"), _claimed_change(claim.get("url"))[1]
+
+
+class BaseHistory:
+    """The Trail ``rows`` (`BASE_DECISIONS`, append order) by the Build or Change number each names, from one pass: a reader
+    of many Changes meets only the rows that can concern each. `_row_bases` still decides every one of them."""
+
+    def __init__(self, rows: Sequence[Mapping[str, Any]]) -> None:
+        self._rows, self._at = rows, dict[tuple[str, Any], list[int]]()
+        for n, row in enumerate(rows):
+            keys = {("build", str(row.get("card_id")))} if row["decision"] == "spawn_build" else {
+                ("change", number) for claim, _ in _base_claims(row) for number in _claimed_numbers(claim) if isinstance(number, (int, float))}
+            for key in keys:
+                self._at.setdefault(key, []).append(n)
+
+    def naming(self, build: Mapping[str, Any], target: ReviewTarget) -> list[Mapping[str, Any]]:
+        found = {*self._at.get(("build", str(build["id"])), ()), *self._at.get(("change", target.pr_number), ())}
+        return [self._rows[n] for n in sorted(found)]
+
+
 def _row_bases(facts: FindingFacts, row: Mapping[str, Any], build: Mapping[str, Any], target: ReviewTarget) -> list[Any]:
     """Every base one Trail ``row`` mentions for the numbered Change ``target``. Identity is the only filter (a
     ``spawn_build`` row must be ``build``'s own; a replayed key records its caller's route): how the row ended, its
@@ -530,13 +560,9 @@ def _row_bases(facts: FindingFacts, row: Mapping[str, Any], build: Mapping[str, 
     if decision == "spawn_build":
         created = (row.get("card_id"), row.get("workstream"), ev.get("unit")) == (build["id"], facts.workstream, facts.unit)
         return [ev.get("base_branch")] if created and ev.get("replayed") is not True else []
-    nested = [_mapping(ev.get(key)) for key in ("specialists", "round", "terms")]
-    children = _items(_mapping(ev.get("child_protection")).get("children"))
-    claims = [(ev, decision == "restack_change"), *((_mapping(child), True) for child in children),
-              *(({**ev, **part, **_mapping(part.get("target")), **_mapping(part.get("change"))}, False) for part in nested)]
     said: list[Any] = []
-    for claim, moves in claims:
-        if target.pr_number in (claim.get("pr_number"), claim.get("change_id"), _claimed_change(claim.get("url"))[1]):
+    for claim, moves in _base_claims(row):
+        if target.pr_number in _claimed_numbers(claim):
             said += [claim[f] for f in _BASE_FIELDS if claim.get(f) is not None] or [_UNREAD] * moves
     # An opened Change that did not read back as asked: the row names only the base asked for.
     return [*said, _UNREAD] if said and decision == "publish_change" and row.get("result") == "error" else said

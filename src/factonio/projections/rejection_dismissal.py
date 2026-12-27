@@ -25,7 +25,7 @@ from ..trail.rejection_dismissals import ACTOR, DECISIONS, DISMISS_DECISION, PHA
 from ..verification.decision_host import Terms, intent_digest, terms_digest
 from . import actions
 from .covered_failures import (
-    SPECIALIST_REVIEW, Failure, covered_checks, review_line, reviewer_failures, reviewer_rows, text,
+    SPECIALIST_REVIEW, Failure, covered_checks, review_line, reviewer_failures, reviewer_rows, stands_against, text,
 )
 from .workstream_units import WorkstreamFacts
 
@@ -195,7 +195,7 @@ def _fact(unit: Row, kind: str, sign: Row, facts: WorkstreamFacts, rounds: Seque
                        closed=closed, dismissed=was.dismissal is not None)
     terms = _terms(unit, found, target, notice, facts.host_roots)
     return {"choice": choice, "notice": notice, "review": _review(found), "failing": "; ".join(f.what for f in found.failures),
-            "round_index": found.round_index, "symptoms": [line for f in found.failures for line in f.symptoms],
+            "round_index": found.round_index, "against": stands_against(found.failures),
             "build_ids": _builds(rounds, found.round_index), "terms": terms, "generation": was.count, "target": target,
             "target_sha256": sha, "predecessor_id": was.last_id,
             "dismissal_id": None if was.dismissal is None else str(was.dismissal["id"]),

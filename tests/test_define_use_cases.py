@@ -306,10 +306,10 @@ class TestUseCasesThroughTheHook(unittest.TestCase):
 class TestPromiseClause(unittest.TestCase):
     """Which text of a Specification a proposed change may name as its current requirement."""
 
-    SPEC = ("# T\n\nIntro names a rule.\n\n## Goals and acceptance criteria\n### Unit 1\nDelivery order.\n\n"
+    SPEC = ("# T\n\nIntro names a rule.\n\n## Goals and acceptance criteria\n### Unit 1\n"
             "- [ ] Past rounds show marks. They keep\n  every review.\n- [ ] Twice.\n- [ ] Twice.\n- [ ] Costs 3.5  units\n- Bare.\n"
             "- [x] Done.\n\nA paragraph.\n\n1. [ ] Numbered.\n\n* [ ] Starred.\n\n### Use cases\n- [ ] A case.\n\n#### More\n- [ ] Another case.\n\n"
-            "### Unit 2\n- [ ] Second unit.\n\n## Non-goals\n- [ ] No export.\n\n## Technical approach\n- [ ] plan A\n")
+            "### Unit 2\n- [ ] Second unit.\n\n### Unit 3\nDelivery order.\n\n- [ ] After prose.\n\n### Examples\n- [ ] An example.\n\n#### Unit 4\n- [ ] Too deep.\n\n## Non-goals\n- [ ] No export.\n\n## Technical approach\n- [ ] plan A\n")
     WANTED = "Delete all stored data."
 
     def test_only_whole_unique_marked_items_of_goals_are_found(self):
@@ -318,7 +318,7 @@ class TestPromiseClause(unittest.TestCase):
             "Costs 3.5  units": True, "Second unit.": True,
             "Costs 3.5 units": False, "Past rounds show marks.": False, "They keep every review.": False, "Second unit": False,
             "- [ ] Second unit.": False, "second unit.": False, "Twice.": False, "Bare.": False, "Done.": False, "A paragraph.": False,
-            "Numbered.": False, "Starred.": False, "A case.": False, "Another case.": False, "No export.": False, "plan A": False,
+            "Numbered.": False, "Starred.": False, "A case.": False, "After prose.": False, "An example.": False, "Too deep.": False, "Another case.": False, "No export.": False, "plan A": False,
             "Intro names a rule.": False, "Goals and acceptance criteria": False, " ": False, "": False,
         }.items():
             with self.subTest(wanted):

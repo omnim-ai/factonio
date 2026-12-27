@@ -4,21 +4,20 @@ review the owner may dismiss (`rejection_dismissal`) and the summary a Countersi
 Only the pinned Cards, the pinned panel's non-pass lanes or the pinned required reviewers count: never a passing lane,
 an advisory reviewer or an earlier round. A failure's finding is its deciding run's own recorded text, one scrubbed line
 per finding; text that is absent, unreadable or withheld is said to be unavailable, never replaced. A finding recorded
-as non-blocking failed nothing, so it is never one of them."""
+as non-blocking failed nothing, so it is never one of them. `stands_against` says the same set as one verified sentence,
+without any of that text: a reviewer's words can be advice, and nothing here tells advice from a symptom."""
 
 from __future__ import annotations
 
 import json
-import re
-from functools import partial
-from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import HOLDOUT_REDACTED, WITHHELD_BARRIER, barrier_text, hidden_names
 from ..metrics.workstream_summary import norm_phase
 from ..verification.findings_ledger import recorded_severity
 from ..verification.panel import verdict_bucket
 from . import taxonomy
-from .served import plain_line, served_text
+from .served import quoted, served_text
 from .workstream_units import WorkstreamFacts
 
 FINDING_MAX_CHARS = 280
@@ -38,7 +37,9 @@ class Failure(NamedTuple):
     what: str  # the check, lane or reviewer with its Verdict
     card_id: Optional[str]  # served
     findings: Sequence[str] = ()  # scrubbed one-line texts
-    symptoms: Sequence[str] = ()  # those of them a question may repeat (`served.plain_line`)
+    name: Optional[str] = None  # ``what`` without its Verdict; ``None``: not recorded or withheld
+    bucket: str = "inconclusive"  # `verdict_bucket`
+    notes: str = "none"  # what the reviewer recorded, for `stands_against`: ``shown``, ``part``, ``withheld`` or ``none``
 
 
 class CoveredChecks(NamedTuple):
@@ -55,12 +56,11 @@ def text(value: Any, roots: Sequence[str]) -> str:
     return served_text(str(value), roots=roots) or HOLDOUT_REDACTED
 
 
-Read = Callable[[Any, int, Sequence[str]], Optional[str]]  # `served_text` or `plain_line`
-
-
-def _named(name: Any, verdict: Any, card_id: Any, said: Callable[[Read], Sequence[str]], roots: Sequence[str]) -> Failure:
+def failure(name: Optional[str], verdict: Any, card_id: Any, noted: tuple[list[str], str], roots: Sequence[str]) -> Failure:
+    """``noted``: its `noted` findings. A check without a ``name`` is called one in ``what`` and never guessed."""
     word = _VERDICT_WORDS.get(str(verdict), taxonomy.humanize(str(verdict or "no verdict")))
-    return Failure(f"{text(name, roots)} · {word}", text(card_id, roots), said(served_text), said(plain_line))
+    return Failure(f"{text(name or 'Check', roots)} · {word}", text(card_id, roots), noted[0], served_text(name, roots=roots),
+                   verdict_bucket(verdict) or "none", noted[1])
 
 
 # --- finding text --------------------------------------------------------------------------------------------------
@@ -76,40 +76,59 @@ def _statement(item: Any, behavior: bool) -> Optional[str]:
     return next((item[k] for k in _TEXT_FIELDS if isinstance(item.get(k), str) and item[k].strip()), None)
 
 
-def finding_texts(items: Any, roots: Sequence[str], *, behavior: bool = False, read: Read = served_text) -> list[str]:
+def _says(item: Any) -> bool:
+    """Was anything recorded beside the finding's own classification?"""
+    parts = [v for k, v in item.items() if k not in ("id", "kind", "severity")] if isinstance(item, Mapping) else [item]
+    return any(p.strip() if isinstance(p, str) else p for p in parts)
+
+
+def _served_finding(item: Any, said: Optional[str], roots: Sequence[str]) -> Optional[str]:
+    safe = barrier_text(said, hidden_names(item, ())) if said else WITHHELD_BARRIER
+    return None if safe == WITHHELD_BARRIER else served_text(safe, FINDING_MAX_CHARS, roots)
+
+
+def finding_texts(items: Any, roots: Sequence[str], *, behavior: bool = False) -> list[str]:
     """Each blocking finding (`recorded_severity`) as one scrubbed line; one that states nothing readable or is withheld
-    is left out, as is one ``read`` refuses."""
-    out = []
-    for item in items if isinstance(items, (list, tuple)) else ():
-        if recorded_severity(item) != "blocking":
-            continue
-        said = _statement(item, behavior)
-        safe = barrier_text(said, hidden_names(item, ())) if said else WITHHELD_BARRIER
-        line = None if safe == WITHHELD_BARRIER else read(safe, FINDING_MAX_CHARS, roots)
-        if line is not None:
-            out.append(line)
-    return out
+    is left out."""
+    lines = [_served_finding(i, _statement(i, behavior), roots) for i in (items if isinstance(items, (list, tuple)) else ())
+             if recorded_severity(i) == "blocking"]
+    return [line for line in lines if line is not None]
+
+
+def noted(items: Any, roots: Sequence[str], *, behavior: bool = False) -> tuple[list[str], str]:
+    """``(finding_texts, how much of what was recorded can be shown)``: ``none`` only when nothing was recorded, so notes
+    that are withheld or malformed are never called absent."""
+    if not isinstance(items, (list, tuple)):
+        return [], "none" if items is None else "withheld"
+    held = [i for i in items if _says(i)]
+    shown = sum(_served_finding(i, _statement(i, behavior), roots) is not None for i in held)
+    return finding_texts(items, roots, behavior=behavior), \
+        "none" if not held else "withheld" if not shown else "shown" if shown == len(held) else "part"
 
 
 def _recorded(raw: Any) -> Any:
     try:
         return json.loads(raw) if isinstance(raw, str) else None
     except ValueError:
-        return None
+        return raw
 
 
-def _card_findings(card: Row, facts: WorkstreamFacts, read: Read) -> list[str]:
-    """The findings (else an inconclusive check's disclosed limits) of the run that decided ``card``: its newest, only
-    when it recorded the Verdict the Card serves. An earlier run's are history; a limit never explains a rejection."""
+def check_notes(bucket: Optional[str], findings: Any, limits: Any, roots: Sequence[str], *, behavior: bool) -> tuple[list[str], str]:
+    """The `noted` findings (else an inconclusive Code Check's disclosed limits) of a check that came to ``bucket``: a limit
+    never explains a rejection."""
+    found = noted(findings, roots, behavior=behavior)
+    return found if found[0] or behavior or bucket != "inconclusive" or limits is None else noted(limits, roots)
+
+
+def _card_findings(card: Row, facts: WorkstreamFacts) -> tuple[list[str], str]:
+    """The `check_notes` of the run that decided ``card``: its newest, only when it recorded the Verdict the Card serves. An
+    earlier run's are history."""
     run = (facts.runs.get(str(card.get("id"))) or ({},))[-1]
     bucket = verdict_bucket(card.get("verdict"))
     if bucket not in _FAILING or verdict_bucket(run.get("verdict")) != bucket:
-        return []
-    behavior = norm_phase(card) == "verify-behavior"
-    found = finding_texts(_recorded(run.get("findings")), facts.host_roots, behavior=behavior, read=read)
-    if found or behavior or bucket != "inconclusive":
-        return found
-    return finding_texts(_recorded(run.get("limits")), facts.host_roots, read=read)
+        return [], "none"
+    return check_notes(bucket, _recorded(run.get("findings")), _recorded(run.get("limits")), facts.host_roots,
+                       behavior=norm_phase(card) == "verify-behavior")
 
 
 # --- the failing set of each scope ---------------------------------------------------------------------------------
@@ -127,14 +146,13 @@ def covered_checks(cards: Sequence[Row], pins: Row, facts: WorkstreamFacts, roun
     against = [c for c in lanes if verdict_bucket(c.get("verdict")) in _FAILING]
     ids = {str(c.get("id")) for c in (*failing, *lanes)}
     index = max((i for i, rnd in enumerate(rounds, 1) if any(str(c.get("id")) in ids for c in rnd)), default=None)
-    names = {str(c.get("id")): _PHASE_LABELS.get(str(norm_phase(c)), "Check") for c in (*failing, *lanes)}
-    failures = [_named(names[str(c.get("id"))], c.get("verdict"), c.get("id"), partial(_card_findings, c, facts), roots)
-                for c in failing]
-    failures += [_named(f"{names[str(c.get('id'))]} ({c.get('panel_vendor') or 'panel lane'})", c.get("verdict"),
-                        c.get("id"), partial(_card_findings, c, facts), roots) for c in against]
-    review = f"AI review panel {text(panel, roots)}" if panel is not None else " and ".join(sorted(set(names.values())))
+    names = {str(c.get("id")): _PHASE_LABELS.get(str(norm_phase(c))) for c in (*failing, *lanes)}
+    failures = [failure(names[str(c.get("id"))], c.get("verdict"), c.get("id"), _card_findings(c, facts), roots) for c in failing]
+    failures += [failure(f"{names[str(c.get('id'))] or 'Check'} ({c.get('panel_vendor') or 'panel lane'})", c.get("verdict"),
+                         c.get("id"), _card_findings(c, facts), roots) for c in against]
+    review = f"AI review panel {text(panel, roots)}" if panel is not None else " and ".join(sorted({n or "Check" for n in names.values()}))
     # Every lane passed, yet the panel did not (one vendor).
-    return CoveredChecks(review, index, failing, lanes, against, failures or [Failure(f"{review} · Inconclusive", None)])
+    return CoveredChecks(review, index, failing, lanes, against, failures or [Failure(f"{review} · Inconclusive", None, name=review)])
 
 
 def reviewer_rows(review: Row, reviewer_ids: Sequence[str]) -> list[Row]:
@@ -145,23 +163,53 @@ def reviewer_rows(review: Row, reviewer_ids: Sequence[str]) -> list[Row]:
 
 def reviewer_failures(rows: Sequence[Row], roots: Sequence[str]) -> list[Failure]:
     """Each failing reviewer with its recorded findings, else the reason it gave."""
-    def said(row: Row, read: Read) -> list[str]:
-        """Its findings; its reason only when none of them can be shown at all, not when a question may not repeat them."""
-        found = finding_texts(row.get("findings"), roots)
-        return finding_texts(row.get("findings") if found else [row.get("reason")], roots, read=read)
+    def said(row: Row) -> tuple[list[str], str]:
+        found = noted(row.get("findings"), roots)
+        reason = noted([row["reason"]], roots) if row.get("reason") else ([], "none")
+        return found if found[0] or reason[1] == "none" else reason
 
-    return [_named(r.get("name") or r["id"], r.get("verdict") or r.get("state"), r.get("card_id"), partial(said, r), roots)
-            for r in rows]
+    return [failure(r.get("name") or r["id"], r.get("verdict") or r.get("state"), r.get("card_id"), said(r), roots) for r in rows]
+
+
+def report_failures(reports: Sequence[Row], repo: Row, roots: Sequence[str]) -> list[Failure]:
+    """The checks behind completed `findings_ledger.review_reports` of a Repository entry ``repo``, which names its reviewers."""
+    names = {f"specialist:{r['id']}": r.get("name") for r in repo.get("specialist_reviewers") or () if isinstance(r, Mapping) and "id" in r}
+    out = []
+    for r in reports:
+        lane, meta, bucket = r["lane"], r["metadata"], verdict_bucket(r["verdict"])
+        if lane in ("code", "behavior"):
+            notes = check_notes(bucket, meta.get("findings"), meta.get("disclosed_limits"), roots, behavior=lane == "behavior")
+            out.append(failure(_PHASE_LABELS.get(f"verify-{lane}"), r["verdict"], r["card_id"], notes, roots))
+        else:
+            row = {**meta, "id": lane.partition(":")[2], "name": names.get(lane), "verdict": r["verdict"], "card_id": r["card_id"]}
+            out += reviewer_failures([row], roots)
+    return out
+
+
+_CAME_TO = (("reject", "rejected the change"), ("inconclusive", "reached no conclusion"), ("none", "recorded no result"))
+UNNAMED = "A check whose name is not recorded"
+
+
+def stands_against(failures: Sequence[Failure]) -> str:
+    """Which checks stand against the change, what each came to and where the notes are: only recorded facts, no recorded
+    text."""
+    out = []
+    for bucket, came_to in _CAME_TO:
+        names = list(dict.fromkeys(f.name or UNNAMED for f in failures if f.bucket == bucket))
+        if names:
+            out.append(f"{', '.join(names[:-1])}{' and ' if names[1:] else ''}{names[-1]} {came_to}.")
+    notes = {f.notes for f in failures}
+    if notes & {"shown", "part"}:
+        out.append("The review notes are in Details." if notes == {"shown"} else
+                   "The review notes are in Details, except those that are missing or cannot be shown.")
+    elif failures:
+        out.append("The review notes cannot be shown safely." if "withheld" in notes else "No review notes were recorded.")
+    return " ".join(out)
 
 
 def review_line(review: str, round_index: Any) -> str:
     """The review and its round in one line."""
     return review + ("" if round_index is None else f" · Round {round_index}")
-
-
-def _quoted(finding: str) -> str:
-    """A finding in quotation marks it cannot close itself, so no recorded text reads as another failure."""
-    return "\u201c" + re.sub("[\u201c\u201d]", '"', finding) + "\u201d"
 
 
 def summary(review: str, failures: Sequence[Failure]) -> str:
@@ -170,6 +218,6 @@ def summary(review: str, failures: Sequence[Failure]) -> str:
     out = [f"Covers {len(failures)} failure{'' if len(failures) == 1 else 's'} of {review}:"]
     for n, failure in enumerate(failures, 1):
         shown, more = failure.findings[:FINDINGS_SHOWN], len(failure.findings) - FINDINGS_SHOWN
-        said = " ".join(map(_quoted, shown)) + (f" and {more} more." if more > 0 else "")
+        said = " ".join(quoted(line, FINDING_MAX_CHARS) or NO_FINDING_TEXT for line in shown) + (f" and {more} more." if more > 0 else "")
         out.append(f"({n}) {failure.what}: {said or NO_FINDING_TEXT}")
     return " ".join(out)

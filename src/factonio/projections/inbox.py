@@ -47,6 +47,7 @@ CLOSED_REASON = "The workstream is closed."
 IDLE_HARNESS_REASON = "No workstream is waiting on this harness."
 # One-line Needs-you ``reason`` of the gate kinds (`make_item`; `rejection_reason` and `reply_reason` decide theirs).
 PUBLISH_REASON = "Verified branch ready to publish"
+UNANSWERED_REASON = "A newer check recorded no result"
 DESIGN_REASON = "Design waits for your approval"
 HARNESS_REASON = "Harness waits for your approval"
 PLAN_REASONS = {False: "Plan waits for your approval", True: "Plan on hold: waits for your approval"}
@@ -185,9 +186,12 @@ def retry_item(unit: Mapping[str, Any], facts: Optional[Mapping[str, Any]], comm
     item = make_item("retry_limit_decision", ident, context=common["title"], actions_=acts,
                      reason=retry_limit.EARLY_REASON if facts["early"] else SENTENCES["retry_limit_decision"], **kw)
     why = f"Round {facts['round']} was rejected" if facts["round"] else "The newest round was rejected"
+    scope = facts.get("scope")  # what the assessed round came to, once it is proven
+    rejected = scope is None or (scope["result"], scope["complete"], scope["specialist"], scope["read"]) == ("reject", True, False, True)
     brief = {**item["intervention"], "type": "decision", "headline": retry_limit.EARLY_HEADLINE if facts["early"] else retry_limit.HEADLINE,
              "who_can_act": retry_limit.WHO_CAN_ACT, "options": [],
-             "why": f"{why} after {facts['used']} Retries; the Retry limit is {facts['limit']} Retries.",
+             "why": f"{why} after {facts['used']} Retries; the Retry limit is {facts['limit']} Retries." if rejected else
+             f"{facts['lines']['happened']} The Retry limit is {facts['limit']}.",
              "recommendation": {"option_id": facts["outcome"], "why": facts["recommendation"]}}
     return [{**item, "intervention": brief}]
 
@@ -233,8 +237,10 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
     land = [a for a in _of_kind(unit, "land_change") if a["enabled"]]
     if land:
         number = (unit.get("change") or {}).get("change_id")
-        out.append(make_item("land_change", ident, context=detail["title"], actions_=land, **common,
-                             reason=f"Merge Gate ready: land #{number}" if type(number) is int else "Merge Gate ready"))
+        item = make_item("land_change", ident, context=detail["title"], actions_=land, **common,
+                         reason=f"Merge Gate ready: land #{number}" if type(number) is int else "Merge Gate ready")
+        unproven = sidebar_questions.unanswered(retry)
+        out.append({**item, "reason": UNANSWERED_REASON, "sentence": sidebar_questions.UNANSWERED} if unproven else item)
     sign, held = _of_kind(unit, "countersign"), rejections or {}
     if sign:
         out.append(_rejection_item("review_rejection", ident, unit, sign[0], held.get("review_rejection"), {

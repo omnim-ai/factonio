@@ -96,6 +96,7 @@ _MARK = "- [ ] "  # the Define template's acceptance checkbox, unindented: the o
 _WRAP_RE = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*")
 _UNFINISHED_RE = re.compile(r"(?:[:,\u2026]|\.\.)[^\w\s]*\Z")  # more was to follow
 _ENDED_RE = re.compile(r"[.!?][^\w\s]*\Z")
+_UNIT_RE = re.compile(r"Unit [1-9][0-9]*(?!\w)")  # the Define template's per-Unit heading in Goals
 
 
 def _promise_range(headings: Sequence[Heading], title: str, line_count: int) -> range:
@@ -145,15 +146,10 @@ def _complete(text: str) -> bool:
     return _paragraph(_blocks(text)) is not None and _UNFINISHED_RE.search(text) is None
 
 
-def _introduces(block: Any) -> bool:
-    text = _paragraph([block]) if block is not None else None
-    return text is not None and (_ENDED_RE.search(text) is None or _UNFINISHED_RE.search(text) is not None)
-
-
-def _list_items(before: Any, block: Any, after: Any, lines: Sequence[str]) -> list[str]:
-    """The complete marked items of the top-level list ``block`` that neither continue the text before them nor are
+def _list_items(block: Any, after: Any, lines: Sequence[str]) -> list[str]:
+    """The complete marked items of the top-level list ``block`` that neither continue an unfinished item before them nor are
     continued by the block after the list."""
-    out, led = [], _introduces(before)
+    out, led = [], False
     for item in block.children:
         text = _paragraph(item.children)
         last = item is block.children[-1] and after is not None and after.type != "heading"
@@ -164,29 +160,25 @@ def _list_items(before: Any, block: Any, after: Any, lines: Sequence[str]) -> li
     return out
 
 
-def _goals_range(spec_text: str, blocks: Sequence[Any], line_count: int) -> range:
-    """The lines of the one Goals section: empty when the text has another heading of that title or when a heading inside a
-    quote or a list, which is an example, moves the section that `promise_digest` reads."""
-    headings = markdown_headings(spec_text)
-    root = [Heading(int(b.tag[1:]), b.map[0], b.map[1], b.children[0].content) for b in blocks if b.type == "heading"]
-    goals = _promise_range(root, GOALS_TITLE, line_count)
-    alone = sum(h.level == 2 and h.title == GOALS_TITLE for h in headings) == 1
-    return goals if alone and goals == _promise_range(headings, GOALS_TITLE, line_count) else range(0)
+def _opens_acceptance(block: Any) -> bool:
+    """Is ``block`` a heading whose list is the acceptance list: Goals itself or one of its Units? Any other heading, and any
+    text before the list, may make it an example or a prohibition, which is never told apart by its words."""
+    title = block.children[0].content if block is not None and block.type == "heading" else ""
+    return block is not None and (block.tag == "h2" and title == GOALS_TITLE or block.tag == "h3" and _UNIT_RE.match(title) is not None)
 
 
 def _marked_items(spec_text: str) -> list[str]:
-    """The text of every complete top-level ``- [ ] `` item of Goals, outside its use cases and before any raw HTML (which
-    may enclose what follows it)."""
-    lines, tokens = LINE_BREAK_RE.split(spec_text), _tokens(spec_text)
+    """The text of every complete top-level ``- [ ] `` item of an acceptance list: the list right under Goals or a Unit in it
+    (`_opens_acceptance`), before any raw HTML (which may enclose what follows it). None when the section `promise_digest`
+    reads is not the only one of its title or is opened by a heading inside a quote or a list, which is an example."""
+    lines, tokens, headings, blocks = LINE_BREAK_RE.split(spec_text), _tokens(spec_text), markdown_headings(spec_text), _blocks(spec_text)
     html = next((tok.map[0] for tok in tokens if tok.type == "html_block"), len(lines))
-    blocks, out, cases = _blocks(spec_text), [], 0
-    goals = _goals_range(spec_text, blocks, len(lines))
-    for before, block, after in zip([None, *blocks], blocks, [*blocks[1:], None], strict=False):
-        if block.type == "heading" and (not cases or int(block.tag[1:]) <= cases):
-            cases = int(block.tag[1:]) if block.children[0].content == _USE_CASES_TITLE else 0
-        elif block.type == "bullet_list" and not cases and block.map[0] in goals and block.map[0] < html:
-            out += _list_items(before, block, after, lines)
-    return out
+    goals = _promise_range(headings, GOALS_TITLE, len(lines))
+    if sum(h.level == 2 and h.title == GOALS_TITLE for h in headings) != 1 or goals.start not in [b.map[0] for b in blocks if b.type == "heading"]:
+        return []
+    return [text for before, block, after in zip([None, *blocks], blocks, [*blocks[1:], None], strict=False)
+            if block.type == "bullet_list" and block.map[0] in goals and block.map[0] < html and _opens_acceptance(before)
+            for text in _list_items(block, after, lines)]
 
 
 def _mentions(spec_text: str, text: str) -> int:

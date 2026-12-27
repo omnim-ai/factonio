@@ -110,7 +110,19 @@ class RetryOptionV2(_Wire):  # one reviewed choice; current / proposed: a verifi
                        "a reviewed choice pins its terms, shows a whole replacement and suggests only what is open")
 
 
-class RetryReviewV2(_Wire): review_key: str = Field(min_length=1); options: list[RetryOptionV2] = Field(min_length=1)
+class RetryFixV2(_Wire):  # one row of the fix list, every text exactly as the assessment recorded it
+    finding_ids: list[str] = Field(min_length=1); location: str; violation: str; fix: str
+
+
+class RetryReviewV2(_Wire):  # full_inventory: all of what ``complete_fix`` binds; null: none, withheld or an older backend
+    review_key: str = Field(min_length=1); options: list[RetryOptionV2] = Field(min_length=1)
+    full_inventory: Optional[list[RetryFixV2]] = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _whole(self) -> "RetryReviewV2":
+        open_ = any(o.action.enabled and o.action.pins.get("choice") == "complete_fix" for o in self.options)
+        return _ensure(self, not open_ or self.full_inventory is not None or "full_inventory" not in self.model_fields_set,
+                       "complete_fix is open only beside its whole fix list")
 
 
 class DecisionTargetV2(_Wire):  # exactly what the stored decision names; null: it does not record it

@@ -557,7 +557,11 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
     def test_review_correction_delivery_only_agreeing_records_of_this_delivery_settle_the_base(self):
         def base(*rows: dict[str, Any], stamp: str = "", handoff: Any = None) -> Optional[str]:
             facts = self.facts({"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD, "base_branch": handoff})
-            return rc.recorded_base(facts, self.card("- Unit: `u1`", stamp), self.CHANGE, rows)
+            build = self.card("- Unit: `u1`", stamp)
+            near = rc.BaseHistory(rows).naming(build, self.CHANGE)  # leaves out only rows that say nothing of this base
+            self.assertEqual([r for r in rows if rc._row_bases(facts, r, build, self.CHANGE)],
+                             [r for r in near if rc._row_bases(facts, r, build, self.CHANGE)])
+            return rc.recorded_base(facts, build, self.CHANGE, rows)
 
         def row(decision: str, evidence: dict[str, Any], **kw: Any) -> dict[str, Any]:
             return {"decision": decision, "card_id": "t_1", "workstream": "w", "repo_slug": "Acme-Svc", "result": "published",

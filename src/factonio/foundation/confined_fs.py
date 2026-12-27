@@ -9,6 +9,8 @@ from __future__ import annotations
 import errno
 import os
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -43,15 +45,25 @@ def open_parent(root: Path, rel: str) -> tuple[int, str]:
     return fd, leaf
 
 
-def read_confined(root: Path, rel: str, limit: int) -> bytes:
-    """At most ``limit`` bytes of the regular file ``rel`` under ``root`` (`open_parent`, leaf opened
+@contextmanager
+def open_regular(root: Path, rel: str) -> Iterator[tuple[int, os.stat_result]]:
+    """``(descriptor, stat)`` of the regular file ``rel`` under ``root`` (`open_parent`, leaf opened
     ``O_NOFOLLOW | O_NONBLOCK``); `OSError` for a symlinked component or a leaf that is not a regular file."""
-    fd, leaf = open_parent(root, rel)
+    parent, leaf = open_parent(root, rel)
     try:
-        file_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode):
+            raise NotRegularFile(f"{rel} is not a regular file")
+        yield fd, found
     finally:
         os.close(fd)
-    with os.fdopen(file_fd, "rb") as fh:
-        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
-            raise NotRegularFile(f"{rel} is not a regular file")
+
+
+def read_confined(root: Path, rel: str, limit: int) -> bytes:
+    """At most ``limit`` bytes of `open_regular`."""
+    with open_regular(root, rel) as (fd, _), os.fdopen(fd, "rb", closefd=False) as fh:
         return fh.read(limit)

@@ -14,7 +14,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional
 
-from .. import trail
 from ..arena.arena import MANIFEST_NAME
 from ..arena.arena.manifests import runs_root
 from ..config.config import stored_plan_approval
@@ -25,13 +24,13 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import StateUnknown
 from ..trail.reserved_rows import merge_only_rows_on
-from ..trail.store import enrich
 from ..verification.merge_only import open_questions
 from ..verification.panel_parts.stamps import REPO_LINE_RE
 from ..verification.plan_review import ACCEPTANCE_NAME, ASK, SPEC_NAME, Plan, PlanRefused
 from ..verification.promise_wait import awaits_reply, promise_pins
 from ..verification.retry_assessment import PROMISE_APPROVAL_DECISION, newest_run_id
 from ..verification.review_correction import header_stamp
+from .decision_reads import workstream_rows
 from .owner_gates import GateInputs
 from .plan_source import PLAN_ROWS, StoreFacts, belongs, observe_plan, origin_slugs, recorded_board
 
@@ -89,17 +88,6 @@ def gate_tokens(names: Sequence[str], registry: Mapping[str, Any], questions: Qu
     return out
 
 
-def _plan_rows(tconn: sqlite3.Connection, names: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
-    col = trail.workstream_column(tconn, "decisions")
-    rows = enrich(tconn, chunked_in_query(tconn, f"SELECT * FROM decisions WHERE {col} IN ({{placeholders}}) AND decision "
-                                          f"IN ({', '.join('?' for _ in PLAN_ROWS)}) ORDER BY rowid", list(names),
-                                          suffix_params=PLAN_ROWS))
-    out: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        out.setdefault(str(row["workstream"]), []).append(row)
-    return out
-
-
 def _approved(tconn: sqlite3.Connection, card_ids: Sequence[str]) -> frozenset[str]:
     rows = chunked_in_query(tconn, "SELECT card_id FROM decisions WHERE card_id IN ({placeholders}) AND decision = ?",
                             list(card_ids), suffix_params=(PROMISE_APPROVAL_DECISION,))
@@ -135,7 +123,7 @@ def load_gates(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], n
     repos = [{**entry, "slug": slug} for slug, entry in registry.items()
              if isinstance(entry, Mapping) and isinstance(entry.get("repo"), str)]
     asking = {str(repo["slug"]): repo for repo in repos if _asks(repo)}
-    scope, rows = frozenset(names), _plan_rows(tconn, names) if asking else {}
+    scope, rows = frozenset(names), workstream_rows(tconn, names, PLAN_ROWS) or {} if asking else {}
     planned = {n for n in names if origin_slugs(rows.get(n, [])) <= asking.keys()} if asking else set[str]()
     waiting = {str(c["id"]) for c in cards if awaits_reply(c) and c.get("workstream") in scope}
     wanted = sorted({*planned, *(str(c["workstream"]) for c in cards if str(c.get("id")) in waiting)})
