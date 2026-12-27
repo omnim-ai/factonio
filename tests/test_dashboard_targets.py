@@ -8,10 +8,13 @@ Changes are both numbered from 7. A push to the upstream fails the test."""
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import sqlite3
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Iterator
 from unittest import mock
 
@@ -19,6 +22,7 @@ from tests._env import WORKER_ORIGINS, worker_origin
 from tests._repo_fixtures import _git, _set_repo_field, _trail_rows
 from tests.test_fork_publish import _failed, _fork, _losing, FORGES
 from tests.test_fork_registration import _client
+from tests.test_integration_verify import PANEL
 from tests.test_integration_workflow import SECRET, _run
 from tests.test_upstream_release import _Release
 
@@ -119,6 +123,18 @@ def _board(config: dict[str, str] = FORGES["github"], *, present: bool = True, v
         v.client.headers.update(signed_in)
         _set_repo_field(v.fx.slug, **{f: policies.get(f, "ask") for f in fields})
         yield v
+
+
+@contextlib.contextmanager
+def _forge_clock(step: int) -> Iterator[None]:
+    """Each merge happens ``step`` seconds after the one before."""
+    start, merges = datetime.now(timezone.utc), itertools.count()
+
+    def now() -> str:
+        return (start + timedelta(seconds=step * next(merges))).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with mock.patch("tests.test_fork_land._now", now), mock.patch("tests.test_upstream_release._now", now):
+        yield
 
 
 def _effects(v: _Board) -> tuple[Any, ...]:
@@ -445,6 +461,155 @@ class TestDashboardTargetsFlow(_Case):
                 action = v.offer("Publish to fork")
                 self.assertEqual(action["terms"]["head_sha"], v.unit[1])
                 self.assertNotEqual(v.detail()["units"][0]["change"]["state"], "merged")
+
+    def test_only_what_the_release_brought_upstream_decides_whether_it_is_finished(self) -> None:
+        """Not when a merge on the fork was recorded or read. The merges of a GitHub case share one second."""
+        for forge, config in FORGES.items():
+            for fork in ("landed", "read before the release", "landed after its publication", "read after its merge"):
+                with self.subTest(forge=forge, fork=fork), _forge_clock(int(forge == "gitlab")), _board(config) as v:
+                    self._planned(v)
+                    land = v.ready_to_land()
+                    self._release_after(v, land, fork)
+                    self.assertEqual((v.detail()["release"]["state"], self._finished(v)), ("merged", True))
+                    if fork.startswith("read"):
+                        self._read_again(v, config["fork_repo"], land)
+                    if fork in ("landed", "read before the release"):
+                        self._new_work_is_owed(v, land)
+
+    def test_a_release_carries_what_merged_on_the_fork_before_it_and_its_own_head(self) -> None:
+        from factonio.projections.delivery import _Merge
+
+        def merge(at: Any, head: str = "u", landed: str = "m") -> _Merge:
+            return _Merge.of({"merged_at": at, "head_sha": head, "landed_sha": landed}, "landed_sha")
+
+        noon, unit = "2026-12-01T12:00:00Z", merge("2026-12-01T12:00:00Z")
+        for at, head, carried in ((noon, "x", False), (noon, "m", True), (noon, "u", True), (None, "m", True), (None, "x", False), ("soon", "x", False),
+                                  ("2026-12-01T11:59:59Z", "x", False), ("2026-12-01T12:00:00.001Z", "x", True),
+                                  ("2026-12-01T12:30:00+01:00", "x", False), ("2026-12-01T11:30:00-01:00", "x", True)):
+            with self.subTest(at=at, head=head):
+                self.assertIs(merge(at, head).carries(unit), carried)
+        self.assertFalse(merge(noon, "x").carries(merge(None)))
+        self.assertFalse(merge(None, "", "").carries(merge(None, "", "")))  # nothing known proves nothing
+
+    def test_how_a_change_merged_is_asked_for_and_outlives_a_read_that_does_not_say(self) -> None:
+        from factonio.repos.gate_query import PR_GATE_QUERY
+        from factonio.trail.gate_snapshots import build_gate_snapshot, normalize_gate_snapshot
+
+        def read(previous: Any = None, **gate: Any) -> dict[str, Any]:
+            found = build_gate_snapshot({"repo": "me/app", "ok": True, "state": "MERGED", "head_sha": "a" * 40, "base_branch": "integ", **gate},
+                                        repo_slug="acme-app", forge="github", change_id=7, url=None, entry_has_required_checks=None,
+                                        source="change_gate", checked_at="2026-12-02T00:00:00Z", previous=previous)
+            assert found is not None
+            return found
+
+        for name in ("mergedAt", "mergeCommit { oid }"):
+            self.assertIn(f" {name}\n", PR_GATE_QUERY)
+        said = {"merged_at": "2026-12-01T12:00:00Z", "merge_commit_sha": "B" * 40}
+        first = read(**said)
+        want = {"merged_at": said["merged_at"], "merge_commit_sha": "b" * 40, "head_sha": "a" * 40, "base_branch": "integ"}
+        self.assertEqual(first["merge"], want)
+        for later in ({"ok": False, "error": "timeout"}, {"merged_at": None, "merge_commit_sha": None}, {"merged_at": "soon", "merge_commit_sha": "b"}):
+            with self.subTest(later=later):
+                self.assertEqual(read(first, **later)["merge"], want)
+        self.assertEqual(read(read(), **said)["merge"], want)  # what one read left open, the next one adds
+        self.assertNotIn("merge", read(state="OPEN", **said))
+        for bad in ("merged", {**want, "merged_at": "soon"}, {**want, "head_sha": "a"}, {**want, "base_branch": "in\0teg"}):
+            with self.subTest(bad=bad):
+                self.assertIsNone(normalize_gate_snapshot({**first, "merge": bad}))
+
+    def _release_after(self, v: _Board, land: dict[str, Any], fork: str) -> None:
+        """The Unit merges on the fork, then the release of it upstream; ``fork`` is how Factonio learns of the first."""
+        if fork == "landed":
+            self.assertEqual(v.confirm(land)[0], 200)
+        else:
+            self._merged_on_fork(v)
+        if fork == "read before the release":
+            self.assertEqual(v.refresh(7, land["pins"])[0], 200)
+        v.head = v.fork("integ")
+        v.pull()
+        v.combined()
+        self.assertEqual(v.confirm(v.offer("Publish upstream"))[0], 200)
+        if fork == "landed after its publication":
+            _set_repo_field(v.fx.slug, integration_merge_policy="auto")
+            late = v.land(target="integration", expected_head_sha=v.unit[1], change_id=7)
+            _set_repo_field(v.fx.slug, integration_merge_policy="ask")
+            self.assertEqual((late["ok"], late["reconciled"], len(v.merges)), (True, True, 0), late)
+        v.outside("squash")
+        self.assertTrue(v.gate()["ok"])
+        if fork == "read after its merge":
+            self.assertFalse(self._finished(v))  # nobody knows yet that the Unit merged
+            self.assertEqual(v.refresh(7, land["pins"])[0], 200)
+
+    def _read_again(self, v: _Board, fork: str, land: dict[str, Any]) -> None:
+        from factonio import repos
+
+        for read in (lambda: v.refresh(7, land["pins"])[0] == 200, lambda: repos.refresh_change_gate(v.fx.slug, 7, target_repo=fork)[0],
+                     lambda: v.gate(target="integration")["ok"]) * 2:
+            self.assertTrue(read())
+            self.assertTrue(self._finished(v))
+        v.on["gate"] = v.on["view"] = _failed  # a read that fails takes nothing back either
+        self.assertEqual(v.refresh(7, land["pins"])[0], 502)
+        v.on.clear()
+        self.assertTrue(self._finished(v))
+
+    def _new_work_is_owed(self, v: _Board, land: dict[str, Any]) -> None:
+        """Another Unit merges on the fork after the release, and then goes upstream with one of its own."""
+        _git(v.fx.checkout, "fetch", "-q", str(v.fx.bares["origin"]), "+main:refs/remotes/origin/main")
+        _git(v.fx.checkout, "merge", "-q", "--ff-only", "origin/main")
+        v.pull()
+        build = v.fx.build(v.ws, "two")
+        v.unit = v.commit(build["branch_name"], "two")
+        v.built(build["task_id"], *v.unit, "integ")
+        v.verified(unit="two")
+        self.assertEqual(v.confirm(v.offer("Publish to fork"))[0], 200)
+        v._ask(v.home)
+        v.merge(v.changes[1])
+        self.assertEqual(v.refresh(8, land["pins"])[0], 200)
+        self.assertEqual(([u["change"]["state"] for u in v.detail()["units"]], self._finished(v)), (["merged"] * 2, False))
+        v.head = v.fork("integ")
+        v.pull()
+        v.combined()
+        self.assertEqual(v.confirm(v.offer("Publish upstream"))[0], 200)
+        self.assertFalse(self._finished(v))
+        v._ask(v.upstream)
+        v.merge(v.changes[1])
+        self.assertTrue(v.gate(change_id=8)["ok"])
+        self.assertTrue(self._finished(v))
+
+    def test_the_registry_is_read_as_often_for_three_workstreams_as_for_one(self) -> None:
+        from factonio.config.config import list_repos, save_repos_store
+        from factonio.projections import memo
+        from factonio.projections.workstreams import load_views
+
+        def cold() -> tuple[int, int]:
+            read, reads = Path.read_text, []
+
+            def counted(path: Path, *args: Any, **kw: Any) -> str:
+                reads.append(path.name)
+                return read(path, *args, **kw)
+
+            memo.clear()
+            with mock.patch.object(Path, "read_text", counted):
+                views = load_views()
+            return len(views), reads.count("repos.json")
+
+        with _board() as v:
+            v.look()
+            one = cold()
+            for i in range(2):
+                v.fx.start(f"More {i}")
+            stored = list_repos()
+            save_repos_store({**stored, **{f"other-{i}": {**stored[v.fx.slug], "slug": f"other-{i}", "repo": f"acme/other-{i}"} for i in range(20)}})
+            self.assertEqual((one[0], cold()), (1, (3, one[1])))
+            v.offer("Publish to fork")
+            _set_repo_field(v.fx.slug, default_rigor="high")
+            (action,) = v.offers(enabled=False)
+            self.assertIn("high-rigor", action["disabled_reason"])
+            _set_repo_field(v.fx.slug, default_rigor="paranoid")  # not a rigor: the most is asked
+            self.assertEqual(v.offers(), [])
+            _set_repo_field(v.fx.slug, default_rigor="high", models={"verify_panel": PANEL})
+            self.assertEqual(v.post("/panels/evaluate", {"panel_id": v.verified()["panel"]["panel_id"], "workstream": v.ws})[0], 200)
+            v.offer("Publish to fork")
 
     def test_a_release_is_owed_until_it_is_merged_upstream(self) -> None:
         for forge, config in FORGES.items():

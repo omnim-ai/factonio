@@ -257,6 +257,16 @@ def _norm_identity(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _norm_merge(raw: Any) -> Optional[dict[str, Any]]:
+    if raw is None:
+        return None
+    _req(isinstance(raw, Mapping))
+    shas = {k: raw.get(k) for k in ("merge_commit_sha", "head_sha")}
+    _req(all(sha is None or is_full_sha(sha) for sha in shas.values()))
+    return {"merged_at": _opt_iso(raw.get("merged_at")), "base_branch": _opt_text(raw.get("base_branch")),
+            **{k: sha and sha.lower() for k, sha in shas.items()}}
+
+
 def readiness_confirmed(has_required_checks: Optional[bool], ci: Mapping[str, Any], reviews: Mapping[str, Any],
                         branch: Mapping[str, Any]) -> bool:
     """Whether normalized ``ci`` / ``reviews`` / ``branch`` facts confirm merge readiness: the forge says mergeable,
@@ -282,13 +292,14 @@ def _normalize(raw: Any) -> dict[str, Any]:
     _req(ok or not (ci["checks"] or claimed))
     has_required = _opt_bool(raw.get("has_required_checks"))
     reviews, branch = _norm_reviews(raw.get("reviews")), _norm_branch(raw.get("branch"))
-    diff = normalize_diff(raw.get("diff"))
+    diff, merge = normalize_diff(raw.get("diff")), _norm_merge(raw.get("merge"))
     return {
         "schema_version": GATE_SNAPSHOT_SCHEMA_VERSION, **_norm_identity(raw), "ok": ok, "error_kind": error_kind,
         "has_required_checks": has_required, "ci": ci, "reviews": reviews, "branch": branch,
         "blocker_category": _opt_match(raw.get("blocker_category"), _CATEGORY_RE),
         "ready_to_merge": claimed and readiness_confirmed(has_required, ci, reviews, branch),
         **({"diff": diff} if diff is not None else {}),  # absent: unknown (also every older snapshot)
+        **({"merge": merge} if merge is not None else {}),  # absent: not merged, or as above
     }
 
 
@@ -363,13 +374,25 @@ def _error_fields(gate: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _merge(gate: Mapping[str, Any], fields: Mapping[str, Any], kept: Any) -> Optional[dict[str, Any]]:
+    """How the merged Change of ``fields`` merged, in the forge's own words. A merge never changes, so what a read does not
+    say (a failed one says nothing) stays as ``kept``; ``checked_at`` only says when it was read."""
+    if fields["state"] != "merged":
+        return None
+    at, sha, before = gate.get("merged_at"), gate.get("merge_commit_sha"), kept or {}
+    read = {"merged_at": at if parse_iso_utc(at) is not None else None, "merge_commit_sha": sha if is_full_sha(sha) else None,
+            "head_sha": fields["head_sha"], "base_branch": fields["base_branch"]}
+    found = {k: v or before.get(k) for k, v in read.items()}
+    return found if any(found.values()) else None
+
+
 def build_gate_snapshot(
     gate: Mapping[str, Any], *, repo_slug: str, forge: str, change_id: int, url: Optional[str],
     entry_has_required_checks: Any, source: str, checked_at: str, previous: Optional[Mapping[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     """The normalized snapshot of one `inspect_pr_gate` / `inspect_forge_gate` result (``None`` when it does not
     normalize). A failed gate (``ok: False``) clears every check and keeps ``previous``'s ``last_ok_at``, lifecycle
-    ``state`` and draft mark (one file per Change: a forge outage never erases its last confirmed state). The lines
+    ``state``, draft mark and ``merge`` (one file per Change: a forge outage never erases its last confirmed state). The lines
     changed keep their last read value until a newer read replaces it (`change_diff.kept_diff`)."""
     ok = gate.get("ok") is True
     rollup = _enum_or_none(gate.get("head_rollup_state")) if ok else None
@@ -386,6 +409,7 @@ def build_gate_snapshot(
         "checked_at": checked_at, "last_ok_at": checked_at if ok else before.get("last_ok_at"),
         "source": source, **fields, **({k: gate.get(k) for k in ("target", "target_repo")} if on_fork(gate) else {}),
         "diff": kept_diff(gate.get("diff") if ok else None, before.get("diff")),
+        "merge": _merge(gate if ok else {}, fields, before.get("merge")),
     })
 
 

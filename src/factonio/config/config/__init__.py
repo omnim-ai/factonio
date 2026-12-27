@@ -695,23 +695,23 @@ def check_cross_model_warning(*, repo_slug: Optional[str] = None) -> Optional[st
     return None
 
 
-def resolve_rigor(*, repo_slug: Optional[str] = None, override: Optional[str] = None) -> str:
+def resolve_rigor(*, repo_slug: Optional[str] = None, repo: Optional[Mapping[str, Any]] = None,
+                  override: Optional[str] = None) -> str:
     """Resolve the effective verification rigor.
 
-    Precedence: explicit ``override`` -> ``repos.<slug>.default_rigor`` -> plugin
+    Precedence: explicit ``override`` -> ``default_rigor`` of ``repo`` or the entry registered as ``repo_slug`` -> plugin
     ``settings.default_rigor`` -> ``"standard"``. An invalid value at any level raises
     ``ValueError`` instead of silently degrading to a weaker rigor.
     """
     explicit = normalize_rigor(override, source="rigor")
     if explicit:
         return explicit
-    if repo_slug:
-        repo = get_repo(repo_slug)
-        if isinstance(repo, dict):
-            field = f"repos.{repo.get('slug') or repo_slug}.default_rigor"
-            per_repo = normalize_rigor(repo.get("default_rigor"), source=field)
-            if per_repo:
-                return per_repo
+    entry: Any = repo if repo is not None else get_repo(repo_slug) if repo_slug else None
+    if isinstance(entry, Mapping):
+        field = f"repos.{entry.get('slug') or repo_slug}.default_rigor"
+        per_repo = normalize_rigor(entry.get("default_rigor"), source=field)
+        if per_repo:
+            return per_repo
     settings = read_plugin_settings_strict()
     if settings is None:
         raise ValueError("config.yaml is unreadable or invalid: cannot resolve settings.default_rigor (refusing to "

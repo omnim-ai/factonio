@@ -85,6 +85,8 @@ class ChangeState(ChangeEndpoints):
     is_cross_repository: Optional[bool] = None
     fits_base: Optional[bool] = None  # no base conflict, also while a failed check hides that from `mergeable`
     diff_base_sha: Optional[str] = None  # `ChangeBase.diff_base_sha`, once the forge's stored diff is at ``head_sha``
+    merged_at: Optional[str] = None  # this and ``merge_sha`` as in `ChangeMerge`; GitHub's Merge Gate reads its own
+    merge_sha: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require_member(self.state, CHANGE_STATES, "change state")

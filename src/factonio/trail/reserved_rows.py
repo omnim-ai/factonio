@@ -239,20 +239,22 @@ def binding_rows_by_workstream(conn: sqlite3.Connection, workstreams: Sequence[s
 def delivery_rows_on(conn: sqlite3.Connection, workstreams: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
     """Every Verify round, publication and landing of ``workstreams`` with readable evidence, in append order, whatever was
     recorded since: ``seq``, ``id``, ``ts``, ``decision``, ``result`` and ``evidence``."""
-    found: dict[str, list[dict[str, Any]]] = {name: [] for name in workstreams}
-    for row in _rows_of(conn, workstreams, ("spawn_verify", "publish_change", "land_change")):
-        if row["evidence"] is not None:
-            found[str(row["workstream"])].append(row)
-    return found
+    return _group_readable_rows(conn, workstreams, ("spawn_verify", "publish_change", "land_change"))
 
 
 def fork_base_rows_on(conn: sqlite3.Connection, slugs: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
     """Every publication, publication intent and `FORK_BRANCH_DECISIONS` row of the Repositories ``slugs`` with readable
     evidence, in append order, from one query: what says whether an integration branch was ever on its fork."""
-    found: dict[str, list[dict[str, Any]]] = {slug: [] for slug in slugs}
-    for row in _rows_of(conn, slugs, ("publish_change", PUBLISH_INTENT_DECISION, *FORK_BRANCH_DECISIONS), by="repo_slug"):
+    return _group_readable_rows(conn, slugs, ("publish_change", PUBLISH_INTENT_DECISION, *FORK_BRANCH_DECISIONS), by="repo_slug")
+
+
+def _group_readable_rows(conn: sqlite3.Connection, names: Sequence[str], decisions: Sequence[str], *, by: Optional[str] = None
+                         ) -> dict[str, list[dict[str, Any]]]:
+    """The `_rows_of` with readable evidence, under each of ``names``."""
+    found: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
+    for row in _rows_of(conn, names, decisions, by=by):
         if row["evidence"] is not None:
-            found[row["repo_slug"]].append(row)
+            found[str(row[by or "workstream"])].append(row)
     return found
 
 

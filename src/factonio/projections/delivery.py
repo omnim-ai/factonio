@@ -13,6 +13,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any, NamedTuple, Optional
 
 from .. import trail
@@ -20,10 +21,11 @@ from ..config import config
 from ..foundation.validators import MISSING, PRESENT
 from ..foundation.vocabulary import format_change_ref, on_fork
 from ..metrics.workstream_closure import SETTLED_CHANGE_STATES
-from ..metrics.workstream_summary import change_lifecycle, publish_target, ts_seconds, unit_gate_snapshot
+from ..metrics.workstream_summary import change_lifecycle, publish_target, unit_gate_snapshot
 from ..metrics.workstream_summary.core import local_round_current, low_text
-from ..metrics.workstream_summary.holds import unit_gate_hold
+from ..metrics.workstream_summary.holds import change_snapshot, unit_gate_hold
 from ..repos import binding_fields, first_base_refusal, fork_base_seen, fork_context
+from ..trail.live_progress import parse_iso_utc
 from ..trail.reserved_rows import binding_rows_by_workstream, delivery_rows_on, fork_base_rows_on
 from ..trail.store import trail_db_exists
 from ..verification.delivery_target import DeliveryBinding, VerifyStage, proof_problem, recorded_binding, route_problem
@@ -42,6 +44,26 @@ _UNKNOWN = "Integration branch unknown · Nothing can be delivered"
 _NO_FIELDS: dict[str, Optional[str]] = {**dict.fromkeys(FIELDS), "integration_state": "unknown"}
 
 Row = Mapping[str, Any]
+
+
+class _Merge(NamedTuple):
+    """One merged Change as its forge tells it: when it merged (``None``: not known), its head and the commit it landed as.
+    When Factonio recorded or read the merge is no part of it: both can happen any time later."""
+
+    at: Optional[datetime]
+    head: str
+    landed: str
+
+    @classmethod
+    def of(cls, facts: Row, landed: str) -> _Merge:
+        return cls(parse_iso_utc(facts.get("merged_at")), low_text(facts.get("head_sha")), low_text(facts.get(landed)))
+
+    def carries(self, unit: _Merge) -> bool:
+        """Whether this release brought ``unit`` upstream: its head is that very commit, or ``unit`` merged into the branch it
+        comes from before it merged itself. In the same second only the commit tells."""
+        if self.head and self.head in (unit.landed, unit.head):
+            return True
+        return self.at is not None and unit.at is not None and unit.at < self.at
 
 
 @dataclass(frozen=True)
@@ -83,23 +105,31 @@ class Delivery:
 
     def settled(self, gates: Any) -> bool:
         """Whether nothing collected on the fork still has to go upstream: the newest release is confirmed merged there, by
-        its landing or by ``gates`` (the upstream snapshots), and was last published or verified after everything that
-        merged on the fork. A merge there that nobody recorded counts from when it was first read."""
-        releases = [r for r in self.published if r["evidence"].get("from_integration") is True]
-        number = releases[-1]["evidence"].get("change_id") if releases else None
-        if number is None or self.release_state(number, gates) != "merged":
+        its landing or by ``gates`` (the upstream snapshots), and it or an earlier one carries every merge on the fork that is
+        recorded or was read."""
+        numbers = [r["evidence"].get("change_id") for r in self.published if r["evidence"].get("from_integration") is True]
+        if not numbers or self.release_state(numbers[-1], gates) != "merged":
             return False
-        last = [*(r for r in releases if r["evidence"].get("change_id") == number),
-                *(r for r in self.rounds if r["evidence"].get("pr_number") == number)]
-        read = [ts_seconds(s.get("checked_at")) for s in self.snapshots if s.get("state") == "merged"]
-        at = max(ts_seconds(r["ts"]) or 0 for r in last)
-        return max(r["seq"] for r in last) > max((r["seq"] for r in self.landed if on_fork(r["evidence"])), default=0) \
-            and all(t is not None and t < at for t in read)
+        releases = [merge for number in {*numbers} for merge in self._release_merges(number, gates)]
+        units = [*(_Merge.of(r["evidence"], "landed_sha") for r in self.landed if on_fork(r["evidence"])),
+                 *(_Merge.of(s.get("merge") or {}, "merge_commit_sha") for s in self.snapshots if s.get("state") == "merged")]
+        return all(any(release.carries(unit) for release in releases) for unit in units)
+
+    def _release_merges(self, number: int, gates: Any) -> list[_Merge]:
+        """The merge of upstream Change ``number`` as its landings and its snapshot have it; none before it merged."""
+        read = (change_snapshot(self._upstream_change(number), gates) or {}).get("merge")
+        return [*(_Merge.of(ev, "landed_sha") for ev in self._landings(number)), *([_Merge.of(read, "merge_commit_sha")] if read else [])]
 
     def release_state(self, number: int, gates: Any) -> str:
         """The `change_lifecycle` of upstream Change ``number``."""
-        landed = any(r["evidence"].get("change_id") == number and not on_fork(r["evidence"]) for r in self.landed)
-        return change_lifecycle({"kind": "pr", "number": number, "repo": self.upstream, "merged": landed, "cards": ()}, gates)
+        return change_lifecycle(self._upstream_change(number), gates)
+
+    def _upstream_change(self, number: int) -> dict[str, Any]:
+        return {"kind": "pr", "number": number, "repo": self.upstream, "merged": bool(self._landings(number)), "cards": ()}
+
+    def _landings(self, number: int) -> list[Row]:
+        """The evidence of every recorded landing of upstream Change ``number``."""
+        return [ev for r in self.landed if (ev := r["evidence"]).get("change_id") == number and not on_fork(ev)]
 
     @property
     def gate_targets(self) -> list[dict[str, Any]]:
@@ -123,7 +153,9 @@ def load(conn: Optional[sqlite3.Connection], names: Sequence[str], registry: Map
     found = _bindings(conn, names, registry)
     bound = [n for n, (bind, _) in found.items() if bind.state == "bound"]
     rows = delivery_rows_on(conn, bound) if conn is not None and bound else {}
-    held = {n: _delivery(bind, entry, rows.get(n, [])) for n, (bind, entry) in found.items()}
+    entries = {entry["slug"]: entry for bind, entry in found.values() if bind.state == "bound" and entry is not None}
+    rules = {slug: _rules(entry) for slug, entry in entries.items()}  # once per Repository, from the registry read above
+    held = {n: _delivery(bind, entry, rows.get(n, []), rules) for n, (bind, entry) in found.items()}
     return {**held, **_first_bases(conn, held, bases)} if conn is not None else held
 
 
@@ -169,29 +201,30 @@ def _policy(resolve: Any, entry: Mapping[str, Any]) -> Optional[str]:
         return None
 
 
-def _delivery(bind: DeliveryBinding, entry: Optional[Mapping[str, Any]], rows: Sequence[Row]) -> Delivery:
+def _rules(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """The `Delivery` fields that a Repository's registration and the settings alone decide."""
+    return {"policies": {"publish_policy": _policy(config.resolve_publish_policy, entry),
+                         "merge_policy": _policy(config.resolve_merge_policy, entry)},
+            "method": _policy(config.resolve_merge_method, entry),
+            "high": _policy(config.resolve_rigor, entry) in ("high", None)}  # a rigor that cannot be read asks for the most
+
+
+def _delivery(bind: DeliveryBinding, entry: Optional[Mapping[str, Any]], rows: Sequence[Row],
+              rules: Mapping[str, Mapping[str, Any]]) -> Delivery:
     fields = binding_fields(bind, entry)
     if bind.state != "bound":
         return Delivery(bind, fields)
     if entry is None or fields["integration_state"] == "unknown":
         return Delivery(replace(bind, state="unknown", reason=fields["integration_error"]), fields)
     slug, fork = str(entry["slug"]), fork_context(entry) or {}
+    asked = rules[slug]
     of = {name: [r for r in rows if r["decision"] == name and (done is None or r["result"] == done)]
           for name, done in (("spawn_verify", None), ("publish_change", "published"), ("land_change", "merged"))}
     held = Delivery(
         bind, fields, slug, str(entry.get("repo") or ""), fork.get("forge", ""), str(entry.get("default_branch") or "main"),
-        fork.get("repo", ""), {**{k: fields[k] for k in ("integration_publish_policy", "integration_merge_policy")},
-                               "publish_policy": _policy(config.resolve_publish_policy, entry),
-                               "merge_policy": _policy(config.resolve_merge_policy, entry)},
-        _policy(config.resolve_merge_method, entry), _high(slug), of["spawn_verify"], of["publish_change"], of["land_change"])
+        fork.get("repo", ""), {**{k: fields[k] for k in ("integration_publish_policy", "integration_merge_policy")}, **asked["policies"]},
+        asked["method"], asked["high"], of["spawn_verify"], of["publish_change"], of["land_change"])
     return replace(held, snapshots=trail.read_gate_snapshots_for_targets(held.gate_targets))
-
-
-def _high(slug: str) -> bool:
-    try:
-        return config.resolve_rigor(repo_slug=slug) == "high"
-    except ValueError:
-        return True
 
 
 # --- pure: one step ---------------------------------------------------------------------------------------------------
@@ -412,8 +445,9 @@ def _is_current(unit: Row, publication: Row) -> bool:
 
 def _merged_as_published(d: Delivery, publication: Row) -> bool:
     """Whether the fork's forge reported the merged Change at exactly the published commit, into the integration branch."""
-    return any(s.get("change_id") == publication["change_id"] and low_text(s.get("head_sha")) == low_text(publication.get("head_sha"))
-               and s.get("base_branch") == d.bind.branch for s in d.snapshots)
+    merges = [s.get("merge") or {} for s in d.snapshots if s.get("change_id") == publication["change_id"]]
+    return any(low_text(m.get("head_sha")) == low_text(publication.get("head_sha")) and m.get("base_branch") == d.bind.branch
+               for m in merges)
 
 
 def _fork_gate(d: Delivery, publication: Row) -> tuple[Optional[Row], Optional[Row], str]:
@@ -478,10 +512,12 @@ def base_targets(units: Sequence[Row], facts: WorkstreamFacts) -> list[dict[str,
 def open_meta(meta: Mapping[str, Any], d: Delivery) -> Mapping[str, Any]:
     """``meta`` of a bound Workstream, which its Units alone do not close: they landed on the fork, and the combined
     release is still to come."""
-    if not d.bound or meta.get("closed_reason") != "planned_units_merged" or d.released:
+    if not d.bound or meta.get("closed_reason") != "planned_units_merged":
         return meta
-    return {**meta, "closed": False, "closed_reason": None,
-            "waiting_reason": None if d.settled(meta.get("change_gates")) else AWAITS_RELEASE}
+    settled = d.settled(meta.get("change_gates"))
+    if settled and d.released:
+        return meta
+    return {**meta, "closed": False, "closed_reason": None, "waiting_reason": None if settled else AWAITS_RELEASE}
 
 
 def is_settled(facts: WorkstreamFacts, release: Optional[Mapping[str, Any]]) -> bool:

@@ -29,6 +29,8 @@ query($owner: String!, $name: String!, $number: Int!, $threadsCursor: String, $c
       headRefOid
       baseRefName
       baseRefOid
+      mergedAt
+      mergeCommit { oid }
       additions
       deletions
       changedFiles
