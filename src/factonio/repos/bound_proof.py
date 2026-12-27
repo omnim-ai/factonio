@@ -131,7 +131,8 @@ def _round_problem(entry: Mapping[str, Any], route: DeliveryRoute, found: Landin
     evidence, name = found.row["evidence"], f"Verify round {found.row['id']}"
     stage = VerifyStage("combined" if found.linked else "direct", route.binding_revision, route.base_branch,
                         evidence.get("base_sha"))
-    why = route_problem(evidence, stage)
+    # A round from before bindings were recorded was direct, and names no binding: it cannot be of the current one.
+    why = route_problem({**evidence, "stage": evidence.get("stage") or "direct"}, stage)
     if why is None and evidence.get("base_branch") not in (None, route.base_branch):
         why = "it reviewed another base branch"
     if why is not None:

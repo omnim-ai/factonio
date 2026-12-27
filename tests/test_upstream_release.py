@@ -754,6 +754,19 @@ class TestUpstreamReleaseProof(_Case):
                 self.assertEqual(self._landed(v, v.land())["evidence"]["verification"]["round_id"], own)
                 self.assertEqual(len(v.merges), 1)
 
+    def test_a_round_of_the_change_that_names_no_binding_does_not_count(self) -> None:
+        from factonio.trail import query_decisions_in_append_order as read
+
+        def legacy(*args: Any, **kw: Any) -> list[dict[str, Any]]:
+            return [{**r, "evidence": {k: x for k, x in r["evidence"].items() if k not in ("stage", "binding_revision")}}
+                    if r["decision"] == "spawn_verify" and r["evidence"].get("pr_number") else r for r in read(*args, **kw)]
+
+        with _releasing(published=True) as v:
+            v.upstream_round()
+            with mock.patch("factonio.repos.round_scope.query_decisions_in_append_order", legacy):
+                self.assertIn("integration branch changed", self._unlanded(v, "verify_state")["error"])
+            self._landed(v, v.land())
+
     def test_new_content_needs_a_round_of_the_change_whatever_is_published_again(self) -> None:
         for forge, config in FORGES.items():
             with self.subTest(forge=forge), _releasing(config, published=True) as v:
