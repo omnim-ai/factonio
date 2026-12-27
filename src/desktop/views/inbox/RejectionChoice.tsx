@@ -4,7 +4,7 @@
 // nothing, and Desktop never posts the served action.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
-import { actionId, useActionExecutor } from '../../api/actions'
+import { useActionExecutor } from '../../api/actions'
 import { onPage, useCarried } from '../../api/carried'
 import { copyText, useFocusWhen } from '../../api/host'
 import type { Go } from '../../api/host'
@@ -150,7 +150,7 @@ function Choice({ ctx, item, choice, status, compact, children }: Props & { item
   const id = regionId(item.id, compact)
   const toggle = () => { setCancelled(open); setOpen(!open) }
   const close = () => { toggle(); triggerRef.current?.focus?.() }
-  return <div className="fc2-rej" data-rejection={item.id} data-offer={actionId(choice.action)} data-choice={String(choice.action.pins['choice'])} {...focus}>
+  return <div className="fc2-rej" data-rejection={item.id} data-choice={String(choice.action.pins['choice'])} {...focus}>
     <p key="l" id={`${id}-why`} className="fc2-help" data-part="rejection-line">{marked(lineOf(item, choice))}</p>
     <div key="r" className="fc2-rej-row">
       <button key="b" ref={triggerRef} id={buttonId(item.id, compact)} type="button" className={`fc2-btn${compact ? ' fc2-btn--sm' : ''}`} data-action="review-rejection" aria-label={`${choice.action.label}: ${item.title} · ${choice.review}`}

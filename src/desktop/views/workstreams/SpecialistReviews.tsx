@@ -122,14 +122,16 @@ interface SectionProps {
   ctx: PluginContext; review: SpecialistReviewV2; unit: UnitDetailV2; workstream: string; keep: Keep
   /** The Workstream's Repository. */
   repo: string | null
-  item?: InboxItemV2 | undefined; focus: unknown; routed?: boolean
+  item?: InboxItemV2 | undefined; focus: unknown
+  /** The link just followed, when it names this section. */
+  link: object | null
 }
 
 /** The section, with the round's owner choice (`item`: its inbox item) beside its Countersign; `focus` (a changing truthy value) scrolls to and focuses it (`Go to Specialist reviews`), as does
- * `routed` turning true (a sidebar link to `?section=specialist_reviews`, once the section mounts) or that link followed again. */
-export function SpecialistReviews({ ctx, review, unit, workstream, repo, item, keep, focus, routed = false }: SectionProps) {
+ * `link` (a sidebar link to `?section=specialist_reviews`, once the section mounts) or that link followed again. */
+export function SpecialistReviews({ ctx, review, unit, workstream, repo, item, keep, focus, link }: SectionProps) {
   const followed = useReviewLink(specialistsHref(workstream, unit.key))
-  const ref = useFocusWhen<HTMLElement>(focus, routed ? followed + 1 : 0)
+  const ref = useFocusWhen<HTMLElement>(focus, followed || link)
   const capable = hasCapability(useStatusQuery(ctx).status.data, RERUN_CAPABILITY)
   const host: RerunHost = { ctx, reruns: useSpecialistReruns(ctx), unit: rerunUnit(workstream, unit.key), roundId: review.round?.id ?? null, capable }
   useRerunWatch(host, review)

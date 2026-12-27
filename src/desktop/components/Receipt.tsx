@@ -1,5 +1,5 @@
 // A recorded decision in place of its offer: what was recorded, then whether a fresh read agrees. Never a second submit.
-import { actionId, useActionExecutor } from '../api/actions'
+import { useActionExecutor } from '../api/actions'
 import { useEffect, useQueryClient } from '../api/runtime'
 import type { Doubt, Settled } from '../api/settlement'
 import { btn, density, domId, focusIsFree } from './actionParts'
@@ -29,7 +29,7 @@ export function Receipt({ ctx, action, compact, rootRef, handoffRef, settled }: 
     handoffRef.current = false
     if (focusIsFree()) rootRef.current?.focus?.()
   }, [rootRef, handoffRef])
-  return <div ref={rootRef} tabIndex={-1} className="fc2-act fc2-receipt" data-kind={action.kind} data-offer={actionId(action)} data-state={settled.phase} data-density={density(compact)} role="group" aria-label={action.label} aria-describedby={domId(action, 'receipt')}>
+  return <div ref={rootRef} tabIndex={-1} className="fc2-act fc2-receipt" data-kind={action.kind} data-state={settled.phase} data-density={density(compact)} role="group" aria-label={action.label} aria-describedby={domId(action, 'receipt')}>
     <p key="s" id={domId(action, 'receipt')} className="fc2-receipt-line" data-tone={settled.doubt === null ? 'ok' : 'warn'} role="status">{marked(receiptLine(settled))}</p>
     {settled.phase === 'unconfirmed' ? <button key="r" type="button" className={btn(compact)} data-action="recheck-recorded" onClick={() => { void executor.recheck(action, client) }}>{'Refresh'}</button> : null}
   </div>
@@ -38,7 +38,7 @@ export function Receipt({ ctx, action, compact, rootRef, handoffRef, settled }: 
 /** Another choice of a recorded decision: inert, with why. */
 export function Spent({ action, compact, name, rootRef, settled }: Props) {
   const why = domId(action, 'reason')
-  return <div ref={rootRef} className="fc2-act" data-kind={action.kind} data-offer={actionId(action)} data-state="disabled" data-density={density(compact)}>
+  return <div ref={rootRef} className="fc2-act" data-kind={action.kind} data-state="disabled" data-density={density(compact)}>
     <button key="b" type="button" className={btn(compact)} disabled aria-label={name} aria-describedby={why}>{marked(action.label)}</button>
     <p key="r" id={why} className="fc2-act-reason">{marked(`\u201c${settled.label}\u201d was recorded for this decision.`)}</p>
   </div>

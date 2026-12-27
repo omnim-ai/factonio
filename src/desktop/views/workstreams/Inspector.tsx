@@ -8,7 +8,7 @@ import type { KeyboardEvent, ReactNode } from 'react'
 import { actionId, isOwnerGate, useActionExecutor } from '../../api/actions'
 import { useCiClock } from '../../api/ciRefresh'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { RETRY_KIND, RETRY_STAGE, useRoute } from '../../api/routes'
+import { RETRY_KIND, RETRY_STAGE } from '../../api/routes'
 import { useEffect, useState } from '../../api/runtime'
 import type { CiClock } from '../../api/ciRefresh'
 import { getReport, hasCapability, parseV2Error, refreshWorkstream, v2Key } from '../../api/v2'
@@ -414,12 +414,11 @@ function Stages({ ctx, detail, unit, go, steps, stage, framing, designItem, refr
 }
 
 /** `Specialist reviews` (when the backend serves the capability and the unit a review), History, then decisions. */
-function UnitSections({ ctx, detail, unit, jump, rejection, keep, children }: { children?: ReactNode; keep: Keep; ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; jump: number; rejection: InboxItemV2 | undefined }) {
+function UnitSections({ ctx, detail, unit, jump, rejection, keep, children }: { children?: ReactNode; keep: Place; ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2; jump: number; rejection: InboxItemV2 | undefined }) {
   const served = hasCapability(useStatusQuery(ctx).status.data, 'specialist_reviewers')
-  const routed = useRoute().section === 'specialist_reviews'
   const review = served ? unit.specialist_review ?? null : null
   return <>
-    {review === null ? null : <SpecialistReviews key="sr" keep={keep} ctx={ctx} review={review} unit={unit} workstream={detail.workstream} repo={detail.repo} item={rejection} focus={jump} routed={routed} />}
+    {review === null ? null : <SpecialistReviews key="sr" keep={keep} ctx={ctx} review={review} unit={unit} workstream={detail.workstream} repo={detail.repo} item={rejection} focus={jump} link={keep.link?.section === 'specialist_reviews' ? keep.link : null} />}
     {children ?? <RoundsHistory key="hist" rounds={unit.rounds} entry={retryHistory(unit)} />}
     <UnitDecisions key="dec" ctx={ctx} ws={detail.workstream} unit={unit} />
   </>
@@ -623,7 +622,7 @@ function ViewUnit({ ctx, detail, route, go, clock, view, place, panel, settled, 
     <div key="stages" className="fc2-four"><Stages keep={place} ctx={ctx} detail={detail} unit={unit} go={go} steps={steps} stage={stage} framing={[]} designItem={undefined} refreshAbove /></div>
     <UnitSections key="unit" keep={place} ctx={ctx} detail={detail} unit={unit} jump={jump} rejection={rejection}>
       <AllRounds key="rounds" unit={unit} place={place} />
-      <RetryFindings key="found" unit={unit} routed={route.stage === RETRY_STAGE} place={place} />
+      <RetryFindings key="found" unit={unit} place={place} />
     </UnitSections>
   </>
 }

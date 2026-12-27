@@ -1,191 +1,266 @@
 // Where focus and scroll go between the two panes of `Work`. A row picked in a visible list keeps focus and its place, and
 // only the detail starts from its top; when the list is hidden (one column) or the pick came from elsewhere, the detail
 // takes focus. Going back returns to the row, at the place the list had. Going from a Unit back to its Workstream returns
-// to the control that opened it, at the place that Workstream's detail had, unless a link named one of its sections. Back
-// and Forward return to the place and the control the visit was left at (`visits.ts`).
-import { useEffect, useRef } from '../../api/runtime'
-import { focusIsFree } from '../../components/actionParts'
+// to the control that opened it, at the place that Workstream's detail had. Back and Forward return to the place the visit
+// was left at (`visits.ts`), with focus on the Unit just left, else the section its link named, else the detail. All of it
+// is one `Pending` move, which waits for the content it needs.
+import { spendGo } from '../../api/host'
+import { useEffect } from '../../api/runtime'
+import { RETRY_STAGE } from '../../api/routes'
+import { Pending, active } from './pending'
 import { openerOf } from './visits'
 import type { Arrival, Opener, Visited } from './visits'
 
-const active = (): Element | null => globalThis.document?.activeElement ?? null
 const holds = (el: HTMLElement | null): boolean => typeof el?.contains === 'function' && el.contains(active())
 const isShown = (el: HTMLElement | null): boolean => typeof el?.getClientRects === 'function' && el.getClientRects().length > 0
 
 function hold(el: HTMLElement | null): void {
   try { el?.focus?.({ preventScroll: true }) } catch { /* focus is best-effort */ }
 }
-function reach(el: HTMLElement | null, focus: boolean): void {
-  try { el?.scrollIntoView?.({ block: 'nearest' }) } catch { /* so is its place */ }
-  if (focus) hold(el)
+function reach(el: HTMLElement | null, block: ScrollLogicalPosition = 'nearest'): void {
+  try { el?.scrollIntoView?.({ block }) } catch { /* so is its place */ }
 }
-const focusOn = (el: HTMLElement | null): void => reach(el, true)
+/** What in `pane`, always one of the view's own two, matches `selector`. */
+const within = (pane: HTMLElement, selector: string): HTMLElement[] => [...pane.getElementsByTagName('*')].filter(e => e.matches(selector)) as HTMLElement[]
+const focusOn = (el: HTMLElement | null): void => { reach(el); hold(el) }
 
 /** Focus is in `el`, and `el` is on screen. */
 const rests = (el: HTMLElement | null): boolean => holds(el) && isShown(el)
-const holder = (el: HTMLElement | null): HTMLElement | null => (holds(el) ? active() as HTMLElement : null)
 
-/** A new detail starts at its top; one already in use keeps its place. */
-function toTop(detail: HTMLElement | null, kept: boolean): void {
-  if (detail !== null && !kept) detail.scrollTop = 0
-}
-
-/** What tells one control from every other: the names it and what holds it are given, never where it stands. An action's
- * `data-offer` is its exact target, so the next decision's button is not the last one's. */
-const NAMES = ['id', 'href', 'data-ws', 'data-section', 'data-id', 'data-unit', 'data-planned', 'data-dep', 'data-ask', 'data-action', 'data-offer', 'data-choice',
-  'data-option', 'data-response', 'data-reviewer', 'data-attempt', 'data-round', 'data-read', 'data-name', 'data-disc', 'data-part', 'data-href'] as const
-
-const namesOf = (el: Element, names: readonly string[]): string[] => names.flatMap(n => (el.hasAttribute(n) ? [n, el.getAttribute(n) ?? ''] : []))
-/** What a control without an id says it is: one that says something else by now is another. */
-const saysOf = (el: Element): string => el.getAttribute('aria-label') ?? (el.matches('a,button,summary,p') ? el.textContent : '')
-
-/** The mark `el` is known by in `detail`, its tag first: its id, else its names and those around it; with either, its Workstream and offer. */
-function markOf(el: Element, detail: Element): string {
-  const says = el.id === '' ? saysOf(el) : null
-  const around: string[][] = []
-  for (let at = el.parentElement; at !== null && at !== detail; at = at.parentElement) around.push(namesOf(at, el.id === '' ? NAMES : ['data-ws', 'data-offer']))
-  return `${el.tagName} ${JSON.stringify([says, namesOf(el, NAMES), ...around.filter(names => names.length > 0)])}`
-}
-
-/** The one control of `detail` with `mark`; null when it is gone, or when more than one could be it. */
-function controlOf(detail: HTMLElement | null, mark: string | null): HTMLElement | null {
-  if (detail === null || mark === null) return null
-  const [found, other] = [...detail.getElementsByTagName(mark.slice(0, mark.indexOf(' ')))].filter(el => markOf(el, detail) === mark)
-  return other === undefined && found !== undefined ? found as HTMLElement : null
-}
-
-/** The mark of the control of `detail` that has focus. */
-function markIn(detail: HTMLElement | null): string | null {
-  const el = holder(detail)
-  if (el === null || detail === null || el === detail) return null
-  const mark = markOf(el, detail)
-  return controlOf(detail, mark) === el ? mark : null
-}
-
-const dom = (id: string | null): HTMLElement | null => (id === null ? null : globalThis.document?.getElementById?.(id) ?? null)
 /** The DOM id of the list row `id`. */
 export const rowDomId = (id: string): string => `fc2-wrow-${encodeURIComponent(id)}`
-const rowOn = (id: string | null): HTMLElement | null => (id === null ? null : dom(rowDomId(id)))
 /** The DOM id of the Unit row `key` in its Workstream's detail. */
 export const unitDomId = (key: string): string => `fc2-wunit-${encodeURIComponent(key)}`
 
 export type Selection = { readonly item: string } | { readonly ws: string; readonly unit: string | null } | null
 
-/** What opened the Unit `left`, else its row. */
-const openerIn = (visit: Arrival['visit'], left: string | null, detail: HTMLElement): HTMLElement | null =>
-  (left === null ? null : controlOf(detail, openerOf(visit, left).mark) ?? dom(unitDomId(left)))
+/** The control Unit `unit` is being opened with: the one that has focus. */
+export const openerFor = (unit: string): Opener => ({ unit, id: active()?.id || null })
 
-/** Focus on what had it in `detail`, else (gone, not on show, or it cannot take it now) on `detail`, where that was `picked`. */
-function holdAgain(detail: HTMLElement, mark: string | null, picked: boolean): void {
-  const el = controlOf(detail, mark)
-  hold(el)
-  if (picked && (el === null || active() !== el)) hold(detail)
+/** What opened the Unit `left`, while it still opens it, else its row. */
+function openerIn(detail: HTMLElement, { visit, left }: Arrival): HTMLElement | null {
+  if (left === null) return null
+  const all = within(detail, '[data-action="open-unit"]').filter(e => e.closest<HTMLElement>('[data-unit]')?.dataset['unit'] === left)
+  const { id } = openerOf(visit, left)
+  return all.find(e => e.id !== '' && e.id === id) ?? all.find(e => e.id === unitDomId(left) || e.id === '') ?? null
 }
 
-/** A return shows what was last read: when the read after it drops the control given focus, that is as if it had been gone. */
-function keepHeld(detail: HTMLElement | null, visit: Arrival['visit']): (() => void) | undefined {
-  const [el, mark] = [holder(detail), markIn(detail)]
-  if (detail === null || el === null || mark === null || typeof MutationObserver !== 'function') return undefined
-  const observer = new MutationObserver(() => {
-    if (el.isConnected) return
-    observer.disconnect()
-    // After what replaced it had its turn to take focus.
-    setTimeout(() => { if (visit.held === mark && focusIsFree()) holdAgain(detail, mark, true) }, 0)
-  })
-  observer.observe(detail, { childList: true, subtree: true })
-  return () => observer.disconnect()
+/** The sections a link can name (`stage`, `section`), by the name they have on the page. */
+const SECTIONS: ReadonlyMap<string | null, string> = new Map([['define', 'define'], ['design', 'design'], [RETRY_STAGE, 'retry-assessment'], ['specialist_reviews', 'specialist-reviews']])
+const sectionIn = (detail: HTMLElement, section: string | null): HTMLElement | null =>
+  (SECTIONS.has(section) ? within(detail, `[data-section="${SECTIONS.get(section) ?? ''}"]`)[0] ?? null : null)
+
+/** The reads a pane is drawn from: whether all have answered, and whether none is under way or failed. */
+export interface Reads { readonly isDrawn: boolean; readonly isRest: boolean }
+
+/** Part of `pane` still loads, or could not. */
+const waits = (pane: HTMLElement): boolean => within(pane, '.fc2-state:is([data-state="loading"], [data-state="error"])').length > 0
+
+interface Now {
+  /** The list row what was `selected` belongs to. */
+  readonly rowOf: (selected: string | null) => string | null
+  readonly list: Reads
+  readonly detail: Reads
 }
-
-/** Back at a place: the scroll it had, then what opened the Unit just left, or what last had focus. False: that Unit was
- * opened from here, and nothing on show leads to it. */
-function restore({ left, top, visit }: Arrival, el: HTMLElement | null, focus: boolean, picked: boolean): boolean {
-  if (el === null) return true
-  el.scrollTop = top
-  if (!isShown(el)) return true
-  const opener = openerIn(visit, left, el)
-  if (opener !== null) reach(opener, focus)
-  else if (focus) holdAgain(el, visit.held, picked || left !== null) // Where it was left at stands, whether what had focus was in view or not.
-  return opener !== null || left === null || visit.ahead?.unit !== left
-}
-
-const pickIn = (from: { readonly opener: HTMLElement | null } | null): HTMLElement | null => from?.opener ?? null
-
-/** The new content took focus itself (a link to one of its sections). */
-const isAimed = (detail: HTMLElement | null): boolean => holds(detail) && active() !== detail
-
-/** Whether the detail keeps its scroll and focus: used in place, the one shown by default becomes the picked one; or new
- * content that took focus itself. */
-const staysPut = (picked: boolean, same: boolean, detail: HTMLElement | null): boolean => (same ? picked && holds(detail) : isAimed(detail))
-
-interface Shown {
-  /** What the detail shows, the list row it belongs to, and whether the owner chose it. */
+interface Shown extends Now {
   readonly selected: string | null
-  readonly row: string | null
+  /** Whether the owner chose it. */
   readonly picked: boolean
   /** Beside the detail too, a return moves the list to where the visit had it. */
   readonly movesList: boolean
 }
 
-type Before = Pick<Shown, 'selected' | 'picked'> | null
-interface Panes { readonly list: HTMLElement | null; readonly detail: HTMLElement | null }
+type Notes = Pick<Visited, 'reveal' | 'note'>
 
+/** The list row that led to a detail: its control, and what it selected. */
+interface From { readonly opener: HTMLElement | null; readonly selected: string | null }
+/** What is left to do in the list: its scroll, then the row gone back to; or the row at `index` once more are read. */
+type ListPart = { readonly top: number; readonly from: From | null } | { readonly index: number }
+/** What is left to do in the detail: its scroll (null: where the section is), and focus. */
+interface DetailPart { readonly top: number | null; readonly focus: boolean }
+interface Todo { list: ListPart | null; detail: DetailPart | null }
+
+const rowOn = (id: string | null): HTMLElement | null => (id === null ? null : globalThis.document?.getElementById?.(rowDomId(id)) ?? null)
+
+const rowAt = (el: HTMLElement, index: number): HTMLElement | null => within(el, '[data-week] [data-row]')[index] ?? null
+
+/** The list at `top`, then at the row gone back to, else on the list; until its rows are read a list shown alone holds the focus. */
+function placeList(el: HTMLElement, { top, from }: { readonly top: number; readonly from: From | null }, { rowOf }: Now, { isDrawn, isAlone }: { isDrawn: boolean; isAlone: boolean }): void {
+  el.scrollTop = top
+  if (from === null) return
+  if (isDrawn) focusOn(from.opener?.isConnected === true ? from.opener : rowOn(rowOf(from.selected)) ?? el)
+  else if (isAlone && !holds(el)) hold(el)
+}
+
+/** The Unit just left has its row on no part of the page, and the fold that holds it may still open. */
+const isHidden = ({ left, visit, isNew, isOver }: Arrival, unit: HTMLElement | null): boolean =>
+  unit === null && left !== null && !isOver && (isNew || visit.ahead?.unit === left)
+
+/** `el` in view in `pane`; one taller than the pane by its start, which `nearest` would leave for its end. */
+function show(el: HTMLElement | null, pane: HTMLElement): void {
+  if (el === null || el.offsetHeight <= pane.clientHeight) { reach(el); return }
+  const [{ top }, box] = [el.getBoundingClientRect(), pane.getBoundingClientRect()]
+  if (top < box.top - 1 || top >= box.bottom) reach(el, 'start')
+}
+
+/** `target` in view, when it is what is `isSought`, not the place; focus on it, else on the detail. */
+function toTarget(el: HTMLElement, target: HTMLElement | null, { isSought, focus }: { isSought: boolean; focus: boolean }): void {
+  if (isSought) show(target, el)
+  if (!focus) return
+  hold(target)
+  if (target === null || active() !== target) hold(el)
+}
+
+/** The detail at its place, once drawn with focus on the Unit just left, else the section named, else the detail. False: more
+ * is to come. */
+function placeDetail(el: HTMLElement, { top, focus }: DetailPart, of: Arrival, { detail, reveal }: Now & Notes): boolean {
+  if (top !== null) el.scrollTop = top
+  const unit = detail.isDrawn ? openerIn(el, of) : null
+  if (!detail.isDrawn) {
+    if (focus && !holds(el)) hold(el)
+  } else if (isHidden(of, unit)) reveal()
+  else {
+    toTarget(el, unit ?? sectionIn(el, of.section), { isSought: unit !== null || top === null, focus })
+    return true
+  }
+  return false
+}
+
+/** A link back from a Unit to its Workstream. */
+const isCrumb = ({ isNew, left }: Arrival): boolean => isNew && left !== null
+
+/** Whether the detail keeps its scroll and focus: used in place, the one shown by default becomes the picked one; or new
+ * content that took focus itself (a link to one of its sections). */
+const staysPut = (picked: boolean, same: boolean, detail: HTMLElement | null): boolean => (same ? picked && holds(detail) : holds(detail) && active() !== detail)
+
+type Before = Pick<Shown, 'selected' | 'picked'> | null
 const isSameShown = (was: Before, now: Pick<Shown, 'selected' | 'picked'>): boolean => was?.selected === now.selected && was.picked === now.picked
 
-/** The list of a visit returned to: beside the detail only where its rows are the visit's own, or the page was away. */
-function moveList(list: HTMLElement | null, { isReturn, visit }: Arrival, was: Before, movesList: boolean): void {
-  if (list !== null && isReturn && (was === null || movesList)) list.scrollTop = visit.list
-}
+interface Way { readonly of: Arrival; readonly todo: Todo; readonly move: Pending }
 
-/** The detail at a visit's place; false: the row of the Unit just left is not on show. */
-function moveDetail({ list, detail }: Panes, arrival: Arrival, was: Before, { selected, picked }: Shown): boolean {
-  const { isReturn, left } = arrival
-  if (left !== null || isReturn) return restore(arrival, detail, !rests(list), picked)
-  const stays = staysPut(picked, was !== null && was.selected === selected, detail)
-  toTop(detail, stays)
-  if (picked && selected !== null && !stays && !rests(list)) focusOn(detail)
-  return true
-}
+const UNREAD: Reads = { isDrawn: false, isRest: false }
+const NOTHING: Shown & Notes = { selected: null, picked: false, movesList: false, rowOf: () => null, list: UNREAD, detail: UNREAD, reveal: () => undefined, note: () => undefined }
 
-export function usePanes(shown: Shown, { arrival, reveal, note }: Pick<Visited, 'arrival' | 'reveal' | 'note'>) {
+/** Both panes, and the one move of them that is pending. */
+class Panes {
+  readonly listRef: { current: HTMLDivElement | null } = { current: null }
+  readonly detailRef: { current: HTMLDivElement | null } = { current: null }
+  private now: Shown & Notes = NOTHING
+  private way: Way | null = null
+  private from: From | null = null
+  private was: Before = null
+
+  show(now: Shown & Notes): void { this.now = now }
+  run(): void { this.way?.move.run() }
+  stop(): void { this.way?.move.stop() }
+
+  /** Moves both panes to where `arrival` leads. */
+  arrive(arrival: Arrival): void {
+    const { now, was } = this
+    const under = this.under(arrival)
+    const isReturn = arrival.isReturn && under?.detail !== null
+    const isBack = isReturn || isCrumb(arrival)
+    const list = under === undefined ? this.listPart(arrival, isReturn) : under.list
+    if (isReturn || !isSameShown(was, now)) this.pick(arrival)
+    if (!isBack) this.open(arrival, was)
+    this.was = { selected: now.selected, picked: now.picked }
+    this.start(arrival, { list: this.isInDetail(arrival, list) ? null : list, detail: this.detailPart(arrival, isBack) })
+  }
+
+  /** Once more rows are read, focus goes to the one at `index`. */
+  toRow(of: Arrival, index: number): void { this.start(of, { list: { index }, detail: null }) }
+
+  /** What a scroll leaves a pane at is the visit's place, unless a move to that place is still under way. */
+  scrolled(of: Arrival, key: 'top' | 'list'): void {
+    const [el, way] = [(key === 'top' ? this.detailRef : this.listRef).current, this.way]
+    if (el === null || way?.of !== of || !isShown(el)) return
+    if (way.move.scrolled(el)) this.now.note({ [key]: el.scrollTop })
+  }
+
+  /** What this same visit had still to do, before its default detail was known: nothing once the owner acted. */
+  private under({ visit }: Arrival): Todo | undefined {
+    const { way } = this
+    if (way?.of.visit.key !== visit.key || way.of.visit.id !== visit.id) return undefined
+    return way.move.isGiven ? { list: null, detail: null } : way.todo
+  }
+
+  private detailPart({ visit, left, link }: Arrival, isBack: boolean): DetailPart | null {
+    if (isBack) return { top: visit.top, focus: !rests(this.listRef.current) && (left !== null || this.now.picked) }
+    return SECTIONS.has(link?.section ?? null) ? { top: null, focus: true } : null
+  }
+
+  private listPart({ visit }: Arrival, isReturn: boolean): ListPart | null {
+    const from = this.now.picked ? null : this.from
+    if (from !== null && !rests(this.listRef.current)) return { top: visit.list, from }
+    return isReturn && (this.was === null || this.now.movesList) ? { top: visit.list, from: null } : null
+  }
+
+  /** Back from a Unit to the Workstream shown by default: the detail beside the list has the focus. */
+  private isInDetail({ left }: Arrival, part: ListPart | null): boolean {
+    return left !== null && isShown(this.detailRef.current) && part !== null && 'from' in part && part.from !== null
+  }
+
+  /** What the detail was picked with. Picked from the detail or a link, it still returns to the row that opened the first one. */
+  private pick({ isNew, visit }: Arrival): void {
+    const { now, from } = this
+    this.from = null
+    if (!now.picked || now.selected === null) return
+    const opener = !isNew ? visit.pick : holds(this.listRef.current) ? active() as HTMLElement : from?.opener ?? null
+    now.note({ pick: opener })
+    this.from = { opener, selected: now.selected }
+  }
+
+  /** Another detail starts at its top; where a new one is now is the place its visit has. */
+  private open({ isNew }: Arrival, was: Before): void {
+    const [detail, { now }] = [this.detailRef.current, this]
+    if (!isSameShown(was, now) && !staysPut(now.picked, was?.selected === now.selected, detail)) {
+      if (detail !== null) detail.scrollTop = 0
+      if (now.picked && !rests(this.listRef.current)) focusOn(detail)
+    }
+    if (isNew) now.note({ top: detail?.scrollTop ?? 0 })
+  }
+
+  private start(of: Arrival, todo: Todo): void {
+    this.stop()
+    const panes = [this.listRef.current, this.detailRef.current].filter(el => el !== null)
+    this.way = { of, todo, move: new Pending(panes, of.link, isOurs => this.step(of, todo, isOurs)) }
+  }
+
+  private step(of: Arrival, todo: Todo, isOurs: boolean): boolean {
+    if (todo.list !== null && this.stepList(todo.list, isOurs)) todo.list = null
+    if (todo.detail !== null && this.stepDetail(of, todo.detail, isOurs)) todo.detail = null
+    return todo.list === null && todo.detail === null
+  }
+
+  /** False, here and below: more is to come. */
+  private stepList(part: ListPart, isOurs: boolean): boolean {
+    const [el, now] = [this.listRef.current, this.now]
+    if (el === null || !isShown(el)) return true
+    const isDrawn = now.list.isDrawn && !waits(el)
+    const isDone = isDrawn && now.list.isRest
+    if (!isOurs) { if (isDone) now.note({ list: el.scrollTop }) }
+    else if ('top' in part) placeList(el, part, now, { isDrawn, isAlone: !isShown(this.detailRef.current) })
+    else if (isDone) focusOn(rowAt(el, part.index))
+    return isDone
+  }
+
+  private stepDetail(of: Arrival, part: DetailPart, isOurs: boolean): boolean {
+    const [el, now] = [this.detailRef.current, this.now]
+    if (el === null || !isShown(el)) return true
+    const isPlaced = isOurs ? placeDetail(el, part, of, now) : now.detail.isDrawn
+    if (!isPlaced || !now.detail.isRest || waits(el)) return false
+    // Given up, or led to a section: where the detail is now is its place.
+    if (!isOurs || part.top === null) now.note({ top: el.scrollTop })
+    if (of.link !== null) spendGo(of.link)
+    return true
+  }
+}
+export const newPanes = (): Panes => new Panes()
+
+export function usePanes(shown: Shown, { arrival, reveal, note }: Pick<Visited, 'arrival'> & Notes, panes: Panes): void {
   const { selected, picked } = shown
-  const listRef = useRef<HTMLDivElement | null>(null)
-  const detailRef = useRef<HTMLDivElement | null>(null)
-  const fromRef = useRef<{ readonly opener: HTMLElement | null; readonly row: string | null } | null>(null)
-  const nowRef = useRef({ shown, reveal, note })
-  const wasRef = useRef<Before>(null)
-  useEffect(() => { nowRef.current = { shown, reveal, note } })
-  useEffect(() => {
-    const [was, now, panes] = [wasRef.current, nowRef.current, { list: listRef.current, detail: detailRef.current }]
-    wasRef.current = { selected, picked }
-    moveList(panes.list, arrival, was, now.shown.movesList)
-    if (!arrival.isReturn && isSameShown(was, { selected, picked })) return
-    const isPicked = picked && selected !== null
-    // Picked from the detail or a link, it still returns to the row that opened the first one.
-    const pick = arrival.isNew && isPicked ? holder(panes.list) ?? pickIn(fromRef.current) : arrival.visit.pick
-    if (!moveDetail(panes, arrival, was, now.shown) && arrival.isReturn) now.reveal()
-    if (!isPicked) return
-    now.note({ pick })
-    fromRef.current = { opener: pick, row: now.shown.row }
-  }, [selected, picked, arrival])
-  const { isOver } = arrival
-  useEffect(() => { if (isOver) restore(arrival, detailRef.current, !rests(listRef.current), true) }, [arrival, isOver])
-  useEffect(() => (arrival.isReturn ? keepHeld(detailRef.current, arrival.visit) : undefined), [arrival, isOver])
-  // Where a new detail is now is the place this visit has; one just returned to keeps its own (its content may still load).
-  // A control both details have keeps its focus without taking it again.
-  useEffect(() => { if (arrival.isNew && arrival.left === null) nowRef.current.note({ top: detailRef.current?.scrollTop ?? 0, held: markIn(detailRef.current) ?? arrival.visit.held }) }, [arrival])
-  useEffect(() => {
-    const [list, was] = [listRef.current, fromRef.current]
-    if (picked || was === null) return
-    fromRef.current = null
-    // Back from a Unit to the Workstream shown by default: the detail beside the list has it.
-    if (list === null || rests(list) || (arrival.left !== null && rests(detailRef.current))) return
-    list.scrollTop = arrival.visit.list
-    focusOn(was.opener?.isConnected === true ? was.opener : rowOn(was.row) ?? list)
-  }, [picked, arrival])
-  const onScroll = () => { if (isShown(listRef.current)) note({ list: listRef.current?.scrollTop ?? 0 }) }
-  const onDetailScroll = () => { if (isShown(detailRef.current)) note({ top: detailRef.current?.scrollTop ?? 0 }) }
-  const onDetailFocus = () => note({ held: markIn(detailRef.current) })
-  /** The control of the detail Unit `unit` is being opened with: the one that has focus. */
-  const openerFor = (unit: string): Opener => ({ unit, mark: markIn(detailRef.current) })
-  return { listRef, detailRef, onScroll, onDetailScroll, onDetailFocus, openerFor }
+  useEffect(() => { panes.show({ ...shown, reveal, note }) })
+  useEffect(() => { panes.arrive(arrival) }, [panes, selected, picked, arrival])
+  useEffect(() => { panes.run() })
+  useEffect(() => () => { panes.stop() }, [panes])
 }

@@ -2,7 +2,7 @@
 // why there is none. What a confirmation holds and what becomes of it is kept in `api/specialistRerun.ts`.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { RefObject } from 'react'
-import { actionId, charCount, inputErrors, useActionExecutor, valueOf } from '../../api/actions'
+import { charCount, inputErrors, useActionExecutor, valueOf } from '../../api/actions'
 import { useFocusWhen } from '../../api/host'
 import { useEffect, useQueryClient, useRef } from '../../api/runtime'
 import { rerunOffer, seenOf } from '../../api/specialistRerun'
@@ -120,7 +120,7 @@ function Form({ locked, ...p }: ControlProps & { locked: boolean }) {
     const again = await reruns.submit(host.ctx, terms, client, mayFocus)
     if (again && mayFocus()) reruns.toWhy(terms)  // never back from where the owner went meanwhile
   }
-  return <div ref={rootRef} className="fc2-act fc2-confirm fc2-sr-rerun" data-kind={action.kind} data-offer={actionId(action)} data-confirmation="confirm" role="group" aria-label={`Rerun ${name}`} aria-busy={locked ? 'true' : 'false'}>
+  return <div ref={rootRef} className="fc2-act fc2-confirm fc2-sr-rerun" data-kind={action.kind} data-confirmation="confirm" role="group" aria-label={`Rerun ${name}`} aria-busy={locked ? 'true' : 'false'}>
     <Effect key="c" id={id} name={name} text={action.consequence_label} />
     <Why key="w" id={id} name={name} max={max} why={why} count={count} over={over} locked={locked} failure={failure} inputRef={inputRef} onEdit={v => reruns.edit(terms, v)} />
     <Buttons key="row" name={name} ready={ready} locked={locked} onConfirm={() => { void confirm() }} onCancel={() => reruns.cancel(terms)} />
@@ -132,7 +132,7 @@ function Form({ locked, ...p }: ControlProps & { locked: boolean }) {
 function Closed({ host, terms, id }: ControlProps) {
   const slot = host.reruns.slot(host.unit, terms.seen.reviewer)
   const ref = useFocusWhen<HTMLButtonElement>(slot?.opener)
-  return <div className="fc2-act fc2-sr-rerun" data-kind={terms.action.kind} data-offer={actionId(terms.action)} data-state="closed">
+  return <div className="fc2-act fc2-sr-rerun" data-kind={terms.action.kind} data-state="closed">
     <button key="b" ref={ref} type="button" className="fc2-btn" data-action="open-confirm" aria-label={`Rerun ${terms.name}`} aria-expanded="false" onClick={() => host.reruns.open(terms)}>{'Rerun'}</button>
     <Failure key="e" id={id} failure={slot?.failure ?? null} />
   </div>

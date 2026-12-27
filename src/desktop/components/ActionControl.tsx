@@ -33,7 +33,7 @@ function DisabledAction({ ctx, action, compact, name, focus, rootRef }: Shared) 
   const failed = useFailedPosts(ctx).get(actionId(action))
   const said = failed?.startsWith(why) === true
   const ref = useFocusWhen<HTMLButtonElement>(focus)
-  return <div ref={rootRef} className="fc2-act" data-kind={action.kind} data-offer={actionId(action)} data-state="disabled" data-density={density(compact)}>
+  return <div ref={rootRef} className="fc2-act" data-kind={action.kind} data-state="disabled" data-density={density(compact)}>
     <button key="b" ref={ref} type="button" className={btn(compact)} disabled aria-label={name} aria-describedby={reason}>{marked(action.label)}</button>
     {said ? null : <p key="r" id={reason} className="fc2-act-reason">{marked(why)}</p>}
     <ProgressLine key="p" text={busy ? 'Sending\u2026' : null} />
@@ -50,7 +50,7 @@ function PlainAction(p: Shared) {
   const ref = useFocusWhen<HTMLButtonElement>(focus)
   const helpId = help ? domId(action, 'help') : undefined
   // While outstanding it stays focusable (aria-disabled, not disabled) and ignores further activation.
-  return <div ref={p.rootRef} className="fc2-act" data-kind={action.kind} data-offer={actionId(action)} data-confirmation="none" data-density={density(compact)}>
+  return <div ref={p.rootRef} className="fc2-act" data-kind={action.kind} data-confirmation="none" data-density={density(compact)}>
     <button key="b" ref={ref} type="button" className={btn(compact)} data-action="run" title={help ? undefined : action.consequence_label} aria-label={name} aria-describedby={helpId}
       aria-disabled={r.busy ? 'true' : undefined} aria-busy={r.own ? 'true' : 'false'} onClick={() => { if (!r.busy) void r.run({}) }}>
       {r.own ? BUSY_LABEL[action.kind] ?? marked(action.label) : marked(action.label)}
@@ -75,7 +75,7 @@ function ConfirmAction(p: Shared) {
       f.toField()  // a sent request that failed never takes back focus the owner moved elsewhere
     }
   }
-  return <div ref={p.rootRef} className="fc2-act fc2-confirm" data-kind={action.kind} data-offer={actionId(action)} data-confirmation="confirm" data-density={density(compact)} role="group" aria-label={name ?? action.label}>
+  return <div ref={p.rootRef} className="fc2-act fc2-confirm" data-kind={action.kind} data-confirmation="confirm" data-density={density(compact)} role="group" aria-label={name ?? action.label}>
     <p key="c" className="fc2-act-consequence">{marked(action.consequence_label)}</p>
     {action.inputs.map((input, i) => <InputField key={input.name} id={domId(action, `in-${input.name}`)} input={input} value={f.values[input.name] ?? ''} error={f.fields[input.name]} inputRef={i === 0 ? f.inputRef : undefined}
       onChange={v => f.edit(input.name, v)} />)}
@@ -128,7 +128,7 @@ function HoldAction(p: Shared) {
   const holdButton = <button key="b" ref={fieldOpen ? undefined : ref} type="button" className={btn(compact, ' fc2-hold')} data-action="hold" data-holding={hold.holding ? 'true' : 'false'} aria-disabled={r.busy ? 'true' : undefined} aria-busy={r.own ? 'true' : 'false'} aria-label={name} aria-describedby={help} {...hold.handlers}>
     {marked(action.label)}
   </button>
-  return <div ref={p.rootRef} className="fc2-act" data-kind={action.kind} data-offer={actionId(action)} data-confirmation="hold_or_sha" data-density={density(compact)}>
+  return <div ref={p.rootRef} className="fc2-act" data-kind={action.kind} data-confirmation="hold_or_sha" data-density={density(compact)}>
     <div key="row" className="fc2-act-row">{holdButton}{typed && typing === null ? <TypeInstead key="alt" what={what} onOpen={() => setTyping({})} /> : null}</div>
     <p key="h" id={help} className="fc2-help">{marked(`${action.consequence_label} `)}<span key="s" role="status">{hold.hint === 'refreshing' ? HOLD_HINT.refreshing : 'Press and hold for 1 second.'}</span></p>
     {fieldOpen ? <ShaField key="s" p={p} what={what} onMatch={() => { void r.run({}) }} inputRef={ref} /> : null}

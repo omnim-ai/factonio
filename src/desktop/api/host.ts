@@ -199,7 +199,7 @@ type Revealable = { focus?: () => void; scrollIntoView?: (o?: ScrollIntoViewOpti
 export interface Go { readonly block?: ScrollLogicalPosition }
 const spentGoes = new WeakSet<object>()
 /** Drop a request nothing on show took, so it never moves the focus later. */
-export const spendGo = (go: Go): void => { spentGoes.add(go) }
+export const spendGo = (go: object): void => { spentGoes.add(go) }
 
 /** Where `on` lands in view; null for a `Go` already honoured, which this call spends. */
 const landing = (on: unknown): ScrollLogicalPosition | null => {

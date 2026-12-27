@@ -403,7 +403,7 @@ export function useQuery({ queryKey, queryFn, enabled = true }) {
       const res = queryFn();
       if (res && typeof res.then === 'function') {
         const prev = cache.get(key)?.data;
-        cache.set(key, { data: prev, version: state.__version, isLoading: prev === undefined, isError: false, updated: Date.now() });
+        cache.set(key, { data: prev, version: state.__version, isLoading: prev === undefined, isFetching: true, isError: false, updated: Date.now() });
         res.then((val) => {
           cache.set(key, { data: val, version: state.__version, isLoading: false, isError: false, updated: Date.now() });
           __rerender();
@@ -421,7 +421,7 @@ export function useQuery({ queryKey, queryFn, enabled = true }) {
   const hit = cache.get(key);
   // Like the host's `refetch`: run `queryFn` again on the next render, keeping the cached data meanwhile.
   const refetch = () => { cache.set(key, { ...cache.get(key), version: -1 }); __rerender(); return Promise.resolve(); };
-  return { data: hit.data, isLoading: hit.isLoading, isError: hit.isError, error: hit.error ?? null, dataUpdatedAt: hit.updated, refetch };
+  return { data: hit.data, isLoading: hit.isLoading, isFetching: hit.isFetching === true, isError: hit.isError, error: hit.error ?? null, dataUpdatedAt: hit.updated, refetch };
 }
 
 // Snapshot of the cached queries under `queryKey` (all of them without one), safe to edit the cache over.

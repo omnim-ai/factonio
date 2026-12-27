@@ -4481,7 +4481,6 @@ function Opener({ p, busy, own, progress, failed, inputRef, onOpen }) {
     ref: p.rootRef,
     className: "fc2-act",
     "data-kind": p.action.kind,
-    "data-offer": actionId(p.action),
     "data-state": "closed",
     "data-confirmation": p.action.confirmation,
     "data-density": density(p.compact),
@@ -4538,7 +4537,6 @@ function Receipt({ ctx, action, compact, rootRef, handoffRef, settled }) {
     tabIndex: -1,
     className: "fc2-act fc2-receipt",
     "data-kind": action.kind,
-    "data-offer": actionId(action),
     "data-state": settled.phase,
     "data-density": density(compact),
     role: "group",
@@ -4570,7 +4568,6 @@ function Spent({ action, compact, name, rootRef, settled }) {
     ref: rootRef,
     className: "fc2-act",
     "data-kind": action.kind,
-    "data-offer": actionId(action),
     "data-state": "disabled",
     "data-density": density(compact),
     children: [
@@ -4820,7 +4817,6 @@ function ReasonedHold(p) {
     ref: p.rootRef,
     className: "fc2-act fc2-confirm",
     "data-kind": action.kind,
-    "data-offer": actionId(action),
     "data-confirmation": "hold_or_sha",
     "data-density": density(compact),
     role: "group",
@@ -4906,7 +4902,6 @@ function DisabledAction({ ctx, action, compact, name, focus, rootRef }) {
     ref: rootRef,
     className: "fc2-act",
     "data-kind": action.kind,
-    "data-offer": actionId(action),
     "data-state": "disabled",
     "data-density": density(compact),
     children: [
@@ -4944,7 +4939,6 @@ function PlainAction(p) {
     ref: p.rootRef,
     className: "fc2-act",
     "data-kind": action.kind,
-    "data-offer": actionId(action),
     "data-confirmation": "none",
     "data-density": density(compact),
     children: [
@@ -5002,7 +4996,6 @@ function ConfirmAction(p) {
     ref: p.rootRef,
     className: "fc2-act fc2-confirm",
     "data-kind": action.kind,
-    "data-offer": actionId(action),
     "data-confirmation": "confirm",
     "data-density": density(compact),
     role: "group",
@@ -5134,7 +5127,6 @@ function HoldAction(p) {
     ref: p.rootRef,
     className: "fc2-act",
     "data-kind": action.kind,
-    "data-offer": actionId(action),
     "data-confirmation": "hold_or_sha",
     "data-density": density(compact),
     children: [
@@ -5245,7 +5237,7 @@ function useWorkstreamList(ctx, f) {
   });
   return { page, counts: f.status === null ? page.query.data : all.query.data };
 }
-var useWorkstreamDetail = (ctx, ws) => useV2Query(ctx, { queryKey: v2Key("workstream", ws), queryFn: () => getWorkstream(ctx, ws) });
+var useWorkstreamDetail = (ctx, ws, enabled = true) => useV2Query(ctx, { queryKey: v2Key("workstream", ws), queryFn: () => getWorkstream(ctx, ws), enabled });
 function useOlderPages(sig, first, fetchPage) {
   const [older, setOlder] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -5930,7 +5922,6 @@ function Choice({ ctx, item, choice, status, compact, children }) {
   return /* @__PURE__ */ jsxs10("div", {
     className: "fc2-rej",
     "data-rejection": item.id,
-    "data-offer": actionId(choice.action),
     "data-choice": String(choice.action.pins["choice"]),
     ...focus,
     children: [
@@ -6155,7 +6146,6 @@ function Submit({ ctx, item, action, label, sending, describedBy, children }) {
     type: "button",
     className: `fc2-btn fc2-wa-send${action.kind === "resume_worker" ? " fc2-btn--pri" : ""}`,
     "data-action": action.kind,
-    "data-offer": actionId(action),
     "aria-label": `${action.label}: ${label}`,
     "aria-describedby": describedBy,
     disabled: !action.enabled,
@@ -19955,7 +19945,6 @@ function ChoiceRow({ a, recommended, locked, onOpen, focus }) {
   return /* @__PURE__ */ jsxs63("div", {
     className: "fc2-act fc2-ra-act",
     "data-kind": a.kind,
-    "data-offer": actionId(a),
     "data-choice": choiceOf2(a),
     "data-confirmation": "confirm",
     "data-state": a.enabled ? undefined : "disabled",
@@ -19997,7 +19986,6 @@ function ChoiceForm({ a, text, busy, error, onText, onConfirm, onCancel, focus }
   return /* @__PURE__ */ jsxs63("div", {
     className: "fc2-act fc2-confirm",
     "data-kind": a.kind,
-    "data-offer": actionId(a),
     "data-choice": choiceOf2(a),
     "data-confirmation": "confirm",
     role: "group",
@@ -21870,7 +21858,6 @@ function Form({ locked, ...p }) {
     ref: rootRef,
     className: "fc2-act fc2-confirm fc2-sr-rerun",
     "data-kind": action.kind,
-    "data-offer": actionId(action),
     "data-confirmation": "confirm",
     role: "group",
     "aria-label": `Rerun ${name}`,
@@ -21920,7 +21907,6 @@ function Closed({ host, terms, id }) {
   return /* @__PURE__ */ jsxs71("div", {
     className: "fc2-act fc2-sr-rerun",
     "data-kind": terms.action.kind,
-    "data-offer": actionId(terms.action),
     "data-state": "closed",
     children: [
       /* @__PURE__ */ jsx78("button", {
@@ -22220,9 +22206,9 @@ function ReviewActions({ ctx, review, item }) {
     })
   });
 }
-function SpecialistReviews({ ctx, review, unit, workstream, repo, item, keep, focus, routed = false }) {
+function SpecialistReviews({ ctx, review, unit, workstream, repo, item, keep, focus, link }) {
   const followed = useReviewLink(specialistsHref(workstream, unit.key));
-  const ref = useFocusWhen(focus, routed ? followed + 1 : 0);
+  const ref = useFocusWhen(focus, followed || link);
   const capable = hasCapability(useStatusQuery(ctx).status.data, RERUN_CAPABILITY);
   const host = { ctx, reruns: useSpecialistReruns(ctx), unit: rerunUnit(workstream, unit.key), roundId: review.round?.id ?? null, capable };
   useRerunWatch(host, review);
@@ -22593,8 +22579,8 @@ function AllRounds({ unit, place }) {
     })
   });
 }
-function RetryFindings({ unit, routed, place }) {
-  const ref = useFocusWhen(routed, place.link?.section === RETRY_STAGE ? place.link : undefined);
+function RetryFindings({ unit, place }) {
+  const ref = useFocusWhen(place.link?.section === RETRY_STAGE ? place.link : undefined);
   const served = servedRetryDetail(unit);
   if (served === null)
     return null;
@@ -22659,16 +22645,113 @@ function StageNote({ route: { stage }, go, unit, stages }) {
   });
 }
 
+// src/desktop/views/work/pending.ts
+var active = () => globalThis.document?.activeElement ?? null;
+var ACTS = ["wheel", "pointerdown", "click", "keydown", "input", "focusin"];
+var QUIET_KEYS = new Set(["Tab", "Shift", "Control", "Alt", "Meta"]);
+var isIn = (target, selector) => target?.closest?.(selector) != null;
+var isRetry = (target) => isIn(target, '[data-action="retry-read"]') && !isIn(target, '[data-read="repos"]');
+
+class Pending {
+  panes;
+  aim;
+  step;
+  act = "none";
+  isOver = false;
+  isMoving = false;
+  held = active();
+  at = new Map;
+  observer;
+  constructor(panes, aim, step) {
+    this.panes = panes;
+    this.aim = aim;
+    this.step = step;
+    this.observer = typeof MutationObserver === "function" ? new MutationObserver(() => {
+      this.run();
+    }) : null;
+    for (const pane of panes)
+      this.observer?.observe(pane, { childList: true, subtree: true });
+    for (const act of ACTS)
+      globalThis.document?.addEventListener?.(act, this.on, { capture: true, passive: true });
+    this.mark();
+  }
+  get isGiven() {
+    return this.act !== "none";
+  }
+  run() {
+    if (this.isOver)
+      return;
+    this.isMoving = true;
+    const isDone = this.step(!this.isGiven);
+    this.isMoving = false;
+    this.mark();
+    if (isDone)
+      this.stop();
+  }
+  stop() {
+    this.isOver = true;
+    this.observer?.disconnect();
+    for (const act of ACTS)
+      globalThis.document?.removeEventListener?.(act, this.on, { capture: true });
+    this.anchor("");
+  }
+  scrolled(pane) {
+    const [top, height] = this.at.get(pane) ?? [];
+    if (!this.isOver && pane.scrollTop !== top && pane.scrollHeight === height)
+      this.give("acted");
+    return this.isOver || this.isGiven;
+  }
+  mark() {
+    this.held = active();
+    if (this.isOver || this.isGiven)
+      return;
+    this.anchor("none");
+    for (const pane of this.panes)
+      this.at.set(pane, [pane.scrollTop, pane.scrollHeight]);
+  }
+  anchor(value) {
+    for (const pane of this.panes)
+      pane.style?.setProperty?.("overflow-anchor", value);
+  }
+  give(act) {
+    if (this.act !== "acted")
+      this.act = act;
+    if (this.aim !== null)
+      spendGo(this.aim);
+    this.anchor("");
+  }
+  toFocus(target) {
+    if (this.aim !== null && target.matches("[data-section]"))
+      this.mark();
+    else
+      this.give("moved");
+  }
+  on = (e) => {
+    if (this.isMoving)
+      return;
+    if (isRetry(e.target)) {
+      if (e.type === "click" && this.act === "moved")
+        this.act = "none";
+      this.mark();
+    } else if (e.type !== "focusin") {
+      if (!QUIET_KEYS.has(e.key))
+        this.give("acted");
+    } else if (e.target !== this.held)
+      this.toFocus(e.target);
+  };
+}
+
 // src/desktop/views/work/visits.ts
 var LIST = "list";
 var ALL2 = { typed: "", asked: "", pages: { sig: "", count: 1, run: 0 }, shown: null, status: null };
-var BLANK = { id: "", key: "", top: 0, list: 0, held: null, pick: null, from: null, back: null, ahead: null, folds: new Map, all: ALL2 };
-var nowhere = () => ({ isNew: true, isReturn: false, left: null, top: 0, visit: { ...BLANK }, ws: null, unit: null, link: null, isShowing: false, isOver: false });
+var BLANK = { id: "", key: "", top: 0, list: 0, pick: null, from: null, back: null, ahead: null, folds: new Map, all: ALL2 };
+var nowhere = () => ({ isNew: true, isReturn: false, left: null, visit: { ...BLANK }, ws: null, unit: null, link: null, shown: "", section: null, from: { ws: null, unit: null }, isShowing: false, isOver: false });
 var VISITS = 200;
+var placeOf = ({ ws, unit }) => ({ ws, unit });
 var isSameWs = (was, { ws }) => ws !== null && was.ws === ws;
 var unitLeft = (was, at) => isSameWs(was, at) && at.unit === null ? was.unit : null;
-var openerOf = (visit, unit) => [visit?.ahead, visit?.back].find((o) => o?.unit === unit) ?? { unit, mark: null };
-var opened2 = (was, at, by) => isSameWs(was, at) && was.unit === null && at.unit !== null ? { unit: at.unit, mark: by?.unit === at.unit ? by.mark : null } : null;
+var openerOf = (visit, unit) => [visit?.ahead, visit?.back].find((o) => o?.unit === unit) ?? { unit, id: null };
+var opened2 = (was, at, by) => isSameWs(was, at) && was.unit === null && at.unit !== null ? { unit: at.unit, id: by?.unit === at.unit ? by.id : null } : null;
 var withFold = (folds, scope, name, open) => new Map(folds).set(scope, new Map(folds.get(scope)).set(name, open));
 var settled = (all) => ({ ...all, asked: all.typed });
 var foldsWith = (folds, scope, own) => own === undefined ? folds : new Map(folds).set(scope, own);
@@ -22695,9 +22778,13 @@ var byLink = (store, at, key) => {
   const isFilter = store.move.kind === "filter";
   const link = isFilter || at.stage === null ? null : { section: at.stage };
   const left = link !== null || store.move.kind === "aim" ? null : unitLeft(store.last, at);
-  return { isNew: true, isReturn: false, left, visit: isFilter ? filtered(store, at.id, key) : linked(store, at, key), link };
+  return { isNew: true, isReturn: false, left, from: placeOf(store.last), visit: isFilter ? filtered(store, at.id, key) : linked(store, at, key), link };
 };
-var byReturn = ({ last, move }, at, known) => ({ isNew: false, isReturn: last.visit.key !== known.key, left: move.kind === "aim" ? null : unitLeft(last, at), visit: { ...known, all: settled(known.all) }, link: null });
+function byReturn({ last, move }, at, known) {
+  const isUnderWay = last.visit.key === known.key && last.shown === "";
+  const from = isUnderWay ? last.from : placeOf(last);
+  return { isNew: false, isReturn: isUnderWay ? last.isReturn : last.visit.key !== known.key, left: move.kind === "aim" ? null : unitLeft(from, at), from, visit: { ...known, all: settled(known.all) }, link: null };
+}
 function arrive(store, at) {
   const now = historyEntry();
   if (now !== null && now.id !== at.id)
@@ -22705,7 +22792,7 @@ function arrive(store, at) {
   const key = now?.key ?? at.shown;
   const known = now === null ? undefined : store.visits.get(key);
   const came = known?.id === at.id ? byReturn(store, at, known) : byLink(store, at, key);
-  return { ...came, top: came.visit.top, ws: at.ws, unit: at.unit, isShowing: came.left !== null, isOver: false };
+  return { ...came, ws: at.ws, unit: at.unit, shown: at.shown, section: at.stage, isShowing: came.left !== null, isOver: false };
 }
 function settle2(store, arrival) {
   const { last: was, move, visits } = store;
@@ -22777,7 +22864,6 @@ function useVisit(ctx, { shown, ws, unit, stage }) {
 }
 
 // src/desktop/views/work/panes.ts
-var active = () => globalThis.document?.activeElement ?? null;
 var holds = (el) => typeof el?.contains === "function" && el.contains(active());
 var isShown = (el) => typeof el?.getClientRects === "function" && el.getClientRects().length > 0;
 function hold(el) {
@@ -22785,180 +22871,220 @@ function hold(el) {
     el?.focus?.({ preventScroll: true });
   } catch {}
 }
-function reach(el, focus) {
+function reach(el, block = "nearest") {
   try {
-    el?.scrollIntoView?.({ block: "nearest" });
+    el?.scrollIntoView?.({ block });
   } catch {}
-  if (focus)
+}
+var within = (pane, selector) => [...pane.getElementsByTagName("*")].filter((e) => e.matches(selector));
+var focusOn2 = (el) => {
+  reach(el);
+  hold(el);
+};
+var rests = (el) => holds(el) && isShown(el);
+var rowDomId2 = (id) => `fc2-wrow-${encodeURIComponent(id)}`;
+var unitDomId = (key) => `fc2-wunit-${encodeURIComponent(key)}`;
+var openerFor = (unit) => ({ unit, id: active()?.id || null });
+function openerIn(detail, { visit, left }) {
+  if (left === null)
+    return null;
+  const all = within(detail, '[data-action="open-unit"]').filter((e) => e.closest("[data-unit]")?.dataset["unit"] === left);
+  const { id } = openerOf(visit, left);
+  return all.find((e) => e.id !== "" && e.id === id) ?? all.find((e) => e.id === unitDomId(left) || e.id === "") ?? null;
+}
+var SECTIONS2 = new Map([["define", "define"], ["design", "design"], [RETRY_STAGE, "retry-assessment"], ["specialist_reviews", "specialist-reviews"]]);
+var sectionIn = (detail, section) => SECTIONS2.has(section) ? within(detail, `[data-section="${SECTIONS2.get(section) ?? ""}"]`)[0] ?? null : null;
+var waits = (pane) => within(pane, '.fc2-state:is([data-state="loading"], [data-state="error"])').length > 0;
+var rowOn = (id) => id === null ? null : globalThis.document?.getElementById?.(rowDomId2(id)) ?? null;
+var rowAt = (el, index) => within(el, "[data-week] [data-row]")[index] ?? null;
+function placeList(el, { top, from }, { rowOf }, { isDrawn, isAlone }) {
+  el.scrollTop = top;
+  if (from === null)
+    return;
+  if (isDrawn)
+    focusOn2(from.opener?.isConnected === true ? from.opener : rowOn(rowOf(from.selected)) ?? el);
+  else if (isAlone && !holds(el))
     hold(el);
 }
-var focusOn2 = (el) => reach(el, true);
-var rests = (el) => holds(el) && isShown(el);
-var holder = (el) => holds(el) ? active() : null;
-function toTop(detail, kept) {
-  if (detail !== null && !kept)
-    detail.scrollTop = 0;
-}
-var NAMES = [
-  "id",
-  "href",
-  "data-ws",
-  "data-section",
-  "data-id",
-  "data-unit",
-  "data-planned",
-  "data-dep",
-  "data-ask",
-  "data-action",
-  "data-offer",
-  "data-choice",
-  "data-option",
-  "data-response",
-  "data-reviewer",
-  "data-attempt",
-  "data-round",
-  "data-read",
-  "data-name",
-  "data-disc",
-  "data-part",
-  "data-href"
-];
-var namesOf = (el, names) => names.flatMap((n) => el.hasAttribute(n) ? [n, el.getAttribute(n) ?? ""] : []);
-var saysOf = (el) => el.getAttribute("aria-label") ?? (el.matches("a,button,summary,p") ? el.textContent : "");
-function markOf(el, detail) {
-  const says = el.id === "" ? saysOf(el) : null;
-  const around = [];
-  for (let at = el.parentElement;at !== null && at !== detail; at = at.parentElement)
-    around.push(namesOf(at, el.id === "" ? NAMES : ["data-ws", "data-offer"]));
-  return `${el.tagName} ${JSON.stringify([says, namesOf(el, NAMES), ...around.filter((names) => names.length > 0)])}`;
-}
-function controlOf(detail, mark) {
-  if (detail === null || mark === null)
-    return null;
-  const [found, other] = [...detail.getElementsByTagName(mark.slice(0, mark.indexOf(" ")))].filter((el) => markOf(el, detail) === mark);
-  return other === undefined && found !== undefined ? found : null;
-}
-function markIn(detail) {
-  const el = holder(detail);
-  if (el === null || detail === null || el === detail)
-    return null;
-  const mark = markOf(el, detail);
-  return controlOf(detail, mark) === el ? mark : null;
-}
-var dom = (id) => id === null ? null : globalThis.document?.getElementById?.(id) ?? null;
-var rowDomId2 = (id) => `fc2-wrow-${encodeURIComponent(id)}`;
-var rowOn = (id) => id === null ? null : dom(rowDomId2(id));
-var unitDomId = (key) => `fc2-wunit-${encodeURIComponent(key)}`;
-var openerIn = (visit, left, detail) => left === null ? null : controlOf(detail, openerOf(visit, left).mark) ?? dom(unitDomId(left));
-function holdAgain(detail, mark, picked) {
-  const el = controlOf(detail, mark);
-  hold(el);
-  if (picked && (el === null || active() !== el))
-    hold(detail);
-}
-function keepHeld(detail, visit) {
-  const [el, mark] = [holder(detail), markIn(detail)];
-  if (detail === null || el === null || mark === null || typeof MutationObserver !== "function")
+var isHidden = ({ left, visit, isNew, isOver }, unit) => unit === null && left !== null && !isOver && (isNew || visit.ahead?.unit === left);
+function show(el, pane) {
+  if (el === null || el.offsetHeight <= pane.clientHeight) {
+    reach(el);
     return;
-  const observer = new MutationObserver(() => {
-    if (el.isConnected)
-      return;
-    observer.disconnect();
-    setTimeout(() => {
-      if (visit.held === mark && focusIsFree())
-        holdAgain(detail, mark, true);
-    }, 0);
-  });
-  observer.observe(detail, { childList: true, subtree: true });
-  return () => observer.disconnect();
+  }
+  const [{ top }, box] = [el.getBoundingClientRect(), pane.getBoundingClientRect()];
+  if (top < box.top - 1 || top >= box.bottom)
+    reach(el, "start");
 }
-function restore({ left, top, visit }, el, focus, picked) {
-  if (el === null)
-    return true;
-  el.scrollTop = top;
-  if (!isShown(el))
-    return true;
-  const opener = openerIn(visit, left, el);
-  if (opener !== null)
-    reach(opener, focus);
-  else if (focus)
-    holdAgain(el, visit.held, picked || left !== null);
-  return opener !== null || left === null || visit.ahead?.unit !== left;
+function toTarget(el, target, { isSought, focus }) {
+  if (isSought)
+    show(target, el);
+  if (!focus)
+    return;
+  hold(target);
+  if (target === null || active() !== target)
+    hold(el);
 }
-var pickIn = (from) => from?.opener ?? null;
-var isAimed = (detail) => holds(detail) && active() !== detail;
-var staysPut = (picked, same, detail) => same ? picked && holds(detail) : isAimed(detail);
+function placeDetail(el, { top, focus }, of, { detail, reveal }) {
+  if (top !== null)
+    el.scrollTop = top;
+  const unit = detail.isDrawn ? openerIn(el, of) : null;
+  if (!detail.isDrawn) {
+    if (focus && !holds(el))
+      hold(el);
+  } else if (isHidden(of, unit))
+    reveal();
+  else {
+    toTarget(el, unit ?? sectionIn(el, of.section), { isSought: unit !== null || top === null, focus });
+    return true;
+  }
+  return false;
+}
+var isCrumb = ({ isNew, left }) => isNew && left !== null;
+var staysPut = (picked, same, detail) => same ? picked && holds(detail) : holds(detail) && active() !== detail;
 var isSameShown = (was, now) => was?.selected === now.selected && was.picked === now.picked;
-function moveList(list, { isReturn, visit }, was, movesList) {
-  if (list !== null && isReturn && (was === null || movesList))
-    list.scrollTop = visit.list;
+var UNREAD = { isDrawn: false, isRest: false };
+var NOTHING = { selected: null, picked: false, movesList: false, rowOf: () => null, list: UNREAD, detail: UNREAD, reveal: () => {
+  return;
+}, note: () => {
+  return;
+} };
+
+class Panes {
+  listRef = { current: null };
+  detailRef = { current: null };
+  now = NOTHING;
+  way = null;
+  from = null;
+  was = null;
+  show(now) {
+    this.now = now;
+  }
+  run() {
+    this.way?.move.run();
+  }
+  stop() {
+    this.way?.move.stop();
+  }
+  arrive(arrival) {
+    const { now, was } = this;
+    const under = this.under(arrival);
+    const isReturn = arrival.isReturn && under?.detail !== null;
+    const isBack = isReturn || isCrumb(arrival);
+    const list = under === undefined ? this.listPart(arrival, isReturn) : under.list;
+    if (isReturn || !isSameShown(was, now))
+      this.pick(arrival);
+    if (!isBack)
+      this.open(arrival, was);
+    this.was = { selected: now.selected, picked: now.picked };
+    this.start(arrival, { list: this.isInDetail(arrival, list) ? null : list, detail: this.detailPart(arrival, isBack) });
+  }
+  toRow(of, index) {
+    this.start(of, { list: { index }, detail: null });
+  }
+  scrolled(of, key) {
+    const [el, way] = [(key === "top" ? this.detailRef : this.listRef).current, this.way];
+    if (el === null || way?.of !== of || !isShown(el))
+      return;
+    if (way.move.scrolled(el))
+      this.now.note({ [key]: el.scrollTop });
+  }
+  under({ visit }) {
+    const { way } = this;
+    if (way?.of.visit.key !== visit.key || way.of.visit.id !== visit.id)
+      return;
+    return way.move.isGiven ? { list: null, detail: null } : way.todo;
+  }
+  detailPart({ visit, left, link }, isBack) {
+    if (isBack)
+      return { top: visit.top, focus: !rests(this.listRef.current) && (left !== null || this.now.picked) };
+    return SECTIONS2.has(link?.section ?? null) ? { top: null, focus: true } : null;
+  }
+  listPart({ visit }, isReturn) {
+    const from = this.now.picked ? null : this.from;
+    if (from !== null && !rests(this.listRef.current))
+      return { top: visit.list, from };
+    return isReturn && (this.was === null || this.now.movesList) ? { top: visit.list, from: null } : null;
+  }
+  isInDetail({ left }, part) {
+    return left !== null && isShown(this.detailRef.current) && part !== null && "from" in part && part.from !== null;
+  }
+  pick({ isNew, visit }) {
+    const { now, from } = this;
+    this.from = null;
+    if (!now.picked || now.selected === null)
+      return;
+    const opener = !isNew ? visit.pick : holds(this.listRef.current) ? active() : from?.opener ?? null;
+    now.note({ pick: opener });
+    this.from = { opener, selected: now.selected };
+  }
+  open({ isNew }, was) {
+    const [detail, { now }] = [this.detailRef.current, this];
+    if (!isSameShown(was, now) && !staysPut(now.picked, was?.selected === now.selected, detail)) {
+      if (detail !== null)
+        detail.scrollTop = 0;
+      if (now.picked && !rests(this.listRef.current))
+        focusOn2(detail);
+    }
+    if (isNew)
+      now.note({ top: detail?.scrollTop ?? 0 });
+  }
+  start(of, todo) {
+    this.stop();
+    const panes = [this.listRef.current, this.detailRef.current].filter((el) => el !== null);
+    this.way = { of, todo, move: new Pending(panes, of.link, (isOurs) => this.step(of, todo, isOurs)) };
+  }
+  step(of, todo, isOurs) {
+    if (todo.list !== null && this.stepList(todo.list, isOurs))
+      todo.list = null;
+    if (todo.detail !== null && this.stepDetail(of, todo.detail, isOurs))
+      todo.detail = null;
+    return todo.list === null && todo.detail === null;
+  }
+  stepList(part, isOurs) {
+    const [el, now] = [this.listRef.current, this.now];
+    if (el === null || !isShown(el))
+      return true;
+    const isDrawn = now.list.isDrawn && !waits(el);
+    const isDone = isDrawn && now.list.isRest;
+    if (!isOurs) {
+      if (isDone)
+        now.note({ list: el.scrollTop });
+    } else if ("top" in part)
+      placeList(el, part, now, { isDrawn, isAlone: !isShown(this.detailRef.current) });
+    else if (isDone)
+      focusOn2(rowAt(el, part.index));
+    return isDone;
+  }
+  stepDetail(of, part, isOurs) {
+    const [el, now] = [this.detailRef.current, this.now];
+    if (el === null || !isShown(el))
+      return true;
+    const isPlaced = isOurs ? placeDetail(el, part, of, now) : now.detail.isDrawn;
+    if (!isPlaced || !now.detail.isRest || waits(el))
+      return false;
+    if (!isOurs || part.top === null)
+      now.note({ top: el.scrollTop });
+    if (of.link !== null)
+      spendGo(of.link);
+    return true;
+  }
 }
-function moveDetail({ list, detail }, arrival, was, { selected, picked }) {
-  const { isReturn, left } = arrival;
-  if (left !== null || isReturn)
-    return restore(arrival, detail, !rests(list), picked);
-  const stays = staysPut(picked, was !== null && was.selected === selected, detail);
-  toTop(detail, stays);
-  if (picked && selected !== null && !stays && !rests(list))
-    focusOn2(detail);
-  return true;
-}
-function usePanes(shown, { arrival, reveal, note }) {
+var newPanes = () => new Panes;
+function usePanes(shown, { arrival, reveal, note }, panes) {
   const { selected, picked } = shown;
-  const listRef = useRef(null);
-  const detailRef = useRef(null);
-  const fromRef = useRef(null);
-  const nowRef = useRef({ shown, reveal, note });
-  const wasRef = useRef(null);
   useEffect(() => {
-    nowRef.current = { shown, reveal, note };
+    panes.show({ ...shown, reveal, note });
   });
   useEffect(() => {
-    const [was, now, panes] = [wasRef.current, nowRef.current, { list: listRef.current, detail: detailRef.current }];
-    wasRef.current = { selected, picked };
-    moveList(panes.list, arrival, was, now.shown.movesList);
-    if (!arrival.isReturn && isSameShown(was, { selected, picked }))
-      return;
-    const isPicked = picked && selected !== null;
-    const pick = arrival.isNew && isPicked ? holder(panes.list) ?? pickIn(fromRef.current) : arrival.visit.pick;
-    if (!moveDetail(panes, arrival, was, now.shown) && arrival.isReturn)
-      now.reveal();
-    if (!isPicked)
-      return;
-    now.note({ pick });
-    fromRef.current = { opener: pick, row: now.shown.row };
-  }, [selected, picked, arrival]);
-  const { isOver } = arrival;
+    panes.arrive(arrival);
+  }, [panes, selected, picked, arrival]);
   useEffect(() => {
-    if (isOver)
-      restore(arrival, detailRef.current, !rests(listRef.current), true);
-  }, [arrival, isOver]);
-  useEffect(() => arrival.isReturn ? keepHeld(detailRef.current, arrival.visit) : undefined, [arrival, isOver]);
-  useEffect(() => {
-    if (arrival.isNew && arrival.left === null)
-      nowRef.current.note({ top: detailRef.current?.scrollTop ?? 0, held: markIn(detailRef.current) ?? arrival.visit.held });
-  }, [arrival]);
-  useEffect(() => {
-    const [list, was] = [listRef.current, fromRef.current];
-    if (picked || was === null)
-      return;
-    fromRef.current = null;
-    if (list === null || rests(list) || arrival.left !== null && rests(detailRef.current))
-      return;
-    list.scrollTop = arrival.visit.list;
-    focusOn2(was.opener?.isConnected === true ? was.opener : rowOn(was.row) ?? list);
-  }, [picked, arrival]);
-  const onScroll = () => {
-    if (isShown(listRef.current))
-      note({ list: listRef.current?.scrollTop ?? 0 });
-  };
-  const onDetailScroll = () => {
-    if (isShown(detailRef.current))
-      note({ top: detailRef.current?.scrollTop ?? 0 });
-  };
-  const onDetailFocus = () => note({ held: markIn(detailRef.current) });
-  const openerFor = (unit) => ({ unit, mark: markIn(detailRef.current) });
-  return { listRef, detailRef, onScroll, onDetailScroll, onDetailFocus, openerFor };
+    panes.run();
+  });
+  useEffect(() => () => {
+    panes.stop();
+  }, [panes]);
 }
 
 // src/desktop/views/workstreams/WorkUnits.tsx
@@ -23979,7 +24105,6 @@ function Stages({ ctx, detail, unit, go, steps, stage, framing, designItem, refr
 }
 function UnitSections({ ctx, detail, unit, jump, rejection, keep, children }) {
   const served = hasCapability(useStatusQuery(ctx).status.data, "specialist_reviewers");
-  const routed = useRoute().section === "specialist_reviews";
   const review = served ? unit.specialist_review ?? null : null;
   return /* @__PURE__ */ jsxs77(Fragment25, {
     children: [
@@ -23992,7 +24117,7 @@ function UnitSections({ ctx, detail, unit, jump, rejection, keep, children }) {
         repo: detail.repo,
         item: rejection,
         focus: jump,
-        routed
+        link: keep.link?.section === "specialist_reviews" ? keep.link : null
       }, "sr"),
       children ?? /* @__PURE__ */ jsx84(RoundsHistory, {
         rounds: unit.rounds,
@@ -24447,7 +24572,6 @@ function ViewUnit({ ctx, detail, route, go, clock, view, place, panel, settled, 
           }, "rounds"),
           /* @__PURE__ */ jsx84(RetryFindings, {
             unit,
-            routed: route.stage === RETRY_STAGE,
             place
           }, "found")
         ]
@@ -25093,7 +25217,7 @@ async function read(ctx, query, rows, shown) {
 }
 var NO_FILTERS = { repo: null, status: null, q: "" };
 var keyOf4 = (sig, { count, run }) => v2Key("work", "all", sig, count, run);
-function placeOf(filters, all) {
+function placeOf2(filters, all) {
   const asked = queryOf(filters, timeZone());
   const sig = JSON.stringify(asked);
   const pages = all.pages.sig === sig ? all.pages : { sig, count: 1, run: 0 };
@@ -25110,7 +25234,7 @@ function useMissing(query) {
   return isMissing || isKnown && !isAnswered;
 }
 function useHistory(ctx, filters, all, setAll) {
-  const { asked, sig, pages, known } = placeOf(filters ?? NO_FILTERS, all);
+  const { asked, sig, pages, known } = placeOf2(filters ?? NO_FILTERS, all);
   const key = keyOf4(sig, pages);
   const addRef = useRef(null);
   const isAdvertised = hasCapability(useStatusQuery(ctx).status.data, "v2_work_all");
@@ -25242,25 +25366,6 @@ var Weeks = ({ data, rowOf, ...rest }) => /* @__PURE__ */ jsx87(Fragment28, {
     }, w.start ?? "");
   })
 });
-var focused = () => globalThis.document?.activeElement ?? null;
-var toRow = (id) => globalThis.document?.getElementById?.(rowDomId2(id))?.focus?.();
-function useFocusRow(data) {
-  const waitRef = useRef(null);
-  useEffect(() => {
-    const wait = waitRef.current;
-    if (wait === null || data === wait.after)
-      return;
-    const row = data === undefined ? undefined : rowsOf2(data)[wait.index];
-    if (row === undefined)
-      return;
-    waitRef.current = null;
-    if ([null, globalThis.document?.body, wait.by].includes(focused()))
-      toRow(row.id);
-  }, [data]);
-  return (index) => {
-    waitRef.current = { after: data, index, by: focused() };
-  };
-}
 var Stale2 = ({ onRestart }) => /* @__PURE__ */ jsxs80("div", {
   className: "fc2-note fc2-read-note",
   role: "alert",
@@ -25294,14 +25399,13 @@ function None({ filtered }) {
     ]
   });
 }
-function Found({ ctx, history, repo, filtered, data, ...rest }) {
+function Found({ ctx, history, repo, filtered, data, toRow, ...rest }) {
   const rowOf = useHistoryRow(ctx, repo, history.key);
-  const focusRow = useFocusRow(data);
   const { query, isGrowing } = history;
   const onMore = () => {
     if (isGrowing)
       return;
-    focusRow(rowsOf2(data).length);
+    toRow(rowsOf2(data).length);
     if (query.isError && query.data === undefined)
       query.refetch();
     else
@@ -25311,7 +25415,7 @@ function Found({ ctx, history, repo, filtered, data, ...rest }) {
     children: [
       history.isStale ? /* @__PURE__ */ jsx87(Stale2, {
         onRestart: () => {
-          focusRow(0);
+          toRow(0);
           history.restart();
         }
       }, "stale") : null,
@@ -25548,13 +25652,13 @@ function useSelection2(ctx, view, index) {
     return { sel: { item }, picked: true };
   return ws !== null ? { sel: { ws, unit }, picked: true } : { sel: shown, picked: false };
 }
-var SECTIONS2 = ["needs_you", "in_progress", "finished", "idle", "maintenance"];
+var SECTIONS3 = ["needs_you", "in_progress", "finished", "idle", "maintenance"];
 function rowOf2(sel, index, view) {
   if (view === "all" && sel !== null && "ws" in sel)
     return sel.ws;
   if (sel === null || index === null)
     return null;
-  const rows = [...SECTIONS2.flatMap((kind) => index.group(kind).rows), ...index.outside.rows];
+  const rows = [...SECTIONS3.flatMap((kind) => index.group(kind).rows), ...index.outside.rows];
   return rows.find((r) => ("ws" in sel) ? r.workstream === sel.ws : r.items.some((i) => i.id === sel.item))?.id ?? null;
 }
 function OlderHistory({ ctx, route, go, current }) {
@@ -25647,7 +25751,7 @@ function ListReads({ ctx, view, query, paused, repo, selected, onAll }) {
   });
 }
 var isFilter = (next) => next.ws === undefined && next.unit === undefined && next.stage === undefined;
-function useMoves(ctx, { sel, view, visited, openerFor }) {
+function useMoves(ctx, { sel, view, visited }) {
   const [route, goTo] = useWorkstreamsRoute();
   const { item } = useRoute();
   const { tell, setAll, all } = visited;
@@ -25692,15 +25796,15 @@ function useStatusFilter(ctx, status) {
   const known = useTaxonomy(ctx)?.workstream_statuses.map((e) => e.code);
   return status === ANY_STATUS || known !== undefined && !known.includes(status ?? "") ? null : status;
 }
-function useAll(ctx, isShown, { moves, sel, row, visited: { all, setAll } }) {
+function useAll(ctx, isShown, { moves, sel, row, visited: { all, setAll }, toRow }) {
   const { route, go } = moves;
   const status = useStatusFilter(ctx, route.status);
   const q = searchOf(all.asked);
   const history = useHistory(ctx, isShown ? { repo: route.repo, status, q } : null, all, setAll);
   if (!isShown)
-    return { filters: null, list: null };
+    return { filters: null, list: null, read: null };
   if (!history.isServed) {
-    return { filters: null, list: /* @__PURE__ */ jsxs81(Fragment29, {
+    return { filters: null, read: null, list: /* @__PURE__ */ jsxs81(Fragment29, {
       children: [
         /* @__PURE__ */ jsx88("p", {
           className: "fc2-help",
@@ -25718,6 +25822,7 @@ function useAll(ctx, isShown, { moves, sel, row, visited: { all, setAll } }) {
     }) };
   }
   return {
+    read: { data: history.data, isFetching: history.query.isFetching || history.isGrowing, isError: history.query.isError },
     filters: /* @__PURE__ */ jsx88(AllFilters, {
       ctx,
       all,
@@ -25733,24 +25838,40 @@ function useAll(ctx, isShown, { moves, sel, row, visited: { all, setAll } }) {
       repo: route.repo,
       filtered: route.repo !== null || status !== null || q !== "",
       current: row,
+      toRow,
       onPick: (r) => moves.onPick(targetOf(r))
     })
   };
 }
+var readsOf = (reads) => ({ isDrawn: reads.every((r) => r.data !== undefined), isRest: reads.every((r) => r.isFetching !== true && !r.isError) });
+function usePaneReads(ctx, sel, list) {
+  const { status, inbox, enabled } = useGlobalInbox(ctx);
+  const repos = useRepos(ctx);
+  const ws = currentOf(sel).ws;
+  const { query } = useWorkstreamDetail(ctx, ws ?? "", ws !== null && hasCapability(status.data, "v2_workstreams"));
+  const listed = [status, ...list === null ? [] : [list]];
+  const rows = readsOf(listed);
+  return { list: { ...rows, isRest: rows.isRest && !repos.isFetching }, detail: readsOf(sel === null ? listed : [status, ...enabled ? [inbox] : [], ...ws === null ? [] : [query]]) };
+}
 function WorkView({ ctx }) {
-  const { repo, status, stage } = useRoute();
+  const { repo, status, stage, section } = useRoute();
   const { query, paused, served } = useWorkActive(ctx, repo);
   const index = useActiveIndex(ctx, repo, query);
   const view = viewOf(served, status);
   const { sel, picked } = useSelection2(ctx, view, index);
   const selected = sel === null ? null : JSON.stringify(sel);
-  const visited = useVisit(ctx, { shown: selected ?? "", ...currentOf(sel), stage });
+  const visited = useVisit(ctx, { shown: selected ?? "", ...currentOf(sel), stage: stage ?? section });
   const row = rowOf2(sel, index, view);
-  const panes = usePanes({ selected, row, picked, movesList: view === "all" }, visited);
-  const moves = useMoves(ctx, { sel, view, visited, openerFor: panes.openerFor });
+  const [panes] = useState(newPanes);
+  const { arrival } = visited;
+  const moves = useMoves(ctx, { sel, view, visited });
   const { route, go, onRepo } = moves;
   useKeptForms(ctx);
-  const { filters, list } = useAll(ctx, view === "all", { moves, sel, row, visited });
+  const { filters, list, read } = useAll(ctx, view === "all", { moves, sel, row, visited, toRow: (index) => {
+    panes.toRow(arrival, index);
+  } });
+  const reads = usePaneReads(ctx, sel, view === "active" ? query : read);
+  usePanes({ selected, picked, movesList: view === "all", rowOf: (s) => rowOf2(s === null ? null : JSON.parse(s), index, view), ...reads }, visited, panes);
   return /* @__PURE__ */ jsxs81("div", {
     className: "fc2-work",
     "data-picked": picked ? "true" : "false",
@@ -25762,7 +25883,9 @@ function WorkView({ ctx }) {
         tabIndex: -1,
         role: "region",
         "aria-label": "Work list",
-        onScroll: panes.onScroll,
+        onScroll: () => {
+          panes.scrolled(arrival, "list");
+        },
         children: [
           view === "limited" ? /* @__PURE__ */ jsx88(Limited, {
             ctx,
@@ -25810,8 +25933,9 @@ function WorkView({ ctx }) {
         tabIndex: -1,
         role: "region",
         "aria-label": "Selected work",
-        onScroll: panes.onDetailScroll,
-        onFocus: panes.onDetailFocus,
+        onScroll: () => {
+          panes.scrolled(arrival, "top");
+        },
         children: /* @__PURE__ */ jsx88(Detail, {
           ctx,
           sel,
@@ -26312,7 +26436,7 @@ var insideOf = (slot) => {
   return ws === undefined || at === "away" || at === "repo" ? null : { ws, unit: unit ?? null };
 };
 var inDone = (held, workstream) => (u) => isDone(u) && !(held?.ws === workstream && held.unit === u.key);
-var placeOf2 = (held) => (ws) => ({
+var placeOf3 = (held) => (ws) => ({
   workstream: ws.workstream,
   units: [false, true].flatMap((done) => ws.units.filter((u) => inDone(held, ws.workstream)(u) === done)).map((u) => u.key),
   stages: new Map((framingStepsOf(ws) ?? []).flatMap((s) => s.need == null ? [] : [[s.need.item_id, s.phase]]))
@@ -26323,7 +26447,7 @@ function layoutOf({ box, shown }, { open, early }, executor) {
   const keptIn = inside?.ws ?? null;
   const places = shown(keptIn);
   const items = executor.listed(box?.items ?? []);
-  const placed = placeAsks(items, places.map(placeOf2(held)), open);
+  const placed = placeAsks(items, places.map(placeOf3(held)), open);
   const slots = new Map([...placed].flatMap(([at, rows]) => rows.map((i) => [i.id, at])));
   const order = executor.pending([...placed.values()].flat());
   return {

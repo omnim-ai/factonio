@@ -35,8 +35,8 @@ export interface AllPlace {
 type Folds = ReadonlyMap<string, ReadonlyMap<string, boolean>>
 const LIST = 'list'
 
-/** The control (its mark, `panes.ts`) Unit `unit` was opened with. */
-export interface Opener { readonly unit: string; readonly mark: string | null }
+/** The control (its DOM id) Unit `unit` was opened with. */
+export interface Opener { readonly unit: string; readonly id: string | null }
 
 interface Visit {
   /** Its history entry's id (another one at the same place is a new link) and place. */
@@ -45,8 +45,6 @@ interface Visit {
   /** The scroll of its detail, and of the list. */
   top: number
   list: number
-  /** The control of the detail that had focus last: its mark (`panes.ts`). */
-  held: string | null
   /** The control of the list its selection was picked with. */
   pick: HTMLElement | null
   /** Of a Unit: the visit (its key) of its Workstream it was opened from. */
@@ -58,7 +56,7 @@ interface Visit {
   all: AllPlace
 }
 
-type Noted = Pick<Visit, 'top' | 'list' | 'held' | 'pick' | 'folds' | 'all'>
+type Noted = Pick<Visit, 'top' | 'list' | 'pick' | 'folds' | 'all'>
 
 /** How the page got to its route: `isNew`, by a link; `isReturn`, by Back or Forward from another visit; `left`, the Unit just
  * left when this is its Workstream and nothing in it was aimed at. */
@@ -66,12 +64,15 @@ export interface Arrival {
   readonly isNew: boolean
   readonly isReturn: boolean
   readonly left: string | null
-  /** The scroll the detail had, whatever it is moved to while its content is drawn. */
-  readonly top: number
   readonly visit: Visit
   readonly ws: string | null
   readonly unit: string | null
   readonly link: Link | null
+  /** What the detail shows (blank: nothing yet), and the section its route names. */
+  readonly shown: string
+  readonly section: string | null
+  /** Where the page was before. */
+  readonly from: Where
   /** The row of `left` is still to be shown; in a fold closed by hand once nothing else can take the focus. */
   isShowing: boolean
   isOver: boolean
@@ -83,21 +84,22 @@ interface Store { readonly visits: Map<string, Visit>; last: Arrival; move: Move
 interface At { readonly id: string; readonly shown: string; readonly ws: string | null; readonly unit: string | null; readonly stage: string | null }
 
 const ALL: AllPlace = { typed: '', asked: '', pages: { sig: '', count: 1, run: 0 }, shown: null, status: null }
-const BLANK: Visit = { id: '', key: '', top: 0, list: 0, held: null, pick: null, from: null, back: null, ahead: null, folds: new Map(), all: ALL }
-const nowhere = (): Arrival => ({ isNew: true, isReturn: false, left: null, top: 0, visit: { ...BLANK }, ws: null, unit: null, link: null, isShowing: false, isOver: false })
+const BLANK: Visit = { id: '', key: '', top: 0, list: 0, pick: null, from: null, back: null, ahead: null, folds: new Map(), all: ALL }
+const nowhere = (): Arrival => ({ isNew: true, isReturn: false, left: null, visit: { ...BLANK }, ws: null, unit: null, link: null, shown: '', section: null, from: { ws: null, unit: null }, isShowing: false, isOver: false })
 
 /** The most visits kept, above the 50 entries a browser's history holds; the one unused longest goes first. */
 const VISITS = 200
 
-type Where = Pick<Arrival, 'ws' | 'unit'>
+interface Where { readonly ws: string | null; readonly unit: string | null }
+const placeOf = ({ ws, unit }: Where): Where => ({ ws, unit })
 const isSameWs = (was: Where, { ws }: Where): boolean => ws !== null && was.ws === ws
 /** The Unit left when `at` is its Workstream. */
 const unitLeft = (was: Where, at: Where): string | null => (isSameWs(was, at) && at.unit === null ? was.unit : null)
-export const openerOf = (visit: Pick<Visit, 'ahead' | 'back'> | undefined, unit: string): Opener => [visit?.ahead, visit?.back].find(o => o?.unit === unit) ?? { unit, mark: null }
+export const openerOf = (visit: Pick<Visit, 'ahead' | 'back'> | undefined, unit: string): Opener => [visit?.ahead, visit?.back].find(o => o?.unit === unit) ?? { unit, id: null }
 
 /** What a link away from `was` opens, when that is a Unit of its Workstream; what was opened from there before is dropped. */
 const opened = (was: Arrival, at: Where, by: Opener | undefined): Opener | null =>
-  (isSameWs(was, at) && was.unit === null && at.unit !== null ? { unit: at.unit, mark: by?.unit === at.unit ? by.mark : null } : null)
+  (isSameWs(was, at) && was.unit === null && at.unit !== null ? { unit: at.unit, id: by?.unit === at.unit ? by.id : null } : null)
 
 const withFold = (folds: Folds, scope: string, name: string, open: boolean): Folds => new Map(folds).set(scope, new Map(folds.get(scope)).set(name, open))
 
@@ -135,17 +137,21 @@ function linked(store: Store, at: At, key: string): Visit {
 const filtered = ({ last: { visit }, move }: Store, id: string, key: string): Visit =>
   ({ ...visit, id, key, ahead: null, all: move.clear === true ? { ...visit.all, typed: '', asked: '' } : settled(visit.all) })
 
-type Came = Pick<Arrival, 'isNew' | 'isReturn' | 'left' | 'visit' | 'link'>
+type Came = Pick<Arrival, 'isNew' | 'isReturn' | 'left' | 'visit' | 'link' | 'from'>
 
 const byLink = (store: Store, at: At, key: string): Came => {
   const isFilter = store.move.kind === 'filter'
   const link = isFilter || at.stage === null ? null : { section: at.stage }
   const left = link !== null || store.move.kind === 'aim' ? null : unitLeft(store.last, at)
-  return { isNew: true, isReturn: false, left, visit: isFilter ? filtered(store, at.id, key) : linked(store, at, key), link }
+  return { isNew: true, isReturn: false, left, from: placeOf(store.last), visit: isFilter ? filtered(store, at.id, key) : linked(store, at, key), link }
 }
 
-const byReturn = ({ last, move }: Store, at: At, known: Visit): Came =>
-  ({ isNew: false, isReturn: last.visit.key !== known.key, left: move.kind === 'aim' ? null : unitLeft(last, at), visit: { ...known, all: settled(known.all) }, link: null })
+function byReturn({ last, move }: Store, at: At, known: Visit): Came {
+  // The detail shown by default is known only once the list is read: until then the page is still on its way back.
+  const isUnderWay = last.visit.key === known.key && last.shown === ''
+  const from = isUnderWay ? last.from : placeOf(last)
+  return { isNew: false, isReturn: isUnderWay ? last.isReturn : last.visit.key !== known.key, left: move.kind === 'aim' ? null : unitLeft(from, at), from, visit: { ...known, all: settled(known.all) }, link: null }
+}
 
 /** Tells a link from a return, once per visit. Changes nothing: `settle` does, once the page shows it. */
 function arrive(store: Store, at: At): Arrival {
@@ -154,7 +160,7 @@ function arrive(store: Store, at: At): Arrival {
   const key = now?.key ?? at.shown
   const known = now === null ? undefined : store.visits.get(key)
   const came = known?.id === at.id ? byReturn(store, at, known) : byLink(store, at, key)
-  return { ...came, top: came.visit.top, ws: at.ws, unit: at.unit, isShowing: came.left !== null, isOver: false }
+  return { ...came, ws: at.ws, unit: at.unit, shown: at.shown, section: at.stage, isShowing: came.left !== null, isOver: false }
 }
 
 function settle(store: Store, arrival: Arrival): void {

@@ -11,6 +11,7 @@ import { answerEndsFor, useAnswerEnds, useShownAfter } from '../../api/workerAns
 import { laneOf } from '../../api/lanes'
 import { navigatePage, useRoute } from '../../api/routes'
 import { useEffect, useState } from '../../api/runtime'
+import { hasCapability } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
@@ -24,15 +25,15 @@ import { AnswerReceipt } from '../inbox/WorkerAnswer'
 import { Inspector } from '../workstreams/Inspector'
 import { useWorkstreamsRoute } from '../workstreams/route'
 import type { Go, WsRoute } from '../workstreams/route'
-import { useRepos, useTaxonomy } from '../workstreams/data'
+import { useRepos, useTaxonomy, useWorkstreamDetail } from '../workstreams/data'
 import { RepoSelect, WorkstreamsList } from '../workstreams/WorkstreamsList'
 import { ActiveList } from './ActiveList'
 import { AllFilters, AllList } from './AllList'
 import { searchOf, useHistory } from './allData'
 import { useActiveIndex, useWorkActive } from './data'
 import type { ActiveIndex } from './data'
-import { usePanes } from './panes'
-import type { Selection } from './panes'
+import { newPanes, openerFor, usePanes } from './panes'
+import type { Reads, Selection } from './panes'
 import { ReadNotes, heldQuery } from './ReadNotes'
 import type { Read } from './ReadNotes'
 import { useVisit } from './visits'
@@ -205,7 +206,7 @@ const isFilter = (next: Partial<WsRoute>): boolean => next.ws === undefined && n
 interface Filters { readonly status: string | null; readonly repo: string | null }
 
 /** What changes the route: from the detail (`go`), from the list, and its filters, which never change what is selected. */
-function useMoves(ctx: PluginContext, { sel, view, visited, openerFor }: { sel: Selection; view: View; visited: Visited; openerFor: ReturnType<typeof usePanes>['openerFor'] }) {
+function useMoves(ctx: PluginContext, { sel, view, visited }: { sel: Selection; view: View; visited: Visited }) {
   const [route, goTo] = useWorkstreamsRoute()
   const { item } = useRoute()
   const { tell, setAll, all } = visited
@@ -243,47 +244,68 @@ function useStatusFilter(ctx: PluginContext, status: string | null): string | nu
 }
 
 /** All, while it is shown: its filters for the toolbar, and the history by week, or on an older backend as it was. */
-function useAll(ctx: PluginContext, isShown: boolean, { moves, sel, row, visited: { all, setAll } }: { moves: ReturnType<typeof useMoves>; sel: Selection; row: string | null; visited: Visited }) {
+function useAll(ctx: PluginContext, isShown: boolean, { moves, sel, row, visited: { all, setAll }, toRow }: { moves: ReturnType<typeof useMoves>; sel: Selection; row: string | null; visited: Visited; toRow: (index: number) => void }) {
   const { route, go } = moves
   const status = useStatusFilter(ctx, route.status)
   const q = searchOf(all.asked)
   const history = useHistory(ctx, isShown ? { repo: route.repo, status, q } : null, all, setAll)
-  if (!isShown) return { filters: null, list: null }
+  if (!isShown) return { filters: null, list: null, read: null }
   if (!history.isServed) {
-    return { filters: null, list: <>
+    return { filters: null, read: null, list: <>
       <p key="n" className="fc2-help" role="status" data-part="limited">{'Search and weeks need a newer Factonio backend. The history is listed as before.'}</p>
       <OlderHistory key="all" ctx={ctx} route={route} go={go} current={currentOf(sel)} />
     </> }
   }
   return {
+    read: { data: history.data, isFetching: history.query.isFetching || history.isGrowing, isError: history.query.isError },
     filters: <AllFilters ctx={ctx} all={all} setAll={setAll} status={status} onStatus={moves.onStatus} onClear={moves.onClear} />,
-    list: <AllList ctx={ctx} all={all} history={history} repo={route.repo} filtered={route.repo !== null || status !== null || q !== ''} current={row} onPick={r => moves.onPick(targetOf(r))} />,
+    list: <AllList ctx={ctx} all={all} history={history} repo={route.repo} filtered={route.repo !== null || status !== null || q !== ''} current={row} toRow={toRow} onPick={r => moves.onPick(targetOf(r))} />,
   }
 }
 
+type PaneRead = Pick<Read['query'], 'data' | 'isError'> & { readonly isFetching?: boolean }
+
+const readsOf = (reads: readonly PaneRead[]): Reads =>
+  ({ isDrawn: reads.every(r => r.data !== undefined), isRest: reads.every(r => r.isFetching !== true && !r.isError) })
+
+/** The reads that decide the rows and the height of each pane; `list`: the list's own, none on an older backend. */
+function usePaneReads(ctx: PluginContext, sel: Selection, list: PaneRead | null): { list: Reads; detail: Reads } {
+  const { status, inbox, enabled } = useGlobalInbox(ctx)
+  const repos = useRepos(ctx)
+  const ws = currentOf(sel).ws
+  const { query } = useWorkstreamDetail(ctx, ws ?? '', ws !== null && hasCapability(status.data, 'v2_workstreams'))
+  const listed = [status, ...(list === null ? [] : [list])]
+  const rows = readsOf(listed)
+  // The note of a failed Repository read stands above the rows, which do not need it.
+  return { list: { ...rows, isRest: rows.isRest && !repos.isFetching }, detail: readsOf(sel === null ? listed : [status, ...(enabled ? [inbox] : []), ...(ws === null ? [] : [query])]) }
+}
+
 export function WorkView({ ctx }: { ctx: PluginContext }) {
-  const { repo, status, stage } = useRoute()
+  const { repo, status, stage, section } = useRoute()
   const { query, paused, served } = useWorkActive(ctx, repo)
   const index = useActiveIndex(ctx, repo, query)
   const view = viewOf(served, status)
   const { sel, picked } = useSelection(ctx, view, index)
   const selected = sel === null ? null : JSON.stringify(sel)
-  const visited = useVisit(ctx, { shown: selected ?? '', ...currentOf(sel), stage })
+  const visited = useVisit(ctx, { shown: selected ?? '', ...currentOf(sel), stage: stage ?? section })
   const row = rowOf(sel, index, view)
-  const panes = usePanes({ selected, row, picked, movesList: view === 'all' }, visited)
-  const moves = useMoves(ctx, { sel, view, visited, openerFor: panes.openerFor })
+  const [panes] = useState(newPanes)
+  const { arrival } = visited
+  const moves = useMoves(ctx, { sel, view, visited })
   const { route, go, onRepo } = moves
   useKeptForms(ctx)
-  const { filters, list } = useAll(ctx, view === 'all', { moves, sel, row, visited })
+  const { filters, list, read } = useAll(ctx, view === 'all', { moves, sel, row, visited, toRow: index => { panes.toRow(arrival, index) } })
+  const reads = usePaneReads(ctx, sel, view === 'active' ? query : read)
+  usePanes({ selected, picked, movesList: view === 'all', rowOf: s => rowOf(s === null ? null : JSON.parse(s) as Selection, index, view), ...reads }, visited, panes)
   return <div className="fc2-work" data-picked={picked ? 'true' : 'false'} data-view={view}>
-    <div key="list" ref={panes.listRef} className="fc2-work-list" tabIndex={-1} role="region" aria-label="Work list" onScroll={panes.onScroll}>
+    <div key="list" ref={panes.listRef} className="fc2-work-list" tabIndex={-1} role="region" aria-label="Work list" onScroll={() => { panes.scrolled(arrival, 'list') }}>
       {view === 'limited' ? <Limited key="limited" ctx={ctx} sel={sel} route={route} go={go} onPick={id => moves.onPick({ item: id })} />
         : <Toolbar key="bar" ctx={ctx} view={view} index={index} repo={repo} onView={moves.onView} onRepo={onRepo}>{filters}</Toolbar>}
       <ListReads key="reads" ctx={ctx} view={view} query={query} paused={paused} repo={repo} selected={sel !== null} onAll={() => onRepo(null)} />
       {view === 'all' ? <div key="all">{list}</div> : null}
       {view === 'active' ? <ActiveList key="active" ctx={ctx} query={query} fresh={!query.isError && !paused} index={index} repo={repo} current={row} picked={picked} keep={visited.list} onPick={r => moves.onPick(targetOf(r))} /> : null}
     </div>
-    <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work" onScroll={panes.onDetailScroll} onFocus={panes.onDetailFocus}>
+    <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work" onScroll={() => { panes.scrolled(arrival, 'top') }}>
       <Detail ctx={ctx} sel={sel} index={index} route={route} go={go} place={visited.place} onBack={() => moves.onPick({})} />
     </div>
   </div>

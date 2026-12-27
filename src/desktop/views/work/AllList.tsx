@@ -11,7 +11,6 @@ import { Rows } from './ActiveList'
 import { SEARCH_MAX, isTooLong, rowsOf, searchOf } from './allData'
 import type { History } from './allData'
 import { useHistoryRow } from './data'
-import { rowDomId } from './panes'
 import { ReadNotes } from './ReadNotes'
 import { settled } from './visits'
 import type { AllPlace, Visited } from './visits'
@@ -64,24 +63,6 @@ const Weeks = ({ data, rowOf, ...rest }: RowsProps & { data: WorkAllResponse; ro
   })}
 </>
 
-const focused = (): Element | null => globalThis.document?.activeElement ?? null
-
-const toRow = (id: string): void => globalThis.document?.getElementById?.(rowDomId(id))?.focus?.()
-
-/** Once other rows arrive, focus goes to the one at `index`, unless the owner has moved it elsewhere meanwhile. */
-function useFocusRow(data: WorkAllResponse | undefined) {
-  const waitRef = useRef<{ readonly after: WorkAllResponse | undefined; readonly index: number; readonly by: Element | null } | null>(null)
-  useEffect(() => {
-    const wait = waitRef.current
-    if (wait === null || data === wait.after) return
-    const row = data === undefined ? undefined : rowsOf(data)[wait.index]
-    if (row === undefined) return
-    waitRef.current = null
-    if ([null, globalThis.document?.body, wait.by].includes(focused())) toRow(row.id)
-  }, [data])
-  return (index: number) => { waitRef.current = { after: data, index, by: focused() } }
-}
-
 const Stale = ({ onRestart }: { onRestart: () => void }) => <div className="fc2-note fc2-read-note" role="alert" data-part="stale">
   <span key="t">{'The history changed since these rows were read, so the next ones do not follow them.'}</span>
   <button key="b" type="button" className="fc2-btn" data-action="restart-history" onClick={onRestart}>{'Start again'}</button>
@@ -94,21 +75,22 @@ function None({ filtered }: { filtered: boolean }) {
   </div>
 }
 
-interface ListProps extends RowsProps { ctx: PluginContext; all: AllPlace; history: History; repo: string | null; filtered: boolean }
+interface ListProps extends RowsProps { ctx: PluginContext; all: AllPlace; history: History; repo: string | null; filtered: boolean
+  /** Focus goes to the row at this place once the rows asked for are read. */
+  toRow: (index: number) => void }
 
 /** What was read: the whole count, the weeks, and the way to more of them. */
-function Found({ ctx, history, repo, filtered, data, ...rest }: Omit<ListProps, 'all'> & { data: WorkAllResponse }) {
+function Found({ ctx, history, repo, filtered, data, toRow, ...rest }: Omit<ListProps, 'all'> & { data: WorkAllResponse }) {
   const rowOf = useHistoryRow(ctx, repo, history.key)
-  const focusRow = useFocusRow(data)
   const { query, isGrowing } = history
   const onMore = () => {
     if (isGrowing) return
-    focusRow(rowsOf(data).length)
+    toRow(rowsOf(data).length)
     if (query.isError && query.data === undefined) void query.refetch() // The page asked for last failed; a failed refresh keeps its rows.
     else history.more(data)
   }
   return <>
-    {history.isStale ? <Stale key="stale" onRestart={() => { focusRow(0); history.restart() }} /> : null}
+    {history.isStale ? <Stale key="stale" onRestart={() => { toRow(0); history.restart() }} /> : null}
     {data.partial ? <p key="partial" className="fc2-note" role="status" data-part="partial">{'Some facts could not be read. A Workstream that may be finished shows its last known status.'}</p> : null}
     <p key="n" className="fc2-wgroup-head" role="status" data-part="total">{plural(data.total_count, 'Workstream', 'Workstreams')}</p>
     {data.total_count === 0 ? <None key="none" filtered={filtered} /> : <Weeks key="weeks" data={data} rowOf={rowOf} {...rest} />}
