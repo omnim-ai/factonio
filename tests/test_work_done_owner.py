@@ -52,6 +52,11 @@ def _dump(home: Path) -> tuple[list[str], ...]:
     return tuple(out)
 
 
+def _bytes(home: Path) -> dict[str, bytes]:
+    """Both stores byte for byte, with whatever SQLite keeps beside them (``-wal``, ``-shm``, ``-journal``)."""
+    return {str(p): p.read_bytes() for db in (home / "kanban.db", _trail_db(home)) for p in sorted(db.parent.glob(f"{db.name}*")) if p.is_file()}
+
+
 def _closures(home: Path) -> Counter[str]:
     """The Done decisions by Workstream."""
     with contextlib.closing(sqlite3.connect(_trail_db(home))) as conn:
@@ -398,6 +403,15 @@ class TestRepeats(Owner):
 
 
 class TestTampering(Owner):
+    """Each refusal comes before a store is opened, so it leaves the stores' files as they were, not only their rows."""
+
+    @contextlib.contextmanager
+    def untouched(self, home: Path) -> Iterator[None]:
+        before = _bytes(home)
+        yield
+        after = _bytes(home)
+        self.assertEqual(sorted(name for name in {*before, *after} if before.get(name) != after.get(name)), [])
+
     def test_anything_but_the_served_review_writes_nothing(self) -> None:
         with self.store() as home:
             review = self.review()
@@ -421,20 +435,19 @@ class TestTampering(Owner):
                 "blank title": {"entries": [{**first, "title": "  "}, *rest]}, "number": {"entries": [{**first, "title": 3}, *rest]},
                 "not confirmed": {"confirmed": False}, "one": {"confirmed": 1}, "text": {"confirmed": "true"}, "null": {"confirmed": None},
                 "blank review": {"review": ""}, "null review": {"review": None}, "long review": {"review": "x" * 401}, "a lone surrogate": {"review": "\ud800"}}
-            before = _dump(home)
-            for status, code, cases in ((409, "conflict", conflict), (422, "invalid_request", malformed)):
-                for name, change in cases.items():
+            with self.untouched(home):
+                for status, code, cases in ((409, "conflict", conflict), (422, "invalid_request", malformed)):
+                    for name, change in cases.items():
+                        with self.subTest(name=name):
+                            res = self.client.post(DONE, content=json.dumps({**good, **change}), headers={"content-type": "application/json"})
+                            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (status, code), res.text)
+                            self.assertNotIn("../x", res.text)
+                for name, raw in {"no body": b"", "no JSON": b"{", "NaN": b'{"review": NaN}', "a list": b"[]", "twice": b'{"review": "a", "review": "b"}',
+                                  "bytes": b"\xff"}.items():
                     with self.subTest(name=name):
-                        res = self.client.post(DONE, content=json.dumps({**good, **change}), headers={"content-type": "application/json"})
-                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (status, code), res.text)
-                        self.assertNotIn("../x", res.text)
-            for name, raw in {"no body": b"", "no JSON": b"{", "NaN": b'{"review": NaN}', "a list": b"[]", "twice": b'{"review": "a", "review": "b"}',
-                              "bytes": b"\xff"}.items():
-                with self.subTest(name=name):
-                    res = self.client.post(DONE, content=raw, headers={"content-type": "application/json"})
-                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), res.text)
-            self.assertEqual(self.client.post(f"{DONE}?repo=acme-api", json=good).status_code, 422)
-            self.assertEqual(_dump(home), before)
+                        res = self.client.post(DONE, content=raw, headers={"content-type": "application/json"})
+                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), res.text)
+                self.assertEqual(self.client.post(f"{DONE}?repo=acme-api", json=good).status_code, 422)
             self.assertTrue(self.confirm(review)["complete"])  # the same review, untouched, still holds
 
     def test_a_review_of_another_profile_or_process_is_refused(self) -> None:
@@ -442,14 +455,13 @@ class TestTampering(Owner):
         with self.store():
             review = self.review()
         with self.store() as home:
-            before = _dump(home)
             body = {"review": review["review"], "entries": review["entries"], "confirmed": True}
-            self.assertEqual(self.post(body).status_code, 409)
+            with self.untouched(home):
+                self.assertEqual(self.post(body).status_code, 409)
             mine = self.review()
-            with mock.patch.object(api._work, "_SECRET", b"another process"):
+            with self.untouched(home), mock.patch.object(api._work, "_SECRET", b"another process"):
                 self.assertEqual(self.post({**mine, "confirmed": True} | {"count": 1}).status_code, 422)
                 self.assertEqual(self.post({"review": mine["review"], "entries": mine["entries"], "confirmed": True}).status_code, 409)
-            self.assertEqual(_dump(home), before)
 
 
 class TestManyNames(Owner):

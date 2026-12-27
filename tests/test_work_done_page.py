@@ -19,10 +19,20 @@ PANE = ".fc2-work-done"
 FIN_ROW = "[data-section=finished] [data-row]"
 UNKNOWN = "Outcome unknown. Refresh Work and check the Decision Trail before reviewing again."
 MIXED = "56 marked Done · 1 already Done · 2 left open · 1 not found · 1 not confirmed"
+OLDER = "Reviewing them all for Mark Done needs a newer Factonio backend."
+# The visit `older`: from its first request on, a server without the two routes, which advertises neither. `__older` counts its
+# answered `/status` reads: until one is in, the page cannot know what the server has.
+OLDER_JS = r"""(() => { if (new URLSearchParams(location.search).get('visit') !== 'older') return;
+  window.__older = 0;
+  window.__fcRestFault = path => { const route = path.split('?')[0];
+    if (route.startsWith('/v2/work/done')) return Promise.reject({ status: 404, body: { detail: 'Not Found' } });
+    if (route !== '/status') return undefined;
+    return import('/__harness/mock-data.js').then(mock => { const status = mock.v2Fixture(path); window.__older++;
+      return { ...status, capabilities: status.capabilities.filter(c => !c.startsWith('v2_work_done')) }; }); }; })()"""
 # `__hold(route)` keeps the replies of a route until `__answer(route, status)`: 0 lets them through, -1 loses the connection
 # after the server did its work, any other fails with it.
-SETUP_JS = r"""(async () => { const mock = await import('/__harness/mock-data.js'), held = new Map();
-  window.__fcRestFault = path => { const route = path.split('?')[0]; return held.has(route) ? new Promise((ok, no) => held.get(route).push([path, ok, no])) : undefined; };
+SETUP_JS = r"""(async () => { const mock = await import('/__harness/mock-data.js'), held = new Map(), server = window.__fcRestFault;
+  window.__fcRestFault = path => { const route = path.split('?')[0]; return !held.has(route) ? server?.(path) : new Promise((ok, no) => held.get(route).push([path, ok, no])); };
   window.__hold = route => { held.set(route, []); };
   window.__answer = (route, status) => { const waiting = held.get(route); held.delete(route); for (const [path, ok, no] of waiting) {
     if (status === 0) { ok(mock.v2Fixture(path)); continue; }
@@ -50,6 +60,7 @@ class Page:
         page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": SIZES[width], "deviceScaleFactor": 1, "mobile": False})
         page.send("Page.enable")
         page.send("Page.addScriptToEvaluateOnNewDocument", {"source": ERRORS_JS})
+        page.send("Page.addScriptToEvaluateOnNewDocument", {"source": OLDER_JS})
 
     def js(self, js: str) -> Any:
         return self.page.evaluate(js)
@@ -167,6 +178,14 @@ class TestBeforeItIsConfirmed(unittest.TestCase):
         out["worker"] = p.there("[data-part=done-held]")
         p.click(CONFIRM)
         out["worker pressed"] = p.until("true")
+
+        p.start("older")
+        p.until("window.__older > 0")
+        p.key("[data-section=finished] .fc2-disc-btn")
+        out["older"] = p.there(FIN_ROW)
+        out["older fold"] = p.js("""(() => { const fold = document.querySelector('[data-section=finished]'), why = fold.querySelector('[data-part=done-older]');
+          return { why: why?.textContent ?? null, seen: (why?.getClientRects().length ?? 0) > 0, rows: fold.querySelectorAll('[data-row]').length,
+            offers: [...document.querySelectorAll('button')].map(b => b.textContent).filter(t => /Mark .*Done/.test(t)), sent: __harnessRequests.filter(r => r.path.startsWith('/v2/work/done')).map(r => [r.method, r.path]) }; })()""")
         return out
 
     def test_it_lists_every_finished_name_in_order_before_its_one_confirmation(self) -> None:
@@ -201,6 +220,11 @@ class TestBeforeItIsConfirmed(unittest.TestCase):
             for worker in (seen["worker"], seen["worker pressed"]):
                 self.assertEqual((worker["confirm"], len(worker["names"]), worker["posts"]), (["Mark 61 Done", True], 61, 0))
             self.assertIn("Only the owner", seen["worker"]["held"])
+
+    def test_an_older_server_gets_an_explanation_no_button_and_no_request(self) -> None:
+        for _, seen in self.seen.items():
+            self.assertEqual(seen["older fold"], {"why": OLDER, "seen": True, "rows": 61, "offers": [], "sent": []})
+            self.assertEqual((seen["older"]["title"], seen["older"]["confirm"], seen["older"]["errors"], seen["older"]["wide"]), (None, None, 0, False))
 
 
 class TestOnceConfirmed(unittest.TestCase):
