@@ -25,6 +25,7 @@ from ..metrics.workstream_summary.evidence import RoundPlan, attribute, live_run
 from ..metrics.workstream_summary.holds import round_checks
 from ..metrics.workstream_summary.units import CountersignIndex, countersigned_rounds, verify_panel_hold
 from ..trail.change_diff import normalize_diff
+from ..trail.reserved_rows import LandTry
 from ..verification.land_gate import SPECIALIST_CLEAR_STATES
 from ..verification.retry_assessment import parse_retry_decision_stamp
 from ..verification.retry_charges import unit_reruns
@@ -514,9 +515,10 @@ def _unit(unit: UnitInput, scope: _Scope) -> dict[str, Any]:
 
 def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Optional[int], panels: Panels,
                  countersigns: CountersignIndex, idents: Mapping[str, Ident], stamped: Stamped, retries: Mapping[str, Row]
-                 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """``(each Unit's detail with its ``sidebar``, in order; the served key of the entry that speaks for each one (`_lead`), by
-    its own)`` (``idents``, ``stamped``: `Retirements.units` and ``.builds``; ``retries``: `retry_limit.unit_views`)."""
+                 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+    """``(each Unit's detail with its ``sidebar``, in order; by its own served key, that of the entry that speaks for each one
+    (`_lead`, ``leads``) and of the one whose Change it is on (``changes``))`` (``idents``, ``stamped``: `Retirements.units` and
+    ``.builds``; ``retries``: `retry_limit.unit_views`)."""
     board = (*facts.builds, *(facts.retry.tasks if facts.retry is not None else ()), *facts.cards)
     plans = [(u, unit_plan(u.row)) for u in units]
     held = {str(r.build.get("id")): u for u, plan in plans for r in plan if r.build is not None}
@@ -527,15 +529,37 @@ def with_sidebar(units: Sequence[UnitInput], facts: WorkstreamFacts, allowed: Op
     status = {str(b.get("id")): b.get("status") for b in builds}
     scope = _Scope(facts, allowed, panels, countersigns, {str(c.get("id")): c for c in facts.cards},
                    {str(c.get("id")): chrono_key(c) for c in board}, named, status, held, assessments_after(facts.retry), retries, changes)
-    return [{**u.detail, "sidebar": _unit(u, scope)} for u in units], {u.detail["key"]: _lead(u, scope).detail["key"] for u in units}
+    return [{**u.detail, "sidebar": _unit(u, scope)} for u in units], {
+        "leads": {u.detail["key"]: _lead(u, scope).detail["key"] for u in units},
+        "changes": {u.detail["key"]: (_linked(u, scope) or u).detail["key"] for u in units}}
 
 
-def recorded(units: Sequence[Row], keys: Sequence[str], leads: Mapping[str, str], facts: WorkstreamFacts) -> dict[str, Any]:
-    """What `sidebar_state.states` needs beyond the detail, by served Unit key: ``leads`` (the entry that speaks for its Unit), the
-    Units whose Verify passed its checks and is creating its Cards (``verifying``), those whose last read listed only some CI checks
-    (``cut``) and the last recorded try to land each at its head (``landing``; ``sent_ms``: when a merge was last sent that
-    neither its own readback nor a later try answered, `None` without one)."""
-    landing, verifying, cut = dict[str, Any](), [], []
+def _at_work(unit: Row, retries: Mapping[str, Row], cards: Mapping[str, Card], facts: WorkstreamFacts) -> list[tuple[str, Optional[int]]]:
+    """``(phase, since when)`` of each Card of the Unit that really runs; an assessment or amendment by its badge."""
+    review, ids = unit["specialist_review"] or {}, {str(c.get("id")) for c in unit["cards"]}
+    mine = [(norm_phase(c), c) for c in unit["cards"]] + [
+        ("verify-specialist", cards.get(str(r["card_id"]), {})) for r in review.get("reviewers") or ()] + [
+        (live["badge"], cards.get(live["card_id"], {})) for build, v in retries.items() if build in ids and (live := v["live"]) is not None]
+    return [(str(phase), attempt_timer(facts.attempts.get(str(c["id"]), (None, None)))[1]) for phase, c in mine if c.get("status") == "running"]
+
+
+def _landing(tries: Sequence[LandTry]) -> dict[str, Optional[int]]:
+    """When the forge last accepted a merge (``queued_ms``), when one was last sent since that nobody could confirm (``sent_ms``)
+    and when the last try was refused (``refused_ms``). A refusal answers neither of the others: it may be of a gate nobody could
+    read."""
+    queued = next((t for t in reversed(tries) if t.result == "queued"), None)
+    sent = next((t for t in reversed(tries) if t.unconfirmed or t is queued), None)
+    refused = tries[-1] if tries[-1].result in ("refused", "unconfirmed") else None
+    return {"queued_ms": epoch_ms(queued.ts) if queued else None, "sent_ms": epoch_ms(sent.ts) if sent and sent.unconfirmed else None,
+            "refused_ms": epoch_ms(refused.ts) if refused else None}
+
+
+def recorded(units: Sequence[Row], keys: Sequence[str], retries: Mapping[str, Row], facts: WorkstreamFacts) -> dict[str, Any]:
+    """What `sidebar_state.states` needs beyond the detail and `with_sidebar`, by served Unit key: the Units whose Verify passed its
+    checks and is creating its Cards (``verifying``), those whose last read listed only some CI checks (``cut``), the recorded
+    tries to land each at its head (``landing``), its Cards that run (``working``) and its reviewers' Card statuses (``reviews``)."""
+    landing, working, reviews, verifying, cut = dict[str, Any](), dict[str, Any](), dict[str, Any](), [], []
+    cards = {str(c.get("id")): c for c in facts.cards}
     for unit, key in zip(units, keys, strict=True):
         last, gate = unit_plan(unit)[-1], unit_gate_snapshot(unit, facts.meta.get("change_gates"))
         if live_run(last, facts.evidence.receipts, handoff=True) is not None:
@@ -545,7 +569,7 @@ def recorded(units: Sequence[Row], keys: Sequence[str], leads: Mapping[str, str]
         named = (last.head, unit["number"], str(unit["repo"]).lower())
         tries = [t for t in facts.land_tries if (t.head_sha, t.change_id, t.repo) == named and epoch_ms(t.ts) is not None]
         if tries:
-            # Only an accepted merge answers an earlier one: a refusal may be of a gate nobody could read.
-            sent = next(t for t in reversed(tries) if t.unconfirmed or t.result == "queued" or t is tries[0])
-            landing[key] = {"result": tries[-1].result, "ts_ms": epoch_ms(tries[-1].ts), "sent_ms": epoch_ms(sent.ts) if sent.unconfirmed else None}
-    return {"leads": dict(leads), "landing": landing, "verifying": verifying, "cut": cut}
+            landing[key] = _landing(tries)
+        working[key] = _at_work(unit, retries, cards, facts)
+        reviews[key] = {r["id"]: cards.get(str(r["card_id"]), {}).get("status") for r in (unit["specialist_review"] or {}).get("reviewers") or ()}
+    return {"landing": landing, "verifying": verifying, "cut": cut, "working": working, "reviews": reviews}

@@ -408,7 +408,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     served = [lifecycle_unit(u, facts) for u in unit_rows]
     histories = [unit_history.unit_history(u, facts, panels, countersigns=countersigns) for u in served]
     latest_ms, undated_ms = last_activity(facts, summary["latest_activity_at"])
-    details, leads = sidebar.with_sidebar(
+    details, entries = sidebar.with_sidebar(
         [sidebar.UnitInput(u, _unit_detail(u, facts, panels, r, h, v), h) for u, r, h, v in zip(served, rounds, histories, retry, strict=True)],
         facts, max_rounds(facts.meta.get("max_retries")), panels, countersigns, retired.units, retired.builds, views)
     detail = dependencies.attach({
@@ -436,7 +436,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     reasons = {_unit_key(u["key"], facts.host_roots): v["blocked_reason"] for u, v in zip(unit_rows, retry, strict=True) if v is not None}
     return detail, {**attention, "gates": gates, "closed": closed, "publish_targets": publish_targets(reviewed, facts, panels), "retry": items, "retry_reasons": reasons, "rejections": {
         _unit_key(k, facts.host_roots): v for k, v in rejections.items()}, "ci_freshness": ci_freshness.index(unit_rows, facts),
-                    "sidebar": sidebar.recorded(served, [u["key"] for u in details], leads, facts),
+                    "sidebar": {**entries, **sidebar.recorded(served, [u["key"] for u in details], views, facts)},
                     "stack_waits": dependencies.stack_waits(detail, [u["cards"] for u in unit_rows], rounds, facts.stacks),
                     "work": {"undated_ms": undated_ms, **work_facts(unit_rows, facts.cards, facts.meta.get("change_gates"), summary["has_live_checks"],
                                        detail["dependency_plan"], detail["planned_units"], facts.spec_text, facts.spec_readable)}}
