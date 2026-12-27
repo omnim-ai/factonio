@@ -19,7 +19,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
 
 from .change_identity import (  # re-exported: every caller reads the forge port from here
-    ChangeCreatedError as ChangeCreatedError, ChangeEndpoints, ChangeId, ForgeError as ForgeError, ReadChange, RepoIdentity,
+    ChangeCreatedError as ChangeCreatedError, ChangeEndpoints, ChangeId, ForgeError as ForgeError, RepoIdentity,
 )
 from .journey_contract import JourneyContract, JourneyEvidence
 
@@ -65,7 +65,7 @@ class ReviewThread:
 
 
 @dataclass(frozen=True)
-class ChangeState(ReadChange):
+class ChangeState(ChangeEndpoints):
     """Live, read-only state of one Change; ``None`` where the forge cannot tell (callers treat an unknown
     ``is_cross_repository`` as a fork). ``had_previous_passing_ci``: an earlier commit had passing CI (a flake signal)."""
 
@@ -85,6 +85,8 @@ class ChangeState(ReadChange):
     is_cross_repository: Optional[bool] = None
     fits_base: Optional[bool] = None  # no base conflict, also while a failed check hides that from `mergeable`
     diff_base_sha: Optional[str] = None  # `ChangeBase.diff_base_sha`, once the forge's stored diff is at ``head_sha``
+    merged_at: Optional[str] = None  # this and `merge_sha` as in `ChangeMerge`; only GitLab's read fills them here
+    merge_sha: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require_member(self.state, CHANGE_STATES, "change state")
@@ -311,8 +313,7 @@ class ForgeAdapter(Protocol):
         ...
 
     def source_branch_protected(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[bool]:
-        """Whether a branch protection or rule covers ``change_id``'s head branch; ``None`` when the forge does not
-        say."""
+        """Whether a branch protection or rule covers ``change_id``'s head branch; ``None`` when the forge does not say."""
         ...
 
     def list_open_changes(
@@ -460,8 +461,7 @@ class EnvRunnerConfig:
 
 @dataclass(frozen=True)
 class EnvCommandResult:
-    """One command run by an `EnvSession`; the digests cover the raw output bytes, ``stdout`` / ``stderr`` are
-    decoded tails."""
+    """One command run by an `EnvSession`; the digests cover the raw output bytes, ``stdout`` / ``stderr`` are decoded tails."""
 
     command: Any
     exit_code: Optional[int]

@@ -44,12 +44,3 @@ class ChangeEndpoints:
     target_repo: Optional[str] = None
     source_project_id: Optional[int] = None
     target_project_id: Optional[int] = None
-
-
-@dataclass(frozen=True, kw_only=True)
-class ReadChange(ChangeEndpoints):
-    """How the Change merged, as `ports.ChangeMerge` has it. Only GitLab's read says so here: GitHub's Merge Gate has a query of
-    its own."""
-
-    merged_at: Optional[str] = None
-    merge_sha: Optional[str] = None
