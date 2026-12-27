@@ -79,8 +79,11 @@ def mark_workstream_done(workstream: str, payload: Any) -> Any:
     if code == 200:
         return validation.scrub_public({k: res[k] for k in ("ok", "done", "already_done", "decision_id")})
     if code == 409:
-        detail: Any = {"ok": False, "code": "conflict", "refused": True, "error": res.get("error"),
-                       "message": res.get("error"), "live_card_ids": res.get("live_card_ids") or [],
+        error = res.get("error")
+        if res.get("blocked_by") == "other_board":  # the store's own message names both boards by host path
+            error = _other_board_error(workstream, "Done", res)
+        detail: Any = {"ok": False, "code": "conflict", "refused": True, "error": error,
+                       "message": error, "live_card_ids": res.get("live_card_ids") or [],
                        "open_unit_keys": res.get("open_unit_keys") or []}
     else:
         detail = "a Factonio store is unreadable" if code == 503 else res.get("error") or "Done failed"
