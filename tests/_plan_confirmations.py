@@ -54,6 +54,7 @@ class Attempt:
         self.stages: dict[str, dict[str, Any]] = {}
         self.pair: Optional[list[Any]] = None  # the observations of the plan read in progress
         self.wants = self.paused = self.done = False
+        self.overdue = False  # it went on before its release
         self.held = 0  # locks
 
     def at(self, stage: str) -> dict[str, Any]:
@@ -67,11 +68,13 @@ class Attempt:
         return int(self.answered("status") or 0)
 
     def report(self) -> dict[str, Any]:
-        return {"attempt": self.number, "answer": self.answer, **{s: self.stages.get(s, NOT_REACHED) for s in STAGES}}
+        return {"attempt": self.number, "answer": self.answer, "overdue": self.overdue,
+                **{s: self.stages.get(s, NOT_REACHED) for s in STAGES}}
 
 
 class Confirmations:
-    """Requests with the one body ``sent``. `hold` stops some of them once at a named point until `release`."""
+    """Requests with the one body ``sent``. `hold` stops some of them once at a named point until `release`.
+    A step of the schedule that runs out of time fails the test in its own thread, whatever the requests answer."""
 
     def __init__(self, api: Any, fx: Any, sent: dict[str, Any], path: str, count: int = 4) -> None:
         self.fx, self.sent, self.path = fx, sent, path
@@ -97,11 +100,12 @@ class Confirmations:
 
     def _pause(self, point: str) -> None:
         attempt = _CURRENT.get()
-        if attempt is None or attempt.paused or self._go.is_set() or self._held[1] != point \
+        if attempt is None or attempt.paused or attempt.overdue or self._go.is_set() or self._held[1] != point \
                 or attempt.number not in self._held[0]:
             return
         self._changed(attempt, "paused", True)
-        self._go.wait(BOUND_S)
+        attempt.overdue = not self._go.wait(BOUND_S)
+        self._changed(attempt, "paused", False)
 
     def _seen(self, plan: Any) -> dict[str, Any]:
         result, sent = plan.result, self.sent
@@ -217,6 +221,8 @@ class Confirmations:
         self._go.set()
         self.join()
         self._patches.close()
+        if any(attempt.overdue for attempt in self.attempts):
+            raise AssertionError(f"a stopped request went on before its release: {json.dumps(self.report(), sort_keys=True)}")
 
     # --- the schedule ---------------------------------------------------------------------------------------------
 
@@ -257,7 +263,11 @@ class Confirmations:
     def settle(self, *numbers: int) -> None:
         """Until each of these is done, stopped, or waits for a lock while a stopped one holds one."""
         with self._moved:
-            self._moved.wait_for(lambda: all(self._standing(self.attempts[n]) != "moving" for n in numbers), BOUND_S)
+            if self._moved.wait_for(lambda: all(self._standing(self.attempts[n]) != "moving" for n in numbers), BOUND_S):
+                return
+            self.release()
+        self.join()
+        raise AssertionError(f"the requests did not settle: {json.dumps(self.report(), sort_keys=True)}")
 
     def release(self) -> None:
         """Let the stopped ones go on, after noting who overlapped them."""

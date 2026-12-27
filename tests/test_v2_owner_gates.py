@@ -369,6 +369,7 @@ class TestPlanGate(_Case):
                     run.join()
                     report = run.assert_one_decision(self)
                     said = json.dumps(report, sort_keys=True)
+                    self.assertFalse(any(attempt.paused for attempt in run.attempts), said)
                     self.assertTrue(report["overlap"]["stopped"], said)
                     self.assertNotIn("moving", report["overlap"], said)
                     for attempt in report["attempts"]:  # each one judged a whole, stable plan under the locks
@@ -482,6 +483,38 @@ class TestPlanGate(_Case):
             run.run()
             trail.trail_db_path().write_bytes(secret.encode() * 90)
             self.assertEqual(fails(run)["stored"], {"readable": False, "error": "DatabaseError"})
+
+    def test_a_stopped_request_that_goes_on_before_its_release_fails_the_run(self) -> None:
+        """Even when the request itself ends in a refusal the test expects."""
+        from factonio.orchestrator import plan_choice
+
+        with self.assertRaises(AssertionError) as got, self.confirming() as (_, run):
+            def refused(*_: Any, **__: Any) -> Any:
+                run.release()  # while the request is still on its way
+                raise OSError("private-sentinel")
+            run.hold(0, at=OBSERVED)
+            with mock.patch("tests._plan_confirmations.BOUND_S", 0), mock.patch.object(plan_choice, "log_decision_once", refused):
+                run._post(run.attempts[0])
+            report = run.report()
+        self.assertIn(json.dumps(report, sort_keys=True), str(got.exception))
+        self.assertNotIn("private-sentinel", str(got.exception))
+        self.assertEqual((report["overlap"], report["stored"]["count"]), ({"moving": [0, 1, 2, 3]}, 0))
+        self.assertEqual([a["overdue"] for a in report["attempts"]], [True, False, False, False])
+        self.assertEqual([a.status for a in run.attempts], [503, 0, 0, 0])
+
+    def test_a_schedule_that_does_not_settle_fails_with_the_whole_account(self) -> None:
+        with self.confirming() as (_, run):
+            run.hold(0, at=OBSERVED)
+            run.start(0)
+            run.settle(0)
+            with mock.patch.object(run._moved, "wait_for", lambda settled, _: settled()):  # its time is over at once
+                with self.assertRaises(AssertionError) as got:
+                    run.settle(0, 1)  # the second one never started
+            report = run.report()
+            self.assertIn(json.dumps(report, sort_keys=True), str(got.exception))
+            self.assertEqual((report["overlap"], report["stored"]["count"]), ({"stopped": [0], "moving": [1, 2, 3]}, 1))
+            self.assertEqual([a.status for a in run.attempts], [201, 0, 0, 0])
+            self.assertEqual([a["answer"] for a in report["attempts"][1:]], ["missing"] * 3)
 
     def test_a_forged_human_row_approves_nothing(self) -> None:
         with self.ready() as fx:
