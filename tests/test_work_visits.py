@@ -565,7 +565,7 @@ class TestReturnsInChromium(Cases):
         out["the owner tabs meanwhile"] = (back["focus"], then["focus"])
         p.start("used", "tab=work")
         p.page.evaluate("document.querySelector('.fc2-work-detail .fc2-disc-btn').focus()")
-        left = p.look()
+        left = p.rest()
         for held in ((), ("active",), ("detail",)):
             p.back_late(*held)
             back = p.release(*held)
