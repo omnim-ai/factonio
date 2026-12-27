@@ -188,10 +188,10 @@ def _read_board(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any
 def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
     """``{paused, decision, board, released_at}`` of ``workstream`` from its newest pause / resume row, checked against
     board ``conn``, of which it reads hold Cards only; `StateUnknown` when it cannot be established. Cards this very
-    spawn created under its lock hold are not the Workstream's history. While a resume that recorded its row has not finished (`pause_state`), ``decision`` is
-    the pause it resumes and ``resuming`` its resume row. ``board`` is the board the Workstream lives on
-    (`recorded_board`), ``None`` for a Workstream the Trail has never seen, and ``released_at`` when the resume released
-    its pause (`verification.pause.released_at`)."""
+    spawn created under its lock hold are not the Workstream's history. While a resume that recorded its row has not
+    finished (`pause_state`), ``decision`` is the pause it resumes and ``resuming`` its resume row. ``board`` is the
+    board the Workstream lives on (`recorded_board`), ``None`` for a Workstream the Trail has never seen, and
+    ``released_at`` when the resume released its pause (`verification.pause.released_at`)."""
     with board_errors(workstream):
         open_now = open_holds(open_hold_rows(conn, workstream))
     row, known, origin_board, has_origin = pause_row(workstream)

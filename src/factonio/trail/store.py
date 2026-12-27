@@ -544,10 +544,10 @@ def _is_current(conn: sqlite3.Connection) -> bool:
 def _migrate(conn: sqlite3.Connection) -> None:
     """Bring the store up to `SCHEMA_VERSION` (v1 -> ... -> v6) atomically; never downgrade a newer store.
 
-    v3 renames the schema-v2 `metric_snapshots` KPI columns to their canonical names and v4 renames the pre-v4
-    `tenant` column of `decisions` and `metric_snapshots` to `workstream`, both in place (rows and the append-only
-    triggers are preserved); v5 adds the append-only `decision_idempotency` table and v6 `retry_continuations`. `GOVERNING_INDEX` is added to any of
-    them."""
+    v3 renames the schema-v2 `metric_snapshots` KPI columns to their canonical names and v4 renames the pre-v4 `tenant`
+    column of `decisions` and `metric_snapshots` to `workstream`, both in place (rows and the append-only triggers are
+    preserved); v5 adds the append-only `decision_idempotency` table and v6 `retry_continuations`. `GOVERNING_INDEX` is
+    added to any of them."""
     if _is_current(conn):
         return
     conn.execute("BEGIN IMMEDIATE")
