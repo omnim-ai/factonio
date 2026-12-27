@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, normText, tick } from './harness'
+import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, normText, patchHost, tick } from './harness'
 
 type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
@@ -53,6 +53,7 @@ const indexOf = (groups: Record<string, Row[]>, over: Rec = {}) => ({
   active_count: (groups['needs_you'] ?? []).length + (groups['in_progress'] ?? []).length, all_count: 40, decision_count: total(groups['needs_you'] ?? []),
   outside: { ...section([]), decision_count: 0 }, partial: false, ...over,
 })
+const historyOf = (rows: Row[]) => ({ weeks: [{ start: '2026-12-21', count: rows.length, rows }], total_count: rows.length, has_more: false, next_cursor: null, partial: false })
 const FULL = indexOf({ needs_you: [ORCHARD, LOOSE_ROW], in_progress: [row('move')], finished: [FINISHED], idle: [row('old', { created_ms: null })] })
 
 const unit = (key: string, title: string) => ({
@@ -184,7 +185,7 @@ describe('Work: Active', () => {
 
   test('the filter is asked of the server; decisions it cannot place are listed apart', async () => {
     serve(ok(indexOf({ needs_you: [ORCHARD] }, { outside: { ...section([LOOSE_ROW]), decision_count: 1 } })))
-    const m = mountArea('page')
+    const m = mountArea('page', { rest: () => FULL })
     const tree = at(m, `${WORK}&repo=orchard`)
     expect(normText(get(part(tree, 'outside'), n => n.type === 'h3'))).toBe('Needs you, Repository unknown 1 · 1 decision, outside this filter')
     expect(view(tree)[0]).toEqual(['Active 1', 'true'])
@@ -544,8 +545,28 @@ describe('Work: a read that failed or is out of date', () => {
         const m = mountArea('page')
         expect([name, repo, badge(at(m, `${WORK}&ws=fin${repo}`))]).toEqual([name, repo, want])
         expect([name, repo, normText(get(get(list(at(m, `${WORK}&status=all${repo}`)), byAttr('data-ws', 'fin')), hasCls('fc2-badge')))]).toEqual([name, repo, want])
+        if (finished === undefined) continue
+        serve(o => (o.queryKey[3] === 'all' ? ok(historyOf([row('fin', { status: 'waiting', status_label: finished ? 'Finished' : 'Waiting' })])) : index(o)), { items: [...items], detail: () => summary(finished), caps: [...CAPS, 'v2_work_all'] })
+        expect([name, repo, rowOf(list(at(mountArea('page'), `${WORK}&status=all${repo}`)), 'fin').props['title']]).toEqual([name, repo, `Work fin \u00b7 ${want}`])
       }
     }
+  })
+
+  test('a decision recorded here leaves its row in All as it leaves the one in Active; an older backend shows no search', async () => {
+    const caps = [...CAPS, 'v2_work_all']
+    const asked = row(WS, { title: 'Signal Orchard', status: 'needs_you', status_label: 'Needs you', summary: 'Ask a', decision_count: 1, items: [ref(A)] })
+    serve(o => ok(o.queryKey[3] === 'all' ? historyOf([asked]) : indexOf({ needs_you: [asked] })), { items: [A], caps })
+    const m = mountArea('page')
+    const tone = (tree: unknown) => get(rowOf(list(tree), WS), hasCls('fc2-tone')).props['data-tone']
+    let tree = at(m, `${WORK}&status=all&ws=${WS}`)
+    expect([tone(tree), normText(get(list(tree), byAttr('data-part', 'total'))), findAll(list(tree), byAttr('data-filter', 'q')).length]).toEqual(['warn', '1 Workstream', 1])
+    fire(find(get(detail(tree), byAttr('data-id', 'a')), byAttr('data-action', 'run')))
+    await tick()
+    tree = at(m, `${WORK}&status=all&ws=${WS}`)
+    expect([tone(tree), tone(at(m, `${WORK}&ws=${WS}`))]).toEqual(['muted', 'muted'])
+    serve(ok(FULL))
+    tree = show(`${WORK}&status=all`)
+    expect([findAll(list(tree), byAttr('data-filter', 'q')).length, normText(get(list(tree), byAttr('data-part', 'limited')))]).toEqual([0, 'Search and weeks need a newer Factonio backend. The history is listed as before.'])
   })
 
   test('each other read says its own failure once, first or later, and keeps what it had', () => {
@@ -599,5 +620,68 @@ describe('Work: states of the list', () => {
       expect(normText(get(list(tree), byAttr('data-part', 'limited')))).toContain('needs a newer Factonio backend')
       expect([part(tree, 'needs-you') !== null, part(tree, 'workstreams') !== null, shownIds(tree)]).toEqual([true, true, ['a']])
     }
+  })
+})
+
+describe('Work: the reads of the list and of the history', () => {
+  const caps = [...CAPS, 'v2_work_all']
+  const ask = (kind: string) => seen.findLast(o => o.queryKey[2] === 'work' && o.queryKey[3] === kind)
+  const read = (kind: string) => Promise.resolve(ask(kind)?.queryFn({} as never)).then(() => 'read', (e: unknown) => String(e))
+
+  test('an answer without the lists the page draws is a failed read; whatever else it has or lacks is accepted', async () => {
+    const history = historyOf([ORCHARD])
+    const bare = { items: [{}] }
+    const week = (rows: unknown) => ({ ...history, weeks: [{ start: null, count: 1, rows }] })
+    const cases: [string, unknown, string][] = [
+      ...[history, week([bare]), { weeks: [], later: 1 }].map(a => ['all', a, 'read'] as [string, unknown, string]),
+      ...[null, 'text', [], {}, { ...history, weeks: null }, { ...history, weeks: {} }, { ...history, weeks: [null] }, week(undefined), week([null]), week([{ id: 'x' }]), week([{ items: [null] }])].map(a => ['all', a, 'failed'] as [string, unknown, string]),
+      ...[FULL, { groups: [{ kind: 'later', rows: [bare] }], outside: { rows: [] } }].map(a => ['active', a, 'read'] as [string, unknown, string]),
+      ...[null, {}, { ...FULL, groups: null }, { ...FULL, groups: [{ kind: 'idle' }] }, { ...FULL, outside: null }, { ...FULL, outside: { rows: {} } }, { ...FULL, outside: { rows: [{ id: 'x' }] } }].map(a => ['active', a, 'failed'] as [string, unknown, string]),
+    ]
+    for (const [kind, answer, want] of cases) {
+      serve(o => (o.queryKey[3] === 'all' ? LOADING : ok(FULL)), { caps })
+      at(mountArea('page', { rest: () => answer }), `${WORK}&status=all`)
+      const got = await read(kind)
+      expect([kind, answer, got === 'read' ? got : 'failed']).toEqual([kind, answer, want])
+      if (want === 'failed') expect(got).toContain('Factonio sent an answer this page cannot read.')
+    }
+  })
+
+  test('a search that could not read everything says that matches may be missing, never that there is none', () => {
+    const said = (answer: Rec, q: string) => {
+      serve(o => ok(o.queryKey[3] === 'all' ? { ...historyOf([]), ...answer } : FULL), { caps })
+      const m = mountArea('page')
+      const input = get(list(at(m, `${WORK}&status=all`)), byAttr('data-filter', 'q'))
+      ;(input.props['onChange'] as (e: unknown) => void)({ target: { value: q } })
+      ;(get(list(m.render()), byAttr('data-filter', 'q')).props['onKeyDown'] as (e: unknown) => void)({ key: 'Enter' })
+      const tree = list(at(m, `${WORK}&status=all`))
+      const text = (name: string, value: string) => { const hit = find(tree, byAttr(name, value)); return hit === null ? null : normText(hit.node) }
+      expect(findAll(tree, n => ['partial', 'total'].includes(String(n.props['data-part']))).every(h => h.node.props['role'] === 'status')).toBe(true)
+      return [text('data-part', 'partial'), text('data-part', 'total'), text('data-empty', 'workstreams')]
+    }
+    const missing = 'Some plans or other facts could not be read, so matches may be missing.'
+    const help = 'Change the search or a filter, or clear them all.'
+    const one = historyOf([ORCHARD])
+    expect(said({ weeks: [], partial: true }, 'docs')).toEqual([missing, '0 Workstreams found', `No matches found ${help}`])
+    expect(said({ ...one, partial: true }, 'docs')).toEqual([missing, '1 Workstream found', null])
+    expect(said({ weeks: [] }, 'docs')).toEqual([null, '0 Workstreams', `No Workstreams match ${help}`])
+    expect(said({ ...one, partial: true }, '')).toEqual(['Some facts could not be read. A Workstream that may be finished shows its last known status.', '1 Workstream', null])
+  })
+
+  test('the history of one connection or profile is asked of no other, whenever the host asks again', async () => {
+    let profile = 'default'
+    const restore = patchHost({ state: { gatewayProfile: { get: () => profile, subscribe: () => () => undefined } } })
+    try {
+      serve(o => (o.queryKey[3] === 'all' ? LOADING : ok(FULL)), { caps })
+      const m = mountArea('page', { rest: () => historyOf([ORCHARD]) })
+      at(m, `${WORK}&status=all`)
+      const [key, sent] = [ask('all')?.queryKey, () => m.rests.filter(r => r.path.startsWith('/v2/work/all')).length]
+      expect([await read('all'), sent()]).toEqual(['read', 1])
+      profile = 'work' // the host asks again before the page has drawn the switch
+      expect([(await read('all')) === 'read', sent()]).toEqual([false, 1])
+      at(m, `${WORK}&status=all`)
+      expect(ask('all')?.queryKey).not.toEqual(key)
+      expect([await read('all'), sent()]).toEqual(['read', 2])
+    } finally { restore() }
   })
 })

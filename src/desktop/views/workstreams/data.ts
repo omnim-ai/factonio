@@ -46,8 +46,8 @@ export function useWorkstreamList(ctx: PluginContext, f: ListFilters) {
 }
 
 /** One workstream's detail (`GET /v2/workstreams/{ws}`). */
-export const useWorkstreamDetail = (ctx: PluginContext, ws: string) =>
-  useV2Query<WorkstreamDetailResponse>(ctx, { queryKey: v2Key('workstream', ws), queryFn: () => getWorkstream(ctx, ws) })
+export const useWorkstreamDetail = (ctx: PluginContext, ws: string, enabled = true) =>
+  useV2Query<WorkstreamDetailResponse>(ctx, { queryKey: v2Key('workstream', ws), queryFn: () => getWorkstream(ctx, ws), enabled })
 
 interface Keyset { readonly next_cursor: string | null; readonly has_more: boolean }
 interface Older<P> { readonly sig: string; readonly after: string; readonly pages: readonly P[] }

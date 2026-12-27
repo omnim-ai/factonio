@@ -169,15 +169,19 @@ def read_ready(kind: str, entity_keys: Optional[Iterable[str]] = None, *,
 
 
 def read_ready_details(kind: str, entity_keys: Optional[Iterable[str]] = None, *,
-                       db_path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+                       db_path: Optional[Path] = None, unread: Optional[set[str]] = None) -> dict[str, dict[str, Any]]:
     """`read_ready` plus row context: ``{entity_key: {"payload", "fields", "created_at", "updated_at"}}``.
 
     ``fields`` are the row's stored (already scrubbed) input fields with any barrier-tainted key or value
-    dropped. Same fail-closed, read-only contract as `read_ready`.
+    dropped. Same fail-closed, read-only contract as `read_ready`; an optional ``unread`` sink receives ``kind`` when
+    ``{}`` stands for this very read having failed (a store that does not exist holds no row: nothing failed).
     """
     core.normalize_kind(kind)
     keys = None if entity_keys is None else sorted({k for k in entity_keys if isinstance(k, str)})
-    return {} if keys == [] else _read_ready_rows(kind, keys, db_path)
+    rows = {} if keys == [] else _read_ready_rows(kind, keys, db_path)
+    if rows is None and unread is not None:
+        unread.add(kind)
+    return rows or {}
 
 
 _TOKEN_SELECT = "SELECT kind, entity_key, input_digest, status, updated_at FROM summaries"
@@ -238,11 +242,18 @@ def _public_fields(input_json: Any) -> dict[str, Any]:
     return {k: v for k, v in fields.items() if not core.references_holdout([k, v])}
 
 
-@fail_closed({})
-def _read_ready_rows(kind: str, keys: Optional[list[str]], db_path: Optional[Path]) -> dict[str, dict[str, Any]]:
+@fail_closed(None)
+def _read_ready_rows(kind: str, keys: Optional[list[str]], db_path: Optional[Path]) -> Optional[dict[str, dict[str, Any]]]:
+    """The rows by entity; ``None`` when the store exists but could not be read."""
     out: dict[str, dict[str, Any]] = {}
     with _reading(db_path) as conn:
-        for row in [] if conn is None else _ready_rows(conn, kind, keys):
+        if conn is None:
+            try:
+                resolve_db_path(db_path).stat()
+            except FileNotFoundError:
+                return out
+            return None
+        for row in _ready_rows(conn, kind, keys):
             value = _decode(kind, row["output_json"])
             if value is not None:
                 out[row["entity_key"]] = {"payload": value, "fields": _public_fields(row["input_json"]),

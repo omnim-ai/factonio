@@ -44,9 +44,9 @@ def _text(value: Any) -> Optional[str]:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _read(kind: str, keys: Iterable[str]) -> Details:
-    wanted = sorted({k for k in keys if k})
-    return _facade().read_summary_details(kind, wanted) if wanted else {}
+def _read(kind: str, keys: Iterable[str], unread: Optional[set[str]] = None) -> Details:
+    wanted, sink = sorted({k for k in keys if k}), {} if unread is None else {"unread": unread}
+    return _facade().read_summary_details(kind, wanted, **sink) if wanted else {}
 
 
 def card_phase(card: Mapping[str, Any]) -> Optional[str]:
@@ -148,14 +148,14 @@ WorkstreamKeys = dict[str, dict[str, str]]
 
 
 def _enrich_workstreams(cards: list[dict[str, Any]], workstreams: dict[str, dict[str, Any]],
-                        keys_out: Optional[dict[str, WorkstreamKeys]] = None) -> None:
+                        keys_out: Optional[dict[str, WorkstreamKeys]] = None, unread: Optional[set[str]] = None) -> None:
     by_workstream: dict[Any, list[dict[str, Any]]] = {}
     for card in cards:
         by_workstream.setdefault(card.get("workstream"), []).append(card)
     keys = {workstream: _workstream_keys(by_workstream.get(workstream, []), workstream) for workstream in workstreams}
     if keys_out is not None:
         keys_out.update(keys)
-    names = _read("workstream_name", workstreams)
+    names = _read("workstream_name", workstreams, unread)
     details = {
         field: _read(kind, (ent for per in keys.values() for ent in per[field].values()))
         for field, kind in _WORKSTREAM_KINDS.items()
@@ -199,10 +199,11 @@ def _enrich_cards(cards: list[dict[str, Any]], run_starts: Mapping[str, Optional
 
 def enrich_with_summaries(cards: list[dict[str, Any]], workstreams: dict[str, dict[str, Any]],
                           run_starts: Mapping[str, Optional[float]],
-                          keys_out: Optional[dict[str, WorkstreamKeys]] = None) -> None:
+                          keys_out: Optional[dict[str, WorkstreamKeys]] = None, unread: Optional[set[str]] = None) -> None:
     """Add the additive summary fields in place (``run_starts``: card id -> latest run start); an optional
-    ``keys_out`` sink receives each workstream's `_workstream_keys` (for `summary_read_set`)."""
-    _enrich_workstreams(cards, workstreams, keys_out)
+    ``keys_out`` sink receives each workstream's `_workstream_keys` (for `summary_read_set`), an optional
+    ``unread`` one ``workstream_name`` when the read of the display names failed."""
+    _enrich_workstreams(cards, workstreams, keys_out, unread)
     _enrich_cards(cards, run_starts)
 
 

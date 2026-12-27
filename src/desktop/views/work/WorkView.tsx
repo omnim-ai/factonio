@@ -1,8 +1,9 @@
 // The `Work` tab (`?tab=work`, aliases `inbox` and `workstreams`): Active (what needs the owner and what is moving) or, with
-// a `status`, All (the whole history), under one Repository filter, beside the selected gate (`item`) or the Inspector
+// a `status`, All (the whole history, searched), under one Repository filter, beside the selected gate (`item`) or the Inspector
 // (`ws` [+ `unit`, `stage`]). From a 1100 px container the two sit side by side, each scrolling on its own; below it the
 // list shows alone until something is picked, then the detail alone with `Back to Work` (CSS, `data-picked`).
 import type { PluginContext } from '@hermes/plugin-sdk'
+import type { ReactNode } from 'react'
 import { useActionExecutor } from '../../api/actions'
 import { useKeptForms } from '../../api/carried'
 import { useStatusQuery } from '../../api/live'
@@ -10,9 +11,12 @@ import { answerEndsFor, useAnswerEnds, useShownAfter } from '../../api/workerAns
 import { laneOf } from '../../api/lanes'
 import { navigatePage, useRoute } from '../../api/routes'
 import { useEffect, useState } from '../../api/runtime'
+import { useRequestScope } from '../../api/scope'
+import { hasCapability } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
+import type { Keep } from '../../components/Disclosure'
 import type { InboxItemV2, WorkRowV2 } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
 import { ItemLinks } from '../inbox/InboxItem'
@@ -22,16 +26,19 @@ import { AnswerReceipt } from '../inbox/WorkerAnswer'
 import { Inspector } from '../workstreams/Inspector'
 import { useWorkstreamsRoute } from '../workstreams/route'
 import type { Go, WsRoute } from '../workstreams/route'
-import { useRepos } from '../workstreams/data'
+import { useRepos, useTaxonomy, useWorkstreamDetail } from '../workstreams/data'
 import { RepoSelect, WorkstreamsList } from '../workstreams/WorkstreamsList'
 import { ActiveList } from './ActiveList'
-import type { Folds } from './ActiveList'
+import { AllFilters, AllList } from './AllList'
+import { searchOf, useHistory } from './allData'
 import { useActiveIndex, useWorkActive } from './data'
 import type { ActiveIndex } from './data'
-import { useArrival, usePanes } from './panes'
-import type { Place, Selection } from './panes'
+import { newPanes, openerFor, usePanes } from './panes'
+import type { Reads, Selection } from './panes'
 import { ReadNotes, heldQuery } from './ReadNotes'
 import type { Read } from './ReadNotes'
+import { useVisit } from './visits'
+import type { Place, Visited } from './visits'
 
 /** The `status` of All without a status filter; no `status` is Active. */
 const ANY_STATUS = 'all'
@@ -40,9 +47,9 @@ const BackToWork = ({ onBack }: { onBack: () => void }) =>
   <button type="button" className="fc2-link fc2-work-back" data-action="back-to-work" onClick={onBack}>{'Back to Work'}</button>
 
 /** A gate: its intervention card (the card's actions, drafts and supporting material), then its ways out. */
-function GateDetail({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
+function GateDetail({ ctx, item, keep }: { ctx: PluginContext; item: InboxItemV2; keep: Keep }) {
   return <article className="fc2-work-item" data-needs={item.needs_you ? 'true' : 'false'} data-lane={laneOf(item)} data-id={item.id} data-kind={item.kind}>
-    <InterventionCard key="card" ctx={ctx} item={item} />
+    <InterventionCard key="card" ctx={ctx} item={item} keep={keep} />
     <ItemLinks key="links" ctx={ctx} item={item} />
   </article>
 }
@@ -64,7 +71,7 @@ function ClosedGate({ ctx, id, unsure }: { ctx: PluginContext; id: string; unsur
 
 /** The routed (or default) gate from the global inbox; a link to a gate that has since closed says so. `asked`: the list
  * still asks for a gate this inbox does not hold. */
-function SelectedGate({ ctx, id, asked }: { ctx: PluginContext; id: string; asked: boolean }) {
+function SelectedGate({ ctx, id, asked, keep }: { ctx: PluginContext; id: string; asked: boolean; keep: Keep }) {
   const { status, inbox, paused } = useGlobalInbox(ctx)
   return <CapabilityGate status={status} requires={['v2_inbox']} surface="This gate" onRetry={() => { void status.refetch() }}>
       {() => <>
@@ -73,7 +80,7 @@ function SelectedGate({ ctx, id, asked }: { ctx: PluginContext; id: string; aske
           {data => {
             const item = data.items.find(i => i.id === id)
             // Keyed by gate: switching gates resets gate-local state (open disclosures, a draft's status, the detail page).
-            return item === undefined ? <ClosedGate key={id} ctx={ctx} id={id} unsure={inbox.isError || paused || asked} /> : <GateDetail key={item.id} ctx={ctx} item={item} />
+            return item === undefined ? <ClosedGate key={id} ctx={ctx} id={id} unsure={inbox.isError || paused || asked} /> : <GateDetail key={item.id} ctx={ctx} item={item} keep={keep} />
           }}
         </ScreenState>
       </>}
@@ -88,7 +95,7 @@ function Detail({ ctx, sel, index, route, go, place, onBack }: { ctx: PluginCont
   if (sel === null) return <Calm title="Nothing is selected" help="Pick a gate or a workstream on the left." />
   return <>
     <BackToWork key="back" onBack={onBack} />
-    {'item' in sel ? <SelectedGate key="d" ctx={ctx} id={sel.item} asked={index?.unlisted.has(sel.item) === true} /> : <Inspector key="d" ctx={ctx} ws={sel.ws} route={route} go={goIn(sel.ws, go)} place={place} />}
+    {'item' in sel ? <SelectedGate key="d" ctx={ctx} id={sel.item} asked={index?.unlisted.has(sel.item) === true} keep={place} /> : <Inspector key="d" ctx={ctx} ws={sel.ws} route={route} go={goIn(sel.ws, go)} place={place} />}
   </>
 }
 
@@ -107,6 +114,8 @@ function useHeldRow(rows: readonly WorkRowV2[]): WorkRowV2 | undefined {
 }
 
 type View = 'active' | 'all' | 'limited'
+
+const viewOf = (served: boolean, status: string | null): View => (!served ? 'limited' : status === null ? 'active' : 'all')
 
 const gateTarget = (item: string | null | undefined): Selection => (item == null ? null : { item })
 
@@ -139,14 +148,15 @@ function useSelection(ctx: PluginContext, view: View, index: ActiveIndex | null)
 const SECTIONS = ['needs_you', 'in_progress', 'finished', 'idle', 'maintenance'] as const
 
 /** The row a selection belongs to: its Workstream's, else the one holding the selected item. */
-function rowOf(sel: Selection, index: ActiveIndex | null): string | null {
+function rowOf(sel: Selection, index: ActiveIndex | null, view: View): string | null {
+  if (view === 'all' && sel !== null && 'ws' in sel) return sel.ws // Every Workstream has a row in All.
   if (sel === null || index === null) return null
   const rows = [...SECTIONS.flatMap(kind => index.group(kind).rows), ...index.outside.rows]
   return rows.find(r => ('ws' in sel ? r.workstream === sel.ws : r.items.some(i => i.id === sel.item)))?.id ?? null
 }
 
-/** All: the history and its status filter, whose route says `all` where the list says none. */
-function History({ ctx, route, go, current }: { ctx: PluginContext; route: WsRoute; go: Go; current: { ws: string | null; unit: string | null } }) {
+/** All on a backend without its search: the history and its status filter, whose route says `all` where the list says none. */
+function OlderHistory({ ctx, route, go, current }: { ctx: PluginContext; route: WsRoute; go: Go; current: { ws: string | null; unit: string | null } }) {
   const toAll: Go = next => go('status' in next ? { ...next, status: next.status ?? ANY_STATUS } : next)
   return <WorkstreamsList ctx={ctx} route={{ ...route, status: route.status === ANY_STATUS ? null : route.status }} go={toAll} current={current} shared />
 }
@@ -169,11 +179,12 @@ function Limited({ ctx, sel, route, go, onPick }: { ctx: PluginContext; sel: Sel
 
 const currentOf = (sel: Selection) => (sel !== null && 'ws' in sel ? sel : { ws: null, unit: null })
 
-interface ToolbarProps { ctx: PluginContext; view: View; index: ActiveIndex | null; repo: string | null; onView: (view: string) => void; onRepo: (repo: string | null) => void }
+interface ToolbarProps { ctx: PluginContext; view: View; index: ActiveIndex | null; repo: string | null; onView: (view: string) => void; onRepo: (repo: string | null) => void; children?: ReactNode }
 
-const Toolbar = ({ ctx, view, index, repo, onView, onRepo }: ToolbarProps) => <div className="fc2-filters fc2-work-bar">
+const Toolbar = ({ ctx, view, index, repo, onView, onRepo, children }: ToolbarProps) => <div className="fc2-filters fc2-work-bar">
   <Seg key="v" label="View" value={view} onChange={onView} options={[{ value: 'active', label: 'Active', count: index?.active ?? null }, { value: 'all', label: 'All', count: index?.all ?? null }]} />
   <RepoSelect key="r" ctx={ctx} value={repo} onChange={onRepo} />
+  {children}
 </div>
 
 /** The list pane's reads: the status it is gated by, the index (its rows, and the counts beside All), the Repositories of
@@ -190,67 +201,120 @@ function ListReads({ ctx, view, query, paused, repo, selected, onAll }: {
   return <ReadNotes reads={[...index, { id: 'repos', what: 'the Repositories', query: repos }, ...known]} paused={paused && view === 'active'} />
 }
 
-/** The disclosures of the shown Workstream's detail (kept in `folds`, by Workstream) and the Unit last opened in it.
- * Both are Maps: a name from the route is never a property name. */
-function usePlace(sel: Selection, selected: string | null, stage: string | null, folds: Folds, onFold: (name: string, open: boolean) => void) {
-  const [from, setFrom] = useState<ReadonlyMap<string, string>>(new Map())
-  const { ws, unit } = sel !== null && 'ws' in sel ? sel : { ws: null, unit: null }
-  useEffect(() => { if (ws !== null && unit !== null) setFrom(f => new Map(f).set(ws, unit)) }, [ws, unit])
-  const named = (name: string) => `${ws ?? ''}\u0000${name}`
-  const onOwn: Place['onFold'] = (name, open) => onFold(named(name), open)
-  const arrival = useArrival({ shown: selected ?? '', ws, unit, stage }, onOwn)
-  const { link, aim } = arrival
-  const place: Place = { fold: name => folds.get(named(name)), onFold: arrival.onHand, from: ws === null ? null : from.get(ws) ?? null, link, aim }
-  return { place, arrival }
-}
-
 /** A move that only changes what is listed. */
 const isFilter = (next: Partial<WsRoute>): boolean => next.ws === undefined && next.unit === undefined && next.stage === undefined
 
-export function WorkView({ ctx }: { ctx: PluginContext }) {
+interface Filters { readonly status: string | null; readonly repo: string | null }
+
+/** What changes the route: from the detail (`go`), from the list, and its filters, which never change what is selected. */
+function useMoves(ctx: PluginContext, { sel, view, visited }: { sel: Selection; view: View; visited: Visited }) {
   const [route, goTo] = useWorkstreamsRoute()
   const { item } = useRoute()
-  const { query, paused, served } = useWorkActive(ctx, route.repo)
-  const index = useActiveIndex(ctx, route.repo, query)
-  const view: View = !served ? 'limited' : route.status === null ? 'active' : 'all'
-  const { sel, picked } = useSelection(ctx, view, index)
-  const [folds, setFolds] = useState<Folds>(new Map())
-  const [history, setHistory] = useState(ANY_STATUS)
-  const filters = { status: route.status, repo: route.repo }
-  const row = rowOf(sel, index)
-  const onFold = (name: string, open: boolean) => setFolds(f => new Map(f).set(name, open))
-  const selected = sel === null ? null : JSON.stringify(sel)
-  const { place, arrival } = usePlace(sel, selected, route.stage, folds, onFold)
-  const panes = usePanes(selected, row, picked, arrival)
-  useKeptForms(ctx)
+  const { tell, setAll, all } = visited
+  const filters: Filters = { status: route.status, repo: route.repo }
   const leave = (to: Parameters<typeof navigatePage>[0]) => { answerEndsFor(ctx).forgetSettled(); navigatePage(to) }
   const go: Go = next => {
     // Into a Unit of the shown Workstream and back is no leaving: what was just answered there stays said.
     if (sel === null || !('ws' in sel) || next.ws !== sel.ws) answerEndsFor(ctx).forgetSettled()
-    if (isFilter(next)) arrival.tell({ kind: 'filter' }, () => goTo(next))
-    else if (next.unit != null) arrival.tell({ opener: panes.openerFor(next.unit) }, () => goTo(next))
+    if (isFilter(next)) tell({ kind: 'filter' }, () => goTo(next))
+    else if (next.unit != null) tell({ opener: openerFor(next.unit) }, () => goTo(next))
     else goTo(next)
   }
-  // The view and the Repository change what is listed, never what is selected.
-  const relist = (next: Partial<typeof filters>) => arrival.tell({ kind: 'filter' }, () => leave({ tab: 'work', ...route, item, ...next }))
-  const onView = (next: string) => {
-    if (next === view) return
-    if (route.status !== null) setHistory(route.status)
-    relist({ status: next === 'all' ? history : null })
+  const relist = (next: Partial<Filters>, clear = false) => tell({ kind: 'filter', clear }, () => leave({ tab: 'work', ...route, item, ...next }))
+  return {
+    route, go,
+    onPick: (to: { readonly item?: string; readonly ws?: string }) => leave({ tab: 'work', ...filters, ...to }),
+    onRepo: (repo: string | null) => relist({ repo }),
+    onStatus: (status: string | null) => relist({ status: status ?? ANY_STATUS }),
+    onView: (next: string) => {
+      if (next === view) return
+      if (route.status !== null) setAll(a => ({ ...a, status: route.status }))
+      relist({ status: next === 'all' ? all.status ?? ANY_STATUS : null })
+    },
+    onClear: () => {
+      if (route.repo !== null || route.status !== ANY_STATUS) relist({ repo: null, status: ANY_STATUS }, true)
+      else setAll(a => ({ ...a, typed: '', asked: '' }))
+    },
   }
-  const onRepo = (repo: string | null) => relist({ repo })
+}
+
+/** The status All is filtered by; one this backend does not know filters nothing. */
+function useStatusFilter(ctx: PluginContext, status: string | null): string | null {
+  const known = useTaxonomy(ctx)?.workstream_statuses.map(e => e.code)
+  return status === ANY_STATUS || (known !== undefined && !known.includes(status ?? '')) ? null : status
+}
+
+/** All, while it is shown: its filters for the toolbar, and the history by week, or on an older backend as it was. */
+function useAll(ctx: PluginContext, isShown: boolean, { moves, sel, row, visited: { all, setAll }, toRow }: { moves: ReturnType<typeof useMoves>; sel: Selection; row: string | null; visited: Visited; toRow: (index: number) => void }) {
+  const { route, go } = moves
+  const status = useStatusFilter(ctx, route.status)
+  const q = searchOf(all.asked)
+  const history = useHistory(ctx, isShown ? { repo: route.repo, status, q } : null, all, setAll)
+  if (!isShown) return { filters: null, list: null, read: null }
+  if (!history.isServed) {
+    return { filters: null, read: null, list: <>
+      <p key="n" className="fc2-help" role="status" data-part="limited">{'Search and weeks need a newer Factonio backend. The history is listed as before.'}</p>
+      <OlderHistory key="all" ctx={ctx} route={route} go={go} current={currentOf(sel)} />
+    </> }
+  }
+  return {
+    read: { data: history.data, isFetching: history.query.isFetching || history.isGrowing, isError: history.query.isError },
+    filters: <AllFilters ctx={ctx} all={all} setAll={setAll} status={status} onStatus={moves.onStatus} onClear={moves.onClear} />,
+    list: <AllList ctx={ctx} all={all} history={history} repo={route.repo} filtered={route.repo !== null || status !== null || q !== ''} current={row} toRow={toRow} onPick={r => moves.onPick(targetOf(r))} />,
+  }
+}
+
+type PaneRead = Pick<Read['query'], 'data' | 'isError'> & { readonly isFetching?: boolean }
+
+const readsOf = (ids: readonly string[], reads: readonly PaneRead[]): Reads =>
+  ({ ids, isDrawn: reads.every(r => r.data !== undefined), isRest: reads.every(r => r.isFetching !== true && !r.isError) })
+
+/** The reads that decide the rows and the height of each pane; `list`: the list's own (`id`), none on an older backend. */
+function usePaneReads(ctx: PluginContext, sel: Selection, id: 'index' | 'history', list: PaneRead | null): { list: Reads; detail: Reads } {
+  const { status, inbox, enabled } = useGlobalInbox(ctx)
+  const repos = useRepos(ctx)
+  const ws = currentOf(sel).ws
+  const { query } = useWorkstreamDetail(ctx, ws ?? '', ws !== null && hasCapability(status.data, 'v2_workstreams'))
+  const listed = [status, ...(list === null ? [] : [list])]
+  const rows = readsOf(['status', id], listed)
+  // The note of a failed Repository read stands above the rows, which do not need it.
+  return { list: { ...rows, isRest: rows.isRest && !repos.isFetching }, detail: sel === null ? rows : readsOf(['status', 'inbox', 'detail'], [status, ...(enabled ? [inbox] : []), ...(ws === null ? [] : [query])]) }
+}
+
+/** Another connection or profile is another page, on what its own visits kept. */
+export function WorkView({ ctx }: { ctx: PluginContext }) {
+  const [isOpen, setOpen] = useState(false)
+  useEffect(() => { setOpen(true) }, [])
+  return <Work key={useRequestScope()} ctx={ctx} isSwitch={isOpen} />
+}
+
+function Work({ ctx, isSwitch }: { ctx: PluginContext; isSwitch: boolean }) {
+  const { repo, status, stage, section } = useRoute()
+  const { query, paused, served } = useWorkActive(ctx, repo)
+  const index = useActiveIndex(ctx, repo, query)
+  const view = viewOf(served, status)
+  const { sel, picked } = useSelection(ctx, view, index)
+  const selected = sel === null ? null : JSON.stringify(sel)
+  const visited = useVisit(ctx, { shown: selected ?? '', ...currentOf(sel), stage, section }, isSwitch)
+  const row = rowOf(sel, index, view)
+  const [panes] = useState(newPanes)
+  const { arrival } = visited
+  const moves = useMoves(ctx, { sel, view, visited })
+  const { route, go, onRepo } = moves
+  useKeptForms(ctx)
+  const { filters, list, read } = useAll(ctx, view === 'all', { moves, sel, row, visited, toRow: index => { panes.toRow(arrival, index) } })
+  const reads = usePaneReads(ctx, sel, view === 'active' ? 'index' : 'history', view === 'active' ? query : read)
+  usePanes({ selected, picked, movesList: view === 'all', rowOf: s => rowOf(s === null ? null : JSON.parse(s) as Selection, index, view), ...reads }, visited, panes)
   return <div className="fc2-work" data-picked={picked ? 'true' : 'false'} data-view={view}>
-    <div key="list" ref={panes.listRef} className="fc2-work-list" tabIndex={-1} role="region" aria-label="Work list" onScroll={panes.onScroll}>
-      {view === 'limited' ? <Limited key="limited" ctx={ctx} sel={sel} route={route} go={go} onPick={id => leave({ tab: 'work', ...filters, item: id })} />
-        : <Toolbar key="bar" ctx={ctx} view={view} index={index} repo={route.repo} onView={onView} onRepo={onRepo} />}
-      <ListReads key="reads" ctx={ctx} view={view} query={query} paused={paused} repo={route.repo} selected={sel !== null} onAll={() => onRepo(null)} />
-      {view === 'all' ? <History key="all" ctx={ctx} route={route} go={go} current={currentOf(sel)} /> : null}
-      {view === 'active' ? <ActiveList key="active" ctx={ctx} query={query} fresh={!query.isError && !paused} index={index} repo={route.repo} current={row} picked={picked}
-        folds={folds} onFold={onFold}
-        onPick={r => leave({ tab: 'work', ...filters, ...targetOf(r) })} /> : null}
+    <div key="list" ref={panes.listRef} className="fc2-work-list" tabIndex={-1} role="region" aria-label="Work list" onFocus={() => { visited.note({ inDetail: false }) }} onScroll={() => { panes.scrolled(arrival, 'list') }}>
+      {view === 'limited' ? <Limited key="limited" ctx={ctx} sel={sel} route={route} go={go} onPick={id => moves.onPick({ item: id })} />
+        : <Toolbar key="bar" ctx={ctx} view={view} index={index} repo={repo} onView={moves.onView} onRepo={onRepo}>{filters}</Toolbar>}
+      <ListReads key="reads" ctx={ctx} view={view} query={query} paused={paused} repo={repo} selected={sel !== null} onAll={() => onRepo(null)} />
+      {view === 'all' ? <div key="all">{list}</div> : null}
+      {view === 'active' ? <ActiveList key="active" ctx={ctx} query={query} fresh={!query.isError && !paused} index={index} repo={repo} current={row} picked={picked} keep={visited.list} onPick={r => moves.onPick(targetOf(r))} /> : null}
     </div>
-    <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work" onScroll={panes.onDetailScroll}>
-      <Detail ctx={ctx} sel={sel} index={index} route={route} go={go} place={place} onBack={() => leave({ tab: 'work', ...filters })} />
+    <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work" onFocus={() => { visited.note({ inDetail: true }) }} onScroll={() => { panes.scrolled(arrival, 'top') }}>
+      <Detail ctx={ctx} sel={sel} index={index} route={route} go={go} place={visited.place} onBack={() => moves.onPick({})} />
     </div>
   </div>
 }

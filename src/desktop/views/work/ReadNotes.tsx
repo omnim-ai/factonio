@@ -23,8 +23,9 @@ export interface Read {
 
 const again = (reads: readonly Read[]) => () => { for (const r of reads) void r.query.refetch() }
 
-export const RetryRead = ({ onRetry }: { onRetry: () => void }) =>
-  <button type="button" className="fc2-btn" data-action="retry-read" onClick={onRetry}>{'Retry'}</button>
+/** `reads`: the ids of what it reads again. */
+export const RetryRead = ({ reads, onRetry }: { reads: readonly string[]; onRetry: () => void }) =>
+  <button type="button" className="fc2-btn" data-action="retry-read" data-reads={reads.join(' ')} onClick={onRetry}>{'Retry'}</button>
 
 function Failed({ read }: { read: Read }) {
   const { message } = parseV2Error(read.query.error)
@@ -32,7 +33,7 @@ function Failed({ read }: { read: Read }) {
   const instead = !kept && read.whole === true
   return <div className={instead ? 'fc2-state' : 'fc2-note fc2-read-note'} data-state="error" role="alert" data-read={read.id} data-twice={read.twice === true ? 'true' : undefined}>
     <p key="m" className="fc2-state-msg" data-part="list-error">{instead ? message : `Could not ${kept ? 'refresh' : 'read'} ${read.what}: ${message}`}</p>
-    <RetryRead key="r" onRetry={again([read])} />
+    <RetryRead key="r" reads={[read.id]} onRetry={again([read])} />
     {read.more ?? null}
   </div>
 }
@@ -41,7 +42,7 @@ export function ReadNotes({ reads, paused }: { reads: readonly Read[]; paused: b
   return <>
     {reads.filter(r => r.query.isError).map(r => <Failed key={r.id} read={r} />)}
     {paused && reads.some(r => r.query.data !== undefined)
-      ? <div key="paused" className="fc2-note fc2-read-note" role="status" data-read="paused"><span key="t">{PAUSED_NOTE}</span><RetryRead key="r" onRetry={again(reads)} /></div> : null}
+      ? <div key="paused" className="fc2-note fc2-read-note" role="status" data-read="paused"><span key="t">{PAUSED_NOTE}</span><RetryRead key="r" reads={reads.map(r => r.id)} onRetry={again(reads)} /></div> : null}
   </>
 }
 
