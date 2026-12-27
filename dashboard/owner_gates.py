@@ -24,6 +24,7 @@ _schemas = bootstrap.schemas
 _config = importlib.import_module(f"{_PKG}.config.config")
 _validators = importlib.import_module(f"{_PKG}.foundation.validators")
 _orchestrator = importlib.import_module(f"{_PKG}.orchestrator")
+_plan_choice = importlib.import_module(f"{_PKG}.orchestrator.plan_choice")
 _plan_feedback = importlib.import_module(f"{_PKG}.orchestrator.plan_feedback")
 _gates = importlib.import_module(f"{_PKG}.orchestrator.desktop_gates")
 _retry_limit = importlib.import_module(f"{_PKG}.orchestrator.retry_limit")
@@ -86,7 +87,7 @@ def _responses(model: Any, *codes: int) -> dict[int | str, dict[str, Any]]:
 
 
 def _attempt(write: Callable[[], Any], unknown: tuple[type[Exception], ...], unavailable: tuple[type[Exception], ...],
-             refused: tuple[type[Exception], ...]) -> Any:
+             refused: tuple[type[Exception], ...], unconfirmed: str = UNCONFIRMED) -> Any:
     """``write()`` with its refusals as ``404``, ``503`` and ``409``. Any other failure is reported as unconfirmed: a
     commit may have happened, so it never claims that nothing was recorded."""
     try:
@@ -96,11 +97,11 @@ def _attempt(write: Callable[[], Any], unknown: tuple[type[Exception], ...], una
     except unknown as exc:
         _refused(404, exc, UNKNOWN)
     except unavailable as exc:
-        _refused(503, exc, UNCONFIRMED)
+        _refused(503, exc, unconfirmed)
     except refused as exc:
         _refused(409, exc, CHANGED)
     except Exception:  # its own text can name host paths or stores
-        raise v2_error(503, "store_unavailable", UNCONFIRMED) from None
+        raise v2_error(503, "store_unavailable", unconfirmed) from None
 
 
 def _answer(model: Any, response: Response, result: dict[str, Any]) -> dict[str, Any]:
@@ -128,14 +129,14 @@ def plan_decision(request: Request, response: Response, payload: Any = _BODY) ->
         except _plan_rules.PlanRefused as exc:
             _refused(422, Exception(str(exc).replace("--why", "why")), "why cannot be sent to Define as written.")
     result = _attempt(lambda: _gates.record_desktop_choice(repo["slug"], workstream, pins, why),
-                      (_plan_rules.PlanNotFound,), (_plan_rules.PlanUnavailable,), (_plan_rules.PlanRefused,))
+                      (_plan_rules.PlanNotFound,), (_plan_rules.PlanUnavailable,), (_plan_rules.PlanRefused,),
+                      _plan_choice.DESKTOP_UNCONFIRMED)
     message, reason = _RECORDED[result["replayed"]], result.pop("pending_reason", None)
     if "revision_card_id" in result:
         card_id = result["revision_card_id"]
         result["delivery"] = "pending" if card_id is None else "delivered"
         message = f"{message} Define Card {card_id} delivers your request." if card_id is not None else (
-            f"Your request is recorded, but no Define Card delivers it yet. {reason} Confirm the same request again to "
-            "deliver it.")
+            f"No Define Card delivers your request yet. {reason} Confirm the same request again to deliver it.")
     return _answer(_schemas.PlanDecisionResponse, response, {**result, "message": message})
 
 

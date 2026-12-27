@@ -100,10 +100,12 @@ def emit_json(data: Any) -> None:
     print(json.dumps(data, indent=2, default=str))
 
 
-def emit_error_and_exit(message: Any, as_json: bool, *, stream: Any = None, code: int = 1) -> NoReturn:
-    """Report a fail-closed CLI error as ``{"ok": false, "error": ...}`` JSON or ``Error: ...`` text; exit ``code``."""
+def emit_error_and_exit(message: Any, as_json: bool, *, stream: Any = None, code: int = 1,
+                        **fields: Any) -> NoReturn:
+    """Report a fail-closed CLI error as ``{"ok": false, "error": ...}`` JSON (with ``fields``) or ``Error: ...`` text; exit
+    ``code``."""
     if as_json:
-        print(json.dumps({"ok": False, **refusal_fields(message), "error": str(message)}, indent=2))
+        print(json.dumps({"ok": False, **refusal_fields(message), **fields, "error": str(message)}, indent=2))
     else:
         print(f"Error: {message}", file=stream if stream is not None else sys.stderr)
     sys.exit(code)

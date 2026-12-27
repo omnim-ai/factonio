@@ -21,9 +21,9 @@ from ..verification.plan_pins import pinned_choice, plan_pins
 from ..verification.plan_review import DESKTOP, REQUEST_CHANGES, Plan, PlanRefused
 from ..verification.promise_wait import promise_pins
 from ..verification.retry_assessment import newest_run_id
-from .common import facade
-from .plan_choice import STALE, commit_choice
-from .plan_revision import deliver_recorded, original_brief, require_owner_process
+from .plan_choice import STALE, before_recording, commit_choice
+from .plan_review import plan_target
+from .plan_revision import UNDELIVERED, deliver_recorded, original_brief, require_owner_process
 from .retry_limit import RetryDecisionConflict, RetryStoreUnavailable, record_promise_approval
 
 MOVED_WAIT = ("The amendment Card, its question or its promise changed since it was shown; nothing was recorded. Review "
@@ -42,15 +42,20 @@ def record_desktop_choice(repo_slug: str, workstream: str, pins: Mapping[str, An
         if prior is None and plan_pins(live, choice) != dict(pins):
             raise PlanRefused(STALE)
         if prior is None and why is not None:
-            original_brief(live)  # a request that could never be delivered is refused before it is recorded
+            with before_recording():
+                original_brief(live)  # a request that could never be delivered is refused before it is recorded
         return prior
 
-    target = facade().current_plan(repo_slug, workstream).target
+    with before_recording():
+        target = plan_target(repo_slug, workstream)
     decision_id, replayed = commit_choice(target, choice, why, DESKTOP, standing)
     out = {"decision_id": decision_id, "workstream": workstream, "replayed": replayed}
     if choice != REQUEST_CHANGES:
         return out
-    card_id, reason = deliver_recorded(target, str(pins["version"]), decision_id)
+    try:
+        card_id, reason = deliver_recorded(target, str(pins["version"]), decision_id)
+    except Exception:  # even a host programming error may not take back the recorded decision
+        card_id, reason = None, UNDELIVERED
     return {**out, "revision_card_id": card_id, "pending_reason": reason}
 
 

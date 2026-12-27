@@ -520,7 +520,7 @@ class TestPlanGate(_Case):
         with self.ready():
             sent = body(self.offers()["approve"])
             with mock.patch("factonio.orchestrator.plan_choice.log_decision_once", side_effect=OSError("/home/x/trail.db")):
-                self.assertIn("could not be confirmed", self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"))
+                self.assertIn("confirm whether your choice was recorded", self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"))
 
 
 class TestPromiseGate(_Case):

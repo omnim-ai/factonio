@@ -137,14 +137,17 @@ class TestReceiptStages(unittest.TestCase):
                 self.assertEqual((len(fx.decisions()), len(fx.revisions())), (1, 1))
 
     def test_an_interrupted_or_broken_delivery_keeps_the_decision_id(self) -> None:
-        for error in (KeyboardInterrupt(), RuntimeError("/secret/kanban.db")):
-            with self.subTest(error=type(error).__name__), self.waiting() as fx:
-                with mock.patch.object(plan_revision, "_deliver", side_effect=error):
-                    answer = fx.request(WHY)
-                [row] = fx.decisions()
-                self.assertEqual((answer["ok"], answer["recorded"], answer["decision_id"]), (False, True, row["id"]))
-                self.assertIn(row["id"], answer["error"])
-                self.assertNotIn("secret", answer["error"])
+        with self.waiting() as fx:
+            with mock.patch.object(plan_revision, "_deliver", side_effect=KeyboardInterrupt):
+                answer = fx.request(WHY)
+            [row] = fx.decisions()
+            self.assertEqual((answer["ok"], answer["recorded"], answer["decision_id"]), (False, True, row["id"]))
+            self.assertIn(row["id"], answer["error"])
+            with mock.patch.object(plan_revision, "_deliver", side_effect=RuntimeError("a host bug")), \
+                    self.assertRaises(RuntimeError) as escaped:
+                fx.request(WHY, typed=UNASKED)
+            self.assertIn(row["id"], "".join(escaped.exception.__notes__))
+            self.assertEqual(fx.request(WHY, typed=UNASKED)["decision_id"], row["id"])
 
     def test_a_delivered_request_keeps_both_ids_when_only_the_status_read_fails(self) -> None:
         with self.waiting() as fx:

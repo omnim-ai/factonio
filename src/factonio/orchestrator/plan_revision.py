@@ -39,6 +39,7 @@ from .common import facade, phase_model_kwargs
 from .pause_owner import board_slug
 from .start import define_request, start_card_plan
 
+UNDELIVERED = "The board, the Decision Trail or a setting could not be read or written."
 _SKILL = "factonio:define"
 _OPEN_EXEMPT = ("done", "archived", "blocked")
 
@@ -211,5 +212,5 @@ def deliver_recorded(target: Target, version: str, decision_id: str) -> tuple[Op
     except CardCreationRefused as exc:  # paused (names the resume command) or archived
         reason = str(exc)
     except (StateUnknown, sqlite3.Error, OSError, ValueError):  # their text can name host paths
-        reason = "The board, the Decision Trail or a setting could not be read or written."
+        reason = UNDELIVERED
     return None, reason

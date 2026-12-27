@@ -10,6 +10,7 @@ import { DESIGN_DECISION_ACTIONS, keepDesignOutcome } from './designOutcome'
 import { PendingLocks, refusalsFor, useRefusals, useSubscribed } from './locks'
 import { host } from './runtime'
 import { inLane } from './lanes'
+import { PLAN_UNCONFIRMED, planReceipt } from './planReceipt'
 import { readLogFor } from './reads'
 import type { Supply } from './reads'
 import { getOrCreate } from './registry'
@@ -124,10 +125,21 @@ export function receiptOf(kind: string, result: unknown): string {
   return said === '' ? 'Recorded' : said
 }
 
-/** An owner gate's served outcome; a request still waiting for its Define Card is a warning. */
+/** The receipt of a plan choice whose answer names its saved decision; null for any other action or answer. */
+const planReceiptOf = (action: ActionV2, result: unknown): string | null => (action.kind === 'plan_decision' ? planReceipt(action.pins['choice'], result) : null)
+
+/** Why a post failed. A plan choice Factonio did not answer itself may still have been recorded. */
+function failureOf(action: ActionV2, err: unknown): V2ClientError {
+  const error = parseV2Error(err)
+  return action.kind === 'plan_decision' && (error.status === null || error.code === 'server_error') ? { ...error, message: PLAN_UNCONFIRMED } : error
+}
+
+/** An owner gate's served outcome; a request still waiting for its Define Card is a warning that says why. */
 function announceGate(action: ActionV2, result: unknown): void {
   const r = (typeof result === 'object' && result !== null ? result : {}) as { message?: unknown }
-  const message = typeof r.message === 'string' && r.message !== '' ? r.message : `${action.label} · done`
+  const served = typeof r.message === 'string' && r.message !== '' ? r.message : null
+  const saved = planReceiptOf(action, result)
+  const message = saved === null ? served ?? `${action.label} · done` : [`${saved}.`, ...(isUndelivered(result) && served !== null ? [served] : [])].join(' ')
   host.notify({ kind: isUndelivered(result) ? 'warning' : 'success', message })
 }
 
@@ -275,7 +287,7 @@ export class ActionExecutor {
 
   /** Keep a 2xx: its receipt, its notice and the refresh that settles it. */
   private recorded(action: ActionV2, result: unknown, client: Pick<QueryClient, 'invalidateQueries'> | null): void {
-    const receipt = receiptOf(action.kind, result)
+    const receipt = planReceiptOf(action, result) ?? receiptOf(action.kind, result)
     this.attempts.delete(actionId(action))
     forgetForm(this.scope, action)
     this.settlements.record(action, receipt, isUndelivered(result))
@@ -299,7 +311,7 @@ export class ActionExecutor {
       this.recorded(action, result, client)
       return { ok: true, result }
     } catch (err) {
-      const error = parseV2Error(err)
+      const error = failureOf(action, err)
       refusalsFor(this.scope, FAILED_POST).set(id, error.message)
       if (refreshesOnStale(action, error)) refreshStale(client, error.message)
       return { ok: false, error }
