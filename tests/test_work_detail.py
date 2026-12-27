@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import json
 import sqlite3
 import unittest
 from collections import Counter
@@ -190,6 +191,77 @@ class TestRoute(unittest.TestCase):
                     model.model_validate({**body, "work_view": {**view, **bad}})
 
 
+# Observe after scroll events have reached React. Require the condition across a paint so the
+# first frame of a route change (e.g. the new hash with the old Inspector) is not a landing.
+WAIT_JS = """ready => new Promise((resolve, reject) => {
+  let frame, matched = false;
+  const timer = setTimeout(() => {
+    cancelAnimationFrame(frame);
+    const title = document.querySelector('.fc2-insp-head h2')?.textContent;
+    const focus = document.activeElement?.outerHTML.slice(0, 180);
+    reject(new Error(`Timed out waiting for ${String(ready).split('\\n')[0]} at ${location.hash}; title: ${title}; focus: ${focus}`));
+  }, 8000);
+  function check() {
+    try {
+      const now = !!ready();
+      if (now && matched) { clearTimeout(timer); resolve(); return; }
+      matched = now;
+      frame = requestAnimationFrame(check);
+    } catch (error) { clearTimeout(timer); reject(error); }
+  }
+  frame = requestAnimationFrame(check);
+})"""
+
+
+def _wait(page: Any, condition: str) -> None:
+    page.evaluate(f"({WAIT_JS})(() => {condition})")
+
+
+# The route, toolbar, selected pane, Inspector and focus must agree. On a return from a Unit,
+# the restored opener is in the Workstream, not the detail container itself.
+RENDERED_JS = """(previous => {
+  const route = new URLSearchParams(location.hash.split('?')[1]), old = new URLSearchParams(previous);
+  const ws = route.get('ws'), q = s => document.querySelector(s), a = document.activeElement;
+  const work = q('.fc2-work'), detail = q('.fc2-work-detail');
+  if (work?.dataset.view !== (route.has('status') ? 'all' : 'active') ||
+      q('.fc2-work-bar [data-filter=repo]')?.value !== (route.get('repo') ?? '') ||
+      work.dataset.picked !== String(!!ws)) return false;
+  if (!ws && !old.has('unit')) return q('.fc2-wrow') && (!previous || a.matches('.fc2-wrow'));
+  if (q('.fc2-work-detail .fc2-inspector')?.dataset.ws !== (ws ?? 'signal-orchard') ||
+      !detail.querySelector('.fc2-insp-head h2') || !detail.contains(a)) return false;
+  if (route.has('unit')) return detail.querySelector('[data-action=crumb-ws]');
+  if (old.has('unit') && (!ws || old.get('ws') === ws) && a === detail) return false;
+  return detail.querySelector('.fc2-wunit');
+})"""
+
+
+def _link_ready(route: str) -> str:
+    """An address can repeat: a fresh link must focus the named section again."""
+    target = f"location.hash === {json.dumps('#/factonio?' + route)}"
+    if "&stage=design" in route:
+        return (target + " && document.activeElement.dataset.section === 'design'"
+                " && document.querySelector('[data-section=design] .fc2-disc-btn')?.ariaExpanded === 'true'")
+    if "&stage=retry_limit" in route:
+        return target + " && document.activeElement.dataset.section === 'retry-assessment'"
+    return target
+
+
+def _start_visit(page: Any, url: str, route: str) -> None:
+    page.goto(f"{url}#/factonio?{route}")
+    _wait(page, f"{_link_ready(route)} && {RENDERED_JS}('')")
+
+
+def _move(page: Any, js: str | None = None, *, ready: str | None = None) -> None:
+    """Act once, then wait for a new route (or an explicit same-route effect) to render."""
+    previous = json.dumps(page.evaluate("location.hash.split('?')[1]"))
+    if js is None:
+        page.press("Enter", 0)
+    else:
+        page.evaluate(js)
+    condition = ready or f"location.hash.split('?')[1] !== {previous}"
+    _wait(page, f"({condition}) && {RENDERED_JS}({previous})")
+
+
 # Where the detail is: its route, scroll, focused control, folds and what overflows.
 PLACE_JS = r"""(() => { const d = document.querySelector('.fc2-work-detail'), a = document.activeElement, box = a.getBoundingClientRect(), p = d.getBoundingClientRect();
   return { href: location.hash || location.search, top: d.scrollTop, focus: a.id || a.className, seen: box.top >= p.top - 1 && box.bottom <= p.bottom + 1,
@@ -197,12 +269,14 @@ PLACE_JS = r"""(() => { const d = document.querySelector('.fc2-work-detail'), a 
     drafts: [...d.querySelectorAll('textarea')].map(e => e.value), wide: d.scrollWidth > d.clientWidth || document.documentElement.scrollWidth > innerWidth }; })()"""
 FOLD_JS = "document.querySelector('[data-section=done-units] .fc2-disc-btn').click()"
 # Each open Unit opened in turn: the words of its row, those of its header, and its blocked reason in both.
-WORDS_JS = r"""(async () => { const d = document.querySelector('.fc2-work-detail'), text = e => e?.textContent ?? null, wait = () => new Promise(r => setTimeout(r, 60)), out = [];
+WORDS_JS = r"""(async () => { const d = document.querySelector('.fc2-work-detail'), text = e => e?.textContent ?? null, wait = """ + WAIT_JS + r""", out = [];
   for (const id of [...d.querySelectorAll('[aria-labelledby=fc2-units-h] > .fc2-wunits [data-unit]')].filter(e => !e.closest('[data-section=done-units]')).map(e => e.dataset.unit)) {
     const row = d.querySelector(`.fc2-wunit[data-unit="${id}"]`), said = [text(row.querySelector('.fc2-wunit-sub')).split(' \u00b7 Unit ')[0].split(' \u00b7 Outside')[0], text(row.querySelector('[data-part=blocked-reason]'))];
-    row.querySelector('[data-action=open-unit]').click(); await wait();
+    row.querySelector('[data-action=open-unit]').click();
+    await wait(() => new URLSearchParams(location.hash.split('?')[1]).get('unit') === id && d.querySelector('[data-action=crumb-ws]') && d.querySelector('.fc2-insp-head .fc2-badge'));
     out.push([said, [text(d.querySelector('.fc2-insp-head .fc2-badge')), text(d.querySelector('[data-part=blocked-reason]'))]]);
-    d.querySelector('[data-action=crumb-ws]').click(); await wait(); } return out; })()"""
+    d.querySelector('[data-action=crumb-ws]').click();
+    await wait(() => !location.hash.includes('&unit=') && d.querySelector(`.fc2-wunit[data-unit="${id}"]`)); } return out; })()"""
 # The longest served status line in a 390 px pane: how far it runs out of it.
 LONG_JS = """(() => { const d = document.querySelector('.fc2-work-detail'); d.style.cssText += ';width:390px;min-width:0;max-width:390px';
   d.querySelector('.fc2-insp-head .fc2-badge').lastChild.textContent = 'The Retry assessment is running. You decide what happens next when it finishes. '; const out = d.scrollWidth - d.clientWidth; d.removeAttribute('style'); return out; })()"""
@@ -234,54 +308,52 @@ class TestReturnInChromium(unittest.TestCase):
         page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
         out: dict[str, Any] = {}
 
-        def look() -> Any:
-            page.settle(300)
-            return page.evaluate(PLACE_JS)
+        def open_done(visit: str, start: str) -> None:
+            _start_visit(page, f"{url}&visit={visit}", f"tab=work{start}")
+            _wait(page, "document.querySelector('[data-section=done-units] .fc2-disc-btn')")
+            page.evaluate(FOLD_JS)
+            _wait(page, "document.querySelectorAll('[data-section=done-units] [data-action=open-unit]').length > 14")
 
         for start in ("", "&ws=signal-orchard") if width > 1000 else ("&ws=signal-orchard",):
             for way in ("breadcrumb", "history"):
-                page.goto(f"{url}&visit={len(out)}#/factonio?tab=work{start}")
-                page.settle(500)
-                page.evaluate(FOLD_JS)
-                page.settle(100)
+                open_done(str(len(out)), start)
                 page.evaluate(DEEP_JS)
-                before = look()
-                page.press("Enter", 300)
-                unit = look()
+                _wait(page, "document.activeElement.matches('[data-action=open-unit]') && document.querySelector('.fc2-work-detail').scrollTop > 0")
+                before = page.evaluate(PLACE_JS)
+                _move(page)
+                unit = page.evaluate(PLACE_JS)
                 if way == "breadcrumb":
                     page.evaluate(UP_JS)
-                    page.press("Enter", 300)
+                    _move(page)
                 else:
-                    page.evaluate("history.back()")
-                out[(start, way)] = (before, unit, look())
-        page.goto(f"{url}&visit=reads#/factonio?tab=work&ws=signal-orchard")
-        page.settle(500)
-        page.evaluate(FOLD_JS)
-        page.settle(100)
+                    _move(page, "history.back()")
+                out[(start, way)] = (before, unit, page.evaluate(PLACE_JS))
+        open_done("reads", "&ws=signal-orchard")
         out["reads"] = [page.evaluate(READS_JS)]
         page.evaluate("document.querySelector('.fc2-work-detail').focus()")
         out["outlines"] = []
         for _ in range(70):
-            page.press("Tab", 10)
+            page.press("Tab", 0)
             ring = page.evaluate(OUTLINE_JS)
             if ring is None:
                 break
             out["outlines"].append(ring)
         out["state"] = [page.evaluate(STATE_JS)]
         page.evaluate("[...document.querySelectorAll('.fc2-work-detail [data-id=\"review_rejection-orchard-8200\"] [data-action=open-confirm]')].at(-1).click()")
-        page.settle(100)
+        _wait(page, "document.querySelector('.fc2-work-detail textarea')")
         page.evaluate("document.querySelector('.fc2-work-detail textarea').focus()")
         page.send("Input.insertText", {"text": "half a reason"})
-        page.settle(100)
-        drafts = [look()]
-        page.evaluate("document.querySelector('.fc2-wunits [data-unit=\"pr:9300\"] [data-action=open-unit]').click()")
-        drafts.append(look())
+        _wait(page, "document.querySelector('.fc2-work-detail textarea')?.value === 'half a reason'")
+        drafts = [page.evaluate(PLACE_JS)]
+        _move(page, "document.querySelector('.fc2-wunits [data-unit=\"pr:9300\"] [data-action=open-unit]').click()")
+        drafts.append(page.evaluate(PLACE_JS))
         out["reads"].append(page.evaluate(READS_JS))
         out["state"].append(page.evaluate(STATE_JS))
         out["long"] = page.evaluate(LONG_JS)
         page.evaluate(UP_JS)
-        page.press("Enter", 300)
-        out["drafts"] = [*drafts, look()]
+        _move(page)
+        _wait(page, "document.querySelector('.fc2-work-detail textarea')?.value === 'half a reason'")
+        out["drafts"] = [*drafts, page.evaluate(PLACE_JS)]
         out["words"] = page.evaluate(WORDS_JS)
         return out
 
@@ -349,20 +421,18 @@ class TestLandingInChromium(unittest.TestCase):
     def _visit(page: Any, url: str, width: int, height: int) -> dict[str, Any]:
         page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
 
-        def do(js: str) -> Any:
-            page.evaluate(js)
-            page.settle(200)
+        def do(js: str, ready: str | None = None) -> Any:
+            _move(page, js, ready=ready)
             return page.evaluate(LANDED_JS)
 
-        def press(selector: str) -> Any:
+        def press(selector: str, ready: str | None = None) -> Any:
             """Enter on the control, as the owner's keyboard does."""
             page.evaluate(f"document.querySelector({selector!r}).focus()")
-            page.press("Enter", 200)
+            _move(page, ready=ready)
             return page.evaluate(LANDED_JS)
 
         def start(name: str, route: str) -> None:
-            page.goto(f"{url}&visit={name}#/factonio?{route}")
-            page.settle(500)
+            _start_visit(page, f"{url}&visit={name}", route)
 
         def unit(key: str) -> str:
             return f'.fc2-wunits [data-unit="{key}"] [data-action=open-unit]'
@@ -370,27 +440,29 @@ class TestLandingInChromium(unittest.TestCase):
         up, out = ".fc2-work-detail [data-action=crumb-ws]", {}
         to_design = "location.hash = '#/factonio?tab=work&ws=signal-orchard&unit=pr%3A9200&stage=design'"
         fold = "document.querySelector('[data-section=design] .fc2-disc-btn').click()"
+        framing = "location.hash.endsWith('&unit=pr%3A9200&stage=design') && document.querySelector('[data-action=open-framing]')"
+        closed = "document.querySelector('[data-section=design] .fc2-disc-btn')?.ariaExpanded === 'false'"
         start("link", ORCHARD)
         press(unit("pr:9200"))
-        do(to_design)
-        out["link"] = [press("[data-action=open-framing]")]
-        do(fold)
-        do(to_design)
-        out["link"].append(press("[data-action=open-framing]"))
-        out["closed"] = [do(fold)]
+        do(to_design, framing)
+        design = _link_ready(f"{ORCHARD}&stage=design")
+        out["link"] = [press("[data-action=open-framing]", design)]
+        do(fold, closed)
+        do(to_design, framing)
+        out["link"].append(press("[data-action=open-framing]", design))
+        out["closed"] = [do(fold, closed)]
         press(unit("pr:9200"))
         out["closed"].append(do("history.back()"))
         press(unit("pr:9200"))
         out["closed"].append(press(up))
         press(unit("pr:9200"))
-        out["pause"] = press("[data-action=open-pause]")
+        out["pause"] = press("[data-action=open-pause]", "document.activeElement.id === 'fc2-pause-h'")
         start("units", ORCHARD)
         press("#fc2-asked-pr\\%3A8200")
         press(up)
         press(unit("pr:9300"))
         out["units"] = [do(f"history.{way}()") for way in ("back", "back", "back", "forward", "forward", "forward", "back")]
-        page.evaluate("location.hash = '#/factonio?tab=work&ws=align-evening-reports'")
-        page.settle(300)
+        do("location.hash = '#/factonio?tab=work&ws=align-evening-reports'")
         press(unit("pr:3051"))
         out["workstreams"] = [do(f"history.{way}()") for way in (*["back"] * 4, *["forward"] * 4, "back")]
         if width < 1000:
@@ -443,6 +515,11 @@ PLAIN_JS = "if (location.search.includes('visit=plain')) Object.defineProperty(w
 HEAD, ROW = "fc2-asked-pr%3A8200", "fc2-wunit-pr%3A8200"
 
 
+def _snapshot(page: Any) -> dict[str, Any]:
+    tops = page.evaluate("['detail', 'list'].map(p => Math.round(document.querySelector(`.fc2-work-${p}`).scrollTop))")
+    return {**page.evaluate(LANDED_JS), "top": tops[0], "list": tops[1]}
+
+
 class TestVisitsInChromium(unittest.TestCase):
     """The `work-detail` scene under the host's real React: what a link opens and what a return restores belong to the visit."""
 
@@ -460,32 +537,39 @@ class TestVisitsInChromium(unittest.TestCase):
         page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 700, "deviceScaleFactor": 1, "mobile": False})
         out: dict[str, Any] = {}
 
-        def do(js: str) -> Any:
-            page.evaluate(js)
-            page.settle(200)
-            tops = page.evaluate("['detail', 'list'].map(p => Math.round(document.querySelector(`.fc2-work-${p}`).scrollTop))")
-            return {**page.evaluate(LANDED_JS), "top": tops[0], "list": tops[1]}
+        def do(js: str, ready: str | None = None) -> Any:
+            _move(page, js, ready=ready)
+            return _snapshot(page)
+
+        def follow(route: str) -> Any:
+            return do(FOLLOW_JS % route, _link_ready(route))
 
         def start(name: str, route: str) -> None:
-            page.goto(f"{url}&visit={name}#/factonio?{route}")
-            page.settle(500)
+            _start_visit(page, f"{url}&visit={name}", route)
 
         def press(selector: str) -> Any:
             """Enter on the control, where it is on screen; the place it was left at."""
             page.evaluate(f"document.querySelector({selector!r}).focus({{ preventScroll: true }})")
-            left = do("0")
-            page.press("Enter", 200)
+            _wait(page, f"document.activeElement === document.querySelector({selector!r})")
+            left = _snapshot(page)
+            _move(page, ready="document.activeElement.ariaExpanded === 'false'" if selector == fold else None)
             return left
+
+        def scroll(pane: str, top: int) -> Any:
+            position = f"document.querySelector('.fc2-work-{pane}').scrollTop"
+            page.evaluate(f"{position} = {top}")
+            _wait(page, f"{position} === {top}")
+            return _snapshot(page)
 
         def go(*ways: str) -> list[Any]:
             return [do(f"history.{way}()") for way in ways]
 
         def twice() -> list[Any]:
             """One Unit opened from its decision, then from its row."""
-            do("document.querySelector('.fc2-work-detail').scrollTop = 37")
+            scroll("detail", 37)
             first = press(head)
             press(up)
-            do(f"document.querySelector({row!r}).scrollIntoView({{ block: 'center' }})")
+            page.evaluate(f"document.querySelector({row!r}).scrollIntoView({{ block: 'center' }})")
             return [first, press(row)]
 
         up, head, row = ".fc2-work-detail [data-action=crumb-ws]", "#fc2-asked-pr\\%3A8200", '.fc2-wunits [data-unit="pr:8200"] [data-action=open-unit]'
@@ -494,19 +578,20 @@ class TestVisitsInChromium(unittest.TestCase):
         out["again"] = []
         for link in (design, f"{design}&repo=orchard", f"{design}&repo=orchard", design):
             press(fold)
-            do("document.querySelector('.fc2-work-detail').scrollTop = 0")
-            out["again"].append(do(FOLLOW_JS % link))
+            scroll("detail", 0)
+            out["again"].append(follow(link))
         start("retry", f"{ORCHARD}&unit=pr%3A8200&stage=retry_limit")
-        do("document.querySelector('.fc2-work-detail').focus()")
-        out["retry"] = do(FOLLOW_JS % f"{ORCHARD}&unit=pr%3A8200&stage=retry_limit&repo=orchard")
+        page.evaluate("document.querySelector('.fc2-work-detail').focus()")
+        out["retry"] = follow(f"{ORCHARD}&unit=pr%3A8200&stage=retry_limit&repo=orchard")
 
         start("filter", design)
         press(fold)
-        out["filter"] = [do("0"), do(REPO_JS % "orchard"), do(REFRESH_JS)]
+        refreshed = "window.__harnessRequests.some(r => r.path === '/v2/workstreams/signal-orchard')"
+        out["filter"] = [_snapshot(page), do(REPO_JS % "orchard"), do(REFRESH_JS, refreshed)]
         out["reads"] = page.evaluate("window.__harnessRequests.length")
         out["filter"] += [do(REPO_JS % ""), *(do(f"[...document.querySelectorAll('.fc2-work-bar button')].find(b => b.textContent.startsWith('{v}')).click()") for v in ("All", "Active"))]
         out["filter"] += go("back", "back", "back", "forward")
-        out["after_filter"] = do(FOLLOW_JS % f"{design}&repo=orchard")
+        out["after_filter"] = follow(f"{design}&repo=orchard")
         out["closed"] = [*go("back", "forward", "back")]
         press(row)
         out["closed"] += go("back")
@@ -514,7 +599,7 @@ class TestVisitsInChromium(unittest.TestCase):
         start("twice", ORCHARD)
         out["left"] = twice()
         out["twice"] = go("back", "back", "back", "forward", "forward", "forward", "back", "back", "back")
-        do(FOLLOW_JS % f"{ORCHARD}&unit=pr%3A8200")
+        follow(f"{ORCHARD}&unit=pr%3A8200")
         out["dropped"] = go("back")
         page.evaluate(f"document.querySelector({head!r}).id = 'gone'")
         press("#gone")
@@ -527,15 +612,15 @@ class TestVisitsInChromium(unittest.TestCase):
         press(up)
         press('.fc2-wunits [data-unit="pr:9300"] [data-action=open-unit]')
         out["plain"] += go("back", "back", "back")
-        out["plain_link"] = do(FOLLOW_JS % design)
+        out["plain_link"] = follow(design)
         press(fold)
-        out["plain_link"] = [out["plain_link"], do(REPO_JS % "orchard"), do(FOLLOW_JS % design)]
+        out["plain_link"] = [out["plain_link"], do(REPO_JS % "orchard"), follow(design)]
         if width < 1000:
             start("lists", "tab=work")
-            out["lists"] = [do("document.querySelector('.fc2-work-list').scrollTop = 20")]
+            out["lists"] = [scroll("list", 20)]
             press('.fc2-work-list [data-row="signal-orchard"]')
             press("[data-action=back-to-work]")
-            out["lists"].append(do("document.querySelector('.fc2-work-list').scrollTop = 160"))
+            out["lists"].append(scroll("list", 160))
             press('.fc2-work-list [data-row="align-evening-reports"]')
             out["lists"] += go("back", "back", "back")
         return out
