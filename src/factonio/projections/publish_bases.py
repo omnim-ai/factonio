@@ -34,7 +34,8 @@ def load(registry: Mapping[str, Any]) -> PublishBases:
     seen = read_remote_bases()
     states = {key: observed_state(found, now_ms) for key, found in seen.items()}
     return PublishBases(remotes, states, forks, {k: str(f["sha"]) for k, f in seen.items() if f["sha"] and states[k] == PRESENT},
-                        {k: f["started_ms"] for k, f in seen.items() if states[k] == MISSING})
+                        {k: f["started_ms"] for k, f in seen.items() if states[k] == MISSING},
+                        {k: str(f["fork_default"]) for k, f in seen.items() if f["fork_default"] and states[k] != UNKNOWN})
 
 
 class _Record(NamedTuple):
@@ -51,7 +52,7 @@ _RECORDS_MAX = 16 * memo.MAX_ENTRIES  # outlives every memoized view: a view wit
 
 def _states(bases: PublishBases, keys: Iterable[str]) -> tuple[str, ...]:
     """A branch missing again may have been there in between, which decides whether it may still be created: each look counts."""
-    return tuple(f"{bases.states.get(k, UNKNOWN)} {bases.tips.get(k) or bases.missed.get(k, '')}" for k in keys)
+    return tuple(f"{bases.states.get(k, UNKNOWN)} {bases.tips.get(k) or bases.missed.get(k, '')} {bases.fork_defaults.get(k, '')}" for k in keys)
 
 
 def versions(unders: Mapping[str, Hashable], bases: PublishBases) -> dict[str, Hashable]:

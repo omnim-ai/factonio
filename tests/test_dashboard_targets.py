@@ -512,30 +512,28 @@ class TestDashboardTargetsFlow(_Case):
                     if fork in ("landed", "read before the release"):
                         self._new_work_is_owed(v, land)
 
-    def test_a_release_carries_what_merged_on_the_fork_before_it_and_its_own_head(self) -> None:
-        from factonio.projections.delivery import _Merge
+    def test_a_release_carries_only_what_its_head_is_or_contains(self) -> None:
+        from factonio.projections.delivery import Delivery
+        from factonio.verification.delivery_target import DeliveryBinding
 
-        def merge(at: Any, head: str = "u", landed: str = "m", repo: Any = "me/app", branch: Any = "integ") -> _Merge:
-            return _Merge.of({"merged_at": at, "head_sha": head, "landed_sha": landed}, "landed_sha", repo, branch)
+        def finished(head: Any, *units: tuple[Any, ...], has: str = "", branch: str = "integ") -> bool:
+            """Whether release 9 of ``branch`` at ``head``, which contains ``has``, brought ``units`` (number, head, landed)."""
+            unit = {"target": "integration", "target_repo": "me/app", "base_branch": "integ", "merged_at": "2026-12-01T12:00:00Z"}
+            opened = {"change_id": 9, "from_integration": True, "base_branch": "main", "source_repo": "me/app", "source_branch": branch}
+            release = {"change_id": 9, "target": "upstream", "base_branch": "main", "head_sha": head, "merged_at": "2026-12-02T12:00:00Z"}
+            landed = [{**unit, "change_id": n, "head_sha": at, "landed_sha": to} for n, at, to in units]
+            return Delivery(DeliveryBinding("bound", branch=branch), fork_repo="me/app", published=[{"evidence": opened}],
+                            landed=[{"evidence": ev} for ev in (*landed, release)],
+                            contained=lambda at, commits: frozenset(commits & set(has)) if at == "r" else frozenset()).settled([])
 
-        noon, unit = "2026-12-01T12:00:00Z", merge("2026-12-01T12:00:00Z")
-        for at, head, carried in ((noon, "x", False), (noon, "m", True), (noon, "u", True), (None, "m", True), (None, "x", False), ("soon", "x", False),
-                                  ("2026-12-01T11:59:59Z", "x", False), ("2026-12-01T12:00:00.001Z", "x", True),
-                                  ("2026-12-01T12:30:00+01:00", "x", False), ("2026-12-01T11:30:00-01:00", "x", True)):
-            with self.subTest(at=at, head=head):
-                self.assertIs(merge(at, head).carries(unit), carried)
-        self.assertFalse(merge(noon, "x").carries(merge(None)))
-        self.assertFalse(merge(None, "", "").carries(merge(None, "", "")))  # nothing known proves nothing
-        later = "2026-12-01T12:00:01Z"
-        for ends, same in ((("me/app", "integ"), True), (("Me/App", "integ"), True), (("me/app", "integ2"), False), (("me/app", "Integ"), False),
-                           (("you/app", "integ"), False), (("me/app", None), False), ((None, "integ"), False)):
-            with self.subTest(ends=ends):
-                self.assertEqual((merge(later, "x", "y", *ends).carries(unit), merge(noon, "m", "y", *ends).carries(unit),
-                                  merge(noon, "x", "y", *ends).may_carry(unit)), (same,) * 3)
-        self.assertFalse(merge(later, "x", "y", None, None).carries(merge(noon, "u", "m", None, None)))
-        for at, asked in ((noon, True), (None, True), (later, False), ("2026-12-01T11:59:59Z", False)):
-            with self.subTest(at=at):
-                self.assertIs(merge(at, "x").may_carry(unit), asked)
+        one, two = (7, "u", "m"), (8, "v", "n")
+        for head, units, has, said in (("r", [one], "", False), ("r", [one], "m", True), ("m", [one], "", True), ("u", [one], "", True),
+                                       ("r", [one, two], "m", False), ("r", [two, one], "mn", True), ("n", [one, two], "m", False),
+                                       ("r", [(7, "u", None)], "u", True), ("r", [one], "u", False),
+                                       (None, [(7, None, None)], "", False), ("r", [(7, None, None)], "", False)):
+            for branch in ("integ", "integ2"):  # its name proves nothing, and neither do the times
+                with self.subTest(head=head, units=units, has=has, branch=branch):
+                    self.assertIs(finished(head, *units, has=has, branch=branch), said)
 
     def test_a_release_is_merged_only_where_its_forge_confirms_its_own_base_branch(self) -> None:
         from factonio.projections.delivery import ASTRAY, Delivery
@@ -555,7 +553,7 @@ class TestDashboardTargetsFlow(_Case):
         from factonio.projections.delivery import Delivery
         from factonio.verification.delivery_target import DeliveryBinding
 
-        opened = {"change_id": 7, "target": "integration", "binding_revision": "d_2", "head_sha": "a" * 40}
+        opened = {"change_id": 7, "target": "integration", "target_repo": "me/app", "binding_revision": "d_2", "head_sha": "a" * 40}
         for fork, open_ in (("me/old", [7]), ("Me/App", [])):
             with self.subTest(fork=fork):
                 landed = {"change_id": 7, "target": "integration", "target_repo": fork, "binding_revision": "d_1"}
@@ -572,7 +570,7 @@ class TestDashboardTargetsFlow(_Case):
             with mock.patch("factonio.repos.publish_remote.list_repos", return_value={"a-broken": broken, **stored}):
                 v.offer("Publish to fork")
 
-    def test_git_is_asked_once_for_a_release_and_only_when_times_do_not_tell(self) -> None:
+    def test_git_is_asked_once_for_a_release_however_many_units_it_has(self) -> None:
         from factonio.projections import memo
         from factonio.projections.workstreams import load_views
 
@@ -588,16 +586,16 @@ class TestDashboardTargetsFlow(_Case):
                 load_views()
             return len(calls)
 
-        for step, calls in ((1, 0), (0, 1)):
-            with self.subTest(step=step), _forge_clock(step), _board() as v:
-                self._planned(v, 3)
+        for names in (("two",), ("two", "three", "four")):
+            with self.subTest(names=names), _board() as v:
+                self._planned(v, 1 + len(names))
                 self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
                 v.follow("integ")
-                v.deliver("two", 8)
-                v.deliver("three", 9)
+                for number, name in enumerate(names, 8):
+                    v.deliver(name, number)
                 v.merged_upstream(7, v.release())
                 self.assertTrue(self._finished(v))
-                self.assertEqual(asked(v), calls)
+                self.assertEqual(asked(v), 1)
 
     def test_only_commits_of_this_checkout_are_proven_to_be_contained(self) -> None:
         from factonio.repos.publish_remote import contained_commits
@@ -794,6 +792,137 @@ class TestDashboardTargetsFlow(_Case):
                     v.merged_upstream(7 if late is None else 8, v.release(base))
                     self.assertEqual((v.detail()["release"]["state"], self._finished(v)), ("merged", first != "never released"))
 
+    def test_a_release_brings_what_its_history_has_whatever_the_branch_was_called_or_rewritten_to(self) -> None:
+        for forge, config in FORGES.items():
+            for history, step in itertools.product(("continued as integ2", "rewound"), (0, 60)):
+                with self.subTest(forge=forge, history=history, step=step), _forge_clock(step), _board(config) as v:
+                    self._planned(v, 2)
+                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
+                    v.follow("integ")
+                    lost, base = v.fork("integ"), "integ"
+                    if history == "continued as integ2":
+                        base = "integ2"
+                        v.place(base, v.fork("integ"))
+                        self.assertEqual(_run("integration-branch", v.ws, "--set", base)[0], 0)
+                    else:
+                        v.place("integ", v.integ)
+                    v.follow(base)
+                    v.deliver("two", 8, base)
+                    v.merged_upstream(7, v.release(base))
+                    brought = _git(v.fx.bares["origin"], "ls-tree", "--name-only", "main").split()
+                    self.assertEqual(("work.txt" in brought, "two.txt" in brought), (base == "integ2", True))
+                    self.assertEqual((v.detail()["release"]["state"], self._finished(v)), ("merged", base == "integ2"))
+                    if history == "rewound":  # until the owner puts the lost commit back and releases that too
+                        v.follow("integ")
+                        v.place("integ", _git(v.fx.checkout, "-c", "user.name=o", "-c", "user.email=o@o", "commit-tree", "-p", v.fork("integ"),
+                                              "-p", lost, "-m", "restored", _git(v.fx.checkout, "merge-tree", "--write-tree", v.fork("integ"), lost)))
+                        v.merged_upstream(8, v.release())
+                        self.assertIn("work.txt", _git(v.fx.bares["origin"], "ls-tree", "--name-only", "main").split())
+                        self.assertTrue(self._finished(v))
+
+    def test_a_commit_that_a_release_grew_to_is_not_offered_again(self) -> None:
+        for forge, config in FORGES.items():
+            for ending, early in itertools.product(("landed", "merged", "closed"), (True, False)):
+                with self.subTest(forge=forge, ending=ending, early=early), _forge_clock(60), _board(config) as v:
+                    self._planned(v, 2)
+                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
+                    pins = v.release()
+                    v.deliver("two", 8)
+                    v.head = v.fork("integ")
+                    if early:
+                        v.combined()
+                        v.look()
+                        self.assertEqual(self._to_publish(v), [])  # it is still open
+                    v.upstream_round()
+                    if ending == "landed":
+                        self.assertEqual(v.refresh(7, pins)[0], 200)
+                        v.done("Land #7")
+                    elif ending == "merged":
+                        v.merged_upstream(7, pins)
+                    else:
+                        v.released.update(state="closed", sha=v.head)
+                        self.assertEqual(v.refresh(7, pins)[0], 200)
+                    for again in (False, True):
+                        if again:
+                            v.follow("integ")
+                            v.combined()
+                        v.look()
+                        self.assertEqual((v.offers(), self._to_publish(v), self._finished(v)), ([], [], ending != "closed"))
+                        if ending != "closed":
+                            self.assertEqual(v.detail()["release"]["state"], "merged")
+                    v.add_work()
+                    v.combined()
+                    self.assertEqual(v.offer("Publish upstream")["terms"]["head_sha"], v.head)  # the next release
+                    self.assertFalse(self._finished(v))
+
+    def test_a_release_that_ended_under_an_earlier_binding_is_not_offered_again(self) -> None:
+        for forge, config in FORGES.items():
+            for state in ("merged", "closed"):
+                with self.subTest(forge=forge, state=state), _board(config) as v:
+                    self._planned(v)
+                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
+                    pins = v.release()
+                    if state == "merged":
+                        v.merged_upstream(7, pins)
+                    else:
+                        v.released.update(state="closed", sha=v.head)
+                        self.assertEqual(v.refresh(7, pins)[0], 200)
+                    self._bound_again(v)
+                    v.follow("integ")
+                    v.combined()
+                    v.look()
+                    self.assertEqual((v.offers(), self._to_publish(v), self._finished(v)), ([], [], state == "merged"))
+
+    def _to_publish(self, v: _Board) -> list[dict[str, Any]]:
+        return [a for a in v.offers(enabled=False) if a["kind"] == "publish_change"]
+
+    def _bound_again(self, v: _Board) -> None:
+        for edit in (("--clear",), ("--set", "integ")):
+            self.assertEqual(_run("integration-branch", v.ws, *edit)[0], 0)
+
+    def test_a_unit_merged_on_the_fork_stays_merged_when_its_branch_is_bound_again(self) -> None:
+        for forge, config in FORGES.items():
+            for merged in ("before", "after", "never"):
+                with self.subTest(forge=forge, merged=merged), _board(config) as v:
+                    self._planned(v)
+                    pins, (unit, sha) = v.ready_to_land()["pins"], v.unit
+                    if merged == "before":
+                        self._merged_on_fork(v)
+                        self.assertEqual(v.refresh(7, pins)[0], 200)
+                        v.follow("integ")
+                    self._bound_again(v)
+                    if merged == "after":
+                        self._merged_on_fork(v)
+                        self.assertEqual(self._refresh_due(v), [7])
+                        v.follow("integ")
+                    v.look()
+                    if merged == "never":
+                        self.assertEqual((v.detail()["units"][0]["state"], v.offers()), ("done", []))
+                        (held,) = v.offers(enabled=False)
+                        self.assertIn("Verify it again", held["disabled_reason"])
+                        self._refused(v, 409, held)
+                        v.finish(v.verify(unit, "integ", unit="one"))
+                        self.assertEqual(v.confirm(v.offer("Publish to fork"))[0], 200)
+                        self.assertEqual((len(v.creates), v.detail()["units"][0]["state"]), (1, "done"))  # the same Change
+                        continue
+                    self._settled(v, config["fork_repo"])
+                    v.finish(v.verify(unit, "integ", unit="one"))
+                    v.look()
+                    self._settled(v, config["fork_repo"])
+                    self.assertEqual((v.unit[1], self._finished(v)), (sha, False))
+                    v.merged_upstream(7, v.release())
+                    self.assertTrue(self._finished(v))
+                    self._settled(v, config["fork_repo"])
+
+    def _refresh_due(self, v: _Board) -> list[int]:
+        """What `POST /v2/refresh` does in the background for the Changes on the fork; their numbers."""
+        from factonio.projections.workstreams import load_views
+
+        targets = [t for t in load_views(only=v.ws)[0][1]["gate_targets"] if t.get("target") == "integration"]
+        for t in targets:
+            self.assertTrue(repos.refresh_change_gate(t["repo_slug"], t["change_id"], target_repo=t["target_repo"])[0])
+        return [t["change_id"] for t in targets]
+
     def test_a_release_merged_into_another_upstream_branch_is_still_owed(self) -> None:
         for forge, config in FORGES.items():
             with self.subTest(forge=forge), _forge_clock(60), _board(config) as v:
@@ -804,7 +933,7 @@ class TestDashboardTargetsFlow(_Case):
                 shown = v.detail()["release"]
                 self.assertEqual((shown["state"], v.offers(), self._finished(v)), ("published", [], False))
                 self.assertIn("not confirmed merged into 'main'", shown["hold"])
-                v.add_work()
+                v.move_base("more")
                 v.merged_upstream(8, v.release())  # the next one brings all of it
                 self.assertEqual((v.detail()["release"]["state"], self._finished(v)), ("merged", True))
 
@@ -1053,6 +1182,28 @@ class TestDashboardTargetsGuard(_Case):
         v.done("Land on fork")
         v.merged_upstream(7, v.release())
         self.assertEqual((v.detail()["release"]["state"], v.detail()["finished"]), ("merged", True))
+
+    def test_nothing_is_offered_to_or_from_the_default_branch_of_the_fork(self) -> None:
+        for forge, config in FORGES.items():
+            with _board(config) as v:
+                action = v.offer("Publish to fork")
+                for confirmed in (v.published, v.landed, lambda _: self._ready_upstream(v), None):
+                    branches = {"integ", action["terms"]["source_branch"]} if action["terms"]["target"] == "integration" else {"integ"}
+                    for default, why in (*((b, f"{b!r} is the default branch") for b in sorted(branches)), (None, "not yet been confirmed")):
+                        with self.subTest(forge=forge, action=action["label"], default=default):
+                            v.fx.fork_default = default
+                            v.look()
+                            self.assertEqual(v.offers(), [])
+                            (held,) = v.offers(enabled=False)
+                            self.assertEqual(held["label"], action["label"])
+                            self.assertIn(why, held["disabled_reason"])
+                            self._refused(v, 502 if default is None else 409, action)
+                    v.fx.fork_default = "trunk"
+                    self.assertEqual(v.offer(action["label"])["pins"], action["pins"])
+                    if confirmed is None:
+                        self.assertEqual(v.confirm(action)[0], 200)
+                    else:
+                        action = confirmed(action)
 
     def test_an_unreadable_forge_is_no_stale_request(self) -> None:
         def down(*_: Any, **__: Any) -> Any:

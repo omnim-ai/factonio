@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
-from ..config.config import get_root_hermes_home_path
+from ..config.config import get_root_hermes_home_path, list_repos
 from ..foundation.store_kanban import chunked_in_query
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import (
@@ -33,7 +33,7 @@ from .. import trail
 from . import memo, taxonomy
 from .evidence import finding_resolution
 from .intervention_reads import saved_answer_ids
-from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_anchor, trail_max_rowid
+from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, host_roots, open_trail, trail_anchor, trail_max_rowid
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 1024
@@ -388,6 +388,16 @@ def redact_host_paths(value: Any, prefixes: Iterable[str]) -> Any:
     ``prefixes`` entry such as the active HERMES_HOME or a checkout, or ``/home/``, ``/Users/``, ``/root/``, ``~/``)
     replaced by `PATH_REDACTED` in every string and key, at any depth."""
     return redactor(prefixes)(value)
+
+
+def scrub_response_host_paths(value: Any) -> Any:
+    """The public form (`trail.scrub_public`) of a response body whose text can come from Git, a hook or a store: it never says
+    where a Hermes home, a registered checkout or another host path is (`redact_host_paths`)."""
+    try:
+        registry = list_repos()
+    except ValueError:
+        registry = {}
+    return trail.scrub_public(redact_host_paths(value, host_roots(registry)))
 
 
 Keyed = tuple[tuple[str, str], dict[str, Any]]  # (stored (ts, id) keyset key, public item)

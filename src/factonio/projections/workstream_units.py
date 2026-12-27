@@ -200,13 +200,15 @@ def round_clock(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> tuple
 class PublishBases:
     """The remote base observations of one read. ``remotes``: lowercase registered Repository -> its observation target
     without a base; ``forks``: registry slug -> the same of its integration fork; ``states`` and ``tips``: `trail.base_key`
-    -> the state it reads as at the read, and the commit seen while that is ``present``; ``missed``: when it was seen ``missing``."""
+    -> the state it reads as at the read, and the commit seen while that is ``present``; ``missed``: when it was seen ``missing``;
+    ``fork_defaults``: the default branch its fork had then."""
 
     remotes: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     states: Mapping[str, str] = field(default_factory=dict)
     forks: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     tips: Mapping[str, str] = field(default_factory=dict)
     missed: Mapping[str, int] = field(default_factory=dict)
+    fork_defaults: Mapping[str, str] = field(default_factory=dict)
 
     def fork_target(self, slug: str, branch: str) -> Optional[dict[str, Any]]:
         remote = self.forks.get(slug)

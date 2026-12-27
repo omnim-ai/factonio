@@ -7,6 +7,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
@@ -18,6 +19,7 @@ from ..trail.integration import record_sighting
 from . import publish_rules as core
 from .forge import entry_checkout, repo_identity
 from .git_ops import lookup_remote_branch
+from .integration_mirror import IntegrationRefused, read_fork_default
 from .repo_origin import remote_names_repo
 
 LOOKUP_TIMEOUT_S = 20
@@ -135,20 +137,23 @@ def recheck_base(target: Mapping[str, Any]) -> None:
 
 def _recheck_fork(target: Mapping[str, Any], started_ms: int) -> None:
     """Observe an integration branch on its fork. One seen there is first recorded in the Trail, because a publication
-    creates only a branch that nobody ever saw; when that fails, the observation stays ``unknown``."""
+    creates only a branch that nobody ever saw; when that fails, the observation stays ``unknown``. The fork's default branch
+    is recorded with it: no delivery may use that one, nor run while it cannot be read."""
     for slug, entry in list_repos().items():
         try:
             if not isinstance(entry, Mapping) or fork_target(entry, target["base"]) != dict(target):
                 continue
         except ValueError:  # another Repository's malformed registration
             continue
-        cwd, state, sha = entry_checkout(entry), core.UNKNOWN, None
+        cwd, state, sha, default = entry_checkout(entry), core.UNKNOWN, None, None
         if cwd is not None:
             state, sha, _ = observe_base({**entry, "repo": target["repo"]}, cwd, target["remote"], target["base"])
+            with suppress(IntegrationRefused):
+                default = read_fork_default(entry)
         fork = {k: target[k] for k in ("forge", "host", "remote", "repo")}
         if sha is not None and not record_sighting(repo_slug=str(slug), branch=target["base"], fork=fork, sha=sha):
             state, sha = core.UNKNOWN, None
-        record_remote_base(target, state, started_ms, sha)
+        record_remote_base(target, state, started_ms, sha, default)
         return
 
 

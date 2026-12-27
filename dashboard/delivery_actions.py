@@ -20,7 +20,6 @@ _policy = importlib.import_module(f"{bootstrap.PKG_NAME}.entrypoints.agent_tools
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
 _target = importlib.import_module(f"{bootstrap.PKG_NAME}.verification.delivery_target")
 _vocabulary = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.vocabulary")
-_watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
 
 SCOPE_FIELDS = ("target", "target_repo", "base_branch", "binding_revision")
 _TERM_FIELDS = ("target", "target_repo", "binding_revision", "from_integration")  # `base_branch` is a direct field too
@@ -37,17 +36,8 @@ def names_target(body: dict[str, Any]) -> bool:
 
 
 def _refuse(status: int, operation: str, check: str, message: str) -> NoReturn:
-    raise HTTPException(status_code=status, detail=_public({
+    raise HTTPException(status_code=status, detail=_ledger.scrub_response_host_paths({
         "ok": False, "refused": True, **dict.fromkeys(_EFFECTS[operation], False), "check": check, "error": message}))
-
-
-def _public(value: Any) -> Any:
-    """Git and hook output in an error can name the checkout, so every path goes, wherever it sits."""
-    try:
-        registry = _config.list_repos()
-    except ValueError:
-        registry = {}
-    return validation.scrub_public(_ledger.redact_host_paths(value, _watermark.host_roots(registry)))
 
 
 def _status(check: Optional[str], refused: bool, kind: Optional[str] = None) -> int:
@@ -133,7 +123,7 @@ def deliver(entry: dict[str, Any], operation: str, body: dict[str, Any], call: d
     try:
         res = _repos.deliver_bound(decision, card_id=card_id, actor="human")
     except (_vocabulary.StateUnknown, sqlite3.Error, OSError):
-        raise HTTPException(status_code=503, detail=_public({
+        raise HTTPException(status_code=503, detail=_ledger.scrub_response_host_paths({
             "ok": False, "check": "state_unknown", "error": f"{_STORE_LOST} What this request did is not confirmed; confirm it "
                                                             "again to continue from the live state."})) from None
     return _answer(res, operation)
@@ -148,7 +138,7 @@ def _merge_method(entry: dict[str, Any]) -> Optional[str]:
 
 def _answer(res: dict[str, Any], operation: str) -> Any:
     """``200`` only for a confirmed and recorded effect; an error still names every effect that did happen."""
-    public = _public(res)
+    public = _ledger.scrub_response_host_paths(res)
     if res.get("ok") and res.get("published" if operation == "publish" else "merged"):
         return public
     unread = (res.get("gate") or {}).get("ok") is False
