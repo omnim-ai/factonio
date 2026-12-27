@@ -48,7 +48,7 @@ def text(size: int) -> str:
 
 
 def snapshot(change_id: int, state: str = "merged") -> None:
-    from factonio.trail.gate_snapshots import build_gate_snapshot, write_gate_snapshot
+    from factonio.trail.gate_snapshots import build_gate_snapshot, gate_snapshot_key, gate_snapshots_dir, write_gate_snapshot
     value = build_gate_snapshot({"ok": True, "repo": "synthetic/app", "state": state,
                                  "head_sha": f"{change_id:040x}", "head_rollup_state": "SUCCESS"},
                                 repo_slug="synthetic-app", forge="github", change_id=change_id,
@@ -56,6 +56,8 @@ def snapshot(change_id: int, state: str = "merged") -> None:
                                 entry_has_required_checks=False, source="change_gate", checked_at=STAMP)
     if value is None:
         raise ValueError("synthetic gate snapshot invalid")
+    # Another history, not a later read: nothing else is ever written over a stored merge.
+    (gate_snapshots_dir() / f"{gate_snapshot_key('synthetic-app', change_id)}.json").unlink(missing_ok=True)
     write_gate_snapshot(value)
 
 
