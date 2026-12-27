@@ -10,17 +10,21 @@ from __future__ import annotations
 import sqlite3
 import time
 from contextlib import closing
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
-from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
+from ..foundation.store_kanban import WorkstreamOnOtherBoard, open_kanban_ro, real_board_path, resolve_kanban_db_path
 from ..foundation.validators import validate_workstream_slug
+from ..foundation.vocabulary import StateUnknown
 from ..metrics import thread_cards
 from ..metrics.workstream_closure import duplicate_side_units, manual_done_decision
 from ..metrics.workstream_summary import change_lifecycle, norm_phase, workstream_projection
 from ..trail import IdempotencyConflictError, log_decision_once
+from .pause_actions import require_archive_board
 
 DONE_ACTORS: tuple[str, ...] = ("cli", "human", "agent")
 WHY_MAX_CHARS = 500
+_ACTION = "marking it Done"
 
 
 def _result(workstream: Any) -> dict[str, Any]:
@@ -61,10 +65,9 @@ class _Settled(Exception):
 Snapshot = tuple[list[dict[str, Any]], Mapping[str, Any], Mapping[str, Any]]
 
 
-def _snapshot(workstream: str, board: Optional[str], tconn: sqlite3.Connection) -> Optional[Snapshot]:
-    """``(live cards, meta, closure inputs)`` of ``workstream`` from ONE `thread_cards` read (one `kanban.db` read
-    transaction; every `trail.db` read on ``tconn``, the Done write transaction), else ``None`` (no live card)."""
-    path = resolve_kanban_db_path(board)
+def _snapshot(workstream: str, path: Path, tconn: sqlite3.Connection) -> Optional[Snapshot]:
+    """``(live cards, meta, closure inputs)`` of ``workstream`` on the board ``path`` from ONE `thread_cards` read
+    (one `kanban.db` read transaction; every `trail.db` read on ``tconn``, the Done write transaction), else ``None`` (no live card)."""
     kconn = open_kanban_ro(path, strict=True)
     if kconn is None:
         return None
@@ -77,13 +80,15 @@ def _snapshot(workstream: str, board: Optional[str], tconn: sqlite3.Connection) 
     return (cards, meta, closure) if cards and isinstance(meta, Mapping) and closure else None
 
 
-def _decide(res: dict[str, Any], workstream: str, board: Optional[str], row: dict[str, Any]
+def _decide(res: dict[str, Any], workstream: str, path: Path, row: dict[str, Any]
             ) -> Callable[[sqlite3.Connection], None]:
-    """`log_decision_once` ``existing``: read the snapshot and decide inside the write transaction. ``not_found``,
+    """`log_decision_once` ``existing``: inside the write transaction, recheck the board (a first Card elsewhere may
+    have claimed the Workstream since the preflight), then read the snapshot and decide. ``not_found``,
     a refusal or ``already_done`` raises `_Settled` (nothing written); ``write`` adds the repo and the observed
     ``units`` / ``planned_units`` / ``card_ids`` to ``row`` (the appended row's late fields)."""
     def existing(tconn: sqlite3.Connection) -> None:
-        read = _snapshot(workstream, board, tconn)
+        require_archive_board(workstream, str(path), _ACTION, tconn)
+        read = _snapshot(workstream, path, tconn)
         if read is None:
             raise _Settled({**res, "not_found": True, "error": f"No live Factonio workstream {workstream!r}"})
         cards, meta, inputs = read
@@ -111,6 +116,9 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
     an already closed workstream is ``already_done`` (with its Done row's id while one is in force); otherwise one
     ``close_workstream`` row (phase ``merge``, result ``done``, evidence ``{actor, why, units,
     planned_units, card_ids}``) is appended. A committed ``idempotency_key`` replays its stored outcome.
+    Before any of that, a replay included, the `kanban.db` used must be the board the Workstream lives on
+    (`require_archive_board`): another one is ``refused`` (``blocked_by: other_board``, with ``board`` and
+    ``workstream_board``), an unreadable Trail ``db_error`` (``blocked_by: state_unknown``).
     Unknown workstream: ``not_found``; an unreadable store: ``db_error``. Every outcome but ``done`` writes nothing."""
     res = _result(workstream)
     try:
@@ -123,13 +131,20 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
     request = {"actor": actor, "why": clean_why}
     row: dict[str, Any] = {"evidence": dict(request)}
     try:
+        path = real_board_path(resolve_kanban_db_path(board))  # the one file checked here and read below
+        require_archive_board(clean, str(path), _ACTION)
         stored, _ = log_decision_once(
-            "close_workstream", existing=_decide(res, clean, board, row), late=lambda: row, request_evidence=request,
+            "close_workstream", existing=_decide(res, clean, path, row), late=lambda: row, request_evidence=request,
             workstream=clean, phase="merge", actor=actor, why=clean_why or f"Workstream {clean} marked Done",
             result="done", idempotency_key=idempotency_key,
         )
     except _Settled as settled:
         return settled.result
+    except WorkstreamOnOtherBoard as exc:
+        return {**res, "refused": True, "blocked_by": exc.blocked_by, "board": exc.here,
+                "workstream_board": exc.recorded, "error": str(exc)}
+    except StateUnknown as exc:
+        return {**res, "db_error": True, "blocked_by": exc.blocked_by, "error": str(exc)}
     except IdempotencyConflictError as exc:
         return {**res, "refused": True, "error": str(exc)}
     except ValueError as exc:

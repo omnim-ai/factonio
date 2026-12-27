@@ -113,6 +113,15 @@ def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = Fa
     return conn
 
 
+def real_board_path(path: PathLike) -> Path:
+    """The real path of the `kanban.db` at ``path``: the one file an operation checks, reads and writes. A symlink to
+    nothing raises ``sqlite3.OperationalError``, as a strict `open_kanban_ro` does; a missing file is not an error."""
+    real = Path(os.path.realpath(path))
+    if os.path.islink(path) and not real.exists():
+        raise sqlite3.OperationalError(f"{path} is a dangling symlink")
+    return real
+
+
 def read_task_row(db_path: PathLike, card_id: str, columns: str) -> Optional[dict[str, Any]]:
     """``columns`` (a trusted SELECT list) of one ``tasks`` row, read-only and strict (`open_kanban_ro`); ``None``
     when the database file or the row is absent."""

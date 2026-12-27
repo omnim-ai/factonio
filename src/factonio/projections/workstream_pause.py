@@ -76,7 +76,7 @@ def refusal_status(res: Mapping[str, Any]) -> tuple[int, Optional[str]]:
 
 
 def other_board_error(workstream: str, verb: str, recorded: str, here: str) -> str:
-    """The public ``other_board`` refusal of a pause, resume or archive, naming both boards as
+    """The public ``other_board`` refusal of a pause, resume, archive or Done, naming both boards as
     `pause_owner.board_label` does (never by path)."""
     return (f"Workstream {workstream!r} lives on {recorded}, which its start or pause entry recorded: the {verb} on "
             f"{here} is refused; run it on {recorded}.")
