@@ -32,7 +32,7 @@ const statusCode = (status: number): string => STATUS_CODES[status] ?? (status >
 
 const NETWORK: V2ClientError = { status: null, code: 'network', message: 'Factonio could not be reached. Check that Hermes is running.' }
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 
 const nonBlank = (v: unknown): v is string => typeof v === 'string' && v.trim() !== ''
 

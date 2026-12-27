@@ -310,7 +310,7 @@ class TestReturnsInChromium(Cases):
             out = {}
             for width in (1440, 650):
                 p = Page(page, base, "work-detail", width)
-                out[width] = {**cls._sections(p), **cls._owner(p), **cls._units(p), **cls._changed(p), **(cls._default(p) if width > 1000 else cls._narrow(p))}
+                out[width] = {**cls._sections(p), **cls._owner(p), **cls._units(p), **cls._changed(p), **cls._scopes(p), **(cls._default(p) if width > 1000 else cls._narrow(p))}
             return out
 
         cls.seen = _probe("real", run)
@@ -443,6 +443,35 @@ class TestReturnsInChromium(Cases):
         return {"changed": out}
 
     @staticmethod
+    def _scopes(p: Page) -> dict[str, Any]:
+        """Another profile comes in front and goes again, over the same visits."""
+        out: dict[str, Any] = {}
+        keys = ("focus", "top", "folds")
+        fresh = dict.fromkeys(("done", "define", "design"), False) | {"rounds": None}
+
+        def switch(to: str, focus: str) -> Any:
+            p.page.evaluate(f"document.querySelector({json.dumps(focus)}).focus({{ preventScroll: true }})")
+            p.do(f"window.__fcSetProfile('{to}')")
+            return {k: v for k, v in p.rest().items() if k in keys}
+
+        p.start("scopes", ORCHARD)
+        p.fold("done")
+        mine = {k: v for k, v in p.do("document.querySelector('.fc2-work-detail').scrollTop = 200").items() if k in keys}
+        tab, button = "[role=tab][data-tab=ledger]", ".fc2-work-detail .fc2-disc-btn"
+        chat = p.do(f"document.querySelector('{tab}').focus()")["focus"]
+        out["another, from elsewhere"] = (switch("work", tab), {"focus": chat, "top": 0, "folds": fresh})
+        out["back, from elsewhere"] = (switch("default", tab), {**mine, "focus": chat})
+        out["another, from the detail"] = (switch("third", button), {"focus": PANE, "top": 0, "folds": fresh})
+        out["back, from the detail"] = (switch("default", button), {**mine, "focus": PANE})
+        p.do(FOLLOW_JS % f"{ORCHARD}&stage=define")
+        out["a section never shown there"] = (switch("work", tab)["focus"], chat)
+        p.do(FOLLOW_JS % f"{ORCHARD}&stage=design")
+        out["the next link"] = (p.look()["focus"], "design")
+        p.go("back")
+        out["and Back"] = (p.look()["focus"], "define")
+        return {"scopes": out}
+
+    @staticmethod
     def _default(p: Page) -> dict[str, Any]:
         out: dict[str, Any] = {}
         p.start("default", "tab=work")
@@ -459,6 +488,16 @@ class TestReturnsInChromium(Cases):
         then = p.act("tabs")
         back = p.release("active")
         out["the owner tabs meanwhile"] = (back["focus"], then["focus"])
+        p.start("used", "tab=work")
+        p.page.evaluate("document.querySelector('.fc2-work-detail .fc2-disc-btn').focus()")
+        left = p.look()
+        for held in ((), ("active",), ("detail",)):
+            p.back_late(*held)
+            back = p.release(*held)
+            out[f"left from a control in it, {held or 'read before'}"] = ((back["focus"], back["top"]), (PANE, left["top"]))
+        for selector in ('[data-row="align-evening-reports"]', "[data-filter=repo]"):
+            p.page.evaluate(f"document.querySelector('.fc2-work-detail .fc2-disc-btn').focus(); document.querySelector({json.dumps(selector)}).focus()")
+            out[f"used, then {selector}"] = (p.back_late()["focus"], "")
         for selector in ('[data-row="align-evening-reports"]', "[data-filter=repo]"):  # last in the list, then away
             p.do(FOLLOW_JS % ORCHARD)
             p.page.evaluate(f"document.querySelector({json.dumps(SIGN)}).focus(); document.querySelector({json.dumps(selector)}).focus()")
@@ -511,6 +550,9 @@ class TestReturnsInChromium(Cases):
 
     def test_the_workstream_shown_by_default_and_a_list_that_has_focus(self) -> None:
         self.check("default", 6)
+
+    def test_another_connection_or_profile_has_its_own_visits_and_takes_no_focus_from_elsewhere(self) -> None:
+        self.check("scopes", 7)
 
     def test_back_to_work_waits_for_the_list(self) -> None:
         self.check("narrow", 4)

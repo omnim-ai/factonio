@@ -136,6 +136,9 @@ const staysPut = (picked: boolean, same: boolean, detail: HTMLElement | null): b
 type Before = Pick<Shown, 'selected' | 'picked'> | null
 const isSameShown = (was: Before, now: Pick<Shown, 'selected' | 'picked'>): boolean => was?.selected === now.selected && was.picked === now.picked
 
+/** Another connection or profile came in front while the owner is elsewhere, as in a chat. */
+const isFromElsewhere = ({ isSwitch }: Arrival): boolean => isSwitch && active() !== globalThis.document?.body
+
 interface Way { readonly of: Arrival; readonly todo: Todo; readonly move: Pending }
 
 const UNREAD: Reads = { isDrawn: false, isRest: false }
@@ -149,6 +152,10 @@ class Panes {
   private way: Way | null = null
   private from: From | null = null
   private was: Before = null
+  /** Focus stays where it is (`isFromElsewhere`). */
+  private isAway = false
+  /** The detail may take the focus it `wants`. */
+  private isFree(wants: boolean): boolean { return wants && !this.isAway && !rests(this.listRef.current) }
 
   show(now: Shown & Notes): void { this.now = now }
   run(): void { this.way?.move.run() }
@@ -157,6 +164,7 @@ class Panes {
   /** Moves both panes to where `arrival` leads. */
   arrive(arrival: Arrival): void {
     const { now, was } = this
+    this.isAway = isFromElsewhere(arrival)
     const under = this.under(arrival)
     const isReturn = arrival.isReturn && under?.detail !== null
     const isBack = isReturn || isCrumb(arrival)
@@ -185,7 +193,7 @@ class Panes {
   }
 
   private detailPart({ visit, left, link }: Arrival, isBack: boolean): DetailPart | null {
-    if (isBack) return { top: visit.top, focus: !rests(this.listRef.current) && (left !== null || this.now.picked) }
+    if (isBack) return { top: visit.top, focus: this.isFree(left !== null || this.now.picked || visit.inDetail) }
     return SECTIONS.has(link?.section ?? null) ? { top: null, focus: true } : null
   }
 
@@ -195,9 +203,9 @@ class Panes {
     return isReturn && (this.was === null || this.now.movesList) ? { top: visit.list, from: null } : null
   }
 
-  /** Back from a Unit to the Workstream shown by default: the detail beside the list has the focus. */
-  private isInDetail({ left }: Arrival, part: ListPart | null): boolean {
-    return left !== null && isShown(this.detailRef.current) && part !== null && 'from' in part && part.from !== null
+  /** Back from a Unit to the Workstream shown by default, or to where the detail had it: the detail beside the list has the focus. */
+  private isInDetail({ left, visit }: Arrival, part: ListPart | null): boolean {
+    return (left !== null || visit.inDetail) && isShown(this.detailRef.current) && part !== null && 'from' in part && part.from !== null
   }
 
   /** What the detail was picked with. Picked from the detail or a link, it still returns to the row that opened the first one. */
@@ -215,7 +223,7 @@ class Panes {
     const [detail, { now }] = [this.detailRef.current, this]
     if (!isSameShown(was, now) && !staysPut(now.picked, was?.selected === now.selected, detail)) {
       if (detail !== null) detail.scrollTop = 0
-      if (now.picked && !rests(this.listRef.current)) focusOn(detail)
+      if (this.isFree(now.picked)) focusOn(detail)
     }
     if (isNew) now.note({ top: detail?.scrollTop ?? 0 })
   }

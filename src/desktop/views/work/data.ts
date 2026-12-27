@@ -5,7 +5,7 @@ import { useActionExecutor } from '../../api/actions'
 import { inLane } from '../../api/lanes'
 import { useCapabilityQuery } from '../../api/live'
 import { getOrCreate } from '../../api/registry'
-import { getWorkActive, parseV2Error, taxonomyLabel, v2Key } from '../../api/v2'
+import { getWorkActive, isRecord, parseV2Error, taxonomyLabel, v2Key } from '../../api/v2'
 import { plural } from '../../pure/formatters'
 import type { InboxResponse, WorkActiveResponse, WorkRowV2, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
@@ -17,12 +17,23 @@ const NO_ROUTE: ReadonlySet<number | null> = new Set([404, 405])
 export const isMissingRoute = (query: Pick<UseQueryResult<unknown>, 'data' | 'isError' | 'error'>): boolean =>
   query.data === undefined && query.isError && NO_ROUTE.has(parseV2Error(query.error).status)
 
+const isRow = (r: unknown): boolean => isRecord(r) && Array.isArray(r['items']) && r['items'].every(isRecord)
+/** Has the rows a list is drawn from. */
+export const hasRows = (group: unknown): boolean => isRecord(group) && Array.isArray(group['rows']) && group['rows'].every(isRow)
+const isIndex = (d: unknown): boolean => isRecord(d) && Array.isArray(d['groups']) && d['groups'].every(hasRows) && hasRows(d['outside'])
+
+/** `data` when it `is` what the page draws; else the read failed, in the host's own form (`parseV2Error`). */
+export function readable<T>(data: T, is: (data: unknown) => boolean): T {
+  if (!is(data)) throw new Error('200: {"detail":"Factonio sent an answer this page cannot read."}')
+  return data
+}
+
 const activeKey = (repo: string | null) => v2Key('work', 'active', repo ?? '')
 
 /** The index of one Repository (`null`: all). `served` is false on a backend without the route. */
 export function useWorkActive(ctx: PluginContext, repo: string | null) {
   const { enabled, query, paused } = useCapabilityQuery<WorkActiveResponse>(ctx, 'v2_work_active', {
-    queryKey: activeKey(repo), queryFn: () => getWorkActive(ctx, repo === null ? {} : { repo }),
+    queryKey: activeKey(repo), queryFn: async () => readable(await getWorkActive(ctx, repo === null ? {} : { repo }), isIndex),
   })
   return { query, paused, served: enabled && !isMissingRoute(query) }
 }

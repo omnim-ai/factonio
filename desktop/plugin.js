@@ -17561,11 +17561,19 @@ var RetryDetail = ({ unit, retry, taxonomy }) => [
 // src/desktop/views/work/data.ts
 var NO_ROUTE = new Set([404, 405]);
 var isMissingRoute = (query) => query.data === undefined && query.isError && NO_ROUTE.has(parseV2Error(query.error).status);
+var isRow2 = (r) => isRecord(r) && Array.isArray(r["items"]) && r["items"].every(isRecord);
+var hasRows = (group) => isRecord(group) && Array.isArray(group["rows"]) && group["rows"].every(isRow2);
+var isIndex = (d) => isRecord(d) && Array.isArray(d["groups"]) && d["groups"].every(hasRows) && hasRows(d["outside"]);
+function readable(data, is) {
+  if (!is(data))
+    throw new Error('200: {"detail":"Factonio sent an answer this page cannot read."}');
+  return data;
+}
 var activeKey = (repo) => v2Key("work", "active", repo ?? "");
 function useWorkActive(ctx, repo) {
   const { enabled, query, paused } = useCapabilityQuery(ctx, "v2_work_active", {
     queryKey: activeKey(repo),
-    queryFn: () => getWorkActive(ctx, repo === null ? {} : { repo })
+    queryFn: async () => readable(await getWorkActive(ctx, repo === null ? {} : { repo }), isIndex)
   });
   return { query, paused, served: enabled && !isMissingRoute(query) };
 }
@@ -22744,8 +22752,8 @@ class Pending {
 // src/desktop/views/work/visits.ts
 var LIST = "list";
 var ALL2 = { typed: "", asked: "", pages: { sig: "", count: 1, run: 0 }, shown: null, status: null };
-var BLANK = { id: "", key: "", top: 0, list: 0, pick: null, from: null, back: null, ahead: null, folds: new Map, all: ALL2 };
-var nowhere = () => ({ isNew: true, isReturn: false, left: null, visit: { ...BLANK }, ws: null, unit: null, link: null, shown: "", section: null, from: { ws: null, unit: null }, isShowing: false, isOver: false });
+var BLANK = { id: "", key: "", top: 0, list: 0, pick: null, inDetail: false, from: null, back: null, ahead: null, folds: new Map, all: ALL2 };
+var nowhere = () => ({ isNew: true, isReturn: false, isSwitch: false, left: null, visit: { ...BLANK }, ws: null, unit: null, link: null, shown: "", section: null, from: { ws: null, unit: null }, isShowing: false, isOver: false });
 var VISITS = 200;
 var placeOf = ({ ws, unit }) => ({ ws, unit });
 var isSameWs = (was, { ws }) => ws !== null && was.ws === ws;
@@ -22776,14 +22784,15 @@ function linked(store, at, key) {
 var filtered = ({ last: { visit }, move }, id, key) => ({ ...visit, id, key, ahead: null, all: move.clear === true ? { ...visit.all, typed: "", asked: "" } : settled(visit.all) });
 var byLink = (store, at, key) => {
   const isFilter = store.move.kind === "filter";
-  const link = isFilter || at.stage === null ? null : { section: at.stage };
+  const isSwitch = store.move.kind === "switch";
+  const link = isFilter || isSwitch || at.stage === null ? null : { section: at.stage };
   const left = link !== null || store.move.kind === "aim" ? null : unitLeft(store.last, at);
-  return { isNew: true, isReturn: false, left, from: placeOf(store.last), visit: isFilter ? filtered(store, at.id, key) : linked(store, at, key), link };
+  return { isNew: true, isReturn: false, isSwitch, left, from: placeOf(store.last), visit: isFilter ? filtered(store, at.id, key) : linked(store, at, key), link };
 };
 function byReturn({ last, move }, at, known) {
   const isUnderWay = last.visit.key === known.key && last.shown === "";
   const from = isUnderWay ? last.from : placeOf(last);
-  return { isNew: false, isReturn: isUnderWay ? last.isReturn : last.visit.key !== known.key, left: move.kind === "aim" ? null : unitLeft(from, at), from, visit: { ...known, all: settled(known.all) }, link: null };
+  return { isNew: false, isReturn: isUnderWay ? last.isReturn : last.visit.key !== known.key, isSwitch: move.kind === "switch" || isUnderWay && last.isSwitch, left: move.kind === "aim" ? null : unitLeft(from, at), from, visit: { ...known, all: settled(known.all) }, link: null };
 }
 function arrive(store, at) {
   const now = historyEntry();
@@ -22806,14 +22815,14 @@ function settle2(store, arrival) {
   store.move = {};
 }
 var stores4 = new WeakMap;
-function openStore(ctx) {
-  const store = getOrCreate(stores4, ctx, () => ({ visits: new Map, last: nowhere(), move: {} }));
+function openStore(ctx, isSwitch) {
+  const store = getOrCreate(stores4, scopeOf(ctx), () => ({ visits: new Map, last: nowhere(), move: {} }));
   store.last = nowhere();
-  store.move = {};
+  store.move = isSwitch ? { kind: "switch" } : {};
   return store;
 }
-function useVisit(ctx, { shown, ws, unit, stage }) {
-  const [store] = useState(() => openStore(ctx));
+function useVisit(ctx, { shown, ws, unit, stage }, isSwitch) {
+  const [store] = useState(() => openStore(ctx, isSwitch));
   const [, setDrawn] = useState(0);
   const id = useValue(VISIT);
   const arrival = useMemo(() => arrive(store, { id, shown, ws, unit, stage }), [store, id, shown, ws, unit, stage]);
@@ -22943,6 +22952,7 @@ function placeDetail(el, { top, focus }, of, { detail, reveal }) {
 var isCrumb = ({ isNew, left }) => isNew && left !== null;
 var staysPut = (picked, same, detail) => same ? picked && holds(detail) : holds(detail) && active() !== detail;
 var isSameShown = (was, now) => was?.selected === now.selected && was.picked === now.picked;
+var isFromElsewhere = ({ isSwitch }) => isSwitch && active() !== globalThis.document?.body;
 var UNREAD = { isDrawn: false, isRest: false };
 var NOTHING = { selected: null, picked: false, movesList: false, rowOf: () => null, list: UNREAD, detail: UNREAD, reveal: () => {
   return;
@@ -22957,6 +22967,10 @@ class Panes {
   way = null;
   from = null;
   was = null;
+  isAway = false;
+  isFree(wants) {
+    return wants && !this.isAway && !rests(this.listRef.current);
+  }
   show(now) {
     this.now = now;
   }
@@ -22968,6 +22982,7 @@ class Panes {
   }
   arrive(arrival) {
     const { now, was } = this;
+    this.isAway = isFromElsewhere(arrival);
     const under = this.under(arrival);
     const isReturn = arrival.isReturn && under?.detail !== null;
     const isBack = isReturn || isCrumb(arrival);
@@ -22997,7 +23012,7 @@ class Panes {
   }
   detailPart({ visit, left, link }, isBack) {
     if (isBack)
-      return { top: visit.top, focus: !rests(this.listRef.current) && (left !== null || this.now.picked) };
+      return { top: visit.top, focus: this.isFree(left !== null || this.now.picked || visit.inDetail) };
     return SECTIONS2.has(link?.section ?? null) ? { top: null, focus: true } : null;
   }
   listPart({ visit }, isReturn) {
@@ -23006,8 +23021,8 @@ class Panes {
       return { top: visit.list, from };
     return isReturn && (this.was === null || this.now.movesList) ? { top: visit.list, from: null } : null;
   }
-  isInDetail({ left }, part) {
-    return left !== null && isShown(this.detailRef.current) && part !== null && "from" in part && part.from !== null;
+  isInDetail({ left, visit }, part) {
+    return (left !== null || visit.inDetail) && isShown(this.detailRef.current) && part !== null && "from" in part && part.from !== null;
   }
   pick({ isNew, visit }) {
     const { now, from } = this;
@@ -23023,7 +23038,7 @@ class Panes {
     if (!isSameShown(was, now) && !staysPut(now.picked, was?.selected === now.selected, detail)) {
       if (detail !== null)
         detail.scrollTop = 0;
-      if (now.picked && !rests(this.listRef.current))
+      if (this.isFree(now.picked))
         focusOn2(detail);
     }
     if (isNew)
@@ -25204,19 +25219,22 @@ function joined(shown, next) {
   return { ...next, weeks };
 }
 var rowsOf2 = (data) => data.weeks.flatMap((w) => w.rows);
-async function read(ctx, query, rows, shown) {
+var isHistory = (d) => isRecord(d) && Array.isArray(d["weeks"]) && d["weeks"].every(hasRows);
+async function read(ctx, scope, query, rows, shown) {
   let data = shown;
   let left = rows - (data === null ? 0 : rowsOf2(data).length);
   while (data === null || left > 0 && data.next_cursor !== null) {
+    if (requestScope() !== scope)
+      throw new Error("Another connection or profile is in front.");
     const limit = Math.min(left, REQUEST_MAX);
-    const page = await getWorkAll(ctx, { ...query, limit, ...data?.next_cursor == null ? {} : { before: data.next_cursor } });
+    const page = readable(await getWorkAll(ctx, { ...query, limit, ...data?.next_cursor == null ? {} : { before: data.next_cursor } }), isHistory);
     data = data === null ? page : joined(data, page);
     left -= limit;
   }
   return data;
 }
 var NO_FILTERS = { repo: null, status: null, q: "" };
-var keyOf4 = (sig, { count, run }) => v2Key("work", "all", sig, count, run);
+var keyOf4 = (scope, sig, { count, run }) => v2Key("work", "all", sig, count, run, scope);
 function placeOf2(filters, all) {
   const asked = queryOf(filters, timeZone());
   const sig = JSON.stringify(asked);
@@ -25235,7 +25253,8 @@ function useMissing(query) {
 }
 function useHistory(ctx, filters, all, setAll) {
   const { asked, sig, pages, known } = placeOf2(filters ?? NO_FILTERS, all);
-  const key = keyOf4(sig, pages);
+  const scope = useRequestScope();
+  const key = keyOf4(scope, sig, pages);
   const addRef = useRef(null);
   const isAdvertised = hasCapability(useStatusQuery(ctx).status.data, "v2_work_all");
   const { query, paused } = useV2Query(ctx, {
@@ -25245,7 +25264,7 @@ function useHistory(ctx, filters, all, setAll) {
     queryFn: () => {
       const add = addRef.current?.key === JSON.stringify(key) ? addRef.current.to : null;
       addRef.current = null;
-      return read(ctx, asked, pages.count * PAGE2, add);
+      return read(ctx, scope, asked, pages.count * PAGE2, add);
     }
   });
   const { data } = query;
@@ -25265,7 +25284,7 @@ function useHistory(ctx, filters, all, setAll) {
     isStale: query.isError && parseV2Error(query.error).code === "stale_snapshot",
     more: (to) => {
       const next = { ...pages, count: pages.count + 1 };
-      addRef.current = { key: JSON.stringify(keyOf4(sig, next)), to };
+      addRef.current = { key: JSON.stringify(keyOf4(scope, sig, next)), to };
       turn(next);
     },
     restart: () => turn({ sig, count: 1, run: pages.run + 1 })
@@ -25854,13 +25873,23 @@ function usePaneReads(ctx, sel, list) {
   return { list: { ...rows, isRest: rows.isRest && !repos.isFetching }, detail: readsOf(sel === null ? listed : [status, ...enabled ? [inbox] : [], ...ws === null ? [] : [query]]) };
 }
 function WorkView({ ctx }) {
+  const [isOpen, setOpen] = useState(false);
+  useEffect(() => {
+    setOpen(true);
+  }, []);
+  return /* @__PURE__ */ jsx88(Work, {
+    ctx,
+    isSwitch: isOpen
+  }, useRequestScope());
+}
+function Work({ ctx, isSwitch }) {
   const { repo, status, stage, section } = useRoute();
   const { query, paused, served } = useWorkActive(ctx, repo);
   const index = useActiveIndex(ctx, repo, query);
   const view = viewOf(served, status);
   const { sel, picked } = useSelection2(ctx, view, index);
   const selected = sel === null ? null : JSON.stringify(sel);
-  const visited = useVisit(ctx, { shown: selected ?? "", ...currentOf(sel), stage: stage ?? section });
+  const visited = useVisit(ctx, { shown: selected ?? "", ...currentOf(sel), stage: stage ?? section }, isSwitch);
   const row = rowOf2(sel, index, view);
   const [panes] = useState(newPanes);
   const { arrival } = visited;
@@ -25883,6 +25912,9 @@ function WorkView({ ctx }) {
         tabIndex: -1,
         role: "region",
         "aria-label": "Work list",
+        onFocus: () => {
+          visited.note({ inDetail: false });
+        },
         onScroll: () => {
           panes.scrolled(arrival, "list");
         },
@@ -25933,6 +25965,9 @@ function WorkView({ ctx }) {
         tabIndex: -1,
         role: "region",
         "aria-label": "Selected work",
+        onFocus: () => {
+          visited.note({ inDetail: true });
+        },
         onScroll: () => {
           panes.scrolled(arrival, "top");
         },

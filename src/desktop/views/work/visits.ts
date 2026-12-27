@@ -4,6 +4,7 @@
 import { VISIT, historyEntry } from '../../api/host'
 import { boundedSet, getOrCreate } from '../../api/registry'
 import { useEffect, useMemo, useState, useValue } from '../../api/runtime'
+import { scopeOf } from '../../api/scope'
 import type { Keep } from '../../components/Disclosure'
 import type { WorkAllResponse } from '../../types/api.generated'
 
@@ -47,6 +48,8 @@ interface Visit {
   list: number
   /** The control of the list its selection was picked with. */
   pick: HTMLElement | null
+  /** Of the two panes, the detail had focus last. */
+  inDetail: boolean
   /** Of a Unit: the visit (its key) of its Workstream it was opened from. */
   readonly from: string | null
   /** The Unit this visit came back from, and the one opened from it last. */
@@ -56,13 +59,15 @@ interface Visit {
   all: AllPlace
 }
 
-type Noted = Pick<Visit, 'top' | 'list' | 'pick' | 'folds' | 'all'>
+type Noted = Pick<Visit, 'top' | 'list' | 'pick' | 'inDetail' | 'folds' | 'all'>
 
 /** How the page got to its route: `isNew`, by a link; `isReturn`, by Back or Forward from another visit; `left`, the Unit just
  * left when this is its Workstream and nothing in it was aimed at. */
 export interface Arrival {
   readonly isNew: boolean
   readonly isReturn: boolean
+  /** Another connection or profile came in front: the owner went nowhere on this page. */
+  readonly isSwitch: boolean
   readonly left: string | null
   readonly visit: Visit
   readonly ws: string | null
@@ -79,13 +84,13 @@ export interface Arrival {
 }
 
 /** The page's own next move, told before it is made. */
-interface Move { readonly kind?: 'aim' | 'filter'; readonly opener?: Opener; readonly clear?: boolean }
+interface Move { readonly kind?: 'aim' | 'filter' | 'switch'; readonly opener?: Opener; readonly clear?: boolean }
 interface Store { readonly visits: Map<string, Visit>; last: Arrival; move: Move }
 interface At { readonly id: string; readonly shown: string; readonly ws: string | null; readonly unit: string | null; readonly stage: string | null }
 
 const ALL: AllPlace = { typed: '', asked: '', pages: { sig: '', count: 1, run: 0 }, shown: null, status: null }
-const BLANK: Visit = { id: '', key: '', top: 0, list: 0, pick: null, from: null, back: null, ahead: null, folds: new Map(), all: ALL }
-const nowhere = (): Arrival => ({ isNew: true, isReturn: false, left: null, visit: { ...BLANK }, ws: null, unit: null, link: null, shown: '', section: null, from: { ws: null, unit: null }, isShowing: false, isOver: false })
+const BLANK: Visit = { id: '', key: '', top: 0, list: 0, pick: null, inDetail: false, from: null, back: null, ahead: null, folds: new Map(), all: ALL }
+const nowhere = (): Arrival => ({ isNew: true, isReturn: false, isSwitch: false, left: null, visit: { ...BLANK }, ws: null, unit: null, link: null, shown: '', section: null, from: { ws: null, unit: null }, isShowing: false, isOver: false })
 
 /** The most visits kept, above the 50 entries a browser's history holds; the one unused longest goes first. */
 const VISITS = 200
@@ -137,20 +142,21 @@ function linked(store: Store, at: At, key: string): Visit {
 const filtered = ({ last: { visit }, move }: Store, id: string, key: string): Visit =>
   ({ ...visit, id, key, ahead: null, all: move.clear === true ? { ...visit.all, typed: '', asked: '' } : settled(visit.all) })
 
-type Came = Pick<Arrival, 'isNew' | 'isReturn' | 'left' | 'visit' | 'link' | 'from'>
+type Came = Pick<Arrival, 'isNew' | 'isReturn' | 'isSwitch' | 'left' | 'visit' | 'link' | 'from'>
 
 const byLink = (store: Store, at: At, key: string): Came => {
   const isFilter = store.move.kind === 'filter'
-  const link = isFilter || at.stage === null ? null : { section: at.stage }
+  const isSwitch = store.move.kind === 'switch'
+  const link = isFilter || isSwitch || at.stage === null ? null : { section: at.stage }
   const left = link !== null || store.move.kind === 'aim' ? null : unitLeft(store.last, at)
-  return { isNew: true, isReturn: false, left, from: placeOf(store.last), visit: isFilter ? filtered(store, at.id, key) : linked(store, at, key), link }
+  return { isNew: true, isReturn: false, isSwitch, left, from: placeOf(store.last), visit: isFilter ? filtered(store, at.id, key) : linked(store, at, key), link }
 }
 
 function byReturn({ last, move }: Store, at: At, known: Visit): Came {
   // The detail shown by default is known only once the list is read: until then the page is still on its way back.
   const isUnderWay = last.visit.key === known.key && last.shown === ''
   const from = isUnderWay ? last.from : placeOf(last)
-  return { isNew: false, isReturn: isUnderWay ? last.isReturn : last.visit.key !== known.key, left: move.kind === 'aim' ? null : unitLeft(from, at), from, visit: { ...known, all: settled(known.all) }, link: null }
+  return { isNew: false, isReturn: isUnderWay ? last.isReturn : last.visit.key !== known.key, isSwitch: move.kind === 'switch' || (isUnderWay && last.isSwitch), left: move.kind === 'aim' ? null : unitLeft(from, at), from, visit: { ...known, all: settled(known.all) }, link: null }
 }
 
 /** Tells a link from a return, once per visit. Changes nothing: `settle` does, once the page shows it. */
@@ -174,17 +180,17 @@ function settle(store: Store, arrival: Arrival): void {
 }
 
 const stores = new WeakMap<object, Store>()
-/** Kept while another tab of the page is shown; a link back begins anew. */
-function openStore(ctx: object): Store {
-  const store = getOrCreate(stores, ctx, () => ({ visits: new Map(), last: nowhere(), move: {} }))
+/** Kept per connection and profile, also while another one or another tab of the page is shown; a link back begins anew. */
+function openStore(ctx: object, isSwitch: boolean): Store {
+  const store = getOrCreate(stores, scopeOf(ctx), () => ({ visits: new Map(), last: nowhere(), move: {} }))
   store.last = nowhere()
-  store.move = {}
+  store.move = isSwitch ? { kind: 'switch' } : {}
   return store
 }
 
-/** The visit shown, and what it keeps; `shown`: what the detail shows. */
-export function useVisit(ctx: object, { shown, ws, unit, stage }: Omit<At, 'id'>) {
-  const [store] = useState(() => openStore(ctx))
+/** The visit shown, and what it keeps; `shown`: what the detail shows; `isSwitch`: mounted for another connection or profile. */
+export function useVisit(ctx: object, { shown, ws, unit, stage }: Omit<At, 'id'>, isSwitch: boolean) {
+  const [store] = useState(() => openStore(ctx, isSwitch))
   const [, setDrawn] = useState(0)
   const id = useValue(VISIT)
   const arrival = useMemo(() => arrive(store, { id, shown, ws, unit, stage }), [store, id, shown, ws, unit, stage])

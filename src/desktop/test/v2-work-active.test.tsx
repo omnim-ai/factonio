@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, normText, tick } from './harness'
+import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, normText, patchHost, tick } from './harness'
 
 type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
@@ -185,7 +185,7 @@ describe('Work: Active', () => {
 
   test('the filter is asked of the server; decisions it cannot place are listed apart', async () => {
     serve(ok(indexOf({ needs_you: [ORCHARD] }, { outside: { ...section([LOOSE_ROW]), decision_count: 1 } })))
-    const m = mountArea('page')
+    const m = mountArea('page', { rest: () => FULL })
     const tree = at(m, `${WORK}&repo=orchard`)
     expect(normText(get(part(tree, 'outside'), n => n.type === 'h3'))).toBe('Needs you, Repository unknown 1 · 1 decision, outside this filter')
     expect(view(tree)[0]).toEqual(['Active 1', 'true'])
@@ -620,5 +620,47 @@ describe('Work: states of the list', () => {
       expect(normText(get(list(tree), byAttr('data-part', 'limited')))).toContain('needs a newer Factonio backend')
       expect([part(tree, 'needs-you') !== null, part(tree, 'workstreams') !== null, shownIds(tree)]).toEqual([true, true, ['a']])
     }
+  })
+})
+
+describe('Work: the reads of the list and of the history', () => {
+  const caps = [...CAPS, 'v2_work_all']
+  const ask = (kind: string) => seen.findLast(o => o.queryKey[2] === 'work' && o.queryKey[3] === kind)
+  const read = (kind: string) => Promise.resolve(ask(kind)?.queryFn({} as never)).then(() => 'read', (e: unknown) => String(e))
+
+  test('an answer without the lists the page draws is a failed read; whatever else it has or lacks is accepted', async () => {
+    const history = historyOf([ORCHARD])
+    const bare = { items: [{}] }
+    const week = (rows: unknown) => ({ ...history, weeks: [{ start: null, count: 1, rows }] })
+    const cases: [string, unknown, string][] = [
+      ...[history, week([bare]), { weeks: [], later: 1 }].map(a => ['all', a, 'read'] as [string, unknown, string]),
+      ...[null, 'text', [], {}, { ...history, weeks: null }, { ...history, weeks: {} }, { ...history, weeks: [null] }, week(undefined), week([null]), week([{ id: 'x' }]), week([{ items: [null] }])].map(a => ['all', a, 'failed'] as [string, unknown, string]),
+      ...[FULL, { groups: [{ kind: 'later', rows: [bare] }], outside: { rows: [] } }].map(a => ['active', a, 'read'] as [string, unknown, string]),
+      ...[null, {}, { ...FULL, groups: null }, { ...FULL, groups: [{ kind: 'idle' }] }, { ...FULL, outside: null }, { ...FULL, outside: { rows: {} } }, { ...FULL, outside: { rows: [{ id: 'x' }] } }].map(a => ['active', a, 'failed'] as [string, unknown, string]),
+    ]
+    for (const [kind, answer, want] of cases) {
+      serve(o => (o.queryKey[3] === 'all' ? LOADING : ok(FULL)), { caps })
+      at(mountArea('page', { rest: () => answer }), `${WORK}&status=all`)
+      const got = await read(kind)
+      expect([kind, answer, got === 'read' ? got : 'failed']).toEqual([kind, answer, want])
+      if (want === 'failed') expect(got).toContain('Factonio sent an answer this page cannot read.')
+    }
+  })
+
+  test('the history of one connection or profile is asked of no other, whenever the host asks again', async () => {
+    let profile = 'default'
+    const restore = patchHost({ state: { gatewayProfile: { get: () => profile, subscribe: () => () => undefined } } })
+    try {
+      serve(o => (o.queryKey[3] === 'all' ? LOADING : ok(FULL)), { caps })
+      const m = mountArea('page', { rest: () => historyOf([ORCHARD]) })
+      at(m, `${WORK}&status=all`)
+      const [key, sent] = [ask('all')?.queryKey, () => m.rests.filter(r => r.path.startsWith('/v2/work/all')).length]
+      expect([await read('all'), sent()]).toEqual(['read', 1])
+      profile = 'work' // the host asks again before the page has drawn the switch
+      expect([(await read('all')) === 'read', sent()]).toEqual([false, 1])
+      at(m, `${WORK}&status=all`)
+      expect(ask('all')?.queryKey).not.toEqual(key)
+      expect([await read('all'), sent()]).toEqual(['read', 2])
+    } finally { restore() }
   })
 })

@@ -11,6 +11,7 @@ import { answerEndsFor, useAnswerEnds, useShownAfter } from '../../api/workerAns
 import { laneOf } from '../../api/lanes'
 import { navigatePage, useRoute } from '../../api/routes'
 import { useEffect, useState } from '../../api/runtime'
+import { useRequestScope } from '../../api/scope'
 import { hasCapability } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
@@ -280,14 +281,21 @@ function usePaneReads(ctx: PluginContext, sel: Selection, list: PaneRead | null)
   return { list: { ...rows, isRest: rows.isRest && !repos.isFetching }, detail: readsOf(sel === null ? listed : [status, ...(enabled ? [inbox] : []), ...(ws === null ? [] : [query])]) }
 }
 
+/** Another connection or profile is another page, on what its own visits kept. */
 export function WorkView({ ctx }: { ctx: PluginContext }) {
+  const [isOpen, setOpen] = useState(false)
+  useEffect(() => { setOpen(true) }, [])
+  return <Work key={useRequestScope()} ctx={ctx} isSwitch={isOpen} />
+}
+
+function Work({ ctx, isSwitch }: { ctx: PluginContext; isSwitch: boolean }) {
   const { repo, status, stage, section } = useRoute()
   const { query, paused, served } = useWorkActive(ctx, repo)
   const index = useActiveIndex(ctx, repo, query)
   const view = viewOf(served, status)
   const { sel, picked } = useSelection(ctx, view, index)
   const selected = sel === null ? null : JSON.stringify(sel)
-  const visited = useVisit(ctx, { shown: selected ?? '', ...currentOf(sel), stage: stage ?? section })
+  const visited = useVisit(ctx, { shown: selected ?? '', ...currentOf(sel), stage: stage ?? section }, isSwitch)
   const row = rowOf(sel, index, view)
   const [panes] = useState(newPanes)
   const { arrival } = visited
@@ -298,14 +306,14 @@ export function WorkView({ ctx }: { ctx: PluginContext }) {
   const reads = usePaneReads(ctx, sel, view === 'active' ? query : read)
   usePanes({ selected, picked, movesList: view === 'all', rowOf: s => rowOf(s === null ? null : JSON.parse(s) as Selection, index, view), ...reads }, visited, panes)
   return <div className="fc2-work" data-picked={picked ? 'true' : 'false'} data-view={view}>
-    <div key="list" ref={panes.listRef} className="fc2-work-list" tabIndex={-1} role="region" aria-label="Work list" onScroll={() => { panes.scrolled(arrival, 'list') }}>
+    <div key="list" ref={panes.listRef} className="fc2-work-list" tabIndex={-1} role="region" aria-label="Work list" onFocus={() => { visited.note({ inDetail: false }) }} onScroll={() => { panes.scrolled(arrival, 'list') }}>
       {view === 'limited' ? <Limited key="limited" ctx={ctx} sel={sel} route={route} go={go} onPick={id => moves.onPick({ item: id })} />
         : <Toolbar key="bar" ctx={ctx} view={view} index={index} repo={repo} onView={moves.onView} onRepo={onRepo}>{filters}</Toolbar>}
       <ListReads key="reads" ctx={ctx} view={view} query={query} paused={paused} repo={repo} selected={sel !== null} onAll={() => onRepo(null)} />
       {view === 'all' ? <div key="all">{list}</div> : null}
       {view === 'active' ? <ActiveList key="active" ctx={ctx} query={query} fresh={!query.isError && !paused} index={index} repo={repo} current={row} picked={picked} keep={visited.list} onPick={r => moves.onPick(targetOf(r))} /> : null}
     </div>
-    <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work" onScroll={() => { panes.scrolled(arrival, 'top') }}>
+    <div key="detail" ref={panes.detailRef} className="fc2-work-detail" tabIndex={-1} role="region" aria-label="Selected work" onFocus={() => { visited.note({ inDetail: true }) }} onScroll={() => { panes.scrolled(arrival, 'top') }}>
       <Detail ctx={ctx} sel={sel} index={index} route={route} go={go} place={visited.place} onBack={() => moves.onPick({})} />
     </div>
   </div>

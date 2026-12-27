@@ -1,12 +1,14 @@
 // The history read (`GET /v2/work/all`): the pages shown so far as one list of one snapshot, by filters. Matching, order,
 // weeks and counts are the server's.
 import type { PluginContext, QueryKey, UseQueryResult } from '@hermes/plugin-sdk'
+import { requestScope } from '../../api/host'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { useEffect, useRef, useState } from '../../api/runtime'
-import { getWorkAll, hasCapability, parseV2Error, v2Key } from '../../api/v2'
+import { useRequestScope } from '../../api/scope'
+import { getWorkAll, hasCapability, isRecord, parseV2Error, v2Key } from '../../api/v2'
 import type { WorkAllQuery } from '../../api/v2'
 import type { WorkAllResponse } from '../../types/api.generated'
-import { isMissingRoute } from './data'
+import { hasRows, isMissingRoute, readable } from './data'
 import type { AllPlace } from './visits'
 
 export const SEARCH_MAX = 200
@@ -40,13 +42,18 @@ function joined(shown: WorkAllResponse, next: WorkAllResponse): WorkAllResponse 
 
 export const rowsOf = (data: WorkAllResponse) => data.weeks.flatMap(w => w.rows)
 
-/** The first `rows` rows, after those of `shown`. */
-async function read(ctx: PluginContext, query: WorkAllQuery, rows: number, shown: WorkAllResponse | null): Promise<WorkAllResponse> {
+const isHistory = (d: unknown): boolean => isRecord(d) && Array.isArray(d['weeks']) && d['weeks'].every(hasRows)
+
+type Scope = string | null
+
+/** The first `rows` rows, after those of `shown`, all from `scope`: the host asks again at a switch, before the page has seen it. */
+async function read(ctx: PluginContext, scope: Scope, query: WorkAllQuery, rows: number, shown: WorkAllResponse | null): Promise<WorkAllResponse> {
   let data = shown
   let left = rows - (data === null ? 0 : rowsOf(data).length)
   while (data === null || (left > 0 && data.next_cursor !== null)) {
+    if (requestScope() !== scope) throw new Error('Another connection or profile is in front.')
     const limit = Math.min(left, REQUEST_MAX)
-    const page: WorkAllResponse = await getWorkAll(ctx, { ...query, limit, ...(data?.next_cursor == null ? {} : { before: data.next_cursor }) })
+    const page: WorkAllResponse = readable(await getWorkAll(ctx, { ...query, limit, ...(data?.next_cursor == null ? {} : { before: data.next_cursor }) }), isHistory)
     data = data === null ? page : joined(data, page)
     left -= limit
   }
@@ -77,7 +84,8 @@ const NO_FILTERS: Filters = { repo: null, status: null, q: '' }
 type SetAll = (next: (all: AllPlace) => AllPlace) => void
 
 type Pages = AllPlace['pages']
-const keyOf = (sig: string, { count, run }: Pages): QueryKey => v2Key('work', 'all', sig, count, run)
+/** By `scope` too: the host keeps what it has cached when that changes. */
+const keyOf = (scope: Scope, sig: string, { count, run }: Pages): QueryKey => v2Key('work', 'all', sig, count, run, scope)
 
 /** Where `all` is under `filters`: how many pages, and the rows last read of them. */
 function placeOf(filters: Filters, all: AllPlace) {
@@ -99,7 +107,8 @@ function useMissing(query: UseQueryResult<WorkAllResponse>): boolean {
 /** `filters` null: All is not shown, so nothing is read. */
 export function useHistory(ctx: PluginContext, filters: Filters | null, all: AllPlace, setAll: SetAll): History {
   const { asked, sig, pages, known } = placeOf(filters ?? NO_FILTERS, all)
-  const key = keyOf(sig, pages)
+  const scope = useRequestScope()
+  const key = keyOf(scope, sig, pages)
   // Only the read `more` asks for adds to what is shown; each later one reads every page again, as one snapshot.
   const addRef = useRef<{ readonly key: string; readonly to: WorkAllResponse } | null>(null)
   const isAdvertised = hasCapability(useStatusQuery(ctx).status.data, 'v2_work_all')
@@ -108,7 +117,7 @@ export function useHistory(ctx: PluginContext, filters: Filters | null, all: All
     queryFn: () => {
       const add = addRef.current?.key === JSON.stringify(key) ? addRef.current.to : null
       addRef.current = null
-      return read(ctx, asked, pages.count * PAGE, add)
+      return read(ctx, scope, asked, pages.count * PAGE, add)
     },
   })
   const { data } = query
@@ -122,7 +131,7 @@ export function useHistory(ctx: PluginContext, filters: Filters | null, all: All
     isStale: query.isError && parseV2Error(query.error).code === 'stale_snapshot',
     more: to => {
       const next = { ...pages, count: pages.count + 1 }
-      addRef.current = { key: JSON.stringify(keyOf(sig, next)), to }
+      addRef.current = { key: JSON.stringify(keyOf(scope, sig, next)), to }
       turn(next)
     },
     restart: () => turn({ sig, count: 1, run: pages.run + 1 }),
