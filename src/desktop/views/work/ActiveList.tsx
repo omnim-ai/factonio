@@ -128,7 +128,7 @@ export function ActiveList({ ctx, query, index, ...rest }: Omit<ListProps, 'inde
   return <>
     {index?.differs === true ? <div key="differs" className="fc2-note fc2-read-note" role="status" data-part="differs">
       <span key="t">{'This list and the Inbox do not show the same decisions yet.'}</span>
-      <RetryRead key="r" onRetry={() => { void query.refetch(); void inbox.refetch() }} />
+      <RetryRead key="r" reads={['index', 'inbox']} onRetry={() => { void query.refetch(); void inbox.refetch() }} />
     </div> : null}
     {query.isError && index === null ? null : <ScreenState key="s" query={{ data: index ?? undefined, isError: false, error: null }}>
       {shown => <Groups index={shown} {...rest} />}

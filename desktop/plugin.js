@@ -17681,10 +17681,11 @@ var again = (reads) => () => {
   for (const r of reads)
     r.query.refetch();
 };
-var RetryRead = ({ onRetry }) => /* @__PURE__ */ jsx61("button", {
+var RetryRead = ({ reads, onRetry }) => /* @__PURE__ */ jsx61("button", {
   type: "button",
   className: "fc2-btn",
   "data-action": "retry-read",
+  "data-reads": reads.join(" "),
   onClick: onRetry,
   children: "Retry"
 });
@@ -17705,6 +17706,7 @@ function Failed2({ read }) {
         children: instead ? message : `Could not ${kept ? "refresh" : "read"} ${read.what}: ${message}`
       }, "m"),
       /* @__PURE__ */ jsx61(RetryRead, {
+        reads: [read.id],
         onRetry: again([read])
       }, "r"),
       read.more ?? null
@@ -17726,6 +17728,7 @@ function ReadNotes({ reads, paused }) {
             children: PAUSED_NOTE
           }, "t"),
           /* @__PURE__ */ jsx61(RetryRead, {
+            reads: reads.map((r) => r.id),
             onRetry: again(reads)
           }, "r")
         ]
@@ -22658,23 +22661,25 @@ function StageNote({ route: { stage }, go, unit, stages }) {
 var active = () => globalThis.document?.activeElement ?? null;
 var ACTS = ["wheel", "pointerdown", "click", "keydown", "input", "focusin"];
 var QUIET_KEYS = new Set(["Tab", "Shift", "Control", "Alt", "Meta"]);
-var isIn = (target, selector) => target?.closest?.(selector) != null;
-var isRetry = (target) => isIn(target, '[data-action="retry-read"]') && !isIn(target, '[data-read="repos"]');
+var retryAt = (target) => target?.closest?.('[data-action="retry-read"]') ?? null;
+var isPress = ({ type, key, button }) => type === "click" || type === "focusin" || type === "pointerdown" && button === 0 || type === "keydown" && (key === "Enter" || key === " ");
 
 class Pending {
   panes;
   aim;
   step;
+  awaits;
   act = "none";
   isOver = false;
   isMoving = false;
   held = active();
   at = new Map;
   observer;
-  constructor(panes, aim, step) {
+  constructor(panes, aim, step, awaits) {
     this.panes = panes;
     this.aim = aim;
     this.step = step;
+    this.awaits = awaits;
     this.observer = typeof MutationObserver === "function" ? new MutationObserver(() => {
       this.run();
     }) : null;
@@ -22738,7 +22743,8 @@ class Pending {
   on = (e) => {
     if (this.isMoving)
       return;
-    if (isRetry(e.target)) {
+    const retry = retryAt(e.target);
+    if (retry !== null && isPress(e) && this.awaits(retry)) {
       if (e.type === "click" && this.act === "moved")
         this.act = "none";
       this.mark();
@@ -22955,7 +22961,7 @@ var isCrumb = ({ isNew, left }) => isNew && left !== null;
 var staysPut = (picked, same, detail) => same ? picked && holds(detail) : holds(detail) && active() !== detail;
 var isSameShown = (was, now) => was?.selected === now.selected && was.picked === now.picked;
 var isFromElsewhere = ({ isSwitch }) => isSwitch && active() !== globalThis.document?.body;
-var UNREAD = { isDrawn: false, isRest: false };
+var UNREAD = { ids: [], isDrawn: false, isRest: false };
 var NOTHING = { selected: null, picked: false, movesList: false, rowOf: () => null, list: UNREAD, detail: UNREAD, reveal: () => {
   return;
 }, note: () => {
@@ -23051,7 +23057,12 @@ class Panes {
   start(of, todo) {
     this.stop();
     const panes = [this.listRef.current, this.detailRef.current].filter((el) => el !== null);
-    this.way = { of, todo, move: new Pending(panes, of.link, (isOurs) => this.step(of, todo, isOurs)) };
+    this.way = { of, todo, move: new Pending(panes, of.link, (isOurs) => this.step(of, todo, isOurs), (retry) => this.awaits(todo, retry)) };
+  }
+  awaits(todo, retry) {
+    const ids = retry.dataset["reads"]?.split(" ");
+    const isOf = (pane, reads) => ids?.some((id) => reads.ids.includes(id)) ?? pane?.contains(retry) === true;
+    return todo.list !== null && isOf(this.listRef.current, this.now.list) || todo.detail !== null && isOf(this.detailRef.current, this.now.detail);
   }
   step(of, todo, isOurs) {
     if (todo.list !== null && this.stepList(todo.list, isOurs))
@@ -24338,6 +24349,7 @@ var Unlisted = ({ onRetry }) => /* @__PURE__ */ jsxs77("div", {
       children: "This detail asks for a decision that the Inbox does not show."
     }, "t"),
     /* @__PURE__ */ jsx84(RetryRead, {
+      reads: ["detail", "inbox"],
       onRetry
     }, "r")
   ]
@@ -25176,6 +25188,7 @@ function ActiveList({ ctx, query, index, ...rest }) {
             children: "This list and the Inbox do not show the same decisions yet."
           }, "t"),
           /* @__PURE__ */ jsx86(RetryRead, {
+            reads: ["index", "inbox"],
             onRetry: () => {
               query.refetch();
               inbox.refetch();
@@ -25877,15 +25890,15 @@ function useAll(ctx, isShown, { moves, sel, row, visited: { all, setAll }, toRow
     })
   };
 }
-var readsOf = (reads) => ({ isDrawn: reads.every((r) => r.data !== undefined), isRest: reads.every((r) => r.isFetching !== true && !r.isError) });
-function usePaneReads(ctx, sel, list) {
+var readsOf = (ids, reads) => ({ ids, isDrawn: reads.every((r) => r.data !== undefined), isRest: reads.every((r) => r.isFetching !== true && !r.isError) });
+function usePaneReads(ctx, sel, id, list) {
   const { status, inbox, enabled } = useGlobalInbox(ctx);
   const repos = useRepos(ctx);
   const ws = currentOf(sel).ws;
   const { query } = useWorkstreamDetail(ctx, ws ?? "", ws !== null && hasCapability(status.data, "v2_workstreams"));
   const listed = [status, ...list === null ? [] : [list]];
-  const rows = readsOf(listed);
-  return { list: { ...rows, isRest: rows.isRest && !repos.isFetching }, detail: readsOf(sel === null ? listed : [status, ...enabled ? [inbox] : [], ...ws === null ? [] : [query]]) };
+  const rows = readsOf(["status", id], listed);
+  return { list: { ...rows, isRest: rows.isRest && !repos.isFetching }, detail: sel === null ? rows : readsOf(["status", "inbox", "detail"], [status, ...enabled ? [inbox] : [], ...ws === null ? [] : [query]]) };
 }
 function WorkView({ ctx }) {
   const [isOpen, setOpen] = useState(false);
@@ -25914,7 +25927,7 @@ function Work({ ctx, isSwitch }) {
   const { filters, list, read } = useAll(ctx, view === "all", { moves, sel, row, visited, toRow: (index) => {
     panes.toRow(arrival, index);
   } });
-  const reads = usePaneReads(ctx, sel, view === "active" ? query : read);
+  const reads = usePaneReads(ctx, sel, view === "active" ? "index" : "history", view === "active" ? query : read);
   usePanes({ selected, picked, movesList: view === "all", rowOf: (s) => rowOf2(s === null ? null : JSON.parse(s), index, view), ...reads }, visited, panes);
   return /* @__PURE__ */ jsxs81("div", {
     className: "fc2-work",

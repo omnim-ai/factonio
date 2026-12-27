@@ -51,8 +51,8 @@ const SECTIONS: ReadonlyMap<string | null, string> = new Map([['define', 'define
 const sectionIn = (detail: HTMLElement, { section, stage }: Pick<Arrival, 'section' | 'stage'>): HTMLElement | null =>
   [section, stage].flatMap(name => (SECTIONS.has(name) ? within(detail, `[data-section="${SECTIONS.get(name) ?? ''}"]`) : []))[0] ?? null
 
-/** The reads a pane is drawn from: whether all have answered, and whether none is under way or failed. */
-export interface Reads { readonly isDrawn: boolean; readonly isRest: boolean }
+/** The reads a pane is drawn from (`ids`, as in `Read`): whether all have answered, and whether none is under way or failed. */
+export interface Reads { readonly ids: readonly string[]; readonly isDrawn: boolean; readonly isRest: boolean }
 
 /** Part of `pane` still loads, or could not. */
 const waits = (pane: HTMLElement): boolean => within(pane, '.fc2-state:is([data-state="loading"], [data-state="error"])').length > 0
@@ -143,7 +143,7 @@ const isFromElsewhere = ({ isSwitch }: Arrival): boolean => isSwitch && active()
 
 interface Way { readonly of: Arrival; readonly todo: Todo; readonly move: Pending }
 
-const UNREAD: Reads = { isDrawn: false, isRest: false }
+const UNREAD: Reads = { ids: [], isDrawn: false, isRest: false }
 const NOTHING: Shown & Notes = { selected: null, picked: false, movesList: false, rowOf: () => null, list: UNREAD, detail: UNREAD, reveal: () => undefined, note: () => undefined }
 
 /** Both panes, and the one move of them that is pending. */
@@ -235,7 +235,14 @@ class Panes {
   private start(of: Arrival, todo: Todo): void {
     this.stop()
     const panes = [this.listRef.current, this.detailRef.current].filter(el => el !== null)
-    this.way = { of, todo, move: new Pending(panes, of.link, isOurs => this.step(of, todo, isOurs)) }
+    this.way = { of, todo, move: new Pending(panes, of.link, isOurs => this.step(of, todo, isOurs), retry => this.awaits(todo, retry)) }
+  }
+
+  /** `retry` is of a read that a pane still to be moved is drawn from; one that names none is of the pane it is in. */
+  private awaits(todo: Todo, retry: HTMLElement): boolean {
+    const ids = retry.dataset['reads']?.split(' ')
+    const isOf = (pane: HTMLElement | null, reads: Reads): boolean => ids?.some(id => reads.ids.includes(id)) ?? pane?.contains(retry) === true
+    return (todo.list !== null && isOf(this.listRef.current, this.now.list)) || (todo.detail !== null && isOf(this.detailRef.current, this.now.detail))
   }
 
   private step(of: Arrival, todo: Todo, isOurs: boolean): boolean {

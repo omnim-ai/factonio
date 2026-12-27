@@ -530,7 +530,7 @@ function useUnlisted(ctx: PluginContext, ws: string, needs: readonly (string | u
 }
 
 const Unlisted = ({ onRetry }: { onRetry: () => void }) => <div className="fc2-note fc2-read-note" role="status" data-part="unlisted">
-  <span key="t">{'This detail asks for a decision that the Inbox does not show.'}</span><RetryRead key="r" onRetry={onRetry} />
+  <span key="t">{'This detail asks for a decision that the Inbox does not show.'}</span><RetryRead key="r" reads={['detail', 'inbox']} onRetry={onRetry} />
 </div>
 
 interface ViewProps extends ContentProps, Kept { clock: CiClock; view: WorkViewV2; onRetry: () => void }

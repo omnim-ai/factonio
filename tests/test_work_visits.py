@@ -90,6 +90,33 @@ class Page:
         self.page.press("Enter", 60)
         return self.rest()
 
+    def on(self, control: str, how: str) -> Any:
+        """The owner does `how` on `control`, with the real keys and pointer; what is on show once the page has heard it."""
+        event, *key = {"a letter": ("keydown", "x", "KeyX", 88), "an arrow key": ("keydown", "ArrowDown", "ArrowDown", 40), "the wheel": ("wheel",)}.get(how, ("pointerdown",))
+        at = self.page.evaluate(f"(e => {{ if ({json.dumps(bool(key))}) e.focus({{ preventScroll: true }}); const b = e.getBoundingClientRect(); return {{ x: b.x + b.width / 2, y: b.y + b.height / 2 }}; }})(document.querySelector({json.dumps(control)}))")
+        self.page.evaluate(f"window.__heard = null; addEventListener('{event}', e => {{ window.__heard = e.target.closest({json.dumps(control)}) !== null; }}, {{ once: true, capture: true }}); 0")
+        if key:
+            for kind in ("keyDown", "keyUp"):
+                self.page.send("Input.dispatchKeyEvent", {"type": kind, "key": key[0], "code": key[1], "windowsVirtualKeyCode": key[2], **({"text": "x"} if kind == "keyDown" and key[0] == "x" else {})})
+        elif event == "wheel":
+            self.page.send("Input.dispatchMouseEvent", {"type": "mouseWheel", **at, "deltaX": 0, "deltaY": 30})
+        else:
+            for kind in ("mousePressed", "mouseReleased"):
+                self.page.send("Input.dispatchMouseEvent", {"type": kind, **at, "button": "right" if how == "a right click" else "left", "clickCount": 1})
+        self.page.evaluate("__until(() => window.__heard !== null)")
+        assert self.page.evaluate("window.__heard"), f"{how} went elsewhere"
+        return self.look()
+
+    def again(self, control: str, how: str = "Enter") -> Any:
+        """`control`, a `Retry`, pressed by `how`; what is on show once its read has answered."""
+        if how == "a click":
+            self.on(control, how)
+        else:
+            self.page.evaluate(f"document.querySelector({json.dumps(control)}).focus({{ preventScroll: true }})")
+            self.page.press(how, 0)
+        self.page.evaluate(f"__until(() => document.querySelector({json.dumps(control)}) === null)")
+        return self.rest()
+
     def act(self, how: str) -> Any:
         """The owner scrolls, types, clicks or tabs; what is on show then."""
         if how == "scrolls":
@@ -261,6 +288,16 @@ SWEEP_JS = r"""(async () => { const q = s => document.querySelector(s), rows = [
   }
   return rows; })()"""
 ACTS = ("scrolls", "types", "clicks", "tabs")
+# What on a `Retry` is no press of it.
+NO_PRESS = ("a letter", "an arrow key", "the wheel", "a right click")
+RETRY = ".fc2-work-detail [data-action=retry-read]"
+
+
+def retry_of(read: str) -> str:
+    """The `Retry` of the list's note on `read`."""
+    return f".fc2-work-list [data-read={read}] [data-action=retry-read]"
+
+
 # From now on every read is served as `change` leaves it.
 SERVE_JS = r"""(() => { const base = window.__fcV2Scene; window.__fcV2Scene = Object.assign((route, query) => { const served = structuredClone(base(route, query)); (%s)(route, served); return served; }, base); })()"""
 # The worker asks something else under the same item, and the plan's Unit 18 is another one.
@@ -319,7 +356,7 @@ class TestReturnsInChromium(Cases):
             out = {}
             for width in (1440, 650):
                 p = Page(page, base, "work-detail", width)
-                out[width] = {**cls._sections(p), **cls._owner(p), **cls._units(p), **cls._changed(p), **cls._scopes(p), **(cls._default(p) if width > 1000 else cls._narrow(p)), **cls._links(p, Page(page, base, REVIEWED, width))}
+                out[width] = {**cls._sections(p), **cls._owner(p), **cls._retry(p), **cls._units(p), **cls._changed(p), **cls._scopes(p), **(cls._default(p) if width > 1000 else cls._narrow(p)), **cls._links(p, Page(page, base, REVIEWED, width))}
             return out
 
         cls.seen = _probe("real", run)
@@ -384,6 +421,43 @@ class TestReturnsInChromium(Cases):
             then = p.act("tabs")
             owner[f"tabs, a link to {name}"] = still(then, p.release("detail"))
         return {"owner": owner}
+
+    @staticmethod
+    def _retry(p: Page) -> dict[str, Any]:
+        """The detail's read fails; what the owner does on its `Retry` before pressing it, and how it is pressed."""
+        out: dict[str, Any] = {}
+        p.start("retry", ORCHARD)
+
+        def fails() -> None:
+            p.run("document.querySelector('.fc2-work-detail').scrollTop = 500")
+            assert p.rest()["top"] == 500
+            p.back_late("detail")
+            assert p.release("detail", fail=True)["top"] == 0
+
+        def tab(back: bool) -> bool:
+            for kind in ("rawKeyDown", "keyUp"):
+                p.page.send("Input.dispatchKeyEvent", {"type": kind, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "modifiers": 8 if back else 0})
+            return bool(p.page.evaluate(f"document.activeElement === document.querySelector({json.dumps(RETRY)})"))
+
+        for how in ("Enter", "Space", "a click"):
+            fails()
+            back = p.again(RETRY, how)
+            out[f"pressed by {how}"] = ((back["focus"], back["top"]), (PANE, 500))
+        fails()
+        p.page.evaluate(f"document.querySelector({json.dumps(RETRY)}).focus({{ preventScroll: true }})")
+        assert (tab(back=True), tab(back=False)) == (False, True)
+        back = p.again(RETRY)
+        out["Tab away and back"] = ((back["focus"], back["top"]), (PANE, 500))
+        for how in NO_PRESS:
+            fails()
+            p.on(RETRY, how)
+            back = p.again(RETRY)
+            out[how] = ((back["focus"], back["top"]), ("", 0))
+        fails()
+        p.on(".fc2-work-detail", "a letter")
+        back = p.again(RETRY)
+        out["a letter elsewhere"] = ((back["focus"], back["top"]), ("", 0))
+        return {"retry": out}
 
     @staticmethod
     def _units(p: Page) -> dict[str, Any]:
@@ -581,6 +655,16 @@ class TestReturnsInChromium(Cases):
         p.press('[data-row="align-evening-reports"]')
         back = p.go("back")[0]
         out["the list keeps it beside the detail"] = ((back["held"], back["focus"]), (True, "fc2-wrow-align-evening-reports"))
+        for read, focus in (("status", "fc2-wunit-pr%3A8200"), ("index", "")):  # the detail waits for the first alone
+            p.do(FOLLOW_JS % f"{ORCHARD}&unit=pr%3A8200")
+            names = ("detail", "active" if read == "index" else read)
+            p.hold(*names, evict=False)
+            p.run(REFRESH_JS)
+            p.release(*names, fail=True)
+            p.press(UP)
+            assert p.look()["focus"] == "fc2-wunit-pr%3A8200"
+            p.again(retry_of(read))
+            out[f"Retry of the list's {read}, then of the detail"] = (p.again(RETRY)["focus"], focus)
         return {"default": out}
 
     @staticmethod
@@ -600,6 +684,19 @@ class TestReturnsInChromium(Cases):
                 back = back if how == "late" else p.retry("list")
                 out[f"{way}, {how}"] = ((back["focus"], back["list"]), (left["focus"], left["list"]))
                 assert left["list"] > 0
+        for how in (*NO_PRESS, "Retry of the decisions", "nothing, the decisions unread"):  # which the list does not wait for
+            left = p.press(row, center=True)
+            assert left["list"] > 0
+            names = ("active",) if how in NO_PRESS else ("active", "inbox")
+            p.hold(*names)
+            p.press("[data-action=back-to-work]")
+            p.release(*names, fail=True)
+            if how in NO_PRESS:
+                p.on(retry_of("index"), how)
+            elif how == "Retry of the decisions":
+                p.again(retry_of("inbox"))
+            back = p.again(retry_of("index"))
+            out[f"Back to Work, {how}"] = ((back["focus"], back["list"]), (left["focus"], left["list"]) if how.startswith("nothing") else ("", 0))
         return {"narrow": out}
 
     def test_a_return_to_a_named_section_waits_for_every_read(self) -> None:
@@ -610,6 +707,9 @@ class TestReturnsInChromium(Cases):
 
     def test_nothing_moves_once_the_owner_acts(self) -> None:
         self.check("owner", 10)
+
+    def test_only_pressing_retry_goes_on_with_a_return(self) -> None:
+        self.check("retry", 9)
 
     def test_whatever_had_focus_the_section_named_else_the_detail_has_it_at_the_same_scroll(self) -> None:
         self.check("other", 6)
@@ -624,7 +724,7 @@ class TestReturnsInChromium(Cases):
         self.check("changed", 5)
 
     def test_the_workstream_shown_by_default_and_a_list_that_has_focus(self) -> None:
-        self.check("default", 6)
+        self.check("default", 8)
 
     def test_another_connection_or_profile_has_its_own_visits_and_takes_no_focus_from_elsewhere(self) -> None:
         self.check("scopes", 7)
@@ -636,7 +736,7 @@ class TestReturnsInChromium(Cases):
         self.check("fallback", 16)
 
     def test_back_to_work_waits_for_the_list(self) -> None:
-        self.check("narrow", 4)
+        self.check("narrow", 10)
 
 
 class TestAllPlaceInChromium(Cases):
@@ -644,10 +744,10 @@ class TestAllPlaceInChromium(Cases):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.seen = _probe("real", lambda _mod, page, base: {w: cls._visit(Page(page, base, "work-all", w)) for w in (1440, 650)})
+        cls.seen = _probe("real", lambda _mod, page, base: {w: cls._visit(Page(page, base, "work-all", w), w) for w in (1440, 650)})
 
     @classmethod
-    def _visit(cls, p: Page) -> dict[str, Any]:
+    def _visit(cls, p: Page, width: int) -> dict[str, Any]:
         out: dict[str, Any] = {}
         p.start("all", "tab=work")
         p.do(VIEW_JS % "all")
@@ -673,7 +773,7 @@ class TestAllPlaceInChromium(Cases):
         p.page.settle(300)
         out["tabs"] = p.go("back")
         out["late"] = cls._late(p, narrow)
-        out["more"] = cls._more(p)
+        out["more"] = cls._more(p, width)
         return out
 
     @staticmethod
@@ -701,7 +801,7 @@ class TestAllPlaceInChromium(Cases):
         return out
 
     @staticmethod
-    def _more(p: Page) -> dict[str, Any]:
+    def _more(p: Page, width: int) -> dict[str, Any]:
         """`Load more`, and what the owner does before the rows are read."""
         out: dict[str, Any] = {}
         for how in ("nothing", "scrolls", "tabs", "Back"):
@@ -722,13 +822,31 @@ class TestAllPlaceInChromium(Cases):
                 out[how] = ((back["rows"], back["list"], back["focus"]), (100, then["list"], then["focus"]))
             if how == "Back":
                 out["Back, its place"] = (then["list"], first["list"])
+        p.page.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 3000, "deviceScaleFactor": 1, "mobile": False})
+        p.start("more-retry", "tab=work&status=all")  # `Retry`, above the rows, and `Load more`, below them, both in view
+        for how, q in zip(("nothing", *NO_PRESS, "Retry of the counts"), "aeiort", strict=True):
+            first = p.type(q)  # another search starts at its first page
+            assert first["rows"] == 50 and int(first["total"].split()[0]) >= 100
+            if how == "Retry of the counts":
+                p.hold("active", evict=False)
+                p.run(REFRESH_JS)
+                p.release("active", fail=True)
+            p.hold("all", evict=False)
+            p.press("[data-action=load-more]")
+            p.release("all", fail=True)
+            if how in NO_PRESS:
+                p.on(retry_of("history"), how)
+            elif how != "nothing":
+                p.again(retry_of("index"))
+            back = p.again(retry_of("history"))
+            out[f"{how}, then Retry"] = ((back["rows"], back["focus"].startswith("fc2-wrow-"), back["focus"]), (100, how == "nothing", back["focus"] if how == "nothing" else ""))
         return out
 
     def test_page_two_comes_back_with_its_rows_and_place_whatever_is_read_last(self) -> None:
         self.check("late", 4)
 
     def test_more_rows_take_focus_only_while_the_owner_waits_for_them(self) -> None:
-        self.check("more", 5)
+        self.check("more", 11)
 
     def test_a_workstream_and_back_returns_to_the_same_rows_place_and_row(self) -> None:
         for width, seen in self.seen.items():

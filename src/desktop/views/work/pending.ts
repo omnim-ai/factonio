@@ -9,9 +9,10 @@ const ACTS = ['wheel', 'pointerdown', 'click', 'keydown', 'input', 'focusin'] as
 /** Keys that do nothing by themselves; where Tab leads is told by the focus. */
 const QUIET_KEYS: ReadonlySet<string> = new Set(['Tab', 'Shift', 'Control', 'Alt', 'Meta'])
 
-const isIn = (target: EventTarget | null, selector: string): boolean => (target as Element | null)?.closest?.(selector) != null
-/** `Retry` of a read that a move can wait for. */
-const isRetry = (target: EventTarget | null): boolean => isIn(target, '[data-action="retry-read"]') && !isIn(target, '[data-read="repos"]')
+const retryAt = (target: EventTarget | null): HTMLElement | null => (target as Element | null)?.closest?.<HTMLElement>('[data-action="retry-read"]') ?? null
+/** Pressing a button, and what a press is made of: focus reaching it, the primary pointer button, Enter or Space. */
+const isPress = ({ type, key, button }: Partial<KeyboardEvent & PointerEvent>): boolean =>
+  type === 'click' || type === 'focusin' || (type === 'pointerdown' && button === 0) || (type === 'keydown' && (key === 'Enter' || key === ' '))
 
 export class Pending {
   /** What the owner did meanwhile. After moving focus alone, `Retry` goes on: the keyboard reaches it no other way. */
@@ -23,8 +24,8 @@ export class Pending {
   private readonly observer: MutationObserver | null
 
   /** `step` moves the page as far as it can (`isOurs`: it still may) and says whether that was all; `aim`: the request a
-   * section takes focus for by itself. */
-  constructor(private readonly panes: readonly HTMLElement[], private readonly aim: object | null, private readonly step: (isOurs: boolean) => boolean) {
+   * section takes focus for by itself; `awaits`: whether a `Retry` is of a read this waits for. */
+  constructor(private readonly panes: readonly HTMLElement[], private readonly aim: object | null, private readonly step: (isOurs: boolean) => boolean, private readonly awaits: (retry: HTMLElement) => boolean) {
     this.observer = typeof MutationObserver === 'function' ? new MutationObserver(() => { this.run() }) : null
     for (const pane of panes) this.observer?.observe(pane, { childList: true, subtree: true })
     for (const act of ACTS) globalThis.document?.addEventListener?.(act, this.on, { capture: true, passive: true })
@@ -81,7 +82,8 @@ export class Pending {
 
   private readonly on = (e: Event): void => {
     if (this.isMoving) return
-    if (isRetry(e.target)) {
+    const retry = retryAt(e.target)
+    if (retry !== null && isPress(e) && this.awaits(retry)) {
       if (e.type === 'click' && this.act === 'moved') this.act = 'none'
       this.mark()
     } else if (e.type !== 'focusin') {

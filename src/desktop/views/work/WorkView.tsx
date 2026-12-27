@@ -266,19 +266,19 @@ function useAll(ctx: PluginContext, isShown: boolean, { moves, sel, row, visited
 
 type PaneRead = Pick<Read['query'], 'data' | 'isError'> & { readonly isFetching?: boolean }
 
-const readsOf = (reads: readonly PaneRead[]): Reads =>
-  ({ isDrawn: reads.every(r => r.data !== undefined), isRest: reads.every(r => r.isFetching !== true && !r.isError) })
+const readsOf = (ids: readonly string[], reads: readonly PaneRead[]): Reads =>
+  ({ ids, isDrawn: reads.every(r => r.data !== undefined), isRest: reads.every(r => r.isFetching !== true && !r.isError) })
 
-/** The reads that decide the rows and the height of each pane; `list`: the list's own, none on an older backend. */
-function usePaneReads(ctx: PluginContext, sel: Selection, list: PaneRead | null): { list: Reads; detail: Reads } {
+/** The reads that decide the rows and the height of each pane; `list`: the list's own (`id`), none on an older backend. */
+function usePaneReads(ctx: PluginContext, sel: Selection, id: 'index' | 'history', list: PaneRead | null): { list: Reads; detail: Reads } {
   const { status, inbox, enabled } = useGlobalInbox(ctx)
   const repos = useRepos(ctx)
   const ws = currentOf(sel).ws
   const { query } = useWorkstreamDetail(ctx, ws ?? '', ws !== null && hasCapability(status.data, 'v2_workstreams'))
   const listed = [status, ...(list === null ? [] : [list])]
-  const rows = readsOf(listed)
+  const rows = readsOf(['status', id], listed)
   // The note of a failed Repository read stands above the rows, which do not need it.
-  return { list: { ...rows, isRest: rows.isRest && !repos.isFetching }, detail: readsOf(sel === null ? listed : [status, ...(enabled ? [inbox] : []), ...(ws === null ? [] : [query])]) }
+  return { list: { ...rows, isRest: rows.isRest && !repos.isFetching }, detail: sel === null ? rows : readsOf(['status', 'inbox', 'detail'], [status, ...(enabled ? [inbox] : []), ...(ws === null ? [] : [query])]) }
 }
 
 /** Another connection or profile is another page, on what its own visits kept. */
@@ -303,7 +303,7 @@ function Work({ ctx, isSwitch }: { ctx: PluginContext; isSwitch: boolean }) {
   const { route, go, onRepo } = moves
   useKeptForms(ctx)
   const { filters, list, read } = useAll(ctx, view === 'all', { moves, sel, row, visited, toRow: index => { panes.toRow(arrival, index) } })
-  const reads = usePaneReads(ctx, sel, view === 'active' ? query : read)
+  const reads = usePaneReads(ctx, sel, view === 'active' ? 'index' : 'history', view === 'active' ? query : read)
   usePanes({ selected, picked, movesList: view === 'all', rowOf: s => rowOf(s === null ? null : JSON.parse(s) as Selection, index, view), ...reads }, visited, panes)
   return <div className="fc2-work" data-picked={picked ? 'true' : 'false'} data-view={view}>
     <div key="list" ref={panes.listRef} className="fc2-work-list" tabIndex={-1} role="region" aria-label="Work list" onFocus={() => { visited.note({ inDetail: false }) }} onScroll={() => { panes.scrolled(arrival, 'list') }}>
