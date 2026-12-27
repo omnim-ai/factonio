@@ -47,8 +47,9 @@ function openerIn(detail: HTMLElement, { visit, left }: Arrival): HTMLElement | 
 
 /** The sections a link can name (`stage`, `section`), by the name they have on the page. */
 const SECTIONS: ReadonlyMap<string | null, string> = new Map([['define', 'define'], ['design', 'design'], [RETRY_STAGE, 'retry-assessment'], ['specialist_reviews', 'specialist-reviews']])
-const sectionIn = (detail: HTMLElement, section: string | null): HTMLElement | null =>
-  (SECTIONS.has(section) ? within(detail, `[data-section="${SECTIONS.get(section) ?? ''}"]`)[0] ?? null : null)
+/** The one a route leads to: its `section`, else, when that is not here, its `stage`'s. */
+const sectionIn = (detail: HTMLElement, { section, stage }: Pick<Arrival, 'section' | 'stage'>): HTMLElement | null =>
+  [section, stage].flatMap(name => (SECTIONS.has(name) ? within(detail, `[data-section="${SECTIONS.get(name) ?? ''}"]`) : []))[0] ?? null
 
 /** The reads a pane is drawn from: whether all have answered, and whether none is under way or failed. */
 export interface Reads { readonly isDrawn: boolean; readonly isRest: boolean }
@@ -76,8 +77,9 @@ type Notes = Pick<Visited, 'reveal' | 'note'>
 interface From { readonly opener: HTMLElement | null; readonly selected: string | null }
 /** What is left to do in the list: its scroll, then the row gone back to; or the row at `index` once more are read. */
 type ListPart = { readonly top: number; readonly from: From | null } | { readonly index: number }
-/** What is left to do in the detail: its scroll (null: where the section is), and focus. */
-interface DetailPart { readonly top: number | null; readonly focus: boolean }
+/** What is left to do in the detail: its scroll (null: where the section is), and focus; `orStay`: focus stays where it is
+ * when the section is not here. */
+interface DetailPart { readonly top: number | null; readonly focus: boolean; readonly orStay: boolean }
 interface Todo { list: ListPart | null; detail: DetailPart | null }
 
 const rowOn = (id: string | null): HTMLElement | null => (id === null ? null : globalThis.document?.getElementById?.(rowDomId(id)) ?? null)
@@ -103,24 +105,24 @@ function show(el: HTMLElement | null, pane: HTMLElement): void {
   if (top < box.top - 1 || top >= box.bottom) reach(el, 'start')
 }
 
-/** `target` in view, when it is what is `isSought`, not the place; focus on it, else on the detail. */
-function toTarget(el: HTMLElement, target: HTMLElement | null, { isSought, focus }: { isSought: boolean; focus: boolean }): void {
+/** `target` in view, when it is what is `isSought`, not the place; focus on it, else on the detail, unless `orStay`. */
+function toTarget(el: HTMLElement, target: HTMLElement | null, { isSought, focus, orStay }: { isSought: boolean } & Pick<DetailPart, 'focus' | 'orStay'>): void {
   if (isSought) show(target, el)
-  if (!focus) return
+  if (!focus || (target === null && orStay)) return
   hold(target)
   if (target === null || active() !== target) hold(el)
 }
 
 /** The detail at its place, once drawn with focus on the Unit just left, else the section named, else the detail. False: more
  * is to come. */
-function placeDetail(el: HTMLElement, { top, focus }: DetailPart, of: Arrival, { detail, reveal }: Now & Notes): boolean {
+function placeDetail(el: HTMLElement, { top, focus, orStay }: DetailPart, of: Arrival, { detail, reveal }: Now & Notes): boolean {
   if (top !== null) el.scrollTop = top
   const unit = detail.isDrawn ? openerIn(el, of) : null
   if (!detail.isDrawn) {
-    if (focus && !holds(el)) hold(el)
+    if (!holds(el)) toTarget(el, null, { isSought: false, focus, orStay })
   } else if (isHidden(of, unit)) reveal()
   else {
-    toTarget(el, unit ?? sectionIn(el, of.section), { isSought: unit !== null || top === null, focus })
+    toTarget(el, unit ?? sectionIn(el, of), { isSought: unit !== null || top === null, focus, orStay })
     return true
   }
   return false
@@ -193,8 +195,10 @@ class Panes {
   }
 
   private detailPart({ visit, left, link }: Arrival, isBack: boolean): DetailPart | null {
-    if (isBack) return { top: visit.top, focus: this.isFree(left !== null || this.now.picked || visit.inDetail) }
-    return SECTIONS.has(link?.section ?? null) ? { top: null, focus: true } : null
+    if (isBack) return { top: visit.top, focus: this.isFree(left !== null || this.now.picked || visit.inDetail), orStay: false }
+    if (link === null || ![link.section, link.stage].some(name => SECTIONS.has(name))) return null
+    // One of the four stages is no place to go by itself.
+    return { top: null, focus: true, orStay: link.stage !== null && !SECTIONS.has(link.stage) }
   }
 
   private listPart({ visit }: Arrival, isReturn: boolean): ListPart | null {

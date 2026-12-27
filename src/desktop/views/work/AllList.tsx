@@ -68,9 +68,16 @@ const Stale = ({ onRestart }: { onRestart: () => void }) => <div className="fc2-
   <button key="b" type="button" className="fc2-btn" data-action="restart-history" onClick={onRestart}>{'Start again'}</button>
 </div>
 
-function None({ filtered }: { filtered: boolean }) {
+/** How many there are, after what is not known of them; `isUnsure`, here and below: what could not be read may hold a match. */
+const Total = ({ data, isUnsure }: { data: WorkAllResponse; isUnsure: boolean }) => <>
+  {data.partial ? <p key="partial" className="fc2-note" role="status" data-part="partial">{isUnsure
+    ? 'Some plans or other facts could not be read, so matches may be missing.' : 'Some facts could not be read. A Workstream that may be finished shows its last known status.'}</p> : null}
+  <p key="n" className="fc2-wgroup-head" role="status" data-part="total">{`${plural(data.total_count, 'Workstream', 'Workstreams')}${isUnsure ? ' found' : ''}`}</p>
+</>
+
+function None({ filtered, isUnsure }: { filtered: boolean; isUnsure: boolean }) {
   return <div className="fc2-calm" data-empty="workstreams">
-    <h3 key="h" className="fc2-calm-title">{filtered ? 'No Workstreams match' : 'No Workstreams yet'}</h3>
+    <h3 key="h" className="fc2-calm-title">{isUnsure ? 'No matches found' : filtered ? 'No Workstreams match' : 'No Workstreams yet'}</h3>
     <p key="p" className="fc2-help">{filtered ? 'Change the search or a filter, or clear them all.' : 'Start one from a chat; it appears here at once.'}</p>
   </div>
 }
@@ -80,9 +87,10 @@ interface ListProps extends RowsProps { ctx: PluginContext; all: AllPlace; histo
   toRow: (index: number) => void }
 
 /** What was read: the whole count, the weeks, and the way to more of them. */
-function Found({ ctx, history, repo, filtered, data, toRow, ...rest }: Omit<ListProps, 'all'> & { data: WorkAllResponse }) {
+function Found({ ctx, all, history, repo, filtered, data, toRow, ...rest }: ListProps & { data: WorkAllResponse }) {
   const rowOf = useHistoryRow(ctx, repo, history.key)
   const { query, isGrowing } = history
+  const isUnsure = data.partial && searchOf(all.asked) !== ''
   const onMore = () => {
     if (isGrowing) return
     toRow(rowsOf(data).length)
@@ -91,9 +99,8 @@ function Found({ ctx, history, repo, filtered, data, toRow, ...rest }: Omit<List
   }
   return <>
     {history.isStale ? <Stale key="stale" onRestart={() => { toRow(0); history.restart() }} /> : null}
-    {data.partial ? <p key="partial" className="fc2-note" role="status" data-part="partial">{'Some facts could not be read. A Workstream that may be finished shows its last known status.'}</p> : null}
-    <p key="n" className="fc2-wgroup-head" role="status" data-part="total">{plural(data.total_count, 'Workstream', 'Workstreams')}</p>
-    {data.total_count === 0 ? <None key="none" filtered={filtered} /> : <Weeks key="weeks" data={data} rowOf={rowOf} {...rest} />}
+    <Total key="n" data={data} isUnsure={isUnsure} />
+    {data.total_count === 0 ? <None key="none" filtered={filtered} isUnsure={isUnsure} /> : <Weeks key="weeks" data={data} rowOf={rowOf} {...rest} />}
     {data.has_more && !history.isStale ? <button key="more" type="button" className="fc2-btn fc2-more" data-action="load-more" aria-disabled={isGrowing ? 'true' : undefined} aria-busy={isGrowing ? 'true' : 'false'} onClick={onMore}>{'Load more'}</button> : null}
   </>
 }
@@ -108,6 +115,6 @@ export function AllList({ all, history, ...rest }: ListProps) {
   const what = data !== undefined && query.data === undefined ? 'more of the history' : 'the history'
   return <>
     <ReadNotes key="reads" reads={isStale && data !== undefined ? [] : [{ id: 'history', what, query, whole: data === undefined }]} paused={paused} />
-    {data === undefined ? (query.isError ? null : <Waiting key="wait">{'Loading\u2026'}</Waiting>) : <Found key="found" history={history} data={data} {...rest} />}
+    {data === undefined ? (query.isError ? null : <Waiting key="wait">{'Loading\u2026'}</Waiting>) : <Found key="found" all={all} history={history} data={data} {...rest} />}
   </>
 }

@@ -41,7 +41,7 @@ HOLD_JS = r"""(async () => { const READS = %s, held = new Map(), mock = await im
   window.__until = async (is, most = 5000) => { const end = Date.now() + most; while (!is()) { if (Date.now() > end) throw Error(`never: ${is}`); await new Promise(r => setTimeout(r, 10)); } };
   window.__rest = async () => { const until = Date.now() + 5000, loads = () => [...document.querySelectorAll('[data-state=loading]')].some(e => e.getClientRects().length > 0);
     do for (let i = 0; i < 4; i++) await frame(); while (held.size === 0 && loads() && Date.now() < until); return held.size > 0 || !loads(); };
-  return true; })()""" % json.dumps(READS)
+  return true; })()""" % json.dumps({**READS, "review": ("/v2/workstreams/ledger-migration", ["workstream", "ledger-migration"])})
 VIEW_JS = "[...document.querySelectorAll('.fc2-work-bar .fc2-seg-btn')].find(b => b.dataset.value === '%s').click()"
 
 
@@ -272,6 +272,15 @@ COMPLETED = """(route, served) => { if (route === '/v2/workstreams/signal-orchar
 UP_JS = "document.querySelector('.fc2-work-detail').scrollTop -= 40"
 
 
+# The scene of one Unit with Specialist reviews, and what `orchard`'s Unit at its Retry limit shows with those too.
+REVIEWED = "specialist-rerun&ws=ledger-migration"
+REVIEW, REVIEW_LINK = "specialist-reviews", "tab=work&ws=ledger-migration&unit=pr%3A184&section=specialist_reviews"
+STAGES = ("build", "mechanical_verification", "ai_verification", "merge_gate")
+WITH_REVIEW_JS = r"""(async () => { const mock = await import('/__harness/mock-data.js');
+  window.__review = mock.specialistRerunScene('specialist-rerun').answer('/v2/workstreams/ledger-migration').units[0].specialist_review; })()"""
+WITH_REVIEW = "(route, served) => { if (route === '/status') served.capabilities.push('specialist_reviewers'); if (route === '/v2/workstreams/signal-orchard') served.units.find(u => u.key === 'pr:8200').specialist_review = window.__review; }"
+
+
 def place(seen: Any, **change: Any) -> dict[str, Any]:
     """Where a visit is: what has focus, whether that is in view, the detail's scroll and its folds."""
     return {**{k: seen[k] for k in ("focus", "seen", "top", "folds")}, **change}
@@ -310,7 +319,7 @@ class TestReturnsInChromium(Cases):
             out = {}
             for width in (1440, 650):
                 p = Page(page, base, "work-detail", width)
-                out[width] = {**cls._sections(p), **cls._owner(p), **cls._units(p), **cls._changed(p), **cls._scopes(p), **(cls._default(p) if width > 1000 else cls._narrow(p))}
+                out[width] = {**cls._sections(p), **cls._owner(p), **cls._units(p), **cls._changed(p), **cls._scopes(p), **(cls._default(p) if width > 1000 else cls._narrow(p)), **cls._links(p, Page(page, base, REVIEWED, width))}
             return out
 
         cls.seen = _probe("real", run)
@@ -472,6 +481,72 @@ class TestReturnsInChromium(Cases):
         return {"scopes": out}
 
     @staticmethod
+    def _links(p: Page, reviewed: Page) -> dict[str, Any]:
+        """Links that name a stage and a section: focus goes to the section, and the stage is the one selected."""
+        both: dict[str, Any] = {}
+        other: dict[str, Any] = {}
+
+        def look(p: Page) -> Any:
+            return {**p.look(), "stage": p.page.evaluate("document.querySelector('.fc2-step[aria-selected=true]')?.dataset.stage ?? null")}
+
+        def led(p: Page, js: str, focus: str) -> Any:
+            """What is on show once `js` has led to `focus`, or has not in two seconds."""
+            p.page.evaluate(js)
+            p.page.evaluate(f"__until(() => (a => a?.dataset.section ?? a?.className)(document.activeElement) === {json.dumps(focus)}, 2000).catch(() => null)")
+            p.rest()
+            return look(p)
+
+        def at(seen: Any) -> tuple[Any, ...]:
+            return seen["focus"], seen["stage"], seen["top"]
+
+        r = reviewed
+        r.start("links", f"{REVIEW_LINK}&stage=build")
+        seen = led(r, "0", REVIEW)
+        both["opened directly"] = (at(seen)[:2], (REVIEW, "build"))
+        featured = led(r, FOLLOW_JS % REVIEW_LINK, REVIEW)
+        both["the section alone"] = ((featured["focus"], featured["stage"] in STAGES), (REVIEW, True))
+        before = None
+        for stage in STAGES:
+            r.page.evaluate("document.querySelector('.fc2-work-detail [data-action=crumb-ws]').focus()")
+            seen = led(r, FOLLOW_JS % f"{REVIEW_LINK}&stage={stage}", REVIEW)
+            both[f"{stage}, followed on the open page"] = (at(seen)[:2], (REVIEW, stage))
+            r.do(f"document.querySelector('.fc2-work-detail').scrollTop = {200 + 20 * STAGES.index(stage)}")
+            left = look(r)
+            assert left["top"] >= 200
+            if before is not None:
+                both[f"{stage}, Back from it"] = (at(led(r, "history.back()", REVIEW)), at(before))
+                both[f"{stage}, Forward to it"] = (at(led(r, "history.forward()", REVIEW)), (REVIEW, stage, left["top"]))
+            for held in ((), ("review",)):
+                r.back_late(*held)
+                r.release(*held)
+                both[f"{stage}, Back from Ledger, {'late' if held else 'read before'}"] = (at(look(r)), (REVIEW, stage, left["top"]))
+            r.page.evaluate(LEDGER_JS)
+            r.page.evaluate("__until(() => document.querySelector('.fc2-work-detail') === null)")
+            r.hold("review")
+            r.page.evaluate(FOLLOW_JS % f"{REVIEW_LINK}&stage={stage}")
+            r.page.evaluate("__until(() => document.querySelector('.fc2-work-detail [data-state=loading]') !== null)")
+            before = led(r, "__release(['review'], false)", REVIEW)
+            both[f"{stage}, opened, late"] = (at(before)[:2], (REVIEW, stage))
+
+        p.start("fallback", f"{ORCHARD}&unit=pr%3A9200")
+        p.page.evaluate(WITH_REVIEW_JS)
+        for route, focus in ((f"{ORCHARD}&stage=define", "define"), (f"{ORCHARD}&stage=design", "design"), (RETRY_LINK, "retry-assessment"),
+                             *[(f"{ORCHARD}&unit=pr%3A9200&stage={stage}", "fc2-link") for stage in STAGES]):
+            ends = []
+            for section in ("", "", "&section=specialist_reviews"):  # these have none; the first visit alone still opens its fold
+                p.do(FOLLOW_JS % f"{ORCHARD}&unit=pr%3A9200")
+                p.page.evaluate("document.querySelector('.fc2-work-detail [data-action=crumb-ws]').focus({ preventScroll: true })")
+                ends.append(at(led(p, FOLLOW_JS % f"{route}{section}", focus)))
+            other[route] = (ends[2], ends[1])
+            other[f"{route}, its focus"] = (focus in ends[1][0], True)
+        p.run(SERVE_JS % WITH_REVIEW)
+        p.run(REFRESH_JS)
+        p.rest()
+        other["Retry assessment and the section"] = (led(p, FOLLOW_JS % f"{RETRY_LINK}&section=specialist_reviews", REVIEW)["focus"], REVIEW)
+        other["and Back to it"] = (p.back_late("detail") and p.release("detail")["focus"], REVIEW)
+        return {"both": both, "fallback": other}
+
+    @staticmethod
     def _default(p: Page) -> dict[str, Any]:
         out: dict[str, Any] = {}
         p.start("default", "tab=work")
@@ -553,6 +628,12 @@ class TestReturnsInChromium(Cases):
 
     def test_another_connection_or_profile_has_its_own_visits_and_takes_no_focus_from_elsewhere(self) -> None:
         self.check("scopes", 7)
+
+    def test_a_link_with_a_stage_and_a_section_leads_to_the_section_and_selects_the_stage(self) -> None:
+        self.check("both", 24)
+
+    def test_a_section_that_is_not_here_leaves_the_link_to_its_stage(self) -> None:
+        self.check("fallback", 16)
 
     def test_back_to_work_waits_for_the_list(self) -> None:
         self.check("narrow", 4)

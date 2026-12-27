@@ -98,7 +98,7 @@ def _workstream_entry(detail: Mapping[str, Any], facts: Mapping[str, Any], items
     kept = ("workstream", "title", "repo", "status", "status_label", "created_ms", "latest_activity_ms")
     return {**{k: detail[k] for k in kept}, "id": detail["workstream"], "progress": _progress(detail),
             "line": _activity_line(detail), "closed": facts["closed"] is True, "facts": facts["work"],
-            "items": [_item_ref(i) for i in items], "search": search_text(detail, facts["work"]["planned"], public)}
+            "items": [_item_ref(i) for i in items], "search": search_text(detail, facts["work"], public)}
 
 
 def _loose_entry(item: Mapping[str, Any]) -> Entry:

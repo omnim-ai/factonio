@@ -57,9 +57,10 @@ export function AllRounds({ unit, place }: { unit: UnitDetailV2; place: Place })
   </section>
 }
 
-/** The Retry assessment; a link to it (`stage=retry_limit`) brings it into view with focus. */
+/** The Retry assessment; a link to it (`stage=retry_limit`) brings it into view with focus, unless it names a section that is here. */
 export function RetryFindings({ unit, place }: { unit: UnitDetailV2; place: Place }) {
-  const ref = useFocusWhen<HTMLElement>(place.link?.section === RETRY_STAGE ? place.link : undefined)
+  const isNamed = place.link?.stage === RETRY_STAGE && (place.link.section === RETRY_STAGE || unit.specialist_review == null)
+  const ref = useFocusWhen<HTMLElement>(isNamed ? place.link : undefined)
   const served = servedRetryDetail(unit)
   if (served === null) return null
   return <section ref={ref} className="fc2-sec" tabIndex={-1} aria-labelledby="fc2-retry-h" data-section="retry-assessment">

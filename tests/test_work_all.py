@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from tests.test_desktop_rail_chromium import _probe
 from tests.test_v2_workstreams import API, _client
-from tests.test_work_active import ERRORS_JS, REPO, _build, _insert, _merge, _store
+from tests.test_work_active import DAG, ERRORS_JS, REPO, _build, _insert, _merge, _start, _store
 
 from factonio.projections import memo, work, work_all  # isort: skip
 
@@ -138,6 +138,126 @@ class TestSearch(Route):
             self.assertNotIn("copper-kettle", _names(self.get(limit=3)))
             body = self.get(limit=3, q="#70421")
             self.assertEqual((_names(body), body["total_count"], body["has_more"]), (["copper-kettle"], 1, False))
+
+
+@contextlib.contextmanager
+def _locked(*paths: Path) -> Iterator[None]:
+    """No one may read ``paths``: a real failed read."""
+    modes = [(p, p.stat().st_mode) for p in paths]
+    try:
+        for p in paths:
+            p.chmod(0)
+            with contextlib.suppress(PermissionError), p.open("rb"):
+                raise unittest.SkipTest("this user reads any file")
+        yield
+    finally:
+        for p, mode in modes:
+            p.chmod(mode)
+
+
+class TestUnread(Route):
+    """A search whose match may be in a text that could not be read says so; what is known to be absent does not count."""
+
+    def said(self, **params: Any) -> tuple[bool, list[str]]:
+        body = self.get(**params)
+        self.assertEqual(body["total_count"], len(_names(body)))
+        return body["partial"], sorted(_names(body))
+
+    def plan(self, home: Path, name: str, text: str = DAG) -> Path:
+        spec = home / "plugin-data" / "factonio" / "runs" / name / "spec.md"
+        spec.parent.mkdir(parents=True, exist_ok=True)
+        spec.write_text(text, encoding="utf-8")
+        return spec
+
+    def test_an_unread_plan_is_never_no_match_open_or_done_alone_or_beside_other_matches(self) -> None:
+        from factonio import trail
+
+        with _store() as home:
+            _start("ws-past")
+            _insert(home, "ws-past", [_build("t_p", 15, body="- Unit: `core`\n")])
+            _merge("ws-past", 15)
+            trail.log_decision("close_workstream", workstream="ws-past", phase="merge", why="done", result="done", evidence={"card_ids": ["t_p"]})
+            self.client = _client()[1]
+            left, done = self.plan(home, "ws-left"), self.plan(home, "ws-past")
+            self.assertEqual(self.said(q="docs"), (False, ["ws-left", "ws-past"]))
+            with _locked(left):
+                self.assertEqual(self.said(q="docs"), (True, ["ws-past"]))
+                for params in ({"repo": "acme-api"}, {"status": "waiting"}, {"repo": "acme-api", "status": "waiting"}):
+                    with self.subTest(params=params):
+                        self.assertEqual(self.said(q="docs", **params)[0], True)
+                self.assertEqual(self.said(q="docs", status="waiting"), (True, []))
+                self.assertEqual(self.said(q="docs", status="done"), (False, ["ws-past"]))  # the filter excludes it
+                self.assertEqual(self.said(q="ws-left"), (True, ["ws-left"]))
+                self.assertTrue(self.said()[0])
+            with _locked(done):
+                self.assertEqual(self.said(q="docs"), (True, ["ws-left"]))
+                self.assertEqual(self.said(q="docs", status="done"), (True, []))
+                self.assertEqual(self.said(q="docs", status="waiting"), (False, ["ws-left"]))
+                self.assertEqual(self.said(q="ws-past"), (False, ["ws-past"]))  # found by what was read
+                self.assertFalse(self.said()[0])  # without a search a Done one asks for no plan
+            self.assertEqual(self.said(q="docs"), (False, ["ws-left", "ws-past"]))
+
+    def test_an_unread_plan_of_another_repository_does_not_count(self) -> None:
+        from factonio.repos import add_repo
+
+        with _store() as home:
+            (home / "dev" / "web").mkdir()
+            add_repo("acme/web", local_path=str(home / "dev" / "web"), clone=False, inspect_remote=False)
+            self.client = _client()[1]
+            with _locked(self.plan(home, "ws-left")):
+                self.assertEqual([self.said(q="docs", repo=r) for r in ("acme-web", "acme-api")], [(False, []), (True, [])])
+
+    def test_no_plan_and_a_plan_whose_units_cannot_be_listed_hide_nothing(self) -> None:
+        with _store() as home:
+            self.client = _client()[1]
+            self.assertEqual(self.said(q="no such river"), (False, []))  # most have no plan
+            self.plan(home, "ws-fin", "# Goals\n## Task DAG\n1. the docs still needed\n")
+            self.assertEqual(self.said(q="still needed"), (False, []))
+
+    def test_an_unread_name_counts_as_an_unread_plan_does(self) -> None:
+        from factonio import summaries
+
+        with _store():
+            self.client = _client()[1]
+            self.assertIsNotNone(summaries.put_ready_sync("workstream_name", "ws-idle", {"title": "x"}, {"name": "Lantern census"}))
+            self.assertEqual(self.said(q="lantern"), (False, ["ws-idle"]))
+            with _locked(summaries.summaries_db_path()):
+                self.assertEqual(self.said(q="lantern"), (True, []))
+                self.assertEqual(self.said(q="lantern", status="done"), (True, []))
+                self.assertFalse(self.said()[0])
+            self.assertEqual(self.said(q="lantern"), (False, ["ws-idle"]))
+
+    def test_the_next_page_follows_or_is_refused_when_a_plan_becomes_unread_or_read(self) -> None:
+        with _store() as home:
+            _add(home, {f"docs-{i}": _utc(2026, 11, 2 + i) for i in range(4)})
+            _start(*(f"docs-{i}" for i in range(4)))
+            self.client = _client()[1]
+            left, other = self.plan(home, "ws-left"), self.plan(home, "ws-fin", DAG.replace("docs", "maps"))
+
+            def first() -> dict[str, Any]:
+                return self.get(q="docs", limit=2)
+
+            def then(page: dict[str, Any]) -> dict[str, Any]:
+                return self.get(q="docs", limit=2, before=page["next_cursor"])
+
+            def stale(page: dict[str, Any]) -> None:
+                self.refused(f"q=docs&limit=2&before={page['next_cursor']}", 409, "stale_snapshot")
+
+            whole = _names(self.get(q="docs"))
+            self.assertEqual(len(whole), 5)
+            page = first()
+            with _locked(left):  # it held a match
+                stale(page)
+                page = first()
+                rest = then(page)
+                self.assertEqual((page["partial"], rest["partial"], _names(page) + _names(rest)), (True, True, [n for n in whole if n != "ws-left"]))
+            stale(page)
+            page = first()
+            with _locked(other):  # it held none, which only a read tells
+                rest = then(page)
+                self.assertEqual((page["partial"], rest["partial"], _names(page) + _names(rest)), (False, True, whole[:4]))
+                page = first()
+            self.assertEqual((page["partial"], then(page)["partial"], _names(page) + _names(then(page))), (True, False, whole[:4]))
 
 
 class TestPages(Route):

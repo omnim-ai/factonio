@@ -124,22 +124,26 @@ def _is_found(entry: Entry, q: str) -> bool:
     return any(q in text for text in found["texts"]) or (number is not None and any(number[1] in n for n in found["numbers"]))
 
 
-def _matches(entry: Entry, query: AllQuery) -> bool:
-    return (query.repo is None or query.repo.matches(entry["repo"])) and query.status in (None, entry["status"]) \
-        and (query.q is None or _is_found(entry, query.q))
+def _is_listed(entry: Entry, query: AllQuery) -> bool:
+    return (query.repo is None or query.repo.matches(entry["repo"])) and query.status in (None, entry["status"])
 
 
 def all_view(entries: Sequence[Entry], placed: Placed, query: AllQuery) -> dict[str, Any]:
     """The response body: ``query``'s page, newest created first (slug on ties, unknown times last), in weeks that carry
-    their whole count. ``partial``: the pause state or the plan of a matching open Workstream could not be read.
+    their whole count. ``partial``: the pause state or the plan of a matching open Workstream could not be read, or a
+    Workstream the search does not find, Done or not, has a text that could not be read, so it may match.
     `StaleSnapshot` when the rows are not those the cursor was cut from."""
     zone = _zone(query.tz)
     dated, partial = [], False
     for entry in entries:
-        if _matches(entry, query):
+        if not _is_listed(entry, query):
+            continue
+        if query.q is None or _is_found(entry, query.q):
             row, unread = placed(entry)
             dated.append((week_start(entry["created_ms"], zone), row))
-            partial = partial or unread
+        else:
+            unread = entry["search"]["unread"]
+        partial = partial or unread
     dated.sort(key=lambda d: (d[0] is None, -(d[1]["created_ms"] or 0), d[1]["workstream"]))
     snapshot = _digest(dated, 32)
     if query.snapshot not in (None, snapshot):

@@ -22588,7 +22588,8 @@ function AllRounds({ unit, place }) {
   });
 }
 function RetryFindings({ unit, place }) {
-  const ref = useFocusWhen(place.link?.section === RETRY_STAGE ? place.link : undefined);
+  const isNamed = place.link?.stage === RETRY_STAGE && (place.link.section === RETRY_STAGE || unit.specialist_review == null);
+  const ref = useFocusWhen(isNamed ? place.link : undefined);
   const served = servedRetryDetail(unit);
   if (served === null)
     return null;
@@ -22753,7 +22754,7 @@ class Pending {
 var LIST = "list";
 var ALL2 = { typed: "", asked: "", pages: { sig: "", count: 1, run: 0 }, shown: null, status: null };
 var BLANK = { id: "", key: "", top: 0, list: 0, pick: null, inDetail: false, from: null, back: null, ahead: null, folds: new Map, all: ALL2 };
-var nowhere = () => ({ isNew: true, isReturn: false, isSwitch: false, left: null, visit: { ...BLANK }, ws: null, unit: null, link: null, shown: "", section: null, from: { ws: null, unit: null }, isShowing: false, isOver: false });
+var nowhere = () => ({ isNew: true, isReturn: false, isSwitch: false, left: null, visit: { ...BLANK }, ws: null, unit: null, link: null, shown: "", stage: null, section: null, from: { ws: null, unit: null }, isShowing: false, isOver: false });
 var VISITS = 200;
 var placeOf = ({ ws, unit }) => ({ ws, unit });
 var isSameWs = (was, { ws }) => ws !== null && was.ws === ws;
@@ -22785,7 +22786,8 @@ var filtered = ({ last: { visit }, move }, id, key) => ({ ...visit, id, key, ahe
 var byLink = (store, at, key) => {
   const isFilter = store.move.kind === "filter";
   const isSwitch = store.move.kind === "switch";
-  const link = isFilter || isSwitch || at.stage === null ? null : { section: at.stage };
+  const section = at.section ?? at.stage;
+  const link = isFilter || isSwitch || section === null ? null : { section, stage: at.stage };
   const left = link !== null || store.move.kind === "aim" ? null : unitLeft(store.last, at);
   return { isNew: true, isReturn: false, isSwitch, left, from: placeOf(store.last), visit: isFilter ? filtered(store, at.id, key) : linked(store, at, key), link };
 };
@@ -22801,7 +22803,7 @@ function arrive(store, at) {
   const key = now?.key ?? at.shown;
   const known = now === null ? undefined : store.visits.get(key);
   const came = known?.id === at.id ? byReturn(store, at, known) : byLink(store, at, key);
-  return { ...came, ws: at.ws, unit: at.unit, shown: at.shown, section: at.stage, isShowing: came.left !== null, isOver: false };
+  return { ...came, ws: at.ws, unit: at.unit, shown: at.shown, stage: at.stage, section: at.section, isShowing: came.left !== null, isOver: false };
 }
 function settle2(store, arrival) {
   const { last: was, move, visits } = store;
@@ -22821,11 +22823,11 @@ function openStore(ctx, isSwitch) {
   store.move = isSwitch ? { kind: "switch" } : {};
   return store;
 }
-function useVisit(ctx, { shown, ws, unit, stage }, isSwitch) {
+function useVisit(ctx, { shown, ws, unit, stage, section }, isSwitch) {
   const [store] = useState(() => openStore(ctx, isSwitch));
   const [, setDrawn] = useState(0);
   const id = useValue(VISIT);
-  const arrival = useMemo(() => arrive(store, { id, shown, ws, unit, stage }), [store, id, shown, ws, unit, stage]);
+  const arrival = useMemo(() => arrive(store, { id, shown, ws, unit, stage, section }), [store, id, shown, ws, unit, stage, section]);
   useEffect(() => {
     settle2(store, arrival);
   }, [store, arrival]);
@@ -22902,7 +22904,7 @@ function openerIn(detail, { visit, left }) {
   return all.find((e) => e.id !== "" && e.id === id) ?? all.find((e) => e.id === unitDomId(left) || e.id === "") ?? null;
 }
 var SECTIONS2 = new Map([["define", "define"], ["design", "design"], [RETRY_STAGE, "retry-assessment"], ["specialist_reviews", "specialist-reviews"]]);
-var sectionIn = (detail, section) => SECTIONS2.has(section) ? within(detail, `[data-section="${SECTIONS2.get(section) ?? ""}"]`)[0] ?? null : null;
+var sectionIn = (detail, { section, stage }) => [section, stage].flatMap((name) => SECTIONS2.has(name) ? within(detail, `[data-section="${SECTIONS2.get(name) ?? ""}"]`) : [])[0] ?? null;
 var waits = (pane) => within(pane, '.fc2-state:is([data-state="loading"], [data-state="error"])').length > 0;
 var rowOn = (id) => id === null ? null : globalThis.document?.getElementById?.(rowDomId2(id)) ?? null;
 var rowAt = (el, index) => within(el, "[data-week] [data-row]")[index] ?? null;
@@ -22925,26 +22927,26 @@ function show(el, pane) {
   if (top < box.top - 1 || top >= box.bottom)
     reach(el, "start");
 }
-function toTarget(el, target, { isSought, focus }) {
+function toTarget(el, target, { isSought, focus, orStay }) {
   if (isSought)
     show(target, el);
-  if (!focus)
+  if (!focus || target === null && orStay)
     return;
   hold(target);
   if (target === null || active() !== target)
     hold(el);
 }
-function placeDetail(el, { top, focus }, of, { detail, reveal }) {
+function placeDetail(el, { top, focus, orStay }, of, { detail, reveal }) {
   if (top !== null)
     el.scrollTop = top;
   const unit = detail.isDrawn ? openerIn(el, of) : null;
   if (!detail.isDrawn) {
-    if (focus && !holds(el))
-      hold(el);
+    if (!holds(el))
+      toTarget(el, null, { isSought: false, focus, orStay });
   } else if (isHidden(of, unit))
     reveal();
   else {
-    toTarget(el, unit ?? sectionIn(el, of.section), { isSought: unit !== null || top === null, focus });
+    toTarget(el, unit ?? sectionIn(el, of), { isSought: unit !== null || top === null, focus, orStay });
     return true;
   }
   return false;
@@ -23012,8 +23014,10 @@ class Panes {
   }
   detailPart({ visit, left, link }, isBack) {
     if (isBack)
-      return { top: visit.top, focus: this.isFree(left !== null || this.now.picked || visit.inDetail) };
-    return SECTIONS2.has(link?.section ?? null) ? { top: null, focus: true } : null;
+      return { top: visit.top, focus: this.isFree(left !== null || this.now.picked || visit.inDetail), orStay: false };
+    if (link === null || ![link.section, link.stage].some((name) => SECTIONS2.has(name)))
+      return null;
+    return { top: null, focus: true, orStay: link.stage !== null && !SECTIONS2.has(link.stage) };
   }
   listPart({ visit }, isReturn) {
     const from = this.now.picked ? null : this.from;
@@ -23341,7 +23345,7 @@ import { jsx as jsx83, jsxs as jsxs76, Fragment as Fragment24 } from "react/jsx-
 function Step({ ctx, detail, step, place, actions }) {
   const decides = step.phase === "design" && actions.some((a) => a.enabled && DESIGN_DECISION_ACTIONS.has(a.kind));
   const open = place.fold(step.phase) ?? decides;
-  const ref = useFocusWhen(open && place.link?.section === step.phase ? place.link : undefined);
+  const ref = useFocusWhen(open && place.link?.stage === step.phase ? place.link : undefined);
   return /* @__PURE__ */ jsx83("div", {
     ref,
     className: "fc2-wfold",
@@ -25402,14 +25406,30 @@ var Stale2 = ({ onRestart }) => /* @__PURE__ */ jsxs80("div", {
     }, "b")
   ]
 });
-function None({ filtered }) {
+var Total = ({ data, isUnsure }) => /* @__PURE__ */ jsxs80(Fragment28, {
+  children: [
+    data.partial ? /* @__PURE__ */ jsx87("p", {
+      className: "fc2-note",
+      role: "status",
+      "data-part": "partial",
+      children: isUnsure ? "Some plans or other facts could not be read, so matches may be missing." : "Some facts could not be read. A Workstream that may be finished shows its last known status."
+    }, "partial") : null,
+    /* @__PURE__ */ jsx87("p", {
+      className: "fc2-wgroup-head",
+      role: "status",
+      "data-part": "total",
+      children: `${plural(data.total_count, "Workstream", "Workstreams")}${isUnsure ? " found" : ""}`
+    }, "n")
+  ]
+});
+function None({ filtered, isUnsure }) {
   return /* @__PURE__ */ jsxs80("div", {
     className: "fc2-calm",
     "data-empty": "workstreams",
     children: [
       /* @__PURE__ */ jsx87("h3", {
         className: "fc2-calm-title",
-        children: filtered ? "No Workstreams match" : "No Workstreams yet"
+        children: isUnsure ? "No matches found" : filtered ? "No Workstreams match" : "No Workstreams yet"
       }, "h"),
       /* @__PURE__ */ jsx87("p", {
         className: "fc2-help",
@@ -25418,9 +25438,10 @@ function None({ filtered }) {
     ]
   });
 }
-function Found({ ctx, history, repo, filtered, data, toRow, ...rest }) {
+function Found({ ctx, all, history, repo, filtered, data, toRow, ...rest }) {
   const rowOf = useHistoryRow(ctx, repo, history.key);
   const { query, isGrowing } = history;
+  const isUnsure = data.partial && searchOf(all.asked) !== "";
   const onMore = () => {
     if (isGrowing)
       return;
@@ -25438,20 +25459,13 @@ function Found({ ctx, history, repo, filtered, data, toRow, ...rest }) {
           history.restart();
         }
       }, "stale") : null,
-      data.partial ? /* @__PURE__ */ jsx87("p", {
-        className: "fc2-note",
-        role: "status",
-        "data-part": "partial",
-        children: "Some facts could not be read. A Workstream that may be finished shows its last known status."
-      }, "partial") : null,
-      /* @__PURE__ */ jsx87("p", {
-        className: "fc2-wgroup-head",
-        role: "status",
-        "data-part": "total",
-        children: plural(data.total_count, "Workstream", "Workstreams")
+      /* @__PURE__ */ jsx87(Total, {
+        data,
+        isUnsure
       }, "n"),
       data.total_count === 0 ? /* @__PURE__ */ jsx87(None, {
-        filtered
+        filtered,
+        isUnsure
       }, "none") : /* @__PURE__ */ jsx87(Weeks, {
         data,
         rowOf,
@@ -25500,6 +25514,7 @@ function AllList({ all, history, ...rest }) {
       data === undefined ? query.isError ? null : /* @__PURE__ */ jsx87(Waiting2, {
         children: "Loading…"
       }, "wait") : /* @__PURE__ */ jsx87(Found, {
+        all,
         history,
         data,
         ...rest
@@ -25889,7 +25904,7 @@ function Work({ ctx, isSwitch }) {
   const view = viewOf(served, status);
   const { sel, picked } = useSelection2(ctx, view, index);
   const selected = sel === null ? null : JSON.stringify(sel);
-  const visited = useVisit(ctx, { shown: selected ?? "", ...currentOf(sel), stage: stage ?? section }, isSwitch);
+  const visited = useVisit(ctx, { shown: selected ?? "", ...currentOf(sel), stage, section }, isSwitch);
   const row = rowOf2(sel, index, view);
   const [panes] = useState(newPanes);
   const { arrival } = visited;

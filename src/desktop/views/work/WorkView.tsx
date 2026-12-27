@@ -295,7 +295,7 @@ function Work({ ctx, isSwitch }: { ctx: PluginContext; isSwitch: boolean }) {
   const view = viewOf(served, status)
   const { sel, picked } = useSelection(ctx, view, index)
   const selected = sel === null ? null : JSON.stringify(sel)
-  const visited = useVisit(ctx, { shown: selected ?? '', ...currentOf(sel), stage: stage ?? section }, isSwitch)
+  const visited = useVisit(ctx, { shown: selected ?? '', ...currentOf(sel), stage, section }, isSwitch)
   const row = rowOf(sel, index, view)
   const [panes] = useState(newPanes)
   const { arrival } = visited

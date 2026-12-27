@@ -74,14 +74,15 @@ def last_activity(facts: WorkstreamFacts, summarized: Any) -> tuple[Optional[int
     return max((t for t in times if t is not None), default=None), _undated_ms(facts, merged)
 
 
-def search_text(detail: Mapping[str, Any], planned: Sequence[Mapping[str, Any]], public: Callable[[str], str]
-                ) -> dict[str, tuple[str, ...]]:
+def search_text(detail: Mapping[str, Any], work: Mapping[str, Any], public: Callable[[str], str]) -> dict[str, Any]:
     """What a search of the Work tab finds one Workstream by: ``texts`` (its title, slug, Unit titles and planned titles,
-    casefolded, each as ``public`` serves it, so no search tells what a response hides) and ``numbers`` (its Changes')."""
+    casefolded, each as ``public`` serves it, so no search tells what a response hides) and ``numbers`` (its Changes').
+    ``unread``: its plan or its name could not be read, so these may lack one. ``work``: its `work_facts`."""
     units = detail["units"]
-    titles = [detail["title"], detail["workstream"], *(u["title"] for u in units), *(p["title"] for p in planned)]
+    titles = [detail["title"], detail["workstream"], *(u["title"] for u in units), *(p["title"] for p in work["planned"])]
     ids = [(u["change"] or {}).get("change_id") for u in units]
-    return {"texts": tuple(public(t).casefold() for t in titles), "numbers": tuple(str(n) for n in ids if type(n) is int)}
+    return {"texts": tuple(public(t).casefold() for t in titles), "numbers": tuple(str(n) for n in ids if type(n) is int),
+            "unread": work["plan"] == "unreadable" or not work["name_readable"]}
 
 
 def _is_started(unit: Mapping[str, Any]) -> bool:

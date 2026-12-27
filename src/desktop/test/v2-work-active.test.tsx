@@ -647,6 +647,27 @@ describe('Work: the reads of the list and of the history', () => {
     }
   })
 
+  test('a search that could not read everything says that matches may be missing, never that there is none', () => {
+    const said = (answer: Rec, q: string) => {
+      serve(o => ok(o.queryKey[3] === 'all' ? { ...historyOf([]), ...answer } : FULL), { caps })
+      const m = mountArea('page')
+      const input = get(list(at(m, `${WORK}&status=all`)), byAttr('data-filter', 'q'))
+      ;(input.props['onChange'] as (e: unknown) => void)({ target: { value: q } })
+      ;(get(list(m.render()), byAttr('data-filter', 'q')).props['onKeyDown'] as (e: unknown) => void)({ key: 'Enter' })
+      const tree = list(at(m, `${WORK}&status=all`))
+      const text = (name: string, value: string) => { const hit = find(tree, byAttr(name, value)); return hit === null ? null : normText(hit.node) }
+      expect(findAll(tree, n => ['partial', 'total'].includes(String(n.props['data-part']))).every(h => h.node.props['role'] === 'status')).toBe(true)
+      return [text('data-part', 'partial'), text('data-part', 'total'), text('data-empty', 'workstreams')]
+    }
+    const missing = 'Some plans or other facts could not be read, so matches may be missing.'
+    const help = 'Change the search or a filter, or clear them all.'
+    const one = historyOf([ORCHARD])
+    expect(said({ weeks: [], partial: true }, 'docs')).toEqual([missing, '0 Workstreams found', `No matches found ${help}`])
+    expect(said({ ...one, partial: true }, 'docs')).toEqual([missing, '1 Workstream found', null])
+    expect(said({ weeks: [] }, 'docs')).toEqual([null, '0 Workstreams', `No Workstreams match ${help}`])
+    expect(said({ ...one, partial: true }, '')).toEqual(['Some facts could not be read. A Workstream that may be finished shows its last known status.', '1 Workstream', null])
+  })
+
   test('the history of one connection or profile is asked of no other, whenever the host asks again', async () => {
     let profile = 'default'
     const restore = patchHost({ state: { gatewayProfile: { get: () => profile, subscribe: () => () => undefined } } })
