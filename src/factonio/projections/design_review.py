@@ -40,6 +40,7 @@ _HANDOFFS = ("completed", "review_requested")
 NO_HANDOFF = "The latest attempt recorded no design hand-off."
 NO_NOTES = f"The latest hand-off names no {NOTES} notes."
 NO_PREVIEW = "The latest hand-off names no preview."
+ONLY_NOTES = f"Every preview the latest hand-off names is the {NOTES} notes again."
 NOT_OWN = "The latest hand-off names files that cannot be checked as this design\u2019s own."
 NOT_READ = "The files of this design could not be checked."
 OLDER = "The files the latest hand-off names are older than this design."
@@ -94,7 +95,8 @@ def recorded(row: Sequence[Any], base: Path) -> Fact:
     names = [_own_name(p, roots) for p in previews] if isinstance(previews, list) else [None]
     if _own_name(doc, roots) != NOTES or None in names or len(names) > PREVIEWS_MAX:
         return {**fact, "gap": NOT_OWN}
-    return {**fact, "previews": list(dict.fromkeys(names)), "gap": None}
+    shown = [name for name in dict.fromkeys(names) if name != NOTES]  # the notes are no preview of themselves
+    return {**fact, "previews": shown, "gap": None if shown else NO_PREVIEW}
 
 
 # --- what is there now ----------------------------------------------------------------------------------------------
@@ -103,7 +105,7 @@ def recorded(row: Sequence[Any], base: Path) -> Fact:
 class _Seen(NamedTuple):
     blank: bool
     changed: int  # ctime, whole seconds: unlike mtime, a copy or move that keeps an old time still sets it
-    mark: tuple[int | str, ...]  # differs once the file was replaced or edited
+    mark: tuple[int | str, ...]  # its inode first; differs once the file was replaced or edited
 
 
 def _look(root: Path, rel: str) -> Optional[_Seen]:
@@ -144,6 +146,9 @@ def check(fact: Mapping[str, Any], root: Path) -> Fact:
     for name, file in zip(names, seen, strict=True):
         if file is None or file.blank:
             return _result(MISSING, f"{name} is missing or empty.", fact["run_id"])
+    *shown, notes = [file for file in seen if file is not None]
+    if all(file.mark[0] == notes.mark[0] for file in shown):
+        return _result(MISSING, ONLY_NOTES, fact["run_id"])
     times = {name: file.changed for name, file in zip(names, seen, strict=True) if file is not None}
     marks = [(name, file.mark) for name, file in zip(names, seen, strict=True) if file is not None]
     revision = hashlib.sha256(json.dumps(marks).encode("utf-8")).hexdigest()

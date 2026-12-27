@@ -17,7 +17,7 @@ import json
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.retry_decision import INSTRUCTED_CHOICES, Ended, owner_text_failure
-from ..verification.promise_wait import RetryFacts, retry_terms
+from ..verification.promise_wait import Judged, RetryFacts, retry_terms
 from ..verification.retry_assessment import decision_effect, parse_repeated_blockers
 from ..verification.retry_charges import NO_RECORDS, RetryRecords
 from ..verification.use_cases import proposed_change
@@ -40,16 +40,19 @@ CONSEQUENCES: Mapping[str, str] = {
 DIRECTED = "The next Build follows your instructions, without a Specification amendment. Retries then start again{limit}."
 INSTRUCTION_LABELS: Mapping[str, str] = {"different_approach": "New approach", "spec_conflict": "Proposed requirement"}
 DIRECTED_LABEL = "Instructions for the next Build"
-# Why an owner may pick the option, from what the assessment proves; never its advice, its why or an instruction.
+# Why an owner may pick the option, only from what the assessment and the reviews prove; never advice or an instruction.
 KEEP_WHY = ("Keep the current requirement: the assessment lists every remaining problem ({n}), so one more Build knows "
             "exactly what to fix.")
+REJECTED_WHY = ("Repairing the current approach did not pass review, so change the approach and keep the promised "
+                "behavior.")
 RECOMMENDED_WHY: Mapping[str, str] = {
-    "different_approach": "Repairing the current approach did not pass review, so change the approach and keep the "
-                          "promised behavior.",
     "verification_problem": "The assessment places the problem in verification, so another Build of this change would "
                             "not solve it.",
+    "spec_conflict": "The assessment places the problem in this requirement, so another Build against its current text "
+                     "would not solve it.",
 }
-PROPOSED_WHY = "Change this requirement to the proposed text before any further Build works on it."
+NOT_SHOWN_WHOLE = ("The fix list is shortened here, so it cannot be reviewed in full before this Build. The assessment Card "
+                   "holds the full list.")
 
 
 class RetryInputs(NamedTuple):
@@ -109,16 +112,17 @@ def _facts(inp: RetryInputs, workstream: str, unit: Optional[str], used: int) ->
                       used, inp.max_retries, str(inp.spec))
 
 
-def _suggested(choice: str, recommended: bool, violations: int, proposed: bool) -> Optional[str]:
+def _suggested(choice: str, recommended: bool, violations: int, proposed: bool, rejected: bool) -> Optional[str]:
+    """``proposed``: a verified replacement is shown; ``rejected``: a repair of this Change failed its review."""
     if choice == "complete_fix":
         return KEEP_WHY.format(n=violations)
-    if choice == "spec_conflict":
-        return PROPOSED_WHY if proposed else None
-    return RECOMMENDED_WHY[choice] if recommended else None
+    if not recommended or choice == "spec_conflict" and not proposed:
+        return None
+    return RECOMMENDED_WHY.get(choice) or (REJECTED_WHY if rejected else None)
 
 
 def _option(base: dict[str, Any], digest: str, inp: RetryInputs, meta: Mapping[str, Any], violations: int,
-            roots: Sequence[str]) -> dict[str, Any]:
+            roots: Sequence[str], rejected: bool) -> dict[str, Any]:
     choice = base["pins"]["choice"]
     directed, limit = decision_effect(inp.mode, choice) == "directed_build", inp.max_retries
     current, proposed, asked = _proposal(meta, inp.spec_text, roots) if choice == "spec_conflict" and not directed \
@@ -130,22 +134,27 @@ def _option(base: dict[str, Any], digest: str, inp: RetryInputs, meta: Mapping[s
     return {"action": actions.reviewed_retry_action(base, terms_digest=digest, consequence=text, instructions=(
                 label, asked) if choice in INSTRUCTED_CHOICES else None),
             "current": current, "proposed": proposed,
-            "suggested_why": _suggested(choice, recommended, violations, proposed is not None) if base["enabled"] else None,
+            "suggested_why": _suggested(choice, recommended, violations, proposed is not None, rejected) if base["enabled"] else None,
             "suggested_by": SUGGESTED_BY if recommended else None}
 
 
 def review(inp: RetryInputs, workstream: str, unit: Optional[str], card: Mapping[str, Any], legacy: Sequence[dict[str, Any]],
-           *, meta: Mapping[str, Any], violations: int, used: int, roots: Sequence[str] = ()) -> Optional[Review]:
+           *, meta: Mapping[str, Any], violations: int, shown: bool, used: int, roots: Sequence[str] = ()) -> Optional[Review]:
     """The `Review` of assessment ``card``, one option per served ``legacy`` action (their eligibility is kept), or
-    ``None`` when its exact target cannot be proven or a store was not read. ``violations``: its complete inventory."""
+    ``None`` when its exact target cannot be proven, a store was not read or a decision on it is already stored.
+    ``violations``: its complete inventory, which ``complete_fix`` binds; the option is closed unless it is ``shown`` whole."""
     facts = _facts(inp, workstream, unit, used)
-    if facts is None or not legacy:
+    if facts is None or not legacy or any(str(r.get("card_id")) == str(card["id"]) for r in inp.stored):
         return None
     try:
         terms = [retry_terms(facts, card, a["pins"]["choice"]) for a in legacy]
     except ValueError:
         return None
-    served = [_option(a, t["digest"], inp, meta, violations, roots) for a, t in zip(legacy, terms, strict=True)]
+    judged: Judged = terms[0]["judged"]
+    offers = [{**a, "enabled": False, "disabled_reason": NOT_SHOWN_WHOLE}
+              if a["enabled"] and a["pins"]["choice"] == "complete_fix" and not shown else a for a in legacy]
+    served = [_option(a, t["digest"], inp, meta, violations, roots, judged.result == "reject" and used > 0)
+              for a, t in zip(offers, terms, strict=True)]
     raw = ["factonio-retry-review", 1, [o["action"]["pins"] for o in served]]
     reviewed = terms[0]["reviewed"]
     change = reviewed["change"]
@@ -153,30 +162,41 @@ def review(inp: RetryInputs, workstream: str, unit: Optional[str], card: Mapping
                    "options": served},
                   {"repo": facts.repo["slug"], "unit": unit, "build_card_id": reviewed["build_card_id"],
                    "change_id": change["branch"] if change["pr_number"] is None else change["pr_number"],
-                   "head_sha": reviewed["reviewed_head_sha"], "assessed": terms[0]["assessed"],
+                   "head_sha": reviewed["reviewed_head_sha"], **judged._asdict(),
                    "reviews": [{k: str(r[k]) for k in ("card_id", "run_id", "lane", "verdict")} for r in terms[0]["reports"]]})
 
 
 # --- What the question says ------------------------------------------------------------------------------------------
 
 
-def _happened(verdicts: Optional[Sequence[str]], used: int) -> str:
-    """What the ``verdicts`` of the assessed round's governing reviews came to, never why: a rejection, an inconclusive
-    review, only passes, no review at all, or (``None``) a round that cannot be proven."""
+_CAME_TO: Mapping[tuple[str, bool], str] = {  # (`Judged.result`, whether only required specialists stand against it)
+    ("none", False): "has no recorded review result", ("inconclusive", False): "has no conclusive review result",
+    ("reject", False): "failed review", ("inconclusive", True): "has no conclusive required specialist review",
+    ("reject", True): "failed a required specialist review"}
+
+
+def _happened(scope: Optional[Mapping[str, Any]], used: int) -> str:
+    """What the reviews of the assessed round came to (`promise_wait.judge`), never why; ``None``: a round that cannot be
+    proven."""
     after = f" after {used} {'retry' if used == 1 else 'retries'}" if used else ""
-    if verdicts is None:
+    if scope is None:
         return f"The review results of the change could not be confirmed{after}."
-    if verdicts and all(v == "pass" for v in verdicts):
+    if not scope["read"]:
+        return f"The change has review results that its assessment may not have read{after}."
+    if scope["result"] == "pass":
         return f"The latest recorded reviews passed, but work is still paused{after}."
-    said = "has no recorded review result" if not verdicts else "has no conclusive review result" \
-        if all(v in ("pass", "inconclusive") for v in verdicts) else "failed review"
-    return f"The change {'still ' if used else ''}{said}{after}."
+    return f"The change {'still ' if used else ''}{_CAME_TO[scope['result'], scope['specialist']]}{after}."
+
+
+def stopped_early(card: Mapping[str, Any], used: int, limit: Optional[int]) -> bool:
+    """Did a repeated blocker stop the Unit with Retries left?"""
+    return (limit is None or used < limit) and bool(parse_repeated_blockers(card.get("body")))
 
 
 def _why_now(card: Mapping[str, Any], used: int, limit: Optional[int]) -> str:
     if limit is not None and used >= limit:
         return "With no retries left, work is paused until you decide."
-    if parse_repeated_blockers(card.get("body")):
+    if stopped_early(card, used, limit):
         return ("A completed repair left the same problem open, so automatic retries stopped early. Work is paused until "
                 "you decide.")
     return "Work is paused until you decide."
@@ -191,6 +211,6 @@ def question_lines(card: Mapping[str, Any], meta: Mapping[str, Any], found: Opti
     listed = meta.get("inventory") if usable and isinstance(meta.get("inventory"), list) else []
     lines = [plain_line(row.get("violation"), QUESTION_LINE_MAX, roots) for row in listed or [] if isinstance(row, Mapping)]
     return {"question": asked if asked is not None and asked.endswith("?") else QUESTION,
-            "happened": _happened(None if found is None else [r["verdict"] for r in found.scope["reviews"]], used),
+            "happened": _happened(None if found is None else found.scope, used),
             "remaining": problem or first_of([line for line in lines if line is not None]),
             "why_now": _why_now(card, used, limit)}

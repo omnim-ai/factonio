@@ -10,14 +10,15 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Mapping, NamedTuple, Optional, Sequence
+from functools import partial
+from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.vocabulary import HOLDOUT_REDACTED, WITHHELD_BARRIER, barrier_text, hidden_names
 from ..metrics.workstream_summary import norm_phase
 from ..verification.findings_ledger import recorded_severity
 from ..verification.panel import verdict_bucket
 from . import taxonomy
-from .served import served_text
+from .served import plain_line, served_text
 from .workstream_units import WorkstreamFacts
 
 FINDING_MAX_CHARS = 280
@@ -37,6 +38,7 @@ class Failure(NamedTuple):
     what: str  # the check, lane or reviewer with its Verdict
     card_id: Optional[str]  # served
     findings: Sequence[str] = ()  # scrubbed one-line texts
+    symptoms: Sequence[str] = ()  # those of them a question may repeat (`served.plain_line`)
 
 
 class CoveredChecks(NamedTuple):
@@ -53,9 +55,12 @@ def text(value: Any, roots: Sequence[str]) -> str:
     return served_text(str(value), roots=roots) or HOLDOUT_REDACTED
 
 
-def _named(name: Any, verdict: Any, card_id: Any, findings: Sequence[str], roots: Sequence[str]) -> Failure:
+Read = Callable[[Any, int, Sequence[str]], Optional[str]]  # `served_text` or `plain_line`
+
+
+def _named(name: Any, verdict: Any, card_id: Any, said: Callable[[Read], Sequence[str]], roots: Sequence[str]) -> Failure:
     word = _VERDICT_WORDS.get(str(verdict), taxonomy.humanize(str(verdict or "no verdict")))
-    return Failure(f"{text(name, roots)} · {word}", text(card_id, roots), findings)
+    return Failure(f"{text(name, roots)} · {word}", text(card_id, roots), said(served_text), said(plain_line))
 
 
 # --- finding text --------------------------------------------------------------------------------------------------
@@ -71,16 +76,16 @@ def _statement(item: Any, behavior: bool) -> Optional[str]:
     return next((item[k] for k in _TEXT_FIELDS if isinstance(item.get(k), str) and item[k].strip()), None)
 
 
-def finding_texts(items: Any, roots: Sequence[str], *, behavior: bool = False) -> list[str]:
+def finding_texts(items: Any, roots: Sequence[str], *, behavior: bool = False, read: Read = served_text) -> list[str]:
     """Each blocking finding (`recorded_severity`) as one scrubbed line; one that states nothing readable or is withheld
-    is left out."""
+    is left out, as is one ``read`` refuses."""
     out = []
     for item in items if isinstance(items, (list, tuple)) else ():
         if recorded_severity(item) != "blocking":
             continue
         said = _statement(item, behavior)
         safe = barrier_text(said, hidden_names(item, ())) if said else WITHHELD_BARRIER
-        line = None if safe == WITHHELD_BARRIER else served_text(safe, FINDING_MAX_CHARS, roots)
+        line = None if safe == WITHHELD_BARRIER else read(safe, FINDING_MAX_CHARS, roots)
         if line is not None:
             out.append(line)
     return out
@@ -93,7 +98,7 @@ def _recorded(raw: Any) -> Any:
         return None
 
 
-def _card_findings(card: Row, facts: WorkstreamFacts) -> list[str]:
+def _card_findings(card: Row, facts: WorkstreamFacts, read: Read) -> list[str]:
     """The findings (else an inconclusive check's disclosed limits) of the run that decided ``card``: its newest, only
     when it recorded the Verdict the Card serves. An earlier run's are history; a limit never explains a rejection."""
     run = (facts.runs.get(str(card.get("id"))) or ({},))[-1]
@@ -101,10 +106,10 @@ def _card_findings(card: Row, facts: WorkstreamFacts) -> list[str]:
     if bucket not in _FAILING or verdict_bucket(run.get("verdict")) != bucket:
         return []
     behavior = norm_phase(card) == "verify-behavior"
-    found = finding_texts(_recorded(run.get("findings")), facts.host_roots, behavior=behavior)
+    found = finding_texts(_recorded(run.get("findings")), facts.host_roots, behavior=behavior, read=read)
     if found or behavior or bucket != "inconclusive":
         return found
-    return finding_texts(_recorded(run.get("limits")), facts.host_roots)
+    return finding_texts(_recorded(run.get("limits")), facts.host_roots, read=read)
 
 
 # --- the failing set of each scope ---------------------------------------------------------------------------------
@@ -123,10 +128,10 @@ def covered_checks(cards: Sequence[Row], pins: Row, facts: WorkstreamFacts, roun
     ids = {str(c.get("id")) for c in (*failing, *lanes)}
     index = max((i for i, rnd in enumerate(rounds, 1) if any(str(c.get("id")) in ids for c in rnd)), default=None)
     names = {str(c.get("id")): _PHASE_LABELS.get(str(norm_phase(c)), "Check") for c in (*failing, *lanes)}
-    failures = [_named(names[str(c.get("id"))], c.get("verdict"), c.get("id"), _card_findings(c, facts), roots)
+    failures = [_named(names[str(c.get("id"))], c.get("verdict"), c.get("id"), partial(_card_findings, c, facts), roots)
                 for c in failing]
     failures += [_named(f"{names[str(c.get('id'))]} ({c.get('panel_vendor') or 'panel lane'})", c.get("verdict"),
-                        c.get("id"), _card_findings(c, facts), roots) for c in against]
+                        c.get("id"), partial(_card_findings, c, facts), roots) for c in against]
     review = f"AI review panel {text(panel, roots)}" if panel is not None else " and ".join(sorted(set(names.values())))
     # Every lane passed, yet the panel did not (one vendor).
     return CoveredChecks(review, index, failing, lanes, against, failures or [Failure(f"{review} · Inconclusive", None)])
@@ -140,8 +145,12 @@ def reviewer_rows(review: Row, reviewer_ids: Sequence[str]) -> list[Row]:
 
 def reviewer_failures(rows: Sequence[Row], roots: Sequence[str]) -> list[Failure]:
     """Each failing reviewer with its recorded findings, else the reason it gave."""
-    return [_named(r.get("name") or r["id"], r.get("verdict") or r.get("state"), r.get("card_id"),
-                   finding_texts(r.get("findings"), roots) or finding_texts([r.get("reason")], roots), roots)
+    def said(row: Row, read: Read) -> list[str]:
+        """Its findings; its reason only when none of them can be shown at all, not when a question may not repeat them."""
+        found = finding_texts(row.get("findings"), roots)
+        return finding_texts(row.get("findings") if found else [row.get("reason")], roots, read=read)
+
+    return [_named(r.get("name") or r["id"], r.get("verdict") or r.get("state"), r.get("card_id"), partial(said, r), roots)
             for r in rows]
 
 

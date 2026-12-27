@@ -5,27 +5,32 @@
   wait never reaches the next.
 - **Reviewed Retry decision** (`retry_terms`): everything one choice was offered on, as one digest. It is an identity to
   compare under the append lock, never a permission: `retry_assessment` still decides whether the choice can be recorded.
+- **What the assessed round came to** (`judge`), and whether its assessment read those reviews. A Verdict list alone proves no
+  result: a check that ended without one leaves no report, so every check the governing Panel or the recorded round expects is
+  counted. Neither a gate nor a permission.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from .findings_ledger import (
-    BUILT_IN_LANES, newest_round_has_evidence, repair_saw, review_reports, unfinished_verify_cards, unit_builds, unit_receipts,
+    BUILT_IN_LANES, EVIDENCE_HEADING, card_lane, newest_round_has_evidence, review_reports, unfinished_verify_cards, unit_builds,
+    unit_cards, unit_receipts,
 )
-from .panel import parse_unit_slug, verdict_bucket
+from .panel import aggregate_panel_verdicts, classify_phase_from_card, parse_panel_tag, parse_unit_slug, verdict_bucket
 from .retry_assessment import (
     AmendmentStamps, amendment_stamps, assesses_build, assessment_idempotency_key, assessment_metadata, can_assess,
     decision_effect, ledger_open_code_ids, newest_run_id, promise_approval_failures,
 )
 from .review_correction import (
     FindingFacts, ReviewTarget, assessment_stamps, base_record_ids, completed_run, contradicts_target, delivery_target,
-    recorded_base, stamped_for,
+    lane_cards, recorded_base, stamped_for,
 )
-from .rounds import round_lanes
+from .rounds import board_order, round_lanes, unit_rounds
 
 
 def awaits_reply(card: Mapping[str, Any]) -> bool:
@@ -56,6 +61,87 @@ def promise_pins(card: Optional[Mapping[str, Any]], *, repo: Mapping[str, Any], 
     return {"repo": str(repo["slug"]), "workstream": workstream, "unit": unit, "amendment_card_id": card_id,
             "reason": stamps.reason, "promise_digest": stamps.digest,
             "wait_digest": wait_digest(board, workstream, unit, card_id, stamps, run_id, event)}
+
+
+# --- What the assessed round came to -----------------------------------------------------------------------------------
+
+Report = Mapping[str, Any]
+Governing = Sequence[tuple[Report, frozenset[str]]]  # `rounds.round_lanes` without the replaced reports
+_SOURCE_RE = re.compile(r'^- source: Card `([^`\n]+)`, run "([^"\n]+)"', re.MULTILINE)
+
+
+class Judged(NamedTuple):
+    result: str  # ``reject``, ``inconclusive``, ``pass`` or ``none`` (no review recorded a result)
+    complete: bool  # every expected built-in check recorded a Verdict
+    specialist: bool  # only required specialists stand against the round: the built-in checks do not
+    read: bool  # the assessment read the very built-in runs that decide
+
+
+def assessment_read(card: Mapping[str, Any], report: Report) -> bool:
+    """Did assessment ``card`` read the run ``report`` selects now? The evidence in its body names the run of each finding
+    it lists. A Card it does not name counts only when that run ended before the assessment was created; without both
+    times nothing is proven."""
+    evidence = str(card.get("body")).rpartition(f"\n{EVIDENCE_HEADING}\n")[2]
+    named = _SOURCE_RE.findall(evidence)
+    if any(card_id == report["card_id"] for card_id, _ in named):
+        return (report["card_id"], str(report["run_id"])) in named
+    made, ended = card.get("created_at"), report["run"].get("ended_at")
+    return type(made) in (int, float) and type(ended) in (int, float) and ended < made
+
+
+def _roster(cards: Sequence[Mapping[str, Any]], unit: Optional[str], number: int) -> list[dict[str, Any]]:
+    """The built-in checks of the Unit's round ``number`` in Card order, with or without a Verdict."""
+    rounds = unit_rounds(board_order(unit_cards(cards, unit)))
+    checks = [c for c in (rounds[number - 1] if number <= len(rounds) else ()) if card_lane(c) in BUILT_IN_LANES]
+    tags = [parse_panel_tag(c.get("body")) or {} for c in checks]
+    return [{"card_id": str(c["id"]), "lane": card_lane(c), "phase": classify_phase_from_card(c), "status": "done",
+             "panel_id": tag.get("panel_id"), "vendor": tag.get("vendor")} for c, tag in zip(checks, tags, strict=True)]
+
+
+def _all_reported(roster: Sequence[Mapping[str, Any]], governs: Mapping[str, Report], said: Mapping[str, Any],
+                  row: Optional[Mapping[str, Any]]) -> bool:
+    """Has every check that counts a Verdict: each member of a governing Panel, each lane without a governing report and
+    each check the recorded round ``row`` started that no later check of its lane replaced?"""
+    order = {c["card_id"]: n for n, c in enumerate(roster)}
+    panels = {r["panel_id"] for r in governs.values()} - {None}
+    evidence = {} if row is None else row["evidence"]
+    if any(c["card_id"] not in said and (c["panel_id"] in panels or c["lane"] not in governs) for c in roster):
+        return False
+
+    def replaced(card_id: str, lane: str) -> bool:
+        newer = governs.get(lane)
+        return newer is not None and card_id in order and order.get(newer["card_id"], -1) > order[card_id] \
+            and (evidence.get("panel_id") is None or newer["panel_id"] != evidence["panel_id"])
+
+    return all(card_id in said or replaced(card_id, lane) for card_id, lane in lane_cards(evidence).items())
+
+
+def _built_in(roster: Sequence[Mapping[str, Any]], governs: Mapping[str, Report], said: Mapping[str, Any], complete: bool) -> str:
+    buckets = {verdict_bucket(verdict) for verdict in said.values()}
+    if not governs:
+        return "none"
+    if "reject" in buckets:
+        return "reject"
+    panels = {r["panel_id"] for r in governs.values()} - {None}
+    agreed = all(aggregate_panel_verdicts([{**c, "verdict": said.get(c["card_id"])} for c in roster if c["panel_id"] == p])
+                 ["consensus"] == "pass" for p in panels)
+    return "pass" if complete and buckets == {"pass"} and agreed else "inconclusive"
+
+
+def judge(card: Mapping[str, Any], cards: Sequence[Mapping[str, Any]], unit: Optional[str], number: int, governing: Governing,
+          row: Optional[Mapping[str, Any]]) -> Judged:
+    """The result of the Unit's round ``number`` that assessment ``card`` assessed, from its ``governing`` reports, its
+    Cards and its recorded round ``row``. A later passing companion check does not make a failing review unread."""
+    built = [(r, lanes) for r, lanes in governing if r["lane"] in BUILT_IN_LANES]
+    governs, said = {lane: r for r, lanes in built for lane in lanes}, {r["card_id"]: r["verdict"] for r, _ in built}
+    roster = _roster(cards, unit, number)
+    complete = _all_reported(roster, governs, said, row)
+    result = _built_in(roster, governs, said, complete)
+    others = {verdict_bucket(r["verdict"]) for r, _ in governing if r["lane"] not in BUILT_IN_LANES} - {"pass"}
+    specialist = bool(others) and result in ("pass", "none")
+    against = [r for r, _ in built if verdict_bucket(r["verdict"]) != "pass"]
+    return Judged(("reject" if "reject" in others else "inconclusive") if specialist else result, complete, specialist,
+                  all(assessment_read(card, r) for r in against or [r for r, _ in built]))
 
 
 # --- The terms of a reviewed Retry decision ------------------------------------------------------------------------------
@@ -149,11 +235,10 @@ def _reviewed_head(facts: RetryFacts, build: Mapping[str, Any], target: ReviewTa
 
 
 def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict[str, Any]:
-    """``{digest, reviewed, reports, assessed}`` of the owner's ``choice`` on the finished assessment ``card``: ``reviewed`` is the
+    """``{digest, reviewed, reports, judged}`` of the owner's ``choice`` on the finished assessment ``card``: ``reviewed`` is the
     exact scope to show and store, ``digest`` the identity of all of it with the full option evidence, budget and
     Specification, ``reports`` the governing `review_reports` behind it (required specialists have their own
-    ``lane``) and ``assessed`` whether ``card`` read the very built-in runs that did not pass (`repair_saw`; a check run again
-    since is another review). Neither is stored.
+    ``lane``) and ``judged`` what they came to (`judge`). Neither is stored.
     `TermsReplaced` when the assessment is stale, any other ``ValueError`` when its target cannot be proven.
 
     The round's evidence is every review the assessment's ledger lists. A specialist ruling keeps its own gate: no Retry
@@ -161,7 +246,8 @@ def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict
     build, number = _assessed_build(facts, card)
     target, base, base_records = _delivery(facts, build)
     row = _round_row(facts, build)
-    reports = [r for r, lanes in round_lanes(review_reports(facts.cards, facts.runs, unit=facts.unit), number) if lanes]
+    governing = [g for g in round_lanes(review_reports(facts.cards, facts.runs, unit=facts.unit), number) if g[1]]
+    reports = [r for r, _ in governing]
     build_id, runs = str(build["id"]), facts.runs.get(card["id"])
     reviewed = {
         "effect": decision_effect(facts.mode, choice), "mode": facts.mode, "build_card_id": build_id,
@@ -177,5 +263,4 @@ def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict
            [str(r["id"]) for r in unit_receipts(facts.receipts, facts.unit)],
            base_records, facts.retries_used, facts.max_retries, facts.spec]
     return {"digest": hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest(), "reviewed": reviewed,
-            "reports": reports, "assessed": all(repair_saw(card, runs or (), r, f"{r['card_id']}#1") for r in reports
-                                                if r["lane"] in BUILT_IN_LANES and verdict_bucket(r["verdict"]) != "pass")}
+            "reports": reports, "judged": judge(card, facts.cards, facts.unit, number, governing, row)}

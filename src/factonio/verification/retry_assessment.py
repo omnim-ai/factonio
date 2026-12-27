@@ -494,9 +494,14 @@ def stamp_repeated_blockers(body: Any, repeats: Sequence[str]) -> str:
     return stamped
 
 
+def assessed_build_id(card: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The newest Build the assessment Card's trusted header was created for."""
+    found = [] if card is None else _PREVIOUS_BUILD_RE.findall(card_header_block(card.get("body")))
+    return str(found[-1]) if found else None
+
+
 def assesses_build(card: Optional[Mapping[str, Any]], build_id: str) -> bool:
-    """Is ``build_id`` the newest Build the assessment Card's trusted header was created for?"""
-    return card is not None and _PREVIOUS_BUILD_RE.findall(card_header_block(card.get("body")))[-1:] == [build_id]
+    return assessed_build_id(card) == build_id
 
 
 def build_assessment(tasks: Any, unit: Optional[str], build_id: str) -> Optional[dict[str, Any]]:

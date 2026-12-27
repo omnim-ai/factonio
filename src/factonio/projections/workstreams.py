@@ -732,7 +732,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                        None if humans is None else humans[ws], policies, mine, [*receipts.get(ws, ()), *live.get(ws, ())],
                        seq, retry.get(ws), metrics.build_stamps(snapshots.get(ws, {}).get("cards") or (), seq))
         if facts is not None:
-            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, design_handoffs=handoffs, stacks=stack_parent.evidence(
+            batch[ws] = replace(facts, gates=gated.get(ws), spec_text=(spec := (specs or {}).get(ws, (None, "absent")))[0], spec_readable=spec[0] is not None or spec[1] == "absent", stop_events=stops, design_ids=frozenset(str(c.get("id")) for c in snapshots.get(ws, {}).get("cards") or () if metrics.classify_phase(dict(c)) == "design"), publish_bases=published, retries=records, charges=unit_history.implicit_charges(snapshots.get(ws, {}).get("cards") or (), records), dismissals=dismissals.get(ws, ()), links=links, design_handoffs=handoffs, stacks=stack_parent.evidence(
                 snapshots.get(ws, {}).get("cards") or (), facts.builds, gates.get(ws, ()), facts.meta.get("change_gates") or (), remotes, runs))
     done = specialists.with_reviews(batch, registry, trail_conn=tconn, kanban_conn=kconn, index=index,
                                     repos={ws: sorted(_card_repos(f.cards)) for ws, f in batch.items()})
@@ -941,7 +941,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(flagged), spec_inputs(names_all)
                 questions = owner_gate_reads.load_questions(tconn, registry)
                 gate_tokens = owner_gate_reads.gate_tokens(names_all, registry, questions)
-                base_tokens = decision_reads.base_tokens(kconn, tconn, names_all)  # a Change moved from any workstream
+                base_tokens = decision_reads.base_tokens(kconn, tconn, names_all, registry, versions, extra)  # a Change moved from any workstream
                 bases: dict[str, Hashable] = {
                     n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
                         json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], gate_tokens[n], base_tokens.get(n))

@@ -252,6 +252,7 @@ class WorkstreamFacts:
     dismissals: Sequence[Mapping[str, Any]] = ()  # `rejection_dismissals.rows_on`: the owner's, in append order
     links: TrailLinks = NO_LINKS  # `reserved_rows.round_links_on`
     gates: Any = None  # `owner_gates.GateInputs` (``None``: no Plan, Promise or Merge-only control)
+    design_ids: frozenset[str] = frozenset()  # its Design Cards, archived ones too
     receipt_rows: Optional[Mapping[str, Mapping[str, Any]]] = None  # `decision_reads.receipt_rows` (``None``: not read)
     design_handoffs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)  # `design_review.load_handoffs`, by Card id
 

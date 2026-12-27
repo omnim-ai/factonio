@@ -1,8 +1,8 @@
-"""The owner's stored decisions served back (pure, zero I/O): ``decision_receipts`` of each Unit (its latest Retry decision
-and every override in force) and ``design_receipts`` of the Workstream (one per decided Design Card).
+"""The owner's stored decisions served back (pure, zero I/O): ``decision_receipts`` of each Unit (the latest Retry decision
+made on it and every override in force) and ``design_receipts`` of the Workstream (one per decided Design Card).
 
 A receipt is read from its persisted Trail row by the exact binding that row records, so it outlives the question it
-answered and never depends on a reply, a notification or what was started since. ``why`` is the owner's own text with
+answered and never depends on a reply, a notification, the registry, the mode or what was started since. It permits nothing. ``why`` is the owner's own text with
 withheld lines marked, or ``None`` when the row does not say the owner wrote it. ``None`` for a whole list means the
 decisions could not be read, never that there are none.
 """
@@ -12,11 +12,10 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.retry_decision import claims_review
+from ..foundation.validators import is_full_sha
 from ..metrics.design_decision import effective_rows
 from ..metrics.workstream_summary import norm_phase
-from ..verification.findings_ledger import unit_builds
-from ..verification.panel import classify_phase_from_card, parse_unit_slug
-from ..verification.retry_assessment import decision_effect, valid_retry_decision
+from ..verification.retry_assessment import assessed_build_id, valid_retry_decision
 from ..verification.review_correction import assessment_stamps
 from .actions import WHY_MAX_LENGTH
 from .served import served_reason, served_text
@@ -39,41 +38,89 @@ def _receipt(row: Row, kind: str, choice: str, workstream: str, roots: Sequence[
             **_NO_PINS, **(pins or {})}
 
 
-def _retry_receipt(row: Row, workstream: str, mode: Optional[str], roots: Sequence[str]) -> Receipt:
-    """A reviewed decision with its whole recorded scope. An older one records no scope, and its why is the owner's only
-    where the owner had to type it (`decision_effect`, or on the command line); elsewhere it repeats the assessment."""
+def _owner_wrote(row: Row, pins: Row) -> bool:
+    """Is the why of a decision without a review scope proven to be the owner's own: given on the command line, or required
+    because the choice directed the next Build when it was recorded (its pinned ``effect``)? The mode of today proves
+    nothing; any other why may repeat the assessment."""
+    return row.get("actor") == "cli" or pins.get("effect") == "directed_build"
+
+
+def _sound_scope(scope: Row) -> bool:
+    """Does a reviewed row hold every part of the target its receipt names?"""
+    change, ids = scope.get("change"), scope.get("review_card_ids")
+    if not isinstance(change, Mapping) or not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        return False
+    number, branch, round_ = change.get("pr_number"), change.get("branch"), scope.get("round")
+    named = type(number) is int and number > 0 if number is not None else isinstance(branch, str) and bool(branch.strip())
+    return named and is_full_sha(scope.get("reviewed_head_sha")) and type(round_) is int and round_ > 0 \
+        and safe_card_id(scope.get("build_card_id")) is not None
+
+
+def _retry_receipt(row: Row, workstream: str, recorded: Row, roots: Sequence[str]) -> Receipt:
+    """A sound decision with its whole recorded scope; an older one records none."""
     ev = row["evidence"]
     pins = {"assessment_card_id": safe_card_id(ev["assessment_card_id"])}
     if not claims_review(ev):
-        typed = row.get("actor") == "cli" or decision_effect(mode, ev["choice"]) == "directed_build"
-        return _receipt(row, "retry", ev["choice"], workstream, roots, owner_wrote=typed, pins=pins, unit=ev["unit"])
+        return _receipt(row, "retry", ev["choice"], workstream, roots, owner_wrote=_owner_wrote(row, recorded), pins=pins, unit=ev["unit"])
     scope = ev["reviewed"]
-    change = scope.get("change") or {}
+    change = scope["change"]
     return _receipt(
         row, "retry", ev["choice"], workstream, roots, unit=ev["unit"],
         pins={**pins, "expected_run_id": ev["expected_run_id"], "terms_digest": ev["terms_digest"],
               "instructions": served_reason(ev.get("instructions"), WHY_MAX_LENGTH, roots)},
-        card_id=scope.get("build_card_id"), change_id=change.get("pr_number") or change.get("branch"),
-        base_branch=change.get("base_branch"), head_sha=scope.get("reviewed_head_sha"), round=scope.get("round"),
-        review_ids=list(scope.get("review_card_ids") or ()))
+        card_id=scope["build_card_id"], change_id=change.get("pr_number") or change["branch"],
+        base_branch=change.get("base_branch"), head_sha=scope["reviewed_head_sha"], round=scope["round"],
+        review_ids=scope["review_card_ids"])
 
 
-def _retry_receipts(facts: WorkstreamFacts) -> list[tuple[list[str], Receipt]]:
-    """``(the Unit's Build ids, newest first, its newest stored decision)`` of every stamped Unit that has one: a row of
-    exactly this Repository and Workstream whose assessment Card is stamped for the same Unit."""
+def _recorded_build(row: Row, recorded: Row, card: Optional[Row]) -> tuple[bool, Optional[str]]:
+    """``(is the row one whole decision, the Build it was made on)``, from what was stored with it and its assessment Card
+    (``None``: gone), never from what is registered or newest now."""
+    ev = row["evidence"]
+    unit = ev.get("unit")
+    sound = valid_retry_decision(row, unit) and (
+        card is None or assessment_stamps(card.get("body"))[1:] == (ev.get("workstream"), unit))
+    if claims_review(ev):
+        return sound and _sound_scope(ev["reviewed"]), str(ev["reviewed"].get("build_card_id")) if sound else None
+    build = recorded.get("build")
+    pinned = build.get("card_id") if isinstance(build, Mapping) else None
+    found = pinned if isinstance(pinned, str) else assessed_build_id(card)
+    return sound and found is not None, found
+
+
+def _same_change(row: Row, unit: Row) -> Optional[bool]:
+    """Was the decision made on the Change of the served ``unit``? ``None``: the row does not say."""
+    scope = row["evidence"].get("reviewed")
+    if not isinstance(scope, Mapping) or not _sound_scope(scope):
+        return None
+    number = scope["change"].get("pr_number")
+    return bool(unit["number"] == number if number is not None else unit["key"] == f"local:{scope['change']['branch']}")
+
+
+def _retry_receipts(facts: WorkstreamFacts, units: Sequence[Row]) -> dict[int, Optional[Receipt]]:
+    """The newest stored Retry decision made on each served Unit, by its place in ``units``: the one that holds the Build it
+    was recorded on. ``None``: a decision is stored that may be that Unit's and cannot be read or placed."""
     inp = facts.retry
-    if inp is None or inp.repo is None or not inp.stored:
-        return []
-    bodies = {str(t.get("id")): t.get("body") for t in inp.tasks}
-    out = []
-    for unit in {parse_unit_slug(t.get("body")) for t in inp.tasks if classify_phase_from_card(t) == "build"}:
-        rows = [r for r in inp.stored if valid_retry_decision(r, unit) and r.get("repo_slug") == inp.repo.get("slug")
-                and r["evidence"].get("workstream") == facts.workstream
-                and assessment_stamps(bodies.get(str(r["evidence"]["assessment_card_id"])))
-                == (inp.repo.get("repo"), facts.workstream, unit)]
-        if rows:
-            out.append(([str(b["id"]) for b in reversed(unit_builds(inp.tasks, unit))],
-                        _retry_receipt(rows[-1], facts.workstream, inp.mode, facts.host_roots)))
+    if inp is None or not inp.stored:
+        return {}
+    tasks = {str(t.get("id")): t for t in inp.tasks}
+    holder = {str(c.get("id")): n for n, unit in enumerate(units) for c in unit["cards"]}
+    out: dict[int, Optional[Receipt]] = {}
+    for row in inp.stored:
+        ev, recorded = row["evidence"], inp.pins.get(str(row["id"]), {})
+        if ev.get("workstream", facts.workstream) != facts.workstream:
+            continue
+        sound, build = _recorded_build(row, recorded, tasks.get(str(ev.get("assessment_card_id"))))
+        receipt = _retry_receipt(row, facts.workstream, recorded, facts.host_roots) if sound else None
+        if build in holder:
+            out[holder[build]] = receipt
+            continue
+        near = {holder[b["id"]] for b in facts.builds if b["unit"] == ev["unit"] and b["id"] in holder} \
+            if "unit" in ev else set(range(len(units)))
+        for n in near:
+            same = _same_change(row, units[n])
+            if same is not False:
+                out[n] = receipt if same else None
     return out
 
 
@@ -112,28 +159,24 @@ def _overrides(unit: Row, key: str, facts: WorkstreamFacts, rounds: Sequence[Seq
 
 def with_receipts(details: Sequence[dict[str, Any]], units: Sequence[Row], facts: WorkstreamFacts,
                   rounds: Sequence[Sequence[Sequence[Row]]]) -> list[dict[str, Any]]:
-    """Each served Unit of ``details`` with its ``decision_receipts``, the Retry decision first. ``units``: their rows.
-    A Retry decision belongs to the served Unit that holds the newest Build of the stamped Unit it was made on."""
+    """Each served Unit of ``details`` with its ``decision_receipts``, the Retry decision first. ``units``: their rows."""
     rows = facts.receipt_rows
-    holder = {str(c.get("id")): n for n, unit in enumerate(units) for c in unit["cards"]}
-    retries: dict[int, list[Receipt]] = {}
-    for builds, receipt in _retry_receipts(facts) if rows is not None else ():
-        at = next((holder[b] for b in builds if b in holder), None)
-        if at is not None:
-            retries.setdefault(at, []).append(receipt)
-    out = []
+    if rows is None:
+        return [{**detail, "decision_receipts": None} for detail in details]
+    retries, out = _retry_receipts(facts, units), []
     for n, (detail, unit) in enumerate(zip(details, units, strict=True)):
-        signed = None if rows is None else _overrides(unit, detail["key"], facts, rounds[n], rows)
-        out.append({**detail, "decision_receipts": None if signed is None else [*retries.get(n, []), *signed]})
+        signed, retry = _overrides(unit, detail["key"], facts, rounds[n], rows), retries.get(n)
+        unread = signed is None or n in retries and retry is None
+        out.append({**detail, "decision_receipts": None if unread else [*([retry] if retry else []), *(signed or ())]})
     return out
 
 
 def design_receipts(facts: WorkstreamFacts) -> Optional[list[Receipt]]:
-    """The effective decision stored on each Design Card of the Workstream, in Trail order: only a row naming that exact
+    """The effective decision stored on each Design Card of the Workstream, archived ones too, in Trail order: only a row naming that exact
     Card counts, never one that names none. It says what was decided, not that anything was notified or started."""
     if facts.receipt_rows is None:
         return None
-    cards = {str(c.get("id")) for c in facts.cards if norm_phase(c) == "design"}
+    cards = facts.design_ids | {str(c.get("id")) for c in facts.cards if norm_phase(c) == "design"}
     rows = [r for r in facts.receipt_rows.values() if r.get("workstream") == facts.workstream]
     return [_receipt(row, "design", choice, facts.workstream, facts.host_roots, card_id=safe_card_id(card_id))
             for card_id, (choice, row) in effective_rows(rows).items() if card_id in cards]

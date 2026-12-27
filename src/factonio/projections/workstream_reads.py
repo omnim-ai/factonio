@@ -17,13 +17,13 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.retry_decision import governing_rows
 from ..foundation.validators import FULL_SHA_RE
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
+from ..foundation.vocabulary import ASSESS_PHASE, MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
 from ..metrics.card_scope import read_retry_records, without_replaced_attempts
 from ..metrics.cards import load_card_parents
 from ..trail.retry_continuations import recorded_pins
 from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase_from_card
-from ..verification.retry_assessment import RETRY_LIMIT_DECISION, newest_run_id
+from ..verification.retry_assessment import REPEATED_LABEL, RETRY_LIMIT_DECISION, newest_run_id
 from ..verification.retry_charges import NO_RECORDS
 from ..verification.retry_wake_notice import pin_gaps
 from .decision_reads import ROUND_ROWS, base_rows, undecided, workstream_rows
@@ -129,6 +129,13 @@ def _build_executions_bound(conn: sqlite3.Connection, names: Sequence[str]) -> d
     return out
 
 
+def _stopped_early(conn: sqlite3.Connection, names: Sequence[str]) -> set[str]:
+    """The workstreams with a Card that may carry the stamp of a repeated blocker (`retry_assessment.early_wait` reads it)."""
+    return {str(row[0]) for row in chunked_in_query(
+        conn, f"SELECT DISTINCT {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
+              "AND skills LIKE ? AND instr(body, ?) > 0", list(names), suffix_params=(f"%factonio:{ASSESS_PHASE}%", REPEATED_LABEL))}
+
+
 RetryRepo = tuple[Optional[dict[str, Any]], Optional[int], Optional[str]]  # registry entry, max_retries, mode
 _NO_REPO: RetryRepo = (None, None, None)
 
@@ -136,9 +143,9 @@ _NO_REPO: RetryRepo = (None, None, None)
 def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str],
                       repos: dict[str, RetryRepo], reviewed: Sequence[str] = (),
                       specs: Optional[Mapping[str, tuple[Optional[str], str]]] = None) -> dict[str, RetryInputs]:
-    """The `RetryInputs` of each workstream that may serve a Retry-limit step (a recorded decision, or more Build
-    executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend more) or a specialist rerun offer
-    (``reviewed``): the very rows `guard_retry_limit` reads (every Card, archived too, with its body, Kanban parents and
+    """The `RetryInputs` of each workstream that may serve a Retry-limit step (a recorded decision, a stop before the limit
+    by `_stopped_early`, or more Build executions than its ``max_retries`` by `_build_executions_bound`: no Unit can spend
+    more) or a specialist rerun offer (``reviewed``): the very rows `guard_retry_limit` reads (every Card, archived too, with its body, Kanban parents and
     idempotency key; full runs; the Trail rows), in one batch over the lent connections. ``repos``: each workstream's registered Repository entry, resolved ``max_retries`` and resolved mode
     (the snapshot's, start evidence first; ``None``: unknown). ``specs``: each `workstream_grains.spec_input`. The rounds
     and recorded bases the reviewed terms bind are read only while a finished assessment waits for its decision.
@@ -156,7 +163,8 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
         limit = repos.get(name, _NO_REPO)[1]
         return limit is None or bound.get(name, 0) > limit
 
-    wanted = [n for n in names if rows is not None and (bool(rows[n]) or n in reviewed or over(n))]
+    early = _stopped_early(kconn, names) if names else set()
+    wanted = [n for n in names if rows is not None and (bool(rows[n]) or n in reviewed or n in early or over(n))]
     if not wanted:
         return {}
     status, tasks, runs = query_workstreams_cards(Path(), workstreams=wanted, conn=kconn, include_card_fields=True)

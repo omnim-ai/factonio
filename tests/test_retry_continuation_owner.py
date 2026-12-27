@@ -232,6 +232,29 @@ class TestEverySurfaceContinues(OwnerCase):
             self.one_card(w, before)
 
 
+class TestStoredDecisionReadBack(OwnerCase):
+    def test_a_receipt_is_history_whether_or_not_the_decision_still_counts(self):
+        def unit() -> Fields:
+            memo.clear()
+            return dict(_client()[1].get(f"{API}/v2/workstreams/{WS}").json()["units"][0])
+
+        for surface, hosted, counts in (("review", False, True), ("review", True, True), ("cli", False, False), ("dashboard", True, False)):
+            with self.subTest(surface, hosted=hosted), owned(hosted=hosted) as w:
+                shown = {o["action"]["pins"]["choice"]: o["action"] for o in unit()["retry_review"]["options"]}[w.choice]
+                self.assertEqual(shown["pins"]["terms_digest"], offer(w)["terms_digest"])  # what is offered is what is recorded
+                self.record(w, surface)
+                before, saved = w.cards(), unit()["decision_receipts"]
+                self.assertEqual([(r["decision_id"], r["why"]) for r in saved], [(w.decision_id, None if surface == "dashboard" else WHY)])
+                if surface == "review":
+                    self.assertEqual((saved[0]["target"]["head_sha"], saved[0]["target"]["change_id"]), (w.head, 7 if hosted else BRANCH))
+                self.assertEqual(self.served()["state"], "build_allowed")
+                w.rerun()
+                again = unit()
+                self.assertEqual((again["decision_receipts"], again["retry_review"], w.cards()), (saved, None, before))
+                self.assertEqual(self.served()["state"], "build_allowed" if counts else "owner_decision")
+                self.assertFalse([a for a in self.served()["offered"] if a["enabled"]])
+
+
 class TestRefusalsOweNothing(OwnerCase):
     def test_a_refused_or_unconfirmed_write_leaves_neither_decision_nor_work(self):
         stale = {"expected_run_id": 9999}

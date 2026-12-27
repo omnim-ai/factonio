@@ -164,13 +164,23 @@ def _list_items(before: Any, block: Any, after: Any, lines: Sequence[str]) -> li
     return out
 
 
+def _goals_range(spec_text: str, blocks: Sequence[Any], line_count: int) -> range:
+    """The lines of the one Goals section: empty when the text has another heading of that title or when a heading inside a
+    quote or a list, which is an example, moves the section that `promise_digest` reads."""
+    headings = markdown_headings(spec_text)
+    root = [Heading(int(b.tag[1:]), b.map[0], b.map[1], b.children[0].content) for b in blocks if b.type == "heading"]
+    goals = _promise_range(root, GOALS_TITLE, line_count)
+    alone = sum(h.level == 2 and h.title == GOALS_TITLE for h in headings) == 1
+    return goals if alone and goals == _promise_range(headings, GOALS_TITLE, line_count) else range(0)
+
+
 def _marked_items(spec_text: str) -> list[str]:
     """The text of every complete top-level ``- [ ] `` item of Goals, outside its use cases and before any raw HTML (which
     may enclose what follows it)."""
     lines, tokens = LINE_BREAK_RE.split(spec_text), _tokens(spec_text)
-    goals = _promise_range(markdown_headings(spec_text), GOALS_TITLE, len(lines))
     html = next((tok.map[0] for tok in tokens if tok.type == "html_block"), len(lines))
     blocks, out, cases = _blocks(spec_text), [], 0
+    goals = _goals_range(spec_text, blocks, len(lines))
     for before, block, after in zip([None, *blocks], blocks, [*blocks[1:], None], strict=False):
         if block.type == "heading" and (not cases or int(block.tag[1:]) <= cases):
             cases = int(block.tag[1:]) if block.children[0].content == _USE_CASES_TITLE else 0

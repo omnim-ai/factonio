@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.retry_decision import Ended, is_reviewed, owner_budget
+from ..foundation.retry_decision import is_reviewed, owner_budget
 from ..foundation.vocabulary import ASSESS_PHASE, HOLDOUT_REDACTED
 from ..metrics.workstream_summary import block_display
 from ..verification.findings_ledger import (
@@ -26,7 +26,8 @@ from ..verification.findings_ledger import (
 from ..verification.panel import classify_phase_from_card, parse_unit_slug
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
-    assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, decided_assessment, decision_effect,
+    assessment_metadata, assessment_stamps, bound_amendments, bound_decision, build_assessment, can_assess,
+    decided_assessment, decision_effect, early_wait,
     governing_decision, ledger_open_code_ids, newest_assessment, newest_build_rejected, newest_run_id, owner_reason_required, parse_amendment_stamp,
     parse_retry_decision_stamp, retry_allowance, retry_choice_failures,
 )
@@ -72,12 +73,19 @@ DECIDED_BEFORE = ("The assessment ran again after you decided, so that decision 
                   "Build request starts a new assessment.")
 DECIDED_UNPROVEN = ("Your decision's evidence was incomplete, so it starts nothing, even once repaired. Archive the assessment Card; "
                     "the next Build request starts a new one.")
+DECIDED_UNREADABLE = ("A decision on this assessment is stored, but its record cannot be applied. It starts nothing, and this "
+                      "assessment takes no second one.")
+ARCHIVED_LABEL = "Archived"
+ARCHIVED_SENTENCE = ("The assessment Card is archived. Restore it to Ready on the Hermes Kanban board so it can finish; no Build "
+                     "starts before you decide.")
 _FINISH = "No Build starts until it finishes and you decide."
 LANE_REASONS: dict[str, str] = {
     status: f"The Retry assessment is {word}. You decide what happens next when it finishes."
     for status, word in (("running", "running"), ("pending", "queued"), ("needs_input", "waiting for your input"),
-                         ("fail", "blocked"))}
+                         ("fail", "blocked"), ("warn", "archived"))}
 HEADLINE = "Retry limit reached: decide what happens to this Unit"
+EARLY_HEADLINE = "Retries stopped early: decide what happens to this Unit"
+EARLY_REASON = "Same problem still open: choose what happens next"
 WHO_CAN_ACT = ("The owner, in the dashboard, with `hermes factonio retry-decision` or the approval-gated "
                "`factonio_record_retry_decision` tool.")
 ENDPOINT = "/retry-decision"
@@ -188,6 +196,7 @@ class _Result(NamedTuple):
     usable: bool
     outcome: Optional[str]
     violations: int  # the full inventory's size (0 without a complete one)
+    shown: bool  # the served inventory is that whole one: nothing left out, cut or withheld
     recommendation: Optional[str]
     failures: dict[str, list[str]]  # choice -> `retry_choice_failures`
 
@@ -214,7 +223,7 @@ def _result(ctx: _Ctx, card: Card, unit: Optional[str], builds: Sequence[Card]) 
     served = {"card": _card(ctx, card), "after_round": _after_round(ctx, card, builds), "outcome": outcome,
               "outcome_label": outcome_name(outcome, ctx.inp.mode) if outcome else None, "why": why, "recommendation": rec,
               "inventory": inventory, "text_truncated": cut or why_cut or rec_cut}
-    return _Result(served, usable, outcome, len(full), rec, failures)
+    return _Result(served, usable, outcome, len(full), not cut and HOLDOUT_REDACTED not in str(inventory), rec, failures)
 
 
 _QUIET: dict[str, tuple[str, str, str]] = {
@@ -243,6 +252,8 @@ def _assessment_words(card: Optional[Card], result: Optional[_Result], used: int
         recommends, violations = found
         lead = "" if violations is None else f"It lists {violations} violations for that Build to fix. "
         return "warn", f"Recommends {recommends}", f"{lead}No Build starts until you decide."
+    if _status(card) == "archived":
+        return "warn", ARCHIVED_LABEL, ARCHIVED_SENTENCE
     if _status(card) == "running":
         return "running", "Running", f"It reviews why {used} Retries did not pass. {_FINISH}"
     if block == "needs_input":
@@ -307,6 +318,8 @@ def blocked_reason(state: str, sentence: str, *, card: Optional[Card], result: O
     if state == "not_started":
         return f"The Retry assessment starts when the orchestrator next asks for a Build. {_FINISH}"
     if state == "assessment":
+        if _status(card) == "archived":
+            return sentence
         if _status(card) == "running":
             return f"The Retry assessment reviews why {used} {'Retry' if used == 1 else 'Retries'} did not pass. {_FINISH}"
         return f"The Retry assessment starts when a worker is free. {_FINISH}" if block is None else \
@@ -337,11 +350,13 @@ def _consequence(choice: str, result: _Result, inp: RetryInputs) -> str:
     return text.format(n=result.violations, limit=inp.max_retries)
 
 
-def _ended_words(ctx: _Ctx, card_id: Any) -> tuple[str, str]:
-    """``(label, sentence)`` of an assessment Card whose decision does not count, else blank."""
+def _ended_words(ctx: _Ctx, card_id: Any, usable: bool) -> tuple[str, str]:
+    """``(label, sentence)`` of an assessment Card that takes no choice because its one decision is stored and does not
+    count, else blank; an assessment without a ``usable`` result says that first."""
     ended = ctx.inp.ended.get(str(card_id))
     if ended is None:
-        return "", ""
+        stored = usable and any(str(row.get("card_id")) == str(card_id) for row in ctx.inp.stored)
+        return ("The decision cannot be applied", DECIDED_UNREADABLE) if stored else ("", "")
     return ("The evidence was incomplete", DECIDED_UNPROVEN) if ended.missing else ("The assessment ran again", DECIDED_BEFORE)
 
 
@@ -360,7 +375,7 @@ def decision_actions(ctx: _Ctx, unit: Optional[str], card: Card, result: _Result
         repo=slug, workstream=ctx.workstream, unit=unit, assessment_card_id=cid, expected_run_id=run_id, choice=choice,
         label=DIRECTED_LABELS[choice] if owner_reason_required(mode, choice) else CHOICE_LABELS[choice],
         consequence=_consequence(choice, result, ctx.inp),
-        disabled_reason=_ended_words(ctx, cid)[1] or _choice_reason(choice, result, is_newest, mode),
+        disabled_reason=_ended_words(ctx, cid, result.usable)[1] or _choice_reason(choice, result, is_newest, mode),
         owner_why=owner_reason_required(mode, choice)) for choice in OUTCOMES]
 
 
@@ -379,12 +394,26 @@ def _amendment(ctx: _Ctx, decision: Optional[Mapping[str, Any]], unit: Optional[
     return stamped[-1] if stamped else None
 
 
+def _early_assessment(ctx: _Ctx, unit: Optional[str], build_id: str, decision: Optional[Mapping[str, Any]]) -> Optional[Card]:
+    """The assessment Card, archived too, another Build waits on whatever the budget allows (`early_wait`, read from its own
+    stamp and never confirmed anew here), unless it is archived and its decision ended: then a new one starts."""
+    inp = ctx.inp
+    card = build_assessment(inp.tasks, unit, build_id) if early_wait(inp.tasks, unit, build_id, decision, ()) else None
+    if card is None or assessment_stamps(card.get("body")) != ((inp.repo or {}).get("repo"), ctx.workstream, unit) \
+            or str(card["id"]) in inp.ended and _status(card) == "archived":
+        return None
+    return card
+
+
 def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], builds: Sequence[Card]
            ) -> tuple[Optional[str], Optional[Mapping[str, Any]], Optional[Card]]:
     """``(state, governing bound decision, current assessment Card)`` of §8.2 (``state`` ``None``: nothing served)."""
     inp, limit = ctx.inp, ctx.inp.max_retries
     decision = bound_decision(inp.decisions or (), repo=inp.repo, workstream=ctx.workstream, unit=unit,
                               tasks=inp.tasks, runs=inp.runs) if inp.repo is not None else None
+    waiting = _early_assessment(ctx, unit, str(builds[-1]["id"]), decision)
+    if waiting is not None:
+        return assessment_awaiting(waiting.get("status")), None, waiting
     directed = decision is not None and decision_effect(inp.mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(inp.tasks, decision, ctx.workstream, unit),
                               budget=owner_budget(build_budget(entry, limit), decision, inp.ended, unit, builds), runs=inp.runs, mode=inp.mode,
@@ -433,7 +462,7 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
                                      amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit),
                                      mode=ctx.inp.mode, directed=directed, block=block)
     reason = blocked_reason(state, sentence, card=card, result=result, decision=decision, used=used, mode=ctx.inp.mode, block=block)
-    ended = _ended_words(ctx, (card or {}).get("id")) if state == "owner_decision" else ("", "")
+    ended = _ended_words(ctx, (card or {}).get("id"), result is not None and result.usable) if state == "owner_decision" else ("", "")
     if ended[1]:
         status, (label, sentence), reason = "warn", ended, ended[1]
     detail = {"state": state, "status": status, "label": label, "sentence": sentence, "featured": state in FEATURED,
@@ -445,14 +474,14 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
     acts = decision_actions(ctx, unit, card, result) if state == "owner_decision" and card and result else []
     item = {"state": state, "status": status, "card_id": safe_card_id(card.get("id")),
             "created_ms": epoch_ms(card.get("created_at")), "round": result.served["after_round"] if result else None,
-            "used": used, "limit": limit, "outcome": result.outcome if result else None,
+            "used": used, "limit": limit, "early": retry_options.stopped_early(card, used, limit), "outcome": result.outcome if result else None,
             "recommendation": result.served["recommendation"] if result else None} \
         if card is not None and state in ("assessment", "owner_decision") else None
     review = None
     if item is not None and card is not None and result is not None and state == "owner_decision":
         meta = _outcome_metadata(ctx, card, unit)
         review = retry_options.review(ctx.inp, ctx.workstream, unit, card, acts, meta=meta, violations=result.violations,
-                                      used=used, roots=ctx.roots)
+                                      shown=result.shown, used=used, roots=ctx.roots)
         item.update(review_key=review.served["review_key"] if review else None, scope=review.scope if review else None,
                     lines=retry_options.question_lines(card, meta, review, used=used, limit=limit, usable=result.usable,
                                                        roots=ctx.roots))

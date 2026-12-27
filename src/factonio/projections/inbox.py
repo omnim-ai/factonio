@@ -183,9 +183,9 @@ def retry_item(unit: Mapping[str, Any], facts: Optional[Mapping[str, Any]], comm
         item = make_item("retry_limit_decision", ident, lane="handled", lane_reason=reason, context=reason, **kw)
         return [{**item, "sentence": reason}]
     item = make_item("retry_limit_decision", ident, context=common["title"], actions_=acts,
-                     reason=SENTENCES["retry_limit_decision"], **kw)
+                     reason=retry_limit.EARLY_REASON if facts["early"] else SENTENCES["retry_limit_decision"], **kw)
     why = f"Round {facts['round']} was rejected" if facts["round"] else "The newest round was rejected"
-    brief = {**item["intervention"], "type": "decision", "headline": retry_limit.HEADLINE,
+    brief = {**item["intervention"], "type": "decision", "headline": retry_limit.EARLY_HEADLINE if facts["early"] else retry_limit.HEADLINE,
              "who_can_act": retry_limit.WHO_CAN_ACT, "options": [],
              "why": f"{why} after {facts['used']} Retries; the Retry limit is {facts['limit']} Retries.",
              "recommendation": {"option_id": facts["outcome"], "why": facts["recommendation"]}}

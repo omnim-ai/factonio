@@ -469,19 +469,26 @@ contract: every label, state, eligibility and change notification a `/v2` client
   needs-you item count and `/status.attention` is the global inbox `summary`.
 - `sidebar_questions.py` (pure) adds the inbox's `sidebar`, one question per decision over the needs-you items in order.
   A Retry choice and the built-in review it was assessed on share a question only when `proven_pair` matches their
-  Repository, Change, full revision, Build and deciding runs. Everything else stays its own question. It changes no
-  item, action or total and grants nothing. Only a `done` or `review` Design is offered its two decisions: a `blocked` or
+  Repository, Change, full revision, Build and deciding runs, and the assessment read those very runs. Everything else
+  stays its own question. It changes no item, action or total and grants nothing. What the round came to is
+  `promise_wait.judge`: a check that ended without a Verdict is never a pass. Question text repeats a recorded line only
+  when `served.plain_line` finds no marked code or tool in it, else it says that no readable detail is there. Only a `done` or `review` Design is offered its two decisions: a `blocked` or
   `triage` one carries prose, which proves no hand-off. The status alone does not
-  prove there is something to review. On each Inbox read, `design_review.py` checks the newest run. It must name a
-  preview and `DESIGN.md` in the Card's own directory. Both must be there with no recorded change after it ended, to the
+  prove there is something to review. On each Inbox read, `design_review.py` checks the newest run. It must name
+  `DESIGN.md` and a preview that is another file in the Card's own directory. Both must be there with no recorded change after it ended, to the
   second. A Design question says so in `design_review` (`reviewable`, `missing`, `stale` or `unknown`, also when a file
   changes while it is read). Its `revision`
   changes when a named file is replaced between two reads. A hand-off names files without their content, so neither
   proves they are the ones handed over. The offered actions do not depend on it.
 - `retry_options.py` (pure) serves a Unit's `retry_review`: each Retry choice on the exact terms `retry_terms` digests,
-  from the rows `decision_reads.py` reads in the same snapshot, beside the unpinned legacy `actions[]`.
-  `decision_receipts.py` (pure) serves the stored decisions back: a Unit's latest Retry decision and overrides in force,
-  and each Design decision of the Workstream (`design_receipts`). A receipt never says that work started.
+  from the rows `decision_reads.py` reads in the same snapshot, beside the unpinned legacy `actions[]`. Its memo token
+  names only the rows that state the base of an assessed Change, so other work replaces no waiting view. `complete_fix` is
+  closed there while the fix list is not shown whole.
+  `decision_receipts.py` (pure) serves the stored decisions back: the latest Retry decision made on each Unit, its overrides
+  in force and each Design decision of the Workstream (`design_receipts`). `RetryInputs` keeps every stored row (`stored`)
+  apart from the ones that still authorize work (`decisions`) and the ones that ended (`ended`): a receipt reads the first,
+  by the Build its own record names, whatever the registry, mode or newest Build is now. A damaged or unplaceable record
+  makes the list unavailable. A receipt never says that work started.
 - `interventions.py` (pure) gives every inbox item its `intervention`. It binds an `intervention_request` or
   `role_drift` Trail row to a needs-input Card's newest block event only when both carry the same run id, so a request
   from an earlier run never resurfaces. Each `intervention` carries a `request_key` (an opaque digest, the same for every

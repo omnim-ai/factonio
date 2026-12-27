@@ -18,6 +18,7 @@ PATH_MAX_CHARS = 4096  # a served file name longer than this is withheld whole, 
 QUESTION_LINE_MAX = 280  # one line of an owner question
 REVIEWABLE, MISSING, STALE, UNKNOWN = "reviewable", "missing", "stale", "unknown"  # a Design's `design_review.check`
 _MORE = " (and {n} more)"
+_CODE_MARKS = ("`", "~~~")
 _TOOL_RE = re.compile(r"factonio_\w|kanban_\w|\bhermes\s+\w|(?:^|\s)--[a-z]", re.IGNORECASE)
 _CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f]")  # every Unicode ``Cc`` character
 _PATH_ESCAPE_RE = re.compile(r"(\\\\|\\x[0-9a-f]{2})")
@@ -36,9 +37,19 @@ def served_text(value: Any, limit: int = TEXT_MAX_CHARS, roots: Sequence[str] = 
 
 
 def plain_line(value: Any, limit: int, roots: Sequence[str]) -> Optional[str]:
-    """One served line without code marks, or ``None`` when it is absent, withheld or names an internal tool or command."""
-    line = served_text(value.replace("`", ""), limit, roots) if isinstance(value, str) else None
-    return None if line is None or _TOOL_RE.search(line) else line
+    """One served line of a recorded ``value`` that can stand in a question, or ``None`` when it is absent, withheld, names
+    an internal tool or holds marked code. Marked code may be a command to run, and which it is is never guessed. The whole
+    text is judged before any cut.
+
+    shortcut: a command written without code marks reads as prose; have reviewers record symptoms apart from advice."""
+    if not isinstance(value, str) or any(mark in value for mark in _CODE_MARKS) or _TOOL_RE.search(value):
+        return None
+    return served_text(value, limit, roots)
+
+
+def plain_name(value: Any, limit: int) -> Optional[str]:
+    """One served title or branch name without its code marks, or ``None``: it names the subject and advises nothing."""
+    return plain_line(value.replace("`", ""), limit, ()) if isinstance(value, str) else None
 
 
 def first_of(lines: Sequence[str]) -> Optional[str]:

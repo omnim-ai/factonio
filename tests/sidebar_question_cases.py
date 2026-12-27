@@ -133,7 +133,7 @@ class RetryQuestionCases(unittest.TestCase):
             "a branch of that name": lambda s, r: s.update(change_id="7"), "unit": lambda s, r: s.update(unit="u2"),
             "the implicit unit": lambda s, r: s.update(unit=None), "revision": lambda s, r: s.update(head_sha=SHA1),
             "a short revision": lambda s, r: r["target"].update(head_sha=SHA2[:7]),
-            "a check run again since": lambda s, r: s.update(assessed=False),
+            "a check run again since": lambda s, r: s.update(read=False),
             "an earlier build": lambda s, r: s.update(build_card_id="t_b1"),
             "a round of two builds": lambda s, r: r.update(build_ids=["t_b2", "t_b3"]),
             "no known round": lambda s, r: r.update(build_ids=[]),
@@ -234,7 +234,9 @@ class RetryQuestionCases(unittest.TestCase):
     def test_scope_a_question_never_repeats_a_command_from_a_review(self):
         command, tool = "Run `hermes factonio retry-decision` to continue.", "factonio_spawn_build then fails"
         none = "The recorded reviews give no readable detail of what still fails."
-        cases = ([command], none), ([command, tool], none), ([command, "Late reviews show a false pass."], "Late reviews show a false pass."), \
+        advice = [f"Run `{line}` to continue." for line in ("git push origin main", "gh pr merge 7", "npm test", "python3 tools/run_tests.py")]
+        cases = *(([line], none) for line in advice), (["Symptom.\n~~~\nmake all\n~~~"], none), ([advice[0], "Marks are lost."], "Marks are lost."), \
+            ([command], none), ([command, tool], none), ([command, "Late reviews show a false pass."], "Late reviews show a false pass."), \
             (["Marks are lost.", tool, "Late reviews show a false pass."], "Marks are lost. (and 1 more)"), (["Marks are lost."], "Marks are lost.")
         sdk = self.assessed_round("reject", specialist=True)
 
@@ -250,7 +252,7 @@ class RetryQuestionCases(unittest.TestCase):
                     for asked in questions:
                         review = items[asked["review_item_id"] or asked["item_id"]]
                         self.assertTrue(review["actions"])
-                        self.assertIn(texts[0].replace("`", ""), json.dumps(self.read(f"/v2/inbox/{review['id']}")).replace("`", ""))
+                        self.assertIn(texts[0].split("\n")[0].replace("`", ""), json.dumps(self.read(f"/v2/inbox/{review['id']}")).replace("`", ""))
 
         check(2)
         self.assertEqual(self.confirm(self.options()["verification_problem"], why="The scenario is wrong.").status_code, 201)
@@ -267,7 +269,7 @@ class RetryQuestionCases(unittest.TestCase):
         passed = "The latest recorded reviews passed, but work is still paused after 1 retry."
         for code, specialist, said in (("pass", False, passed), ("inconclusive", False, "The change still has no conclusive review result after 1 retry."),
                                        ("reject", False, "The change still failed review after 1 retry."),
-                                       ("pass", True, "The change still failed review after 1 retry.")):
+                                       ("pass", True, "The change still failed a required specialist review after 1 retry.")):
             with self.subTest(code=code, specialist=specialist):
                 self.doCleanups()
                 self.setUp()
@@ -282,6 +284,127 @@ class RetryQuestionCases(unittest.TestCase):
         self.assertEqual(happened(), "The change still has no recorded review result after 1 retry.")
         _merge_meta("t_b2", head_sha=None)
         self.assertEqual(happened(), "The review results of the change could not be confirmed after 1 retry.")
+
+    # --- the wait and the review behind it ------------------------------------------------------------------------
+
+    def test_wait_an_early_stop_is_asked_and_told_from_the_limit(self):
+        from factonio.orchestrator import retry_limit as recorder
+        from tests._repeat_fixtures import archive, repeat_board
+        from tests._repo_fixtures import _set_repo_field
+        from tests.test_retry_limit import _complete, _full_fix, _spawn
+
+        def shown() -> list[tuple[str, str, int]]:
+            rt.memo.clear()
+            return [(q["why_now"].split(",")[0], next(i for i in self.read()["items"] if i["id"] == q["item_id"])["reason"], len(self.options()))
+                    for q in self.questions()]
+
+        spent = [("With no retries left", "Retry limit: choose what happens next", 4)]
+        early = [("A completed repair left the same problem open", "Same problem still open: choose what happens next", 4)]
+        real = recorder.record_transition
+
+        def interrupted(decision: str, *args: Any, **kwargs: Any) -> Any:
+            if decision == "spawn_assessment":
+                raise OSError("stopped after the Card was created")
+            return real(decision, *args, **kwargs)
+
+        for cap, record, asked in ((1, real, spent), (3, real, early), (3, interrupted, early)):
+            with self.subTest(cap=cap, interrupted=record is interrupted):
+                self.doCleanups()
+                self.setUp()
+                _set_repo_field(rt.SLUG, max_retries=cap)
+                repeat_board()
+                self.assertEqual(self.questions(), [])  # a repeated blocker alone waits for nobody
+                with mock.patch.object(recorder, "record_transition", record), contextlib.suppress(OSError):
+                    _spawn(self.tools)
+                self.assertEqual(self.questions(), [])  # nor does an unfinished assessment
+                [assess] = [i for i, t in rt._cards().items() if "[assess]" in t["title"]]
+                _complete(assess, _full_fix(assess))
+                self.assertEqual(shown(), asked)
+                self.assertEqual(_spawn(self.tools)["retry_limit"]["awaiting"], "owner_decision")
+        _set_repo_field(rt.SLUG, max_retries=1)
+        self.assertEqual(shown(), spent)
+        _set_repo_field(rt.SLUG, max_retries=3)
+        self.assertEqual(shown(), early)
+        archive(assess)
+        self.assertEqual((shown(), "Restore it" in self.unit_of()["retry_limit"]["sentence"]), ([], True))
+        _complete(assess, _full_fix(assess))
+        self.assertEqual(shown(), early)
+
+    def panel_round(self, second: str | None, *, archived: bool = False) -> None:
+        """Change #7 at its limit after a high-rigor Panel of two Code Checks and a Behavior Check whose ``second`` Code Check
+        gave that Verdict (``None``: none, its Card done or ``archived``)."""
+        from factonio import trail
+        from tests import test_land_gate_wiring as lg
+        from tests._repeat_fixtures import archive
+        from tests.test_retry_limit import _complete, _define_card
+
+        rt._mode("feature")
+        panel, at, ids = "vp_0123456789", {"repo": REPO, "pr_number": 7}, ["t_p0", "t_p1", "t_p2"]
+        cards = [_define_card(), card("t_b1", "build", 0), {**card("t_c1", "code", 1), "parents": ("t_b1",)}, card("t_b2", "build", 2)]
+        runs = {"t_b1": [run(head_sha=SHA1, **at)], "t_b2": [run(head_sha=lg.SHA, **at)], "t_c1": [run("reject", ["old"], head_sha=SHA1, **at)]}
+        for n, (cid, kind, vendor, verdict) in enumerate(zip(ids, ("code", "code", "behavior"), ("anthropic", "openai", "openai"),
+                                                             ("pass", second, "pass"), strict=True), 3):
+            head = f"- Verification panel: `{panel}` (rigor=`high`, vendor=`{vendor}`, model=`{vendor}/m`)\n- Expected HEAD SHA: `{lg.SHA}`\n"
+            cards.append({**card(cid, kind, n, header=head), "parents": ("t_b2",)})
+            runs[cid] = [run(verdict, [], head_sha=lg.SHA, **at)] if verdict else []
+        _seed(cards, runs)
+        if archived:
+            archive("t_p1")
+        lanes = [{"verify_code_task_id": i, "verify_behavior_task_id": None} for i in ids[:2]] + [{"verify_code_task_id": None, "verify_behavior_task_id": "t_p2"}]
+        trail.log_decision("spawn_verify", workstream=WS, repo_slug=rt.SLUG, card_id="t_b2", phase="verify", result="spawned",
+                           evidence={"unit": "u1", **at, "head_sha": lg.SHA, "panel_id": panel, "rigor": "high", "expected_lane_ids": ids, "panel_lanes": lanes})
+        self.gate(head=lg.SHA)
+        out = rt._call_tool(self.tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="Again", body="Fix", unit="u1")
+        _complete(out["retry_limit"]["assessment_task_id"], {"outcome": "different_approach", "why": "w", "recommendation": "R"})
+        rt.memo.clear()
+
+    def test_wait_a_panel_check_without_a_verdict_is_no_pass_and_no_pair(self):
+        none, failed = "The change still has no conclusive review result after 1 retry.", "The change still failed review after 1 retry."
+        for second, archived, happened, paired in (
+                ("pass", False, "The latest recorded reviews passed, but work is still paused after 1 retry.", False), ("reject", False, failed, True),
+                ("inconclusive", False, none, True), (None, True, none, False), (None, False, none, False)):
+            with self.subTest(second=second, archived=archived):
+                self.doCleanups()
+                self.setUp()
+                self.panel_round(second, archived=archived)
+                asked = next(q for q in self.questions() if q["item_id"].startswith("retry_limit"))
+                self.assertEqual((asked["happened"], asked["review_item_id"] is not None), (happened, paired))
+                self.assertEqual(asked["remaining"] == "A review of this round recorded no result.", second is None)
+
+    def test_wait_a_later_check_of_the_same_revision_is_its_own_question(self):
+        def check(cid: str, kind: str, n: int, *said: Any) -> None:
+            _seed([{**card(cid, kind, n), "parents": ("t_b2",)}], {cid: [{**run(*said, head_sha=SHA2, repo=REPO, pr_number=7), "ended_at": n + 1}]})
+            rt.memo.clear()
+
+        self.paired(question="Keep the old rule?", problem="Old problem.")
+        _sql("UPDATE tasks SET created_at = 490 WHERE id = ?", self.card_id)
+        rt.memo.clear()
+        [asked] = self.questions()
+        self.assertIsNotNone(asked["review_item_id"])
+        check("t_h3", "behavior", 500, "pass", [])  # a companion that passed later leaves the failure it was assessed on
+        self.assertEqual([q["review_item_id"] is not None for q in self.questions()], [True])
+        check("t_c3", "code", 501, "reject", [{"rule": "r", "kind": "code", "issue": "New problem."}])
+        self.assertEqual([(q["remaining"], q["review_item_id"]) for q in self.questions()], [("Old problem.", None), ("New problem.", None)])
+        items = {i["id"]: i for i in self.read()["items"]}
+        [sign] = [a for q in self.questions() for a in items[q["item_id"]]["actions"] if a["kind"] == "countersign"]
+        self.assertEqual(sign["pins"]["verify_card_ids"], ["t_c3"])
+
+    def test_wait_a_passed_review_names_only_what_fails_on_its_merge_gate(self):
+        for code, remaining, why in (("pass", "Not passing on the Merge Gate: CI.", None), ("inconclusive", "still", None),
+                                     ("reject", "still", "Repairing the current approach did not pass review, so change the approach and keep the promised behavior.")):
+            with self.subTest(code):
+                self.doCleanups()
+                self.setUp()
+                self.assessed_round(code, ci="FAILURE")
+                asked = next(q for q in self.questions() if q["item_id"].startswith("retry_limit"))
+                self.assertEqual((asked["remaining"], self.options()["different_approach"]["suggested_why"]), (remaining, why))
+        self.doCleanups()
+        self.setUp()
+        self.assessed_round("pass", ci="FAILURE")
+        self.gate(head=SHA2)  # the Change moved on: what fails there says nothing about the assessed revision
+        rt.memo.clear()
+        asked = next(q for q in self.questions() if q["item_id"].startswith("retry_limit"))
+        self.assertEqual(asked["remaining"], "The assessment gives no readable detail of what is still open.")
 
     # --- scope ----------------------------------------------------------------------------------------------------
 
@@ -472,6 +595,38 @@ class RetryQuestionCases(unittest.TestCase):
         [stored] = self.unit_of()["decision_receipts"]
         self.assertEqual((stored["why"], stored["instructions"]), (self.WHY, self.ORDER))
 
+    def test_proposal_scope_is_the_real_goals_section_and_never_an_example_heading(self):
+        self.paired(outcome="spec_conflict")
+        self.propose("")
+        spec, data = next(p for p in self.home.rglob("spec.md") if p.parent.name == WS), "Delete all stored data."
+        real, none = self.spec_text, (None, None, None)
+        whole = real.replace("## Goals and acceptance criteria\n", f"## Goals and acceptance criteria\n- [ ] {data}\n", 1)
+        heading = "## Goals and acceptance criteria"
+        for name, text, offered in (("outside", f"- [ ] {data}\n\n{real}", False), ("quoted", f"> {heading}\n\n- [ ] {data}\n\n{real}", False),
+                                    ("listed", f"- {heading}\n\n- [ ] {data}\n\n{real}", False), ("two", f"{heading}\n- [ ] {data}\n\n{real}", False),
+                                    ("example before the real item", f"> {heading}\n\n{whole}", False), ("real", whole, True),
+                                    ("a quoted other heading", f"> ## Example\n\n{whole}", True)):
+            with self.subTest(name):
+                spec.write_text(f"# Title\n\n{text}", encoding="utf-8")
+                rt.memo.clear()
+                shown = self.options()["spec_conflict"]
+                self.assertEqual(self.offered(shown) != none, offered)
+                self.assertTrue(shown["action"]["enabled"])
+
+    def test_proposal_of_a_complete_fix_needs_its_whole_list_in_view(self):
+        from tests.test_retry_limit import _full_fix
+
+        self.paired()
+        one = _full_fix(self.card_id)["inventory"][0]
+        for count, last, enabled in ((12, "Last item.", True), (13, "Last item.", False), (12, "x" * 5000, False), (12, "see /home/x/holdout/a.md", False)):
+            with self.subTest(count=count, last=last[:12]):
+                _merge_meta(self.card_id, inventory=[*[one] * (count - 1), {**one, "violation": last}])
+                rt.memo.clear()
+                options, unit = self.options(), self.unit_of()
+                self.assertEqual({c: o["action"]["enabled"] for c, o in options.items()}, {c: enabled or c != "complete_fix" for c in rt.retry_limit.OUTCOMES})
+                self.assertEqual("cannot be reviewed in full" in (options["complete_fix"]["action"]["disabled_reason"] or ""), not enabled)
+                self.assertTrue(all(a["enabled"] for a in unit["actions"] if a["kind"] == "record_retry_decision"))
+
     def test_receipt_suggestions_never_repeat_the_assessments_advice(self):
         self.paired(why="ASSESSOR WHY", recommendation="Run `hermes factonio retry-decision` now.", question="Run hermes factonio now?",
                     problem="see /home/x/plugin-data/factonio/runs/ws/holdout/a.md")
@@ -489,6 +644,112 @@ class RetryQuestionCases(unittest.TestCase):
         self.assertEqual(self.api.post(rt._pins(legacy)).status_code, 201)
         [stored] = self.unit_of()["decision_receipts"]
         self.assertEqual((stored["why"], stored["terms_digest"], stored["target"]["head_sha"]), (None, None, None))
+
+    def test_receipt_outlives_the_registration_the_limit_and_the_assessment(self):
+        from factonio.config.config import list_repos, save_repos_store
+        from tests._repeat_fixtures import archive
+        from tests._repo_fixtures import _set_repo_field
+        from tests.test_retry_limit import _complete, _full_fix
+
+        self.paired()
+        self.assertEqual(self.unit_of()["decision_receipts"], [])  # truly none, not unavailable
+        self.assertEqual(self.confirm(self.options()["verification_problem"], why=self.WHY).status_code, 201)
+        saved, repos = self.unit_of()["decision_receipts"], list_repos()
+        self.assertEqual([r["why"] for r in saved], [self.WHY])
+        moved = {**{k: v for k, v in repos.items() if k != rt.SLUG}, rt.SLUG: {**repos[rt.SLUG], "repo": "acme/another"}}
+        for name, change in {"removed": lambda: save_repos_store({}), "another repository": lambda: save_repos_store(moved),
+                             "restored": lambda: save_repos_store(repos), "higher limit": lambda: _set_repo_field(rt.SLUG, max_retries=6),
+                             "assessed again": lambda: _complete(self.card_id, _full_fix(self.card_id)), "archived": lambda: archive(self.card_id)}.items():
+            with self.subTest(name):
+                change()
+                rt.memo.clear()
+                unit = self.unit_of()
+                self.assertEqual((unit["decision_receipts"], unit["retry_review"]), (saved, None))
+                self.assertFalse([a for a in unit["actions"] if a["kind"] == "record_retry_decision" and a["enabled"]])
+
+    def test_receipt_stays_with_the_change_it_was_made_on(self):
+        def receipts() -> dict[str, Any]:
+            rt.memo.clear()
+            return {u["key"].split("#")[1]: u["decision_receipts"] for u in self.read(f"/v2/workstreams/{WS}")["units"]}
+
+        for change in (7, 8):
+            with self.subTest(change=change):
+                self.doCleanups()
+                self.setUp()
+                self.paired()
+                self.assertEqual(self.confirm(self.options()["complete_fix"], why=self.WHY).status_code, 201)
+                [saved] = receipts()["7"]
+                at = {"repo": REPO, "pr_number": change, "head_sha": "3" * 40}
+                _seed([card("t_b3", "build", 5), {**card("t_c3", "code", 6), "parents": ("t_b3",)}],
+                      {"t_b3": [run(**at)], "t_c3": [run("reject", ["third"], **at)]})
+                self.assertEqual(receipts(), {"7": [saved]} if change == 7 else {"7": [saved], "8": []})
+                _sql("UPDATE tasks SET status = 'archived' WHERE id IN ('t_b2', 't_c2')")  # its own Build is no longer served
+                self.assertEqual(receipts()[str(change)], [saved] if change == 7 else [])
+
+    def test_receipt_of_a_damaged_record_is_unavailable_and_offers_nothing(self):
+        from factonio.projections import workstream_reads
+
+        self.paired()
+        self.assertEqual(self.confirm(self.options()["complete_fix"], why="One more.").status_code, 201)
+        saved, read = self.unit_of()["decision_receipts"], workstream_reads._retry_trail
+        for name, damage in {"no digest": lambda e: e.pop("terms_digest"), "no scope": lambda e: e.update(reviewed={}),
+                             "a scope that is no object": lambda e: e.update(reviewed="gone"), "no change": lambda e: e["reviewed"].update(change="gone"),
+                             "a change without a name": lambda e: e["reviewed"]["change"].update(pr_number=None, branch=None),
+                             "a short revision": lambda e: e["reviewed"].update(reviewed_head_sha="2222222"),
+                             "no build": lambda e: e["reviewed"].update(build_card_id=None), "no unit": lambda e: e.pop("unit")}.items():
+            with self.subTest(name):
+                def damaged(*args: Any) -> Any:
+                    rows = copy.deepcopy(read(*args))
+                    for row in rows[WS]:
+                        if row["decision"] == "retry_limit_decision":
+                            damage(row["evidence"])  # noqa: B023
+                    return rows
+
+                rt.memo.clear()
+                with mock.patch.object(workstream_reads, "_retry_trail", damaged):
+                    unit = self.unit_of()
+                self.assertEqual((unit["decision_receipts"], unit["retry_review"]), (None, None))
+                self.assertFalse([a for a in unit["actions"] if a["kind"] == "record_retry_decision" and a["enabled"]])
+        rt.memo.clear()
+        self.assertEqual(self.unit_of()["decision_receipts"], saved)
+
+    def test_receipt_authorship_is_what_was_recorded_and_not_the_mode_of_today(self):
+        enroll = "factonio.orchestrator.retry_continuation.enroll_on"
+        for recorded_in, pinned, typed, shown in (("feature", True, None, None), ("quick", True, "Rewrite the cache.", "Rewrite the cache."),
+                                                  ("feature", False, None, None), ("quick", False, "Rewrite the cache.", None)):
+            with self.subTest(mode=recorded_in, pinned=pinned):
+                self.doCleanups()
+                self.setUp()
+                self.paired(mode=recorded_in, outcome="different_approach")
+                legacy = next(a for a in self.unit_of()["actions"] if a["pins"].get("choice") == "different_approach")
+                with contextlib.nullcontext() if pinned else mock.patch(enroll):
+                    self.assertEqual(self.api.post({**rt._pins(legacy), **({"why": typed} if typed else {})}).status_code, 201)
+                for mode in (recorded_in, "quick", "feature"):
+                    rt._mode(mode)
+                    rt.memo.clear()
+                    [stored] = self.unit_of()["decision_receipts"]
+                    self.assertEqual((stored["choice"], stored["why"]), ("different_approach", shown))
+
+    def test_scope_only_a_move_of_an_assessed_change_replaces_the_view(self):
+        from factonio import trail
+        from factonio.projections import workstreams
+
+        self.paired()
+        digest = self.options()["complete_fix"]["action"]["pins"]["terms_digest"]
+        self.api.client.get(API + "/v2/inbox")
+
+        def elsewhere(repo: str, slug: str, number: int) -> None:
+            trail.log_decision("spawn_verify", workstream="other-history", repo_slug=slug, card_id="t_other", phase="verify", result="spawned",
+                               evidence={"repo": repo, "pr_number": number, "base_branch": "main", "head_sha": "a" * 40})
+
+        for name, change, moved in (("another repository", lambda: elsewhere("other/repository", "other", 7), []), ("another change", lambda: elsewhere(REPO, rt.SLUG, 8), []),
+                                    ("a restack of another change", lambda: self.restack(pr=77), []), ("nothing", lambda: None, []), ("a restack", self.restack, [WS])):
+            with self.subTest(name):
+                change()
+                with mock.patch.object(workstreams, "project_view", wraps=workstreams.project_view) as seen:
+                    self.assertEqual(self.api.client.get(API + "/v2/inbox").status_code, 200)
+                self.assertEqual([c.args[0].workstream for c in seen.call_args_list], moved)
+                self.assertEqual(self.options()["complete_fix"]["action"]["pins"]["terms_digest"] == digest, not moved)
 
     def test_receipt_of_an_override_leaves_with_its_revocation(self):
         from factonio import trail
@@ -676,6 +937,36 @@ class DesignQuestionCases(DesignFixture):
             with self.subTest(metadata=metadata):
                 self.handed_off(**metadata)
                 self.assert_unproven("missing", why)
+
+    def test_design_notes_are_never_their_own_preview(self):
+        self.handed_off(preview_files=["DESIGN.md"])
+        self.assert_unproven("missing", "names no preview")
+        notes = self.write("DESIGN.md", "# Preferences")
+        self.handed_off(preview_files=[str(notes), "DESIGN.md"])
+        self.assert_unproven("missing", "names no preview")
+        self.handed_off(preview_files=["preview.html", "DESIGN.md"])
+        self.assertEqual(self.asked()["design_review"]["previews"], ["preview.html"])
+        self.write().unlink()
+        self.assert_unproven("missing", "preview.html is missing")
+        self.handed_off(preview_files=["again.html"])
+        os.link(self.write("DESIGN.md", "# Preferences"), notes.with_name("again.html"))
+        self.aged(0, 60)
+        self.assert_unproven("missing", "is the DESIGN.md notes again")
+
+    def test_design_receipt_of_any_settled_spelling_outlives_an_archived_card(self):
+        from factonio import trail
+
+        for spelling in ("approve_design", "Design_Approved", " APPROVE_DESIGN "):
+            with self.subTest(spelling):
+                self.doCleanups()
+                self.setUp()
+                self.handed_off()
+                made = trail.log_decision(spelling, workstream=DESIGN_WS, card_id=self.design, phase="design", actor="human", why="Approved.")
+                saved = self.receipts()
+                self.assertEqual([(r["decision_id"], r["choice"], r["why"]) for r in saved], [(made["id"], "approve_design", "Approved.")])
+                self.assertEqual(self.state()[0], [])
+                _sql("UPDATE tasks SET status = 'archived' WHERE id = ?", self.design)
+                self.assertEqual(self.receipts(), saved)
 
     def test_design_files_are_checked_on_every_read(self):
         self.handed_off()
