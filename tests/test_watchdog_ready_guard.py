@@ -469,6 +469,37 @@ class ReadyGuardLifecycle(_Case):
         for resumed_at, allowed in ((START - 1, True), (START, False), (START + 1, False)):
             self.assertEqual(rules.in_scope(look(guard), rules.Scope("open", resumed_at)), allowed)
 
+    def test_only_a_status_event_naming_another_status_starts_one(self):
+        from hermes_cli.kanban_constants import VALID_STATUSES
+
+        rig, card = self.rig, self.rig.card()
+
+        def note(payload: Any) -> None:
+            rig.sql("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'status', ?, ?)",
+                    card, payload, int(rig.now))
+
+        rig.tick()
+        key = rig.status(card)["key"]
+        values = (False, True, 0, 1, None, "", " ", "bogus", "TODO", " todo", "ready", ["todo"], {"status": "todo"})
+        for payload in (*(json.dumps({"status": v}) for v in values), "{}", None, "", "todo", '"todo"', '["todo"]',
+                        '{"status": "todo"', b"\xff", json.dumps({"reason": "x" * 300, "status": "todo"})):
+            with self.subTest(payload=payload):
+                note(payload)
+                rig.tick()
+                self.assertEqual((rig.status(card)["key"], len(rig.requests)), (key, 1))
+        unproven = len(rig.requests)
+        keys = {key}
+        for status in sorted(VALID_STATUSES - {"ready"}):  # controls: every other status of the host, and back
+            for step in (status, "ready"):
+                rig.sql("UPDATE tasks SET status = ? WHERE id = ?", step, card)
+                note(json.dumps({"status": step, "requested_status": step}))
+            rig.tick()
+            rig.tick()
+            keys.add(rig.status(card)["key"])
+            self.assertEqual((len(keys), rig.notice(card)), (len(rig.requests), "accepted"), status)
+        self.assertEqual(len(keys), len(VALID_STATUSES))
+        show("lifecycle", case="status events", requests={"after unproven ones": unproven, "after every exit": len(rig.requests)})
+
     def test_a_late_answer_never_settles_a_newer_episode(self):
         from factonio.config import ready_notices as store
 

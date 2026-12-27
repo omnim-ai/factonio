@@ -33,6 +33,8 @@ _EXITS = frozenset({
     "block_loop_detected", "unblocked", "scheduled", "dependency_wait", "promoted", "promoted_manual", "review_requested",
     "review_reopened", "changes_requested", "completed", "archived",
 })
+# The statuses a ``status`` event proves an exit with; any other value proves nothing.
+_ELSEWHERE = ("triage", "todo", "scheduled", "running", "blocked", "review", "done", "archived")
 _CARD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _BOARD_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
@@ -89,7 +91,7 @@ def _payload(event: Event) -> Mapping[str, Any]:
 
 def _exits(event: Event) -> bool:
     if event.kind == "status":
-        return _payload(event).get("status") not in (None, "ready")
+        return _payload(event).get("status") in _ELSEWHERE
     return event.kind in _EXITS
 
 
