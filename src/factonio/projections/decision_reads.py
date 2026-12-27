@@ -16,7 +16,7 @@ from ..trail.countersign import COUNTERSIGN_DECISION, SPECIALIST_COUNTERSIGN_DEC
 from ..trail.store import enrich
 from ..verification.retry_assessment import RETRY_LIMIT_DECISION, assessed_build_id
 from ..verification.review_correction import (
-    BASE_DECISIONS, BaseHistory, FindingFacts, assessment_stamps, base_record_ids, delivery_target,
+    BASE_DECISIONS, BaseHistory, FindingFacts, ReviewTarget, assessment_stamps, delivery_target,
 )
 from . import memo
 from .watermark import has_table
@@ -74,12 +74,12 @@ def _assessed(body: Any) -> Optional[Assessed]:
 def base_tokens(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], names: Sequence[str],
                 registry: Mapping[str, Any], versions: Mapping[str, Hashable], extra: Hashable) -> dict[str, tuple[str, ...]]:
     """Of each Workstream with a finished assessment nobody decided on: the ids, in append order, of the rows of any
-    Workstream that state or move the base of a Change it assesses (`base_record_ids`). They are its memo token, so no other
+    Workstream that state or move the base of a Change it assesses (`BaseHistory.record_ids`). They are its memo token, so no other
     row replaces the view, and the only base rows its terms need (`workstream_reads.load_retry_inputs`). ``versions`` and
     ``extra``: what keys its own Cards, the registry and the stores. A Workstream without such an assessment is not named.
 
     A new base row anywhere costs one pass over those rows (`BaseHistory`) and one batched read of the assessed Builds,
-    however many Workstreams wait."""
+    however many Workstreams wait; only a row of an assessed Repository and Change is judged, once per such Change."""
     if kconn is None or tconn is None or not names or not has_table(kconn, "tasks") or not has_table(tconn, "decisions"):
         return {}
     done = [(str(row[0]), str(row[1]), row[2]) for row in chunked_in_query(
@@ -98,24 +98,23 @@ def base_tokens(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Con
                                  BASE_DECISIONS).fetchone())
 
     @cache
-    def read() -> tuple[dict[str, dict[str, Any]], dict[str, Any], BaseHistory, dict[str, int]]:
+    def read() -> tuple[dict[str, dict[str, Any]], dict[str, Any], BaseHistory]:
         ids = sorted({build_id for assessed in waiting.values() for _, _, build_id in assessed})
         builds = {str(r[0]): {"id": str(r[0]), "body": r[1], "status": r[2]} for r in chunked_in_query(
             kconn, "SELECT id, body, status FROM tasks WHERE id IN ({placeholders})", ids)}
-        rows = base_rows(tconn)
-        return builds, load_runs_by_task(kconn, list(builds)), BaseHistory(rows), {str(r["id"]): n for n, r in enumerate(rows)}
+        return builds, load_runs_by_task(kconn, list(builds)), BaseHistory(base_rows(tconn))
 
     def token(name: str) -> tuple[str, ...]:
-        builds, runs, history, order = read()
-        ids = set[str]()
+        builds, runs, history = read()
+        wanted: list[tuple[FindingFacts, Mapping[str, Any], ReviewTarget]] = []
         for repo_name, unit, build_id in waiting[name]:
             build = builds.get(build_id)
             for slug, entry in registry.items():
                 if build is not None and isinstance(entry, Mapping) and entry.get("repo") == repo_name:
                     facts = FindingFacts({**entry, "slug": slug}, name, unit, [build], runs, (), {}, {}, {}, None)
                     target = delivery_target(facts, build)
-                    ids.update(() if target is None else base_record_ids(facts, build, target, history.naming(build, target)))
-        return tuple(sorted(ids, key=order.__getitem__))
+                    wanted += [] if target is None else [(facts, build, target)]
+        return history.record_ids(wanted)
 
     return {name: memo.get_or_compute(("v2_bases", name), (versions[name], extra, newest), partial(token, name)) for name in waiting}
 

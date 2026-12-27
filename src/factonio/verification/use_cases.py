@@ -96,7 +96,7 @@ _MARK = "- [ ] "  # the Define template's acceptance checkbox, unindented: the o
 _WRAP_RE = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*")
 _UNFINISHED_RE = re.compile(r"(?:[:,\u2026]|\.\.)[^\w\s]*\Z")  # more was to follow
 _ENDED_RE = re.compile(r"[.!?][^\w\s]*\Z")
-_UNIT_RE = re.compile(r"Unit [1-9][0-9]*(?!\w)")  # the Define template's per-Unit heading in Goals
+_UNIT_RE = re.compile(r"Unit [1-9][0-9]*(?: \u2014 \S.*)?")  # the Define template's whole per-Unit heading in Goals
 
 
 def _promise_range(headings: Sequence[Heading], title: str, line_count: int) -> range:
@@ -164,7 +164,7 @@ def _opens_acceptance(block: Any) -> bool:
     """Is ``block`` a heading whose list is the acceptance list: Goals itself or one of its Units? Any other heading, and any
     text before the list, may make it an example or a prohibition, which is never told apart by its words."""
     title = block.children[0].content if block is not None and block.type == "heading" else ""
-    return block is not None and (block.tag == "h2" and title == GOALS_TITLE or block.tag == "h3" and _UNIT_RE.match(title) is not None)
+    return block is not None and (block.tag == "h2" and title == GOALS_TITLE or block.tag == "h3" and _UNIT_RE.fullmatch(title) is not None)
 
 
 def _marked_items(spec_text: str) -> list[str]:

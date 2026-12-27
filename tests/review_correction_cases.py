@@ -13,6 +13,7 @@ import json
 import sys
 import unittest
 from typing import Any, Optional
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 
@@ -558,9 +559,8 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         def base(*rows: dict[str, Any], stamp: str = "", handoff: Any = None) -> Optional[str]:
             facts = self.facts({"repo": "acme/svc", "pr_number": 7, "head_sha": self.HEAD, "base_branch": handoff})
             build = self.card("- Unit: `u1`", stamp)
-            near = rc.BaseHistory(rows).naming(build, self.CHANGE)  # leaves out only rows that say nothing of this base
-            self.assertEqual([r for r in rows if rc._row_bases(facts, r, build, self.CHANGE)],
-                             [r for r in near if rc._row_bases(facts, r, build, self.CHANGE)])
+            known = [{**r, "id": f"d_{n}"} for n, r in enumerate(rows)]  # the index leaves out only rows that say nothing of this base
+            self.assertEqual(list(rc.BaseHistory(known).record_ids([(facts, build, self.CHANGE)])), rc.base_record_ids(facts, build, self.CHANGE, known))
             return rc.recorded_base(facts, build, self.CHANGE, rows)
 
         def row(decision: str, evidence: dict[str, Any], **kw: Any) -> dict[str, Any]:
@@ -649,6 +649,29 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         rows = [row("d_1", change_id=7, target_base="main"), row("d_2", change_id=8, target_base="main"), row("d_3", change_id=7)]
         self.assertEqual(rc.base_record_ids(self.facts({}), self.card(), self.CHANGE, rows), ["d_1", "d_3"])
         self.assertEqual(rc.base_record_ids(self.facts({}), self.card(), self.LOCAL, [*rows, row("d_4", target_base="x")]), [])
+
+    def test_review_correction_delivery_the_index_reads_a_repository_as_the_rows_do_and_judges_each_change_once(self):
+        def row(slug: Any, repo: Any = None, number: Any = 7, decision: str = "spawn_verify", card: str = "t_1") -> dict[str, Any]:
+            return {"decision": decision, "card_id": card, "workstream": "w", "repo_slug": slug, "result": "spawned",
+                    "evidence": {"repo": repo, "pr_number": number, "base_branch": "main", "unit": "u1"}}
+
+        mine = [row("acme-svc"), row("Acme/Svc", "ACME-SVC"), row("acme/svc", "https://github.com/acme/svc"), row("acme-svc", "acme/svc", 7.0),
+                row("acme-svc", None, None, "spawn_build")]
+        foreign = [row("acme-svc", "acme/other"), row("acme-svc", "https://gitlab.com/acme/svc"), row("acme-svc", ["acme/svc"]), row("acme-svc", " "),
+                   row("other", "acme/svc"), row(None, "acme/svc"), row("acme-svc", "acme/svc", 8), row("acme-svc", "acme/svc", [7]),
+                   row("acme-svc", None, 7, "spawn_build", "t_other")]
+        rows = [{**r, "id": f"d_{n}"} for n, r in enumerate([*foreign, *mine, *foreign])]
+        facts, build = self.facts({}), self.card("- Unit: `u1`")
+        want = [f"d_{len(foreign) + n}" for n in range(len(mine))]
+        self.assertEqual(rc.base_record_ids(facts, build, self.CHANGE, rows), want)
+        history, twin = rc.BaseHistory(rows), {**build, "id": "t_twin"}
+        with mock.patch.object(rc, "_row_bases", wraps=rc._row_bases) as judged:
+            self.assertEqual(history.record_ids([(facts, build, self.CHANGE)]), tuple(want))
+            self.assertEqual(judged.call_count, len(mine))
+            self.assertEqual(history.record_ids([(facts, twin, self.CHANGE)]), tuple(want[:-1]))  # another Build's own row stays its own
+            self.assertEqual(history.record_ids([(facts, twin, self.CHANGE), (facts, build, self.CHANGE)]), tuple(want))
+            self.assertEqual(judged.call_count, len(mine) + 1)  # only the Build's own row again
+            self.assertEqual(history.record_ids([(facts, build, self.LOCAL)]), ())
 
     def test_review_correction_delivery_a_replay_answers_only_for_its_own_selection_and_scope(self):
         body = (f"## Card\n- Repository: `acme/svc` (`/x`)\n- Workstream: `w`\n- Unit: `u1`\n- Target base branch: `dev`\n"

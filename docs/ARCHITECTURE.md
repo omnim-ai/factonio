@@ -491,8 +491,8 @@ contract: every label, state, eligibility and change notification a `/v2` client
   proves they are the ones handed over. The offered actions do not depend on it.
 - `retry_options.py` (pure) serves a Unit's `retry_review`: each Retry choice on the exact terms `retry_terms` digests,
   from the rows `decision_reads.py` reads in the same snapshot, beside the unpinned legacy `actions[]`. Its memo token
-  names only the rows that state the base of an assessed Change, so other work replaces no waiting view, and one pass over
-  those rows (`review_correction.BaseHistory`) serves every waiting Workstream. `full_inventory` is the exact fix list, apart
+  names only the rows that state the base of an assessed Change, so other work replaces no waiting view. One pass over
+  those rows (`review_correction.BaseHistory`, by Repository and Change) serves every waiting Workstream. `full_inventory` is the exact fix list, apart
   from the clipped preview in `retry_limit`. When part of it is withheld it is `null` and only `complete_fix` is closed.
   `decision_receipts.py` (pure) serves the stored decisions back: the latest Retry decision made on each Unit, its overrides
   in force and each Design decision of the Workstream (`design_receipts`). `RetryInputs.stored` holds every recorded decision,

@@ -533,20 +533,52 @@ def _claimed_numbers(claim: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 class BaseHistory:
-    """The Trail ``rows`` (`BASE_DECISIONS`, append order) by the Build or Change number each names, from one pass: a reader
-    of many Changes meets only the rows that can concern each. `_row_bases` still decides every one of them."""
+    """The Trail ``rows`` (`BASE_DECISIONS`, append order), indexed for one read of one registry: by the Build a
+    ``spawn_build`` names, else by the Repository it was recorded under and the Change numbers it claims. A reader of many
+    Changes judges (`_row_bases`) only the rows that name its own Repository and Change, once for all that share them."""
 
     def __init__(self, rows: Sequence[Mapping[str, Any]]) -> None:
-        self._rows, self._at = rows, dict[tuple[str, Any], list[int]]()
+        self._rows = rows
+        self._builds, self._recorded = dict[str, list[int]](), dict[str, list[tuple[int, Any, set[Any]]]]()
+        self._changes, self._stating = dict[str, dict[Any, list[int]]](), dict[tuple[str, int], list[int]]()
         for n, row in enumerate(rows):
-            keys = {("build", str(row.get("card_id")))} if row["decision"] == "spawn_build" else {
-                ("change", number) for claim, _ in _base_claims(row) for number in _claimed_numbers(claim) if isinstance(number, (int, float))}
-            for key in keys:
-                self._at.setdefault(key, []).append(n)
+            if row["decision"] == "spawn_build":
+                self._builds.setdefault(str(row.get("card_id")), []).append(n)
+                continue
+            numbers = {i for claim, _ in _base_claims(row) for i in _claimed_numbers(claim) if isinstance(i, (int, float))}
+            if numbers:
+                self._recorded.setdefault(_recorded_repo(row), []).append((n, _mapping(row["evidence"]).get("repo"), numbers))
 
-    def naming(self, build: Mapping[str, Any], target: ReviewTarget) -> list[Mapping[str, Any]]:
-        found = {*self._at.get(("build", str(build["id"])), ()), *self._at.get(("change", target.pr_number), ())}
-        return [self._rows[n] for n in sorted(found)]
+    def _changes_of(self, repo: Mapping[str, Any]) -> dict[Any, list[int]]:
+        """The rows of the registry entry ``repo`` by Change number, each spelling of a claimed Repository read once."""
+        slug = str(repo["slug"])
+        if slug not in self._changes:
+            same, at = dict[Any, bool]({None: True}), self._changes.setdefault(slug, {})
+            for n, said, numbers in (found for name in repo_names(repo) for found in self._recorded.get(name, ())):
+                key = said if said is None or isinstance(said, str) else ""  # no other value names a Repository
+                if key not in same:
+                    same[key] = _claimed_repo(key, repo) == registered_repo(repo)
+                for number in numbers if same[key] else ():
+                    at.setdefault(number, []).append(n)
+        return self._changes[slug]
+
+    def record_ids(self, wanted: Sequence[tuple[FindingFacts, Mapping[str, Any], ReviewTarget]]) -> tuple[str, ...]:
+        """The `base_record_ids` of every ``(facts, build, target)`` together, in append order."""
+        found = set[int]()
+        for facts, build, target in wanted:
+            if target.pr_number is None:
+                continue
+            key = str(facts.repo["slug"]), target.pr_number
+            if key not in self._stating:  # what these rows say depends on the Repository and the number alone
+                self._stating[key] = [n for n in self._changes_of(facts.repo).get(target.pr_number, ())
+                                      if _row_bases(facts, self._rows[n], build, target)]
+            found.update(self._stating[key], (n for n in self._builds.get(str(build["id"]), ())
+                                              if _row_bases(facts, self._rows[n], build, target)))
+        return tuple(str(self._rows[n]["id"]) for n in sorted(found))
+
+
+def _recorded_repo(row: Mapping[str, Any]) -> str:
+    return str(row.get("repo_slug") or "").lower()
 
 
 def _row_bases(facts: FindingFacts, row: Mapping[str, Any], build: Mapping[str, Any], target: ReviewTarget) -> list[Any]:
@@ -554,7 +586,7 @@ def _row_bases(facts: FindingFacts, row: Mapping[str, Any], build: Mapping[str, 
     ``spawn_build`` row must be ``build``'s own; a replayed key records its caller's route): how the row ended, its
     head and its age never dismiss it."""
     ev, decision = _mapping(row["evidence"]), row["decision"]
-    if str(row.get("repo_slug") or "").lower() not in repo_names(facts.repo) \
+    if _recorded_repo(row) not in repo_names(facts.repo) \
             or ev.get("repo") is not None and _claimed_repo(ev["repo"], facts.repo) != registered_repo(facts.repo):
         return []
     if decision == "spawn_build":

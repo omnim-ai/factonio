@@ -354,6 +354,15 @@ class TestPromiseClause(unittest.TestCase):
                 self.assertIsNone(promise_clause(f"## Goals and acceptance criteria\n- [ ] {text}\n{after}", text))
         self.assertIsNone(promise_clause(f"## Goals and acceptance criteria\n- [ ] {good}\n\n## Non-goals\n- Not: {good}\n", good))
 
+    def test_only_a_whole_unit_heading_opens_an_acceptance_list(self):
+        for heading, opens in (("Unit 1", True), ("Unit 12", True), ("Unit 1 \u2014 Content", True), ("Unit 1 \u2014 Examples of use", True), ("Unit 1 ##", True),
+                               ("Unit 1 examples", False), ("Examples", False), ("Unit 1 \u2014", False), ("Unit 1 \u2014 \u00a0", False), ("Unit 1\u2014Content", False),
+                               ("Unit 1 - Content", False), ("Unit 1: Content", False), ("Unit 1.", False), ("Unit 0", False), ("Unit 1a", False),
+                               ("Unit tests", False), ("An example of Unit 1", False), ("Unit 1 examples \u2014 Content", False)):
+            with self.subTest(heading):
+                spec = f"## Goals and acceptance criteria\n- [ ] Direct.\n\n### {heading}\n- [ ] {self.WANTED}\n"
+                self.assertEqual((promise_clause(spec, self.WANTED), promise_clause(spec, "Direct.")), (self.WANTED if opens else None, "Direct."))
+
     def test_a_proposal_names_one_current_item_and_its_complete_replacement_or_is_dropped(self):
         good = {"current": "Second unit.", "proposed": " Second unit,\nlater. \n"}
         self.assertEqual(proposed_change({"proposal": good}, self.SPEC), ("Second unit.", "Second unit,\nlater."))

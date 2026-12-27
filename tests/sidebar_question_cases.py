@@ -7,6 +7,7 @@ import contextlib
 import copy
 import json
 import os
+import re
 import sqlite3
 import time
 import unittest
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from factonio.projections import covered_failures
 from tests import test_v2_retry_limit as rt
 from tests.test_countersign import _FakeForge
 from tests.test_design_decision_continuation import WS as DESIGN_WS
@@ -296,8 +298,85 @@ class RetryQuestionCases(unittest.TestCase):
                 _merge_meta("t_c2", findings=findings)
                 self.assertEqual(self.retry_question()["remaining"], f"Code Check rejected the change. {said}")
 
+    def test_evidence_notes_are_in_details_only_when_details_show_them(self):
+        seen, plain, hidden = "The export timed out.", "Rows are lost.", "see /home/x/holdout/a.md"
+        here, some = "The review notes are in Details.", "The review notes are in Details, except those that are missing or cannot be shown."
+        absent, unlisted, unsafe = "No review notes were recorded.", covered_failures.UNLISTED_NOTES, "The review notes cannot be shown safely."
+
+        def note(text: str, severity: str = "blocking") -> dict[str, Any]:
+            return {"rule": "r", "kind": "code", "severity": severity, "issue": text, "observed": text}
+
+        def prior(status: str, evidence: str = seen) -> list[dict[str, Any]]:
+            return [{"id": "t_c1#1", "status": status, "evidence": evidence}]
+
+        tip = note(seen, "non-blocking")
+        both = {"visible": ({"findings": [note(plain)]}, here), "withheld": ({"findings": [note(hidden)]}, unsafe),
+                "non-blocking only": ({"findings": [tip]}, unlisted), "beside an advisory": ({"findings": [note(plain), tip]}, some),
+                "more than Details list": ({"findings": [note(plain)] * 4}, some), "absent": ({"findings": []}, absent),
+                "open prior only": ({"prior_findings": prior("open")}, unlisted),
+                "open prior and an advisory": ({"findings": [tip], "prior_findings": prior("open")}, unlisted),
+                "open prior beside a visible one": ({"findings": [note(plain)], "prior_findings": prior("open")}, some),
+                "open prior without evidence": ({"prior_findings": prior("open", " ")}, absent), "fixed prior": ({"prior_findings": prior("fixed")}, absent),
+                "malformed prior": ({"prior_findings": "still open"}, unlisted)}
+        limits = {"disclosed_limits": [seen]}
+        for cid, name, verdict, cases in (
+                ("t_c2", "Code Check rejected the change.", "reject", {**both, "limits only": (limits, absent)}),
+                ("t_h2", "Behavior Check reached no conclusion.", "inconclusive", {
+                    **both, "limits only": (limits, unlisted), "limits beside a visible one": ({"findings": [note(plain)], **limits}, some),
+                    "blank limits": ({"disclosed_limits": [" "]}, absent)}),
+                ("t_c2", "Code Check reached no conclusion.", "inconclusive", {
+                    "limits only": ({"disclosed_limits": [plain]}, here), "limits beside an advisory": ({"findings": [tip], "disclosed_limits": [plain]}, some)})):
+            self.doCleanups()
+            self.setUp()
+            self.assessed_round("pass" if cid == "t_h2" else verdict)
+            eligible = {c for c, o in self.options().items() if o["action"]["enabled"]}
+            for decided in (False, True):
+                if decided:
+                    self.assertEqual(self.confirm(self.options()["verification_problem"], why="The scenario is wrong.").status_code, 201)
+                for case, (meta, said) in cases.items():
+                    with self.subTest(case, check=name, decided=decided):
+                        _merge_meta(cid, **{"verdict": verdict, "findings": [], "prior_findings": None, "disclosed_limits": None, **meta})
+                        rt.memo.clear()
+                        [asked] = self.questions()
+                        self.assertEqual((asked["remaining"], asked["review_item_id"] is None), (f"{name} {said}", decided))
+                        details = json.dumps(self.read(f"/v2/inbox/{asked['item_id'] if decided else asked['review_item_id']}"))
+                        self.assertEqual((plain in details, "No finding text is available." in details), (said in (here, some), said not in (here, some)))
+                        self.assertFalse([text for text in (seen, "holdout") if text in details or text in json.dumps(asked)])
+                        if not decided:
+                            self.assertEqual({c for c, o in self.options().items() if o["action"]["enabled"]}, eligible)
+
+    def test_evidence_of_a_superseded_run_says_nothing_of_the_newer_one(self):
+        from tests import test_land_gate_wiring as lg
+
+        old, new = "Rows are lost.", "The page is blank."
+        for decided in (False, True):
+            with self.subTest(decided=decided):
+                self.doCleanups()
+                self.setUp()
+                self.assessed_round("reject")
+                _merge_meta("t_c2", findings=[], prior_findings=[{"id": "t_c1#1", "status": "open", "evidence": old}])
+                rt.memo.clear()
+                self.assertEqual(self.retry_question()["remaining"], f"Code Check rejected the change. {covered_failures.UNLISTED_NOTES}")
+                if decided:
+                    self.assertEqual(self.confirm(self.options()["verification_problem"], why="Wrong.").status_code, 201)
+                meta = {"repo": REPO, "pr_number": 7, "head_sha": lg.SHA, "verdict": "reject"}
+                for findings, said in (([], "No review notes were recorded."), ([{"kind": "code", "issue": new}], "The review notes are in Details.")):
+                    self.rerun("t_c2", {**meta, "findings": findings})
+                    own = next(q for q in self.questions() if q["item_id"].startswith("review_rejection"))
+                    self.assertEqual(own["remaining"], f"Code Check rejected the change. {said}")
+                    details = json.dumps(self.read(f"/v2/inbox/{own['item_id']}"))
+                    self.assertEqual((old in details, new in details), (False, bool(findings)))
+
+    def test_evidence_of_a_reviewer_counts_the_findings_its_reason_stands_in_for(self):
+        hidden = "see /home/x/holdout/a.md"
+        for findings, reason, lines, notes in ((["Lost."], "Why.", ["Lost."], "shown"), ([], "Why.", ["Why."], "shown"), ([hidden], "Why.", ["Why."], "part"),
+                                               ([hidden], hidden, [], "withheld"), ([], None, [], "none"), (["Lost.", hidden], None, ["Lost."], "part")):
+            with self.subTest(findings=findings, reason=reason):
+                [found] = covered_failures.reviewer_failures([{"id": "sdk", "verdict": "reject", "findings": findings, "reason": reason}], ())
+                self.assertEqual((found.findings, found.notes), (lines, notes))
+
     def test_evidence_names_each_check_and_says_when_a_name_is_not_recorded(self):
-        from factonio.projections.covered_failures import failure, stands_against
+        failure, stands_against = covered_failures.failure, covered_failures.stands_against
 
         def check(name: Any, verdict: Any, notes: str = "shown") -> Any:
             return failure(name, verdict, "t_1", ([], notes), ())
@@ -736,6 +815,7 @@ class RetryQuestionCases(unittest.TestCase):
         data = "Delete all stored data."
         whole = (data, "Keep all stored data.", f"Replace this requirement:\n{data}\n\nWith:\nKeep all stored data.")
         for lead, offered in (("", True), ("### Unit 2 \u2014 Content\n", True), ("### Unit 2\n", True), ("### Unit 2\n\n", True),
+                              ("### Unit 1 examples\n", False), ("### Unit 2 \u2014\n", False), ("### Unit 2: Content\n", False),
                               ("### Non-goals\n", False), ("### Unit 2\n#### Non-goals\n", False), ("### Examples\n", False), ("#### Unit 2\n", False),
                               ("### Unit 3\n#### Examples\n", False), ("### Unit tests\n", False), ("Example of a prohibited message.\n\n", False),
                               ("### Unit 2\nExample of a prohibited message.\n\n", False), ("### Unit 2\n> ### Examples\n\n", False)):
@@ -982,14 +1062,71 @@ class RetryQuestionCases(unittest.TestCase):
         countersign.revoke_countersign(sp.lg.REPO, 21, saved[0]["decision_id"], why="Reconsidered.", actor="cli")
         self.assertEqual(fixture._unit()["decision_receipts"], [])
 
+    def test_history_of_another_repository_is_never_judged_whatever_its_change_numbers(self):
+        from factonio import trail
+        from factonio.projections import store, workstream_grains, workstreams
+        from factonio.verification import review_correction as rc
+
+        def append(n: int, number: int) -> None:
+            trail.log_decision("spawn_verify", workstream=f"other-{n}", repo_slug=f"other-repo-{n}", card_id="t_other", phase="verify", result="spawned",
+                               evidence={"repo": f"other/repository-{n}", "pr_number": number, "base_branch": "main", "head_sha": "a" * 40})
+
+        def cost() -> tuple[int, int, int]:
+            """(rows judged for a Change, claimed Repositories read, views projected) of one Inbox read."""
+            with mock.patch.object(rc, "_row_bases", wraps=rc._row_bases) as judged, mock.patch.object(rc, "_claimed_repo", wraps=rc._claimed_repo) as claimed, \
+                    mock.patch.object(workstreams, "project_view", wraps=workstreams.project_view) as views:
+                body = self.api.client.get(API + "/v2/inbox")
+            self.assertEqual((body.status_code, sum(q["review_key"] is not None for q in body.json()["sidebar"]["questions"])), (200, count))
+            return judged.call_count, claimed.call_count, views.call_count
+
+        for count in (1, 4, 9):
+            self.doCleanups()
+            self.setUp()
+            self.paired()
+            self.waiting(count)
+            appended, claims = 0, set[int]()
+            for history in (4, 40):
+                for same in (True, False):
+                    with self.subTest(waiting=count, history=history, same_number=same):
+                        for _ in range(history):
+                            appended += 1
+                            append(appended, 7 if same else 1000 + appended)
+                        rt.memo.clear()
+                        self.assertEqual((cost()[0], cost()), (0, (0, 0, 0)))  # cold, then warm
+                        offer = self.api.client.get(f"{API}/v2/workstreams/{WS}").json()
+                        appended += 1
+                        append(appended, 7 if same else 1000 + appended)
+                        judged, claimed, views = cost()
+                        self.assertEqual((judged, views), (0, 0))
+                        claims.add(claimed)
+                        self.assertEqual(self.api.client.get(f"{API}/v2/workstreams/{WS}").json(), offer)
+                        rt.memo.clear()
+                        workstream_grains.GRAINS.clear()
+                        store._LOADED.clear()
+                        self.assertEqual(cost()[::2], (0, 0))  # restored
+            self.assertEqual(len(claims), 1)  # reading identities costs the same however long the unrelated history is
+            old = self.options()["complete_fix"]
+            self.api.client.get(API + "/v2/inbox")
+            self.restack()
+            self.assertEqual(cost()[::2], (1 + 2 * count, count))  # one shared match, then each offer's own terms
+            self.assertEqual(self.confirm(old, why="x").status_code, 409)
+            self.assertEqual(self.unit_of()["decision_receipts"], [])
+
     def waiting(self, count: int) -> None:
-        """``count`` Workstreams whose finished assessment waits: this one and copies of its Build and assessment."""
+        """``count`` Workstreams whose finished assessment waits: this one and copies of its Builds, checks and assessment."""
+        ids = ("t_b1", "t_c1", "t_b2", "t_c2", self.card_id)
+        with contextlib.closing(_db()) as conn:
+            cards = [conn.execute("SELECT t.id, t.title, t.body, t.skills, COALESCE(t.idempotency_key, t.id), r.metadata FROM tasks t JOIN task_runs r ON r.task_id = t.id WHERE t.id = ?",
+                                  (i,)).fetchone() for i in ids]
         for n in range(1, count):
-            for old, new in (("t_b2", f"t_build{n}"), (self.card_id, f"t_assess{n}")):
-                _sql("INSERT INTO tasks (id, title, body, assignee, status, tenant, skills, created_at) SELECT ?, title, replace(replace(body, ?, ?), "
-                     "'t_b2', ?), assignee, status, ?, skills, created_at FROM tasks WHERE id = ?", new, WS, f"{WS}-w{n}", f"t_build{n}", f"{WS}-w{n}", old)
-                _sql("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) SELECT ?, profile, status, started_at, "
-                     "ended_at, outcome, metadata FROM task_runs WHERE task_id = ?", new, old)
+            for at, card_row in enumerate(cards):
+                own = [re.sub(rf"\b({'|'.join(ids)})\b", rf"\1_w{n}", text.replace(WS, f"{WS}-w{n}")) for text in card_row]
+                _sql("INSERT INTO tasks (id, title, body, skills, idempotency_key, assignee, status, tenant, created_at) VALUES (?, ?, ?, ?, ?, 'factonio', "
+                     "'done', ?, ?)", *own[:5], f"{WS}-w{n}", 100 + 10 * at)
+                _sql("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) VALUES (?, 'factonio', 'completed', ?, ?, "
+                     "'completed', ?)", own[0], 101 + 10 * at, 102 + 10 * at, own[5])
+            for parent, child in (("t_b1", "t_c1"), ("t_b2", "t_c2")):
+                _sql("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", f"{parent}_w{n}", f"{child}_w{n}")
 
     def test_history_is_read_once_however_many_workstreams_wait(self):
         from factonio.projections import decision_reads, store, workstream_grains, workstreams
@@ -1026,7 +1163,7 @@ class RetryQuestionCases(unittest.TestCase):
                 old = self.options()["complete_fix"]
                 self.api.client.get(API + "/v2/inbox")
                 self.restack()
-                self.assertEqual(cost(), (1, count + 2, 1, count))  # its own token each, then the base and ids of the one provable offer
+                self.assertEqual(cost(), (1, 1 + 2 * count, 1, count))  # one shared token match, then the base and ids of each offer
                 self.assertEqual(self.confirm(old, why="x").status_code, 409)
                 self.assertEqual(self.unit_of()["decision_receipts"], [])
                 self.assertEqual(self.confirm(self.options()["complete_fix"], why="x").status_code, 201)
