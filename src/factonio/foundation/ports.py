@@ -19,7 +19,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
 
 from .change_identity import (  # re-exported: every caller reads the forge port from here
-    ChangeCreatedError as ChangeCreatedError, ChangeEndpoints, ChangeId, ForgeError as ForgeError, RepoIdentity,
+    ChangeCreatedError as ChangeCreatedError, ChangeEndpoints, ChangeId, ForgeError as ForgeError, ReadChange, RepoIdentity,
 )
 from .journey_contract import JourneyContract, JourneyEvidence
 
@@ -65,7 +65,7 @@ class ReviewThread:
 
 
 @dataclass(frozen=True)
-class ChangeState(ChangeEndpoints):
+class ChangeState(ReadChange):
     """Live, read-only state of one Change; ``None`` where the forge cannot tell (callers treat an unknown
     ``is_cross_repository`` as a fork). ``had_previous_passing_ci``: an earlier commit had passing CI (a flake signal)."""
 
@@ -85,8 +85,6 @@ class ChangeState(ChangeEndpoints):
     is_cross_repository: Optional[bool] = None
     fits_base: Optional[bool] = None  # no base conflict, also while a failed check hides that from `mergeable`
     diff_base_sha: Optional[str] = None  # `ChangeBase.diff_base_sha`, once the forge's stored diff is at ``head_sha``
-    merged_at: Optional[str] = None  # this and ``merge_sha`` as in `ChangeMerge`; GitHub's Merge Gate reads its own
-    merge_sha: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require_member(self.state, CHANGE_STATES, "change state")
