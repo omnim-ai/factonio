@@ -31,9 +31,8 @@ Proven = frozenset[tuple[CommitOf, CommitOf]]  # (the head a release merged at, 
 
 
 class ConfirmedMerge(NamedTuple):
-    """One merged Change. ``head`` is the commit that merged, ``opened_head`` the published one and ``landed`` the commit its
-    base branch got; ``""`` for what is not known. Without a ``base_branch`` it merged, but nobody said where.
-    ``workstream`` and ``revision`` say who published it."""
+    """One merged Change that ``workstream`` published. ``head`` is the commit that merged and ``landed`` the commit its base
+    branch got; ``""`` for what is not known. Without a ``base_branch`` it merged, but nobody said where."""
 
     host: str
     repo: str
@@ -41,11 +40,9 @@ class ConfirmedMerge(NamedTuple):
     source_repo: str
     source_branch: str
     base_branch: str
-    opened_head: str
     head: str
     landed: str
     workstream: str
-    revision: str
 
     @property
     def commit(self) -> str:
@@ -81,8 +78,8 @@ def merge_of(opened: Row, facts: Row, *, landed: str = "landed_sha") -> Optional
         return None
     return ConfirmedMerge(
         _low(opened.get("host")), _low(opened.get("target_repo")), opened.get("change_id") or 0, _low(opened.get("source_repo")),
-        _name(opened.get("source_branch")), _name(facts.get("base_branch")), _low(opened.get("head_sha")), _low(facts.get("head_sha")),
-        _low(facts.get(landed)), _name(opened.get("workstream")), _name(opened.get("binding_revision")))
+        _name(opened.get("source_branch")), _name(facts.get("base_branch")), _low(facts.get("head_sha")),
+        _low(facts.get(landed)), _name(opened.get("workstream")))
 
 
 def merge_read(opened: Row, snapshot: Row) -> Optional[ConfirmedMerge]:
@@ -165,7 +162,7 @@ def history_of(rows: Sequence[Row], snapshots: Sequence[Row], landing: Optional[
     found = [*(merge_of(opened[key], ev) for ev in landed if (key := change_key(ev)) in opened),
              *(merge_read(opened[key], s) for s in snapshots if (key := change_key(s)) in opened)]
     releases = list(dict.fromkeys(m for m in reversed(found) if m is not None and m.base_branch and is_full_sha(m.head)))
-    rounds = [ConfirmedMerge(host, fork, 0, fork, branch, branch, sha, sha, "", workstream, _name(ev.get("binding_revision")))
+    rounds = [ConfirmedMerge(host, fork, 0, fork, branch, branch, sha, "", workstream)
               for (workstream, branch), ev in newest_rounds(rows).items() if (sha := combined_commit(ev))
               for host, fork in dict.fromkeys((r.host, r.source_repo) for r in releases)]
     return History([*fork_merges(published, landed, snapshots), *rounds], releases, proven_in(rows))

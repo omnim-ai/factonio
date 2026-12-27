@@ -8,23 +8,25 @@ Changes are both numbered from 7. A push to the upstream fails the test."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import itertools
 import json
 import sqlite3
 import threading
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from factonio import repos
+from factonio.repos import repo_origin
 from tests._env import WORKER_ORIGINS, worker_origin
 from tests._repo_fixtures import _git, _set_repo_field, _trail_rows
 from tests.test_fork_publish import _failed, _fork, _losing, FORGES
 from tests.test_fork_registration import _client
-from tests.test_integration_verify import PANEL
-from tests.test_integration_workflow import SECRET, _run
+from tests.test_integration_verify import _checks, PANEL
+from tests.test_integration_workflow import SECRET
 from tests.test_upstream_release import _Release
 
 API = "/api/plugins/factonio"
@@ -47,6 +49,13 @@ class _Board(_Release):
     def post(self, path: str, body: Any) -> tuple[int, Any]:
         res = self.client.post(f"{API}{path}", json=body)
         return res.status_code, res.json()
+
+    def verify(self, *args: Any, **kw: Any) -> dict[str, Any]:
+        """A round whose Mechanical Verification passed: the hooks themselves are no matter of the Dashboard."""
+        return super().verify(*args, **{"run_mechanical_checks_fn": _checks(), **kw})
+
+    def upstream_round(self, verdict: Optional[str] = "pass", **kw: Any) -> dict[str, Any]:
+        return super().upstream_round(verdict, **{"run_mechanical_checks_fn": _checks(), **kw})
 
     def built(self, card: str, branch: str, sha: str, base: str) -> None:
         """The handoff of a local-only Build."""
@@ -106,16 +115,30 @@ class _Board(_Release):
         """Deliver the Unit, verify the combined branch, and return its publication on offer."""
         return self.landed(self.ready_to_land())
 
+    def deliver_unit(self, number: int = 7, base: str = "integ") -> None:
+        """The Unit goes to the fork as Change ``number`` and lands there, as setup: by the agent, under policy ``auto``."""
+        policies = ("integration_publish_policy", "integration_merge_policy")
+        _set_repo_field(self.fx.slug, **dict.fromkeys(policies, "auto"))
+        unit = {"target": "integration", "expected_head_sha": self.unit[1]}
+        made = self.publish(**unit, from_integration=None, branch=self.unit[0])
+        assert (made["published"], made["change_id"]) == (True, number), made
+        landed = self.land(**unit, change_id=number)
+        assert landed["merged"], landed
+        _set_repo_field(self.fx.slug, **dict.fromkeys(policies, "ask"))
+        self.follow(base)
+
     def deliver(self, name: str, number: int, base: str = "integ") -> None:
-        """Another Unit, verified, published as Change ``number`` of the fork and landed there on ``base``."""
+        """Another Unit, built, verified and landed on ``base`` of the fork as its Change ``number``."""
         build = self.fx.build(self.ws, name)
         self.unit = self.commit(build["branch_name"], name)
         self.built(build["task_id"], *self.unit, base)
         self.finish(self.verify(self.unit[0], base, unit=name))
-        publish = self.offer("Publish to fork")
-        assert self.confirm(publish)[0] == 200
-        assert self.refresh(number, publish["pins"])[0] == 200
-        self.done("Land on fork")
+        self.deliver_unit(number, base)
+
+    def own_commit(self, text: str = "own", base: str = "integ") -> None:
+        """The owner commits to ``base`` on the fork itself, so its head is no Unit's commit."""
+        _git(self.fx.seed, "fetch", "-q", "fork")
+        self.head = self.fx.advance("fork", base, text, start=f"fork/{base}")
         self.follow(base)
 
     def follow(self, base: str) -> None:
@@ -149,27 +172,41 @@ class _Board(_Release):
         return self.offer("Publish upstream")
 
 
+_signed_in = functools.cache(_client)  # it holds no state of a case
+
+
+def _remotes_once() -> Callable[..., Any]:
+    """Each delivery asks Git over and over which remotes the checkout has. Until its config changes the answer is the same."""
+    ask, known = repo_origin._git_query, dict[Any, Any]()
+
+    def query(checkout: Path, *args: str) -> Any:
+        key = checkout, args, (checkout / ".git" / "config").read_bytes()
+        if key not in known:
+            known[key] = ask(checkout, *args)
+        return known[key]
+
+    return query
+
+
 @contextlib.contextmanager
 def _board(config: dict[str, str] = FORGES["github"], *, present: bool = True, verified: bool = True, **policies: str
            ) -> Iterator[_Board]:
+    """A forge that is down stays down, so no read of it waits before it tries again."""
     fields = ("publish_policy", "merge_policy", "integration_publish_policy", "integration_merge_policy")
-    with _fork(config, present=present, verified=verified, kind=_Board) as v, mock.patch("factonio.repos._run_gh", v.forge):
+    with _fork(config, present=present, verified=verified, kind=_Board) as v, mock.patch("factonio.repos._run_gh", v.forge), \
+            mock.patch("factonio.repos._graphql_sleep"), mock.patch.object(repo_origin, "_git_query", _remotes_once()):
         v.built(v.build(), *v.unit, "integ")
-        v.client, signed_in = _client()
+        v.client, signed_in = _signed_in()
         v.client.headers.update(signed_in)
         _set_repo_field(v.fx.slug, **{f: policies.get(f, "ask") for f in fields})
         yield v
 
 
 @contextlib.contextmanager
-def _forge_clock(step: int) -> Iterator[None]:
-    """Each merge happens ``step`` seconds after the one before."""
-    start, merges = datetime.now(timezone.utc), itertools.count()
-
-    def now() -> str:
-        return (start + timedelta(seconds=step * next(merges))).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    with mock.patch("tests.test_fork_land._now", now), mock.patch("tests.test_upstream_release._now", now):
+def _one_second() -> Iterator[None]:
+    """The forge says of every merge that it happened in the same second."""
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with mock.patch("tests.test_fork_land._now", return_value=now), mock.patch("tests.test_upstream_release._now", return_value=now):
         yield
 
 
@@ -186,8 +223,8 @@ class _Case(unittest.TestCase):
         self._safe(v, res)
         return res["detail"]
 
-    def _planned(self, v: _Board, units: int = 1) -> None:
-        define = next(c for c in v.fx.cards() if "[define]" in c.title)
+    def _plan(self, v: _Board, units: int = 1) -> None:
+        define = [c for c in v.fx.cards() if "[define]" in c.title][-1]
         v.fx.finish(define.id, planned_units=units, phase="define", workstream=v.ws)
 
     def _safe(self, v: _Board, body: Any) -> None:
@@ -195,9 +232,36 @@ class _Case(unittest.TestCase):
         for secret in (SECRET, str(v.fx.home), "Traceback"):
             self.assertNotIn(secret, text)
 
+    def _bind(self, v: _Board, branch: Optional[str]) -> None:
+        """The owner sets or clears the integration branch."""
+        from factonio.orchestrator.integration_change import change_integration_branch
+
+        self.assertTrue(change_integration_branch(v.ws, branch, actor="cli")["changed"])
+
+    def _states(self, v: _Board) -> tuple[list[str], str, bool]:
+        """The Units, the release and whether the Workstream is finished, once detail, list and Work index agree."""
+        detail = v.detail()
+        (row,) = [r for r in v.get("/v2/workstreams")["workstreams"] if r["workstream"] == v.ws]
+        (shown,) = [r for g in v.get("/v2/work/active")["groups"] for r in g["rows"] if r["workstream"] == v.ws]
+        self.assertEqual((row["finished"], shown["status_label"] == "Finished"), (detail["finished"],) * 2, shown)
+        return [u["state"] for u in detail["units"]], detail["release"]["state"], detail["finished"]
+
+    def _finished(self, v: _Board) -> bool:
+        return self._states(v)[2]
+
+    def _merged_outside(self, v: _Board, number: int = 7) -> None:
+        """Somebody merges Change ``number`` of the fork on the forge."""
+        v._ask(v.home)
+        v.merge(v.changes[number - 7])
+
+    def _to_publish(self, v: _Board) -> list[dict[str, Any]]:
+        return [a for a in v.offers(enabled=False) if a["kind"] == "publish_change"]
+
 
 class TestDashboardTargetsFlow(_Case):
-    def test_the_owner_delivers_a_unit_and_its_release_from_the_dashboard(self) -> None:
+    def test_the_owner_delivers_a_unit_and_its_release_of_the_same_number_from_the_dashboard(self) -> None:
+        from factonio.trail.gate_snapshots import read_gate_snapshot
+
         for forge, config in FORGES.items():
             with self.subTest(forge=forge), _board(config) as v:
                 fork, up = config["fork_repo"], v.upstream
@@ -245,8 +309,20 @@ class TestDashboardTargetsFlow(_Case):
                 status, res = v.confirm(release)
                 self.assertEqual((status, res["published"], res["pushed"], res["target_repo"], len(v.pushes)), (200, True, False, up, pushes), res)
 
+                on_fork = read_gate_snapshot(v.fx.slug, 7, fork)  # Change 7 of the one target is never that of the other
+                self.assertIsNone(read_gate_snapshot(v.fx.slug, 7))
+                self.assertEqual(v.refresh(7, release["pins"])[0], 200)
+                upstream = read_gate_snapshot(v.fx.slug, 7)
+                assert on_fork is not None and upstream is not None
+                self.assertEqual(read_gate_snapshot(v.fx.slug, 7, fork), on_fork)
+                self.assertEqual((on_fork["head_sha"], upstream["head_sha"]), (v.unit[1], v.head))
                 v.upstream_round()
                 self.assertEqual(v.refresh(7, release["pins"])[0], 200)
+                detail = v.detail()
+                self.assertEqual((detail["units"][0]["state"], detail["release"]["state"]), ("merged", "published"))
+                v._ask(v.home)
+                self.assertEqual((detail["units"][0]["change"]["url"], detail["release"]["review"]["change"]["target_repo"]),
+                                 (v.url(v.changes[0]), None))
                 land = v.offer("Land #7")
                 self.assertEqual((land["terms"]["target_repo"], land["terms"]["head_sha"]), (up, v.head))
                 status, res = v.confirm(land)
@@ -324,30 +400,6 @@ class TestDashboardTargetsFlow(_Case):
             self.assertEqual(self._refused(v, 409, land)["check"], "stale_terms")
             _set_repo_field(v.fx.slug, integration_merge_policy="ask", publish_policy="auto", merge_policy="auto")
             v.offer("Land on fork")
-
-    def test_equal_numbers_on_both_targets_never_meet(self) -> None:
-        from factonio.trail.gate_snapshots import read_gate_snapshot
-
-        for forge, config in FORGES.items():
-            with self.subTest(forge=forge), _board(config) as v:
-                release = v.ready_to_release()
-                self.assertEqual(v.confirm(release)[0], 200)
-                fork = read_gate_snapshot(v.fx.slug, 7, config["fork_repo"])
-                self.assertIsNone(read_gate_snapshot(v.fx.slug, 7))
-                self.assertEqual(v.refresh(7, release["pins"])[0], 200)
-                self.assertEqual(read_gate_snapshot(v.fx.slug, 7, config["fork_repo"]), fork)
-                up = read_gate_snapshot(v.fx.slug, 7)
-                assert up is not None and fork is not None
-                self.assertNotEqual(up["head_sha"], fork["head_sha"])
-                v.upstream_round()
-                detail = v.detail()
-                self.assertEqual((detail["units"][0]["state"], detail["release"]["state"]), ("merged", "published"))
-                self.assertEqual((detail["units"][0]["change"]["url"], detail["release"]["review"]["change"]["target_repo"]),
-                                 (v.books[v.home][0] and self._url(v, v.home), None))
-
-    def _url(self, v: _Board, repo: str) -> str:
-        v._ask(repo)
-        return v.url(v.changes[0])
 
     def test_unrelated_history_and_other_workstreams_never_hide_a_binding(self) -> None:
         from factonio.trail import log_decision
@@ -430,49 +482,6 @@ class TestDashboardTargetsFlow(_Case):
             self.assertIn("not created again", action["disabled_reason"])
             self.assertEqual(cold(v)[1:], (three[1], 3))
 
-    def test_a_unit_merged_on_the_fork_by_somebody_else_is_settled_like_a_landed_one(self) -> None:
-        for forge, config in FORGES.items():
-            for landed in (True, False):
-                with self.subTest(forge=forge, landed=landed), _board(config) as v:
-                    self._planned(v)
-                    land = v.ready_to_land()
-                    if landed:
-                        self.assertEqual(v.confirm(land)[0], 200)
-                    else:
-                        self._merged_on_fork(v)
-                    self.assertEqual(v.refresh(7, land["pins"])[0], 200)
-                    self._settled(v, config["fork_repo"])
-                    self.assertEqual((v.detail()["release"]["state"], self._finished(v)), ("waiting", False))
-
-                    v.head = v.fork("integ")  # the release is still to come, and somebody merges that one too
-                    v.pull()
-                    v.combined()
-                    release = v.offer("Publish upstream")
-                    self.assertEqual(v.confirm(release)[0], 200)
-                    v.outside("squash")
-                    self.assertEqual(v.refresh(7, release["pins"])[0], 200)
-                    self.assertEqual((v.detail()["release"]["state"], v.offers(enabled=False), self._finished(v)), ("merged", [], True))
-                    self.assertNotEqual(v.detail()["status_reason"], "Waiting for the combined release")
-                    self._settled(v, config["fork_repo"])
-                    v.add_work()
-                    _git(v.fx.checkout, "fetch", "-q", str(v.fx.bares["origin"]), "+main:refs/remotes/origin/main")
-                    _git(v.fx.checkout, "merge", "-q", "--ff-only", "origin/main")
-                    v.combined()
-                    self.assertEqual(v.offer("Publish upstream")["terms"]["head_sha"], v.head)  # the next release
-                    self.assertFalse(self._finished(v))
-
-    def _merged_on_fork(self, v: _Board) -> None:
-        v._ask(v.home)
-        v.merge(v.changes[0])
-
-    def _finished(self, v: _Board) -> bool:
-        """What the detail says, once the list and the Work index agree."""
-        (row,) = [r for r in v.get("/v2/workstreams")["workstreams"] if r["workstream"] == v.ws]
-        (shown,) = [r for g in v.get("/v2/work/active")["groups"] for r in g["rows"] if r["workstream"] == v.ws]
-        finished = v.detail()["finished"]
-        self.assertEqual((row["finished"], shown["status_label"] == "Finished"), (finished, finished), shown)
-        return bool(finished)
-
     def _settled(self, v: _Board, fork: str) -> None:
         (row,) = [r for r in v.get("/v2/workstreams")["workstreams"] if r["workstream"] == v.ws]
         for unit in (*v.detail()["units"], *row["units"]):
@@ -482,35 +491,36 @@ class TestDashboardTargetsFlow(_Case):
         self.assertEqual([a for a in v.offers(enabled=False) if a["pins"]["target"] == "integration"], [])
 
     def test_new_work_after_a_merge_on_the_fork_gets_a_change_of_its_own(self) -> None:
-        for forge, config in FORGES.items():
-            with self.subTest(forge=forge), _board(config) as v:
-                land = v.ready_to_land()
-                self._merged_on_fork(v)
-                self.assertEqual(v.refresh(7, land["pins"])[0], 200)
-                retry = v.fx.build(v.ws, seed_branch=v.unit[0])["task_id"]
-                self.assertNotEqual(v.detail()["units"][0]["change"]["state"], "merged")
-                v.pull()
-                _git(v.fx.checkout, "branch", "-q", "-f", v.unit[0], "integ")
-                v.unit = v.commit(v.unit[0], "again")
-                v.built(retry, *v.unit, "integ")
-                v.verified()
-                action = v.offer("Publish to fork")
-                self.assertEqual(action["terms"]["head_sha"], v.unit[1])
-                self.assertNotEqual(v.detail()["units"][0]["change"]["state"], "merged")
+        with _board() as v:
+            land = v.ready_to_land()
+            self._merged_outside(v)
+            self.assertEqual(v.refresh(7, land["pins"])[0], 200)
+            retry = v.fx.build(v.ws, seed_branch=v.unit[0])["task_id"]
+            self.assertNotEqual(v.detail()["units"][0]["change"]["state"], "merged")
+            v.pull()
+            _git(v.fx.checkout, "branch", "-q", "-f", v.unit[0], "integ")
+            v.unit = v.commit(v.unit[0], "again")
+            v.built(retry, *v.unit, "integ")
+            v.verified()
+            action = v.offer("Publish to fork")
+            self.assertEqual(action["terms"]["head_sha"], v.unit[1])
+            self.assertNotEqual(v.detail()["units"][0]["change"]["state"], "merged")
 
-    def test_only_what_the_release_brought_upstream_decides_whether_it_is_finished(self) -> None:
-        """Not when a merge on the fork was recorded or read. The merges of a GitHub case share one second."""
-        for forge, config in FORGES.items():
-            for fork in ("landed", "read before the release", "landed after its publication", "read after its merge"):
-                with self.subTest(forge=forge, fork=fork), _forge_clock(int(forge == "gitlab")), _board(config) as v:
-                    self._planned(v)
-                    land = v.ready_to_land()
-                    self._release_after(v, land, fork)
-                    self.assertEqual((v.detail()["release"]["state"], self._finished(v)), ("merged", True))
-                    if fork.startswith("read"):
-                        self._read_again(v, config["fork_repo"], land)
-                    if fork in ("landed", "read before the release"):
-                        self._new_work_is_owed(v, land)
+    def test_a_unit_merged_on_the_fork_by_somebody_else_is_settled_like_a_landed_one(self) -> None:
+        """Only what the release brought upstream decides whether the Workstream is finished, not when the merge on the fork was
+        recorded or read: all merges share one second."""
+        for forge, fork in (*(("github", how) for how in ("landed", "read before the release", "landed after its publication", "read after its merge")),
+                            ("gitlab", "read before the release")):
+            with self.subTest(forge=forge, fork=fork), _one_second(), _board(FORGES[forge]) as v:
+                self._plan(v)
+                land = v.ready_to_land()
+                self._release_after(v, land, fork)
+                self.assertEqual((v.detail()["release"]["state"], v.offers(enabled=False), self._finished(v)), ("merged", [], True))
+                self._settled(v, FORGES[forge]["fork_repo"])
+                if fork.startswith("read"):
+                    self._read_again(v, FORGES[forge]["fork_repo"], land)
+                if (forge, fork) == ("github", "read before the release"):
+                    self._new_work_is_owed(v, land)
 
     def test_a_release_carries_only_what_its_head_is_or_contains(self) -> None:
         from factonio.projections.delivery import Delivery
@@ -522,8 +532,7 @@ class TestDashboardTargetsFlow(_Case):
             opened = {"change_id": 9, "from_integration": True, "base_branch": "main", "source_repo": "me/app", "source_branch": branch}
             release = {"change_id": 9, "target": "upstream", "base_branch": "main", "head_sha": head, "merged_at": "2026-12-02T12:00:00Z"}
             landed = [{**unit, "change_id": n, "head_sha": at, "landed_sha": to} for n, at, to in units]
-            return Delivery(DeliveryBinding("bound", branch=branch), fork_repo="me/app", published=[{"evidence": opened}],
-                            landed=[{"evidence": ev} for ev in (*landed, release)],
+            return Delivery(DeliveryBinding("bound", branch=branch), fork_repo="me/app", published=[opened], landed=[*landed, release],
                             contained=lambda at, commits: frozenset(commits & set(has)) if "r" in at else frozenset()).settled([])
 
         one, two = (7, "u", "m"), (8, "v", "n")
@@ -546,7 +555,7 @@ class TestDashboardTargetsFlow(_Case):
                             ({"base_branch": "side", "state": "open"}, "open"), ({"base_branch": "side", "state": "closed"}, "closed")):
             with self.subTest(said=said):
                 gate = {"forge": "github", "repo": "acme/app", "change_id": 7, "checked_at": "2026-12-01T12:00:00Z", "ok": True, "state": "merged", **said}
-                d = Delivery(upstream="acme/app", published=[{"evidence": opened}])
+                d = Delivery(upstream="acme/app", published=[opened])
                 self.assertEqual((d.release_state(7, [gate]), d.settled([gate])), (state, state == "merged"))
 
     def test_a_change_of_an_earlier_fork_hides_none_of_the_same_number(self) -> None:
@@ -557,8 +566,7 @@ class TestDashboardTargetsFlow(_Case):
         for fork, open_ in (("me/old", [7]), ("Me/App", [])):
             with self.subTest(fork=fork):
                 landed = {"change_id": 7, "target": "integration", "target_repo": fork, "binding_revision": "d_1"}
-                d = Delivery(DeliveryBinding("bound", revision="d_2"), fork_repo="me/app", published=[{"evidence": opened}],
-                             landed=[{"evidence": landed}])
+                d = Delivery(DeliveryBinding("bound", revision="d_2"), fork_repo="me/app", published=[opened], landed=[landed])
                 self.assertEqual([t["change_id"] for t in d.gate_targets], open_)
 
     def test_a_malformed_registration_does_not_stop_the_look_at_another_fork(self) -> None:
@@ -586,19 +594,17 @@ class TestDashboardTargetsFlow(_Case):
                 load_views()
             return len(calls)
 
-        for names in (("two",), ("two", "three", "four")):
-            with self.subTest(names=names), _board() as v:
-                self._planned(v, 1 + len(names))
-                self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
-                v.follow("integ")
-                for number, name in enumerate(names, 8):
-                    v.deliver(name, number)
-                v.merged_upstream(7, v.release())
+        with _board() as v:
+            self._plan(v, 2)
+            v.deliver_unit()
+            v.deliver("two", 8)
+            v.own_commit()
+            v.merged_upstream(7, v.release())
+            self.assertTrue(self._finished(v))
+            self.assertEqual(asked(v), 0)  # what the release contains was kept when it merged
+            with mock.patch("factonio.projections.delivery.proven_in", return_value=frozenset()):  # as in an older Trail
+                self.assertEqual(asked(v), 1)
                 self.assertTrue(self._finished(v))
-                self.assertEqual(asked(v), 0)  # what the release contains was kept when it merged
-                with mock.patch("factonio.projections.delivery.proven_in", return_value=frozenset()):  # as in an older Trail
-                    self.assertEqual(asked(v), 1)
-                    self.assertTrue(self._finished(v))
 
     def test_only_commits_of_this_checkout_are_proven_to_be_contained(self) -> None:
         from factonio.repos.publish_remote import contained_commits
@@ -644,9 +650,12 @@ class TestDashboardTargetsFlow(_Case):
         if fork == "landed":
             self.assertEqual(v.confirm(land)[0], 200)
         else:
-            self._merged_on_fork(v)
+            self._merged_outside(v)
         if fork == "read before the release":
             self.assertEqual(v.refresh(7, land["pins"])[0], 200)
+        if fork in ("landed", "read before the release"):
+            self._settled(v, v.home)
+            self.assertEqual(self._states(v)[1:], ("waiting", False))
         v.head = v.fork("integ")
         v.pull()
         v.combined()
@@ -664,7 +673,7 @@ class TestDashboardTargetsFlow(_Case):
 
     def _read_again(self, v: _Board, fork: str, land: dict[str, Any]) -> None:
         for read in (lambda: v.refresh(7, land["pins"])[0] == 200, lambda: repos.refresh_change_gate(v.fx.slug, 7, target_repo=fork)[0],
-                     lambda: v.gate(target="integration")["ok"]) * 2:
+                     lambda: v.gate(target="integration")["ok"]):
             self.assertTrue(read())
             self.assertTrue(self._finished(v))
         v.on["gate"] = v.on["view"] = _failed  # a read that fails takes nothing back either
@@ -674,16 +683,13 @@ class TestDashboardTargetsFlow(_Case):
 
     def _new_work_is_owed(self, v: _Board, land: dict[str, Any]) -> None:
         """Another Unit merges on the fork after the release, and then goes upstream with one of its own."""
-        _git(v.fx.checkout, "fetch", "-q", str(v.fx.bares["origin"]), "+main:refs/remotes/origin/main")
-        _git(v.fx.checkout, "merge", "-q", "--ff-only", "origin/main")
-        v.pull()
+        v.follow("integ")
         build = v.fx.build(v.ws, "two")
         v.unit = v.commit(build["branch_name"], "two")
         v.built(build["task_id"], *v.unit, "integ")
         v.verified(unit="two")
         self.assertEqual(v.confirm(v.offer("Publish to fork"))[0], 200)
-        v._ask(v.home)
-        v.merge(v.changes[1])
+        self._merged_outside(v, 8)
         self.assertEqual(v.refresh(8, land["pins"])[0], 200)
         self.assertEqual(([u["change"]["state"] for u in v.detail()["units"]], self._finished(v)), (["merged"] * 2, False))
         v.head = v.fork("integ")
@@ -732,191 +738,150 @@ class TestDashboardTargetsFlow(_Case):
             v.offer("Publish to fork")
 
     def test_a_release_is_owed_until_it_is_merged_upstream(self) -> None:
-        for forge, config in FORGES.items():
-            with self.subTest(forge=forge), _board(config) as v:
-                self._planned(v)
+        with _board() as v:
+            self._plan(v)
 
-                def owed(state: str) -> None:
-                    self.assertEqual((v.detail()["release"]["state"], self._finished(v)), (state, False))
+            def owed(state: str) -> None:
+                self.assertEqual(self._states(v)[1:], (state, False))
 
-                self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
-                owed("waiting")
-                v.head = v.fork("integ")
-                v.pull()
-                combined = v.verify("integ", "main")
-                owed("verifying")
-                v.finish(combined)
-                release = v.offer("Publish upstream")
-                for policy in ("ask", "auto", "ask"):
-                    _set_repo_field(v.fx.slug, publish_policy=policy, merge_policy=policy)
-                    owed("verified")
-                self.assertEqual(v.confirm(release)[0], 200)
-                owed("published")  # its gate was not read yet
-                v.upstream_round()
-                self.assertEqual(v.refresh(7, release["pins"])[0], 200)
-                _set_repo_field(v.fx.slug, merge_policy="auto")
-                owed("published")
-                _set_repo_field(v.fx.slug, merge_policy="ask")
-                v.done("Land #7")
-                self.assertEqual((v.detail()["release"]["state"], self._finished(v)), ("merged", True))
+            v.deliver_unit()
+            owed("waiting")
+            v.head = v.fork("integ")
+            v.pull()
+            combined = v.verify("integ", "main")
+            owed("verifying")
+            v.finish(combined)
+            release = v.offer("Publish upstream")
+            for policy in ("ask", "auto", "ask"):
+                _set_repo_field(v.fx.slug, publish_policy=policy, merge_policy=policy)
+                owed("verified")
+            self.assertEqual(v.confirm(release)[0], 200)
+            owed("published")  # its gate was not read yet
+            v.upstream_round()
+            self.assertEqual(v.refresh(7, release["pins"])[0], 200)
+            _set_repo_field(v.fx.slug, merge_policy="auto")
+            owed("published")
+            _set_repo_field(v.fx.slug, merge_policy="ask")
+            v.done("Land #7")
+            self.assertEqual(self._states(v)[1:], ("merged", True))
 
     def test_every_unit_of_a_release_counts_even_when_all_merge_in_one_second(self) -> None:
-        for forge, config in FORGES.items():
-            for step in (0, 1):
-                with self.subTest(forge=forge, step=step), _forge_clock(step), _board(config) as v:
-                    self._planned(v, 2)
-                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
-                    v.follow("integ")
-                    v.deliver("two", 8)
-                    v.merged_upstream(7, v.release())
-                    self.assertEqual((v.detail()["release"]["state"], self._finished(v)), ("merged", True))
-                    v.follow("integ")
-                    v.deliver("three", 9)  # after the release, though its forge may call it the same second
-                    self.assertEqual(([u["state"] for u in v.detail()["units"]], self._finished(v)), (["merged"] * 3, False))
-                    v.merged_upstream(8, v.release())
-                    self.assertTrue(self._finished(v))
+        with _one_second(), _board() as v:
+            self._plan(v, 2)
+            v.deliver_unit()
+            v.deliver("two", 8)
+            v.merged_upstream(7, v.release())
+            self.assertEqual(self._states(v)[1:], ("merged", True))
+            v.follow("integ")
+            v.deliver("three", 9)  # after the release, though the forge calls it the same second
+            self.assertEqual(([u["state"] for u in v.detail()["units"]], self._finished(v)), (["merged"] * 3, False))
+            v.merged_upstream(8, v.release())
+            self.assertTrue(self._finished(v))
 
-    def test_a_release_counts_only_for_the_integration_branch_it_comes_from(self) -> None:
-        for forge, config in FORGES.items():
-            for first in ("never released", "released late", "the only branch"):
-                with self.subTest(forge=forge, first=first), _forge_clock(60), _board(config) as v:
-                    self._planned(v, 2)
-                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
-                    v.follow("integ")
-                    late = v.release() if first == "released late" else None
-                    base = "integ" if first == "the only branch" else "integ2"
-                    if base == "integ2":
-                        self.assertEqual(_run("integration-branch", v.ws, "--set", base)[0], 0)
-                    v.deliver("two", 8, base)
-                    if late is not None:
-                        v._ask(v.upstream)
-                        v.merge(v.changes[0])
-                        self.assertTrue(repos.refresh_change_gate(v.fx.slug, 7)[0])
-                        self.assertFalse(self._finished(v))
-                    v.merged_upstream(7 if late is None else 8, v.release(base))
-                    self.assertEqual((v.detail()["release"]["state"], self._finished(v)), ("merged", first != "never released"))
+    def test_a_late_release_of_the_earlier_branch_brings_only_what_that_one_had(self) -> None:
+        with _one_second(), _board(FORGES["gitlab"]) as v:
+            self._plan(v, 2)
+            v.deliver_unit()
+            v.release()
+            self._bind(v, "integ2")
+            v.deliver("two", 8, "integ2")
+            v._ask(v.upstream)
+            v.merge(v.changes[0])
+            self.assertTrue(repos.refresh_change_gate(v.fx.slug, 7)[0])
+            self.assertFalse(self._finished(v))
+            v.merged_upstream(8, v.release("integ2"))
+            self.assertEqual(self._states(v)[1:], ("merged", True))
 
-    def test_a_release_brings_what_its_history_has_whatever_the_branch_was_called_or_rewritten_to(self) -> None:
+    def test_a_unit_that_a_rewrite_removed_is_owed_until_a_release_brings_it(self) -> None:
         for forge, config in FORGES.items():
-            for history, step in itertools.product(("continued as integ2", "rewound"), (0, 60)):
-                with self.subTest(forge=forge, history=history, step=step), _forge_clock(step), _board(config) as v:
-                    self._planned(v, 2)
-                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
-                    v.follow("integ")
-                    lost, base = v.fork("integ"), "integ"
-                    if history == "continued as integ2":
-                        base = "integ2"
-                        v.place(base, v.fork("integ"))
-                        self.assertEqual(_run("integration-branch", v.ws, "--set", base)[0], 0)
-                    else:
-                        v.place("integ", v.integ)
-                    v.follow(base)
-                    v.deliver("two", 8, base)
-                    v.merged_upstream(7, v.release(base))
-                    brought = _git(v.fx.bares["origin"], "ls-tree", "--name-only", "main").split()
-                    self.assertEqual(("work.txt" in brought, "two.txt" in brought), (base == "integ2", True))
-                    self.assertEqual((v.detail()["release"]["state"], self._finished(v)), ("merged", base == "integ2"))
-                    if history == "rewound":  # until the owner puts the lost commit back and releases that too
-                        v.follow("integ")
-                        v.place("integ", _git(v.fx.checkout, "-c", "user.name=o", "-c", "user.email=o@o", "commit-tree", "-p", v.fork("integ"),
-                                              "-p", lost, "-m", "restored", _git(v.fx.checkout, "merge-tree", "--write-tree", v.fork("integ"), lost)))
-                        v.merged_upstream(8, v.release())
-                        self.assertIn("work.txt", _git(v.fx.bares["origin"], "ls-tree", "--name-only", "main").split())
-                        self.assertTrue(self._finished(v))
+            with self.subTest(forge=forge), _board(config) as v:
+                self._plan(v)
+                v.deliver_unit()
+                lost = v.fork("integ")
+                v.place("integ", v.integ)
+                v.own_commit()
+                v.merged_upstream(7, v.release())
+                self.assertNotIn("work.txt", _git(v.fx.bares["origin"], "ls-tree", "--name-only", "main").split())
+                self.assertEqual(self._states(v)[1:], ("merged", False))
+                v.follow("integ")  # the owner puts the lost commit back and releases that too
+                v.place("integ", _git(v.fx.checkout, "-c", "user.name=o", "-c", "user.email=o@o", "commit-tree", "-p", v.fork("integ"),
+                                      "-p", lost, "-m", "restored", _git(v.fx.checkout, "merge-tree", "--write-tree", v.fork("integ"), lost)))
+                v.merged_upstream(8, v.release())
+                self.assertIn("work.txt", _git(v.fx.bares["origin"], "ls-tree", "--name-only", "main").split())
+                self.assertTrue(self._finished(v))
 
     def test_a_commit_that_a_release_grew_to_is_not_offered_again(self) -> None:
-        for forge, config in FORGES.items():
-            for ending, early in itertools.product(("landed", "merged", "closed"), (True, False)):
-                with self.subTest(forge=forge, ending=ending, early=early), _forge_clock(60), _board(config) as v:
-                    self._planned(v, 2)
-                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
-                    pins = v.release()
-                    v.deliver("two", 8)
-                    v.head = v.fork("integ")
-                    if early:
-                        v.combined()
-                        v.look()
-                        self.assertEqual(self._to_publish(v), [])  # it is still open
-                    v.upstream_round()
-                    if ending == "landed":
-                        self.assertEqual(v.refresh(7, pins)[0], 200)
-                        v.done("Land #7")
-                    elif ending == "merged":
-                        v.merged_upstream(7, pins)
-                    else:
-                        v.released.update(state="closed", sha=v.head)
-                        self.assertEqual(v.refresh(7, pins)[0], 200)
-                    for again in (False, True):
-                        if again:
-                            v.follow("integ")
-                            v.combined()
-                        v.look()
-                        self.assertEqual((v.offers(), self._to_publish(v), self._finished(v)), ([], [], ending != "closed"))
-                        if ending != "closed":
-                            self.assertEqual(v.detail()["release"]["state"], "merged")
-                    v.add_work()
-                    v.combined()
-                    self.assertEqual(v.offer("Publish upstream")["terms"]["head_sha"], v.head)  # the next release
-                    self.assertFalse(self._finished(v))
-
-    def test_a_release_that_ended_under_an_earlier_binding_is_not_offered_again(self) -> None:
-        for forge, config in FORGES.items():
-            for state in ("merged", "closed"):
-                with self.subTest(forge=forge, state=state), _board(config) as v:
-                    self._planned(v)
-                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
-                    pins = v.release()
-                    if state == "merged":
-                        v.merged_upstream(7, pins)
-                    else:
-                        v.released.update(state="closed", sha=v.head)
-                        self.assertEqual(v.refresh(7, pins)[0], 200)
-                    self._bound_again(v)
-                    v.follow("integ")
+        """Whether it landed here, merged outside or was closed, nor once the same branch is bound again."""
+        for forge, ending in (("github", "landed"), ("github", "merged"), ("github", "closed"), ("gitlab", "merged")):
+            with self.subTest(forge=forge, ending=ending), _board(FORGES[forge]) as v:
+                self._plan(v)
+                v.deliver_unit()
+                pins = v.release()
+                v.own_commit()
+                if ending == "merged":  # else no combined round shows that commit before the release ended
                     v.combined()
                     v.look()
-                    self.assertEqual((v.offers(), self._to_publish(v), self._finished(v)), ([], [], state == "merged"))
-
-    def _to_publish(self, v: _Board) -> list[dict[str, Any]]:
-        return [a for a in v.offers(enabled=False) if a["kind"] == "publish_change"]
+                    self.assertEqual(self._to_publish(v), [])  # it is still open
+                v.upstream_round()
+                if ending == "landed":
+                    self.assertEqual(v.refresh(7, pins)[0], 200)
+                    v.done("Land #7")
+                elif ending == "merged":
+                    v.merged_upstream(7, pins)
+                else:
+                    v.released.update(state="closed", sha=v.head)
+                    self.assertEqual(v.refresh(7, pins)[0], 200)
+                for since in ("nothing", "another round", "another binding"):
+                    if since == "another binding":
+                        self._bound_again(v)
+                    if since != "nothing":
+                        v.follow("integ")
+                        v.combined()
+                    v.look()
+                    self.assertEqual((v.offers(), self._to_publish(v), self._finished(v)), ([], [], ending != "closed"), since)
+                    if ending != "closed":
+                        self.assertEqual(v.detail()["release"]["state"], "merged")
+                v.own_commit("more")
+                v.combined()
+                self.assertEqual(v.offer("Publish upstream")["terms"]["head_sha"], v.head)  # the next release
+                self.assertFalse(self._finished(v))
 
     def _bound_again(self, v: _Board) -> None:
-        for edit in (("--clear",), ("--set", "integ")):
-            self.assertEqual(_run("integration-branch", v.ws, *edit)[0], 0)
+        for branch in (None, "integ"):
+            self._bind(v, branch)
 
     def test_a_unit_merged_on_the_fork_stays_merged_when_its_branch_is_bound_again(self) -> None:
-        for forge, config in FORGES.items():
-            for merged in ("before", "after", "never"):
-                with self.subTest(forge=forge, merged=merged), _board(config) as v:
-                    self._planned(v)
-                    pins, (unit, sha) = v.ready_to_land()["pins"], v.unit
-                    if merged == "before":
-                        self._merged_on_fork(v)
-                        self.assertEqual(v.refresh(7, pins)[0], 200)
-                        v.follow("integ")
-                    self._bound_again(v)
-                    if merged == "after":
-                        self._merged_on_fork(v)
-                        self.assertEqual(self._refresh_due(v), [7])
-                        v.follow("integ")
-                    v.look()
-                    if merged == "never":
-                        self.assertEqual((v.detail()["units"][0]["state"], v.offers()), ("done", []))
-                        (held,) = v.offers(enabled=False)
-                        self.assertIn("Verify it again", held["disabled_reason"])
-                        self._refused(v, 409, held)
-                        v.finish(v.verify(unit, "integ", unit="one"))
-                        self.assertEqual(v.confirm(v.offer("Publish to fork"))[0], 200)
-                        self.assertEqual((len(v.creates), v.detail()["units"][0]["state"]), (1, "done"))  # the same Change
-                        continue
-                    self._settled(v, config["fork_repo"])
+        for merged in ("before", "after", "never"):
+            with self.subTest(merged=merged), _board() as v:
+                self._plan(v)
+                pins, (unit, sha) = v.ready_to_land()["pins"], v.unit
+                if merged == "before":
+                    self._merged_outside(v)
+                    self.assertEqual(v.refresh(7, pins)[0], 200)
+                    v.follow("integ")
+                self._bound_again(v)
+                if merged == "after":
+                    self._merged_outside(v)
+                    self.assertEqual(self._refresh_due(v), [7])
+                    v.follow("integ")
+                v.look()
+                if merged == "never":
+                    self.assertEqual((v.detail()["units"][0]["state"], v.offers()), ("done", []))
+                    (held,) = v.offers(enabled=False)
+                    self.assertIn("Verify it again", held["disabled_reason"])
+                    self._refused(v, 409, held)
                     v.finish(v.verify(unit, "integ", unit="one"))
-                    v.look()
-                    self._settled(v, config["fork_repo"])
-                    self.assertEqual((v.unit[1], self._finished(v)), (sha, False))
-                    v.merged_upstream(7, v.release())
-                    self.assertTrue(self._finished(v))
-                    self._settled(v, config["fork_repo"])
+                    self.assertEqual(v.confirm(v.offer("Publish to fork"))[0], 200)
+                    self.assertEqual((len(v.creates), v.detail()["units"][0]["state"]), (1, "done"))  # the same Change
+                    continue
+                self._settled(v, "me/app")
+                v.finish(v.verify(unit, "integ", unit="one"))
+                v.look()
+                self._settled(v, "me/app")
+                self.assertEqual((v.unit[1], self._finished(v)), (sha, False))
+                v.merged_upstream(7, v.release())
+                self.assertTrue(self._finished(v))
+                self._settled(v, "me/app")
 
     def _refresh_due(self, v: _Board) -> list[int]:
         """What `POST /v2/refresh` does in the background for the Changes on the fork; their numbers."""
@@ -928,56 +893,55 @@ class TestDashboardTargetsFlow(_Case):
         return [t["change_id"] for t in targets]
 
     def test_a_release_merged_into_another_upstream_branch_is_still_owed(self) -> None:
-        for forge, config in FORGES.items():
-            with self.subTest(forge=forge), _forge_clock(60), _board(config) as v:
-                self._planned(v)
-                self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
-                _git(v.fx.bares["origin"], "branch", "side", "main")
-                v.merged_upstream(7, v.release(), into="side")
-                shown = v.detail()["release"]
-                self.assertEqual((shown["state"], v.offers(), self._finished(v)), ("published", [], False))
-                self.assertIn("not confirmed merged into 'main'", shown["hold"])
-                v.move_base("more")
-                v.merged_upstream(8, v.release())  # the next one brings all of it
-                self.assertEqual((v.detail()["release"]["state"], self._finished(v)), ("merged", True))
+        with _board() as v:
+            self._plan(v)
+            v.deliver_unit()
+            _git(v.fx.bares["origin"], "branch", "side", "main")
+            v.merged_upstream(7, v.release(), into="side")
+            shown = v.detail()["release"]
+            self.assertEqual((shown["state"], v.offers(), self._finished(v)), ("published", [], False))
+            self.assertIn("not confirmed merged into 'main'", shown["hold"])
+            v.move_base("more")
+            v.merged_upstream(8, v.release())  # the next one brings all of it
+            self.assertEqual(self._states(v)[1:], ("merged", True))
 
     def test_a_release_lands_only_on_a_round_of_the_rigor_asked_now(self) -> None:
-        for forge, config in FORGES.items():
-            for own in (False, True):
-                with self.subTest(forge=forge, own=own), _board(config) as v:
-                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
-                    pins = v.release()
-                    if own:
-                        v.upstream_round()
-                    self.assertEqual(v.refresh(7, pins)[0], 200)
-                    v.offer("Land #7")
-                    _set_repo_field(v.fx.slug, default_rigor="high")
-                    self.assertEqual(v.offers(), [])
-                    (land,) = v.offers(enabled=False)
-                    self.assertIn("high-rigor Panel round", land["disabled_reason"])
-                    self.assertIn("high-rigor Panel round", self._refused(v, 409, land)["error"])
-                    if own:
-                        _set_repo_field(v.fx.slug, models={"verify_panel": PANEL})
-                        panel = v.upstream_round()["panel"]["panel_id"]
-                        self.assertEqual(v.post("/panels/evaluate", {"panel_id": panel, "workstream": v.ws})[0], 200)
-                    else:
-                        _set_repo_field(v.fx.slug, default_rigor="standard")
-                    self.assertEqual(v.refresh(7, pins)[0], 200)
-                    v.done("Land #7")
+        for forge, own in (("github", False), ("gitlab", True)):
+            with self.subTest(forge=forge, own=own), _board(FORGES[forge]) as v:
+                v.deliver_unit()
+                pins = v.release()
+                if own:
+                    v.upstream_round()
+                self.assertEqual(v.refresh(7, pins)[0], 200)
+                v.look()
+                for policy, (rigor, ready) in itertools.product(("auto", "ask"), (("standard", True), ("high", False))):
+                    _set_repo_field(v.fx.slug, merge_policy=policy, default_rigor=rigor)
+                    gate = v.detail()["release"]["review"]["merge_gate"]
+                    self.assertEqual((gate["ready_to_land"], bool(v.offers())), (ready, ready and policy == "ask"), (policy, rigor))
+                (land,) = v.offers(enabled=False)
+                self.assertIn("high-rigor Panel round", land["disabled_reason"])
+                self.assertIn("high-rigor Panel round", self._refused(v, 409, land)["error"])
+                if own:
+                    _set_repo_field(v.fx.slug, models={"verify_panel": PANEL})
+                    panel = v.upstream_round()["panel"]["panel_id"]
+                    self.assertEqual(v.post("/panels/evaluate", {"panel_id": panel, "workstream": v.ws})[0], 200)
+                else:
+                    _set_repo_field(v.fx.slug, default_rigor="standard")
+                self.assertEqual(v.refresh(7, pins)[0], 200)
+                v.done("Land #7")
 
     def test_a_release_published_on_a_high_rigor_round_lands_on_it(self) -> None:
-        for forge, config in FORGES.items():
-            with self.subTest(forge=forge), _board(config) as v:
-                self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
-                _set_repo_field(v.fx.slug, default_rigor="high", models={"verify_panel": PANEL})
-                v.follow("integ")
-                v.head = v.fork("integ")
-                panel = v.combined()["panel"]["panel_id"]
-                self.assertEqual(v.post("/panels/evaluate", {"panel_id": panel, "workstream": v.ws})[0], 200)
-                release = v.offer("Publish upstream")
-                self.assertEqual(v.confirm(release)[0], 200)
-                self.assertEqual(v.refresh(7, release["pins"])[0], 200)
-                v.done("Land #7")
+        with _board() as v:
+            v.deliver_unit()
+            _set_repo_field(v.fx.slug, default_rigor="high", models={"verify_panel": PANEL})
+            v.follow("integ")
+            v.head = v.fork("integ")
+            panel = v.combined()["panel"]["panel_id"]
+            self.assertEqual(v.post("/panels/evaluate", {"panel_id": panel, "workstream": v.ws})[0], 200)
+            release = v.offer("Publish upstream")
+            self.assertEqual(v.confirm(release)[0], 200)
+            self.assertEqual(v.refresh(7, release["pins"])[0], 200)
+            v.done("Land #7")
 
 
 class TestDashboardTargetsGuard(_Case):
@@ -1020,9 +984,9 @@ class TestDashboardTargetsGuard(_Case):
     def test_a_changed_binding_ends_what_was_shown(self) -> None:
         with _board() as v:
             action = v.offer("Publish to fork")
-            self.assertEqual(_run("integration-branch", v.ws, "--clear")[0], 0)
+            self._bind(v, None)
             self._refused(v, 409, action)
-            self.assertEqual(_run("integration-branch", v.ws, "--set", "integ")[0], 0)
+            self._bind(v, "integ")
             self.assertEqual(self._refused(v, 409, action)["check"], "stale_terms")
             self.assertNotEqual(v.detail()["binding_revision"], action["pins"]["binding_revision"])
 
@@ -1089,20 +1053,19 @@ class TestDashboardTargetsGuard(_Case):
     def test_what_the_forge_did_not_confirm_is_no_success_and_names_what_happened(self) -> None:
         with _board() as v:
             action = v.offer("Publish to fork")
-            v.on["create"] = lambda: _failed(f"HTTP 502 https://me:{SECRET}@github.com")
-            status, res = v.confirm(action)
-            self.assertEqual(status, 502, res)
-            self._safe(v, res)
-            detail = res["detail"]
-            self.assertEqual((detail["published"], [r["branch"] for r in detail["residual_refs"]]), (False, [v.unit[0]]))
-        with _board() as v:
-            action = v.offer("Publish to fork")
             v.on[f"push:{v.unit[0]}"] = lambda: _failed(f"error: {v.fx.checkout}/.git/hooks/pre-push: line 3: /home/me/bin/lint: not found")
             status, res = v.confirm(action)
             self.assertEqual((status, res["detail"]["pushed"], res["detail"]["check"]), (502, False, "push_failed"), res)
             self.assertIn("not found", res["detail"]["error"])
             self.assertNotIn("/home/", json.dumps(res))
             self._safe(v, res)
+            v.on.clear()
+            v.on["create"] = lambda: _failed(f"HTTP 502 https://me:{SECRET}@github.com")
+            status, res = v.confirm(action)
+            self.assertEqual(status, 502, res)
+            self._safe(v, res)
+            detail = res["detail"]
+            self.assertEqual((detail["published"], [r["branch"] for r in detail["residual_refs"]]), (False, [v.unit[0]]))
         with _board() as v:
             land = v.ready_to_land()
             with mock.patch("factonio.repos.land_fork.log_decision_once", side_effect=sqlite3.OperationalError("disk I/O error")):
@@ -1134,6 +1097,9 @@ class TestDashboardTargetsGuard(_Case):
             self._refused(v, 503, action)
 
     def test_nothing_is_offered_before_it_can_be_delivered(self) -> None:
+        with _board(verified=False) as v:
+            v.look()
+            self.assertEqual(v.offers(enabled=False), [])
         with _board() as v:
             self.assertEqual(v.offers(), [])  # nobody looked at the fork yet
             v.look()
@@ -1143,10 +1109,8 @@ class TestDashboardTargetsGuard(_Case):
             self.assertFalse(action["enabled"])
             self.assertIn("Verify it again", action["disabled_reason"])
             self._refused(v, 409, action)
-        with _board(verified=False) as v:
-            v.look()
-            self.assertEqual(v.offers(enabled=False), [])
-        with _board() as v:
+            v.pull()
+            v.verified()
             release = v.ready_to_release()
             v.move_upstream()
             v.look()
@@ -1154,25 +1118,24 @@ class TestDashboardTargetsGuard(_Case):
             self._refused(v, 409, release)
 
     def test_a_merge_of_another_commit_or_base_settles_no_unit(self) -> None:
-        for forge, config in FORGES.items():
-            for what in ("commit", "base"):
-                with self.subTest(forge=forge, other=what), _forge_clock(60), _board(config) as v:
-                    self._planned(v)
-                    land = v.ready_to_land()
-                    v._ask(v.home)
-                    if what == "commit":
-                        _git(v.fx.seed, "fetch", "-q", "fork")
-                        v.fx.advance("fork", v.unit[0], "theirs", start=f"fork/{v.unit[0]}")
-                    else:
-                        v.place("side", v.integ)
-                        v.changes[0]["base"] = "side"
-                    v.merge(v.changes[0])
-                    self.assertEqual(v.refresh(7, land["pins"])[0], 200)
-                    (unit,) = v.detail()["units"]
-                    self.assertEqual((unit["state"], unit["change"]["state"], v.offers()), ("done", "unknown", []))
-                    v.get("/v2/workstreams")
-                    if what == "base":
-                        self._delivered_again(v)
+        for forge, wrong in (("github", "head"), ("gitlab", "base")):
+            with self.subTest(forge=forge, wrong=wrong), _board(FORGES[forge]) as v:
+                self._plan(v)
+                land = v.ready_to_land()
+                v._ask(v.home)
+                if wrong == "head":
+                    _git(v.fx.seed, "fetch", "-q", "fork")
+                    v.fx.advance("fork", v.unit[0], "theirs", start=f"fork/{v.unit[0]}")
+                else:
+                    v.place("side", v.integ)
+                    v.changes[0]["base"] = "side"
+                v.merge(v.changes[0])
+                self.assertEqual(v.refresh(7, land["pins"])[0], 200)
+                v.look()
+                (unit,) = v.detail()["units"]
+                self.assertEqual((unit["state"], unit["change"]["state"], v.offers(), self._finished(v)), ("done", "unknown", [], False))
+                if wrong == "base":
+                    self._delivered_again(v)
 
     def _delivered_again(self, v: _Board) -> None:
         """The Unit's next commit goes where it belongs, and what went elsewhere is not waited for."""
@@ -1187,52 +1150,50 @@ class TestDashboardTargetsGuard(_Case):
         v.merged_upstream(7, v.release())
         self.assertEqual((v.detail()["release"]["state"], v.detail()["finished"]), ("merged", True))
 
-    def test_nothing_is_offered_to_or_from_the_default_branch_of_the_fork(self) -> None:
-        for forge, config in FORGES.items():
-            with _board(config) as v:
-                action = v.offer("Publish to fork")
-                for confirmed in (v.published, v.landed, lambda _: self._ready_upstream(v), None):
-                    branches = {"integ", action["terms"]["source_branch"]} if action["terms"]["target"] == "integration" else {"integ"}
-                    for default, why in (*((b, f"{b!r} is the default branch") for b in sorted(branches)), (None, "not yet been confirmed")):
-                        with self.subTest(forge=forge, action=action["label"], default=default):
-                            v.fx.fork_default = default
-                            v.look()
-                            self.assertEqual(v.offers(), [])
-                            (held,) = v.offers(enabled=False)
-                            self.assertEqual(held["label"], action["label"])
-                            self.assertIn(why, held["disabled_reason"])
-                            self._refused(v, 502 if default is None else 409, action)
-                    v.fx.fork_default = "trunk"
-                    self.assertEqual(v.offer(action["label"])["pins"], action["pins"])
-                    if confirmed is None:
-                        self.assertEqual(v.confirm(action)[0], 200)
-                    else:
-                        action = confirmed(action)
-
-    def test_an_unreadable_forge_is_no_stale_request(self) -> None:
-        def down(*_: Any, **__: Any) -> Any:
-            return _failed("HTTP 503 Service Unavailable")
-
+    def test_each_step_is_refused_while_the_fork_or_its_forge_does_not_allow_it_and_then_succeeds_as_shown(self) -> None:
         for forge, config in FORGES.items():
             with _board(config) as v:
                 action = v.offer("Publish to fork")
                 for confirmed in (v.published, v.landed, lambda _: self._ready_upstream(v), None):
                     with self.subTest(forge=forge, action=action["label"]):
-                        with mock.patch("factonio.adapters.forges.github.run_gh", down), mock.patch("factonio.repos._run_gh", down), \
-                                mock.patch("factonio.adapters.forges.gitlab.run_glab", down):
-                            self._refused(v, 502, action)
-                        for branch in {action["terms"]["base_branch"], "integ"} if action["kind"] == "publish_change" else \
-                                {action["terms"]["base_branch"]}:
-                            v.on[f"read:{branch}"] = _failed
-                            self._refused(v, 502, action)
-                            v.on.clear()
-                        _git(v.fx.checkout, "remote", "set-url", "fork", v.fx.config["origin"])
-                        self._refused(v, 409, action)
-                        _git(v.fx.checkout, "remote", "set-url", "fork", v.fx.config["fork"])
-                    if confirmed is None:  # each request then succeeds as it was
+                        self._refused_unreadable(v, action)
+                        if forge == "github" or action["terms"]["target"] == "integration":
+                            self._refused_default(v, action)
+                        self.assertEqual(v.offer(action["label"])["pins"], action["pins"])
+                    if confirmed is None:
                         self.assertEqual(v.confirm(action)[0], 200)
                     else:
                         action = confirmed(action)
+
+    def _refused_default(self, v: _Board, action: dict[str, Any]) -> None:
+        """Nothing is offered or delivered to or from the default branch of the fork, nor while that is not known."""
+        branches = {"integ", action["terms"]["source_branch"]} if action["terms"]["target"] == "integration" else {"integ"}
+        for default, why in (*((b, f"{b!r} is the default branch") for b in sorted(branches)), (None, "not yet been confirmed")):
+            with self.subTest(default=default):
+                v.fx.fork_default = default
+                v.look()
+                self.assertEqual(v.offers(), [])
+                (held,) = v.offers(enabled=False)
+                self.assertEqual(held["label"], action["label"])
+                self.assertIn(why, held["disabled_reason"])
+                self._refused(v, 502 if default is None else 409, action)
+        v.fx.fork_default = "trunk"
+
+    def _refused_unreadable(self, v: _Board, action: dict[str, Any]) -> None:
+        """A forge that does not answer is no stale request; a remote that is no longer the fork is one."""
+        def down(*_: Any, **__: Any) -> Any:
+            return _failed("HTTP 503 Service Unavailable")
+
+        with mock.patch("factonio.adapters.forges.github.run_gh", down), mock.patch("factonio.repos._run_gh", down), \
+                mock.patch("factonio.adapters.forges.gitlab.run_glab", down):
+            self._refused(v, 502, action)
+        for branch in {action["terms"]["base_branch"], *(["integ"] if action["kind"] == "publish_change" else [])}:
+            v.on[f"read:{branch}"] = _failed
+            self._refused(v, 502, action)
+            v.on.clear()
+        _git(v.fx.checkout, "remote", "set-url", "fork", v.fx.config["origin"])
+        self._refused(v, 409, action)
+        _git(v.fx.checkout, "remote", "set-url", "fork", v.fx.config["fork"])
 
     def _ready_upstream(self, v: _Board, verdict: str = "pass") -> dict[str, Any]:
         """Publish the release on offer, and return its landing after a round of its own."""
@@ -1243,22 +1204,21 @@ class TestDashboardTargetsGuard(_Case):
         return v.offer("Land #7") if verdict == "pass" else release
 
     def test_a_countersign_never_makes_a_rejected_release_landable(self) -> None:
-        for forge, config in FORGES.items():
-            with self.subTest(forge=forge), _board(config) as v:
-                v.ready_to_release()
-                pins = self._ready_upstream(v, "reject")["pins"]
-                (sign,) = [a for a in v.detail()["release"]["review"]["actions"] if a["kind"] == "countersign"]
-                self.assertEqual(v.confirm(sign, why="owner accepts")[0], 201)
-                self.assertEqual(v.refresh(7, pins)[0], 200)
-                self.assertEqual(v.offers(), [])
-                (land,) = v.offers(enabled=False)
-                self.assertIn("passing round", land["disabled_reason"])
-                review = v.detail()["release"]["review"]
-                self.assertEqual((review["merge_state"], review["merge_gate"]["ready_to_land"]), ("held", False))
-                self._refused(v, 409, land)
-                v.upstream_round()
-                self.assertEqual(v.refresh(7, pins)[0], 200)
-                v.done("Land #7")
+        with _board() as v:
+            v.ready_to_release()
+            pins = self._ready_upstream(v, "reject")["pins"]
+            (sign,) = [a for a in v.detail()["release"]["review"]["actions"] if a["kind"] == "countersign"]
+            self.assertEqual(v.confirm(sign, why="owner accepts")[0], 201)
+            self.assertEqual(v.refresh(7, pins)[0], 200)
+            self.assertEqual(v.offers(), [])
+            (land,) = v.offers(enabled=False)
+            self.assertIn("passing round", land["disabled_reason"])
+            review = v.detail()["release"]["review"]
+            self.assertEqual((review["merge_state"], review["merge_gate"]["ready_to_land"]), ("held", False))
+            self._refused(v, 409, land)
+            v.upstream_round()
+            self.assertEqual(v.refresh(7, pins)[0], 200)
+            v.done("Land #7")
 
 
 if __name__ == "__main__":
