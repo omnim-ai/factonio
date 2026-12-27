@@ -129,7 +129,7 @@ for (const name of Object.keys(SURFACES) as (keyof typeof SURFACES)[]) {
         await tick()
         expect(s.posts().slice(before)).toEqual([[served?.endpoint, { ...served?.pins, ...(why === null ? {} : { why }), confirmed: true }]])
       }
-      expect(said()).toEqual([['success', 'Decision recorded.'], ['success', 'Decision recorded.'], ['success', 'Decision recorded.']])
+      expect(said()).toEqual([['success', 'Hold recorded (decision d_9).'], ['success', 'Decision recorded.'], ['success', 'Decision recorded.']])
     })
 
     test('a request recorded but not delivered is reopened, without a remount, with its recorded feedback; an edited draft stays', async () => {
@@ -226,6 +226,100 @@ describe('a plan decision in Work and the sidebar', () => {
     for (const other of [approve, hold]) expect([find(other, byAttr('data-action', 'open-confirm')), find(other, byAttr('disabled', true)) !== null]).toEqual([null, true])
     s.press(2, 'recheck-recorded')
     expect([normText(s.control(2)), s.choices()]).toEqual(['Recorded, not delivered yet; refreshing\u2026', ['request-changes']])
+  })
+})
+
+describe('a plan receipt with its decision', () => {
+  const ID = 'd_a41bc51e80d2'
+  const STALE = ', but the refresh failed, so what is shown here may be out of date.'
+  const posted = (s: ReturnType<typeof surface>) => s.posts().length
+  /** `nth` choice confirmed in the Inspector, whose reads wait until `end`. */
+  const confirmed = async (nth: number, served: Rec) => {
+    serve([item('plan_decision', PLANS)], detailOf(PLANS))
+    const s = surface('the Inspector', () => ({ ok: true, workstream: WS, decision_id: ID, replayed: false, message: 'Decision recorded.', ...served }))
+    const slow = deferred<void>()
+    gate = slow.promise
+    s.press('plan_decision', 'open-confirm', nth)
+    if (nth === 2) s.type('plan_decision', 'Add a rollback step.', nth)
+    s.press('plan_decision', 'confirm', nth)
+    await settle()
+    const line = () => normText(s.control('plan_decision', nth))
+    const end = async (...paths: string[]) => { failing = paths; slow.resolve(); await settle() }
+    return { ...s, line, end }
+  }
+  const CASES = [
+    [0, {}, 'success', `Approval recorded (decision ${ID})`],
+    [1, {}, 'success', `Hold recorded (decision ${ID})`],
+    [1, { replayed: true }, 'success', `Hold already recorded (decision ${ID}). Nothing new was written`],
+    [2, { delivery: 'delivered', revision_card_id: 't_50973a82' }, 'success', `Request recorded (decision ${ID}). Define Card t_50973a82 delivers your request`],
+    [2, { delivery: 'delivered', revision_card_id: 't_50973a82', replayed: true }, 'success', `Request already recorded (decision ${ID}). No new decision was written. Define Card t_50973a82 delivers your request`],
+    [2, { delivery: 'pending', revision_card_id: null, message: 'Card t_1 is still open. Confirm the same request again to deliver it.' }, 'warning', `Request recorded (decision ${ID}). Delivery to Define is pending`],
+  ] as const
+
+  test('the notice and the inline result name the saved decision, through a failed refresh and Refresh, which only reads', async () => {
+    for (const [nth, served, kind, receipt] of CASES) {
+      env.notifications.length = 0
+      const s = await confirmed(nth, served)
+      const why = 'message' in served ? ` ${served.message}` : ''
+      expect([said(), s.line()]).toEqual([[[kind, `${receipt}.${why}`]], `${receipt}; refreshing\u2026`])
+      await s.end('inbox', 'workstreams')
+      for (let again = 0; again < 2; again++) {
+        expect(s.line()).toBe(`${receipt}${STALE} Refresh`)
+        for (const other of [0, 1, 2].filter(i => i !== nth)) expect(find(s.control('plan_decision', other), byAttr('disabled', true))).not.toBeNull()
+        s.press('plan_decision', 'recheck-recorded', nth)
+        expect(s.line()).toBe(`${receipt}; refreshing\u2026`)
+        await settle()
+      }
+      failing = []
+      s.press('plan_decision', 'recheck-recorded', nth)
+      await settle()
+      expect([s.line(), posted(s)]).toEqual([`${receipt}, but Factonio still offers this decision. It was not sent again. Refresh`, 1])
+    }
+  })
+
+  test('an answer without a decision ID gets none', async () => {
+    for (const [nth, served, receipt] of [[1, {}, 'Decision recorded'], [2, { delivery: 'pending', revision_card_id: null }, 'Recorded, not delivered yet']] as const) {
+      for (const none of [undefined, null, '', 7]) expect((await confirmed(nth, { ...served, decision_id: none })).line()).toBe(`${receipt}; refreshing\u2026`)
+    }
+  })
+
+  /** The Inspector after a confirmed `kind` whose post fails: its alert, its notices, its Refresh and how often it posted. */
+  const failed = async (kind: string, failure: unknown, why?: string) => {
+    env.notifications.length = 0
+    serve(ITEMS, detailOf([...PLANS, PROMISE]))
+    const s = surface('the Inspector', () => Promise.reject(failure))
+    s.press(kind, 'open-confirm')
+    if (why !== undefined) s.type(kind, why)
+    s.press(kind, 'confirm')
+    await settle()
+    const control = s.control(kind)
+    return [normText(get(control, byAttr('role', 'alert'))), said(), find(control, byAttr('data-action', 'recheck-recorded')), posted(s)]
+  }
+  const refused = (code: unknown, message: unknown) => ({ detail: { code, message } })
+
+  test('a refusal keeps its own words, inline and in the notice of a stale one', async () => {
+    const refusal = 'The plan could not be read. This attempt recorded nothing.'
+    for (const [status, code] of [[503, 'store_unavailable'], [409, 'conflict'], [404, 'not_found'], [403, 'forbidden'], [422, 'invalid_request']] as const) {
+      const notices = status === 409 || status === 404 ? [['error', refusal]] : []
+      const body = refused(code, refusal)
+      for (const failure of [{ status, body }, new Error(`${status}: ${JSON.stringify(body)}`)]) {
+        expect(await failed('plan_decision', failure)).toEqual([refusal, notices, null, 1])
+      }
+    }
+  })
+
+  test('no answer, or one without a Factonio refusal, is an unknown write whatever its status, and never a receipt', async () => {
+    const unknown = 'We couldn\u2019t confirm whether your choice was recorded. Check Plan status before trying again.'
+    const bare = [408, 418, 500, 502, 503].flatMap(status => [new Error(`${status}: `), { status, body: '' }])
+    const foreign = ['<html>down</html>', '{"detail":', { detail: 'Service Unavailable' }, refused(' ', 'Down.'), refused('store_unavailable', ' '), { detail: { error: 'Down.' } }].map(body => ({ status: 503, body }))
+    for (const failure of [new Error('socket hang up'), new Error('502: Bad Gateway'), new Error("Error invoking remote method 'hermes:api': Error: 503: "), ...bare, ...foreign]) {
+      expect([failure, await failed('plan_decision', failure)]).toEqual([failure, [unknown, [], null, 1]])
+    }
+    for (const status of [404, 409]) expect(await failed('plan_decision', new Error(`${status}: `))).toEqual([unknown, [['error', unknown]], null, 1])
+  })
+
+  test('another decision without a Factonio refusal still names its HTTP status', async () => {
+    expect(await failed('promise_approval', new Error('503: '), 'It is right.')).toEqual(['Factonio answered HTTP 503.', [], null, 1])
   })
 })
 

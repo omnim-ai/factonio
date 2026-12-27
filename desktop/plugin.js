@@ -2346,6 +2346,27 @@ function laneOf(item) {
 }
 var inLane = (items, lane) => items.filter((i) => laneOf(i) === lane);
 
+// src/desktop/api/planReceipt.ts
+var PLAN_UNCONFIRMED = "We couldn’t confirm whether your choice was recorded. Check Plan status before trying again.";
+var RECORDED = new Map([["approve", "Approval"], ["hold", "Hold"], ["request-changes", "Request"]]);
+var isText = (v) => typeof v === "string" && v.trim() !== "";
+function deliveryOf(answer) {
+  if (answer["delivery"] === "pending")
+    return "Delivery to Define is pending";
+  return answer["delivery"] === "delivered" && isText(answer["revision_card_id"]) ? `Define Card ${answer["revision_card_id"]} delivers your request` : null;
+}
+function planReceipt(choice, answer) {
+  const served = answer ?? {};
+  const what = RECORDED.get(choice);
+  if (what === undefined || !isText(served["decision_id"]))
+    return null;
+  const replayed = served["replayed"] === true;
+  const first = `${what}${replayed ? " already" : ""} recorded (decision ${served["decision_id"]})`;
+  if (choice !== "request-changes")
+    return replayed ? `${first}. Nothing new was written` : first;
+  return [first, replayed ? "No new decision was written" : null, deliveryOf(served)].filter(isText).join(". ");
+}
+
 // src/desktop/api/reads.ts
 var KEPT2 = 32;
 
@@ -2680,21 +2701,28 @@ function fromBody(status, body) {
 var HOST_MESSAGE_RE = /^(\d{3}):\s?([\s\S]*)$/;
 var IPC_PREFIX_RE = /^Error invoking remote method '[^']+': (?:Error:\s*)?/;
 function parseV2Error(err) {
+  const reply = replyOf(err);
+  return reply === null ? NETWORK : fromBody(reply.status, reply.body);
+}
+function isV2Refusal(err) {
+  const body = replyOf(err)?.body;
+  const detail = isRecord(body) ? body["detail"] : undefined;
+  return isRecord(detail) && nonBlank(detail["code"]) && nonBlank(detail["message"]);
+}
+function replyOf(err) {
   if (!isRecord(err))
-    return NETWORK;
-  return isHttpStatus(err["status"]) ? harnessRejection(err["status"], err["body"]) : hostError(err);
+    return null;
+  return isHttpStatus(err["status"]) ? harnessReply(err["status"], err["body"]) : hostReply(err);
 }
-function harnessRejection(status, raw) {
+function harnessReply(status, raw) {
   const body = typeof raw === "string" ? parseJson(raw) ?? raw : raw;
-  return fromBody(status, isRecord(body) ? body : { detail: body });
+  return { status, body: isRecord(body) ? body : { detail: body } };
 }
-function hostError(err) {
+function hostReply(err) {
   const match = typeof err["message"] === "string" ? HOST_MESSAGE_RE.exec(err["message"].replace(IPC_PREFIX_RE, "")) : null;
   const fromMessage = match ? Number(match[1]) : null;
   const status = isHttpStatus(err["statusCode"]) ? err["statusCode"] : fromMessage;
-  if (!isHttpStatus(status))
-    return NETWORK;
-  return fromBody(status, match ? parseJson(match[2] ?? "") : undefined);
+  return isHttpStatus(status) ? { status, body: match ? parseJson(match[2] ?? "") : undefined } : null;
 }
 var QUERY_PARAMS = {
   events: ["since", "wait"],
@@ -2903,9 +2931,16 @@ function receiptOf(kind, result) {
   const said = !DESIGN_DECISION_ACTIONS.has(kind) && typeof r.message === "string" ? r.message.trim().replace(/\.$/, "") : "";
   return said === "" ? "Recorded" : said;
 }
+var planReceiptOf = (action, result) => action.kind === "plan_decision" ? planReceipt(action.pins["choice"], result) : null;
+function failureOf(action, err) {
+  const error = parseV2Error(err);
+  return action.kind === "plan_decision" && !isV2Refusal(err) ? { ...error, message: PLAN_UNCONFIRMED } : error;
+}
 function announceGate(action, result) {
   const r = typeof result === "object" && result !== null ? result : {};
-  const message = typeof r.message === "string" && r.message !== "" ? r.message : `${action.label} · done`;
+  const served = typeof r.message === "string" && r.message !== "" ? r.message : null;
+  const saved = planReceiptOf(action, result);
+  const message = saved === null ? served ?? `${action.label} · done` : [`${saved}.`, ...isUndelivered(result) && served !== null ? [served] : []].join(" ");
   host.notify({ kind: isUndelivered(result) ? "warning" : "success", message });
 }
 function announce(scope, action, result, receipt) {
@@ -3018,7 +3053,7 @@ class ActionExecutor {
     return this.inflight.has(decisionId(action)) || this.busy(action) || this.settled(action) !== null ? { ok: false, skipped: true } : null;
   }
   recorded(action, result, client) {
-    const receipt = receiptOf(action.kind, result);
+    const receipt = planReceiptOf(action, result) ?? receiptOf(action.kind, result);
     this.attempts.delete(actionId(action));
     forgetForm(this.scope, action);
     this.settlements.record(action, receipt, isUndelivered(result));
@@ -3040,7 +3075,7 @@ class ActionExecutor {
       this.recorded(action, result, client);
       return { ok: true, result };
     } catch (err) {
-      const error = parseV2Error(err);
+      const error = failureOf(action, err);
       refusalsFor(this.scope, FAILED_POST).set(id, error.message);
       if (refreshesOnStale(action, error))
         refreshStale(client, error.message);
@@ -19909,7 +19944,7 @@ function OwnerGates({ ctx, items, actions, keep }) {
 import { jsx as jsx70, jsxs as jsxs63 } from "react/jsx-runtime";
 var DECISION_KIND = "record_retry_decision";
 var LOCK = "retry-decision";
-var RECORDED = "retry-decision-recorded";
+var RECORDED2 = "retry-decision-recorded";
 var UNKNOWN2 = "retry-decision-unknown";
 var CLOSED = "retry-decision-closed";
 var RESULT2 = "retry-decision-result";
@@ -20116,7 +20151,7 @@ function useSubmit(ctx, snap) {
   const { scope: card, card: assessment, run, workstream, unitKey } = snap;
   const client = useQueryClient();
   const locks = usePendingLocks(ctx, LOCK);
-  const recorded = usePendingLocks(ctx, RECORDED);
+  const recorded = usePendingLocks(ctx, RECORDED2);
   const unknown = usePendingLocks(ctx, UNKNOWN2);
   const closed = usePendingLocks(ctx, CLOSED);
   const refusals = useRefusals(ctx, LOCK);
@@ -25559,15 +25594,15 @@ var OLDER_BACKEND = "Reviewing them all for Mark Done needs a newer Factonio bac
 var UNREADABLE3 = "Factonio sent an answer this page cannot read.";
 var NOT_NOW2 = "Nothing can be confirmed right now.";
 var NOT_SENT = "The connection or profile changed before this was sent. Nothing was written.";
-var isText = (v) => typeof v === "string" && v !== "";
-var isEntry = (e) => isRecord(e) && ["workstream", "title", "pin"].every((k) => isText(e[k]));
+var isText2 = (v) => typeof v === "string" && v !== "";
+var isEntry = (e) => isRecord(e) && ["workstream", "title", "pin"].every((k) => isText2(e[k]));
 var isReview = (d) => isRecord(d) && Array.isArray(d["entries"]) && d["entries"].every(isEntry) && d["count"] === d["entries"].length;
 async function readDoneReview(ctx, repo) {
   try {
     const d = await getWorkDoneReview(ctx, repo === null ? {} : { repo });
     if (!isReview(d))
       return { phase: "failed", message: UNREADABLE3 };
-    const review = isText(d.review) && d.entries.length > 0 ? d.review : null;
+    const review = isText2(d.review) && d.entries.length > 0 ? d.review : null;
     return { phase: "ready", review: { entries: d.entries, review, held: review === null ? d.disabled_reason ?? NOT_NOW2 : null } };
   } catch (err) {
     const { status, message } = parseV2Error(err);
@@ -25587,7 +25622,7 @@ var actionOf = ({ entries, review }) => ({
   confirmation: "confirm",
   accepts_idempotency_key: false
 });
-var isAnswer = (d, entries) => isRecord(d) && Array.isArray(d["results"]) && d["results"].length === entries.length && d["results"].every((r, i) => isRecord(r) && r["workstream"] === entries[i]?.workstream && isText(r["outcome"]));
+var isAnswer = (d, entries) => isRecord(d) && Array.isArray(d["results"]) && d["results"].length === entries.length && d["results"].every((r, i) => isRecord(r) && r["workstream"] === entries[i]?.workstream && isText2(r["outcome"]));
 var REFUSALS = new Set([401, 403, 404, 405, 409, 422]);
 function stateOf2(out, entries) {
   if (out.ok)
@@ -27976,25 +28011,25 @@ var TEST_ID = /^d_[0-9a-f]{12}$/;
 var DIGEST = /^[0-9a-f]{64}$/;
 var isTestId = (id) => TEST_ID.test(id);
 var isRecord6 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-var isText2 = (v) => typeof v === "string" && v.trim() !== "";
-var isTime = (v) => isText2(v) && Number.isFinite(Date.parse(v));
+var isText3 = (v) => typeof v === "string" && v.trim() !== "";
+var isTime = (v) => isText3(v) && Number.isFinite(Date.parse(v));
 var isDigest = (v) => typeof v === "string" && DIGEST.test(v);
 var isChoice = (v) => CHOICES3.includes(v);
 function parseReceipt(v) {
   if (!isRecord6(v))
     return null;
   const { id, choice, surface, recorded_at } = v;
-  return typeof id === "string" && isTestId(id) && isChoice(choice) && isText2(surface) && isTime(recorded_at) ? { id, choice, surface, recorded_at } : null;
+  return typeof id === "string" && isTestId(id) && isChoice(choice) && isText3(surface) && isTime(recorded_at) ? { id, choice, surface, recorded_at } : null;
 }
 function parseTerms(v) {
   const { version, question, effect, expires_at, terms_digest } = v;
-  return isText2(version) && isText2(question) && isText2(effect) && isTime(expires_at) && isDigest(terms_digest) ? { version, question, effect, expires_at, terms_digest } : null;
+  return isText3(version) && isText3(question) && isText3(effect) && isTime(expires_at) && isDigest(terms_digest) ? { version, question, effect, expires_at, terms_digest } : null;
 }
 function parseIntents(v) {
   if (!Array.isArray(v) || v.length !== CHOICES3.length)
     return null;
   const intentOf = (id) => {
-    const entry = v.find((c) => isRecord6(c) && c["id"] === id && isText2(c["label"]));
+    const entry = v.find((c) => isRecord6(c) && c["id"] === id && isText3(c["label"]));
     return isRecord6(entry) ? entry["intent"] : null;
   };
   const confirm = intentOf("confirm");

@@ -1332,7 +1332,7 @@ class TestCheckpoint(_Refusals):
             for error in (PermissionError(13, "denied", f"{leak}/plan-approval.lock"), broken):
                 with self.subTest(error=error), \
                         mock.patch("factonio.orchestrator.plan_choice.plan_approval_lock", side_effect=error):
-                    self.assertIn("could not be confirmed as recorded", refused(*choice))
+                    self.assertIn("This attempt recorded nothing", refused(*choice))
             self.assertEqual(fx.decisions(), [])
             self.assertTrue(fx.choose("approve")["ok"])
 

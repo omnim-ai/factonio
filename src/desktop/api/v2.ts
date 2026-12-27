@@ -59,33 +59,48 @@ const HOST_MESSAGE_RE = /^(\d{3}):\s?([\s\S]*)$/
 /** Electron's prefix on an error rethrown across IPC, as the Desktop renderer strips it before matching. */
 const IPC_PREFIX_RE = /^Error invoking remote method '[^']+': (?:Error:\s*)?/
 
+/** The HTTP answer in a rejected request, its body decoded; null when there was none. */
+interface Reply { readonly status: number; readonly body: unknown }
+
 /**
  * The one parser for a rejected request: the host `ctx.rest` `Error` (a `"<status>: <body>"` message, and
  * `.statusCode` only where it isn't lost across Desktop IPC) and the `{status, body}` rejection of the capture
  * and Bun render harnesses. Anything without an HTTP status is a network failure (`status: null`).
  */
 export function parseV2Error(err: unknown): V2ClientError {
-  if (!isRecord(err)) return NETWORK
-  return isHttpStatus(err['status']) ? harnessRejection(err['status'], err['body']) : hostError(err)
+  const reply = replyOf(err)
+  return reply === null ? NETWORK : fromBody(reply.status, reply.body)
+}
+
+/** Whether a rejected request carries Factonio's own refusal, a `/v2` envelope with both `code` and `message`. A status
+ * alone does not show who answered: `parseV2Error` names a code for every status. */
+export function isV2Refusal(err: unknown): boolean {
+  const body = replyOf(err)?.body
+  const detail = isRecord(body) ? body['detail'] : undefined
+  return isRecord(detail) && nonBlank(detail['code']) && nonBlank(detail['message'])
+}
+
+function replyOf(err: unknown): Reply | null {
+  if (!isRecord(err)) return null
+  return isHttpStatus(err['status']) ? harnessReply(err['status'], err['body']) : hostReply(err)
 }
 
 /** `{status, body}`: `body` is the decoded JSON (or its text). */
-function harnessRejection(status: number, raw: unknown): V2ClientError {
+function harnessReply(status: number, raw: unknown): Reply {
   const body = typeof raw === 'string' ? parseJson(raw) ?? raw : raw
-  return fromBody(status, isRecord(body) ? body : { detail: body })
+  return { status, body: isRecord(body) ? body : { detail: body } }
 }
 
 /**
  * The host `Error`. In the Desktop, Electron sends only `error.toString()` across IPC, so `.statusCode` never
- * arrives and the status comes from the `"<status>: <body text>"` message after the IPC prefix. With neither, it
- * is a network failure.
+ * arrives and the status comes from the `"<status>: <body text>"` message after the IPC prefix. With neither, there
+ * was no HTTP answer.
  */
-function hostError(err: Record<string, unknown>): V2ClientError {
+function hostReply(err: Record<string, unknown>): Reply | null {
   const match = typeof err['message'] === 'string' ? HOST_MESSAGE_RE.exec(err['message'].replace(IPC_PREFIX_RE, '')) : null
   const fromMessage = match ? Number(match[1]) : null
   const status = isHttpStatus(err['statusCode']) ? err['statusCode'] : fromMessage
-  if (!isHttpStatus(status)) return NETWORK
-  return fromBody(status, match ? parseJson(match[2] ?? '') : undefined)
+  return isHttpStatus(status) ? { status, body: match ? parseJson(match[2] ?? '') : undefined } : null
 }
 
 // --- documented query parameters -----------------------------------------------------------------

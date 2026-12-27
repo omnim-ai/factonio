@@ -12,6 +12,7 @@ one new Define Card; repeating it only finishes a delivery that failed. Under ``
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, TextIO
@@ -21,6 +22,7 @@ from ..verification.decision_host import INTENT_PREFIX_CHARS, Terms, caller_verd
 from .commands_common import emit_error_and_exit, emit_json
 
 if TYPE_CHECKING:  # the domain loads on first use, never at registration
+    from ..orchestrator.plan_choice import Receipt
     from ..verification.plan_review import Plan
 
 ACTIONS = ("review", "status", "policy")
@@ -85,10 +87,25 @@ def _confirmed(terms: Terms, effect: str, submit: Callable[[str], Any], check: s
         emit_error_and_exit(f"Interrupted after submitting; it may have been recorded. Check with `{check}`.", as_json)
 
 
+def _status_command(plan: Plan) -> str:
+    return f"hermes factonio plan status {plan.target.repository} {plan.target.workstream}"
+
+
+def _recorded(shown: Plan, receipt: Receipt, **ids: str) -> dict[str, Any]:
+    """The result of a recorded choice: with the plan's status now or, when that could not be read, without any."""
+    from ..verification.plan_review import plan_status
+
+    if receipt.plan is not None:
+        return {**plan_status(receipt.plan), "decision_id": receipt.decision_id, **ids}
+    return {"recorded": True, "decision_id": receipt.decision_id, **ids, "refreshed": False,
+            "next_step": f"The plan's status could not be refreshed. Check it with `{_status_command(shown)}`; do not "
+                         "choose again to refresh it."}
+
+
 def _decide(shown: Plan, choice: str, why: Optional[str], owner: tuple[Any, Any], display: TextIO,
-            as_json: bool) -> tuple[Plan, str]:
-    """``(plan now, decision id)`` of the owner's choice; one that already stands is returned without asking."""
-    from ..orchestrator.plan_choice import record_plan_choice
+            as_json: bool) -> Receipt:
+    """The receipt of the owner's choice; one that already stands is returned without asking."""
+    from ..orchestrator.plan_choice import Receipt, before_recording, record_plan_choice
     from ..orchestrator.plan_revision import original_brief
     from ..verification.plan_review import (
         CHOICE_EFFECTS, CHOICE_NOTES, choice_terms, choice_verdict, render_review, standing_choice,
@@ -96,23 +113,24 @@ def _decide(shown: Plan, choice: str, why: Optional[str], owner: tuple[Any, Any]
 
     verdict, standing = choice_verdict(shown, choice, why), standing_choice(shown)
     if verdict.code == "standing" and standing is not None:
-        return shown, standing.row_id
+        return Receipt(shown, standing.row_id)
     if not verdict.allowed:
         emit_error_and_exit(verdict.reason, as_json)
     if why is not None:
-        original_brief(shown)  # a request that could never be delivered is refused before it is recorded
+        with before_recording():
+            original_brief(shown)  # a request that could never be delivered is refused before it is recorded
     _show(render_review(shown, choice), display, as_json)
     caller, support = owner
-    now: tuple[Plan, str] = _confirmed(
+    receipt: Receipt = _confirmed(
         choice_terms(shown, choice, why), CHOICE_EFFECTS[choice] + CHOICE_NOTES.get(choice, ""),
         lambda typed: record_plan_choice(shown, choice, typed=typed, caller=caller, support=support, why=why),
-        f"hermes factonio plan status {shown.target.repository} {shown.target.workstream}", display, as_json)
-    return now
+        _status_command(shown), display, as_json)
+    return receipt
 
 
 def _request_changes(plan: Plan, why: str, owner: tuple[Any, Any], display: TextIO, as_json: bool) -> dict[str, Any]:
     """The result of the owner's request for changes: recorded once, then delivered as one Define Card."""
-    from ..orchestrator import current_plan
+    from ..orchestrator.plan_choice import refreshed_plan
     from ..orchestrator.plan_revision import deliver_revision
     from ..verification.plan_review import PlanRefused, delivered_request, plan_status
 
@@ -120,18 +138,20 @@ def _request_changes(plan: Plan, why: str, owner: tuple[Any, Any], display: Text
     if delivered is not None:
         return {**plan_status(plan), "decision_id": delivered.decision_id, "revision_card_id": delivered.card_id}
     _require_ready(plan, as_json)
-    _, decision_id = _decide(plan, "request-changes", why, owner, display, as_json)
+    receipt = _decide(plan, "request-changes", why, owner, display, as_json)
+    decision_id = receipt.decision_id
+    unfinished = (f"Your request is recorded (decision {decision_id}); repeat the same command with the same feedback to "
+                  "finish its delivery.")
     try:
         card_id = deliver_revision(plan, decision_id, caller=owner[0], support=owner[1])
-    except KeyboardInterrupt:
-        raise PlanRefused(f"Interrupted. Your request is recorded (decision {decision_id}); repeat the same command with "
-                          "the same feedback to finish its delivery.") from None
-    try:
-        now = plan_status(current_plan(plan.target.repository, plan.target.workstream))
     except PlanRefused as exc:
-        raise PlanRefused(f"Your request (decision {decision_id}) was delivered as Define Card {card_id}, but the plan's "
-                          f"status could not be read. {exc}") from None
-    return {**now, "decision_id": decision_id, "revision_card_id": card_id}
+        emit_error_and_exit(exc, as_json, recorded=True, decision_id=decision_id)
+    except KeyboardInterrupt:
+        emit_error_and_exit(f"Interrupted. {unfinished}", as_json, recorded=True, decision_id=decision_id)
+    except Exception as exc:  # a host programming error escapes, but not without the receipt
+        exc.add_note(unfinished)
+        raise
+    return _recorded(plan, receipt._replace(plan=refreshed_plan(plan.target)), revision_card_id=card_id)
 
 
 def _require_ready(plan: Plan, as_json: bool) -> None:
@@ -146,6 +166,14 @@ def _emit(result: dict[str, Any], as_json: bool, text: Optional[str]) -> None:
         emit_json({"ok": True, **result})
     elif text is not None:
         print(text)
+
+
+def _choice_text(result: dict[str, Any]) -> str:
+    card_id = result.get("revision_card_id")
+    delivery = "" if card_id is None else f"Define Card {card_id} revises the plan. "
+    if "state" not in result:
+        return f"Decision {result['decision_id']} recorded. {delivery}{result['next_step']}"
+    return f"Decision {result['decision_id']}: {delivery}{_status_text(result)}"
 
 
 def _status_text(result: dict[str, Any]) -> str:
@@ -163,25 +191,25 @@ def _status(args: Any, as_json: bool, display: TextIO) -> None:
 def _review(args: Any, as_json: bool, display: TextIO) -> None:
     owner = _require_owner("Reading a plan", display, as_json)
     from ..orchestrator import current_plan
+    from ..orchestrator.plan_choice import before_recording
     from ..orchestrator.plan_feedback import require_feedback
     from ..verification.plan_review import plan_status, render_review
 
     if args.why is not None:
         require_feedback(args.workstream, args.why)
-    plan = current_plan(args.repo, args.workstream)
+    with before_recording() if args.choice is not None else contextlib.nullcontext():
+        plan = current_plan(args.repo, args.workstream)
     if args.why is not None:
         result = _request_changes(plan, args.why, owner, display, as_json)
-        _emit(result, as_json, f"Decision {result['decision_id']}: Define Card {result['revision_card_id']} revises the "
-                               f"plan. {_status_text(result)}")
+        _emit(result, as_json, _choice_text(result))
         return
     _require_ready(plan, as_json)
     if args.choice is None:
         _show(render_review(plan), display, as_json)
         _emit(plan_status(plan), as_json, None)
         return
-    plan, decision_id = _decide(plan, args.choice, None, owner, display, as_json)
-    result = plan_status(plan)
-    _emit({**result, "decision_id": decision_id}, as_json, f"Decision {decision_id}: {_status_text(result)}")
+    result = _recorded(plan, _decide(plan, args.choice, None, owner, display, as_json))
+    _emit(result, as_json, _choice_text(result))
 
 
 def _policy(args: Any, as_json: bool, display: TextIO) -> None:

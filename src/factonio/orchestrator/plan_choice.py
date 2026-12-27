@@ -7,9 +7,10 @@ write of the CLI here and of Desktop in `desktop_gates`).
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
 
 from ..config.config import kanban_spawn_lock, plan_approval_lock
 from ..foundation.vocabulary import PLAN_DECISION, StateUnknown
@@ -18,13 +19,45 @@ from ..verification.decision_host import (
     Caller, Terms, caller_verdict, intent_digest, intent_verdict, typed_prefix_verdict,
 )
 from ..verification.plan_review import (
-    CHOICE_STATES, CLI, REQUEST_CHANGES, SURFACE_ACTORS, Plan, PlanRefused, PlanUnavailable, Producer, Target,
+    CHOICE_STATES, CLI, DESKTOP, REQUEST_CHANGES, SURFACE_ACTORS, Plan, PlanRefused, PlanUnavailable, Producer, Target,
     choice_terms, choice_verdict, decision_evidence, owner_choices, standing_choice,
 )
 from .common import facade
 from .plan_feedback import require_feedback
 
 STALE = "The plan, its setting or its owner choice changed since it was shown; nothing was recorded. Review it again."
+UNRECORDED = "This attempt recorded nothing."
+DESKTOP_UNCONFIRMED = "We couldn\u2019t confirm whether your choice was recorded. Check Plan status before trying again."
+
+
+class Receipt(NamedTuple):
+    """A recorded choice. ``plan`` is only the display read after it, ``None`` when that was not made or failed."""
+
+    plan: Optional[Plan]
+    decision_id: str
+
+
+@contextlib.contextmanager
+def before_recording() -> Iterator[None]:
+    """Say of a refusal raised in here, before any write, that this attempt recorded nothing."""
+    try:
+        yield
+    except PlanRefused as exc:
+        raise type(exc)(f"{exc} {UNRECORDED}") from None
+
+
+def refreshed_plan(target: Target) -> Optional[Plan]:
+    """The plan now, for display after a commit, or ``None``: no failure of this read may take back the receipt."""
+    try:
+        return facade().current_plan(target.repository, target.workstream)
+    except (Exception, KeyboardInterrupt):
+        return None
+
+
+def _unconfirmed(target: Target, surface: str) -> str:
+    return DESKTOP_UNCONFIRMED if surface == DESKTOP else (
+        "The choice could not be confirmed as recorded. Check `hermes factonio plan status "
+        f"{target.repository} {target.workstream}` and the Decision Trail before choosing again.")
 
 
 def _append_choice(plan: Plan, terms: Terms, repo_slug: str) -> str:
@@ -53,30 +86,40 @@ def commit_choice(target: Target, choice: str, why: Optional[str], surface: str,
                   standing: Callable[[Plan], Optional[str]]) -> tuple[str, bool]:
     """``(decision id, whether it already stood)``: the locked write, called only after ``surface``'s own proof that the
     owner chose. ``standing(live)`` names the decision that already is this choice, refuses a ``live`` plan that is not
-    the one confirmed, or returns ``None`` to append it."""
+    the one confirmed, or returns ``None`` to append it. `PlanUnavailable` says that nothing was recorded, or, once
+    the append began, that this is unknown."""
+    recorded: Optional[tuple[str, bool]] = None
+    appending = False
     try:
         with kanban_spawn_lock(Path(target.board)), plan_approval_lock():
-            live = facade().current_plan(target.repository, target.workstream)
+            with before_recording():
+                live = facade().current_plan(target.repository, target.workstream)
             if live.target != target:
                 raise PlanRefused(STALE)
             found = standing(live)
             if found is not None:
-                return found, True
-            if not choice_verdict(live, choice, why).allowed:
+                recorded = found, True
+            elif not choice_verdict(live, choice, why).allowed:
                 raise PlanRefused(STALE)
-            slug = str(facade().get_repo(target.repository)["slug"])
-            return _append_choice(live, choice_terms(live, choice, why, surface=surface), slug), False
+            else:
+                slug = str(facade().get_repo(target.repository)["slug"])
+                terms = choice_terms(live, choice, why, surface=surface)
+                appending = True
+                recorded = _append_choice(live, terms, slug), False
     except (StateUnknown, sqlite3.Error, OSError, ValueError):  # an unreadable registry is a ValueError
-        raise PlanUnavailable("The choice could not be confirmed as recorded. Check `hermes factonio plan status "
-                              f"{target.repository} {target.workstream}` and the Decision Trail before choosing "
-                              "again.") from None
+        if recorded is None:  # else only releasing a lock failed
+            raise PlanUnavailable(_unconfirmed(target, surface) if appending else
+                                  f"The plan's locks or settings could not be read. {UNRECORDED}") from None
+    assert recorded is not None
+    return recorded
 
 
 def record_plan_choice(shown: Plan, choice: str, *, typed: str, caller: Caller,
-                       support: Mapping[str, Mapping[str, Any]], why: Optional[str] = None) -> tuple[Plan, str]:
-    """Record the owner's ``choice`` (a request for changes with its feedback ``why``) on the plan they were ``shown`` after they typed its confirmation:
-    ``(the plan now, decision id)``. `PlanRefused` with nothing written for a caller who is not the owner, a
-    confirmation of other terms, or a plan, setting or choice that changed since. Repeating a choice that already
+                       support: Mapping[str, Mapping[str, Any]], why: Optional[str] = None) -> Receipt:
+    """Record the owner's ``choice`` (a request for changes with its feedback ``why``) on the plan
+    they were ``shown`` after they typed its confirmation. The receipt carries the plan read after it, except for a request:
+    its delivery changes the plan next. `PlanRefused` with nothing written for a caller who is not the owner, a confirmation
+    of other terms, or a plan, setting or choice that changed since. Repeating a choice that already
     stands returns it and writes nothing."""
     verdict = caller_verdict(caller, support)
     if not verdict.allowed:
@@ -101,4 +144,4 @@ def record_plan_choice(shown: Plan, choice: str, *, typed: str, caller: Caller,
         return None
 
     decision_id, _ = commit_choice(shown.target, choice, why, CLI, standing)
-    return facade().current_plan(shown.target.repository, shown.target.workstream), decision_id
+    return Receipt(None if choice == REQUEST_CHANGES else refreshed_plan(shown.target), decision_id)

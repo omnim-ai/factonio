@@ -9,7 +9,6 @@ import json
 import os
 import sqlite3
 import sys
-import threading
 import unittest
 from typing import Any, Iterator, Optional
 from unittest import mock
@@ -19,13 +18,17 @@ from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.orchestrator import current_plan  # noqa: E402
+from factonio import trail  # noqa: E402
+from factonio.foundation.shared_reads import StoreChangedError  # noqa: E402
+from factonio.orchestrator import current_plan, desktop_gates  # noqa: E402
 from factonio.projections import memo  # noqa: E402
+from factonio.trail import store  # noqa: E402
 from factonio.verification import retry_assessment as ra  # noqa: E402
 from factonio.verification.plan_pins import plan_pins  # noqa: E402
 from factonio.verification.plan_review import Producer  # noqa: E402
 from tests import test_merge_only_build as mo  # noqa: E402
 from tests import test_plan_review as pr  # noqa: E402
+from tests._plan_confirmations import NOT_REACHED, OBSERVED, ROWS_READ, Confirmations  # noqa: E402
 from tests.test_findings_ledger import REPO, WS, _register, _seed  # noqa: E402
 from tests.test_rejection_retry_repos import _register as _register_other  # noqa: E402
 from tests.test_retry_limit import D1, _approve, _db, _rows, amendment_card, at_limit  # noqa: E402
@@ -235,8 +238,6 @@ class TestPlanGate(_Case):
             self.assertEqual((fx.status()["state"], seen()), ("approved", none))
 
     def test_a_workstream_two_repositories_started_offers_no_plan(self) -> None:
-        from factonio import trail
-
         with self.ready() as fx:
             sent = body(self.offers()["approve"])
             _register_other(fx.home, OTHER)
@@ -339,21 +340,183 @@ class TestPlanGate(_Case):
             self.assertEqual(self.recorded(self.api.post(PLAN, sent))["delivery"], "delivered")
             self.assertEqual((len(fx.decisions()), len(fx.revisions())), (1, 1))
 
-    def test_simultaneous_confirmations_record_one_decision(self) -> None:
+    @contextlib.contextmanager
+    def confirming(self, choice: str = "approve") -> Iterator[tuple[Any, Confirmations]]:
+        """Four requests of the same served ``choice``, not started yet."""
         with self.ready() as fx:
-            sent, seen = body(self.offers()["approve"]), []
-            threads = [threading.Thread(target=lambda: seen.append(self.api.post(PLAN, sent))) for _ in range(4)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-            self.assertEqual(sorted(r.status_code for r in seen), [200, 200, 200, 201], [r.text for r in seen])
-            self.assertEqual({r.json()["decision_id"] for r in seen}, {fx.decisions()[0]["id"]})
-            self.assertEqual(len(fx.decisions()), 1)
+            sent = body(self.offers()[choice], "Add a rollback step." if choice == "request-changes" else None)
+            with Confirmations(self.api, fx, sent, f"{API}{PLAN}") as run:
+                yield fx, run
+
+    def test_simultaneous_confirmations_record_one_decision(self) -> None:
+        for choice in ("approve", "request-changes"):
+            with self.subTest(choice=choice), self.confirming(choice) as (_, run):
+                run.run().assert_one_decision(self)
+
+    def test_a_confirmation_that_overlaps_the_recording_replays_it(self) -> None:
+        """Two requests stop in the middle of a read. A third records the same choice and a fourth repeats it meanwhile,
+        unless they wait for a lock a stopped one holds."""
+        for point in (OBSERVED, ROWS_READ):
+            for choice in ("approve", "request-changes"):
+                with self.subTest(point=point, choice=choice), self.confirming(choice) as (_, run):
+                    run.hold(0, 1, at=point)
+                    run.start(0, 1)
+                    run.settle(0, 1)
+                    for later in (2, 3):
+                        run.start(later)
+                        run.settle(later)
+                    run.release()
+                    run.join()
+                    report = run.assert_one_decision(self)
+                    said = json.dumps(report, sort_keys=True)
+                    self.assertFalse(any(attempt.paused for attempt in run.attempts), said)
+                    self.assertTrue(report["overlap"]["stopped"], said)
+                    self.assertNotIn("moving", report["overlap"], said)
+                    for attempt in report["attempts"]:  # each one judged a whole, stable plan under the locks
+                        [plan] = attempt["validation"]["plans"]
+                        self.assertEqual((plan["outcome"], plan["first"]), ("stable", plan["second"]), said)
+
+    def test_a_plan_that_really_changes_during_a_confirmation_records_nothing(self) -> None:
+        changes: dict[str, Any] = {
+            "document": lambda fx: fx.write(spec=f"{pr.SPEC}\nLater.\n"),
+            "producer": lambda fx: pr._board("UPDATE tasks SET status = 'ready' WHERE id = ?", fx.card)}
+        for name, change in changes.items():
+            with self.subTest(change=name), self.confirming() as (fx, run):
+                run.hold(0, 1, at=OBSERVED)
+                run.start(0, 1)
+                run.settle(0, 1)
+                change(fx)
+                run.release()
+                run.start(2, 3)
+                run.join()
+                report = run.assert_nothing_recorded(self, {409, 503})
+                stopped = report["attempts"][report["overlap"]["stopped"][0]]
+                plans = [plan for stage in ("target", "validation") if stopped[stage] != NOT_REACHED
+                         for plan in stopped[stage]["plans"]]
+                self.assertEqual((plans[-1]["outcome"], stopped["answer"]["status"]), ("changed_while_read", 503), report)
+
+    def test_a_trail_that_stays_unreadable_records_nothing(self) -> None:
+        with self.confirming() as (_, run):
+            with mock.patch.object(store, "row_to_dict", side_effect=StoreChangedError("/home/x/trail.db")):
+                run.run()
+            run.assert_nothing_recorded(self, {503})
+
+    def test_a_failure_before_the_write_records_nothing_and_one_during_it_stays_unknown(self) -> None:
+        from factonio.orchestrator import plan_choice, plan_review
+
+        with self.ready() as fx:
+            sent, read = body(self.offers()["approve"]), plan_review.read_workstream_rows
+            for torn in (0, 1):  # the read that finds the board to lock, then the first one under the locks
+                calls = iter(range(9))
+
+                def rows(*args: Any, torn: int = torn, calls: Iterator[int] = calls) -> Any:
+                    if next(calls) == torn:
+                        raise StoreChangedError("/home/x/trail.db changed")
+                    return read(*args)
+                with self.subTest(torn=torn), mock.patch.object(plan_review, "read_workstream_rows", rows):
+                    self.assertIn("This attempt recorded nothing.",
+                                  self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"))
+                    self.assertEqual(fx.decisions(), [])
+            write = plan_choice.log_decision_once
+            for landed, error in ((False, sqlite3.OperationalError), (False, RuntimeError), (True, sqlite3.OperationalError)):
+
+                def lost(*args: Any, landed: bool = landed, error: Any = error, **kwargs: Any) -> Any:
+                    if landed:
+                        write(*args, **kwargs)
+                    raise error("/home/x/trail.db")
+                with self.subTest(landed=landed, error=error), mock.patch.object(plan_choice, "log_decision_once", lost):
+                    self.assertEqual(self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"),
+                                     "We couldn\u2019t confirm whether your choice was recorded. Check Plan status before "
+                                     "trying again.")
+                    self.assertEqual(len(fx.decisions()), int(landed))
+            self.assertEqual(self.recorded(self.api.post(PLAN, sent), 200)["decision_id"], fx.decisions()[0]["id"])
+
+    def test_a_request_keeps_its_decision_whatever_stops_its_delivery(self) -> None:
+        from factonio.orchestrator import plan_revision
+
+        with self.ready() as fx:
+            sent = body(self.offers()["request-changes"], "Add a rollback step.")
+            with mock.patch.object(plan_revision, "_deliver", side_effect=RuntimeError("/home/x")):
+                pending = self.recorded(self.api.post(PLAN, sent))
+            self.assertEqual((pending["decision_id"], pending["delivery"], pending["revision_card_id"]),
+                             (fx.decisions()[0]["id"], "pending", None))
+            self.assertNotIn("/home/", pending["message"])
+            done = self.recorded(self.api.post(PLAN, sent), 200)
+            self.assertEqual((done["decision_id"], done["revision_card_id"]), (pending["decision_id"], fx.revisions()[0][0]))
+
+    def test_the_account_of_a_failed_run_is_whole_and_private(self) -> None:
+        secret = "private-sentinel"
+
+        def fails(run: Confirmations) -> dict[str, Any]:
+            with self.assertRaises(AssertionError) as got:
+                run.assert_one_decision(self)
+            report = run.report()
+            self.assertIn(json.dumps(report, sort_keys=True), str(got.exception))
+            self.assertNotRegex(str(got.exception), rf"{secret}|/(home|tmp|dev)/|Traceback")
+            return report
+
+        with self.confirming("request-changes") as (_, run):
+            run.sent["why"] = f"Add {secret}."
+            real, first = desktop_gates.commit_choice, iter((True,))
+
+            def broken(*args: Any) -> Any:
+                if next(first, False):
+                    raise RuntimeError(f"/home/{secret}/trail.db")
+                return real(*args)
+            with mock.patch.object(desktop_gates, "commit_choice", broken):
+                run.run()
+            report = fails(run)
+            [lost] = [a for a in report["attempts"] if a["answer"]["status"] == 503]
+            self.assertEqual((lost["answer"]["error"], lost["append"], report["stored"]["count"]),
+                             ("store_unavailable", NOT_REACHED, 1))
+        with self.confirming() as (_, run):
+            run.hold(0, at=OBSERVED)
+            run.start(0)
+            run.settle(0)
+            self.assertEqual([a["answer"] for a in fails(run)["attempts"]], ["missing"] * 4)
+        with self.confirming() as (_, run):
+            with mock.patch.object(run, "client") as client:
+                client.post.side_effect = OSError(secret)
+                run.run()
+            self.assertEqual([a["answer"] for a in fails(run)["attempts"]], [{"exception": "OSError"}] * 4)
+        with self.confirming() as (_, run):
+            run.run()
+            trail.trail_db_path().write_bytes(secret.encode() * 90)
+            self.assertEqual(fails(run)["stored"], {"readable": False, "error": "DatabaseError"})
+
+    def test_a_stopped_request_that_goes_on_before_its_release_fails_the_run(self) -> None:
+        """Even when the request itself ends in a refusal the test expects."""
+        from factonio.orchestrator import plan_choice
+
+        with self.assertRaises(AssertionError) as got, self.confirming() as (_, run):
+            def refused(*_: Any, **__: Any) -> Any:
+                run.release()  # while the request is still on its way
+                raise OSError("private-sentinel")
+            run.hold(0, at=OBSERVED)
+            with mock.patch("tests._plan_confirmations.BOUND_S", 0), mock.patch.object(plan_choice, "log_decision_once", refused):
+                run._post(run.attempts[0])
+            report = run.report()
+        self.assertIn(json.dumps(report, sort_keys=True), str(got.exception))
+        self.assertNotIn("private-sentinel", str(got.exception))
+        self.assertEqual((report["overlap"], report["stored"]["count"]), ({"moving": [0, 1, 2, 3]}, 0))
+        self.assertEqual([a["overdue"] for a in report["attempts"]], [True, False, False, False])
+        self.assertEqual([a.status for a in run.attempts], [503, 0, 0, 0])
+
+    def test_a_schedule_that_does_not_settle_fails_with_the_whole_account(self) -> None:
+        with self.confirming() as (_, run):
+            run.hold(0, at=OBSERVED)
+            run.start(0)
+            run.settle(0)
+            with mock.patch.object(run._moved, "wait_for", lambda settled, _: settled()):  # its time is over at once
+                with self.assertRaises(AssertionError) as got:
+                    run.settle(0, 1)  # the second one never started
+            report = run.report()
+            self.assertIn(json.dumps(report, sort_keys=True), str(got.exception))
+            self.assertEqual((report["overlap"], report["stored"]["count"]), ({"stopped": [0], "moving": [1, 2, 3]}, 1))
+            self.assertEqual([a.status for a in run.attempts], [201, 0, 0, 0])
+            self.assertEqual([a["answer"] for a in report["attempts"][1:]], ["missing"] * 3)
 
     def test_a_forged_human_row_approves_nothing(self) -> None:
-        from factonio import trail
-
         with self.ready() as fx:
             self.recorded(self.api.post(PLAN, body(self.offers()["approve"])))
             [row] = fx.decisions()
@@ -390,7 +553,7 @@ class TestPlanGate(_Case):
         with self.ready():
             sent = body(self.offers()["approve"])
             with mock.patch("factonio.orchestrator.plan_choice.log_decision_once", side_effect=OSError("/home/x/trail.db")):
-                self.assertIn("could not be confirmed", self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"))
+                self.assertIn("confirm whether your choice was recorded", self.refused(self.api.post(PLAN, sent), 503, "store_unavailable"))
 
 
 class TestPromiseGate(_Case):
