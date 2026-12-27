@@ -93,14 +93,18 @@ def mount(router: APIRouter, reads: Reads) -> Reviewed:
         index = _index(reads, reads.roots(repos))
         return index, _orchestrator.listed_paused([e["workstream"] for e in index.workstreams]), int(time.time() * 1000)
 
+    def filtered(request: Request) -> tuple[dict[str, Any], Optional[Any]]:
+        """``(repos, chosen)`` of a request that takes the Repository filter and nothing else."""
+        params = v2_query(request, _work.QUERY_PARAMS)
+        repos = reads.registry()
+        return repos, _filter(params, repos, reads)
+
     @router.get("/v2/work/active", responses={
         200: {"model": _schemas.WorkActiveResponse}, **{code: {"model": _schemas.V2Error} for code in (422, 503)}})
     def v2_work_active(request: Request) -> Any:
         """Every Workstream outside history once, by what it needs, with its inbox items; ``repo`` (a registered slug)
         filters. ``422`` for any other query, ``503`` when a store is unreadable, never a false empty list."""
-        params = v2_query(request, _work.QUERY_PARAMS)
-        repos = reads.registry()
-        chosen = _filter(params, repos, reads)
+        repos, chosen = filtered(request)
         return v2_public(_schemas.WorkActiveResponse, _work.active_view(*read_index(repos), chosen))
 
     @router.get("/v2/work/all", responses={
@@ -126,9 +130,7 @@ def mount(router: APIRouter, reads: Reads) -> Reviewed:
     def v2_work_done_review(request: Request) -> Any:
         """Every Workstream of the Finished group of ``/v2/work/active`` under the same ``repo``, whole and in its order, each
         with its ``pin``; and the ``review`` that confirms exactly these, else the ``disabled_reason``. Reads only."""
-        params = v2_query(request, _work.QUERY_PARAMS)
-        repos = reads.registry()
-        chosen = _filter(params, repos, reads)
+        repos, chosen = filtered(request)
         entries, disabled = _work.done_review(*read_index(repos), chosen, _config.in_worker_context())
         entries = validation.scrub_public(entries)  # bound as they are served
         review = None if disabled is not None else _done.bind(_SECRET, _stores(), chosen.slug if chosen else None, entries, secrets.token_hex(8))

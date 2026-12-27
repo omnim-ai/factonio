@@ -511,7 +511,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-dr-row { display: flex; flex-direction: column; padding: 8px 0; border-top: 1px solid var(--fc2-line); overflow-wrap: anywhere; }
 .fc2-dr-title { font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; }
 .fc2-dr-sub { color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 17px; }
-.fc2-dr-said { font-size: var(--fc2-t12); line-height: 20px; }
+/* The gaps and the margin hold the focus outline of its link, 4px, clear of the text around it. */
+.fc2-dr-said { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 4px; font-size: var(--fc2-t12); line-height: 20px; }
 .fc2-work-list .fc2-state > * + * { margin-top: 8px; }
 /* A missing workstream or unit offers its own way back. */
 .fc2-work-detail:has(.fc2-inspector [data-empty="not-found"]) > .fc2-work-back { display: none !important; }

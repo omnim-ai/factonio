@@ -337,6 +337,98 @@ class TestOnceConfirmed(unittest.TestCase):
             self.assertEqual((seen["refused after"]["focus"], seen["refused after"]["finished"]), ("review-done", "61"))
 
 
+# The names and reasons served from here on are long: one unbroken, one a sentence, each beside a link.
+LONG_JS = r"""(() => { const server = window.__fcRestFault; window.__fcRestFault = path => { const route = path.split('?')[0];
+  if (!route.startsWith('/v2/work/done')) return server?.(path);
+  return import('/__harness/mock-data.js').then(mock => { const body = mock.v2Fixture(path);
+    const long = (rows, change) => rows.map((r, i) => (i === 0 ? { ...r, ...change('x'.repeat(240)) } : i === 1 ? { ...r, ...change('It changed since the review and is open again. '.repeat(8).trim()) } : r));
+    return body.entries ? { ...body, entries: long(body.entries, title => ({ title })) } : { ...body, results: long(body.results, reason => ({ reason })) }; }); }; })()"""
+IN_VIEW_JS = """(a => { const r = a.getBoundingClientRect(), p = a.closest('.fc2-work-list, .fc2-work-detail').getBoundingClientRect(), s = getComputedStyle(a);
+  return [r.top >= p.top && r.bottom <= p.bottom, s.outlineStyle, s.outlineWidth, s.outlineOffset]; })(document.activeElement)"""
+RESULT_LINK = "fc2-nav-link"
+
+
+class TestEveryFocusStop(unittest.TestCase):
+    """Tab through every stop of each state of the review and its result: the outline is in view and clear of all text."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.seen = _probe("real", lambda _mod, page, base: {(w, theme): cls._visit(Page(page, base, w), theme) for w in SIZES for theme in ("dark", "light")})
+
+    @staticmethod
+    def _stops(p: Page) -> list[Any]:
+        """Each stop after the focused one, until the focus leaves the pane."""
+        stops: list[Any] = []
+        while len(stops) < 100:
+            p.page.press("Tab", 0)
+            ring = p.js(OUTLINE_JS)
+            if ring is None:
+                break
+            stops.append((ring["name"], ring["covered"], ring["clipped"], p.js(IN_VIEW_JS)))
+        return stops
+
+    @classmethod
+    def _visit(cls, p: Page, theme: str) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        p.start("mixed", "work-done-partial", theme)
+        p.answered()
+        out["mixed"] = cls._stops(p)
+
+        p.start("held", "work-done-worker", theme)
+        p.there("[data-part=done-held]")
+        out["held"] = cls._stops(p)
+
+        p.start("reads", theme=theme)
+        p.fold()
+        p.js("__hold('/v2/work/done-review')")
+        p.key(REVIEW)
+        p.there(f"{PANE} [data-state=loading]")
+        out["loading"] = cls._stops(p)
+        p.js("__answer('/v2/work/done-review', 503)")
+        p.there("[data-part=done-failed]")
+        p.js(f"document.querySelector('{PANE}').focus()")
+        out["failed"] = cls._stops(p)
+
+        p.start("lost", theme=theme)
+        p.open()
+        p.js("__hold('/v2/work/done')")
+        p.key(CONFIRM)
+        p.there("[data-phase=sending]")
+        p.js("__answer('/v2/work/done', -1)")
+        p.answered()
+        out["unknown"] = cls._stops(p)
+
+        p.start("long", theme=theme)
+        p.js(LONG_JS)
+        p.open()
+        p.key(CONFIRM)
+        out["long seen"] = p.answered()
+        out["long"] = cls._stops(p)
+        p.js(LEDGER_JS)
+        p.gone(".fc2-work")
+        p.js("history.back()")
+        p.there("[data-part=done-note]")
+        p.js("document.querySelector('.fc2-work-list').focus()")
+        out["note"] = [stop for stop in cls._stops(p) if stop[0] == "show-done"]
+        return out
+
+    def test_each_outline_is_in_view_and_clear_of_text(self) -> None:
+        stops = {"mixed": ["close-done"] + [RESULT_LINK] * 57, "held": ["cancel-done"] * 2, "loading": ["cancel-done"], "failed": ["reread-done", "cancel-done"],
+                 "unknown": ["refresh-work", RESULT_LINK], "long": ["close-done"] + [RESULT_LINK] * 61, "note": ["show-done"]}
+        self.assertEqual(len(self.seen), 4)
+        for at, seen in self.seen.items():
+            for state, names in stops.items():
+                with self.subTest(at=at, state=state):
+                    self.assertEqual([name for name, *_ in seen[state]], names)
+                    self.assertEqual([stop for stop in seen[state] if stop[1:] != ([], None, [True, "solid", "2px", "2px"])], [])
+
+    def test_a_long_name_and_a_long_reason_beside_a_link_wrap_in_the_pane(self) -> None:
+        for at, seen in self.seen.items():
+            with self.subTest(at=at):
+                got = seen["long seen"]
+                self.assertEqual((min(map(len, got["words"][:2])) > 240, got["wide"], got["moves"], got["errors"]), (True, False, 0, 0))
+
+
 class TestCaptureScenes(unittest.TestCase):
     """The capture tool's own pictures of the review: one taken before its controls were there is an error, not a picture."""
 
