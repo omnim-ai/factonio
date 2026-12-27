@@ -797,6 +797,24 @@ class TestTimings(unittest.TestCase):
         self.assertIn("| `t.PX.test_a` | not run | ran | lost check |", text)
         self.assertIn("| `t.T.a` | skipped | ran | lost check |", self._report({"skipped": ["t.T.a"]}, mains, base=mains[0]))
 
+    def test_total_flags_unverified_parent_scope_even_when_the_same_cases_ran_on_main(self):
+        main = {"seconds": {"t.a": 600}, "ran": ["t.T.a"]}
+        for seconds, verdict in ((300, "faster"), (600, "no clear change"), (900, "slower")):
+            pr = {"seconds": {"t.a": seconds}, "ran": ["t.T.a"]}
+            for parent in (None, {"seconds": {"t.a": -1}}, main):
+                with self.subTest(seconds=seconds, parent=parent):
+                    text = self._report(pr, [main] * 5, base=parent)
+                    label = "Total test minutes" if parent is main else "Total test minutes (parent scope unverified)"
+                    self.assertIn(f"| {label} | {seconds / 60:.1f} min | 10.0 min | {verdict} |", text.splitlines())
+
+    def test_faster_with_a_known_parent_still_names_the_lost_case_not_just_the_count(self):
+        parent = {"ran": ["t.T.old"]}
+        main = {"seconds": {"t.a": 600}, "ran": ["t.T.historical"]}
+        text = self._report({"seconds": {"t.a": 300}, "ran": ["t.T.new"]}, [main] * 5, base=parent)
+        self.assertIn("| Total test minutes | 5.0 min | 10.0 min | faster |", text.splitlines())
+        self.assertIn("| `t.T.old` | not run | ran | lost check |", text)
+        self.assertIn("| `t.T.historical` | not run | ran | historical |", text)
+
     def test_a_lost_check_is_one_the_tested_base_ran_and_the_rest_is_historical_or_unknown(self):
         def rows(pr: dict, base: dict | None) -> tuple[dict[str, str], str]:
             text = self._report(pr, [{"ran": ["t.T.old", "t.T.x"]}, *[{"ran": ["t.T.x"]}] * 4], base=base)
@@ -827,7 +845,7 @@ class TestTimings(unittest.TestCase):
         self.assertEqual(table, [
             "| `t.big` (2 targets, longest 6.7 min) | 12.0 min | 10.0 min | one target up 60 s and 50% or more |",
             "| `t.new` (6 targets, longest 0.8 min) | 5.0 min | - | new module over 60 s |"], "splitting `t.whole` added nothing")
-        self.assertIn("| Total test minutes | 22.0 min |", text)
+        self.assertIn("| Total test minutes (parent scope unverified) | 22.0 min | 15.0 min | slower |", text.splitlines())
         grown = self._report({"seconds": {"t.whole": 300, "t.big.A": 400, "t.big.B": 200, "t.big.C": 61}}, mains)
         self.assertIn("| `t.big` (3 targets, longest 6.7 min) | 11.0 min | 10.0 min | new target over 60 s |", grown)
 
