@@ -15,10 +15,12 @@ from fastapi import HTTPException
 from . import bootstrap, validation
 
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
+_ledger = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.ledger")
 _policy = importlib.import_module(f"{bootstrap.PKG_NAME}.entrypoints.agent_tools_policy")
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
 _target = importlib.import_module(f"{bootstrap.PKG_NAME}.verification.delivery_target")
 _vocabulary = importlib.import_module(f"{bootstrap.PKG_NAME}.foundation.vocabulary")
+_watermark = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.watermark")
 
 SCOPE_FIELDS = ("target", "target_repo", "base_branch", "binding_revision")
 _TERM_FIELDS = ("target", "target_repo", "binding_revision", "from_integration")  # `base_branch` is a direct field too
@@ -40,7 +42,12 @@ def _refuse(status: int, operation: str, check: str, message: str) -> NoReturn:
 
 
 def _public(value: Any) -> Any:
-    return validation.scrub_public(validation.scrub_host_paths(value))
+    """Git and hook output in an error can name the checkout, so every path goes, wherever it sits."""
+    try:
+        registry = _config.list_repos()
+    except ValueError:
+        registry = {}
+    return validation.scrub_public(_ledger.redact_host_paths(value, _watermark.host_roots(registry)))
 
 
 def _status(check: Optional[str], refused: bool, kind: Optional[str] = None) -> int:

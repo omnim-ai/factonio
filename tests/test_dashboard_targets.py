@@ -551,6 +551,27 @@ class TestDashboardTargetsFlow(_Case):
                 d = Delivery(upstream="acme/app", published=[{"evidence": opened}])
                 self.assertEqual((d.release_state(7, [gate]), d.settled([gate])), (state, state == "merged"))
 
+    def test_a_change_of_an_earlier_fork_hides_none_of_the_same_number(self) -> None:
+        from factonio.projections.delivery import Delivery
+        from factonio.verification.delivery_target import DeliveryBinding
+
+        opened = {"change_id": 7, "target": "integration", "binding_revision": "d_2", "head_sha": "a" * 40}
+        for fork, open_ in (("me/old", [7]), ("Me/App", [])):
+            with self.subTest(fork=fork):
+                landed = {"change_id": 7, "target": "integration", "target_repo": fork, "binding_revision": "d_1"}
+                d = Delivery(DeliveryBinding("bound", revision="d_2"), fork_repo="me/app", published=[{"evidence": opened}],
+                             landed=[{"evidence": landed}])
+                self.assertEqual([t["change_id"] for t in d.gate_targets], open_)
+
+    def test_a_malformed_registration_does_not_stop_the_look_at_another_fork(self) -> None:
+        from factonio.config.config import list_repos
+
+        with _board() as v:
+            stored = list_repos()
+            broken = {**stored[v.fx.slug], "slug": "a-broken", "repo": "acme/broken", "forge": "nowhere"}
+            with mock.patch("factonio.repos.publish_remote.list_repos", return_value={"a-broken": broken, **stored}):
+                v.offer("Publish to fork")
+
     def test_git_is_asked_once_for_a_release_and_only_when_times_do_not_tell(self) -> None:
         from factonio.projections import memo
         from factonio.projections.workstreams import load_views
@@ -811,6 +832,20 @@ class TestDashboardTargetsFlow(_Case):
                     self.assertEqual(v.refresh(7, pins)[0], 200)
                     v.done("Land #7")
 
+    def test_a_release_published_on_a_high_rigor_round_lands_on_it(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _board(config) as v:
+                self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
+                _set_repo_field(v.fx.slug, default_rigor="high", models={"verify_panel": PANEL})
+                v.follow("integ")
+                v.head = v.fork("integ")
+                panel = v.combined()["panel"]["panel_id"]
+                self.assertEqual(v.post("/panels/evaluate", {"panel_id": panel, "workstream": v.ws})[0], 200)
+                release = v.offer("Publish upstream")
+                self.assertEqual(v.confirm(release)[0], 200)
+                self.assertEqual(v.refresh(7, release["pins"])[0], 200)
+                v.done("Land #7")
+
 
 class TestDashboardTargetsGuard(_Case):
     def test_only_exactly_the_shown_terms_are_carried_out(self) -> None:
@@ -927,6 +962,14 @@ class TestDashboardTargetsGuard(_Case):
             self._safe(v, res)
             detail = res["detail"]
             self.assertEqual((detail["published"], [r["branch"] for r in detail["residual_refs"]]), (False, [v.unit[0]]))
+        with _board() as v:
+            action = v.offer("Publish to fork")
+            v.on[f"push:{v.unit[0]}"] = lambda: _failed(f"error: {v.fx.checkout}/.git/hooks/pre-push: line 3: /home/me/bin/lint: not found")
+            status, res = v.confirm(action)
+            self.assertEqual((status, res["detail"]["pushed"], res["detail"]["check"]), (502, False, "push_failed"), res)
+            self.assertIn("not found", res["detail"]["error"])
+            self.assertNotIn("/home/", json.dumps(res))
+            self._safe(v, res)
         with _board() as v:
             land = v.ready_to_land()
             with mock.patch("factonio.repos.land_fork.log_decision_once", side_effect=sqlite3.OperationalError("disk I/O error")):

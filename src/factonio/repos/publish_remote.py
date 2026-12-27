@@ -137,7 +137,10 @@ def _recheck_fork(target: Mapping[str, Any], started_ms: int) -> None:
     """Observe an integration branch on its fork. One seen there is first recorded in the Trail, because a publication
     creates only a branch that nobody ever saw; when that fails, the observation stays ``unknown``."""
     for slug, entry in list_repos().items():
-        if not isinstance(entry, Mapping) or fork_target(entry, target["base"]) != dict(target):
+        try:
+            if not isinstance(entry, Mapping) or fork_target(entry, target["base"]) != dict(target):
+                continue
+        except ValueError:  # another Repository's malformed registration
             continue
         cwd, state, sha = entry_checkout(entry), core.UNKNOWN, None
         if cwd is not None:

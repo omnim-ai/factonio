@@ -177,8 +177,9 @@ class Delivery:
 
     @property
     def gate_targets(self) -> list[dict[str, Any]]:
-        """The Merge Gate refresh target of every Change still open on the fork."""
-        done = {r["evidence"].get("change_id") for r in self.landed if on_fork(r["evidence"])}
+        """The Merge Gate refresh target of every Change still open on the fork; another fork can have landed its number."""
+        done = {ev.get("change_id") for r in self.landed if on_fork(ev := r["evidence"])
+                and low_text(ev.get("target_repo")) == low_text(self.fork_repo)}
         newest = {ev["change_id"]: ev for ev in self.publications("integration") if ev["change_id"] not in done}
         return [{"forge": self.forge, "repo": self.upstream, "repo_slug": self.slug, "change_id": number, "merged": False,
                  "head_sha": ev.get("head_sha"), "target": "integration", "target_repo": self.fork_repo}
