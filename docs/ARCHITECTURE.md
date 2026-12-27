@@ -485,9 +485,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   names only the rows that state the base of an assessed Change, so other work replaces no waiting view. `complete_fix` is
   closed there while the fix list is not shown whole.
   `decision_receipts.py` (pure) serves the stored decisions back: the latest Retry decision made on each Unit, its overrides
-  in force and each Design decision of the Workstream (`design_receipts`). `RetryInputs` keeps every stored row (`stored`)
-  apart from the ones that still authorize work (`decisions`) and the ones that ended (`ended`): a receipt reads the first,
-  by the Build its own record names, whatever the registry, mode or newest Build is now. A damaged or unplaceable record
+  in force and each Design decision of the Workstream (`design_receipts`). `RetryInputs.stored` holds every recorded decision,
+  `decisions` only those that still authorize work and `ended` those that no longer do. A receipt reads `stored`. It
+  follows the Build its own record names, whatever the registry, mode or newest Build is now. A damaged or unplaceable record
   makes the list unavailable. A receipt never says that work started.
 - `interventions.py` (pure) gives every inbox item its `intervention`. It binds an `intervention_request` or
   `role_drift` Trail row to a needs-input Card's newest block event only when both carry the same run id, so a request
