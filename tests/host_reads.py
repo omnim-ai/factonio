@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tests import check_sdk_host as check
-from tests import host_witness, test_status_native
+from tests import host_probe, host_witness, test_status_native
 from tests import test_sdk_native_reads as pins
 
 STATUS, PANEL, ARENA = "factonio_status", "factonio_evaluate_panel", "factonio_evaluate_arena"
@@ -385,10 +385,7 @@ class Home:
 
     def bound(self, value: Any, back: bool = False) -> Any:
         """Put this board's ids and paths in for their fixed names, or the names in for them."""
-        text = json.dumps(value)
-        for name, held in [*self.board.names.items(), ("home", str(self.board.home))]:
-            text = text.replace(held, f"<{name}>") if back else text.replace(f"<{name}>", held)
-        return json.loads(text)
+        return host_probe.renamed(value, [*self.board.names.items(), ("home", str(self.board.home))], back)
 
     def run(self, directory: Path, steps: list[Any], changes: Optional[dict[str, str]] = None,
             restarted: bool = False) -> dict[str, Any]:

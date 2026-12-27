@@ -16,6 +16,7 @@ import signal
 import sqlite3
 import sys
 import time
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -43,22 +44,49 @@ def discovered(manager: Any) -> dict[str, Any]:
             "tools": {name: {"toolset": entry.toolset, **entry.schema} for name, entry in entries.items()}}
 
 
+# --- shared with the native pins, which keep their own root, exclusions and rows --------------------------------------
+
+
+def files(root: Path, transient: tuple[str, ...]) -> Iterator[tuple[str, Path]]:
+    """Every file under ``root`` by its relative name, in order, but those with a ``transient`` ending."""
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.name.endswith(transient):
+            yield path.relative_to(root).as_posix(), path
+
+
+def tables(path: Path, row: Any = None) -> dict[str, list[Any]]:
+    """The rows of each table, made with this row factory. Raises what SQLite says of a file that is no database."""
+    with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+        conn.row_factory = row
+        names = [found[0] for found in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        return {name: conn.execute(f'SELECT * FROM "{name}"').fetchall() for name in names}
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def renamed(value: Any, names: Iterable[tuple[str, str]], back: bool = False) -> Any:
+    """Put what each name stands for in for ``<name>``, one after the other, or the names in for it."""
+    text = json.dumps(value)
+    for name, held in names:
+        text = text.replace(held, f"<{name}>") if back else text.replace(f"<{name}>", held)
+    return json.loads(text)
+
+
 def _contents(name: str, path: Path) -> dict[str, str]:
-    """A digest of each table, or of the bytes of anything that is not a readable database."""
+    """The rows of each table, or a digest of the bytes of anything that is not a readable database."""
     with contextlib.suppress(sqlite3.DatabaseError):
         if path.suffix == ".db":
-            with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
-                tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-                return {f"{name}:{table}": repr(conn.execute(f'SELECT * FROM "{table}"').fetchall()) for table in tables}
-    return {name: hashlib.sha256(path.read_bytes()).hexdigest()}
+            return {f"{name}:{table}": repr(rows) for table, rows in tables(path).items()}
+    return {name: digest(path)}
 
 
 def stored(home: Path) -> dict[str, str]:
     """Every table and every other file in the home, but the plugins and SQLite's transient sidecars."""
     found: dict[str, str] = {}
-    for path in sorted(home.rglob("*")):
-        name = path.relative_to(home).as_posix()
-        if path.is_file() and not name.startswith("plugins/") and not name.endswith(("-wal", "-shm", "-journal")):
+    for name, path in files(home, ("-wal", "-shm", "-journal")):
+        if not name.startswith("plugins/"):
             found.update(_contents(name, path))
     return found
 
