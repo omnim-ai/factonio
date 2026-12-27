@@ -2333,6 +2333,27 @@ function laneOf(item) {
 }
 var inLane = (items, lane) => items.filter((i) => laneOf(i) === lane);
 
+// src/desktop/api/planReceipt.ts
+var PLAN_UNCONFIRMED = "We couldn’t confirm whether your choice was recorded. Check Plan status before trying again.";
+var RECORDED = new Map([["approve", "Approval"], ["hold", "Hold"], ["request-changes", "Request"]]);
+var isText = (v) => typeof v === "string" && v.trim() !== "";
+function deliveryOf(answer) {
+  if (answer["delivery"] === "pending")
+    return "Delivery to Define is pending";
+  return answer["delivery"] === "delivered" && isText(answer["revision_card_id"]) ? `Define Card ${answer["revision_card_id"]} delivers your request` : null;
+}
+function planReceipt(choice, answer) {
+  const served = answer ?? {};
+  const what = RECORDED.get(choice);
+  if (what === undefined || !isText(served["decision_id"]))
+    return null;
+  const replayed = served["replayed"] === true;
+  const first = `${what}${replayed ? " already" : ""} recorded (decision ${served["decision_id"]})`;
+  if (choice !== "request-changes")
+    return replayed ? `${first}. Nothing new was written` : first;
+  return [first, replayed ? "No new decision was written" : null, deliveryOf(served)].filter(isText).join(". ");
+}
+
 // src/desktop/api/reads.ts
 var KEPT2 = 32;
 
@@ -2885,9 +2906,16 @@ function receiptOf(kind, result) {
   const said = !DESIGN_DECISION_ACTIONS.has(kind) && typeof r.message === "string" ? r.message.trim().replace(/\.$/, "") : "";
   return said === "" ? "Recorded" : said;
 }
+var planReceiptOf = (action, result) => action.kind === "plan_decision" ? planReceipt(action.pins["choice"], result) : null;
+function failureOf(action, err) {
+  const error = parseV2Error(err);
+  return action.kind === "plan_decision" && (error.status === null || error.code === "server_error") ? { ...error, message: PLAN_UNCONFIRMED } : error;
+}
 function announceGate(action, result) {
   const r = typeof result === "object" && result !== null ? result : {};
-  const message = typeof r.message === "string" && r.message !== "" ? r.message : `${action.label} · done`;
+  const served = typeof r.message === "string" && r.message !== "" ? r.message : null;
+  const saved = planReceiptOf(action, result);
+  const message = saved === null ? served ?? `${action.label} · done` : [`${saved}.`, ...isUndelivered(result) && served !== null ? [served] : []].join(" ");
   host.notify({ kind: isUndelivered(result) ? "warning" : "success", message });
 }
 function announce(scope, action, result, receipt) {
@@ -3000,7 +3028,7 @@ class ActionExecutor {
     return this.inflight.has(decisionId(action)) || this.busy(action) || this.settled(action) !== null ? { ok: false, skipped: true } : null;
   }
   recorded(action, result, client) {
-    const receipt = receiptOf(action.kind, result);
+    const receipt = planReceiptOf(action, result) ?? receiptOf(action.kind, result);
     this.attempts.delete(actionId(action));
     forgetForm(this.scope, action);
     this.settlements.record(action, receipt, isUndelivered(result));
@@ -3022,7 +3050,7 @@ class ActionExecutor {
       this.recorded(action, result, client);
       return { ok: true, result };
     } catch (err) {
-      const error = parseV2Error(err);
+      const error = failureOf(action, err);
       refusalsFor(this.scope, FAILED_POST).set(id, error.message);
       if (refreshesOnStale(action, error))
         refreshStale(client, error.message);
@@ -19850,7 +19878,7 @@ function OwnerGates({ ctx, items, actions }) {
 import { jsx as jsx70, jsxs as jsxs63 } from "react/jsx-runtime";
 var DECISION_KIND = "record_retry_decision";
 var LOCK = "retry-decision";
-var RECORDED = "retry-decision-recorded";
+var RECORDED2 = "retry-decision-recorded";
 var UNKNOWN2 = "retry-decision-unknown";
 var CLOSED = "retry-decision-closed";
 var RESULT2 = "retry-decision-result";
@@ -20057,7 +20085,7 @@ function useSubmit(ctx, snap) {
   const { scope: card, card: assessment, run, workstream, unitKey } = snap;
   const client = useQueryClient();
   const locks = usePendingLocks(ctx, LOCK);
-  const recorded = usePendingLocks(ctx, RECORDED);
+  const recorded = usePendingLocks(ctx, RECORDED2);
   const unknown = usePendingLocks(ctx, UNKNOWN2);
   const closed = usePendingLocks(ctx, CLOSED);
   const refusals = useRefusals(ctx, LOCK);
@@ -26684,25 +26712,25 @@ var TEST_ID = /^d_[0-9a-f]{12}$/;
 var DIGEST = /^[0-9a-f]{64}$/;
 var isTestId = (id) => TEST_ID.test(id);
 var isRecord6 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-var isText = (v) => typeof v === "string" && v.trim() !== "";
-var isTime = (v) => isText(v) && Number.isFinite(Date.parse(v));
+var isText2 = (v) => typeof v === "string" && v.trim() !== "";
+var isTime = (v) => isText2(v) && Number.isFinite(Date.parse(v));
 var isDigest = (v) => typeof v === "string" && DIGEST.test(v);
 var isChoice = (v) => CHOICES3.includes(v);
 function parseReceipt(v) {
   if (!isRecord6(v))
     return null;
   const { id, choice, surface, recorded_at } = v;
-  return typeof id === "string" && isTestId(id) && isChoice(choice) && isText(surface) && isTime(recorded_at) ? { id, choice, surface, recorded_at } : null;
+  return typeof id === "string" && isTestId(id) && isChoice(choice) && isText2(surface) && isTime(recorded_at) ? { id, choice, surface, recorded_at } : null;
 }
 function parseTerms(v) {
   const { version, question, effect, expires_at, terms_digest } = v;
-  return isText(version) && isText(question) && isText(effect) && isTime(expires_at) && isDigest(terms_digest) ? { version, question, effect, expires_at, terms_digest } : null;
+  return isText2(version) && isText2(question) && isText2(effect) && isTime(expires_at) && isDigest(terms_digest) ? { version, question, effect, expires_at, terms_digest } : null;
 }
 function parseIntents(v) {
   if (!Array.isArray(v) || v.length !== CHOICES3.length)
     return null;
   const intentOf = (id) => {
-    const entry = v.find((c) => isRecord6(c) && c["id"] === id && isText(c["label"]));
+    const entry = v.find((c) => isRecord6(c) && c["id"] === id && isText2(c["label"]));
     return isRecord6(entry) ? entry["intent"] : null;
   };
   const confirm = intentOf("confirm");
