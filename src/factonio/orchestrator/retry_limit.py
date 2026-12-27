@@ -15,7 +15,7 @@ from ..config.config import (
 )
 from ..foundation.host_bindings import AdmittedAmendment, CardFence, retry_follow_up
 from ..foundation.registries import resolve_repo_forge_id
-from ..foundation.retry_decision import DECIDE_AGAIN, decided_before, owner_budget
+from ..foundation.retry_decision import ARCHIVED_FIRST, DECIDE_AGAIN, archived_build, decided_before, owner_budget
 from ..foundation.store_kanban import (
     create_workstream_task, find_idempotent_task, open_board, preflight_card_creation, query_workstream_cards,
     read_task_row, resolve_kanban_db_path, state_unknown_boundary,
@@ -193,7 +193,7 @@ def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, A
         card_id = _spawn_assessment(workstream, board, repo, unit, builds, runs, ledger, key, payload, mode, repeats)
     status = next((t.get("status") for t in tasks if str(t.get("id")) == card_id), None)
     return {"awaiting": assessment_awaiting(status), "assessment_task_id": card_id} if card_id not in replaced else \
-        {"awaiting": "assessment", "assessment_task_id": card_id, "ended": decided_before(replaced[card_id], card_id)}
+        {"awaiting": "assessment", "assessment_task_id": card_id, "ended": decided_before(replaced[card_id], card_id, archived_build(replaced[card_id], tasks))}
 
 
 def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
@@ -297,7 +297,7 @@ def require_decidable(tasks: list[dict[str, Any]], runs: Mapping[str, Any], unit
 def _refuse_decided(decided: Optional[str], card_id: str, what: str = "assessment Card") -> None:
     if decided is not None:
         raise RetryDecisionConflict(f"the owner already decided on {what} {card_id} ({decided}); it is decided once" + (
-            f". If that decision does not count: {DECIDE_AGAIN}" if what == "assessment Card" else ""))
+            f". If that decision does not count: {DECIDE_AGAIN}; {ARCHIVED_FIRST}" if what == "assessment Card" else ""))
 
 
 def require_undecided(card_id: str) -> None:
@@ -534,8 +534,8 @@ def _amendment_target(workstream: str, board: Optional[str], repo: Mapping[str, 
                                    restricted_names=restricted_scenario_names(workstream))
     refusal = amendment_refusal(reason, decision, [e["id"] for e in ledger_groups(ledger)[GROUP_OPEN_NON_CODE]])
     if refusal is not None:
-        asked = str((newest_assessment(tasks, unit) or {}).get("id"))
-        hint = decided_before(None if decision else replaced.get(asked), asked)
+        ended = None if decision else replaced.get(asked := str((newest_assessment(tasks, unit) or {}).get("id")))
+        hint = "" if ended is None else decided_before(ended, asked, archived_build(ended, tasks))
         raise ValueError(f"{unit_label(unit)}: {refusal}{hint and f'; {hint}'}. No amendment Card was created.")
     return (None if reason == "scenario_fix" else decision), ledger
 

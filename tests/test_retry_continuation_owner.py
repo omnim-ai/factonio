@@ -18,14 +18,15 @@ from typing import Any, Callable, Optional
 from unittest import mock
 
 from tests._env import worker_origin
-from tests._retry_world import BRANCH, ORDER, SESSION, WHY, ContinuationCase, RetryWorld, edit, observations, retry_world, rows, trail
+from tests._retry_world import BRANCH, ORDER, SESSION, WHY, ContinuationCase, RetryWorld, edit, host, observations, race, retry_world, rows, trail
 from tests.test_findings_ledger import REPO, WS
 from tests.test_orchestrator_unit_guards import _run_cli
 from tests.test_retry_continuation import join_drain
 from tests.test_v2_workstreams import API, _client
 import factonio  # the imports above put src/ on the path
 from factonio.entrypoints import agent_tools
-from factonio.foundation.retry_decision import DECIDE_AGAIN
+from factonio.config.config import spec_file_path
+from factonio.foundation.retry_decision import ARCHIVED_FIRST, DECIDE_AGAIN, decide_again
 from factonio.orchestrator import retry_continuation, retry_limit, retry_review, spawn_build_card
 from factonio.orchestrator.retry_limit import RetryLimitReached
 from factonio.projections import memo
@@ -204,9 +205,9 @@ class TestEverySurfaceContinues(OwnerCase):
     def test_the_wake_decides_nothing(self):
         for name, wake in (("absent", None), ("refused", mock.Mock(return_value=False)), ("accepted", mock.Mock(return_value=True)),
                            ("failed", mock.Mock(side_effect=RuntimeError("host gone")))):
-            host = None if wake is None else mock.Mock(inject_message=wake)
+            plugin_host = None if wake is None else mock.Mock(inject_message=wake)
             with self.subTest(name), owned(driver="tui") as w, \
-                    mock.patch("factonio.summaries.worker.get_plugin_host", return_value=host), \
+                    mock.patch("factonio.summaries.worker.get_plugin_host", return_value=plugin_host), \
                     mock.patch("hermes_cli.profiles.current_profile_name", return_value="default"):
                 before = w.cards()
                 out = by_review(w)
@@ -358,7 +359,55 @@ class TestRerunAfterADecision(OwnerCase):
                 self.assertEqual(self.served()["state"], "build_allowed")
                 self.assertTrue(w.by_hand(**SEED)["task_id"])
 
+    def test_evidence_that_changed_at_the_append_starts_nothing_by_hand_either(self):
+        def changed(*args: Any, **kwargs: Any) -> Any:
+            spec_file_path(WS).write_text("# Changed\n", encoding="utf-8")
+            return log_decision_once(*args, **kwargs)
+        with owned() as w:
+            with mock.patch.object(retry_limit, "log_decision_once", changed):
+                w.decision_id = by_cli(w)["decision_id"]
+            before, charged = w.cards(), w.charged()
+            with self.assertRaisesRegex(ValueError, DECIDE_AGAIN):
+                w.by_hand(**SEED)
+            Gateway().tick()
+            seen = self.last(w)
+            self.assertEqual((seen["disposition"], seen["within_target"], w.cards(), w.charged()), ("unproven", False, before, charged))
+            self.assertIn(DECIDE_AGAIN, seen["release"])
+            edit("UPDATE tasks SET status = 'archived' WHERE id = ?", w.assessment_id)
+            self.assertNotEqual(self.refused_build(w)[1]["assessment_task_id"], w.assessment_id, "the named way")
+
+    def test_an_archived_build_stays_archived_on_every_surface(self):
+        with owned() as w:
+            with w.unreadable_spec():
+                self.record(w, "cli")
+            self.assertTrue(host(lambda kb, conn: kb.archive_task(conn, w.build_id)))
+            before, charged = w.cards(), w.charged()
+            Gateway().tick()
+            told = self.refused_build(w)
+            self.assertIsNone(told[1]["assessment_task_id"])
+            self.assertIn("spec.md cannot be read whole", told[0])
+            for text in (told[0], self.last(w)["release"]):
+                self.assertIn(decide_again(w.build_id), text)
+            self.assertIn(ARCHIVED_FIRST, json.dumps(by_cli(w)))
+            memo.clear()
+            self.assertNotIn(DECIDED_UNPROVEN, _client()[1].get(f"{API}/v2/workstreams/{WS}").text, "the Desktop offers no new one either")
+            self.assertEqual((w.cards(), w.charged(), self.last(w)["within_target"]), (before, charged, False))
+
+
 class TestRunsTargetsAndRaces(OwnerCase):
+    def test_a_rerun_or_moved_target_after_the_decision_starts_nothing(self):
+        moves: dict[str, Callable[[RetryWorld], Any]] = {
+            "evidence_changed": lambda w: w.rerun(), "delivery_moved": lambda w: w.advance("a = 9\n")}
+        for surface in SURFACES:
+            for reason, move in moves.items():
+                with self.subTest(surface, reason=reason), owned() as w:
+                    self.record(w, surface)
+                    move(w)
+                    before, tips = w.cards(), w.branches()
+                    Gateway().tick()
+                    self.assertEqual((w.cards(), w.branches(), self.last(w)["disposition"], self.last(w)["reason"]),
+                                     (before, tips, "stale", reason))
+
     def test_a_rerun_while_recording_is_refused_or_never_continued(self):
         for surface, module in (("cli", retry_limit), ("tool", retry_limit), ("dashboard", retry_limit), ("review", retry_review)):
             with self.subTest(surface), owned() as w:
@@ -379,6 +428,31 @@ class TestRunsTargetsAndRaces(OwnerCase):
                 w.decision_id = out["decision_id"]  # no surface run pin: recorded as before, but on no proven run
                 Gateway().tick()
                 self.assertEqual((w.cards(), self.last(w)["disposition"]), (before, "unproven"))
+
+    def test_a_manual_request_racing_the_tick_leaves_one_first_action(self):
+        for surface in SURFACES:
+            for choice in ("complete_fix", "different_approach"):
+                with self.subTest(surface, choice=choice), owned(choice=choice) as w:
+                    before, tips = w.cards(), w.branches()
+                    self.record(w, surface)
+                    race(Gateway().tick, by_hand=[partial(w.by_hand, idempotency_key="k")])
+                    w.make_due()
+                    Gateway().tick()
+                    (made,) = w.cards() - before
+                    self.assertEqual((self.last(w)["disposition"], self.last(w)["action"]["card_id"]), ("queued", made))
+                    self.assertEqual(len(w.branches()) - len(tips), 1 if choice == "complete_fix" else 0)
+
+    def test_a_reviewed_grant_used_by_hand_after_a_rerun_is_not_repeated(self):
+        with owned() as w:
+            self.record(w, "review")
+            w.rerun()  # the reviewed run stays the one its inventory is read from
+            made = w.by_hand()["task_id"]
+            before = w.cards()
+            Gateway().tick()
+            seen = self.last(w)
+            self.assertEqual((w.cards(), seen["disposition"], seen["origin"], seen["within_target"], seen["action"]["card_id"]),
+                             (before, "queued", "manual", False, made))
+
 
 if __name__ == "__main__":
     unittest.main()

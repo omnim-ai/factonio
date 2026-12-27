@@ -344,7 +344,8 @@ def way_on(pins: Mapping[str, Any], *, ended: bool = False, archived: Optional[s
     ``archived``: its reviewed Build, when that was archived since."""
     if ended or pin_gaps(pins):
         return decide_again(archived)
-    again = [] if pins.get("reviewed") else [f"run the assessment Card again to end this decision, then {decide_again(archived)}"]
+    again = [] if pins.get("reviewed") else [
+        f"run the assessment Card again to end this decision, then {decide_again(None)}" if archived is None else decide_again(archived)]
     return "; or ".join(["restore what was reviewed and request the action by hand", *again])
 
 

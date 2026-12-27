@@ -99,14 +99,16 @@ def quoted(text: str) -> str:
 # What follows once the decision on an assessment ended: that Card is never decided twice.
 DECIDE_AGAIN = ("archive the assessment Card on the Hermes Kanban board, then request the Build again: that starts a new "
                 "assessment to decide on")
+ARCHIVED_FIRST = "if its Build Card is archived, keep it archived and have the PM reconcile its delivery first"
 
 
 def decide_again(archived: Optional[str]) -> str:
-    """`DECIDE_AGAIN`, after what makes it possible when the reviewed Build Card was ``archived``: only a done Build is
-    assessed."""
+    """`DECIDE_AGAIN`, unless the reviewed Build Card was ``archived``: only a done Build is assessed, and a completed one is
+    never run again for that."""
     return DECIDE_AGAIN if archived is None else (
-        f"restore the archived Build Card {archived} to Ready on the Hermes Kanban board, so that it runs and is verified "
-        f"again (an archived Build is never assessed); after that, {DECIDE_AGAIN}")
+        f"keep the archived Build Card {archived} archived (running it again would repeat completed work) and have the PM "
+        "reconcile the delivery it already made; only then can an eligible fresh assessment and a new owner decision follow, "
+        "and neither starts by itself")
 
 
 class Ended(NamedTuple):
@@ -117,6 +119,11 @@ class Ended(NamedTuple):
     missing: tuple[str, ...] = ()
     unit: Optional[str] = None
     build_id: Optional[str] = None
+
+
+def archived_build(ended: Ended, cards: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """The Build ``ended`` was decided on, when that Card is archived now."""
+    return next((str(c["id"]) for c in cards if str(c["id"]) == ended.build_id and c["status"] == "archived"), None)
 
 
 def owner_budget(budget: tuple[bool, str], decision: Any, ended: Mapping[str, Ended], unit: Optional[str],

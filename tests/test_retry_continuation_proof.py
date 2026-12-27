@@ -29,7 +29,7 @@ from tests.test_orchestrator_unit_guards import _run_cli
 from tests.test_retry_limit import _complete
 from factonio import trail as store  # src/ is on the path by now
 from factonio.config.config import repos_store_lock_path, spec_file_path
-from factonio.foundation.retry_decision import decide_again
+from factonio.foundation.retry_decision import DECIDE_AGAIN, decide_again
 from factonio.orchestrator import build, finding_retry, retry_pins, spawn_build_card, spawn_verification_pair
 from factonio.orchestrator import retry_continuation as rc
 from factonio.repos import remove_repo
@@ -100,6 +100,32 @@ class ProofCase(ContinuationCase):
 
 class TestCorrectedEvidence(ProofCase):
     """A correction of the decided assessment, on its same run, ends what was approved for every caller alike."""
+
+    @staticmethod
+    def inventory(w: RetryWorld) -> None:
+        meta = w.outcome()
+        correct(w.assessment_id, result="corrected", metadata={**meta, "inventory": [{**i, "fix": OTHER} for i in meta["inventory"]]})
+
+    def test_neither_order_creates_work_or_spends_a_retry(self):
+        changes: dict[str, Callable[[RetryWorld], Any]] = {
+            "recommendation": lambda w: w.correct_assessment(OTHER), "inventory": self.inventory}
+        for kwargs in EFFECTS:
+            for name, change in changes.items():
+                if name == "inventory" and kwargs:
+                    continue
+                for reviewed in (False, True):
+                    for first in ("by hand", "automatic"):
+                        with self.subTest(name, first=first, reviewed=reviewed, **kwargs), retry_world(**kwargs) as w:
+                            w.commit(reviewed=reviewed)
+                            change(w)
+                            state = self.state(w)
+                            if first == "automatic":
+                                self.assertEqual(self.drain(w), [("stale", "evidence_changed")])
+                            with self.assertRaisesRegex(ValueError, "the assessment was edited"):
+                                self.by_hand(w)
+                            self.drain(w)
+                            self.assertEqual((self.state(w), self.last(w)["reason"], self.last(w)["within_target"]),
+                                             (state, "evidence_changed", False))
 
     def test_an_unchanged_request_by_hand_is_the_reviewed_action_and_a_restored_one_too(self):
         for kwargs in EFFECTS:
@@ -330,29 +356,54 @@ class TestIncompleteEvidence(ProofCase):
                                  [where(w), "main", decide_again(w.build_id if change is archive_build else None)])
                 self.assertTrue(seen["review"] and "spec.md cannot be read whole" in str(seen["missing_proof"]))
 
-    def test_no_budget_stands_in_for_the_decision_and_the_named_recovery_works_archived_or_not(self):
-        from plugins.kanban.dashboard.plugin_api import _set_status_direct  # what the board's own drag to Ready calls
+    def test_no_budget_stands_in_for_the_decision_and_the_named_recovery_works(self):
+        with retry_world() as w:
+            with w.unreadable_spec():
+                w.commit()
+            _set_repo_field("acme-svc", max_retries=5)
+            state = self.state(w)
+            with self.assertRaisesRegex(ValueError, "no budget stands in for a new one.*" + DECIDE_AGAIN):
+                self.by_hand(w)
+            self.assertEqual(self.state(w), state)
+            host(lambda kb, conn: kb.archive_task(conn, w.assessment_id))
+            with self.assertRaises(ValueError) as refused:
+                self.by_hand(w)
+            self.assertNotIn(refused.exception.retry_limit["assessment_task_id"], (None, w.assessment_id))
 
-        for archived in (False, True):
-            with self.subTest(archived=archived), retry_world() as w:
+    def test_an_archived_build_stays_archived_with_or_without_a_recent_pr_link(self):
+        def build(w: RetryWorld) -> Any:
+            return rows("SELECT t.status, r.id FROM tasks t JOIN task_runs r ON r.task_id = t.id WHERE t.id = ? ORDER BY r.id", w.build_id)
+
+        for kwargs, hosted, linked, first in itertools.product(EFFECTS, (False, True), (False, True), ("automatic", "by hand")):
+            with self.subTest(first=first, hosted=hosted, linked=linked, **kwargs), retry_world(hosted=hosted, **kwargs) as w:
                 with w.unreadable_spec():
                     w.commit()
                 _set_repo_field("acme-svc", max_retries=5)
-                if archived:
-                    archive_build(w)
-                state = self.state(w)
-                with self.assertRaisesRegex(ValueError, "no budget stands in for a new one.*" + ("restore the archived Build" if archived else "")):
-                    self.by_hand(w)
-                self.assertEqual(self.state(w), state)
-                if archived:
-                    self.assertTrue(host(lambda kb, conn, w=w: _set_status_direct(conn, w.build_id, "ready")))
-                    target = {"branch": BRANCH, "base_branch": "main"}
-                    _complete(w.build_id, {"repo": REPO, "head_sha": w.head, **target})
-                    w.verified(w.build_id, "r3", target)
-                host(lambda kb, conn, w=w: kb.archive_task(conn, w.assessment_id))
-                with self.assertRaises(ValueError) as refused:
-                    self.by_hand(w)
-                self.assertNotIn(refused.exception.retry_limit["assessment_task_id"], (None, w.assessment_id))
+                if linked:
+                    host(lambda kb, conn, w=w: kb.add_comment(conn, w.build_id, "worker", f"Opened https://github.com/{REPO}/pull/7"))
+                self.assertTrue(host(lambda kb, conn, w=w: kb.archive_task(conn, w.build_id)))
+                state, kept, told = self.state(w), build(w), list[str]()
+
+                def ask(w: RetryWorld = w, told: list[str] = told) -> None:
+                    with self.assertRaises(ValueError) as refused:
+                        self.by_hand(w)
+                    told.append(str(refused.exception))
+                if first == "by hand":
+                    ask()
+                self.assertEqual(self.drain(w), [("unproven", "missing_proof")])
+                ask()
+                host(lambda kb, conn, w=w: kb.archive_task(conn, w.assessment_id))  # not even then is it assessed or run again
+                ask()
+                self.assertEqual(self.drain(w), [])
+                seen = self.last(w)
+                self.assertEqual((seen["release"], seen["within_target"], seen["action"]), (decide_again(w.build_id), False, {}))
+                self.assertIn("spec.md cannot be read whole", str(seen["missing_proof"]))
+                for text in told:
+                    self.assertIn("spec.md cannot be read whole", text)
+                    self.assertIn(decide_again(w.build_id), text)
+                    self.assertNotIn("to Ready", text)
+                    self.assertNotIn(DECIDE_AGAIN, text)
+                self.assertEqual((self.state(w), build(w), {r["status"] for r in kept}), (state, kept, {"archived"}))
 
     def test_work_that_exists_under_it_is_a_conflict_and_a_lost_card_is_not_repeated(self):
         for lost in (False, True):
@@ -473,6 +524,9 @@ class TestCommittedAction(ProofCase):
                     change(tried)
                 cards = w.cards()
                 self.assertEqual((self.drain(w), len(w.cards() - cards), self.last(w)["within_target"]), ([want], int(rolled), want[0] == "queued"))
+                if rolled:  # the admission of the lost attempt never stands for the Card that follows it
+                    made = self.made(w, cards)
+                    self.assertEqual((self.last(w)["admitted"]["card_id"], made == tried), (made, False))
                 if name == "lost reply":  # its check knows the Card by now; losing it then is no rollback either
                     self.assertEqual(trail("SELECT id FROM decisions WHERE card_id = ?", tried), [], "no spawn row was written")
                     host(lambda kb, conn, tried=tried: kb.delete_task(conn, tried))
@@ -786,6 +840,16 @@ class TestUnreadableProof(ProofCase):
                     self.assertEqual((self.last(w)["responsible"], self.last(w)["within_target"]), (rn.PM, False))
                     self.assertEqual(self.drain(w), [("queued", "first_action")])
                     self.assertEqual((len(w.cards() - before), w.charged(), w.schedule()["due_at"]), (1, charged + 1, None))
+
+    def test_a_request_by_hand_waits_for_the_proof_too(self):
+        with retry_world() as w:
+            w.commit()
+            state = self.state(w)
+            with self.unreadable(finding_retry, "query_decisions_in_append_order", OSError("gone")), self.assertRaises(ValueError):
+                self.by_hand(w)
+            self.assertEqual(self.state(w), state)
+            self.assertEqual(self.drain(w), [("queued", "first_action")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -241,7 +241,9 @@ the schedule's `current_check`. Only the check that holds the claim starts work 
 
 An assessment Card is decided once. `retry_decision.governing_rows` ends an unproven decision, and an unpinned (schema 1) one
 whose assessment ran again, for the guards and the read model alike. No older decision or raised budget stands in for it. Both
-name the way on: archive the Card, then request the Build again. An archived Build is first restored and verified again.
+name the way on: archive the Card, then request the Build again. An archived Build is completed work, so it stays archived: the
+refusal names it and the missing evidence. The PM reconciles the delivery it already made, before a new assessment can be
+eligible and the owner can decide again. Neither starts by itself.
 
 ### Merge-only builds
 

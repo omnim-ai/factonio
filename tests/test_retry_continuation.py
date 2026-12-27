@@ -74,6 +74,36 @@ class TestFirstAction(WorldCase):
                                   seen["action"]["status"], seen["action"]["running"], seen["reviewed_delivery"]),
                                  ("queued", "automatic", True, card["id"], "ready", False, f"{BRANCH}@{w.head}"))
 
+    def test_a_reviewed_decision_directs_its_first_action_by_the_instructions_alone(self):
+        quote = "> Remove the cache module.\n> - Keep the public name.\n"
+        for kwargs in ({"mode": "quick", "choice": "spec_conflict"}, {"unit": None, "choice": "different_approach"},
+                       {"hosted": True}, {}):
+            with self.subTest(**kwargs), retry_world(**kwargs) as w:
+                before = w.cards()
+                w.commit(reviewed=True)
+                self.assertEqual([o.disposition for o in rc.drain(None)], ["queued"])
+                body = rows(FINDINGS, min(w.cards() - before))[0]["body"]
+                self.assertEqual((quote in body, WHY in body), (w.choice != "complete_fix", False))
+                self.assertEqual("re-read a on every request" in body, w.choice == "complete_fix", "the reviewed inventory")
+
+    def test_a_hosted_change_is_continued_only_while_it_is_open_at_its_reviewed_head_and_base(self):
+        moved = ({"head_sha": "d" * 40}, {"baseRefName": "release"}, {"state": "CLOSED"})
+        for fields in ({}, *moved):
+            with self.subTest(fields=fields), retry_world(hosted=True) as w:
+                before, tips = w.cards(), w.branches()
+                w.commit()
+                w.publish(**fields)
+                out = rc.drain(None)
+                if fields:
+                    self.assertEqual(([o.reason for o in out], w.cards(), w.branches()), (["delivery_moved"], before, tips))
+                    continue
+                self.assertEqual([o.disposition for o in out], ["queued"])
+                self.assertEqual([t for n, t in w.branches().items() if n not in tips], [w.head], "from the reviewed commit")
+                (new,) = w.cards() - before
+                body = rows(FINDINGS, new)[0]["body"]
+                self.assertIn(f"- Retry continuation: `automatic` of `{REPO}#7@{w.head}`\n", body)
+                self.assertNotIn("gh pr create", body)
+
     def test_reviewed_terms_that_contradict_the_evidence_start_nothing(self):
         from factonio.orchestrator import retry_review
 
@@ -118,6 +148,21 @@ class TestInterruptionAndOverlap(WorldCase):
                 self.assertEqual(rows("SELECT chat_id FROM kanban_notify_subs WHERE task_id = ?", made), [{"chat_id": SESSION}])
                 self.assertEqual(w.charged(), 2, "its one Build is one more charged Retry")
                 self.assert_one_action(w, before)
+
+    def test_a_manual_request_first_is_the_first_action_even_archived(self):
+        for choice in ("complete_fix", "different_approach"):
+            for archived in (False, True):
+                with self.subTest(choice=choice, archived=archived), retry_world(choice=choice) as w:
+                    before = w.cards()
+                    w.commit()
+                    made = w.by_hand(idempotency_key="my-key")["task_id"]
+                    self.assertIn(f"- Retry continuation: `manual` of `{BRANCH}@{w.head}`\n", rows(FINDINGS, made)[0]["body"])
+                    if archived:
+                        self.assertTrue(world.host(lambda kb, conn, made=made: kb.archive_task(conn, made)))
+                    self.assertEqual(drain_in_new_process(), ["queued"])
+                    seen = self.last(w)
+                    self.assertEqual((seen["action"]["card_id"], seen["origin"], seen["within_target"]), (made, "manual", False))
+                    self.assert_one_action(w, before)
 
     def test_concurrent_drains_and_manual_requests_make_one_card(self):
         for choice in ("complete_fix", "different_approach"):

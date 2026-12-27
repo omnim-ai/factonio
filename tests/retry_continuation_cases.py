@@ -10,7 +10,7 @@ import unittest
 from typing import Any
 
 from tests.test_findings_ledger import REPO, WS  # its import puts src/ on the path
-from factonio.foundation.retry_decision import DECIDE_AGAIN, Ended, decided_before, governing_rows
+from factonio.foundation.retry_decision import DECIDE_AGAIN, Ended, archived_build, decide_again, decided_before, governing_rows
 from factonio.verification import retry_wake_notice as rn
 
 DECISION = "d_0123456789ab"
@@ -88,6 +88,20 @@ class TestActionOwedCore(unittest.TestCase):
             self.assertEqual((text.startswith("restore"), DECIDE_AGAIN in text), (by_hand, again))
         self.assertEqual(rn.way_on(gap), DECIDE_AGAIN, "no repair makes an incomplete decision count")
 
+    def test_an_archived_build_is_reconciled_and_never_run_or_assessed_again(self):
+        gap, kept = {**PINS, "gaps": ["x"]}, decide_again("t_b")
+        for pins, ended, want in ((gap, False, kept), ({**gap, "reviewed": True}, False, kept), (PINS, True, kept),
+                                  (PINS, False, f"restore what was reviewed and request the action by hand; or {kept}"),
+                                  ({**PINS, "reviewed": True}, False, "restore what was reviewed and request the action by hand")):
+            self.assertEqual(rn.way_on(pins, ended=ended, archived="t_b"), want)
+        said = decided_before(Ended("d_1", ("the round",)), "t_a", "t_b")
+        for part in ("the round", "keep the archived Build Card t_b archived", "have the PM reconcile the delivery", "neither starts by itself"):
+            self.assertIn(part, said)
+        for never in (DECIDE_AGAIN, "Ready", "run the assessment"):
+            self.assertNotIn(never, said + rn.way_on(PINS, archived="t_b"))
+        cards = [{"id": "t_b", "status": "done"}, {"id": "t_c", "status": "archived"}]
+        self.assertEqual([archived_build(Ended("d_1", (), None, b), cards) for b in ("t_b", "t_c", None)], [None, "t_c", None])
+
     def test_only_a_build_effect_may_be_a_build(self):
         self.assertEqual(rn.FIRST_ACTION, {"one_build": "build", "directed_build": "build", "amendment": "amendment",
                                            "none": "handoff"})
@@ -136,6 +150,8 @@ class TestActionOwedCore(unittest.TestCase):
         for known in ({"idempotency_key": rn.first_action_key(DECISION)},
                       {"idempotency_key": f"spawn-amendment:{WS}:u1:{DECISION}"}):
             self.assertEqual(judged({**erased, **known}).reason, "other_action", "its key outlives its text")
+            for spawned, marked in (([], ["t_1"]), (["t_1"], [])):  # each record alone, without the Card's text or admission
+                self.assertEqual(judge([{**erased, **known}], spawned=spawned, marked=marked).reason, "other_action")
         self.assertEqual(judge([erased], PINS, DECISION, ["t_1"]).reason, "other_action")
         self.assertEqual(judge([card], PINS, DECISION, ["t_1", "t_9"]).card_id, "t_9", "one of them is lost")
         for effect, found, want in (("directed_build", judged(card), True), ("amendment", judged(card), True),
@@ -275,6 +291,12 @@ class TestActionOwedCore(unittest.TestCase):
             for effect, wrong in (("none", choice), ("amendment", "complete_fix")):
                 self.assertEqual(judge([amendment(reason)], {**pins, "effect": effect, "choice": wrong}, DECISION,
                                                     []).disposition, "conflict")
+
+    def test_the_oldest_stamped_card_is_the_first_action(self):
+        def stamped(cid: str, seq: int) -> dict[str, Any]:
+            return {"id": cid, "body": f"## C\n- Retry decision: `{DECISION}`\n", "created_at": 5, "seq": seq}
+        self.assertEqual(judge([stamped("t_new", 2), stamped("t_old", 1)]).card_id, "t_old", "in one second, by board order")
+        self.assertIsNone(judge([], marked=[]))
 
     def test_the_texts_name_the_unit_the_delivery_and_what_verification_owes(self):
         hosted = {**PINS, "unit": None, "target": {**PINS["target"], "branch": None, "pr_number": 7}}
