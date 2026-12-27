@@ -37,7 +37,8 @@ HOME_SIGNAL = "worker profile home"
 UNMEASURED = (
     "a real worker launch, dispatcher admission, model turn or provider call",
     "a profile switch inside one Hermes process, as a gateway that serves several profiles does it",
-    "how long Hermes keeps showing a tool after a late signal: only that it does at once, and not after it asks again",
+    "how long Hermes keeps showing a tool after a late signal: only that it does at once, and not once the suite has dropped Hermes's "
+    "kept results (`asked again`); an ordinary recheck need not end it",
     "a real Verify run: the known run is synthetic work in Factonio's own process-local store",
     "hooks, attribution, stored counts, vetoes and reasoning: the observers' own suite",
     "reload, upgrade, rollback, and every write or owner action")
@@ -636,7 +637,8 @@ NATIVE_WORKER = (f"in the plugin host the unmodified package offers and answers 
                  f"Hermes does not pass {KANBAN} on to that process, and the package looks for it there")
 UNSEEN = (f"in the plugin host the trial does not see {PROFILE} when it appears in Hermes's own process, so a late worker profile name "
           "withholds nothing")
-KEPT = "Hermes keeps its last availability result, so it goes on offering the tools after the signal; only a direct call is refused at once"
+KEPT = ("Hermes can go on offering the tools for up to 60 seconds after the last successful availability check, even when a new check refuses; "
+        "only a direct call is refused at once")
 
 
 def _plan() -> Counter[tuple[str, str]]:

@@ -161,14 +161,14 @@ The switch stays blocked. From this part alone:
 | Wrong types, extra fields, `record` left out or not `false`, a requested judge or notification | refused before the domain, with no effect; native records, queues or creates a judge for some of them | the same |
 | `kanban.db` is not a database | same replies as native: status answers as if the board were empty | the same |
 | Worker profile or Kanban run from the start | trial: not offered, and a direct call is refused. Native: not registered | trial: the same. **Native in a Kanban run outside the worker profile: offered and answered** |
-| `HERMES_KANBAN_TASK` set after discovery | trial: a direct call is refused at once, but **the tools stay offered** until Hermes checks again | the same |
+| `HERMES_KANBAN_TASK` set after discovery | trial: a direct call is refused at once, but **the tools are still offered** right after the signal. They are gone once the suite has explicitly dropped Hermes's kept results | the same |
 | `HERMES_PROFILE=factonio` set after discovery | the same | trial: **still offered and answered** |
 | The plugin host is killed | does not apply | a transport failure without effects. Hermes starts another, which answers and refuses as before |
 
 These differences block the switch. None of them is a permission:
 
 - **A late worker profile name is not seen in the plugin host.** Its environment is a copy from when it started. The trial learns of a late Kanban run only because the SDK's `process_role` asks Hermes's own process.
-- **Availability lags behind.** Hermes keeps the last result of an availability check. The refusal inside the tool is what holds, so it must stay.
+- **Availability lags behind.** Hermes can keep offering a tool for up to 60 seconds after the last successful availability check, even when a new check in that time refuses. An ordinary recheck therefore need not end the offer. The refusal inside the tool does not wait for this, so it must stay.
 - **The native package does not see a Kanban run in the plugin host.** Hermes leaves `HERMES_KANBAN_TASK` out of that process, where the package looks for it. This is about the package as it ships, with `plugins.isolation: host`. Factonio's own workers also run in the worker profile, which is seen.
 
 Native restricts workers only when it registers its tools, so a late signal changes nothing for it in either mode. A status read that names a Workstream takes the board's write lock for a moment and rolls back, in the trial as in native. That is Factonio's own health check of the board; nothing is written.
@@ -177,7 +177,7 @@ A tool declared without its availability check is offered to a worker, although 
 
 ### What was not measured
 
-Stored counts, vetoes, and the inputs of the [observer gaps](#observer-gaps) on a real host. For those inputs `tests/test_sdk_host_native.py` only fixes what the native observer does. No worker, model turn, gateway, profile switch inside one process, reload, upgrade or rollback ran. How long Hermes keeps offering a tool after a late signal was not timed. In the plugin host, attempts are recorded in that process only; what Hermes's own process does shows only in the compared stores and files. The known Verify run is synthetic work in Factonio's own process-local store.
+Stored counts, vetoes, and the inputs of the [observer gaps](#observer-gaps) on a real host. For those inputs `tests/test_sdk_host_native.py` only fixes what the native observer does. No worker, model turn, gateway, profile switch inside one process, reload, upgrade or rollback ran. The suite did not time how long Hermes keeps offering a tool after a late signal: it looks at once, and again after it has explicitly dropped Hermes's kept results. The 60 seconds are the rule in Hermes's registry, the same in both releases. A separate control with a simulated clock and a check that first succeeds and then refuses still got the tool offered at 31 seconds, and no longer at 62. In the plugin host, attempts are recorded in that process only; what Hermes's own process does shows only in the compared stores and files. The known Verify run is synthetic work in Factonio's own process-local store.
 
 ### Repeat it
 
