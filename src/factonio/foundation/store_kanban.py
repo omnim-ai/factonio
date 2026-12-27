@@ -18,8 +18,7 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
-from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task  # re-export for callers
-from .kanban_subscribe import resolve_calling_session_id as resolve_calling_session_id  # re-export for callers
+from .kanban_subscribe import auto_subscribe_task as auto_subscribe_task, resolve_calling_session_id as resolve_calling_session_id  # re-exports
 from .kanban_subscribe import completion_route as completion_route, ensure_route as ensure_route, subscribe_route as subscribe_route  # re-exports
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
 from .vocabulary import (
@@ -640,8 +639,7 @@ def preflight_card_creation(workstream: str, board: Optional[str] = None) -> Non
 
 
 def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Optional[str] = None,
-                           resume_of: Optional[str] = None, pause_hold: bool = False,
-                           fence: Optional[Callable[[Any, str], None]] = None, **kwargs: Any) -> str:
+                           resume_of: Optional[str] = None, pause_hold: bool = False, fence: Optional[Callable[[Any, str], None]] = None, **kwargs: Any) -> str:
     """Hermes ``kanban_db.create_task`` for one Workstream (Hermes spells the kwarg ``tenant``): the only Card
     creation point in Factonio. `_require_card_creation` runs first, so a Card exists only under `kanban_spawn_lock`
     and never for a paused Workstream or one whose state is unknown. Exemptions: ``pause_hold=True`` (an unassigned,
@@ -649,11 +647,8 @@ def create_workstream_task(conn: Any, *, workstream: str, reasoning_effort: Opti
     that pause creates under its hold Card; ``parents`` required).
 
     ``reasoning_effort`` is re-normalized strictly and omitted when unset, so any Hermes version works; a set effort
-    on a Hermes whose ``create_task`` cannot accept it raises ``ValueError`` before the Card is created.
-
-    ``fence`` gets the connection and the new Card's id and runs last inside the creating transaction: what it writes on the
-    board commits with the Card, no other board write lands in between, and whatever it raises rolls both back.
-    """
+    on a Hermes whose ``create_task`` cannot accept it raises ``ValueError`` before the Card is created. ``fence(conn, card_id)``
+    runs last in the creating transaction: its board writes commit with the Card, and what it raises rolls both back."""
     from hermes_cli import kanban_db as kb
 
     _require_exemption_shape(workstream, kwargs, pause_hold=pause_hold, resume_of=resume_of)
