@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from typing import Any, NamedTuple, Optional
 
@@ -113,6 +114,8 @@ WORKSTREAM_STATUSES: tuple[tuple[str, str], ...] = (
     ("needs_you", "Needs you"), ("attention", "Attention"), ("in_progress", "In progress"), ("waiting", "Waiting"),
     ("done", "Done"),
 )
+LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX = 50, 200
+_LIST_LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
 # The phases `POST /v2/trail/decisions` accepts (`TRAIL_PHASES`), Title Case labelled.
 PHASES: tuple[tuple[str, str], ...] = tuple((code, code.title()) for code in TRAIL_PHASES)
 _CARD_PHASE_WORDS = {"define": "Define", "design": "Design", "build": "Build", "verify-code": "Code Check",
@@ -136,6 +139,16 @@ INBOX_LANES: tuple[tuple[str, str], ...] = (  # `GET /v2/inbox` item ``lane``, i
 INTERVENTION_TYPES: tuple[tuple[str, str], ...] = (  # `GET /v2/inbox` item ``intervention.type``
     ("decision", "Decision"), ("blocker", "Blocker"), ("gate", "Gate"), ("message", "Message"),
 )
+
+
+def parse_list_filters(params: Mapping[str, str]) -> tuple[int, Optional[str]]:
+    """``(limit, status)`` of a Workstream list query; ``ValueError`` names the bad one."""
+    limit, status, statuses = params.get("limit", str(LIST_LIMIT_DEFAULT)), params.get("status"), dict(WORKSTREAM_STATUSES)
+    if not _LIST_LIMIT_RE.fullmatch(limit) or int(limit) > LIST_LIMIT_MAX:
+        raise ValueError(f"limit must be an integer 1..{LIST_LIMIT_MAX}.")
+    if status is not None and status not in statuses:
+        raise ValueError(f"status must be one of {', '.join(statuses)}.")
+    return int(limit), status
 
 
 def _index(types: tuple[DecisionType, ...]) -> dict[str, DecisionType]:

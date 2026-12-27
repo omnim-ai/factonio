@@ -638,7 +638,8 @@ class TestVisitsInChromium(unittest.TestCase):
                 self.assertGreater(seen["reads"], 0)
                 closed = {k: seen["filter"][0][k] for k in ("design", "focus", "top")}
                 self.assertEqual((closed["design"], closed["focus"]), ("false", "fc2-before-design-b"))
-                self.assertEqual([{k: s[k] for k in closed} for s in seen["filter"]], [closed] * 10)
+                # The filters themselves leave focus where it is; Back and Forward give it to the section the link named.
+                self.assertEqual([{k: s[k] for k in closed} for s in seen["filter"]], [closed] * 6 + [{**closed, "focus": "design"}] * 4)
                 self.assertEqual([s["href"] for s in seen["filter"][1:5]], [f"{ORCHARD}&stage=design&repo=orchard"] * 2 + [f"{ORCHARD}&stage=design", "tab=work&status=all&ws=signal-orchard&stage=design"])
 
     def test_back_and_forward_keep_the_section_as_each_visit_left_it(self) -> None:

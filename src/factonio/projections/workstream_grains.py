@@ -44,14 +44,14 @@ class _Grain(NamedTuple):
     base: Hashable  # the memo version without any gate / summary state
     version: Hashable  # the memo version the view was stored under
     reads: ReadSet
-    token: Hashable  # `_read_tokens` of ``reads`` as projected; `_UNSURE` when a write may have raced the projection
-    grain: Hashable  # the global (``pr-gates/``, `summaries.db`) `_grain_token` it was last validated at
+    token: Hashable  # `_read_tokens` of ``reads`` as projected; `_UNSURE` when the view may not be reused
+    grain: Hashable  # the `_grain_token` it was last validated at; ``None``: validate on every read
     prior: Optional[_Grain] = None  # the evidence of the base recorded before this one: a late read never drops it
 
 
 _UNSURE = object()
 GRAINS: dict[str, _Grain] = {}
-_RACES = [0]  # bumped per projection a gate / summary write raced: a fresh version never repeats a raced one's
+_RACES = [0]  # bumped per projection a write raced or that read no display name: a fresh version never repeats its own
 _GRAINS_LOCK = threading.Lock()
 
 
@@ -101,30 +101,40 @@ def grain_versions(bases: Mapping[str, Hashable], grain: Hashable) -> dict[str, 
             continue
         out[name] = g.version
         with _GRAINS_LOCK:
-            if g.grain != grain and _grain_for(name, base) is g:
+            if g.grain not in (None, grain) and _grain_for(name, base) is g:
                 newest, checked = GRAINS[name], g._replace(grain=grain)
                 GRAINS[name] = checked if newest is g else newest._replace(prior=checked)
     return out
+
+
+def _is_unreadable(token: Any) -> bool:
+    """Whether `summaries.db` could not be read when ``token`` (`_read_tokens`) was: any later readable one differs."""
+    return "unreadable" in dict(token[1]).values()
 
 
 def project_grained(own: list[str], bases: Mapping[str, Hashable], versions: Mapping[str, Hashable],
                      grain: Hashable, project: Callable[[list[str], dict[str, ReadSet]], dict[str, WorkstreamView]]
                      ) -> dict[str, WorkstreamView]:
     """``project(own)``, recording each name's `_Grain`. Its token is read before the projection when the name's
-    previous read set predicts this one, else after it; either only holds when ``grain`` did not move meanwhile."""
+    previous read set predicts this one, else after it; either only holds when ``grain`` did not move meanwhile. A
+    view whose display name could not be read is reused only while `summaries.db` stays unreadable, which every read
+    checks: the failure may end without changing the file."""
     with _GRAINS_LOCK:
         predicted = {n: g.reads for n in own if (g := GRAINS.get(n)) is not None}
     before, reads = _read_tokens(predicted), dict[str, ReadSet]()
     views = project(own, reads)
     after = _read_tokens({n: r for n, r in reads.items() if r != predicted.get(n)})
     steady = _grain_token() == grain
+    unnamed = {name for name, (_, facts) in views.items() if not facts["work"]["name_readable"]}
     with _GRAINS_LOCK:
         for name, read in reads.items():
             token = (before[name] if read == predicted.get(name) else after[name]) if steady else _UNSURE
-            _record(name, _Grain(bases[name], versions[name], read, token, grain))
+            if name in unnamed and token is not _UNSURE and not _is_unreadable(token):
+                token = _UNSURE
+            _record(name, _Grain(bases[name], versions[name], read, token, None if name in unnamed else grain))
         while len(GRAINS) > memo.MAX_ENTRIES:
             del GRAINS[next(iter(GRAINS))]
-        _RACES[0] += not steady
+        _RACES[0] += not steady or bool(unnamed)
     return views
 
 
