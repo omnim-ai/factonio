@@ -127,6 +127,9 @@ sighting. A reserved `publish_intent` row precedes the writes to the fork, and a
 [`repos/land_fork.py`](../src/factonio/repos/land_fork.py) gates and lands a published Unit there. Its `land_change` row names the
 fork, and it settles the Unit by its local branch (`landed_as`), because a Change number of the fork can equal one upstream.
 Gate snapshots add the fork to their key for the same reason.
+The same two modules deliver the combined release: one upstream Change from the fork's integration branch, with nothing
+pushed. [`repos/bound_proof.py`](../src/factonio/repos/bound_proof.py) reads its proof. The combined local round counts only
+through the `publish_change` row that opened the Change, and any later round of the Change replaces it.
 [orchestrator/integration_change.py](../src/factonio/orchestrator/integration_change.py) admits both
 changes, and [orchestrator/integration.py](../src/factonio/orchestrator/integration.py) gives a bound Build its local base.
 [`repos/integration_mirror.py`](../src/factonio/repos/integration_mirror.py) only ever creates the local branch, under
@@ -434,6 +437,10 @@ contract: every label, state, eligibility and change notification a `/v2` client
   (`work_facts.is_finished`) from their own read, so no label rests on another read. `work.work_view` adds the optional
   `work_view` to the detail from the facts, inbox items and pause state of the row. It lists open Units, planned entries
   and settled Units by served key, with the inbox items of each. An item of no served Unit stays with the Workstream.
+- `work_all.py` (`GET /v2/work/all`) filters, searches and pages the entries of the same index, with the row `work.py` serves
+  in Active, so a Workstream reads the same in both. The search reads only what a response serves. It matches before it
+  pages, weeks start on Monday in the reader's time zone, and counts cover the whole result. A cursor holds a digest of its
+  filters and one of the matching rows, so a page never follows other filters (`422`) or changed rows (`409`).
 - `ci_freshness.py` (pure) serves each Unit's optional `ci_freshness` (`state`, `last_ok_ms`, `refresh_at_ms`) on
   both reads. Clock-free facts (stored Merge Gate snapshot, automatic refresh target, lifecycle) are memoized with the
   view. The router applies the clock per request, outside every memo, so a warm view still expires at its deadline.

@@ -6,9 +6,13 @@ import importlib.util
 import io
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import ModuleType
@@ -508,7 +512,7 @@ class TestEmptyModuleExitStatus(unittest.TestCase):
 
     def test_run_module_reports_a_python312_empty_run_as_passing_on_any_interpreter(self):
         for code, out, expected in ((5, self._EMPTY, 0), (5, "", 5), (5, "ERROR: x\n" + self._EMPTY, 5)):
-            with mock.patch.object(rt.subprocess, "run", return_value=subprocess.CompletedProcess([], code, out)):
+            with mock.patch.object(rt, "_supervise", return_value=(code, out)):
                 res = rt.run_module("python3", ROOT, "tests.test_zero", {})
             self.assertEqual((res.returncode, res.tests_ran), (expected, 0), out)
 
@@ -797,6 +801,24 @@ class TestTimings(unittest.TestCase):
         self.assertIn("| `t.PX.test_a` | not run | ran | lost check |", text)
         self.assertIn("| `t.T.a` | skipped | ran | lost check |", self._report({"skipped": ["t.T.a"]}, mains, base=mains[0]))
 
+    def test_total_flags_unverified_parent_scope_even_when_the_same_cases_ran_on_main(self):
+        main = {"seconds": {"t.a": 600}, "ran": ["t.T.a"]}
+        for seconds, verdict in ((300, "faster"), (600, "no clear change"), (900, "slower")):
+            pr = {"seconds": {"t.a": seconds}, "ran": ["t.T.a"]}
+            for parent in (None, {"seconds": {"t.a": -1}}, main):
+                with self.subTest(seconds=seconds, parent=parent):
+                    text = self._report(pr, [main] * 5, base=parent)
+                    label = "Total test minutes" if parent is main else "Total test minutes (parent scope unverified)"
+                    self.assertIn(f"| {label} | {seconds / 60:.1f} min | 10.0 min | {verdict} |", text.splitlines())
+
+    def test_faster_with_a_known_parent_still_names_the_lost_case_not_just_the_count(self):
+        parent = {"ran": ["t.T.old"]}
+        main = {"seconds": {"t.a": 600}, "ran": ["t.T.historical"]}
+        text = self._report({"seconds": {"t.a": 300}, "ran": ["t.T.new"]}, [main] * 5, base=parent)
+        self.assertIn("| Total test minutes | 5.0 min | 10.0 min | faster |", text.splitlines())
+        self.assertIn("| `t.T.old` | not run | ran | lost check |", text)
+        self.assertIn("| `t.T.historical` | not run | ran | historical |", text)
+
     def test_a_lost_check_is_one_the_tested_base_ran_and_the_rest_is_historical_or_unknown(self):
         def rows(pr: dict, base: dict | None) -> tuple[dict[str, str], str]:
             text = self._report(pr, [{"ran": ["t.T.old", "t.T.x"]}, *[{"ran": ["t.T.x"]}] * 4], base=base)
@@ -827,7 +849,7 @@ class TestTimings(unittest.TestCase):
         self.assertEqual(table, [
             "| `t.big` (2 targets, longest 6.7 min) | 12.0 min | 10.0 min | one target up 60 s and 50% or more |",
             "| `t.new` (6 targets, longest 0.8 min) | 5.0 min | - | new module over 60 s |"], "splitting `t.whole` added nothing")
-        self.assertIn("| Total test minutes | 22.0 min |", text)
+        self.assertIn("| Total test minutes (parent scope unverified) | 22.0 min | 15.0 min | slower |", text.splitlines())
         grown = self._report({"seconds": {"t.whole": 300, "t.big.A": 400, "t.big.B": 200, "t.big.C": 61}}, mains)
         self.assertIn("| `t.big` (3 targets, longest 6.7 min) | 11.0 min | 10.0 min | new target over 60 s |", grown)
 
@@ -854,6 +876,181 @@ class TestTimings(unittest.TestCase):
                  *(self._report({}, [good] * 5, lambda p, text=text: p.write_text(text)) for text in bad)]
         for text in cases:
             self.assertEqual(text, "### Test time (advisory)\n\ntiming unavailable\n")
+
+
+# Says it is ready through a FIFO that it and its child keep open, so the reader sees the end of the FIFO only once
+# both are gone. Both also end by themselves after a minute.
+_HOLDER = """import os, signal, subprocess, sys, unittest
+class T(unittest.TestCase):
+    def test_holds(self):
+        signal.alarm(60)
+        fifo = os.open({fifo!r}, os.O_WRONLY)
+        os.set_inheritable(fifo, True)
+        subprocess.Popen([sys.executable, "-c", "import signal; signal.alarm(60); signal.pause()"], close_fds=False)
+        print("partial evidence", file=sys.stderr, flush=True)
+        os.write(fifo, b"ready")
+        {then}
+"""
+# The real command line with some limits scaled down: argv = [json limits, runner arguments...].
+_SCALED = (f"import json, sys\nsys.path.insert(0, {str(ROOT / 'tools')!r})\nimport run_tests as rt\n"
+           "vars(rt).update(json.loads(sys.argv.pop(1)))\nraise SystemExit(rt.main())\n")
+
+
+class TestShardDiagnostics(unittest.TestCase):
+    """Failures show when they happen, and a hung batch ends before the CI job does (#841)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "tests").mkdir()
+        (self.root / "tests/__init__.py").touch()
+
+    def _module(self, name: str, body: str) -> None:
+        _write_module(self.root / "tests", name, body)
+
+    def _holder(self, name: str, then: str) -> int:
+        """Write a module that holds its output pipe open; the FIFO's read end."""
+        self._module(name, _HOLDER.format(fifo=str(self.root / f"{name}.fifo"), then=then))
+        return self._fifo(f"{name}.fifo")
+
+    def _fifo(self, name: str) -> int:
+        os.mkfifo(self.root / name)
+        fifo = os.open(self.root / name, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, fifo)
+        return fifo
+
+    def _read(self, fd: int, until: str | None = None, bound: float = 20) -> str:
+        """Everything up to ``until``, or up to the end when that is None; what there was when ``bound`` passes."""
+        text, stop = "", time.monotonic() + bound
+        while until is None or until not in text:
+            if not select.select([fd], [], [], max(stop - time.monotonic(), 0))[0]:
+                return text + "<still open>"
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return text
+            text += chunk.decode()
+        return text
+
+    def _start(self, *args: str, env: dict[str, str] | None = None, **limits: float) -> tuple[subprocess.Popen, int]:
+        command = ["-c", _SCALED, json.dumps(limits)] if limits else [str(ROOT / "tools/run_tests.py")]
+        proc = subprocess.Popen([sys.executable, *command, "--root", str(self.root), "-j", "1", *args],
+                                env={**os.environ, **(env or {})}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert proc.stdout is not None
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait, 20)
+        self.addCleanup(proc.terminate)
+        return proc, proc.stdout.fileno()
+
+    def test_a_failure_is_readable_while_the_next_batch_hangs_and_a_cancelled_run_stops_its_workers(self):
+        self._module("test_a", "import unittest\nclass T(unittest.TestCase):\n"
+                               "    def test_a(self): self.fail('evidence of the first batch')\n" + "#" * 4096)
+        for args in ([], ["-v", "--shard", "1/1"]):
+            with self.subTest(args=args):
+                fifo = self._holder("test_b" + str(len(args)), "signal.pause()")
+                proc, log = self._start(*args, "tests.test_a", "tests.test_b" + str(len(args)))
+                self.assertIn("ready", self._read(fifo, "ready"))
+                text = self._read(log, "AssertionError: evidence of the first batch", 5)
+                self.assertIn("AssertionError: evidence of the first batch", text)
+                self.assertIn("=== FAIL: tests.test_a (exit 1", text)
+                self.assertIn("Traceback (most recent call last)", text)
+                self.assertIsNone(proc.poll())
+                proc.terminate()
+                self.assertEqual(self._read(fifo), "", "a worker or its child outlived the cancelled run")
+                self.assertEqual(proc.wait(20), 128 + signal.SIGTERM)
+
+    def test_a_batch_whose_output_never_ends_is_named_stopped_and_not_timed(self):
+        self._module("test_a", "import unittest\n" + _cases("T", 2) + "#" * 4096)
+        self._module("test_c", "import unittest\nclass T(unittest.TestCase):\n    def test_c(self): self.fail('later evidence')\n")
+        out = self.root / "timing.json"
+        for then in ("signal.pause()", "return  # the worker passes, its child keeps the pipe"):
+            with self.subTest(then=then):
+                name = "test_hold" + str(len(then))
+                fifo = self._holder(name, then)
+                out.write_text("{}")
+                proc, log = self._start("-v", "--timings", str(out), "tests.test_a", f"tests.{name}", "tests.test_c",
+                                        _BATCH_LIMIT_S=5)
+                text = self._read(log)
+                self.assertEqual(proc.wait(20), 1, text)
+                self.assertEqual(self._read(fifo), "ready", "a worker or its child is still running")
+                self.assertRegex(text, rf"=== FAIL: tests\.{name} \(exit 124, \d\.\d+s\) ===\n"
+                                       r"TIMEOUT: stopped after \d\.\ds \(limit 5\.0s\)")
+                self.assertEqual(text.count("partial evidence"), 1, text)
+                self.assertEqual(text.count("AssertionError: later evidence"), 1, text)
+                self.assertRegex(text, r"Ran 3 tests across 3 batches in .*\nFAILED \(2 module\(s\) failed\)")
+                self.assertIn("Timings not written", text)
+                self.assertFalse(out.exists())
+
+    def test_job_setup_time_shortens_the_shard_and_batches_it_never_reached_fail(self):
+        fifo = self._holder("test_hold", "signal.pause()")
+        self._module("test_z", "import unittest\n" + _cases("T", 1))
+        event = self.root / "event" / "event.json"
+        event.parent.mkdir()
+        event.touch()
+        began = time.time() - 994
+        os.utime(event.parent, (began, began))
+        proc, log = self._start("--shard", "1/1", "tests.test_hold", "tests.test_z", env={"GITHUB_EVENT_PATH": str(event)},
+                                _JOB_LIMIT_S=1000, _SETUP_RESERVE_S=0, _FINISH_RESERVE_S=0)
+        text = self._read(log)
+        self.assertEqual(proc.wait(20), 1, text)
+        self.assertEqual(self._read(fifo), "ready")
+        self.assertIn("=== FAIL: tests.test_hold (exit 124", text)
+        self.assertRegex(text, r"=== FAIL: tests\.test_z \(exit 124, 0\.00s\) ===\nTIMEOUT: not started")
+
+    def test_a_slow_sibling_outlives_a_stopped_batch_and_completes_once(self):
+        slow, gate = self._fifo("slow.fifo"), str(self.root / "gate")
+        os.mkfifo(gate)
+        self._module("test_slow", "import unittest\nclass T(unittest.TestCase):\n    def test_slow(self):\n"
+                     f"        open({str(self.root / 'slow.fifo')!r}, 'w').write('ready')\n        open({gate!r}).read()\n")
+        hung = self._holder("test_hung", "signal.pause()")
+        env, results = rt._build_env(self.root), []
+        sibling = threading.Thread(target=lambda: results.append(
+            rt.run_module(sys.executable, self.root, "tests.test_slow", env, limit_s=60)))
+        sibling.start()
+        self.assertEqual(self._read(slow, "ready"), "ready")
+        stopped = rt.run_module(sys.executable, self.root, "tests.test_hung", env, limit_s=4)
+        self.assertEqual((stopped.returncode, stopped.tests_ran, self._read(hung)), (124, 0, "ready"))
+        self.assertTrue(sibling.is_alive())
+        Path(gate).write_text("x")
+        sibling.join(20)
+        self.assertEqual([(r.returncode, r.tests_ran) for r in results], [(0, 1)], results)
+        self.assertGreater(results[0].duration_s, stopped.duration_s)
+
+    def test_a_detached_child_holding_the_pipe_cannot_delay_the_stop_or_lose_the_output(self):
+        script = ("import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', "
+                  "'import signal; signal.alarm(60); signal.pause()'], start_new_session=True).pid, 'evidence')")
+        with mock.patch.object(rt, "_KILL_GRACE_S", 0.1):
+            status, output = rt._supervise([sys.executable, "-c", script], self.root, rt._build_env(self.root), 3,
+                                           threading.Event())
+        os.kill(int(output.split()[0]), signal.SIGKILL)  # still alive: the limit named in _supervise
+        self.assertEqual((status, output.split()[1:]), (None, ["evidence"]))
+
+    def test_limits_leave_valid_batches_room_and_always_end_inside_the_job(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn(f"inputs.full_suite && {rt._FULL_JOB_LIMIT_S / 60:.0f} || {rt._JOB_LIMIT_S / 60:.0f} }}}}", ci)
+        self.assertGreaterEqual(rt._BATCH_LIMIT_S, 2 * max(rt.load_durations().values()))
+        self.assertEqual(rt.batch_limit(10**6, None), rt._BATCH_LIMIT_S)
+        for full, job in ((False, rt._JOB_LIMIT_S), (True, rt._FULL_JOB_LIMIT_S)):
+            for setup in (0, 34, 120, 121, 600, job - 1):
+                deadline = rt.shard_deadline(1000, setup, full=full)
+                self.assertLessEqual(setup + deadline - 1000, job - rt._FINISH_RESERVE_S)
+                for now in (1000, 1300, deadline - 5, deadline, deadline + 5):
+                    limit = rt.batch_limit(now, deadline)
+                    self.assertEqual(limit, min(rt._BATCH_LIMIT_S, deadline - now))
+            # The slowest measured target fits after an ordinary setup. A time that is not this job's is ignored.
+            self.assertGreater(rt.batch_limit(1000, rt.shard_deadline(1000, 34, full=full)), 450)
+            self.assertEqual(rt.shard_deadline(1000, job, full=full), rt.shard_deadline(1000, 0, full=full))
+        self.assertGreater(rt._FINISH_RESERVE_S, rt._KILL_GRACE_S)
+        self.assertNotIn("GITHUB_EVENT_PATH", rt._build_env(ROOT))
+
+    def test_a_run_cancelled_before_it_ends_leaves_no_earlier_timings_or_coverage(self):
+        timings, shard, report = (self.root / name for name in ("timing.json", "coverage.shard-1", "coverage.json"))
+        for extra, stale in ((["--coverage-shard", str(shard)], shard), ([], report)):
+            timings.touch()
+            stale.touch()
+            with mock.patch.object(rt, "run_suite", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                rt.main(["--root", str(self.root), "--timings", str(timings), "--coverage-dir", str(self.root), *extra, "tests.test_a"])
+            self.assertFalse(timings.exists() or stale.exists())
 
 
 class TestDefaultWorkers(unittest.TestCase):

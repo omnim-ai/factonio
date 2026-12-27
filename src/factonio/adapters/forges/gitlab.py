@@ -7,12 +7,14 @@ result is normalized into `ports` shapes; policy, trail rows and the Information
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import subprocess
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 from urllib.parse import quote, urlencode
 
 from ...foundation.git_cli import run_glab
@@ -54,6 +56,7 @@ from .common import (
     command_error,
     creation_mismatch,
     cross_source,
+    days_around,
     dict_field,
     forge_sha,
     json_list,
@@ -63,6 +66,7 @@ from .common import (
     require_ok,
     same_repo_path,
     shell_command,
+    sole_start,
     text_field,
     validated_close,
     validated_land,
@@ -208,12 +212,12 @@ def merge_from_mr(mr: Mapping[str, Any]) -> ChangeMerge:
     if state is None:
         raise ForgeError(f"glab api returned an unknown merge request state {mr.get('state')!r}")
     merged = state == "merged"
-    landed = _attested_commit(mr)
     summary = _mr_summary(mr)
     return ChangeMerge(
         change_id=summary.change_id, state=state, head_branch=summary.head_branch, base_branch=summary.base_branch,
         head_sha=full_sha_or_none(mr.get("sha")) or "", merged_at=(text_field(mr, "merged_at") or None) if merged
-        else None, merge_sha=landed if merged else None, is_cross_repository=_mr_cross_project(mr), url=summary.url,
+        else None, merge_sha=_attested_commit(mr) if merged else None, is_cross_repository=_mr_cross_project(mr),
+        url=summary.url, source_repo=summary.source_repo,
     )
 
 
@@ -292,12 +296,16 @@ class GitLabForgeAdapter:
         endpoint = f"{project or self._project(repo)}{path}"
         return self._glab(repo, ["api", "--method", method, endpoint, *fields], timeout=timeout)
 
+    def _page(self, repo: RepoIdentity, path: str, query: Mapping[str, str], page: int, *,
+              project: Optional[str] = None) -> subprocess.CompletedProcess:
+        params = urlencode({**query, "per_page": str(PAGE_SIZE), "page": str(page)})
+        return self._api(repo, f"{path}?{params}", project=project)
+
     def _paged(self, repo: RepoIdentity, path: str, query: Mapping[str, str], *, limit: int = 0,
                project: Optional[str] = None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for page in range(1, MAX_PAGES + 1):
-            params = urlencode({**query, "per_page": str(PAGE_SIZE), "page": str(page)})
-            batch = json_list(self._api(repo, f"{path}?{params}", project=project), f"glab api {path}")
+            batch = json_list(self._page(repo, path, query, page, project=project), f"glab api {path}")
             rows += batch
             if len(batch) < PAGE_SIZE or (limit and len(rows) >= limit):
                 return rows[:limit] if limit else rows
@@ -372,12 +380,43 @@ class GitLabForgeAdapter:
             raise ForgeError(f"glab api projects did not resolve {repo.path!r} (id {data.get('id')!r}, path {path!r})")
         return project_id
 
-    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, timeout: Optional[float] = None) -> ChangeMerge:
+    def inspect_merge(self, repo: RepoIdentity, change_id: ChangeId, *, full: bool = False,
+                      timeout: Optional[float] = None) -> ChangeMerge:
         iid = self._iid(change_id)
-        found = merge_from_mr(self._mr(repo, iid, timeout=timeout or 60))
+        mr = self._mr(repo, iid, timeout=timeout or 60)
+        found = merge_from_mr(mr)
         if found.change_id != iid:
             raise ForgeError(f"glab api returned !{found.change_id}, not !{iid}")
-        return found
+        if not full:
+            return found
+        source = found.source_repo or self._project_path(repo, _project_id(mr.get("source_project_id")))
+        return replace(found, source_repo=source, base_sha=self._base_before(repo, found) if found.state == "merged" else None)
+
+    def _base_before(self, repo: RepoIdentity, merged: ChangeMerge) -> Optional[str]:
+        """Where the target branch was right before ``merged``: the start of the push that brought it to the landed commit, of
+        all pushes to the project around that day; ``None`` when they name none, or more than one. The ``diff_refs`` of the merge
+        request never tell: GitLab renews them some time after the branch moved."""
+        days = {name: day for name, day in zip(("after", "before"), days_around(merged.merged_at), strict=True) if day}
+        landing = {"ref_type": "branch", "ref": merged.base_branch, "commit_to": merged.merge_sha or merged.head_sha}
+        try:
+            return sole_start([push.get("commit_from") for push in self._pushes(repo, days) if landing.items() <= push.items()])
+        except ForgeError:
+            return None
+
+    def _pushes(self, repo: RepoIdentity, days: Mapping[str, str]) -> Iterator[dict[str, Any]]:
+        """Every push to the project within ``days``, however many pages that takes. A page that cannot be read, or that came
+        before, raises `ForgeError`."""
+        seen_pages: set[str] = set()
+        for page in itertools.count(1):
+            proc = self._page(repo, "/events", {"action": "pushed", **days}, page)
+            rows = json_list(proc, "glab api events", strict=True)
+            digest = sha256(proc.stdout.encode()).hexdigest()
+            if digest in seen_pages:
+                raise ForgeError(f"glab api events page {page} repeats an earlier one")
+            seen_pages.add(digest)
+            yield from (dict_field(row, "push_data") for row in rows)
+            if len(rows) < PAGE_SIZE:
+                return
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
         iid = self._iid(change_id)
@@ -645,11 +684,17 @@ class GitLabForgeAdapter:
 
     def list_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, head_branch: Optional[str] = None,
+        name_sources: bool = False,
     ) -> tuple[ChangeSummary, ...]:
         query = {"state": "all"}
         if head_branch is not None:
             query["source_branch"] = validate_branch_field(head_branch, "head_branch")
-        return tuple(_listed_mr(mr) for mr in self._paged(repo, "/merge_requests", query))
+        listed = [_listed_mr(mr) for mr in self._paged(repo, "/merge_requests", query)]
+        if not name_sources:
+            return tuple(listed)
+        # Each project is read once.
+        paths = {i: self._project_path(repo, i) for i in {c.source_project_id for c in listed if c.source_repo is None}}
+        return tuple(replace(c, source_repo=c.source_repo or paths[c.source_project_id]) for c in listed)
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
         iid = self._iid(change_id)

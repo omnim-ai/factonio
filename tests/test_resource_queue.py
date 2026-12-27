@@ -12,6 +12,8 @@ import sys
 import threading
 import time
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -229,6 +231,8 @@ class TestReplacementCore(unittest.TestCase):
             self.check(self.request({}), current={"a": 1, "holdout": 1})
 
 
+BOUND = 30.0  # seconds a child may take to report or stop, or to be reaped in cleanup
+
 CLIENT = """import sys
 from factonio.harness.resource_queue import ResourceRequest
 from factonio.harness.runtime_parts.resource_slots import POLL_SECONDS, enqueue
@@ -238,6 +242,15 @@ print("queued", flush=True)
 while not lease.poll():
     time.sleep(POLL_SECONDS)
 print(*lease.granted, flush=True)
+sys.stdin.read()
+"""
+
+# A live request that never polls, so no signal can find it holding the queue lock.
+PARKED = """import sys
+from factonio.harness.resource_queue import ResourceRequest
+from factonio.harness.runtime_parts.resource_slots import enqueue
+lease = enqueue(ResourceRequest(sys.argv[1], int(sys.argv[2])))
+print("queued", flush=True)
 sys.stdin.read()
 """
 
@@ -281,13 +294,37 @@ class TestHostSlots(unittest.TestCase):
                "HERMES_HOME": str(home or self.home)}
         proc = subprocess.Popen([sys.executable, "-c", script, *argv], env=env, text=True, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE)
-        self.addCleanup(proc.communicate)
+        self.addCleanup(proc.communicate, timeout=BOUND)
         self.addCleanup(proc.kill)
         return proc
 
+    @contextmanager
+    def killed_when_late(self, proc: subprocess.Popen[str]) -> Iterator[None]:
+        """Bound a blocking wait on ``proc``: its death ends the wait."""
+        timer = threading.Timer(BOUND, proc.kill)
+        timer.start()
+        try:
+            yield
+        finally:
+            timer.cancel()
+
     def line(self, proc: subprocess.Popen[str]) -> str:
         assert proc.stdout is not None
-        return proc.stdout.readline().strip()
+        with self.killed_when_late(proc):
+            text = proc.stdout.readline()
+        if not text.endswith("\n"):
+            self.fail(f"child ended without a full line: {text!r}, exit {proc.wait(30)}")
+        return text.strip()
+
+    def suspend(self, proc: subprocess.Popen[str]) -> None:
+        """Stop ``proc`` and return only once the kernel reports it stopped."""
+        os.kill(proc.pid, signal.SIGSTOP)
+        with self.killed_when_late(proc):
+            _, status = os.waitpid(proc.pid, os.WUNTRACED)
+        if not os.WIFSTOPPED(status):
+            proc.returncode = os.waitstatus_to_exitcode(status)  # reaped here, so Popen cannot learn it
+            self.fail(f"child ended instead of stopping: exit {proc.returncode}")
+        self.assertEqual(os.WSTOPSIG(status), signal.SIGSTOP)
 
     def pool(self, name: str = "browser") -> rq.PoolState:
         return next(s for s in rs.read_pools() if s.name == name)
@@ -337,11 +374,11 @@ class TestHostSlots(unittest.TestCase):
     def test_withdrawal_of_a_killed_waiter_and_holder_unblocks_the_queue(self) -> None:
         holder = self.spawn(CLIENT, "browser", "1")
         self.assertEqual((self.line(holder), self.line(holder)), ("queued", "0"))
-        waiter = self.spawn(CLIENT, "browser", "2")
+        waiter = self.spawn(PARKED, "browser", "2")
         self.assertEqual(self.line(waiter), "queued")
         small = self.enqueue(1)
         self.assertEqual(small.poll(), ())
-        waiter.send_signal(signal.SIGSTOP)  # slow is not dead
+        self.suspend(waiter)  # slow is not dead
         self.assertEqual(small.poll(), ())
         waiter.kill()
         waiter.wait(30)
@@ -351,6 +388,50 @@ class TestHostSlots(unittest.TestCase):
         holder.kill()
         holder.wait(30)
         self.assertEqual(last.poll(), (0,))
+
+    def failed_withdrawal(self, waiter_bound: float = BOUND) -> tuple[str, list[int | None]]:
+        """Run the test above expecting one failure: its text and each child's exit code, once all are reaped."""
+        case = TestHostSlots("test_withdrawal_of_a_killed_waiter_and_holder_unblocks_the_queue")
+        spawn, children = case.spawn, []
+
+        def tracked(*args: Any) -> subprocess.Popen[str]:
+            children.append(spawn(*args))
+            if len(children) == 2:
+                globals()["BOUND"] = waiter_bound
+            return children[-1]
+
+        result = unittest.TestResult()
+        with mock.patch.dict(globals()), mock.patch.object(case, "spawn", tracked):
+            case.run(result)
+        self.assertEqual((len(result.failures), result.errors), (1, []))
+        for proc in children:
+            with self.assertRaises(ChildProcessError):  # neither running, stopped nor a zombie
+                os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+        return result.failures[0][1], [proc.returncode for proc in children]
+
+    def test_a_failed_handshake_is_reported_and_leaves_no_child(self) -> None:
+        killed = -signal.SIGKILL
+        for script, bound, message, code in (
+                ("raise SystemExit(3)", BOUND, "without a full line: '', exit 3", 3),
+                ("import sys; print('ready', flush=True); sys.stdin.read()", BOUND, "'ready' != 'queued'", killed),
+                ("import sys; print('queued', end='', flush=True); sys.stdin.read()", 1.0, "without a full line", killed),
+                ("import sys; sys.stdin.read()", 0.1, "without a full line: '', exit -9", killed)):
+            with self.subTest(script), mock.patch.dict(globals(), PARKED=script):
+                failure, codes = self.failed_withdrawal(bound)
+                self.assertIn(message, failure)
+                self.assertEqual(codes, [killed, code])
+
+    def test_a_failure_after_suspension_is_reported_and_leaves_no_child(self) -> None:
+        with mock.patch.object(rs.ResourceLease, "poll", side_effect=[(), (9,)]) as poll:
+            failure, codes = self.failed_withdrawal()
+        self.assertIn("Tuples differ: (9,) != ()", failure)
+        self.assertEqual((poll.call_count, codes), (2, [-signal.SIGKILL] * 2))
+
+    def test_a_child_that_exits_is_not_taken_for_a_stopped_one(self) -> None:
+        proc = self.spawn("raise SystemExit(3)")
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        with self.assertRaisesRegex(AssertionError, "instead of stopping: exit 3"):
+            self.suspend(proc)
 
     def test_withdrawal_on_an_exception_while_waiting(self) -> None:
         self.assertEqual(self.enqueue(2).poll(), (0, 1))

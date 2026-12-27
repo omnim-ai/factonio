@@ -531,6 +531,7 @@ def thread_cards(
     trail_conn: Optional[sqlite3.Connection] = None,
     live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
     summary_keys: Optional[dict[str, WorkstreamKeys]] = None,
+    summary_unread: Optional[set[str]] = None,
     status_shares: Optional[dict[str, StatusShare]] = None,
     closure_inputs: Optional[ClosureInputs] = None,
 ) -> dict[str, Any]:
@@ -547,8 +548,8 @@ def thread_cards(
     A lent open ``conn`` (`kanban.db`) / ``trail_conn`` (`trail.db`), each inside the caller's read snapshot, serves
     every store read (no other connection is opened; neither is closed) and any ``sqlite3.Error`` on them propagates.
     A lent ``live_checks`` (`read_live_check_progress`) is the live Mechanical Verification progress read. An optional
-    ``summary_keys`` dict receives each workstream's `summaries.db` keys (`enrich_with_summaries` ``keys_out``), and an
-    optional ``status_shares`` dict each named workstream's `GET /status` `StatusShare` (``unresolved_attention`` with
+    ``summary_keys`` dict receives each workstream's `summaries.db` keys (`enrich_with_summaries` ``keys_out``), an
+    optional ``summary_unread`` set its ``unread``, and an optional ``status_shares`` dict each named workstream's `GET /status` `StatusShare` (``unresolved_attention`` with
     merged PR units settled and no countersign coverage, then the verdict tallies: exactly `status_counts` on the same
     live cards and merged PRs); ``closure_inputs`` the exact `workstream_closure` inputs of each served ``closed``."""
     result, metas, workstream_ids, run_starts, complete = _load_thread_cards(
@@ -570,7 +571,7 @@ def thread_cards(
         verdicts = verdict_counts(result["cards"])
         status_shares.update({t: (n, *verdicts[t]) for t, n in unresolved.items() if t})
     result["arenas"] = arena_summaries(workstream_ids, db_path, conn)
-    enrich_with_summaries(result["cards"], metas, run_starts, summary_keys)
+    enrich_with_summaries(result["cards"], metas, run_starts, summary_keys, summary_unread)
     return result
 
 

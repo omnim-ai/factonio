@@ -30,6 +30,7 @@ import type { DecisionSlot } from '../inbox/InterventionCard'
 import { servedRetryDetail } from '../rail/RetryStage'
 import { closeOnEscape } from '../repos/EditorBars'
 import { Actions } from './StagePanels'
+import type { Keep } from '../../components/Disclosure'
 
 export const DECISION_KIND = 'record_retry_decision'
 const LOCK = 'retry-decision'
@@ -401,14 +402,14 @@ function Decide({ ctx, snap, others, result }: { ctx: PluginContext; snap: Retry
 const carded = (item: InboxItemV2 | undefined, card: string): InboxItemV2 | undefined =>
   (names(item, card) && item.needs_you && item.intervention !== null ? item : undefined)
 
-interface BlockProps { ctx: PluginContext; unit: UnitDetailV2; item: InboxItemV2 | undefined; actions: readonly ActionV2[] }
+interface BlockProps { keep: Keep; ctx: PluginContext; unit: UnitDetailV2; item: InboxItemV2 | undefined; actions: readonly ActionV2[] }
 
 /**
  * A Unit's Retry-limit decision in the Inspector's owner action block, whatever the inbox read's state: the intervention
  * card while a needs-you item names the Unit's assessment Card, else the choices alone. Every `record_retry_decision`
  * descriptor renders here, never through the generic per-action executor.
  */
-export function RetryDecisionBlock({ ctx, unit, item, actions }: BlockProps) {
+export function RetryDecisionBlock({ ctx, unit, item, actions, keep }: BlockProps) {
   const snap = retrySnapshot(unit, item)
   const others = actions.filter(a => a.kind !== DECISION_KIND)
   const decide = <Decide ctx={ctx} snap={snap} others={others} result={useRecordedResult(ctx, unit)} />
@@ -420,6 +421,6 @@ export function RetryDecisionBlock({ ctx, unit, item, actions }: BlockProps) {
   }
   const lane = card !== undefined || snap.choices.some(a => a.enabled) ? 'needs_you' : item?.lane
   return <div className="fc2-insp-act" data-lane={lane} data-kind={RETRY_KIND} role="region" aria-label="Owner action">
-    {card === undefined ? decide : <InterventionCard key={card.id} ctx={ctx} item={card} variant="insp" actions={() => actions} decision={slot} />}
+    {card === undefined ? decide : <InterventionCard key={card.id} ctx={ctx} item={card} variant="insp" actions={() => actions} decision={slot} keep={keep} />}
   </div>
 }
