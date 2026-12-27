@@ -11,7 +11,7 @@ from typing import Any, Iterator, Mapping, Sequence
 from ..trail import read_gate_snapshots_for_targets
 from ..trail.reserved_rows import deliveries_held, record_containment, registration_rows
 from ..verification.delivery_history import History, change_key, counts_for, history_of, landed_in, proof_evidence, published_in
-from .publish_remote import contained_commits, present_commits
+from .publish_remote import contained_commits
 
 Row = Mapping[str, Any]
 
@@ -52,8 +52,7 @@ def _retain(entry: Row, history: History) -> None:
     left = history.unproven() if history.releases else []
     if not left:
         return
-    here = present_commits(entry, {m.commit for m in left})
-    found = contained_commits(entry, frozenset(r.head for r in history.releases), here)
+    found = contained_commits(entry, frozenset(r.head for r in history.releases), {m.commit for m in left})
     left = [m for m in left if m.commit in found]
     for release in history.releases:
         if not left:
@@ -62,5 +61,5 @@ def _retain(entry: Row, history: History) -> None:
         kept = [m for m in left if m.commit in inside]
         if kept:
             record_containment(str(entry["slug"]), proof_evidence(release, kept),
-                               f"Release {release.change_id} of {release.source_branch} contains {len(kept)} merge(s) of the fork")
+                               f"Release {release.change_id} of {release.source_branch} contains {len(kept)} commit(s) of the fork")
         left = [m for m in left if m not in kept or not counts_for(release, m)]

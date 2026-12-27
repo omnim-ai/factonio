@@ -159,15 +159,15 @@ def _recheck_fork(target: Mapping[str, Any], started_ms: int) -> None:
 
 def contained_commits(entry: Mapping[str, Any], heads: str | frozenset[str], commits: Iterable[str]) -> frozenset[str]:
     """Those of ``commits`` that one of ``heads`` contains, from one Git call in the checkout of ``entry`` whatever their number.
-    A head that the checkout lacks proves nothing. None when it lacks any of ``commits``: what cannot be looked at is not proven
-    to be contained."""
+    What the checkout lacks proves nothing and is not proven to be contained; the others are then asked about without it."""
     asked, cwd = frozenset(commits), entry_checkout(entry)
     tips = frozenset([heads]) if isinstance(heads, str) else heads
     if cwd is None or not asked or not tips or not all(is_full_sha(sha) for sha in (*tips, *asked)):
         return frozenset()
     outside = _rev_list(cwd, *sorted(asked), *(f"^{tip}" for tip in sorted(tips)))
-    if outside is None and (known := present_commits(entry, tips)) and known != tips:
-        outside = _rev_list(cwd, *sorted(asked), *(f"^{tip}" for tip in sorted(known)))
+    if outside is None and (known := present_commits(entry, tips | asked)) != tips | asked:
+        asked, tips = asked & known, tips & known
+        outside = _rev_list(cwd, *sorted(asked), *(f"^{tip}" for tip in sorted(tips))) if asked and tips else None
     return frozenset() if outside is None else asked - outside
 
 

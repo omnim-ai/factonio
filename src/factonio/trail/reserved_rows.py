@@ -22,7 +22,7 @@ from ..foundation.vocabulary import (
     MERGE_ONLY_REQUEST, PUBLISH_INTENT_DECISION, RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION, stored_text,
 )
 from .audit import evidence_object
-from .store import enrich, facade, fcntl, query_trail_ro, resolve_db_path, trail_db_exists, with_retry, workstream_column
+from .store import enrich, facade, flock_within_budget, query_trail_ro, resolve_db_path, trail_db_exists, with_retry, workstream_column
 
 _T = TypeVar("_T")
 
@@ -254,8 +254,10 @@ def registration_rows_on(conn: sqlite3.Connection, slugs: Sequence[str]) -> dict
 
 
 def registration_rows(slug: str, *, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
-    """`registration_rows_on` of one Repository, read-only; ``sqlite3.Error`` or ``OSError`` when it cannot be read."""
-    return _read_reserved_rows(lambda conn: registration_rows_on(conn, [slug])[slug], [], db_path)
+    """`registration_rows_on` of one Repository and its Verify rounds, read-only; ``sqlite3.Error`` or ``OSError`` when it cannot
+    be read."""
+    return _read_reserved_rows(lambda conn: _group_readable_rows(conn, [slug], ("spawn_verify", *_REGISTRATION), by="repo_slug")[slug],
+                               [], db_path)
 
 
 def newest_delivery_on(conn: sqlite3.Connection, slugs: Sequence[str]) -> dict[str, int]:
@@ -271,11 +273,11 @@ def newest_delivery_on(conn: sqlite3.Connection, slugs: Sequence[str]) -> dict[s
 @contextmanager
 def deliveries_held() -> Iterator[None]:
     """One at a time, in any process, looks at the kept merges and then keeps its own: so of two that end together, the later
-    one sees the earlier. ``OSError`` when the lock cannot be taken."""
+    one sees the earlier. ``OSError`` when the lock cannot be taken, ``sqlite3.OperationalError`` when it is not free within the
+    budget of `store.best_effort`."""
     fd = os.open(resolve_db_path(None).with_name("delivery-history.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        flock_within_budget(fd, "delivery-history.lock timeout")
         yield
     finally:
         os.close(fd)

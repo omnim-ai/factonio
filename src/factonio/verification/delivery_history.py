@@ -18,7 +18,8 @@ Row = Mapping[str, Any]
 
 
 class CommitOf(NamedTuple):
-    """One commit of one Change: the same commit of another project or Change is another one."""
+    """One commit of one Change: the same commit of another project or Change is another one. Change 0 is none: the commit is
+    that of a combined round of the fork ``repo``."""
 
     host: str
     repo: str
@@ -26,7 +27,7 @@ class CommitOf(NamedTuple):
     sha: str
 
 
-Proven = frozenset[tuple[CommitOf, CommitOf]]  # (the head a release merged at, the commit of a fork merge that it contains)
+Proven = frozenset[tuple[CommitOf, CommitOf]]  # (the head a release merged at, a commit of the fork that it contains)
 
 
 class ConfirmedMerge(NamedTuple):
@@ -122,12 +123,12 @@ def is_release(evidence: Row) -> bool:
 class History(NamedTuple):
     """Every confirmed merge of one registration, whoever published it, and what is already proven of them."""
 
-    merges: Sequence[ConfirmedMerge]
+    merges: Sequence[ConfirmedMerge]  # into the fork, and the newest combined round of each branch as one
     releases: Sequence[ConfirmedMerge]  # newest first
     proven: Proven
 
     def unproven(self) -> list[ConfirmedMerge]:
-        """The fork merges that no release is known to have brought upstream for the Workstream that owns them."""
+        """Those of ``merges`` that no release is known to have brought upstream for the Workstream that owns them."""
         return [m for m in self.merges if is_full_sha(m.commit)
                 and not any(counts_for(r, m) and r.brought(m, self.proven) for r in self.releases)]
 
@@ -135,6 +136,17 @@ class History(NamedTuple):
 def counts_for(release: ConfirmedMerge, merge: ConfirmedMerge) -> bool:
     """Whether ``release`` surely counts for the Workstream of ``merge``: it is its own, or of the branch the merge went into."""
     return release.workstream == merge.workstream or (release.source_repo, release.source_branch) == (merge.repo, merge.base_branch)
+
+
+def newest_rounds(rows: Iterable[Row]) -> dict[tuple[str, str], Row]:
+    """The evidence of the newest local Verify round of each branch, by Workstream and branch."""
+    return {(_name(r["workstream"]), ev["branch"]): ev for r in rows if r["decision"] == "spawn_verify"
+            and isinstance((ev := r["evidence"]).get("branch"), str) and ev.get("pr_number") is None}
+
+
+def combined_commit(evidence: Row) -> str:
+    """The commit of a combined round, ``""`` for another one."""
+    return _low(evidence.get("head_sha")) if evidence.get("stage") == "combined" else ""
 
 
 def published_in(rows: Iterable[Row]) -> list[Row]:
@@ -153,7 +165,10 @@ def history_of(rows: Sequence[Row], snapshots: Sequence[Row], landing: Optional[
     found = [*(merge_of(opened[key], ev) for ev in landed if (key := change_key(ev)) in opened),
              *(merge_read(opened[key], s) for s in snapshots if (key := change_key(s)) in opened)]
     releases = list(dict.fromkeys(m for m in reversed(found) if m is not None and m.base_branch and is_full_sha(m.head)))
-    return History(fork_merges(published, landed, snapshots), releases, proven_in(rows))
+    rounds = [ConfirmedMerge(host, fork, 0, fork, branch, branch, sha, sha, "", workstream, _name(ev.get("binding_revision")))
+              for (workstream, branch), ev in newest_rounds(rows).items() if (sha := combined_commit(ev))
+              for host, fork in dict.fromkeys((r.host, r.source_repo) for r in releases)]
+    return History([*fork_merges(published, landed, snapshots), *rounds], releases, proven_in(rows))
 
 
 def proof_evidence(release: ConfirmedMerge, merges: Iterable[ConfirmedMerge]) -> dict[str, Any]:

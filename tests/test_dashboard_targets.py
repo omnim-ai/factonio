@@ -607,7 +607,8 @@ class TestDashboardTargetsFlow(_Case):
             here, base, unit = {"path": str(v.fx.checkout)}, v.fx.main, v.unit[1]
             self.assertEqual(contained_commits(here, unit, [base, unit]), {base, unit})
             self.assertEqual(contained_commits(here, base, [base, unit]), {base})
-            for head, commits in ((unit, [base, "f" * 40]), ("f" * 40, [base]), (unit, [base, "--all"]), ("", [base]), (unit, [])):
+            self.assertEqual(contained_commits(here, unit, [base, "f" * 40]), {base})  # what is missing hides nothing else
+            for head, commits in ((unit, ["f" * 40]), ("f" * 40, [base]), (unit, [base, "--all"]), ("", [base]), (unit, [])):
                 with self.subTest(head=head, commits=commits):
                     self.assertEqual(contained_commits(here, head, commits), frozenset())
             self.assertEqual(contained_commits({"path": str(v.fx.checkout / "gone")}, unit, [base]), frozenset())

@@ -53,6 +53,7 @@ from .live_progress import (
     read_regular_json,
     real_dir,
 )
+from .store import flock_within_budget
 
 logger = logging.getLogger(__name__)
 
@@ -424,6 +425,20 @@ def build_gate_snapshot(
     })
 
 
+def _after_merge(new: dict[str, Any], stored: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """What is kept of the snapshot ``new`` over the ``stored`` one. Nothing undoes a merge, so a read that says otherwise began
+    before it and gives way; a failed read and another one of the merge keep the facts of it that they do not say. A number
+    of another project (the slug was registered again) is another Change."""
+    if stored is None or stored["state"] != "merged" or any(
+            str(new[k]).lower() != str(stored[k]).lower() for k in ("forge", "repo", "url") if new[k] and stored[k]):
+        return new
+    if new["ok"] and new["state"] != "merged":
+        return dict(stored)
+    merge = {**(stored.get("merge") or {}), **{k: v for k, v in (new.get("merge") or {}).items() if v}}
+    return {**new, "state": "merged", **({"merge": merge} if merge else {}),
+            "last_ok_at": new["last_ok_at"] if new["ok"] else stored["last_ok_at"]}
+
+
 def gate_snapshot_ttl_s(snapshot: Mapping[str, Any], head_sha: Optional[str] = None) -> int:
     """`TERMINAL_TTL_S` for a healthy snapshot with no pending checks (some counted, or none required) on the
     expected ``head_sha``; `PENDING_TTL_S` for an error, pending / running checks, a fail-closed empty state or a head
@@ -474,12 +489,21 @@ def gate_snapshots_dir() -> Path:
 
 
 def write_gate_snapshot(snapshot: Mapping[str, Any]) -> Path:
-    """Atomically replace ``snapshot``'s file; ``ValueError`` when it does not normalize, ``OSError`` on I/O."""
+    """Atomically replace ``snapshot``'s file, one writer at a time in any process, but never the merge that it has with
+    anything else (`_after_merge`); ``ValueError`` when it does not normalize, ``OSError`` or ``sqlite3.OperationalError`` (the
+    lock is not free within the budget) when it is not written."""
     clean = normalize_gate_snapshot(snapshot)
     key = _key_of(clean) if clean is not None else None
     if clean is None or key is None:
         raise ValueError("Merge Gate snapshot is malformed or barrier-tainted")
-    return atomic_write_json(gate_snapshots_dir(), f"{key}.json", clean, prefix=".gate-")
+    directory = gate_snapshots_dir()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        flock_within_budget(fd, "Merge Gate snapshots lock timeout")
+        return atomic_write_json(directory, f"{key}.json", _after_merge(clean, _load_gate_file(directory, key)), prefix=".gate-")
+    finally:
+        os.close(fd)
 
 
 def _load_gate_file(directory: Path, key: str) -> Optional[dict[str, Any]]:
@@ -551,23 +575,24 @@ def capture_gate_snapshot(
     """Best-effort: build and atomically persist the snapshot of one remote gate result. Never raises and never alters
     ``gate``; ``None`` for the local forge, an unusable target or a failed write. ``keep`` first saves what must outlive the
     snapshot of a merged Change; when that fails the snapshot is not written either, so the Change is read again. With
-    ``strict`` a store that fails raises `SnapshotUnsaved`."""
+    ``strict`` a store that fails raises `SnapshotUnsaved`. A merge that is stored by then outlives ``gate`` and is what is
+    returned (`_after_merge`)."""
     if forge not in GATE_FORGES or not isinstance(gate, Mapping) or gate_snapshot_key(repo_slug, change_id) is None:
         return None
+    target = repo_slug, change_id, gate.get("target_repo") if on_fork(gate) else None
     try:
         snapshot = build_gate_snapshot(
             gate, repo_slug=str(repo_slug), forge=str(forge), change_id=int(change_id), url=url,
             entry_has_required_checks=entry_has_required_checks, source=source,
-            checked_at=iso_utc(now or datetime.now(timezone.utc)), previous=read_gate_snapshot(
-                repo_slug, change_id, gate.get("target_repo") if on_fork(gate) else None),
+            checked_at=iso_utc(now or datetime.now(timezone.utc)), previous=read_gate_snapshot(*target),
         )
         if snapshot is None:
             return None
         with keep(snapshot) if keep is not None and snapshot["state"] == "merged" else nullcontext():
             write_gate_snapshot(snapshot)
+        return _after_merge(snapshot, read_gate_snapshot(*target))
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
         logger.debug("factonio gate snapshot: capture skipped: %s", exc)
         if strict and isinstance(exc, (OSError, sqlite3.Error)):
             raise SnapshotUnsaved("the Merge Gate snapshot could not be saved") from exc
         return None
-    return snapshot

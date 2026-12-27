@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import subprocess
 import unittest
 from typing import Any, Iterator, Optional
 from unittest import mock
@@ -64,9 +65,9 @@ class _Case(_Base):
         v.finish(v.verify(branch, "main"))
         v.look()
 
-    def _second(self, v: _Board, units: int = 1) -> str:
+    def _second(self, v: _Board, units: int = 1, title: str = "Second") -> str:
         """Another Workstream on the same integration branch, which ``v`` then is; the first one's name."""
-        first, v.ws = v.ws, str(v.fx.start("Second")["workstream"])
+        first, v.ws = v.ws, str(v.fx.start(title)["workstream"])
         write_spec(v.ws)
         self._plan(v, units)
         return first
@@ -82,6 +83,31 @@ class _Case(_Base):
 
     def _proven(self) -> list[dict[str, Any]]:
         return [m for r in _trail_rows(PROOF) for m in r["evidence"]["contains"]]
+
+
+    @contextlib.contextmanager
+    def _ancestry(self, *, fails: bool = False) -> Iterator[list[list[str]]]:
+        """The `rev-list` calls made meanwhile; each times out when ``fails``."""
+        calls, run = list[list[str]](), repos._run_git_ro
+
+        def counted(args: list[str], **kw: Any) -> Any:
+            if "rev-list" in args:
+                calls.append(args)
+                if fails:
+                    raise subprocess.TimeoutExpired(args, 1)
+            return run(args, **kw)
+
+        with mock.patch("factonio.repos._run_git_ro", counted):
+            yield calls
+
+    def _asked(self) -> int:
+        """How often one read of every Workstream without a memo asks Git what a release contains."""
+        from factonio.projections.workstreams import load_views
+
+        memo.clear()
+        with self._ancestry() as calls:
+            load_views()
+        return len(calls)
 
 
 class TestDashboardTargetsFlowHistory(_Case):
@@ -272,7 +298,232 @@ class TestDashboardTargetsFlowHistory(_Case):
             self.assertTrue(self._states(v)[2])
 
 
+    def test_a_combined_round_of_an_earlier_branch_is_no_unit_and_holds_nothing(self) -> None:
+        for forge, config in FORGES.items():
+            for verdict in ("pass", "reject"):
+                with self.subTest(forge=forge, verdict=verdict), _forge_clock(60), _board(config) as v:
+                    self._plan(v, 2)
+                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
+                    v.follow("integ")
+                    v.head = v.fork("integ")
+                    v.finish(v.verify("integ", "main"), verdict=verdict)
+                    v.look()
+                    self.assertEqual((self._states(v)[1], self._rejected(v)), ("verified" if verdict == "pass" else "verifying", verdict == "reject"))
+                    self._continue_as(v, "integ2")
+                    self.assertEqual((self._states(v), self._rejected(v), v.detail()["status"]), ((["merged"], "waiting", False), False, "waiting"))
+                    v.deliver("two", 8, "integ2")
+                    v.merged_upstream(7, v.release("integ2"))
+                    self.assertEqual((self._states(v), self._rejected(v)), ((["merged"] * 2, "merged", True), False))
+                    self.assertEqual(v.offers(enabled=False), [])
+
+    def _rejected(self, v: _Board) -> bool:
+        return any(i["kind"] == "review_rejection" for i in v.get("/v2/inbox")["items"] if i["workstream"] == v.ws)
+
+    def test_a_combined_round_at_a_commit_of_its_own_is_delivered_by_the_release_that_contains_it(self) -> None:
+        for forge, config in FORGES.items():
+            for whose in ("sibling", "own"):
+                with self.subTest(forge=forge, whose=whose), _forge_clock(60), _board(config) as v:
+                    self._plan(v, 1 if whose == "sibling" else 2)
+                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
+                    v.follow("integ")
+                    pins = v.release() if whose == "own" else None
+                    self._own_commit(v)
+                    self._collected(v)
+                    first = self._second(v) if whose == "sibling" else v.ws
+                    v.deliver("two", 8)
+                    v.merged_upstream(7, pins or v.release())
+                    v.ws = first
+                    units = ["merged"] * (1 if whose == "sibling" else 2)
+                    v.look()
+                    self.assertEqual((self._states(v), v.offers(enabled=False)), ((units, "merged", True), []))
+                    self._lost(v, "integ")
+                    self.assertEqual((self._states(v), v.offers(enabled=False), self._asked()), ((units, "merged", True), [], 0))
+                    self._own_commit(v, "again")
+                    self._collected(v)
+                    self.assertEqual(v.offer("Publish upstream")["terms"]["head_sha"], v.head)  # no release contains this one
+                    self.assertEqual(self._states(v)[1:], ("verified", False))
+
+    def _own_commit(self, v: _Board, text: str = "own") -> None:
+        """The owner commits to the integration branch itself."""
+        _git(v.fx.seed, "fetch", "-q", "fork")
+        v.fx.advance("fork", "integ", text, start="fork/integ")
+
+    def test_what_a_release_contains_is_asked_once_for_all_workstreams_of_its_branch(self) -> None:
+        for forge, config in FORGES.items():
+            for owed in ("later units", "unproven"):
+                with self.subTest(forge=forge, owed=owed), _forge_clock(60), _board(config) as v:
+                    self._plan(v, 1)
+                    self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
+                    v.follow("integ")
+                    names, asked = [v.ws], []
+                    if owed == "later units":
+                        v.merged_upstream(7, v.release())
+                        self.assertEqual(self._asked(), 0)
+                    for number in range(8, 12):
+                        self._second(v, title=f"More {number}")
+                        names.append(v.ws)
+                        v.deliver(f"unit{number}", number)
+                        asked.append(self._asked())
+                    if owed == "later units":
+                        self.assertEqual(asked, [1] * 4)
+                    else:
+                        pins = v.release()
+                        with self._ancestry(fails=True):
+                            v.merged_upstream(7, pins)
+                        self.assertEqual((self._proven(), self._asked()), ([], 1))
+                    for v.ws in names:
+                        finished = owed == "unproven" or v.ws == names[0]
+                        self.assertEqual(self._states(v), (["merged"], "merged" if finished else "waiting", finished))
+                    if owed == "unproven":
+                        self.assertEqual((v.refresh(7, pins)[0], self._asked()), (200, 0))  # the next look keeps the proof
+
+
 class TestDashboardTargetsGuardHistory(_Case):
+    def test_a_late_read_from_before_a_merge_never_undoes_it(self) -> None:
+        for forge, config in FORGES.items():
+            for target in ("integration", "upstream"):
+                with self.subTest(forge=forge, target=target), _forge_clock(60), _board(config) as v:
+                    self._plan(v, 1)
+                    land = v.ready_to_land()  # an open read before any merge offers it
+                    pins = land["pins"]
+                    if target == "upstream":
+                        self.assertEqual(v.confirm(land)[0], 200)
+                        pins = v.release()
+                    with self._late_open_read(v, target):
+                        v._ask(v.home if target == "integration" else v.upstream)
+                        v.merge(v.changes[0])
+                        self.assertEqual(v.refresh(7, pins)[0], 200)
+                        merged = self._states(v)
+                    v.look()
+                    self.assertEqual(merged, (["merged"], "waiting", False) if target == "integration" else (["merged"], "merged", True))
+                    self.assertEqual((self._states(v), v.offers(enabled=False)), (merged, []))
+                    if target == "integration":
+                        v.follow("integ")
+                        v.merged_upstream(7, v.release())
+                        self.assertEqual(self._states(v), (["merged"], "merged", True))
+
+    @contextlib.contextmanager
+    def _late_open_read(self, v: _Board, target: str) -> Iterator[None]:
+        """The gate of Change 7 on ``target`` is read before the body and saved after it."""
+        import threading
+
+        from factonio.trail import gate_snapshots
+
+        write, read, resume = gate_snapshots.write_gate_snapshot, threading.Event(), threading.Event()
+
+        def late(snapshot: Any) -> Any:
+            if threading.current_thread() is old:
+                read.set()
+                resume.wait(60)
+            return write(snapshot)
+
+        old = threading.Thread(target=lambda: v.gate(target=target))
+        with mock.patch("factonio.trail.gate_snapshots.write_gate_snapshot", late):
+            old.start()
+            self.assertTrue(read.wait(30))
+            try:
+                yield
+            finally:
+                resume.set()
+                old.join(60)
+
+    def test_only_a_merge_of_the_same_change_outlives_another_answer(self) -> None:
+        from factonio.trail import capture_gate_snapshot, read_gate_snapshot
+
+        def read(state: Any, *, repo: str = "acme/app", **facts: Any) -> Any:
+            gate = {"ok": state is not None, "repo": repo, "state": state, "head_sha": "a" * 40, "base_branch": "main", **facts}
+            shown = capture_gate_snapshot(gate, repo_slug="acme-app", forge="github", change_id=7, strict=True)
+            self.assertEqual(shown, read_gate_snapshot("acme-app", 7))
+            return shown
+
+        with _board():
+            self.assertEqual([read(s)["state"] for s in ("OPEN", "CLOSED", "OPEN")], ["open", "closed", "open"])
+            read("MERGED", merge_commit_sha="b" * 40)
+            for state in ("OPEN", "CLOSED", "OTHER", None, "MERGED"):
+                with self.subTest(state=state):
+                    shown = read(state)
+                    self.assertEqual((shown["state"], shown["merge"]["merge_commit_sha"], shown["ok"]), ("merged", "b" * 40, state is not None))
+            self.assertEqual(read("OPEN", repo="acme/other")["state"], "open")  # the slug names another project now
+
+    def test_a_refresh_waits_for_another_delivery_no_longer_than_it_may(self) -> None:
+        import threading
+        import time
+
+        from factonio.repos.gate_refresh import refresh_change_gate, UnsavedRefresh
+        from factonio.trail.reserved_rows import deliveries_held
+
+        with _board() as v:
+            pins = v.ready_to_land()["pins"]
+            self._merged_outside(v)
+            held, release = threading.Event(), threading.Event()
+
+            def hold() -> None:
+                with deliveries_held():
+                    held.set()
+                    release.wait(30)
+
+            holder = threading.Thread(target=hold)
+            holder.start()
+            self.assertTrue(held.wait(10))
+            started = time.monotonic()
+            result = refresh_change_gate(v.fx.slug, 7, target_repo="me/app", timeout_s=1)
+            took = time.monotonic() - started
+            with mock.patch("factonio.repos.gate_refresh.REFRESH_TIMEOUT_S", 1):
+                status, res = v.refresh(7, pins)
+            release.set()
+            holder.join(30)
+            self.assertEqual((type(result), result.ok, status, res["detail"]["ok"]), (UnsavedRefresh, False, 503, False))
+            self.assertLess(took, 5)
+            self.assertEqual((v.refresh(7, pins)[0], self._states(v)[0]), (200, ["merged"]))
+
+    def test_a_rejected_combined_round_of_the_branch_bound_now_needs_the_owner(self) -> None:
+        with _forge_clock(60), _board() as v:
+            self._plan(v, 2)
+            self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
+            v.follow("integ")
+            self._continue_as(v, "integ2")
+            v.deliver("two", 8, "integ2")
+            v.finish(v.verify("integ2", "main"), verdict="reject")
+            v.look()
+            self.assertEqual(self._states(v), (["merged"] * 2, "verifying", False))
+            self.assertIn("review_rejection", [i["kind"] for i in v.get("/v2/inbox")["items"] if i["workstream"] == v.ws and i["needs_you"]])
+
+    def test_a_unit_from_an_earlier_integration_branch_is_still_a_unit(self) -> None:
+        from factonio.projections.delivery import Delivery
+        from factonio.verification.delivery_target import DeliveryBinding
+
+        def was(branch: str, *stages: Any) -> bool:
+            rounds = [{"decision": "spawn_verify", "workstream": "w", "evidence": {"branch": branch, "stage": s}} for s in stages]
+            return Delivery(DeliveryBinding("bound", branch="now"), rounds=rounds, branches=frozenset({"before", "now"})
+                            ).was_combined({"kind": "local", "key": f"local:{branch}"})
+
+        for branch, stages, said in (("before", (), True), ("before", ("combined",), True), ("before", ("direct",), True), ("before", ("combined", "unit"), False),
+                                     ("other", (), False), ("other", ("unit",), False), ("other", ("combined",), True), ("now", ("combined",), False)):
+            with self.subTest(branch=branch, stages=stages):
+                self.assertIs(was(branch, *stages), said)
+
+    def test_a_missing_commit_of_one_workstream_changes_no_answer_for_another(self) -> None:
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _forge_clock(60), _board(config) as v:
+                self._plan(v, 1)
+                self.assertEqual(v.confirm(v.ready_to_land())[0], 200)
+                v.follow("integ")
+                first = self._second(v)
+                v.deliver("two", 8)
+                second = v.ws
+                self._second(v, title="Third")
+                v.deliver("three", 9)
+                pins = v.release()
+                with self._ancestry(fails=True):
+                    v.merged_upstream(7, pins)
+                from factonio import trail
+                row = [r for r in _trail_rows("land_change") if r["workstream"] == second][-1]
+                trail.log_decision("land_change", workstream=second, repo_slug=v.fx.slug, result="merged",
+                                   evidence={**row["evidence"], "change_id": 40, "head_sha": "e" * 40, "landed_sha": "f" * 40})
+                for v.ws, finished in ((first, True), (second, False)):
+                    memo.clear()
+                    self.assertEqual(self._states(v)[2], finished)
+
     def test_only_the_published_change_at_the_verified_commit_settles_a_unit(self) -> None:
         for forge, config in FORGES.items():
             for wrong in ("head", "base", "source", "project"):
