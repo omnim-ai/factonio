@@ -26,7 +26,7 @@ EMPTY = "No finished Workstream waits to be marked Done."
 
 
 def _known(name: str, *items: dict[str, Any], **kw: Any) -> dict[str, Any]:
-    return _entry(name, *items, **{"reviewed": f"r-{name}", "cards": f"c-{name}", "name_readable": True, **kw})
+    return _entry(name, *items, **{"reviewed": f"r-{name}", "cards": f"c-{name}", "name_readable": True, "done_id": None, **kw})
 
 
 def _stand(entry: dict[str, Any], paused: Optional[bool] = False) -> work_done.Standing:
@@ -106,18 +106,21 @@ class TestReviewCore(unittest.TestCase):
 
     def test_a_target_closed_before_is_reopened_only_when_it_was_read_and_is_open(self) -> None:
         for name, now, want in (
-                ("gone", None, ("not_found", work_done.GONE)), ("closed", _stand(_known("a", closed=True)), None),
-                ("closed, a part unread", _stand(_known("a", closed=True, plan="unreadable"), None), None),
-                ("open", _stand(_known("a")), ("changed", work_done.REOPENED)), ("at work", _stand(_known("a", live=True)), ("changed", work_done.REOPENED)),
+                ("gone", None, ("not_found", work_done.GONE)), ("open", _stand(_known("a")), ("changed", work_done.REOPENED)), ("at work", _stand(_known("a", live=True)), ("changed", work_done.REOPENED)),
                 ("pause unread", _stand(_known("a"), None), ("unreadable", "Its pause state could not be read.")),
                 ("plan unread", _stand(_known("a", plan="unreadable")), ("unreadable", "Its plan could not be read.")),
                 ("name unread", _stand(_known("a", name_readable=False)), ("unreadable", "Its name could not be read."))):
             with self.subTest(name=name):
-                self.assertEqual(work_done.judge_repeat(now), want)
+                self.assertEqual(work_done.judge_repeat(now), (*want, None))
+        for paused, facts in ((False, {}), (None, {"plan": "unreadable"})):  # closed, whatever part is unread
+            for done_id in ("d-now", None):
+                with self.subTest(facts=facts, done_id=done_id):
+                    now = _stand(_known("a", closed=True, done_id=done_id, **facts), paused)
+                    self.assertEqual(work_done.judge_repeat(now), ("already_done", None, done_id))
 
     def test_each_target_gets_its_own_answer_and_an_unexpected_error_is_logged_by_its_kind_alone(self) -> None:
         """What `mark_reviewed_done` makes of each closure; the closure itself is replaced, so no store is opened."""
-        kept = {"gone": ("not_found", work_done.GONE), "open": ("changed", work_done.REOPENED), "closed": None}
+        now = {"gone": ("not_found", work_done.GONE, None), "open": ("changed", work_done.REOPENED, None), "closed": ("already_done", None, "d-now")}
 
         def close(name: str, **_: Any) -> dict[str, Any]:
             if name.startswith("holdout") or name == "broken":
@@ -125,13 +128,13 @@ class TestReviewCore(unittest.TestCase):
             return {**workstream_done._result(name), "ok": True, "done": True, "decision_id": f"d-{name}", "replayed": name != "new"}
 
         names = ("gone", "broken", "open", "holdout/kestrel.md", "closed", "new")
-        checks = workstream_done.Checks(lambda *_: None, kept.__getitem__, str)
+        checks = workstream_done.Checks(lambda *_: None, now.__getitem__, str)
         with mock.patch.object(workstream_done, "mark_workstream_done", close), self.assertLogs("factonio.orchestrator", "WARNING") as logs:
             body = workstream_done.mark_reviewed_done([{"workstream": n, "title": n} for n in names], checks)
         unconfirmed = ("unreadable", workstream_done.UNCONFIRMED, None)
         self.assertEqual([(r["outcome"], r["reason"], r["decision_id"]) for r in body["results"]], [
             ("not_found", work_done.GONE, None), unconfirmed, ("changed", work_done.REOPENED, None), unconfirmed,
-            ("already_done", None, "d-closed"), ("done", None, "d-new")])
+            ("already_done", None, "d-now"), ("done", None, "d-new")])
         self.assertFalse(body["complete"])
         said = [r.getMessage() for r in logs.records]
         self.assertEqual((len(said), said[0], [r.exc_info for r in logs.records]), (2, "factonio mark Done of broken not confirmed: RuntimeError", [None, None]))
@@ -267,7 +270,157 @@ class TestWorker(Route):
                     self.assertEqual((body["count"], body["review"], body["disabled_reason"]), (1, None, work_done.WORKER_REASON))
 
 
+def _row(home: Path, name: str, workstream: str, *, decision: str = "note", phase: str = "build", result: str = "", evidence: str = '{"note": "y"}',
+         supersedes: Optional[str] = None, count: int = 1) -> None:
+    """``count`` Decision Trail rows ``name``-0.. as stored, whatever a writer would refuse."""
+    with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db")) as conn, conn:
+        conn.executemany("INSERT INTO decisions(id, ts, workstream, repo_slug, phase, actor, decision, why, evidence_json, result, supersedes_id) "
+                         "VALUES (?, '2027-01-01T00:00:00+00:00', ?, 'acme-api', ?, 'orchestrator', ?, 'w', ?, ?, ?)",
+                         [(f"{name}-{i}", workstream, phase, decision, evidence, result, supersedes) for i in range(count)])
+
+
+class TestOneWorkstreamsRead(Route):
+    """What a confirmation checks a target with reads that Workstream alone, and says what the read of everything says."""
+
+    AUDITED = ("own", "settled", "elsewhere", "corrected", "styled", "clean")
+
+    def seed(self, home: Path) -> None:
+        for i, name in enumerate(self.AUDITED):
+            _start(name)
+            _insert(home, name, [_build(f"t_{name}", 400 + i)])
+            _merge(name, 400 + i)
+        weak = {"decision": "approve", "phase": "verify"}  # no artifact: an open finding
+        _row(home, "own-open", "own", **weak)
+        _row(home, "own-escalated", "own", result="blocked")
+        _row(home, "settled-was", "settled", result="blocked")
+        _row(home, "settled-now", "settled", result="resolved")
+        _row(home, "elsewhere-was", "elsewhere", **weak)
+        _row(home, "elsewhere-fix", "own", supersedes="elsewhere-was-0")  # another Workstream's row closes it
+        _row(home, "corrected-was", "corrected", **weak)
+        _row(home, "corrected-fix", "corrected", supersedes="corrected-was-0", **weak)  # and has the finding itself
+        _row(home, "styled-was", "styled\x1b[0m", **weak)  # served as "styled"
+        memo.clear()
+
+    def test_it_says_what_the_read_of_everything_says(self) -> None:
+        with self.store() as home:
+            self.seed(home)
+            api = _client()[0]
+            scope, real = api._projection_workstreams, api._projection_workstreams.load_scope
+
+            def whole(only: str) -> Any:
+                read = real(None)
+                return read._replace(views=[v for v in read.views if v[0]["workstream"] == only])
+
+            shown = {}
+            for name in (*self.AUDITED, "ws-ask", "ws-fin", "ws-left", "ws-idle", "ws-run", "ws-done", "ws-none"):
+                with self.subTest(name=name):
+                    memo.clear()
+                    one, views = api._reviewed.standing(name), real(only=name).views
+                    memo.clear()
+                    with mock.patch.object(scope, "load_scope", whole):
+                        self.assertEqual(one, api._reviewed.standing(name))
+                    self.assertEqual(views, whole(name).views)  # its open audit rows and everything else it serves
+                    shown[name] = [a["id"] for v in views for a in v[1]["audit"] if not a["id"].startswith("d_")]  # a recorded start is one too
+            self.assertEqual({n: shown[n] for n in self.AUDITED}, {
+                "own": ["own-escalated-0", "own-open-0"], "settled": [], "elsewhere": [], "corrected": ["corrected-fix-0"], "styled": ["styled-was-0"], "clean": []})
+            self.assertEqual({e["workstream"]: e["pin"] for e in self.review()["entries"]}, {
+                n: api._reviewed.standing(n).pin for n in (*self.AUDITED, "ws-fin")})
+
+    def test_its_audit_rows_are_never_taken_for_all_of_them(self) -> None:
+        with self.store() as home:
+            self.seed(home)
+            scope = _client()[0]._projection_workstreams
+            kept: list[Any] = []
+            with mock.patch.object(scope, "persist", lambda _head, _views, _final, extra: kept.extend(extra)):
+                self.assertIsNone(scope.load_scope(only="own").flagged)
+                self.assertEqual(([k for k in memo._ENTRIES if k[0] == scope.FLAGGED], [e.key for e in kept if e.key[0] == scope.FLAGGED]), ([], []))
+                everything = scope.load_scope(None).flagged
+                self.assertLessEqual({"own-open-0", "own-escalated-0", "corrected-fix-0", "styled-was-0"}, {r["id"] for r in everything})
+                self.assertIsNone(scope.load_scope(only="own").flagged)
+                self.assertEqual(scope.load_scope(None).flagged, everything)
+            self.assertEqual(self.client.get(f"{API}/v2/inbox").json()["summary"]["audit_count"], len(everything))
+
+    def test_the_done_decision_it_names_is_the_one_in_force(self) -> None:
+        from factonio import trail
+
+        with self.store() as home:
+            standing = _client()[0]._reviewed.standing
+            ids = [r["id"] for r in trail.query_decisions(workstream="ws-done") if r["decision"] == "close_workstream"]
+            self.assertEqual((standing("ws-done").done_id, standing("ws-fin").done_id), (ids[0], None))
+            _insert(home, "ws-done", [_build("t_more", 15)])
+            _merge("ws-done", 15)
+            self.assertEqual(work_done.judge_repeat(standing("ws-done")), ("changed", work_done.REOPENED, None))
+            again = trail.log_decision("close_workstream", workstream="ws-done", phase="merge", why="done", result="done", evidence={"card_ids": ["t_d", "t_more"]})
+            self.assertNotEqual(again["id"], ids[0])
+            self.assertEqual(work_done.judge_repeat(standing("ws-done")), ("already_done", None, again["id"]))
+
+
+class _Counted(sqlite3.Cursor):
+    rows = 0
+
+    def fetchall(self) -> list[Any]:
+        got = super().fetchall()
+        _Counted.rows += len(got)
+        return got
+
+    def fetchone(self) -> Any:
+        got = super().fetchone()
+        _Counted.rows += got is not None
+        return got
+
+    def __next__(self) -> Any:
+        got = super().__next__()
+        _Counted.rows += 1
+        return got
+
+
+class _Counting(sqlite3.Connection):
+    def cursor(self, factory: Any = _Counted) -> Any:
+        return super().cursor(factory)
+
+    def execute(self, *args: Any) -> Any:
+        return self.cursor().execute(*args)
+
+
+@contextlib.contextmanager
+def rows_read() -> Iterator[list[int]]:
+    """``[rows]``, once the block ended: how many rows SQLite handed to Factonio, of any store."""
+    connect, out, before = sqlite3.connect, [0], _Counted.rows
+    with mock.patch.object(sqlite3, "connect", lambda *args, **kw: connect(*args, **{"factory": _Counting, **kw})):
+        yield out
+    out[0] = _Counted.rows - before
+
+
 class TestScale(Route):
+    def test_what_a_confirm_reads_of_each_target_does_not_grow_with_the_trail(self) -> None:
+        """The reads of a target inside its write transaction, with an ordinary row where its closure would be written."""
+        from factonio import trail
+
+        def cost(others: int) -> tuple[int, int]:
+            with self.store() as home:
+                self._seed(home, 12)
+                _row(home, "other", "ws-run", count=others)
+                api, names = _client()[0], [e["workstream"] for e in self.review()["entries"]]
+                self.assertEqual(len(names), 13)
+
+                def confirm(targets: list[str]) -> int:
+                    with rows_read() as rows:
+                        for name in targets:
+                            with contextlib.closing(sqlite3.connect(home / "plugin-data" / "factonio" / "trail.db", isolation_level=None)) as conn:
+                                conn.row_factory = sqlite3.Row
+                                conn.execute("BEGIN IMMEDIATE")
+                                self.assertIsNotNone(workstream_done._snapshot(name, home / "kanban.db", conn))
+                                self.assertEqual(api._reviewed.standing(name, trail_conn=conn).group, "finished")
+                                conn.execute("ROLLBACK")
+                            trail.log_decision("note", workstream="ws-run", why="Another row.")
+                    return rows[0]
+
+                return confirm(names[:3]), confirm(names[3:12])
+
+        small, large = cost(300), cost(6_000)
+        self.assertEqual(small, large)
+        self.assertEqual(large[1], 3 * large[0])  # and each target costs the same
+
     def _seed(self, home: Path, finished: int) -> None:
         for i in range(finished):
             _start(f"fin-{i}")

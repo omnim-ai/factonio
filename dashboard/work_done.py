@@ -10,7 +10,6 @@ import importlib
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Depends, Request
-from pydantic import ValidationError
 
 from . import bootstrap, validation
 from .v2_envelope import as_v2_error, v2_error, v2_public, v2_query
@@ -30,16 +29,9 @@ def _refuse_worker() -> None:
 
 def _confirmed(payload: Any) -> tuple[str, list[dict[str, Any]]]:
     """``(review, entries)`` of a strictly validated body; ``422`` on anything else, naming fields but never values."""
-    model = _schemas.WorkDoneRequest
     with as_v2_error():
         body = validation.require_json_object(payload)
-        try:
-            model.model_validate(body)
-        except ValidationError as exc:
-            known = dict.fromkeys(str(e["loc"][0]) for e in exc.errors() if e["loc"] and e["loc"][0] in model.model_fields)
-            fields = f" Check: {', '.join(known)}." if known else ""
-            raise validation.unprocessable(f"The body takes exactly the served review, its entries and confirmed: true.{fields}") from None
-        validation.require_confirmed(body)  # the wire model's ``Literal[True]`` also equals the number 1
+        validation.validate_action_body(_schemas.WorkDoneRequest, body, "the served review, its entries and confirmed: true")
     return body["review"], body["entries"]
 
 
@@ -65,8 +57,8 @@ def mount(router: APIRouter, reviewed: Any, mark: Callable[..., dict[str, Any]],
             verdict: Optional[tuple[str, str]] = _done.judge(entry, reviewed.standing(entry["workstream"], trail_conn=tconn), _pins.cards_digest(cards))
             return verdict
 
-        def kept_open(name: str) -> Optional[tuple[str, str]]:
-            verdict: Optional[tuple[str, str]] = _done.judge_repeat(reviewed.standing(name))
+        def repeated(name: str) -> tuple[str, Optional[str], Optional[str]]:
+            verdict: tuple[str, Optional[str], Optional[str]] = _done.judge_repeat(reviewed.standing(name))
             return verdict
 
-        return v2_public(_schemas.WorkDoneResponse, mark(entries, differs, kept_open, lambda name: _done.target_key(review, name)))
+        return v2_public(_schemas.WorkDoneResponse, mark(entries, differs, repeated, lambda name: _done.target_key(review, name)))

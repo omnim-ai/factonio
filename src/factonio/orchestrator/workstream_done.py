@@ -171,11 +171,11 @@ def mark_workstream_done(workstream: Any, *, why: Any = None, actor: str = "cli"
 
 
 class Checks(NamedTuple):
-    """What the caller knows of one target. ``differs`` answers `Reviewed` for its entry; ``kept_open``, of a target this
-    review already closed, ``None`` while it is still closed. Both read the target again when asked."""
+    """What the caller knows of one target. ``differs`` answers `Reviewed` for its entry; ``repeated``, of a target this
+    review already closed, is its ``(outcome, reason, decision id)`` now. Both read the target again when asked."""
 
     differs: Callable[[Mapping[str, Any], sqlite3.Connection, Sequence[Mapping[str, Any]]], Optional[tuple[str, str]]]
-    kept_open: Callable[[str], Optional[tuple[str, str]]]
+    repeated: Callable[[str], tuple[str, Optional[str], Optional[str]]]
     key: Callable[[str], str]  # its idempotency key under this review
 
 
@@ -198,11 +198,9 @@ def _reviewed_outcome(entry: Mapping[str, Any], checks: Checks) -> tuple[str, Op
     if res["not_found"]:
         return "not_found", GONE, None
     if res["done"]:
-        replayed = res.get("replayed") is True
-        kept_open = checks.kept_open(name) if replayed else None
-        if kept_open is not None:
-            return *kept_open, None
-        return "already_done" if replayed or res["already_done"] else "done", None, res["decision_id"]
+        if res.get("replayed") is True:
+            return checks.repeated(name)
+        return "already_done" if res["already_done"] else "done", None, res["decision_id"]
     return ("refused", _refusal(res), None) if res["refused"] else ("unreadable", UNCONFIRMED, None)
 
 

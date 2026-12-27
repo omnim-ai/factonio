@@ -18,6 +18,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.metrics.workstream_closure import (  # noqa: E402
+    done_in_force,
     manual_done_decision,
     manual_done_refusal,
     planned_unit_count,
@@ -98,6 +99,13 @@ class TestClosureRule(unittest.TestCase):
         assert res is not None
         self.assertEqual((res["live_card_ids"], res["open_unit_keys"]), (["a", "b", "c"], ["u1", "u2", "u3"]))
         self.assertIn("live card(s) a, b, c", res["error"])
+
+    def test_the_done_row_in_force_is_named_until_a_card_it_did_not_see_exists(self):
+        marks = {"marked_done_at": 100.0, "marked_done_id": "d_1", "card_ids": ["t1"]}
+        for want, inputs in (("d_1", {"cards": [{"id": "t1"}, None], "marks": marks}), (None, {"cards": [{"id": "t1"}, {"id": "t2"}], "marks": marks}),
+                             (None, {"cards": [{"id": "t1"}], "marks": None}), (None, {})):
+            with self.subTest(inputs=inputs):
+                self.assertEqual(done_in_force(inputs), want)
 
     def test_manual_done_decision_applies_the_closure_rule_as_is_and_with_the_candidate_row(self):
         def decide(cards: list[dict[str, Any]], merged: list[int], **kw: Any) -> tuple[Any, Any, Any]:

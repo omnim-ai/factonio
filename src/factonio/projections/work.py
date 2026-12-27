@@ -289,7 +289,8 @@ def standing(entry: Entry, paused: Optional[bool], now_ms: int) -> work_done.Sta
     """One Workstream as Work shows it now, with the pin a review of it carries."""
     row, _ = history_row(entry, {entry["workstream"]: paused}, now_ms)
     return work_done.Standing(row, group_of(entry, paused, now_ms), digest([entry["facts"]["reviewed"], row]), entry["closed"],
-                              entry["facts"]["plan"], entry["facts"]["cards"], _unread(entry, paused))
+                              entry["facts"]["plan"], entry["facts"]["cards"], _unread(entry, paused),
+                              entry["facts"]["done_id"])
 
 
 def done_review(index: WorkIndex, paused: Mapping[str, Optional[bool]], now_ms: int, repo: Optional[RepoFilter],

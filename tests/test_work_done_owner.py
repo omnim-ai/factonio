@@ -20,6 +20,7 @@ from unittest import mock
 
 from tests.test_v2_workstreams import API, _client
 from tests.test_work_active import DAG, REPO, _build, _insert, _merge, _start, _store
+from tests.test_work_done_review import _row, rows_read
 
 from factonio import trail  # isort: skip
 from factonio.config import config  # isort: skip
@@ -437,6 +438,29 @@ class TestRepeats(Owner):
                 "ws-fin": ("already_done", None, ids["ws-fin"])})
             self.assertEqual((body["complete"], _dump(home)), (False, before))
 
+    def test_a_repeat_names_the_done_decision_now_in_force(self) -> None:
+        def later_review() -> str:
+            [said] = self.confirm(self.review())["results"]
+            return str(said["decision_id"])
+
+        def single() -> str:
+            return str(workstream_done.mark_workstream_done("fin-b", actor="cli")["decision_id"])
+
+        for close_again in (later_review, single):
+            with self.subTest(way=close_again.__name__), self.store() as home:
+                review = self.review()
+                first = {r["workstream"]: r["decision_id"] for r in self.confirm(review)["results"]}
+                _insert(home, "fin-b", [_build("t_more", 978)])
+                _merge("fin-b", 978)
+                self.assertEqual(self.outcomes(self.confirm(review))["fin-b"], ("changed", work_done.REOPENED))
+                now = close_again()
+                self.assertNotEqual(now, first["fin-b"])
+                before = _dump(home)
+                again = self.confirm(review)
+                self.assertEqual({r["workstream"]: (r["outcome"], r["decision_id"]) for r in again["results"]},
+                                 {name: ("already_done", decision) for name, decision in {**first, "fin-b": now}.items()})
+                self.assertEqual((again["complete"], _dump(home)), (True, before))
+
     def test_a_repeat_with_only_a_missing_workstream_is_not_complete(self) -> None:
         with self.store() as home:
             review = self.review()
@@ -570,6 +594,19 @@ class TestManyNames(Owner):
         per_name = (more - few) / 12
         self.assertLess(abs(few - a * per_name), 2 * per_name)  # each name costs the same at both sizes
         self.assertLess(crowded - more, per_name)  # and nothing for each other Workstream
+
+    def test_a_confirm_reads_no_more_of_a_longer_trail(self) -> None:
+        def cost(finished: int, others: int) -> int:
+            with self.store(*(f"fin-{i}" for i in range(finished))) as home:
+                _row(home, "other", "ws-run", count=others)
+                review = self.review()
+                with rows_read() as rows:
+                    self.assertTrue(self.confirm(review)["complete"])
+                return rows[0]
+
+        for finished in (3, 12):
+            with self.subTest(finished=finished):
+                self.assertEqual(cost(finished, 300), cost(finished, 6_000))
 
     def test_a_title_a_response_hides_part_of_is_confirmed_as_it_was_served(self) -> None:
         with self.store() as home:

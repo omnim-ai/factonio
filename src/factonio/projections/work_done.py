@@ -38,6 +38,7 @@ class Standing(NamedTuple):
     plan: str
     cards: str  # `pins.cards_digest`
     unread: Optional[str]  # what of it could not be read, in words
+    done_id: Optional[str]  # the Done decision in force
 
 
 def bind(secret: bytes, stores: Sequence[str], repo: Optional[str], entries: Sequence[Mapping[str, Any]], nonce: str) -> str:
@@ -88,11 +89,11 @@ def judge(reviewed: Mapping[str, Any], now: Optional[Standing], cards: str) -> O
     return None if now.cards == cards else ("changed", CARDS_CHANGED)
 
 
-def judge_repeat(now: Optional[Standing]) -> Optional[tuple[str, str]]:
-    """``(outcome, reason)`` of a target this review already closed, else ``None``: it is still closed. Only one that is there, was
-    read and is open was reopened."""
+def judge_repeat(now: Optional[Standing]) -> tuple[str, Optional[str], Optional[str]]:
+    """``(outcome, reason, decision id)`` of a target this review already closed: ``already_done`` with the Done decision in
+    force now, which a later one may have replaced, while it is closed. Only one that is there, was read and is open was reopened."""
     if now is None:
-        return "not_found", GONE
+        return "not_found", GONE, None
     if now.closed:
-        return None
-    return ("changed", REOPENED) if now.unread is None else ("unreadable", now.unread)
+        return "already_done", None, now.done_id
+    return ("changed", REOPENED, None) if now.unread is None else ("unreadable", now.unread, None)

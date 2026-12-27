@@ -117,6 +117,30 @@ def _assert_v2_error(case: unittest.TestCase, res: Any, status: int, code: str) 
 # --- pure core --------------------------------------------------------------------------------------------------
 
 
+class TestOneWorkstreamsFlags(unittest.TestCase):
+    def test_they_are_the_rows_the_whole_audit_serves_under_its_name(self):
+        rng, names = random.Random(909), ("ws-a", "ws-b", "ws-a\x1b[1m", "\x07ws-b", " ws-a", "ws-a/x", "")
+        seen = 0
+        for case in range(25):
+            with self.subTest(case=case), isolated_hermes_home():
+                rows: list[tuple[Any, ...]] = []
+                for n in range(40):
+                    rows.append(_row(
+                        f"d_{n}", _ts(rng.randrange(30)), rng.choice(("note", "approve", "archive_workstream", "override_gate")), workstream=rng.choice(names),
+                        why=rng.choice(("w", "")), result=rng.choice(("", "blocked", "fail", "pass", "resolved", "archived", "error")),
+                        phase=rng.choice(("build", "verify", "escape")), card=rng.choice(("", "t_1", "t_2")), repo=rng.choice(("r", "s")),
+                        evidence=rng.choice(({}, {"x": 1}, {"change_id": 7}, {"pr_number": 8}, {"archived_card_ids": ["t_1"], "change_ids": [7]})),
+                        supersedes=f"d_{rng.randrange(n)}" if n and rng.random() < 0.2 else None))
+                _insert(rows)
+                with ledger.open_trail() as conn:
+                    whole = ledger.audit_by_workstream(ledger.flagged_on(conn, {}))
+                    for name in ("ws-a", "ws-b", "ws-c"):
+                        own = ledger.audit_by_workstream(ledger.flagged_on(conn, {}, name)).get(name, [])
+                        self.assertEqual(own, whole.get(name, []))
+                        seen += len(own)
+        self.assertGreater(seen, 100)
+
+
 class TestCursorAndQuery(unittest.TestCase):
     def test_cursor_round_trips_and_rejects_every_tampered_form(self):
         text = ledger.encode_cursor("2026-12-01T00:00:00.000000Z", "d_1")
