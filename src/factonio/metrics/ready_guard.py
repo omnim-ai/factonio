@@ -23,8 +23,8 @@ MAX_PAYLOAD = 256  # a longer payload is cut, so it proves nothing
 
 Notification = Literal["not_attempted", "unroutable", "refused", "unknown", "accepted"]
 # ``withdrawn``: not allowed yet, or reserved but provably never sent. ``elsewhere``: only another profile or host can address the driver.
-# Nobody was asked in either case, so somebody still may be.
-Receipt = Literal["reserved", "withdrawn", "elsewhere", "unroutable", "refused", "unknown", "accepted"]
+# Nobody was asked in either case, so somebody still may be. ``review``: an earlier request may or may not cover this refusal.
+Receipt = Literal["reserved", "withdrawn", "elsewhere", "review", "unroutable", "refused", "unknown", "accepted"]
 
 # Events that say nothing about whether the Card is dispatchable. Any kind not listed here supersedes an older refusal. A
 # heartbeat needs a claim, which is its own event.
@@ -66,15 +66,15 @@ class Scope(NamedTuple):
 
 class Look(NamedTuple):
     """A current refusal and the event its episode began with (0: not seen). ``due``: a request is still to be decided.
-    ``first``: it would certainly be the episode's first. ``ordered``: nothing written after the refusal was left unread; else
-    it is shown, never acted on."""
+    ``first``: it would certainly be the episode's first. ``known``: the events read show whether this continues what was seen
+    before; else the PM reviews that."""
 
     episode: int
     guard_id: int
     guard_at: int
     due: bool
     first: bool
-    ordered: bool
+    known: bool
 
 
 def mark_of(row: Optional[Sequence[Any]]) -> Optional[Mark]:
@@ -98,23 +98,24 @@ def _field(event: Event, name: str) -> Any:
 def look(events: Sequence[Event], unread: int, mark: Optional[Mark], now: float) -> Optional[Look]:
     """The Card's current refusal: its newest deciding event, when that is a valid recent ``active_pr`` refusal, never one
     behind it. The board's event order says which is newest, the clock only whether it is recent. ``events``: those since
-    ``mark``, newest first; from event ``unread`` down, some may be missing (0: none is)."""
+    ``mark``, newest first; from event ``unread`` down, some may be missing (0: none is), so a refusal below that may have been
+    superseded and is not current."""
     guard = next((e for e in events if e.kind not in NEUTRAL), None)
-    if guard is None or guard.kind != GUARD_EVENT or _field(guard, "reason") != GUARD_REASON \
+    if guard is None or unread > guard.id or guard.kind != GUARD_EVENT or _field(guard, "reason") != GUARD_REASON \
             or type(guard.at) is not int or not 0 <= int(now) - guard.at <= WINDOW_S:
         return None
     began = next((e.id for e in events if e.id < guard.id and (
         e.kind in _EXITS or e.kind == "status" and _field(e, "status") in _ELSEWHERE)), None)
     if mark is None or began is not None:
-        return Look(began or 0, guard.id, guard.at, True, True, unread < guard.id)
-    unasked = mark.receipt in ("withdrawn", "elsewhere")
-    first = unasked or not unread or guard.id == mark.guard_id
-    return Look(mark.episode, guard.id, guard.at, unasked or not first, first, unread < guard.id)
+        return Look(began or 0, guard.id, guard.at, True, True, began is not None or not unread)
+    unasked, known = mark.receipt in ("withdrawn", "elsewhere"), not unread or guard.id == mark.guard_id
+    return Look(mark.episode, guard.id, guard.at, unasked or not known, unasked or known, known)
 
 
 def scope_of(state: Mapping[str, Any], here: Optional[str]) -> Scope:
-    """The `Scope` of a checked pause state (`orchestrator.pause.read_state`) for the board ``here``."""
-    unproven = state["decision"] is not None and state["release"] is None and not state["paused"]
+    """The `Scope` of a checked pause state (`orchestrator.pause.read_state`) for the board ``here``. A state that took more
+    reading than the dispatch tick may do is unknown to status too, so both say the same."""
+    unproven = state.get("wide") or state["decision"] is not None and state["release"] is None and not state["paused"]
     if state["board"] is None or here is None or unproven:
         return Scope("unknown")
     return Scope("closed" if state["paused"] or state["board"] != here else "open", state["release"])
@@ -146,6 +147,10 @@ _NOTICE: dict[Notification, str] = {
 }
 _PUBLIC: dict[str, Notification] = {"withdrawn": "not_attempted", "elsewhere": "unroutable", "unroutable": "unroutable",
                                     "refused": "refused", "accepted": "accepted"}
+_REVIEW = (" PM review: too much was written on this Card to show whether it left Ready since an earlier refusal. This may be the "
+           "same stall or a new one, and a changed key proves neither.")
+_DUPLICATE = (" An earlier request may already cover it, so another could be a duplicate. Before asking anyone, recheck the "
+              "Card's state, its transitions since then, the earlier notice, its gates and its required handoff evidence.")
 
 
 def request_text(board: str, workstream: str, card_id: str) -> Optional[str]:
@@ -165,6 +170,8 @@ def finding(found: Look, mark: Optional[Mark], scope: Scope, *, readable: bool, 
     elif mark is not None and mark.episode == found.episode:
         notification = _PUBLIC.get(mark.receipt, "unknown")
     key = hashlib.sha256(json.dumps([KIND, *identity, found.episode]).encode("utf-8")).hexdigest()[:32]
-    unread = " Its pause state or governing board cannot be read, so check that first." if scope.state == "unknown" else ""
+    notes = " Its pause state or governing board cannot be read, so check that first." if scope.state == "unknown" else ""
+    if not found.known or mark is not None and mark.episode == found.episode and mark.receipt == "review":
+        notes += _REVIEW + (_DUPLICATE if notification == "unknown" else "")
     return {"kind": KIND, "run_id": None, "key": key, "notification": notification,
-            "reason": f"The dispatcher refused this Ready Card ({GUARD_REASON}). {_ASK} {_NOTICE[notification]}.{unread}"}
+            "reason": f"The dispatcher refused this Ready Card ({GUARD_REASON}). {_ASK} {_NOTICE[notification]}.{notes}"}

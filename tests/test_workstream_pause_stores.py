@@ -371,6 +371,7 @@ class TestTheStateReadIsTargeted(unittest.TestCase):
         from hermes_cli.kanban_constants import VALID_STATUSES
 
         from factonio.orchestrator.pause import workstream_tasks
+        from factonio.foundation.vocabulary import StateUnknown
         from factonio.orchestrator.pause_owner import open_hold_rows
         from factonio.verification.pause import TERMINAL_STATUSES, open_holds
 
@@ -384,6 +385,14 @@ class TestTheStateReadIsTargeted(unittest.TestCase):
             found = open_holds(open_hold_rows(conn, WS))
             self.assertEqual(sorted(found), sorted(open_holds(workstream_tasks(conn, WS))))
             self.assertEqual(len(found), 2 * len(set(statuses) - TERMINAL_STATUSES))
+            for limit in (1, len(statuses) * 4, 10_000):  # none of the three sets is complete, then the last is, then all are
+                with mock.patch("factonio.orchestrator.pause_owner.HOLD_READ_LIMIT", limit):
+                    self.assertEqual(sorted(open_holds(open_hold_rows(conn, WS))), sorted(found), "an owner's action reads on")
+                    if limit > 1:
+                        self.assertEqual(sorted(open_holds(open_hold_rows(conn, WS, bounded=True))), sorted(found))
+                    else:
+                        with self.assertRaises(StateUnknown):
+                            open_hold_rows(conn, WS, bounded=True)
 
     def test_a_store_without_the_index_reads_the_same_until_it_is_added(self):
         from factonio import trail

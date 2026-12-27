@@ -116,12 +116,12 @@ def _reserve(ctx: Any, conn: sqlite3.Connection, board: _Board, card: sqlite3.Ro
     with store.writing() as tx:
         mark = _mark(tx, conn, board, card_id, workstream)
         found = _look(conn, card_id, workstream, mark)
-        if found is None or not found.ordered:
+        if found is None:
             return None
         if mark and not found.due:
             store.put(tx, board.generation, card_id, workstream, mark._replace(guard_id=found.guard_id))
             return None
-        receipt, key = "unknown", ""
+        receipt, key = "review", ""
         if found.first:  # remembered even where nobody may be asked now: its episode keeps its identity
             scope = _placed(tx, board, workstream, scope_of(workstream), conn)
             receipt, key = _route(ctx, conn, card) if rules.in_scope(found, scope) else ("withdrawn", "")
@@ -137,7 +137,7 @@ def _still_due(ctx: Any, board: _Board, card_id: str, workstream: str, mark: rul
         if card is None or _route(ctx, conn, card) != ("reserved", key):
             return False
         found = _look(conn, card_id, workstream, mark)
-    return bool(found and found.ordered and found.first and found.episode == mark.episode and rules.in_scope(found, scope))
+    return bool(found and found.first and found.episode == mark.episode and rules.in_scope(found, scope))
 
 
 def _consider(ctx: Any, board: _Board, label: str, card_id: str, scope_of: ScopeOf) -> None:

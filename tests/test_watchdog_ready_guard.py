@@ -252,11 +252,11 @@ class Meter:
         real = getattr(module, name)
 
         def run(*args: Any, **kw: Any) -> Any:
-            self.on = True
+            was, self.on = self.on, True
             try:
                 return real(*args, **kw)
             finally:
-                self.on = False
+                self.on = was
         stack.enter_context(mock.patch.object(module, name, run))
 
     def cost(self, run: Callable[[], Any]) -> dict[str, int]:
@@ -399,6 +399,7 @@ class ReadyGuardHistory(_Case):
                 rig.tick()  # a new refusal, with more before its window than is read: the same episode, never asked again
                 after = rig.status(card)
                 self.assertEqual((after["key"], after["notification"], len(rig.requests)), (before["key"], "unknown", asked))
+                self.assertEqual(["PM review" in f["reason"] for f in (before, after)], [False, True])
                 seen[route] = {"before": before["notification"], "requests": asked}
                 rig.sql("UPDATE tasks SET status = 'done' WHERE id = ?", card)
         self.assertEqual(seen, {"keyed": {"before": "accepted", "requests": 1}, "local": {"before": "unroutable", "requests": 0}})
@@ -492,6 +493,36 @@ class ReadyGuardHistory(_Case):
                         self.assertIsNotNone(rig.status(card))
                         rig.sql("UPDATE tasks SET status = 'done' WHERE id = ?", card)
         show("history", case="reassigned away and back with the clock off", seen_by_observed_stamp_comments=results)
+
+    def test_a_refusal_that_may_be_superseded_unread_is_not_shown_as_current(self):
+        """The clock stepped back after the refusal, so what was written then lies outside the window and may be cut off."""
+        rig, seen = self.rig, {}
+        for observed in (False, True):
+            for name, stamp, reassigned, comments, current in (
+                    ("superseded, unread", -301, True, 513, False), ("nothing but comments, unread", -301, False, 513, False),
+                    ("superseded, read", -301, True, 0, False), ("nothing but comments, read", -301, False, 100, True),
+                    ("fresh, 513 comments", 0, False, 513, True)):
+                with self.subTest(name, observed=observed):
+                    card, rig.requests = rig.card(), []
+                    with contextlib.nullcontext() if observed else mock.patch.object(rig.manager, "_hooks", {}):
+                        rig.tick()
+                    rig.now += stamp
+                    if reassigned:
+                        self.assertTrue(rig.kb("assign_task", card, "someone") and rig.kb("assign_task", card, "factonio"))
+                    rig.kb("add_comment", card, "worker", PR_COMMENT)
+                    rig.event(card, "commented", "{}", comments)
+                    rig.now -= stamp
+                    before = rig.notice(card)
+                    self.assertEqual(before, ("accepted" if observed else "not_attempted") if current else None)
+                    rig.observe(card)
+                    sent = len(rig.requests)
+                    self.assertEqual(sent, observed or current)
+                    rig.kb("add_comment", card, "worker", PR_COMMENT)
+                    rig.tick()
+                    self.assertEqual(len(rig.requests), 1, "a new refusal is confirmed, and asked about unless one was")
+                    seen[f"{name}, observed {observed}"] = [before, sent, rig.notice(card)]
+                    rig.sql("UPDATE tasks SET status = 'done' WHERE id = ?", card)
+        show("history", case="written after the refusal, stamped 301s before", notice_sent_notice_after_the_next=seen)
 
     def test_a_first_request_needs_no_history(self):
         """However much was said on the Card, nothing remembered of it means that nothing was asked."""
@@ -727,10 +758,11 @@ class ReadyGuardLifecycle(_Case):
                               ('{"status": "ready", "status": "todo"}', False), ('{"status": "todo"}'.ljust(257), False)):
             self.assertEqual(look(guard, ("status", payload), guard, mark=mark).due, left, payload)
         self.assertFalse(look(guard, ("a_future_kind", None), guard, mark=mark).due, "an unknown event proves no exit")
-        for receipt, first in (("accepted", False), ("refused", False), ("reserved", False), ("withdrawn", True), ("elsewhere", True)):
-            self.assertEqual(look(guard, guard, mark=mark._replace(receipt=receipt), unread=1)[3:], (True, first, True), receipt)
+        for receipt, first in (("accepted", False), ("refused", False), ("reserved", False), ("review", False), ("withdrawn", True),
+                               ("elsewhere", True)):
+            self.assertEqual(look(guard, guard, mark=mark._replace(receipt=receipt), unread=1)[3:], (True, first, False), receipt)
         self.assertTrue(look(guard, ("unblocked", None), guard, mark=mark, unread=1).first, "its start is among the events read")
-        self.assertFalse(look(guard, ("commented", None), unread=2).ordered, "what superseded it may be missing")
+        self.assertIsNone(rules.look([rules.Event(1, *guard, START)], 2, None, START), "what superseded it may be missing")
         # The refusal is event 1 at START. Only its place after the release counts, and never in the release's own second.
         for event, at, allowed in ((None, START - 1, False), (None, START, False), (0, START - 1, True), (0, START, False),
                                    (0, START + 1, True), (2, START - 1, False), (2, START, False), (2, START + 1, False)):
@@ -900,6 +932,48 @@ class ReadyGuardLifecycle(_Case):
                     seen[f"earlier episode {earlier}, {comments} comments"] = [k[:8] for k in keys]
                     rig.sql("UPDATE tasks SET status = 'done' WHERE id = ?", card)
         show("lifecycle", case="key before and after the observer returns", keys=seen)
+
+    def test_a_gap_after_a_request_is_a_pm_review_and_never_a_second_request(self):
+        """The Card leaves Ready and returns while the observer is away; then the exit may no longer be among what is read."""
+        rig, seen = self.rig, {}
+        for name, asked, comments, wait, proven in (
+                ("gap", True, 513, 301, False), ("within the window", True, 513, 299, True), ("no comments", True, 0, 301, True),
+                ("gap, never asked", False, 513, 301, False)):
+            with self.subTest(name):
+                card, rig.requests = rig.card(), []
+                if asked:
+                    rig.tick()
+                old = rig.status(card)
+                with mock.patch.object(rig.manager, "_hooks", {}):
+                    rig.reopen(card)
+                    rig.tick(0)
+                    new = rig.status(card)
+                    rig.event(card, "commented", "{}", comments)
+                    rig.tick(wait)
+                found = rig.status(card)
+                self.assertEqual((new["notification"], "PM review" in new["reason"]), ("not_attempted", False))
+                self.assertEqual("PM review" in found["reason"], not proven)
+                self.assertEqual(found["key"] == new["key"], proven, "only a gap changes the key without an exit")
+                review = asked and not proven
+                self.assertEqual((found["notification"], "duplicate" in found["reason"]),
+                                 ("unknown", True) if review else ("not_attempted", False))
+                rig.observe(card)
+                rig.restart(self.stack)
+                for _ in range(6):
+                    rig.tick()
+                after, sent = rig.status(card), len(rig.requests)
+                self.assertEqual((after["key"], sent), (found["key"], 1 + (asked and proven)))
+                self.assertEqual((after["notification"], "duplicate" in after["reason"], "PM review" in after["reason"]),
+                                 ("unknown", True, True) if review else ("accepted", False, False))
+                rig.reopen(card, "transient")
+                rig.tick()
+                again = rig.status(card)
+                self.assertEqual((again["notification"], "PM review" in again["reason"], len(rig.requests)), ("accepted", False, sent + 1))
+                self.assertNotIn(again["key"], [f["key"] for f in (old, new, after) if f])
+                seen[name] = {"keys": [f and f["key"][:8] for f in (old, new, found, after, again)], "found": found["notification"],
+                              "requests": [sent, len(rig.requests)], "reason": found["reason"]}
+                rig.sql("UPDATE tasks SET status = 'done' WHERE id = ?", card)
+        show("lifecycle", case="unobserved exit, then a gap or none; keys: before, new, after the wait, six ticks, next exit", seen=seen)
 
     def test_damaged_records_are_never_a_first_use_and_are_not_echoed(self):
         from factonio.config.ready_notices import notices_db_path
@@ -1210,14 +1284,17 @@ class ReadyGuardScope(_Case):
             "Trail rows of the Workstream": (trail_db, rows, lambda n: (f"d_h{n}", f"2099-01-01T00:00:00.{n:06d}Z", WS, body)),
             "Trail rows elsewhere": (trail_db, rows, lambda n: (f"d_h{n}", f"2099-01-01T00:00:00.{n:06d}Z", OTHER, body)),
             "older neutral events": (rig.path(), EVENT_SQL, lambda n: (card, "commented", "{}", START - 90_000)),
+            "finished holds elsewhere": (rig.path(), cards, lambda n: (f"t_f{n}", None, OTHER, f"factonio-pause:d_{n}", "")),
+            "unassigned open Cards elsewhere": (rig.path(), cards.replace("'done'", "'triage'"), lambda n: (f"t_o{n}", None, OTHER, None, "")),
             "comments since the refusal": (rig.path(), EVENT_SQL, lambda n: (card, "commented", "{}", int(rig.now))),
         }[name]
         with contextlib.closing(sqlite3.connect(path)) as conn, conn:
             conn.executemany(sql, map(values, range(count)))
 
-    def _measure(self, name: str, count: int, plans: dict[str, list[str]]) -> dict[str, Any]:
-        """The work of the first refusal's tick (a repeated one, after it, for a burst) and of the status finding."""
-        from factonio.orchestrator import pause_actions, pause_resume, ready_guard
+    def _measure(self, name: str, count: int, plans: dict[str, list[str]], holds: int = 0) -> dict[str, Any]:
+        """The work of the first refusal's tick (a repeated one, after it, for a burst) and of the status finding, each with
+        its governing read."""
+        from factonio.orchestrator import panel, pause_actions, pause_resume, ready_guard
         from factonio.orchestrator.panel import governing_scope
 
         with contextlib.ExitStack() as stack:
@@ -1225,11 +1302,13 @@ class ReadyGuardScope(_Case):
             meter = Meter(stack)
             for reader in ("observe", "status_findings"):
                 meter.around(stack, ready_guard, reader)
+            meter.around(stack, panel, "_governed")
             card, burst = rig.card(), name == "comments since the refusal"
             self.assertTrue(pause_actions.pause_workstream(WS)["paused"])
             self.assertFalse(pause_resume.resume_workstream(WS)["paused"])  # its released hold is read from now on
             if burst:
                 rig.tick()
+            self._fill(rig, card, "finished holds elsewhere", holds)
             self._fill(rig, card, name, count)
             served = [{"id": card, "status": "ready", "workstream": WS}]
             out: dict[str, Any] = {}
@@ -1273,6 +1352,55 @@ class ReadyGuardScope(_Case):
         self.assertTrue(by_id and all("idx_events_non_heartbeat (task_id=?" in " ".join(plan) for plan in by_id), by_id)
         self.assertEqual([(sql, p) for sql, plan in plans.items() for p in plan if re.match(r"SCAN (?!\(|CONSTANT)", p)], [])
 
+    def test_the_search_for_an_open_hold_is_bounded_and_an_incomplete_one_is_unknown(self):
+        from factonio.orchestrator import pause_actions
+        from factonio.orchestrator.pause_owner import HOLD_READ_LIMIT
+
+        work = {n: self._measure("unassigned open Cards elsewhere", n, {}, holds=HOLD_READ_LIMIT) for n in (HOLD_READ_LIMIT, 10_000)}
+        show("scope", case="unassigned open Cards elsewhere beside 512 finished holds", work=work)
+        for reader in ("tick", "status"):
+            for unit in ("steps", "rows", "chars"):
+                self.assertLess(work[10_000][reader][unit], work[HOLD_READ_LIMIT][reader][unit] + 60, (reader, unit))
+        rig, card = self.rig, self.rig.card()
+        for name in ("finished holds elsewhere", "unassigned open Cards elsewhere", "completed Cards"):
+            self.assertEqual((rig.status(card), rig.requests), (None, []))
+            self._fill(rig, card, name, HOLD_READ_LIMIT)
+        rig.tick()
+        found = rig.status(card)
+        self.assertEqual((found["notification"], rig.requests), ("not_attempted", []), "an incomplete search is no open Workstream")
+        self.assertIn("cannot be read", found["reason"])
+        rig.sql("DELETE FROM tasks WHERE id LIKE 't_h%'")
+        rig.observe(card)
+        self.assertEqual((rig.notice(card), len(rig.requests)), ("accepted", 1), "control: one complete set is enough")
+        self.assertTrue(pause_actions.pause_workstream(WS)["paused"])
+        self.none_held(card, "paused, found in that set")
+
+    def test_an_upgraded_trail_costs_the_same_whatever_else_it_holds(self):
+        """The index is built once, by the first tick with a request to decide; that is measured apart."""
+        from factonio.orchestrator import panel, pause_actions, pause_resume, ready_guard
+
+        work: dict[int, dict[str, int]] = {}
+        for count in (0, 4000):
+            with contextlib.ExitStack() as stack:
+                rig, meter = Rig(stack), Meter(stack)
+                for module, reader in ((ready_guard, "observe"), (ready_guard, "status_findings"), (panel, "_governed")):
+                    meter.around(stack, module, reader)
+                card = rig.card()
+                self.assertTrue(pause_actions.pause_workstream(WS)["paused"])
+                self.assertFalse(pause_resume.resume_workstream(WS)["paused"])
+                self._fill(rig, card, "Trail rows of the Workstream", count)
+                with contextlib.closing(sqlite3.connect(rig.home / "plugin-data/factonio/trail.db")) as conn:
+                    conn.execute("DROP INDEX idx_decisions_governing")
+                steps = work[count] = {"first tick, adds the index": meter.cost(rig.tick)["steps"]}
+                rig.reopen(card)
+                steps["next request"] = meter.cost(rig.tick)["steps"]
+                steps["next tick"] = meter.cost(rig.tick)["steps"]
+                steps["status"] = meter.cost(partial(rig.status, card))["steps"]
+                self.assertEqual((rig.notice(card), len(rig.requests)), ("accepted", 2))
+        show("scope", case="a Trail that got its index, by its other rows", sqlite_steps=work)
+        for name in ("next request", "next tick", "status"):
+            self.assertTrue(0 < work[4000][name] < work[0][name] + 60, (name, work))
+
     def test_status_agrees_with_its_pause_summary_on_a_trail_from_before_its_index_and_the_tick_adds_it(self):
         from factonio.entrypoints.agent_tools_workflow import tool_status
         from factonio.orchestrator import pause, pause_actions, pause_resume, ready_guard
@@ -1310,10 +1438,6 @@ class ReadyGuardScope(_Case):
         self._fill(rig, card, "Trail rows of the Workstream", 4000)
         refused(False, "not_attempted")
         self.assertEqual((rig.notice(card), len(rig.requests)), ("accepted", 1))
-        rig.reopen(card)
-        work["next request"] = meter.cost(rig.tick)["steps"]
-        self.assertEqual(len(rig.requests), 2)
-        self.assertLess(work["next request"], 12_000)
         show("scope", case="a Trail without the index, 4000 other rows after the resume", sqlite_steps=work)
 
     def test_it_writes_nothing_else_and_calls_no_model_or_forge(self):

@@ -206,10 +206,11 @@ def listed_holds(path: Path, names: list[str]) -> tuple[Optional[str], Optional[
         return None, None
 
 
-# Two sets that hold every open hold Card, one of them short on any real board: the unassigned unfinished Cards (every status
-# but the terminal ones, as ranges of Hermes's ``(assignee, status)`` index) and the holds of any age, by key.
+# Two sets that hold every open hold Card: the unassigned unfinished Cards (every status but the terminal ones, as ranges of
+# Hermes's ``(assignee, status)`` index) and the holds of any age, by key. The Workstream's own Cards are a third.
 _UNFINISHED = " OR ".join(f"(assignee {none} AND {status})" for none in ("IS NULL", "= ''") for status in (
     "status < 'archived'", "status > 'archived' AND status < 'done'", "status > 'done'"))
+HOLD_READ_LIMIT = 512
 _KEYED = f"idempotency_key >= '{PAUSE_HOLD_KEY_PREFIX}' AND idempotency_key < '{PAUSE_HOLD_KEY_PREFIX[:-1]};'"
 # A pause's hold Cards by key, each with its ``completed`` event, written under the board's write lock moments after
 # ``completed_at``: its id orders the release among the board's other events, until Hermes prunes it.
@@ -219,15 +220,16 @@ _PAUSE_HOLDS_SQL = f"""SELECT h.idempotency_key, h.assignee, h.status, h.result,
     WHERE (h.idempotency_key = ? OR h.idempotency_key > ? AND h.idempotency_key < ?) AND +h.{KANBAN_WORKSTREAM_COLUMN} = ?"""
 
 
-def open_hold_rows(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any]]:
-    """The Workstream's open hold Cards, without reading its other Cards. shortcut: with over 512 Cards in both sets the first
-    is read whole; upgrade when Hermes indexes one of them by Workstream."""
-    for where, limit in ((_UNFINISHED, 512), (_KEYED, 512), (_UNFINISHED, -1)):
+def open_hold_rows(conn: sqlite3.Connection, workstream: str, *, bounded: bool = False) -> list[dict[str, Any]]:
+    """The Workstream's Cards from the first of three sets that is short enough to read whole; each holds all its open hold
+    Cards. With `HOLD_READ_LIMIT` or more in every set its own Cards are all read, or, when ``bounded``, `CardStateUnknown` is raised."""
+    for where, limit in ((_UNFINISHED, HOLD_READ_LIMIT), (_KEYED, HOLD_READ_LIMIT),
+                         (f"{KANBAN_WORKSTREAM_COLUMN} = :ws", HOLD_READ_LIMIT if bounded else -1)):
         rows = [dict(r) for r in conn.execute(f"SELECT id, idempotency_key, assignee, status, {KANBAN_WORKSTREAM_COLUMN} AS "
-                                              f"workstream FROM tasks WHERE {where} LIMIT {limit}")]
+                                              f"workstream FROM tasks WHERE {where} LIMIT {limit}", {"ws": workstream})]
         if len(rows) != limit:
-            break
-    return [r for r in rows if r["workstream"] == workstream]
+            return [r for r in rows if r["workstream"] == workstream]
+    raise CardStateUnknown("the board holds too many Cards to find an open pause hold Card within the read limit", workstream)
 
 
 def pause_hold_rows(conn: sqlite3.Connection, workstream: str, pause_id: str) -> list[dict[str, Any]]:

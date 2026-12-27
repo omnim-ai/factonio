@@ -72,7 +72,7 @@ from ..verification.pause import (
     review_href,
     settled_state,
 )
-from .pause_owner import WorkstreamArchived, archived, listed_holds, open_hold_rows, pause_hold_rows
+from .pause_owner import WorkstreamArchived, archived, listed_holds, HOLD_READ_LIMIT, open_hold_rows, pause_hold_rows
 
 _COLS = (f"id, title, status, assignee, body, skills, idempotency_key, branch_name, workspace_path, created_at, "
          f"started_at, completed_at, result, {KANBAN_WORKSTREAM_COLUMN} AS workstream")
@@ -190,15 +190,15 @@ def _read_board(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any
         return workstream_tasks(conn, workstream)
 
 
-def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
+def read_state(conn: sqlite3.Connection, workstream: str, *, bounded: bool = False) -> dict[str, Any]:
     """``{paused, decision, board}`` of ``workstream`` from its newest pause / resume row, checked against board
     ``conn``; `StateUnknown` when it cannot be established. Cards this very spawn created under its lock hold are not
     the Workstream's history. While a resume that recorded its row has not finished (`pause_state`), ``decision`` is
     the pause it resumes and ``resuming`` its resume row. ``board`` is the board the Workstream lives on
-    (`recorded_board`), ``None`` for a Workstream the Trail has never seen; ``release`` what ended the pause its newest
-    row resumed (`verification.pause.release_of`). Of the Cards it reads the holds only."""
+    (`recorded_board`), ``None`` for one the Trail has never seen; ``release`` what ended the pause its newest row resumed
+    (`release_of`). It reads holds only, unless the search was ``wide``: past the limit ``bounded`` keeps (`open_hold_rows`)."""
     with board_errors(workstream):
-        unfinished = open_holds(open_hold_rows(conn, workstream))
+        unfinished = open_holds(found := open_hold_rows(conn, workstream, bounded=bounded))
     row, known, origin_board, has_origin = pause_row(workstream)
     if not known and set(_every_card_id(conn, workstream)) - created_in_this_hold():
         unknown = CardStateUnknown if unfinished else WorkstreamUnrecorded
@@ -210,7 +210,7 @@ def read_state(conn: sqlite3.Connection, workstream: str) -> dict[str, Any]:
                           partial(decision_row, workstream=workstream), unfinished)
     if "unknown" in state:
         raise CardStateUnknown(state["unknown"], workstream)
-    return {**state, "board": board, "release": release_of(holds)}
+    return {**state, "board": board, "release": release_of(holds), "wide": len(found) >= HOLD_READ_LIMIT}
 
 
 def recorded_board(row: Optional[Mapping[str, Any]], origin_board: Optional[str], has_origin: bool) -> Optional[str]:
@@ -559,7 +559,7 @@ def governed_pause_snapshot(workstream: str, *, board: Optional[str] = None, sum
     (a store that refuses writes is unknown too)."""
     with board_errors(workstream), open_board_ro(board) as conn:
         require_writable(workstream)
-        state = read_state(conn, workstream)
+        state = read_state(conn, workstream, bounded=not summarize)
         row = state["decision"]
         scope = scope_of(state, board_file(conn))
         if not state["paused"] or not summarize:
