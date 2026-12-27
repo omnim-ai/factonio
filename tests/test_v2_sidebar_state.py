@@ -1453,6 +1453,8 @@ class TestExpectedAnswers(unittest.TestCase):
         handing = _Work().change(7, {}, ai="none", local="none")
         handing.receipts.append({**_receipt(T0 + 1060, decision="", live=True), "handoff": True})
         self._is(handing.read(paused=True, meta={"mechanical_verifications": []}), ("move", "Starting Verify"))
+        handing.build("ready", 8)  # and beside a Build that is still to come
+        self.assertEqual([_said(_unit(handing.read(meta={"mechanical_verifications": []}))), _unit(handing.read(meta={"mechanical_verifications": []}))["reason"]], [("move", "Starting Verify"), "Waits for a worker."])
         unsure = building.read(paused=None)
         self.assertEqual(([_said(r["state"]) for r in unsure["sidebar"]["rows"]], _said(_unit(unsure))), ([("unknown", "Can’t tell if this is paused")], ("move", "Building")))
 

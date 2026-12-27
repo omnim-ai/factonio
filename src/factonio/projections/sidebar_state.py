@@ -13,7 +13,7 @@ Build or Retry-limit step displaces what failed before, else one of its Changes 
 urgency, over that and over everything that is seen to run for the Unit: the most urgent is its mark, and the reason names the rest.
 Only a forge read that succeeded answers anything: a failed one never ends a doubt, and never starts or keeps a claim of its own.
 
-Needs you outranks stopped, then moving, then waiting. ``stop`` is unfinished work nothing is seen to move, never a timeout.
+Needs you outranks stopped, then moving, then waiting. ``stop`` is unfinished work that something holds or nothing is seen to move, never a timeout.
 Missing evidence is said in words, or is ``unknown``, and that nothing runs is never claimed; an age nobody recorded is ``None``.
 """
 

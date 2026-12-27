@@ -461,9 +461,10 @@ contract: every label, state, eligibility and change notification a `/v2` client
   round, CI freshness, the Retry limit, the queued reason, Publish availability, Define and Design, and `work_facts`. The
   router composes it per request, after the clock, stack and pause overlays, for the whole scope: `sidebar_totals`
   counts every page, and list and detail agree. A Unit retried apart from its pull request has several entries. It is
-  decided and counted once, by the entry that holds its newest Build. Once that one's Change was closed, an entry whose
-  pull request is still open decides instead, and with none open a merge of any other of its Changes says how the Unit
-  ended. A reviewer or Retry assessment that asks the owner something is one row, and its Unit is not counted beside it. A pause holds what only a queued Card would move. Only a forge read that
+  decided and counted once. First what still applies: its current Build or Retry-limit step, else its newest Change, else,
+  once that one was closed, the newest still open, else a merge of any other. Then what is seen to run for it, on
+  whichever entry: the more urgent of the two is its mark, and the reason names the rest. An amendment is its Unit's, never
+  a Define row. A reviewer or Retry assessment that asks the owner something is one row, and its Unit is not counted beside it. A pause holds what only a queued Card would move. Only a forge read that
   succeeded after a merge was sent answers it, never a later try that was refused. `Checking CI` needs a read of that very Change under way in this process
   (`gate_refresh.gate_reads_under_way`). It is display only, and so are the two facts recorded for it.
   `unconfirmed` on a refused `land_change` row says a merge was sent and could not be read back. The
