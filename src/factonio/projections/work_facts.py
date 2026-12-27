@@ -6,6 +6,8 @@ evidence (live Cards, confirmed Change states, the plan read) and never from a s
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, Optional
 
@@ -103,6 +105,25 @@ def work_facts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], snapsh
             "unconfirmed": any(kind == "pr" and state == "unknown" for kind, state in states),
             "plan": plan_state(plan, planned_units, started, spec_text, spec_readable),
             "planned": planned_entries(plan, spec_text)}
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("ascii")).hexdigest()
+
+
+def cards_digest(cards: Sequence[Card]) -> str:
+    """The Cards one read of a Workstream found, so two reads can be compared whatever revision either was cached under."""
+    return _digest(sorted([str(c.get("id")), *(c.get(k) for k in ("status", "title", "created_at", "completed_at"))] for c in cards))
+
+
+def reviewed_digest(facts: WorkstreamFacts, units: Sequence[Mapping[str, Any]], closed: bool) -> str:
+    """A digest of what the owner's review of a finished Workstream rests on beside its row: its own store revision
+    (``version``: its last Card event and Decision Trail row), its Cards and their runs, each Unit's Change and settlement,
+    and its plan as written. Nothing of another Workstream, a Repository setting or the time of a read is in it."""
+    runs = [[card, [[r.get(k) for k in ("id", "outcome", "ended_at", "head_sha", "verdict")] for r in own]] for card, own in facts.runs.items()]
+    changes = [[u["key"], change_lifecycle(u, facts.meta.get("change_gates")), sorted(str(c.get("id")) for c in u["cards"])] for u in units]
+    return _digest([facts.version, closed, facts.meta.get("mode"), facts.meta.get("planned_units"), facts.spec_text, facts.spec_readable,
+                    cards_digest(facts.cards), sorted(runs, key=lambda r: r[0]), sorted(changes, key=lambda c: c[0])])
 
 
 def is_finished(closed: bool, facts: Mapping[str, Any], lanes: Collection[str], dated: bool) -> bool:

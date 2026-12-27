@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
@@ -576,23 +576,27 @@ def governed_pause_snapshot(workstream: str, *, board: Optional[str] = None
             "forge_operations": forge, "review_href": review_href(workstream)}, governing
 
 
-def listed_states(workstreams: Sequence[str], *, board: Optional[str] = None) -> dict[str, Optional[bool]]:
+def listed_states(workstreams: Sequence[str], *, board: Optional[str] = None,
+                  trail_conn: Optional[sqlite3.Connection] = None) -> dict[str, Optional[bool]]:
     """`governed_pause_snapshot`'s answer (`listed_state`) for every row of a `/v2` list page, never per Workstream: the
     store checks once, one chunked hold Card query on this board and each other board a row's pause recorded, and one
-    Trail snapshot (the rows and the pauses resumes name), read `guarded_ro`. A failed check or read raises."""
+    Trail snapshot (the rows and the pauses resumes name), read `guarded_ro`. A failed check or read raises. ``trail_conn``: the caller's own open write transaction, read instead;
+    it holds the lock the write check would wait for."""
     names, path = list(workstreams), resolve_kanban_db_path(board)
     board_health(path)
-    require_writable()
+    if trail_conn is None:
+        require_writable()
     here, holds = listed_holds(path, names)
     if holds is None:
         raise BoardUnavailable(f"the board {path.name} is missing or unreadable")
-    with guarded_ro(resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable)) as trail_conn, \
-            read_trail_snapshot(trail_conn):
-        if trail_conn is None:
+    lent = nullcontext(trail_conn) if trail_conn is not None else guarded_ro(
+        resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable))
+    with lent as conn, read_trail_snapshot(conn):
+        if conn is None:
             return dict.fromkeys(names)
-        histories, known = histories_on(trail_conn, names)
+        histories, known = histories_on(conn, names)
         heads = {ws: rows[0] for ws, rows in histories.items() if rows}
-        pauses = rows_by_id_on(trail_conn, {str(resumed_pause_id(r)) for r in heads.values() if resumed_pause_id(r)})
+        pauses = rows_by_id_on(conn, {str(resumed_pause_id(r)) for r in heads.values() if resumed_pause_id(r)})
     on = {ws: row_board(r) or here for ws, r in heads.items()}
     held = {b: holds if b == here else listed_holds(Path(str(b)), names)[1] for b in {*on.values(), here}}
     held_on = {ws: None if (h := held[on.get(ws, here)]) is None else h.get(ws, []) for ws in names}

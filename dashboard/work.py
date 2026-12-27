@@ -13,7 +13,7 @@ from typing import Any, Callable, NamedTuple, Optional
 
 from fastapi import APIRouter, Request
 
-from . import bootstrap, validation
+from . import bootstrap, validation, work_done
 from .v2_envelope import v2_error, v2_public, v2_query
 
 _schemas = bootstrap.schemas
@@ -96,3 +96,5 @@ def mount(router: APIRouter, reads: Reads) -> None:
             return v2_public(_schemas.WorkAllResponse, body)
         except _work_all.StaleSnapshot as exc:
             raise v2_error(409, "stale_snapshot", str(exc)) from None
+
+    router.include_router(work_done.router(read_index, reads.registry, lambda params, repos: _filter(params, repos, reads), reads.attention))
