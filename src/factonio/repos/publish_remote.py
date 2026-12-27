@@ -8,11 +8,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Optional
+from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
 from ..config.config import get_repo, list_repos
 from ..foundation.git_cli import git_err
-from ..foundation.validators import is_network_remote_url
+from ..foundation.validators import is_full_sha, is_network_remote_url
 from ..trail import record_remote_base
 from ..trail.integration import record_sighting
 from . import publish_rules as core
@@ -147,3 +147,17 @@ def _recheck_fork(target: Mapping[str, Any], started_ms: int) -> None:
             state, sha = core.UNKNOWN, None
         record_remote_base(target, state, started_ms, sha)
         return
+
+
+def contained_commits(entry: Mapping[str, Any], head: str, commits: Iterable[str]) -> frozenset[str]:
+    """Those of ``commits`` that ``head`` contains, from one Git call in the checkout of ``entry`` whatever their number. None
+    when that call fails, as it does when the checkout lacks ``head`` or any of them: what cannot be looked at is not proven
+    to be contained."""
+    asked, cwd = frozenset(commits), entry_checkout(entry)
+    if cwd is None or not asked or not all(is_full_sha(sha) for sha in (head, *asked)):
+        return frozenset()
+    try:
+        proc = _facade._run_git_ro(["--no-replace-objects", "rev-list", *sorted(asked), f"^{head}", "--"], cwd=cwd)
+    except _GIT_ERRORS:
+        return frozenset()
+    return asked.difference((proc.stdout or "").split()) if proc.returncode == 0 else frozenset()
