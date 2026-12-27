@@ -340,7 +340,7 @@ class Fixture:
         run = execute([sys.executable, "-B", str(self.package / "tests" / probe_file), str(out),
                        *([str(planned)] if steps is not None else [])], self.scratch, env)
         if run.exit != 0:
-            said = (run.stderr.strip().splitlines() or ["no output"])[-1].replace(str(self.scratch), "<scratch>")
+            said = (run.stderr.strip().splitlines() or ["no output"])[-1].replace(str(self.scratch), "<scratch>").replace(env["HOME"], "<HOME>")
             raise EvidenceError(f"no result from Hermes (exit {run.exit}): {said[:200]}")
         try:
             probe = json.loads(out.read_text(encoding="utf-8"))

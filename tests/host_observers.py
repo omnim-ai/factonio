@@ -198,9 +198,9 @@ class Scenario:
 REFUSED_HISTORY = dict.fromkeys(("NaN", "bytes"), "not finite JSON data")
 NULL_PROVIDER = "ApiReceived: invalid provider"
 UNTAKEN = "Hermes cannot build the turn's event from this history, so it blocks a turn that native lets through, before any callback"
-UNSEEN = "Hermes rejects a completion without a provider, so the trial never learns of a request that native counts"
-UNREPORTED = "Hermes rejects a completion whose usage is no mapping, so the trial cannot even report as lost a request that native does"
-NO_DURATION = "Hermes rejects a completion without a duration, which native counts as an untimed one"
+UNSEEN = "Hermes rejects a completion without a provider, so the trial is never called for a request that native is called for"
+UNREPORTED = "Hermes rejects a completion whose usage is no mapping, so the trial is never called and cannot even report it as lost; native is called"
+NO_DURATION = "Hermes rejects a completion without a duration, so the trial is never called for a request that native is called for"
 UNSTARTED = "the trial cannot credit a turn whose start it never saw, and what remains of the run still calls itself complete"
 SILENT = "a finished request is missing, and what remains of the run still calls itself complete"
 MISSING = "finished requests are missing from what the trial counts and reports as lost"
@@ -483,6 +483,15 @@ class Mode:
     def case(self, name: str, given: str, expected: Any, observe: Callable[[], Any], blocks: str = "") -> check.Case:
         return check.case(self.mode, name, given, expected, observe, blocks)
 
+    def pair(self, name: str, given: str, expected: dict[str, Any], observe: Callable[[str], Any], blocks: str = "") -> check.Case:
+        """One case of both sides, each looked at even when the other shows nothing. A side that shows nothing has the reason in
+        its place, under its result: no side ever shows mere text. As in `check.verdict`, a failure goes before missing evidence."""
+        sides = {side: self.case(name, given, expected[side], lambda s=side: observe(s)) for side in (TRIAL, NATIVE)}
+        observed = {side: {found.result: found.observed} if isinstance(found.observed, str) else found.observed for side, found in sides.items()}
+        results = {found.result for found in sides.values()}
+        result = next(result for result in (check.UNEXPECTED, check.NO_EVIDENCE, check.EXPECTED) if result in results)
+        return check.Case(self.mode, name, given, expected, observed, result, blocks if result == check.EXPECTED else "")
+
     def run(self, directory: Path, steps: list[Any], others: dict[str, str], environment: Optional[dict[str, str]] = None) -> dict[str, Any]:
         """One worker's life in new homes: the probe's result, without the preparation's own steps."""
         with worker_board() as board:
@@ -514,14 +523,13 @@ class Mode:
         for index, moment in enumerate(scenario.moments):
             expected = {side: {"events": [event.expected(side, scenario.neighbours) for event in moment.events], "gained": getattr(moment, side)}
                         for side in sides}
-            yield self.case(f"{scenario.name}: {moment.name}", moment.given, expected,
-                            lambda i=index: {side: run()["moments"][i] for side, run in sides.items()}, moment.blocks)
+            yield self.pair(f"{scenario.name}: {moment.name}", moment.given, expected, lambda side, i=index: sides[side]()["moments"][i], moment.blocks)
         if scenario.completed:
-            yield self.case(f"{scenario.name}: reconciled", "the requests of run 1 that finished, against its settled counts",
+            yield self.pair(f"{scenario.name}: reconciled", "the requests of run 1 that finished, against its settled counts",
                             {TRIAL: scenario.trial, NATIVE: scenario.native},
-                            lambda: {side: reconciled(scenario.completed, run()["runs"]) for side, run in sides.items()}, scenario.blocks)
-        yield self.case(f"{scenario.name}: no content", "the files of Factonio and of this check that hold a prompt, reply, tool argument, key or address",
-                        {TRIAL: [], NATIVE: []}, lambda: {side: run()["held"] for side, run in sides.items()})
+                            lambda side: reconciled(scenario.completed, sides[side]()["runs"]), scenario.blocks)
+        yield self.pair(f"{scenario.name}: no content", "the files of Factonio and of this check that hold a prompt, reply, tool argument, key or address",
+                        {TRIAL: [], NATIVE: []}, lambda side: sides[side]()["held"])
 
     def identity(self, processes: dict[str, Any]) -> Iterator[check.Case]:
         """Which process this is, and what the trial and native know of the worker there."""
@@ -529,9 +537,9 @@ class Mode:
         native = Once(lambda: self.run(self.fixture.package, [], NEIGHBOURS))
         yield self.case("process identity", "the trial, loaded and called by Hermes", check.RELATIONS[self.mode], lambda: trial()["process"]["relation"])
         processes[self.mode] = trial.made.get("process")
-        yield self.case("worker variables", "the worker's variables that are set in the process that runs the plugin",
+        yield self.pair("worker variables", "the worker's variables that are set in the process that runs the plugin",
                         dict.fromkeys((TRIAL, NATIVE), PASSED_ON if self.mode == "host" else EVERY),
-                        lambda: {TRIAL: trial()["variables"], NATIVE: native()["variables"]}, NOBODY if self.mode == "host" else "")
+                        lambda side: {TRIAL: trial, NATIVE: native}[side]()["variables"], NOBODY if self.mode == "host" else "")
 
         def known(index: int) -> dict[str, Any]:
             notes = [note for note in trial()["steps"][index]["notes"] if note["event"] == "identity"]
@@ -586,10 +594,8 @@ PLAN = _plan()
 
 
 def observers(fixture: check.Fixture, processes: dict[str, Any]) -> Iterator[check.Case]:
-    imported = check.case(check.PACKAGE, "trial import", "the module that declares the trial, with this Hermes", check.ADAPTER, check._imported)
-    yield imported
-    if imported.result != check.EXPECTED:
-        return
+    yield check.case(check.PACKAGE, "trial import", "the module that declares the trial, with this Hermes", check.ADAPTER, check._imported)
+    # Also when that failed: the native side does not need it.
     facades = {name: fixture.facade(name, body) for name, body in FACADES.items()}
     for mode in check.MODES:
         yield from Mode(fixture, mode, facades).cases(processes)

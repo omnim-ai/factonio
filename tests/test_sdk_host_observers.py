@@ -13,9 +13,11 @@ import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from collections import Counter
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -160,6 +162,69 @@ class TestSuite(unittest.TestCase):
                 self.assertEqual({c.result for c in cases}, {check.NO_EVIDENCE})
                 asked.update((c.section, c.name) for c in cases)
         self.assertEqual(asked, host_observers.PLAN)
+
+    def sided(self, failures: dict[str, Exception], native_calls: Any = None) -> tuple[list[check.Case], Counter[str]]:
+        """The paired cases of a mode whose sides come out as expected, or fail with these reasons, and the runs of each side."""
+        runs: Counter[str] = Counter()
+
+        def ran(side: str, found: dict[str, Any]) -> dict[str, Any]:
+            runs[side] += 1
+            if side in failures:
+                raise failures[side]
+            return found
+
+        def lived(scenario: host_observers.Scenario, side: str) -> dict[str, Any]:
+            moments = [{"events": [event.expected(side, scenario.neighbours) for event in moment.events], "gained": getattr(moment, side)}
+                       for moment in scenario.moments]
+            return ran(side, {"moments": native_calls or moments if side == NATIVE else moments, "runs": {"1": getattr(scenario, side)}, "held": []})
+
+        def run(directory: Path, *_: Any) -> dict[str, Any]:
+            return ran(NATIVE if directory == Path("/p") else TRIAL, {"variables": host_observers.EVERY, "process": {"relation": "same process"}})
+
+        mode = host_observers.Mode(mock.Mock(package=Path("/p")), "in_process", {"identity": Path("/trial")})
+        with mock.patch.object(mode, "lived", lived), mock.patch.object(mode, "run", run):
+            scenario = host_observers._providers()[0]
+            cases = [*mode.scenario(scenario), *islice(mode.identity({}), 1, 2)]
+        self.assertEqual([found.name.rpartition(": ")[2] for found in cases], ["named", "null", "reconciled", "no content", "worker variables"])
+        return cases, runs
+
+    def test_a_side_without_evidence_hides_nothing_of_the_other(self) -> None:
+        for kind, evidence in ((check.EvidenceError, "no_result"), (check.Refused, "failed")):
+            for failing in ((), (TRIAL,), (NATIVE,), (TRIAL, NATIVE)):
+                cases, runs = self.sided({side: kind(f"why {side}") for side in failing})
+                self.assertEqual(runs, {TRIAL: 2, NATIVE: 2})  # one life of the scenario and one look at the variables, however often read
+                for found in cases:
+                    with self.subTest(kind=kind.__name__, failing=failing, case=found.name):
+                        reasons = {side: found.observed[side] for side in failing}
+                        self.assertEqual({side: list(shown.values()) for side, shown in reasons.items()}, {side: [f"why {side}"] for side in failing})
+                        self.assertEqual({**found.observed, **reasons}, {**found.expected, **reasons})
+                        results = {label for shown in reasons.values() for label in shown} or {check.EXPECTED}
+                        self.assertEqual(found.result, check.UNEXPECTED if check.UNEXPECTED in results else results.pop())
+                        self.assertEqual(found.blocks != "", not failing and found.name.endswith(("null", "reconciled")))
+                state, notes = check.verdict(cases, Counter((found.section, found.name) for found in cases), [])
+                self.assertEqual((state, len(notes)), (evidence, len(cases)) if failing else ("complete", 0))
+
+    def test_a_failed_run_does_not_show_where_its_board_was(self) -> None:
+        with (host_observers.worker_board() as board, mock.patch.object(check, "execute", return_value=check.advisory.Run(
+                1, "", f"FileNotFoundError: '{board.home}/{'x' * 90}' -> '{board.home}/{'x' * 90}'\n"))):
+            scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            fixture, plugin = check.Fixture(scratch, scratch, ROOT), scratch / "plugin"
+            plugin.mkdir()
+            with self.assertRaisesRegex(check.EvidenceError, "'<HOME>/.hermes/x+' -> '<HOME>/") as failed:
+                host_observers.Home(fixture, "host", board).run(plugin, [])
+        self.assertNotIn(str(board.home.parent), str(failed.exception))
+
+    def test_a_wrong_side_fails_although_the_other_gives_no_evidence(self) -> None:
+        cases, _ = self.sided({TRIAL: check.EvidenceError("why")}, native_calls=[{"events": [], "gained": {}}] * 2)
+        self.assertEqual((cases[0].result, cases[0].observed), (check.UNEXPECTED, {TRIAL: {check.NO_EVIDENCE: "why"}, NATIVE: {"events": [], "gained": {}}}))
+
+    def test_a_trial_that_does_not_import_leaves_the_native_side_to_measure(self) -> None:
+        with (mock.patch.dict(sys.modules, {check.ADAPTER: None}), mock.patch.object(
+                host_observers.Mode, "cases", lambda mode, _: iter([mode.case("asked", "", 1, lambda: 1)]))):
+            imported, *others = host_observers.observers(mock.Mock(), {})
+        self.assertEqual((imported.name, imported.result), ("trial import", check.UNEXPECTED))
+        self.assertEqual([found.section for found in others], list(check.MODES))
+        self.assertEqual(check.verdict([imported, *others], host_observers.PLAN, [])[0], "failed")
 
     def test_a_run_beside_other_plugins_or_on_a_used_store_is_no_evidence(self) -> None:
         empty = {"written": True, "state": "missing", "read": True, "runs": {}}

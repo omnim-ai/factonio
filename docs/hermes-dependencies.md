@@ -222,7 +222,7 @@ git -C "$H" checkout -q --detach FETCH_HEAD && (cd "$H" && uv sync --locked --py
 "$H/.venv/bin/python" -B tests/check_sdk_host.py --hermes "$H" --suite observers  # about five minutes
 ```
 
-Only the setup needs the network. The report is one JSON document. `complete` means that everything came out as reviewed, blockers included. `failed` means that something changed, also when other evidence is missing. A trial that Hermes refuses to load, or that no longer imports, is `failed` and shows the reason. `no_result` means that evidence is missing or from other code. Ordinary validation, strict validation and the manifest check each have their own result. Each process gets a new home and none of the caller's environment except `PATH`.
+Only the setup needs the network. The report is one JSON document. `complete` means that everything came out as reviewed, blockers included. `failed` means that something changed, also when other evidence is missing. A trial that Hermes refuses to load, or that no longer imports, is `failed` and shows the reason. `no_result` means that evidence is missing or from other code. When one side of an observer case gives no evidence, the report shows why in its place, and still shows what the other side did. Ordinary validation, strict validation and the manifest check each have their own result. Each process gets a new home and none of the caller's environment except `PATH`.
 
 ## Evidence still missing
 
@@ -258,7 +258,7 @@ Nothing here was tried on a live installation. Each item needs a real host, with
 Both come from [a comment on #770](https://github.com/omnim-ai/factonio/issues/770#issuecomment-8056294376) and are now [measured](#observers-attribution-and-reasoning) on real hosts, in both modes. They keep the three observer hooks native.
 
 - **A passive observer can stop a turn.** With text history the neutral `turn.before_start` callback runs and changes nothing. With `NaN` or bytes in the history it never runs, and Hermes blocks the turn. The native hook lets all three through.
-- **A completed request can go missing.** With a named provider both paths count one request. With a null provider the native path counts one. The SDK rejects the event before delivery and counts none.
+- **A completed request can go missing.** In both modes the trial is called for a request with a named provider, but never for one with a null provider: Hermes refuses to build that event. The native callback is called for both. Being called is not being counted. In Hermes's own process both paths count the named request, and only native counts the null one. In the plugin host neither path counts either request, because the worker's identity is missing there.
 
 Before a switch, a real host must show that observing alone never blocks a turn. It must also show that a lost completion is never reported as complete coverage. Both need the paired controls above. Inventing a provider or relaxing Hermes's refusal would not count. In the plugin host, Hermes itself must first say which Card, run and board an event belongs to, and refuse it for a child, a fork and a changed run. Copying the missing variables into that process would not count.
 
