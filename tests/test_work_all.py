@@ -14,10 +14,11 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 from tests.test_desktop_rail_chromium import _probe
+from tests.test_projection_store import _restart
 from tests.test_v2_workstreams import API, _client
 from tests.test_work_active import DAG, ERRORS_JS, REPO, _build, _insert, _merge, _start, _store
 
-from factonio.projections import memo, work, work_all  # isort: skip
+from factonio.projections import memo, work, work_all, workstreams  # isort: skip
 
 ALL = f"{API}/v2/work/all"
 
@@ -226,6 +227,109 @@ class TestUnread(Route):
                 self.assertEqual(self.said(q="lantern", status="done"), (True, []))
                 self.assertFalse(self.said()[0])
             self.assertEqual(self.said(q="lantern"), (False, ["ws-idle"]))
+
+    @contextlib.contextmanager
+    def failing(self, fault: str, times: int = 1) -> Iterator[None]:
+        """The next ``times`` reads of display names fail and nothing else does: ``busy`` leaves the file untouched,
+        ``denied`` is a real failed read whose permission is back before anything else reads the file."""
+        from factonio import metrics, summaries
+        from factonio.summaries import store
+
+        left, rows, details = [times], store._ready_rows, metrics.read_summary_details
+
+        def busy(conn: Any, kind: str, keys: Any) -> Any:
+            if kind != "workstream_name" or not left[0]:
+                return rows(conn, kind, keys)
+            left[0] -= 1
+            raise sqlite3.OperationalError("database is locked")
+
+        def denied(kind: str, keys: Any, **kwargs: Any) -> Any:
+            if kind != "workstream_name" or not left[0]:
+                return details(kind, keys, **kwargs)
+            left[0] -= 1
+            with _locked(summaries.summaries_db_path()):
+                return details(kind, keys, **kwargs)
+
+        with mock.patch.object(store, "_ready_rows", busy) if fault == "busy" else mock.patch.object(metrics, "read_summary_details", denied):
+            yield
+        self.assertEqual(left, [0])
+
+    def name(self, workstream: str, name: str) -> None:
+        """Name ``workstream``: its next read alone reads its name again, with every cache kept."""
+        from factonio import summaries
+
+        self.assertIsNotNone(summaries.put_ready_sync("workstream_name", workstream, {"title": name}, {"name": name}))
+
+    def projected(self, **params: Any) -> tuple[tuple[bool, list[str]], list[str]]:
+        """`said`, and the Workstreams whose cached view it could not use."""
+        names, real = list[str](), workstreams._project_batch
+
+        def spy(own: list[str], *args: Any) -> Any:
+            names.extend(own)
+            return real(own, *args)
+
+        with mock.patch.object(workstreams, "_project_batch", spy):
+            return self.said(**params), sorted(names)
+
+    def test_a_name_whose_read_failed_once_is_never_no_match_and_is_found_next(self) -> None:
+        with _store():
+            self.client = _client()[1]
+            for workstream, status, other in (("ws-fin", "waiting", "done"), ("ws-done", "done", "waiting")):
+                for fault in ("busy", "denied"):
+                    for i, only in enumerate(({}, {"repo": "acme-api"}, {"status": status}, {"repo": "acme-api", "status": status})):
+                        for restarted in (False, True):
+                            with self.subTest(workstream=workstream, fault=fault, only=only, restarted=restarted):
+                                title = f"Lantern {status} {fault} {i} {restarted}"
+                                self.name(workstream, title)
+                                with self.failing(fault):
+                                    self.assertEqual(self.said(q=title, **only), (True, []))
+                                if restarted:
+                                    _restart()
+                                self.assertEqual(self.said(q=title, **only), (False, [workstream]))
+                                self.assertEqual([r["title"] for w in self.get(q=workstream)["weeks"] for r in w["rows"]], [title])
+                    self.name(workstream, title := f"Lantern {status} {fault} elsewhere")
+                    with self.subTest(workstream=workstream, fault=fault, excluded_by=other), self.failing(fault):
+                        self.assertEqual(self.said(q=title, status=other), (False, []))
+
+    def test_a_name_that_stays_unread_is_partial_each_time_and_costs_no_other_view(self) -> None:
+        with _store():
+            self.client = _client()[1]
+            self.name("ws-idle", "Lantern census")
+            self.assertEqual(self.said(q="lantern"), (False, ["ws-idle"]))
+            self.name("ws-idle", "Lantern survey")
+            with self.failing("busy", times=3):
+                for _ in range(3):
+                    self.assertEqual(self.projected(q="survey"), ((True, []), ["ws-idle"]))
+            self.assertEqual(self.projected(q="survey"), ((False, ["ws-idle"]), ["ws-idle"]))
+            self.assertEqual(self.projected(q="survey"), ((False, ["ws-idle"]), []))
+
+    def test_a_store_that_stays_unread_keeps_its_views_until_it_is_read_though_its_file_never_changed(self) -> None:
+        from factonio.summaries import store
+
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted), _store():
+                _restart()
+                self.client = _client()[1]
+                self.name("ws-idle", "Lantern census")
+                with mock.patch.object(store, "open_summaries_ro", return_value=None):
+                    self.assertEqual(self.said(q="lantern"), (True, []))
+                    if restarted:
+                        _restart()
+                    for _ in range(2):
+                        self.assertEqual(self.projected(q="lantern"), ((True, []), []))
+                if restarted:
+                    _restart()
+                self.assertEqual(self.said(q="lantern"), (False, ["ws-idle"]))
+
+    def test_no_summaries_and_no_name_in_them_hide_nothing(self) -> None:
+        from factonio import summaries
+
+        with _store():
+            self.client = _client()[1]
+            self.assertFalse(summaries.summaries_db_path().exists())
+            self.assertEqual(self.said(q="lantern"), (False, []))
+            self.name("ws-idle", "Lantern census")
+            self.assertEqual(self.said(q="no such river"), (False, []))
 
     def test_the_next_page_follows_or_is_refused_when_a_plan_becomes_unread_or_read(self) -> None:
         with _store() as home:

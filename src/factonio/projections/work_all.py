@@ -22,11 +22,8 @@ from zoneinfo import ZoneInfo
 from . import taxonomy
 
 QUERY_PARAMS: tuple[str, ...] = ("repo", "status", "q", "tz", "limit", "before")
-LIMIT_DEFAULT, LIMIT_MAX = 50, 200
 SEARCH_MAX = 200
-STATUSES: tuple[str, ...] = tuple(dict(taxonomy.WORKSTREAM_STATUSES))
 STALE = "The history changed since this page was read. Start again from the first page."
-_LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
 _ZONE_RE = re.compile(r"[A-Z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){0,2}")  # never a host's own ``localtime``, ``posix/`` or ``right/``
 _CURSOR_RE = re.compile(r"([1-9][0-9]{0,8})\.([0-9a-f]{16})\.([0-9a-f]{32})")
 _NUMBER_RE = re.compile(r"#?([0-9]+)", re.ASCII)
@@ -55,7 +52,7 @@ class AllQuery(NamedTuple):
     status: Optional[str] = None
     q: Optional[str] = None  # trimmed and casefolded
     tz: str = "UTC"
-    limit: int = LIMIT_DEFAULT
+    limit: int = taxonomy.LIST_LIMIT_DEFAULT
     offset: int = 0
     snapshot: Optional[str] = None  # of the page before; ``None`` on the first
 
@@ -91,14 +88,9 @@ def _search(raw: str) -> str:
 def parse_query(params: Mapping[str, str], repo: Optional[Repository]) -> AllQuery:
     """The query of ``params`` (already restricted to `QUERY_PARAMS`; ``repo``: its Repository); ``ValueError`` names the
     bad one, a cursor of other filters included."""
-    limit = params.get("limit", str(LIMIT_DEFAULT))
-    if not _LIMIT_RE.fullmatch(limit) or int(limit) > LIMIT_MAX:
-        raise ValueError(f"limit must be an integer 1..{LIMIT_MAX}.")
-    status, zone = params.get("status"), params.get("tz", "UTC")
-    if status is not None and status not in STATUSES:
-        raise ValueError(f"status must be one of {', '.join(STATUSES)}.")
+    (limit, status), zone = taxonomy.parse_list_filters(params), params.get("tz", "UTC")
     _zone(zone)
-    query = AllQuery(repo, status, _search(params["q"]) if "q" in params else None, zone, int(limit))
+    query = AllQuery(repo, status, _search(params["q"]) if "q" in params else None, zone, limit)
     if "before" not in params:
         return query
     cursor = _CURSOR_RE.fullmatch(params["before"])
