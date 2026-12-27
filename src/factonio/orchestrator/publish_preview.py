@@ -22,10 +22,10 @@ from ..repos import (
     UNCERTAIN, awaits_publish_consent, delivery_run, last_decision, preview_host as host, publish_hold, review_ended, settle,
 )
 from ..repos.build_records import recorded_preview_hint
-from ..repos.forge import entry_checkout
 from ..repos.git_ops import verify_commit
 from ..repos.preview_recipe import committed_recipe, granted_digests
 from ..repos.preview_run import STORE
+from ..repos.registry import registered_checkout
 from ..verification import preview
 from ..verification.panel import parse_unit_slug
 from ..verification.preview import Attempt, Candidate, PreviewRefused, Review, UnitRef
@@ -77,8 +77,7 @@ def _request(workstream: str, unit_key: str, offer: Mapping[str, Any]) -> Option
     a stable Unit, a revision that is no longer the branch tip or publishable, no recipe, or a review already over."""
     pins = offer["pins"]
     branch, sha, base, build = (pins[k] for k in ("branch", "expected_head_sha", "base_branch", "card_id"))
-    entry = facade().get_repo(pins["repo"])
-    checkout = entry_checkout(entry)
+    entry, checkout = registered_checkout(pins["repo"])
     if entry is None or checkout is None or base is None or build is None or resolve_publish_policy(repo=entry) != "ask":
         return None
     unit, runs = _build_facts(build)

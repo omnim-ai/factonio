@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from ..config.config import get_repo, single_line
 from ..foundation.git_cli import git_err
@@ -38,10 +38,12 @@ from .pr_gate import comment_id
 from .pause_gate import forge_pause_refusal
 from .publish_body import read_confined_body_file
 from .publish_remote import check_base, push_commit
-from .publish_verify import local_round_id, local_verification_refusal
+from .publish_verify import local_round_id, local_verification_refusal, local_verify_outcome, verify_state_outcome
+from .round_scope import LandingRound
 from .specialist_clearance import SpecialistClearance
-from .specialist_gate import review_applies, specialist_review, specialist_row_evidence
+from .specialist_gate import recorded_subject, review_applies, specialist_review, specialist_row_evidence
 from ..verification.land_gate import GateDecision, approval_status, publish_authorization
+from ..verification.rounds import SubjectClaim
 from . import publish_rules as remote_core
 
 
@@ -223,6 +225,19 @@ def awaits_publish_consent(full_repo: str, branch: str, sha: str, target_base: s
     judged = _judge_publication(full_repo, branch, sha, target_base, workstream, head=head,
                                 consent={"publish_policy": "ask", "approval": "none"}, clearance=SpecialistClearance())
     return judged.decision.check == "publish_policy"
+
+
+def round_passed(entry: Mapping[str, Any], target: dict[str, Any], claim: SubjectClaim, found: LandingRound) -> bool:
+    """Whether the Verify round ``found.row``, which decides ``target`` for ``claim`` now, passed by the rules publishing
+    and landing use, its required specialists included."""
+    row, repo = found.row or {}, str(entry["repo"])
+    head, base = str(row["evidence"]["head_sha"]).lower(), row["evidence"].get("base_branch")
+    outcome = verify_state_outcome(repo, target["pr_number"], head_sha=head, found=found, pinned=True) \
+        if "pr_number" in target else local_verify_outcome(repo, target["branch"], head, base, claim.workstream, claim)
+    if outcome.refusal is not None:
+        return False
+    decided, _, reviewers = recorded_subject(entry, target, claim)
+    return decided["id"] == row["id"] and all(r["state"] == "pass" for r in reviewers if r["role"] == "required")
 
 
 def publish_hold(full_repo: str, branch: str, workstream: str) -> Optional[str]:

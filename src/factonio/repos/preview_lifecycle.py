@@ -34,9 +34,9 @@ from ..verification.rounds import SubjectClaim
 from .build_records import run_handoffs
 from .preview_host import recover_previews, retire_preview
 from .preview_run import ENDS, STORE
-from .publish_verify import local_verify_outcome, verify_state_outcome
+from .publish_change import round_passed
 from .round_scope import read_landing_round
-from .specialist_gate import SpecialistStoreUnavailableError, recorded_subject
+from .specialist_gate import SpecialistStoreUnavailableError
 
 logger = logging.getLogger("factonio.preview_lifecycle")
 
@@ -138,23 +138,14 @@ def _newest(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _passed(entry: Row, row: Row) -> bool:
-    """Whether the round ``row`` decides for its Unit now and passed by the rules publishing and landing use, its required
-    specialists included."""
-    repo, ev, workstream = str(entry["repo"]), row["evidence"], str(row["workstream"])
-    number, branch, head = ev.get("pr_number"), str(ev.get("branch")), _head(row)
-    target: dict[str, Any] = {"branch": branch} if number is None else {"pr_number": number}
+    """Whether the round ``row`` decides for its Unit now and passed (`round_passed`)."""
+    ev, workstream = row["evidence"], str(row["workstream"])
+    target = {"branch": str(ev.get("branch"))} if ev.get("pr_number") is None else {"pr_number": ev["pr_number"]}
     claim = SubjectClaim(workstream=workstream, unit=ev["unit"])
-    found = read_landing_round(repo, target, claim)
+    found = read_landing_round(str(entry["repo"]), target, claim)
     if not found.readable:
         raise StateUnknown("the Verify rounds cannot be read", workstream)
-    if found.row is None or found.row["id"] != row["id"]:
-        return False
-    outcome = local_verify_outcome(repo, branch, str(head), ev.get("base_branch"), workstream, claim) if number is None \
-        else verify_state_outcome(repo, number, head_sha=head, found=found, pinned=True)
-    if outcome.refusal is not None:
-        return False
-    decided, _, reviewers = recorded_subject(entry, target, claim)
-    return decided["id"] == row["id"] and all(r["state"] == "pass" for r in reviewers if r["role"] == "required")
+    return found.row is not None and found.row["id"] == row["id"] and round_passed(entry, target, claim, found)
 
 
 def _run(row: Row) -> Optional[int]:
