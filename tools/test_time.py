@@ -4,7 +4,7 @@
 One PR against five recent ``main`` runs for time, and against the run of ``BASE_SHA``, the ``main`` commit it was tested
 on, for lost checks. Each directory holds ``timing-1.json`` .. ``timing-6.json`` (``tools/run_tests.py --timings``),
 directly or nested. Always exits 0. Missing or damaged input prints "timing unavailable", never a partial comparison;
-without a usable ``BASE`` only the lost checks are unknown."""
+without a usable ``BASE`` the total flags unverified parent scope and lost checks are unknown."""
 
 from __future__ import annotations
 
@@ -152,8 +152,9 @@ def report(pr: Run, base: Run | None, base_sha: str, mains: list[Run]) -> str:
     now, before = sum(pr.seconds.values(), Decimal(0)), median(sum(m.seconds.values(), Decimal(0)) for m in mains)
     verdict = "faster" if 100 * now < 85 * before else "slower" if 100 * now > 115 * before else "no clear change"
     lost_rows, found = _lost_rows(pr, base, mains)
+    total = "Total test minutes" if base is not None else "Total test minutes (parent scope unverified)"
     return "\n".join(["| Check | This PR | `main` median | Result |", "| --- | --- | --- | --- |",
-                      _row("Total test minutes", now, before, verdict), *_module_rows(pr, mains), *lost_rows, "",
+                      _row(total, now, before, verdict), *_module_rows(pr, mains), *lost_rows, "",
                       *_notes(pr, base, base_sha, mains, now, before, found)])
 
 
