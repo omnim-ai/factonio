@@ -119,11 +119,14 @@ class Ended(NamedTuple):
     build_id: Optional[str] = None
 
 
-def owes_decision(ended: Mapping[str, Ended], unit: Optional[str], build_id: Any) -> bool:
-    """Was the owner's newest decision on ``build_id``, the newest Build of ``unit``, one that ``ended``? Then no budget, not
-    even a raised one, stands in for it: another Build needs a new decision."""
+def owner_budget(budget: tuple[bool, str], decision: Any, ended: Mapping[str, Ended], unit: Optional[str],
+                 builds: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
+    """The plain ``budget`` of ``unit``, closed while no ``decision`` governs and the owner's newest one on its newest Build
+    ``ended``: no budget, not even a raised one, stands in for a new decision."""
     mine = [e for e in ended.values() if e.unit == unit]
-    return bool(mine) and mine[-1].build_id in (None, str(build_id))
+    if not (budget[0] and decision is None and mine and builds) or mine[-1].build_id not in (None, str(builds[-1]["id"])):
+        return budget
+    return False, "the owner's decision on its newest Build does not count, and no budget stands in for a new one"
 
 
 def decided_before(ended: Optional[Ended], card_id: Any, archived: Optional[str] = None) -> str:

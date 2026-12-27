@@ -15,7 +15,7 @@ from ..config.config import (
 )
 from ..foundation.host_bindings import AdmittedAmendment, CardFence, retry_follow_up
 from ..foundation.registries import resolve_repo_forge_id
-from ..foundation.retry_decision import DECIDE_AGAIN, decided_before, owes_decision
+from ..foundation.retry_decision import DECIDE_AGAIN, decided_before, owner_budget
 from ..foundation.store_kanban import (
     create_workstream_task, find_idempotent_task, open_board, preflight_card_creation, query_workstream_cards,
     read_task_row, resolve_kanban_db_path, state_unknown_boundary,
@@ -83,10 +83,10 @@ def load_unit_retry_context(workstream: str, repo: Mapping[str, Any], unit: Opti
     limit, entry = unit_retry_entry(repo, unit, tasks, runs, records)
     tasks = repair_cards(tasks, records.merge_only)
     builds = unit_builds(tasks, unit)
-    decision = bound_decision(retry_decisions(workstream, runs)[0], repo=repo, workstream=workstream, unit=unit,
-                              tasks=tasks, runs=runs) if builds else None
+    rows, ended = retry_decisions(workstream, runs)
+    decision = bound_decision(rows, repo=repo, workstream=workstream, unit=unit, tasks=tasks, runs=runs) if builds else None
     reruns = epoch_charges(records, workstream, unit, None if decision is None else str(decision["id"]))
-    return RetryContext(limit, entry, tasks, builds, build_budget(entry, limit), decision,
+    return RetryContext(limit, entry, tasks, builds, owner_budget(build_budget(entry, limit), decision, ended, unit, builds), decision,
                         amendment_done(tasks, decision, workstream, unit), resolved_mode(workstream, tasks, runs), reruns,
                         answered_stamp_line(tasks, runs, records, workstream, unit, int(time.time())))
 
@@ -111,10 +111,6 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
                               reruns=reruns, newest_rejected=directed and newest_build_rejected(
                                   builds, newest_round_verdicts(linked_cards(board, tasks), runs, unit=unit),
                                   unfinished_verify_cards(tasks, unit)))
-    if verdict["allowed"] and decision is None and builds and owes_decision(
-            retry_decisions(workstream, runs)[1], unit, builds[-1]["id"]):
-        verdict = {**verdict, "allowed": False, "limit": True, "reason": "the owner's decision on its newest Build does not count, "
-                   "and no budget stands in for a new one"}
     repeats = awaited_repeats(workstream, board, repo, unit, tasks, runs, builds, decision, verdict["allowed"])
     allowed = verdict["allowed"] and not repeats
     if start and not (allowed and verdict["decision_id"] == start.decision_id):
@@ -163,9 +159,8 @@ def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any
         "amendment": "a Build waits for the done amendment Card of the owner's decision (`factonio_spawn_amendment`)",
         "none": "no Build follows this decision",
     }[awaiting]
-    nxt = payload.get("ended") or nxt
     return (f"{unit_label(unit)}: {reason} (retries used: {payload['retries_used']}, max_retries: "
-            f"{payload['max_retries']}). No Build Card was created: {nxt}.")
+            f"{payload['max_retries']}). No Build Card was created: {payload.get('ended') or nxt}.")
 
 
 def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
@@ -174,23 +169,21 @@ def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, A
     """``{awaiting, assessment_task_id}``: ``verify`` with nothing to assess yet, else the one Card (one that ``repeats``
     already waits on stays the answer while a later Verify Card runs or once archived)."""
     linked, receipts = linked_cards(board, tasks), mechanical_receipts(workstream)
-    newest = builds[-1] if builds else None
-    if newest is None:
+    if not builds:
         return {"awaiting": "verify"}
+    newest = builds[-1]
     key = assessment_idempotency_key(workstream, unit, str(newest["id"]))
     replaced = retry_decisions(workstream, runs)[1]
-    waiting = build_assessment(tasks, unit, str(newest["id"])) if repeats else None
-    if waiting and waiting["status"] == "archived" and str(waiting["id"]) in replaced:  # it takes no other decision
-        waiting = None
+    asked = build_assessment(tasks, unit, str(newest["id"])) or {}
+    ended = replaced.get(str(asked.get("id")))  # an archived one whose decision ended takes no other
+    waiting = asked if repeats and asked and not (ended and asked["status"] == "archived") else None
     if waiting is not None:
         keep_wait(board, waiting, repeats)
     card_id = str(waiting["id"]) if waiting else find_idempotent_task(resolve_kanban_db_path(board), key)
     if not (repeats and card_id) and not can_assess(
             newest, has_evidence=newest_round_has_evidence(linked, runs, receipts, unit=unit),
             unfinished=unfinished_verify_cards(tasks, unit)):
-        asked = str((build_assessment(tasks, unit, str(newest["id"])) or {}).get("id"))
-        return {"awaiting": "verify", "ended": decided_before(replaced.get(asked), asked, str(newest["id"]))
-                if newest["status"] == "archived" else ""}
+        return {"awaiting": "verify", "ended": newest["status"] == "archived" and decided_before(ended, asked.get("id"), str(newest["id"]))}
     if card_id is None:
         ledger = render_findings_ledger(
             build_findings_ledger(linked, runs, receipts, unit=unit,
@@ -237,14 +230,13 @@ def _create_worker_card(repo: Mapping[str, Any], workstream: str, board: Optiona
     """Create one local-only worker Card of ``skill`` on the Workstream's board (the `define` phase models), subscribed
     by `card_reporter`; ``workspace`` is its ``workspace_kind`` / ``workspace_path`` / ``goal_mode``."""
     model = phase_model_kwargs("define", str(repo["slug"]))
-    with open_board(board) as conn:
+    with open_board(board) as conn, fence() if fence else nullcontext() as last:
         session, subscribe = card_reporter(conn, session_id, start, source_card)
-        with fence() if fence else nullcontext() as last:
-            task_id = create_workstream_task(
-                conn, title=title[:120], body=body, assignee=WORKER_PROFILE, created_by=PLUGIN_ID, project_id="",
-                workstream=workstream, idempotency_key=key, skills=[skill], model_override=model["model_override"],
-                provider_override=model["provider_override"], reasoning_effort=model["reasoning_effort"],
-                session_id=session, board=board, completion_contract="local-only", fence=last, **workspace)
+        task_id = create_workstream_task(
+            conn, title=title[:120], body=body, assignee=WORKER_PROFILE, created_by=PLUGIN_ID, project_id="",
+            workstream=workstream, idempotency_key=key, skills=[skill], model_override=model["model_override"],
+            provider_override=model["provider_override"], reasoning_effort=model["reasoning_effort"],
+            session_id=session, board=board, completion_contract="local-only", fence=last, **workspace)
         subscribe(task_id)
     return task_id
 
@@ -397,8 +389,7 @@ def record_retry_decision(repo_spec: Any, workstream: Any, unit: Any, assessment
     Owner-only (``PermissionError`` in a worker); every refusal (``ValueError``) writes nothing.
     """
     owner_only()
-    clean_unit, _, _ = decision_inputs(workstream, unit, assessment_card_id, choice, why,
-                                        optional_why=expected_run_id is not None)
+    clean_unit, _, _ = decision_inputs(workstream, unit, assessment_card_id, choice, why, optional_why=expected_run_id is not None)
     enrolling = retry_follow_up().pin(registered_repo(repo_spec), workstream, clean_unit, choice, board=board, approved=approved)
     pending = validate_retry_decision(repo_spec, workstream, unit, assessment_card_id, choice, why, board=board,
                                       expected_run_id=expected_run_id)
@@ -564,16 +555,15 @@ def _require_bound_replay(card_id: str, tasks: list[dict[str, Any]], workstream:
 def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optional[str], reason: str, brief: str,
                            idempotency_key: Optional[str], session_id: Optional[str], board: Optional[str], *,
                            start: Optional[AutomaticStart] = None) -> dict[str, Any]:
-    """`spawn_amendment` after input validation, holding `kanban_spawn_lock`; ``start`` when no session asks for it (with a
-    known hold it only makes every other check)."""
-    if start is None or start.held is None:
+    """`spawn_amendment` after input validation, holding `kanban_spawn_lock`; ``start`` when no session asks for it."""
+    held = start is not None and start.held is not None  # a known hold: every other check, and no Card
+    if not held:
         preflight_card_creation(workstream, board)  # paused or unknown state: refused before any read or Card
     _, tasks, runs = guard_closed_workstream(workstream, board, None)  # amendments have no closed override
     decision, ledger = _amendment_target(workstream, board, repo, unit, reason, tasks, runs)
     decision_id = decision["id"] if decision else None
     if start is not None and start.decision_id != decision_id:
-        raise ValueError(f"{unit_label(unit)}: another owner decision than {start.decision_id} governs. No amendment "
-                         "Card was created.")
+        raise ValueError(f"{unit_label(unit)}: another owner decision than {start.decision_id} governs. No amendment Card was created.")
     key = amendment_idempotency_key(workstream, unit, decision_id, idempotency_key)
     result = {"ok": True, "workstream": workstream, "reason": reason, "decision_id": decision_id, **unit_field(unit)}
     admitted = retry_follow_up().admit_amendment(repo, decision_id, board=board, start=start)
@@ -582,7 +572,7 @@ def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optio
         _require_bound_replay(existing, tasks, workstream, unit, reason, decision_id)
         return {**result, "task_id": existing, "replayed": True}
     body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger, admitted)
-    if start is not None and start.held is not None:
+    if held:
         return result
     task_id = _create_worker_card(repo, workstream, board, title=f"[define] [amend] {unit or workstream}: {reason}",
                                   body=body, key=key, skill="factonio:define", session_id=session_id, start=start,

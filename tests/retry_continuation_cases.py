@@ -238,8 +238,8 @@ class TestActionOwedCore(unittest.TestCase):
                 (10.5, 13.25, None, None, 2.75), (10.5, 10.5, None, None, 0.0), (10.5, 10.4, None, None, None),
                 (10.5, 200.0, 129.0, 129.2, 119.5), (10.5, 200.0, 130.0, 130.1, 120.5), (10.5, 10.75, 10.0, 10.6, 0.25),
                 (10.5, 200.0, 9.0, 12.0, None), (10.0, 200.0, 9.0, 12.0, None), (10.5, 20.0, 21.0, 19.0, None), (10.5, 20.0, 20.0, 20.0, 9.5),
-                (10.5, 200.0, 100.0, 131.5, 121.0), (10.5, 200.0, 100.0, None, None), (10.5, 200.0, 100.0, 9.0, None),
-                (10.5, 200.0, 100.0, 202.0, None)):
+                (10.5, 200.0, 100.0, 131.5, 121.0), (10.5, 200.0, 100.0, None, None), (10.5, 200.0, 100.0, 9.5, None),
+                (10.5, 200.0, 100.0, 201.0, None)):
             with self.subTest(recorded=recorded, now=now, created=created, observed=observed):
                 self.assertEqual(rn.elapsed(recorded, now, created, observed), want)
 
