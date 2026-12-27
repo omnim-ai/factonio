@@ -18,7 +18,7 @@ from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-SUBMODULES = ("store", "live_progress", "decisions", "audit", "snapshots", "recall", "render", "countersign", "loosening_acceptance",
+SUBMODULES = ("store", "change_diff", "live_progress", "decisions", "audit", "snapshots", "recall", "render", "countersign", "loosening_acceptance",
               "pause")
 
 # Every public name the monolithic `trail.py` exposed (incl. config/validators imports), plus private names callers use.
@@ -68,6 +68,27 @@ class TestFacadeParity(unittest.TestCase):
         missing = [n for n in LEGACY_PUBLIC + ADDED_PUBLIC + LEGACY_PRIVATE + LEGACY_MODULE_SCOPE if not hasattr(trail, n)]
         self.assertEqual(missing, [])
         self.assertEqual(sorted(trail.__all__), sorted(LEGACY_PUBLIC + ADDED_PUBLIC))
+
+    def test_no_logging_function_takes_a_store_creation_option(self):
+        """Close alone logs to an existing store only (#857): callers get no option for it, directly or forwarded."""
+        from factonio import trail
+        from factonio.trail.decisions import log_decision_superseding
+
+        with isolated_hermes_home() as home:
+            path = home / "absent" / "trail.db"
+            for log, kwargs in (
+                (trail.log_decision, {}), (trail.log_decision_idempotent, {}),
+                (trail.log_decision_once, {"existing": lambda _conn: None}),
+                (log_decision_superseding, {"chain": lambda _rows: None, "card_id": "t_probe"}),
+            ):
+                for create_store in (False, True):
+                    with self.subTest(log=log.__name__, create_store=create_store):
+                        with self.assertRaisesRegex(TypeError, "unexpected keyword argument 'create_store'"):
+                            log("note", why="probe", db_path=path, create_store=create_store, **kwargs)
+                        self.assertFalse(path.parent.exists())
+            row = trail.log_decision("note", why="probe", db_path=path)
+            self.assertEqual((row["decision"], row["why"], path.is_file()), ("note", "probe", True))
+            self.assertEqual([r["id"] for r in trail.query_decisions(db_path=path)], [row["id"]])
 
     def test_config_and_validators_names_import_from_facade(self):
         from factonio.config import config
@@ -244,7 +265,7 @@ class TestPackageLayering(unittest.TestCase):
         above_config = {"config.config", "foundation.hook_accounting", "foundation.vocabulary", "foundation.validators"}
         # The store sits below config: it takes the SQLite helpers from their own modules and never reads the registry.
         store_only = {"foundation.shared_reads", "foundation.store_kanban", "foundation.vocabulary", "foundation.validators"}
-        order = ["trail.store", "trail.live_progress", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render",
+        order = ["trail.store", "trail.change_diff", "trail.live_progress", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render",
                  "trail.countersign", "trail.loosening_acceptance", "trail.pause"]
         for name in SUBMODULES:
             deps = _imports(PLUGIN_ROOT / "src/factonio/trail" / f"{name}.py")

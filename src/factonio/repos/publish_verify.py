@@ -19,7 +19,7 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
     task_workstream,
 )
-from ..trail import journey_acceptances, query_decisions_by_name_safe
+from ..trail import get_decision, journey_acceptances, query_decisions_by_name_safe
 from ..trail.countersign import (
     COUNTERSIGN_VERDICTS,
     countersign_covers,
@@ -702,14 +702,15 @@ def _local_mechanical_checks_pass(code_ids: set[str], *, branch: str, base_branc
 
 def local_verify_outcome(
     full_repo: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str],
-    claim: Optional[SubjectClaim] = None,
+    claim: Optional[SubjectClaim] = None, *, moved_base: bool = False,
 ) -> VerifyOutcome:
     """`local_verification_refusal` of the one Unit ``claim`` (default: ``workstream`` alone) names, as a `VerifyOutcome`
     (round head ``sha``) with its countersignable failing set, held by a failing latest exact-target Mechanical
     Verification receipt. The Unit's governing round decides, in append order: a governing Panel is the only Panel
     judged, and no older pass or older failing set stands in for that round (`_local_round_problem`). An older standard
-    rejection at ``sha`` still blocks beside it. The round must also be the proof the Workstream's integration binding asks
-    for now (`_stage_problem`)."""
+    rejection at ``sha`` still blocks beside it, unless it judged another integration binding or base commit. The round
+    must also be the proof the Workstream's integration binding asks for now (`_stage_problem`); with ``moved_base`` a fork
+    Unit's round counts for the base commit it recorded, wherever the base is now."""
     found = read_landing_round(full_repo, {"branch": branch}, claim or landing_claim(workstream))
     if not found.readable:
         return VerifyOutcome("Verification state for this branch could not be read; refusing to land")
@@ -718,16 +719,30 @@ def local_verify_outcome(
     if found.subject is not None and found.refusal is None:
         workstream = found.subject.workstream or None
     refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream,
-                                                 found.foreign | found.replaced)
+                                                 found.foreign | found.replaced | found.outdated)
     if found.refusal is not None:
         return VerifyOutcome("; ".join(w for w in (found.refusal, refusal) if w))
     outcome = _local_status_outcome(full_repo, branch, sha, target_base, workstream, refusal, status, found.row)
     problem = None
     if refusal is None or outcome.countersignable:
         problem = _local_round_problem(found, sha, target_base, outcome) \
-            or _stage_problem(full_repo, branch, sha, target_base, workstream, found)
+            or _stage_problem(full_repo, branch, sha, target_base, workstream, found, moved_base=moved_base)
     return outcome if problem is None else VerifyOutcome(f"Not locally verified at {sha}: {problem}",
                                                          round_id=outcome.round_id)
+
+
+def unit_proof(full_repo: str, branch: str, sha: str, base: str, workstream: str, *, moved_base: bool = False
+               ) -> tuple[Optional[str], dict[str, Any]]:
+    """``(why not, what proves it)``: the round that passes ``branch`` at ``sha`` as the proof the integration binding of
+    ``workstream`` asks for now (`local_verify_outcome`): against the current commit of the local ``base``, or with
+    ``moved_base`` against the one the round recorded."""
+    outcome = local_verify_outcome(full_repo, branch, sha, base, workstream, moved_base=moved_base)
+    row = get_decision(outcome.round_id) if outcome.refusal is None and outcome.round_id else None
+    if row is None:
+        return outcome.refusal or f"Not locally verified at {sha}: no Verify round is recorded for it", {}
+    proof = {k: row["evidence"].get(k) for k in ("stage", "unit", "base_branch", "base_sha", "binding_revision",
+                                                 "mechanical_verify_decision_id")}
+    return None, {"verified": True, "round_id": str(row["id"]), **proof}
 
 
 def local_verify_gate(full_repo: str, branch: str, sha: str, base: Optional[str], workstream: Optional[str],
@@ -777,7 +792,7 @@ def _local_round_problem(found: LandingRound, sha: str, target_base: Optional[st
 
 
 def _stage_problem(full_repo: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str],
-                   found: LandingRound) -> Optional[str]:
+                   found: LandingRound, *, moved_base: bool = False) -> Optional[str]:
     """Why the governing round is not the proof its Workstream's integration binding asks for now: another stage, binding
     revision or base commit, or a binding that cannot be established. A bound stage needs a recorded round (`_bound_problem`)."""
     entry = get_repo(full_repo)
@@ -791,6 +806,8 @@ def _stage_problem(full_repo: str, branch: str, sha: str, target_base: Optional[
         return str(exc)
     if found.row is None and stage.bound:
         return "no Verify round is recorded for it"
+    if moved_base and stage.stage == "unit" and is_full_sha(evidence.get("base_sha")):
+        stage = replace(stage, base_sha=evidence["base_sha"])
     why = proof_problem(evidence, stage)
     if why is not None:
         return f"Verify round {found.row['id'] if found.row else '(none)'} does not count: {why}; run Verify again"

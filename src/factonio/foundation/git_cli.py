@@ -80,9 +80,10 @@ GIT_LOCATION_ENV_VARS: frozenset[str] = frozenset({
 
 
 def clean_git_env(base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
-    """``base`` (default ``os.environ``) without any `GIT_LOCATION_ENV_VARS` entry."""
+    """``base`` (default ``os.environ``) without any `GIT_LOCATION_ENV_VARS` entry, and without ``GIT_DIFF_OPTS``, whose
+    context size would win over a command's own ``--unified``."""
     source = os.environ if base is None else base
-    return {k: v for k, v in source.items() if k not in GIT_LOCATION_ENV_VARS}
+    return {k: v for k, v in source.items() if k not in GIT_LOCATION_ENV_VARS and k != "GIT_DIFF_OPTS"}
 
 
 def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
@@ -341,6 +342,7 @@ def run_gh(
     args: list[str],
     *,
     cwd: Optional[PathLike] = None,
+    input_text: Optional[str] = None,
     timeout: float = 30,
     runner: Optional[Runner] = None,
     host: Optional[str] = None,
@@ -354,7 +356,8 @@ def run_gh(
         env = {k: v for k, v in os.environ.items() if k != "GH_HOST"}
     else:
         env = None
-    return run_command(["gh", *args], cwd=cwd, timeout=timeout, runner=runner, env=env, capture_errors=capture_errors)
+    return run_command(["gh", *args], cwd=cwd, input_text=input_text, timeout=timeout, runner=runner, env=env,
+                       capture_errors=capture_errors)
 
 
 def run_glab(
@@ -553,8 +556,10 @@ def inert_status_paths(work_tree: str, git_dir: str, common_dir: str, *, timeout
 
 
 def git_err(proc: subprocess.CompletedProcess, what: str) -> str:
-    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-    return f"git {what} failed: {detail}"
+    detail = proc.stderr or proc.stdout or f"exit {proc.returncode}"
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", "replace")
+    return f"git {what} failed: {detail.strip()}"
 
 
 def parse_status_z(text: str) -> list[tuple[str, str]]:

@@ -104,7 +104,7 @@ def build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tuple
     else:
         body += (
             f"Follow the preloaded `factonio:build` skill. Deliver the scoped change from this worktree as one PR "
-            f"against `{repo.get('default_branch', 'main')}` whose repository tests pass at its head, and record "
+            f"against `{repo.get('default_branch', 'main')}`, tested at its head as the skill requires, and record "
             f"`pr_number`, `published_pr`, `head_sha`, and `repo` in completion metadata.\n\n"
             + forge_publication_section(repo, str(repo.get("default_branch") or "main"))
         )

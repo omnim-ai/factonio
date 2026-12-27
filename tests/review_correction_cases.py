@@ -489,6 +489,32 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         self.assertFalse(rc.reports_target(self.facts({}), self.card("- Unit: `u2`"), self.CHANGE))
         self.assertFalse(rc.reports_target(self.facts({}, target=local), self.card(), self.CHANGE))
 
+    def test_review_correction_delivery_a_card_contradicts_a_target_only_by_a_claim_it_makes(self):
+        def says(lines: str, target: rc.ReviewTarget, title: str = "x", **said: Any) -> bool:
+            card = {"id": "t_1", "title": title, "skills": '["factonio:verify-code"]', "body": f"## Card\n{lines}\n## Unit\n"}
+            return rc.contradicts_target(self.facts({}), card, said, target)
+
+        repo, local = "- Repository: `acme/svc` (`/x`)\n", "- Local branch target: `%s` (base=`%s`, head=`%s`)\n- Change: none\n"
+        for lines, target, title in (("", self.CHANGE, "x"), ("", self.LOCAL, "x"), (repo, self.CHANGE, "x"),
+                                     (repo + "- Pull Request: `Acme/svc#7`\n", self.CHANGE, "x"),
+                                     ("", self.CHANGE, "[verify:code] acme/svc#7"),
+                                     (repo + local % ("feat/x", "dev", self.HEAD), self.LOCAL, "x")):
+            with self.subTest(agrees=lines, title=title):
+                self.assertIs(says(lines, target, title), False)
+                self.assertIs(says(lines, target, title, head_sha="b" * 40), True)
+        for lines, target, title in ((repo.replace("svc", "other"), self.CHANGE, "x"), (repo + repo.replace("svc", "other"), self.CHANGE, "x"),
+                                     ("- Pull Request: `acme/svc#8`\n", self.CHANGE, "x"),
+                                     ("- Pull Request: `acme/other#7`\n", self.CHANGE, "x"),
+                                     ("- Pull Request: `acme/svc#7`\n- Change: `acme/svc#8`\n", self.CHANGE, "x"),
+                                     ("- Pull Request: ?\n", self.CHANGE, "x"), ("- Change: none\n", self.LOCAL, "x"),
+                                     ("", self.CHANGE, "[verify:code] acme/svc#8"), ("- Pull Request: `acme/svc#7`\n", self.LOCAL, "x"),
+                                     (local % ("feat/x", "dev", self.HEAD), self.CHANGE, "x"),
+                                     (local % ("feat/y", "dev", self.HEAD), self.LOCAL, "x"),
+                                     (local % ("feat/x", "main", self.HEAD), self.LOCAL, "x"),
+                                     (local % ("feat/x", "dev", "b" * 40), self.LOCAL, "x")):
+            with self.subTest(contradicts=lines, title=title):
+                self.assertIs(says(lines, target, title), True)
+
     def test_review_correction_delivery_reads_a_round_and_its_lanes(self):
         row = {"head_sha": self.HEAD.upper(), "pr_number": 7}
         self.assertEqual(rc.round_target(row), self.CHANGE)
@@ -611,6 +637,14 @@ class TestReviewCorrectionDelivery(unittest.TestCase):
         for stamp in ("- Target base branch: dev", "- Target base branch: `dev`\n- Target base branch: `dev`"):
             with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "malformed"):
                 base(bound["route"], stamp=stamp)
+
+    def test_review_correction_delivery_names_the_rows_about_the_changes_base_settled_or_not(self):
+        def row(rid: str, **evidence: Any) -> dict[str, Any]:
+            return {"id": rid, "decision": "restack_change", "repo_slug": "acme-svc", "evidence": evidence}
+
+        rows = [row("d_1", change_id=7, target_base="main"), row("d_2", change_id=8, target_base="main"), row("d_3", change_id=7)]
+        self.assertEqual(rc.base_record_ids(self.facts({}), self.card(), self.CHANGE, rows), ["d_1", "d_3"])
+        self.assertEqual(rc.base_record_ids(self.facts({}), self.card(), self.LOCAL, [*rows, row("d_4", target_base="x")]), [])
 
     def test_review_correction_delivery_a_replay_answers_only_for_its_own_selection_and_scope(self):
         body = (f"## Card\n- Repository: `acme/svc` (`/x`)\n- Workstream: `w`\n- Unit: `u1`\n- Target base branch: `dev`\n"

@@ -81,7 +81,7 @@ from ..verification.land_gate import (
     stacked_refusal,
     verify_facts,
 )
-from .publish_change import read_confined_body_file
+from .publish_body import read_confined_body_file
 from .publish_verify import (
     CardRuns as CardRuns,
     HeadBinding as HeadBinding,

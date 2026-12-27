@@ -25,8 +25,8 @@ from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     HOLDOUT_REDACTED,
-    INTEGRATION_BINDING_DECISION, JOURNEY_ACCEPTANCE_DECISION,
-    MECHANICAL_VERIFY_DECISIONS,
+    INTEGRATION_BINDING_DECISION, INTEGRATION_LOOKUP_DECISION, INTEGRATION_SIGHTING_DECISION, JOURNEY_ACCEPTANCE_DECISION,
+    MECHANICAL_VERIFY_DECISIONS, PUBLISH_INTENT_DECISION,
     MERGE_ONLY_DECISIONS, PLAN_DECISION, PREVIEW_REPLACEMENT_DECISION, SPECIALIST_ATTEMPT_DECISIONS,
     TRAIL_SIGNALS,
     WORKSTREAM_BOARD_DECISION,
@@ -101,7 +101,7 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     # Written only by the Card creation point for a Workstream's first Card (`orchestrator.pause.record_board`).
     WORKSTREAM_BOARD_DECISION,
     # Owner-opened disposable probes, their one owner choice and its continuation outcome (`trail.decision_host`); the owner's plan and binding choices; merge-only cap questions and answers; the owner's answer to a worker's question; the round that replaced a publish preview (`repos.preview_lifecycle`).
-    "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", PLAN_DECISION, INTEGRATION_BINDING_DECISION, *MERGE_ONLY_DECISIONS, "worker_answer", PREVIEW_REPLACEMENT_DECISION,
+    "decision_host_probe", "decision_host_reservation", "decision_host_choice", "decision_host_continuation", PLAN_DECISION, INTEGRATION_BINDING_DECISION, INTEGRATION_LOOKUP_DECISION, INTEGRATION_SIGHTING_DECISION, PUBLISH_INTENT_DECISION, *MERGE_ONLY_DECISIONS, "worker_answer", PREVIEW_REPLACEMENT_DECISION,
 })
 
 
@@ -148,7 +148,7 @@ def log_decision(
     ``idempotency_key`` see `log_decision_idempotent` (a replay returns the stored row). A Workstream's row appends
     only to an existing `trail.db` with the complete schema (only Workstream start's `bootstrap_store` creates one for
     a Workstream): a missing or damaged store is `TrailUnavailable` (``state_unknown``). A row with no Workstream (a
-    Repository-level owner write such as the specialist policy) creates a missing store, as before pause existed. ``row_id``: a fresh `new_decision_id`.
+    Repository-level owner write such as the specialist policy) creates a missing store; a ``close_change`` row never does. ``row_id``: a fresh `new_decision_id`.
     """
     row, _ = _append_decision(
         decision, workstream=workstream, repo_slug=repo_slug, phase=phase, card_id=card_id, actor=actor, why=why,
@@ -271,8 +271,8 @@ def _append_decision(
         _public(actor) or "orchestrator", _public(text), _public(why), evidence_json, _public(result), sup,
     )
 
-    def _append() -> tuple[dict[str, Any], str]:
-        with closing(facade()._connect(db_path, retry=False, create=not values[2])) as conn:
+    def _append() -> tuple[dict[str, Any], str]:  # a store created to log a Close would open the board gate (no board)
+        with closing(facade()._connect(db_path, retry=False, create=not values[2] and text != "close_change")) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row_values = values if chain is None else _chain_head(conn, values, chain)

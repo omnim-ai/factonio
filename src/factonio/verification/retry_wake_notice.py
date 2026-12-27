@@ -18,7 +18,7 @@ RESUME: dict[str, str] = {
 }
 # A `different_approach` / `spec_conflict` whose `retry_assessment.decision_effect` is ``directed_build``.
 RESUME_DIRECTED = ("request the next Build this decision directs (`factonio_spawn_build`) once, unless it already "
-                   "exists; it carries the owner's reason and needs no amendment")
+                   "exists; it carries the owner's direction and needs no amendment")
 
 
 def wake_session_key(session_id: Any, subs: Sequence[Any], profile: Optional[str]) -> Optional[str]:

@@ -1,7 +1,8 @@
 """Remote Merge Gate snapshots: one atomic, barrier-scrubbed JSON file per numbered Change, outside every checkout.
 
 `<root HERMES_HOME>/plugin-data/factonio/pr-gates/<sha256>.json`, keyed by the canonical ``(repo_slug, change_id)``
-(`gate_snapshot_key`), so same-number Changes in distinct repositories never share a file. Every remote gate
+(`gate_snapshot_key`), so same-number Changes in distinct repositories never share a file. A Change on the integration
+fork of ``repo_slug`` adds its ``target_repo`` to that key, and its snapshot says so (``target`` / ``target_repo``). Every remote gate
 inspection (`repos.inspect_pr_gate` / `repos.pr_gate.inspect_forge_gate`) replaces the file atomically through
 `capture_gate_snapshot` (never for the local forge); `read_gate_snapshots_for_targets` is strictly read-only (never
 ``mkdir``) and fails closed on a missing directory, symlinks, special files, malformed or barrier-tainted JSON and a
@@ -30,6 +31,7 @@ from typing import Any, Iterable, Optional
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import (
+    DELIVERY_TARGETS,
     HOST_PATH_RE,
     contains_holdout_reference,
     duration_or_none,
@@ -37,8 +39,10 @@ from ..foundation.vocabulary import (
     format_change_ref,
     is_host_path_value,
     is_utf8_text,
+    on_fork,
     scrub_public,
 )
+from .change_diff import kept_diff, normalize_diff
 from .live_progress import (
     atomic_write_json,
     canonical_repo_key,
@@ -97,12 +101,24 @@ def _req(condition: bool) -> None:
         raise _Invalid
 
 
-def gate_snapshot_key(repo_slug: Any, change_id: Any) -> Optional[str]:
-    """SHA-256 file key of ``json([canonical_repo_key(repo_slug), change_id])``; ``None`` for an unusable target."""
+def gate_snapshot_key(repo_slug: Any, change_id: Any, target_repo: Any = None) -> Optional[str]:
+    """SHA-256 file key of ``json([canonical_repo_key(repo_slug), change_id])``, with the lowercase ``target_repo`` for a
+    Change on the integration fork; ``None`` for an unusable target."""
+    if target_repo is not None and not _clean_text(target_repo):
+        return None
     slug = canonical_repo_key(repo_slug)
     if not slug or type(change_id) is not int or change_id < 1:
         return None
-    return hashlib.sha256(json.dumps([slug, change_id]).encode("utf-8")).hexdigest()
+    fork = [] if target_repo is None else ["integration", target_repo.lower()]
+    return hashlib.sha256(json.dumps([slug, change_id, *fork]).encode("utf-8")).hexdigest()
+
+
+def _key_of(raw: Mapping[str, Any]) -> Optional[str]:
+    """`gate_snapshot_key` of a snapshot or refresh target."""
+    fork = raw.get("target_repo") if on_fork(raw) else None
+    if raw.get("target") not in (None, *DELIVERY_TARGETS) or on_fork(raw) and fork is None:
+        return None
+    return gate_snapshot_key(raw.get("repo_slug"), raw.get("change_id"), fork)
 
 
 def _clean_text(value: Any) -> bool:
@@ -225,7 +241,7 @@ def _norm_branch(raw: Any) -> dict[str, Any]:
 
 def _norm_identity(raw: Mapping[str, Any]) -> dict[str, Any]:
     forge, change_id, slug = raw.get("forge"), raw.get("change_id"), raw.get("repo_slug")
-    _req(forge in GATE_FORGES and gate_snapshot_key(slug, change_id) is not None and slug == canonical_repo_key(slug))
+    _req(forge in GATE_FORGES and _key_of(raw) is not None and slug == canonical_repo_key(slug))
     _req(_clean_text(raw.get("repo")) and raw.get("source") in GATE_SOURCES)
     _req(parse_iso_utc(raw.get("checked_at")) is not None and raw.get("state") in (None, *CHANGE_STATES))
     head = raw.get("head_sha")
@@ -237,6 +253,7 @@ def _norm_identity(raw: Mapping[str, Any]) -> dict[str, Any]:
         "base_branch": _opt_text(raw.get("base_branch")), "checked_at": raw["checked_at"],
         "last_ok_at": _opt_iso(raw.get("last_ok_at")),
         "source": raw["source"],
+        **({"target": raw["target"], "target_repo": raw["target_repo"]} if on_fork(raw) else {}),
     }
 
 
@@ -265,11 +282,13 @@ def _normalize(raw: Any) -> dict[str, Any]:
     _req(ok or not (ci["checks"] or claimed))
     has_required = _opt_bool(raw.get("has_required_checks"))
     reviews, branch = _norm_reviews(raw.get("reviews")), _norm_branch(raw.get("branch"))
+    diff = normalize_diff(raw.get("diff"))
     return {
         "schema_version": GATE_SNAPSHOT_SCHEMA_VERSION, **_norm_identity(raw), "ok": ok, "error_kind": error_kind,
         "has_required_checks": has_required, "ci": ci, "reviews": reviews, "branch": branch,
         "blocker_category": _opt_match(raw.get("blocker_category"), _CATEGORY_RE),
         "ready_to_merge": claimed and readiness_confirmed(has_required, ci, reviews, branch),
+        **({"diff": diff} if diff is not None else {}),  # absent: unknown (also every older snapshot)
     }
 
 
@@ -349,19 +368,24 @@ def build_gate_snapshot(
     entry_has_required_checks: Any, source: str, checked_at: str, previous: Optional[Mapping[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     """The normalized snapshot of one `inspect_pr_gate` / `inspect_forge_gate` result (``None`` when it does not
-    normalize). A failed gate (``ok: False``) clears every check and keeps ``previous``'s ``last_ok_at`` and
-    lifecycle ``state`` (one file per Change: a forge outage never erases its last confirmed state)."""
+    normalize). A failed gate (``ok: False``) clears every check and keeps ``previous``'s ``last_ok_at``, lifecycle
+    ``state`` and draft mark (one file per Change: a forge outage never erases its last confirmed state). The lines
+    changed keep their last read value until a newer read replaces it (`change_diff.kept_diff`)."""
     ok = gate.get("ok") is True
     rollup = _enum_or_none(gate.get("head_rollup_state")) if ok else None
     repo = gate.get("repo")
-    kept = (previous or {}).get("state")
+    before: Mapping[str, Any] = previous or {}
+    kept = before.get("state")
     fields = _ok_fields(gate, forge) if ok else {**_error_fields(gate), "state": kept if kept in CHANGE_STATES else None}
+    if not ok and (before.get("branch") or {}).get("draft") is True:
+        fields["branch"]["draft"] = True
     return normalize_gate_snapshot({
         "schema_version": GATE_SNAPSHOT_SCHEMA_VERSION, "repo": repo, "repo_slug": canonical_repo_key(repo_slug),
         "forge": forge, "change_id": change_id, "url": url if _clean_text(url) else None, "ok": ok,
         "has_required_checks": resolve_has_required_checks(entry_has_required_checks, rollup),
-        "checked_at": checked_at, "last_ok_at": checked_at if ok else (previous or {}).get("last_ok_at"),
-        "source": source, **fields,
+        "checked_at": checked_at, "last_ok_at": checked_at if ok else before.get("last_ok_at"),
+        "source": source, **fields, **({k: gate.get(k) for k in ("target", "target_repo")} if on_fork(gate) else {}),
+        "diff": kept_diff(gate.get("diff") if ok else None, before.get("diff")),
     })
 
 
@@ -417,7 +441,7 @@ def gate_snapshots_dir() -> Path:
 def write_gate_snapshot(snapshot: Mapping[str, Any]) -> Path:
     """Atomically replace ``snapshot``'s file; ``ValueError`` when it does not normalize, ``OSError`` on I/O."""
     clean = normalize_gate_snapshot(snapshot)
-    key = gate_snapshot_key(clean["repo_slug"], clean["change_id"]) if clean is not None else None
+    key = _key_of(clean) if clean is not None else None
     if clean is None or key is None:
         raise ValueError("Merge Gate snapshot is malformed or barrier-tainted")
     return atomic_write_json(gate_snapshots_dir(), f"{key}.json", clean, prefix=".gate-")
@@ -428,21 +452,22 @@ def _load_gate_file(directory: Path, key: str) -> Optional[dict[str, Any]]:
     if not _SNAPSHOT_NAME_RE.fullmatch(name):
         return None
     clean = normalize_gate_snapshot(read_regular_json(directory / name))
-    if clean is None or gate_snapshot_key(clean["repo_slug"], clean["change_id"]) != key:
+    if clean is None or _key_of(clean) != key:
         return None
     return clean
 
 
-def read_gate_snapshot(repo_slug: Any, change_id: Any) -> Optional[dict[str, Any]]:
-    """The stored normalized snapshot of ``(repo_slug, change_id)``, else ``None`` (strictly read-only)."""
-    key, directory = gate_snapshot_key(repo_slug, change_id), gate_snapshots_dir()
+def read_gate_snapshot(repo_slug: Any, change_id: Any, target_repo: Any = None) -> Optional[dict[str, Any]]:
+    """The stored normalized snapshot of ``(repo_slug, change_id)``, on its fork ``target_repo`` when that is given, else
+    ``None`` (strictly read-only)."""
+    key, directory = gate_snapshot_key(repo_slug, change_id, target_repo), gate_snapshots_dir()
     if key is None or not real_dir(directory):
         return None
     return _load_gate_file(directory, key)
 
 
 def read_gate_snapshots_for_targets(targets: Iterable[Any]) -> list[dict[str, Any]]:
-    """Public snapshots of every ``{repo_slug, change_id}`` target that has a valid file, one per key, in target order.
+    """Public snapshots of every ``{repo_slug, change_id, target?, target_repo?}`` target that has a valid file, one per key, in target order.
 
     Strictly read-only: opens only the exact ``<key>.json`` files (``O_NOFOLLOW | O_NONBLOCK`` + ``S_ISREG``), never
     creates the directory, and skips corrupt, symlinked, special, misnamed or barrier-tainted files without raising."""
@@ -453,7 +478,7 @@ def read_gate_snapshots_for_targets(targets: Iterable[Any]) -> list[dict[str, An
     seen: set[str] = set()
     for target in targets:
         raw: Mapping[str, Any] = target if isinstance(target, Mapping) else {}
-        key = gate_snapshot_key(raw.get("repo_slug"), raw.get("change_id"))
+        key = _key_of(raw)
         if key is None or key in seen:
             continue
         seen.add(key)
@@ -469,7 +494,7 @@ def gate_snapshot_tokens(targets: Iterable[Any]) -> tuple[tuple[str, tuple[int, 
     when the reader serves nothing). ``os.stat`` only: never opens or creates anything."""
     directory = gate_snapshots_dir()
     keys = sorted({k for t in targets if isinstance(t, Mapping)
-                   and (k := gate_snapshot_key(t.get("repo_slug"), t.get("change_id"))) is not None})
+                   and (k := _key_of(t)) is not None})
     if not real_dir(directory):
         return tuple((key, (0,)) for key in keys)
     out: list[tuple[str, tuple[int, ...]]] = []
@@ -495,7 +520,8 @@ def capture_gate_snapshot(
         snapshot = build_gate_snapshot(
             gate, repo_slug=str(repo_slug), forge=str(forge), change_id=int(change_id), url=url,
             entry_has_required_checks=entry_has_required_checks, source=source,
-            checked_at=iso_utc(now or datetime.now(timezone.utc)), previous=read_gate_snapshot(repo_slug, change_id),
+            checked_at=iso_utc(now or datetime.now(timezone.utc)), previous=read_gate_snapshot(
+                repo_slug, change_id, gate.get("target_repo") if on_fork(gate) else None),
         )
         if snapshot is None:
             return None

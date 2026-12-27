@@ -141,6 +141,17 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
                        "How you find those places is yours", "instead of silently widening scope"):
             self.assertIn(needle, scope)
 
+    def test_build_leaves_the_whole_suite_to_ci_only_when_ci_runs_it(self):
+        from factonio.orchestrator.start import build_direct_impl_card
+
+        skill = (PLUGIN_ROOT / "skills/build/SKILL.md").read_text(encoding="utf-8")
+        rule = skill.split("### 2. Build and Verify Locally", 1)[1].split("**Smallest complete change:**", 1)[0]
+        for needle in ("tests covering the change and its callers pass at the head", "leave the whole-suite run to CI",
+                       "Otherwise (local-only delivery, no such CI) the whole suite passes at the head"):
+            self.assertIn(needle, rule)
+        self.assertIn("tested at its head as the skill requires", build_direct_impl_card(_ctx(), publish_policy="auto")[1])
+        self.assertIn("local build, lint and test commands", rendered_cards()["local_only"])
+
     def test_optional_build_techniques_read_as_suggestions(self):
         skill = (PLUGIN_ROOT / "skills/build/SKILL.md").read_text(encoding="utf-8")
         ref = (PLUGIN_ROOT / "skills/build/references/workflow-reference.md").read_text(encoding="utf-8")

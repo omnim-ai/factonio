@@ -3,10 +3,13 @@ rules and the names of the private scenarios a public document must never repeat
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 from pathlib import Path
 from typing import Optional
+
+from .confined_fs import read_confined
 
 DOCUMENT_MAX_BYTES = 1 << 20
 
@@ -23,6 +26,23 @@ def document_text(raw: bytes) -> str:
     if not text.strip():
         raise ValueError("is blank")
     return text
+
+
+def confined_document(root: Path, path: Path) -> tuple[Optional[str], str]:
+    """``(text, token)`` of the document ``path`` below ``root``: one regular file reached without following any symlinked
+    component and read whole. ``text`` is ``None`` when it is missing, not regular, over `DOCUMENT_MAX_BYTES`, not UTF-8
+    or holds a NUL; ``token`` is the bytes' SHA-256, ``absent`` without a file, else ``unreadable``."""
+    try:
+        raw = read_confined(root, path.relative_to(root).as_posix(), DOCUMENT_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return None, "absent"
+    except (OSError, ValueError):
+        return None, "unreadable"
+    try:
+        text: Optional[str] = raw.decode("utf-8") if len(raw) <= DOCUMENT_MAX_BYTES and b"\0" not in raw else None
+    except UnicodeDecodeError:
+        text = None
+    return text, hashlib.sha256(raw).hexdigest()
 
 
 def scan_scenarios(root: Optional[Path]) -> tuple[tuple[str, str], ...]:

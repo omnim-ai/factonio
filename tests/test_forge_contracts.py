@@ -477,6 +477,13 @@ class TestGitLabAdapter(unittest.TestCase):
                         (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []), PIPELINES)
         state = script.run(self.gl.inspect_change, self.repo, 7)
         self.assertEqual((state.state, state.mergeable, state.approved, state.checks), ("closed", True, None, ()))
+        self.assertIsNone(state.diff_base_sha)
+        base, refs = "ef" * 20, {"head_sha": SHA, "base_sha": "ef" * 20}
+        for told, want in ((refs, base), ({**refs, "head_sha": SHA2}, None), ({**refs, "base_sha": "ef"}, None)):  # its diff at this head
+            with self.subTest(told=told):
+                script = Script((GLAB_API + [MR], _mr(diff_refs=told)), (GLAB_API + [MR + "/approvals"], {"approved": True}),
+                                (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []), PIPELINES)
+                self.assertEqual(script.run(self.gl.inspect_change, self.repo, 7).diff_base_sha, want)
         for mr in (_mr("weird"), _mr(sha="abc")):
             with self.subTest(mr=mr), self.assertRaises(ForgeError):
                 Script((GLAB_API + [MR], mr)).run(self.gl.inspect_change, self.repo, 7)

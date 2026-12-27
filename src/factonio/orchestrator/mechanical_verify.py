@@ -25,13 +25,16 @@ from ..harness.journey_receipt import (
     with_journey_fields,
 )
 from ..foundation.git_cli import run_git
+from ..repos.change_diff import measure_diff
 from ..repos.forge import change_head_refspec
 from ..repos.git_ops import remote_branch_commit
 from ..repos.verify_stage import resolve_stage, stage_moved, stage_rigor
 from ..trail.loosening_acceptance import journey_acceptances
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
-from ..foundation.validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
+from ..foundation.validators import (
+    DIFF_EVIDENCE_KEY, is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug,
+)
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, WORK_ROOT_WARNING
 from .common import effective_ui, facade, mapping_or_empty, optional_unit, unit_field
 from .mechanical_stamp import escape_public_path, mv_proven_line, optional_not_run, watched_files_line
@@ -157,9 +160,12 @@ def mv_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Optional
     target = f"local branch {t['branch']}" if t["local"] else f"PR #{t['pr']}"
     if t["unit"] is not None:
         target += f" (unit {t['unit']})"
+    # A local branch has no forge snapshot to keep its lines changed, so its row records them (display only).
+    diff = measure_diff(Path(t["path"]) if t["path"] else None, mv_base_ref(t), t["head_sha"]) if t["local"] else None
     row = log_decision(
         MECHANICAL_VERIFY_DECISION, workstream=t["workstream"], repo_slug=t["slug"], phase="verify",
-        card_id=impl_card_id or "", actor=actor, evidence=receipt, result=receipt["status"],
+        card_id=impl_card_id or "", actor=actor, result=receipt["status"],
+        evidence=receipt if diff is None else {**receipt, DIFF_EVIDENCE_KEY: diff},
         why=f"Mechanical Verification {receipt['status']} for {target} at {receipt['head_sha'][:12]}",
     )
     return str(row["id"])

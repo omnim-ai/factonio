@@ -36,7 +36,7 @@ from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from ..foundation.hook_accounting import (
     FORMAL_KIND, HookTally, formal_outcome, hook_kind, hook_label, recorded_formal, tally_hooks,
 )
-from ..foundation.validators import SLUG_RE, is_full_sha
+from ..foundation.validators import DIFF_EVIDENCE_KEY, SLUG_RE, is_full_sha, normalize_diff
 from ..foundation.vocabulary import (
     GATE_VERIFY_ON_CI_POLICIES,
     HOLDOUT_REDACTED,
@@ -869,6 +869,7 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "check_group_durations": _check_group_durations(ev),
         "hooks": _public_hooks(ev, tally),
         REQUIRED_HARNESS_KEY: [tally.harness_passed, tally.harness_total],
+        **({"diff": diff} if (diff := normalize_diff(ev.get(DIFF_EVIDENCE_KEY))) is not None else {}),
     }
 
 

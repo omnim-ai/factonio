@@ -55,6 +55,11 @@ def _charges(record: Row, workstream: str, unit: Optional[str]) -> bool:
     return str(record.get("workstream") or "") == workstream and _unit_of(record) in (unit, _UNKNOWN)
 
 
+def unit_reruns(records: RetryRecords, workstream: str, unit: Optional[str]) -> Optional[list[Row]]:
+    """The ``rerun_specialist`` rows charged to ``unit``, one Retry each, in append order; ``None``: unreadable."""
+    return None if records.reruns is None else [r for r in records.reruns if _charges(r, workstream, unit)]
+
+
 def _epoch_of(record: Row) -> Any:
     ev = record.get("evidence")
     epoch = ev.get("budget_epoch", _UNKNOWN) if isinstance(ev, Mapping) else _UNKNOWN

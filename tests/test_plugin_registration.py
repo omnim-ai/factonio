@@ -457,7 +457,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "**Pure Core vs Thin Shell:**", "**DB/Schema invariants:**",
             "**Gate & ratchet integrity:**", "**`MUST KILL` surprise comments:**",
             "validate-only `hermes factonio harness check . --json`", "hermes factonio harness audit . --json",
-            "declared hooks and Repository tests pass at the head", "Never `harness approve` (owner-only)",
+            "declared hooks and the tests §2 requires pass at the head", "Never `harness approve` (owner-only)",
             "**Formal Check awareness:**", "`covers`",
             "**5-point fail-closed diff:**", "NUL", "`-z`", "filemode", "symlink", "roll back",
             "read-only probes", "`sync_commit`",

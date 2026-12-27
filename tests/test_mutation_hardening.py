@@ -16,6 +16,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 # Port, cold-read fast-path, specialist stamp and Unit Retry suites: the `mutation-core` manifest runs only this module, so it re-exports them.
+from tests.test_change_diff import TestStoredValue as TestStoredValue
 from tests.test_glossary_read_compat import TestUnitRetries as TestUnitRetries
 from tests.test_mutation_hardening_cold_read import TestColdReadFastPathHardening as TestColdReadFastPathHardening
 from tests.test_mutation_hardening_panel import TestCardChangeIdentity as TestCardChangeIdentity
@@ -477,6 +478,11 @@ class TestForgePortHardening(unittest.TestCase):
                 self.assertEqual(res.state, expected[1])
                 with self.assertRaises(dataclasses.FrozenInstanceError):
                     res.state = "X"  # type: ignore[misc]
+
+    def test_only_an_integration_target_is_on_the_fork(self):
+        from factonio.foundation.vocabulary import on_fork
+
+        self.assertEqual([on_fork(ev) for ev in ({"target": "integration"}, {"target": "upstream"}, {})], [True, False, False])
 
     def test_forge_display_helpers_are_single_sourced_and_fail_closed(self):
         from factonio.repos import forge

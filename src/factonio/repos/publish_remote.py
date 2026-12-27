@@ -8,9 +8,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, NamedTuple, Optional
 
 from ..config.config import get_repo
+from ..foundation.git_cli import git_err
 from ..foundation.validators import is_network_remote_url
 from ..trail import record_remote_base
 from . import publish_rules as core
@@ -61,6 +62,29 @@ def push_destination(entry: Mapping[str, Any], cwd: Path, remote: str) -> Option
     if is_network_remote_url(push[0]) and not remote_names_repo(push[0], repo_identity(entry)):
         return None
     return None if _urls(cwd, push[0]) or _rewritten(cwd, push[0]) else push[0]
+
+
+class Pushed(NamedTuple):
+    """``error``: why the push failed, else ``None``. ``refused``: that failure proves that the commit did not arrive and
+    will not; without it the push may have arrived, or may still (`publish_rules.push_refused`)."""
+
+    error: Optional[str]
+    printed: str = ""
+    refused: bool = False
+
+
+def push_commit(cwd: Path, destination: str, remote: str, sha: str, branch: str, *options: str) -> Pushed:
+    """Push exactly ``sha`` to ``branch`` on ``destination``, which the text names only as ``remote``."""
+    try:
+        push = _facade._run_git(["push", *options, "--", destination, f"{sha}:refs/heads/{branch}"], cwd=cwd, timeout=120)
+    except subprocess.TimeoutExpired as exc:  # its text repeats the command, destination included
+        return Pushed(f"git push failed: timed out after {exc.timeout} seconds")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Pushed(f"git push failed: {exc}", refused=isinstance(exc, OSError))  # Git was never started
+    if push.returncode != 0:
+        return Pushed(git_err(push, "push").replace(destination, remote),
+                      refused=core.push_refused(push.returncode, f"{push.stdout or ''}\n{push.stderr or ''}"))
+    return Pushed(None, push.stdout or "")
 
 
 def check_base(entry: Mapping[str, Any], cwd: Path, remote: str, base: str) -> tuple[str, Optional[str]]:

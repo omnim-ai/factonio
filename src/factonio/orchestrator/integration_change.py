@@ -6,7 +6,9 @@ board lock, then decide again under it and the registry's lock (`registration_he
 when it is missing (`repos.integration_mirror`) and append their row only while the governing decision is still the one
 they decided on. Neither creates the mirror while `trail.db` cannot be written: a start has just proven that it can
 (`pause.start_bootstrap`), and the owner's change creates it inside its append. A row that is not committed all the same
-takes back a branch made for it (`unrecorded_undone`). Nothing here writes to a remote.
+takes back a branch made for it (`unrecorded_undone`). Nothing here writes to a remote. Each lookup of the
+branch on the fork is recorded apart from the binding, before and after it (`_observed`), so that a later publication never
+creates a branch again that one of them saw or may have seen.
 """
 
 from __future__ import annotations
@@ -22,15 +24,17 @@ from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, open_board_ro, resolve_kanban_db_path,
 )
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import BINDING_FORK_KEY, BINDING_KEY, INTEGRATION_BINDING_DECISION, StateUnknown
+from ..foundation.vocabulary import (
+    BINDING_FORK_KEY, BINDING_KEY, BINDING_SEED_KEY, INTEGRATION_BINDING_DECISION, StateUnknown,
+)
 from ..repos.git_ops import LocalCreation
 from ..repos.integration_mirror import (
-    IntegrationHead, IntegrationRefused, refresh_local_mirror, require_fork_default, resolve_integration_head,
+    IntegrationHead, IntegrationRefused, Look, refresh_local_mirror, require_fork_default, resolve_integration_head,
     validate_integration_branch, withdraw_local_mirror,
 )
 from ..repos.pause_gate import fork_context, recorded_workstream, workstream_binding
 from ..trail import get_decision, log_decision_once, new_decision_id
-from ..trail.integration import binding_rows_on
+from ..trail.integration import binding_rows_on, recorded_lookup
 from ..verification.delivery_target import DeliveryBinding, recorded_binding
 from ..verification.pause import TERMINAL_STATUSES, card_phase
 from .common import facade
@@ -65,6 +69,17 @@ def _require_registration(read: Mapping[str, Any], live: Optional[Mapping[str, A
     if live is None or _registration(live) != _registration(read):
         raise IntegrationRefused("conflict", f"the registration of Repository {read['slug']!r} changed meanwhile; try again")
     require_fork_default(live, head)
+
+
+def _observed(workstream: str, known: bool, repo: Mapping[str, Any], branch: str, actor: Optional[str], look: Look
+              ) -> Optional[str]:
+    """`recorded_lookup` of ``branch`` on the fork for a start or an owner's change; the binding, its revision and every
+    approval stay as they are. Not ``known``: the Workstream does not exist yet."""
+    try:
+        return recorded_lookup(look, IntegrationRefused, repo_slug=str(repo["slug"]), branch=branch,
+                               fork=fork_context(repo) or {}, workstream=workstream if known else None, actor=actor)
+    except StateUnknown as exc:
+        raise CardStateUnknown(str(exc), workstream) from None
 
 
 # --- the local branches a row needs ------------------------------------------------------------------------------------
@@ -152,13 +167,14 @@ def _refuse_start(workstream: str, bind: DeliveryBinding, branch: Optional[str],
 
 def prepare_start(repo: Mapping[str, Any], workstream: str, branch: Optional[str]) -> StartBinding:
     """The remote reads of a start with ``integration_branch``, before any lock; a request that conflicts with what is
-    recorded is refused first. Nothing but Git objects is written."""
+    recorded is refused first. Only Git objects and what the fork showed (`_observed`) are written."""
     if branch is None:
         return StartBinding()
     name = validate_integration_branch(branch, ref_check_cwd(repo))
     bind, slug = recorded_workstream(workstream)
     _refuse_start(workstream, bind, name, bool(slug))
-    return StartBinding(resolve_integration_head(repo, name), fork_context(repo))
+    head = resolve_integration_head(repo, name, partial(_observed, workstream, bool(slug), repo, name, None))
+    return StartBinding(head, fork_context(repo))
 
 
 class AdmittedStart(NamedTuple):
@@ -185,8 +201,8 @@ def admit_start(conn: sqlite3.Connection, row: PendingRow, workstream: str, aske
     if bind.state == "bound":
         return AdmittedStart({}, bound_base(repo, bind), bind.decision)
     fork = dict(asked.fork or {})
-    return AdmittedStart({BINDING_KEY: head.branch, BINDING_FORK_KEY: fork}, BuildBase(head.branch, row.row_id, fork["repo"]),
-                         bind.decision)
+    return AdmittedStart({BINDING_KEY: head.branch, BINDING_FORK_KEY: fork, BINDING_SEED_KEY: head.source},
+                         BuildBase(head.branch, row.row_id, fork["repo"]), bind.decision)
 
 
 def _mirror(repo: Mapping[str, Any], head: IntegrationHead) -> Optional[LocalCreation]:
@@ -268,7 +284,14 @@ def change_integration_branch(workstream: str, branch: Optional[str], *, actor: 
         raise _stale(workstream)
     if name is None and first.binding.state == "unbound":
         return _changed(workstream, None, first.binding.revision, first, changed=False)
-    head = None if name is None else resolve_integration_head(first.repo, name)
+    if name is None:
+        return _decide_change(workstream, None, first, actor)
+    head = resolve_integration_head(first.repo, name, partial(_observed, workstream, True, first.repo, name, actor))
+    return _decide_change(workstream, head, first, actor)
+
+
+def _decide_change(workstream: str, head: Optional[IntegrationHead], first: _Current, actor: str) -> dict[str, Any]:
+    """Decide again under the locks, while the binding is still that of ``first``, and record a change."""
     path = resolve_kanban_db_path(None)
     with kanban_spawn_lock(path), registration_held(head):
         now = _current(workstream)
@@ -276,9 +299,9 @@ def change_integration_branch(workstream: str, branch: Optional[str], *, actor: 
             raise _stale(workstream)
         if head is not None:
             _require_registration(first.repo, now.repo, head)
-            if now.binding.branch == name and now.binding.state == "bound":  # it stays, once its local mirror is current
+            if now.binding.branch == head.branch and now.binding.state == "bound":  # it stays, once its mirror is current
                 _mirror(now.repo, head)
-                return _changed(workstream, name, now.binding.revision, now, changed=False)
+                return _changed(workstream, head.branch, now.binding.revision, now, changed=False)
         _record_change(workstream, head, now, path, actor)
         now = _current(workstream)
     return _changed(workstream, now.binding.branch, now.binding.revision, now, changed=True)
@@ -299,6 +322,7 @@ def _record_change(workstream: str, head: Optional[IntegrationHead], now: _Curre
             result="unbound" if branch is None else "bound",
             why="The owner cleared the integration branch" if branch is None else f"The owner set integration branch {branch}",
             evidence={BINDING_KEY: branch, BINDING_FORK_KEY: None if branch is None else fork_context(now.repo),
+                      BINDING_SEED_KEY: None if head is None else head.source,
                       "previous_branch": now.binding.branch, "previous_revision": now.binding.revision,
                       "board": str(path.resolve())},
             before_commit=None if head is None else partial(row.mirror, head))

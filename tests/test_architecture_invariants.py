@@ -1255,7 +1255,7 @@ class TestQualityFloor(unittest.TestCase):
                          ("code_health", False, "python3 tools/code_health_check.py"))
         self.assertEqual((health["max_crap"], health["max_clone_percent"], health["changed_only"]), (10, 5, True))
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for needle in ("coverage==7.8.0", 'FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json"', "--run-hooks"):
+        for needle in ("coverage==7.18.0", "COVERAGE_CORE: ctrace", 'FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json"', "--run-hooks"):
             self.assertIn(needle, ci)
         self.assertIn("src/factonio", self.pyproject["tool"]["mypy"]["files"])
 
@@ -1369,7 +1369,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "v2_retry_history", "v2_retry_rounds", "v2_retry_limit", "v2_workstreams_dependencies", "ci_snapshot_freshness", "v2_ci_freshness",
               "rejection_retry", "rejection_retry_fresh", "rejection_retry_mixed", "rejection_retry_repos",
               "rejection_retry_stamps", "v2_rejection_retirement", "v2_stack_run_evidence", "rejection_dismissal",
-               "rejection_dismissal_owner", "v2_resources", "v2_owner_gates", "worker_answers", "work_active"),
+               "rejection_dismissal_owner", "v2_sidebar", "v2_resources", "v2_owner_gates", "worker_answers", "work_active", "work_detail"),
     **_domain("desktop-ui", "dashboard_dependencies_chromium", "desktop_capture_scene_routing", "desktop_plugin", "desktop_rail_chromium", "desktop_rerun_chromium",
               "desktop_resources_chromium", "desktop_insights_chromium", "desktop_retry_limit_chromium", "desktop_accent_chromium",
               "desktop_countersign_chromium", "desktop_worker_answer_chromium"),
@@ -1397,13 +1397,13 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
               "tenant_first_cards_pagination", "otlp_core", "otlp_export", "trail", "trail_package", "trail_sidecar_race", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api",
               "status_watchdog_finding", "workstream_card_attention"),
-    **_domain("orchestrator", "integration_verify", "integration_workflow", "integration_delivery", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
+    **_domain("orchestrator", "fork_land", "fork_publish", "integration_verify", "integration_workflow", "integration_delivery", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
               "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",
               "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs",
               "workstream_modes", "workstream_done", "done_duplicate_side_card", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
               "workstream_pause_resume", "workstream_pause_forge", "intervention_resume_environment", "guarded_resume",
-              "guarded_resume_host", "status_native", "sdk_native_reads",
+              "guarded_resume_host", "status_native", "sdk_native_reads", "sdk_host_native",
               "native_isolation", "native_boundaries",
               "archived_workstream_creation", "archived_workstream_admission",
               "findings_ledger", "verify_reports", "verify_identity", "verify_reuse", "retry_limit", "replacement_pr_repeat", "correction_source_run", "repeat_verdict_parity", "quick_retry_decision", "non_code_findings",
@@ -1411,8 +1411,8 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "design_decision_continuation", "design_decision_driver"),
     **_domain("plugin", "plugin_registration", "plugin_first_use", "bench_discovery", "handoff_rediscovery", "plugin_load_deadline"),
     **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood", "owner_release_policy", "suite_isolation", "git_maintenance_isolation",
-              "owner_release_workflows", "verify_fixture", "bench_scope", "sdk_advisory", "sdk_inspection"),
-    **_domain("repos", "archive_board", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
+              "owner_release_workflows", "verify_fixture", "bench_scope", "sdk_advisory", "sdk_inspection", "sdk_host_evidence", "sdk_host_reads"),
+    **_domain("repos", "archive_board", "closure_board", "change_diff", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
               "fork_registration", "target_consent", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "publish_round_isolation", "registry_rulesets_and_clone_paths",
               "rebase_only", "merge_only_build", "preview_material", "preview_state", "preview_host", "preview_lifecycle", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",

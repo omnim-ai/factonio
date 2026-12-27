@@ -64,6 +64,7 @@ _projection_specialist_reruns = importlib.import_module(f"{_PKG_NAME}.projection
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
 _validators = importlib.import_module(f"{_PKG_NAME}.foundation.validators")
+_retry_review = importlib.import_module(f"{_PKG_NAME}.orchestrator.retry_review")
 _validation = importlib.import_module(f"{_DASHBOARD}.dashboard.validation")
 _repo_views = importlib.import_module(f"{_DASHBOARD}.dashboard.repo_views")
 _v1_reads = importlib.import_module(f"{_DASHBOARD}.dashboard.v1_reads")
@@ -943,7 +944,7 @@ def retry_decision_route(request: Request, payload: Any = Depends(_v2_json_body)
     (checked first), ``409`` decided, ``422`` malformed / unconfirmed / refused, ``503``; refusals write nothing."""
     _v2_query(request, ())
     with _as_v2_error():
-        body = _v2_writes.retry_decision(payload, _v2_error)
+        body = _v2_writes.retry_decision(payload, _v2_error, record_reviewed=_retry_review.record_reviewed_decision)
     model = _schemas.RetryDecisionResponseV2.model_validate(_validation.scrub_public(body))
     return model.model_dump(mode="json", exclude_unset=True)
 
@@ -963,7 +964,7 @@ def specialist_rerun_route(request: Request, response: Response, payload: Any = 
 @router.get("/v2/workstreams/{workstream}", responses=_v2_openapi(_schemas.WorkstreamDetailResponse))
 def v2_workstream_detail(workstream: str, request: Request):
     """One workstream's summary fields plus every unit's stage flow, checks, Merge Gate, rounds, panel, countersign
-    and `ActionV2` list, its arenas and design actions, ``paused`` and the ``pause`` summary (``null`` unless paused);
+    and `ActionV2` list, its arenas and design actions, its ``work_view``, ``paused`` and the ``pause`` summary (``null`` unless paused);
     ``404`` when it has no live card."""
     _v2_query(request, ())
     try:
@@ -976,8 +977,10 @@ def v2_workstream_detail(workstream: str, request: Request):
     roots = _projection_workstreams.host_roots(_v2_registry())
     ci, stacks = _projection_workstreams.ci_freshness, _projection_workstreams.stack_parent
     now = ci.now_ms()  # one clock per read
-    detail = ci.apply(stacks.apply(_v2_attention_view(found[0], roots)[0], stacks.at(found, now)), ci.at(found[0], now))
+    attended, refs = _v2_attention_view(found[0], roots)
+    detail = ci.apply(stacks.apply(attended, stacks.at(found, now)), ci.at(found[0], now))
     pause = _orchestrator.detail_pause_fields(workstream)  # owner status's answer, per request
     paused = pause.get("paused")
+    detail = _work.with_work_view(detail, found[0], refs, paused, now)
     return _v2_public(_schemas.WorkstreamDetailResponse, _projection_workstream_pause.with_pause(
         _projection_specialist_reruns.with_pause_held(detail, paused), paused, _control_actions.served_pause(pause.get("pause"))))

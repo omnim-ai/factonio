@@ -5,13 +5,13 @@
 - Keep changes scoped; prefer small, fail-closed contracts over complex parsers; never weaken assertions.
 - `desktop/plugin.js` is generated from `src/desktop/**`: edit `src/desktop/**` and run `bun run build:desktop`.
 - Do not edit `.factonio/harness.json` or `.factonio/verify.md` on routine changes.
-- Architecture: read `docs/ARCHITECTURE.md` (C4 L1/L2) first; run `python3 tools/generate_arch_map.py [--focus <component> | --json]` before planning or making cross-module/layer changes (never commit `--out` files; `architecture-map*` paths are gitignored).
+- Architecture: read `docs/ARCHITECTURE.md` (C4 L1/L2) first; run `python3 tools/generate_arch_map.py [--focus <component> | --json]` before planning or making cross-module/layer changes (never commit `--out` files).
 - One Domain Core: `src/factonio/` and the `dashboard/` projections own all domain logic, policy and validation; `src/desktop/pure/` holds presentation helpers only. Never mirror backend Python logic in TypeScript; add a server projection instead.
 
 ## Checks
 
 ```bash
-python3 tools/run_tests.py
+python3 tools/run_tests.py tests.<module>  # CI runs the suite
 python3 -W error -m compileall -q .
 uvx ruff check .
 uvx mypy

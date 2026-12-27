@@ -15,7 +15,7 @@ from tests._env import isolated_hermes_home
 ROOT = Path(__file__).resolve().parent.parent
 SUBMODULES = (
     "registry", "git_ops", "pr_gate", "publish_merge", "close_archive", "restack", "rebase_only", "worktrees", "generated",
-    "gate_refresh", "countersign", "publish_change", "publish_verify",
+    "gate_refresh", "countersign", "publish_change", "publish_body", "publish_fork", "publish_verify",
     "publish_remote", "publish_rules", "base_refresh",
     "integration_fork", "repo_fields", "delivery_target",
 )
@@ -33,7 +33,7 @@ PUBLIC = {
     "owner_only_fields_error", "WORKTREE_BUCKETS", "normalize_repo", "parse_status_z",
     "inspect_github_repo", "add_repo", "update_repo", "remove_repo", "inspect_pr_gate", "inspect_stack_gate",
     "compute_patch_id", "verify_patch_continuity", "assess_trunk_drift", "merge_pr", "publish_pr",
-    "inspect_change_gate", "land_change",
+    "inspect_bound", "inspect_change_gate", "inspect_fork_change", "land_change",
     "seed_stacked_branch", "ensure_worktrees_excluded", "inspect_pr_patch_id", "restack_pr", "restack_stack", "rebase_change", "audit_worktrees",
     "prune_safe_worktrees", "strip_regenerable_worktrees", "close_pr", "archive_workstream", "refresh_change_gate", "kick_gate_refresh_if_due", "kick_base_refresh",
     "COUNTERSIGN_OWNER_ONLY_ERROR", "CountersignConflictError", "CountersignForgeError", "CountersignOwnerOnlyError",

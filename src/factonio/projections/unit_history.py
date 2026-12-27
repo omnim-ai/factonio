@@ -53,7 +53,7 @@ WAIT_KINDS = frozenset({"needs_input", "capability"})  # block kinds that wait f
 _BLOCKS = frozenset({"blocked", "block_loop_detected"})
 _FORMAL = frozenset({"pass", "fail", "skipped"})
 # Round mark of one required reviewer state (any other state fails closed); unavailable evidence never reads as pass.
-_REVIEWER_MARKS = {"pass": None, "pending": "running", "reject": "fail", "crashed": "fail", "malformed": "fail",
+_REVIEWER_MARKS = {"pass": None, "pending": "running", "queued": "running", "reject": "fail", "crashed": "fail", "malformed": "fail",
                    "inconclusive": "warn", "stale": "warn", "missing": "warn", "not_started": "warn"}
 
 
@@ -170,12 +170,20 @@ def verify_state(rnd: RoundPlan, hold: Any, countersigned: bool) -> str:
         else status
 
 
-def _review_mark(reviewers: Any) -> Optional[str]:
+def round_mark(rnd: RoundPlan, checks: Optional[str], hold: Any, countersigned: bool, *others: Optional[str]) -> str:
+    """The one mark of a round: its Build, its Mechanical Verification ``checks`` (``None``: no receipt), its AI Verification
+    (`verify_state`) and ``others`` (its required reviewers: `review_mark`)."""
+    build = card_stage(rnd.build) if rnd.build is not None else "pending"
+    return fold_marks([build, checks or "pending", verify_state(rnd, hold, countersigned), *others])
+
+
+def review_mark(reviewers: Any, covered: bool = False) -> Optional[str]:
     """The required reviewers' fold (``running`` > ``fail`` > ``warn``; ``None`` once all passed or none is
-    required); advisory reviewers never count."""
+    required); advisory reviewers never count, and a rejection an owner countersign ``covered`` reads ``warn``."""
     marks = [_REVIEWER_MARKS.get(str(r.get("state")), "fail") for r in reviewers or ()
              if isinstance(r, Mapping) and r.get("role") == "required"]
-    return next((s for s in ("running", "fail", "warn") if s in marks), None)
+    mark = next((s for s in ("running", "fail", "warn") if s in marks), None)
+    return "warn" if mark == "fail" and covered else mark
 
 
 Recorded = tuple[Any, Any, Optional[str], bool, Optional[str]]  # (head, ts, required mark, has required, base_branch)
@@ -206,11 +214,11 @@ def recorded_rounds(review: Mapping[str, Any], signed: Sequence[str] = ()) -> li
     out = []
     for row, covered in sorted(rows, key=lambda r: int(r[0]["index"]) if type(r[0].get("index")) is int else 0):
         reviewers = row.get("reviewers")
-        mark = _review_mark(reviewers)
+        mark = review_mark(reviewers, covered)
         has_req = any(isinstance(r, Mapping) and r.get("role") == "required" for r in reviewers or ())
         raw_base = row.get("base_branch")
         base = raw_base.strip() or None if isinstance(raw_base, str) else None
-        out.append((row.get("head_sha"), row.get("ts"), "warn" if mark == "fail" and covered else mark, has_req, base))
+        out.append((row.get("head_sha"), row.get("ts"), mark, has_req, base))
     return out
 
 
@@ -297,7 +305,7 @@ def specialist_marks(review: Optional[Mapping[str, Any]], plan: Sequence[RoundPl
         if required and out[i] is None and not (cleared and i == last):
             out[i] = "warn"
     if not cleared:
-        live = _review_mark(review.get("reviewers")) or "warn"
+        live = review_mark(review.get("reviewers")) or "warn"
         out[last] = _worst(out[last], live if last in placed or live != "fail" else "warn")
     return out
 
@@ -337,6 +345,7 @@ class UnitHistory(NamedTuple):
     cards: list[list[dict[str, Any]]]  # per round, per card (round order): `card_history`
     mechanical: list[Optional[dict[str, Any]]]  # per round: `round_mechanical`
     retry_summary: Optional[dict[str, Any]]
+    used: int  # `retry_used`
 
 
 def card_history(rnd: RoundPlan, facts: WorkstreamFacts) -> list[dict[str, Any]]:
@@ -372,9 +381,7 @@ def _round_marks(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
     for i, (rnd, mech, spec) in enumerate(zip(plan, mechanical, specialist, strict=True)):
         current = i == len(plan) - 1
         hold = unit["panel_hold"] if current else verify_panel_hold(rnd.active, panels)
-        ai = verify_state(rnd, hold, unit["countersigned"] if current else i in signed_ai)
-        build = card_stage(rnd.build) if rnd.build is not None else "pending"
-        marks.append(fold_marks([build, str(mech["state"]) if mech else "pending", ai, spec]))
+        marks.append(round_mark(rnd, str(mech["state"]) if mech else None, hold, unit["countersigned"] if current else i in signed_ai, spec))
     return marks
 
 
@@ -392,8 +399,8 @@ def unit_history(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Panels
               + sum(len(f.earlier) for f in found if f.governing is not None) + sum(len(r.superseded) for r in plan))
     used = retry_used(plan, facts.runs, facts.budgets, facts.retries, facts.charges)
     if used == 0 and reruns == 0:
-        return UnitHistory(cards, mechanical, None)
+        return UnitHistory(cards, mechanical, None, used)
     max_retries = facts.meta.get("max_retries")
     return UnitHistory(cards, mechanical, {
         "used": used, "limit": max_retries if type(max_retries) is int and max_retries >= 0 else None,
-        "rounds": _round_marks(unit, facts, panels, plan, mechanical, countersigns=countersigns), "reruns": reruns})
+        "rounds": _round_marks(unit, facts, panels, plan, mechanical, countersigns=countersigns), "reruns": reruns}, used)

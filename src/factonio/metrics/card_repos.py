@@ -27,7 +27,7 @@ from ..foundation.validators import (
     safe_workstream_dirname,
     validate_repo_path,
 )
-from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
+from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, on_fork
 from ..verification.panel_parts.stamps import card_header_block
 from .observation import PHASES, RunContext
 from .workstream_summary.core import positive_int
@@ -337,10 +337,11 @@ def remote_repo_index(repos: Mapping[str, Any]) -> dict[str, tuple[str, str, str
 
 
 def change_gate_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """``{forge, repo, repo_slug, change_id, head_sha}`` of each distinct numbered remote Change (GitHub PR / GitLab MR) on
+    """``{forge, repo, repo_slug, change_id, head_sha}``, for a Change on the integration fork (a ``pr`` with that ``target``)
+    also ``target`` and ``target_repo``, of each distinct numbered remote Change (GitHub PR / GitLab MR) on
     ``cards`` whose repository is registered on a numbered forge; ``head_sha`` is the first full SHA in card order."""
     index = remote_repo_index(repos)
-    out: dict[tuple[str, int], dict[str, Any]] = {}
+    out: dict[tuple[str, int, str], dict[str, Any]] = {}
     for card in cards:
         pr = card.get("pr")
         if not isinstance(pr, Mapping) or not isinstance(pr.get("repo"), str):
@@ -348,8 +349,9 @@ def change_gate_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, 
         hit, number = index.get(pr["repo"].strip().lower()), positive_int(pr.get("number"))
         if hit is None or number is None:
             continue
-        target = out.setdefault((hit[0], number), {"forge": hit[1], "repo": hit[2], "repo_slug": hit[0],
-                                                   "change_id": number, "head_sha": None})
+        fork = {k: pr.get(k) for k in ("target", "target_repo")} if on_fork(pr) else {}
+        target = out.setdefault((hit[0], number, str(fork.get("target_repo") or "").lower()), {
+            "forge": hit[1], "repo": hit[2], "repo_slug": hit[0], "change_id": number, "head_sha": None, **fork})
         if target["head_sha"] is None and is_full_sha(pr.get("head_sha")):
             target["head_sha"] = str(pr["head_sha"]).lower()
     return list(out.values())
@@ -362,7 +364,7 @@ def open_gate_targets(entry: Mapping[str, Any], targets: Iterable[Mapping[str, A
         return []
     merged = {(str(m.get("repo") or "").lower(), m.get("number")) for m in entry.get("merged_prs") or ()
               if isinstance(m, Mapping)}
-    return [{**t, "merged": (str(t["repo"]).lower(), t["change_id"]) in merged} for t in targets]
+    return [{**t, "merged": not on_fork(t) and (str(t["repo"]).lower(), t["change_id"]) in merged} for t in targets]
 
 
 def registry_snapshot() -> tuple[Optional[dict[str, Any]], Any]:

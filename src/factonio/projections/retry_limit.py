@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
+from ..foundation.retry_decision import is_reviewed
 from ..foundation.vocabulary import ASSESS_PHASE, HOLDOUT_REDACTED
 from ..metrics.workstream_summary import block_display
 from ..verification.findings_ledger import (
@@ -25,15 +26,15 @@ from ..verification.findings_ledger import (
 from ..verification.panel import classify_phase_from_card, parse_unit_slug
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
-    assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, decision_effect,
-    ledger_open_code_ids, newest_assessment, newest_build_rejected, newest_run_id, owner_reason_required, parse_amendment_stamp,
+    assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, decided_assessment, decision_effect,
+    governing_decision, ledger_open_code_ids, newest_assessment, newest_build_rejected, newest_run_id, owner_reason_required, parse_amendment_stamp,
     parse_retry_decision_stamp, retry_allowance, retry_choice_failures,
 )
 from ..verification.rounds import board_order
 from ..verification.retry_charges import NO_RECORDS, RetryRecords, build_budget, epoch_charges, unit_retries
 from . import actions
 from .served import served_text
-from .workstream_units import Attempt, card_view, epoch_ms, round_clock, safe_card_id
+from .workstream_units import Attempt, card_stage, card_view, epoch_ms, round_clock, safe_card_id
 
 Card = Mapping[str, Any]
 
@@ -159,6 +160,24 @@ def _after_round(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> Optional[int]
     return next((n for n, b in enumerate(builds, start=1) if str(b["id"]) == build_id), None)
 
 
+def assessments_after(inp: Optional[RetryInputs]) -> dict[str, list[tuple[str, str]]]:
+    """``{Build id: [(assessment Card id, its stage status), ...]}`` in board order: every live assessment under the
+    Build it was created for (its idempotency key), repeated ones included; one that finished without a usable result
+    reads ``warn``."""
+    out: dict[str, list[tuple[str, str]]] = {}
+    if inp is None:
+        return out
+    for card in board_order([t for t in inp.tasks if classify_phase_from_card(t) == ASSESS_PHASE and _status(t) != "archived"]):
+        cid = str(card.get("id"))
+        key, status = inp.keys.get(cid) or "", card_stage(card)
+        if status == "pass" and assessment_handoff_failures(assessment_metadata(inp.runs.get(cid)),
+                                                            ledger_open_code_ids(card.get("body"))):
+            status = "warn"
+        if key.startswith("retry-assessment:"):
+            out.setdefault(key.rsplit(":", 1)[-1], []).append((cid, status))
+    return out
+
+
 def _inventory(items: Sequence[Any], roots: Sequence[str]) -> tuple[list[dict[str, Any]], bool]:
     rows, cut = [], len(items) > ROWS_MAX
     for item in items[:ROWS_MAX]:
@@ -184,10 +203,17 @@ class _Result(NamedTuple):
     failures: dict[str, list[str]]  # choice -> `retry_choice_failures`
 
 
-def _result(ctx: _Ctx, card: Card, builds: Sequence[Card]) -> _Result:
+def _outcome_metadata(ctx: _Ctx, card: Card, unit: Optional[str]) -> dict[str, Any]:
+    """The `assessment_metadata` that governs assessment ``card``: until the owner decides on it its newest run's, then the
+    one that decision was made on (`decided_assessment`), never a later run's (``{}`` once that run is gone)."""
+    decision = governing_decision([r for r in ctx.inp.decisions or () if r.get("card_id") == card["id"]], unit)
+    return assessment_metadata(ctx.inp.runs.get(str(card["id"]))) if decision is None else decided_assessment(decision, ctx.inp.runs)
+
+
+def _result(ctx: _Ctx, card: Card, unit: Optional[str], builds: Sequence[Card]) -> _Result:
     """The assessment Card's `RetryAssessmentV2`: outcome, why, recommendation and inventory only from a valid
     handoff (`assessment_handoff_failures`), the inventory only when complete (`retry_choice_failures`)."""
-    meta = assessment_metadata(ctx.inp.runs.get(str(card["id"])))
+    meta = _outcome_metadata(ctx, card, unit)
     ids = ledger_open_code_ids(card.get("body"))
     usable = not assessment_handoff_failures(meta, ids)
     failures = {c: retry_choice_failures(meta, ids, c) for c in OUTCOMES}
@@ -209,16 +235,25 @@ _QUIET: dict[str, tuple[str, str, str]] = {
 }
 
 
+def _found(result: Optional[_Result], mode: Optional[str]) -> Optional[tuple[str, Optional[int]]]:
+    """What a finished assessment recommends, and how many violations a complete fix must fix (``None`` for another
+    outcome); ``None`` without a usable result."""
+    if result is None or not result.usable or result.outcome is None:
+        return None
+    return _lower(result.outcome, mode), result.violations if result.outcome == "complete_fix" else None
+
+
 def _assessment_words(card: Optional[Card], result: Optional[_Result], used: int, mode: Optional[str],
                       block: Optional[str]) -> tuple[str, str, str]:
     """``(status, label, sentence)`` while the assessment Card is not done (``assessment``) or once it is
     (``owner_decision``)."""
     if card is not None and _status(card) == "done":
-        if result is None or not result.usable or result.outcome is None:
+        found = _found(result, mode)
+        if found is None:
             return "warn", UNUSABLE_LABEL, UNUSABLE_SENTENCE
-        lead = f"It lists {result.violations} violations for that Build to fix. " \
-            if result.outcome == "complete_fix" else ""
-        return "warn", f"Recommends {_lower(result.outcome, mode)}", f"{lead}No Build starts until you decide."
+        recommends, violations = found
+        lead = "" if violations is None else f"It lists {violations} violations for that Build to fix. "
+        return "warn", f"Recommends {recommends}", f"{lead}No Build starts until you decide."
     if _status(card) == "running":
         return "running", "Running", f"It reviews why {used} Retries did not pass. {_FINISH}"
     if block == "needs_input":
@@ -228,9 +263,10 @@ def _assessment_words(card: Optional[Card], result: Optional[_Result], used: int
     return "pending", "Queued", f"It starts when a worker is free. {_FINISH}"
 
 
-def _decided_words(state: str, choice: str, n: int, limit: Optional[int], amended: bool, mode: Optional[str],
-                   block: Optional[str]) -> tuple[str, str, str]:
+def _decided_words(state: str, decision: Optional[Mapping[str, Any]], n: int, limit: Optional[int], amended: bool,
+                   mode: Optional[str], block: Optional[str]) -> tuple[str, str, str]:
     """``(status, label, sentence)`` of the three states a recorded decision governs."""
+    choice = str((decision or {}).get("choice"))
     chose, directed = f"You chose: {_lower(choice, mode)}", decision_effect(mode, choice) == "directed_build"
     if state == "stopped":
         return "skipped", chose, ("No Build follows your decision: it records no reason to direct one." if directed
@@ -242,7 +278,7 @@ def _decided_words(state: str, choice: str, n: int, limit: Optional[int], amende
     if state == "amendment":
         return "pending", chose, "No Build starts until the amendment is done. Then the Retry limit starts fresh."
     if directed:
-        return "pass", chose, (f"Build allowed: it follows your reason, with no amendment, under a fresh limit of "
+        return "pass", chose, (f"Build allowed: it follows your {'instructions' if is_reviewed(decision) else 'reason'}, with no amendment, under a fresh limit of "
                                f"{limit} Retries.")
     if choice == "complete_fix" or not amended:
         return "pass", "You chose: one more Build", (f"This is the one Build your decision allows. It must fix all {n} "
@@ -262,8 +298,39 @@ def _words(state: str, *, card: Optional[Card], result: Optional[_Result], decis
         return _QUIET[state]
     if state in ("assessment", "owner_decision"):
         return _assessment_words(card, result, used, mode, block)
-    return _decided_words(state, str((decision or {}).get("choice")), result.violations if result else 0, limit,
+    return _decided_words(state, decision, result.violations if result else 0, limit,
                           amended, mode, block)
+
+
+def blocked_reason(state: str, sentence: str, *, card: Optional[Card], result: Optional[_Result],
+                   decision: Optional[Mapping[str, Any]], used: int, mode: Optional[str], block: Optional[str]) -> Optional[str]:
+    """Why a featured ``state`` holds its Unit, for a reader who sees neither the step's title nor its label: the Retry
+    assessment and the choice are named. What the Unit's status line says of it (the limit, an assessment that is blocked)
+    is left out. ``None`` for a state that is not featured."""
+    if state not in FEATURED:
+        return None
+    if state == "amendment":
+        chose = f"You chose {_lower(str((decision or {}).get('choice')), mode)}."
+        if block is None:
+            return f"{chose} No Build starts until its amendment is done. Then the Retry limit starts fresh."
+        held = "needs your input" if block == "needs_input" else "is blocked"
+        return f"{chose} Its amendment {held}. No Build starts until it is done."
+    if state == "not_started":
+        return f"The Retry assessment starts when the orchestrator next asks for a Build. {_FINISH}"
+    if state == "assessment":
+        if _status(card) == "running":
+            return f"The Retry assessment reviews why {used} {'Retry' if used == 1 else 'Retries'} did not pass. {_FINISH}"
+        return f"The Retry assessment starts when a worker is free. {_FINISH}" if block is None else \
+            "No Build starts until the Retry assessment finishes and you decide."
+    if state == "owner_decision":
+        found = _found(result, mode)
+        if found is None:
+            return f"The Retry assessment finished without a usable result. {UNUSABLE_SENTENCE}"
+        recommends, violations = found
+        says = f"recommends {recommends}" if violations is None else \
+            f"lists {violations} violation{'' if violations == 1 else 's'} for one more Build to fix"
+        return f"The Retry assessment {says}. No Build starts until you decide."
+    return sentence
 
 
 def _choice_reason(choice: str, result: _Result, newest: bool, mode: Optional[str]) -> Optional[str]:
@@ -361,12 +428,12 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
     else:
         decision = None
     amendment = _amendment(ctx, decision, unit)
-    result = _result(ctx, card, builds) if card is not None else None
+    result = _result(ctx, card, unit, builds) if card is not None else None
     used, limit = int((entry or {}).get("retries") or 0), ctx.inp.max_retries
+    block = _block(ctx, amendment if state == "amendment" else card)
     status, label, sentence = _words(state, card=card, result=result, decision=decision, used=used, limit=limit,
                                      amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit),
-                                     mode=ctx.inp.mode, directed=directed,
-                                     block=_block(ctx, amendment if state == "amendment" else card))
+                                     mode=ctx.inp.mode, directed=directed, block=block)
     detail = {"state": state, "status": status, "label": label, "sentence": sentence, "featured": state in FEATURED,
               "assessment": result.served if result is not None else None,
               "decision": _decision(ctx, decision) if decision is not None else None,
@@ -379,7 +446,8 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
             "used": used, "limit": limit, "outcome": result.outcome if result else None,
             "recommendation": result.served["recommendation"] if result else None} \
         if card is not None and state in ("assessment", "owner_decision") else None
-    return {"build_id": str(builds[-1]["id"]), "detail": detail, "actions": acts, "item": item,
+    reason = blocked_reason(state, sentence, card=card, result=result, decision=decision, used=used, mode=ctx.inp.mode, block=block)
+    return {"build_id": str(builds[-1]["id"]), "detail": detail, "actions": acts, "item": item, "blocked_reason": reason,
             "live": None if live is None else {"badge": "Assessing" if state == "assessment" else "Amending",
                                                "card_id": str(live["id"])}}
 
@@ -387,7 +455,7 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
 def unit_views(inp: Optional[RetryInputs], workstream: str, cards: Sequence[Card], attempts: Mapping[str, Attempt],
                roots: Sequence[str] = ()) -> dict[str, dict[str, Any]]:
     """Each stamped Unit's (the implicit one too) Retry-limit view, keyed by its newest Build Card id (the served
-    Unit holding that Card carries it): ``{build_id, detail, actions, item, live}``. Empty without inputs or while the
+    Unit holding that Card carries it): ``{build_id, detail, actions, item, blocked_reason, live}``. Empty without inputs or while the
     Decision Trail is unreadable (unknown evidence authorizes nothing)."""
     if inp is None or inp.decisions is None or inp.receipts is None:
         return {}

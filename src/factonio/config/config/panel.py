@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ...foundation.store_kanban import get_root_hermes_home_path, normalize_reasoning_effort
 from ...foundation.validators import single_line
@@ -67,13 +67,20 @@ def coerce_panel_list(raw: Any) -> Optional[list[Any]]:
     return None
 
 
+def active_config_reader() -> Callable[[], Any]:
+    """Hermes's reader of the active ``config.yaml``, imported when asked for and never cached. Without one this raises
+    ``ImportError``, apart from a failed read: each caller decides what either means. It lives here because this package
+    imports this module, never the reverse."""
+    from hermes_cli.config import load_config_readonly
+
+    return load_config_readonly
+
+
 def read_aux_panel() -> Optional[list[Any]]:
     """Read ``auxiliary.factonio_verify_panel`` raw (Hermes's aux-slot reader drops list values)."""
     candidates: list[Any] = []
     try:
-        from hermes_cli.config import load_config_readonly
-
-        cfg = load_config_readonly() or {}
+        cfg = active_config_reader()() or {}
         if isinstance(cfg, dict):
             candidates.append((cfg.get("auxiliary") or {}).get(VERIFY_PANEL_AUX_KEY))
     except Exception:

@@ -336,7 +336,7 @@ class GitLabForgeAdapter:
         if state is None:
             raise ForgeError(f"glab api returned an unknown merge request state {mr.get('state')!r}")
         head_sha = forge_sha(mr.get("sha"), "sha")
-        summary = _mr_summary(mr)
+        summary, refs = _mr_summary(mr), dict_field(mr, "diff_refs")
         return ChangeState(
             forge=self.id, change_id=iid, state=state, head_sha=head_sha, head_branch=summary.head_branch,
             base_branch=summary.base_branch, draft=summary.draft,
@@ -350,6 +350,7 @@ class GitLabForgeAdapter:
             source_repo=summary.source_repo or self._project_path(repo, summary.source_project_id),
             target_repo=summary.target_repo, source_project_id=summary.source_project_id,
             target_project_id=summary.target_project_id, fits_base=_fits_base(mr),
+            diff_base_sha=full_sha_or_none(refs.get("base_sha")) if refs.get("head_sha") == mr.get("sha") else None,
         )
 
     def _project_path(self, repo: RepoIdentity, project_id: Optional[int]) -> Optional[str]:

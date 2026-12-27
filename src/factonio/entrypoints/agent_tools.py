@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, cast
 
 from ..config.config import (
     PLUGIN_ID,
+    active_config_reader,
     in_worker_context,
     is_worker_profile,
     resolve_merge_policy,
@@ -23,7 +24,7 @@ from ..projections.interventions import parse_run_id
 from ..trail import log_decision
 from .agent_tools_common import json_err, json_ok, passthrough, present, strict_int, ToolSpec
 from .agent_tools_delivery import (
-    approved_landing, dispatch_delivery, domain_refuses, inspected_restriction, promptable, resolve_call, ResolvedCall,
+    approved_landing, bound_gate, dispatch_delivery, domain_refuses, inspected_restriction, promptable, resolve_call, ResolvedCall,
 )
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
@@ -45,6 +46,7 @@ from .agent_tools_policy import (
     MAX_PENDING_ESCALATIONS,
     needs_approval,
     OWNER_SURFACE,
+    OWNER_UNIT_SURFACE,
     POLICY_GATED_TOOLS,
     registered_entry,
     strict_flag,
@@ -89,7 +91,7 @@ from .agent_tools_workflow import (
 
 if TYPE_CHECKING:
     from ..orchestrator import define_guardrails
-    from ..verification.delivery_target import DeliveryDecision
+    from ..verification.delivery_target import DeliveryDecision, DeliveryRoute
 
 logger = logging.getLogger("factonio.agent_tools")
 
@@ -177,10 +179,9 @@ _SPAWN_MERGE_ONLY_BUILD_TOOL = ToolSpec(
 def _tool_change_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     """The read-only gate plus ``merge_restriction``: what consent landing still needs, never consent itself."""
     found = inspected_restriction(args, _trail_context(args)["workstream"], effective_tool_policy)
-    unavailable = found.pop("unavailable", None)
-    if unavailable is not None:
-        return {"ok": False, "refused": True, "ready_to_merge": False, "error": unavailable, **found}
-    return {**_inspect_gate(args, **kwargs), **found}
+    trail = _domain_trail_kwargs(args, kwargs.get("plugin_ctx"))
+    bound = bound_gate(found, args, card_id=trail["card_id"], actor=trail["actor"])
+    return bound if bound is not None else {**_inspect_gate(args, **kwargs), **found}
 
 
 def _inspect_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -292,9 +293,7 @@ def _as_approved(decision: DeliveryDecision) -> DeliveryDecision:
 def _approvals_off() -> bool:
     """``approvals.mode`` is ``off`` (YAML ``off`` loads as ``False``); unreadable or unknown values fail closed."""
     try:
-        from hermes_cli.config import load_config_readonly
-
-        approvals = load_config_readonly().get("approvals") or {}
+        approvals = active_config_reader()().get("approvals") or {}
         mode = approvals.get("mode", "manual") if isinstance(approvals, dict) else None
     except Exception:
         return True
@@ -314,15 +313,22 @@ def _yolo_active() -> bool:
         return True
 
 
-def _unattended_session() -> bool:
+def _session_reader() -> Callable[..., str]:
+    """Hermes's session context for the two consent checks below; routing reads its own in `kanban_subscribe`."""
     from gateway.session_context import get_session_env
+
+    return get_session_env
+
+
+def _unattended_session() -> bool:
     from gateway.session_finite import finite_turn_required
 
+    read_session = _session_reader()
     if finite_turn_required() is True:
         return True
-    if truthy(get_session_env("HERMES_SINGLE_QUERY_SESSION")) or truthy(get_session_env("HERMES_CRON_SESSION")):
+    if truthy(read_session("HERMES_SINGLE_QUERY_SESSION")) or truthy(read_session("HERMES_CRON_SESSION")):
         return True
-    return get_session_env("HERMES_SESSION_PLATFORM").strip().lower() in UNATTENDED_PLATFORMS
+    return read_session("HERMES_SESSION_PLATFORM").strip().lower() in UNATTENDED_PLATFORMS
 
 
 def _interactive_human() -> bool:
@@ -331,13 +337,13 @@ def _interactive_human() -> bool:
     try:
         if _unattended_session():
             return False
-        from gateway.session_context import get_session_env
         from tools.approval_context import is_local_interactive_session, is_viewer_turn_with_approver
 
+        read_session = _session_reader()
         if is_local_interactive_session() or is_viewer_turn_with_approver():
             return True
         markers = ("HERMES_INTERACTIVE", "HERMES_GATEWAY_SESSION", "HERMES_EXEC_ASK")
-        return any(truthy(os.environ.get(m)) for m in markers) or bool(get_session_env("HERMES_SESSION_PLATFORM").strip())
+        return any(truthy(os.environ.get(m)) for m in markers) or bool(read_session("HERMES_SESSION_PLATFORM").strip())
     except Exception:
         return False
 
@@ -346,13 +352,15 @@ def _resolved(tool_name: str, args: dict[str, Any]) -> ResolvedCall:
     return resolve_call(tool_name, args, _trail_context(args)["workstream"], effective_tool_policy)
 
 
-def _owner_hint(tool_name: str, bound: bool = False) -> str:
-    """Where the owner does it directly; nothing for a bound route, which no owner surface delivers yet."""
-    return "" if bound else f" The owner runs {OWNER_SURFACE[tool_name]}."
+def _owner_hint(tool_name: str, route: Optional[DeliveryRoute] = None) -> str:
+    """Where the owner does it directly; nothing for a bound route that no owner surface delivers yet."""
+    if route is None or not route.bound:
+        return f" The owner runs {OWNER_SURFACE[tool_name]}."
+    return f" The owner runs {OWNER_UNIT_SURFACE[tool_name]}." if route.stage == "unit" else ""
 
 
-def _blocked(tool_name: str, reason: str, bound: bool = False) -> dict[str, Any]:
-    return {"action": "block", "message": f"BLOCKED: {tool_name} {reason}.{_owner_hint(tool_name, bound)}"}
+def _blocked(tool_name: str, reason: str, route: Optional[DeliveryRoute] = None) -> dict[str, Any]:
+    return {"action": "block", "message": f"BLOCKED: {tool_name} {reason}.{_owner_hint(tool_name, route)}"}
 
 
 def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
@@ -374,7 +382,7 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
         return None
     if gate == "block":
         return _blocked(tool_name, f"needs human approval ({route.policy_field}: ask) but this session has approvals "
-                                   "off, YOLO active, or no interactive human to approve it", route.bound)
+                                   "off, YOLO active, or no interactive human to approve it", route)
     if decision is None:
         return {"action": "block", "message": (
             f"BLOCKED: {tool_name} under {route.policy_field}: ask needs a registered repo, a full 40/64-hex "
@@ -615,7 +623,7 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[D
         raise PermissionError(
             f"{tool_name} refused: {route.policy_field} {why} "
             f"for this exact call (repo, target, Workstream, branches, head SHA and every method/title/flag argument; "
-            f"approvals are one-shot and expire after {int(ESCALATION_TTL_SECONDS)}s).{_owner_hint(tool_name, route.bound)}")
+            f"approvals are one-shot and expire after {int(ESCALATION_TTL_SECONDS)}s).{_owner_hint(tool_name, route)}")
     return decision
 
 

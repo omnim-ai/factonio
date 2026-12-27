@@ -407,7 +407,7 @@ describe('Unit Inspector', () => {
     expect(stagePanel(again(m)).props['data-stage']).toBe('ai_verification')
     tree = at(mountArea('page'), `${INSPECT}&unit=pr%3A42`)
     const hist = get(tree, byAttr('data-section', 'history'))
-    expect(findAll(hist, hasCls('fc2-round')).map(h => normText(get(h.node, hasCls('fc2-round-head'))))).toEqual(['Round 1 15m 0s verify-code: reject', 'Round 2'])
+    expect(findAll(hist, hasCls('fc2-round')).map(h => normText(get(h.node, hasCls('fc2-round-head'))))).toEqual(['Round 1 15m 0s Code Check: reject', 'Round 2'])
     expect(findAll(hist, hasCls('fc2-card')).map(h => h.node.props['data-id'])).toEqual(['t_build1', 't_code1', 't_build2'])
     // Decisions: the server unit filter's rows as served (newest first); no client filtering by card.
     expect(findAll(get(tree, byAttr('data-section', 'decisions')), hasCls('fc2-decision')).map(h => h.node.props['data-id'])).toEqual(['d_3', 'd_other', 'd_1'])
@@ -720,7 +720,7 @@ describe('Unit Inspector', () => {
     fire(find(tree, byAttr('data-action', 'back-to-work')))
     expect(env.navigations.at(-1)).toBe('/factonio?tab=work')
     env3()
-    expect(normText(get(at(mountArea('page'), `${INSPECT}&unit=pr%3A99`), byAttr('data-empty', 'not-found')))).toBe('That unit is not in this workstream Back to Work')
+    expect(normText(get(at(mountArea('page'), `${INSPECT}&unit=pr%3A99`), byAttr('data-empty', 'not-found')))).toBe('That unit is not in this workstream Open the Workstream Back to Work')
     env3(LOADING)
     expect(get(get(at(mountArea('page'), INSPECT), hasCls('fc2-inspector')), hasCls('fc2-state')).props['data-state']).toBe('loading')
     env3(ok(detailOf()), ['v2_inbox'])

@@ -19,7 +19,7 @@ from ..foundation.store_kanban import (
     load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns, task_workstream,
 )
 from ..foundation.validators import is_full_sha, parse_forge_repo_spec
-from ..foundation.vocabulary import VERIFY_PHASES
+from ..foundation.vocabulary import VERIFY_PHASES, on_fork
 from ..trail import query_decisions_in_append_order
 from ..verification.panel import card_targets, parse_panel_tag, parse_unit_slug
 from ..verification.panel_parts.stamps import classify_phase
@@ -49,7 +49,7 @@ def published_branches(rows: Sequence[Mapping[str, Any]], pr_number: int) -> dic
     for row in rows:
         ev = row["evidence"]
         if row["decision"] == "publish_change" and row.get("result") == "published" \
-                and ev.get("change_id") == pr_number and isinstance(ev.get("branch"), str):
+                and not on_fork(ev) and ev.get("change_id") == pr_number and isinstance(ev.get("branch"), str):
             links.setdefault(ev["branch"], []).append((str(ev.get("head_sha") or "").lower(),
                                                        str(ev.get("base_branch") or "")))
     return links
@@ -98,7 +98,9 @@ class LandingRound:
     ``row``: that round's `trail.db` row (``None``: none); ``round_ids``: the subject's active rounds, newest first;
     ``retired``: every round it recorded is superseded; ``cards``: the target's Verify Cards not proven another
     Unit's (``foreign``); ``replaced``: when the round is a Panel, the Cards among them of the subject's other recorded
-    Panels; ``needs_head``: the round names no head although an earlier one of the subject did."""
+    Panels; ``outdated``: when the round proves an integration stage, the Cards of the subject's rounds recorded for
+    another stage, binding or base commit; ``needs_head``: the round names no head although an earlier one of the
+    subject did."""
 
     readable: bool = True
     refusal: Optional[str] = None
@@ -110,6 +112,7 @@ class LandingRound:
     retired: bool = False
     cards: CardRuns = field(default_factory=list)
     foreign: frozenset[str] = frozenset()
+    outdated: frozenset[str] = frozenset()
     replaced: frozenset[str] = frozenset()
     on_board: frozenset[str] = frozenset()
     needs_head: bool = False
@@ -188,6 +191,17 @@ def _replaced_panel_cards(record: RoundRecord, recorded: Sequence[RoundRecord], 
     return frozenset(str(t["id"]) for t, _ in cards if (parse_panel_tag(t.get("body")) or {}).get("panel_id") in others)
 
 
+_PROOF_TERMS = ("stage", "binding_revision", "base_branch", "base_sha")
+
+
+def _outdated_cards(record: RoundRecord, recorded: Sequence[RoundRecord]) -> frozenset[str]:
+    if record.evidence.get("stage") not in ("unit", "combined"):
+        return frozenset()
+    terms = [record.evidence.get(k) for k in _PROOF_TERMS]
+    old = {card for r in recorded if [r.evidence.get(k) for k in _PROOF_TERMS] != terms for card in r.card_ids}
+    return frozenset(old.difference(record.card_ids))
+
+
 def _governed(subject: RoundSubject, records: Sequence[RoundRecord], facts: Sequence[SubjectCard], found: LandingRound,
               rows: Mapping[str, Mapping[str, Any]]) -> LandingRound:
     """``found`` with the subject's governing round (`governing_round`)."""
@@ -200,5 +214,6 @@ def _governed(subject: RoundSubject, records: Sequence[RoundRecord], facts: Sequ
     headless = not record.evidence.get("head_sha") and any(is_full_sha(r.evidence.get("head_sha")) for r in active)
     return replace(found, problem=mixed_roster(record, facts), row=rows[record.decision_id],
                    linked=record.linked_change is not None, needs_head=headless,
+                   outdated=_outdated_cards(record, recorded),
                    replaced=_replaced_panel_cards(record, recorded, found.cards),
                    round_ids=tuple(r.decision_id for r in reversed(active)))

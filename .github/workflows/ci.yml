@@ -176,11 +176,14 @@ jobs:
         working-directory: hermes-agent
         run: uv sync --locked --python 3.14 --group dev
       - name: Install coverage into the Hermes runtime
-        run: uv pip install --python "${{ github.workspace }}/hermes-agent/.venv/bin/python" coverage==7.8.0
+        run: uv pip install --python "${{ github.workspace }}/hermes-agent/.venv/bin/python" coverage==7.18.0
       - name: Run Factonio test suite shard under coverage (isolated HERMES_HOME)
         working-directory: factonio
         env:
           PYTHONPATH: ${{ github.workspace }}/hermes-agent
+          # The compiled tracer, or coverage stops with an error: a release without a wheel for this Python silently falls
+          # back to one in pure Python that takes several times as long.
+          COVERAGE_CORE: ctrace
           # Coverage data stays outside the checkout so the harness's read-only probes see a clean tree.
           COV_DIR: ${{ runner.temp }}/factonio-coverage
           # tests/test_owner_cli_e2e.py and tests/test_v2_resources.py fail instead of skipping their owner-context flows.
@@ -418,7 +421,7 @@ jobs:
           COV_DIR: ${{ runner.temp }}/factonio-coverage
         run: |
           for shard in {1..6}; do test -s "$COV_DIR/coverage.shard-$shard"; done
-          uv run --no-project --with coverage==7.8.0 python tools/run_tests.py \
+          uv run --no-project --with coverage==7.18.0 python tools/run_tests.py \
             --combine-coverage-dir "$COV_DIR" --coverage-json "$COV_DIR/coverage.json"
           # Fail closed unless the report measured production files inside this checkout.
           python3 - "$COV_DIR/coverage.json" <<'PY'
@@ -450,23 +453,30 @@ jobs:
           if [ -n "$BASE" ]; then export FACTONIO_BASE_REF="$BASE"; fi
           FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json" python3 tools/code_health_check.py --json
       # Advisory only: neither step can fail the job, and only the fetch sees the token.
-      - name: Fetch test timings of the last five successful main runs
+      - name: Fetch test timings of the last five successful main runs and of the tested base
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ids=$(timeout 30 gh run list -R "$GITHUB_REPOSITORY" -w ci.yml -b main -e push -s success -L 5 \
-            --json databaseId -q '.[].databaseId') || ids=""
-          for id in $ids; do
-            timeout 30 gh run download "$id" -R "$GITHUB_REPOSITORY" -p 'coverage-shard-*' -D "$RUNNER_TEMP/main-runs/$id" \
-              || echo "No timings from run $id"
-          done
+          runs() {
+            timeout 30 gh run list -R "$GITHUB_REPOSITORY" -w ci.yml -b main -e push -s success "$@" \
+              --json databaseId -q '.[].databaseId' || true
+          }
+          fetch() {
+            timeout 30 gh run download "$1" -R "$GITHUB_REPOSITORY" -p 'coverage-shard-*' -D "$2" || echo "No timings from run $1"
+          }
+          for id in $(runs -L 5); do fetch "$id" "$RUNNER_TEMP/main-runs/$id"; done
+          # What this run tested is the merge's first parent; the event's base SHA can be older.
+          base=$(git -C factonio rev-parse --verify 'HEAD^1') || exit 0
+          for id in $(runs -L 1 -c "$base"); do fetch "$id" "$RUNNER_TEMP/base-run"; done
       - name: Report test time and lost checks
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         continue-on-error: true
         working-directory: factonio
-        run: python3 tools/test_time.py "$RUNNER_TEMP/factonio-coverage" "$RUNNER_TEMP"/main-runs/*/ | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          python3 tools/test_time.py "$(git rev-parse 'HEAD^1')" "$RUNNER_TEMP/base-run" "$RUNNER_TEMP/factonio-coverage" \
+            "$RUNNER_TEMP"/main-runs/*/ | tee -a "$GITHUB_STEP_SUMMARY"
 
   result:
     name: CI passed
