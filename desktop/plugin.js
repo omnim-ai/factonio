@@ -2691,21 +2691,28 @@ function fromBody(status, body) {
 var HOST_MESSAGE_RE = /^(\d{3}):\s?([\s\S]*)$/;
 var IPC_PREFIX_RE = /^Error invoking remote method '[^']+': (?:Error:\s*)?/;
 function parseV2Error(err) {
+  const reply = replyOf(err);
+  return reply === null ? NETWORK : fromBody(reply.status, reply.body);
+}
+function isV2Refusal(err) {
+  const body = replyOf(err)?.body;
+  const detail = isRecord(body) ? body["detail"] : undefined;
+  return isRecord(detail) && nonBlank(detail["code"]) && nonBlank(detail["message"]);
+}
+function replyOf(err) {
   if (!isRecord(err))
-    return NETWORK;
-  return isHttpStatus(err["status"]) ? harnessRejection(err["status"], err["body"]) : hostError(err);
+    return null;
+  return isHttpStatus(err["status"]) ? harnessReply(err["status"], err["body"]) : hostReply(err);
 }
-function harnessRejection(status, raw) {
+function harnessReply(status, raw) {
   const body = typeof raw === "string" ? parseJson(raw) ?? raw : raw;
-  return fromBody(status, isRecord(body) ? body : { detail: body });
+  return { status, body: isRecord(body) ? body : { detail: body } };
 }
-function hostError(err) {
+function hostReply(err) {
   const match = typeof err["message"] === "string" ? HOST_MESSAGE_RE.exec(err["message"].replace(IPC_PREFIX_RE, "")) : null;
   const fromMessage = match ? Number(match[1]) : null;
   const status = isHttpStatus(err["statusCode"]) ? err["statusCode"] : fromMessage;
-  if (!isHttpStatus(status))
-    return NETWORK;
-  return fromBody(status, match ? parseJson(match[2] ?? "") : undefined);
+  return isHttpStatus(status) ? { status, body: match ? parseJson(match[2] ?? "") : undefined } : null;
 }
 var QUERY_PARAMS = {
   events: ["since", "wait"],
@@ -2914,7 +2921,7 @@ function receiptOf(kind, result) {
 var planReceiptOf = (action, result) => action.kind === "plan_decision" ? planReceipt(action.pins["choice"], result) : null;
 function failureOf(action, err) {
   const error = parseV2Error(err);
-  return action.kind === "plan_decision" && (error.status === null || error.code === "server_error") ? { ...error, message: PLAN_UNCONFIRMED } : error;
+  return action.kind === "plan_decision" && !isV2Refusal(err) ? { ...error, message: PLAN_UNCONFIRMED } : error;
 }
 function announceGate(action, result) {
   const r = typeof result === "object" && result !== null ? result : {};

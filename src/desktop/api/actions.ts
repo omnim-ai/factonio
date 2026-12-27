@@ -17,7 +17,7 @@ import { getOrCreate } from './registry'
 import { scopeOf, useScopeOf } from './scope'
 import { Settlements, offersAction } from './settlement'
 import type { Settled } from './settlement'
-import { STATUS_KEY, V2_KEY, parseV2Error } from './v2'
+import { STATUS_KEY, V2_KEY, isV2Refusal, parseV2Error } from './v2'
 import type { V2ClientError } from './v2'
 
 export { actionId } from './actionOffer'
@@ -128,10 +128,10 @@ export function receiptOf(kind: string, result: unknown): string {
 /** The receipt of a plan choice whose answer names its saved decision; null for any other action or answer. */
 const planReceiptOf = (action: ActionV2, result: unknown): string | null => (action.kind === 'plan_decision' ? planReceipt(action.pins['choice'], result) : null)
 
-/** Why a post failed. A plan choice Factonio did not answer itself may still have been recorded. */
+/** Why a post failed. A plan choice without Factonio's own refusal may still have been recorded. */
 function failureOf(action: ActionV2, err: unknown): V2ClientError {
   const error = parseV2Error(err)
-  return action.kind === 'plan_decision' && (error.status === null || error.code === 'server_error') ? { ...error, message: PLAN_UNCONFIRMED } : error
+  return action.kind === 'plan_decision' && !isV2Refusal(err) ? { ...error, message: PLAN_UNCONFIRMED } : error
 }
 
 /** An owner gate's served outcome; a request still waiting for its Define Card is a warning that says why. */
