@@ -16,11 +16,12 @@ from ..metrics.build_progress_evidence import build_progress_for_cards
 from ..metrics.card_activity import default_runs_root
 from ..metrics.ready_guard import Scope
 from ..foundation.shared_reads import StoreChangedError
-from ..foundation.store_kanban import resolve_kanban_db_path
+from ..foundation.store_kanban import board_file, open_board_ro, resolve_kanban_db_path
 from ..foundation.vocabulary import StateUnknown
 from ..runtime.watchdog import status_findings
 from ..summaries import enqueue_best_effort
 from ..trail import query_decisions_by_name, record_transition
+from ..trail.store import parse_iso
 from ..verification.panel import recorded_panel_roster
 from . import ready_guard
 from .common import facade
@@ -257,13 +258,23 @@ def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, A
 
 
 def governing_scope(workstream: str, board: Optional[str]) -> Scope:
-    """`pause.governed_scope` for the held Ready Cards of the dispatch tick and status: ``unknown`` instead of raising."""
-    from .pause import governed_scope
+    """Whether the Workstream lives on ``board`` and is not paused, for its held Ready Cards (dispatch tick and status), by
+    `pause.governed_pause_snapshot`'s state read and store checks. ``unknown`` when no Trail row names its board or the
+    state cannot be established; never raises for either."""
+    from .pause import board_errors, read_state, require_writable
 
     try:
-        return governed_scope(workstream, board=board)
+        with board_errors(workstream), open_board_ro(board) as conn:
+            require_writable(workstream)
+            state = read_state(conn, workstream)
+            here = board_file(conn)
+        row = state["decision"]
+        resumed_at = None if row is None else parse_iso(str(row["ts"])).timestamp()
     except (StateUnknown, ValueError, sqlite3.Error, OSError):
         return Scope("unknown")
+    if state["board"] is None or here is None:
+        return Scope("unknown")
+    return Scope("closed" if state["paused"] or state["board"] != here else "open", resumed_at)
 
 
 def listed_paused(workstreams: Sequence[str], board: Optional[str] = None) -> dict[str, Optional[bool]]:

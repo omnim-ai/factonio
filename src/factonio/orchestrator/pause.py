@@ -7,7 +7,7 @@ but no Trail row, or when an open hold Card has no pause behind it. `card_refusa
 pause check of the single Card creation point (`store_kanban.create_workstream_task`, under `kanban_spawn_lock`).
 One unassigned, ``blocked`` hold Card per pause (``[pause] <workstream>``), on the board the pause entry records,
 parents the queued Cards the owner's pause linked, so Hermes's dependency gate keeps them unstarted until the owner's
-resume completes it. No hook acts on any of this (the dispatch tick only reads `governed_scope`): only the owner's
+resume completes it. No hook acts on any of this (the dispatch tick only reads the state): only the owner's
 `pause` / `resume` (`orchestrator.pause_actions`) write the board, through public `hermes_cli.kanban_db` functions.
 """
 
@@ -74,7 +74,6 @@ from ..verification.pause import (
     review_href,
     settled_state,
 )
-from ..metrics.ready_guard import Scope
 from .pause_owner import WorkstreamArchived, archived, listed_holds
 
 _COLS = (f"id, title, status, assignee, body, skills, idempotency_key, branch_name, workspace_path, created_at, "
@@ -575,20 +574,6 @@ def governed_pause_snapshot(workstream: str, *, board: Optional[str] = None
     return {"decision_id": row["id"], "paused_at_ms": int(parse_iso(str(row["ts"])).timestamp() * 1000),
             "actor": row.get("actor"), "why": row.get("why"), "running": running, "held": held,
             "forge_operations": forge, "review_href": review_href(workstream)}, governing
-
-
-def governed_scope(workstream: str, *, board: Optional[str] = None) -> Scope:
-    """Whether the Workstream lives on ``board`` and is not paused, by `governed_pause_snapshot`'s state read and store
-    checks. ``unknown`` when no Trail row names its board; `StateUnknown` when the state cannot be established."""
-    with board_errors(workstream), open_board_ro(board) as conn:
-        require_writable(workstream)
-        state = read_state(conn, workstream)
-        here = board_file(conn)
-    if state["board"] is None or here is None:
-        return Scope("unknown")
-    row = state["decision"]
-    return Scope("closed" if state["paused"] or state["board"] != here else "open",
-                 None if row is None else parse_iso(str(row["ts"])).timestamp())
 
 
 def listed_states(workstreams: Sequence[str], *, board: Optional[str] = None) -> dict[str, Optional[bool]]:

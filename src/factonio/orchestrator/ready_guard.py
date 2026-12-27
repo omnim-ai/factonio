@@ -15,7 +15,6 @@ like one without subscriptions, keeps its status finding only.
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -37,8 +36,7 @@ from ..foundation.store_kanban import (
 )
 from ..metrics import ready_guard as rules
 from ..verification.retry_wake_notice import wake_session_key
-
-logger = logging.getLogger("factonio.ready_guard")
+from .common import facade
 
 ScopeOf = Callable[[str], rules.Scope]
 Clock = Callable[[], float]
@@ -156,7 +154,7 @@ def _ask(ctx: Any, board: _Board, card_id: str, scope_of: ScopeOf, clock: Clock)
     try:
         answer = ctx.inject_message(text, role="user", session_key=key)
     except Exception as exc:  # it may have been queued before it failed
-        logger.debug("factonio ready guard: the host failed on a request (%s)", type(exc).__name__)
+        facade().logger.debug("factonio ready guard: the host failed on a request (%s)", type(exc).__name__)
         answer = None
     store.settle(board.generation, row, rules.receipt_of(answer))
 
@@ -180,13 +178,13 @@ def observe(ctx: Any, result: Any, *, board: Optional[str], dry_run: bool, scope
         here = _Board(path, board_generation(path), current_board() if board is None else board)
         due = _unsettled(here, ids, clock)
     except Exception as exc:  # the next tick looks again; status shows the refusal meanwhile
-        logger.debug("factonio ready guard: tick skipped (%s)", type(exc).__name__)
+        facade().logger.debug("factonio ready guard: tick skipped (%s)", type(exc).__name__)
         return
     for card_id in due:
         try:
             _ask(ctx, here, card_id, scope_of, clock)
         except Exception as exc:
-            logger.debug("factonio ready guard: a Card was skipped (%s)", type(exc).__name__)
+            facade().logger.debug("factonio ready guard: a Card was skipped (%s)", type(exc).__name__)
 
 
 def status_findings(db_path: Path, served: Iterable[Mapping[str, Any]], *, scope_of: ScopeOf, clock: Clock = _now
@@ -210,7 +208,7 @@ def status_findings(db_path: Path, served: Iterable[Mapping[str, Any]], *, scope
         with closing(_open(board)) as conn:
             held = [h for h in _held(conn, board, list(ready), marks, clock) if h.card["workstream"] == ready[h.card["id"]]]
     except _UNREADABLE as exc:
-        logger.debug("factonio ready guard: status skipped (%s)", type(exc).__name__)
+        facade().logger.debug("factonio ready guard: status skipped (%s)", type(exc).__name__)
         return {}
     scopes = {ws: scope_of(ws) for ws in {h.card["workstream"] for h in held}}
     return {h.card["id"]: rules.finding(h.look, rules.notification_of(h.look, h.mark, readable=not unread), scope)

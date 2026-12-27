@@ -662,7 +662,7 @@ class ReadyGuardScope(_Case):
 
     def test_requests_findings_and_logs_carry_public_names_only(self):
         rig, card = self.rig, self.rig.build_that_lost_its_worker()
-        with self.assertLogs("factonio.ready_guard", "DEBUG") as logs:
+        with self.assertLogs("factonio.orchestrator", "DEBUG") as logs:
             rig.tick()
             with mock.patch("factonio.config.ready_notices.writing", side_effect=OSError("/home/secret/ses_driver_a")):
                 rig.tick()
