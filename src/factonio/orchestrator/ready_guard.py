@@ -1,24 +1,19 @@
 """Ready Cards the dispatcher holds for ``active_pr``: one request to the driving session, and the status finding (Thin Shell).
 
 `observe` runs on every real ``on_kanban_dispatch_tick``, before the watchdog's shared scan throttle. The tick only names
-candidates; the board's own events decide (`metrics.ready_guard.look`). A new episode is checked again, with the
-Workstream's governing state and the Card's subscriptions, inside the transaction that reserves its one request
-(`config.ready_notices`). The request is made after that commit and never repeated, so a crash in between reads
-``unknown``. `status_findings` projects the same decision and writes nothing. Neither calls a model or a forge, changes a
-Card or emits a watchdog event.
-
-The only supported route is `retry_wake_notice.wake_session_key`'s: the Card's creator stamp with its one unthreaded
-``tui`` subscription, whose chat id is that session's own key. A ``local`` subscription (what a gateway-owned CLI, TUI or
-Desktop session leaves) names a session id, not a key, and Hermes offers no public way from one to the other. Such a Card,
-like one without subscriptions, keeps its status finding only.
+candidates; the board's own events decide (`metrics.ready_guard.look`), and `status_findings` projects the same decision and
+writes nothing. A request is reserved in `config.ready_notices` first. Once that is committed every fact is read again: a
+change withdraws it unsent, otherwise it is made and never repeated, so a crash in between reads ``unknown``. The one route
+is `retry_wake_notice.wake_session_key`'s; a ``local`` subscription names a session id, which Hermes maps to no key.
 """
 
 from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
+from functools import cache
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
@@ -26,209 +21,197 @@ from ..config import ready_notices as store
 from ..foundation.host_bindings import honors_session_key
 from ..foundation.kanban_subscribe import subscription_reads
 from ..foundation.store_kanban import (
-    WORKSTREAM_SELECT,
-    board_generation,
-    chunked_in_query,
-    current_board,
-    open_kanban_ro,
-    read_snapshot,
-    resolve_kanban_db_path,
+    WORKSTREAM_SELECT, board_generation, current_board, open_kanban_ro, read_snapshot, resolve_kanban_db_path,
 )
+from ..foundation.vocabulary import WORKER_PROFILE
 from ..metrics import ready_guard as rules
 from ..verification.retry_wake_notice import wake_session_key
 from .common import facade
 
 ScopeOf = Callable[[str], rules.Scope]
-Clock = Callable[[], float]
-Marks = Mapping[tuple[str, str], store.Row]
-_UNREADABLE = (sqlite3.Error, OSError)
-_CARDS_SQL = (f"SELECT t.id, t.status, t.assignee, t.{WORKSTREAM_SELECT}, t.session_id, t.claim_lock, t.worker_pid, "
-              "t.current_run_id IS NOT NULL AND r.ended_at IS NULL AS run_live "
-              "FROM tasks t LEFT JOIN task_runs r ON r.id = t.current_run_id WHERE t.id IN ({placeholders})")
-_PAYLOAD = f"CASE WHEN kind IN ('{rules.GUARD_EVENT}', 'status') THEN substr(payload, 1, 256) END"
-_DECIDES = f"kind NOT IN ({', '.join(repr(k) for k in sorted(rules.NEUTRAL))})"
-# The latest deciding event of the window (``max(id)`` picks its row; ``+`` keeps the walk on ``idx_events_task``'s range).
-_DECISION_SQL = (f"SELECT max(+id), kind, {_PAYLOAD}, created_at FROM task_events WHERE task_id = ? AND created_at >= ? "
-                 f"AND created_at <= ? AND {_DECIDES}")
-# By event id, on Hermes's ``idx_events_non_heartbeat``: a deciding event written after that one, whatever time it carries,
-# and the newest ones before it. A heartbeat alone supersedes nothing here: it needs a claim, which is its own event.
-_LATER_SQL = (f"SELECT id, kind, {_PAYLOAD}, created_at FROM task_events WHERE task_id = ? AND id > ? "
-              f"AND kind != 'heartbeat' AND {_DECIDES} ORDER BY id LIMIT 1")
-_BEFORE_SQL = (f"SELECT id, kind, {_PAYLOAD}, created_at FROM task_events WHERE task_id = ? AND id > ? AND id < ? "
-               "AND kind != 'heartbeat' ORDER BY id DESC LIMIT ?")
-
-
-def _now() -> float:
-    return time.time()
+_UNREADABLE = (sqlite3.Error, OSError, ValueError)
+# An unclaimed Ready Factonio Card of a Workstream; a run that is not known to have ended is a claim.
+_CARD_SQL = (f"SELECT t.id, t.{WORKSTREAM_SELECT}, t.session_id FROM tasks t LEFT JOIN task_runs r ON r.id = t.current_run_id "
+             f"AND r.task_id = t.id WHERE t.id = ? AND t.status = 'ready' AND t.assignee = '{WORKER_PROFILE}' AND t.claim_lock "
+             "IS NULL AND t.worker_pid IS NULL AND (t.current_run_id IS NULL OR r.ended_at IS NOT NULL) AND workstream > ''")
+_EVENTS_SQL = (f"SELECT id, kind, CASE WHEN kind IN ('{rules.GUARD_EVENT}', 'status') THEN substr(CAST(payload AS BLOB), 1, "
+               f"{rules.MAX_PAYLOAD + 1}) END, created_at FROM task_events WHERE task_id = ? AND ")
+# The deciding events of the window or later, on ``idx_events_task``'s range (``+``), and the newest events stamped before it,
+# by id on Hermes's ``idx_events_non_heartbeat``: together all since the remembered refusal, unless one read was cut.
+_READS = (f"+id >= ? AND created_at >= ? AND kind NOT IN {rules.NEUTRAL} ORDER BY +id DESC LIMIT ?",
+          "id >= ? AND +created_at < ? AND kind != 'heartbeat' ORDER BY id DESC LIMIT ?")
 
 
 class _Board(NamedTuple):
     path: Path
     generation: str
-    label: str
-
-
-class _Held(NamedTuple):
-    """A Card held now, with what is remembered of it."""
-
-    card: dict[str, Any]
-    mark: Optional[rules.Mark]
-    look: rules.Look
-
-    def row(self, receipt: str) -> store.Row:
-        return store.Row(self.card["workstream"], self.card["id"], self.look.episode, self.look.guard_id,
-                         self.look.guard_at, receipt)
 
 
 def _open(board: _Board) -> sqlite3.Connection:
     """The board, read-only; raises when it is missing or no longer the generation asked about."""
     conn = open_kanban_ro(board.path, strict=True)
-    if conn is None:
-        raise sqlite3.OperationalError("the board is missing")
-    if board_generation(board.path) != board.generation:
-        conn.close()
-        raise sqlite3.OperationalError("the board was moved or replaced")
+    if conn is None or board_generation(board.path) != board.generation:
+        if conn:
+            conn.close()
+        raise sqlite3.OperationalError("the board is missing, moved or replaced")
     return conn
 
 
-def _candidates(conn: sqlite3.Connection, ids: Sequence[str]) -> list[dict[str, Any]]:
-    return [card for r in chunked_in_query(conn, _CARDS_SQL, ids) if rules.is_candidate(card := dict(r))]
+def _mark(notices: Optional[sqlite3.Connection], conn: sqlite3.Connection, board: _Board, card_id: str, workstream: str
+          ) -> Optional[rules.Mark]:
+    """What is remembered of the Card; ``ValueError`` when it is damaged, a refusal the board has not reached included."""
+    mark = rules.mark_of(store.row(notices, board.generation, card_id, workstream))
+    if mark and not conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND id >= ? AND kind != 'heartbeat' LIMIT 1",
+                                 (card_id, mark.guard_id)).fetchone():
+        raise ValueError("a remembered refusal is not on the board")
+    return mark
 
 
-def _events(conn: sqlite3.Connection, card_id: str, mark: Optional[rules.Mark], now: float) -> list[rules.Event]:
-    """The window's latest deciding event with one written after it, if any, else with those before it back to ``mark``."""
-    row = conn.execute(_DECISION_SQL, (card_id, int(now) - rules.WINDOW_S, int(now))).fetchone()
-    if row[0] is None:
-        return []
-    others = conn.execute(_LATER_SQL, (card_id, row[0])).fetchall() or conn.execute(
-        _BEFORE_SQL, (card_id, 0 if mark is None else mark.guard_id, row[0], rules.MAX_EVENTS)).fetchall()
-    return [rules.Event(*r) for r in (row, *others)]
-
-
-def _held(conn: sqlite3.Connection, board: _Board, ids: Sequence[str], marks: Callable[[], Marks], clock: Clock) -> list[_Held]:
-    """The Cards of ``ids`` held now, from one board snapshot."""
-    out = []
+def _look(conn: sqlite3.Connection, card_id: str, workstream: str, mark: Optional[rules.Mark]) -> Optional[rules.Look]:
+    """The current refusal of a Card that is still a candidate of ``workstream``, from one board snapshot."""
     with read_snapshot(conn):
-        cards = _candidates(conn, ids)
-        rows = marks() if cards else {}
-        for card in cards:
-            row = rows.get((card["workstream"], card["id"]))
-            mark = None if row is None else rules.Mark(*row[2:])
-            now = clock()
-            found = rules.look(_events(conn, card["id"], mark, now), mark, now, board=board.generation,
-                               workstream=card["workstream"], card_id=card["id"])
-            if found is not None:
-                out.append(_Held(card, mark, found))
-    return out
+        card, now = conn.execute(_CARD_SQL, (card_id,)).fetchone(), time.time()
+        if card is None or card["workstream"] != workstream:
+            return None
+        since = (card_id, mark.guard_id if mark else 0, int(now) - rules.WINDOW_S, rules.MAX_EVENTS + 1)
+        reads = [[rules.Event(*r) for r in conn.execute(_EVENTS_SQL + read, since)] for read in _READS]
+    unread = max(rows[-1].id if len(rows) > rules.MAX_EVENTS else 0 for rows in reads)
+    return rules.look(sorted(reads[0] + reads[1], key=lambda e: e.id, reverse=True), unread, mark, now)
 
 
-def _unsettled(board: _Board, ids: Sequence[str], clock: Clock) -> list[str]:
-    """The candidates whose episode still needs a decision; of the others only the last refusal is remembered."""
-    with closing(_open(board)) as conn:
-        if not _candidates(conn, ids):  # another plugin's Cards: leave no store behind
-            return []
-        with store.writing() as tx:
-            held = _held(conn, board, ids, lambda: store.marks_on(tx, board.generation, ids), clock)
-            for item in held:
-                if not item.look.due:
-                    store.advance(tx, board.generation, item.row(""))
-    return [item.card["id"] for item in held if item.look.due]
+def _placed(notices: Optional[sqlite3.Connection], board: _Board, workstream: str, scope: rules.Scope,
+            remember: Optional[sqlite3.Connection] = None) -> rules.Scope:
+    """``scope``, with the board event remembered for its release when Hermes pruned that. ``remember`` (the board) keeps it
+    for then; a release first seen pruned came before whatever the board holds by now, so only a later refusal counts."""
+    if scope.state != "open" or scope.release is None:
+        return scope
+    event, at = scope.release
+    kept = store.row(notices, board.generation, "", workstream)
+    if event is None and kept and kept[0] == at and type(kept[1]) is int:
+        event = kept[1]
+    if remember and notices:
+        event = event or int(remember.execute("SELECT max(id) FROM task_events").fetchone()[0])
+        store.put(notices, board.generation, "", workstream, (at, event, "released"))
+    return scope._replace(release=(event, at))
 
 
-def _route(ctx: Any, conn: sqlite3.Connection, card: Mapping[str, Any]) -> Optional[str]:
-    """The one session key the host can address for this Card, else ``None``. A board that cannot be read raises."""
-    if not callable(getattr(ctx, "inject_message", None)) or not honors_session_key(ctx):
-        return None
+def _route(ctx: Any, conn: sqlite3.Connection, card: sqlite3.Row) -> tuple[rules.Receipt, str]:
+    """``("reserved", session key)`` when this process can address the Card's one driver, else what to remember."""
     try:
         subscriptions, notifier_profile = subscription_reads()
-        return wake_session_key(card["session_id"], subscriptions(conn, card["id"]), notifier_profile())
+        subs, profile = subscriptions(conn, card["id"]), notifier_profile()
     except (ImportError, AttributeError):  # a host without these public reads
-        return None
+        return "elsewhere", ""
+    owner = next((s.get("notifier_profile") for s in subs if s.get("platform") == "tui"), None)
+    key = wake_session_key(card["session_id"], subs, owner)
+    able = owner == profile and callable(getattr(ctx, "inject_message", None)) and honors_session_key(ctx)
+    return ("unroutable", "") if key is None else ("reserved", key) if able else ("elsewhere", "")
 
 
-def _reserve(ctx: Any, board: _Board, card_id: str, scope_of: ScopeOf, clock: Clock) -> Optional[tuple[store.Row, str, str]]:
-    """``(reservation, session key, text)`` of the one request to make now. Every fact is read after the store's lock was
-    won, the Card last. What may not be asked now writes nothing; what can never be asked is remembered as such."""
-    with store.writing() as tx, closing(_open(board)) as conn:
-        scopes = {card["workstream"]: scope_of(card["workstream"]) for card in _candidates(conn, [card_id])}
-        held = _held(conn, board, [card_id], lambda: store.marks_on(tx, board.generation, [card_id]), clock)
-        if not held or not held[0].look.due:
+def _reserve(ctx: Any, conn: sqlite3.Connection, board: _Board, card: sqlite3.Row, scope_of: ScopeOf
+             ) -> Optional[tuple[rules.Mark, str]]:
+    """Remember the Card's refusal and, when its request is due, reserve that or why nobody is asked."""
+    receipt: rules.Receipt
+    card_id, workstream = card["id"], card["workstream"]
+    with store.writing() as tx:
+        mark = _mark(tx, conn, board, card_id, workstream)
+        found = _look(conn, card_id, workstream, mark)
+        if found is None or not found.ordered:
             return None
-        item = held[0]
-        if not rules.in_scope(item.look, scopes.get(item.card["workstream"], rules.Scope("unknown"))):
+        if mark and not found.due:
+            store.put(tx, board.generation, card_id, workstream, mark._replace(guard_id=found.guard_id))
             return None
-        text = rules.request_text(board.label, item.card["workstream"], card_id)
-        first = rules.may_ask(item.look, item.mark)
-        key = _route(ctx, conn, item.card) if first and text is not None else None
-        row = item.row("unknown" if not first else "unroutable" if key is None else "reserved")
-        store.put(tx, board.generation, row)
-    return None if key is None or text is None else (row, key, text)
+        receipt, key = "unknown", ""
+        if found.first:  # remembered even where nobody may be asked now: its episode keeps its identity
+            scope = _placed(tx, board, workstream, scope_of(workstream), conn)
+            receipt, key = _route(ctx, conn, card) if rules.in_scope(found, scope) else ("withdrawn", "")
+        mark = rules.Mark(found.episode, found.guard_id, receipt)
+        store.put(tx, board.generation, card_id, workstream, mark)
+    return (mark, key) if receipt == "reserved" else None
 
 
-def _ask(ctx: Any, board: _Board, card_id: str, scope_of: ScopeOf, clock: Clock) -> None:
-    due = _reserve(ctx, board, card_id, scope_of, clock)
-    if due is None:
+def _still_due(ctx: Any, board: _Board, card_id: str, workstream: str, mark: rules.Mark, key: str, scope_of: ScopeOf) -> bool:
+    """Every fact again, after the commit that may have waited: only what still holds is asked."""
+    with closing(_open(board)) as conn, store.reading() as notices:
+        card, scope = conn.execute(_CARD_SQL, (card_id,)).fetchone(), _placed(notices, board, workstream, scope_of(workstream))
+        if card is None or _route(ctx, conn, card) != ("reserved", key):
+            return False
+        found = _look(conn, card_id, workstream, mark)
+    return bool(found and found.ordered and found.first and found.episode == mark.episode and rules.in_scope(found, scope))
+
+
+def _consider(ctx: Any, board: _Board, label: str, card_id: str, scope_of: ScopeOf) -> None:
+    """One candidate of the tick, and its one request when that is due."""
+    with closing(_open(board)) as conn:
+        card = conn.execute(_CARD_SQL, (card_id,)).fetchone()
+        text = card and rules.request_text(label, card["workstream"], card_id)
+        reserved = _reserve(ctx, conn, board, card, scope_of) if card and text else None  # else leave no store behind
+    if card is None or reserved is None:
         return
-    row, key, text = due
+    outcome: rules.Receipt = "withdrawn"
     try:
-        answer = ctx.inject_message(text, role="user", session_key=key)
-    except Exception as exc:  # it may have been queued before it failed
-        facade().logger.debug("factonio ready guard: the host failed on a request (%s)", type(exc).__name__)
-        answer = None
-    store.settle(board.generation, row, rules.receipt_of(answer))
+        if _still_due(ctx, board, card_id, card["workstream"], *reserved, scope_of):
+            outcome = "unknown"  # it may be queued even if the host fails
+            outcome = rules.receipt_of(ctx.inject_message(text, role="user", session_key=reserved[1]))
+    except Exception as exc:
+        facade().logger.debug("factonio ready guard: a request failed (%s)", type(exc).__name__)
+    store.settle(board.generation, card_id, card["workstream"], reserved[0].episode, outcome)
 
 
 def _refused_ids(result: Any) -> list[str]:
     """The Card ids this tick reports as held for ``active_pr``: candidates only."""
     pairs = getattr(result, "respawn_guarded", None)
-    if not isinstance(pairs, (tuple, list)):
-        return []
-    named = [p[0] for p in pairs if isinstance(p, (tuple, list)) and len(p) == 2 and p[1] == rules.GUARD_REASON]
+    named = [p[0] for p in pairs if isinstance(p, (tuple, list)) and len(p) == 2 and p[1] == rules.GUARD_REASON] \
+        if isinstance(pairs, (tuple, list)) else []
     return list(dict.fromkeys(i for i in named if isinstance(i, str) and i))
 
 
-def observe(ctx: Any, result: Any, *, board: Optional[str], dry_run: bool, scope_of: ScopeOf, clock: Clock = _now) -> None:
-    """One dispatch tick. Never raises; an idle, contended or predicted tick reads nothing."""
-    ids = [] if dry_run or getattr(result, "skipped_locked", False) else _refused_ids(result)
-    if not ids:
-        return
-    try:
-        path = resolve_kanban_db_path(board, strict=board is not None)
-        here = _Board(path, board_generation(path), current_board() if board is None else board)
-        due = _unsettled(here, ids, clock)
-    except Exception as exc:  # the next tick looks again; status shows the refusal meanwhile
-        facade().logger.debug("factonio ready guard: tick skipped (%s)", type(exc).__name__)
-        return
-    for card_id in due:
+def observe(ctx: Any, result: Any, *, board: Optional[str], dry_run: bool, scope_of: ScopeOf) -> None:
+    """One dispatch tick. Never raises; an idle, contended or predicted tick reads nothing. What fails is looked at again on
+    the next tick, and status shows the refusal meanwhile."""
+    here = None
+    for card_id in [] if dry_run or getattr(result, "skipped_locked", False) else _refused_ids(result):
         try:
-            _ask(ctx, here, card_id, scope_of, clock)
-        except Exception as exc:
+            if here is None:
+                path = resolve_kanban_db_path(board, strict=board is not None)
+                here = _Board(path, board_generation(path))
+            _consider(ctx, here, current_board() if board is None else board, card_id, scope_of)
+        except Exception as exc:  # one Card's damaged evidence is no other Card's
             facade().logger.debug("factonio ready guard: a Card was skipped (%s)", type(exc).__name__)
+            if here is None or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:  # nor would the others get further
+                return
 
 
-def status_findings(db_path: Path, served: Iterable[Mapping[str, Any]], *, scope_of: ScopeOf, clock: Clock = _now
-                    ) -> dict[str, dict[str, Any]]:
+def _finding(conn: sqlite3.Connection, board: _Board, card_id: str, workstream: str, scope_of: ScopeOf) -> Optional[dict[str, Any]]:
+    try:
+        with store.reading() as notices:
+            mark = _mark(notices, conn, board, card_id, workstream)
+            found, readable = _look(conn, card_id, workstream, mark), True
+            scope = _placed(notices, board, workstream, scope_of(workstream)) if found else None
+    except _UNREADABLE:  # the board's own evidence still counts
+        mark, readable = None, False
+        found, scope = _look(conn, card_id, workstream, mark), scope_of(workstream)
+        if scope.release is not None and scope.release[0] is None:
+            scope = rules.Scope("unknown")
+    if found is None or scope is None or scope.state != "unknown" and not rules.in_scope(found, scope):
+        return None
+    return rules.finding(found, mark, scope, readable=readable, identity=(board.generation, workstream, card_id))
+
+
+def status_findings(db_path: Path, served: Iterable[Mapping[str, Any]], *, scope_of: ScopeOf) -> dict[str, dict[str, Any]]:
     """``{card id: finding}`` of the ``served`` Ready Cards held now, each matched to the Workstream it was served under.
     Reads only, and nothing at all without a Ready Card."""
-    ready = {str(c["id"]): c.get("workstream") for c in served if c.get("status") == "ready"}
-    if not ready:
-        return {}
-    unread: list[str] = []
-
-    def marks() -> Marks:
+    out: dict[str, dict[str, Any]] = {}
+    scope_of = cache(scope_of)
+    for card in served:
+        if card.get("status") != "ready":
+            continue
         try:
-            return store.read_marks(board.generation, list(ready))
+            board, card_id = _Board(db_path, board_generation(db_path)), str(card["id"])
+            with closing(_open(board)) as conn:
+                found = _finding(conn, board, card_id, str(card.get("workstream") or ""), scope_of)
+            if found:
+                out[card_id] = found
         except _UNREADABLE as exc:
-            unread.append(type(exc).__name__)
-            return {}
-
-    try:
-        board = _Board(db_path, board_generation(db_path), "")
-        with closing(_open(board)) as conn:
-            held = [h for h in _held(conn, board, list(ready), marks, clock) if h.card["workstream"] == ready[h.card["id"]]]
-    except _UNREADABLE as exc:
-        facade().logger.debug("factonio ready guard: status skipped (%s)", type(exc).__name__)
-        return {}
-    scopes = {ws: scope_of(ws) for ws in {h.card["workstream"] for h in held}}
-    return {h.card["id"]: rules.finding(h.look, rules.notification_of(h.look, h.mark, readable=not unread), scope)
-            for h in held if rules.is_shown(h.look, scope := scopes[h.card["workstream"]])}
+            facade().logger.debug("factonio ready guard: a Card's status was skipped (%s)", type(exc).__name__)
+    return out

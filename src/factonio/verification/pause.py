@@ -134,9 +134,8 @@ def released_pauses(holds: Iterable[Mapping[str, Any]]) -> set[str]:
 
 
 def release_of(holds: Iterable[Mapping[str, Any]]) -> Optional[tuple[Optional[int], int]]:
-    """``(board event id, time)`` of what ended the pause of ``holds`` (its hold Cards, each with its ``released_event``
-    and ``released_at``): the last completion the owner's resume made. The resume row is only intent. The id is ``None``
-    when one of those events is gone; the whole is ``None`` without a completion or with a malformed time."""
+    """``(board event id, time)`` of the last completion by which the owner's resume ended the pause of ``holds``; its row is
+    only intent. No id when Hermes pruned one of those events, ``None`` without a completion or with a malformed time."""
     ends = [(h["released_event"], h["released_at"]) for h in holds if released_pauses([h])]
     if not ends or any(type(at) is not int for _, at in ends):
         return None

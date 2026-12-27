@@ -39,8 +39,8 @@ from ..foundation.store_kanban import (
     sqlite_problem,
     store_health,
 )
-from ..foundation.vocabulary import (ORIGIN_DECISIONS, PLUGIN_ID, WORKSTREAM_PAUSE_DECISIONS, StateUnknown,
-                                     contains_holdout_reference, trail_phase_filter_values)
+from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS
+from ..foundation.vocabulary import PLUGIN_ID, StateUnknown, contains_holdout_reference, trail_phase_filter_values
 from ..foundation.vocabulary import parse_iso as parse_iso  # re-export for trail callers
 
 SCHEMA_VERSION = "6"
@@ -290,8 +290,7 @@ BEGIN SELECT RAISE(ABORT, 'a Retry continuation keeps the evidence it was record
 BEGIN SELECT RAISE(ABORT, 'retry_continuations: DELETE is not allowed'); END""",
 )
 
-# The rows that name a Workstream's board or pause, found without reading the rest of its Trail (`trail.pause.newest_on`).
-# No part of the versioned schema: a store without it reads the same, slower, and its next writer adds it.
+# The rows that name a Workstream's board or pause. No part of the versioned schema (`trail.pause.add_governing_index`).
 GOVERNING_INDEX = ("CREATE INDEX IF NOT EXISTS idx_decisions_governing ON decisions(decision, workstream, ts) WHERE "
                    + " OR ".join(f"decision = '{name}'" for name in (*ORIGIN_DECISIONS, *WORKSTREAM_PAUSE_DECISIONS)))
 
@@ -534,26 +533,19 @@ def _rename_legacy_workstream_columns(conn: sqlite3.Connection) -> None:
         conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_workstream_ts ON {table}(workstream, ts)")
 
 
-def is_current(conn: sqlite3.Connection) -> bool:
-    """At `SCHEMA_VERSION` with `GOVERNING_INDEX`, or newer: nothing for `_migrate` to do."""
-    version = _schema_version(conn)
-    return version > int(SCHEMA_VERSION) or (version == int(SCHEMA_VERSION) and conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_decisions_governing'").fetchone() is not None)
-
-
 def _migrate(conn: sqlite3.Connection) -> None:
     """Bring the store up to `SCHEMA_VERSION` (v1 -> ... -> v6) atomically; never downgrade a newer store.
 
-    v3 renames the schema-v2 `metric_snapshots` KPI columns to their canonical names and v4 renames the pre-v4 `tenant`
-    column of `decisions` and `metric_snapshots` to `workstream`, both in place (rows and the append-only triggers are
-    preserved); v5 adds the append-only `decision_idempotency` table and v6 `retry_continuations`. `GOVERNING_INDEX` is
-    added to any of them."""
-    if is_current(conn):
+    v3 renames the schema-v2 `metric_snapshots` KPI columns to their canonical names and v4 renames the pre-v4
+    `tenant` column of `decisions` and `metric_snapshots` to `workstream`, both in place (rows and the append-only
+    triggers are preserved); v5 adds the append-only `decision_idempotency` table and v6 `retry_continuations`."""
+    target = int(SCHEMA_VERSION)
+    if _schema_version(conn) >= target:
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
         # Re-read under the write lock: another (non-flock) writer may have migrated meanwhile.
-        if _schema_version(conn) < int(SCHEMA_VERSION):
+        if _schema_version(conn) < target:
             for stmt in MIGRATION_V2_STATEMENTS:
                 conn.execute(stmt)
             _rename_legacy_snapshot_columns(conn)
@@ -567,8 +559,6 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 """,
                 (SCHEMA_VERSION, now_iso()),
             )
-        if not is_current(conn):
-            conn.execute(GOVERNING_INDEX)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -579,7 +569,7 @@ def _initialized(conn: sqlite3.Connection) -> bool:
     """Already WAL at the current schema version: no exclusive init step (or init lock) needed."""
     try:
         wal = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
-        return wal and is_current(conn)
+        return wal and _schema_version(conn) >= int(SCHEMA_VERSION)
     except sqlite3.OperationalError as exc:
         if _is_transient(exc):
             raise
@@ -630,7 +620,7 @@ def open_store(path: Path, *, create: bool = False) -> sqlite3.Connection:
                                    check=_schema_problem, busy_s=busy_ms / 1000, write_probe=False)
             if problem is not None:
                 raise StoreProblem(path.name, problem)
-            if not is_current(conn):
+            if _schema_version(conn) < int(SCHEMA_VERSION):
                 with _init_guard(path):
                     _migrate(conn)  # a complete older schema, migrated in place; never an initialization
             return conn
@@ -640,6 +630,7 @@ def open_store(path: Path, *, create: bool = False) -> sqlite3.Connection:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA_SQL)
             _migrate(conn)
+            conn.execute(GOVERNING_INDEX)
     except BaseException:
         conn.close()
         raise

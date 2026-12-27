@@ -1,12 +1,10 @@
 """`ready_notices.db`: what became of the one request a held Ready Card gets per episode (Config & Storage).
 
-`<root HERMES_HOME>/plugin-data/factonio/ready_notices.db` (``0600``) holds one row per board generation, Workstream and
-Card, never one per refusal. `writing` is one durable ``BEGIN IMMEDIATE`` transaction, so a reservation committed before a
-send excludes every other process and survives a crash. Any failure raises: without the store nothing is sent. `read_marks`
-never creates it, and its rollback journal leaves no sidecar file after a read.
+`<root HERMES_HOME>/plugin-data/factonio/ready_notices.db` (``0600``) holds one ``(episode, guard_id, receipt)`` row per board
+generation, Workstream and Card, and one per Workstream (Card ``""``) for the release of its last pause; its reader validates
+them. The store appears whole, so one without its table is damaged, never a first use. Every failure raises.
 
-shortcut: a row is kept after its Card finished (one small row per Card ever refused). Prune by finished Card when that
-matters, never by age: a long episode would be asked about twice.
+shortcut: a row outlives its Card. Prune by finished Card when that matters, never by age: a long episode would be asked twice.
 """
 
 from __future__ import annotations
@@ -14,99 +12,77 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator, Sequence
+import tempfile
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, Optional
 
-from ..foundation.store_kanban import chunked_in_query, get_root_hermes_home_path, open_kanban_ro
+from ..foundation.store_kanban import get_root_hermes_home_path, open_kanban_ro
 from ..foundation.vocabulary import PLUGIN_ID
 
-BUSY_S = 5.0
-READ_BUSY_S = 1.0
-_SCHEMA = """CREATE TABLE IF NOT EXISTS notices (
-    board TEXT NOT NULL, workstream TEXT NOT NULL, card TEXT NOT NULL, episode TEXT NOT NULL,
-    guard_id INTEGER NOT NULL, guard_at INTEGER NOT NULL, receipt TEXT NOT NULL,
+_SCHEMA = """CREATE TABLE notices (board TEXT NOT NULL, workstream TEXT NOT NULL, card TEXT NOT NULL,
+    episode INTEGER NOT NULL, guard_id INTEGER NOT NULL, receipt TEXT NOT NULL,
     PRIMARY KEY (board, card, workstream)) WITHOUT ROWID"""
-_EPISODE = "board = ? AND workstream = ? AND card = ? AND episode = ?"
-
-
-class Row(NamedTuple):
-    """One stored row; its last four fields are a `metrics.ready_guard.Mark`."""
-
-    workstream: str
-    card: str
-    episode: str
-    guard_id: int
-    guard_at: int
-    receipt: str
+_ROW = "board = ? AND card = ? AND workstream = ?"
 
 
 def notices_db_path() -> Path:
     return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "ready_notices.db"
 
 
-def _own_file(path: Path) -> None:
-    """Create the store owner-private when absent; anything but a regular file (a symlink included) raises."""
+def _create(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    fd, staged = tempfile.mkstemp(prefix=".ready_notices-", dir=path.parent)  # owner-private
+    os.close(fd)
     try:
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    except FileExistsError:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            raise OSError("the store of requests is not a regular file") from None
+        with closing(sqlite3.connect(staged)) as conn, conn:
+            conn.execute(_SCHEMA)
+        os.link(staged, path)
+    except FileExistsError:  # another process was first
+        pass
+    finally:
+        os.unlink(staged)
 
 
 @contextmanager
 def writing() -> Iterator[sqlite3.Connection]:
-    """One exclusive transaction, committed when the block ends and rolled back when it raises."""
+    """One durable ``BEGIN IMMEDIATE`` transaction, committed when the block ends and rolled back when it raises."""
     path = notices_db_path()
-    _own_file(path)
-    uri = f"{path.absolute().as_uri()}?mode=rw"
-    with closing(sqlite3.connect(uri, uri=True, timeout=BUSY_S, isolation_level=None)) as conn:
+    if not os.path.lexists(path):
+        _create(path)
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise OSError("the store of requests is not a regular file")
+    with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=rw", uri=True, isolation_level=None)) as conn:
         conn.execute("PRAGMA synchronous = FULL")
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.execute(_SCHEMA)
-            yield conn
-            conn.execute("COMMIT")
-        finally:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
+        conn.execute("BEGIN IMMEDIATE")  # closing without the commit rolls back
+        yield conn
+        conn.execute("COMMIT")
 
 
-def marks_on(conn: sqlite3.Connection, board: str, cards: Sequence[str]) -> dict[tuple[str, str], Row]:
-    """``{(workstream, card): row}`` of ``cards`` on one board generation; a damaged row raises."""
-    rows = [Row(*r) for r in chunked_in_query(
-        conn, "SELECT workstream, card, episode, guard_id, guard_at, receipt FROM notices "
-        "WHERE board = ? AND card IN ({placeholders})", cards, prefix_params=(board,))]
-    if any([type(v) for v in row] != [str, str, str, int, int, str] for row in rows):
-        raise sqlite3.DatabaseError("damaged store of requests")
-    return {(row.workstream, row.card): row for row in rows}
+@contextmanager
+def reading() -> Iterator[Optional[sqlite3.Connection]]:
+    """The store read-only, ``None`` before the first request."""
+    conn = open_kanban_ro(notices_db_path(), timeout=1.0, strict=True)
+    try:
+        yield conn
+    finally:
+        if conn is not None:
+            conn.close()
 
 
-def read_marks(board: str, cards: Sequence[str]) -> dict[tuple[str, str], Row]:
-    """`marks_on` read-only; empty before the first request, raises `sqlite3.Error` / `OSError` when unreadable."""
-    conn = open_kanban_ro(notices_db_path(), timeout=READ_BUSY_S, strict=True)
-    if conn is None:
-        return {}
-    with closing(conn):
-        return marks_on(conn, board, cards)
+def row(conn: Optional[sqlite3.Connection], board: str, card: str, workstream: str) -> Optional[tuple[Any, ...]]:
+    found = conn and conn.execute(f"SELECT episode, guard_id, receipt FROM notices WHERE {_ROW}", (board, card, workstream)).fetchone()
+    return tuple(found) if found else None
 
 
-def put(conn: sqlite3.Connection, board: str, row: Row) -> None:
-    """Remember ``row`` in place of the Card's previous episode."""
-    conn.execute("INSERT OR REPLACE INTO notices (board, workstream, card, episode, guard_id, guard_at, receipt) "
-                 "VALUES (?, ?, ?, ?, ?, ?, ?)", (board, *row))
+def put(conn: sqlite3.Connection, board: str, card: str, workstream: str, values: tuple[int, int, str]) -> None:
+    conn.execute("INSERT OR REPLACE INTO notices (board, card, workstream, episode, guard_id, receipt) "
+                 "VALUES (?, ?, ?, ?, ?, ?)", (board, card, workstream, *values))
 
 
-def advance(conn: sqlite3.Connection, board: str, row: Row) -> None:
-    """Remember a later refusal of the same episode; its receipt stays."""
-    conn.execute(f"UPDATE notices SET guard_id = ?, guard_at = ? WHERE {_EPISODE} AND guard_id < ?",
-                 (row.guard_id, row.guard_at, board, row.workstream, row.card, row.episode, row.guard_id))
-
-
-def settle(board: str, row: Row, receipt: str) -> None:
-    """Record the outcome of the request ``row`` reserved, unless another episode has begun since."""
+def settle(board: str, card: str, workstream: str, episode: int, receipt: str) -> None:
+    """Record the outcome of the request reserved for ``episode``, unless another episode has begun since."""
     with writing() as conn:
-        conn.execute(f"UPDATE notices SET receipt = ? WHERE {_EPISODE} AND receipt = 'reserved'",
-                     (receipt, board, row.workstream, row.card, row.episode))
+        conn.execute(f"UPDATE notices SET receipt = ? WHERE {_ROW} AND episode = ? AND receipt = 'reserved'",
+                     (receipt, board, card, workstream, episode))

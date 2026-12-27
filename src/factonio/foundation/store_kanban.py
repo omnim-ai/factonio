@@ -64,8 +64,8 @@ def current_board() -> str:
 
 
 def resolve_kanban_db_path(board: Optional[str] = None, *, strict: bool = False) -> Path:
-    """Hermes's active `kanban.db`: Hermes ``kanban_db_path(board=)`` (which honors ``HERMES_KANBAN_DB`` and boards), else,
-    unless ``strict`` (it raises), ``HERMES_KANBAN_DB``, else ``<root HERMES_HOME>/kanban.db``."""
+    """Hermes's active `kanban.db`: Hermes ``kanban_db_path(board=)`` (which honors ``HERMES_KANBAN_DB``
+    and boards), else ``HERMES_KANBAN_DB``, else ``<root HERMES_HOME>/kanban.db`` (``strict``: raises)."""
     try:
         from hermes_cli.kanban_db import kanban_db_path
 

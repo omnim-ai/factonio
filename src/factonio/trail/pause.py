@@ -20,10 +20,9 @@ from typing import Any, Callable, Iterable, Optional, TypeVar
 from ..foundation.vocabulary import ORIGIN_DECISIONS, WORKSTREAM_PAUSE_DECISIONS
 from ..config.config import StoreProblem
 from .store import (
-    TrailUnavailable,
+    GOVERNING_INDEX,
     best_effort,
     connect,
-    is_current,
     query_trail_ro,
     read_trail_snapshot,
     resolve_db_path,
@@ -34,8 +33,6 @@ from .store import (
 )
 
 _LATEST_SQL = "SELECT * FROM decisions WHERE decision IN ({decisions}) AND {ws} IN ({names}) ORDER BY ts DESC, rowid DESC"
-_NEWEST_SQL = ("SELECT * FROM (SELECT *, rowid AS seq FROM decisions WHERE {ws} = ? AND decision = '{decision}' "
-               "ORDER BY ts DESC, rowid DESC LIMIT 1)")
 _CHUNK = 400  # well under SQLite's bound-variable limit
 T = TypeVar("T")
 
@@ -54,27 +51,17 @@ def _decision_params() -> tuple[str, list[str]]:
 
 
 def newest_on(conn: sqlite3.Connection, workstream: str, decisions: tuple[str, ...]) -> Optional[sqlite3.Row]:
-    """The Workstream's newest row named in ``decisions`` (constants `store.GOVERNING_INDEX` covers, so the rest of its
-    Trail is not read)."""
-    col = workstream_column(conn, "decisions")
-    sql = " UNION ALL ".join(_NEWEST_SQL.format(ws=col, decision=name) for name in decisions)
-    row: Optional[sqlite3.Row] = conn.execute(f"{sql} ORDER BY ts DESC, seq DESC LIMIT 1",
-                                              [workstream] * len(decisions)).fetchone()
-    return row
+    """The Workstream's newest row named in ``decisions``; with `add_governing_index` the rest of its Trail is not read."""
+    sql = (f"SELECT *, rowid AS seq FROM decisions WHERE {workstream_column(conn, 'decisions')} = ? AND decision = "
+           "'{}' ORDER BY ts DESC, rowid DESC LIMIT 1")  # a literal: SQLite matches no parameter to a partial index
+    rows = [conn.execute(sql.format(name), (workstream,)).fetchone() for name in decisions]
+    return max(filter(None, rows), key=lambda r: (r["ts"], r["seq"]), default=None)
 
 
-def require_indexed(workstream: Optional[str] = None, *, migrate: bool = False, db_path: Optional[Path] = None) -> None:
-    """`TrailUnavailable` unless `newest_on` finds its rows by index. A store from before `store.GOVERNING_INDEX` gets it
-    when a writer next opens it; with ``migrate`` this opens it so, and appends nothing."""
-    path = resolve_db_path(db_path)
-    with store_errors(workstream):
-        with closing(query_trail_ro(path)) as conn:
-            if is_current(conn):
-                return
-        if not migrate:
-            raise TrailUnavailable(f"the Decision Trail {path.name} waits for its next writer to add an index", workstream)
-        with best_effort():  # on the dispatch thread: a busy store waits for the next tick
-            connect(path, retry=False).close()
+def add_governing_index() -> None:
+    """Give a `trail.db` from before `GOVERNING_INDEX` that index, once. Gives up at once on a busy store."""
+    with best_effort(), store_errors(), closing(connect(retry=False)) as conn:
+        conn.execute(GOVERNING_INDEX)
 
 
 def latest_on(conn: sqlite3.Connection, names: list[str]) -> dict[str, dict[str, Any]]:
@@ -149,7 +136,7 @@ def pause_row(workstream: str, *, db_path: Optional[Path] = None
             known = conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone()
             board, has_origin = origin_board_on(conn, workstream)
             row = newest_on(conn, workstream, WORKSTREAM_PAUSE_DECISIONS)
-            return None if row is None else row_to_dict(row), known is not None, board, has_origin
+            return row_to_dict(row) if row else None, known is not None, board, has_origin
 
 
 def origin_board_on(conn: sqlite3.Connection, workstream: str) -> tuple[Optional[str], bool]:

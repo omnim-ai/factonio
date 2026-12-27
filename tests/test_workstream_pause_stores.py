@@ -385,18 +385,19 @@ class TestTheStateReadIsTargeted(unittest.TestCase):
             self.assertEqual(sorted(found), sorted(open_holds(workstream_tasks(conn, WS))))
             self.assertEqual(len(found), 2 * len(set(statuses) - TERMINAL_STATUSES))
 
-    def test_a_store_without_the_index_reads_the_same_and_its_next_writer_adds_it(self):
+    def test_a_store_without_the_index_reads_the_same_until_it_is_added(self):
         from factonio import trail
-        from factonio.trail.pause import newest_on, pause_row
+        from factonio.trail.pause import add_governing_index, newest_on, pause_row
 
         def on_disk(statement: str = "") -> str:
             """The plan of `newest_on`, on a fresh connection as every reader's is, after ``statement``."""
             seen: list[str] = []
             with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
                 conn.execute(statement)
+                conn.row_factory = sqlite3.Row
                 conn.set_trace_callback(seen.append)
                 newest_on(conn, WS, ("pause_workstream", "resume_workstream"))
-                return " ".join(r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {seen[-1]}"))
+                return " ".join(r[3] for sql in seen[-2:] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall())
 
         with isolated_hermes_home(stores=True):
             for decision in ("start_workstream", "pause_workstream", "resume_workstream", "note"):
@@ -406,7 +407,7 @@ class TestTheStateReadIsTargeted(unittest.TestCase):
             self.assertEqual((before[0] or {})["decision"], "resume_workstream")
             self.assertEqual(before[1:], (True, "/start_workstream", True))
             self.assertNotIn("idx_decisions_governing", old + on_disk(), "a read adds nothing")
-            trail.log_decision("note", workstream=OTHER)
+            add_governing_index()
             self.assertEqual(on_disk().count("USING INDEX idx_decisions_governing (decision=? AND workstream=?)"), 2)
             self.assertEqual(pause_row(WS), before)
             with contextlib.closing(trail._connect()) as conn:

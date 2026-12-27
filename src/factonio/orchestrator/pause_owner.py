@@ -206,24 +206,28 @@ def listed_holds(path: Path, names: list[str]) -> tuple[Optional[str], Optional[
         return None, None
 
 
-# Every status but the terminal ones, as ranges of Hermes's ``(assignee, status)`` index: hold Cards are unassigned, so
-# neither finished Cards nor assigned ones are read. A status Hermes adds later still counts as open.
-_OPEN = ("status < 'archived'", "status > 'archived' AND status < 'done'", "status > 'done'")
-_OPEN_HOLDS_SQL = ("SELECT id, idempotency_key, assignee, status FROM tasks WHERE ("
-                   + " OR ".join(f"(assignee {none} AND {s})" for none in ("IS NULL", "= ''") for s in _OPEN)
-                   + f") AND +{KANBAN_WORKSTREAM_COLUMN} = ? AND +idempotency_key LIKE ?")
-# A pause's hold Cards by key, each with its ``completed`` event. That is written under the board's write lock, so its id
-# orders the release among the board's other events. Hermes may prune it from an old finished Card; ``completed_at`` stays.
-_PAUSE_HOLDS_SQL = (f"SELECT idempotency_key, assignee, status, result, completed_at, e.id AS released_event, "
-                    f"coalesce(e.created_at, completed_at) AS released_at FROM tasks LEFT JOIN task_events e ON e.id = "
-                    f"(SELECT id FROM task_events WHERE task_id = tasks.id AND kind = 'completed' AND kind != 'heartbeat' "
-                    f"ORDER BY id DESC LIMIT 1) WHERE (idempotency_key = ? OR (idempotency_key > ? AND "
-                    f"idempotency_key < ?)) AND +{KANBAN_WORKSTREAM_COLUMN} = ?")
+# Two sets that hold every open hold Card, one of them short on any real board: the unassigned unfinished Cards (every status
+# but the terminal ones, as ranges of Hermes's ``(assignee, status)`` index) and the holds of any age, by key.
+_UNFINISHED = " OR ".join(f"(assignee {none} AND {status})" for none in ("IS NULL", "= ''") for status in (
+    "status < 'archived'", "status > 'archived' AND status < 'done'", "status > 'done'"))
+_KEYED = f"idempotency_key >= '{PAUSE_HOLD_KEY_PREFIX}' AND idempotency_key < '{PAUSE_HOLD_KEY_PREFIX[:-1]};'"
+# A pause's hold Cards by key, each with its ``completed`` event, written under the board's write lock moments after
+# ``completed_at``: its id orders the release among the board's other events, until Hermes prunes it.
+_PAUSE_HOLDS_SQL = f"""SELECT h.idempotency_key, h.assignee, h.status, h.result, h.completed_at, e.id AS released_event, coalesce(e.created_at, h.completed_at) AS released_at
+    FROM tasks h LEFT JOIN task_events e ON e.id = (SELECT id FROM task_events WHERE task_id = h.id AND kind = 'completed'
+    AND created_at BETWEEN h.completed_at AND h.completed_at + 300 ORDER BY created_at, id LIMIT 1)
+    WHERE (h.idempotency_key = ? OR h.idempotency_key > ? AND h.idempotency_key < ?) AND +h.{KANBAN_WORKSTREAM_COLUMN} = ?"""
 
 
 def open_hold_rows(conn: sqlite3.Connection, workstream: str) -> list[dict[str, Any]]:
-    """The Workstream's open hold Cards on ``conn``, without reading its other Cards."""
-    return [dict(r) for r in conn.execute(_OPEN_HOLDS_SQL, (workstream, f"{PAUSE_HOLD_KEY_PREFIX}%"))]
+    """The Workstream's open hold Cards, without reading its other Cards. shortcut: with over 512 Cards in both sets the first
+    is read whole; upgrade when Hermes indexes one of them by Workstream."""
+    for where, limit in ((_UNFINISHED, 512), (_KEYED, 512), (_UNFINISHED, -1)):
+        rows = [dict(r) for r in conn.execute(f"SELECT id, idempotency_key, assignee, status, {KANBAN_WORKSTREAM_COLUMN} AS "
+                                              f"workstream FROM tasks WHERE {where} LIMIT {limit}")]
+        if len(rows) != limit:
+            break
+    return [r for r in rows if r["workstream"] == workstream]
 
 
 def pause_hold_rows(conn: sqlite3.Connection, workstream: str, pause_id: str) -> list[dict[str, Any]]:

@@ -296,7 +296,7 @@ def _register_watchdog(ctx: Any) -> None:
 
         board, dry_run = kwargs.get("board"), bool(kwargs.get("dry_run", False))
         ready_guard.observe(ctx, kwargs.get("result"), board=board, dry_run=dry_run,
-                            scope_of=lambda workstream: governing_scope(workstream, board, migrate=True))
+                            scope_of=lambda workstream: governing_scope(workstream, board))
         run_watchdog_tick(ctx, board=board, dry_run=dry_run)
 
     ctx.register_hook("on_kanban_dispatch_tick", _on_tick)

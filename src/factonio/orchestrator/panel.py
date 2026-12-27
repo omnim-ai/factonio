@@ -14,9 +14,9 @@ from ..config.config import (
 from ..metrics import capture_metrics_snapshot, thread_cards
 from ..metrics.build_progress_evidence import build_progress_for_cards
 from ..metrics.card_activity import default_runs_root
-from ..metrics.ready_guard import Release, Scope
+from ..metrics.ready_guard import Scope
 from ..foundation.shared_reads import StoreChangedError
-from ..foundation.store_kanban import board_file, resolve_kanban_db_path
+from ..foundation.store_kanban import resolve_kanban_db_path
 from ..foundation.vocabulary import StateUnknown
 from ..runtime.watchdog import status_findings
 from ..summaries import enqueue_best_effort
@@ -242,41 +242,32 @@ def pause_fields(workstream: Optional[str], board: Optional[str]) -> dict[str, A
     """``paused`` and ``pause`` (`orchestrator.pause.governed_pause_snapshot` plus ``pending_decisions``, counted on
     the governing board its Cards are read on) of one named Workstream; ``paused: None`` and ``pause_error`` when its
     state is unknown (never reported as not paused)."""
-    if not workstream:
-        return {}
+    return _governed(workstream, board)[0] if workstream else {}
+
+
+def _governed(workstream: str, board: Optional[str], *, summarize: bool = True) -> tuple[dict[str, Any], Scope]:
+    """`pause_fields` and the scope of the Workstream's held Ready Cards, from one read, so they never disagree."""
     from .pause import governed_pause_snapshot
     from .pause_owner import pending_on_board
 
     try:
-        summary, governing = governed_pause_snapshot(workstream, board=board)
+        summary, governing, scope = governed_pause_snapshot(workstream, board=board, summarize=summarize)
     except (StateUnknown, ValueError, sqlite3.Error, OSError) as exc:
-        return {"paused": None, "pause": None, "pause_error": str(exc)}
+        return {"paused": None, "pause": None, "pause_error": str(exc)}, Scope("unknown")
     if summary is not None:  # an unreadable store is an unknown count, never zero
         summary["pending_decisions"] = pending_on_board(workstream, governing)
-    return {"paused": summary is not None, "pause": summary}
+    return {"paused": summary is not None, "pause": summary}, scope
 
 
-def governing_scope(workstream: str, board: Optional[str], *, migrate: bool = False) -> Scope:
-    """Whether the Workstream lives on ``board`` and is not paused, for its held Ready Cards (dispatch tick and status), by
-    the read `pause.governed_pause_snapshot` makes. ``unknown`` when no Trail row names its board, the state cannot be
-    established or a resume does not show when it released the pause; never raises for any. A Trail from before its
-    governing index is not searched row by row: the tick (``migrate``) opens it as every writer does, which adds the
-    index once, and until some writer did, status reads ``unknown``."""
-    from .pause import checked_state
+def governing_scope(workstream: str, board: Optional[str]) -> Scope:
+    """`_governed`'s scope for the dispatch tick, which never searches the Trail row by row: it adds the index first."""
+    from .pause import add_governing_index
 
     try:
-        with checked_state(workstream, board, migrate=migrate) as (conn, state):
-            here = board_file(conn)
-    except (StateUnknown, ValueError, sqlite3.Error, OSError):
+        add_governing_index()
+    except StateUnknown:
         return Scope("unknown")
-    release = state["release"]
-    if state["board"] is None or here is None:
-        return Scope("unknown")
-    if state["paused"] or state["board"] != here:
-        return Scope("closed")
-    if release is None:
-        return Scope("open" if state["decision"] is None else "unknown")
-    return Scope("open", Release(*release))
+    return _governed(workstream, board, summarize=False)[1]
 
 
 def listed_paused(workstreams: Sequence[str], board: Optional[str] = None) -> dict[str, Optional[bool]]:
@@ -320,7 +311,9 @@ def workstream_status(
     db_path = resolve_kanban_db_path(board)
     data = thread_cards(db_path, session_id=session_id, workstream=workstream)
     findings = status_findings(db_path, runs_root=default_runs_root())
-    held = ready_guard.status_findings(db_path, data.get("cards", []), scope_of=lambda ws: governing_scope(ws, board))
+    pause, scope = _governed(workstream, board) if workstream else ({}, None)
+    held = ready_guard.status_findings(db_path, data.get("cards", []), scope_of=lambda ws: scope if scope and ws == workstream
+                                       else _governed(ws, board, summarize=False)[1])
     progress = build_progress_for_cards(db_path, data.get("cards", []))
     for card in data.get("cards", []):
         card["watchdog_finding"] = findings.get(str(card.get("id"))) or held.get(str(card.get("id")))
@@ -337,7 +330,6 @@ def workstream_status(
             key=lambda p: (p.get("created_at") or 0, p.get("seq") or 0),
             reverse=True,
         )
-    pause = pause_fields(workstream, board)
     return {
         "ok": True,
         "workstream": workstream,

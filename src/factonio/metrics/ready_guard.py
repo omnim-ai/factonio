@@ -1,32 +1,34 @@
 """A Ready Card the dispatcher keeps refusing for ``active_pr``: is it current, which episode, what to say (Pure Core).
 
-`orchestrator.ready_guard` gathers the facts and owns every effect; the dispatch tick and the status read share these rules.
-A refusal is evidence that the dispatcher held the Card, never that a PR exists, that work is done or that anything may
-start. An episode lasts until the Card provably left unclaimed Ready: time, silence, a restart or another subscriber never
-end one, so none of them earns a second request.
+`orchestrator.ready_guard` owns the facts and effects of the dispatch tick and the status read, which share these rules. A
+refusal shows that the dispatcher held the Card, never that a PR exists, work is done or anything may start. Its episode lasts
+until the Card provably left unclaimed Ready; time, silence, a restart or another subscriber earns no second request.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import re
 from typing import Any, Literal, Mapping, NamedTuple, Optional, Sequence, get_args
 
-from ..foundation.validators import WORKSTREAM_RE
-from ..foundation.vocabulary import WORKER_PROFILE, scrub_public
+from ..foundation.validators import WORKSTREAM_RE, no_duplicate_keys
+from ..foundation.vocabulary import scrub_public
 
 KIND = "ready_active_pr"
 GUARD_REASON = "active_pr"
 GUARD_EVENT = "respawn_guarded"
 WINDOW_S = 300  # a refusal older than this is stale
-MAX_EVENTS = 512  # events read per Card up to its refusal; past them, whether it left Ready in between is unproven
+MAX_EVENTS = 512  # events read per Card from before the window, and deciding ones in it, newest first
+MAX_PAYLOAD = 256  # a longer payload is cut, so it proves nothing
 
 Notification = Literal["not_attempted", "unroutable", "refused", "unknown", "accepted"]
-Receipt = Literal["reserved", "unroutable", "refused", "unknown", "accepted"]
+# ``withdrawn``: not allowed yet, or reserved but provably never sent. ``elsewhere``: only another profile or host can address the driver.
+# Nobody was asked in either case, so somebody still may be.
+Receipt = Literal["reserved", "withdrawn", "elsewhere", "unroutable", "refused", "unknown", "accepted"]
 
-# Events that say nothing about whether the Card is dispatchable. Any kind not listed here supersedes an older refusal.
-NEUTRAL = frozenset({"commented", "attached", "attachment_removed", "edited", "reprioritized"})
+# Events that say nothing about whether the Card is dispatchable. Any kind not listed here supersedes an older refusal. A
+# heartbeat needs a claim, which is its own event.
+NEUTRAL = ("heartbeat", "commented", "attached", "attachment_removed", "edited", "reprioritized")
 # Events that prove the Card was not unclaimed Ready (``status`` counts by its payload). Anything else ends no episode.
 _EXITS = frozenset({
     "created", "imported", "claimed", "spawned", "reclaimed", "crashed", "timed_out", "stale", "gave_up", "blocked",
@@ -35,8 +37,6 @@ _EXITS = frozenset({
 })
 # The statuses a ``status`` event proves an exit with; any other value proves nothing.
 _ELSEWHERE = ("triage", "todo", "scheduled", "running", "blocked", "review", "done", "archived")
-_CARD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
-_BOARD_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 class Event(NamedTuple):
@@ -44,118 +44,94 @@ class Event(NamedTuple):
 
     id: int
     kind: str
-    payload: Optional[str]
+    payload: Any
     at: Any
 
 
 class Mark(NamedTuple):
-    """What is remembered of a Card's last episode: its key, the last refusal seen in it and what became of its request."""
+    """What is remembered of a Card: the event its last episode began with, the last refusal seen in it, its request."""
 
-    episode: str
+    episode: int
     guard_id: int
-    guard_at: int
     receipt: str
 
 
-class Release(NamedTuple):
-    """What ended the Workstream's last pause. ``event``: that board event, ``None`` when Hermes no longer keeps it."""
-
-    event: Optional[int]
-    at: int
-
-
 class Scope(NamedTuple):
-    """The Workstream's governing state on this board, with the release of its last pause, if it had one."""
+    """The Workstream's governing state on this board. ``release``: the board event (``None`` once Hermes pruned it) and
+    time that ended its last pause, if it had one."""
 
     state: Literal["open", "closed", "unknown"]  # closed: paused, or its Cards live on another board
-    release: Optional[Release] = None
+    release: Optional[tuple[Optional[int], int]] = None
 
 
 class Look(NamedTuple):
-    """A current refusal. ``due``: its episode has no decided request yet, or cannot be told from the remembered one.
-    ``proven``: the events read show that it is the remembered episode, or where it began."""
+    """A current refusal and the event its episode began with (0: not seen). ``due``: a request is still to be decided.
+    ``first``: it would certainly be the episode's first. ``ordered``: nothing written after the refusal was left unread; else
+    it is shown, never acted on."""
 
-    episode: str
+    episode: int
     guard_id: int
     guard_at: int
     due: bool
-    proven: bool
+    first: bool
+    ordered: bool
 
 
-def is_candidate(card: Mapping[str, Any]) -> bool:
-    """An unclaimed Ready Factonio Card of a Workstream. ``run_live``: its current run has not ended."""
-    return (card.get("status") == "ready" and card.get("assignee") == WORKER_PROFILE and bool(card.get("workstream"))
-            and card.get("claim_lock") is None and card.get("worker_pid") is None and not card.get("run_live"))
+def mark_of(row: Optional[Sequence[Any]]) -> Optional[Mark]:
+    """A stored row as a `Mark`; ``ValueError`` for one that Factonio did not write."""
+    if row is None:
+        return None
+    if [type(v) for v in row] != [int, int, str] or not 0 <= row[0] < row[1] or row[2] not in get_args(Receipt):
+        raise ValueError("damaged record of a request")
+    return Mark(*row)
 
 
-def _payload(event: Event) -> Mapping[str, Any]:
+def _field(event: Event, name: str) -> Any:
+    """One field of the payload, ``None`` unless that is one whole JSON object naming each field once."""
     try:
-        data = json.loads(event.payload or "")
+        data = json.loads(event.payload, object_pairs_hook=no_duplicate_keys) if len(event.payload) <= MAX_PAYLOAD else None
     except (ValueError, TypeError, RecursionError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _exits(event: Event) -> bool:
-    if event.kind == "status":
-        return _payload(event).get("status") in _ELSEWHERE
-    return event.kind in _EXITS
-
-
-def _current_guard(events: Sequence[Event], now: float) -> Optional[Event]:
-    """The newest deciding event when it is a valid recent ``active_pr`` refusal; never one behind it. The board's event
-    order says which is newest, the clock only whether it is recent."""
-    newest = next((e for e in events if e.kind not in NEUTRAL), None)
-    if newest is None or newest.kind != GUARD_EVENT or _payload(newest).get("reason") != GUARD_REASON:
         return None
-    return newest if type(newest.at) is int and 0 <= int(now) - newest.at <= WINDOW_S else None
+    return data.get(name) if isinstance(data, dict) else None
 
 
-def look(events: Sequence[Event], mark: Optional[Mark], now: float, *, board: str, workstream: str, card_id: str
-         ) -> Optional[Look]:
-    """The current refusal of one Card, ``None`` without one. ``events``: its newest deciding one and those before it, back
-    to ``mark`` when there is one; more than ``MAX_EVENTS`` show that older events were left out. The remembered refusal
-    itself needs no history: nothing lies between."""
-    whole = len(events) <= MAX_EVENTS
-    ordered = sorted(events, key=lambda e: e.id, reverse=True)
-    guard = _current_guard(ordered, now)
-    if guard is None:
+def look(events: Sequence[Event], unread: int, mark: Optional[Mark], now: float) -> Optional[Look]:
+    """The Card's current refusal: its newest deciding event, when that is a valid recent ``active_pr`` refusal, never one
+    behind it. The board's event order says which is newest, the clock only whether it is recent. ``events``: those since
+    ``mark``, newest first; from event ``unread`` down, some may be missing (0: none is)."""
+    guard = next((e for e in events if e.kind not in NEUTRAL), None)
+    if guard is None or guard.kind != GUARD_EVENT or _field(guard, "reason") != GUARD_REASON \
+            or type(guard.at) is not int or not 0 <= int(now) - guard.at <= WINDOW_S:
         return None
-    seen = mark.guard_id if mark is not None else 0
-    left = next((e.id for e in ordered if seen < e.id < guard.id and _exits(e)), None)
-    if mark is not None and left is None:
-        proven = whole or guard.id <= seen
-        return Look(mark.episode, guard.id, guard.at, not proven, proven)
-    identity = json.dumps([KIND, board, workstream, card_id, left or 0])
-    return Look(hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32], guard.id, guard.at, True,
-                whole or left is not None)
+    began = next((e.id for e in events if e.id < guard.id and (
+        e.kind in _EXITS or e.kind == "status" and _field(e, "status") in _ELSEWHERE)), None)
+    if mark is None or began is not None:
+        return Look(began or 0, guard.id, guard.at, True, True, unread < guard.id)
+    unasked = mark.receipt in ("withdrawn", "elsewhere")
+    first = unasked or not unread or guard.id == mark.guard_id
+    return Look(mark.episode, guard.id, guard.at, unasked or not first, first, unread < guard.id)
 
 
-def may_ask(found: Look, mark: Optional[Mark]) -> bool:
-    """Would a request for this episode certainly be its first? Yes when nothing is remembered of the Card, because every
-    request is remembered before it is made; otherwise only when the episode is proven."""
-    return mark is None or found.proven
+def scope_of(state: Mapping[str, Any], here: Optional[str]) -> Scope:
+    """The `Scope` of a checked pause state (`orchestrator.pause.read_state`) for the board ``here``."""
+    unproven = state["decision"] is not None and state["release"] is None and not state["paused"]
+    if state["board"] is None or here is None or unproven:
+        return Scope("unknown")
+    return Scope("closed" if state["paused"] or state["board"] != here else "open", state["release"])
 
 
 def in_scope(found: Look, scope: Scope) -> bool:
-    """May this refusal be acted on: the Workstream is open here, and the Card was refused after any pause ended? The
-    board's event order decides that, whatever the clock did, but the release's own second never counts."""
+    """May this refusal be acted on: the Workstream is open here, and the Card was refused after any pause ended? Only the
+    board's event order shows that, never the clock, and the release's own second does not count."""
     if scope.state != "open" or scope.release is None:
         return scope.state == "open"
     event, at = scope.release
-    return found.guard_at > at if event is None else found.guard_id > event and found.guard_at != at
-
-
-def is_shown(found: Look, scope: Scope) -> bool:
-    """Does status show it? As `in_scope`, and also while the governing state cannot be read."""
-    return scope.state == "unknown" or in_scope(found, scope)
+    return event is not None and found.guard_id > event and found.guard_at != at
 
 
 def receipt_of(answer: Any) -> Receipt:
     """What the host's answer to one request says; only a literal boolean says anything."""
-    if answer is True:
-        return "accepted"
-    return "refused" if answer is False else "unknown"
+    return "accepted" if answer is True else "refused" if answer is False else "unknown"
 
 
 _ASK = ("PM: recheck its current state and gates, compare the actual work and evidence with the validated handoff this Card "
@@ -168,29 +144,27 @@ _NOTICE: dict[Notification, str] = {
     "accepted": "The host accepted one request for the driving session, which confirms no receipt, action or resolution",
     "unknown": "Whether the driving session was asked is unknown, and it is not asked again",
 }
+_PUBLIC: dict[str, Notification] = {"withdrawn": "not_attempted", "elsewhere": "unroutable", "unroutable": "unroutable",
+                                    "refused": "refused", "accepted": "accepted"}
 
 
 def request_text(board: str, workstream: str, card_id: str) -> Optional[str]:
     """The one request, from validated public names only; ``None`` when a name is not safe to send."""
-    names = ((_BOARD_RE, board), (WORKSTREAM_RE, workstream), (_CARD_RE, card_id))
-    if not all(pattern.fullmatch(name) and scrub_public(name) == name for pattern, name in names):
+    if not all(WORKSTREAM_RE.fullmatch(name) and scrub_public(name) == name for name in (board, workstream, card_id)):
         return None
     return (f"[Factonio] Board {board}, Workstream {workstream}, Card {card_id}: the dispatcher refused this Ready Card "
             f"({GUARD_REASON}). {_ASK}")
 
 
-def notification_of(found: Look, mark: Optional[Mark], *, readable: bool) -> Notification:
-    """What became of the episode's request. ``readable``: the store of receipts could be read."""
-    if not readable or not may_ask(found, mark):
-        return "unknown"
-    if found.due or mark is None:
-        return "not_attempted"
-    known: tuple[Notification, ...] = get_args(Notification)
-    return next((n for n in known if n == mark.receipt), "unknown")  # reserved without an outcome is unknown too
-
-
-def finding(found: Look, notification: Notification, scope: Scope) -> dict[str, Any]:
-    """The Card's public ``watchdog_finding``."""
+def finding(found: Look, mark: Optional[Mark], scope: Scope, *, readable: bool, identity: Sequence[str]) -> dict[str, Any]:
+    """The Card's public ``watchdog_finding``. ``readable``: what is remembered of it could be read. ``identity``: its board
+    generation, Workstream and id."""
+    notification: Notification = "not_attempted"
+    if not readable or not found.first:
+        notification = "unknown"
+    elif mark is not None and mark.episode == found.episode:
+        notification = _PUBLIC.get(mark.receipt, "unknown")
+    key = hashlib.sha256(json.dumps([KIND, *identity, found.episode]).encode("utf-8")).hexdigest()[:32]
     unread = " Its pause state or governing board cannot be read, so check that first." if scope.state == "unknown" else ""
-    return {"kind": KIND, "run_id": None, "key": found.episode, "notification": notification,
+    return {"kind": KIND, "run_id": None, "key": key, "notification": notification,
             "reason": f"The dispatcher refused this Ready Card ({GUARD_REASON}). {_ASK} {_NOTICE[notification]}.{unread}"}
