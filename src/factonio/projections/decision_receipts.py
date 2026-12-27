@@ -62,12 +62,12 @@ def _retry_receipts(facts: WorkstreamFacts) -> list[tuple[list[str], Receipt]]:
     """``(the Unit's Build ids, newest first, its newest stored decision)`` of every stamped Unit that has one: a row of
     exactly this Repository and Workstream whose assessment Card is stamped for the same Unit."""
     inp = facts.retry
-    if inp is None or inp.repo is None or not inp.decisions:
+    if inp is None or inp.repo is None or not inp.stored:
         return []
     bodies = {str(t.get("id")): t.get("body") for t in inp.tasks}
     out = []
     for unit in {parse_unit_slug(t.get("body")) for t in inp.tasks if classify_phase_from_card(t) == "build"}:
-        rows = [r for r in inp.decisions if valid_retry_decision(r, unit) and r.get("repo_slug") == inp.repo.get("slug")
+        rows = [r for r in inp.stored if valid_retry_decision(r, unit) and r.get("repo_slug") == inp.repo.get("slug")
                 and r["evidence"].get("workstream") == facts.workstream
                 and assessment_stamps(bodies.get(str(r["evidence"]["assessment_card_id"])))
                 == (inp.repo.get("repo"), facts.workstream, unit)]

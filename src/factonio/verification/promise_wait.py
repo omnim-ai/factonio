@@ -23,7 +23,7 @@ from .retry_assessment import (
 )
 from .review_correction import (
     FindingFacts, ReviewTarget, assessment_stamps, base_record_ids, completed_run, contradicts_target, delivery_target,
-    recorded_base,
+    recorded_base, stamped_for,
 )
 from .rounds import round_lanes
 
@@ -88,7 +88,8 @@ class RetryFacts(NamedTuple):
 def _assessed_build(facts: RetryFacts, card: Mapping[str, Any]) -> tuple[Mapping[str, Any], int]:
     """``(Build, its round)`` that ``card`` assesses; `TermsReplaced` unless it is the Unit's newest Build and its round
     is finished, any other ``ValueError`` when ``card`` is stamped for another Repository, Workstream or Unit."""
-    if assessment_stamps(card.get("body")) != (facts.repo["repo"], facts.workstream, facts.unit):
+    if assessment_stamps(card.get("body")) != (facts.repo["repo"], facts.workstream, facts.unit) \
+            or not stamped_for(card.get("body"), facts.unit):
         raise ValueError(f"assessment Card {card['id']} is not stamped for this Repository, Workstream and Unit")
     builds = unit_builds(facts.cards, facts.unit)
     if not builds or not assesses_build(card, str(builds[-1]["id"])):
@@ -118,9 +119,11 @@ def _delivery(facts: RetryFacts, build: Mapping[str, Any]) -> tuple[ReviewTarget
 
 
 def _round_row(facts: RetryFacts, build: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
-    """The recorded round that governs ``build``: its newest unsuperseded ``spawn_verify`` row, ``None`` without one."""
+    """The recorded round that governs ``build``: its newest unsuperseded ``spawn_verify`` row, ``None`` without one. A
+    round of a merge-only Build, which ``cards`` leaves out, reviewed the same work at its merged head."""
+    older = {str(b["id"]) for b in unit_builds(facts.cards, facts.unit)} - {str(build["id"])}
     return next((r for r in reversed(facts.rounds) if (r.get("evidence") or {}).get("unit") == facts.unit
-                 and not r.get("is_superseded") and str(r.get("card_id") or "") in ("", str(build["id"]))), None)
+                 and not r.get("is_superseded") and str(r.get("card_id") or "") not in older), None)
 
 
 def _reviewed_head(facts: RetryFacts, build: Mapping[str, Any], target: ReviewTarget, base: Optional[str],

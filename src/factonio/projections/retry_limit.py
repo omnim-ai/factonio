@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.retry_decision import is_reviewed
+from ..foundation.retry_decision import Ended, is_reviewed, owner_budget
 from ..foundation.vocabulary import ASSESS_PHASE, HOLDOUT_REDACTED
 from ..metrics.workstream_summary import block_display
 from ..verification.findings_ledger import (
@@ -68,6 +68,10 @@ DIRECTED_VERIFY = ("The Build your decision directed is being verified. Only a n
                    "follow it.")
 UNUSABLE_LABEL = "Finished without a usable result"
 UNUSABLE_SENTENCE = "No choice can be recorded from it."
+DECIDED_BEFORE = ("The assessment ran again after you decided, so that decision no longer counts. Archive its Card; the next "
+                  "Build request starts a new assessment.")
+DECIDED_UNPROVEN = ("Your decision's evidence was incomplete, so it starts nothing, even once repaired. Archive the assessment Card; "
+                    "the next Build request starts a new one.")
 _FINISH = "No Build starts until it finishes and you decide."
 LANE_REASONS: dict[str, str] = {
     status: f"The Retry assessment is {word}. You decide what happens next when it finishes."
@@ -333,6 +337,14 @@ def _consequence(choice: str, result: _Result, inp: RetryInputs) -> str:
     return text.format(n=result.violations, limit=inp.max_retries)
 
 
+def _ended_words(ctx: _Ctx, card_id: Any) -> tuple[str, str]:
+    """``(label, sentence)`` of an assessment Card whose decision does not count, else blank."""
+    ended = ctx.inp.ended.get(str(card_id))
+    if ended is None:
+        return "", ""
+    return ("The evidence was incomplete", DECIDED_UNPROVEN) if ended.missing else ("The assessment ran again", DECIDED_BEFORE)
+
+
 def decision_actions(ctx: _Ctx, unit: Optional[str], card: Card, result: _Result) -> list[dict[str, Any]]:
     """The four ``record_retry_decision`` actions of an assessment Card awaiting the owner, in `OUTCOMES` order; a
     choice the recorder would refuse is served disabled with its plain reason. Never authorization: `POST
@@ -347,7 +359,8 @@ def decision_actions(ctx: _Ctx, unit: Optional[str], card: Card, result: _Result
     return [actions.record_retry_decision_action(
         repo=slug, workstream=ctx.workstream, unit=unit, assessment_card_id=cid, expected_run_id=run_id, choice=choice,
         label=DIRECTED_LABELS[choice] if owner_reason_required(mode, choice) else CHOICE_LABELS[choice],
-        consequence=_consequence(choice, result, ctx.inp), disabled_reason=_choice_reason(choice, result, is_newest, mode),
+        consequence=_consequence(choice, result, ctx.inp),
+        disabled_reason=_ended_words(ctx, cid)[1] or _choice_reason(choice, result, is_newest, mode),
         owner_why=owner_reason_required(mode, choice)) for choice in OUTCOMES]
 
 
@@ -374,7 +387,7 @@ def _state(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]], b
                               tasks=inp.tasks, runs=inp.runs) if inp.repo is not None else None
     directed = decision is not None and decision_effect(inp.mode, decision["choice"]) == "directed_build"
     verdict = retry_allowance(builds, limit, decision, amendment_done(inp.tasks, decision, ctx.workstream, unit),
-                              budget=build_budget(entry, limit), runs=inp.runs, mode=inp.mode,
+                              budget=owner_budget(build_budget(entry, limit), decision, inp.ended, unit, builds), runs=inp.runs, mode=inp.mode,
                               reruns=0 if decision is None else epoch_charges(inp.records, ctx.workstream, unit,
                                                                               str(decision["id"])),
                               newest_rejected=directed and newest_build_rejected(
@@ -419,6 +432,10 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
     status, label, sentence = _words(state, card=card, result=result, decision=decision, used=used, limit=limit,
                                      amended=amendment_done(ctx.inp.tasks, decision, ctx.workstream, unit),
                                      mode=ctx.inp.mode, directed=directed, block=block)
+    reason = blocked_reason(state, sentence, card=card, result=result, decision=decision, used=used, mode=ctx.inp.mode, block=block)
+    ended = _ended_words(ctx, (card or {}).get("id")) if state == "owner_decision" else ("", "")
+    if ended[1]:
+        status, (label, sentence), reason = "warn", ended, ended[1]
     detail = {"state": state, "status": status, "label": label, "sentence": sentence, "featured": state in FEATURED,
               "assessment": result.served if result is not None else None,
               "decision": _decision(ctx, decision) if decision is not None else None,
@@ -439,7 +456,6 @@ def _unit_view(ctx: _Ctx, unit: Optional[str], entry: Optional[Mapping[str, Any]
         item.update(review_key=review.served["review_key"] if review else None, scope=review.scope if review else None,
                     lines=retry_options.question_lines(card, meta, review, used=used, limit=limit, usable=result.usable,
                                                        roots=ctx.roots))
-    reason = blocked_reason(state, sentence, card=card, result=result, decision=decision, used=used, mode=ctx.inp.mode, block=block)
     return {"build_id": str(builds[-1]["id"]), "detail": detail, "actions": acts, "item": item, "blocked_reason": reason,
             "review": review.served if review is not None else None,
             "live": None if live is None else {"badge": "Assessing" if state == "assessment" else "Amending",

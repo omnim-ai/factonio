@@ -16,7 +16,7 @@ import hashlib
 import json
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
-from ..foundation.retry_decision import INSTRUCTED_CHOICES, owner_text_failure
+from ..foundation.retry_decision import INSTRUCTED_CHOICES, Ended, owner_text_failure
 from ..verification.promise_wait import RetryFacts, retry_terms
 from ..verification.retry_assessment import decision_effect, parse_repeated_blockers
 from ..verification.retry_charges import NO_RECORDS, RetryRecords
@@ -54,6 +54,8 @@ PROPOSED_WHY = "Change this requirement to the proposed text before any further 
 
 class RetryInputs(NamedTuple):
     """One workstream's Retry-limit inputs, exactly what the Build guard reads (`workstream_reads.load_retry_inputs`).
+    ``ended``: the assessment Cards whose decision does not count (`governing_rows`), which take no other one.
+    ``stored`` is history: every recorded decision, whether or not it still authorizes anything (`decision_receipts`).
     ``decisions`` / ``receipts`` are ``None`` when `trail.db` exists but cannot be read: nothing is served then."""
 
     repo: Optional[Mapping[str, Any]]  # the registered Repository entry (``slug``, ``repo``), else None
@@ -62,10 +64,13 @@ class RetryInputs(NamedTuple):
     linked: Sequence[Mapping[str, Any]]  # ``tasks`` without the specialist attempts a rerun replaced: the Cards that report Verdicts
     runs: Mapping[str, Sequence[Mapping[str, Any]]]  # card id -> full runs, oldest first
     keys: Mapping[str, str]  # card id -> its Kanban idempotency key
-    decisions: Optional[Sequence[Mapping[str, Any]]]  # ``retry_limit_decision`` rows, append order
+    decisions: Optional[Sequence[Mapping[str, Any]]]  # the ``retry_limit_decision`` rows that still count, append order
     receipts: Optional[Sequence[Mapping[str, Any]]]  # Mechanical Verification rows, append order
     mode: Optional[str] = None  # the Workstream's resolved mode (start evidence first), as the Build guard reads it
     records: RetryRecords = NO_RECORDS  # the merge-only Builds and specialist reruns the Decision Trail admitted
+    ended: Mapping[str, Ended] = {}
+    stored: Sequence[Mapping[str, Any]] = ()  # every ``retry_limit_decision`` row, append order
+    pins: Mapping[str, Mapping[str, Any]] = {}  # decision id -> the evidence it was recorded on (absent: older)
     # What only the reviewed terms read (`retry_options`): the recorded Verify rounds (``None``: not read), every row that
     # may state a Change's base, and the Specification as `(token, text)` of `foundation.run_files.confined_document`.
     rounds: Optional[Sequence[Mapping[str, Any]]] = None

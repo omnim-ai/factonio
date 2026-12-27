@@ -15,14 +15,17 @@ from .. import trail
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, chunked_in_query, query_workstreams_cards, table_columns,
 )
+from ..foundation.retry_decision import governing_rows
 from ..foundation.validators import FULL_SHA_RE
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, WORKER_PROFILE
 from ..metrics.card_scope import read_retry_records, without_replaced_attempts
 from ..metrics.cards import load_card_parents
+from ..trail.retry_continuations import recorded_pins
 from ..verification.merge_only import repair_cards
 from ..verification.panel import classify_phase_from_card
-from ..verification.retry_assessment import RETRY_LIMIT_DECISION
+from ..verification.retry_assessment import RETRY_LIMIT_DECISION, newest_run_id
 from ..verification.retry_charges import NO_RECORDS
+from ..verification.retry_wake_notice import pin_gaps
 from .decision_reads import ROUND_ROWS, base_rows, undecided, workstream_rows
 from .retry_options import RetryInputs
 from .watermark import enrich, has_table, trail_db_exists
@@ -167,15 +170,18 @@ def load_retry_inputs(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connect
     waiting = [n for n in wanted if undecided(tasks.get(n, []), [r for r in rows[n] if r["decision"] == RETRY_LIMIT_DECISION])]
     rounds, bases = (workstream_rows(tconn, waiting, ROUND_ROWS) or {}, base_rows(tconn)) if waiting else ({}, [])
     out = {}
+    pins = recorded_pins([str(r["id"]) for n in wanted for r in rows[n] if r["decision"] == RETRY_LIMIT_DECISION], conn=tconn)
     for name in wanted:
         spec_text, spec = (specs or {}).get(name, (None, None))
+        stored = [r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION]
+        decided, ended = governing_rows(stored, pins, lambda card_id: newest_run_id(runs.get(card_id)), pin_gaps)
         mine = [{**t, "parents": parents.get(str(t["id"]), [])} for t in repair_cards(tasks.get(name, []), records.merge_only)]
         out[name] = RetryInputs(
             repo=repos.get(name, _NO_REPO)[0], max_retries=repos.get(name, _NO_REPO)[1], tasks=mine,
             linked=mine if tconn is None else without_replaced_attempts(mine, conn=tconn),
             runs={str(t["id"]): runs.get(t["id"], []) for t in mine},
             keys={str(t["id"]): keys[str(t["id"])] for t in mine if str(t["id"]) in keys},
-            decisions=[r for r in rows[name] if r["decision"] == RETRY_LIMIT_DECISION],
+            decisions=decided, ended=ended, stored=stored, pins=pins,
             receipts=[r for r in rows[name] if r["decision"] != RETRY_LIMIT_DECISION],
             mode=repos.get(name, _NO_REPO)[2], records=records,
             rounds=rounds.get(name), bases=bases, spec=spec, spec_text=spec_text)

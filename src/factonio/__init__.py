@@ -26,10 +26,13 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     from .foundation.host_bindings import (
         ARENA_EVALUATE_LISTENERS,
         ARENA_SPAWN_LISTENERS,
+        AdmittedAmendment,
         AdmittedDesign,
+        RetryFollowUp,
         add_listener,
         register_archive_gate,
         register_design_gate,
+        register_retry_follow_up,
         set_plugin_host,
         set_plugin_llm,
     )
@@ -85,10 +88,21 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
 
         return plan_checkpoint.admit_design(*args)
 
+    def _pin_retry_decision(*args: Any, **kwargs: Any) -> Any:
+        from .orchestrator import retry_continuation
+
+        return retry_continuation.pin_decision(*args, **kwargs)
+
+    def _admit_retry_amendment(*args: Any, **kwargs: Any) -> AdmittedAmendment:
+        from .orchestrator import retry_pins
+
+        return retry_pins.admit_amendment(*args, **kwargs)
+
     defer_adapters(_load_adapters)
     register_card_gate(_card_refusal, _record_board)
     register_forge_gate(_forge_refusal)
     register_design_gate(_admit_design)
+    register_retry_follow_up(RetryFollowUp(_pin_retry_decision, _admit_retry_amendment))
     register_archive_gate(_require_archive_board)
 
     PLUGIN_DIR = Path(__file__).resolve().parents[2]
@@ -287,6 +301,17 @@ def _register_watchdog(ctx: Any) -> None:
     ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
 
 
+def _register_retry_continuation(ctx: Any) -> None:
+    """The dispatch-tick drain that starts what a recorded Retry-limit decision allows; in a worker it starts nothing."""
+
+    def _on_tick(**kwargs: Any) -> None:
+        from .orchestrator.retry_continuation import on_dispatch_tick
+
+        on_dispatch_tick(**kwargs)
+
+    ctx.register_hook("on_kanban_dispatch_tick", _on_tick)
+
+
 def _register_summary_hooks(ctx: Any) -> None:
     """Opt-in `factonio_summary` Kanban observers (silent while the `summary` slot is unset)."""
     ctx.register_hook("kanban_task_blocked", on_task_blocked)
@@ -396,3 +421,4 @@ def register(ctx: Any) -> None:
     _register_specialist_result_hooks(ctx)
     _register_worker_observation(ctx)
     _register_blueprints(ctx)
+    _register_retry_continuation(ctx)
