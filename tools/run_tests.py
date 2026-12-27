@@ -17,6 +17,10 @@ worker a private ``TMPDIR`` (removed afterwards), and puts the checkout's ``src/
 directory name without mutating the repository tree. Before a parallel multi-target run it installs the pinned ``npx``
 packages once, serially, so concurrent workers never race a cold ``~/.npm/_npx`` install.
 
+A failed batch is reported with its output as soon as it finishes. A batch that runs past its limit is killed
+with its children and reported as failed (exit 124) with the output it had. With ``--shard`` the limit also ends
+before the CI job's own timeout, which would cancel the job without a report.
+
 With ``--coverage-dir DIR``, every worker runs under ``coverage run --parallel-mode`` writing into
 ``DIR`` (outside the checkout), then combines the shards and exports ``DIR/coverage.json`` for
 ``tools/code_health_check.py``.
@@ -35,6 +39,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -107,8 +112,8 @@ _FULL_ONLY = frozenset({
 })
 
 # Measured seconds per target (median of CI `-v` shard logs, under coverage on 4-core runners). Targets
-# missing from it are estimated: a class target pro-rates its module's entry by test count, anything else
-# weighs its file size at _BYTES_PER_SECOND (about the median CI ratio).
+# missing from it are estimated: a class or method target takes its case share of the nearest measured class or
+# module, anything else weighs its file size at _BYTES_PER_SECOND (about the median CI ratio).
 DURATIONS_FILE = Path(__file__).resolve().with_name("test_durations.json")
 _BYTES_PER_SECOND = 3000
 _EXPAND_TIMEOUT_S = 120
@@ -117,6 +122,19 @@ _EXPAND_TIMEOUT_S = 120
 # ~/.npm/_npx/<hash> directory (npm ENOTEMPTY), so main() installs each once before workers start.
 _NPX_PACKAGES: tuple[str, ...] = ("@informalsystems/quint@0.35.0", "jscpd@4.0.5")
 _NPX_WARM_TIMEOUT_S = 600
+
+# A batch may take twice the 450 s that tests/test_run_tests.py allows the slowest measured target.
+_BATCH_LIMIT_S = 900.0
+# `timeout-minutes` of the `tests` job in .github/workflows/ci.yml, ordinary and with --full. Keep them equal.
+_JOB_LIMIT_S = 900.0
+_FULL_JOB_LIMIT_S = 2700.0
+# Of 234 recent shard jobs, setup took 34 s (median) to 65 s, and one 600 s: a longer setup is measured. The steps after
+# the tests took up to 9 s; the rest of the finish reserve covers killing batches, the coverage export and the summary.
+_SETUP_RESERVE_S = 120.0
+_FINISH_RESERVE_S = 30.0
+_KILL_GRACE_S = 5.0
+_ABORT_POLL_S = 0.5
+_TIMEOUT_EXIT = 124
 
 # Runs inside the clean-room subprocess: argv = [out_json_path, json_module_list, json_method_split_classes].
 # A module maps to its per-class targets (per-method for a listed class whose method names match its test
@@ -203,6 +221,21 @@ def default_workers() -> int:
     """Bounded default worker count: one per reported CPU, capped at 4 (1 when unknown) so a local run leaves room
     for concurrent Harness hooks; ``-j`` overrides it."""
     return max(1, min(os.cpu_count() or 1, 4))
+
+
+def shard_deadline(started: float, setup_s: float, *, full: bool) -> float:
+    """When the batches of a shard that started at ``started``, ``setup_s`` into its CI job, must have ended.
+
+    A setup shorter than the reserve, or longer than the whole job (so not this job's), counts as the reserve.
+    """
+    job_limit = _FULL_JOB_LIMIT_S if full else _JOB_LIMIT_S
+    used = setup_s if _SETUP_RESERVE_S < setup_s < job_limit else _SETUP_RESERVE_S
+    return started + job_limit - used - _FINISH_RESERVE_S
+
+
+def batch_limit(now: float, deadline: Optional[float]) -> float:
+    """Seconds a batch starting at ``now`` may run; zero or less when the shard has no time left."""
+    return _BATCH_LIMIT_S if deadline is None else min(_BATCH_LIMIT_S, deadline - now)
 
 
 def parse_ran_count(output: str) -> int:
@@ -302,23 +335,34 @@ def load_durations(path: Path = DURATIONS_FILE) -> dict[str, float]:
     return seconds
 
 
+def _owning_module(target: str) -> str:
+    """``tests.<mod>`` of a class or method target."""
+    return ".".join(target.split(".")[:2])
+
+
 def estimate_seconds(
     targets: list[str], sizes: dict[str, int], test_counts: dict[str, int], table: dict[str, float],
 ) -> dict[str, float]:
-    """Seconds per target: its ``table`` entry, else its module's entry (or file size at ``_BYTES_PER_SECOND``),
-    pro-rated for a class target ``test_counts`` lists by its share of that module's listed tests."""
+    """Seconds per target: its ``table`` entry, else for a ``test_counts`` target its case share of the measured
+    class it splits or of its whole module, else its own file size at ``_BYTES_PER_SECOND``.
+
+    A module weighs its entry or file size, shared over all its listed cases: measured siblings keep their share.
+    """
     totals: dict[str, int] = {}
     for target in dict.fromkeys(targets):
         if target in test_counts:
-            module = target.rsplit(".", 1)[0]
-            totals[module] = totals.get(module, 0) + test_counts[target]
+            for scope in {target.rsplit(".", 1)[0], _owning_module(target)}:
+                totals[scope] = totals.get(scope, 0) + test_counts[target]
 
     def seconds(target: str) -> float:
         if target in table:
             return table[target]
-        module = target.rsplit(".", 1)[0] if target in test_counts else target
-        whole = table.get(module, sizes.get(module, 0) / _BYTES_PER_SECOND)
-        return whole * test_counts[target] / max(totals[module], 1) if target in test_counts else whole
+        if target not in test_counts:
+            return sizes.get(target, 0) / _BYTES_PER_SECOND
+        enclosing = target.rsplit(".", 1)[0]
+        scope = enclosing if enclosing in table else _owning_module(target)
+        whole = table.get(scope, sizes.get(scope, 0) / _BYTES_PER_SECOND)
+        return whole * test_counts[target] / max(totals[scope], 1)
 
     return {target: seconds(target) for target in targets}
 
@@ -421,7 +465,7 @@ def _module_sizes(root: Path, modules: list[str]) -> dict[str, int]:
     return sizes
 
 
-def warm_npx_cache(root: Path, env: dict[str, str]) -> None:
+def warm_npx_cache(root: Path, env: dict[str, str], deadline: Optional[float] = None) -> None:
     """Install each ``_NPX_PACKAGES`` entry into the npx cache, one at a time (no-op without ``npx``).
 
     Best effort: a failed or offline install is left for the tests that need the package to report.
@@ -429,10 +473,11 @@ def warm_npx_cache(root: Path, env: dict[str, str]) -> None:
     if shutil.which("npx", path=env.get("PATH")) is None:
         return
     for package in _NPX_PACKAGES:
+        left = math.inf if deadline is None else max(deadline - time.monotonic(), 0.0)
         try:
             subprocess.run(
                 ["npx", "--yes", package, "--version"], cwd=str(root), env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=_NPX_WARM_TIMEOUT_S, check=False,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=min(_NPX_WARM_TIMEOUT_S, left), check=False,
             )
         except (OSError, subprocess.SubprocessError):
             continue
@@ -441,6 +486,7 @@ def warm_npx_cache(root: Path, env: dict[str, str]) -> None:
 def _build_env(root: Path) -> dict[str, str]:
     env = dict(os.environ)
     env.pop("HERMES_DELEGATED_CHILD_CONTEXT", None)
+    env.pop("GITHUB_EVENT_PATH", None)  # a runner started by a test has its own time, not this job's
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     src_dir = root.resolve() / "src"
     existing = env.get("PYTHONPATH", "")
@@ -459,6 +505,42 @@ def _worker_cmd(python_exe: str, module: str, coverage_dir: Optional[Path], reco
     ]
 
 
+def _supervise(
+    cmd: list[str], root: Path, env: dict[str, str], limit_s: float, abort: threading.Event,
+) -> tuple[Optional[int], str]:
+    """Run ``cmd`` until it exits and its output ends: ``(status, output)``, with status None if it was stopped.
+
+    It leads its own session, so stopping it kills its children too, even when it has exited and one of them still
+    holds the output pipe.
+    shortcut: a child that starts a session of its own is not killed, only no longer waited for; track descendants
+    if hung batches turn out to leave such processes behind.
+    """
+    stop_at = time.monotonic() + limit_s
+    proc = subprocess.Popen(
+        cmd, cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace", start_new_session=True,
+    )
+    while True:
+        left = stop_at - time.monotonic()
+        try:
+            output, _ = proc.communicate(timeout=max(min(left, _ABORT_POLL_S), 0.0))
+            return proc.returncode, output
+        except subprocess.TimeoutExpired:
+            if left <= _ABORT_POLL_S or abort.is_set():
+                break
+    # communicate() has not reaped the leader, so its PID still names this group and no other.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    try:
+        output, _ = proc.communicate(timeout=_KILL_GRACE_S)
+    except subprocess.TimeoutExpired as exc:
+        output = (exc.output or b"").decode("utf-8", errors="replace")  # bytes even in text mode
+        proc.poll()
+        if proc.stdout is not None:
+            proc.stdout.close()
+    return None, output
+
+
 def run_module(
     python_exe: str,
     root: Path,
@@ -467,33 +549,32 @@ def run_module(
     coverage_dir: Optional[Path] = None,
     recorder: Optional[Path] = None,
     companions: tuple[str, ...] = (),
+    limit_s: float = _BATCH_LIMIT_S,
+    abort: Optional[threading.Event] = None,
 ) -> ModuleResult:
     """Execute one batch. Its first target uniquely names the coverage file without long filenames."""
+    name = " ".join((module, *companions))
+    if limit_s <= 0:
+        return ModuleResult(name, _TIMEOUT_EXIT, 0, 0.0, "TIMEOUT: not started, the shard had no time left.")
     if recorder is not None:
         try:
             recorder.write_text(_RECORD_SCRIPT, encoding="utf-8")
         except OSError:
             recorder = None  # recording is advisory: run the plain worker instead
     started = time.monotonic()
-    proc = subprocess.run(
-        [*_worker_cmd(python_exe, module, coverage_dir, recorder), *companions],
-        cwd=str(root),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        check=False,
-    )
+    cmd = [*_worker_cmd(python_exe, module, coverage_dir, recorder), *companions]
+    status, output = _supervise(cmd, root, env, limit_s, abort or threading.Event())
     elapsed = round(time.monotonic() - started, 3)
-    output = proc.stdout or ""
+    if status is None:
+        # No case count or record: whatever the worker wrote is not a complete run.
+        note = f"TIMEOUT: stopped after {elapsed:.1f}s (limit {limit_s:.1f}s). Output until then:\n"
+        return ModuleResult(name, _TIMEOUT_EXIT, 0, elapsed, note + (output or "(none)"))
     cases = ""
     with contextlib.suppress(OSError, ValueError):
         cases = recorder.with_suffix(".json").read_text(encoding="utf-8") if recorder is not None else ""
     return ModuleResult(
-        module=" ".join((module, *companions)),
-        returncode=effective_returncode(proc.returncode, output),
+        module=name,
+        returncode=effective_returncode(status, output),
         tests_ran=parse_ran_count(output),
         duration_s=elapsed,
         output=output,
@@ -549,6 +630,15 @@ def _format_progress(res: ModuleResult) -> str:
     return f"[{res.duration_s:6.2f}s] {res.module} ({res.tests_ran} tests) ... {tag}"
 
 
+def _report(res: ModuleResult, verbose: bool) -> None:
+    """Print a finished batch at once: a run cancelled later still shows why this one failed."""
+    if verbose:
+        print(_format_progress(res), flush=True)
+    if res.returncode != 0:
+        header = f"\n=== FAIL: {res.module} (exit {res.returncode}, {res.duration_s:.2f}s) ==="
+        print(f"{header}\n{res.output.rstrip()}", file=sys.stderr, flush=True)
+
+
 def _worker_batches(targets: list[str]) -> list[list[str]]:
     """Share startup only among selected fork guard methods, after filtering and shard assignment.
 
@@ -578,6 +668,8 @@ def _run_one(
     stop_event: threading.Event,
     tmp_root: Optional[Path] = None,
     record: bool = False,
+    deadline: Optional[float] = None,
+    abort: Optional[threading.Event] = None,
 ) -> Optional[ModuleResult]:
     if failfast and stop_event.is_set():
         return None
@@ -586,7 +678,8 @@ def _run_one(
         # not observe the temp dirs of targets running concurrently in other workers.
         env = {**env, "TMPDIR": tempfile.mkdtemp(prefix="t-", dir=tmp_root)}
     recorder = Path(env["TMPDIR"]).with_suffix(".py") if record else None
-    res = run_module(python_exe, root, batch[0], env, coverage_dir, recorder, companions=tuple(batch[1:]))
+    res = run_module(python_exe, root, batch[0], env, coverage_dir, recorder, companions=tuple(batch[1:]),
+                     limit_s=batch_limit(time.monotonic(), deadline), abort=abort)
     if res.returncode != 0:
         stop_event.set()
     return res
@@ -604,21 +697,28 @@ def _run_pool(
     verbose: bool,
     tmp_root: Optional[Path] = None,
     record: bool = False,
+    deadline: Optional[float] = None,
 ) -> list[ModuleResult]:
-    stop_event = threading.Event()
+    stop_event, abort = threading.Event(), threading.Event()
     results: list[ModuleResult] = []
     batches = _worker_batches(modules)
     with ThreadPoolExecutor(max_workers=min(workers, len(batches))) as pool:
         futures = [
-            pool.submit(_run_one, python_exe, root, batch, env, coverage_dir, failfast, stop_event, tmp_root, record)
+            pool.submit(_run_one, python_exe, root, batch, env, coverage_dir, failfast, stop_event, tmp_root, record,
+                        deadline, abort)
             for batch in batches
         ]
-        for fut in as_completed(futures):
-            res = fut.result()
-            if res is not None:
-                results.append(res)
-                if verbose:
-                    print(_format_progress(res), flush=True)
+        try:
+            for fut in as_completed(futures):
+                res = fut.result()
+                if res is not None:
+                    results.append(res)
+                    _report(res, verbose)
+        except (KeyboardInterrupt, SystemExit):
+            # The workers' own sessions do not get the terminal's signals, so stop them here.
+            abort.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
     return results
 
 
@@ -650,6 +750,7 @@ def run_suite(
     failfast: bool = False,
     verbose: bool = False,
     record: bool = False,
+    deadline: Optional[float] = None,
 ) -> tuple[int, list[ModuleResult], float]:
     """Run ``modules`` in parallel and return ``(exit_code, results, wall_seconds)``."""
     if not modules:
@@ -664,7 +765,7 @@ def run_suite(
         results = _run_pool(
             python_exe, root, modules, env,
             workers=workers, coverage_dir=coverage_dir, failfast=failfast, verbose=verbose, tmp_root=Path(tmp_root),
-            record=record,
+            record=record, deadline=deadline,
         )
         cov_ok = _export_coverage_if_needed(
             python_exe, root, coverage_dir, env, results, coverage_shard=coverage_shard,
@@ -677,8 +778,7 @@ def run_suite(
 def _print_summary(results: list[ModuleResult], wall_s: float, exit_code: int) -> None:
     failed = sorted((r for r in results if r.returncode != 0), key=lambda r: r.module)
     for res in failed:
-        print(f"\n=== FAIL: {res.module} (exit {res.returncode}, {res.duration_s:.2f}s) ===", file=sys.stderr)
-        print(res.output.rstrip(), file=sys.stderr)
+        print(f"FAIL: {res.module} (exit {res.returncode}, {res.duration_s:.2f}s), output above", file=sys.stderr)
     total_tests = sum(r.tests_ran for r in results)
     top_slow = sorted(results, key=lambda r: -r.duration_s)[:5]
     slow_str = ", ".join(f"{r.module.removeprefix('tests.')}={r.duration_s:.1f}s" for r in top_slow)
@@ -789,7 +889,29 @@ def _resolve_target_modules(args: argparse.Namespace, omitted: Optional[list[str
     return selected
 
 
+def _job_setup_seconds() -> float:
+    """Seconds since this CI job's first action started, or 0 when unknown.
+
+    The Actions runner creates the event file's directory then. Later steps rewrite the file in place, which leaves
+    the directory's modification time alone.
+    """
+    try:
+        return time.time() - Path(os.environ["GITHUB_EVENT_PATH"]).parent.stat().st_mtime
+    except (KeyError, OSError):
+        return 0.0
+
+
+def _discard_old_results(args: argparse.Namespace) -> None:
+    """A run that never gets to write its timings or coverage must not leave those of an earlier run."""
+    coverage = args.coverage_shard or (args.coverage_dir / "coverage.json" if args.coverage_dir else None)
+    for path in (args.timings, coverage):
+        with contextlib.suppress(OSError):
+            if path is not None:
+                path.unlink(missing_ok=True)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
+    started = time.monotonic()
     args = build_parser().parse_args(argv)
     if args.combine_coverage_dir is not None:
         env = dict(os.environ)
@@ -802,6 +924,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.workers < 1:
         print("--workers must be >= 1", file=sys.stderr)
         return 2
+    deadline = None
+    if args.shard is not None:
+        deadline = shard_deadline(started, _job_setup_seconds(), full=args.full)
+        print(f"Batches of this shard stop within {deadline - started:.0f}s", flush=True)
+    _discard_old_results(args)
     omitted: list[str] = []
     try:
         modules = _resolve_target_modules(args, omitted)
@@ -812,7 +939,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"No test modules found under {args.root / 'tests'}", file=sys.stderr)
         return 2
     if args.workers > 1 and len(modules) > 1:
-        warm_npx_cache(args.root, dict(os.environ))
+        warm_npx_cache(args.root, dict(os.environ), deadline)
     code, results, wall = run_suite(
         args.root,
         modules,
@@ -822,6 +949,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         failfast=args.failfast,
         verbose=args.verbose,
         record=args.timings is not None,
+        deadline=deadline,
     )
     if args.timings is not None:
         _write_timings(args.timings, modules, results, omitted)
@@ -830,4 +958,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # Exit through _run_pool, which stops the workers.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(sig) is signal.SIG_DFL:  # `nohup` ignores SIGHUP
+            signal.signal(sig, lambda signum, _frame: sys.exit(128 + signum))
     raise SystemExit(main())
