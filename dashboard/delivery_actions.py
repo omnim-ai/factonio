@@ -25,7 +25,7 @@ _TERM_FIELDS = ("target", "target_repo", "binding_revision", "from_integration")
 _EFFECTS = {"publish": ("published", "pushed", "created"), "land": ("merged", "queued", "local_synced"), "inspect": ()}
 # Refusals that say a governing store could not be read or written, and those that say the forge did not answer.
 _STORE_CHECKS = frozenset({"state_unknown", "unrecorded"})
-_FORGE_CHECKS = frozenset({"base_check_failed", "branch_check_failed", "change_check_failed", "remote_check_failed"})
+_FORGE_CHECKS = frozenset({"base_check_failed", "branch_check_failed", "change_check_failed"})
 _STORE_LOST = "A store that governs this Workstream is unavailable."
 
 
@@ -43,10 +43,11 @@ def _public(value: Any) -> Any:
     return validation.scrub_public(validation.scrub_host_paths(value))
 
 
-def _status(check: Optional[str], refused: bool) -> int:
-    if check in _STORE_CHECKS:
+def _status(check: Optional[str], refused: bool, kind: Optional[str] = None) -> int:
+    """``kind``: why the fork could not be used (`IntegrationRefused`), when that is the refusal."""
+    if check in _STORE_CHECKS or kind == "unavailable":
         return 503
-    return 502 if check in _FORGE_CHECKS or not refused else 409
+    return 502 if check in _FORGE_CHECKS or kind == "forge" or not refused else 409
 
 
 def _pins(body: dict[str, Any], operation: str) -> dict[str, Any]:
@@ -144,7 +145,8 @@ def _answer(res: dict[str, Any], operation: str) -> Any:
     if res.get("ok") and res.get("published" if operation == "publish" else "merged"):
         return public
     unread = (res.get("gate") or {}).get("ok") is False
-    raise HTTPException(status_code=502 if unread else _status(res.get("check"), bool(res.get("refused"))), detail=public)
+    raise HTTPException(status_code=502 if unread else _status(res.get("check"), bool(res.get("refused")), res.get("kind")),
+                        detail=public)
 
 
 def refresh_scope(entry: dict[str, Any], body: dict[str, Any], change_id: int) -> Optional[str]:

@@ -173,8 +173,11 @@ def land_bound(decision: DeliveryDecision, current: Current, *, card_id: Optiona
     try:
         return _land(decision, current, result, note)
     except (_Refused, IntegrationRefused, DeliveryRefused) as stop:
-        result.update(refused=True, check=stop.check, error=f"Refused: {str(stop).rstrip('.')}.")
-        if stop.check not in ("state_unknown", "unrecorded"):
+        check = "fork" if isinstance(stop, IntegrationRefused) else stop.check
+        result.update(refused=True, check=check, error=f"Refused: {str(stop).rstrip('.')}.")
+        if isinstance(stop, IntegrationRefused):
+            result["kind"] = stop.kind
+        if check not in ("state_unknown", "unrecorded"):
             note("refused")
         return result
     except Exception as exc:

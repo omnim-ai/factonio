@@ -264,7 +264,7 @@ def _read(decision: DeliveryDecision, current: Current, result: Result) -> _Fact
     upstream_tip = _upstream_tip(target_entry, cwd, route, result) if _releases(route) else None
     base_sha = _proven_base(route, sha, consent, result, upstream_tip)
     shadow_refusal(_stop, cwd, base_sha)
-    _refuse_fork_default(entry, decision.change, None if _releases(route) else base)
+    _refuse_fork_default(entry, decision.change, None if _releases(route) else base, result)
     destination = push_destination({**entry, "repo": route.source_repo}, cwd, str(route.remote))
     if destination is None:
         raise _Stop("fork", f"Remote {route.remote!r} does not push to exactly {route.source_repo}.")
@@ -318,11 +318,12 @@ def _judge_head(cwd: Path, route: DeliveryRoute, sha: str, tip: Optional[str]) -
         raise _Stop("branch_conflict", f"{where} is at {tip}, which {sha} does not contain; it is never overwritten.")
 
 
-def _refuse_fork_default(entry: Mapping[str, Any], branch: str, base: Optional[str]) -> None:
+def _refuse_fork_default(entry: Mapping[str, Any], branch: str, base: Optional[str], result: Result) -> None:
     try:
         default = read_fork_default(entry)
     except IntegrationRefused as exc:
-        raise _Stop(exc.check, f"Refused: {exc}.") from None
+        result["kind"] = exc.kind
+        raise _Stop("fork", f"Refused: {exc}.") from None
     if default in (branch, base):
         raise _Stop("default_branch", f"{default!r} is the fork's default branch: nothing is published to or from it.")
 
