@@ -381,6 +381,7 @@ class Home:
     fixture: check.Fixture
     mode: str
     board: Any
+    options: dict[str, Any] = field(default_factory=dict)  # for `check.Fixture.probed`
 
     def bound(self, value: Any, back: bool = False) -> Any:
         """Put this board's ids and paths in for their fixed names, or the names in for them."""
@@ -397,7 +398,7 @@ class Home:
         env = {**self.fixture.environment(), "HOME": str(home.parent), "HERMES_HOME": str(home), "HERMES_KANBAN_DB": str(home / "kanban.db"),
                "HERMES_KANBAN_WORKSPACES_ROOT": str(home / "kanban" / "workspaces"), **self.bound(changes or {})}
         Path(env["HERMES_HOME"]).mkdir(parents=True, exist_ok=True)
-        probe, notes = self.fixture.probed(env, directory, self.mode, [["witness", "prepare"], *self.bound(steps)], self.board.settings)
+        probe, notes = self.fixture.probed(env, directory, self.mode, [["witness", "prepare"], *self.bound(steps)], self.board.settings, **self.options)
         check.accepted(probe)
         native = directory == self.fixture.package
         prepared, *done = probe["steps"]
