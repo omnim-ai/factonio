@@ -61,18 +61,24 @@ export const ROUTE: ReadableAtom<string> & { readonly value: string; listen(list
   },
 }
 
-/** Called on any navigation inside this page: Back, Forward, a hash change and, where the browser reports it (the
- * Navigation API), a `history.pushState` to another URL. */
-export function onNavigate(listener: () => void): () => void {
-  const from = globalThis.location?.href
-  const onEntry = () => { if (globalThis.location?.href !== from) listener() }
+/** `onRoute` on each route change `ROUTE` sees, `onEntry` on each one of the history entry the browser reports (the
+ * Navigation API). */
+function listenNavigation(onRoute: () => void, onEntry: () => void): () => void {
   const { navigation } = globalThis as { navigation?: EventTarget }
-  const stop = ROUTE.listen(listener)
+  const stop = ROUTE.listen(onRoute)
   navigation?.addEventListener('currententrychange', onEntry)
   return () => {
     stop()
     navigation?.removeEventListener('currententrychange', onEntry)
   }
+}
+
+/** Called on any navigation inside this page: Back, Forward, a hash change and, where the browser reports it (the
+ * Navigation API), a `history.pushState` to another URL. */
+export function onNavigate(listener: () => void): () => void {
+  const from = globalThis.location?.href
+  const onEntry = () => { if (globalThis.location?.href !== from) listener() }
+  return listenNavigation(listener, onEntry)
 }
 
 type HistoryEntry = { readonly id: string; readonly key: string }
@@ -90,14 +96,8 @@ export const VISIT: typeof ROUTE = {
   get: visitId,
   get value() { return visitId() },
   listen(listener) {
-    const { navigation } = globalThis as { navigation?: Navigation }
     const on = () => listener(visitId())
-    const stop = ROUTE.listen(on)
-    navigation?.addEventListener('currententrychange', on)
-    return () => {
-      stop()
-      navigation?.removeEventListener('currententrychange', on)
-    }
+    return listenNavigation(on, on)
   },
   subscribe(listener) {
     listener(visitId())
@@ -199,7 +199,7 @@ type Revealable = { focus?: () => void; scrollIntoView?: (o?: ScrollIntoViewOpti
 export interface Go { readonly block?: ScrollLogicalPosition }
 const spentGoes = new WeakSet<object>()
 /** Drop a request nothing on show took, so it never moves the focus later. */
-export const spendGo = (go: Go): void => { spentGoes.add(go) }
+export const spendGo = (go: object): void => { spentGoes.add(go) }
 
 /** Where `on` lands in view; null for a `Go` already honoured, which this call spends. */
 const landing = (on: unknown): ScrollLogicalPosition | null => {
