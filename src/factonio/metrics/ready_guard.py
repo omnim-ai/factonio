@@ -113,21 +113,31 @@ def look(events: Sequence[Event], unread: int, mark: Optional[Mark], now: float)
 
 
 def scope_of(state: Mapping[str, Any], here: Optional[str]) -> Scope:
-    """The `Scope` of a checked pause state (`orchestrator.pause.read_state`) for the board ``here``. A state that took more
-    reading than the dispatch tick may do is unknown to status too, so both say the same."""
-    unproven = state.get("wide") or state["decision"] is not None and state["release"] is None and not state["paused"]
-    if state["board"] is None or here is None or unproven:
-        return Scope("unknown")
-    return Scope("closed" if state["paused"] or state["board"] != here else "open", state["release"])
+    """The `Scope` of a checked pause state (`orchestrator.pause.read_state`) for the board ``here``. A known pause or other
+    board closes it, however much reading that took. A state that took more than the dispatch tick may read never opens it,
+    so status and the tick say the same, but its release still counts."""
+    board, release = state["board"], state["release"]
+    if state["paused"] or None not in (board, here) and board != here:
+        return Scope("closed", release)
+    unproven = state.get("wide") or None in (board, here) or state["decision"] is not None and release is None
+    return Scope("unknown" if unproven else "open", release)
+
+
+def excluded(found: Look, scope: Scope) -> bool:
+    """Is this refusal known not to count: the Workstream is closed here, or the Card was refused before its last pause ended?
+    The board's event order shows that, and the release's own second does not count. With the release's event pruned an open
+    Workstream waits for one the tick remembers; an unknown one has only the recorded times."""
+    if scope.state == "closed" or scope.release is None:
+        return scope.state == "closed"
+    event, at = scope.release
+    if event is None:
+        return scope.state == "open" or found.guard_at <= at
+    return found.guard_id <= event or found.guard_at == at
 
 
 def in_scope(found: Look, scope: Scope) -> bool:
-    """May this refusal be acted on: the Workstream is open here, and the Card was refused after any pause ended? Only the
-    board's event order shows that, never the clock, and the release's own second does not count."""
-    if scope.state != "open" or scope.release is None:
-        return scope.state == "open"
-    event, at = scope.release
-    return event is not None and found.guard_id > event and found.guard_at != at
+    """May this refusal be acted on: the Workstream is open here, and nothing excludes the refusal?"""
+    return scope.state == "open" and not excluded(found, scope)
 
 
 def receipt_of(answer: Any) -> Receipt:

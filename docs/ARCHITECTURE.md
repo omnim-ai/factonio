@@ -233,8 +233,9 @@ events from before them, back to the last refusal remembered. Cut, contradictory
   pruned the event before any tick saw it, only a refusal after that tick counts.
 - **Read cost.** Hold Cards and the Workstream's pause and origin rows are found by index, so finished Cards and other Trail rows
   cost nothing. Open holds are looked for in at most 512 unassigned open Cards, else 512 holds, else 512 Cards of the Workstream.
-  If none of these sets is complete, the tick and the finding treat the pause state as unknown. The pause summary, pause, resume and Card
-  creation then read all Cards of that one Workstream. The Trail's partial index `idx_decisions_governing` is part of a new store. The first tick with a request to
+  If none of these sets is complete, the tick treats the pause state as unknown and sends nothing. The pause summary, pause, resume and
+  Card creation then read all Cards of that one Workstream. Its status hides a refusal that this read excludes (paused, on another
+  board, or refused before the release), and shows any other with the pause state as unknown, never as open. The Trail's partial index `idx_decisions_governing` is part of a new store. The first tick with a request to
   decide adds it to an older one, and no row.
 - **Which Cards have a route.** Hermes accepts a session key only, and Factonio never builds one:
 

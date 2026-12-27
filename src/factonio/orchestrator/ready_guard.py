@@ -83,13 +83,13 @@ def _placed(notices: Optional[sqlite3.Connection], board: _Board, workstream: st
             remember: Optional[sqlite3.Connection] = None) -> rules.Scope:
     """``scope``, with the board event remembered for its release when Hermes pruned that. ``remember`` (the board) keeps it
     for then; a release first seen pruned came before whatever the board holds by now, so only a later refusal counts."""
-    if scope.state != "open" or scope.release is None:
+    if scope.state == "closed" or scope.release is None:
         return scope
     event, at = scope.release
     kept = store.row(notices, board.generation, "", workstream)
     if event is None and kept and kept[0] == at and type(kept[1]) is int:
         event = kept[1]
-    if remember and notices:
+    if remember and notices and scope.state == "open":
         event = event or int(remember.execute("SELECT max(id) FROM task_events").fetchone()[0])
         store.put(notices, board.generation, "", workstream, (at, event, "released"))
     return scope._replace(release=(event, at))
@@ -191,9 +191,9 @@ def _finding(conn: sqlite3.Connection, board: _Board, card_id: str, workstream: 
     except _UNREADABLE:  # the board's own evidence still counts
         mark, readable = None, False
         found, scope = _look(conn, card_id, workstream, mark), scope_of(workstream)
-        if scope.release is not None and scope.release[0] is None:
-            scope = rules.Scope("unknown")
-    if found is None or scope is None or scope.state != "unknown" and not rules.in_scope(found, scope):
+        if scope.state == "open" and scope.release is not None and scope.release[0] is None:
+            scope = scope._replace(state="unknown")
+    if found is None or scope is None or rules.excluded(found, scope):
         return None
     return rules.finding(found, mark, scope, readable=readable, identity=(board.generation, workstream, card_id))
 

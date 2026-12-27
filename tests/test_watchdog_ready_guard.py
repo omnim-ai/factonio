@@ -1375,6 +1375,75 @@ class ReadyGuardScope(_Case):
         self.assertTrue(pause_actions.pause_workstream(WS)["paused"])
         self.none_held(card, "paused, found in that set")
 
+    def _refused_beside_a_full_board(self, rig: Rig, case: str, ws: str) -> str:
+        """A Card the dispatcher refused as ``case`` says, with too many holds and open Cards elsewhere to search whole."""
+        from hermes_cli.kanban_db import create_board
+
+        from factonio.orchestrator import pause_actions, pause_resume
+        from factonio.orchestrator.pause_owner import HOLD_READ_LIMIT
+
+        def refuse() -> None:
+            with mock.patch.object(rig.manager, "_hooks", {}):
+                self.assertIn((card, "active_pr"), rig.tick(5).respawn_guarded)
+
+        if ws == OTHER:
+            create_board("other")
+            rig.start(OTHER, "other")
+        card = rig.card(pr=False, workstream=ws)
+        self.assertIsNotNone(rig.kb("claim_task", card))
+        rig.kb("add_comment", card, "worker", PR_COMMENT)
+        if case == "paused" or "release" in case:
+            self.assertTrue(pause_actions.pause_workstream(WS)["paused"])
+        self.assertTrue(rig.kb("reclaim_task", card, reason="worker lost"))
+        for name in ("finished holds elsewhere", "unassigned open Cards elsewhere"):
+            self._fill(rig, card, name, HOLD_READ_LIMIT)
+        refuse()
+        if "release" in case:
+            rig.now += 5
+            self.assertFalse(pause_resume.resume_workstream(WS)["paused"])
+        if case == "refused after the release":
+            refuse()
+        return card
+
+    @staticmethod
+    def _own_cards(rig: Rig, ws: str, total: int) -> None:
+        """The Workstream has ``total`` Cards on this board, finished ones included."""
+        rig.sql("DELETE FROM tasks WHERE id LIKE 'own-%'")
+        rig.sql("WITH RECURSIVE n(i) AS (SELECT count(*) + 1 FROM tasks WHERE tenant = ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2) "
+                "INSERT INTO tasks (id, title, status, tenant, created_at) SELECT 'own-' || i, 'history', 'done', ?1, 1 FROM n", ws, total)
+
+    def test_what_excludes_a_refusal_still_does_past_the_read_limit(self):
+        """Status reads past the limit where the tick stops. What it finds there may hide a refusal but never open one."""
+        from factonio.config.ready_notices import notices_db_path
+        from factonio.entrypoints.agent_tools_workflow import tool_status
+        from factonio.orchestrator.pause_owner import HOLD_READ_LIMIT as LIMIT
+
+        seen: dict[str, dict[str, Any]] = {}
+        for case, ws, shown in (("paused", WS, False), ("refused before the release", WS, False), ("on another board", OTHER, False),
+                                ("open", WS, True), ("refused after the release", WS, True)):
+            with self.subTest(case), contextlib.ExitStack() as stack:
+                rig, status = Rig(stack), seen.setdefault(case, {})
+                card = self._refused_beside_a_full_board(rig, case, ws)
+                for total in (LIMIT - 1, LIMIT, 2 * LIMIT):
+                    self._own_cards(rig, ws, total)
+                    self.assertIs(tool_status({"workstream": ws})["paused"], case == "paused")
+                    found = rig.status(card, ws) or {"notification": None, "reason": ""}
+                    status[str(total)] = found["notification"]
+                    self.assertEqual((found["notification"], "cannot be read" in found["reason"]),
+                                     ("not_attempted", total >= LIMIT) if shown else (None, False), total)
+                rig.observe(card)
+                self.assertEqual(rig.requests, [], "the tick stopped at the limit")
+                self._own_cards(rig, ws, LIMIT - 1)
+                rig.observe(card)
+                self.assertEqual((rig.notice(card, ws), len(rig.requests)), ("accepted", 1) if shown else (None, 0), "it fits again")
+                self._own_cards(rig, ws, LIMIT)
+                notices_db_path().write_bytes(b"not a database, and longer than one SQLite header" * 40)
+                status["damaged store"] = rig.notice(card, ws)
+                rig.sql("DELETE FROM task_events WHERE kind = 'completed'")
+                status["and any release pruned"] = rig.notice(card, ws)
+                self.assertEqual([status["damaged store"], status["and any release pruned"]], ["unknown" if shown else None] * 2)
+        show("scope", case="512 holds and 512 open Cards elsewhere, by the Workstream's own Cards", status=seen)
+
     def test_an_upgraded_trail_costs_the_same_whatever_else_it_holds(self):
         """The index is built once, by the first tick with a request to decide; that is measured apart."""
         from factonio.orchestrator import panel, pause_actions, pause_resume, ready_guard
