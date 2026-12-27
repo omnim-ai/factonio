@@ -38,13 +38,13 @@ class Proven(NamedTuple):
 
 
 def unit_evidence(route: DeliveryRoute, sha: str, *, moved_base: bool = False, landing: Optional[Path] = None,
-                  as_of: Optional[date] = None) -> tuple[Optional[str], dict[str, Any]]:
+                  merged_on: Optional[date] = None) -> tuple[Optional[str], dict[str, Any]]:
     """`unit_proof` of the Unit of ``route`` at ``sha``. ``landing`` (the checkout) also asks for what only a landing owes: no
-    stale journey receipt at ``sha``, on the day ``as_of`` as in `release_hold`."""
+    stale journey receipt at ``sha``, with ``merged_on`` as in `release_hold`."""
     source, base = str(route.source_branch), str(route.base_branch)
     refusal, proof = unit_proof(route.registered_repo, source, sha, base, str(route.workstream), moved_base=moved_base)
     if refusal is None and landing is not None:
-        refusal = journey_receipt_refusal(route.registered_repo, source, [sha], base, landing, as_of=as_of)
+        refusal = journey_receipt_refusal(route.registered_repo, source, [sha], base, landing, merged_on=merged_on)
     return refusal, proof
 
 
@@ -72,14 +72,14 @@ def governing_round(route: DeliveryRoute, change: int, publication: Mapping[str,
 
 
 def release_proof(entry: Mapping[str, Any], route: DeliveryRoute, change: int, publication: Mapping[str, Any],
-                  base: Optional[str], as_of: Optional[date] = None) -> Proven:
+                  base: Optional[str], merged_on: Optional[date] = None) -> Proven:
     """The proof of upstream ``change`` of ``route``, recorded by ``publication``. No countersigned rejection counts, as for
-    a Unit: a release needs a round that passes. ``base`` and ``as_of`` as in `release_hold`. `DeliveryRefused`
+    a Unit: a release needs a round that passes. ``base`` and ``merged_on`` as in `release_hold`. `DeliveryRefused`
     (``state_unknown``) when the records cannot be read."""
     repo = route.registered_repo
     found, head, _ = governing_round(route, change, publication)
     opened = str(found.row["id"]) if found.row is not None and found.linked else None
-    refusal = _round_problem(entry, route, found, head) or release_hold(route, change, head, opened, base, as_of)
+    refusal = _round_problem(entry, route, found, head) or release_hold(route, change, head, opened, base, merged_on)
     if refusal is None:
         outcome = verify_state_outcome(repo, change, head_sha=head, base_branch=route.base_branch, found=found, pinned=True)
         refusal = held_refusal(outcome)
@@ -95,9 +95,10 @@ def _readable(found: LandingRound) -> LandingRound:
 
 
 def release_hold(route: DeliveryRoute, change: int, head: str, opened: Optional[str], base: Optional[str],
-                 as_of: Optional[date] = None) -> Optional[str]:
+                 merged_on: Optional[date] = None) -> Optional[str]:
     """What recorded at ``head`` holds the release although its governing round passes: a failing Mechanical Verification or
-    a journey receipt that is stale against ``base``, the upstream base commit, today or on ``as_of``, the UTC day it merged.
+    a journey receipt that is stale against ``base``, the upstream base commit, or whose ceiling expired: today, or before
+    ``merged_on``, the UTC day it merged.
     While the combined round ``opened`` governs, those of the integration branch count too, and so does a later combined round
     of ``head`` that does not pass."""
     repo, base_branch, branch = route.registered_repo, route.base_branch, str(route.source_branch)
@@ -106,7 +107,7 @@ def release_hold(route: DeliveryRoute, change: int, head: str, opened: Optional[
         stage = VerifyStage("combined", route.binding_revision, base_branch)
         failing = failing_receipt(repo, branch, head, base_branch, (str(route.workstream), None, stage))
     named: tuple[Any, ...] = (change,) if opened is None else (change, branch)
-    stale = (journey_receipt_refusal(repo, name, [head], base_branch, None, base_sha=base, as_of=as_of) for name in named)
+    stale = (journey_receipt_refusal(repo, name, [head], base_branch, None, base_sha=base, merged_on=merged_on) for name in named)
     return failing or next(filter(None, stale), None) or (None if opened is None else _later_problem(route, head, opened))
 
 

@@ -691,6 +691,28 @@ class TestForkLandGuard(_Case):
                 v.merge(v.changes[0])
                 self._landed(v, v.land())
 
+    def test_a_merged_unit_verified_again_on_a_later_day_is_recorded(self) -> None:
+        from tests.test_upstream_release import _journeys
+
+        tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
+        for forge, config in FORGES.items():
+            with self.subTest(forge=forge), _fork(config, present=True, verified=False, kind=_Land) as v, \
+                    mock.patch("factonio.repos._run_gh", v.forge):
+                _set_repo_field(v.fx.slug, integration_merge_policy="auto")
+                v.verified(run_mechanical_checks_fn=_journeys(v.integ))
+                self.assertTrue(v.publish()["published"])
+                v.move_base()
+                _git(v.fx.checkout, "fetch", "-q", str(v.fx.bares["fork"]), "integ:integ")
+                v.merge(v.changes[0])
+                self.assertIn("stale journey evidence", v.land()["error"])
+                with mock.patch("factonio.orchestrator.mechanical_verify.utc_today", return_value=tomorrow):
+                    v.finish(v.verify(run_mechanical_checks_fn=_journeys(v.fx.ref("integ"), day=tomorrow)))
+                self.assertIn("later than today", v.land()["error"])
+                with mock.patch("factonio.repos.publish_verify.utc_today", return_value=tomorrow):
+                    for _ in range(2):
+                        self._landed(v, v.land())
+                self.assertEqual(v.merges, [])
+
     def test_only_a_complete_row_of_an_earlier_landing_vouches_for_a_rebased_head(self) -> None:
         from factonio.trail import query_decisions_in_append_order
 

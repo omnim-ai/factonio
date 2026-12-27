@@ -54,6 +54,7 @@ from .common import (
     command_error,
     creation_mismatch,
     cross_source,
+    days_around,
     dict_field,
     forge_sha,
     json_list,
@@ -385,10 +386,11 @@ class GitLabForgeAdapter:
 
     def _base_before(self, repo: RepoIdentity, merged: ChangeMerge) -> Optional[str]:
         """Where the target branch was right before ``merged``: the start of the push that brought it to the landed commit, of
-        the newest 100 pushes to the project; ``None`` when they name none, or more than one. The ``diff_refs`` of the merge
+        all pushes to the project around that day; ``None`` when they name none, or more than one. The ``diff_refs`` of the merge
         request never tell: GitLab renews them some time after the branch moved."""
+        days = {name: day for name, day in zip(("after", "before"), days_around(merged.merged_at), strict=True) if day}
         try:
-            events = self._paged(repo, "/events", {"action": "pushed"}, limit=PAGE_SIZE)
+            events = self._paged(repo, "/events", {"action": "pushed", **days})
         except ForgeError:
             return None
         landing = {"ref_type": "branch", "ref": merged.base_branch, "commit_to": merged.merge_sha or merged.head_sha}

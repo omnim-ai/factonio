@@ -589,10 +589,10 @@ def _current_base_commit(local: bool, base_branch: Optional[str], cwd: Optional[
 
 def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any], base_branch: Optional[str],
                             cwd: Optional[Path], *, base_sha: Optional[str] = None,
-                            as_of: Optional[date] = None) -> Optional[str]:
+                            merged_on: Optional[date] = None) -> Optional[str]:
     """Why the latest journey Mechanical Verification receipt of (repo, Change) at one of ``heads`` forbids landing
-    today (``as_of``: the UTC day of a merge that already happened) against the current base commit (``base_sha`` when
-    the caller read it, else `_current_base_commit` from ``cwd``) (`journey_receipt_errors`: stale, malformed
+    today (``merged_on``: the UTC day of a merge that already happened, for its ceilings) against the current base commit
+    (``base_sha`` when the caller read it, else `_current_base_commit` from ``cwd``) (`journey_receipt_errors`: stale, malformed
     or failed journey evidence, or an unresolvable base); unreadable receipts refuse. A newer receipt without journey
     fields (a CI-blocked rerun) never hides it. A receipt recording an owner-accepted journey loosening lands only
     while that acceptance is still active for its head and bound to the current base (`acceptance_receipt_errors`).
@@ -612,7 +612,7 @@ def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any]
     base = base_sha or _current_base_commit(isinstance(change_id, str), base_branch, cwd)
     for row in journey:
         ev = row["evidence"]
-        errors = journey_receipt_errors(ev, as_of=as_of or utc_today(), base_sha=base) + acceptance_receipt_errors(
+        errors = journey_receipt_errors(ev, as_of=utc_today(), base_sha=base, merged_on=merged_on) + acceptance_receipt_errors(
             ev, journey_acceptances(full_repo, ev.get("head_sha")) if claims_acceptance(ev) else [], base)
         if errors:
             return f"Mechanical Verification receipt {row['id']} cannot land: {errors[0]}"

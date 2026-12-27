@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+from datetime import timedelta
 from typing import Any, Mapping, Optional
 
 from ...foundation.ports import (
@@ -21,7 +22,7 @@ from ...foundation.ports import (
     RepoIdentity,
 )
 from ...foundation.validators import require_clean_str, validate_change_id, validate_full_sha
-from ...foundation.vocabulary import CLOSE_CHANGE_REASONS, MERGE_METHODS
+from ...foundation.vocabulary import CLOSE_CHANGE_REASONS, MERGE_METHODS, parse_iso
 
 
 def command_error(proc: subprocess.CompletedProcess, what: str) -> str:
@@ -81,6 +82,16 @@ def forge_sha(value: Any, what: str) -> str:
         return validate_full_sha(value, what)
     except ValueError as exc:
         raise ForgeError(str(exc)) from None
+
+
+def days_around(merged_at: Optional[str]) -> tuple[str, str]:
+    """The ISO days two before and two after a merge. What a forge records of it lies between them in every time zone; empty
+    when ``merged_at`` names no day."""
+    try:
+        day = parse_iso(merged_at or "").date()
+        return (day - timedelta(days=2)).isoformat(), (day + timedelta(days=2)).isoformat()
+    except (ValueError, OverflowError):
+        return "", ""
 
 
 def same_repo_path(left: Optional[str], right: Optional[str]) -> bool:

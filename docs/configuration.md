@@ -295,9 +295,10 @@ hermes factonio land-change acme/app <number> --target upstream --workstream <wo
   to the upstream commit right before the merge, and a journey ceiling's `review_by` to the UTC day of the merge. This also
   applies to Factonio's own merge: if upstream moved just before it, the result is `merged: true` with `check: verify_state`
   and the landing is not recorded as verified. Landing again never merges twice.
-- That commit comes from GitHub's branch activity (pull request merges) or GitLab's project push events, each the newest 100. A
-  merge or squash commit also shows it by its first parent. A GitHub rebase or GitLab fast-forward that is not listed there
-  (a merge queue, 100 later entries, or not recorded yet) and has journey evidence stays unrecorded until landing again finds it.
+- That commit comes from GitHub's branch activity (pull request merges) or GitLab's project push events, searched back to
+  the days around the merge. A merge or squash commit also shows it by its first parent. A GitHub rebase or GitLab
+  fast-forward that is not listed there (a merge queue, or not recorded yet) and has journey evidence stays unrecorded until
+  landing again finds it, and the refusal says so.
 - The merge is pinned to the live commit and confirmed as [on the fork](#landing-a-unit-on-the-fork). Every branch stays on
   the fork and locally. The local default branch is fast-forwarded where that is safe.
 

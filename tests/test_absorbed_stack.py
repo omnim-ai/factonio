@@ -860,19 +860,31 @@ class TestMixedStack(_Case):
             self.assertRaisesRegex(ForgeError, "not !7", GitLabForgeAdapter().inspect_merge, repo, 7)
         with mock.patch.object(GitHubForgeAdapter, "_pr_view", lambda self, r, ref, f: {"number": 8, "state": "OPEN"}):
             self.assertRaisesRegex(ForgeError, "not #7", GitHubForgeAdapter().inspect_merge, repo, 7)
-        view = {"number": 7, "state": "MERGED", "baseRefName": "release/1", "mergeCommit": {"oid": SHA_B}}
+        view = {"number": 7, "state": "MERGED", "baseRefName": "release/1", "mergeCommit": {"oid": SHA_B},
+                "mergedAt": "2026-12-17T00:00:00Z"}
         rows = [{"before": SHA_A, "after": SHA_C}, {"before": SHA_C, "after": SHA_B}]
-        for name, state, answer, full, base in (("named", "MERGED", rows, True, SHA_C), ("not asked", "MERGED", rows, False, None),
-                                                ("open", "OPEN", rows, True, None), ("not named", "MERGED", rows[:1], True, None),
-                                                ("no commit", "MERGED", [{"before": "x", "after": SHA_B}], True, None),
-                                                ("unreadable", "MERGED", {"message": "Not Found"}, True, None)):
+        first = f"repos/{REPO}/activity?ref=refs%2Fheads%2Frelease%2F1&activity_type=pr_merge&per_page=100"
+
+        def page(answer: Any, cursor: str = "") -> Any:
+            links = '<https://x/y?before=p>; rel="prev"' + (f', <https://x/y?per_page=100&after={cursor}>; rel="next"' if cursor else "")
+            return _proc(f"HTTP/2.0 200 OK\r\nEtag: x\r\nLink: {links}\r\n\r\n{json.dumps(answer)}")
+
+        later, older = [{**rows[0], "timestamp": "2026-12-16T23:59:59Z"}], [{**rows[0], "timestamp": "2026-12-15T10:00:00Z"}]
+        one, two = [first], [first, f"{first}&after=c%3D1"]
+        for name, state, answers, full, base, asked in (
+                ("named", "MERGED", [page(rows, "c%3D1")], True, SHA_C, one), ("not asked", "MERGED", [], False, None, []),
+                ("open", "OPEN", [], True, None, []), ("not named", "MERGED", [page(rows[:1])], True, None, one),
+                ("no commit", "MERGED", [page([{"before": "x", "after": SHA_B}])], True, None, one),
+                ("unreadable", "MERGED", [page({"message": "Not Found"})], True, None, one),
+                ("no headers", "MERGED", [_proc(json.dumps(rows))], True, None, one),
+                ("on the next page", "MERGED", [page(later, "c%3D1"), page(rows[1:])], True, SHA_C, two),
+                ("next page unreadable", "MERGED", [page(later, "c%3D1"), page({})], True, None, two),
+                ("before that day", "MERGED", [page(older, "c%3D1")], True, None, one)):
             with self.subTest("base before", github=name), \
                     mock.patch.object(GitHubForgeAdapter, "_pr_view", return_value={**view, "state": state}), \
-                    mock.patch.object(GitHubForgeAdapter, "_gh", return_value=_proc(json.dumps(answer))) as gh_api:
+                    mock.patch.object(GitHubForgeAdapter, "_gh", side_effect=answers) as gh_api:
                 self.assertEqual(GitHubForgeAdapter().inspect_merge(repo, 7, full=full).base_sha, base)
-                asked = [c.args[1] for c in gh_api.call_args_list]
-                self.assertEqual(asked, [["api", f"repos/{REPO}/activity?ref=refs%2Fheads%2Frelease%2F1&activity_type=pr_merge"
-                                          "&per_page=100"]] if full and state == "MERGED" else [])
+                self.assertEqual([c.args[1] for c in gh_api.call_args_list], [["api", path, "--include"] for path in asked])
         def pushed(start: Any, to: str, ref: str = "b", kind: str = "branch") -> dict[str, Any]:
             return {"push_data": {"ref_type": kind, "ref": ref, "commit_from": start, "commit_to": to}}
 
@@ -894,6 +906,16 @@ class TestMixedStack(_Case):
                 self.assertEqual(GitLabForgeAdapter().inspect_merge(repo, 7, full=full).base_sha, base)
                 self.assertEqual([c.args[1] for c in api.call_args_list],
                                  ["/events?action=pushed&per_page=100&page=1"] if full and name != "open" else [])
+        at = {"merged_at": "2026-12-17T00:30:00+01:00"}
+        for name, second, base in (("on the next page", head, SHA_C), ("on both pages, from two commits", [pushed(SHA_B, SHA_A)], None)):
+            pages = [[*(head if base is None else ours[:1]), *ours[:1] * 99], second]
+            with self.subTest("base before", gitlab=name), \
+                    mock.patch.object(GitLabForgeAdapter, "_mr", lambda self, r, iid: _mr(7, "a", "b", SHA_A, **at)), \
+                    mock.patch.object(GitLabForgeAdapter, "_project_path", return_value=None), \
+                    mock.patch.object(GitLabForgeAdapter, "_api", side_effect=[_proc(json.dumps(p)) for p in pages]) as api:
+                self.assertEqual(GitLabForgeAdapter().inspect_merge(repo, 7, full=True).base_sha, base)
+                self.assertEqual([c.args[1] for c in api.call_args_list], [
+                    f"/events?action=pushed&after=2026-12-14&before=2026-12-18&per_page=100&page={n}" for n in (1, 2)])
         self.assertRaises(ForgeError, LocalForgeAdapter().inspect_merge, RepoIdentity("local", None, "local/x", "x"), "b")
         landed = _mr(5, "feat/parent", "main", SHA_A, merged_at=PARENT_AT, squash_commit_sha=SHA_C)
         with mock.patch.object(GitLabForgeAdapter, "_mr", side_effect=[_mr(5, "feat/parent", "main", SHA_A, "opened"),

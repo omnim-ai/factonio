@@ -52,6 +52,7 @@ from .common import (
     command_error,
     creation_mismatch,
     cross_source,
+    days_around,
     dict_field,
     forge_sha,
     json_list,
@@ -100,6 +101,8 @@ _RUN_CONCLUSIONS = {"SUCCESS": "pass", "NEUTRAL": "pass", "SKIPPED": "skipped"}
 _CONTEXT_STATES = {"SUCCESS": "pass", "FAILURE": "fail", "ERROR": "fail"}
 MAX_THREAD_PAGES = 50
 MAX_LIST = 1000
+MAX_ACTIVITY_PAGES = 500  # only ends a search that never reaches the day of the merge: 50,000 later merges into one branch
+_NEXT_CURSOR = re.compile(r'^link:.*[?&](after=[^&>]+)[^>]*>;\s*rel="next"', re.IGNORECASE | re.MULTILINE)
 
 
 def check_from_rollup(item: Mapping[str, Any]) -> ChangeCheck:
@@ -286,15 +289,31 @@ class GitHubForgeAdapter:
         return replace(found, base_sha=self._base_before(repo, found)) if full and found.merge_sha else found
 
     def _base_before(self, repo: RepoIdentity, merged: ChangeMerge) -> Optional[str]:
-        """Where the base branch was right before ``merged``, of the newest 100 pull requests merged into it; ``None`` when
-        GitHub does not name it there. The pull request's own ``baseRefOid`` can be older."""
+        """Where the base branch was right before ``merged``, of the pull requests merged into it, newest first back to that
+        day; ``None`` when GitHub does not name it there. The pull request's own ``baseRefOid`` can be older."""
         ref = quote(f"refs/heads/{merged.base_branch}", safe="")
-        args = ["api", f"repos/{repo.path}/activity?ref={ref}&activity_type=pr_merge&per_page=100"]
-        try:
-            rows = json_list(self._gh(repo, args), "gh api activity")
-        except ForgeError:
-            return None
-        return next((full_sha_or_none(r.get("before")) for r in rows if r.get("after") == merged.merge_sha), None)
+        path = f"repos/{repo.path}/activity?ref={ref}&activity_type=pr_merge&per_page=100"
+        day_before, cursor = days_around(merged.merged_at)[0], ""
+        for _ in range(MAX_ACTIVITY_PAGES):
+            try:
+                rows, cursor = self._activity_page(repo, path + cursor)
+            except ForgeError:
+                return None
+            found = next((r for r in rows if r.get("after") == merged.merge_sha), None)
+            if found is not None:
+                return full_sha_or_none(found.get("before"))
+            if not cursor or any("" < text_field(r, "timestamp")[:10] <= day_before for r in rows):
+                return None
+        return None
+
+    def _activity_page(self, repo: RepoIdentity, path: str) -> tuple[list[dict[str, Any]], str]:
+        """The rows of one page and what to add to the query for the next one (empty: the last). This endpoint ignores
+        ``page``: only the ``Link`` header names the next cursor."""
+        proc = self._gh(repo, ["api", path, "--include"])
+        head, _, body = require_ok(proc, "gh api activity").replace("\r\n", "\n").partition("\n\n")
+        link = _NEXT_CURSOR.search(head)
+        rows = json_list(subprocess.CompletedProcess(proc.args, 0, body, ""), "gh api activity")
+        return rows, f"&{link[1]}" if link else ""
 
     def inspect_change_base(self, repo: RepoIdentity, change_id: ChangeId) -> ChangeBase:
         pull = self._queried_pull(repo, change_id, _BASE_QUERY)

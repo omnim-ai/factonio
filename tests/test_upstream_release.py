@@ -16,7 +16,7 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterator, Optional
 from unittest import mock
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from tests._env import WORKER_ORIGINS, worker_origin
 from tests._repo_fixtures import _git, _set_repo_field, _trail_rows
@@ -28,15 +28,15 @@ from tests.test_integration_workflow import _Flow, _run, GITHUB
 from tests.test_journey_receipts import _hook_result, _journey
 
 
-def _journeys(base: str, review_by: Optional[date] = None) -> Callable[..., dict[str, Any]]:
-    """Passing local checks whose journeys were measured today against ``base``; with ``review_by`` one only passes under a
-    ceiling until that day."""
+def _journeys(base: str, review_by: Optional[date] = None, day: Optional[date] = None) -> Callable[..., dict[str, Any]]:
+    """Passing local checks whose journeys were measured on ``day`` (today) against ``base``; with ``review_by`` one only passes
+    under a ceiling until that day."""
     from factonio.harness.journey_receipt import journey_receipt_fields
 
-    day = datetime.now(timezone.utc).date().isoformat()
+    as_of = (day or datetime.now(timezone.utc).date()).isoformat()
     ceiling = {} if review_by is None else {"verdict": "within_ceiling", "value_ms": 2500.0, "target_met": False,
                                             "ceiling_ms": 3000, "review_by": review_by.isoformat()}
-    fields = journey_receipt_fields([_hook_result(_journey("app.cold", **ceiling), as_of=day)], base)
+    fields = journey_receipt_fields([_hook_result(_journey("app.cold", **ceiling), as_of=as_of)], base)
     return lambda *_, **__: {**_checks()(), **fields}
 
 
@@ -57,14 +57,15 @@ class _Release(_Land):
     def forge(self, args: list[str], **kw: Any) -> Any:
         path = args[3] if args[:2] == ["api", "--method"] else ""
         if args[0] == "api" and "/activity?" in args[1]:
-            of_main = args[1].startswith(f"repos/{self.upstream}/activity?ref=refs%2Fheads%2Fmain&activity_type=pr_merge&")
-            return self._fault("activity", self.on) or self._json(args, self.activity if of_main else [])
+            return self._fault("activity", self.on) or self._activity(args)
         if "POST" in args:
             self._ask(next(name for name, i in PROJECTS.items() if i == json.loads(kw["input_text"])["target_project_id"]))
             return self._open(args, json.loads(kw["input_text"]))
         if "/events?" in path:
             assert self._asked(args, path) == self.upstream and "action=pushed&" in path, path
-            return self._fault("events", self.on) or self._json(args, self.events)
+            asked = parse_qs(urlsplit(path).query)
+            size, page = int(asked["per_page"][0]), int(asked["page"][0])
+            return self._fault("events", self.on) or self._json(args, self.events[(page - 1) * size:page * size])
         if "/pipelines/" not in path:  # those of the Change just read
             self._ask(self._asked(args, path))
         if path.count("/") == 1:
@@ -79,6 +80,16 @@ class _Release(_Land):
             return self._open(args, {"source_branch": head, "target_branch": args[args.index("--base") + 1],
                                      "title": "Draft: " if "--draft" in args else ""})
         return super().forge(args, **kw)
+
+    def _activity(self, args: list[str]) -> Any:
+        """As GitHub: the next page is only reached by the cursor in the ``Link`` header, and ``page`` changes nothing."""
+        asked = parse_qs(urlsplit(args[1]).query)
+        of_main = args[1].startswith(f"repos/{self.upstream}/activity?ref=refs%2Fheads%2Fmain&activity_type=pr_merge&")
+        start, size = int(asked.get("after", ["0"])[0]), int(asked["per_page"][0])
+        rows = self.activity[start:start + size] if of_main else []
+        link = f'Link: <https://api.github.com/x?after={start + size}>; rel="next"\n' if of_main and self.activity[start + size:] else ""
+        head = f"HTTP/2.0 200 OK\n{link}\n" if "--include" in args else ""
+        return subprocess.CompletedProcess(args, 0, head + json.dumps(rows), "")
 
     def git(self, args: list[str], **kw: Any) -> Any:
         done = super().git(args, **kw)
@@ -950,8 +961,25 @@ class TestUpstreamReleaseProof(_Case):
                 v.on.clear()
                 events, v.events = v.events, []
                 self._stale(v)
+                self.assertIn("land it again", v.land()["error"])
                 v.events = events
                 self._landed(v, v.land())
+                self.assertEqual(v.merges, [])
+
+    def test_later_history_never_hides_the_upstream_before_a_merge(self) -> None:
+        for forge, upstream in (("github", "unmoved"), ("gitlab", "unmoved"), ("github", "moved")):
+            with self.subTest(forge=forge, upstream=upstream), self._measured(FORGES[forge], 2) as v:
+                if upstream == "moved":
+                    v.move_upstream()
+                v.outside("rebase" if forge == "github" else "fast-forward")
+                v.activity[:0] = [{"before": OTHER, "after": OTHER}] * 250
+                v.events[:0] = [{"push_data": {"action": "pushed", "ref_type": "branch", "ref": "other", "commit_from": OTHER,
+                                               "commit_to": v.head}}] * 250
+                for _ in range(2):
+                    if upstream == "moved":
+                        self._stale(v)
+                    else:
+                        self._landed(v, v.land())
                 self.assertEqual(v.merges, [])
 
     def test_a_merge_by_somebody_else_is_held_to_the_upstream_before_it(self) -> None:
