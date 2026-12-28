@@ -585,10 +585,12 @@ class TestGateSelectors(unittest.TestCase):
         with _forge() as world:
             before = world.effects()
             for args, says in (({}, "pass change_id or stack_change_ids"), ({"change_id": PRIVATE}, "change_id must be"),
-                               ({"stack_change_ids": [PRIVATE]}, "stack_change_ids must be")):
+                               ({"stack_change_ids": [PRIVATE]}, "stack_change_ids must be"), ({"change_id": []}, "change_id must be"),
+                               ({"change_id": [], "fetch": None}, "change_id must be"), ({"change_id": 7, "fetch": None}, "fetch must be")):
                 with self.subTest(args):
                     error = world.call(GATE, {"repo": "acme/unknown", **args})["error"]
                     self.assertIn(says, error)
+                    self.assertEqual("fetch must be a boolean" in error, "fetch" in args)
                     self.assertNotIn(PRIVATE, error)
             self.assertEqual(world.effects(), before)
 

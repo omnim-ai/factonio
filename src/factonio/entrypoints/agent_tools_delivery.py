@@ -246,8 +246,10 @@ def gate_request(args: Mapping[str, Any], workstream: Any, policy_of: PolicyOf) 
             refuse_problems([str(exc), *_route_problems(exc, args, workstream, policy_of), *flags])
         raise
     route: Optional[DeliveryRoute] = found.get("route")
-    selector = _bound_selector(args, f" on {route.target_repo}") if route is not None else \
-        _direct_selector(args, proven="target_repo" in found["merge_restriction"])
+    proven = "target_repo" in found["merge_restriction"]
+    if not (proven or flags or args.get("stack_change_ids") or args.get("change_id") is None):
+        return found  # without a proven route the domain judges a lone id
+    selector = _bound_selector(args, f" on {route.target_repo}") if route is not None else _direct_selector(args, proven=proven)
     refuse_problems([*selector, *flags])
     return found
 
