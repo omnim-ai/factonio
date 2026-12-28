@@ -461,7 +461,7 @@ if __name__ == "__main__":
     from transfer_contracts import TransferLab
 
     # Separate floors, so additions cannot hide a lost original contract.
-    floors = {Lab: 26, TransferLab: 20, AttemptLab: 7, DiagnoseLab: 14}
+    floors = {Lab: 26, TransferLab: 20, AttemptLab: 7, DiagnoseLab: 16}
     suites = {lab: unittest.defaultTestLoader.loadTestsFromTestCase(lab) for lab in floors}
     enough = all(suites[lab].countTestCases() >= floor for lab, floor in floors.items())
     results = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(suites.values()))

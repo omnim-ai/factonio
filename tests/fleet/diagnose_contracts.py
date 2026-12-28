@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import logging
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -91,7 +92,7 @@ def renaming(rename):
 
 
 class DiagnoseLab(unittest.TestCase):
-    def cli(self, *args, provider=None):
+    def cli(self, *args, provider=None, main=diagnose.main):
         """Run the command. Any provider, credential or socket access outside `provider` is an error."""
         out, err, touched = io.StringIO(), io.StringIO(), []
 
@@ -108,7 +109,7 @@ class DiagnoseLab(unittest.TestCase):
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            code = diagnose.main()
+            code = main()
         self.assertEqual(touched, [])
         return code, out.getvalue(), err.getvalue()
 
@@ -160,6 +161,8 @@ class DiagnoseLab(unittest.TestCase):
             ("unplanned failure", patch.dict(diagnose.SCRIPTS, decision={"plain": failing})),
             ("planned gap missing", patch.dict(diagnose.SCRIPTS, decision={"gap": [BOTH, "wait_for_escort"]})),
             ("setup failure", patch("diagnose.start", side_effect=OSError(MARK))),
+            ("context failure", patch("diagnose.context", side_effect=PermissionError(MARK))),
+            ("replay failure", patch("diagnose.Replay", side_effect=OSError(MARK))),
         ):
             with self.subTest(why), changed:
                 code, out, err = self.cli()
@@ -289,7 +292,25 @@ class DiagnoseLab(unittest.TestCase):
                 code, rows = self.live(provider(fault, every[:1]))
                 self.assertEqual((code, [r["outcome"] for r in rows]), (2, ["unmeasured", "graded_miss"]))
 
+    def test_diagnose_live_setup_failures_are_unmeasured(self):
+        lines = [(control, "live", 0, [], False, "unmeasured") for control in ("decision", "lookup")]
+        for name in ("context", "start"):
+            with self.subTest(name), patch("diagnose." + name, side_effect=PermissionError(MARK)):
+                self.assertEqual(self.live(None), (2, [dict(zip(KEYS, line, strict=True)) for line in lines]))
+
     # Privacy
+
+    def test_diagnose_unreadable_lab_files_fail_closed(self):
+        def command():
+            with patch.dict(sys.modules), patch("pathlib.Path.read_text", side_effect=PermissionError(MARK)):
+                del sys.modules["fixtures"]
+                with self.assertRaises(SystemExit) as stop:
+                    runpy.run_path(str(ROOT / "diagnose.py"), run_name="__main__")
+            return stop.exception.code
+
+        for args in ([], ["--live", "--model", CLAUDE]):
+            with self.subTest(args):
+                self.assertEqual(self.cli(*args, main=command), (2, "", "diagnose failed: the lab could not be loaded\n"))
 
     def test_diagnose_noisy_provider_leaks_nothing(self):
         saved = io.StringIO()

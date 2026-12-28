@@ -88,9 +88,9 @@ python3 diagnose.py                                  # offline, no account, no m
 python3 diagnose.py --live --model claude-opus-5-6   # trusted host only, spends usage
 ```
 
-The default replays the fixed scripts in `replay.py` and prints the same rows every time on one host. These rows check the instrument, including deliberate misses and one deliberate gap. They are not a model result. Exit 0 means that every script ran to its intended end. Exit 2 means that the replay broke.
+The default replays the fixed scripts in `replay.py` and prints the same rows every time on one host. These rows check the instrument, including deliberate misses and one deliberate gap. They are not a model result. Exit 0 means that every script ran to its intended end. Exit 2 means that the replay or its setup broke.
 
-The live form accepts exactly these arguments, with `gpt-6.3-astra` or `claude-opus-5-6`. It makes one attempt per control, at most eight calls in total, on the same account and with the same route and usage checks as the evaluations. Fleet adds no retry, but Hermes may recover inside a call. Exit 0 means that both controls were measured, even if they missed. Exit 2 means a gap, or a refusal before any call. Two controls are not a ranking.
+The live form accepts exactly these arguments, with `gpt-6.3-astra` or `claude-opus-5-6`. It makes one attempt per control, at most eight calls in total, on the same account and with the same route and usage checks as the evaluations. Fleet adds no retry, but Hermes may recover inside a call. Exit 0 means that both controls were measured, even if they missed. Exit 2 means a gap, or a refusal or failed setup before any call. Two controls are not a ranking.
 
 Each row has `control`, `case`, `calls` (responses that passed the route and usage checks), `requests`, `evidence` and `outcome`.
 

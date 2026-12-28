@@ -13,10 +13,17 @@ import json
 import logging
 import sys
 
-from fixtures import context
-from live import PROVIDERS, attempt, play
-from replay import SCRIPTS, Replay
-from transfer import start
+try:
+    # These read their case files on import, and a traceback would show host paths.
+    from fixtures import context
+    from live import PROVIDERS, attempt, play
+    from replay import SCRIPTS, Replay
+    from transfer import start
+except Exception:
+    if __name__ != "__main__":
+        raise
+    print("diagnose failed: the lab could not be loaded", file=sys.stderr)
+    raise SystemExit(2) from None
 
 PREFIX = "mcp__"
 REQUESTS = ("accepted", "refused", "refused_prefix", "refused_name")
@@ -78,7 +85,7 @@ def project(control, case, row, events, evidence):
 
 
 def probe(control, case, model):
-    c, cfg = CONTROLS[control], context()
+    c = CONTROLS[control]
     row = dict(calls=0, input=0, output=0, passed=None)
     task, events = None, []
 
@@ -87,6 +94,7 @@ def probe(control, case, model):
 
     def begin(home):
         nonlocal task
+        cfg = context()
         task, limit = start(c, home, cfg)
         return play(task, cfg["system"] + "\n\n" + cfg["guidance"], row, limit, model, note)
 
@@ -124,8 +132,11 @@ def main():
             print(__doc__.strip())
             return 0
         case []:
-            with quiet():
-                rows, sound = offline()
+            try:
+                with quiet():
+                    rows, sound = offline()
+            except Exception:
+                sound = False
             if not sound:
                 print("diagnose failed: the offline replay did not finish as scripted", file=sys.stderr)
                 return 2
