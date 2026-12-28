@@ -147,6 +147,9 @@ Call `kanban_complete` with a concise `summary` (what was skipped/unchecked; rev
 
 - Published: `"phase": "build"`, `"repo"`, `"pr_number"`, `"published_pr"`, `"head_sha"`, `"changed_files"`, `"checks_run"`.
 - Local-only: `"publish_policy": "ask"` plus `"branch"`, `"base_branch"`, `"head_sha"`, `"pr_title"`, `"pr_body"`, `"changed_files"`, `"checks_run"` (no PR fields).
+- Retry whose Card lists ids under `- Mandatory findings:`: the same `metadata` object also holds `"corrections"`, a list covering exactly those ids (the Card's `## Correction Report` ends with an example you can fill in). In each entry, `scope` says which cases the cause reaches and which exceptions stay valid; `proof` says what you reviewed, ran or observed, the results and the limits. `none`, or no such line: omit it.
+
+`summary` and the optional `result` are public: state the actual outcome, and what was skipped or inconclusive and why. If private scenarios are relevant there, keep `summary` and `result` neutral, with wording such as "hidden verification scenarios" and no names, paths or details; otherwise they need no mention.
 
 ## Error Handling
 

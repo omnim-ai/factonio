@@ -241,11 +241,13 @@ Correct the class, not the example. A finding is evidence of a broken rule, and 
 
 `scope` and `proof` (below) carry why the repair covers the cause, what you actually ran or reasoned, and the honest limits; reviewed content, executed checks and observed behavior are different evidence, so say which you have.
 
-A Retry Card stamped `- Mandatory findings:` (its `Open: fix in this Change` ids) blocks `kanban_complete` until metadata `corrections` accounts for each of those ids:
+A Retry Card stamped `- Mandatory findings:` (its `Open: fix in this Change` ids) blocks `kanban_complete` until metadata `corrections` accounts for each of those ids. The key sits in the same `metadata` object as the delivery fields (see Completion metadata payloads); the Card's `## Correction Report` ends with an unfinished example listing its own ids. A Card stamped `none` owes no correction: it shows no example, and its handoff omits the key.
+
+Illustrative fragment of a filled `metadata` object (not a complete call):
 
 ```json
 "corrections": [
-  {"finding_ids": ["t_a1b2#1", "t_a1b2#2"], "scope": "both routes share parse_limit(); fixed there, plus the CLI path that reuses it", "proof": "ran the Repository's test command -> 9 passed, a new case per route; reran the test of earlier fix t_a1b2#3 -> passed; reviewed, not run: the CLI path calls parse_limit()"}
+  {"finding_ids": ["t_a1b2#1", "t_a1b2#2"], "scope": "both routes share parse_limit(); fixed there, plus the CLI path that reuses it; an omitted limit stays valid", "proof": "ran the Repository's test command -> 9 passed, a new case per route and one for an omitted limit; reran the test of earlier fix t_a1b2#3 -> passed; reviewed, not run: the CLI path calls parse_limit()"}
 ]
 ```
 
@@ -266,6 +268,8 @@ Published PR:
   "checks_run": ["pytest -q", "npm test"]
 }
 ```
+
+A Retry that owes ids adds `corrections` (above) to either payload.
 
 Name residual risk and skipped or unchecked items in the `summary`; optional metadata keys such as `"residual_risk"` and `"skipped_checks"` carry the same facts in structured form.
 

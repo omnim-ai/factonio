@@ -83,7 +83,7 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
 
 ## Output Format
 
-Complete with `kanban_complete`, a concise `summary` and `metadata` with `phase: "verify-behavior"`, `verdict` (one of `pass`, `reject`, or `inconclusive`), `repo`, `pr_number`, `head_sha`, `scenarios_run`, `scenarios_passed`, `mechanical_verify_receipt`, `disclosed_limits`, `findings` (`rule`, `kind` `code`|`scenario`|`verification`, `severity` `blocking`|`non-blocking`, `input`, `observed`, `expected`), `coverage` (`checked`/`unchecked`) and `prior_findings` (`id`, `status` `fixed`|`open`, `evidence`). Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios"), never scrubbed to `[redacted]`.
+Complete with `kanban_complete`, a concise `summary` and `metadata` with `phase: "verify-behavior"`, `verdict` (one of `pass`, `reject`, or `inconclusive`), `repo`, `pr_number`, `head_sha`, `scenarios_run`, `scenarios_passed`, `mechanical_verify_receipt`, `disclosed_limits`, `findings` (`rule`, `kind` `code`|`scenario`|`verification`, `severity` `blocking`|`non-blocking`, `input`, `observed`, `expected`), `coverage` (`checked`/`unchecked`) and `prior_findings` (`id`, `status` `fixed`|`open`, `evidence`). Keep `summary`, the optional `result` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios", without names, paths or private details), never scrubbed to `[redacted]`. Both fields state the actual outcome, and what was skipped or inconclusive and why.
 
 ## Error Handling
 

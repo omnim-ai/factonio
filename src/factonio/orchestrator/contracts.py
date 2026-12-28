@@ -1,4 +1,4 @@
-"""Build Card verification-contract and bug-repro discovery, validation and rendering."""
+"""Build Card verification-contract and bug-repro discovery, validation and rendering, and its corrections example."""
 
 from __future__ import annotations
 
@@ -511,3 +511,15 @@ def format_impl_repro_section(workstream: str, repro_test_path: Optional[str], *
         return "", "", None
     barrier_note = "".join(f", `{ref}`" for ref in (dir_ref, explicit) if ref)
     return f"{section}\n", barrier_note, dir_ref
+
+
+def corrections_example(owed: list[str]) -> str:
+    """The unfinished `kanban_complete` fragment closing a ``## Correction Report``: one entry per ``owed`` id (no
+    grouping is inferred), each ``scope`` and ``proof`` blank so that an unfilled copy is refused."""
+    if not owed:
+        return ""
+    entries = ",\n".join(f"  {json.dumps({'finding_ids': [i], 'scope': '', 'proof': ''})}" for i in owed)
+    return ("\nTo fill in for this Card: add `corrections` to the one `metadata` object that also holds your delivery fields. "
+            "Ids fixed by one cause may share an entry that lists them all; independent causes keep their own. A blank "
+            "`scope` or `proof` is refused.\n"
+            f"```json\n{{\"metadata\": {{\"corrections\": [\n{entries}\n]}}}}\n```\n")
