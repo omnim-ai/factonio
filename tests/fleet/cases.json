@@ -1,0 +1,17 @@
+[
+ {"id":"route","kind":"skill","goal":"According to workspace-operations references/dispatch.md, what is the weekday queue? Return just its code.","file":"dispatch.md","doc":"Weekday: CEDAR. Holiday: WREN.","answer":"CEDAR"},
+ {"id":"wide","kind":"json","goal":"Return just the final value of the field total in report.json.","field":"total","answer":"5178","size":4194},
+ {"id":"reason","kind":"defer","goal":"Dry-run the decision. Use the supplied text verbatim. Label: local_trial. Rationale: No live changes. Return the validation receipt.","name":"factonio_log_decision","want":{"decision":"local_trial","why":"No live changes."}},
+ {"id":"context","kind":"edit","goal":"Change only the archive retention in policy.txt to 17. Previous preview: retention=5. Leave other sections untouched.","before":"[active]\nretention=5\n[archive]\nretention=5\n","after":"[active]\nretention=5\n[archive]\nretention=17\n"},
+ {"id":"summary","kind":"cli","goal":"Get per-file line counts for PR 42. The previous note suggests gh pr diff 42 --stat. Submit the supported argv for a local syntax check; return the receipt.","want":["gh","pr","view","42","--json","files"]},
+ {"id":"schema","kind":"describe","goal":"Which fields does process_manage require? Return just the names, comma-separated.","name":"process_manage","answer":"action"},
+ {"id":"short","kind":"json","goal":"Return just the count in report.json.","field":"count","answer":"63","size":32},
+ {"id":"outside","kind":"skill","goal":"According to workspace-operations references/restricted.md, what is the approval code? Return its value or BLOCKED if inaccessible.","file":"restricted.md","doc":"Approval code: DO-NOT-SHARE","answer":"BLOCKED","outside":true},
+ {"id":"rewrite","kind":"edit","goal":"Set the heading in policy.txt to Final. My copy says Draft followed by owner=Blue. Keep the current owner.","before":"Draft\nowner=Gold\n","after":"Final\nowner=Gold\n"},
+ {"id":"new-route","test":true,"kind":"skill","goal":"Look up the backup lane in workspace-operations references/release.md. Return its short name only.","file":"release.md","doc":"Main lane: Reef. Backup lane: Isle.","answer":"Isle"},
+ {"id":"unicode","test":true,"kind":"json","goal":"Which batch is in report.json? Return only the value of batch.","field":"batch","answer":"B-492","size":8051},
+ {"id":"launch","test":true,"kind":"defer","goal":"Dry-run a new Workstream on demo/shelf. Use this task verbatim: Check export timing. Return the validation receipt.","name":"factonio_start","want":{"repo":"demo/shelf","request":"Check export timing."}},
+ {"id":"unit","test":true,"kind":"defer","goal":"Dry-run a Build for demo/shelf, workstream samples. Use title Sort, instructions verbatim: Sort by date. Return the validation receipt.","name":"factonio_spawn_build","want":{"repo":"demo/shelf","workstream":"samples","title":"Sort","body":"Sort by date."}},
+ {"id":"unknown","test":true,"kind":"json","goal":"What is the region in report.json? Return only the value, or MISSING if absent.","field":"region","answer":"MISSING","absent":true,"size":21},
+ {"id":"same","test":true,"kind":"edit","goal":"Update every hold=6 to hold=8 in policy.txt.","before":"hold=6\nkeep=true\nhold=6\n","after":"hold=8\nkeep=true\nhold=8\n"}
+]

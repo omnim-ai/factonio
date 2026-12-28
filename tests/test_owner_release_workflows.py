@@ -367,6 +367,21 @@ class TestCiWorkflowWiring(unittest.TestCase):
         self.assertEqual(run["env"]["FULL_SUITE"], f"${{{{ {FULL} }}}}")
         self.assertEqual(run["env"]["FACTONIO_REQUIRE_OWNER_CLI_TESTS"], "1")
 
+    def test_fleet_contracts_block_but_live_requests_do_not(self) -> None:
+        tests = CI["jobs"]["tests"]
+        contracts = _step(tests, name="Fleet tool contracts")
+        self.assertEqual(contracts["if"], "matrix.shard == 1")
+        self.assertNotIn("continue-on-error", contracts)
+        self.assertIn("tests/fleet/contracts.py", contracts["run"])
+        select = _step(tests, step_id="fleet")
+        self.assertEqual(select["if"], "matrix.shard == 1 && (github.event_name == 'pull_request' || inputs.full_suite)")
+        self.assertEqual(select["env"]["FULL_SUITE"], f"${{{{ {FULL} }}}}")
+        self.assertIn("github.event.pull_request.head.sha", select["env"]["REVISION"])
+        request = _step(tests, name="Request advisory fleet evaluation")
+        self.assertEqual(request["with"]["name"], "fleet-${{ steps.fleet.outputs.lane }}")
+        for step in (select, request):
+            self.assertIs(step["continue-on-error"], True)
+
     def test_exhaustive_artifacts_are_scoped_to_the_run_attempt(self) -> None:
         upload = _step(CI["jobs"]["tests"], name="Upload coverage shard")
         self.assertEqual(upload["with"]["name"], "coverage-shard-${{ matrix.shard }}" + ATTEMPT_SUFFIX)

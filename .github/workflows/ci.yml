@@ -177,6 +177,34 @@ jobs:
         run: uv sync --locked --python 3.14 --group dev
       - name: Install coverage into the Hermes runtime
         run: uv pip install --python "${{ github.workspace }}/hermes-agent/.venv/bin/python" coverage==7.18.0
+      - name: Fleet tool contracts (blocking, no model)
+        if: matrix.shard == 1
+        working-directory: factonio
+        env:
+          PYTHONPATH: ${{ github.workspace }}/hermes-agent:${{ github.workspace }}/factonio/src
+        run: |
+          HERMES_HOME="$(mktemp -d)"
+          export HERMES_HOME
+          ../hermes-agent/.venv/bin/python tests/fleet/contracts.py
+      - name: Select advisory fleet smoke or release evaluation
+        id: fleet
+        if: matrix.shard == 1 && (github.event_name == 'pull_request' || inputs.full_suite)
+        continue-on-error: true
+        working-directory: factonio
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+          FULL_SUITE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_suite }}
+        run: python3 tests/fleet/request_eval.py
+      - name: Request advisory fleet evaluation (no credentials or model calls)
+        if: steps.fleet.outcome == 'success' && steps.fleet.outputs.lane != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: fleet-${{ steps.fleet.outputs.lane }}
+          path: ${{ runner.temp }}/fleet.txt
+          if-no-files-found: error
+          retention-days: 7
       - name: Run Factonio test suite shard under coverage (isolated HERMES_HOME)
         working-directory: factonio
         env:
