@@ -7,21 +7,19 @@ from typing import Optional
 from tests._env import isolated_hermes_home
 
 _LEVEL = r"['\"`]?(?P<level>the document|plugins(?:\.[\w-]+)*)['\"`]?"
-_REQUIREMENTS = [re.compile(form) for form in (
-    rf"(?:the level )?{_LEVEL} (?:must be|needs to be|has to be|needs|requires) a (?:YAML )?mapping",
-    rf"(?:expected a|a) (?:YAML )?mapping (?:(?:is|was) (?:required|needed|expected) )?at {_LEVEL}",
+_REMEDY = (r"(?:please )?(?:correct|fix) (?:it|this)"
+           r"(?:,? (?:before saving|(?:and |then |and then )(?:save|try))(?: (?:the )?(?:Factonio )?settings)?(?: again)?)?")
+# The whole message, so anything it adds (a withdrawal, an exception, another level or type) is refused unread.
+_REFUSALS = [re.compile(rf"(?:config\.yaml: )?{requirement}(?:[;.,] {_REMEDY})?\.?", re.IGNORECASE) for requirement in (
+    rf"(?:the level )?{_LEVEL} (?:must be|needs to be|has to be|is required to be|needs|requires) a (?:YAML )?mapping",
+    rf"(?:expected a (?:YAML )?mapping|a (?:YAML )?mapping is (?:required|needed|expected)) at {_LEVEL}",
 )]
-_WAIVED = re.compile(r"\b(?:not|never|no longer) (?:be |a |required|needed|necessary)|\boptional\b|\bneed not\b|n't (?:be|need|have)\b")
 
 
 def required_mapping_level(message: str) -> Optional[str]:
-    """The one config level ``message`` names and says must be a mapping; ``None`` when it names another level too,
-    says something else of it, or takes the requirement back."""
-    names = re.findall(r"the document\b|[\w-]+(?:\.[\w-]+)*", message)
-    named = {name for name in names if name == "the document" or "plugins" in name.split(".")}
-    clauses = [clause.strip() for clause in re.split(r"[;:.](?:\s+|$)", message)]
-    required = {found["level"] for clause in clauses for form in _REQUIREMENTS if (found := form.fullmatch(clause))}
-    return required.pop() if len(named) == 1 and required == named and not _WAIVED.search(message) else None
+    """The config level ``message`` says must be a mapping; ``None`` unless that, and at most how to go on, is all it
+    says. An equivalent wording outside these few forms is refused too: add it here on purpose."""
+    return next((found["level"] for form in _REFUSALS if (found := form.fullmatch(message))), None)
 
 
 class SettingsSaveTests(unittest.TestCase):
@@ -61,6 +59,11 @@ class SettingsSaveTests(unittest.TestCase):
             "plugins.entries.factonio": "plugins: {entries: {other: {a: 1}, factonio: %s}}\n",
             "plugins.entries.factonio.settings": "plugins: {entries: {factonio: {enabled: true, settings: %s}}}\n",
         }
+        for said in ("must be a mapping; this requirement does not apply", "must be a mapping; it does not require a mapping",
+                     "must be a mapping; a list is also accepted", "must be a mapping unless it is a list",
+                     "does not require a mapping"):
+            self.assertIsNone(required_mapping_level(f"config.yaml: plugins {said}"), said)
+        self.assertEqual(required_mapping_level("config.yaml: plugins needs a mapping"), "plugins")
         with isolated_hermes_home(fresh=True) as home:
             path = home / "config.yaml"
             for where, document in levels.items():
@@ -71,8 +74,8 @@ class SettingsSaveTests(unittest.TestCase):
                         with self.subTest(where=where, wrong=wrong, attempt=attempt):
                             with self.assertRaises(ValueError) as caught:
                                 save_settings({"max_concurrent_workers": 7}, config_path=path)
-                            self.assertEqual(required_mapping_level(str(caught.exception)), where, str(caught.exception))
                             self.assertNotIn("s3cret", str(caught.exception))
+                            self.assertEqual(required_mapping_level(str(caught.exception)), where, str(caught.exception))
                             self.assertEqual(path.read_bytes(), original)
 
     def test_initializes_missing_null_and_empty_levels(self):

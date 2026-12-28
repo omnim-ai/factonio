@@ -18,7 +18,7 @@ def facade_seams(tree: ast.Module, seams: Collection[str], originals: Collection
     A facade read is an attribute of a ``_facade()`` call made while a function runs, or of a plain local variable that
     holds one. Any other use of the facade, a seam read from anything else, and an import of a seam (or of the function
     behind one, ``originals``) or a use of one beyond a comparison are reported. This accepts these forms only; it is no
-    data-flow analysis."""
+    data-flow analysis, so the caller also rebinds the seams and checks what each consumer then returns."""
     via: set[str] = set()
     odd: list[str] = []
     allowed: set[int] = set()  # the nodes understood as facade reads

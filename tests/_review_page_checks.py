@@ -12,7 +12,8 @@ from tests._env import PLUGIN_ROOT
 from tests.test_desktop_rail_chromium import _focus_module
 
 # The public plugin SDK, whose `authedFetch` answers from the script. The page has no other way out: the content policy
-# blocks and reports any request made without the SDK. Timers run on a virtual clock, so a late resend still shows.
+# blocks and reports any request made without the SDK. Timers, animation frames and idle
+# callbacks run on a virtual clock, so a late resend still shows.
 HOST_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file: 'unsafe-inline'"></head><body><script>
 const seen = { registered: [], requests: [], outside: [], errors: [] }, components = [], timers = new Map();
@@ -24,7 +25,9 @@ const later = (repeat) => (fn, ms = 0, ...args) => {
 };
 window.setTimeout = later(false);
 window.setInterval = later(true);
-window.clearTimeout = window.clearInterval = (id) => { timers.delete(id); };
+window.requestAnimationFrame = (fn) => window.setTimeout(() => fn(clock), 16);
+window.requestIdleCallback = (fn) => window.setTimeout(() => fn({ didTimeout: false, timeRemaining: () => 0 }), 1);
+window.clearTimeout = window.clearInterval = window.cancelAnimationFrame = window.cancelIdleCallback = (id) => { timers.delete(id); };
 addEventListener("error", (e) => seen.errors.push(String(e.message)));
 addEventListener("unhandledrejection", (e) => seen.errors.push(String(e.reason)));
 document.addEventListener("securitypolicyviolation", (e) => seen.outside.push(`${e.effectiveDirective} ${e.blockedURI}`));

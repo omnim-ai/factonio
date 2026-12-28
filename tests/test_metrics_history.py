@@ -1328,16 +1328,27 @@ class TestFacadeSurface(unittest.TestCase):
             for attr in via:
                 self.assertTrue(hasattr(metrics, attr), f"{mod} uses missing seam {attr}")
         with isolated_hermes_home() as home:
-            db = _minimal_kanban(home / "kanban.db")
-            with contextlib.closing(sqlite3.connect(db)) as conn, conn:
-                conn.execute("ALTER TABLE tasks ADD COLUMN last_failure_error TEXT")
-                conn.execute("UPDATE tasks SET status = 'blocked', last_failure_error = 'boom'")
-            for total, columns, error in ((3, {"last_failure_error"}, "boom"), (5, set(), None)):
+            db = home / "absent.db"  # each binding of `_open_ro` serves its own board instead: opening this one finds nothing
+            for total, status, columns, error in ((3, "blocked", {"last_failure_error"}, "boom"), (5, "triage", set(), None)):
+                board = _minimal_kanban(home / f"{total}.db")
+                with contextlib.closing(sqlite3.connect(board)) as conn, conn:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN last_failure_error TEXT")
+                    conn.execute("UPDATE tasks SET status = ?, result = ?, last_failure_error = 'boom'", (status, str(total)))
+
+                def opened(_path, board=board, **options):
+                    return metrics.open_kanban_ro(board, **options)
+
                 def details(kind, keys, total=total, **_sink):
                     payload = {"headline": f"{kind} {total}", "detail": ""}
                     return {key: {"payload": payload, "fields": {}, "created_at": 1.0} for key in keys}
 
-                with self.subTest(binding=total), \
+                gates = [{"id": f"d_{total}"}]
+                rest = {seam: mock.Mock(wraps=getattr(metrics, seam)) for seam in (  # it is enough that the live one is called
+                    "query_decisions_by_name", "get_root_hermes_home_path", "workstream_repos_from_trail", "merged_prs_from_trail",
+                    "governing_decisions_from_trail", "read_live_check_progress", "read_gate_snapshots_for_targets")}
+                with self.subTest(binding=total), mock.patch.multiple(metrics, **rest), \
+                        mock.patch.object(metrics, "_open_ro", side_effect=opened), \
+                        mock.patch.object(metrics, "mechanical_verify_from_trail", return_value={"acme": gates}), \
                         mock.patch.object(metrics, "summarize_metric_snapshots", return_value={"total": total}) as snapshots, \
                         mock.patch.object(metrics, "summarize_trail", return_value={"total": total + 1}) as trail, \
                         mock.patch.object(metrics, "_table_columns", return_value=columns) as cols, \
@@ -1345,8 +1356,15 @@ class TestFacadeSurface(unittest.TestCase):
                         mock.patch.object(metrics, "read_summary_details", side_effect=details) as summaries:
                     out = metrics.compute_metrics(db, range_key="all", trail_db=home / "t.db")
                     self.assertEqual((out["history"]["snapshot_count"], out["trail"]["decision_count"]), (total, total + 1))
+                    self.assertEqual({k: out["totals"][k] for k in ("blocked", "triage")}, {"blocked": 0, "triage": 0, status: 1})
+                    named = metrics.kpi._mechanical_checks_diff_cards(db, [{"verify_code_task_id": "t1"}])
                     page = metrics.thread_cards(db, trail_db=home / "t.db")
+                    rows, _runs = metrics.cards._workstream_snapshot(db, "acme", "factonio") or ([], {})
+                    self.assertEqual([[c["status"] for c in cards] for cards in (page["cards"], rows)], [[status], [status]])
                     [card], entry = page["cards"], page["workstreams"]["acme"]
+                    self.assertEqual({key: row["result"] for key, row in named.items()}, {"t1": str(total)})
+                    self.assertEqual(entry["mechanical_verifications"], gates)
+                    self.assertEqual([seam for seam, live in rest.items() if not live.called], [])
                     self.assertEqual((card["last_error"], entry["mode"]), (error, f"m{total}"))
                     read = [entry["display_name"], *entry["unit_names"].values(), card["display_title"],
                             card["attention_summary"], card["watchdog_alert"]]
