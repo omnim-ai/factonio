@@ -797,6 +797,14 @@ class TestMutationCheckCore(unittest.TestCase):
         empty = mutation_check.compute_summary([], min_kill_rate=80, baseline_ok=True)
         self.assertEqual((empty["kill_rate"], empty["total"], empty["ok"]), (100.0, 0, True))
 
+    def test_kill_rate_rounding_is_display_only(self):
+        statuses = ["killed", "killed", "survived"]
+        for floor, expected in ((66.66, True), (66.67, False), (66.68, False)):
+            with self.subTest(floor=floor):
+                summary = mutation_check.compute_summary(statuses, min_kill_rate=floor, baseline_ok=True)
+                self.assertEqual(summary["kill_rate"], 66.67)
+                self.assertIs(summary["ok"], expected, f"2/3 killed at {floor}%")
+
 
 class TestMutationCheckCli(unittest.TestCase):
     def test_weak_suite_fails_and_strong_suite_passes_on_the_changed_file(self):
