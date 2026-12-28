@@ -285,19 +285,17 @@ class IssueKeyConflict(ValueError):
 
 
 class IssueKeyFacts(NamedTuple):
-    """What is stored under one key: whether anything is (a Card in any status, a Trail row or a run file), the
-    ``(repo_slug, issue_number)`` of every recorded start, and whether the `dashed_slug` of its Repository is
-    registered too."""
+    """What is stored under one run directory, which keys that differ only in outer dashes or case share: every key with
+    a Card in any status or a Trail row, the ``(key, repo_slug, issue_number)`` of every recorded start (`recorded_issue`)
+    and whether the directory holds a file."""
 
-    occupied: bool = False
-    starts: tuple[tuple[Any, Any], ...] = ()
-    shared: bool = False
+    keys: frozenset[str] = frozenset()
+    starts: tuple[tuple[str, Any, Any], ...] = ()
+    files: bool = False
 
 
-def dashed_slug(repo_slug: str) -> str:
-    """The only other slug whose issues earlier versions gave the keys of ``repo_slug`` that fit: a slug is cut to the
-    limit, so just one of that length is ``repo_slug`` and dashes."""
-    return repo_slug.ljust(WORKSTREAM_KEY_MAX, "-")
+# What registration makes of a name: only a slug cut at the limit can end in a dash.
+_REGISTERED_SLUG_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9]|[a-z0-9-]{63})?")
 
 
 def issue_key_candidates(repo_slug: str, issue_number: int) -> tuple[str, ...]:
@@ -308,40 +306,61 @@ def issue_key_candidates(repo_slug: str, issue_number: int) -> tuple[str, ...]:
                                 f"{base}-i{int(issue_number)}"[:WORKSTREAM_KEY_MAX])))
 
 
-def _key_owner(key: str, facts: IssueKeyFacts, two_issues: bool) -> Optional[tuple[str, int]]:
-    """The one issue every recorded start of ``key`` names; ``None`` when nothing contradicts a first use. With
-    ``two_issues`` another issue can have had the key, so work without a recorded start is ambiguous."""
-    valid = [s for s in facts.starts if isinstance(s[0], str) and s[0] and type(s[1]) is int and s[1] > 0]
-    if valid and len(valid) == len(facts.starts) and len(set(valid)) == 1:
-        return valid[0]
-    if facts.starts or (facts.occupied and two_issues):
-        raise IssueKeyConflict(f"Workstream {key!r} already holds work, and its start entries do not prove which issue it "
-                               "belongs to")
-    return None
+def recorded_issue(evidence_json: Any) -> Any:
+    """The ``issue_number`` in the evidence of a start, ``None`` when it has none, and ``False`` (never a number) when
+    the evidence is not one JSON object that names each field once."""
+    try:
+        evidence = json.loads(evidence_json, object_pairs_hook=no_duplicate_keys)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return evidence.get("issue_number") if isinstance(evidence, dict) else False
 
 
-def decide_issue_workstream(repo_slug: str, issue_number: int, facts: Mapping[str, IssueKeyFacts]) -> str:
-    """The Workstream of an issue, from the ``facts`` of each of its `issue_key_candidates`: the cut key when its starts
-    prove that it is this issue's, else the current key. `IssueKeyConflict` when either choice could mix two issues or
-    split one."""
-    fresh, mine = make_workstream(repo_slug, issue_number=issue_number), (repo_slug, int(issue_number))
-    keys = issue_key_candidates(repo_slug, issue_number)
-    # A digest is one issue's only. A key that fits can be another's cut one at the limit, and below it only that of the
-    # `dashed_slug`: without that one, a start that does not say its issue is this issue's, as it always was.
-    fits, now = len(keys) == 1, facts[fresh]
-    if fits and not now.shared and len(fresh) < WORKSTREAM_KEY_MAX:
-        named = tuple(s for s in now.starts if s[0] not in (None, "", repo_slug) or s[1] is not None)
-        fits, facts = False, {fresh: now._replace(starts=named)}
-    owners = {key: _key_owner(key, facts[key], fits or key != fresh) for key in keys}
-    owner = owners.pop(fresh, None)
-    if owner not in (None, mine):
-        raise IssueKeyConflict(f"Workstream {fresh!r} belongs to another issue: {owner[0]}#{owner[1]}")
-    cut = next((key for key, held_by in owners.items() if held_by == mine), None)
-    if cut is None:
+def _names_issue(key: str, slug: Any, number: Any) -> bool:
+    """Whether a recorded start is of a possible issue: one whose Repository and number give the key it is under."""
+    return (isinstance(slug, str) and _REGISTERED_SLUG_RE.fullmatch(slug) is not None
+            and type(number) is int and number > 0 and key in issue_key_candidates(slug, number))
+
+
+def _key_owner(key: str, facts: IssueKeyFacts) -> Optional[tuple[str, int]]:
+    """The one issue that everything stored under the run directory of ``key`` belongs to; ``None`` when it is unused."""
+    if facts == IssueKeyFacts():
+        return None
+    origins = set(facts.starts) if all(_names_issue(*start) for start in facts.starts) else set()
+    if len(origins) == 1:
+        [(owned, slug, number)] = origins
+        if facts.keys <= {owned}:
+            return slug, number
+    raise IssueKeyConflict(f"Workstream {key!r} or its run directory already holds work, and its start entries do not "
+                           "prove which issue it belongs to")
+
+
+def decide_issue_workstream(repo_slug: str, issue_number: int, facts: Mapping[str, IssueKeyFacts], *,
+                            board_only: bool = False) -> str:
+    """The Workstream of an issue, from the ``facts`` of each of its `issue_key_candidates`: the key of earlier versions
+    when it is proven to be this issue's, else the current key. `IssueKeyConflict` when either choice could mix two
+    issues or split one. ``board_only``: the Repository is not registered, so nothing can be started and a board without
+    any start entry may be read by a key that was not cut."""
+    fresh, *former = issue_key_candidates(repo_slug, issue_number)
+    mine, now = (repo_slug, int(issue_number)), facts[fresh]
+    if board_only and not former and len(fresh) < WORKSTREAM_KEY_MAX and now == IssueKeyFacts(frozenset({fresh})):
         return fresh
-    if facts[fresh].occupied:
-        raise IssueKeyConflict(f"{repo_slug}#{issue_number} has work in two Workstreams: {cut!r} and {fresh!r}")
-    return cut
+    for cut in former:
+        if _key_owner(cut, facts[cut]) == mine:
+            if now != IssueKeyFacts():
+                raise IssueKeyConflict(f"{repo_slug}#{issue_number} has work in two Workstreams: {cut!r} and {fresh!r}")
+            return cut
+    owner = _key_owner(fresh, now)
+    if owner not in (None, mine):
+        raise IssueKeyConflict(f"Workstream {fresh!r} or its run directory belongs to another issue: {owner[0]}#{owner[1]}")
+    return fresh
+
+
+def refuse_issue_key(key: str, facts: IssueKeyFacts) -> None:
+    """`IssueKeyConflict` when a start without an issue would join the work of one."""
+    if any(number is not None for _, _, number in facts.starts):
+        raise IssueKeyConflict(f"Workstream {key!r} or its run directory holds the work of an issue; start this request "
+                               "with that issue or under a different title")
 
 
 def safe_workstream_dirname(workstream: Optional[str]) -> str:

@@ -199,11 +199,23 @@ class TestIssueKeyDecision(unittest.TestCase):
 
     LONG, PARTIAL = "org-" + "a" * 60, "org-" + "a" * 57
 
-    def _decide(self, slug: str, number: int, *facts: Any) -> str:
-        from factonio.foundation.validators import IssueKeyFacts, decide_issue_workstream, issue_key_candidates
+    @staticmethod
+    def _facts(*starts: Any, keys: Any = (), files: bool = False) -> Any:
+        from factonio.foundation.validators import IssueKeyFacts
+
+        return IssueKeyFacts(frozenset(keys) | {start[0] for start in starts}, starts, files)
+
+    def _decide(self, slug: str, number: int, *facts: Any, **kwargs: Any) -> str:
+        from factonio.foundation.validators import decide_issue_workstream, issue_key_candidates
 
         keys = issue_key_candidates(slug, number)
-        return decide_issue_workstream(slug, number, {k: IssueKeyFacts(*f) for k, f in zip(keys, facts, strict=True)})
+        return decide_issue_workstream(slug, number, dict(zip(keys, facts, strict=True)), **kwargs)
+
+    def _refused(self, why: str, slug: str, number: int, *facts: Any, **kwargs: Any) -> None:
+        from factonio.foundation.validators import IssueKeyConflict
+
+        with self.assertRaisesRegex(IssueKeyConflict, why, msg=(slug, number, facts)):
+            self._decide(slug, number, *facts, **kwargs)
 
     def test_candidates_are_the_keys_that_can_be_shared(self):
         from factonio.foundation.validators import issue_key_candidates, make_workstream
@@ -225,65 +237,90 @@ class TestIssueKeyDecision(unittest.TestCase):
                               make_workstream(self.LONG[:-1] + "b", issue_number=1)}), 3)
 
     def test_decision_table(self):
-        from factonio.foundation.validators import IssueKeyConflict, make_workstream
+        from factonio.foundation.validators import make_workstream
 
-        free, unproven = (), (True,)
-        mine, other = (True, ((self.LONG, 1),) * 2), (True, ((self.LONG, 2),))
-        mixed, invalid = (True, (*mine[1], *other[1])), (True, (*mine[1], (self.LONG, None)))
-        fresh = make_workstream(self.LONG, issue_number=1)
+        fresh, cut = make_workstream(self.LONG, issue_number=1), self.LONG
+        free, facts = self._facts(), self._facts
+        mine, old = facts((fresh, self.LONG, 1)), facts(*((cut, self.LONG, 1),) * 2)
+        other = facts((cut, self.LONG, 2))
+        unproven = (facts(files=True), facts(keys=(cut,)), facts((cut, self.LONG, 1), (cut, self.LONG, 2)),
+                    facts((cut, self.LONG, 1), (cut, self.LONG, None)), facts((cut, self.LONG, 1), keys=(cut + "-",)))
         self.assertEqual(self._decide("org-demo", 1, free), "org-demo-i1")
-        for current, cut, expected in (
-                (free, free, fresh), (mine, free, fresh), (mine, other, fresh), (free, other, fresh),
-                (unproven, free, fresh),  # no other issue can have a digest key: the start's own gates decide
-                (free, mine, self.LONG)):
-            self.assertEqual(self._decide(self.LONG, 1, current, cut), expected, (current, cut))
-        for current, cut, why in (
-                (mine, mine, "two Workstreams"), (unproven, mine, "two Workstreams"), (other, free, "belongs to another"),
-                (mixed, free, "do not prove"), (free, unproven, "do not prove"), (mine, unproven, "do not prove"),
-                (free, mixed, "do not prove"), (free, invalid, "do not prove")):
-            with self.assertRaisesRegex(IssueKeyConflict, why, msg=(current, cut)):
-                self._decide(self.LONG, 1, current, cut)
+        for current, former, expected in (
+                (free, free, fresh), (mine, free, fresh), (mine, other, fresh), (free, other, fresh), (free, old, cut),
+                (free, old._replace(files=True), cut)):
+            self.assertEqual(self._decide(self.LONG, 1, current, former), expected, (current, former))
+        for former in unproven:
+            for current in (free, mine):
+                self._refused("do not prove", self.LONG, 1, current, former)
+        for current in (mine, facts(files=True), facts(keys=(fresh,))):
+            self._refused("two Workstreams", self.LONG, 1, current, old)
+        for current in (facts(files=True), facts(keys=(fresh,)), facts((fresh, self.LONG, 2))):
+            self._refused("do not prove", self.LONG, 1, current, free)
 
-    def test_a_key_below_the_limit_can_belong_to_a_slug_with_final_dashes(self):
-        from factonio.foundation.validators import IssueKeyConflict, dashed_slug, make_workstream
+    def test_a_key_that_fits_needs_proof_of_its_issue(self):
+        """Below the limit too: a slug cut inside dashes, a request without an issue or a key that differs only in
+        final dashes can have had the key or its run directory."""
+        short, facts = "org-" + "a" * 56, self._facts
+        key, dashed = f"{short}-i1", short + "----"
+        twin = key  # as a slug: earlier versions cut its issue 2 to this key and a dash
+        fresh_dashed = self._decide(dashed, 1, facts(), facts())
+        for slug, number, own in (("org-demo", 1, "org-demo-i1"), (short, 1, key), (self.PARTIAL, 1, f"{self.PARTIAL}-i1")):
+            self.assertEqual(self._decide(slug, number, facts()), own)
+            self.assertEqual(self._decide(slug, number, facts(*((own, slug, number),) * 2, files=True)), own)
+            for unproven in (facts(files=True), facts(keys=(own,)), facts((own, slug, None)), facts((own, None, None)),
+                             facts((own, slug, number), (own, slug, None)), facts((own, slug, number), keys=(own + "-",))):
+                self._refused("do not prove", slug, number, unproven)
+        by_dashed = facts((key, dashed, 1))
+        self._refused("belongs to another issue: " + dashed + "#1", short, 1, by_dashed)
+        self.assertEqual(self._decide(dashed, 1, facts(), by_dashed), key)
+        self.assertEqual(self._decide(dashed, 1, facts(), facts((key, short, 1))), fresh_dashed)
+        self._refused("belongs to another", self.PARTIAL, 1, facts((f"{self.PARTIAL}-i1", self.PARTIAL, 12)))
+        by_twin, fresh_twin = facts((key + "-", twin, 2)), self._decide(twin, 2, facts(), facts())
+        self._refused("belongs to another issue: " + twin + "#2", short, 1, by_twin)
+        self.assertEqual(self._decide(twin, 2, facts(), by_twin), key + "-")
+        self.assertEqual(self._decide(twin, 2, facts(), facts((key, short, 1))), fresh_twin)
+        both = facts((key, short, 1), (key + "-", twin, 2))
+        self._refused("do not prove", short, 1, both)
+        self._refused("do not prove", twin, 2, facts(), both)
 
-        short, free, unproven = "org-" + "a" * 56, (), (True,)
-        long, key = dashed_slug(short), f"{short}-i1"
-        self.assertEqual(long, short + "----")
-        fresh, by_short, by_long = make_workstream(long, issue_number=1), (True, ((short, 1),)), (True, ((long, 1),))
-        mixed, twin = (True, (*by_short[1], *by_long[1])), (True, (), True)
-        silent, elsewhere = ((None, None), (short, None)), (True, ((long, None),))
-        for slug, facts, expected in (
-                (short, (free,), key), (short, (by_short,), key), (short, (unproven,), key),
-                (short, ((True, silent),), key), (short, ((True, (*silent, *by_short[1])),), key),
-                (short, ((*by_short, True),), key),
-                (long, (free, free), fresh), (long, (free, by_short), fresh), (long, (free, by_long), key),
-                (long, (twin, free), fresh)):  # nothing else can have a digest key, whatever is registered
-            self.assertEqual(self._decide(slug, 1, *facts), expected, (slug, facts))
-        for slug, facts, why in (
-                (short, (by_long,), "belongs to another"), (short, (mixed,), "do not prove"),
-                (short, (twin,), "do not prove"), (short, ((True, silent, True),), "do not prove"),
-                (short, (elsewhere,), "do not prove"), (short, ((True, ((None, 2),)),), "do not prove"),
-                (long, (free, (True, silent)), "do not prove"), (long, (free, unproven), "do not prove"),
-                (long, (free, mixed), "do not prove"), (long, (by_long, by_long), "two Workstreams")):
-            with self.assertRaisesRegex(IssueKeyConflict, why, msg=(slug, facts)):
-                self._decide(slug, 1, *facts)
-
-    def test_a_complete_key_at_the_limit_needs_proof_of_its_issue(self):
-        from factonio.foundation.validators import IssueKeyConflict
+    def test_only_a_possible_origin_is_proof(self):
+        from factonio.foundation.validators import recorded_issue
 
         key = f"{self.PARTIAL}-i1"
-        for facts in ((), (True, ((self.PARTIAL, 1),))):
-            self.assertEqual(self._decide(self.PARTIAL, 1, facts), key)
-        for why, starts in (
-                ("belongs to another", ((self.PARTIAL, 12), ("org-other", 1))),
-                ("do not prove", ((self.PARTIAL, True), (self.PARTIAL, "1"), (self.PARTIAL, 0), (self.PARTIAL, [1]),
-                                  ("", 1), (None, 1)))):
-            for start in starts:
-                with self.assertRaisesRegex(IssueKeyConflict, why, msg=start):
-                    self._decide(self.PARTIAL, 1, (True, (start,)))
-        with self.assertRaises(IssueKeyConflict):
-            self._decide(self.PARTIAL, 1, (True,))
+        for slug, number in ((self.PARTIAL, True), (self.PARTIAL, False), (self.PARTIAL, "1"), (self.PARTIAL, 1.0),
+                             (self.PARTIAL, 0), (self.PARTIAL, -1), (self.PARTIAL, [1]), (self.PARTIAL, 2), ("", 1),
+                             (" ", 1), (None, 1), (7, 1), ("org-other", 1), (self.PARTIAL.upper(), 1),
+                             (f" {self.PARTIAL}", 1), (f"{self.PARTIAL}\n", 1), (f"-{self.PARTIAL}", 1),
+                             (f"{self.PARTIAL}-", 1), (f"{self.PARTIAL}--------", 1)):
+            self._refused("do not prove", self.PARTIAL, 1, self._facts((key, slug, number)))
+        self._refused("belongs to another", self.PARTIAL, 1, self._facts((key, f"{self.PARTIAL}---", 1)))
+        self.assertEqual(self._decide("a", 1, self._facts(("a-i1", "a", 1))), "a-i1")
+        for evidence, number in (('{"issue_number": 7, "mode": "bug"}', 7), ('{"issue_number": null}', None), ("{}", None),
+                                 ('{"issue_number": "7"}', "7")):
+            self.assertEqual(recorded_issue(evidence), number)
+        for evidence in ('{"issue_number": 7, "issue_number": 7}', '{"issue_number": 7', "[7]", "7", "", None,
+                         '{"issue_number": ' + "7" * 5000 + "}", "[" * 200_000):
+            self.assertIs(recorded_issue(evidence), False)
+
+    def test_a_board_alone_can_be_read_for_an_unregistered_repository(self):
+        cards = self._facts(keys=("org-demo-i1",))
+        self.assertEqual(self._decide("org-demo", 1, cards, board_only=True), "org-demo-i1")
+        for facts in (cards._replace(files=True), self._facts(keys=("org-demo-i1", "org-demo-i1-")),
+                      self._facts(("org-demo-i1", "org-demo", None))):
+            self._refused("do not prove", "org-demo", 1, facts, board_only=True)
+        self._refused("do not prove", self.PARTIAL, 1, self._facts(keys=(f"{self.PARTIAL}-i1",)), board_only=True)
+        self._refused("do not prove", self.LONG, 1, self._facts(keys=("x",)), self._facts(), board_only=True)
+
+    def test_a_request_without_an_issue_does_not_join_one(self):
+        from factonio.foundation.validators import IssueKeyConflict, refuse_issue_key
+
+        key = "org-demo-i1"
+        for facts in (self._facts(), self._facts(files=True), self._facts((key, "org-demo", None), keys=(key + "-",))):
+            refuse_issue_key(key, facts)
+        for start in ((key, "org-demo", 1), (key + "-", "org-demo", 2), (key, "org-demo", False)):
+            with self.assertRaisesRegex(IssueKeyConflict, "holds the work of an issue"):
+                refuse_issue_key(key, self._facts((key, "org-demo", None), start))
 
 
 class TestValidators(unittest.TestCase):

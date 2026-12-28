@@ -11,12 +11,13 @@ import contextlib
 import io
 import json
 import os
+import sqlite3
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, write_spec
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
 
 HEAD_SHA = "a" * 40
 SHA = "ab" * 20
@@ -523,3 +524,45 @@ def _cli() -> Callable[..., tuple[int, str, str]]:
         return code, out.getvalue(), err.getvalue()
 
     return run
+
+
+class IssueKeyHomes:
+    """Disposable homes with registered Repositories, and what a start or triage of an issue can read or change there."""
+
+    @contextlib.contextmanager
+    def _home(self, *repos: str) -> Iterator[tuple[Path, Any]]:
+        with isolated_hermes_home(stores=True) as home:
+            for repo in repos:
+                _register(home, repo)
+            yield home, _cli()
+
+    def _state(self, home: Path) -> tuple[Any, ...]:
+        """Every Card, Card event and Trail row, and the bytes of every run file."""
+        rows = [self._sql(home, db, f"SELECT * FROM {table} ORDER BY rowid")
+                for db, table in (("kanban.db", "tasks"), ("kanban.db", "task_events"), ("trail.db", "decisions"))]
+        runs = home / "plugin-data" / "factonio" / "runs"
+        return (*rows, {str(p.relative_to(runs)): p.read_bytes() if p.is_file() else None for p in runs.rglob("*")})
+
+    def _sql(self, home: Path, db: str, sql: str, *params: Any) -> list[Any]:
+        from factonio.trail.store import resolve_db_path
+
+        path = resolve_db_path(None) if db == "trail.db" else home / db
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+            return conn.execute(sql, params).fetchall()
+
+    @contextlib.contextmanager
+    def _denied(self, path: Optional[Path]) -> Iterator[None]:
+        if path is not None:
+            path.chmod(0)
+        try:
+            yield
+        finally:
+            if path is not None:
+                path.chmod(0o700)
+
+    def _orphan(self, home: Path, key: str) -> Path:
+        """A specification that an interrupted direct start left without a start entry."""
+        spec = home / "plugin-data" / "factonio" / "runs" / key / "spec.md"
+        spec.parent.mkdir(parents=True)
+        spec.write_bytes(b"earlier work\n")
+        return spec

@@ -18,6 +18,7 @@ from ..config.config import (
     spec_file_path,
 )
 from ..foundation.store_kanban import (
+    CardStateUnknown,
     board_file,
     board_txn,
     create_workstream_task,
@@ -32,7 +33,8 @@ from ..trail import contains_holdout_reference, recall_decisions, record_transit
 from ..foundation.validators import (
     IssueKeyConflict, canonical_workstream_mode, make_workstream, validate_workstream_slug,
 )
-from ..repos.issue_dedup import resolve_issue_workstream
+from ..foundation.vocabulary import StateUnknown
+from ..repos.issue_dedup import require_no_issue, resolve_issue_workstream
 from .contracts import format_journey_section
 from .integration import BuildBase, seed_bound_branch
 from .integration_change import admit_start, prepare_start, registration_held, unchanged_since, unrecorded_undone
@@ -296,17 +298,23 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
             "report_path": report_path, "acceptance_path": acceptance_path, "repro_dir": repro_dir}
 
 
-def start_key(slug: str, issue_number: Optional[int], label: str, board: Optional[str]) -> str:
-    """The Workstream a start uses; an issue whose recorded work is ambiguous or unreadable is refused."""
-    if issue_number is None:
-        return validate_workstream_slug(make_workstream(slug, label=label))
-    with board_errors(make_workstream(slug, issue_number=issue_number)):
-        return validate_workstream_slug(resolve_issue_workstream(slug, issue_number, resolve_kanban_db_path(board)))
+def start_key(generated: str, slug: str, issue_number: Optional[int], board: Optional[str]) -> str:
+    """The Workstream of a start whose generated key is ``generated``. Refused: an issue whose recorded work is ambiguous
+    or unreadable, and a request without an issue whose Workstream is an issue's."""
+    try:
+        with board_errors(generated):
+            db = resolve_kanban_db_path(board)
+            if issue_number is not None:
+                return validate_workstream_slug(resolve_issue_workstream(slug, issue_number, db))
+            require_no_issue(generated, db)
+    except StateUnknown as exc:
+        raise CardStateUnknown(str(exc), generated) from None
+    return generated
 
 
 def require_same_key(workstream: str, slug: str, issue_number: Optional[int], board: Optional[str]) -> None:
-    """`start_key` of an issue again under the board lock, before the start's first write."""
-    if issue_number is not None and start_key(slug, issue_number, "", board) != workstream:
+    """The decision of `start_key` again under the board lock, before the start's first write."""
+    if start_key(workstream, slug, issue_number, board) != workstream:
         raise IssueKeyConflict(f"the Workstream of {slug}#{issue_number} changed while it was starting; try again")
 
 
@@ -356,7 +364,8 @@ def start_workstream(
     full_repo = str(repo["repo"])
     project_slug = str(repo.get("project_slug") or slug)
     short_title = (title or request.strip().splitlines()[0])[:72].strip()
-    workstream = start_key(slug, issue_number, short_title, board)
+    workstream = start_key(validate_workstream_slug(make_workstream(slug, issue_number=issue_number, label=short_title)),
+                           slug, issue_number, board)
     go_direct = skip_define or canon_mode == "quick"
     if go_direct:
         refuse_direct_start(repo, workstream)

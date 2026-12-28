@@ -39,6 +39,7 @@ from ..foundation.store_kanban import (
     sqlite_problem,
     store_health,
 )
+from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import PLUGIN_ID, StateUnknown, contains_holdout_reference, trail_phase_filter_values
 from ..foundation.vocabulary import parse_iso as parse_iso  # re-export for trail callers
 
@@ -645,26 +646,20 @@ def connect(db_path: Optional[Path] = None, *, retry: bool = True, create: bool 
     return with_retry(lambda: seams._open(path, create=True)) if retry else seams._open(path, create=True)
 
 
-def has_workstream_cards(kanban_db_path: Path, workstream: str) -> bool:
-    """Whether the board has a Card of exactly ``workstream``, in any status. An absent board has none; one that cannot
-    be read raises ``sqlite3.Error``."""
-    board = open_kanban_ro(kanban_db_path, strict=True)
-    if board is None:
-        return False
-    with closing(board):
-        return board.execute(f"SELECT 1 FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? LIMIT 1",
-                             (workstream,)).fetchone() is not None
-
-
 def require_board_history(conn: sqlite3.Connection, workstream: str) -> None:
     """`TrailUnavailable` when ``workstream`` has no row on ``conn`` but Cards on the board (in any status): its
     Trail history is lost, and a first row written now (a note) would make that unknown state read as known."""
     col = workstream_column(conn, "decisions")
     if conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone() is not None:
         return
-    if has_workstream_cards(resolve_kanban_db_path(), workstream):
-        raise TrailUnavailable(f"workstream {workstream!r} has Cards but no Decision Trail entries; a note cannot "
-                               "stand in for its lost history", workstream)
+    board = open_kanban_ro(resolve_kanban_db_path(), strict=True)
+    if board is None:
+        return
+    with closing(board):
+        cards = board.execute(f"SELECT 1 FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? LIMIT 1", (workstream,))
+        if cards.fetchone() is not None:
+            raise TrailUnavailable(f"workstream {workstream!r} has Cards but no Decision Trail entries; a note cannot "
+                                   "stand in for its lost history", workstream)
 
 
 def _remove_store(path: Path, *, init_lock: bool = False) -> None:
@@ -815,19 +810,27 @@ def read_workstream_rows(workstream: str, decisions: tuple[str, ...]) -> list[di
         return workstream_rows_on_conn(conn, workstream, decisions)
 
 
-def read_starts(workstream: str) -> tuple[bool, list[dict[str, Any]]]:
-    """``(whether the Trail has any row of workstream, its every ``start_workstream`` row)`` from one snapshot, read
-    like `read_workstream_rows`. An absent store has neither; an unusable one raises `TrailUnavailable`."""
-    path = resolve_db_path(None)
+def read_starts(workstream: str) -> tuple[frozenset[str], list[tuple[str, Any, Any]]]:
+    """Every recorded Workstream that shares the run directory of ``workstream``, and ``(workstream, repo_slug,
+    evidence_json)`` of their every ``start_workstream`` row, from one snapshot read like `read_workstream_rows`. An
+    absent store has neither; an unusable or incomplete one raises `TrailUnavailable`."""
+    path, run_dir = resolve_db_path(None), safe_workstream_dirname(workstream)
     with store_errors(workstream):
         if not trail_db_exists(path):
-            return False, []
+            return frozenset(), []
         with guarded_ro(path, lambda p, immutable: query_trail_ro(p, immutable=immutable)) as conn, \
                 read_trail_snapshot(conn):
             assert conn is not None  # `query_trail_ro` raises instead
-            sql = f"SELECT 1 FROM decisions WHERE {workstream_column(conn, 'decisions')} = ? LIMIT 1"
-            known = conn.execute(sql, (workstream,)).fetchone() is not None
-            return known, workstream_rows_on_conn(conn, workstream, ("start_workstream",))
+            problem = _schema_problem(conn)
+            if problem is not None:
+                raise StoreProblem(path.name, problem)
+            col = workstream_column(conn, "decisions")
+            keys = sorted(key for key, in conn.execute(f"SELECT DISTINCT {col} FROM decisions")
+                          if safe_workstream_dirname(str(key)) == run_dir)
+            # Every column by name, also when no key matches: an incomplete table is an error, never an empty history.
+            rows = conn.execute(f"SELECT {col}, repo_slug, evidence_json FROM decisions WHERE decision = ? "
+                                f"AND {col} IN ({', '.join('?' for _ in keys)}) ORDER BY rowid", ("start_workstream", *keys))
+            return frozenset(keys), [tuple(row) for row in rows]
 
 
 def workstream_rows_on_conn(conn: sqlite3.Connection, workstream: str, decisions: tuple[str, ...]

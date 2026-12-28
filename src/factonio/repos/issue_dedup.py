@@ -11,15 +11,16 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from ..config.config import list_repos
+from ..foundation.shared_reads import guarded_ro
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN, get_root_hermes_home_path, open_kanban_ro, resolve_kanban_db_path, select_list,
 )
 from ..foundation.validators import (
-    IssueKeyConflict, IssueKeyFacts, dashed_slug, decide_issue_workstream, issue_key_candidates, make_workstream,
-    normalize_repo, safe_workstream_dirname,
+    IssueKeyConflict, IssueKeyFacts, decide_issue_workstream, issue_key_candidates, make_workstream, normalize_repo,
+    recorded_issue, refuse_issue_key, safe_workstream_dirname,
 )
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, PLUGIN_ID, StateUnknown
-from ..trail.store import has_workstream_cards, read_starts
+from ..trail.store import read_starts
 from .issue_text import issue_number_of, same_repo
 
 
@@ -87,26 +88,41 @@ def _has_run_files(workstream: str) -> bool:
         raise IssueKeyConflict(f"the run directory of Workstream {workstream!r} cannot be read ({exc.strerror})") from None
 
 
-def _key_facts(kanban_db_path: Path, workstream: str, repo_slug: str) -> IssueKeyFacts:
-    known, starts = read_starts(workstream)
-    occupied = known or has_workstream_cards(kanban_db_path, workstream) or _has_run_files(workstream)
-    return IssueKeyFacts(occupied, tuple((row["repo_slug"], row["evidence"].get("issue_number")) for row in starts),
-                         occupied and dashed_slug(repo_slug) != repo_slug and dashed_slug(repo_slug) in list_repos())
+def _board_keys(kanban_db_path: Path, workstream: str) -> frozenset[str]:
+    """Every Workstream with a Card, in any status, that shares the run directory of ``workstream``. An absent board has
+    none; one that cannot be read raises ``sqlite3.Error``."""
+    run_dir = safe_workstream_dirname(workstream)
+    with guarded_ro(kanban_db_path, lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable)) as conn:
+        rows = conn.execute(f"SELECT DISTINCT {KANBAN_WORKSTREAM_COLUMN} FROM tasks").fetchall() if conn else []
+    return frozenset(str(key) for key, in rows if key is not None and safe_workstream_dirname(str(key)) == run_dir)
 
 
-def resolve_issue_workstream(repo_slug: str, issue_number: int, kanban_db_path: Path) -> str:
+def _key_facts(kanban_db_path: Path, workstream: str) -> IssueKeyFacts:
+    # The Trail last: a start records its entry before its Card commits, so a Card seen here has its entry.
+    cards, files = _board_keys(kanban_db_path, workstream), _has_run_files(workstream)
+    recorded, starts = read_starts(workstream)
+    return IssueKeyFacts(cards | recorded, tuple((key, slug, recorded_issue(raw)) for key, slug, raw in starts), files)
+
+
+def resolve_issue_workstream(repo_slug: str, issue_number: int, kanban_db_path: Path, *, board_only: bool = False) -> str:
     """The Workstream that start and triage use for an issue (`decide_issue_workstream`), read-only. `IssueKeyConflict`
-    when the recorded work is ambiguous; ``ValueError`` (the registry), ``sqlite3.Error``, ``OSError`` or
-    `StateUnknown` when it cannot be read."""
-    facts = {key: _key_facts(kanban_db_path, key, repo_slug) for key in issue_key_candidates(repo_slug, issue_number)}
-    return decide_issue_workstream(repo_slug, issue_number, facts)
+    when the recorded work is ambiguous; ``sqlite3.Error``, ``OSError`` or `StateUnknown` when it cannot be read."""
+    facts = {key: _key_facts(kanban_db_path, key) for key in issue_key_candidates(repo_slug, issue_number)}
+    return decide_issue_workstream(repo_slug, issue_number, facts, board_only=board_only)
+
+
+def require_no_issue(workstream: str, kanban_db_path: Path) -> None:
+    """`refuse_issue_key` for a start without an issue, from the same facts."""
+    refuse_issue_key(workstream, _key_facts(kanban_db_path, workstream))
 
 
 def _claimed_by(repo_slug: str, number: int, db: Optional[Path]
                 ) -> tuple[Optional[str], list[dict[str, Any]], Optional[str]]:
     """``(workstream, its active Cards, error)`` of an issue; no Workstream when it cannot be told which one it is."""
+    if db is None:
+        return None, [], "cannot resolve the Kanban database path"
     try:
-        workstream = resolve_issue_workstream(repo_slug, number, db) if db else issue_workstream(repo_slug, number)
+        workstream = resolve_issue_workstream(repo_slug, number, db, board_only=repo_slug not in list_repos())
     except (ValueError, StateUnknown, sqlite3.Error, OSError) as exc:
         return None, [], str(exc)
     return (workstream, *_active_workstream_cards(db, workstream))

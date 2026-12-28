@@ -13,11 +13,11 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._repo_fixtures import _cli, _register
+from tests._repo_fixtures import IssueKeyHomes, _cli, _register
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -357,7 +357,7 @@ class TestDedupAndLinkedPrs(unittest.TestCase):
             self.assertEqual([p["number"] for p in res["linked_prs"]], [23, 24])
 
 
-class TestIssueKeys(unittest.TestCase):
+class TestIssueKeys(IssueKeyHomes, unittest.TestCase):
     def test_long_repository_separates_issue_starts(self) -> None:
         repo = "org/" + "a" * 60
         with isolated_hermes_home(stores=True) as home:
@@ -374,13 +374,6 @@ class TestIssueKeys(unittest.TestCase):
 
     LONG = "org/" + "a" * 60  # its slug alone fills a key
     PARTIAL = "org/" + "a" * 57  # `-i1` fits exactly; earlier versions cut `-i12` to it
-
-    @contextlib.contextmanager
-    def _home(self, *repos: str) -> Iterator[tuple[Path, Any]]:
-        with isolated_hermes_home(stores=True) as home:
-            for repo in repos:
-                _register(home, repo)
-            yield home, _cli()
 
     def _start(self, run: Any, repo: str, number: int, *extra: str, cut: Optional[str] = None) -> dict[str, Any]:
         """A successful CLI start; with ``cut``, under the key an earlier version gave it."""
@@ -407,34 +400,22 @@ class TestIssueKeys(unittest.TestCase):
         self.assertEqual(payload["summary"]["actionable"], [number] if item["automate"] else [])
         return item
 
-    def _state(self, home: Path) -> tuple[Any, ...]:
-        """Every Card, Card event and Trail row, and the bytes of every run file."""
-        rows = [self._sql(home, db, f"SELECT * FROM {table} ORDER BY rowid")
-                for db, table in (("kanban.db", "tasks"), ("kanban.db", "task_events"), ("trail.db", "decisions"))]
-        runs = home / "plugin-data" / "factonio" / "runs"
-        return (*rows, {str(p.relative_to(runs)): p.read_bytes() if p.is_file() else None for p in runs.rglob("*")})
-
-    def _sql(self, home: Path, db: str, sql: str, *params: Any) -> list[Any]:
-        from factonio.trail.store import resolve_db_path
-
-        path = resolve_db_path(None) if db == "trail.db" else home / db
-        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
-            return conn.execute(sql, params).fetchall()
-
-    def _assert_refused(self, home: Path, run: Any, repo: str, number: int, reason: str) -> None:
-        """Direct Build and Define both refuse with nothing changed; triage blocks without a match."""
+    def _assert_refused(self, home: Path, run: Any, repo: str, number: int, reason: str, denied: Optional[Path] = None) -> None:
+        """Every kind of start refuses with nothing changed; triage blocks without a match, urgent or not. All of it
+        while ``denied`` cannot be read."""
         before = self._state(home)
-        for mode in ("quick", "feature"):
-            code, out, _ = run("start", repo, "Another request", "--issue", str(number), "--mode", mode, "--json")
+        for mode in (("--mode", "quick"), ("--mode", "feature"), ("--skip-define",)):
+            with self._denied(denied):
+                code, out, _ = run("start", repo, "Another request", "--issue", str(number), *mode, "--json")
             self.assertEqual((code, json.loads(out)["ok"]), (1, False), out)
             self.assertIn(reason, json.loads(out)["error"])
             self.assertEqual(self._state(home), before)
-        item = self._triage(run, repo, number)
-        self.assertEqual((item["disposition"], item["automate"], item["workstream"]), ("blocked_dedup_error", False, None))
-        self.assertEqual((item["dedup"]["active_workstreams"], item["dedup"]["in_progress"]), ([], False))
-        self.assertIn(reason, item["next_action"])
-        urgent = self._triage(run, repo, number, labels=("p0",))
-        self.assertEqual((urgent["disposition"], urgent["automate"]), ("stop_the_line", False))
+        for labels, disposition in (((), "blocked_dedup_error"), (("p0",), "stop_the_line")):
+            with self._denied(denied):
+                item = self._triage(run, repo, number, labels=labels)
+            self.assertEqual((item["disposition"], item["automate"], item["workstream"]), (disposition, False, None))
+            self.assertEqual((item["dedup"]["active_workstreams"], item["dedup"]["in_progress"]), ([], False))
+            self.assertIn(reason, item["next_action"])
 
     def test_key_boundaries(self) -> None:
         from factonio.foundation.validators import make_workstream, safe_workstream_dirname, validate_workstream_slug
@@ -518,9 +499,7 @@ class TestIssueKeys(unittest.TestCase):
             self._assert_refused(home, run, self.LONG, 1, "work in two Workstreams")
         for repo, key in ((self.LONG, cut), (self.PARTIAL, "org-" + "a" * 57 + "-i1")):
             with self.subTest("orphaned specification", repo=repo), self._home(repo) as (home, run):
-                spec = home / "plugin-data" / "factonio" / "runs" / key / "spec.md"
-                spec.parent.mkdir(parents=True)
-                spec.write_bytes(b"earlier work\n")
+                self._orphan(home, key)
                 self._assert_refused(home, run, repo, 1, unproven)
         with self.subTest("unreadable Trail"), self._home(self.LONG) as (home, run):
             resolve_db_path(None).write_bytes(b"not a database" * 64)
@@ -566,68 +545,126 @@ class TestIssueKeys(unittest.TestCase):
                 self._start(run, repo, 1, cut=key)
             for repo in (short, long):
                 self._assert_refused(home, run, repo, 1, "do not prove which issue")
-        for repos in ((short, long), (short,)):
-            with self.subTest("unknown", repos=repos), self._home(*repos) as (home, run):
-                spec = home / "plugin-data" / "factonio" / "runs" / key / "spec.md"
-                spec.parent.mkdir(parents=True)
-                spec.write_bytes(b"earlier work\n")
-                if len(repos) == 1:  # nobody else can have had the key
-                    self.assertEqual(self._triage(run, short, 1)["disposition"], "ready")
-                    self.assertEqual(self._start(run, short, 1)["workstream"], key)
-                    continue
-                for repo in repos:
-                    self._assert_refused(home, run, repo, 1, "do not prove which issue")
+        from factonio.repos import remove_repo
+
+        with self.subTest("unknown"), self._home(short, long) as (home, run):
+            self._orphan(home, key)
+            for repo in (short, long):
+                self._assert_refused(home, run, repo, 1, "do not prove which issue")
+            self.assertTrue(remove_repo(long)["ok"])  # says nothing about who left the file
+            self._assert_refused(home, run, short, 1, "do not prove which issue")
+            self._start(run, short, 2)
+
+    def test_a_request_without_an_issue_and_an_issue_stay_apart(self) -> None:
+        from factonio.trail import log_decision
+
+        with self.subTest("request first"), self._home("org/demo") as (home, run):
+            for _ in range(2):
+                code, out, err = run("start", "org/demo", "i1", "--mode", "quick", "--json")
+                self.assertEqual((code, json.loads(out)["workstream"]), (0, "org-demo-i1"), err)
+            self._assert_refused(home, run, "org/demo", 1, "do not prove which issue")
+        with self.subTest("issue first"), self._home("org/demo") as (home, run):
+            self._start(run, "org/demo", 1)
+            before = self._state(home)
+            for mode in ("quick", "feature"):
+                code, out, _ = run("start", "org/demo", "i1", "--mode", mode, "--json")
+                self.assertEqual((code, json.loads(out)["ok"]), (1, False), out)
+                self.assertIn("holds the work of an issue", json.loads(out)["error"])
+                self.assertEqual(self._state(home), before)
+            log_decision("start_workstream", workstream="org-demo-i1", repo_slug="org-demo", evidence={"issue_number": None})
+            self._assert_refused(home, run, "org/demo", 1, "do not prove which issue")
+
+    def test_keys_that_share_a_run_directory(self) -> None:
+        short = "org/" + "a" * 56
+        long, key = f"{short}-i1", short.replace("/", "-") + "-i1"  # earlier versions cut issue 2 of `long` to `key-`
+        with self.subTest("former owner"), self._home(short, long) as (home, run):
+            self.assertFalse(Path(self._start(run, long, 2, cut=f"{key}-")["spec_path"]).exists())
+            self._assert_refused(home, run, short, 1, "belongs to another issue")
+            self.assertEqual(self._triage(run, long, 2)["workstream"], f"{key}-")
+            self.assertEqual(self._start(run, long, 2)["workstream"], f"{key}-")
+        with self.subTest("new owner"), self._home(short, long) as (home, run):
+            one = self._start(run, short, 1)
+            self.assertEqual(self._triage(run, long, 2)["disposition"], "ready")
+            two = self._start(run, long, 2)
+            self.assertEqual(one["workstream"], key)
+            self.assertNotEqual(Path(one["spec_path"]).parent, Path(two["spec_path"]).parent)
+
+    def test_unusable_start_entries_block(self) -> None:
+        repo, cut = self.LONG, "org-" + "a" * 60
+        with self._home(repo) as (home, run):
+            self._start(run, repo, 2, cut=cut)
+            self.assertEqual(self._triage(run, repo, 1)["disposition"], "ready")
+            self._sql(home, "trail.db", "INSERT INTO decisions (id, ts, workstream, repo_slug, decision, evidence_json) "
+                      "VALUES ('d_twice', '2026-01-01T00:00:00Z', ?, ?, 'start_workstream', ?)",
+                      cut, cut, '{"issue_number": 1, "issue_number": 2}')
+            self._assert_refused(home, run, repo, 1, "do not prove which issue")
+            self._sql(home, "trail.db", "ALTER TABLE decisions RENAME COLUMN evidence_json TO evidence")
+            for number in (1, 3):
+                self._assert_refused(home, run, repo, number, "no such column: evidence_json")
+
+    def test_interrupted_start(self) -> None:
+        from factonio.orchestrator import start
+
+        def start_once(run: Any) -> int:
+            return int(run("start", "org/demo", "Fix issue 1", "--issue", "1", "--mode", "quick", "--json")[0])
+
+        record = start.trail.log_decision_once
+        for recorded in (False, True):
+            def interrupt(*args: Any, recorded: bool = recorded, **kwargs: Any) -> None:
+                if recorded:
+                    record(*args, **kwargs)
+                raise sqlite3.OperationalError("interrupted")
+
+            with self.subTest(recorded=recorded), self._home("org/demo") as (home, run):
+                self._start(run, "org/demo", 2)
+                with mock.patch.object(start.trail, "log_decision_once", interrupt):
+                    self.assertEqual(start_once(run), 1)
+                self.assertEqual(self._sql(home, "kanban.db", "SELECT id FROM tasks WHERE tenant = 'org-demo-i1'"), [])
+                if recorded:
+                    self.assertEqual(self._triage(run, "org/demo", 1)["workstream"], "org-demo-i1")
+                    self.assertEqual(start_once(run), 0)
+                else:  # even for the same request
+                    self._assert_refused(home, run, "org/demo", 1, "do not prove which issue")
+                    self.assertEqual(start_once(run), 1)
 
     @unittest.skipIf(os.geteuid() == 0, "root can read every directory")
     def test_run_files_that_cannot_be_examined_are_not_absent(self) -> None:
-        with self._home(self.LONG) as (home, run):
+        with self._home(self.LONG, "org/demo") as (home, run):
             self.assertEqual(self._triage(run, self.LONG, 1)["disposition"], "ready")
-            spec = home / "plugin-data" / "factonio" / "runs" / ("org-" + "a" * 60) / "spec.md"
-            spec.parent.mkdir(parents=True)
-            spec.write_bytes(b"earlier work\n")
-
-            @contextlib.contextmanager
-            def denied(path: Path) -> Iterator[None]:
-                path.chmod(0)
-                try:
-                    yield
-                finally:
-                    path.chmod(0o700)
-
-            for path in (spec.parent, spec.parent.parent):
+            orphan = self._orphan(home, "org-" + "a" * 60)
+            for path in (orphan.parent, orphan.parent.parent):
                 with self.subTest(denied=path.name):
-                    with denied(path):
-                        item = self._triage(run, self.LONG, 1)
-                    self.assertEqual((item["disposition"], item["automate"], item["workstream"]),
-                                     ("blocked_dedup_error", False, None))
-                    self.assertIn("cannot be read (Permission denied)", item["next_action"])
-                    before = self._state(home)
-                    for mode in ("quick", "feature"):
-                        with denied(path):
-                            code, out, _ = run("start", self.LONG, "Fix", "--issue", "1", "--mode", mode, "--json")
-                        self.assertEqual((code, json.loads(out)["ok"]), (1, False), out)
-                        self.assertIn("cannot be read (Permission denied)", json.loads(out)["error"])
-                        self.assertEqual(self._state(home), before)
+                    self._assert_refused(home, run, self.LONG, 1, "cannot be read (Permission denied)", denied=path)
             self._assert_refused(home, run, self.LONG, 1, "do not prove which issue")
+            with self.subTest("proven and done"):
+                own = Path(self._start(run, "org/demo", 1)["spec_path"]).parent
+                self._sql(home, "kanban.db", "UPDATE tasks SET status = 'done' WHERE tenant = 'org-demo-i1'")
+                self._assert_refused(home, run, "org/demo", 1, "cannot be read (Permission denied)", denied=own)
+                self.assertEqual(self._triage(run, "org/demo", 1)["disposition"], "ready")
 
     def test_ownership_is_decided_again_under_the_lock(self) -> None:
         from factonio.orchestrator import start
         from factonio.orchestrator.integration_change import StartBinding
         from factonio.trail import log_decision
 
-        with self._home(self.PARTIAL) as (home, run):
-            key, before = "org-" + "a" * 57 + "-i1", []
+        full, partial = "org-" + "a" * 60, "org-" + "a" * 57
+        for repo, request, key, slug, number, reason in (
+                (self.PARTIAL, ("Fix", "--issue", "1"), f"{partial}-i1", partial, 12, "belongs to another issue"),
+                (self.LONG, ("Fix", "--issue", "1"), full, full, 1, "changed while it was starting"),
+                ("org/demo", ("i1",), "org-demo-i1", "org-demo", 1, "holds the work of an issue")):
+            with self.subTest(reason), self._home(repo) as (home, run):
+                before, entry = [], {"workstream": key, "repo_slug": slug, "evidence": {"issue_number": number}}
 
-            def racing(*args: Any) -> Any:  # runs between the first decision and the lock
-                log_decision("start_workstream", workstream=key, repo_slug="org-" + "a" * 57, evidence={"issue_number": 12})
-                before.append(self._state(home))
-                return StartBinding()
+                def racing(*_: Any, home: Path = home, before: list[Any] = before, entry: Any = entry) -> Any:
+                    log_decision("start_workstream", **entry)
+                    before.append(self._state(home))
+                    return StartBinding()
 
-            with mock.patch.object(start, "prepare_start", racing):
-                code, out, _ = run("start", self.PARTIAL, "Fix", "--issue", "1", "--mode", "quick", "--json")
-            self.assertEqual((code, json.loads(out)["ok"]), (1, False), out)
-            self.assertIn("belongs to another issue", json.loads(out)["error"])
-            self.assertEqual([self._state(home)], before)
+                with mock.patch.object(start, "prepare_start", racing):  # between the first decision and the lock
+                    code, out, _ = run("start", repo, *request, "--mode", "quick", "--json")
+                self.assertEqual((code, json.loads(out)["ok"]), (1, False), out)
+                self.assertIn(reason, json.loads(out)["error"])
+                self.assertEqual([self._state(home)], before)
 
 
 class TestEnvironmentTranslation(unittest.TestCase):
