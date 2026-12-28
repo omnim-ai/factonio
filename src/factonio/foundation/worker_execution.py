@@ -21,6 +21,7 @@ INCOMPLETE, INVALID, WITHHELD, UNSUPPORTED = "incomplete", "invalid", "withheld"
 MAX_REPORT_BYTES = 8 * 1024 * 1024
 MAX_REPORT_DEPTH = 64
 MAX_SCALAR_CHARS = 1000
+_TOKENS, _CREDENTIAL = 1, 2  # what a key says about everything under it; the stricter one wins
 
 
 class FieldEvidence(NamedTuple):
@@ -51,28 +52,32 @@ def _unsafe(text: str) -> bool:
     return not (text.isascii() and text.isprintable()) and SENSITIVE_TEXT_RE.search(fold_text(text)) is not None
 
 
-def _names_credential(key: str) -> bool:
-    """A key such as ``api_key`` or ``db.password``; a ``...tokens`` count is not one."""
+def _key_class(key: str) -> int:
+    """`_CREDENTIAL` for a key such as ``api_key`` or ``db.password``, `_TOKENS` for ``...tokens`` (a count or a secret:
+    only the value tells), else 0."""
     name = re.sub(r"[^\w-]+", "_", fold_text(key))
-    return not name.lower().endswith("tokens") and SENSITIVE_TEXT_RE.search(f"{name}: x") is not None
+    if SENSITIVE_TEXT_RE.search(f"{name}: x") is None:
+        return 0
+    return _TOKENS if name.lower().endswith("tokens") else _CREDENTIAL
 
 
 def _problem(report: dict[str, Any]) -> Optional[str]:
     """Why no value of ``report`` may be used, checking every key and value at any depth; ``None`` when all are safe."""
-    stack: list[tuple[Any, bool, int]] = [(report, False, 1)]
+    stack: list[tuple[Any, int, int]] = [(report, 0, 1)]
     while stack:
-        value, credential, depth = stack.pop()
+        value, key_class, depth = stack.pop()
         if depth > MAX_REPORT_DEPTH:
             return UNSUPPORTED
         texts = [value] if isinstance(value, str) else list(value) if isinstance(value, dict) else []
         if not all(is_utf8_text(text) for text in texts):
             return INVALID
-        if credential and isinstance(value, str) and value or any(_unsafe(text) for text in texts):
+        secret = key_class == _CREDENTIAL or key_class == _TOKENS and not isinstance(value, _Number)
+        if secret and isinstance(value, str) and value or any(_unsafe(text) for text in texts):
             return WITHHELD
         if isinstance(value, dict):
-            stack += [(child, credential or _names_credential(key), depth + 1) for key, child in value.items()]
+            stack += [(child, max(key_class, _key_class(key)), depth + 1) for key, child in value.items()]
         elif isinstance(value, list):
-            stack += [(child, credential, depth + 1) for child in value]
+            stack += [(child, key_class, depth + 1) for child in value]
     return None
 
 
@@ -91,7 +96,7 @@ def _scalar(value: Any) -> Optional[str]:
 def _selector_problem(key: str) -> Optional[str]:
     if not is_utf8_text(key) or not key.strip():
         return UNSUPPORTED
-    return WITHHELD if _unsafe(key) or _names_credential(key) else None
+    return WITHHELD if _unsafe(key) or _key_class(key) == _CREDENTIAL else None
 
 
 def _parse(raw: bytes) -> Any:

@@ -74,6 +74,8 @@ class TestFieldEvidence(unittest.TestCase):
             "barrier": {"a": ["see holdout/one.md"]}, "folded barrier": {"a": "ho\u200bldout/one.md"}, "barrier key": {"holdout": 1},
             "credential": {"a": {"api_key": "synthetic"}}, "numeric credential": {"password": 12345678},
             "under a credential": {"credentials": {"user": ["synthetic"]}}, "dotted key": {"db.password": "synthetic"},
+            "string tokens": {"refresh_tokens": "synthetic"}, "nested tokens": {"a": [{"accessTokens": {"b": ["synthetic"]}}]},
+            "credential under tokens": {"tokens": {"password": 12345678}}, "tokens under a credential": {"secret": {"tokens": 5}},
             "token shape": {"a": "ghp_" + "a" * 20}, "folded token": {"a": "g\u200bhp_" + "a" * 20},
             "host path": {"a": "/home/someone/x"}, "url": {"a": "https://example.invalid/x"}, "path key": {"/etc/passwd": 1},
         }.items():
@@ -82,6 +84,9 @@ class TestFieldEvidence(unittest.TestCase):
                 self.assertEqual(lookup(report({**PAD, **extra}), "missing"), ("withheld", ""))
         safe = {"max_tokens": 5, "password": None, "token": "", "has_secret": False, "path": "tests/a.py"}
         self.assertEqual(lookup(report({"total": 7, **safe})), ("found", "7"))
+        counts = {"used_tokens": 0, "tokens": {"input": 5, "output": [0, 1.5]}, "old_tokens": None, "new_tokens": ""}
+        self.assertEqual(lookup(report({"total": 7, **counts})), ("found", "7"))
+        self.assertEqual(lookup(report(counts), "used_tokens"), ("found", "0"))
 
     def test_selectors_are_one_literal_unrestricted_key(self):
         raw = report({"a": {"b": 1}, "a.b": 2, "used_tokens": 3})
@@ -230,6 +235,54 @@ class TestReplay(unittest.TestCase):
 
         leaked = self.outcomes(replay.Context(section, {**full.cards, "behavior": card}), CASES)
         self.assertEqual(leaked["stats-behavior-check"], "miss")
+
+
+class TestIncompleteReplay(unittest.TestCase):
+    """A replay that could not measure exits 2, never the 1 of a measured miss, and quotes nothing it was given."""
+
+    def fake(self, home: Path, script: str, name: str = "gh") -> dict[str, str]:
+        (home / "bin").mkdir()
+        tool = home / "bin" / name
+        tool.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+        tool.chmod(0o755)
+        return {"PATH": f"{home / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+
+    def run_replay(self, script: str, *argv: str, name: str = "gh") -> tuple[int, str]:
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, self.fake(home, script, name)):
+            done = subprocess.run([sys.executable, "-B", str(replay.HERE), *argv], input='{"total":"private-word"',
+                                  cwd=PLUGIN_ROOT, capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(done.stderr, "")
+        self.assertNotIn("private-word", done.stdout)
+        return done.returncode, done.stdout
+
+    def test_a_failed_identity_is_incomplete(self):
+        for name, script in (("gh", "echo private-word"), ("gh", "echo gh version private-word; exit 1"),
+                             ("git", "echo private-word; exit 1")):
+            code, out = self.run_replay(script, name=name)
+            self.assertEqual(code, 2, out)
+            self.assertRegex(out, r"\Aunmeasured: the replay did not finish \(\w+\)\n\Z")
+
+    def test_a_failed_case_is_incomplete_and_the_others_keep_their_results(self):
+        code, out = self.run_replay('[ "$1" = --version ] && echo gh version 0.0.0 && exit 0\necho private-word >&2; exit 1')
+        self.assertEqual(code, 2, out)
+        self.assertEqual(set(re.findall(r"(?m)^unmeasured +(\S+)$", out)), {"stats-code-check", "stats-partial-listing"})
+        self.assertEqual(len(re.findall(r"(?m)^success ", out)), sum(len(CASES[kind]) for kind in replay.PLAYERS) - 2)
+
+    def test_field_mode_still_refuses_without_the_forge_client(self):
+        self.assertEqual(self.run_replay("exit 1", "--field", "total"), (1, "invalid\n"))
+
+    def test_incomplete_outranks_a_miss_and_a_miss_alone_stays_one(self):
+        context = replay.Context("", {"code": "`gh pr diff 42 --repo demo/shelf`", "behavior": "public checks only"})
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, self.fake(home, "exit 1")):
+            def attempts(name: str, cases: dict[str, Any]) -> list[replay.Attempt]:
+                (home / name).mkdir()
+                return replay.replay(context, home / name, cases)
+
+            missed = attempts("missed", {**CASES, "statistics": []})
+            both = attempts("both", CASES)
+        self.assertEqual(({a.outcome for a in missed}, replay.exit_code(missed)), ({"success", "miss"}, 1))
+        self.assertEqual(({a.outcome for a in both}, replay.exit_code(both)), ({"success", "miss", "unmeasured"}, 2))
+        self.assertEqual(replay.exit_code([a for a in missed if a.outcome == "success"]), 0)
 
 
 if __name__ == "__main__":

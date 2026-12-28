@@ -14,7 +14,8 @@ takes the first action these rules give, whatever the wording around a command:
 - runner: the command the synthetic project's README declares. Its interpreter and browser are stand-ins.
 
 So this measures whether delivered context makes a first attempt possible, not how often a model would choose it.
-Exit 0: every task and control satisfied on the first attempt; 1: a measured miss; 2: incomplete measurement.
+Exit 0: every task and control satisfied on the first attempt; 1: a measured miss; 2: incomplete measurement, whatever
+else missed.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 HERE = Path(__file__).resolve()
 CASES = HERE.with_name("worker_execution_cases.json")
@@ -340,19 +341,27 @@ def play_statistics(lab: Lab, case: dict[str, Any]) -> Attempt:
 PLAYERS = {"report": play_report, "runner": play_runner, "statistics": play_statistics}
 
 
+def play(player: Callable[[Lab, dict[str, Any]], Attempt], lab: Lab, case: dict[str, Any]) -> Attempt:
+    try:
+        return player(lab, case)
+    except Exception as exc:  # a case that could not finish is a gap, never a miss; the message may quote inputs
+        return Attempt(case["id"], "did not finish", None, case["expect"], calls=0, prerequisite="unknown",
+                       note=f"{type(exc).__name__}; its calls are not counted")
+
+
 def replay(context: Context, root: Path, cases: dict[str, Any]) -> list[Attempt]:
     lab = Lab(context, root, cases["change"])
-    return [player(lab, case) for kind, player in PLAYERS.items() for case in cases[kind]]
+    return [play(player, lab, case) for kind, player in PLAYERS.items() for case in cases[kind]]
 
 
 def exit_code(attempts: list[Attempt]) -> int:
     outcomes = {a.outcome for a in attempts}
-    return 1 if "miss" in outcomes else 2 if "unmeasured" in outcomes else 0
+    return 2 if "unmeasured" in outcomes else 1 if "miss" in outcomes else 0
 
 
 def _git(*args: str) -> str:
-    done = subprocess.run(["git", "--no-optional-locks", *args], capture_output=True, text=True, timeout=60, check=False)
-    return done.stdout.strip() if done.returncode == 0 else "unknown"
+    done = subprocess.run(["git", "--no-optional-locks", *args], capture_output=True, text=True, timeout=60, check=True)
+    return done.stdout.strip()
 
 
 def identity(context: Context) -> list[str]:
@@ -367,7 +376,7 @@ def identity(context: Context) -> list[str]:
         hermes = "source checkout"
     gh = "unavailable"
     if shutil.which("gh"):
-        gh = subprocess.run(["gh", "--version"], capture_output=True, text=True, timeout=30, check=False).stdout.split()[2]
+        gh = subprocess.run(["gh", "--version"], capture_output=True, text=True, timeout=30, check=True).stdout.split()[2]
     dirty = _git("status", "--porcelain")
     return [f"product  {_git('rev-parse', 'HEAD')} ({'clean' if not dirty else 'uncommitted changes'})",
             f"driver   sha256:{digest(HERE)}  cases sha256:{digest(CASES)}",
@@ -426,8 +435,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--partial", action="store_true", help="with --field: the report is only an excerpt")
     args = parser.parse_args(argv)
     root = os.environ.get("WORKER_REPLAY_ROOT")
-    if root is None:
-        return isolated(sys.argv[1:] if argv is None else argv)
+    try:
+        return isolated(sys.argv[1:] if argv is None else argv) if root is None else measure(args, root)
+    except Exception as exc:  # outside a case, a failure leaves the whole run unmeasured; the message may quote inputs
+        print(f"unmeasured: the replay did not finish ({type(exc).__name__})")
+        return 2
+
+
+def measure(args: argparse.Namespace, root: str) -> int:
     checkout = Path.cwd().resolve()
     sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != HERE.parent]
     try:
