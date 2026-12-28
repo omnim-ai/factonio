@@ -407,7 +407,7 @@ class Home:
 
     def bound(self, value: Any, back: bool = False) -> Any:
         """Put this board's ids and paths in for their fixed names, or the names in for them."""
-        return host_probe.renamed(value, [*self.board.names.items(), ("home", str(self.board.home))], back)
+        return host_probe.renamed(value, [*self.board.names.items(), ("home", str(self.board.home)), ("HOME", str(self.board.home.parent))], back)
 
     def run(self, directory: Path, steps: list[Any], changes: Optional[dict[str, str]] = None,
             restarted: bool = False) -> dict[str, Any]:
@@ -424,6 +424,8 @@ class Home:
             raise check.EvidenceError("the probe did not take every step")
         prepared, *done = probe["steps"]
         check.record(prepared, "the witness's preparation", pid=(int,), package=(str,), origin=(str,))
+        if prepared["pid"] != (probe["plugin_host_pid"] or probe["pid"]):
+            raise check.EvidenceError("the witness was not prepared in the process that runs the plugins")
         if restarted:
             notes = [note for note in notes if note.get("pid") == prepared["pid"]]
         expected = host_witness.NATIVE if native else "factonio"

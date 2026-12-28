@@ -20,6 +20,11 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from tests import host_rows
+else:  # beside the other files of the exported ``tests/``, which is no package there
+    import host_rows
+
 PLUGIN = "factonio"
 NETWORK = ("socket.connect", "socket.getaddrinfo")
 TURN: dict[str, Any] = {  # a turn start as Hermes sends it, with text history
@@ -56,10 +61,8 @@ def files(root: Path, transient: tuple[str, ...]) -> Iterator[tuple[str, Path]]:
 
 def tables(path: Path, row: Any = None) -> dict[str, list[Any]]:
     """The rows of each table, made with this row factory. Raises what SQLite says of a file that is no database."""
-    with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
-        conn.row_factory = row
-        names = [found[0] for found in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
-        return {name: conn.execute(f'SELECT * FROM "{name}"').fetchall() for name in names}
+    with host_rows.reading(path, row) as conn:
+        return host_rows.rows(conn, [found[0] for found in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")])
 
 
 def digest(path: Path) -> str:
