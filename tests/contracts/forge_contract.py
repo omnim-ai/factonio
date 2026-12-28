@@ -144,7 +144,7 @@ class ForgeContract:
             t.assertNotIn("\n", text)
             if text:
                 t.assertIsInstance(shlex.split(text), list)
-        t.assertEqual(dataclasses.astuple(self.adapter.card_snippets(self.repo)), ("", "", ""))
+        t.assertEqual(dataclasses.astuple(self.adapter.card_snippets(self.repo)), ("", "", "", ""))
 
     def test_doctor_checks_name_a_tool_and_argv(self) -> None:
         t: Any = self

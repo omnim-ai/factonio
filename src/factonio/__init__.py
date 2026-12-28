@@ -56,6 +56,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     from .trail import add_written_listener
     from .foundation.registries import defer_adapters
     from .foundation.store_kanban import register_card_gate, register_forge_gate
+    from .foundation.worker_execution import worker_section
 
     def _load_adapters() -> None:
         from .adapters import register_builtin_adapters
@@ -286,6 +287,20 @@ def _register_prompt_section(ctx: Any) -> None:
     )
 
 
+def _register_worker_section(ctx: Any) -> None:
+    """How a worker gets reliable evidence (worker sessions only; an existing profile's SOUL.md stays as it is)."""
+
+    def _worker_section(session_info: Any) -> str:
+        return worker_section(PLUGIN_DIR, sys.executable or "python3") if is_worker_profile(ctx) else ""
+
+    ctx.register_system_prompt_section(
+        f"{PLUGIN_ID}-worker-evidence",
+        _worker_section,
+        position="after_memory",
+        max_chars=3000,
+    )
+
+
 def _register_watchdog(ctx: Any) -> None:
     """In-process Kanban dispatch-tick watchdog."""
 
@@ -410,6 +425,7 @@ def register(ctx: Any) -> None:
     set_plugin_host(ctx)
     _register_skills(ctx)
     _register_prompt_section(ctx)
+    _register_worker_section(ctx)
     register_tools(ctx)
     ctx.register_hook("pre_tool_call", make_pre_tool_call_hook(ctx))
     ctx.register_hook("post_approval_response", post_approval_response)

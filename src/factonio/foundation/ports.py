@@ -245,10 +245,10 @@ class IssueSummary:
 @dataclass(frozen=True)
 class ForgeCardSnippets:
     """Shell-quoted, copy-pasteable commands for Build / Verify Card bodies; empty when the forge has none."""
-
     view_diff: str = ""
     checkout: str = ""
     create_change: str = ""
+    view_file_stats: str = ""
 
 
 @dataclass(frozen=True)

@@ -553,6 +553,8 @@ class GitHubForgeAdapter:
                                           validate_branch_field(branch, "branch"), "--fill"], env)
         return ForgeCardSnippets(
             view_diff=shell_command("gh", ["pr", "diff", number, "--repo", arg], env) if number else "",
+            view_file_stats=shell_command("gh", ["pr", "view", number, "--repo", arg, "--json", "changedFiles,files"],
+                                          env) if number else "",
             checkout=shell_command("gh", ["pr", "checkout", number, "--repo", arg], env) if number else "",
             create_change=create,
         )
