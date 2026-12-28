@@ -1,4 +1,4 @@
-"""Static architecture invariants for Factonio's production modules (AST only; nothing is imported).
+"""Static architecture invariants for Factonio's production modules (AST only, except one real board read).
 
 Pins the layered module graph from the SOLID refactor: no internal import cycles (top-level, and
 top-level plus function-local lazy imports combined), no cross-module ``_private`` imports or
@@ -25,6 +25,8 @@ import tomllib
 import unittest
 from pathlib import Path
 from typing import NamedTuple
+
+from tests import _ci_step_checks
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_PKG = ROOT / "src" / "factonio"
@@ -363,7 +365,7 @@ class TestSingleSources(unittest.TestCase):
         # `kanban.db` opener is `store_kanban.py`.
         holders = sorted(m for m in MODULES if "?mode=ro" in _source(m))
         self.assertEqual(holders, ["foundation.store_kanban", "summaries.store", "trail.store"])
-        self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("foundation.store_kanban"))
+        _ci_step_checks.check_board_opener(self)
         raw_uri = [m for m in MODULES if re.search(r"""f["']file:""", _source(m))]
         self.assertEqual(raw_uri, [], "kanban.db URIs must come from Path.as_uri() in store_kanban")
 
@@ -1219,20 +1221,13 @@ class TestQualityFloor(unittest.TestCase):
         self.assertEqual(sorted(t for t in tools if t not in files and t.split("/")[0] not in files), [])
 
     def test_full_verification_is_explicit_and_desktop_tests_stay_required(self):
-        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.full_suite", ci)
-        self.assertIn('suite+=(--full)', ci)
-        self.assertIn('tools/run_tests.py "${suite[@]}"', ci)
-        self.assertIn('cold_sidebar_probe.py --scale proposal', ci)
-        self.assertIn('sidebar_history_probe.py measure --scale contract', ci)
+        _ci_step_checks.check_full_verification(self)
         hooks = json.loads((ROOT / ".factonio/harness.json").read_text(encoding="utf-8"))["hooks"]
         self.assertTrue(any(h["command"] == "bun run desktop:test" and not h["optional"] for h in hooks))
-        self.assertNotIn("run: bun run desktop:test", ci)
 
     def test_ci_and_required_harness_hooks_run_the_floor_without_extra_arguments(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for cmd in ("uvx ruff check .", "uvx mypy"):
-            self.assertRegex(ci, rf"(?m)^\s+run: {re.escape(cmd)}$")
+        _ci_step_checks.check_static_floor(self)
         self.assertNotIn("--select", ci)
         manifest = json.loads((ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))
         hooks = {h["name"]: h for h in manifest["hooks"]}
@@ -1254,9 +1249,7 @@ class TestQualityFloor(unittest.TestCase):
         self.assertEqual((health["kind"], health["optional"], health["command"]),
                          ("code_health", False, "python3 tools/code_health_check.py"))
         self.assertEqual((health["max_crap"], health["max_clone_percent"], health["changed_only"]), (10, 5, True))
-        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for needle in ("coverage==7.18.0", "COVERAGE_CORE: ctrace", 'FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json"', "--run-hooks"):
-            self.assertIn(needle, ci)
+        _ci_step_checks.check_coverage_reaches_code_health(self)
         self.assertIn("src/factonio", self.pyproject["tool"]["mypy"]["files"])
 
     def test_mutation_core_hook_and_manifest_are_required_and_wired_into_ci(self):
@@ -1271,9 +1264,7 @@ class TestQualityFloor(unittest.TestCase):
                          sorted(MODULES[m].relative_to(ROOT).as_posix() for m in PURE_CORE_RATCHET))
         self.assertTrue((ROOT / "tests" / "test_mutation_hardening.py").is_file())
         self.assertTrue((ROOT / "tests" / "test_mutation_hardening_core.py").is_file())
-        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn('--base "$BASE"', ci)
-        self.assertIn("--run-hooks", ci)
+        _ci_step_checks.check_harness_base(self)
 
     # Optional stdlib import fallbacks (`fcntl`, `tomllib`) are the only permitted type-ignore lines
     # in production Python (shrink-only ratchet; zero noqa suppressions allowed anywhere).
