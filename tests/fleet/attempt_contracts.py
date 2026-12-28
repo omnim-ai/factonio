@@ -8,12 +8,12 @@ from pathlib import Path
 import runpy
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from fixtures import ROOT, Trial, context
 import live
+from replay import direct
 import transfer
 
 CALL = "agent.auxiliary_client.call_llm"
@@ -25,30 +25,8 @@ READ_WINDOW = ("inspect_case", {"sources": ["schedule", "timings"]})
 OWNER = json.dumps({"state": "owner_wait", "action": "request_decision"})
 
 
-def reply(turn, model):
-    """A turn is a final answer, or a list of (name, arguments) calls."""
-    calls = [] if isinstance(turn, str) else turn
-    return SimpleNamespace(
-        model=model,
-        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12),
-        choices=[
-            SimpleNamespace(
-                message=SimpleNamespace(
-                    content=turn if isinstance(turn, str) else None,
-                    tool_calls=[
-                        SimpleNamespace(
-                            id=str(i), function=SimpleNamespace(name=n, arguments=a if isinstance(a, str) else json.dumps(a))
-                        )
-                        for i, (n, a) in enumerate(calls)
-                    ],
-                )
-            )
-        ],
-    )
-
-
 class Script:
-    """Stand in for call_llm. The last turn repeats, so a loop that ignores its limit is visible."""
+    """Stand in for call_llm. A turn is an answer, a list of calls or a failure. The last turn repeats, so a loop that ignores its limit is visible."""
 
     def __init__(self, *turns):
         self.turns = turns
@@ -60,7 +38,7 @@ class Script:
         if isinstance(turn, Exception):
             raise turn
         route_info["provider"] = provider
-        return reply(turn, model)
+        return direct(turn, model)
 
 
 def original(name):
@@ -211,7 +189,7 @@ class AttemptLab(unittest.TestCase):
                 if isinstance(turn, Exception):
                     raise turn
                 route_info["provider"] = provider
-                return reply(turn, model)
+                return direct(turn, model)
 
             out = io.StringIO()
             with (

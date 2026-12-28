@@ -78,3 +78,36 @@ Keep every file, including incomplete runs, refusals and retests. Never overwrit
 For each attempt give the model, commit, `sha256`, `complete`, and passed, missed and unmeasured out of `attempts`, overall and per family. A provider error or a route or usage mismatch leaves that case unmeasured, with the error type in its row. It is neither a pass nor a miss, and the run is incomplete even if everything else passed. Malformed calls and exhausted turns are misses.
 
 `input` and `output` add up the usage of accepted responses, so a gap can cost more than the report shows. The runner adds no retries or fallback. Hermes may recover inside a call, and an answer from another provider or model is rejected as a gap. Reports hold no prompts, answers or error messages. With 15 cases a difference of one or two is not a ranking.
+
+## Diagnose a miss
+
+A score says that a case missed, not why. `diagnose.py` runs two separate synthetic controls, a decision and a report lookup, through the same turn loop and graders and shows what happened on the way. It never runs a scored case, explains a past score or adds a field to an evaluation report. Nothing schedules it.
+
+```sh
+python3 diagnose.py                                  # offline, no account, no model call
+python3 diagnose.py --live --model claude-opus-5-6   # trusted host only, spends usage
+```
+
+The default replays the fixed scripts in `replay.py` and prints the same rows every time on one host. These rows check the instrument, including deliberate misses and one deliberate gap. They are not a model result. Exit 0 means that every script ran to its intended end. Exit 2 means that the replay broke.
+
+The live form accepts exactly these arguments, with `gpt-6.3-astra` or `claude-opus-5-6`. It makes one attempt per control, at most eight calls in total, on the same account and with the same route and usage checks as the evaluations. Fleet adds no retry, but Hermes may recover inside a call. Exit 0 means that both controls were measured, even if they missed. Exit 2 means a gap, or a refusal before any call. Two controls are not a ranking.
+
+Each row has `control`, `case`, `calls` (responses that passed the route and usage checks), `requests`, `evidence` and `outcome`.
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `requests` | `accepted` | The tool ran and returned a result, which may still be only part of the evidence. |
+| | `refused` | The tool was offered but rejected its input. |
+| | `refused_prefix` | The name was an offered name with `mcp__` in front. |
+| | `refused_name` | Any other name that was not offered. |
+| `evidence` | `true` | This attempt obtained every required fact, whatever it answered. |
+| `outcome` | `graded_pass`, `graded_miss` | The final answer was graded. |
+| | `malformed` | The reply had more than four calls, or arguments that are not a JSON object. Play stopped without a grade. |
+| | `exhausted` | The last allowed reply still asked for a tool. |
+| | `unmeasured` | The provider, route, usage or setup failed. This is never a model miss. |
+
+A `graded_miss` without evidence says little about reasoning. A refused request does not end play. A malformed one does.
+
+Hermes puts `mcp__` in front of tool names on Anthropic OAuth requests. The offline `oauth` rows send a control through the real Hermes conversion with a local client that repeats the offered name. They show `refused_prefix` if Hermes returns the prefixed name and a pass if it restores the original. Fleet never corrects a name. In a live row `refused_prefix` only describes the mismatch. It does not show whether the model or Hermes caused it.
+
+Output holds only these fixed labels, booleans and counts. Provider output and logs are dropped while an attempt runs, so look for the cause of a gap elsewhere.
