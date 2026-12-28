@@ -235,6 +235,13 @@ class TestReplay(unittest.TestCase):
                                   cwd=PLUGIN_ROOT, capture_output=True, text=True, timeout=300, check=False)
             self.assertEqual((done.returncode, done.stdout, done.stderr), (code, out, ""), argv)
 
+    def test_rejected_arguments_are_never_quoted(self):
+        for argv in (("--field", "total", "/srv/private-word/report.json"), ("--field", "total", "--partial=private-word")):
+            done = subprocess.run([sys.executable, "-B", str(replay.HERE), *argv], input='{"total":0}', cwd=PLUGIN_ROOT,
+                                  capture_output=True, text=True, timeout=300, check=False)
+            self.assertEqual((done.returncode, done.stdout, done.stderr),
+                             (2, "", "usage: worker_execution_replay.py [--field KEY [--partial]]\n"), argv)
+
     def test_the_grade_depends_on_the_delivered_context_and_the_requested_target(self):
         section = we.worker_section(PLUGIN_ROOT, sys.executable)
         card = "`gh pr diff 42 --repo demo/shelf` `gh pr view 42 --repo demo/shelf --json changedFiles,files`"

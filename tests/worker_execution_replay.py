@@ -32,7 +32,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NoReturn, Optional
 
 HERE = Path(__file__).resolve()
 CASES = HERE.with_name("worker_execution_cases.json")
@@ -429,8 +429,13 @@ def isolated(argv: list[str]) -> int:
         return subprocess.run([sys.executable, "-B", str(HERE), *argv], env=env, check=False).returncode
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:  # argparse would quote the arguments
+        self.exit(2, "usage: worker_execution_replay.py [--field KEY [--partial]]\n")
+
+
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Replay offline worker tasks against the checkout in this directory.")
+    parser = _Parser(description="Replay offline worker tasks against the checkout in this directory.")
     parser.add_argument("--field", metavar="KEY", help="look up one key of the JSON report on stdin instead")
     parser.add_argument("--partial", action="store_true", help="with --field: the report is only an excerpt")
     args = parser.parse_args(argv)
