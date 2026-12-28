@@ -16,12 +16,16 @@ from tests.test_desktop_rail_chromium import _probe
 SIGN = '[data-kind="countersign"] '
 REVIEW = '[data-action="toggle-item"]'  # the first pending question's row
 POSTS = "window.__harnessRequests.filter(r => r.method === 'POST' && r.path === '/countersign').map(r => r.body)"
-STATE = """(() => { const act = document.querySelector('.fc2-asks [data-kind="countersign"]'); return {
+STATE = """(() => { const act = document.querySelector('.fc2-asks [data-kind="countersign"]'), line = act?.querySelector('[data-part=progress]'); return {
   posts: %s.length, items: document.querySelectorAll('.fc2-asks .fc2-item').length, text: act?.innerText ?? null,
   holding: act?.querySelector('[data-action=hold]')?.dataset.holding ?? null, hint: act?.querySelector('[data-part=hold-hint]')?.innerText ?? null,
   why: act?.querySelector('textarea')?.value ?? null, focus: document.activeElement.classList.contains('fc2-receipt'),
   offers: document.querySelectorAll('[data-kind="countersign"] :is([data-action=hold], [data-action=open-confirm])').length,
-  count: document.querySelector('.fc2-beacon')?.innerText.replace(/\\s+/g, ' ') ?? null }; })()""" % POSTS
+  count: document.querySelector('.fc2-beacon')?.innerText.replace(/\\s+/g, ' ') ?? null,
+  answered: window.__answered ?? null, progress: line?.checkVisibility({ visibilityProperty: true, opacityProperty: true }) ? line.innerText : null }; })()""" % POSTS
+#: Count the countersign requests the scene has answered, in `window.__answered`.
+ANSWERED = """(() => { const answer = window.__fcV2Scene, done = () => { window.__answered++; }; window.__answered = 0;
+  window.__fcV2Scene = (path, ...rest) => { const served = answer(path, ...rest); if (path === '/countersign') served.then(done, done); return served; }; })()"""
 OVERFLOW = """(() => { const rail = document.querySelector('.fc2-rail'), edge = rail.getBoundingClientRect().right;
   return [rail.scrollWidth - rail.clientWidth, [...rail.querySelectorAll('.fc2-act, .fc2-act *')].filter(e => e.getBoundingClientRect().right > edge
     || (e.clientWidth > 0 && e.scrollWidth > e.clientWidth + 1)).map(e => e.dataset.action || e.className || e.tagName)]; })()"""
@@ -112,6 +116,7 @@ def _run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
         out["overflow", pane] = page.evaluate(OVERFLOW)
 
     page.goto(f"{base}/__harness/sidebar.html?scene=sign&pane=320")
+    page.evaluate(ANSWERED)
     out["start"] = page.evaluate(STATE)
     hand.click(REVIEW)
     hand.click(SIGN + "[data-action=open-confirm]")
@@ -125,7 +130,8 @@ def _run(mod: Any, page: Any, base: str) -> dict[Any, Any]:
     out["released"] = hand.until("s.holding === 'false'", 2)
     hold = hand.at(SIGN + "[data-action=hold]")
     hand.mouse("mousePressed", hold)
-    out["sending"] = hand.until("s.posts > 0")
+    # The request is logged before React renders its progress, so wait for both at once, until the answer.
+    out["sending"] = hand.until("s.answered > 0 || s.posts === 1 && s.progress === 'Sending\u2026'")
     hand.mouse("mouseReleased", hold)
     out["recorded"] = hand.until("s.text === 'Recorded; refreshing\u2026'")
     out["settled"] = hand.until("s.items === 1")
@@ -331,7 +337,9 @@ class TestCountersignInChromium(unittest.TestCase):
             with self.subTest(step=step):
                 s = self.got[step]
                 self.assertEqual((s["posts"], s["holding"], s["hint"], s["why"]), (0, "false", "Canceled. Nothing was sent.", "Fine for now."))
-        self.assertIn("Sending\u2026", self.got["sending"]["text"])
+        s = self.got["sending"]
+        self.assertEqual((s["posts"], s["answered"], s["progress"]), (1, 0, "Sending\u2026"))
+        self.assertIn("Sending\u2026", s["text"])
         [body] = self.got["body"]
         self.assertRegex(body.pop("idempotency_key"), "^ak_")
         self.assertEqual(body, {"repo": "acme/accounts", "change_id": 418, "expected_head_sha": "7be31c94d2a05f6e8b1c3d7a9f042e6b58c1d0a3",
