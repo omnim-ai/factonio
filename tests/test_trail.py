@@ -353,7 +353,6 @@ class TestAutomaticTransitions(unittest.TestCase):
 
         with isolated_hermes_home(stores=True) as home:
             _register_repo(home)
-            write_spec("acme-sample-i18")
             plain = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=5)
             with connect_closing() as conn:
                 plain_task = kb.get_task(conn, plain["task_id"])
@@ -365,6 +364,7 @@ class TestAutomaticTransitions(unittest.TestCase):
                 "acme/sample", "Duplicate webhooks double-credit", mode="bug", issue_number=18,
                 escaped_from="t_verify9",
             )
+            write_spec("acme-sample-i18")
             with connect_closing() as conn:
                 escape_task = kb.get_task(conn, started["task_id"])
             assert escape_task is not None
