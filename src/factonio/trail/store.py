@@ -645,20 +645,26 @@ def connect(db_path: Optional[Path] = None, *, retry: bool = True, create: bool 
     return with_retry(lambda: seams._open(path, create=True)) if retry else seams._open(path, create=True)
 
 
+def has_workstream_cards(kanban_db_path: Path, workstream: str) -> bool:
+    """Whether the board has a Card of exactly ``workstream``, in any status. An absent board has none; one that cannot
+    be read raises ``sqlite3.Error``."""
+    board = open_kanban_ro(kanban_db_path, strict=True)
+    if board is None:
+        return False
+    with closing(board):
+        return board.execute(f"SELECT 1 FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? LIMIT 1",
+                             (workstream,)).fetchone() is not None
+
+
 def require_board_history(conn: sqlite3.Connection, workstream: str) -> None:
     """`TrailUnavailable` when ``workstream`` has no row on ``conn`` but Cards on the board (in any status): its
     Trail history is lost, and a first row written now (a note) would make that unknown state read as known."""
     col = workstream_column(conn, "decisions")
     if conn.execute(f"SELECT 1 FROM decisions WHERE {col} = ? LIMIT 1", (workstream,)).fetchone() is not None:
         return
-    board = open_kanban_ro(resolve_kanban_db_path(), strict=True)
-    if board is None:
-        return
-    with closing(board):
-        cards = board.execute(f"SELECT 1 FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? LIMIT 1", (workstream,))
-        if cards.fetchone() is not None:
-            raise TrailUnavailable(f"workstream {workstream!r} has Cards but no Decision Trail entries; a note cannot "
-                                   "stand in for its lost history", workstream)
+    if has_workstream_cards(resolve_kanban_db_path(), workstream):
+        raise TrailUnavailable(f"workstream {workstream!r} has Cards but no Decision Trail entries; a note cannot "
+                               "stand in for its lost history", workstream)
 
 
 def _remove_store(path: Path, *, init_lock: bool = False) -> None:

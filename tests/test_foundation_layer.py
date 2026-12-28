@@ -208,8 +208,13 @@ class TestIssueKeyDecision(unittest.TestCase):
     def test_candidates_are_the_keys_that_can_be_shared(self):
         from factonio.foundation.validators import issue_key_candidates, make_workstream
 
-        self.assertEqual(issue_key_candidates("org-demo", 1), ())
-        self.assertEqual(issue_key_candidates("org-" + "a" * 56, 1), ())
+        self.assertEqual(issue_key_candidates("org-demo", 1), ("org-demo-i1",))
+        for dashes in (3, 4, 5):  # a slug cut inside a run of dashes: earlier versions dropped them from the key
+            short = "org-" + "a" * (60 - dashes)
+            long = short + "-" * dashes
+            self.assertEqual(issue_key_candidates(short, 1), (f"{short}-i1",))
+            self.assertEqual(issue_key_candidates(long, 1), (make_workstream(long, issue_number=1), f"{short}-i1"))
+            self.assertRegex(make_workstream(long, issue_number=1), r"\Aissue-[0-9a-f]{40}\Z")
         self.assertEqual(issue_key_candidates(self.PARTIAL, 1), (f"{self.PARTIAL}-i1",))
         self.assertEqual(issue_key_candidates(self.PARTIAL, 12),
                          (make_workstream(self.PARTIAL, issue_number=12), f"{self.PARTIAL}-i1"))
@@ -226,7 +231,7 @@ class TestIssueKeyDecision(unittest.TestCase):
         mine, other = (True, ((self.LONG, 1),) * 2), (True, ((self.LONG, 2),))
         mixed, invalid = (True, (*mine[1], *other[1])), (True, (*mine[1], (self.LONG, None)))
         fresh = make_workstream(self.LONG, issue_number=1)
-        self.assertEqual(self._decide("org-demo", 1), "org-demo-i1")
+        self.assertEqual(self._decide("org-demo", 1, free), "org-demo-i1")
         for current, cut, expected in (
                 (free, free, fresh), (mine, free, fresh), (mine, other, fresh), (free, other, fresh),
                 (unproven, free, fresh),  # no other issue can have a digest key: the start's own gates decide
@@ -238,6 +243,31 @@ class TestIssueKeyDecision(unittest.TestCase):
                 (free, mixed, "do not prove"), (free, invalid, "do not prove")):
             with self.assertRaisesRegex(IssueKeyConflict, why, msg=(current, cut)):
                 self._decide(self.LONG, 1, current, cut)
+
+    def test_a_key_below_the_limit_can_belong_to_a_slug_with_final_dashes(self):
+        from factonio.foundation.validators import IssueKeyConflict, dashed_slug, make_workstream
+
+        short, free, unproven = "org-" + "a" * 56, (), (True,)
+        long, key = dashed_slug(short), f"{short}-i1"
+        self.assertEqual(long, short + "----")
+        fresh, by_short, by_long = make_workstream(long, issue_number=1), (True, ((short, 1),)), (True, ((long, 1),))
+        mixed, twin = (True, (*by_short[1], *by_long[1])), (True, (), True)
+        silent, elsewhere = ((None, None), (short, None)), (True, ((long, None),))
+        for slug, facts, expected in (
+                (short, (free,), key), (short, (by_short,), key), (short, (unproven,), key),
+                (short, ((True, silent),), key), (short, ((True, (*silent, *by_short[1])),), key),
+                (short, ((*by_short, True),), key),
+                (long, (free, free), fresh), (long, (free, by_short), fresh), (long, (free, by_long), key),
+                (long, (twin, free), fresh)):  # nothing else can have a digest key, whatever is registered
+            self.assertEqual(self._decide(slug, 1, *facts), expected, (slug, facts))
+        for slug, facts, why in (
+                (short, (by_long,), "belongs to another"), (short, (mixed,), "do not prove"),
+                (short, (twin,), "do not prove"), (short, ((True, silent, True),), "do not prove"),
+                (short, (elsewhere,), "do not prove"), (short, ((True, ((None, 2),)),), "do not prove"),
+                (long, (free, (True, silent)), "do not prove"), (long, (free, unproven), "do not prove"),
+                (long, (free, mixed), "do not prove"), (long, (by_long, by_long), "two Workstreams")):
+            with self.assertRaisesRegex(IssueKeyConflict, why, msg=(slug, facts)):
+                self._decide(slug, 1, *facts)
 
     def test_a_complete_key_at_the_limit_needs_proof_of_its_issue(self):
         from factonio.foundation.validators import IssueKeyConflict

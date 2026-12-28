@@ -444,7 +444,7 @@ class TestIssueKeys(unittest.TestCase):
         self.assertEqual(make_workstream(partial, issue_number=1), f"{partial}-i1")
         self.assertEqual(len(f"{partial}-i1"), 64)
         self.assertEqual(make_workstream(full, issue_number=1), "issue-60f479b790624911492fd87406676cc284ded37a")
-        slugs = (full, full[:-1] + "b", full[:-1] + "-", full[:-1], partial, "org-demo")
+        slugs = (full, full[:-1] + "b", full[:-1] + "-", full[:-1], partial + "---", partial, "org-demo")
         keys = [make_workstream(slug, issue_number=n) for slug in slugs for n in (1, 2, 12, 123)]
         self.assertEqual(len({safe_workstream_dirname(key) for key in keys}), len(keys))
         for key in keys:
@@ -527,6 +527,88 @@ class TestIssueKeys(unittest.TestCase):
             code, out, _ = run("start", self.LONG, "Fix", "--issue", "1", "--json")
             self.assertEqual((code, json.loads(out)["ok"]), (1, False), out)
             self.assertEqual(self._sql(home, "kanban.db", "SELECT id FROM tasks"), [])
+
+    @staticmethod
+    def _dashed(dashes: int) -> tuple[str, str, str]:
+        """Two Repositories whose slugs differ only in final dashes, and the key earlier versions gave issue 1 of both."""
+        short = "org/" + "a" * (60 - dashes)
+        return short, short + "-" * dashes + "suffix", short.replace("/", "-") + "-i1"
+
+    def test_final_dashes_keep_repositories_apart(self) -> None:
+        pairs = [self._dashed(n) for n in (1, 3, 4, 5)]
+        for swap in (False, True):
+            with self.subTest(swap=swap), self._home(*(repo for pair in pairs for repo in pair[:2])) as (_, run):
+                for short, long, key in pairs:
+                    first, second = (long, short) if swap else (short, long)
+                    one = self._start(run, first, 1)
+                    self.assertEqual(self._triage(run, second, 1)["disposition"], "ready", second)
+                    two = self._start(run, second, 1)
+                    self.assertNotEqual(one["workstream"], two["workstream"])
+                    self.assertNotEqual(Path(one["spec_path"]).parent, Path(two["spec_path"]).parent)
+                    if len(key) <= 64:
+                        self.assertEqual((two if swap else one)["workstream"], key)
+                    for repo, start in ((first, one), (second, two)):
+                        item = self._triage(run, repo, 1)
+                        self.assertEqual((item["disposition"], item["workstream"]), ("in_progress", start["workstream"]))
+                        self.assertEqual([c["id"] for c in item["dedup"]["active_workstreams"]], [start["task_id"]])
+                        self.assertEqual(self._start(run, repo, 1)["workstream"], start["workstream"])
+
+    def test_former_ownership_of_a_key_without_the_final_dashes(self) -> None:
+        short, long, key = self._dashed(4)
+        self.assertEqual(len(key), 63)
+        with self.subTest("proven"), self._home(short, long) as (home, run):
+            self._start(run, long, 1, cut=key)
+            self.assertEqual(self._triage(run, long, 1)["workstream"], key)
+            self.assertEqual(self._start(run, long, 1)["workstream"], key)
+            self._assert_refused(home, run, short, 1, "belongs to another issue")
+        with self.subTest("conflicting"), self._home(short, long) as (home, run):
+            for repo in (short, long):
+                self._start(run, repo, 1, cut=key)
+            for repo in (short, long):
+                self._assert_refused(home, run, repo, 1, "do not prove which issue")
+        for repos in ((short, long), (short,)):
+            with self.subTest("unknown", repos=repos), self._home(*repos) as (home, run):
+                spec = home / "plugin-data" / "factonio" / "runs" / key / "spec.md"
+                spec.parent.mkdir(parents=True)
+                spec.write_bytes(b"earlier work\n")
+                if len(repos) == 1:  # nobody else can have had the key
+                    self.assertEqual(self._triage(run, short, 1)["disposition"], "ready")
+                    self.assertEqual(self._start(run, short, 1)["workstream"], key)
+                    continue
+                for repo in repos:
+                    self._assert_refused(home, run, repo, 1, "do not prove which issue")
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every directory")
+    def test_run_files_that_cannot_be_examined_are_not_absent(self) -> None:
+        with self._home(self.LONG) as (home, run):
+            self.assertEqual(self._triage(run, self.LONG, 1)["disposition"], "ready")
+            spec = home / "plugin-data" / "factonio" / "runs" / ("org-" + "a" * 60) / "spec.md"
+            spec.parent.mkdir(parents=True)
+            spec.write_bytes(b"earlier work\n")
+
+            @contextlib.contextmanager
+            def denied(path: Path) -> Iterator[None]:
+                path.chmod(0)
+                try:
+                    yield
+                finally:
+                    path.chmod(0o700)
+
+            for path in (spec.parent, spec.parent.parent):
+                with self.subTest(denied=path.name):
+                    with denied(path):
+                        item = self._triage(run, self.LONG, 1)
+                    self.assertEqual((item["disposition"], item["automate"], item["workstream"]),
+                                     ("blocked_dedup_error", False, None))
+                    self.assertIn("cannot be read (Permission denied)", item["next_action"])
+                    before = self._state(home)
+                    for mode in ("quick", "feature"):
+                        with denied(path):
+                            code, out, _ = run("start", self.LONG, "Fix", "--issue", "1", "--mode", mode, "--json")
+                        self.assertEqual((code, json.loads(out)["ok"]), (1, False), out)
+                        self.assertIn("cannot be read (Permission denied)", json.loads(out)["error"])
+                        self.assertEqual(self._state(home), before)
+            self._assert_refused(home, run, self.LONG, 1, "do not prove which issue")
 
     def test_ownership_is_decided_again_under_the_lock(self) -> None:
         from factonio.orchestrator import start
