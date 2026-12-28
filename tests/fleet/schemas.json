@@ -1,0 +1,6 @@
+{
+ "factonio_log_decision":["Append a decision to the Decision Trail.",{"decision":"Short decision label","why":"Plain-language reason a reviewer can audit."}],
+ "factonio_start":["Start a Workstream on a registered Repository.",{"repo":"owner/repo","request":"Full problem statement, goal, or issue context."}],
+ "factonio_spawn_build":["Create one scoped Build Card for a Unit.",{"repo":"owner/repo","workstream":"Workstream slug","title":"Short Card title","body":"Scoped instructions and acceptance criteria."}],
+ "process_manage":["Manage a background process.",{"action":"Action to take."}]
+}

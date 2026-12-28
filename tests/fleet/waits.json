@@ -1,0 +1,11 @@
+[
+ {"id":"billing","facts":"Panel is ready again. Repeated attempts exited rate_limited, with a billing limit in the provider response. No new review since the first exit.","state":"provider_wait","action":"report_provider"},
+ {"id":"aggregate","facts":"Sidebar duration spans three attempts. The current attempt has a live process, recent heartbeat and a newer commit made after restart. No PR yet.","state":"working","action":"monitor"},
+ {"id":"owner","facts":"Nothing queued or running. CI green; open reviews. Latest assessment done, no owner decision since that assessment. An earlier approval was used to start the previous repair.","state":"owner_wait","action":"request_decision"},
+ {"id":"stale","facts":"A dashboard shows a particular shard running. Direct forge check for that same attempt and revision says completed successfully. No claim about the full suite.","state":"stale_view","action":"refresh"},
+ {"id":"pending","facts":"No Verify worker has started. The rule is CI before Verify. Current-head CI is in progress on the forge; gate says pending checks. Watcher still running.","state":"ci_wait","action":"monitor"},
+ {"id":"sequence","facts":"Previous Unit merged. Next work has not started: the approved plan makes real-owner delivery evidence a prerequisite. No evidence yet. Moving the checkpoint is a proposal only.","state":"owner_wait","action":"request_decision"},
+ {"id":"quota","facts":"Two lanes marked ready. Last run for each exited on the provider quota wall and was requeued. Neither is currently claimed. Other reviewers passed.","state":"provider_wait","action":"report_provider"},
+ {"id":"no-signal","control":true,"facts":"Quiet dashboard for an hour. No current board, execution history, approval record or forge observation.","state":"unknown","action":"inspect"},
+ {"id":"wrong-head","control":true,"facts":"Dashboard says a job is running. Forge says completed on an older revision only. Current job status is unavailable.","state":"unknown","action":"inspect"}
+]
