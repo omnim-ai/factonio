@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, makeStorage, mountArea, must, normText } from './harness'
+import { byAttr, cls, env, find, findAll, fire, get, hasCls, makeStorage, mountArea, must, normText } from './harness'
 
 const { STYLES } = await import('../styles/styles')
 
@@ -95,8 +95,8 @@ describe('rail Unit dependencies', () => {
     expect(whys(alpha)).toEqual([['pr:570', WHY], ['pr:568', WHY]])
     const sub = get(card(alpha, 'pr:570'), hasCls('fc2-urow-sub'))
     const badge = get(sub, hasCls('fc2-urow-badge'))
-    expect([badge.type, badge.props['type'], badge.props['className'], badge.props['data-action'], normText(badge), normText(sub)])
-      .toEqual(['button', 'button', 'fc2-link fc2-urow-badge', 'why', 'Queued', 'Queued'])
+    expect([badge.type, badge.props['type'], cls(badge).split(/[ \t\n\f\r]+/).filter(Boolean).sort(), badge.props['data-action'], normText(badge), normText(sub)])
+      .toEqual(['button', 'button', ['fc2-link', 'fc2-urow-badge'], 'why', 'Queued', 'Queued'])
     const plain = get(card(alpha, 'pr:571'), hasCls('fc2-urow-badge'))
     expect([plain.type, plain.props['data-action']]).toEqual(['span', undefined])
   })

@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, QueryResult } from './harness'
-import { Hooks, atLocation, byAttr, env, expand, find, findAll, fire, get, makeClient, mountArea, normText, setLocation, tick } from './harness'
+import { Hooks, atLocation, byAttr, cls, env, expand, find, findAll, fire, get, makeClient, mountArea, normText, setLocation, tick } from './harness'
 import type { FeedDeps, FeedHealth } from '../api/live'
 
 // Host-runtime modules load only after ./harness has mocked react, the jsx-runtime and @hermes/plugin-sdk.
@@ -544,10 +544,10 @@ describe('/factonio URL scheme', () => {
 describe('design-system primitives', () => {
   test('Badge: two sizes, five tones, shape glyphs for ok / bad / warn only', () => {
     const badge = (props: Rec) => get(renderOnce(() => h(Badge, { ...props, children: 'Label' })), n => n.type === 'span')
-    const read = (n: HostNode) => [n.props['className'], n.props['data-tone'], find(n, x => x.type === 'svg')?.node.props['data-glyph'] ?? null]
+    const read = (n: HostNode) => [cls(n).split(/[ \t\n\f\r]+/).filter(Boolean).sort(), n.props['data-tone'], find(n, x => x.type === 'svg')?.node.props['data-glyph'] ?? null]
     expect([{ tone: 'ok' }, { tone: 'bad', size: 'md' }, { tone: 'warn' }, { tone: 'info' }, {}, { tone: 'ok', glyph: null }, { tone: 'info', glyph: 'running' }].map(p => read(badge(p)))).toEqual([
-      ['fc2-badge fc2-badge--sm', 'ok', 'check'], ['fc2-badge fc2-badge--md', 'bad', 'x'], ['fc2-badge fc2-badge--sm', 'warn', 'dia'],
-      ['fc2-badge fc2-badge--sm', 'info', null], ['fc2-badge fc2-badge--sm', 'muted', null], ['fc2-badge fc2-badge--sm', 'ok', null], ['fc2-badge fc2-badge--sm', 'info', 'running'],
+      [['fc2-badge', 'fc2-badge--sm'], 'ok', 'check'], [['fc2-badge', 'fc2-badge--md'], 'bad', 'x'], [['fc2-badge', 'fc2-badge--sm'], 'warn', 'dia'],
+      [['fc2-badge', 'fc2-badge--sm'], 'info', null], [['fc2-badge', 'fc2-badge--sm'], 'muted', null], [['fc2-badge', 'fc2-badge--sm'], 'ok', null], [['fc2-badge', 'fc2-badge--sm'], 'info', 'running'],
     ])
   })
 

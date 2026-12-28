@@ -6,7 +6,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import type { PluginContext, QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
-import { askItem, askIds, askRows, toggleAsk, Hooks, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, makeClient, makeStorage, mountArea, must, normText, patchHost, setLocation, tick } from './harness'
+import { askItem, askIds, askRows, toggleAsk, Hooks, byAttr, cls, env, expand, find, findAll, fire, get, hasCls, keydown, makeClient, makeStorage, mountArea, must, normText, patchHost, setLocation, tick } from './harness'
 
 const { liveSeconds } = await import('../views/rail/railData')
 const { readRailFocus, revealItem } = await import('../api/host')
@@ -381,7 +381,7 @@ describe('session watch rail', () => {
     // The cap holds the title row (toggle, then menu) over the status row: glyph, text, then the count.
     expect(find(head('beta'), hasCls('fc2-rws-meta'))).toBeNull()
     expect(normText(badge('beta'))).toBe('In progress')
-    expect(findAll(metaRow('beta'), n => n.props['className'] === 'fc2-badge fc2-badge--sm' || n.props['className'] === 'fc2-rws-count').map(h => h.node.props['className'])).toEqual(['fc2-badge fc2-badge--sm', 'fc2-rws-count'])
+    expect(findAll(metaRow('beta'), n => /fc2-(?:badge|rws-count)/.test(cls(n))).map(h => cls(h.node).split(/[ \t\n\f\r]+/).filter(Boolean).sort())).toEqual([['fc2-badge', 'fc2-badge--sm'], ['fc2-rws-count']])
     expect(find(head('beta'), byAttr('data-action', 'ws-menu'))).not.toBeNull()
     // No title ellipsizes now that the status sits under it (real-browser geometry: tests/test_cli_and_tools.py): no hover title.
     expect(['alpha', 'gamma', 'zeta'].map(w => get(head(w), hasCls('fc2-rws-name')).props['title'])).toEqual([undefined, undefined, undefined])

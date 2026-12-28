@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { Hooks, atLocation, byAttr, deferred, env, expand, find, findAll, fire, get, hasCls, keydown, makeClient, makeStorage, mountArea, must, normText, patchHost, text, tick } from './harness'
+import { Hooks, atLocation, byAttr, cls, deferred, env, expand, find, findAll, fire, get, hasCls, keydown, makeClient, makeStorage, mountArea, must, normText, patchHost, text, tick } from './harness'
 
 const { InboxItem } = await import('../views/inbox/InboxItem')
 
@@ -239,8 +239,8 @@ describe('Work tab: gates', () => {
       expect([normText(get(card, byAttr('data-part', 'notice'))), normText(get(card, byAttr('data-sec', 'Worker message')))])
         .toEqual(['This Factonio backend does not serve decision details. Update Factonio, then reload Hermes. Below is what it did serve.', 'Worker message Blocked: 3 or 5 retries?'])
       const btn = get(card, byAttr('data-action', 'draft-response'))
-      expect([normText(btn), btn.props['className'], normText(get(card, byAttr('data-part', 'effect')))])
-        .toEqual(['Draft a reply', 'fc2-btn fc2-btn--pri', 'Puts this draft in the chat composer. Nothing is sent or changed until you send it.'])
+      expect([normText(btn), cls(btn).split(/[ \t\n\f\r]+/).filter(Boolean).sort(), normText(get(card, byAttr('data-part', 'effect')))])
+        .toEqual(['Draft a reply', ['fc2-btn', 'fc2-btn--pri'], 'Puts this draft in the chat composer. Nothing is sent or changed until you send it.'])
       expect(normText(card)).not.toContain('Reply in chat')
       fire(find(card, byAttr('data-action', 'draft-response')))
       await tick()
@@ -606,7 +606,7 @@ describe('Work tab: the intervention card', () => {
     const names = ['  two  spaces.md', 'evil\u202Egnp.js', 'a\u2066b\u2069\u200e\u200f.md', 'x\\x0ay.md', '<b>tag</b>.md']
     cardEnv([blocker({ facts: names })])
     const files = findAll(card(at(mountArea('page'), `#/factonio?tab=work&item=${B_ID}`)), byAttr('data-part', 'file')).map(h => h.node)
-    expect(files.map(f => [f.type, f.props['className']])).toEqual(names.map(() => ['code', 'fc2-mono fc2-iv-file']))
+    expect(files.map(f => [f.type, cls(f).split(/[ \t\n\f\r]+/).filter(Boolean).sort()])).toEqual(names.map(() => ['code', ['fc2-iv-file', 'fc2-mono']]))
     const runs = (f: HostNode) => [f.props['children']].flat().filter(p => p !== '').map(p => (typeof p === 'string' ? p : `[${String((p as HostNode).props['data-mark'])}]`))
     expect(files.map(runs)).toEqual([['  two  spaces.md'], ['evil', '[U+202E]', 'gnp.js'], ['a', '[U+2066]', 'b', '[U+2069]', '[U+200E]', '[U+200F]', '.md'], ['x\\x0ay.md'], ['<b>tag</b>.md']])
     expect(files.some(f => /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(text(f).replace(/U\+[0-9A-F]{4}/g, '')))).toBe(false)
@@ -1111,7 +1111,7 @@ describe('sidebar: a rejected round the owner does not accept', () => {
   test('opened, the row holds one pair in compact buttons with the effect in view; closed, none', () => {
     const tree = row(open, true)
     expect([controls(row(open)), controls(tree)]).toEqual([[[], []], [["Don't accept this round"], ['countersign']]])
-    expect([normText(get(tree, byAttr('data-part', 'rejection-line'))), get(tree, byAttr('data-action', 'review-rejection')).props['className']]).toEqual(['Effect.', 'fc2-btn fc2-btn--sm'])
+    expect([normText(get(tree, byAttr('data-part', 'rejection-line'))), cls(get(tree, byAttr('data-action', 'review-rejection'))).split(/[ \t\n\f\r]+/).filter(Boolean).sort()]).toEqual(['Effect.', ['fc2-btn', 'fc2-btn--sm']])
   })
 
   test('a dismissed row reaches Undo dismissal without opening it; a quiet Retry row stays without controls', () => {
