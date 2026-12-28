@@ -18,7 +18,6 @@ from ..config.config import (
     spec_file_path,
 )
 from ..foundation.store_kanban import (
-    CardStateUnknown,
     board_file,
     board_txn,
     create_workstream_task,
@@ -33,7 +32,6 @@ from ..trail import contains_holdout_reference, recall_decisions, record_transit
 from ..foundation.validators import (
     IssueKeyConflict, canonical_workstream_mode, make_workstream, validate_workstream_slug,
 )
-from ..foundation.vocabulary import StateUnknown
 from ..repos.issue_dedup import require_no_issue, resolve_issue_workstream
 from .contracts import format_journey_section
 from .integration import BuildBase, seed_bound_branch
@@ -301,14 +299,11 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
 def start_key(generated: str, slug: str, issue_number: Optional[int], board: Optional[str]) -> str:
     """The Workstream of a start whose generated key is ``generated``. Refused: an issue whose recorded work is ambiguous
     or unreadable, and a request without an issue whose Workstream is an issue's."""
-    try:
-        with board_errors(generated):
-            db = resolve_kanban_db_path(board)
-            if issue_number is not None:
-                return validate_workstream_slug(resolve_issue_workstream(slug, issue_number, db))
-            require_no_issue(generated, db)
-    except StateUnknown as exc:
-        raise CardStateUnknown(str(exc), generated) from None
+    with board_errors(generated):
+        db = resolve_kanban_db_path(board)
+        if issue_number is not None:
+            return validate_workstream_slug(resolve_issue_workstream(slug, issue_number, db))
+        require_no_issue(generated, db)
     return generated
 
 

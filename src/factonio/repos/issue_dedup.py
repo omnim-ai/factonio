@@ -13,7 +13,8 @@ from typing import Any, Mapping, Optional, Sequence
 from ..config.config import list_repos
 from ..foundation.shared_reads import guarded_ro
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, get_root_hermes_home_path, open_kanban_ro, resolve_kanban_db_path, select_list,
+    KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, get_root_hermes_home_path, open_kanban_ro, resolve_kanban_db_path,
+    select_list,
 )
 from ..foundation.validators import (
     IssueKeyConflict, IssueKeyFacts, decide_issue_workstream, issue_key_candidates, make_workstream, normalize_repo,
@@ -100,7 +101,10 @@ def _board_keys(kanban_db_path: Path, workstream: str) -> frozenset[str]:
 def _key_facts(kanban_db_path: Path, workstream: str) -> IssueKeyFacts:
     # The Trail last: a start records its entry before its Card commits, so a Card seen here has its entry.
     cards, files = _board_keys(kanban_db_path, workstream), _has_run_files(workstream)
-    recorded, starts = read_starts(workstream)
+    try:
+        recorded, starts = read_starts(workstream)
+    except StateUnknown as exc:  # as a refused Card, which every start reports
+        raise CardStateUnknown(str(exc), workstream) from None
     return IssueKeyFacts(cards | recorded, tuple((key, slug, recorded_issue(raw)) for key, slug, raw in starts), files)
 
 
