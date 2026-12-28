@@ -456,12 +456,14 @@ class Lab(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    from attempt_contracts import AttemptLab
+    from diagnose_contracts import DiagnoseLab
     from transfer_contracts import TransferLab
 
-    load_cases = unittest.defaultTestLoader.loadTestsFromTestCase
-    original, transfer = load_cases(Lab), load_cases(TransferLab)
     # Separate floors, so additions cannot hide a lost original contract.
-    enough = original.countTestCases() >= 26 and transfer.countTestCases() >= 20
-    results = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([original, transfer]))
-    if not enough or not results.wasSuccessful() or results.skipped or results.testsRun < 46:
+    floors = {Lab: 26, TransferLab: 20, AttemptLab: 7, DiagnoseLab: 16}
+    suites = {lab: unittest.defaultTestLoader.loadTestsFromTestCase(lab) for lab in floors}
+    enough = all(suites[lab].countTestCases() >= floor for lab, floor in floors.items())
+    results = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(suites.values()))
+    if not enough or not results.wasSuccessful() or results.skipped or results.testsRun < sum(floors.values()):
         raise SystemExit(1)
