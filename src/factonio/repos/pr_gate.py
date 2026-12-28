@@ -53,6 +53,7 @@ from .gate_rules import (
     gate_ci as _gate_ci, gate_conflicts as _gate_conflicts, gate_human_approval as _gate_human_approval,
     gate_result as _gate_result, github_repair_evidence, had_previous_passing_ci as _had_previous_passing_ci,
     is_merge_blocked_by_gate as _is_merge_blocked_by_gate, normalize_thread as _normalize_thread,
+    one_revision, revision_refusal,
     only_waiting_on_ci as _only_waiting_on_ci, raw_conclusion as _raw_conclusion,
     resolve_blocker_category as resolve_blocker_category,
     resolve_highest_blocker_category as resolve_highest_blocker_category,
@@ -385,10 +386,13 @@ def inspect_pr_gate(
     ``_inspect_pr_gate`` for the gate semantics. ``bound`` inspects the Change of a bound Workstream where it says
     (`gate_rules.bind_gate`); ``repo_spec`` stays the registered Repository.
     """
-    read = _inspect_pr_gate(
-        repo_spec, pr_number, verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift,
-        fetch=fetch, remote=remote, merge_pinned=merge_pinned, bound=bound,
-    )
+    try:
+        read = _inspect_pr_gate(
+            repo_spec, pr_number, verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift,
+            fetch=fetch, remote=remote, merge_pinned=merge_pinned, bound=bound,
+        )
+    except _RevisionDoubt as doubt:
+        read = revision_refusal(doubt.full_repo, doubt.pr_number)
     gate = _public(read if bound is None else bind_gate(read, bound), raw_conclusions)
     if source is not None:
         capture_change_gate_snapshot(repo_spec, pr_number, gate, source=source)
@@ -440,6 +444,24 @@ def capture_change_gate_snapshot(repo_spec: str, change_id: Any, gate: dict[str,
     return capture_gate_result(entry, full_repo, change_id, gate, source=source)
 
 
+class _RevisionDoubt(Exception):
+    """An answer of a gate read is not at the one identified commit of that read, so none of its facts may count."""
+
+    def __init__(self, full_repo: str, pr_number: int) -> None:
+        super().__init__(full_repo, pr_number)
+        self.full_repo, self.pr_number = full_repo, pr_number
+
+
+def _read_answer(full_repo: str, pr_number: int, host: Optional[str], first: Optional[dict[str, Any]] = None,
+                 **cursors: Any) -> dict[str, Any]:
+    """The next answer of the gate read that ``first`` began (``None``: this one begins it). Every answer comes through
+    here: `_RevisionDoubt` unless it is `one_revision` with ``first``."""
+    answer = gate_graphql(full_repo, pr_number, **cursors, **gh_call_kwargs(host))
+    if not one_revision(answer if first is None else first, answer):
+        raise _RevisionDoubt(full_repo, pr_number)
+    return answer
+
+
 def _paginate_threads(
     full_repo: str, pr_number: int, data: dict[str, Any], host: Optional[str] = None,
 ) -> tuple[list[Any], bool, list[dict[str, Any]]]:
@@ -447,7 +469,7 @@ def _paginate_threads(
     threads, threads_more, threads_cursor = _connection(data.get("reviewThreads"))
     pages = 1
     while threads_more and threads_cursor and pages < _PR_GATE_MAX_PAGES:
-        page = gate_graphql(full_repo, pr_number, threadsCursor=threads_cursor, **gh_call_kwargs(host))
+        page = _read_answer(full_repo, pr_number, host, data, threadsCursor=threads_cursor)
         nodes, threads_more, threads_cursor = _connection(page.get("reviewThreads"))
         threads.extend(nodes)
         read.append(page)
@@ -462,7 +484,7 @@ def _paginate_contexts(
     contexts, ctx_more, ctx_cursor = _connection((rollup or {}).get("contexts"))
     pages = 1
     while ctx_more and ctx_cursor and pages < _PR_GATE_MAX_PAGES:
-        page = gate_graphql(full_repo, pr_number, contextsCursor=ctx_cursor, **gh_call_kwargs(host))
+        page = _read_answer(full_repo, pr_number, host, data, contextsCursor=ctx_cursor)
         nodes, ctx_more, ctx_cursor = _connection((_head_rollup(page) or {}).get("contexts"))
         contexts.extend(nodes)
         read.append(page)
@@ -485,7 +507,7 @@ def _refresh_unknown_mergeable(
         return data
     _facade._graphql_sleep(_MERGEABLE_RETRY_DELAY_S)
     try:
-        return gate_graphql(full_repo, pr_number, **gh_call_kwargs(host))
+        return _read_answer(full_repo, pr_number, host, data)
     except (GateQueryError, OSError, subprocess.SubprocessError):
         return data
 
@@ -506,7 +528,7 @@ def _query_gate(full_repo: str, pr_number: int, host: Optional[str]) -> _GateQue
     """``(data, threads, threads_truncated, rollup, contexts, contexts_truncated, (thread pages, context
     pages))`` or the error message."""
     try:
-        data = gate_graphql(full_repo, pr_number, **gh_call_kwargs(host))
+        data = _read_answer(full_repo, pr_number, host)
         threads, threads_truncated, thread_pages = _paginate_threads(full_repo, pr_number, data, host)
         contexts, contexts_truncated, context_pages = _paginate_contexts(full_repo, pr_number, data, host)
     except GateQueryError as exc:

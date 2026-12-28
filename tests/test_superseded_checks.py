@@ -14,6 +14,7 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import Gh, _check, _page, _pr_node, _proc, _thread
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -274,6 +275,84 @@ class TestGitLabPipelineAttempts(unittest.TestCase):
         checks, _ = self.inspect({"id": 10, "sha": "ab" * 20, "status": "canceled"},
                                  [{"id": 101, "name": "unit", "status": "canceled"}])
         self.assertIn(("unit", "fail"), checks)
+
+
+class TestOneRevision(unittest.TestCase):
+    """A gate read counts only while every GitHub answer names one full commit as the PR head and as the checks' commit."""
+
+    B = "b" * 40
+
+    def read(self, *nodes: dict[str, Any]) -> tuple[dict[str, Any], Gh]:
+        from factonio.repos import inspect_pr_gate
+
+        gh = Gh(script=[_proc(json.dumps({"data": {"repository": {"pullRequest": n}}})) for n in nodes])
+        with isolated_hermes_home(), mock.patch("factonio.repos._run_gh", gh):
+            return inspect_pr_gate("acme/sample", 12, record_trail=False, source=None), gh
+
+    def assert_refused(self, gate: dict[str, Any]) -> None:
+        self.assertEqual({k: v for k, v in gate.items() if k != "error"}, {"ok": False, "repo": "acme/sample", "pr_number": 12})
+        self.assertIn("refresh the Merge Gate", gate["error"])
+
+    @staticmethod
+    def node(kind: str = "checks", cursor: Optional[str] = None, head: Any = HEAD, oid: Any = HEAD) -> dict[str, Any]:
+        """A green answer; ``cursor`` continues its ``kind`` of page."""
+        rollup = {"state": "SUCCESS", "contexts": _page([_check("ci")], cursor if kind == "checks" else None)}
+        return _pr_node(head_sha=head, commits={"nodes": [{"commit": {"oid": oid, "statusCheckRollup": rollup}}]},
+                        reviewThreads=_page([_thread("PRRT_1", resolved=True)], cursor if kind == "threads" else None))
+
+    def test_only_equal_full_commit_ids_are_one_revision(self) -> None:
+        from factonio.repos.gate_rules import one_revision
+
+        commit = {"commit": {"oid": HEAD}}
+
+        def answer(head: Any = HEAD, oid: Any = HEAD) -> dict[str, Any]:
+            return {"headRefOid": head, "commits": {"nodes": [{"commit": {"oid": oid}}]}}
+
+        for sha in (HEAD, "c" * 64):
+            self.assertTrue(one_revision(answer(sha, sha.upper()), answer(sha.upper(), sha)))
+        for bad in (None, "", " ", HEAD[:12], HEAD + " ", HEAD + "\n", "g" * 40, 7, True, [HEAD], {"oid": HEAD}, self.B):
+            for fields in ({"head": bad}, {"oid": bad}):
+                with self.subTest(fields=fields):
+                    self.assertFalse(one_revision(answer(**fields)))
+                    self.assertFalse(one_revision(answer(), answer(**fields)))
+            if bad != self.B:
+                self.assertFalse(one_revision(answer(bad, bad)))
+        self.assertFalse(one_revision(answer(), answer(self.B, self.B)))
+        for commits in (None, [], "x", 7, {}, {"nodes": None}, {"nodes": []}, {"nodes": 7}, {"nodes": commit}, {"nodes": [None]},
+                        {"nodes": ["x"]}, {"nodes": [{"commit": None}]}, {"nodes": [{"commit": [HEAD]}]}, {"nodes": [commit, commit]}):
+            with self.subTest(commits=commits):
+                self.assertFalse(one_revision({"headRefOid": HEAD, "commits": commits}))
+        self.assertFalse(one_revision({"commits": {"nodes": [commit]}}))
+
+    def test_every_answer_of_a_read_must_name_the_first_ones_commit(self) -> None:
+        moves = {"moved": {"head": self.B, "oid": self.B}, "PR head only": {"head": self.B}, "checks only": {"oid": self.B},
+                 "no PR head": {"head": None}, "no commit": {"oid": None}}
+        for kind in ("checks", "threads"):
+            cursors = ("C1", "C2", None)
+            gate, gh = self.read(*(self.node(kind, c) for c in cursors))
+            self.assertEqual((gate["ready_to_merge"], gate["head_sha"], gh.graphql_calls()), (True, HEAD, 3), gate)
+            for at in range(3):
+                for name, fields in moves.items():
+                    if (at, name) == (0, "moved"):
+                        continue  # a first answer wholly at another commit just begins a read of that commit
+                    with self.subTest(kind=kind, page=at, move=name):
+                        gate, gh = self.read(*(self.node(kind, c, **(fields if i == at else {})) for i, c in enumerate(cursors)))
+                        self.assert_refused(gate)
+                        self.assertEqual(gh.graphql_calls(), at + 1, "the read went on after its evidence was refused")
+
+    def test_a_refused_read_leaves_nothing_for_the_next_one(self) -> None:
+        moved = self.node(head=self.B, oid=self.B)
+        self.assert_refused(self.read(self.node(cursor="C1"), moved)[0])
+        gate, _ = self.read(moved)
+        self.assertEqual((gate["ready_to_merge"], gate["head_sha"]), (True, self.B))
+
+    def test_an_identified_commit_without_a_rollup_has_no_checks(self) -> None:
+        def bare(oid: Any) -> dict[str, Any]:
+            return _pr_node(head_sha=HEAD, commits={"nodes": [{"commit": {"oid": oid, "statusCheckRollup": None}}]})
+
+        gate, _ = self.read(bare(HEAD))
+        self.assertEqual((gate["ready_to_merge"], gate["checks"]), (True, {"passed": [], "failed": [], "pending": []}))
+        self.assert_refused(self.read(bare(None))[0])
 
 
 if __name__ == "__main__":

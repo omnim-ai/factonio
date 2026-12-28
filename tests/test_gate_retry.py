@@ -164,6 +164,7 @@ class TestGateEvidence(GateCase):
             "failing rollup without a check": ({**GREEN, "rollup_state": "FAILURE", "mergeStateStatus": "BLOCKED"},
                                                "incomplete or ambiguous"),
             "checks of another commit": ({"commits": _rollup(_page([FAILED]), OTHER)}, "incomplete or ambiguous"),
+            "checks of an unnamed commit": ({"commits": _rollup(_page([FAILED]), None)}, "incomplete or ambiguous"),
             "moved head": ({**FAILING, "head_sha": OTHER}, "no longer at the head"),
             "resolution missing": ({**GREEN, "threads": [lost]}, "incomplete or ambiguous"),
             "thread without a reference": ({**GREEN, "threads": [_thread("")]}, "incomplete or ambiguous"),
@@ -211,7 +212,8 @@ class TestGateEvidence(GateCase):
                  "a page without its end": ([first, pull(**GREEN, reviewThreads={"nodes": []})], None),
                  "a page with a hole": ([first, pull(**GREEN, reviewThreads=_page([None]))], None),
                  "whole threads": ([first, last], '"PRRT_1"'),
-                 "whole checks": ([checks, pull(commits=_rollup(_page([])))], '"unit-linux"')}
+                 "whole checks": ([checks, pull(commits=_rollup(_page([])))], '"unit-linux"'),
+                 "one commit in capitals": ([checks, pull(commits=_rollup(_page([]), HEAD.upper()))], '"unit-linux"')}
         for name, (nodes, listed) in cases.items():
             with self.subTest(name), self.factory(), self.github(script=_pages(*nodes)):
                 advisory = self.passed()
