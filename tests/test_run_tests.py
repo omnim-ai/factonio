@@ -482,10 +482,6 @@ class TestOrderingShardingAndCoverageNames(unittest.TestCase):
             self.assertEqual(len(rt._coverage_shard_files(Path(tmp))), len(names))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 _FAKE_NPX = """#!/bin/sh
 # Fails if another fake npx is mid-install: proves the warm-up never runs two installs at once.
 mkdir "$LOG_DIR/busy" || exit 9
@@ -1072,3 +1068,7 @@ class TestDefaultWorkers(unittest.TestCase):
                 for argv in (["-j", "0"], ["--workers", "-3"]):
                     self.assertEqual(rt.main(["--root", tmp, *argv]), 2, argv)
             suite.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
