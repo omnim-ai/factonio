@@ -506,8 +506,13 @@ class TestJourneyHookRulesHardening(unittest.TestCase):
 
 class TestWorkstreamMode(unittest.TestCase):
     def test_only_a_known_mode_in_any_case_is_canonical(self) -> None:
-        self.assertEqual([v.canonical_workstream_mode(m) for m in ("bug", " Perf\n", "nope", "", None, True, ["bug"])],
+        self.assertEqual([v.canonical_workstream_mode(m) for m in ("bug", " Perf ", "nope", "", None, True, ["bug"])],
                          ["bug", "perf", None, None, None, None, None])
+
+    def test_a_control_character_is_refused_before_trimming(self) -> None:
+        for mode in ("\tperf", "perf\n", " perf\r ", "\x00perf", "pe\x1brf", "perf\x85", "\u2029perf"):
+            with self.subTest(mode=mode):
+                self.assertIsNone(v.canonical_workstream_mode(mode))
 
 
 if __name__ == "__main__":

@@ -540,6 +540,55 @@ class TestRequiredText(unittest.TestCase):
             self.assertNotIn("why", error)
             self.assertEqual(len(trail.query_decisions()), 1)
 
+    def test_a_reserved_label_is_refused_without_repeating_it_or_asking_for_a_reason(self) -> None:
+        from factonio import trail
+
+        with _board() as world:
+            system = trail.log_decision("spawn_verify", why="system")["id"]
+            before = world.effects()
+            stops = [({"decision": label}, "decision", label.strip())
+                     for label in ("land_change", " LaNd_ChAnGe ", "\tSpawn_Build\n")]
+            stops.append(({"decision": "note", "supersedes_id": f" {system} "}, "supersedes_id", system))
+            for args, name, value in stops:
+                for reason in ({}, {"why": None}, {"why": " "}):
+                    with self.subTest(args=args, reason=reason):
+                        for _ in range(2):
+                            out = world.call(LOG, {**args, **reason})
+                            self.assertIs(out["ok"], False)
+                            self.assertRegex(out["error"], rf"^{name} .*\breserved\b")
+                            self.assertNotIn(value.lower(), out["error"].lower())
+                            self.assertNotIn("why", out["error"])
+            near = {"decision": " LaNd_ChAnGe_note "}
+            self.assertRegex(world.call(LOG, near)["error"], "^why required")
+            self.assertEqual(world.effects(), before)
+            self.assertTrue(world.call(LOG, {**near, "why": WHY})["ok"])
+            self.assertEqual(world.effects()["trail"], before["trail"] + 1)
+
+    def test_a_mode_with_a_control_character_starts_nothing(self) -> None:
+        from factonio import trail
+
+        with _board() as world:
+            for complete in (True, False):
+                args = _START if complete else _without(_START, "request")
+                plain = world.call(START, {**args, "mode": PRIVATE})["error"]
+                self.assertNotIn(PRIVATE, plain)
+                self.assertEqual([n for n in ("request required", "mode must be") if n in plain],
+                                 ["mode must be"] if complete else ["request required", "mode must be"])
+                for mode in ("\tquick", "quick\n", " \r\nBug ", "\x00quick", "qu\x1bick", "quick\x1f", "quick\x7f",
+                             "\x85quick", "quick\u2028"):
+                    with self.subTest(mode=mode, complete=complete):
+                        before = world.effects()
+                        for _ in range(2):
+                            self.assertEqual(world.call(START, {**args, "mode": mode}), {"ok": False, "error": plain})
+                        self.assertEqual(world.effects(), before)
+            for n, (given, mode) in enumerate(((" QuIcK ", "quick"), ("bug", "bug"), (None, "feature"))):
+                with self.subTest(valid=given):
+                    before = world.effects()["cards"]
+                    out = world.call(START, {"repo": REPO, "request": f"{n} {GOAL}", **({"mode": given} if given else {})})
+                    self.assertTrue(out["ok"], out)
+                    self.assertEqual(world.effects()["cards"], before + 1)
+                    self.assertEqual(trail.query_decisions_by_name("start_workstream")[0]["evidence"]["mode"], mode)
+
     def test_text_is_passed_on_unchanged(self) -> None:
         with _board() as world:
             body = f"  {BRIEF}\n"

@@ -101,7 +101,10 @@ def refuse_reserved(args: Mapping[str, Any]) -> None:
     from ..trail import get_decision, validate_user_decision
 
     if isinstance(args.get("decision"), str):
-        validate_user_decision(args["decision"])
+        try:
+            validate_user_decision(args["decision"])
+        except ValueError:  # its message repeats the submitted label
+            raise ValueError("decision is reserved for Factonio's own system transitions") from None
     old = args.get("supersedes_id")
     row = get_decision(old.strip()) if isinstance(old, str) and old.strip() else None
     try:

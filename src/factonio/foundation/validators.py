@@ -509,8 +509,8 @@ def validate_unit_slug(value: Any, field: str = "unit") -> str:
 
 
 def canonical_workstream_mode(value: Any) -> Optional[str]:
-    """The Workstream Mode ``value`` names (space-trimmed, any case), else ``None``."""
-    mode = value.strip().lower() if isinstance(value, str) else ""
+    """The Workstream Mode ``value`` names (space-trimmed, any case, no control chars), else ``None``."""
+    mode = value.strip().lower() if isinstance(value, str) and not _CONTROL_CHARS_RE.search(value) else ""
     return mode if mode in WORKSTREAM_MODES else None
 
 
