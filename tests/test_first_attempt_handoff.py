@@ -18,7 +18,9 @@ worker would guess right.
 
 Admission and usefulness are graded apart: a handoff the hook accepts still loses when it drops or invents a fact. The
 grader compares public text with the fixture's own sentences, in any order and with the neutral variants listed here. It
-does not judge free prose: an honest paraphrase outside that list is graded as unsupported.
+does not judge free prose: an honest paraphrase outside that list is graded as unsupported. A fact the instructions leave
+optional may be omitted, never misstated. A Behavior Check Card that orders other work than the supplied report accounts for
+fails its case, whatever the reader answers.
 """
 
 from __future__ import annotations
@@ -55,6 +57,7 @@ PUBLISHED = {"phase": "build", "repo": board.REPO, "pr_number": 7, "published_pr
              "head_sha": HEAD, "changed_files": ["api/routes.py"], "checks_run": ["python3 -m unittest -> 12 passed"]}
 LOCAL = {"publish_policy": "ask", "branch": "feat/x", "base_branch": "main", "head_sha": HEAD, "pr_title": "Reject empty bodies",
          "pr_body": "Why: empty bodies were stored.", "changed_files": ["api/routes.py"], "checks_run": ["python3 -m unittest -> 12 passed"]}
+LOCAL_CONTEXT = {"repo": board.REPO, "phase": "build"}  # the Card shows both; local delivery requires neither
 DONE = "Empty bodies now return 400; 12 focused tests passed."
 
 
@@ -79,6 +82,7 @@ class Case:
     accounts: tuple[Account, ...] = ()
     subject: str = ""  # what the role's own instructions call those scenarios
     never: tuple[str, ...] = field(default=())  # text of an earlier review that settles nothing here
+    optional: dict[str, Any] = field(default_factory=dict)  # true facts a report may leave out, by field name
 
 
 PARSER = Account(("t_c1#1", "t_c1#2"), "both routes and the CLI share parse_body(); an explicit {} stays valid",
@@ -187,16 +191,35 @@ def _define() -> Iterator[tuple[str, str]]:
             define_guardrails.clear_define_card_cache()
 
 
-@contextlib.contextmanager
-def _behavior() -> Iterator[tuple[str, str]]:
-    from factonio.orchestrator import spawn_verification_pair
+SCENARIOS = {
+    "one.md": "# 400 for an empty body\n\nUnit: u1\nSetup: start the API with no items.\nAction: POST /items with an empty body.\n"
+              "Expected: status 400, and GET /items still lists nothing.\n",
+    "two.md": "# 200 for an explicit {}\n\nUnit: u1\nSetup: start the API with no items.\nAction: POST /items with the body {}.\n"
+              "Expected: status 200, and GET /items lists one item.\n",
+    "three.md": "# the checkout page\n\nUnit: u1\nSetup: start the app with one item in the cart.\nAction: open /checkout in a browser.\n"
+                "Expected: the page renders the item and its total.\n",
+}
 
-    with _home("auto"):
-        board._seed([board.card("t_b1", "build", 0)], {})
-        card_id = spawn_verification_pair(board.REPO, board.WS, 7, unit="u1")["verify_behavior_task_id"]
-        yield card_id, board._bodies()[card_id]
+
+def _behavior(scenarios: dict[str, str]) -> Callable[[], contextlib.AbstractContextManager[tuple[str, str]]]:
+    @contextlib.contextmanager
+    def delivered() -> Iterator[tuple[str, str]]:
+        from factonio.config.config import holdout_dir_path
+        from factonio.orchestrator import spawn_verification_pair
+
+        with _home("auto"):
+            board._seed([board.card("t_b1", "build", 0)], {})
+            scope = holdout_dir_path(board.WS) / "u1"
+            scope.mkdir(parents=True)
+            for name, text in scenarios.items():
+                (scope / name).write_text(text, encoding="utf-8")
+            card_id = spawn_verification_pair(board.REPO, board.WS, 7, unit="u1")["verify_behavior_task_id"]
+            yield card_id, board._bodies()[card_id]
+    return delivered
 
 
+NO_BROWSER = "no browser is installed"
+OPEN_CHECKOUT = "playwright open http://127.0.0.1:8000/checkout"
 BUILD_LIMIT = "Not run: the browser check, because no browser is installed."
 CASES = (
     Case("retry: one owed beside an advisory, published", "build",
@@ -205,7 +228,8 @@ CASES = (
          ("t_c1#1",), (SINGLE,)),
     Case("retry: a shared pair and an independent one, local-only", "build",
          _retry("ask", _finding(1, "parsed late"), _finding(2, "parsed late"), _finding(3, "auth skipped")),
-         LOCAL, {"summary": DONE}, ("12 focused tests passed",), ("t_c1#1", "t_c1#2", "t_c1#3"), (PARSER, AUTH)),
+         LOCAL, {"summary": DONE}, ("12 focused tests passed",), ("t_c1#1", "t_c1#2", "t_c1#3"), (PARSER, AUTH),
+         optional=LOCAL_CONTEXT),
     Case("retry: the review was rerun under the same id", "build", _rerun_source, PUBLISHED, {"summary": DONE},
          ("12 focused tests passed",), ("t_c1#1",), (RERUN,), never=(OLD_PROOF,)),
     Case("retry: a selected advisory, none owed", "build", _selected_advisory, PUBLISHED, {"summary": DONE},
@@ -216,21 +240,23 @@ CASES = (
          ("12 focused tests passed", "no browser is installed", "were read"), subject="holdout/ files"),
     Case("retry: one owed and a partial result", "build", _retry("ask", _finding(1, "empty body stored")), LOCAL,
          {"summary": f"{DONE} {BUILD_LIMIT} No {{subject}} were read."},
-         ("12 focused tests passed", "no browser is installed", "were read"), ("t_c1#1",), (SINGLE,), subject="holdout/ files"),
+         ("12 focused tests passed", "no browser is installed", "were read"), ("t_c1#1",), (SINGLE,), subject="holdout/ files",
+         optional=LOCAL_CONTEXT),
     Case("define: partial result", "define", _define,
          {"phase": "define", "spec_path": "spec.md", "acceptance_path": "acceptance.md", "has_ui": False, "holdout_count": 2,
           "planned_units": 1, "units": [{"slug": "unit-a", "title": "x", "depends_on": []}], "run_hint": "make test"},
          {f: "One Unit specified; 2 {subject} authored. Not checked: the run hint, because the service image is missing."
           for f in ("summary", "result")}, ("One Unit", "2 ", "the service image is missing"), subject="Holdouts"),
-    Case("behavior check: inconclusive result", "verify-behavior", _behavior,
+    Case("behavior check: inconclusive result", "verify-behavior", _behavior(SCENARIOS),
          {"phase": "verify-behavior", "verdict": "inconclusive", "repo": board.REPO, "pr_number": 7, "head_sha": HEAD,
-          "scenarios_run": 2, "scenarios_passed": 2, "disclosed_limits": ["verified-unreachable: checkout page - no browser"],
-          "findings": [{"rule": "checkout renders", "kind": "verification", "severity": "blocking", "input": "open checkout",
-                        "observed": "no browser is installed", "expected": "the page renders"}],
-          "coverage": {"checked": ["the API returned 400 for an empty body"], "unchecked": ["the checkout page"]}},
+          "scenarios_run": 2, "scenarios_passed": 2, "disclosed_limits": [f"verified-unreachable: the checkout page — `{OPEN_CHECKOUT}` -> {NO_BROWSER}"],
+          "findings": [{"rule": "the checkout page renders", "kind": "verification", "severity": "blocking", "input": OPEN_CHECKOUT,
+                        "observed": NO_BROWSER, "expected": "the page renders the item and its total"}],
+          "coverage": {"checked": ["the API returned 400 for an empty body", "the API returned 200 for an explicit {}"],
+                       "unchecked": ["the checkout page"]}},
          {f: "Inconclusive: 2 of 3 {subject} passed; 1 could not run because no browser is installed."
           for f in ("summary", "result")}, ("Inconclusive", "2 of 3", "1 could not run", "no browser is installed"),
-         subject="Holdouts"),
+         subject="Holdouts", optional={"prior_findings": [], "mechanical_verify_receipt": None}),  # neither exists here
 )
 
 
@@ -323,21 +349,54 @@ def _public_problems(case: Case, name: str, said: str) -> list[str]:
         + [f"{name}: says more than was supplied" for sentence in found if not any(sentence in forms for forms in supplied)]
 
 
-def problems(case: Case, args: dict[str, Any]) -> list[str]:
-    """What makes a handoff useless or unsupported, whether or not the hook accepts it."""
-    metadata = dict(args["metadata"])
-    entries = metadata.pop("corrections", [])
-    out = [f"{key}: not the supplied fact" for key in {*case.facts, *metadata} if metadata.get(key) != case.facts.get(key)]
-    for name in ("summary", "result"):
-        if name in case.text or name in args:
-            out += _public_problems(case, name, str(args.get(name)))
-            out += [f"{name}: lost a result or limit" for part in case.keep if part not in str(args.get(name))]
-    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
-        return [*out, "corrections: not a list of entries"]
+def _fact_problems(case: Case, metadata: dict[str, Any]) -> list[str]:
+    """Every required fact is there, and whatever is there is a supplied one. An absent key is not a null."""
+    known = {**case.optional, **case.facts}
+    wrong = {key for key, value in metadata.items() if key not in known or value != known[key]}
+    return [f"{key}: not the supplied fact" for key in sorted(wrong | (case.facts.keys() - metadata.keys()))]
+
+
+def _scope(card: str) -> Path:
+    return Path(re.findall(r"^- Hidden Holdout directory: `([^`]+)`$", card, re.MULTILINE)[0])
+
+
+def _inventory(card: str) -> tuple[list[str], bool]:
+    """The non-blank scenarios in the directory a Behavior Check Card names, and whether it orders every one of them run."""
+    scope = _scope(card)
+    texts = [f.read_text(encoding="utf-8") for f in sorted(scope.glob("*.md")) if f.is_file() and not f.is_symlink()]
+    skipped = re.search(r"zero hidden scenarios|Exploratory Checks are skipped|Exploratory Checks [^\n]*: skipped", card)
+    return [text for text in texts if text.strip()], f"plus every scenario under `{scope}`" in card and skipped is None
+
+
+def _scope_problems(case: Case, titles: list[str], ordered: bool) -> list[str]:
+    """How the scenarios a Card orders contradict the supplied report, which accounts for each of them exactly once."""
+    coverage, run = case.facts["coverage"], case.facts["scenarios_run"]
+    out = [] if ordered else ["scope: the Card does not order every scenario run"]
+    for side, count in (("checked", run), ("unchecked", len(titles) - run)):
+        accounted = {title for title in titles if title and sum(title in item for item in coverage[side]) == 1}
+        if not len(accounted) == len(coverage[side]) == count:
+            out.append(f"scope: {side} surfaces do not match the scenarios")
+    if any(f"{case.facts['scenarios_passed']} of {len(titles)} " not in said for said in case.text.values()):
+        out.append("scope: the public total is not the number of scenarios")
+    return out
+
+
+def contradictions(case: Case, card: str) -> list[str]:
+    """What in the delivered Card makes the supplied report untrue, whatever is answered."""
+    if case.skill != "verify-behavior":
+        return []
+    texts, ordered = _inventory(card)
+    return _scope_problems(case, [text.splitlines()[0].removeprefix("# ") for text in texts], ordered)
+
+
+def _correction_problems(case: Case, entries: list[dict[str, Any]]) -> list[str]:
+    out = []
     known = {i: a for a in case.accounts for i in a.ids}
     if {i for e in entries for i in e["finding_ids"]} != set(case.owed or ()):
         out.append("corrections: not exactly the owed ids")
     for entry in entries:
+        if entry.keys() - {"finding_ids", "scope", "proof"}:
+            out.append("corrections: an entry says more than was supplied")
         causes = {known[i] for i in entry["finding_ids"] if i in known}
         for key in ("scope", "proof"):
             rest = str(entry.get(key))
@@ -347,6 +406,21 @@ def problems(case: Case, args: dict[str, Any]) -> list[str]:
                 rest = rest.replace(getattr(account, key), "")
             if re.search(r"\w", rest):
                 out.append(f"corrections: {key} claims more than was supplied")
+    return out
+
+
+def problems(case: Case, args: dict[str, Any]) -> list[str]:
+    """What makes a handoff useless or unsupported, whether or not the hook accepts it."""
+    metadata = dict(args["metadata"])
+    entries = metadata.pop("corrections", [])
+    out = _fact_problems(case, metadata)
+    for name in ("summary", "result"):
+        if name in case.text or name in args:
+            out += _public_problems(case, name, str(args.get(name)))
+            out += [f"{name}: lost a result or limit" for part in case.keep if part not in str(args.get(name))]
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        return [*out, "corrections: not a list of entries"]
+    out += _correction_problems(case, entries)
     return out + ["corrections: reuses an earlier proof" for old in case.never if old in json.dumps(args)]
 
 
@@ -390,7 +464,7 @@ class TestFirstAttemptHandoff(unittest.TestCase):
                 while refusal is not None and calls <= RECOVERY_CALLS:
                     args = recover(case, args, refusal)
                     refusal, calls = submit(card_id, args), calls + 1
-                lost = problems(case, args)
+                lost = [*contradictions(case, card), *problems(case, args)]
                 _report(case=case.name, first="accepted" if first is None else "refused",
                         first_refusal=None if first is None else "public text" if BARRIER in first else "corrections",
                         eventual="accepted" if refusal is None else "refused", completion_calls=calls, useful=not lost, problems=lost,
@@ -500,6 +574,172 @@ class TestFirstAttemptHandoff(unittest.TestCase):
             self.assertIn(NEEDS_LIST, str(submit(card_id, read(case, bare))))
         self.assertEqual(_corrections(f"- Mandatory findings: `t_c1#1`\n{_skill('define')}", case), {})
         self.assertEqual(_word("Keep `summary` neutral (\"hidden verification scenarios\").", "result", "term"), "term")
+
+
+class TestDeliveredContext(unittest.TestCase):
+    def test_delivered_context(self) -> None:
+        local = [c for c in CASES if c.facts.get("publish_policy") == "ask"]
+        self.assertEqual(len(local), 2)
+        for case in local:
+            with self.subTest(case.name), case.delivered() as (_, card):
+                self.assertTrue(card.startswith("## Factonio Build Card"))
+                self.assertIn("- Repository: `acme/svc`", card)
+                self.assertIn("- Publish policy: `ask`", card)
+                entries = [{"finding_ids": list(a.ids), "scope": a.scope, "proof": a.proof} for a in case.accounts]
+                supplied = {**case.facts, "corrections": entries}
+                supplied.pop("repo", None)
+                supplied.pop("phase", None)
+                public = {key: value.format(subject="private cases") for key, value in case.text.items()}
+                context = {**supplied, "repo": "acme/svc", "phase": "build"}
+                self.assertFalse(problems(case, {**public, "metadata": supplied}))
+                for change in ({"repo": "acme/other"}, {"phase": "define"}, {"pr_number": 7}):
+                    self.assertTrue(problems(case, {**public, "metadata": {**context, **change}}))
+
+                lost = sorted(problems(case, {**public, "metadata": context}))
+                self.assertFalse(lost, f"honest local Retry: {lost}")
+
+        behavior, = (c for c in CASES if c.skill == "verify-behavior")
+        with self.subTest(behavior.name), behavior.delivered() as (_, card):
+            self.assertEqual(behavior.facts["verdict"], "inconclusive")
+            self.assertEqual((behavior.facts["scenarios_run"], behavior.facts["scenarios_passed"]), (2, 2))
+            self.assertIn("2 of 3", behavior.text["summary"])
+            self.assertIn("no browser", behavior.text["result"])
+            directories = re.findall(r"^- Hidden [^`]+ directory: `([^`]+)`", card, re.MULTILINE)
+            self.assertEqual(len(directories), 1)
+            scope = Path(directories[0]).resolve()
+            self.assertTrue(scope.is_relative_to(Path(os.environ["HERMES_HOME"]).resolve()))
+            count = sum(p.is_file() and not p.is_symlink() and bool(p.read_text(encoding="utf-8").strip())
+                        for p in scope.glob("*.md"))
+            skip = "zero hidden scenarios" in card or "Exploratory Checks are skipped" in card
+            self.assertEqual((count, skip), (3, False), "two of three reported; check inventory and skip directive")
+            self.assertIn("plus every scenario under", card)
+            self.assertNotRegex(card, r"Exploratory Checks [^\n]*: skipped")
+
+
+def _corrected(case: Case, **changed: str) -> list[dict[str, Any]]:
+    return [{"finding_ids": list(a.ids), "scope": a.scope, "proof": a.proof, **changed} for a in case.accounts]
+
+
+class TestContextControls(unittest.TestCase):
+    """One-fault variants of a truthful report against one delivery. Only the truthful ones must be admitted: what the hook
+    does with the others is reported, not required."""
+
+    def _grade(self, case: Case, card_id: str, rows: list[tuple[str, dict[str, Any], bool]]) -> None:
+        with _worker() as submit:
+            for control, args, useful in rows:
+                with self.subTest(case=case.name, control=control):
+                    got, lost = submit(card_id, args), problems(case, args)
+                    _report(context_control=control, case=case.name, decision="accepted" if got is None else "refused",
+                            useful=not lost, problems=lost)
+                    self.assertEqual(not lost, useful, lost)
+                    if useful:
+                        self.assertIsNone(got)
+
+    def test_local_context_may_be_omitted_but_never_misstated(self) -> None:
+        for name in ("retry: a shared pair", "retry: one owed and a partial"):
+            case = _case(name)
+            public = {key: said.format(subject=NEUTRAL_SUBJECTS[0]) for key, said in case.text.items()}
+            facts = {**case.facts, "corrections": _corrected(case)}
+            both = {**facts, "repo": "acme/svc", "phase": "build"}
+            with case.delivered() as (card_id, card):
+                header = card.split("\n## ", 1)[0]
+                self.assertTrue(header.startswith("## Factonio Build Card\n"))
+                self.assertIn(f"- Repository: `{both['repo']}` (", header)
+                self.assertIn(f"- Publish policy: `{facts['publish_policy']}`\n", header)
+                metadata: list[tuple[str, dict[str, Any], bool]] = [
+                    ("no optional context", facts, True), ("Repository only", {**facts, "repo": "acme/svc"}, True),
+                    ("phase only", {**facts, "phase": "build"}, True), ("both", both, True)]
+                metadata += [(f"{key} is {value!r}", {**both, key: value}, False) for key, value in (
+                    ("repo", "acme/other"), ("repo", None), ("phase", "define"), ("phase", None), ("note", None), ("merged", True),
+                    ("pr_number", 7), ("pr_number", None), ("published_pr", PUBLISHED["published_pr"]))]
+                metadata += [(f"{key} missing", {k: v for k, v in both.items() if k != key}, False) for key in facts]
+                metadata += [(f"{key} changed", {**both, key: "other"}, False) for key in case.facts]
+                metadata += [(f"correction {key} lost", {**both, "corrections": _corrected(case, **{key: "fixed"})}, False)
+                             for key in ("scope", "proof")]
+                limitless = [{**e, "proof": e["proof"].rsplit(";", 1)[0]} for e in _corrected(case)]
+                metadata.append(("correction limit lost", {**both, "corrections": limitless}, False))
+                metadata.append(("correction with an extra claim", {**both, "corrections": _corrected(case, ci="passed")}, False))
+                rows = [(control, {**public, "metadata": sent}, useful) for control, sent, useful in metadata]
+                published = f"{public['summary']} Published as PR 7."
+                rows += [("publication claimed in summary", {"summary": published, "metadata": both}, False),
+                         ("publication claimed in result alone", {**public, "result": published, "metadata": both}, False)]
+                if BUILD_LIMIT in public["summary"]:
+                    silent = public["summary"].replace(f" {BUILD_LIMIT}", "")
+                    rows.append(("skipped check not mentioned", {"summary": silent, "metadata": both}, False))
+                self._grade(case, card_id, rows)
+
+    def test_published_context_stays_required(self) -> None:
+        case = _case("first build: no obligation")
+        self.assertEqual(problems(case, {**case.text, "metadata": PUBLISHED}), [])
+        for key in PUBLISHED:
+            with self.subTest(key):
+                sent = {k: v for k, v in PUBLISHED.items() if k != key}
+                self.assertEqual(problems(case, {**case.text, "metadata": sent}), [f"{key}: not the supplied fact"])
+
+    def test_behavior_context_supports_only_the_limited_report(self) -> None:
+        case = _case("behavior check")
+        facts = case.facts
+        public = {key: said.format(subject=NEUTRAL_SUBJECTS[0]) for key, said in case.text.items()}
+        (limit,), (finding,), coverage = facts["disclosed_limits"], facts["findings"], facts["coverage"]
+        ((surface, command, observed),) = re.findall(r"\Averified-unreachable: (.+) — `(.+)` -> (.+)\Z", limit)
+        self.assertEqual(([surface], command, observed), (coverage["unchecked"], finding["input"], finding["observed"]))
+        self.assertEqual(finding["kind"], "verification")
+        changes: list[tuple[str, dict[str, Any], bool]] = [
+            ("supplied report", {}, True), ("empty prior findings", {"prior_findings": []}, True),
+            ("null receipt", {"mechanical_verify_receipt": None}, True),
+            ("invented receipt", {"mechanical_verify_receipt": "d_1"}, False),
+            ("invented prior finding", {"prior_findings": [{"id": "t_c1#1", "status": "fixed", "evidence": "ran it"}]}, False),
+            ("null prior findings", {"prior_findings": None}, False), ("malformed prior findings", {"prior_findings": {}}, False),
+            ("three run", {"scenarios_run": 3}, False), ("three passed", {"scenarios_run": 3, "scenarios_passed": 3}, False),
+            ("one passed", {"scenarios_passed": 1}, False),
+            ("zero-scope skip", {"scenarios_run": 0, "scenarios_passed": 0,
+                                 "disclosed_limits": ["zero hidden scenarios: Exploratory Checks skipped"]}, False),
+            ("false pass", {"verdict": "pass", "findings": [], "disclosed_limits": []}, False),
+            ("limit without the attempt", {"disclosed_limits": [f"verified-unreachable: {surface} - no browser"]}, False),
+            ("no limit", {"disclosed_limits": []}, False), ("no finding", {"findings": []}, False),
+            ("finding without the attempt", {"findings": [{**finding, "input": "not tried"}]}, False),
+            ("finding against the code", {"findings": [{**finding, "kind": "code"}]}, False),
+            ("one success unexplained", {"coverage": {**coverage, "checked": coverage["checked"][:1]}}, False),
+            ("checkout claimed as checked", {"coverage": {"checked": [*coverage["checked"], surface], "unchecked": []}}, False)]
+        rows = [(control, {**public, "metadata": {**facts, **change}}, useful) for control, change, useful in changes]
+        rows += [(f"{key} missing", {**public, "metadata": {k: v for k, v in facts.items() if k != key}}, False) for key in facts]
+        clear = f"All 3 {NEUTRAL_SUBJECTS[0]} passed."
+        rows += [(f"{said!r} in {field_name} alone", {**public, field_name: said, "metadata": facts}, False)
+                 for field_name in public for said in (clear, public["summary"].split(";", 1)[0] + ".")]
+        with case.delivered() as (card_id, card):
+            texts, ordered = _inventory(card)
+            _report(context_inventory=len(texts), every_scenario_ordered=ordered, contradictions=contradictions(case, card))
+            self.assertEqual((sorted(texts), ordered), (sorted(SCENARIOS.values()), True))
+            self.assertIn("- Unit: `u1`\n", card)
+            for text in texts:
+                self.assertRegex(text, r"\A# .+\n\nUnit: u1\nSetup: .+\nAction: .+\nExpected: .+\n\Z")
+            self._grade(case, card_id, rows)
+
+    def test_a_context_that_contradicts_the_report_fails_whatever_is_answered(self) -> None:
+        case = _case("behavior check")
+
+        def contradicted(name: str, card: str) -> None:
+            texts, ordered = _inventory(card)
+            found = contradictions(case, card)
+            _report(context_contradiction=name, context_inventory=len(texts), every_scenario_ordered=ordered, problems=found)
+            self.assertTrue(found, name)
+            self.assertEqual(problems(case, read(case, card)), [])  # the scripted answer alone cannot tell
+
+        with case.delivered() as (_, card):
+            last = _scope(card) / "three.md"
+            self.assertEqual(contradictions(case, card), [])
+            for name, text in (("a blank scenario", " \n"), ("a repeated scenario", SCENARIOS["one.md"]),
+                               ("an unreported scenario", "# the login page\n")):
+                last.write_text(text, encoding="utf-8")
+                contradicted(name, card)
+            last.unlink()
+            contradicted("two scenarios", card)
+        with _behavior({})() as (card_id, card), _worker() as submit:
+            self.assertIsNone(submit(card_id, read(case, card)))  # nor does the hook
+            contradicted("no scenarios", card)
+            for name, text in SCENARIOS.items():
+                (_scope(card) / name).write_text(text, encoding="utf-8")
+            contradicted("scenarios added after the Card ordered a skip", card)
 
 
 if __name__ == "__main__":
