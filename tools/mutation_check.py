@@ -307,14 +307,15 @@ def classify(exit_code: Optional[int], timed_out: bool) -> str:
 
 
 def compute_summary(statuses: Iterable[str], *, min_kill_rate: float, baseline_ok: bool) -> dict[str, Any]:
-    """Counts, kill rate (killed / (killed + survived + timed_out), 100 when nothing ran) and the verdict."""
+    """Counts, kill rate (killed / (killed + survived + timed_out), 100 when nothing ran) and the verdict.
+    The unrounded rate decides; only the reported ``kill_rate`` is rounded."""
     counts = {key: 0 for key in ("killed", "survived", "timed_out", "error")}
     for status in statuses:
         counts[status] += 1
     total = counts["killed"] + counts["survived"] + counts["timed_out"]
-    rate = 100.0 if total == 0 else round(100.0 * counts["killed"] / total, 2)
+    rate = 100.0 if total == 0 else 100.0 * counts["killed"] / total
     ok = baseline_ok and not counts["error"] and (total == 0 or rate >= min_kill_rate)
-    return {**counts, "total": total, "kill_rate": rate, "min_kill_rate": min_kill_rate, "ok": ok}
+    return {**counts, "total": total, "kill_rate": round(rate, 2), "min_kill_rate": min_kill_rate, "ok": ok}
 
 
 # ---------------------------------------------------------------------------
