@@ -295,6 +295,7 @@ class TestIssueKeyDecision(unittest.TestCase):
                              (f"{self.PARTIAL}-", 1), (f"{self.PARTIAL}--------", 1)):
             self._refused("do not prove", self.PARTIAL, 1, self._facts((key, slug, number)))
         self._refused("belongs to another", self.PARTIAL, 1, self._facts((key, f"{self.PARTIAL}---", 1)))
+        self._refused("do not prove", "a", 0, self._facts(("a-i0", "a", 0)))
         self.assertEqual(self._decide("a", 1, self._facts(("a-i1", "a", 1))), "a-i1")
         for evidence, number in (('{"issue_number": 7, "mode": "bug"}', 7), ('{"issue_number": null}', None), ("{}", None),
                                  ('{"issue_number": "7"}', "7")):
