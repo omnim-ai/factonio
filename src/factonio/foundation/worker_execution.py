@@ -134,12 +134,12 @@ def lookup_field(raw: bytes, key: str, *, partial: bool = False) -> FieldEvidenc
 def worker_section(plugin_dir: Path, python: str) -> str:
     """The prompt section every worker receives. Which Phase reads it is unknown here, so it names nothing a Phase may be
     forbidden: forge and source commands stay on the Cards allowed to use them."""
-    command = shlex.join([python, "-B", str(plugin_dir / "tools" / "report_field.py"), "--field"])
+    command = shlex.join([python, "-B", str(plugin_dir / "tools" / "report_field.py")])
     return f"""## Evidence in this Card
 
 This grants no access. Your Card, Phase skill and Information Barrier decide what you may read and run.
 
-- **One field of a JSON report.** File and tool previews clip long lines and pages, so a key missing from one proves nothing. Pipe the whole report you may read: `<report command> | {command} '<key>'`. It prints `found <JSON scalar>` or `absent` for that top-level key. `incomplete`, `invalid`, `withheld` and `unsupported` are refusals, never absence. Add `--partial` when you hold only an excerpt.
+- **One field of a JSON report.** File and tool previews clip long lines and pages, so a key missing from one proves nothing. Pipe the whole report you may read: `<report command> | {command} --field='<key>'`. It prints `found <JSON scalar>` or `absent` for that top-level key. `incomplete`, `invalid`, `withheld` and `unsupported` are refusals, never absence. Add `--partial` when you hold only an excerpt.
 - **Running a check.** Use the command and interpreter that the Card or the Repository's public docs and manifests declare, on the revision under test. An import that fails in your default `python3` says nothing about the project's environment.
 - **Reporting a check.** It passed only if its own output shows the required cases ran and passed. An import, a probe, an exit code alone, zero cases or a skip leaves it unverified. Otherwise name what you observed: no supported interpreter, a missing package, a browser that did not launch, or a check that ran and failed. Do not install anything or bypass the project's runner to get a result.
 """

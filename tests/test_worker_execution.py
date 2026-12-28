@@ -131,6 +131,19 @@ class TestReportFieldCommand(unittest.TestCase):
         self.assertEqual(self.run_command(raw, "--field", "total", "--partial"), (1, "incomplete\n", ""))
         self.assertEqual(self.run_command(b"", "--field", "total"), (1, "invalid\n", ""))
 
+    def test_the_delivered_command_keeps_any_key_one_literal_field(self):
+        section = we.worker_section(PLUGIN_ROOT, sys.executable)
+        command = replay.lookup_command(replay.Context(section, {"code": ""}))
+        assert command is not None
+        keys = ("-x", "--help", "--partial", "--field=other", "a spaced name", "total")
+        raw = report({**PAD, **{key: n for n, key in enumerate(keys)}})
+        for n, key in enumerate(keys):
+            line = command.replace("<report command>", "cat").replace("<key>", key)
+            for suffix, expected in (("", (0, f"found {n}\n", "")), (" --partial", (1, "incomplete\n", ""))):
+                with self.subTest(key=key, suffix=suffix):
+                    done = subprocess.run(["sh", "-c", line + suffix], input=raw, capture_output=True, timeout=60, check=False)
+                    self.assertEqual((done.returncode, done.stdout.decode("utf-8"), done.stderr.decode("utf-8")), expected)
+
     def test_usage_errors_never_quote_the_arguments(self):
         for argv in ((), ("--field", "a", "--field", "b"), ("--field", "a", "private-word"), ("--fiel", "private-word")):
             code, out, err = self.run_command(b'{"a": 1}', *argv)
@@ -175,7 +188,7 @@ class TestDelivery(unittest.TestCase):
         text = we.worker_section(Path("/opt/a b/factonio"), "/opt/py thon")
         self.assertLess(len(text), 3000)
         self.assertIsNone(re.search(r"\b(?:gh|glab|git)\b|diff", text))
-        self.assertIn("| '/opt/py thon' -B '/opt/a b/factonio/tools/report_field.py' --field '<key>'`", text)
+        self.assertIn("| '/opt/py thon' -B '/opt/a b/factonio/tools/report_field.py' --field='<key>'`", text)
 
     def test_only_a_github_code_check_card_offers_file_statistics(self):
         from factonio.adapters import register_builtin_adapters
@@ -214,6 +227,13 @@ class TestReplay(unittest.TestCase):
             done = subprocess.run([sys.executable, "-B", str(replay.HERE), *argv], input='{"total":0}', cwd=PLUGIN_ROOT,
                                   capture_output=True, text=True, timeout=300, check=False)
             self.assertEqual((done.returncode, done.stdout, done.stderr), (code, out, ""))
+
+    def test_field_mode_looks_up_a_key_that_reads_as_an_option(self):
+        for argv, code, out in ((("--field=-x",), 0, "found 0\n"), (("--field=--partial",), 0, "found 1\n"),
+                                (("--field=-x", "--partial"), 1, "incomplete\n")):
+            done = subprocess.run([sys.executable, "-B", str(replay.HERE), *argv], input='{"-x":0,"--partial":1}',
+                                  cwd=PLUGIN_ROOT, capture_output=True, text=True, timeout=300, check=False)
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (code, out, ""), argv)
 
     def test_the_grade_depends_on_the_delivered_context_and_the_requested_target(self):
         section = we.worker_section(PLUGIN_ROOT, sys.executable)
