@@ -255,6 +255,7 @@ Set `"has_ui": true` whenever the change introduces or visibly alters user-facin
 
 The Dashboard/API scrub any string naming a restricted scenario path or term to `[redacted]` as a whole, so a careless `summary` loses all its content. In Factonio worker context, the `pre_tool_call` hook blocks `kanban_complete` when its `summary` or `result` string mentions restricted scenario terms; rephrase and retry.
 
+- Keep the limits in both fields: "1 Unit specified, 4 hidden verification scenarios authored; `run_hint` not tried because the service image is missing".
 - Use neutral wording: "authored 4 hidden verification scenarios" or "4 prose verification scenarios", with zero scenario paths or names.
 - Keep Unit slugs, Build Card titles, and follow-up or reconciliation Card titles barrier-clean the same way.
 - Structured metadata stays allowed: the integer `holdout_count` is a count, not text, and is never blocked.

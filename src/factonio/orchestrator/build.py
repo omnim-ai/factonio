@@ -59,7 +59,7 @@ from ..verification.retry_assessment import ledger_open_code_ids, retry_decision
 from ..verification.review_correction import (
     RetryRoute, correction_section, mandatory_findings_stamp, parse_finding_selection, parse_mandatory_findings,
 )
-from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
+from .contracts import corrections_example, format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from ..verification.retry_wake_notice import first_action_key
 from .finding_retry import NO_ROUTE, OMITTED, ReviewedStart, SelectedRetry, replay_selection, resolve_selection
 from .gate_retry import gate_repair
@@ -296,7 +296,7 @@ def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str,
     }, None, (approved.card_line if approved else "") + \
         (retry_decision_stamp_line(decision_id) if decision_id else "") + continues + limit["answered"] + mandatory + \
         (selected.stamp if selected else ""), \
-        limit["decision_section"] + (selected.section if selected else "") + ledger + correction_section(owed), \
+        limit["decision_section"] + (selected.section if selected else "") + ledger + correction_section(owed) + corrections_example(owed), \
         approved, selected
 
 

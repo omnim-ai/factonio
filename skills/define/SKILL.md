@@ -115,7 +115,7 @@ When the Card says `Escaped from: <card>`, `spec.md` MUST carry, before the Task
 
 ### 4. Complete the Card
 
-Call `kanban_complete` with a concise, complete `summary` and `metadata`: `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "planned_units", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only; `planned_units`: integer `>= 1` matching `spec.md` Units; omit or `0` for `investigate`), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios"), never scrubbed to `[redacted]`.
+Call `kanban_complete` with a concise, complete `summary` and `metadata`: `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "planned_units", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only; `planned_units`: integer `>= 1` matching `spec.md` Units; omit or `0` for `investigate`), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Keep `summary`, the optional `result` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios", without names, paths or private details), never scrubbed to `[redacted]`. Both fields state the actual outcome, and what was skipped or inconclusive and why.
 
 **Done when** `kanban_complete` succeeds; fix each check a refusal names, then retry.
 

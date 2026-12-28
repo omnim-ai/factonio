@@ -304,6 +304,7 @@ Every finding states `input`, `observed` and `expected` as observable symptoms o
 
 The Dashboard/API scrub any string naming a restricted scenario path or term to `[redacted]` as a whole, so the Verdict `summary` would read as `[redacted]`. In Factonio worker context, the `pre_tool_call` hook blocks `kanban_complete` when its `summary` or `result` string mentions restricted scenario terms; rephrase and retry.
 
+- Keep a partial result in both fields: "inconclusive: 3 of 4 hidden verification scenarios passed, 1 could not run because no browser is installed". `disclosed_limits` and `findings` still carry their structured facts.
 - Use neutral wording: "all 4 hidden verification scenarios passed" or "prose verification scenarios", with zero scenario paths or names.
 - Keep follow-up or reconciliation Card titles barrier-clean the same way.
 - Integer counts such as `scenarios_run` and `scenarios_passed` stay in `metadata`.
