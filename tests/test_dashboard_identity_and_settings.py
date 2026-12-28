@@ -911,10 +911,6 @@ class TestCountersignRoute(unittest.TestCase):
                     self.assertEqual(forge.calls, 0, "storage is checked before the forge read")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestSpecialistPolicyPatchRoute(unittest.TestCase):
     """Owner `PATCH /repos/{slug}` of the full `specialist_reviewers` list: 403 first, 422 / 404 / 409 / 503, 200."""
 
@@ -1399,3 +1395,6 @@ class TestRepoViewsConfigReads(unittest.TestCase):
                                  [None, None])
                 self.assertEqual(parses.call_count, 4)
 
+
+if __name__ == "__main__":
+    unittest.main()

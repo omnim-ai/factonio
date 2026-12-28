@@ -436,10 +436,6 @@ class TestAddRepoSymlinkAliases(unittest.TestCase):
                 )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestAddRepoRegistryIdentity(unittest.TestCase):
     """A shared normalized slug never proves ``owner/repo`` identity; collisions fail closed before side effects."""
 
@@ -568,3 +564,7 @@ class TestAddRepoRegistryIdentity(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "already registered to 'a/b-c'"):
                 add_repo("a-b/c", inspect_remote=False)
             self.assertEqual(_store(home)["a-b-c"]["repo"], "a/b-c")
+
+
+if __name__ == "__main__":
+    unittest.main()

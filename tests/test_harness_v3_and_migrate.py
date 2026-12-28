@@ -1120,10 +1120,6 @@ class TestMechanicalVerifyWatchedFiles(unittest.TestCase):
                          line.split(" ... ")[0] + "\n")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def _runtime_repo(home: Path, marks: Path, runtime: dict[str, Any], *, setup: bool = True) -> Path:
     """A committed, owner-approved v3 harness under ``runtime`` whose setup step (unless not ``setup``), Doctor
     command, hook and read-only probe command each drop a marker in ``marks`` (outside the checkout)."""
@@ -1998,3 +1994,6 @@ class TestEmptySetupSteps(unittest.TestCase):
             self.assertEqual((res["setup"]["ran"], res["setup"]["status"]), (False, "skipped"))
             self.assertTrue(marker.exists())
 
+
+if __name__ == "__main__":
+    unittest.main()

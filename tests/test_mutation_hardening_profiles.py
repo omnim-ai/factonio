@@ -1087,10 +1087,6 @@ class TestHarnessSchemaReportHardening(unittest.TestCase):
                          self._hook(description="d", timeout=3, optional=False))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 _PHASES = {k: ["true"] for k in hs.PHASE_KEYS}
 
 
@@ -1987,3 +1983,7 @@ class TestHarnessProfilesToolkitHardening(unittest.TestCase):
             unregistered = hp._python_starter_hooks({}, {}, crap)
         self.assertEqual([h for h in unregistered if "report" in h], [])
         self.assertEqual([h["command"] for h in unregistered], [h["command"] for h in starter])
+
+
+if __name__ == "__main__":
+    unittest.main()

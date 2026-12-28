@@ -114,10 +114,6 @@ class TestRetryHeadLineInChromium(unittest.TestCase):
         self.assertTrue(any(line["cut"] for line in self.rows[("light", 260)]))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestRetryLimitSceneInboxLinks(unittest.TestCase):
     """Every Retry inbox item of every `retry-limit-<name>` scene opens the Unit of its own Case (#616)."""
 
@@ -144,3 +140,7 @@ class TestRetryLimitSceneInboxLinks(unittest.TestCase):
                     self.assertEqual((unit["need"], unit["retry_limit"]["state"]), (None, "assessment"), (scene, item["unit_key"]))
                 checked += 1
         self.assertGreaterEqual(checked, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
