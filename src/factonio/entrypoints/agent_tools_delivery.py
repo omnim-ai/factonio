@@ -6,10 +6,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Mapping, NamedTuple, Optional
 
+from .agent_tools_common import flag_problems, refuse_problems, text_problems
 from .agent_tools_policy import (
     EscalationKey, MERGE_FLAGS, OPERATION, consent_kwargs, delivery_decision, escalation_key, needs_approval,
     registered_entry, strict_flag, undecided_consent,
 )
+from .agent_tools_schemas import CHANGE_GATE_PARAMETERS, GATE_CHANGE_ID, GATE_STACK, GATE_TARGET
 
 if TYPE_CHECKING:
     from ..verification.delivery_target import DeliveryDecision, DeliveryRefused, DeliveryRoute
@@ -146,6 +148,78 @@ def inspected_restriction(args: Mapping[str, Any], workstream: Any, policy_of: P
     if route.bound:
         out["route"] = route
     return out
+
+
+def _accepts(validate: Callable[..., Any], value: Any, **options: Any) -> bool:
+    try:
+        validate(value, **options)
+    except (ValueError, OverflowError):
+        return False
+    return True
+
+
+def change_problems(args: Mapping[str, Any]) -> list[str]:
+    """What is wrong with a given ``change_id``, as the forge of the call's Repository judges it."""
+    from ..foundation.registries import resolve_repo_forge_id
+    from ..foundation.validators import validate_change_id
+
+    forge = resolve_repo_forge_id(registered_entry(args.get("repo")) or {})
+    return [] if _accepts(validate_change_id, args["change_id"], forge=forge) else [f"change_id must be {GATE_CHANGE_ID}"]
+
+
+def _direct_selector(args: Mapping[str, Any], *, proven: bool) -> list[str]:
+    """What is wrong with the selector of a direct gate read: a nonempty stack wins over ``change_id``. Until the route is
+    ``proven`` only the choice itself is certain: the domain judges the id."""
+    from ..repos.gate_stack import validate_stack_numbers
+
+    stack = args.get("stack_change_ids")
+    if stack:
+        valid = isinstance(stack, list) and _accepts(validate_stack_numbers, stack)
+        return [] if valid else [f"stack_change_ids must be {GATE_STACK}"]
+    if args.get("change_id") is not None:
+        return change_problems(args) if proven else []
+    takes = {"change_id": GATE_CHANGE_ID, "stack_change_ids": GATE_STACK}
+    if takes.keys() & args.keys():
+        return [*(f"{name} must be {what}" for name, what in takes.items() if name in args),
+                *(f"or pass {name}, {what}" for name, what in takes.items() if name not in args)]
+    detail = f": change_id is {GATE_CHANGE_ID}; stack_change_ids is {GATE_STACK}" if proven else ""
+    return [f"pass change_id or stack_change_ids{detail}"]
+
+
+def _bound_selector(args: Mapping[str, Any], where: str = "") -> list[str]:
+    if args.get("change_id") is None:
+        return [f"pass change_id, the number of one Change{where}, not a stack"]
+    return change_problems(args)
+
+
+def _route_problems(check: str, args: Mapping[str, Any]) -> list[str]:
+    """What a gate read refused for its ``check`` still misses besides, on the route that refusal points to."""
+    if check == "unbound":
+        return _direct_selector(args, proven=True)
+    if check == "target" and "target" in args and args.get("stack_change_ids"):
+        return []  # an unusable target does not say whether the stack is read directly
+    return [*([] if "target" in args else [f"target is {GATE_TARGET}"]), *_bound_selector(args)]
+
+
+def gate_request(args: Mapping[str, Any], workstream: Any, policy_of: PolicyOf) -> dict[str, Any]:
+    """`inspected_restriction` of one complete gate call. An incomplete one raises everything it misses on its own
+    route at once, before any forge call; a refusal that is not about its arguments stays as it is."""
+    from ..verification.delivery_target import DeliveryRefused
+
+    unnamed, flags = text_problems(CHANGE_GATE_PARAMETERS, args), flag_problems(args, "fetch")
+    if unnamed:
+        refuse_problems([*unnamed, *_direct_selector(args, proven=False), *flags])
+    try:
+        found = inspected_restriction(args, workstream, policy_of)
+    except DeliveryRefused as exc:
+        if exc.check in ("target", "workstream", "stacked", "unbound"):
+            refuse_problems([str(exc), *_route_problems(exc.check, args), *flags])
+        raise
+    route: Optional[DeliveryRoute] = found.get("route")
+    selector = _bound_selector(args, f" on {route.target_repo}") if route is not None else \
+        _direct_selector(args, proven="target_repo" in found["merge_restriction"])
+    refuse_problems([*selector, *flags])
+    return found
 
 
 def bound_gate(found: dict[str, Any], args: Mapping[str, Any], *, card_id: Any, actor: Any) -> Optional[dict[str, Any]]:

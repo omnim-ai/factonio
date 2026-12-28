@@ -59,6 +59,45 @@ class ToolSpec:
         return {"name": self.name, "description": self.description, "parameters": self.parameters}
 
 
+def text_problems(parameters: Mapping[str, Any], args: Mapping[str, Any]) -> list[str]:
+    """What is wrong with the ``required`` text arguments of a registered schema: each one omitted, or not a nonblank
+    string, with its registered description. Never the submitted value."""
+    problems = []
+    for name in parameters["required"]:
+        value, meaning = args.get(name), parameters["properties"][name]["description"].rstrip(".")
+        if name not in args:
+            problems.append(f"{name} required ({meaning})")
+        elif not isinstance(value, str) or not value.strip():
+            problems.append(f"{name} must be a nonblank string ({meaning})")
+    return problems
+
+
+def flag_problems(args: Mapping[str, Any], *names: str) -> list[str]:
+    """The strict boolean arguments given as anything else, an explicit ``null`` included."""
+    return [f"{name} must be a boolean" for name in names if name in args and not isinstance(args[name], bool)]
+
+
+def refuse_problems(problems: list[str]) -> None:
+    """One ``ValueError`` naming every problem of an incomplete call, before anything runs."""
+    if problems:
+        raise ValueError("; ".join(problems))
+
+
+def refuse_reserved(args: Mapping[str, Any]) -> None:
+    """Refuse a note that takes or supersedes a reserved system decision, however incomplete it is: such a call must not
+    read as one that only lacks a reason."""
+    from ..trail import get_decision, validate_user_decision
+
+    if isinstance(args.get("decision"), str):
+        validate_user_decision(args["decision"])
+    old = args.get("supersedes_id")
+    row = get_decision(old.strip()) if isinstance(old, str) and old.strip() else None
+    try:
+        validate_user_decision(row["decision"] if row else "")
+    except ValueError:
+        raise ValueError("supersedes_id references a reserved system decision and cannot be superseded") from None
+
+
 MODEL_ENTRY_SCHEMA: dict[str, Any] = {
     "anyOf": [
         {"type": "string", "description": "'provider/model' or 'model'."},

@@ -14,7 +14,9 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
-from .vocabulary import OPT_IN_DEFAULT, OPT_IN_STATES, REPO_OPT_IN_FIELDS, contains_holdout_reference, is_utf8_text
+from .vocabulary import (
+    OPT_IN_DEFAULT, OPT_IN_STATES, REPO_OPT_IN_FIELDS, WORKSTREAM_MODES, contains_holdout_reference, is_utf8_text,
+)
 
 
 def no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -504,6 +506,12 @@ def validate_unit_slug(value: Any, field: str = "unit") -> str:
     if not UNIT_SLUG_RE.fullmatch(slug) or contains_holdout_reference(slug):
         raise ValueError(f"{field} must be a lowercase kebab-case slug matching {UNIT_SLUG_RE.pattern}; got {value!r}")
     return slug
+
+
+def canonical_workstream_mode(value: Any) -> Optional[str]:
+    """The Workstream Mode ``value`` names (space-trimmed, any case), else ``None``."""
+    mode = value.strip().lower() if isinstance(value, str) else ""
+    return mode if mode in WORKSTREAM_MODES else None
 
 
 IDEMPOTENCY_KEY_MAX_LEN = 128
