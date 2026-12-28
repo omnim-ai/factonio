@@ -86,6 +86,8 @@ def context(arm="candidate"):
 
 
 def make_report(c):
+    if "report" in c:
+        return c["report"]
     return json.dumps(
         {
             "notes": ("ñ" if c["id"] == "unicode" else "x") * c["size"],

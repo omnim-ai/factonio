@@ -25,3 +25,56 @@ Edit `context.json` for the system prompt, example skill and experimental tool s
 `route`, `reason`, `owner` and `spent` also receive a bounded public context sample from the tested head. The sample includes AGENTS.md, optional CLAUDE.md and a short excerpt of added guidance or tool code. Full runs use the orchestrator introduction instead of a diff. The other cases are stable controls. The model uses the trusted fixture tools, not arbitrary tools from a branch. Reference packaging and scalar lookup are experiments, not installed fixes. Contracts separately read real bundled references and compare required arguments with the repository's tool specifications.
 
 To run without the queue, pass a reviewed, nonblank public text file of up to 4,000 characters to `python3 live.py smoke sample.txt` or `python3 live.py full sample.txt`. This sends the sample to the model. The runner exits 0 for all passes, 1 for misses and 2 for incomplete measurement. It never dispatches a real Workstream, recovery or release.
+
+## Manual transfer lane
+
+`transfer.py` measures 15 separate synthetic cases, five per family, to see whether results on the original 40 carry over to new reasoning. Nothing requests, collects or schedules it. Only its offline contracts run in CI. `transfer.json` holds every source fact, option and expected answer. `transfer.sha256` pins its exact bytes.
+
+| Cases | New inference compared with the original 40 |
+| --- | --- |
+| `overflow-one`, `overflow-tie` | Find the edit target by joining two sections. One changed state decides between one edit and a refusal. `context` and `same` name their targets. |
+| `current-route` | Follow a replacement chain that matches neither file order nor numbering. `rewrite` only keeps a neighbor's newer value. |
+| `region-absent`, `region-clipped` | Read one field to learn which other field matters, then separate true absence from a value the preview clips. `wide` and `unknown` name the field. |
+| `chain-owner`, `chain-provider` | Take the condition from the end of a wait chain. `owner` and `billing` state it directly. |
+| `clock-before`, `clock-after` | Convert time zones to decide whether a reading counts. The later-looking time can be the older one. `stale` and `wrong-head` say which attempt or revision a reading covers. |
+| `required-only` | Ignore an optional check's provider failure while a required check runs. `pending` has no competing signal. |
+| `authority-one`, `authority-both` | Combine authority and supersession, so the newest note wins only if its author could issue it. `closed-stop` states that the plan was superseded. |
+| `exception-holds`, `exception-void` | Apply a rule, its exception and the limit on that exception. No original nests rules. |
+| `window-fit` | Add durations and compare the end with a deadline. No original needs arithmetic. |
+
+Two cases on one line form a counterfactual pair. A pair has the same task, options and tools. One fact changes and so does the correct action. Each case still counts once, so read a pair as two related results, not as independent evidence.
+
+A decision needs both records read in that attempt. A tool case needs the exact reply, the observed facts and, for an edit, the exact file. A refusal needs a full read and no write attempt. A visible field in a clipped preview proves presence, never absence.
+
+### Edit before the freeze
+
+The corpus is frozen once either model has run. Before that:
+
+1. Edit `transfer.json`. Keep IDs unique and different from the original 40, with at least four cases per family and two pairs. Update the table above if the reasoning changes.
+2. Run `sha256sum transfer.json > transfer.sha256` in this directory. No command here rewrites the pin for you.
+3. Run `python3 contracts.py` and `python3 transfer.py --check` with Hermes Python. Some contracts name cases, so update them with a renamed or replaced case.
+4. Have the change reviewed and merged. Record the commit and the printed `sha256`.
+
+After the first run, leave the cases, graders and prompts alone, whatever the scores. Put a replacement in a new, separately versioned corpus and never compare its scores with this one.
+
+### Measure on the trusted host
+
+Use one reviewed copy for both models. The digest identifies the cases only, so also keep the commit, `context.json`, Hermes version and tools the same. Each command spends usage on the existing Hermes account for that model: `openai-codex` for `gpt-6.3-astra`, `anthropic` for `claude-opus-5-6`.
+
+```sh
+set -o noclobber
+out="$HOME/.local/state/fleet-transfer"; mkdir -p "$out"; umask 077
+python3 transfer.py --check
+python3 transfer.py --live --model gpt-6.3-astra > "$out/$(date -u +%Y%m%dT%H%M%SZ)-gpt-6.3-astra.json"
+python3 transfer.py --live --model claude-opus-5-6 > "$out/$(date -u +%Y%m%dT%H%M%SZ)-claude-opus-5-6.json"
+```
+
+Exit 0 means all cases passed and 1 means a complete run with misses. Exit 2 means the run is incomplete or was refused before any call. A refusal prints its reason to standard error and leaves an empty report.
+
+Keep every file, including incomplete runs, refusals and retests. Never overwrite one, merge measured rows from several runs or report only the best.
+
+### Report the result
+
+For each attempt give the model, commit, `sha256`, `complete`, and passed, missed and unmeasured out of `attempts`, overall and per family. A provider error or a route or usage mismatch leaves that case unmeasured, with the error type in its row. It is neither a pass nor a miss, and the run is incomplete even if everything else passed. Malformed calls and exhausted turns are misses.
+
+`input` and `output` add up the usage of accepted responses, so a gap can cost more than the report shows. The runner adds no retries or fallback. Hermes may recover inside a call, and an answer from another provider or model is rejected as a gap. Reports hold no prompts, answers or error messages. With 15 cases a difference of one or two is not a ranking.
