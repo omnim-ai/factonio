@@ -158,26 +158,31 @@ function recorder() {
 const REVIEWERS = 'specialist_reviewers'
 const POLICY_DIGEST = 'expected_specialist_policy_digest'
 
-/** Whether the string token `i` is a property written: `{ 'x': … }`, `{ ['x']: … }` or `o['x'] = …`. */
+/** Whether the tokens from `at` assign to what precedes them: `=`, `??=`, `||=` or `&&=`, not a comparison. */
+const assigns = (ts: readonly Token[], at: number): boolean => /^(?:\?\?|\|\||&&)?=(?!=)/.test(shape(ts, at, 4))
+
+/** Whether token `i` is a property written: `{ x: … }`, `{ x }`, `{ 'x': … }`, `{ ['x']: … }`, `o.x = …` or `o['x'] = …`.
+ * Any bare name counts, so a destructured read does too. */
 function isWrittenKey(ts: readonly Token[], i: number): boolean {
-  return /^(?:[{,]s:|\[s\](?::|=[^=]))/.test(shape(ts, i - 1, 5))
+  if (ts[i]?.kind === 'id') return !isMark(ts[i - 1], '.') || assigns(ts, i + 1)
+  if (shape(ts, i - 1, 3) !== '[s]') return /^[{,]s:/.test(shape(ts, i - 1, 3))
+  return assigns(ts, i + 2) || (isMark(ts[i - 2], '{,') && isMark(ts[i + 2], ':'))
 }
 
-/** Whether token `i` writes a specialist policy field: the digest anywhere, the list as a name or a written key. */
+/** Whether token `i` writes a specialist policy field: the digest anywhere, the list as a written key. */
 function writesPolicy(ts: readonly Token[], i: number): boolean {
-  if (ts[i]?.text !== REVIEWERS) return ts[i]?.text === POLICY_DIGEST
-  return ts[i]?.kind === 'id' ? !isMark(ts[i - 1], '.') : isWrittenKey(ts, i)
+  return ts[i]?.text === POLICY_DIGEST || (ts[i]?.text === REVIEWERS && isWrittenKey(ts, i))
 }
 
 const tokensIn = async (rel: string): Promise<Token[]> => tokensOf(transpiler.transformSync(await Bun.file(`${SRC}/${rel}`).text()))
+const hasPolicyWrite = (ts: readonly Token[]): boolean => ts.some((_, i) => writesPolicy(ts, i))
 
 /** The production modules other than `api/repos.ts` that write a specialist policy field. */
 async function policyWriters(): Promise<string[]> {
   const out: string[] = []
   for (const rel of new Bun.Glob('**/*.{ts,tsx}').scanSync({ cwd: SRC })) {
     if (!isProduction(rel) || rel.endsWith('.d.ts') || rel === 'api/repos.ts') continue
-    const ts = await tokensIn(rel)
-    if (ts.some((_, i) => writesPolicy(ts, i))) out.push(rel)
+    if (hasPolicyWrite(await tokensIn(rel))) out.push(rel)
   }
   return out
 }
@@ -248,6 +253,12 @@ describe('v1 read-route cutover', () => {
     expect(callers).toEqual(['views/repos/ReviewersDrawer.tsx'])
     // No other module writes a policy field; `api/repos.ts` names each once, and only the one export sends them.
     expect(await policyWriters()).toEqual([])
+    // Assigning the field is a write, by dot or bracket like in a literal; reading or comparing it is not.
+    const f = REVIEWERS
+    const writes = [`b = { ...p, ${f}: r }`, `b = { ...p, ['${f}']: r }`, `b.${f} = r`, `b['${f}'] = r`, `b.${f} ??= r`, `b['${f}'] ||= r`]
+    expect(writes.filter(code => !hasPolicyWrite(tokensOf(code)))).toEqual([])
+    const reads = [`r = b.${f}`, `r = b?.['${f}']`, `b.${f} === r`, `b['${f}'] == r`, `b.${f} !== r`, `b.${f} ?? r`, `r = b ? b['${f}'] : b.${f}`, `has(b, '${f}')`]
+    expect(reads.filter(code => hasPolicyWrite(tokensOf(code)))).toEqual([])
     const api = await tokensIn('api/repos.ts')
     expect([REVIEWERS, POLICY_DIGEST].map(name => api.filter(t => t.text.includes(name)).length)).toEqual([1, 1])
     const list = [{ id: 'b' }, { id: 'a' }]
