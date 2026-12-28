@@ -39,6 +39,7 @@ from ..foundation.vocabulary import (
 from ..harness import approval
 from ..harness.approval import APPROVALS_FILE
 from ..metrics import otlp
+from ..repos import INTEGRATION_FIELDS, integration_view
 from ..setup.profile_setup import run_doctor
 from . import memo, specialists
 from .actions import approve_harness_action, revoke_harness_action
@@ -131,6 +132,11 @@ POLICY_SPECS: tuple[PolicySpec, ...] = (
                OPT_IN_DEFAULT),
 )
 POLICY_FIELDS: tuple[str, ...] = tuple(s.name for s in POLICY_SPECS)
+
+
+# The fork's own policies: no global level, never the upstream value, and a stored null is invalid (`integration_policy`).
+INTEGRATION_SPECS: tuple[PolicySpec, ...] = tuple(
+    PolicySpec(name, (name,), (), "ask", _choice(PUBLISH_POLICIES), "ask") for name in INTEGRATION_FIELDS if name.endswith("_policy"))
 
 
 def _explicit(spec: PolicySpec, keys: tuple[str, ...], level: Mapping[str, Any]) -> tuple[str, Any, Any]:
@@ -352,9 +358,9 @@ def repo_view(slug: str, entry: Mapping[str, Any], settings: Mapping[str, Any], 
     harness trust, the specialist reviewer counts and (detail only, `list_view` drops it) the full
     ``specialist_policy``."""
     aliases = tuple(aliases)
-    url = _text(entry, "url")
+    url, fork = _text(entry, "url"), integration_view(entry)
     policy = {}
-    for spec in POLICY_SPECS:
+    for spec in (*POLICY_SPECS, *INTEGRATION_SPECS):
         field = resolve_policy(spec, entry, settings)
         policy[spec.name] = {**field, "value": _public(field["value"], aliases)}
     return {
@@ -363,6 +369,8 @@ def repo_view(slug: str, entry: Mapping[str, Any], settings: Mapping[str, Any], 
         "default_branch": _text(entry, "default_branch") if "default_branch" in entry else "main",
         "has_required_checks": entry.get("has_required_checks") is True,
         **policy, "models": models, "harness": harness,
+        **{name: _public(fork[name], aliases) for name in INTEGRATION_FIELDS if not name.endswith("_policy")},
+        "integration_supported": _forge(entry) in ("github", "gitlab") and not is_local_only_entry(entry),
         "specialist_policy_summary": specialists.policy_summary(entry), "specialist_policy": specialist_policy,
     }
 

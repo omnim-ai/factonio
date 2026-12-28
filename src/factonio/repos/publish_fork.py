@@ -17,12 +17,12 @@ from __future__ import annotations
 import sqlite3
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Mapping, NamedTuple, NoReturn, Optional
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, NoReturn, Optional, Sequence
 
 from ..foundation.ports import ChangeSummary
 from ..foundation.vocabulary import BINDING_SEED_KEY, PUBLISH_INTENT_DECISION, StateUnknown
 from ..trail import get_decision, new_decision_id, query_decisions_in_append_order
-from ..trail.integration import branch_seen_on_fork, recorded_lookup
+from ..trail.integration import branch_seen_in, branch_seen_on_fork, recorded_lookup
 from ..verification.delivery_target import DeliveryDecision, DeliveryRefused, DeliveryRoute, route_facts
 from ..verification.land_gate import approval_status, publish_authorization
 from . import publish_rules as core
@@ -264,7 +264,7 @@ def _read(decision: DeliveryDecision, current: Current, result: Result) -> _Fact
     upstream_tip = _upstream_tip(target_entry, cwd, route, result) if _releases(route) else None
     base_sha = _proven_base(route, sha, consent, result, upstream_tip)
     shadow_refusal(_stop, cwd, base_sha)
-    _refuse_fork_default(entry, decision.change, None if _releases(route) else base)
+    _refuse_fork_default(entry, decision.change, None if _releases(route) else base, result)
     destination = push_destination({**entry, "repo": route.source_repo}, cwd, str(route.remote))
     if destination is None:
         raise _Stop("fork", f"Remote {route.remote!r} does not push to exactly {route.source_repo}.")
@@ -318,10 +318,11 @@ def _judge_head(cwd: Path, route: DeliveryRoute, sha: str, tip: Optional[str]) -
         raise _Stop("branch_conflict", f"{where} is at {tip}, which {sha} does not contain; it is never overwritten.")
 
 
-def _refuse_fork_default(entry: Mapping[str, Any], branch: str, base: Optional[str]) -> None:
+def _refuse_fork_default(entry: Mapping[str, Any], branch: str, base: Optional[str], result: Result) -> None:
     try:
         default = read_fork_default(entry)
     except IntegrationRefused as exc:
+        result["kind"] = exc.kind
         raise _Stop("fork", f"Refused: {exc}.") from None
     if default in (branch, base):
         raise _Stop("default_branch", f"{default!r} is the fork's default branch: nothing is published to or from it.")
@@ -366,41 +367,63 @@ def _base_tip(cwd: Path, destination: str, route: DeliveryRoute, result: Result)
 
 
 def _attempts(route: DeliveryRoute) -> list[Mapping[str, Any]]:
-    """The evidence of every recorded publication, failed and refused ones included, against this integration branch on
-    this fork, whichever Workstream asked for it. What an intent (``intent``) saw always counts; what it may have done only
-    until its outcome is recorded."""
+    """`_attempts_in` every publication recorded now."""
     try:
         rows = query_decisions_in_append_order(("publish_change", PUBLISH_INTENT_DECISION), workstream=None)
     except (sqlite3.Error, OSError):
         raise _Stop("state_unknown", "state_unknown: the recorded publications cannot be read.") from None
-    known = [(row, row["evidence"]) for row in rows if row["repo_slug"] == route.slug and isinstance(row["evidence"], Mapping)]
+    return _attempts_in((row for row in rows if row["repo_slug"] == route.slug), str(route.base_branch), route.target_repo)
+
+
+def _attempts_in(rows: Iterable[Mapping[str, Any]], base: str, fork_repo: str) -> list[Mapping[str, Any]]:
+    """The evidence of every publication among ``rows`` of one Repository, failed and refused ones included, against this
+    integration branch on this fork, whichever Workstream asked for it. What an intent (``intent``) saw always counts; what
+    it may have done only until its outcome is recorded."""
+    known = [(row, row["evidence"]) for row in rows if row["decision"] in ("publish_change", PUBLISH_INTENT_DECISION)
+             and isinstance(row["evidence"], Mapping)]
     outcomes = {ev.get("attempt_id") for row, ev in known if row["decision"] != PUBLISH_INTENT_DECISION}
     found = [{**ev, "published": row["result"] == "published", "intent": intent,
               "unconfirmed": ev.get("unconfirmed") and not (intent and ev.get("attempt_id") in outcomes)}
              for row, ev in known for intent in (row["decision"] == PUBLISH_INTENT_DECISION,)]
-    return [ev for ev in found if ev.get("base_branch") == route.base_branch
-            and str(ev.get("target_repo")).lower() == route.target_repo.lower()]
+    return [ev for ev in found if ev.get("base_branch") == base and str(ev.get("target_repo")).lower() == fork_repo.lower()]
 
 
 def _refuse_disappeared(route: DeliveryRoute) -> None:
     """Only the fork's first integration branch is created. One that any binding, other request or earlier publication
     saw there, or may have seen or created there, was removed since; a binding that does not say where it was read from
     leaves it unknown."""
-    attempts = _attempts(route)
+    base, fork_repo, attempts = str(route.base_branch), route.target_repo, _attempts(route)
     try:
         binding = get_decision(str(route.binding_revision))
-        seen = branch_seen_on_fork(route.slug, str(route.base_branch), route.target_repo)
+        seen = branch_seen_on_fork(route.slug, base, fork_repo)
     except (sqlite3.Error, OSError):
         raise _Stop("state_unknown", "state_unknown: the recorded integration branches cannot be read.") from None
-    if seen or any(ev.get(sign) for ev in attempts for sign in _BASE_SIGNS):
-        raise _Stop("base_disappeared", f"Base branch {route.base_branch!r} is not on {route.target_repo}, but was there before "
-                                        "or may have been (a lookup or creation without a recorded answer, or a binding that does "
-                                        "not say where it was read from). It is not created again: restore it there, then "
-                                        "publish again, or have the owner set an integration branch with a new name.")
-    if binding is None or binding["evidence"].get(BINDING_SEED_KEY) != "upstream":
-        raise _Stop("base_disappeared", f"Base branch {route.base_branch!r} is not on {route.target_repo}, and the binding of "
-                                        "this Workstream does not show that it never was. Restore it there, then publish again, "
-                                        "or have the owner set an integration branch with a new name.")
+    why = first_base_refusal(base, fork_repo, seen or _shows_base(attempts), None if binding is None else binding["evidence"])
+    if why is not None:
+        raise _Stop("base_disappeared", why)
+
+
+def _shows_base(attempts: Iterable[Mapping[str, Any]]) -> bool:
+    return any(ev.get(sign) for ev in attempts for sign in _BASE_SIGNS)
+
+
+def fork_base_seen(rows: Sequence[Mapping[str, Any]], base: str, fork_repo: str) -> bool:
+    """Whether ``rows`` (`reserved_rows.fork_base_rows_on` of one Repository) say that ``base`` was on ``fork_repo`` or may
+    have been."""
+    return branch_seen_in(rows, base, fork_repo) or _shows_base(_attempts_in(rows, base, fork_repo))
+
+
+def first_base_refusal(base: str, fork_repo: str, seen: bool, binding: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Why a publication does not create the missing integration branch ``base`` on the fork, else ``None``. ``seen``: it was
+    there or may have been; ``binding``: the evidence of the Workstream's binding."""
+    if seen:
+        return (f"Base branch {base!r} is not on {fork_repo}, but was there before or may have been (a lookup or creation "
+                "without a recorded answer, or a binding that does not say where it was read from). It is not created again: "
+                "restore it there, then publish again, or have the owner set an integration branch with a new name.")
+    if binding is None or binding.get(BINDING_SEED_KEY) != "upstream":
+        return (f"Base branch {base!r} is not on {fork_repo}, and the binding of this Workstream does not show that it never "
+                "was. Restore it there, then publish again, or have the owner set an integration branch with a new name.")
+    return None
 
 
 def _numbers(ev: Mapping[str, Any]) -> set[int]:

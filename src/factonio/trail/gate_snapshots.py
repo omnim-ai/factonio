@@ -23,9 +23,11 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Iterable, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
@@ -51,6 +53,7 @@ from .live_progress import (
     read_regular_json,
     real_dir,
 )
+from .store import flock_within_budget
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +93,10 @@ _MERGEABLE = {"MERGEABLE": True, "CONFLICTING": False}
 # ---------------------------------------------------------------------------------------------------------------
 # Pure core
 # ---------------------------------------------------------------------------------------------------------------
+
+
+class SnapshotUnsaved(RuntimeError):
+    """What a successful gate read said, or what has to be kept with it, could not be saved."""
 
 
 class _Invalid(ValueError):
@@ -257,6 +264,20 @@ def _norm_identity(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_MERGE_SOURCE = {"source_repo": "head_repository", "source_branch": "head_branch"}  # what a gate calls each
+
+
+def _norm_merge(raw: Any) -> Optional[dict[str, Any]]:
+    if raw is None:
+        return None
+    _req(isinstance(raw, Mapping))
+    shas = {k: raw.get(k) for k in ("merge_commit_sha", "head_sha")}
+    _req(all(sha is None or is_full_sha(sha) for sha in shas.values()))
+    source = {k: _opt_text(raw.get(k)) for k in _MERGE_SOURCE if raw.get(k) is not None}  # absent: not said (also older ones)
+    return {"merged_at": _opt_iso(raw.get("merged_at")), "base_branch": _opt_text(raw.get("base_branch")),
+            **{k: sha and sha.lower() for k, sha in shas.items()}, **source}
+
+
 def readiness_confirmed(has_required_checks: Optional[bool], ci: Mapping[str, Any], reviews: Mapping[str, Any],
                         branch: Mapping[str, Any]) -> bool:
     """Whether normalized ``ci`` / ``reviews`` / ``branch`` facts confirm merge readiness: the forge says mergeable,
@@ -282,13 +303,14 @@ def _normalize(raw: Any) -> dict[str, Any]:
     _req(ok or not (ci["checks"] or claimed))
     has_required = _opt_bool(raw.get("has_required_checks"))
     reviews, branch = _norm_reviews(raw.get("reviews")), _norm_branch(raw.get("branch"))
-    diff = normalize_diff(raw.get("diff"))
+    diff, merge = normalize_diff(raw.get("diff")), _norm_merge(raw.get("merge"))
     return {
         "schema_version": GATE_SNAPSHOT_SCHEMA_VERSION, **_norm_identity(raw), "ok": ok, "error_kind": error_kind,
         "has_required_checks": has_required, "ci": ci, "reviews": reviews, "branch": branch,
         "blocker_category": _opt_match(raw.get("blocker_category"), _CATEGORY_RE),
         "ready_to_merge": claimed and readiness_confirmed(has_required, ci, reviews, branch),
         **({"diff": diff} if diff is not None else {}),  # absent: unknown (also every older snapshot)
+        **({"merge": merge} if merge is not None else {}),  # absent: not merged, or as above
     }
 
 
@@ -363,13 +385,26 @@ def _error_fields(gate: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _merge(gate: Mapping[str, Any], fields: Mapping[str, Any], kept: Any) -> Optional[dict[str, Any]]:
+    """How the merged Change of ``fields`` merged, in the forge's own words. A merge never changes, so what a read does not
+    say (a failed one says nothing) stays as ``kept``; ``checked_at`` only says when it was read."""
+    if fields["state"] != "merged":
+        return None
+    at, sha, before = gate.get("merged_at"), gate.get("merge_commit_sha"), kept or {}
+    read = {"merged_at": at if parse_iso_utc(at) is not None else None, "merge_commit_sha": sha if is_full_sha(sha) else None,
+            "head_sha": fields["head_sha"], "base_branch": fields["base_branch"],
+            **{k: text if _clean_text(text := gate.get(name)) else None for k, name in _MERGE_SOURCE.items()}}
+    found = {k: v or before.get(k) for k, v in read.items()}
+    return found if any(found.values()) else None
+
+
 def build_gate_snapshot(
     gate: Mapping[str, Any], *, repo_slug: str, forge: str, change_id: int, url: Optional[str],
     entry_has_required_checks: Any, source: str, checked_at: str, previous: Optional[Mapping[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     """The normalized snapshot of one `inspect_pr_gate` / `inspect_forge_gate` result (``None`` when it does not
     normalize). A failed gate (``ok: False``) clears every check and keeps ``previous``'s ``last_ok_at``, lifecycle
-    ``state`` and draft mark (one file per Change: a forge outage never erases its last confirmed state). The lines
+    ``state``, draft mark and ``merge`` (one file per Change: a forge outage never erases its last confirmed state). The lines
     changed keep their last read value until a newer read replaces it (`change_diff.kept_diff`)."""
     ok = gate.get("ok") is True
     rollup = _enum_or_none(gate.get("head_rollup_state")) if ok else None
@@ -386,7 +421,22 @@ def build_gate_snapshot(
         "checked_at": checked_at, "last_ok_at": checked_at if ok else before.get("last_ok_at"),
         "source": source, **fields, **({k: gate.get(k) for k in ("target", "target_repo")} if on_fork(gate) else {}),
         "diff": kept_diff(gate.get("diff") if ok else None, before.get("diff")),
+        "merge": _merge(gate if ok else {}, fields, before.get("merge")),
     })
+
+
+def _after_merge(new: dict[str, Any], stored: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """What is kept of the snapshot ``new`` over the ``stored`` one. Nothing undoes a merge, so a read that says otherwise began
+    before it and gives way; a failed read and another one of the merge keep the facts of it that they do not say. A number
+    of another project (the slug was registered again) is another Change."""
+    if stored is None or stored["state"] != "merged" or any(
+            str(new[k]).lower() != str(stored[k]).lower() for k in ("forge", "repo", "url") if new[k] and stored[k]):
+        return new
+    if new["ok"] and new["state"] != "merged":
+        return dict(stored)
+    merge = {**(stored.get("merge") or {}), **{k: v for k, v in (new.get("merge") or {}).items() if v}}
+    return {**new, "state": "merged", **({"merge": merge} if merge else {}),
+            "last_ok_at": new["last_ok_at"] if new["ok"] else stored["last_ok_at"]}
 
 
 def gate_snapshot_ttl_s(snapshot: Mapping[str, Any], head_sha: Optional[str] = None) -> int:
@@ -439,12 +489,21 @@ def gate_snapshots_dir() -> Path:
 
 
 def write_gate_snapshot(snapshot: Mapping[str, Any]) -> Path:
-    """Atomically replace ``snapshot``'s file; ``ValueError`` when it does not normalize, ``OSError`` on I/O."""
+    """Atomically replace ``snapshot``'s file, one writer at a time in any process, but never the merge that it has with
+    anything else (`_after_merge`); ``ValueError`` when it does not normalize, ``OSError`` or ``sqlite3.OperationalError`` (the
+    lock is not free within the budget) when it is not written."""
     clean = normalize_gate_snapshot(snapshot)
     key = _key_of(clean) if clean is not None else None
     if clean is None or key is None:
         raise ValueError("Merge Gate snapshot is malformed or barrier-tainted")
-    return atomic_write_json(gate_snapshots_dir(), f"{key}.json", clean, prefix=".gate-")
+    directory = gate_snapshots_dir()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        flock_within_budget(fd, "Merge Gate snapshots lock timeout")
+        return atomic_write_json(directory, f"{key}.json", _after_merge(clean, _load_gate_file(directory, key)), prefix=".gate-")
+    finally:
+        os.close(fd)
 
 
 def _load_gate_file(directory: Path, key: str) -> Optional[dict[str, Any]]:
@@ -511,22 +570,29 @@ def gate_snapshot_tokens(targets: Iterable[Any]) -> tuple[tuple[str, tuple[int, 
 def capture_gate_snapshot(
     gate: Any, *, repo_slug: Any, forge: Any, change_id: Any, url: Optional[str] = None,
     entry_has_required_checks: Any = None, source: str = "change_gate", now: Optional[datetime] = None,
+    keep: Optional[Callable[[dict[str, Any]], AbstractContextManager[None]]] = None, strict: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Best-effort: build and atomically persist the snapshot of one remote gate result. Never raises and never alters
-    ``gate``; ``None`` for the local forge, an unusable target or a failed write."""
+    ``gate``; ``None`` for the local forge, an unusable target or a failed write. ``keep`` first saves what must outlive the
+    snapshot of a merged Change; when that fails the snapshot is not written either, so the Change is read again. With
+    ``strict`` a store that fails raises `SnapshotUnsaved`. A merge that is stored by then outlives ``gate`` and is what is
+    returned (`_after_merge`)."""
     if forge not in GATE_FORGES or not isinstance(gate, Mapping) or gate_snapshot_key(repo_slug, change_id) is None:
         return None
+    target = repo_slug, change_id, gate.get("target_repo") if on_fork(gate) else None
     try:
         snapshot = build_gate_snapshot(
             gate, repo_slug=str(repo_slug), forge=str(forge), change_id=int(change_id), url=url,
             entry_has_required_checks=entry_has_required_checks, source=source,
-            checked_at=iso_utc(now or datetime.now(timezone.utc)), previous=read_gate_snapshot(
-                repo_slug, change_id, gate.get("target_repo") if on_fork(gate) else None),
+            checked_at=iso_utc(now or datetime.now(timezone.utc)), previous=read_gate_snapshot(*target),
         )
         if snapshot is None:
             return None
-        write_gate_snapshot(snapshot)
-    except (OSError, ValueError, TypeError) as exc:
+        with keep(snapshot) if keep is not None and snapshot["state"] == "merged" else nullcontext():
+            write_gate_snapshot(snapshot)
+        return _after_merge(snapshot, read_gate_snapshot(*target))
+    except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
         logger.debug("factonio gate snapshot: capture skipped: %s", exc)
+        if strict and isinstance(exc, (OSError, sqlite3.Error)):
+            raise SnapshotUnsaved("the Merge Gate snapshot could not be saved") from exc
         return None
-    return snapshot

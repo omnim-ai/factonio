@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass, field
 from functools import cached_property
 from collections.abc import Mapping, Set as AbstractSet
-from typing import Any, Optional, Sequence
+from typing import Any, NamedTuple, Optional, Sequence
 
 from ..foundation.validators import FULL_SHA_RE, is_full_sha
 from ..foundation.vocabulary import HOLDOUT_REDACTED, canonical_or_legacy, duration_or_none
@@ -16,15 +16,19 @@ from ..metrics.workstream_summary import (
     block_display,
     PANEL_SEVERITY,
     LandingIndex,
+    can_publish,
     change_lifecycle,
     chrono_key,
     local_round_current,
+    local_target_landed,
     norm_phase,
+    publish_target,
     strip_tags,
     ts_seconds,
     unit_head,
     unit_rounds,
     verdict_tone,
+    verified_base,
 )
 from ..metrics.workstream_summary.core import UNIT_PHASES, low_text
 from ..metrics.workstream_summary.evidence import (
@@ -195,10 +199,25 @@ def round_clock(cards: Sequence[Card], attempts: Mapping[str, Attempt]) -> tuple
 @dataclass(frozen=True)
 class PublishBases:
     """The remote base observations of one read. ``remotes``: lowercase registered Repository -> its observation target
-    without a base; ``states``: `trail.base_key` -> the state it reads as at the read."""
+    without a base; ``forks``: registry slug -> the same of its integration fork; ``states`` and ``tips``: `trail.base_key`
+    -> the state it reads as at the read, and the commit seen while that is ``present``; ``missed``: when it was seen ``missing``;
+    ``fork_defaults``: the default branch its fork had then."""
 
     remotes: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     states: Mapping[str, str] = field(default_factory=dict)
+    forks: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    tips: Mapping[str, str] = field(default_factory=dict)
+    missed: Mapping[str, int] = field(default_factory=dict)
+    fork_defaults: Mapping[str, str] = field(default_factory=dict)
+
+    def fork_target(self, slug: str, branch: str) -> Optional[dict[str, Any]]:
+        remote = self.forks.get(slug)
+        return None if remote is None else {**remote, "base": branch}
+
+    def seen(self, target: Optional[Mapping[str, Any]]) -> tuple[str, Optional[str]]:
+        """``(state, commit)`` of one observation target."""
+        key = None if target is None else base_key(target)
+        return (UNKNOWN, None) if key is None else (self.states.get(key, UNKNOWN), self.tips.get(key))
 
     def target(self, repo: str, base: Optional[str]) -> Optional[dict[str, Any]]:
         """The observation target of ``base`` on ``repo``; ``None`` when there is nothing to check."""
@@ -253,6 +272,7 @@ class WorkstreamFacts:
     charges: Mapping[str, int] = field(default_factory=dict)  # `unit_history.implicit_charges`, by Card id
     dismissals: Sequence[Mapping[str, Any]] = ()  # `rejection_dismissals.rows_on`: the owner's, in append order
     links: TrailLinks = NO_LINKS  # `reserved_rows.round_links_on`
+    delivery: Any = None  # `delivery.Delivery` (``None``: not read, as unbound)
     gates: Any = None  # `owner_gates.GateInputs` (``None``: no Plan, Promise or Merge-only control)
 
     @cached_property
@@ -371,6 +391,47 @@ def gate_green(gate: Optional[Mapping[str, Any]]) -> bool:
     """A stored Merge Gate snapshot pinned to the unit's current head that the forge reports ready to merge."""
     return (gate is not None and not gate["stale"] and gate["snapshot"].get("ok") is True
             and gate["ci"] in ("pass", "none") and gate["snapshot"].get("ready_to_merge") is True)
+
+
+def land_block_reason(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], merge_policy: str
+                      ) -> Optional[str]:
+    """Why the unit cannot be landed from here, else ``None`` (verified or, but for a combined ``release``, its failing
+    round countersigned by the owner, Merge Gate green at head, policy ``ask``)."""
+    if unit["state"] not in ("done", "countersigned"):
+        return f"The unit is not ready to land ({unit['badge']})."
+    if unit.get("release") and unit["state"] == "countersigned":  # as `repos.bound_proof.release_proof`
+        return "A release lands only on a passing round, and a countersign is none: verify it again."
+    if gate is None:
+        return "No Merge Gate snapshot at the unit's head yet."
+    if (state := gate["snapshot"].get("state")) in ("merged", "closed"):
+        return f"The Change was {state} on the forge."
+    if gate["stale"]:
+        return "The Merge Gate snapshot is not pinned to the unit's current head."
+    if not gate_green(gate):
+        return "The Merge Gate is not green."
+    if specialist_hold(unit):
+        return "A required specialist review blocks landing."
+    if merge_policy != "ask":
+        return "merge_policy is auto: Factonio lands this change itself."
+    return None
+
+
+class PublishCandidate(NamedTuple):
+    """What a locally verified Unit would publish: its newest publishable Card, exact target and verified base."""
+
+    card: Card
+    repo: str
+    branch: str
+    head_sha: str
+    base: Optional[str]  # `verified_base`
+
+
+def publish_candidate(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> Optional[PublishCandidate]:
+    for card in sorted(unit["cards"], key=chrono_key, reverse=True) if unit["state"] == "human" else ():
+        target = publish_target(card)
+        if target and can_publish(card, facts.cards, panels) and not local_target_landed(card, unit.get("merged_prs", ())):
+            return PublishCandidate(card, *target, verified_base(card, facts.cards))
+    return None
 
 
 def mv_receipt(unit: Mapping[str, Any]) -> Mapping[str, Any]:

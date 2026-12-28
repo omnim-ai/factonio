@@ -127,6 +127,10 @@ sighting. A reserved `publish_intent` row precedes the writes to the fork, and a
 [`repos/land_fork.py`](../src/factonio/repos/land_fork.py) gates and lands a published Unit there. Its `land_change` row names the
 fork, and it settles the Unit by its local branch (`landed_as`), because a Change number of the fork can equal one upstream.
 Gate snapshots add the fork to their key for the same reason.
+[verification/delivery_history.py](../src/factonio/verification/delivery_history.py) (pure) decides which Changes are confirmed
+merged, each against its own publication, and which fork merges a merged release contains. Before such a merge is recorded,
+[`repos/delivery_proof.py`](../src/factonio/repos/delivery_proof.py) keeps what Git proves of that in a reserved
+`delivery_containment` row, because the commits can be pruned later. A release counts for every Workstream of its branch.
 The same two modules deliver the combined release: one upstream Change from the fork's integration branch, with nothing
 pushed. [`repos/bound_proof.py`](../src/factonio/repos/bound_proof.py) reads its proof. The combined local round counts only
 through the `publish_change` row that opened the Change, and any later round of the Change replaces it.

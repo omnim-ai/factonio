@@ -15,14 +15,15 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from types import ModuleType
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, NamedTuple, Optional
 
 from ..foundation.vocabulary import on_fork
 from ..summaries.worker import InFlightSlots, bounded_timeout
-from ..trail import is_gate_snapshot_due, public_gate_snapshot, read_gate_snapshot
-from ..trail.gate_snapshots import GATE_FORGES, build_gate_snapshot, classify_gate_error
+from ..trail import best_effort, is_gate_snapshot_due, public_gate_snapshot, read_gate_snapshot
+from ..trail.gate_snapshots import GATE_FORGES, SnapshotUnsaved, build_gate_snapshot, classify_gate_error
 from ..trail.live_progress import canonical_repo_key, iso_utc
 from .pr_gate import capture_change_gate_snapshot
 
@@ -35,20 +36,30 @@ REFRESH_SLOTS = InFlightSlots(MAX_WORKERS)
 _SETTLED_STATES = ("merged", "closed")
 
 GateKey = tuple[str, int, Optional[str]]  # the Repository slug, the Change number and, for one on its fork, the fork
-RefreshResult = tuple[bool, Optional[dict[str, Any]], Optional[str]]
+
+
+class RefreshResult(NamedTuple):
+    ok: bool
+    snapshot: Optional[dict[str, Any]]
+    error: Optional[str]
+
+
+class UnsavedRefresh(RefreshResult):
+    """The forge answered, but its answer could not be saved: the stores failed, not the forge."""
 
 
 class _RefreshFlight:
     """One in-flight forge query; joiners wait on ``done`` and read ``result``. ``lock`` serializes settlement, so
     exactly one of the query and a timed-out caller persists the snapshot (``settled``). ``repo_slug`` is the spelling the
-    Repository was asked for with."""
+    Repository was asked for with; after ``deadline`` (monotonic) its settlement waits for no store lock."""
 
-    def __init__(self, repo_slug: str) -> None:
+    def __init__(self, repo_slug: str, timeout_s: float) -> None:
         self.repo_slug = repo_slug
+        self.deadline = time.monotonic() + timeout_s
         self.done = threading.Event()
         self.lock = threading.Lock()
         self.settled = False
-        self.result: RefreshResult = (False, None, "Merge Gate refresh did not finish")
+        self.result = RefreshResult(False, None, "Merge Gate refresh did not finish")
 
 
 _LOCK = threading.Lock()
@@ -56,6 +67,7 @@ _INFLIGHT: dict[GateKey, _RefreshFlight] = {}
 _WORKER: dict[str, Optional[threading.Thread]] = {"thread": None}
 _TIMED_OUT = "Merge Gate refresh timed out"
 _UNSAVED = "Merge Gate snapshot could not be saved"
+_UNSAVED_MERGE = "The Change is merged, but its Merge Gate snapshot could not be saved"
 
 
 def _facade() -> ModuleType:
@@ -87,25 +99,37 @@ def _unsaved_snapshot(key: GateKey, source: str, gate: Mapping[str, Any]) -> Opt
 
 
 def _settle(flight: _RefreshFlight, gate: Mapping[str, Any], key: GateKey, source: str,
-            error: Optional[str] = None) -> None:
+            error: Optional[str] = None, *, wait: bool = True) -> bool:
     """Persist ``gate`` as the Change's snapshot and resolve ``flight`` with that fresh snapshot, unless it is already
     settled. A snapshot that did not persist fails closed (`_unsaved_snapshot`): the stored file may still hold an
-    older healthy result, so it is never read back as this refresh's result."""
-    with flight.lock:
+    older healthy result, so it is never read back as this refresh's result. ``False``: without ``wait``, while another
+    thread is settling it."""
+    if not flight.lock.acquire(blocking=wait):
+        return False
+    try:
         if flight.settled:
-            return
+            return True
         flight.settled = True
-        ok = gate.get("ok") is True
+        ok = answered = gate.get("ok") is True
+        unsaved = _UNSAVED_MERGE if gate.get("state") == "MERGED" else _UNSAVED
         try:
-            captured = capture_change_gate_snapshot(flight.repo_slug, key[1], {**gate, **_target_facts(key)}, source=source)
+            try:
+                with best_effort(flight.deadline - time.monotonic()):
+                    captured = capture_change_gate_snapshot(flight.repo_slug, key[1], {**gate, **_target_facts(key)}, source=source, strict=True)
+            except SnapshotUnsaved:
+                captured = None
             public = public_gate_snapshot(captured) if captured is not None else None
             if public is None:
                 public = _unsaved_snapshot(key, source, gate)
-                ok, error = False, error if not ok else _UNSAVED
+                ok, error = False, error if not ok else unsaved
         except Exception as exc:  # settlement never raises into the route or the worker loop
             logger.debug("factonio gate refresh: snapshot unavailable: %s", exc)
-            ok, public, error = False, None, error if not ok else _UNSAVED
-        flight.result = (ok, public, None if ok else (error or _public_error(gate)))
+            ok, public, error = False, None, error if not ok else unsaved
+        settled = UnsavedRefresh if answered and not ok else RefreshResult
+        flight.result = settled(ok, public, None if ok else (error or _public_error(gate)))
+        return True
+    finally:
+        flight.lock.release()
 
 
 def _run_flight(flight: _RefreshFlight, key: GateKey, source: str) -> None:
@@ -130,7 +154,7 @@ def _run_flight(flight: _RefreshFlight, key: GateKey, source: str) -> None:
 def _lead(flight: _RefreshFlight, key: GateKey, source: str) -> None:
     """Start ``flight``'s query on a daemon thread holding one slot; resolve it at once when every slot is busy."""
     if not REFRESH_SLOTS.try_acquire():
-        flight.result = (False, None, "Merge Gate refresh is busy; try again shortly")
+        flight.result = RefreshResult(False, None, "Merge Gate refresh is busy; try again shortly")
         flight.settled = True
         with _LOCK:
             _INFLIGHT.pop(key, None)
@@ -151,17 +175,20 @@ def refresh_change_gate(repo_slug: str, change_id: int, *, source: str = "manual
     ``target_repo`` names the integration fork that has the Change; without it, it is the Repository's own.
     Joins the in-flight query of the same `GateKey` instead of starting another; waits at most
     ``timeout_s`` (clamped to `REFRESH_TIMEOUT_S`), after which the flight settles as a persisted fail-closed
-    ``unreachable`` error snapshot (checks cleared, ``last_ok_at`` kept) that its late query result never replaces."""
+    ``unreachable`` error snapshot (checks cleared, ``last_ok_at`` kept) that its late query result never replaces. An answer
+    that is still being saved by then is an `UnsavedRefresh`."""
+    timeout_s = bounded_timeout(timeout_s, REFRESH_TIMEOUT_S)
     key = (canonical_repo_key(repo_slug), int(change_id), target_repo and target_repo.lower())
     with _LOCK:
         flight = _INFLIGHT.get(key)
         leader = flight is None
         if flight is None:
-            flight = _INFLIGHT[key] = _RefreshFlight(repo_slug)
+            flight = _INFLIGHT[key] = _RefreshFlight(repo_slug, timeout_s)
     if leader:
         _lead(flight, key, source)
-    if not flight.done.wait(bounded_timeout(timeout_s, REFRESH_TIMEOUT_S)):
-        _settle(flight, {"ok": False, "error": _TIMED_OUT}, key, source, error=_TIMED_OUT)
+    if not flight.done.wait(timeout_s) and not _settle(
+            flight, {"ok": False, "error": _TIMED_OUT}, key, source, error=_TIMED_OUT, wait=False):
+        return UnsavedRefresh(False, _unsaved_snapshot(key, source, {"ok": True}), _UNSAVED)
     return flight.result
 
 

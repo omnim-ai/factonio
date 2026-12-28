@@ -31,10 +31,12 @@ from .integration_fork import integration_policy, resolve_integration_fork
 from . import land_fork, publish_change, publish_fork
 from .land_fork import recorded_publication
 from .pause_gate import (
-    UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, governing_binding, require_active_fork_owners,
+    UNIDENTIFIED_REPO, bind_source_owners, consent_refusal, delivery_held, fork_context as fork_context, governing_binding, require_active_fork_owners,
     require_active_release_owners,
+    workstream_binding as workstream_binding,
 )
 from .pr_gate import head_repository
+from .publish_fork import first_base_refusal as first_base_refusal, fork_base_seen as fork_base_seen
 from .repo_origin import assert_origin_on_host, remote_push_path, remote_pushes_to_repo
 
 _LIVE_ERRORS: tuple[type[BaseException], ...] = (GateQueryError, *FORGE_ERRORS)
@@ -240,4 +242,4 @@ def inspect_fork_change(repo_slug: str, change_id: int, target_repo: str) -> dic
         return {"ok": False, "error": str(exc)}
     if route.target_repo.lower() != target_repo.lower():
         return {"ok": False, "error": "the integration fork changed"}
-    return inspect_bound(route, change_id, source=None, record_trail=False)
+    return inspect_bound(route, change_id, source=None, record_trail=False, as_published=True)

@@ -51,7 +51,7 @@ export interface DoneRun { readonly entries: readonly WorkDoneEntryV2[]; readonl
 const actionOf = ({ entries, review }: DoneReview): ActionV2 => ({
   kind: MARK_WORK_DONE, label: `Mark ${entries.length} Done`, consequence_label: '', enabled: review !== null, disabled_reason: null, endpoint: '/v2/work/done', method: 'POST',
   pins: { review, entries } as unknown as ActionV2['pins'], inputs: [], confirmation: 'confirm', accepts_idempotency_key: false,
-})
+} as Omit<ActionV2, 'terms'> as ActionV2) // `terms` are those of a delivery, which this is not
 
 /** One result for each entry, in its order: anything else says nothing of what was written. */
 const isAnswer = (d: unknown, entries: readonly WorkDoneEntryV2[]): d is WorkDoneResponse => isRecord(d) && Array.isArray(d['results'])

@@ -6,7 +6,7 @@ import re
 import unicodedata
 import uuid
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ...foundation.vocabulary import (
     GATE_VERIFY_ON_CI_POLICIES,
@@ -135,6 +135,14 @@ def strict_generated_rebuild_command(value: Any, *, source: str) -> list[str]:
     if program.startswith("-"):
         raise ValueError(f"{source}[0] must be a program, not an option; got {program!r}")
     return list(value)
+
+
+def safe_resolve_repo_value(resolve: Callable[..., str], entry: Mapping[str, Any]) -> Optional[str]:
+    """``resolve(repo=entry)`` of a per-repository resolver, ``None`` when what is stored is not valid."""
+    try:
+        return str(resolve(repo=entry))
+    except ValueError:
+        return None
 
 
 def resolve_generated_rebuild_command(repo: Optional[Mapping[str, Any]]) -> Optional[list[str]]:

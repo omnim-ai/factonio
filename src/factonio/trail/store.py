@@ -419,6 +419,19 @@ def _remaining() -> float:
     return float("inf") if budget is None else budget.deadline - time.monotonic()
 
 
+def flock_within_budget(fd: int, late: str) -> None:
+    """Take the exclusive lock of ``fd``, until it is closed; ``database is locked (<late>)`` once the budget is spent."""
+    while fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = _remaining()
+            if remaining <= 0:
+                raise _locked(late) from None
+            time.sleep(min(LOCK_POLL_S, remaining))
+
+
 def busy_timeout_ms() -> int:
     """SQLite busy wait for the next statement: the budget's cap, clipped to the time left.
 
@@ -475,15 +488,7 @@ def _init_guard(path: Path) -> Iterator[None]:
             yield
             return
         with open(path.with_name(path.name + ".lock"), "a") as fh:
-            while True:
-                try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    remaining = _remaining()
-                    if remaining <= 0:
-                        raise _locked("trail.db.lock timeout") from None
-                    time.sleep(min(LOCK_POLL_S, remaining))
+            flock_within_budget(fh.fileno(), "trail.db.lock timeout")
             try:
                 yield
             finally:

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 __all__ = [
-    "API_VERSION", "StatusResponse", "ActionDescriptor", "ActionInputV2", "ActionV2", "V2ErrorDetail", "V2Error",
+    "API_VERSION", "StatusResponse", "ActionDescriptor", "ActionInputV2", "DeliveryTermsV2", "ActionV2", "V2ErrorDetail", "V2Error",
     "TaxonomyDecisionType", "TaxonomyResult", "TaxonomyEntry", "TaxonomyPhase", "TaxonomyResponse", "ChangeEvent",
     "EventsResponse", "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "SpecialistPolicySummaryV2", "SpecialistModelV2",
     "SpecialistResolvedModelV2", "SpecialistPolicyReviewerV2", "SpecialistPolicyV2", "RepoV2", "RepoDetailV2", "ReposResponse",
@@ -44,7 +44,7 @@ __all__ = [
     "DecisionSupportV1", "DecisionSupportReportV1", "DecisionHostChoiceV1", "DecisionHostReceiptV1",
     "DecisionHostProbeV1", "DecisionHostProbeResponse", "DecisionHostChoiceResponse", "ResourceHolderV2", "ResourceWaiterV2", "ResourceLimitV2",
     "ResourcePoolV2", "ResourcesResponse", "ResourcePreviewRequest", "ResourceConfirmRequest", "ResourceReplacementResponse",
-    "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse", "WorkWeekV2", "WorkAllResponse", "WorkDoneEntryV2", "WorkDoneReviewResponse", "WorkDoneRequest", "WorkDoneResultV2", "WorkDoneResponse", "WorkUnitRefV2", "WorkPlannedV2", "WorkViewV2",
+    "WorkItemRefV2", "WorkProgressV2", "WorkRowV2", "WorkGroupV2", "WorkOutsideV2", "WorkActiveResponse", "WorkWeekV2", "WorkAllResponse", "WorkDoneEntryV2", "WorkDoneReviewResponse", "WorkDoneRequest", "WorkDoneResultV2", "WorkDoneResponse", "WorkUnitRefV2", "WorkPlannedV2", "WorkViewV2", "ReleaseV2",
     "PlanDecisionRequest", "PlanDecisionResponse", "PromiseApprovalRequest", "PromiseApprovalResponse", "MergeOnlyLimitRequest", "MergeOnlyLimitResponse",
 ]
 
@@ -142,7 +142,7 @@ class ActionDescriptor(_Wire):
 # --- /v2 ---------------------------------------------------------------------------------------------------------
 
 if TYPE_CHECKING:
-    from dashboard.schemas_actions import (ActionInputV2, ActionV2, MergeOnlyLimitRequest, MergeOnlyLimitResponse, PlanDecisionRequest,
+    from dashboard.schemas_actions import (ActionInputV2, ActionV2, DeliveryTermsV2, IntegrationFieldsV2, MergeOnlyLimitRequest, MergeOnlyLimitResponse, PlanDecisionRequest,
                                            PlanDecisionResponse, PromiseApprovalRequest, PromiseApprovalResponse, SpecialistAttemptV2,
                                            SpecialistRerunError, SpecialistRerunErrorDetail, SpecialistRerunRequest, SpecialistRerunResponse)
 with open(__file__.removesuffix("schemas.py") + "schemas_actions.py", encoding="utf-8") as _actions: exec(compile(_actions.read(), _actions.name, "exec"))  # by path, like schemas_history.py below
@@ -297,6 +297,8 @@ class RepoV2(_PolicyFieldsV2):
     slug: str; repo: Optional[str]; forge: Optional[str]; host: Optional[str]; url: Optional[str]
     default_branch: Optional[str]; has_required_checks: bool; models: dict[str, ModelFieldV2]; harness: RepoHarnessV2
     specialist_policy_summary: Optional[SpecialistPolicySummaryV2] = None  # absent from an older backend
+    integration_remote: Optional[str] = None; integration_repo: Optional[str] = None; integration_supported: Optional[bool] = None  # the fork; absent: older
+    integration_publish_policy: Optional[PolicyFieldV2] = None; integration_merge_policy: Optional[PolicyFieldV2] = None
 
 
 class RepoDetailV2(RepoV2):
@@ -490,6 +492,7 @@ class FramingV2(_Wire): define: Optional[str]; design: Optional[str]
 class ChangeV2(_Wire):
     forge: Optional[str]; change_id: int | str; url: Optional[str]; head_sha: Optional[str]
     state: Literal["open", "merged", "closed", "unknown"]  # as last confirmed (stored Merge Gate state or landing)
+    target: Optional[Literal["integration"]] = None; target_repo: Optional[str] = None  # on the integration fork, not the Repository
     merged_ms: Optional[int]  # the recorded landing (its governing merged `land_change` row) of a merged Change
 
 
@@ -625,7 +628,7 @@ def _check_workstream(status: str, tone: str, counts: tuple[Optional[int], ...],
         _non_negative(value, "counts and timestamps")
 
 
-class _WorkstreamFieldsV2(_Wire):
+class _WorkstreamFieldsV2(IntegrationFieldsV2):
     """The summary fields a `GET /v2/workstreams` item and `GET /v2/workstreams/{workstream}` share, in wire order."""
 
     workstream: str
@@ -824,7 +827,7 @@ class WorkstreamPauseV2(_Wire):
 
 
 if TYPE_CHECKING:
-    from dashboard.schemas_work import WorkActiveResponse, WorkAllResponse, WorkDoneEntryV2, WorkDoneRequest, WorkDoneResponse, WorkDoneResultV2, WorkDoneReviewResponse, WorkGroupV2, WorkItemRefV2, WorkOutsideV2, WorkPlannedV2, WorkProgressV2, WorkRowV2, WorkUnitRefV2, WorkViewV2, WorkWeekV2, _check_work_view
+    from dashboard.schemas_work import ReleaseV2, WorkActiveResponse, WorkAllResponse, WorkDoneEntryV2, WorkDoneRequest, WorkDoneResponse, WorkDoneResultV2, WorkDoneReviewResponse, WorkGroupV2, WorkItemRefV2, WorkOutsideV2, WorkPlannedV2, WorkProgressV2, WorkRowV2, WorkUnitRefV2, WorkViewV2, WorkWeekV2, _check_work_view
 with open(__file__.removesuffix("schemas.py") + "schemas_work.py", encoding="utf-8") as _work: exec(compile(_work.read(), _work.name, "exec"))  # by path, like schemas_history.py
 
 
@@ -833,7 +836,7 @@ class WorkstreamDetailResponse(_WorkstreamFieldsV2):
 
     units: list[UnitDetailV2]; arenas: list[ArenaV2]
     framing_cards: list[CardV2]  # every Define / Design card outside every unit, oldest first
-    actions: list[ActionV2]
+    actions: list[ActionV2]; release: Optional[ReleaseV2] = None  # null unless bound; absent: older backend
     pause: Optional[WorkstreamPauseV2]  # null unless paused is true
     work_view: Optional[WorkViewV2] = None  # what the Work detail lists, in order; absent: older backend
 

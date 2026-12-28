@@ -13,10 +13,9 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import validate_default_branch
 from ..foundation.vocabulary import BINDING_KEY
-from ..repos import integration_view
+from ..repos import binding_fields
 from ..repos.git_ops import LocalCreation, fetch_refspec, seed_local_branch, verify_commit
 from ..repos.pause_gate import recorded_workstream, records_change, workstream_binding
-from ..repos.repo_fields import INTEGRATION_FIELDS
 from ..verification.delivery_target import DeliveryBinding, integration_stamp, stamped_integration
 from ..verification.pause import card_phase
 from .common import facade
@@ -164,9 +163,5 @@ def integration_fields(workstream: Optional[str]) -> dict[str, Any]:
         entry = facade().get_repo(slug) if slug else None
     except ValueError:
         entry = None
-    state, reason = bind.state, bind.reason
-    if entry is None or bind.repo_slug not in (None, entry["slug"]):
-        state, reason = "unknown", reason or "the Workstream's Repository is not registered"
-    view = integration_view(entry) if entry is not None else dict.fromkeys(INTEGRATION_FIELDS)
-    return {**view, BINDING_KEY: bind.branch, "binding_revision": bind.revision, "integration_state": state,
-            **({"integration_error": reason} if state == "unknown" else {})}
+    fields = binding_fields(bind, entry)
+    return {k: v for k, v in fields.items() if k != "integration_error" or fields["integration_state"] == "unknown"}

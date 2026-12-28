@@ -100,6 +100,7 @@ def action(kind: str, label: str, consequence_label: str, endpoint: str, *, pins
         "kind": kind, "label": label, "consequence_label": consequence_label, "enabled": disabled_reason is None,
         "disabled_reason": disabled_reason, "endpoint": endpoint, "method": method, "pins": clean_pins,
         "inputs": fields, "confirmation": confirmation, "accepts_idempotency_key": endpoint in IDEMPOTENT_ENDPOINTS,
+        "terms": None,
     }
 
 
@@ -130,6 +131,31 @@ def publish_change_action(*, repo: str, branch: str, expected_head_sha: str, tit
               "base_branch": base_branch, "workstream": workstream, "card_id": card_id},
         confirmation="hold_or_sha", disabled_reason=disabled_reason,
     )
+
+
+def _qualified(terms: dict[str, Any]) -> str:
+    return (f"from {terms['source_repo']}:{terms['source_branch']} to {terms['target_repo']}:{terms['base_branch']} at "
+            f"{terms['head_sha']}")
+
+
+def publish_target_action(*, pins: dict[str, Pin], terms: dict[str, Any], disabled_reason: Optional[str] = None
+                          ) -> dict[str, Any]:
+    """Publication of a bound Workstream's Unit on the fork or its release upstream. ``terms`` say both endpoints and
+    the full commit; ``pins`` are what the server compares with the target it resolves itself."""
+    fork = terms["target"] == "integration"
+    pushed = f"Pushes the Unit's branch and opens a Change {_qualified(terms)}." if fork else \
+        f"Opens a Change {_qualified(terms)}. Nothing is pushed."
+    first = f" First creates the integration branch {terms['base_branch']} on {terms['target_repo']}." if terms["creates_base"] else ""
+    return {**action("publish_change", "Publish to fork" if fork else "Publish upstream", pushed + first, "/publish-change",
+                     pins=pins, confirmation="hold_or_sha", disabled_reason=disabled_reason), "terms": terms}
+
+
+def land_target_action(*, pins: dict[str, Pin], terms: dict[str, Any], disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    """Landing of the Change that `publish_target_action` opened, named with its Repository."""
+    fork = terms["target"] == "integration"
+    return {**action("land_change", "Land on fork" if fork else f"Land #{terms['change_id']}",
+                     f"Merges change {terms['change_id']} of {terms['target_repo']} {_qualified(terms)} ({terms['method']}).",
+                     "/land-change", pins=pins, confirmation="hold_or_sha", disabled_reason=disabled_reason), "terms": terms}
 
 
 def countersign_action(*, repo: str, change_id: Any, expected_head_sha: str, verify_card_ids: list[str],
@@ -220,12 +246,15 @@ def revoke_harness_action(*, slug: str, disabled_reason: Optional[str] = None) -
 
 
 def refresh_gate_action(*, slug: str, change_id: int, expected_head_sha: Optional[str] = None,
-                        workstream: Optional[str] = None, disabled_reason: Optional[str] = None) -> dict[str, Any]:
-    """A live Merge Gate refresh of remote Change ``change_id`` of registered repository ``slug`` (idempotent)."""
+                        workstream: Optional[str] = None, disabled_reason: Optional[str] = None,
+                        scope: Optional[dict[str, Pin]] = None) -> dict[str, Any]:
+    """A live Merge Gate refresh of remote Change ``change_id`` of registered repository ``slug`` (idempotent); with the
+    pins of a bound target (``scope``) of the Change on exactly that target."""
     return action(
-        "refresh_gate", "Refresh gate", f"Re-reads the CI and review state of change {change_id} from the forge.",
+        "refresh_gate", "Refresh gate", f"Re-reads the CI and review state of change {change_id}"
+        f"{' of ' + scope['target_repo'] if scope else ''} from the forge.",
         f"/changes/{_path_slug(slug)}/{change_id}/refresh-gate",
-        pins={"expected_head_sha": expected_head_sha, "workstream": workstream}, confirmation="none",
+        pins={"expected_head_sha": expected_head_sha, "workstream": workstream, **(scope or {})}, confirmation="none",
         disabled_reason=disabled_reason,
     )
 

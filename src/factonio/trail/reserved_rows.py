@@ -2,25 +2,27 @@
 decision (`orchestrator.retry_limit.not_yet_decided`) and a Design decision (`orchestrator.design_decision`, #635); and
 the merge-only Build records, i.e. the admitted ``spawn_build`` rows, the owner questions asked past the cap and their
 answers, whose rules are `verification.merge_only`'s; and the specialist attempt records, whose rules are
-`verification.rounds`'. All are system decisions, so no note can forge or supersede one."""
+`verification.rounds`'; and the deliveries through an integration branch, whose rules are `verification.delivery_history`'s
+(`record_containment` is the one write). All are system decisions, so no note can forge or supersede one."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple, Optional, TypeVar
 
 from ..foundation.vocabulary import (
-    DESIGN_DECISION_CHOICES, MECHANICAL_VERIFY_DECISION, MERGE_ONLY_CHOICE, MERGE_ONLY_REQUEST, RERUN_SPECIALIST_DECISION,
-    SPECIALIST_RESULT_DECISION, stored_text,
+    BINDING_DECISIONS, CONTAINMENT_DECISION, DESIGN_DECISION_CHOICES, FORK_BRANCH_DECISIONS, MECHANICAL_VERIFY_DECISION, MERGE_ONLY_CHOICE,
+    MERGE_ONLY_REQUEST, PUBLISH_INTENT_DECISION, RERUN_SPECIALIST_DECISION, SPECIALIST_RESULT_DECISION, stored_text,
 )
 from .audit import evidence_object
-from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry, workstream_column
+from .store import enrich, facade, flock_within_budget, query_trail_ro, resolve_db_path, trail_db_exists, with_retry, workstream_column
 
 _T = TypeVar("_T")
 
@@ -223,3 +225,100 @@ def specialist_result_id(conn: sqlite3.Connection, card_id: str, run_id: Any) ->
     rows = conn.execute("SELECT id, evidence_json FROM decisions WHERE decision = ? AND card_id = ? ORDER BY rowid",
                         (SPECIALIST_RESULT_DECISION, card_id)).fetchall()
     return next((str(r["id"]) for r in rows if (evidence_object(r["evidence_json"]) or {}).get("run_id") == run_id), None)
+
+
+# --- deliveries through an integration branch ------------------------------------------------------------------------------
+
+
+def binding_rows_by_workstream(conn: sqlite3.Connection, workstreams: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+    """`integration.binding_rows_on` of each of ``workstreams``, from one query."""
+    found: dict[str, list[dict[str, Any]]] = {name: [] for name in workstreams}
+    for row in _rows_of(conn, workstreams, BINDING_DECISIONS):
+        found[str(row["workstream"])].append({k: row[k] for k in ("id", "repo_slug", "evidence")})
+    return found
+
+
+def delivery_rows_on(conn: sqlite3.Connection, workstreams: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+    """Every Verify round, publication and landing of ``workstreams`` with readable evidence, in append order, whatever was
+    recorded since: ``seq``, ``id``, ``ts``, ``decision``, ``result`` and ``evidence``."""
+    return _group_readable_rows(conn, workstreams, ("spawn_verify", "publish_change", "land_change"))
+
+
+_REGISTRATION = ("publish_change", "land_change", CONTAINMENT_DECISION)
+
+
+def registration_rows_on(conn: sqlite3.Connection, slugs: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+    """Every publication, landing and proof of what a release contains of the Repositories ``slugs`` with readable evidence, in
+    append order and of whatever Workstream, from one query."""
+    return _group_readable_rows(conn, slugs, _REGISTRATION, by="repo_slug")
+
+
+def registration_rows(slug: str, *, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
+    """`registration_rows_on` of one Repository and its Verify rounds, read-only; ``sqlite3.Error`` or ``OSError`` when it cannot
+    be read."""
+    return _read_reserved_rows(lambda conn: _group_readable_rows(conn, [slug], ("spawn_verify", *_REGISTRATION), by="repo_slug")[slug],
+                               [], db_path)
+
+
+def newest_delivery_on(conn: sqlite3.Connection, slugs: Sequence[str]) -> dict[str, int]:
+    """The place of the newest successful `registration_rows_on` row of each of ``slugs`` that has one, from one query."""
+    if not slugs:
+        return {}
+    marks = ", ".join("?" for _ in slugs), ", ".join("?" for _ in _REGISTRATION)
+    rows = conn.execute(f"SELECT repo_slug, MAX(rowid) FROM decisions WHERE repo_slug IN ({marks[0]}) AND decision IN ({marks[1]}) "
+                        "AND result IN ('published', 'merged', 'recorded') GROUP BY repo_slug", (*slugs, *_REGISTRATION)).fetchall()
+    return {str(r[0]): int(r[1]) for r in rows}
+
+
+@contextmanager
+def deliveries_held() -> Iterator[None]:
+    """One at a time, in any process, looks at the kept merges and then keeps its own: so of two that end together, the later
+    one sees the earlier. ``OSError`` when the lock cannot be taken, ``sqlite3.OperationalError`` when it is not free within the
+    budget of `store.best_effort`."""
+    fd = os.open(resolve_db_path(None).with_name("delivery-history.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        flock_within_budget(fd, "delivery-history.lock timeout")
+        yield
+    finally:
+        os.close(fd)
+
+
+def record_containment(slug: str, evidence: Mapping[str, Any], why: str) -> None:
+    """Keep one proof of what a release of ``slug`` contains, once; ``sqlite3.Error`` or ``OSError`` when the Trail cannot."""
+    def kept(conn: sqlite3.Connection) -> Optional[str]:
+        rows = conn.execute("SELECT id, evidence_json FROM decisions WHERE decision = ? AND repo_slug = ? ORDER BY rowid",
+                            (CONTAINMENT_DECISION, slug)).fetchall()
+        return next((str(r["id"]) for r in rows if evidence_object(r["evidence_json"]) == evidence), None)
+
+    facade().log_decision_once(CONTAINMENT_DECISION, existing=kept, repo_slug=slug, phase="merge", result="recorded", why=why,
+                               evidence=evidence)
+
+
+def fork_base_rows_on(conn: sqlite3.Connection, slugs: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+    """Every publication, publication intent and `FORK_BRANCH_DECISIONS` row of the Repositories ``slugs`` with readable
+    evidence, in append order, from one query: what says whether an integration branch was ever on its fork."""
+    return _group_readable_rows(conn, slugs, ("publish_change", PUBLISH_INTENT_DECISION, *FORK_BRANCH_DECISIONS), by="repo_slug")
+
+
+def _group_readable_rows(conn: sqlite3.Connection, names: Sequence[str], decisions: Sequence[str], *, by: Optional[str] = None
+                         ) -> dict[str, list[dict[str, Any]]]:
+    """The `_rows_of` with readable evidence, under each of ``names``."""
+    found: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
+    for row in _rows_of(conn, names, decisions, by=by):
+        if row["evidence"] is not None:
+            found[str(row[by or "workstream"])].append(row)
+    return found
+
+
+def _rows_of(conn: sqlite3.Connection, names: Sequence[str], decisions: Sequence[str], *, by: Optional[str] = None
+             ) -> list[dict[str, Any]]:
+    """The ``decisions`` rows whose Workstream, or column ``by``, is one of ``names``; ``seq`` is their append order."""
+    if not names:
+        return []
+    col, marks = workstream_column(conn, "decisions"), ", ".join("?" for _ in decisions)
+    rows = conn.execute(f"SELECT rowid AS seq, id, ts, {col} AS workstream, repo_slug, decision, result, evidence_json FROM decisions "
+                        f"WHERE {by or col} IN ({', '.join('?' for _ in names)}) AND decision IN ({marks}) ORDER BY rowid",
+                        (*names, *decisions)).fetchall()
+    return [{"seq": r["seq"], "id": str(r["id"]), "ts": r["ts"], "workstream": r["workstream"],
+             "repo_slug": str(r["repo_slug"] or ""), "decision": r["decision"],
+             "result": r["result"], "evidence": evidence_object(r["evidence_json"])} for r in rows]

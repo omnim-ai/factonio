@@ -41,8 +41,8 @@ _IN_PROGRESS = ("rebase-merge/head-name", "rebase-merge/update-refs", "rebase-ap
 
 class IntegrationRefused(ValueError):
     """An integration branch request that changed nothing. ``kind`` is ``invalid`` (bad input), ``forbidden``,
-    ``not_found``, ``conflict``, ``unavailable`` (a store) or ``forge`` (a remote that could not be read). The message never
-    carries Git or forge output, which can hold credentials."""
+    ``not_found``, ``conflict``, ``unavailable`` (a store) or ``forge`` (a remote that could not be read); a refused
+    delivery reports it beside ``check: fork``. The message never carries Git or forge output, which can hold credentials."""
 
     def __init__(self, kind: str, message: str) -> None:
         super().__init__(message)

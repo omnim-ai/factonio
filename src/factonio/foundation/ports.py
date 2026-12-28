@@ -85,6 +85,8 @@ class ChangeState(ChangeEndpoints):
     is_cross_repository: Optional[bool] = None
     fits_base: Optional[bool] = None  # no base conflict, also while a failed check hides that from `mergeable`
     diff_base_sha: Optional[str] = None  # `ChangeBase.diff_base_sha`, once the forge's stored diff is at ``head_sha``
+    merged_at: Optional[str] = None  # this and `merge_sha` as in `ChangeMerge`; only GitLab's read fills them here
+    merge_sha: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require_member(self.state, CHANGE_STATES, "change state")
@@ -311,8 +313,7 @@ class ForgeAdapter(Protocol):
         ...
 
     def source_branch_protected(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[bool]:
-        """Whether a branch protection or rule covers ``change_id``'s head branch; ``None`` when the forge does not
-        say."""
+        """Whether a branch protection or rule covers ``change_id``'s head branch; ``None`` when the forge does not say."""
         ...
 
     def list_open_changes(
@@ -460,8 +461,7 @@ class EnvRunnerConfig:
 
 @dataclass(frozen=True)
 class EnvCommandResult:
-    """One command run by an `EnvSession`; the digests cover the raw output bytes, ``stdout`` / ``stderr`` are
-    decoded tails."""
+    """One command run by an `EnvSession`; the digests cover the raw output bytes, ``stdout`` / ``stderr`` are decoded tails."""
 
     command: Any
     exit_code: Optional[int]

@@ -18,7 +18,7 @@ const WHY: ActionV2['inputs'] = [{ name: 'why', label: 'Why', type: 'multiline',
 
 const action = (over: Partial<ActionV2> = {}): ActionV2 => ({
   kind: 'land_change', label: 'Land', consequence_label: 'Merges it.', enabled: true, disabled_reason: null, endpoint: '/land-change', method: 'POST',
-  pins: { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD }, inputs: [], confirmation: 'none', accepts_idempotency_key: false, ...over,
+  pins: { repo: 'acme/api', change_id: 42, expected_head_sha: HEAD }, inputs: [], confirmation: 'none', accepts_idempotency_key: false, terms: null, ...over,
 })
 const design = (kind: string, decision: string) => action({ kind, label: kind, endpoint: '/trail/decisions', pins: { workstream: 'w', phase: 'design', decision } })
 const item = (id: string, actions: ActionV2[]) => ({ id, needs_you: true, lane: 'needs_you', actions })

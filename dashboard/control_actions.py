@@ -127,14 +127,9 @@ def _owner_pause_action(workstream: str, payload: Any, action: Callable[..., dic
 
 
 def served_pause(body: Any) -> Any:
-    """Every pause / resume response body, success or refusal, and the `/v2` detail's ``pause`` summary: terminal
-    controls stripped, every Hermes home and registered checkout path (and any other host path) redacted, then
-    barrier-scrubbed. Running Card titles, the pause's why, warnings and store refusals never say where they live."""
-    try:
-        registry = _config.list_repos()
-    except ValueError:
-        registry = {}
-    return validation.scrub_public(_projection_ledger.redact_host_paths(body, _watermark.host_roots(registry)))
+    """Every pause / resume response body, success or refusal, and the `/v2` detail's ``pause`` summary: running Card
+    titles, the pause's why, warnings and store refusals never say where they live."""
+    return _projection_ledger.scrub_response_host_paths(body)
 
 
 def pause_workstream(workstream: str, payload: Any) -> Any:

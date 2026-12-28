@@ -40,6 +40,7 @@ PUBLIC = {
     "SPECIALIST_POLICY_OWNER_ONLY_ERROR", "SpecialistPolicyConflictError", "SpecialistPolicyOwnerOnlyError",
     "SpecialistPolicyUnavailableError", "write_specialist_policy", "OwnerOnlyFieldError", "RegistryUnavailableError",
     "INTEGRATION_FIELDS", "integration_view", "resolve_integration_fork", "deliver_bound", "resolve_delivery_route",
+    "binding_fields", "first_base_refusal", "fork_base_seen", "fork_context", "recorded_publication", "workstream_binding",
     "bind_live_branches", "require_push_target",
 }
 # Names the former ``repos.py`` imported from other factonio modules; still importable from the facade.
