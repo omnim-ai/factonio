@@ -818,19 +818,23 @@ def read_starts(workstream: str) -> tuple[frozenset[str], list[tuple[str, Any, A
     with store_errors(workstream):
         if not trail_db_exists(path):
             return frozenset(), []
-        with guarded_ro(path, lambda p, immutable: query_trail_ro(p, immutable=immutable)) as conn, \
-                read_trail_snapshot(conn):
-            assert conn is not None  # `query_trail_ro` raises instead
-            problem = _schema_problem(conn)
-            if problem is not None:
-                raise StoreProblem(path.name, problem)
-            col = workstream_column(conn, "decisions")
-            keys = sorted(key for key, in conn.execute(f"SELECT DISTINCT {col} FROM decisions")
-                          if safe_workstream_dirname(str(key)) == run_dir)
-            # Every column by name, also when no key matches: an incomplete table is an error, never an empty history.
-            rows = conn.execute(f"SELECT {col}, repo_slug, evidence_json FROM decisions WHERE decision = ? "
-                                f"AND {col} IN ({', '.join('?' for _ in keys)}) ORDER BY rowid", ("start_workstream", *keys))
-            return frozenset(keys), [tuple(row) for row in rows]
+        try:
+            with guarded_ro(path, lambda p, immutable: query_trail_ro(p, immutable=immutable)) as conn, \
+                    read_trail_snapshot(conn):
+                assert conn is not None  # `query_trail_ro` raises instead
+                problem, col = _schema_problem(conn), workstream_column(conn, "decisions")
+                keys = sorted(key for key, in conn.execute(f"SELECT DISTINCT {col} FROM decisions")
+                              if safe_workstream_dirname(str(key)) == run_dir)
+                sql = (f"SELECT {col}, repo_slug, evidence_json FROM decisions WHERE decision = 'start_workstream' "
+                       f"AND {col} IN ({', '.join('?' for _ in keys)}) ORDER BY rowid")
+                starts = [tuple(row) for row in conn.execute(sql, keys)]
+        except sqlite3.OperationalError:  # say what is wrong; the check opens the store read-write, so only then
+            problem = trail_health(path, write_probe=False)
+            if problem is None:
+                raise
+        if problem is not None:
+            raise StoreProblem(path.name, problem)
+        return frozenset(keys), starts
 
 
 def workstream_rows_on_conn(conn: sqlite3.Connection, workstream: str, decisions: tuple[str, ...]

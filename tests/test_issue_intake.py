@@ -600,7 +600,7 @@ class TestIssueKeys(IssueKeyHomes, unittest.TestCase):
             self._assert_refused(home, run, repo, 1, "do not prove which issue")
             self._sql(home, "trail.db", "ALTER TABLE decisions RENAME COLUMN evidence_json TO evidence")
             for number in (1, 3):
-                self._assert_refused(home, run, repo, number, "no such column: evidence_json")
+                self._assert_refused(home, run, repo, number, "table decisions has no evidence_json column")
 
     def test_interrupted_start(self) -> None:
         from factonio.orchestrator import start

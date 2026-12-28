@@ -13,8 +13,8 @@ from typing import Any, Mapping, Optional, Sequence
 from ..config.config import list_repos
 from ..foundation.shared_reads import guarded_ro
 from ..foundation.store_kanban import (
-    KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, get_root_hermes_home_path, open_kanban_ro, resolve_kanban_db_path,
-    select_list,
+    KANBAN_WORKSTREAM_COLUMN, CardStateUnknown, board_health, get_root_hermes_home_path, open_kanban_ro,
+    resolve_kanban_db_path, select_list,
 )
 from ..foundation.validators import (
     IssueKeyConflict, IssueKeyFacts, decide_issue_workstream, issue_key_candidates, make_workstream, normalize_repo,
@@ -91,10 +91,14 @@ def _has_run_files(workstream: str) -> bool:
 
 def _board_keys(kanban_db_path: Path, workstream: str) -> frozenset[str]:
     """Every Workstream with a Card, in any status, that shares the run directory of ``workstream``. An absent board has
-    none; one that cannot be read raises ``sqlite3.Error``."""
+    none; one that cannot be read raises `StateUnknown` or ``sqlite3.Error``."""
     run_dir = safe_workstream_dirname(workstream)
-    with guarded_ro(kanban_db_path, lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable)) as conn:
-        rows = conn.execute(f"SELECT DISTINCT {KANBAN_WORKSTREAM_COLUMN} FROM tasks").fetchall() if conn else []
+    try:
+        with guarded_ro(kanban_db_path, lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable)) as conn:
+            rows = conn.execute(f"SELECT DISTINCT {KANBAN_WORKSTREAM_COLUMN} FROM tasks").fetchall() if conn else []
+    except sqlite3.Error:
+        board_health(kanban_db_path)  # says what is wrong; it opens the board read-write, so only for a failed read
+        raise
     return frozenset(str(key) for key, in rows if key is not None and safe_workstream_dirname(str(key)) == run_dir)
 
 
