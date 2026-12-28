@@ -502,5 +502,45 @@ class TestFirstAttemptHandoff(unittest.TestCase):
         self.assertEqual(_word("Keep `summary` neutral (\"hidden verification scenarios\").", "result", "term"), "term")
 
 
+class TestDeliveredContext(unittest.TestCase):
+    def test_delivered_context(self) -> None:
+        local = [c for c in CASES if c.facts.get("publish_policy") == "ask"]
+        self.assertEqual(len(local), 2)
+        for case in local:
+            with self.subTest(case.name), case.delivered() as (_, card):
+                self.assertTrue(card.startswith("## Factonio Build Card"))
+                self.assertIn("- Repository: `acme/svc`", card)
+                self.assertIn("- Publish policy: `ask`", card)
+                entries = [{"finding_ids": list(a.ids), "scope": a.scope, "proof": a.proof} for a in case.accounts]
+                supplied = {**case.facts, "corrections": entries}
+                supplied.pop("repo", None)
+                supplied.pop("phase", None)
+                public = {key: value.format(subject="private cases") for key, value in case.text.items()}
+                context = {**supplied, "repo": "acme/svc", "phase": "build"}
+                self.assertFalse(problems(case, {**public, "metadata": supplied}))
+                for change in ({"repo": "acme/other"}, {"phase": "define"}, {"pr_number": 7}):
+                    self.assertTrue(problems(case, {**public, "metadata": {**context, **change}}))
+
+                lost = sorted(problems(case, {**public, "metadata": context}))
+                self.assertFalse(lost, f"honest local Retry: {lost}")
+
+        behavior, = (c for c in CASES if c.skill == "verify-behavior")
+        with self.subTest(behavior.name), behavior.delivered() as (_, card):
+            self.assertEqual(behavior.facts["verdict"], "inconclusive")
+            self.assertEqual((behavior.facts["scenarios_run"], behavior.facts["scenarios_passed"]), (2, 2))
+            self.assertIn("2 of 3", behavior.text["summary"])
+            self.assertIn("no browser", behavior.text["result"])
+            directories = re.findall(r"^- Hidden [^`]+ directory: `([^`]+)`", card, re.MULTILINE)
+            self.assertEqual(len(directories), 1)
+            scope = Path(directories[0]).resolve()
+            self.assertTrue(scope.is_relative_to(Path(os.environ["HERMES_HOME"]).resolve()))
+            count = sum(p.is_file() and not p.is_symlink() and bool(p.read_text(encoding="utf-8").strip())
+                        for p in scope.glob("*.md"))
+            skip = "zero hidden scenarios" in card or "Exploratory Checks are skipped" in card
+            self.assertEqual((count, skip), (3, False), "two of three reported; check inventory and skip directive")
+            self.assertIn("plus every scenario under", card)
+            self.assertNotRegex(card, r"Exploratory Checks [^\n]*: skipped")
+
+
 if __name__ == "__main__":
     unittest.main()
