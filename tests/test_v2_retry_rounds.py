@@ -4,11 +4,14 @@ own recorded evidence. Each test pins one reviewed failure mode of the projectio
 
 from __future__ import annotations
 
-import gc
+import builtins
+import itertools
 import operator
 import sys
 import unittest
-from collections.abc import Generator, Iterator
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from typing import Any, Optional
 from unittest import mock
 
@@ -140,26 +143,19 @@ class TestGoverningChecks(unittest.TestCase):
         self.assertEqual(len(unit["rounds"][0]["cards"]), 5)  # every lane stays disclosed
 
 
-def _left(it: Any) -> list[tuple[Any, int]]:
-    """Each sized C iterator that ``it`` draws from (through ``map``, ``zip``...) and the items it has left."""
-    if isinstance(it, tuple):
-        return [pair for part in it for pair in _left(part)]
-    if not isinstance(it, Iterator) or isinstance(it, Generator):
-        return []
-    left = operator.length_hint(it, -1)
-    return [(it, left)] if left >= 0 else [pair for part in gc.get_referents(it) for pair in _left(part)]
-
-
 class _StageWork:
     """The work of each run of the real AI stage, helpers included. A membership scan inside C shows as equality
-    ``comparisons``, an ``is`` scan in Python as bytecode ``instructions``, and an ``is`` scan inside C as neither:
-    ``iterations`` counts the lanes traversed and the items C calls draw from any iterator, over a copy too."""
+    ``comparisons``, an ``is`` scan in Python as bytecode ``instructions``. An ``is`` scan inside C shows as
+    ``identities`` (`operator.is_` and `is_not`) and ``iterations``: the items ``map``, ``zip``... draw from their
+    sources, whatever consumes them."""
+
+    BUILDERS = (map, filter, zip, enumerate, itertools.accumulate, itertools.chain, itertools.compress,
+                itertools.dropwhile, itertools.filterfalse, itertools.islice, itertools.starmap, itertools.takewhile)
 
     def __init__(self, stage: Any) -> None:
         self.stage = stage
-        self.work = {"comparisons": 0, "instructions": 0, "iterations": 0}
+        self.work = {"comparisons": 0, "instructions": 0, "identities": 0, "iterations": 0}
         self.measured: list[dict[str, int]] = []
-        self.calls: dict[Any, list[tuple[Any, int]]] = {}
 
     def counted(self, base: type) -> Any:
         """``base`` whose equality is counted."""
@@ -173,46 +169,54 @@ class _StageWork:
                 return base.__eq__(self, other)
         return Counted
 
-    def lanes(self, cards: Any) -> Any:
-        """``cards`` whose traversal is counted as far as it gets."""
-        work = self.work
+    def _comparing(self, native: Any) -> Any:
+        def compare(a: Any, b: Any) -> bool:
+            self.work["identities"] += 1
+            return native(a, b)
+        return compare
 
-        class Lanes(tuple):
-            def __iter__(self) -> Iterator[Any]:
-                for lane in super().__iter__():
-                    work["iterations"] += 1
-                    yield lane
-        return Lanes(cards)
+    def _drawing(self, native: Any) -> Any:
+        def drawn(source: Any) -> Iterator[Any]:
+            for item in source:
+                self.work["iterations"] += 1
+                yield item
+
+        class Drawing(native):
+            def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+                return super().__new__(cls, *[drawn(a) if hasattr(a, "__iter__") else a for a in args], **kwargs)
+        return Drawing
+
+    @contextmanager
+    def _counting_natives(self) -> Iterator[None]:
+        """Swap in counting equivalents, also under every name a `factonio` module imported a native as."""
+        swaps = [(native, self._comparing(native)) for native in (operator.is_, operator.is_not)]
+        swaps += [(native, self._drawing(native)) for native in self.BUILDERS]
+        modules = [builtins, itertools, operator, *(m for name, m in sys.modules.items() if name.startswith("factonio."))]
+        found = [(module, name, counting) for module in modules for name, value in vars(module).items()
+                 for native, counting in swaps if value is native]
+        with ExitStack() as patches:
+            for target in found:
+                patches.enter_context(mock.patch.object(*target))
+            yield
 
     def _step(self, *_: Any) -> None:
         self.work["instructions"] += 1
 
-    def _call(self, code: Any, offset: int, _func: Any, arg: Any) -> None:
-        self.calls[code, offset] = _left(arg) if isinstance(arg, Iterator) else []
-
-    def _returned(self, code: Any, offset: int, *_: Any) -> None:
-        self.work["iterations"] += sum(left - operator.length_hint(it, 0)
-                                       for it, left in self.calls.pop((code, offset), ()))
-
-    def run(self, unit: Any, plan: Any, *args: Any) -> Any:
-        monitoring, events = sys.monitoring, sys.monitoring.events
+    def run(self, *args: Any) -> Any:
+        monitoring, step = sys.monitoring, sys.monitoring.events.INSTRUCTION
         tool = next(i for i in range(6) if monitoring.get_tool(i) is None)  # beside a coverage tracer, never over it
-        callbacks = {events.INSTRUCTION: self._step, events.CALL: self._call, events.C_RETURN: self._returned}
-        plan = (*plan[:-1], plan[-1]._replace(active=self.lanes(plan[-1].active)))
-        self.work.update(dict.fromkeys(self.work, 0))
-        self.calls.clear()
-        monitoring.use_tool_id(tool, "ai-stage-work")
-        try:
-            for event, callback in callbacks.items():
-                monitoring.register_callback(tool, event, callback)
-            monitoring.set_events(tool, events.INSTRUCTION | events.CALL)  # CALL brings C_RETURN
-            return self.stage(unit, plan, *args)
-        finally:
-            monitoring.set_events(tool, 0)
-            for event in callbacks:
-                monitoring.register_callback(tool, event, None)
-            monitoring.free_tool_id(tool)
-            self.measured.append(dict(self.work))
+        with self._counting_natives():
+            self.work.update(dict.fromkeys(self.work, 0))
+            monitoring.use_tool_id(tool, "ai-stage-work")
+            try:
+                monitoring.register_callback(tool, step, self._step)
+                monitoring.set_events(tool, step)
+                return self.stage(*args)
+            finally:
+                monitoring.set_events(tool, 0)
+                monitoring.register_callback(tool, step, None)
+                monitoring.free_tool_id(tool)
+                self.measured.append(dict(self.work))
 
 
 class TestRecordedSpecialistRounds(unittest.TestCase):
@@ -502,6 +506,10 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
         from factonio.projections import workstream_units as wu, workstreams as ws
         from tests.test_v2_workstreams import PANEL, _facts
 
+        control = _StageWork(lambda lanes: None in filter(partial(operator.is_, None), lanes))
+        control.run(tuple(range(64)))
+        self.assertEqual([control.measured[0][kind] for kind in ("identities", "iterations")], [64, 64],
+                         "the observer sees a scan inside C, which the real stage has none of")
         watch = _StageWork(wu._ai_stage)
         key, row, name = watch.counted(int), watch.counted(dict), watch.counted(str)
         for phase, other in (("verify-code", "verify-behavior"), ("verify-behavior", "verify-code")):
@@ -526,7 +534,6 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                                      sorted(c["id"] for c in cards))
             small, large = watch.measured  # one stage run per size
             self.assertGreater(small["instructions"], 64, "the observer saw the stage's work")
-            self.assertGreaterEqual(small["iterations"], 64, "the observer saw the lanes traversed")
             # Linear work at most doubles with the panel; 64 more steps forgive a shortcut. A scan per Card adds thousands.
             for kind in small:
                 with self.subTest(phase=phase, work=kind):
