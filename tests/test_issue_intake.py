@@ -17,6 +17,7 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import _cli, _register
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -354,6 +355,22 @@ class TestDedupAndLinkedPrs(unittest.TestCase):
             ]
             res = detect_duplicates_and_linked_prs(_issue(7), repo_slug="acme-sample", full_repo="acme/sample", open_prs=prs)
             self.assertEqual([p["number"] for p in res["linked_prs"]], [23, 24])
+
+
+class TestIssueKeys(unittest.TestCase):
+    def test_long_repository_separates_issue_starts(self) -> None:
+        repo = "org/" + "a" * 60
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, repo)
+            run = _cli()
+            keys = []
+            for number in ("1", "2"):
+                code, out, err = run("start", repo, "Fix issue", "--issue", number, "--json")
+                self.assertEqual(code, 0, (out, err))
+                result = json.loads(out)
+                self.assertTrue(result["ok"])
+                keys.append(result["workstream"])
+            self.assertNotEqual(keys[0], keys[1])
 
 
 class TestEnvironmentTranslation(unittest.TestCase):
