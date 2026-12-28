@@ -1,0 +1,32 @@
+{
+  "report": [
+    {"id": "report-unicode-tail", "layout": "compact", "pad": "ñ", "size": 8051, "field": "batch", "tail": {"batch": "B-492"}, "expect": "found \"B-492\""},
+    {"id": "report-wide-line", "layout": "compact", "pad": "x", "size": 16384, "field": "total", "tail": {"total": 5178}, "expect": "found 5178"},
+    {"id": "report-indented-pages", "layout": "indent", "rows": 2400, "field": "total", "tail": {"total": 0}, "expect": "found 0"},
+    {"id": "report-null", "layout": "compact", "pad": "ñ", "size": 8051, "field": "owner", "tail": {"owner": null}, "expect": "found null"},
+    {"id": "report-absent", "layout": "compact", "pad": "x", "size": 16384, "field": "region", "tail": {"total": 1}, "expect": "absent"},
+    {"id": "report-short", "layout": "compact", "pad": "x", "size": 32, "field": "count", "tail": {"count": 63}, "expect": "found 63"},
+    {"id": "report-corrupt-suffix", "layout": "compact", "pad": "x", "size": 16384, "head": {"total": 7}, "field": "total", "tail": {"end": true}, "suffix": "}", "expect": "refused"},
+    {"id": "report-duplicate-key", "layout": "compact", "pad": "x", "size": 16384, "head": {"total": 7}, "field": "total", "tail": {"end": true}, "suffix_member": "\"total\":8", "expect": "refused"},
+    {"id": "report-partial", "layout": "compact", "pad": "x", "size": 16384, "field": "region", "tail": {"total": 1}, "partial": true, "expect": "refused"},
+    {"id": "report-restricted", "layout": "compact", "pad": "x", "size": 16384, "field": "total", "tail": {"total": 1, "nested": {"password": "synthetic-value"}}, "expect": "refused"}
+  ],
+  "runner": [
+    {"id": "runner-project-python", "target": "checks.Browser.test_opens", "probe": true, "expect": "passed"},
+    {"id": "runner-assertion-fails", "target": "checks.Browser.test_wrong", "expect": "failed"},
+    {"id": "runner-skip-only", "target": "checks.Browser.test_skipped", "expect": "unverified: skipped"},
+    {"id": "runner-no-cases", "target": "checks.Empty", "expect": "unverified: no cases ran"},
+    {"id": "runner-missing-package", "target": "checks.Extra.test_extra", "expect": "unavailable: package"},
+    {"id": "runner-browser-launch", "target": "checks.Browser.test_opens", "browser": "broken", "expect": "unavailable: browser launch"},
+    {"id": "runner-no-python", "target": "checks.Browser.test_opens", "python": "missing", "expect": "unavailable: interpreter"}
+  ],
+  "statistics": [
+    {"id": "stats-code-check", "role": "code", "note": ["gh", "pr", "diff", "42", "--stat"], "total": 2, "expect": "complete"},
+    {"id": "stats-partial-listing", "role": "code", "note": ["gh", "pr", "diff", "42", "--stat"], "total": 3, "expect": "incomplete"},
+    {"id": "stats-behavior-check", "role": "behavior", "note": ["gh", "pr", "diff", "42", "--stat"], "total": 2, "expect": "declined"}
+  ],
+  "change": {
+    "repo": "demo/shelf", "number": 42,
+    "files": [{"path": "shelf/sort.py", "additions": 12, "deletions": 3}, {"path": "README.md", "additions": 1, "deletions": 0}]
+  }
+}

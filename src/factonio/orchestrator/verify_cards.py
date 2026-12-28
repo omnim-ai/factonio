@@ -84,11 +84,14 @@ def diff_card_body(
     unit_line: str = "",
     local_only: bool = False,
     diff_command: Optional[str] = None,
+    stats_command: Optional[str] = None,
     prior_line: str = "",
 ) -> str:
     # Code Check: sees spec + approved design (if any) + PR diff; NEVER given holdout_dir.
     design_line = f"- Approved Design directory: `{design_dir}`\n" if design_dir else ""
     design_note = f" and `{design_dir}`" if design_dir else ""
+    stats_line = (f"- Added and deleted lines per file, if you need them: `{stats_command}` (complete only when `files` has "
+                  f"`changedFiles` rows; it never replaces the diff audit)\n") if stats_command else ""
     if local is not None:
         branch, base, sha = local["branch"], local["base_branch"], local["head_sha"]
         cmds = local_verify_commands(repo_path, local)
@@ -127,7 +130,8 @@ def diff_card_body(
         f"{prior_line}"
         f"{panel_line}"
         f"- Specification: `{spec_path}`\n"
-        f"{design_line}\n"
+        f"{design_line}"
+        f"{stats_line}\n"
         f"## Information Barrier\n"
         f"Audit the Change diff (`{diff_command or f'git -C {shlex.quote(repo_path)} diff'}`) against `{spec_path}`"
         f"{design_note}. "
@@ -139,11 +143,13 @@ def diff_card_body(
 
 def diff_forge_kwargs(repo: Mapping[str, Any], change_id: Optional[int] = None) -> dict[str, Any]:
     """Code Check card kwargs for the repository's forge: local-only diffs and the forge's own diff command for
-    ``change_id`` (`ForgeAdapter.card_snippets`: ``gh pr diff`` / ``glab mr diff``, host-pinned)."""
-    diff = None
-    if change_id is not None and not is_local_only_repo(repo):
-        diff = repo_forge(repo).card_snippets(repo_identity(repo), change_id=change_id).view_diff or None
-    return {"local_only": is_local_only_repo(repo), "diff_command": diff}
+    ``change_id`` (`ForgeAdapter.card_snippets`: ``gh pr diff`` / ``glab mr diff``, host-pinned), plus ``stats_command``
+    where the forge has one."""
+    if change_id is None or is_local_only_repo(repo):
+        return {"local_only": is_local_only_repo(repo), "diff_command": None}
+    snippets = repo_forge(repo).card_snippets(repo_identity(repo), change_id=change_id)
+    stats = {"stats_command": snippets.view_file_stats} if snippets.view_file_stats else {}
+    return {"local_only": False, "diff_command": snippets.view_diff or None, **stats}
 
 
 def bb_acceptance_line(spec_path: Path, acceptance_path: Optional[Path]) -> str:

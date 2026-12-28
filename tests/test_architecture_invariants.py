@@ -1404,7 +1404,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "workstream_modes", "workstream_done", "done_duplicate_side_card", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
               "workstream_pause_resume", "workstream_pause_forge", "intervention_resume_environment", "guarded_resume",
               "guarded_resume_host", "status_native", "sdk_native_reads", "sdk_host_native",
-              "native_isolation", "native_boundaries",
+              "native_isolation", "native_boundaries", "worker_execution",
               "archived_workstream_creation", "archived_workstream_admission",
               "findings_ledger", "first_attempt_handoff", "verify_reports", "verify_identity", "verify_reuse", "retry_limit", "retry_continuation", "retry_continuation_binding", "retry_continuation_owner", "retry_continuation_proof", "replacement_pr_repeat", "correction_source_run", "repeat_verdict_parity", "quick_retry_decision", "non_code_findings",
               "design_decision_wake",
