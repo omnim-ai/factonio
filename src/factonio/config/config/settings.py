@@ -352,32 +352,27 @@ def _atomic_write_text(target: Path, text: str, *, prefix: str) -> None:
                 os.unlink(tmp_path)
 
 
+def _own_mapping(value: Any, where: str) -> dict[str, Any]:
+    """A copy of the mapping ``value`` ({} when missing or null), so a YAML alias elsewhere never sees our update."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"config.yaml: {where} must be a mapping; correct it before saving Factonio settings")
+    return dict(value)
+
+
 def write_settings(target: Path, remaining: Mapping[str, Any]) -> None:
+    """Merge ``remaining`` into the Factonio settings of ``target``; a ``ValueError`` leaves the file untouched when
+    the document or a level on the ``plugins.entries.factonio.settings`` path is neither null nor a mapping."""
     from hermes_yaml import safe_dump, safe_load
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    data: dict[str, Any] = {}
-    if target.is_file():
-        loaded = safe_load(target.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            data = loaded
-
-    plugins = data.setdefault("plugins", {})
-    if not isinstance(plugins, dict):
-        plugins = {}
-        data["plugins"] = plugins
-    entries = plugins.setdefault("entries", {})
-    if not isinstance(entries, dict):
-        entries = {}
-        plugins["entries"] = entries
-    entry = entries.setdefault(PLUGIN_ID, {})
-    if not isinstance(entry, dict):
-        entry = {}
-        entries[PLUGIN_ID] = entry
-    settings = entry.setdefault("settings", {})
-    if not isinstance(settings, dict):
-        settings = {}
-        entry["settings"] = settings
+    data = _own_mapping(safe_load(target.read_text(encoding="utf-8")) if target.is_file() else None, "the document")
+    settings, where = data, ""
+    for key in ("plugins", "entries", PLUGIN_ID, "settings"):
+        where = f"{where}.{key}".lstrip(".")
+        settings[key] = _own_mapping(settings.get(key), where)
+        settings = settings[key]
 
     for key, value in remaining.items():
         settings[key] = copy.deepcopy(value)
