@@ -4,6 +4,7 @@ the archived-card read projection and the `trail --audit` resolving results."""
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import hashlib
 import io
@@ -14,6 +15,8 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
@@ -1067,6 +1070,87 @@ class TestCloseViaForge(_Base):
         self.assertEqual(_rows("close_change")[-1]["evidence"]["gate"]["check"], "local_only")
 
 
+class _LookupWatch:
+    """What each decision's resolver lookup reaches in the real index, noted before any filter can discard it.
+    Building the index is not a lookup; reading it outside every lookup is noted under ``None``."""
+
+    def __init__(self, audit: Any) -> None:
+        self.audit = audit
+        self.at: Optional[str] = None  # the decision being looked up
+        self.positioning = False
+        self.reached: list[tuple[Optional[str], str]] = []  # (decision, workstream of the bucket or resolver)
+        self.visits: Counter[Optional[str]] = Counter()
+        self.compared: Counter[Optional[str]] = Counter()
+
+    def see(self, r: Any) -> Any:
+        self.reached.append((self.at, r.scope[0]))
+        self.visits[self.at] += not self.positioning
+        return r
+
+    @contextlib.contextmanager
+    def patches(self) -> Iterator[None]:
+        audit = self.audit
+        index, findings, same, bisected = (audit._active_resolvers, audit._row_findings, audit._same_target,
+                                           bisect.bisect_right)
+
+        def looking_up(raw: Any, *a: Any) -> Any:
+            self.at = raw["id"]
+            try:
+                return findings(raw, *a)
+            finally:
+                self.at = None
+
+        def position(*a: Any, **kw: Any) -> int:  # finding the first later row examines no candidate
+            self.positioning = True
+            try:
+                return bisected(*a, **kw)
+            finally:
+                self.positioning = False
+
+        def comparing(*a: Any) -> bool:
+            self.compared[self.at] += 1
+            return same(*a)
+
+        with mock.patch.object(audit, "_active_resolvers", lambda *a: _WatchedIndex(self, index(*a))), \
+                mock.patch.object(audit, "_row_findings", looking_up), \
+                mock.patch.object(audit, "_same_target", comparing), \
+                mock.patch.object(bisect, "bisect_right", position):
+            yield
+
+
+class _WatchedRows(Sequence[Any]):
+    """One bucket or a slice of it. Not a ``list``: C code cannot copy or scan it past the watch."""
+
+    def __init__(self, watch: _LookupWatch, rows: Any) -> None:
+        self.watch, self.rows, self.kind = watch, rows, getattr(rows, "kind", None)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __iter__(self) -> Iterator[Any]:
+        return map(self.watch.see, self.rows)
+
+    def __getitem__(self, i: Any) -> Any:
+        return _WatchedRows(self.watch, self.rows[i]) if isinstance(i, slice) else self.watch.see(self.rows[i])
+
+
+class _WatchedIndex(Mapping[str, Any]):
+    def __init__(self, watch: _LookupWatch, index: dict[str, Any]) -> None:
+        self.watch, self.index = watch, {ws: _WatchedRows(watch, rows) for ws, rows in index.items()}
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+    def __iter__(self) -> Iterator[str]:
+        for ws in self.index:
+            self.watch.reached.append((self.watch.at, ws))
+            yield ws
+
+    def __getitem__(self, ws: str) -> Any:
+        self.watch.reached.append((self.watch.at, ws))
+        return self.index[ws]
+
+
 class TestResolvingResults(unittest.TestCase):
     def test_archiving_rows_cover_listed_cards_and_only_successful_ones_their_prs(self):
         from factonio.trail.audit import _archived_scope
@@ -1186,33 +1270,37 @@ class TestResolvingResults(unittest.TestCase):
         from factonio.trail import audit
 
         n, k = 12, 3
+        failures: list[dict[str, Any]] = []
         with isolated_hermes_home(), _no_worker_env():
             for i in range(n):
                 ws = f"ws-{i}"
-                trail.log_decision("mechanical_verify", workstream=ws, repo_slug=REPO, phase="verify", card_id=f"t_{i}",
-                                   why="blocked", evidence={"pr_number": 1}, result="fail")
+                failures.append(trail.log_decision(
+                    "mechanical_verify", workstream=ws, repo_slug=REPO, phase="verify", card_id=f"t_{i}",
+                    why="blocked", evidence={"pr_number": 1}, result="fail"))
                 for _ in range(k):  # later passes for another PR: each is a same-workstream candidate that never closes
                     trail.log_decision("verify_diff", workstream=ws, repo_slug=REPO, phase="verify", card_id=f"t_{i}",
                                        why="passed", evidence={"pr_number": 2}, result="pass")
-            iterated: list[int] = []
+            owner = {row["id"]: row["workstream"] for row in failures}
+            local = Counter({row["id"]: k for row in failures})  # each failure's own later passes
 
-            class _Counting(list):
-                def __iter__(self) -> Iterator[Any]:
-                    for r in super().__iter__():
-                        iterated.append(1)
-                        yield r
+            def check(expected: list[str]) -> None:
+                watch = _LookupWatch(audit)
+                with watch.patches(), mock.patch.object(audit, "_scope_resolves", wraps=audit._scope_resolves) as scope:
+                    self.assertEqual(self._unclosed(trail.audit_trail_evidence()), expected)
+                self.assertEqual({d for d, _ in watch.reached}, set(owner), "the observer saw every failure's lookup")
+                self.assertEqual([(d, ws) for d, ws in watch.reached if owner.get(d) != ws], [],
+                                 "a lookup reaches only its own workstream's resolvers")
+                self.assertEqual(watch.visits - local, Counter(), "a lookup visits each local candidate at most once")
+                self.assertEqual(watch.compared - local, Counter(), "a lookup compares each local candidate at most once")
+                self.assertEqual(scope.call_count, 0, "a failure is matched by its exact target only")
 
-            real = audit._active_resolvers
-
-            def counting_index(*a: Any) -> dict[str, list[Any]]:
-                return {ws: _Counting(rs) for ws, rs in real(*a).items()}
-
-            with mock.patch.object(audit, "_active_resolvers", side_effect=counting_index), \
-                    mock.patch.object(audit, "_same_target", wraps=audit._same_target) as same, \
-                    mock.patch.object(audit, "_scope_resolves", wraps=audit._scope_resolves) as scope:
-                self.assertEqual(len(self._unclosed(trail.audit_trail_evidence())), n)
-            self.assertEqual((same.call_count, scope.call_count, len(iterated)), (n * k, 0, n * k),
-                             "each escalation visits only its own workstream's resolvers, never all n * k")
+            ids = list(owner)
+            check(ids)
+            # A real later pass for one workstream's own PR closes that failure alone, at the cost of its one extra row.
+            trail.log_decision("verify_diff", workstream="ws-5", repo_slug=REPO, phase="verify", card_id="t_5",
+                               why="passed", evidence={"pr_number": 1}, result="pass")
+            local[ids[5]] += 1
+            check(ids[:5] + ids[6:])
 
 
 # --- CLI ------------------------------------------------------------------------------------------------

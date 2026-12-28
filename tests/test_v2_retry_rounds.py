@@ -421,35 +421,70 @@ class TestRecordedSpecialistRounds(unittest.TestCase):
                 self.assertEqual(detail["units"][0]["retry_summary"]["reruns"], n)
 
     def test_ai_stage_timing_avoids_quadratic_panel_lane_identity_scans(self):
-        import dis
-        import types
         from factonio.projections import workstream_units as wu, workstreams as ws
         from tests.test_v2_workstreams import PANEL, _facts
 
-        def _codes(code):
-            yield code
-            for v in code.co_consts:
-                if isinstance(v, types.CodeType):
-                    yield from _codes(v)
+        work = {"comparisons": 0, "instructions": 0}
+        measured: list[dict[str, int]] = []
 
-        watched = {c for c in _codes(wu._ai_stage.__code__)
-                   if any(i.opname == "IS_OP" for i in dis.get_instructions(c))}
-        self.assertEqual(watched, set())
+        def _counted(base: type) -> Any:
+            """``base`` whose equality is counted, so a membership scan that runs inside C is seen too."""
+            class Counted(base):
+                __hash__ = base.__hash__
+
+                def __eq__(self, other):
+                    work["comparisons"] += 1
+                    return base.__eq__(self, other)
+            return Counted
+
+        def _step(*_: Any) -> None:
+            work["instructions"] += 1
+
+        key, row, name = _counted(int), _counted(dict), _counted(str)
+        stage, monitoring = wu._ai_stage, sys.monitoring
+        tool = next(i for i in range(6) if monitoring.get_tool(i) is None)  # beside a coverage tracer, never over it
+
+        def _observed(*args: Any) -> Any:
+            """The real stage; every bytecode instruction it runs, helpers included, counts: an ``is`` scan has no
+            equality to count."""
+            monitoring.use_tool_id(tool, "ai-stage-work")
+            work.update(comparisons=0, instructions=0)
+            try:
+                monitoring.register_callback(tool, monitoring.events.INSTRUCTION, _step)
+                monitoring.set_events(tool, monitoring.events.INSTRUCTION)
+                return stage(*args)
+            finally:
+                monitoring.set_events(tool, 0)
+                monitoring.register_callback(tool, monitoring.events.INSTRUCTION, None)
+                monitoring.free_tool_id(tool)
+                measured.append(dict(work))
+
         for phase, other in (("verify-code", "verify-behavior"), ("verify-behavior", "verify-code")):
-            with self.subTest(phase=phase):
-                n = 64
-                cards = [_card("t_b1", "build", "done", T0, pr=_pr())]
-                for i in range(n):
-                    vendor = "openai" if i % 2 else "anthropic"
-                    cards.append(_card(f"t_l{i}", phase if i > 1 else other, "done", T0 + i + 10, pr=_pr(), parents=["t_b1"],
-                                       verdict="pass", panel_id=PANEL, panel_vendor=vendor, vendor=vendor))
-                attempts = ws.card_attempts(cards, {c["id"]: [(c["created_at"] + 1, c["created_at"] + 4)]
-                                                    for c in cards})
-                detail = ws.project_workstream(_facts(cards, attempts=attempts))
-                self.assertEqual(detail["units"][0]["stage_flow"][2]["status"], "pending")
-                self.assertIsNotNone(detail["units"][0]["stage_flow"][2]["started_ms"])
-                self.assertIsNotNone(detail["units"][0]["stage_flow"][2]["ended_ms"])
-                self.assertEqual(len(detail["units"][0]["rounds"][0]["cards"]), n + 1)
+            measured.clear()
+            for n in (64, 128):
+                with self.subTest(phase=phase, lanes=n):
+                    cards = [row(_card(name("t_b1"), "build", "done", T0, pr=_pr()))]
+                    for i in range(n):
+                        vendor = "openai" if i % 2 else "anthropic"
+                        cards.append(row(_card(name(f"t_l{i}"), phase if i > 1 else other, "done", T0 + i + 10, pr=_pr(),
+                                               parents=["t_b1"], verdict="pass", panel_id=PANEL, panel_vendor=vendor,
+                                               vendor=vendor)))
+                    attempts = ws.card_attempts(cards, {c["id"]: [(c["created_at"] + 1, c["created_at"] + 4)]
+                                                        for c in cards})
+                    with mock.patch.object(wu, "_ai_stage", _observed), \
+                            mock.patch.object(wu, "id", lambda o: key(id(o)), create=True):
+                        detail = ws.project_workstream(_facts(cards, attempts=attempts))
+                    ai = detail["units"][0]["stage_flow"][2]
+                    self.assertEqual((ai["status"], ai["started_ms"], ai["ended_ms"]),
+                                     ("pending", (T0 + 11) * 1000, (T0 + n + 13) * 1000))
+                    self.assertEqual(sorted(c["id"] for c in detail["units"][0]["rounds"][0]["cards"]),
+                                     sorted(c["id"] for c in cards))
+            small, large = measured  # one stage run per size
+            self.assertGreater(small["instructions"], 64, "the observer saw the stage's work")
+            # Linear work at most doubles with the panel; 64 more steps forgive a shortcut. A scan per Card adds thousands.
+            for kind in small:
+                with self.subTest(phase=phase, work=kind):
+                    self.assertLessEqual(large[kind], 2 * small[kind] + 64, f"{kind} grew faster than the panel")
 
     def test_later_specialist_pass_against_different_base_does_not_repaint_earlier_round(self):
         from datetime import datetime, timezone
