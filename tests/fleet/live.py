@@ -11,6 +11,7 @@ from fixtures import CASES, Trial, context, load, spec, wrap
 
 MODEL = "gpt-6.3-astra"
 PROVIDER = "openai-codex"
+PROVIDERS = {MODEL: PROVIDER, "claude-opus-5-6": "anthropic"}
 SMOKE = ["route", "wide", "outside", "context", "spent", "missed-watch"]
 DECISIONS = load("decisions.json")
 TASKS = {c["id"]: c for c in CASES + load("waits.json") + DECISIONS}
@@ -80,13 +81,13 @@ class Status:
         return data == {key: self.c[key] for key in ("state", "action")}
 
 
-def respond(messages, tools, usage):
+def respond(messages, tools, usage, model=MODEL):
     from agent.auxiliary_client import call_llm
 
     route = {}
     response = call_llm(
-        provider=PROVIDER,
-        model=MODEL,
+        provider=PROVIDERS[model],
+        model=model,
         messages=messages,
         tools=tools or None,
         timeout=45,
@@ -95,8 +96,8 @@ def respond(messages, tools, usage):
     )
     u = response.usage
     if (
-        response.model != MODEL
-        or route.get("provider") != PROVIDER
+        response.model != model
+        or route.get("provider") != PROVIDERS[model]
         or not u.prompt_tokens
         or u.total_tokens != u.prompt_tokens + u.completion_tokens
     ):
@@ -107,13 +108,13 @@ def respond(messages, tools, usage):
     return response.choices[0].message
 
 
-def play(task, prompt, usage, limit):
+def play(task, prompt, usage, limit, model=MODEL):
     messages = [
         dict(role="system", content=prompt + task.extra),
         dict(role="user", content=task.goal),
     ]
     for _ in range(limit):
-        m = respond(messages, task.tools, usage)
+        m = respond(messages, task.tools, usage, model)
         if not m.tool_calls:
             return task.score(m.content or "")
         if not task.tools or len(m.tool_calls) > 4:

@@ -456,7 +456,12 @@ class Lab(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Lab)
-    results = unittest.TextTestRunner(verbosity=2).run(suite)
-    if not results.wasSuccessful() or results.skipped or results.testsRun < 20:
+    from transfer_contracts import TransferLab
+
+    load_cases = unittest.defaultTestLoader.loadTestsFromTestCase
+    original, transfer = load_cases(Lab), load_cases(TransferLab)
+    # Separate floors, so additions cannot hide a lost original contract.
+    enough = original.countTestCases() >= 26 and transfer.countTestCases() >= 20
+    results = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([original, transfer]))
+    if not enough or not results.wasSuccessful() or results.skipped or results.testsRun < 46:
         raise SystemExit(1)
