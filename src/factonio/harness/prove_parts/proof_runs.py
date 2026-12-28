@@ -120,9 +120,10 @@ def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key
 
 
 def mutation_proof_error(name: str, res: dict[str, Any]) -> Optional[str]:
-    """Why a `mutation_proof` run proves nothing: it passed (vacuous) or could not run (timeout, 126, 127)."""
+    """Why a `mutation_proof` run proves nothing: it passed (vacuous) or could not run (timeout, signal,
+    126, 127)."""
     code = res["exit_code"]
-    if res["timed_out"] or code is None or code in ENV_EXIT_CODES:
+    if res["timed_out"] or code is None or code < 0 or code in ENV_EXIT_CODES:
         why = "timed out" if res["timed_out"] else f"exit {code}"
         return f"formal_spec {name!r} mutation_proof could not run ({why})"
     if code == 0:
@@ -169,7 +170,7 @@ def sensitivity_verdict(positive: dict[str, Any], negative: Optional[dict[str, A
         return {"ok": False, "vacuous": False, "unrunnable": True,
                 "errors": ["the negative control result is missing: it proves nothing (unrunnable probe)"]}
     code = negative["exit_code"]
-    if negative["timed_out"] or code is None or code in ENV_EXIT_CODES:
+    if negative["timed_out"] or code is None or code < 0 or code in ENV_EXIT_CODES:
         why = "timed out" if negative["timed_out"] else f"exit {code}"
         return {"ok": False, "vacuous": False, "unrunnable": True,
                 "errors": [f"the negative control could not run ({why}): it proves nothing (unrunnable probe)"]}
@@ -197,8 +198,8 @@ def prove_probe_sensitivity(
 ) -> dict[str, Any]:
     """Prove a verification probe is sensitive: ``command`` (positive control) must exit 0 on the checkout and
     ``negative_command`` (the same check with a fault injected) must exit with a real nonzero code. Exit 0 is
-    flagged ``vacuous``; 126 / 127 / a timeout ``unrunnable``. Both run in place: the repo is never copied and
-    nothing here writes to it."""
+    flagged ``vacuous``; 126 / 127 / a signal / a timeout ``unrunnable``. Both run in place: the repo is never copied
+    and nothing here writes to it."""
     target = resolve_repo(repo_spec)
     root: Path = target["path"]
     cmd = validate_command(command, "command")

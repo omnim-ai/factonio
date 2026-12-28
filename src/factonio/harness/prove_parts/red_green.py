@@ -62,11 +62,11 @@ def overlay_test_files(root: Path, worktree: Path, rels: list[str]) -> None:
 
 
 def red_failure_error(res: dict[str, Any]) -> Optional[str]:
-    """Why a base-ref run is no red proof (it passed, timed out or could not run), else None."""
+    """Why a base-ref run is no red proof (it passed, timed out, was signalled or could not run), else None."""
     code = res["exit_code"]
     if res["timed_out"]:
         return "the command timed out at the base (no real failure observed)"
-    if code is None or code in ENV_EXIT_CODES:
+    if code is None or code < 0 or code in ENV_EXIT_CODES:
         return f"the command could not run at the base (exit {code})"
     if code == 0:
         return "the command already passes at the base: the test does not prove the change"
