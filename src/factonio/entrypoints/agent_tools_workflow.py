@@ -17,6 +17,7 @@ from ..config.config import (
     resolve_design_provider,
     strict_merge_method,
 )
+from ..foundation.validators import canonical_workstream_mode
 from ..foundation.vocabulary import ARENA_TARGETS, FORGE_IDS, HOOK_KINDS, WORKSTREAM_MODES
 from .agent_tools_schemas import RERUN_SPECIALIST_DESCRIPTION, RERUN_SPECIALIST_PARAMETERS
 from .agent_tools_common import (
@@ -29,8 +30,10 @@ from .agent_tools_common import (
     passthrough,
     present,
     refusal_fields,
+    refuse_problems,
     strict_bool,
     strict_int,
+    text_problems,
     ToolSpec,
     UNIT_SCHEMA,
 )
@@ -180,9 +183,13 @@ def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 
     if "kind" in args:
         raise ValueError("kind is no longer accepted: pass mode.")
+    problems = text_problems(START_TOOL.parameters, args)
+    if canonical_workstream_mode(args.get("mode", "feature")) is None:
+        problems.append(f"mode must be one of {', '.join(map(repr, WORKSTREAM_MODES))}; omit it for 'feature'")
+    refuse_problems(problems)
     return start_workstream(
-        str(args["repo"]),
-        str(args["request"]),
+        args["repo"],
+        args["request"],
         mode=args.get("mode", "feature"),
         title=args.get("title"),
         issue_number=args.get("issue_number"),
@@ -197,7 +204,8 @@ def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 START_TOOL = ToolSpec(
     name="factonio_start",
     description=(
-        "Start a Factonio software factory Workstream on a registered GitHub Repository. Creates the initial "
+        "Start a Workstream: needs repo and request (the goal or problem). "
+        "`repo` is a registered Repository; an issue title or number does not replace `request`. Creates the initial "
         "Define Card (or a direct Build Card for quick Workstreams) on the dedicated `factonio` "
         "worker profile with the configured Phase model. Workstream Modes: feature, bug, quick, refactor "
         "(behavior-preservation pins), perf (baseline, target, workload and reproducible before/after benchmark), "
@@ -207,7 +215,8 @@ START_TOOL = ToolSpec(
         "type": "object",
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-            "request": {"type": "string", "description": "Full problem statement, goal, or issue context."},
+            "request": {"type": "string", "description": "Full problem statement or goal; an issue title or number does not "
+                        "replace it."},
             "mode": {"type": "string", "enum": list(WORKSTREAM_MODES), "default": "feature"},
             "title": {"type": "string", "description": "Short Workstream title."},
             "issue_number": {"type": "integer", "description": "Optional GitHub issue number."},

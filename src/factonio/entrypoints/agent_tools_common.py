@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import REASONING_EFFORT_LEVELS
 
 
@@ -57,6 +58,59 @@ class ToolSpec:
 
     def schema(self) -> dict[str, Any]:
         return {"name": self.name, "description": self.description, "parameters": self.parameters}
+
+
+def text_problems(parameters: Mapping[str, Any], args: Mapping[str, Any]) -> list[str]:
+    """What is wrong with the ``required`` text arguments of a registered schema: each one omitted, or not a nonblank
+    string, with its registered description. Never the submitted value."""
+    problems = []
+    for name in parameters["required"]:
+        value, meaning = args.get(name), parameters["properties"][name]["description"].rstrip(".")
+        if name not in args:
+            problems.append(f"{name} required ({meaning})")
+        elif not isinstance(value, str) or not value.strip():
+            problems.append(f"{name} must be a nonblank string ({meaning})")
+    return problems
+
+
+def flag_problems(args: Mapping[str, Any], *names: str) -> list[str]:
+    """The strict boolean arguments given as anything else, an explicit ``null`` included."""
+    return [f"{name} must be a boolean" for name in names if name in args and not isinstance(args[name], bool)]
+
+
+def slug_problems(args: Mapping[str, Any]) -> list[str]:
+    """A nonblank ``workstream`` that cannot be a slug; `text_problems` reports any other bad one."""
+    value = args.get("workstream")
+    if isinstance(value, str) and value.strip():
+        try:
+            validate_workstream_slug(value)
+        except ValueError as exc:
+            return [str(exc).rstrip(".")]
+    return []
+
+
+def refuse_problems(problems: list[str]) -> None:
+    """One ``ValueError`` naming every problem of an incomplete call, before anything runs."""
+    if problems:
+        raise ValueError("; ".join(problems))
+
+
+def refuse_reserved(args: Mapping[str, Any]) -> None:
+    """Refuse a note that takes or supersedes a reserved system decision, however incomplete it is: such a call must not
+    read as one that only lacks a reason."""
+    from ..trail import get_decision, validate_user_decision
+
+    if isinstance(args.get("decision"), str):
+        try:
+            validate_user_decision(args["decision"])
+        except ValueError:  # its message repeats the submitted label
+            raise ValueError("decision is reserved for Factonio's own system transitions") from None
+    old = args.get("supersedes_id")
+    row = get_decision(old.strip()) if isinstance(old, str) and old.strip() else None
+    try:
+        validate_user_decision(row["decision"] if row else "")
+    except ValueError:
+        raise ValueError("supersedes_id references a reserved system decision and cannot be superseded") from None
 
 
 MODEL_ENTRY_SCHEMA: dict[str, Any] = {

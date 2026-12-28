@@ -20,7 +20,8 @@ _TARGET_SCHEMA: dict[str, Any] = {
 
 
 SPAWN_BUILD_DESCRIPTION = (
-    "Create one scoped Build Card (isolated Worktree) for one Unit in an existing Factonio Workstream, "
+    "Spawn Build Card: needs repo, workstream, title, body (instructions). "
+    "One scoped Card (isolated Worktree) for one Unit of an existing Workstream, "
     "linked to the Specification (`spec.md`) without exposing `holdout/`, using the configured Build model. "
     "Pass `base_branch` (and `stack_parent_change_id`) to Stack the Unit on a parent Change's branch. "
     "For a local-only (`publish_policy: ask`) Retry, pass `seed_branch=<previous attempt branch>` to continue "
@@ -32,9 +33,9 @@ SPAWN_BUILD_PARAMETERS: dict[str, Any] = {
     "type": "object",
     "properties": {
         "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-        "workstream": {"type": "string", "description": "Workstream slug."},
+        "workstream": {"type": "string", "description": "Existing Workstream slug."},
         "title": {"type": "string", "description": "Short Card title."},
-        "body": {"type": "string", "description": "Scoped Unit instructions and acceptance criteria."},
+        "body": {"type": "string", "description": "Unit instructions and acceptance criteria; a Unit slug is no brief."},
         "parents": {"type": "array", "items": {"type": "string"}, "description": "Parent Card ids."},
         "idempotency_key": {"type": "string", "description": "Optional retry-safe key."},
         "base_branch": {
@@ -149,9 +150,17 @@ RERUN_SPECIALIST_PARAMETERS: dict[str, Any] = {
 }
 
 
+# What a gate selector takes: the visible help and the corrections of `agent_tools_delivery` share these words.
+GATE_CHANGE_ID = "one PR or MR number, or a branch of a local-forge Repository"
+GATE_STACK = "a nonempty list of positive PR numbers"
+GATE_TARGET = "integration for a Unit or upstream for the combined release"
+
+
 CHANGE_GATE_DESCRIPTION = (
-    "Check a Change's (GitHub PR, GitLab MR or local branch) live HEAD SHA, draft/mergeable status, review "
-    "threads and CI checks through its forge. Always run before reporting a Change ready or landing it. Reports "
+    "Check a Change's gate: needs repo and change_id or stack_change_ids. "
+    f"Direct delivery: `change_id` is {GATE_CHANGE_ID}; `stack_change_ids` is {GATE_STACK}. A Workstream with an "
+    f"integration branch needs `workstream`, `target` ({GATE_TARGET}) and one `change_id`, never a stack. "
+    "Reads the live HEAD SHA, draft/mergeable status, review threads and CI checks through the forge. Always run before reporting a Change ready or landing it. Reports "
     "`blocker_category` (priority order `conflicts`, `review_threads`, `ci_failed`, `human_approval`, "
     "`ci_pending`), `human_approval` `approval_gates`, `review_automation_running`, `had_previous_passing_ci` "
     "(flake signal), tiered `trunk_drift` and `patch_continuity`; pass `stack_change_ids` to gate a whole "
@@ -164,12 +173,12 @@ CHANGE_GATE_PARAMETERS: dict[str, Any] = {
     "type": "object",
     "properties": {
         "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-        "change_id": {**CHANGE_ID_SCHEMA, "description": CHANGE_ID_SCHEMA["description"] + " (or use "
-                      "stack_change_ids)."},
+        "change_id": {**CHANGE_ID_SCHEMA, "description": f"The Change: {GATE_CHANGE_ID}. Required unless a direct "
+                      "stack_change_ids is given."},
         "stack_change_ids": {
             "type": "array",
             "items": {"type": "integer"},
-            "description": "Gate a stack of Changes (any order; ordered root-to-tip via base/head branches).",
+            "description": f"The stack of Changes: {GATE_STACK}, in any order. Replaces change_id; direct delivery only.",
         },
         "verified_head_sha": {
             "type": "string",
@@ -181,7 +190,8 @@ CHANGE_GATE_PARAMETERS: dict[str, Any] = {
             "description": "Fetch the base branch and PR head into the registered checkout before drift checks.",
         },
         "target": _TARGET_SCHEMA,
-        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
+        "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream); "
+                       "required for one with an integration branch."},
         "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
     },
     "required": ["repo"],
@@ -491,7 +501,8 @@ RESTACK_CHANGE_PARAMETERS: dict[str, Any] = {
 
 
 LOG_DECISION_DESCRIPTION = (
-    "Append a decision to Factonio's append-only trail.db (show-me-your-work): forks, pivots, "
+    "Log a decision: needs decision (short label) and why (the reason). "
+    "Appends to Factonio's append-only trail.db (show-me-your-work): forks, pivots, "
     "verification fixes, gate countersigns, and corrections. Rows are immutable; to correct one, "
     "log a new row with `supersedes_id` set to the old row's id. Factonio's own system decisions (land_change, "
     "spawn_verify, mechanical_verify, the owner's retry_limit_decision, ...) are reserved, and the actor comes from "
@@ -503,7 +514,8 @@ LOG_DECISION_PARAMETERS: dict[str, Any] = {
     "type": "object",
     "properties": {
         "decision": {"type": "string", "description": "Short decision label, e.g. 'pivot_to_wal' or 'countersign_merge'."},
-        "why": {"type": "string", "description": "Plain-language reason a reviewer can audit."},
+        "why": {"type": "string", "description": "Plain-language reason a reviewer can audit; evidence or a "
+                "result does not replace it."},
         "phase": {
             "type": "string",
             "description": "Phase: define, design, build (legacy: implement), verify, gate, merge, escape, retro, or watchdog.",

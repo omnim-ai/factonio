@@ -64,6 +64,8 @@ When these do not prove one Unit, the landing is refused with the reason: exit `
 
 Owner and Orchestrator sessions register all 23 tools below. A `factonio` worker profile or Kanban worker run registers only the worker-safe set (`agent_tools.WORKER_SAFE_TOOLS`: `factonio_change_gate`, `factonio_log_decision`, `factonio_request_intervention`). The [Manual](https://factonio.omnim.ai/docs/reference/agent-tools/#agent-tools) lists them.
 
+An incomplete `factonio_start`, `factonio_spawn_build`, `factonio_log_decision` or `factonio_change_gate` call is refused before it changes anything, and `error` names each missing or invalid argument and what it takes. `factonio_log_decision` requires `why`.
+
 - `factonio_add_repo` — register a GitHub, GitLab or local repository as a Repository and anchor its Hermes Project (optional `forge`, `host`, `local_only` and `max_retries` Retry limit). Ambiguous self-hosted input fails closed.
 - `factonio_update_repo` — update agent-editable per-Repository settings (`merge_method`, `max_retries`, `default_branch`, `design_provider`). Owner-only policy fields, including `integration_*` and `specialist_reviewers`, are refused.
 - `factonio_start` — start a Workstream (`feature`, `bug`, `quick`, behavior-preserving `refactor`, benchmark-checked `perf`, read-only `investigate`, or `escaped_from` for Escaped Regressions). `integration_branch` binds a new Workstream and never changes an existing one. CLI: `hermes factonio start <repo> "<request>" --mode ...`

@@ -29,7 +29,7 @@ from ..foundation.store_kanban import (
 from ..summaries import enqueue_best_effort
 from .. import trail
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
-from ..foundation.validators import make_workstream, validate_workstream_slug
+from ..foundation.validators import canonical_workstream_mode, make_workstream, validate_workstream_slug
 from .contracts import format_journey_section
 from .integration import BuildBase, seed_bound_branch
 from .integration_change import admit_start, prepare_start, registration_held, unchanged_since, unrecorded_undone
@@ -315,8 +315,8 @@ def start_workstream(
     `admit_start`); an existing one keeps the binding it has, and a start naming another is refused with no Card.
     """
     require_board_txn()
-    canon_mode = mode.strip().lower() if isinstance(mode, str) else ""
-    if canon_mode not in WORKSTREAM_MODES:
+    canon_mode = canonical_workstream_mode(mode)
+    if canon_mode is None:
         raise ValueError(f"mode must be one of {', '.join(repr(k) for k in WORKSTREAM_MODES)}, got {mode!r}")
     read_only = canon_mode == "investigate"
     if read_only and skip_define:

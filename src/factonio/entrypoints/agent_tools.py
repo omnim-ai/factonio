@@ -22,9 +22,12 @@ from ..foundation.store_kanban import forge_gate_refusal, resolve_env_workstream
 from ..foundation.vocabulary import contains_holdout_reference, scrub_public
 from ..projections.interventions import parse_run_id
 from ..trail import log_decision
-from .agent_tools_common import json_err, json_ok, passthrough, present, strict_int, ToolSpec
+from .agent_tools_common import (
+    flag_problems, json_err, json_ok, passthrough, present, refuse_problems, refuse_reserved, strict_int, text_problems,
+    slug_problems, ToolSpec,
+)
 from .agent_tools_delivery import (
-    approved_landing, bound_gate, dispatch_delivery, domain_refuses, inspected_restriction, promptable, resolve_call, ResolvedCall,
+    approved_landing, bound_gate, change_problems, dispatch_delivery, domain_refuses, gate_request, promptable, resolve_call, ResolvedCall,
 )
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
@@ -128,20 +131,19 @@ def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if "merge_only" in args:  # present, even null: never an ordinary Build
         raise ValueError("merge_only is not an option of factonio_spawn_build: call factonio_spawn_merge_only_build with "
                          "repo, workstream, idempotency_key and merge_only; nothing was created.")
-    missing = [name for name in ("title", "body") if name not in args]
-    if missing:
-        raise ValueError(f"{' and '.join(missing)} required")
     if "allow_retry_overflow" in args:
         raise ValueError("allow_retry_overflow is no longer accepted: past the Retry limit the owner records a "
                          f"Retry-limit decision with {OWNER_SURFACES}; nothing was created.")
+    refuse_problems([*text_problems(SPAWN_BUILD_PARAMETERS, args), *slug_problems(args),
+                     *flag_problems(args, "allow_closed_workstream")])
     # repro_test_path passes through raw so spawn_build_card fails closed on bad input.
     extra = {**passthrough(args, "repro_test_path", "unit"), **present(args, "allow_closed_workstream", "retry_finding_ids")}
     try:
         return spawn_build_card(
-            str(args["repo"]),
-            str(args["workstream"]),
-            str(args["title"]),
-            str(args["body"]),
+            args["repo"],
+            args["workstream"],
+            args["title"],
+            args["body"],
             parents=args.get("parents"),
             session_id=kwargs.get("session_id"),
             idempotency_key=args.get("idempotency_key"),
@@ -178,7 +180,7 @@ _SPAWN_MERGE_ONLY_BUILD_TOOL = ToolSpec(
 
 def _tool_change_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     """The read-only gate plus ``merge_restriction``: what consent landing still needs, never consent itself."""
-    found = inspected_restriction(args, _trail_context(args)["workstream"], effective_tool_policy)
+    found = gate_request(args, _trail_context(args)["workstream"], effective_tool_policy)
     trail = _domain_trail_kwargs(args, kwargs.get("plugin_ctx"))
     bound = bound_gate(found, args, card_id=trail["card_id"], actor=trail["actor"])
     return bound if bound is not None else {**_inspect_gate(args, **kwargs), **found}
@@ -190,21 +192,18 @@ def _inspect_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     fetch = strict_flag(args, "fetch", False)
     stack_ids = args.get("stack_change_ids")
     if stack_ids:
-        if not isinstance(stack_ids, list):
-            raise ValueError("stack_change_ids must be a list of change numbers")
         return inspect_stack_gate(
             str(args["repo"]), stack_ids, fetch=fetch,
             **_domain_trail_kwargs(args, kwargs.get("plugin_ctx")),
         )
-    if args.get("change_id") is not None:
+    try:
         return inspect_change_gate(
-            str(args["repo"]),
-            args["change_id"],
-            verified_head_sha=args.get("verified_head_sha") or None,
-            fetch=fetch,
+            str(args["repo"]), args["change_id"], verified_head_sha=args.get("verified_head_sha") or None, fetch=fetch,
             **_domain_trail_kwargs(args, kwargs.get("plugin_ctx")),
         )
-    raise ValueError("pass change_id or stack_change_ids")
+    except ValueError:
+        refuse_problems(change_problems(args))  # an id only the domain judged: never repeat it
+        raise
 
 
 _CHANGE_GATE_TOOL = ToolSpec(
@@ -829,11 +828,14 @@ def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if "actor" in args:
         raise ValueError("actor is derived from the runtime context ('worker' or 'orchestrator') and must not be "
                          "supplied")
+    if problems := text_problems(LOG_DECISION_PARAMETERS, args):
+        refuse_reserved(args)
+        refuse_problems(problems)
     evidence = args.get("evidence")
     if isinstance(evidence, str) and evidence.strip():
         evidence = json.loads(evidence)
-    decision, context = str(args.get("decision") or ""), _trail_context(args, kwargs.get("plugin_ctx"))
-    fields: dict[str, Any] = {"repo_slug": args.get("repo"), "phase": args.get("phase"), "why": args.get("why"),
+    decision, context = args["decision"], _trail_context(args, kwargs.get("plugin_ctx"))
+    fields: dict[str, Any] = {"repo_slug": args.get("repo"), "phase": args.get("phase"), "why": args["why"],
                               "evidence": evidence, "result": args.get("result"),
                               "supersedes_id": args.get("supersedes_id"), "reject_reserved": True}
     choice = design_choice(decision, phase=fields["phase"], workstream=context["workstream"],

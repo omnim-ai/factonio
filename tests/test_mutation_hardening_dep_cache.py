@@ -1,6 +1,6 @@
 """Mutation-hardening tests for the `dep_cache` pure core: `validators.validate_dep_cache` and friends,
 `registries` Stack Pack default trees and toolkit entries and `harness.dep_policy` (plan, key, entry verdict, eviction, receipt).
-Also the `harness.schema` hook ``flake_runs`` validation.
+Also the `harness.schema` hook ``flake_runs`` validation and `validators.canonical_workstream_mode`.
 
 Each case pins one boundary or operator a mutant would flip; behavior-level coverage lives in `test_dep_cache.py`.
 """
@@ -502,6 +502,17 @@ class TestJourneyHookRulesHardening(unittest.TestCase):
         clash = hook("second", report=report(journey(id="b"), path="build/b.json"))
         with self.assertRaisesRegex(ValueError, "^hooks 'first' and 'second' both declare journey 'b'$"):
             hs.validate_hooks([first, clash])
+
+
+class TestWorkstreamMode(unittest.TestCase):
+    def test_only_a_known_mode_in_any_case_is_canonical(self) -> None:
+        self.assertEqual([v.canonical_workstream_mode(m) for m in ("bug", " Perf ", "nope", "", None, True, ["bug"])],
+                         ["bug", "perf", None, None, None, None, None])
+
+    def test_a_control_character_is_refused_before_trimming(self) -> None:
+        for mode in ("\tperf", "perf\n", " perf\r ", "\x00perf", "pe\x1brf", "perf\x85", "\u2029perf"):
+            with self.subTest(mode=mode):
+                self.assertIsNone(v.canonical_workstream_mode(mode))
 
 
 if __name__ == "__main__":

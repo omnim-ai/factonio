@@ -659,14 +659,15 @@ class TestMilestoneHooks(unittest.TestCase):
             _register(home, "acme/api")
             tools = _tools()
             handler = tools["factonio_log_decision"]["handler"]
-            plain = json.loads(handler({"decision": "pivot", "phase": "build", "workstream": "acme-api-i9"}))
+            plain = json.loads(handler({"decision": "pivot", "why": "The first approach failed", "phase": "build",
+                                        "workstream": "acme-api-i9"}))
             self.assertTrue(plain["ok"])
             self.assertNotIn("metrics_snapshot_id", plain)
             self.assertEqual(trail.query_metric_snapshots(), [])
 
             retro = json.loads(handler({
                 "decision": "adopt_lint_rule", "phase": "retro", "repo": "acme/api", "workstream": "acme-api-i9",
-                "evidence": {"occurrences": 2},
+                "why": "The same defect came back twice", "evidence": {"occurrences": 2},
             }))
             self.assertTrue(retro["ok"])
             snaps = trail.query_metric_snapshots()
@@ -681,7 +682,7 @@ class TestMilestoneHooks(unittest.TestCase):
 
             with mock.patch("factonio.metrics.record_metric_snapshot", side_effect=sqlite3.OperationalError("disk I/O error")):
                 with self.assertLogs("factonio.metrics", level="WARNING"):
-                    failed = json.loads(handler({"decision": "retro_2", "phase": "retro"}))
+                    failed = json.loads(handler({"decision": "retro_2", "why": "Second look", "phase": "retro"}))
             self.assertTrue(failed["ok"])
             self.assertIsNone(failed["metrics_snapshot_id"])
 
