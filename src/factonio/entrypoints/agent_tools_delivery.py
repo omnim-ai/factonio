@@ -205,7 +205,7 @@ def _workstream_problems(args: Mapping[str, Any], workstream: Any) -> list[str]:
 
 
 def _unrouted_problems(args: Mapping[str, Any], workstream: Any) -> list[str]:
-    """What is wrong besides ``repo`` when that is missing, so neither the route nor the forge is known."""
+    """What is wrong besides ``repo`` when that is missing or unregistered, so neither the route nor the forge is known."""
     if args.get("target") == "integration":
         return [*_workstream_problems(args, workstream), *_bound_selector(args, any_forge=True)]
     known = "target" not in args or args["target"] in DELIVERY_TARGETS
@@ -240,6 +240,8 @@ def gate_request(args: Mapping[str, Any], workstream: Any, policy_of: PolicyOf) 
     try:
         found = inspected_restriction(args, workstream, policy_of)
     except DeliveryRefused as exc:
+        if exc.check == "repo":
+            refuse_problems([str(exc), *_unrouted_problems(args, workstream), *flags])
         if exc.check in ("target", "workstream", "stacked", "unbound"):
             refuse_problems([str(exc), *_route_problems(exc, args, workstream, policy_of), *flags])
         raise

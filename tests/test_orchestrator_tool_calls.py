@@ -548,7 +548,6 @@ class TestRequiredText(unittest.TestCase):
                 stored = conn.execute("SELECT body FROM tasks WHERE id = ?", (card,)).fetchone()[0]
             self.assertIn(BRIEF, stored)
 
-
     def test_a_malformed_workstream_is_named_with_the_missing_text(self) -> None:
         with _board() as world:
             before = world.effects()
@@ -658,6 +657,12 @@ class TestGateSelectors(unittest.TestCase):
                               {says: True, "target must be": True, "change_id must be": True, "fetch must be": True})
                 self._refused(world, {**repo, "target": "integration", "change_id": "feat/x", "stack_change_ids": [10, 11]},
                               {says: True, "workstream required": True, "omit stack_change_ids": True, "change_id must be": False})
+            unknown = {"repo": "acme/unknown", "target": "upstream"}
+            for selector in (*wrong, *depends):
+                self._refused(world, {**unknown, **selector}, {"repo is not registered": True, "change_id must be": selector in wrong})
+            self._refused(world, {**unknown, "target": "integration", "stack_change_ids": [10, 11]},
+                          {"repo is not registered": True, "workstream required": True, "pass change_id": True,
+                           "omit stack_change_ids": True})
             self.assertEqual(world.effects(), before)
             for selector in depends[:2]:
                 out = world.call(GATE, {"repo": REPO, **selector})
