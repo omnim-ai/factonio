@@ -4,13 +4,11 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
-from pathlib import Path
 import sys
-import tempfile
 import time
 
 from fixtures import ROOT, Trial, context
-from live import PROVIDERS, TASKS, Decision, Status, play
+from live import PROVIDERS, TASKS, Decision, Status, attempt, play
 
 LANE = "transfer"
 FAMILIES = ("tool", "status", "decision")
@@ -197,13 +195,12 @@ def start(c, home, cfg):
 
 def evaluate(c, cfg, model):
     row = dict(id=c["id"], family=c["family"], calls=0, input=0, output=0, passed=None)
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            task, limit = start(c, Path(tmp), cfg)
-            row["passed"] = play(task, cfg["system"] + "\n\n" + cfg["guidance"], row, limit, model)
-    except Exception as exc:
-        row["error"] = type(exc).__name__  # The type only. Messages can carry provider payloads.
-    return row
+
+    def begin(home):
+        task, limit = start(c, home, cfg)
+        return play(task, cfg["system"] + "\n\n" + cfg["guidance"], row, limit, model)
+
+    return attempt(row, begin)
 
 
 def tally(rows):
