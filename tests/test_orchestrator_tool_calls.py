@@ -549,6 +549,22 @@ class TestRequiredText(unittest.TestCase):
             self.assertIn(BRIEF, stored)
 
 
+    def test_a_malformed_workstream_is_named_with_the_missing_text(self) -> None:
+        with _board() as world:
+            before = world.effects()
+            for slug in ("bad slug", f"../{PRIVATE}", "a" * 129):
+                for missing in ((), ("body",), ("title", "body")):
+                    with self.subTest(slug=slug, missing=missing):
+                        out = world.call(BUILD, _without(_BUILD, *missing, workstream=slug))
+                        self.assertEqual(out, world.call(BUILD, _without(_BUILD, *missing, workstream=slug)))
+                        self.assertIn("workstream must match", out["error"])
+                        self.assertEqual([n for n in ("title", "body") if f"{n} required" in out["error"]], list(missing))
+                        self.assertNotIn(PRIVATE, out["error"])
+            self.assertEqual(world.effects(), before)
+            self.assertTrue(world.call(BUILD, _BUILD)["ok"])
+            self.assertEqual(world.effects()["cards"], before["cards"] + 1)
+
+
 class TestGateSelectors(unittest.TestCase):
     def test_malformed_selectors_never_reach_the_forge(self) -> None:
         cases: list[dict[str, Any]] = [
@@ -583,20 +599,81 @@ class TestGateSelectors(unittest.TestCase):
             self.assertEqual(both["order"], [10, 11])
             self.assertEqual(world.call(GATE, {"repo": REPO, "change_id": "11", "stack_change_ids": []})["pr_number"], 11)
 
-    def test_a_bound_workstream_is_never_offered_a_stack(self) -> None:
+    def _refused(self, world: World, args: dict[str, Any], says: dict[str, bool]) -> None:
+        """``args`` is refused the same way twice, saying exactly the ``says`` parts marked true, never a submitted value."""
+        with self.subTest(args):
+            out = world.call(GATE, args)
+            self.assertEqual((out["ok"], out), (False, world.call(GATE, args)))
+            self.assertEqual({part: part in out["error"] for part in says}, says, out["error"])
+            self.assertNotIn(PRIVATE, out["error"])
+            self.assertNotIn("merge_restriction", out)
+
+    def test_a_bound_workstream_is_told_to_remove_a_stack_with_everything_else(self) -> None:
+        """Every mix of target, id and stack: one refusal names exactly what is wrong, and the call it asks for works."""
+        targets = ({"target": "integration"}, {"target": "upstream"}, {}, {"target": None}, {"target": PRIVATE})
+        ids = ({"change_id": 7}, {"change_id": "7"}, {}, *({"change_id": bad} for bad in (None, "", PRIVATE, [PRIVATE])))
+        stacks: tuple[dict[str, Any], ...] = ({}, {"stack_change_ids": [7, 8]}, {"stack_change_ids": [PRIVATE]})
         with _bound() as world:
             before = world.effects()
-            for args in (_without(_UNIT, "change_id"), _without(_UNIT, "change_id", "target"),
-                         _without(_UNIT, "change_id", change_id=None), {**_UNIT, "change_id": PRIVATE},
-                         _without(_UNIT, "change_id", stack_change_ids=[7, 8]), {**_UNIT, "stack_change_ids": [7, 8]},
-                         _without(_UNIT, "target"), _without(_UNIT, "workstream", "target")):
-                with self.subTest(args):
-                    out = world.call(GATE, {**args, "repo": world.repo})
-                    self.assertIs(out["ok"], False)
-                    self.assertNotIn("stack_change_ids", out["error"])
-                    self.assertNotIn(PRIVATE, out["error"])
-                    self.assertNotIn("merge_restriction", out)
+            for target, change, stack in ((t, i, s) for t in targets for i in ids for s in stacks):
+                args = {"repo": world.repo, "workstream": bound_suite.WS, **target, **change, **stack}
+                says = {"target is integration": not target, "target must be one of": target.get("target", "upstream") not in
+                        ("integration", "upstream"), "pass change_id": not change, "change_id must be":
+                        bool(change) and change["change_id"] not in (7, "7"), "omit stack_change_ids": bool(stack)}
+                if any(says.values()):
+                    self._refused(world, args, {**says, "or stack_change_ids": False, "pass stack_change_ids": False})
             self.assertEqual(world.effects(), before)
+            for target, change in ((t, i) for t in targets[:2] for i in ids[:2]):
+                out = world.call(GATE, {"repo": world.repo, "workstream": bound_suite.WS, **target, **change})
+                self.assertEqual((out["ok"], out["merge_restriction"]["authorized"]), (True, False))
+            self.assertEqual(world.effects(), {**before, "forge": before["forge"] + 4})
+
+    def test_an_unusable_target_or_workstream_does_not_hide_the_route(self) -> None:
+        bad = {"target": PRIVATE}
+        with _bound() as world:
+            before, free = world.effects(), {"repo": world.repo, "workstream": bound_suite.FREE}
+            self._refused(world, {**free, **bad}, {"target must be one of": True, "omit target": True,
+                                                   "pass change_id or stack_change_ids": True, "not a stack": False})
+            self._refused(world, {**free, **bad, "stack_change_ids": [7, 8]}, {"omit target": True, "stack_change_ids": False})
+            self._refused(world, {**free, **bad, "change_id": 7, "stack_change_ids": [7, 8]},
+                          {"target must be one of": True, bound_suite.WS: True, "omit stack_change_ids": True})
+            for given, says in (({}, "workstream required"), ({"workstream": 7}, "workstream must be")):
+                self._refused(world, {"repo": world.repo, "target": "integration", "stack_change_ids": [7, 8], **given},
+                              {says: True, "pass change_id": True, "omit stack_change_ids": True})
+            self.assertEqual(world.effects(), before)
+            for selector in ({"change_id": 9}, {"stack_change_ids": [7, 8]}):
+                self.assertIs(world.call(GATE, {**free, **selector})["merge_restriction"]["authorized"], False)
+
+    def test_a_missing_repo_does_not_hide_what_is_wrong_on_every_forge(self) -> None:
+        wrong: list[dict[str, Any]] = [{"change_id": bad} for bad in ("", " ", None, 0, True, 1.5, [], [PRIVATE], {"x": PRIVATE})]
+        depends: list[dict[str, Any]] = [{"change_id": ok} for ok in (10, "10", "feat/x")]
+        with _forge() as world:
+            before = world.effects()
+            for repo, says in (({}, "repo required"), ({"repo": " "}, "repo must be"), ({"repo": None}, "repo must be")):
+                for selector in (*wrong, *depends):
+                    self._refused(world, {**repo, **selector}, {says: True, "change_id must be": selector in wrong})
+                self._refused(world, {**repo, "change_id": [], "stack_change_ids": [10, 11]}, {says: True, "change_id": False})
+                self._refused(world, {**repo, "stack_change_ids": [PRIVATE]}, {says: True, "stack_change_ids must be": True})
+                self._refused(world, {**repo, "target": PRIVATE, "change_id": [], "fetch": None},
+                              {says: True, "target must be": True, "change_id must be": True, "fetch must be": True})
+                self._refused(world, {**repo, "target": "integration", "change_id": "feat/x", "stack_change_ids": [10, 11]},
+                              {says: True, "workstream required": True, "omit stack_change_ids": True, "change_id must be": False})
+            self.assertEqual(world.effects(), before)
+            for selector in depends[:2]:
+                out = world.call(GATE, {"repo": REPO, **selector})
+                self.assertEqual((out["pr_number"], out["merge_restriction"]["authorized"]), (10, False))
+
+    def test_a_local_branch_is_still_inspected(self) -> None:
+        from factonio.repos import add_repo
+        from tests._repo_fixtures import _git, _git_env
+        from tests.test_local_and_ghes_repos import _local_git
+
+        with isolated_hermes_home(stores=True) as home, ask_suite._no_worker_env(), _git_env():
+            repo = _local_git(home, branch="main")
+            _git(repo, "branch", "feat/x")
+            add_repo("local/app", local_path=str(repo))
+            out = json.loads(_tools()[GATE]["handler"]({"repo": "local-app", "change_id": "feat/x"}))
+            self.assertEqual((out.get("error"), out["merge_restriction"]["authorized"]), (None, False))
 
 
 class TestVisibleHelp(unittest.TestCase):

@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import REASONING_EFFORT_LEVELS
 
 
@@ -75,6 +76,17 @@ def text_problems(parameters: Mapping[str, Any], args: Mapping[str, Any]) -> lis
 def flag_problems(args: Mapping[str, Any], *names: str) -> list[str]:
     """The strict boolean arguments given as anything else, an explicit ``null`` included."""
     return [f"{name} must be a boolean" for name in names if name in args and not isinstance(args[name], bool)]
+
+
+def slug_problems(args: Mapping[str, Any]) -> list[str]:
+    """A nonblank ``workstream`` that cannot be a slug; `text_problems` reports any other bad one."""
+    value = args.get("workstream")
+    if isinstance(value, str) and value.strip():
+        try:
+            validate_workstream_slug(value)
+        except ValueError as exc:
+            return [str(exc).rstrip(".")]
+    return []
 
 
 def refuse_problems(problems: list[str]) -> None:

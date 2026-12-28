@@ -24,7 +24,7 @@ from ..projections.interventions import parse_run_id
 from ..trail import log_decision
 from .agent_tools_common import (
     flag_problems, json_err, json_ok, passthrough, present, refuse_problems, refuse_reserved, strict_int, text_problems,
-    ToolSpec,
+    slug_problems, ToolSpec,
 )
 from .agent_tools_delivery import (
     approved_landing, bound_gate, change_problems, dispatch_delivery, domain_refuses, gate_request, promptable, resolve_call, ResolvedCall,
@@ -134,7 +134,8 @@ def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if "allow_retry_overflow" in args:
         raise ValueError("allow_retry_overflow is no longer accepted: past the Retry limit the owner records a "
                          f"Retry-limit decision with {OWNER_SURFACES}; nothing was created.")
-    refuse_problems([*text_problems(SPAWN_BUILD_PARAMETERS, args), *flag_problems(args, "allow_closed_workstream")])
+    refuse_problems([*text_problems(SPAWN_BUILD_PARAMETERS, args), *slug_problems(args),
+                     *flag_problems(args, "allow_closed_workstream")])
     # repro_test_path passes through raw so spawn_build_card fails closed on bad input.
     extra = {**passthrough(args, "repro_test_path", "unit"), **present(args, "allow_closed_workstream", "retry_finding_ids")}
     try:
