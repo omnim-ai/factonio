@@ -1080,12 +1080,21 @@ class _LookupWatch:
         self.positioning = False
         self.reached: list[tuple[Optional[str], str]] = []  # (decision, workstream of the bucket or resolver)
         self.visits: Counter[Optional[str]] = Counter()
+        self.examined: Counter[Optional[str]] = Counter()  # turns: reads of one candidate in a row are one turn
+        self.last: Any = None
         self.compared: Counter[Optional[str]] = Counter()
 
     def see(self, r: Any) -> Any:
         self.reached.append((self.at, r.scope[0]))
         self.visits[self.at] += not self.positioning
-        return r
+        return _watched_row(self, r)
+
+    def read(self, r: Any, ws: str) -> None:
+        """A field of ``r`` is read, wherever the lookup now keeps it."""
+        if not self.positioning and self.last != (self.at, id(r)):
+            self.last = (self.at, id(r))
+            self.reached.append((self.at, ws))
+            self.examined[self.at] += 1
 
     @contextlib.contextmanager
     def patches(self) -> Iterator[None]:
@@ -1116,6 +1125,27 @@ class _LookupWatch:
                 mock.patch.object(audit, "_same_target", comparing), \
                 mock.patch.object(bisect, "bisect_right", position):
             yield
+
+
+def _watched_row(watch: _LookupWatch, r: Any) -> Any:
+    """The same resolver, still its own tuple type, whose reads are noted: a private copy of a bucket holds these."""
+    ws = r.scope[0]
+
+    class Row(type(r)):
+        def __getattribute__(self, name: str) -> Any:
+            if name in type(r)._fields:
+                watch.read(r, ws)
+            return super().__getattribute__(name)
+
+        def __getitem__(self, i: Any) -> Any:
+            watch.read(r, ws)
+            return super().__getitem__(i)
+
+        def __iter__(self) -> Iterator[Any]:
+            watch.read(r, ws)
+            return super().__iter__()
+
+    return Row(*r)
 
 
 class _WatchedRows(Sequence[Any]):
@@ -1291,6 +1321,8 @@ class TestResolvingResults(unittest.TestCase):
                 self.assertEqual([(d, ws) for d, ws in watch.reached if owner.get(d) != ws], [],
                                  "a lookup reaches only its own workstream's resolvers")
                 self.assertEqual(watch.visits - local, Counter(), "a lookup visits each local candidate at most once")
+                self.assertEqual(watch.examined - local, Counter(),
+                                 "a lookup examines each local candidate in one pass, copied or not")
                 self.assertEqual(watch.compared - local, Counter(), "a lookup compares each local candidate at most once")
                 self.assertEqual(scope.call_count, 0, "a failure is matched by its exact target only")
 
