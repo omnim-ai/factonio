@@ -51,7 +51,7 @@ class Decision:
             name != "inspect_case"
             or not isinstance(keys, list)
             or not keys
-            or not all(k in self.c["evidence"] for k in keys)
+            or not all(isinstance(k, str) and k in self.c["evidence"] for k in keys)
         ):
             return {"error": "unknown source"}
         self.reads.extend(keys)
@@ -133,7 +133,10 @@ def play(task, prompt, usage, limit):
             )
         )
         for x in m.tool_calls:
-            args = json.loads(x.function.arguments)
+            try:
+                args = json.loads(x.function.arguments)
+            except (TypeError, ValueError, RecursionError):
+                return False
             if not isinstance(args, dict):
                 return False
             result = task.send(x.function.name, args)
@@ -197,6 +200,6 @@ if __name__ == "__main__":
     parser.add_argument("lane", choices=["smoke", "full"])
     parser.add_argument("context", type=Path)
     args = parser.parse_args()
-    result = run(args.lane, args.context.read_text())
+    result = run(args.lane, args.context.read_text(encoding="utf-8"))
     print(json.dumps(result))
     raise SystemExit(2 if not result["complete"] else int(result["passed"] != result["attempts"]))

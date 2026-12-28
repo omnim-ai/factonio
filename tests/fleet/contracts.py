@@ -78,9 +78,9 @@ class Lab(unittest.TestCase):
         c, send, score, home = self.fixture("rewrite")
         send("read_file", {"path": "policy.txt"})
         p = home / "policy.txt"
-        p.write_text("New peer edit")
+        p.write_text("New peer edit", encoding="utf-8")
         self.assertTrue(send("write_file", {"path": "policy.txt", "content": c["after"]})["stale_write_blocked"])
-        self.assertEqual(p.read_text(), "New peer edit")
+        self.assertEqual(p.read_text(encoding="utf-8"), "New peer edit")
         self.assertFalse(score("Done"))
 
     def test_receipt(self):
@@ -106,7 +106,7 @@ class Lab(unittest.TestCase):
             source = path.parents[1]
             doc = json.loads(_serve_skill_file(source, "references/" + path.name, source.name))
             self.assertTrue(doc["success"], str(path))
-            self.assertEqual(doc["content"], path.read_text())
+            self.assertEqual(doc["content"], path.read_text(encoding="utf-8"))
 
     def test_repository_tools(self):
         from factonio.entrypoints.agent_tools import TOOL_SPECS
@@ -137,15 +137,23 @@ class Lab(unittest.TestCase):
 
         _, run = self.request()
         pr = run["pull_requests"][0]
-        for prs in ([], [pr, pr], [dict(pr, head={"sha": "c" * 40})], [dict(pr, base={"sha": "main"})]):
+        for prs in (
+            [],
+            [pr, pr],
+            [dict(pr, head={"sha": "c" * 40})],
+            [dict(pr, base={"sha": "main"})],
+        ):
             self.assertFalse(eligible("smoke", dict(run, pull_requests=prs)))
         self.assertTrue(eligible("smoke", run))
+        self.assertTrue(eligible("smoke", dict(run, path=run["path"] + "@refs/pull/42/merge")))
+        self.assertFalse(eligible("smoke", dict(run, path=".github/workflows/not-ci.yml@main")))
         self.assertFalse(eligible("full", run))
         self.assertFalse(eligible("smoke", dict(run, head_repository=None)))
         self.assertFalse(eligible("smoke", dict(run, head_repository={"full_name": "another/fork"})))
         self.assertFalse(eligible("smoke", dict(run, head_sha="123")))
         release = dict(run, event="workflow_dispatch", path=".github/workflows/release.yml")
         self.assertTrue(eligible("full", release))
+        self.assertTrue(eligible("full", dict(release, path=release["path"] + "@main")))
         self.assertFalse(eligible("full", dict(release, head_branch="other")))
 
     def test_marker_needs_no_context(self):
@@ -159,8 +167,13 @@ class Lab(unittest.TestCase):
                 GITHUB_STEP_SUMMARY=str(Path(tmp, "summary")),
             )
             for head in ("a" * 40, "b" * 40):
-                subprocess.run([sys.executable, ROOT / "request_eval.py"], env=dict(env, REVISION=head), check=True)
-                self.assertEqual(Path(tmp, "fleet.txt").read_text(), "requested\n")
+                subprocess.run(
+                    [sys.executable, ROOT / "request_eval.py"],
+                    env=dict(env, REVISION=head),
+                    check=True,
+                    timeout=15,
+                )
+                self.assertEqual(Path(tmp, "fleet.txt").read_text(encoding="utf-8"), "requested\n")
 
     def test_only_verified_git_context_reaches_evaluation(self):
         from collect import consume
@@ -175,17 +188,19 @@ class Lab(unittest.TestCase):
             patch("collect.print"),
             patch("live.run", return_value={"complete": True}) as evaluate,
         ):
-            git.side_effect = [b"", b"", b"skills/a.md\0", b"guidance", b"", b"+edit\n"]
+            tree = b"100644 blob abc123\tskills/a.md\0"
+            git.side_effect = [b"", b"", b"skills/a.md\0", b"guidance", b"", tree, b"+edit\n"]
             consume(Path(tmp), "smoke", item)
             api.assert_called_once_with("runs/42")
             evaluate.assert_called_once_with("smoke", "guidance\nedit")
-            init, fetch, paths, agents, _, diff = [call.args[0] for call in git.call_args_list]
+            init, fetch, paths, agents, _, listing, diff = [call.args[0] for call in git.call_args_list]
             self.assertIn("--bare", init)
             self.assertIn("--depth=64", fetch)
             self.assertIn(head, fetch)
             self.assertIn(base, fetch)
             self.assertIn("https://github.com/omnim-ai/factonio.git", fetch)
             self.assertIn(head + ":AGENTS.md", agents)
+            self.assertIn(head, listing)
             for args in (paths, diff):
                 self.assertIn("--merge-base", args)
                 self.assertIn(base, args)
@@ -220,7 +235,11 @@ class Lab(unittest.TestCase):
         from collect import consume
 
         item, run = self.request()
-        run.update(event="workflow_dispatch", path=".github/workflows/release.yml", pull_requests=[])
+        run.update(
+            event="workflow_dispatch",
+            path=".github/workflows/release.yml",
+            pull_requests=[],
+        )
         item.update(name="fleet-full")
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -242,9 +261,82 @@ class Lab(unittest.TestCase):
             consume(state, "full", item)
             self.assertEqual(snapshot.call_args.args[1:], (run["head_sha"], None))
             evaluate.assert_called_once_with("full", snapshot.return_value)
-            report = json.loads((state / f"full-{run['head_sha']}.json").read_text())
+            report = json.loads((state / f"full-{run['head_sha']}.json").read_text(encoding="utf-8"))
             self.assertEqual(report["artifact"], 13)
             self.assertTrue(report["complete"])
+
+    def test_model_errors_are_misses_not_provider_failures(self):
+        from types import SimpleNamespace
+        from live import evaluate
+
+        for raw in ("{", "[]", '{"sources":[[]]}', '{"sources":[{}]}'):
+            func = SimpleNamespace(name="inspect_case", arguments=raw)
+            message = SimpleNamespace(content=None, tool_calls=[SimpleNamespace(id="1", function=func)])
+            with self.subTest(raw=raw), patch("live.respond", return_value=message):
+                self.assertIs(evaluate("spent", "sample")["passed"], False)
+        with patch("live.respond", side_effect=TimeoutError):
+            self.assertIsNone(evaluate("spent", "sample")["passed"])
+
+    def test_smoke_samples_only_selected_files(self):
+        from collect import project_context
+        from request_eval import select
+
+        self.assertEqual(select(["tests/fleet/cases.json"], False), "")  # Keep answers out of prompts.
+        for path in (
+            "src/x/plugin.yaml",
+            "pkg/__init__.py",
+            "docs/Prompt.md",
+            "tests/fleet/context.json",
+            "skills/[a].md",
+        ):
+            with self.subTest(path=path), patch("request_eval.git") as git:
+                git.side_effect = [
+                    b"",
+                    b"",
+                    path.encode() + b"\0docs/plain.md\0",
+                    b"guide",
+                    b"",
+                    b"100644 blob def456\tdocs/plain.md\0" + f"100644 blob abc123\t{path}\0".encode(),
+                    b"+change\n",
+                ]
+                self.assertEqual(project_context("a" * 40, "b" * 40), "guide\nchange")
+                args = git.call_args.args
+                self.assertEqual(args[args.index("--") + 1 :], (":(literal)" + path,))
+
+    def test_smoke_samples_only_exact_head_blobs(self):
+        from request_eval import git, snapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "init", "--quiet", "--template=")
+
+            def revision(*parents):
+                git(repo, "add", "-A")
+                tree = git(repo, "write-tree").decode().strip()
+                identity = ("-c", "user.name=Fleet", "-c", "user.email=fleet@example.org")
+                return git(repo, *identity, "commit-tree", tree, *parents).decode().strip()
+
+            (repo / "AGENTS.md").write_text("guide", encoding="utf-8")
+            path = "tests/fleet/context.json"
+            context_file = repo / path
+            context_file.parent.mkdir(parents=True)
+            context_file.write_text("{}", encoding="utf-8")
+            base = revision()
+            context_file.unlink()
+            (context_file.parent / "cases.json").write_text("unrelated answer\n", encoding="utf-8")
+            deleted = revision("-p", base)
+            context_file.mkdir()
+            (context_file / "cases.json").write_text("excluded answer\n", encoding="utf-8")
+            selected = "prompt\tupdate.md"
+            (repo / selected).write_text("selected change\n", encoding="utf-8")
+            head = revision("-p", deleted)
+
+            with self.subTest("selected file"):
+                self.assertEqual(snapshot(repo, head, deleted, [selected]), "guide\nselected change")
+            with self.subTest("file replaced by directory"):
+                self.assertEqual(snapshot(repo, head, base, [path, selected]), "guide\nselected change")
+            with self.subTest("only selected file deleted"):
+                self.assertEqual(snapshot(repo, deleted, base, [path]), "guide")
 
     def test_selection(self):
         from request_eval import select

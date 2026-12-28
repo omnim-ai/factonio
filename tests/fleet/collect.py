@@ -26,21 +26,18 @@ def pr_base(run):
 
 
 def eligible(lane, run):
-    if (run["head_repository"] or {}).get("full_name") != REPO or not re.fullmatch(
-        "[0-9a-f]{40}", run["head_sha"]
-    ):
+    if (run["head_repository"] or {}).get("full_name") != REPO or not re.fullmatch("[0-9a-f]{40}", run["head_sha"]):
+        return False
+    path, sep, ref = run["path"].partition("@")
+    if sep and not ref:
         return False
     if lane == "smoke":
-        return (
-            run["event"] == "pull_request"
-            and run["path"] == ".github/workflows/ci.yml"
-            and pr_base(run) is not None
-        )
+        return run["event"] == "pull_request" and path == ".github/workflows/ci.yml" and pr_base(run) is not None
     return (
         lane == "full"
         and run["event"] == "workflow_dispatch"
         and run["head_branch"] == "main"
-        and run["path"] in {".github/workflows/release.yml", ".github/workflows/ci.yml"}
+        and path in {".github/workflows/release.yml", ".github/workflows/ci.yml"}
     )
 
 
@@ -61,11 +58,21 @@ def project_context(head, base):
         if base:
             # Independently recheck selection; a missing merge base fails the request.
             paths = request_eval.git(
-                repo, "diff", "--name-only", "--no-renames", "-z", "--merge-base", base, head, "--"
+                repo,
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "--merge-base",
+                base,
+                head,
+                "--",
             )
-            if not request_eval.select(os.fsdecode(paths).split("\0"), False):
+            selected = [p for p in os.fsdecode(paths).split("\0") if request_eval.relevant(p)]
+            if not selected:
                 return None
-        return request_eval.snapshot(repo, head, base)
+            return request_eval.snapshot(repo, head, base, selected)
+        return request_eval.snapshot(repo, head, None)
 
 
 def consume(state, lane, item):
@@ -88,13 +95,13 @@ def consume(state, lane, item):
     # Reserve once before spending. A crash leaves explicit incomplete evidence, not a retry loop.
     provenance = dict(sha=sha, run=run["id"], artifact=item["id"], lane=lane, complete=False)
     try:
-        with target.open("x") as out:
+        with target.open("x", encoding="utf-8") as out:
             json.dump(provenance, out)
     except FileExistsError:
         return
     report = {**provenance, **evaluate(lane, project)}
     tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(report, indent=2))
+    tmp.write_text(json.dumps(report, indent=2), encoding="utf-8")
     tmp.replace(target)
     print(json.dumps({k: v for k, v in report.items() if k != "cases"}), flush=True)
 

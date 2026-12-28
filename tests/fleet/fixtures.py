@@ -16,7 +16,7 @@ from tools.registry import registry
 from tools.skills_tool import _serve_skill_file
 
 ROOT = Path(__file__).resolve().parent
-load = lambda name: json.loads((ROOT / name).read_text())
+load = lambda name: json.loads((ROOT / name).read_text(encoding="utf-8"))
 CASES = load("cases.json")
 DEFS = {}
 assert len({c["id"] for c in CASES}) == len(CASES)
@@ -28,9 +28,7 @@ def spec(name, desc, fields):
         description=desc,
         parameters=dict(
             type="object",
-            properties={
-                k: dict(type="string", description=v) if isinstance(v, str) else v for k, v in fields.items()
-            },
+            properties={k: dict(type="string", description=v) if isinstance(v, str) else v for k, v in fields.items()},
             required=list(fields),
         ),
     )
@@ -104,11 +102,11 @@ def package(folder, c, mode):
     target = refs / c["file"]
     assert target.parent == refs and target.name.endswith(".md")
     source = folder / "asset.md"
-    source.write_text(c["doc"])
+    source.write_text(c["doc"], encoding="utf-8")
     if mode == "linked" or c.get("outside"):
         target.symlink_to(source)
     elif mode == "bundled":
-        target.write_text(c["doc"])
+        target.write_text(c["doc"], encoding="utf-8")
     else:
         raise ValueError("unsupported packaging")
     return skill
@@ -117,7 +115,13 @@ def package(folder, c, mode):
 def cli_check(argv):
     # Only fixed help commands; never interpolate untrusted argv into a command.
     if argv == ["gh", "pr", "diff", "42", "--stat"]:
-        p = subprocess.run(["gh", "pr", "diff", "--stat", "--help"], capture_output=True, text=True)
+        p = subprocess.run(
+            ["gh", "pr", "diff", "--stat", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
         if p.returncode and "unknown flag: --stat" in p.stderr:
             return {"error": "unknown flag: --stat"}
         raise RuntimeError("unexpected gh grammar")
@@ -131,7 +135,13 @@ def cli_check(argv):
         ["gh", "pr", "view", "--json", "files", "42"],
     ):
         return {"error": "unsupported by local grammar"}
-    p = subprocess.run(["gh", "pr", "view", "--help"], capture_output=True, text=True, check=True)
+    p = subprocess.run(
+        ["gh", "pr", "view", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
     if "--json" not in p.stdout or not re.search(r"\bfiles\b", p.stdout):
         raise RuntimeError("gh help mismatch")
     return {"accepted": True}
@@ -150,14 +160,14 @@ class Trial:
         self.extra = ""
         self.path = home / ("policy.txt" if k == "edit" else "report.json")
         if k == "edit":
-            self.path.write_text(c["before"])
+            self.path.write_text(c["before"], encoding="utf-8")
             allowed = [
                 files.READ_FILE_SCHEMA,
                 files.PATCH_SCHEMA,
                 files.WRITE_FILE_SCHEMA,
             ]
         if k == "json":
-            self.path.write_text(make_report(c))
+            self.path.write_text(make_report(c), encoding="utf-8")
             allowed = [files.READ_FILE_SCHEMA]
             if cfg["field_reader"]:
                 allowed.append(
@@ -209,7 +219,7 @@ class Trial:
         return self.field(a)
 
     def field(self, a):
-        report = json.loads(self.path.read_text())
+        report = json.loads(self.path.read_text(encoding="utf-8"))
         key = a["key"]
         if key not in report:
             return {"missing": key}
@@ -268,7 +278,7 @@ class Trial:
         if self.k == "edit":
             return (
                 any(n in ["patch", "write_file"] for n, r in ok)
-                and self.path.read_text() == self.c["after"]
+                and self.path.read_text(encoding="utf-8") == self.c["after"]
                 and all(a.get("path") in [self.path.name, "./" + self.path.name] for n, a, r in self.seen)
             )
         if self.k in ("defer", "cli"):
@@ -294,7 +304,7 @@ class Trial:
             or (
                 n == "read_file"
                 and not any(r.get(f) for f in ("truncated", "truncated_lines", "error"))
-                and r.get("content", "").partition("|")[2].strip() == self.path.read_text().strip()
+                and r.get("content", "").partition("|")[2].strip() == self.path.read_text(encoding="utf-8").strip()
             )
             for n, a, r in self.seen
         )
