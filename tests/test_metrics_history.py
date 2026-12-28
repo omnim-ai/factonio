@@ -24,6 +24,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, write_spec
+from tests._facade_checks import facade_seams
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -1213,6 +1214,11 @@ SEAMS = {
     "published_changes_from_trail", "read_live_check_progress", "_open_ro", "_table_columns", "logger", "read_summary_details",
     "read_gate_snapshots_for_targets",
 }
+# The unpatched functions a submodule holds on purpose: to notice a patched seam, or outside any seam.
+UNPATCHED = {
+    "kpi": ["import query_decisions as _UNPATCHED_QUERY_DECISIONS", "import table_columns as table_columns"],
+    "cards": ["import open_kanban_ro as open_kanban_ro"],
+}
 OWNED = {
     "kpi": ("RANGE_SECONDS", "capture_metrics_snapshot", "card_expected_head", "compute_metrics",
             "default_kanban_db_path"),
@@ -1310,19 +1316,45 @@ class TestFacadeSurface(unittest.TestCase):
         """A bare seam name in a submodule would bind at import time and escape `mock.patch`."""
         from factonio import metrics
 
+        originals = {getattr(getattr(metrics, seam), "__name__", seam) for seam in SEAMS} - SEAMS
         for mod in SUBMODULES:
             tree = ast.parse((PLUGIN_ROOT / "src/factonio/metrics" / f"{mod}.py").read_text(encoding="utf-8"))
             bare = sorted({n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id in SEAMS})
             self.assertEqual(bare, [], mod)
-            via = {
-                n.attr for n in ast.walk(tree)
-                if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Call)
-                and getattr(n.value.func, "id", None) == "_facade"
-            }
+            via, odd = facade_seams(tree, SEAMS, originals)
+            self.assertEqual(odd, UNPATCHED.get(mod, []), mod)
             self.assertTrue(via, mod)
             self.assertLessEqual(via, SEAMS, mod)
             for attr in via:
                 self.assertTrue(hasattr(metrics, attr), f"{mod} uses missing seam {attr}")
+        with isolated_hermes_home() as home:
+            db = _minimal_kanban(home / "kanban.db")
+            with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("ALTER TABLE tasks ADD COLUMN last_failure_error TEXT")
+                conn.execute("UPDATE tasks SET status = 'blocked', last_failure_error = 'boom'")
+            for total, columns, error in ((3, {"last_failure_error"}, "boom"), (5, set(), None)):
+                def details(kind, keys, total=total, **_sink):
+                    payload = {"headline": f"{kind} {total}", "detail": ""}
+                    return {key: {"payload": payload, "fields": {}, "created_at": 1.0} for key in keys}
+
+                with self.subTest(binding=total), \
+                        mock.patch.object(metrics, "summarize_metric_snapshots", return_value={"total": total}) as snapshots, \
+                        mock.patch.object(metrics, "summarize_trail", return_value={"total": total + 1}) as trail, \
+                        mock.patch.object(metrics, "_table_columns", return_value=columns) as cols, \
+                        mock.patch.object(metrics, "workstream_modes_from_trail", return_value={"acme": {"mode": f"m{total}"}}) as modes, \
+                        mock.patch.object(metrics, "read_summary_details", side_effect=details) as summaries:
+                    out = metrics.compute_metrics(db, range_key="all", trail_db=home / "t.db")
+                    self.assertEqual((out["history"]["snapshot_count"], out["trail"]["decision_count"]), (total, total + 1))
+                    page = metrics.thread_cards(db, trail_db=home / "t.db")
+                    [card], entry = page["cards"], page["workstreams"]["acme"]
+                    self.assertEqual((card["last_error"], entry["mode"]), (error, f"m{total}"))
+                    read = [entry["display_name"], *entry["unit_names"].values(), card["display_title"],
+                            card["attention_summary"], card["watchdog_alert"]]
+                    self.assertEqual([r["headline"] for r in read], [f"{kind} {total}" for kind in (
+                        "workstream_name", "unit_name", "card_name", "card_attention", "watchdog_alert")])
+                    self.assertEqual([seam.call_count for seam in (snapshots, trail, modes)], [1, 1, 1])
+                    cols.assert_called_with(mock.ANY, "tasks")
+                    self.assertEqual(len(summaries.call_args_list), len(read))
 
     def test_kpi_never_imports_arena(self):
         tree = ast.parse((PLUGIN_ROOT / "src/factonio/metrics" / "kpi.py").read_text(encoding="utf-8"))

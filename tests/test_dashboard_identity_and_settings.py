@@ -1259,6 +1259,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
 
     def test_schemas_load_by_file_path_once_under_any_import_name(self):
         import ast
+        import builtins
 
         from dashboard import plugin_api
 
@@ -1292,8 +1293,23 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
                 (schemas_path.with_name("schemas_work.py"), ["dashboard.schemas"], set())):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             guarded = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "TYPE_CHECKING"]
-            self.assertEqual([(n.body[0].module, n.orelse) for n in guarded if isinstance(n.body[0], ast.ImportFrom)
-                              and len(n.body) == 1], [(m, []) for m in typing_only], path)  # mypy-only sibling names
+            for guard in guarded:  # mypy-only sibling names, in any number of imports from the guard's one sibling
+                self.assertEqual([ast.unparse(n) for n in guard.body if not isinstance(n, ast.ImportFrom) or n.level], [], path)
+                self.assertEqual((len({n.module for n in guard.body}), guard.orelse), (1, []), path)
+            self.assertEqual([guard.body[0].module for guard in guarded], typing_only, path)
+            names = [(a.name, a.asname or a.name) for guard in guarded for n in guard.body for a in n.names]
+            self.assertEqual(len({bound for _, bound in names}), len(names), path)
+            for name, bound in names:
+                self.assertTrue(hasattr(fresh._schemas, name), f"{path}: {name}")
+                self.assertIs(getattr(fresh._schemas, bound, None), getattr(fresh._schemas, name), f"{path}: {bound}")
+            runtime = [n for top in tree.body if top not in guarded for n in ast.walk(top)]
+            loaded = {n.id for n in runtime if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            stored = {n.id for n in runtime if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
+            self.assertNotIn("TYPE_CHECKING", stored, path)
+            own = stored | {n.name for n in runtime if isinstance(n, (ast.ClassDef, ast.FunctionDef))} | {
+                n.arg for n in runtime if isinstance(n, ast.arg)} | {
+                (a.asname or a.name).split(".")[0] for n in runtime if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+            self.assertEqual(loaded - own - set(dir(builtins)) - {"__file__"} - {bound for _, bound in names}, set(), path)
             roots = {(n.module if isinstance(n, ast.ImportFrom) else a.name).split(".")[0]
                      for n in ast.walk(ast.Module(body=[n for n in tree.body if n not in guarded], type_ignores=[]))
                      if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}

@@ -28,6 +28,7 @@ from factonio.entrypoints import commands_decision_host as cli  # noqa: E402
 from factonio.runtime import decision_host as dh  # noqa: E402
 from factonio.trail.decisions import RESERVED_SYSTEM_DECISIONS, validate_user_decision  # noqa: E402
 from factonio.verification import decision_host as core  # noqa: E402
+from tests._review_page_checks import drive_review_pages  # noqa: E402
 from tests.test_v2_workstreams import API, _client  # noqa: E402
 
 FULL = core.HostFacts(hermes_version="1.0.6", host_admission=True, process_ancestry=True, keyed_injection=True)
@@ -103,6 +104,20 @@ def choice_body(probe: dict[str, Any], choice: str = "confirm", key: str = "key-
 
 def intent_of(probe: dict[str, Any], choice: str = "confirm") -> str:
     return next(c["intent"] for c in probe["choices"] if c["id"] == choice)
+
+
+def assert_only_sdk_requests(case: unittest.TestCase, page: dict[str, Any], probe: dict[str, Any], methods: list[str]) -> None:
+    """The page made exactly these requests for ``probe``, all through the host SDK; its one POST confirms the served terms."""
+    case.assertEqual((page["errors"], page["outside"]), ([], []))
+    url = f"{API}/v2/decision-host/probes/{probe['id']}"
+    case.assertEqual([(r["method"], r["url"]) for r in page["requests"]],
+                     [(m, f"{url}/choices?surface=dashboard" if m == "POST" else f"{url}?surface=dashboard") for m in methods])
+    for request in page["requests"]:
+        sent, key = request["body"], (request["body"] or {}).get("idempotency_key")
+        if request["method"] == "POST":
+            case.assertRegex(str(key), r"\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
+        case.assertEqual(sent, choice_body(probe, key=str(key)) if request["method"] == "POST" else None)
+        case.assertEqual(request["headers"], {"content-type": "application/json"} if sent else {}, "no credential of its own")
 
 
 class TestCapabilityReport(unittest.TestCase):
@@ -465,7 +480,6 @@ class TestAuthorityHttp(unittest.TestCase):
         self.assertEqual((res.status_code, view["state"], view["choices"]), (409, "expired", []))
 
     def test_authority_page_never_offers_a_retry_on_a_probe_that_expired_under_it(self):
-        page_script = (PLUGIN_ROOT / "dashboard" / "review.js").read_text(encoding="utf-8")
         api, host = _Http(), FakeHost()
         def late() -> datetime:
             return datetime.now(timezone.utc) + timedelta(hours=1)
@@ -478,9 +492,21 @@ class TestAuthorityHttp(unittest.TestCase):
             self.assertEqual((len(trail_rows(home)), host.calls), (1, []))
         self.assertEqual((refused.status_code, refused.json()["detail"]["code"]), (409, "stale_snapshot"))
         self.assertEqual((refreshed["state"], refreshed["receipt"], refreshed["choices"]), ("expired", None, []))
-        retry = page_script.index('"Review the probe and choose again."')
-        self.assertIn("now.choices.length ?", page_script[retry - 60:retry], "retry only while choices are served")
-        self.assertIn("This probe is ${now.state}; nothing can be recorded.", page_script[retry:])
+        still_open = {**refreshed, "state": "open"}
+        one, two = probe["choices"][1:], probe["choices"]
+        views = [(refreshed, "This probe is expired; nothing can be recorded."),
+                 (still_open, "This probe is open; nothing can be recorded."),  # no choice served, whatever the state
+                 ({**still_open, "choices": one}, "Review the probe and choose again."),
+                 ({**still_open, "choices": two}, "Review the probe and choose again.")]
+        pages = drive_review_pages([(probe["id"], [(200, {"request": probe}), (409, refused.json()), (200, {"request": now})],
+                                     "Confirm") for now, _ in views])
+        for (now, then), page in zip(views, pages, strict=True):
+            with self.subTest(state=now["state"], choices=len(now["choices"])):
+                self.assertEqual(page["ready"]["buttons"], [{"label": c["label"], "disabled": False} for c in two])
+                assert_only_sdk_requests(self, page, probe, ["GET", "POST", "GET"])
+                self.assertEqual(page["settled"], {
+                    "status": [f"Not recorded: {refused.json()['detail']['message']} {then}"],
+                    "buttons": [{"label": c["label"], "disabled": False} for c in now["choices"]]})
 
     def test_authority_undelivered_continuation_is_recorded_not_retried(self):
         api, host = _Http(), FakeHost(accept=False)
@@ -704,11 +730,18 @@ class TestAuthorityContinuation(unittest.TestCase):
         with owner_home():
             probe = api.open()
             raw = api.client.get(f"{API}/v2/decision-host/probes/{probe['id']}?format=sheet")
+            accepted = api.post(probe["id"], choice_body(probe))
         self.assertEqual((raw.status_code, raw.json()["detail"]["code"]), (422, "invalid_request"))
         manifest = json.loads((PLUGIN_ROOT / "dashboard" / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual((manifest["tab"], manifest["entry"]), ({"path": "/factonio", "hidden": True}, "review.js"))
         script = (PLUGIN_ROOT / "dashboard" / manifest["entry"]).read_text(encoding="utf-8")
-        self.assertIn('plugins.register("factonio", FactonioPage)', script)
+        [page] = drive_review_pages([(probe["id"], [(200, {"request": probe}), (accepted.status_code, accepted.json())],
+                                      "Confirm")])
+        self.assertEqual(page["registered"], ["factonio"])
+        self.assertEqual(page["ready"]["status"], ["Choose once."])
+        assert_only_sdk_requests(self, page, probe, ["GET", "POST"])
+        self.assertEqual(page["settled"]["buttons"], [])
+        self.assertIn(f"Recorded: confirm (receipt {accepted.json()['receipt']['id']})", page["settled"]["status"][0])
         self.assertEqual(re.findall(r"\bfetch\(", script), [], "every request goes through SDK.authedFetch")
         for forbidden in ("__HERMES_SESSION_TOKEN__", "sessionStorage", "localStorage", "document.cookie",
                           "innerHTML", "dangerouslySetInnerHTML", "eval(", "location.assign", "location.href ="):

@@ -1,8 +1,27 @@
 """Saving Factonio settings must not replace other plugins' data."""
 
+import re
 import unittest
+from typing import Optional
 
 from tests._env import isolated_hermes_home
+
+_LEVEL = r"['\"`]?(?P<level>the document|plugins(?:\.[\w-]+)*)['\"`]?"
+_REQUIREMENTS = [re.compile(form) for form in (
+    rf"(?:the level )?{_LEVEL} (?:must be|needs to be|has to be|needs|requires) a (?:YAML )?mapping",
+    rf"(?:expected a|a) (?:YAML )?mapping (?:(?:is|was) (?:required|needed|expected) )?at {_LEVEL}",
+)]
+_WAIVED = re.compile(r"\b(?:not|never|no longer) (?:be |a |required|needed|necessary)|\boptional\b|\bneed not\b|n't (?:be|need|have)\b")
+
+
+def required_mapping_level(message: str) -> Optional[str]:
+    """The one config level ``message`` names and says must be a mapping; ``None`` when it names another level too,
+    says something else of it, or takes the requirement back."""
+    names = re.findall(r"the document\b|[\w-]+(?:\.[\w-]+)*", message)
+    named = {name for name in names if name == "the document" or "plugins" in name.split(".")}
+    clauses = [clause.strip() for clause in re.split(r"[;:.](?:\s+|$)", message)]
+    required = {found["level"] for clause in clauses for form in _REQUIREMENTS if (found := form.fullmatch(clause))}
+    return required.pop() if len(named) == 1 and required == named and not _WAIVED.search(message) else None
 
 
 class SettingsSaveTests(unittest.TestCase):
@@ -52,7 +71,7 @@ class SettingsSaveTests(unittest.TestCase):
                         with self.subTest(where=where, wrong=wrong, attempt=attempt):
                             with self.assertRaises(ValueError) as caught:
                                 save_settings({"max_concurrent_workers": 7}, config_path=path)
-                            self.assertIn(f" {where} must be a mapping", str(caught.exception))
+                            self.assertEqual(required_mapping_level(str(caught.exception)), where, str(caught.exception))
                             self.assertNotIn("s3cret", str(caught.exception))
                             self.assertEqual(path.read_bytes(), original)
 
