@@ -39,6 +39,7 @@ from ..foundation.store_kanban import (
     sqlite_problem,
     store_health,
 )
+from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import PLUGIN_ID, StateUnknown, contains_holdout_reference, trail_phase_filter_values
 from ..foundation.vocabulary import parse_iso as parse_iso  # re-export for trail callers
 
@@ -807,6 +808,33 @@ def read_workstream_rows(workstream: str, decisions: tuple[str, ...]) -> list[di
     with guarded_ro(resolve_db_path(None), lambda p, immutable: query_trail_ro(p, immutable=immutable)) as conn:
         assert conn is not None  # `query_trail_ro` raises instead
         return workstream_rows_on_conn(conn, workstream, decisions)
+
+
+def read_starts(workstream: str) -> tuple[frozenset[str], list[tuple[str, Any, Any]]]:
+    """Every recorded Workstream that shares the run directory of ``workstream``, and ``(workstream, repo_slug,
+    evidence_json)`` of their every ``start_workstream`` row, from one snapshot read like `read_workstream_rows`. An
+    absent store has neither; an unusable or incomplete one raises `TrailUnavailable`."""
+    path, run_dir = resolve_db_path(None), safe_workstream_dirname(workstream)
+    with store_errors(workstream):
+        if not trail_db_exists(path):
+            return frozenset(), []
+        try:
+            with guarded_ro(path, lambda p, immutable: query_trail_ro(p, immutable=immutable)) as conn, \
+                    read_trail_snapshot(conn):
+                assert conn is not None  # `query_trail_ro` raises instead
+                problem, col = _schema_problem(conn), workstream_column(conn, "decisions")
+                keys = sorted(key for key, in conn.execute(f"SELECT DISTINCT {col} FROM decisions")
+                              if safe_workstream_dirname(str(key)) == run_dir)
+                sql = (f"SELECT {col}, repo_slug, evidence_json FROM decisions WHERE decision = 'start_workstream' "
+                       f"AND {col} IN ({', '.join('?' for _ in keys)}) ORDER BY rowid")
+                starts = [tuple(row) for row in conn.execute(sql, keys)]
+        except sqlite3.OperationalError:  # say what is wrong; the check opens the store read-write, so only then
+            problem = trail_health(path, write_probe=False)
+            if problem is None:
+                raise
+        if problem is not None:
+            raise StoreProblem(path.name, problem)
+        return frozenset(keys), starts
 
 
 def workstream_rows_on_conn(conn: sqlite3.Connection, workstream: str, decisions: tuple[str, ...]

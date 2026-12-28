@@ -866,6 +866,7 @@ class TestOneCardCreationPoint(unittest.TestCase):
         self.assertEqual((_count(), _rows("pause_workstream", ws)[0]["result"]), (before, "paused"))
 
     def test_a_pause_between_preflight_and_creation_creates_no_build_design_or_start_card(self):
+        from factonio import trail
         from factonio.foundation.validators import make_workstream
         from factonio.orchestrator import build, design, spawn_build_card, spawn_design_card, start, start_workstream
 
@@ -878,6 +879,9 @@ class TestOneCardCreationPoint(unittest.TestCase):
             with self.subTest(path=name), isolated_hermes_home(stores=True) as home:
                 _repo, entry = _register_repo(home)
                 ws = make_workstream(entry["slug"], issue_number=7) if name == "start" else WS
+                if name == "start":  # only a start entry that names the issue lets the issue start again
+                    trail.record_transition("start_workstream", workstream=ws, repo_slug=entry["slug"], phase="build",
+                                            why="seed", evidence={"issue_number": 7}, result="spawned")
                 with _board() as conn:
                     _create(conn, "[build] seed", ws=ws)
                 with self._paused_at_lock(module, ws):

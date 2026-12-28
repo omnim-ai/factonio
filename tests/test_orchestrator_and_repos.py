@@ -69,7 +69,6 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 clone=False,
                 inspect_remote=False,
             )
-            write_spec("acme-sample-i42")
             self.assertTrue(added["ok"])
             self.assertEqual(added["repo"]["merge_policy"], "ask")
 
@@ -81,6 +80,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 issue_number=42,
                 session_id="sess_abc",
             )
+            write_spec("acme-sample-i42")
             self.assertEqual(started["phase"], "define")
             self.assertEqual(started["workstream"], "acme-sample-i42")
             self.assertTrue(Path(started["holdout_dir"]).is_dir())
@@ -206,7 +206,6 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             (local_repo / ".git").mkdir()
 
             add_repo("acme/uiapp", local_path=str(local_repo), clone=False, inspect_remote=False)
-            write_spec("acme-uiapp-i9")
             started = start_workstream(
                 "acme/uiapp",
                 "Redesign the dashboard cards and sidebar layout",
@@ -214,6 +213,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 issue_number=9,
                 session_id="sess_ui",
             )
+            write_spec("acme-uiapp-i9")
             workstream = started["workstream"]
 
             # 1. design_provider=off skips cleanly
