@@ -7,8 +7,9 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
+from ..foundation.validators import full_sha_or_none
 from .git_ops import gh_api_args, gh_call_kwargs
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -248,3 +249,10 @@ def head_rollup(pr: dict[str, Any]) -> Optional[dict[str, Any]]:
     commit = as_dict(nodes[-1].get("commit"))
     rollup = commit.get("statusCheckRollup")
     return rollup if isinstance(rollup, dict) else None
+
+
+def answer_heads(answer: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """The full commit ids an answer gives as the PR head and as the one commit its checks ran on (``None``: not given)."""
+    nodes = as_dict(answer.get("commits")).get("nodes")
+    last = nodes[0] if isinstance(nodes, list) and len(nodes) == 1 else None
+    return full_sha_or_none(answer.get("headRefOid")), full_sha_or_none(as_dict(as_dict(last).get("commit")).get("oid"))

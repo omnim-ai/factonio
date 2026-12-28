@@ -17,7 +17,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._repo_fixtures import Gh, Repo, _cli, _git, _git_env, _pr_node, _store, _tools
+from tests._repo_fixtures import Gh, Repo, _cli, _git, _git_env, _pr_node, _proc, _store, _tools
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -496,6 +496,35 @@ class TestOverlapRebasePolicyGate(unittest.TestCase):
             self.assertFalse(failed["ready_to_merge"])
             self.assertFalse(failed["trunk_drift"]["overlap_waived"])
             self.assertEqual(failed["trunk_drift"]["policy"], "overlap_rebase_required")
+
+    def test_mergeability_retry_requires_same_revision(self):
+        from factonio.repos import inspect_pr_gate, merge_pr
+
+        with isolated_hermes_home(stores=True) as home, _git_env():
+            repo = self._setup(home)
+            first = _pr_node(head_branch="feat/x", head_sha=repo.head, mergeable="UNKNOWN", mergeStateStatus="UNKNOWN")
+            settled = _pr_node(head_branch="feat/x", head_sha=repo.head)
+            moved = _pr_node(head_branch="feat/x", head_sha="b" * 40)
+            cases = {"same head": (settled, True), "moved head": (moved, False),
+                     "moved PR head only": ({**settled, "headRefOid": "b" * 40}, False),
+                     "checks of another commit": ({**settled, "commits": moved["commits"]}, False)}
+            for name, (retry, ready) in cases.items():
+                replies = [_proc(json.dumps({"data": {"repository": {"pullRequest": n}}})) for n in (first, retry)]
+                sleeps: list[float] = []
+                with self.subTest(name), mock.patch("factonio.repos._graphql_sleep", sleeps.append):
+                    with mock.patch("factonio.repos._run_gh", Gh(script=replies)) as gh:
+                        gate = inspect_pr_gate("acme/sample", 12, record_trail=False)
+                    self.assertEqual((gh.graphql_calls(), len(sleeps)), (2, 1))
+                    self.assertIs(gate.get("ready_to_merge", False), ready, gate)
+                    if ready:
+                        self.assertTrue(gate["trunk_drift"]["overlap_waived"])
+                        continue
+                    self.assertEqual(sorted(gate), ["error", "ok", "pr_number", "repo"])
+                    self.assertIn("refresh the Merge Gate", gate["error"])
+                    with mock.patch("factonio.repos._run_gh", Gh(script=replies)) as gh:
+                        landed = merge_pr("acme/sample", 12, expected_head_sha=repo.head)
+                    self.assertEqual((landed["ok"], landed["merged"], landed["error"]), (False, False, gate["error"]))
+                    self.assertEqual([c[:2] for c in gh.calls], [["api", "graphql"]] * 2)
 
 
 class TestOverlapRebasePolicyAdapters(unittest.TestCase):

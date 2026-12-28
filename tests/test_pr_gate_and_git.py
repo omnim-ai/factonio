@@ -1967,5 +1967,24 @@ class TestGateRefresh(unittest.TestCase):
             release.set()
 
 
+class TestGateRevision(unittest.TestCase):
+    def test_other_heads_pass_cannot_replace_failed_check(self):
+        from factonio.repos import inspect_pr_gate
+
+        def reply(head, attempt, result, cursor=None):
+            run = dict(_check("ci", result), databaseId=attempt,
+                       checkSuite={"app": {"databaseId": 7}, "workflowRun": None})
+            node = _pr_node(head_sha=head, rollup_state=result)
+            node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"] = _page([run], cursor)
+            return _proc(json.dumps({"data": {"repository": {"pullRequest": node}}}))
+
+        gh = Gh(script=[reply(HEAD_SHA, 10, "FAILURE", "C"), reply("b" * 40, 11, "SUCCESS")])
+        with isolated_hermes_home(), mock.patch("factonio.repos._run_gh", gh):
+            gate = inspect_pr_gate("acme/sample", 12, record_trail=False, source=None)
+        self.assertEqual(gh.graphql_calls(), 2)
+        self.assertIn("contextsCursor=C", gh.calls[1])
+        self.assertFalse(gate.get("ready_to_merge"), "another head's pass made the first head ready")
+
+
 if __name__ == "__main__":
     unittest.main()

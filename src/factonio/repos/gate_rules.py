@@ -8,7 +8,7 @@ from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
 from ..foundation.ports import ChangeCheck, ChangeState
 from ..foundation.vocabulary import duration_or_none
-from .gate_query import PR_GATE_MAX_PAGES, as_dict, connection, head_rollup
+from .gate_query import PR_GATE_MAX_PAGES, answer_heads, as_dict, connection, head_rollup
 
 
 _CHECK_PASS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
@@ -571,11 +571,24 @@ def _read_whole(connections: Sequence[Any]) -> bool:
         and all(isinstance(page, list) and all(isinstance(n, dict) for n in page) for page in nodes)
 
 
+def one_revision(*answers: Mapping[str, Any]) -> bool:
+    """Whether every GitHub answer names the same full commit, both as the PR head and as the commit its checks ran on."""
+    heads = {head for answer in answers for head in answer_heads(answer)}
+    return len(heads) == 1 and None not in heads
+
+
+def revision_refusal(full_repo: str, pr_number: int) -> dict[str, Any]:
+    """The failed gate of a read that is not `one_revision`: it reports no fact of any answer, and a repair reads it as
+    doubt, not as a forge without access."""
+    return {"ok": False, "repo": full_repo, "pr_number": pr_number,
+            "error": f"The revision of PR #{pr_number} changed or could not be confirmed while its Merge Gate was read; "
+                     "refresh the Merge Gate",
+            REPAIR_EVIDENCE: RepairEvidence(coherent=False, fits_base=None, failed=(), threads=(), doubtful=True)}
+
+
 def _answer_targets(answer: Mapping[str, Any]) -> list[tuple[Any, ...]]:
     """What an answer describes: the Change, its base and state, at its head and at the commit its checks ran on."""
-    commits = as_dict(answer.get("commits")).get("nodes") or []
-    heads = [answer.get("headRefOid"), *(as_dict(as_dict(n).get("commit")).get("oid") for n in commits[-1:])]
-    return [(*(answer.get(k) for k in ("number", "url", "baseRefName", "state")), head) for head in heads]
+    return [(*(answer.get(k) for k in ("number", "url", "baseRefName", "state")), head) for head in answer_heads(answer)]
 
 
 def _answers_fit_base(answers: Sequence[Mapping[str, Any]]) -> Optional[bool]:
@@ -696,7 +709,7 @@ def repair_state(gate: Mapping[str, Any], change: int, head_sha: str, base_branc
     before it; else what stands in the way: ``unreadable``, ``closed``, ``moved``, ``doubtful``, ``conflict``,
     ``settling``, ``pending`` or ``clean``."""
     if gate.get("ok") is not True:
-        return "unreadable"
+        return "doubtful" if gate.get(REPAIR_EVIDENCE) is not None else "unreadable"
     evidence: RepairEvidence = gate[REPAIR_EVIDENCE]
     settled = (
         ("doubtful", evidence.coherent and gate["pr_number"] == change),
