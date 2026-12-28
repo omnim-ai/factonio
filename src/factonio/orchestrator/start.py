@@ -29,7 +29,10 @@ from ..foundation.store_kanban import (
 from ..summaries import enqueue_best_effort
 from .. import trail
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
-from ..foundation.validators import canonical_workstream_mode, make_workstream, validate_workstream_slug
+from ..foundation.validators import (
+    IssueKeyConflict, canonical_workstream_mode, make_workstream, validate_workstream_slug,
+)
+from ..repos.issue_dedup import resolve_issue_workstream
 from .contracts import format_journey_section
 from .integration import BuildBase, seed_bound_branch
 from .integration_change import admit_start, prepare_start, registration_held, unchanged_since, unrecorded_undone
@@ -293,6 +296,20 @@ def start_card_plan(repo: Mapping[str, Any], workstream: str, request: str, cano
             "report_path": report_path, "acceptance_path": acceptance_path, "repro_dir": repro_dir}
 
 
+def start_key(slug: str, issue_number: Optional[int], label: str, board: Optional[str]) -> str:
+    """The Workstream a start uses; an issue whose recorded work is ambiguous or unreadable is refused."""
+    if issue_number is None:
+        return validate_workstream_slug(make_workstream(slug, label=label))
+    with board_errors(make_workstream(slug, issue_number=issue_number)):
+        return validate_workstream_slug(resolve_issue_workstream(slug, issue_number, resolve_kanban_db_path(board)))
+
+
+def require_same_key(workstream: str, slug: str, issue_number: Optional[int], board: Optional[str]) -> None:
+    """`start_key` of an issue again under the board lock, before the start's first write."""
+    if issue_number is not None and start_key(slug, issue_number, "", board) != workstream:
+        raise IssueKeyConflict(f"the Workstream of {slug}#{issue_number} changed while it was starting; try again")
+
+
 def start_workstream(
     repo_spec: str,
     request: str,
@@ -339,8 +356,7 @@ def start_workstream(
     full_repo = str(repo["repo"])
     project_slug = str(repo.get("project_slug") or slug)
     short_title = (title or request.strip().splitlines()[0])[:72].strip()
-    workstream = validate_workstream_slug(
-        make_workstream(slug, issue_number=issue_number, label=short_title if issue_number is None else None))
+    workstream = start_key(slug, issue_number, short_title, board)
     go_direct = skip_define or canon_mode == "quick"
     if go_direct:
         refuse_direct_start(repo, workstream)
@@ -352,6 +368,7 @@ def start_workstream(
     with board_errors(workstream), kanban_spawn_lock(resolve_kanban_db_path(board)), \
             direct_start_gate(repo, workstream, go_direct), registration_held(asked.head), open_board(board) as conn, \
             start_bootstrap(conn, workstream), unrecorded_undone(repo, workstream) as row:
+        require_same_key(workstream, slug, issue_number, board)
         # Run directories and the Card body come only after the state check: a refused start creates nothing.
         bound = admit_start(conn, row, workstream, asked, go_direct=go_direct)
         base = bound.base

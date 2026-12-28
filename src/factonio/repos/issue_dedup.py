@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, open_kanban_ro, resolve_kanban_db_path, select_list
-from ..foundation.validators import make_workstream, normalize_repo
-from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
+from ..foundation.store_kanban import (
+    KANBAN_WORKSTREAM_COLUMN, get_root_hermes_home_path, open_kanban_ro, resolve_kanban_db_path, select_list,
+)
+from ..foundation.validators import (
+    IssueKeyConflict, IssueKeyFacts, decide_issue_workstream, issue_key_candidates, make_workstream, normalize_repo,
+    safe_workstream_dirname,
+)
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, PLUGIN_ID, StateUnknown
+from ..trail.store import read_starts
 from .issue_text import issue_number_of, same_repo
 
 
@@ -56,6 +63,56 @@ def _default_kanban_db() -> Optional[Path]:
 
 def issue_workstream(repo_slug: str, issue_number: int) -> str:
     return make_workstream(repo_slug, issue_number=int(issue_number))
+
+
+def _has_cards(kanban_db_path: Path, workstream: str) -> bool:
+    conn = open_kanban_ro(kanban_db_path, strict=True)
+    if conn is None:
+        return False
+    with closing(conn):
+        return conn.execute(f"SELECT 1 FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? LIMIT 1",
+                            (workstream,)).fetchone() is not None
+
+
+def _raise(error: OSError) -> None:
+    raise error
+
+
+def _has_run_files(workstream: str) -> bool:
+    """Whether the run directory holds anything but directories, which a failed start can leave behind."""
+    run = get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs" / safe_workstream_dirname(workstream)
+    if not os.path.lexists(run):
+        return False
+    if run.is_symlink() or not run.is_dir():
+        return True
+    try:
+        return any(files or any(os.path.islink(os.path.join(at, name)) for name in dirs)
+                   for at, dirs, files in os.walk(run, onerror=_raise))
+    except OSError as exc:
+        raise IssueKeyConflict(f"the run directory of Workstream {workstream!r} cannot be read ({exc.strerror})") from None
+
+
+def _key_facts(kanban_db_path: Path, workstream: str) -> IssueKeyFacts:
+    known, starts = read_starts(workstream)
+    return IssueKeyFacts(known or _has_cards(kanban_db_path, workstream) or _has_run_files(workstream),
+                         tuple((row["repo_slug"], row["evidence"].get("issue_number")) for row in starts))
+
+
+def resolve_issue_workstream(repo_slug: str, issue_number: int, kanban_db_path: Path) -> str:
+    """The Workstream that start and triage use for an issue (`decide_issue_workstream`), read-only. `IssueKeyConflict`
+    when the recorded work is ambiguous; ``sqlite3.Error``, ``OSError`` or `StateUnknown` when it cannot be read."""
+    facts = {key: _key_facts(kanban_db_path, key) for key in issue_key_candidates(repo_slug, issue_number)}
+    return decide_issue_workstream(repo_slug, issue_number, facts)
+
+
+def _claimed_by(repo_slug: str, number: int, db: Optional[Path]
+                ) -> tuple[Optional[str], list[dict[str, Any]], Optional[str]]:
+    """``(workstream, its active Cards, error)`` of an issue; no Workstream when it cannot be told which one it is."""
+    try:
+        workstream = resolve_issue_workstream(repo_slug, number, db) if db else issue_workstream(repo_slug, number)
+    except (IssueKeyConflict, StateUnknown, sqlite3.Error, OSError) as exc:
+        return None, [], str(exc)
+    return (workstream, *_active_workstream_cards(db, workstream))
 
 
 def _active_workstream_cards(kanban_db_path: Optional[Path], workstream: str) -> tuple[list[dict[str, Any]], Optional[str]]:
@@ -187,7 +244,7 @@ def detect_duplicates_and_linked_prs(
     kanban_db_path: Optional[str | Path] = None,
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
 ) -> dict[str, Any]:
-    """Find active `<slug>-i<N>` workstreams, open PRs that close the issue, and duplicate issues (read-only)."""
+    """Find the issue's active Workstream, open PRs that close the issue, and duplicate issues (read-only)."""
     number = issue_number_of(issue)
     if full_repo and not repo_slug:
         full_repo, repo_slug = normalize_repo(full_repo)
@@ -195,9 +252,8 @@ def detect_duplicates_and_linked_prs(
     if not 0.0 < threshold <= 1.0:
         raise ValueError("similarity_threshold must be in (0, 1]")
 
-    workstream = issue_workstream(repo_slug, number) if repo_slug else None
     db = Path(kanban_db_path) if kanban_db_path else _default_kanban_db()
-    cards, kanban_error = _active_workstream_cards(db, workstream) if workstream else ([], None)
+    workstream, cards, kanban_error = _claimed_by(repo_slug, number, db) if repo_slug else (None, [], None)
 
     linked = _collect_linked_prs(open_prs or [], number, full_repo)
     duplicate_of = _explicit_duplicates(str(issue.get("body") or ""), number, full_repo)

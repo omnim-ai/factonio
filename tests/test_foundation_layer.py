@@ -194,6 +194,68 @@ class TestVocabulary(unittest.TestCase):
                 self.assertIs(workstream_archived("ws", tasks), expected)
 
 
+class TestIssueKeyDecision(unittest.TestCase):
+    """Which Workstream an issue uses, from what is stored under its current key and the cut key of earlier versions."""
+
+    LONG, PARTIAL = "org-" + "a" * 60, "org-" + "a" * 57
+
+    def _decide(self, slug: str, number: int, *facts: Any) -> str:
+        from factonio.foundation.validators import IssueKeyFacts, decide_issue_workstream, issue_key_candidates
+
+        keys = issue_key_candidates(slug, number)
+        return decide_issue_workstream(slug, number, {k: IssueKeyFacts(*f) for k, f in zip(keys, facts, strict=True)})
+
+    def test_candidates_are_the_keys_that_can_be_shared(self):
+        from factonio.foundation.validators import issue_key_candidates, make_workstream
+
+        self.assertEqual(issue_key_candidates("org-demo", 1), ())
+        self.assertEqual(issue_key_candidates("org-" + "a" * 56, 1), ())
+        self.assertEqual(issue_key_candidates(self.PARTIAL, 1), (f"{self.PARTIAL}-i1",))
+        self.assertEqual(issue_key_candidates(self.PARTIAL, 12),
+                         (make_workstream(self.PARTIAL, issue_number=12), f"{self.PARTIAL}-i1"))
+        digest = make_workstream(self.LONG, issue_number=1)
+        self.assertRegex(digest, r"\Aissue-[0-9a-f]{40}\Z")
+        self.assertEqual(issue_key_candidates(self.LONG, 1), (digest, self.LONG))
+        self.assertEqual(len({digest, make_workstream(self.LONG, issue_number=2),
+                              make_workstream(self.LONG[:-1] + "b", issue_number=1)}), 3)
+
+    def test_decision_table(self):
+        from factonio.foundation.validators import IssueKeyConflict, make_workstream
+
+        free, unproven = (), (True,)
+        mine, other = (True, ((self.LONG, 1),) * 2), (True, ((self.LONG, 2),))
+        mixed, invalid = (True, (*mine[1], *other[1])), (True, (*mine[1], (self.LONG, None)))
+        fresh = make_workstream(self.LONG, issue_number=1)
+        self.assertEqual(self._decide("org-demo", 1), "org-demo-i1")
+        for current, cut, expected in (
+                (free, free, fresh), (mine, free, fresh), (mine, other, fresh), (free, other, fresh),
+                (unproven, free, fresh),  # no other issue can have a digest key: the start's own gates decide
+                (free, mine, self.LONG)):
+            self.assertEqual(self._decide(self.LONG, 1, current, cut), expected, (current, cut))
+        for current, cut, why in (
+                (mine, mine, "two Workstreams"), (unproven, mine, "two Workstreams"), (other, free, "belongs to another"),
+                (mixed, free, "do not prove"), (free, unproven, "do not prove"), (mine, unproven, "do not prove"),
+                (free, mixed, "do not prove"), (free, invalid, "do not prove")):
+            with self.assertRaisesRegex(IssueKeyConflict, why, msg=(current, cut)):
+                self._decide(self.LONG, 1, current, cut)
+
+    def test_a_complete_key_at_the_limit_needs_proof_of_its_issue(self):
+        from factonio.foundation.validators import IssueKeyConflict
+
+        key = f"{self.PARTIAL}-i1"
+        for facts in ((), (True, ((self.PARTIAL, 1),))):
+            self.assertEqual(self._decide(self.PARTIAL, 1, facts), key)
+        for why, starts in (
+                ("belongs to another", ((self.PARTIAL, 12), ("org-other", 1))),
+                ("do not prove", ((self.PARTIAL, True), (self.PARTIAL, "1"), (self.PARTIAL, 0), (self.PARTIAL, [1]),
+                                  ("", 1), (None, 1)))):
+            for start in starts:
+                with self.assertRaisesRegex(IssueKeyConflict, why, msg=start):
+                    self._decide(self.PARTIAL, 1, (True, (start,)))
+        with self.assertRaises(IssueKeyConflict):
+            self._decide(self.PARTIAL, 1, (True,))
+
+
 class TestValidators(unittest.TestCase):
     def test_full_sha_regex_accepts_40_or_64_hex_only(self):
         from factonio.foundation.validators import FULL_SHA_RE, is_full_sha, validate_full_sha

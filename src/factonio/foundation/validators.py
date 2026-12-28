@@ -12,7 +12,7 @@ import re
 import time
 from pathlib import Path
 from collections.abc import Mapping
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 from .vocabulary import (
     OPT_IN_DEFAULT, OPT_IN_STATES, REPO_OPT_IN_FIELDS, WORKSTREAM_MODES, contains_holdout_reference, is_utf8_text,
@@ -260,16 +260,77 @@ def derive_local_repo_name(path_name: Any) -> tuple[str, str]:
     return f"{LOCAL_REPO_OWNER}/{name}", _slug_for(LOCAL_REPO_OWNER, name)
 
 
+WORKSTREAM_KEY_MAX = 64
+
+
+def _full_issue_key(repo_slug: str, issue_number: int) -> str:
+    return f"{SLUG_RE.sub('-', repo_slug.lower()).strip('-')}-i{int(issue_number)}"
+
+
 def make_workstream(repo_slug: str, *, issue_number: Optional[int] = None, label: Optional[str] = None) -> str:
-    """Generate a clean kebab-case Workstream slug."""
-    base = SLUG_RE.sub("-", repo_slug.lower()).strip("-")
+    """Generate a clean kebab-case Workstream slug. An issue key too long to fit is a digest of the whole registered slug
+    and number instead, which never has the ``-i<number>`` ending of a key that fits."""
     if issue_number is not None:
-        return f"{base}-i{int(issue_number)}"[:64]
+        key = _full_issue_key(repo_slug, issue_number)
+        if len(key) <= WORKSTREAM_KEY_MAX:
+            return key
+        return "issue-" + hashlib.sha256(f"{repo_slug}#{int(issue_number)}".encode("utf-8")).hexdigest()[:40]
+    base = SLUG_RE.sub("-", repo_slug.lower()).strip("-")
     if label:
         tail = SLUG_RE.sub("-", label.lower()).strip("-")[:24]
         if tail:
             return f"{base}-{tail}"[:64]
     return f"{base}-{int(time.time()) % 100000}"[:64]
+
+
+class IssueKeyConflict(ValueError):
+    """The Workstream of an issue cannot be told apart from other recorded work; nothing may be started or matched."""
+
+
+class IssueKeyFacts(NamedTuple):
+    """What is stored under one key: whether anything is (a Card in any status, a Trail row or a run file), and the
+    ``(repo_slug, issue_number)`` of every recorded start."""
+
+    occupied: bool = False
+    starts: tuple[tuple[Any, Any], ...] = ()
+
+
+def issue_key_candidates(repo_slug: str, issue_number: int) -> tuple[str, ...]:
+    """The keys whose `IssueKeyFacts` decide the issue's Workstream: its key and, when that one is a digest, the cut key
+    earlier versions used. Empty for a key below the limit: no cut key is that short, so it names one issue only."""
+    fresh, cut = make_workstream(repo_slug, issue_number=issue_number), _full_issue_key(repo_slug, issue_number)
+    if len(cut) < WORKSTREAM_KEY_MAX:
+        return ()
+    return tuple(dict.fromkeys((fresh, cut[:WORKSTREAM_KEY_MAX])))
+
+
+def _key_owner(key: str, facts: IssueKeyFacts) -> Optional[tuple[str, int]]:
+    """The one issue every recorded start of ``key`` names; ``None`` when nothing contradicts a first use."""
+    valid = [s for s in facts.starts if isinstance(s[0], str) and s[0] and type(s[1]) is int and s[1] > 0]
+    if valid and len(valid) == len(facts.starts) and len(set(valid)) == 1:
+        return valid[0]
+    # Only a key at the limit can be a cut one, so only there is work without a recorded start ambiguous.
+    if facts.starts or (facts.occupied and len(key) == WORKSTREAM_KEY_MAX):
+        raise IssueKeyConflict(f"Workstream {key!r} already holds work, and its start entries do not prove which issue it "
+                               "belongs to")
+    return None
+
+
+def decide_issue_workstream(repo_slug: str, issue_number: int, facts: Mapping[str, IssueKeyFacts]) -> str:
+    """The Workstream of an issue, from the ``facts`` of each of its `issue_key_candidates`: the cut key when its starts
+    prove that it is this issue's, else the current key. `IssueKeyConflict` when either choice could mix two issues or
+    split one."""
+    fresh, mine = make_workstream(repo_slug, issue_number=issue_number), (repo_slug, int(issue_number))
+    owners = {key: _key_owner(key, facts[key]) for key in issue_key_candidates(repo_slug, issue_number)}
+    owner = owners.pop(fresh, None)
+    if owner not in (None, mine):
+        raise IssueKeyConflict(f"Workstream {fresh!r} belongs to another issue: {owner[0]}#{owner[1]}")
+    cut = next((key for key, held_by in owners.items() if held_by == mine), None)
+    if cut is None:
+        return fresh
+    if facts[fresh].occupied:
+        raise IssueKeyConflict(f"{repo_slug}#{issue_number} has work in two Workstreams: {cut!r} and {fresh!r}")
+    return cut
 
 
 def safe_workstream_dirname(workstream: Optional[str]) -> str:

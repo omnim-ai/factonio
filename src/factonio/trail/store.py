@@ -809,6 +809,21 @@ def read_workstream_rows(workstream: str, decisions: tuple[str, ...]) -> list[di
         return workstream_rows_on_conn(conn, workstream, decisions)
 
 
+def read_starts(workstream: str) -> tuple[bool, list[dict[str, Any]]]:
+    """``(whether the Trail has any row of workstream, its every ``start_workstream`` row)`` from one snapshot, read
+    like `read_workstream_rows`. An absent store has neither; an unusable one raises `TrailUnavailable`."""
+    path = resolve_db_path(None)
+    with store_errors(workstream):
+        if not trail_db_exists(path):
+            return False, []
+        with guarded_ro(path, lambda p, immutable: query_trail_ro(p, immutable=immutable)) as conn, \
+                read_trail_snapshot(conn):
+            assert conn is not None  # `query_trail_ro` raises instead
+            sql = f"SELECT 1 FROM decisions WHERE {workstream_column(conn, 'decisions')} = ? LIMIT 1"
+            known = conn.execute(sql, (workstream,)).fetchone() is not None
+            return known, workstream_rows_on_conn(conn, workstream, ("start_workstream",))
+
+
 def workstream_rows_on_conn(conn: sqlite3.Connection, workstream: str, decisions: tuple[str, ...]
                             ) -> list[dict[str, Any]]:
     """`read_workstream_rows` on the caller's ``conn``, e.g. inside its append transaction."""
