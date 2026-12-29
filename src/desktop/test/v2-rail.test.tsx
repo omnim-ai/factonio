@@ -358,9 +358,10 @@ describe('session watch rail', () => {
     let tree = m.render()
     fire(segBtn(tree, 'all'))
     tree = m.render()
-    const head = (w: string) => get(section(tree, w), hasCls('fc2-rws-head'))
-    const metaRow = (w: string) => get(section(tree, w), hasCls('fc2-rws-meta'))
-    const badge = (w: string) => get(metaRow(w), hasCls('fc2-badge'))
+    const classes = (n: HostNode) => cls(n).split(/[ \t\n\f\r]+/).filter(Boolean).sort()
+    const head = (w: string) => get(section(tree, w), n => classes(n).includes('fc2-rws-head'))
+    const metaRow = (w: string) => get(section(tree, w), n => classes(n).includes('fc2-rws-meta'))
+    const badge = (w: string) => get(metaRow(w), n => n.props['data-tone'] !== undefined)
     const marks = (n: unknown) => findAll(n, byAttr('data-glyph', 'running')).length
     const toggleWs = (w: string) => { fire(find(section(tree, w), byAttr('data-action', 'toggle-ws'))); tree = m.render() }
     const all = ['alpha', 'beta', 'gamma', 'theta', 'iota', 'delta', 'eps']
@@ -379,9 +380,11 @@ describe('session watch rail', () => {
       .toEqual(['info', 'svg', 'fc2-g', undefined, undefined, 'true', undefined])
     expect(findAll(metaRow('beta'), byAttr('role', 'img'))).toEqual([])
     // The cap holds the title row (toggle, then menu) over the status row: glyph, text, then the count.
-    expect(find(head('beta'), hasCls('fc2-rws-meta'))).toBeNull()
+    expect(find(head('beta'), n => classes(n).includes('fc2-rws-meta'))).toBeNull()
     expect(normText(badge('beta'))).toBe('In progress')
-    expect(findAll(metaRow('beta'), n => /fc2-(?:badge|rws-count)/.test(cls(n))).map(h => cls(h.node).split(/[ \t\n\f\r]+/).filter(Boolean).sort())).toEqual([['fc2-badge', 'fc2-badge--sm'], ['fc2-rws-count']])
+    // Every worded child of the row, and anything at any depth classed as a badge or a count.
+    const meta = findAll(metaRow('beta'), () => true).filter(h => (h.anc.length === 1 && normText(h.node) !== '') || classes(h.node).some(c => /^fc2-(?:badge(?:--.*)?|rws-count)$/.test(c)))
+    expect(meta.map(h => [normText(h.node), classes(h.node)])).toEqual([['In progress', ['fc2-badge', 'fc2-badge--sm']], ['Units 0/2', ['fc2-rws-count']]])
     expect(find(head('beta'), byAttr('data-action', 'ws-menu'))).not.toBeNull()
     // No title ellipsizes now that the status sits under it (real-browser geometry: tests/test_cli_and_tools.py): no hover title.
     expect(['alpha', 'gamma', 'zeta'].map(w => get(head(w), hasCls('fc2-rws-name')).props['title'])).toEqual([undefined, undefined, undefined])

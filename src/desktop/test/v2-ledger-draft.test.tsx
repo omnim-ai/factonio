@@ -96,6 +96,7 @@ const formHit = (tree: unknown): Hit => must(find(tree, n => n.type === 'form'),
 const form = (tree: unknown): HostNode => formHit(tree).node
 /** Every class token of a node, sorted: only order and spacing are free. */
 const classes = (n: HostNode): string[] => cls(n).split(/[ \t\n\f\r]+/).filter(Boolean).sort()
+const hasClass = (c: string) => (n: HostNode): boolean => classes(n).includes(c)
 const byClass = (tree: unknown, c: string) => get(tree, byAttr('className', c), c)
 const postsTo = (m: Mounted, path: string) => m.posts().filter(p => p.path === path).map(p => p.opts?.body as Rec)
 const evInputs = (tree: unknown) => findAll(tree, n => String(n.props['aria-label']).startsWith('Evidence ') && n.type === 'input').map(h => h.node.props['value'])
@@ -201,11 +202,11 @@ describe('Flagged rows', () => {
     let tree = l.at()
     for (const id of ['d_fix', 'd_res', 'd_gate']) click(get(row(tree, id), byAttr('data-action', 'toggle-row')))
     tree = l.at()
-    const line = (id: string) => [normText(byClass(row(tree, id), 'fc2-led-finding-text')), findAll(byClass(row(tree, id), 'fc2-led-finding'), n => n.type === 'button').map(h => [h.node.props['data-action'], classes(h.node), normText(h.node)])]
+    const line = (id: string) => [normText(get(row(tree, id), hasClass('fc2-led-finding-text'))), findAll(get(row(tree, id), hasClass('fc2-led-finding')), n => n.type === 'button').map(h => [h.node.props['data-action'], classes(h.node), normText(h.node)])]
     expect(line('d_fix')).toEqual(['The evidence names no verifiable artifact. A correction with evidence closes it.', [['add-evidence', ['fc2-btn', 'fc2-btn--sm'], 'Add evidence']]])
     expect(line('d_res')).toEqual(['No evidence was recorded. This escalation was never closed. A correction cannot close it; you can add a note.', [['add-note', ['fc2-btn', 'fc2-btn--sm'], 'Add note']]])
-    expect(line('d_gate')[0]).toBe('A harness gate was loosened. A correction with evidence closes it.')
-    expect(find(row(tree, 'd_ok'), byAttr('className', 'fc2-led-finding'))).toBeNull()
+    expect(line('d_gate')).toEqual(['A harness gate was loosened. A correction with evidence closes it.', [['add-evidence', ['fc2-btn', 'fc2-btn--sm'], 'Add evidence']]])
+    expect(find(row(tree, 'd_ok'), hasClass('fc2-led-finding'))).toBeNull()
     const all = normText(tree)
     expect(CODES.filter(c => all.includes(c))).toEqual([])
   })

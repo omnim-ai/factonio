@@ -93,11 +93,12 @@ describe('rail Unit dependencies', () => {
     expect([find(alpha, hasCls('fc2-dep')), find(alpha, hasCls('fc2-dep-planned')), find(alpha, hasCls('fc2-rws-units'))?.node.props['id']]).toEqual([null, null, 'fc2-wu-alpha'])
     // Only a Queued badge with a served reason is a control: the badge word itself, no separate `Why?` word.
     expect(whys(alpha)).toEqual([['pr:570', WHY], ['pr:568', WHY]])
-    const sub = get(card(alpha, 'pr:570'), hasCls('fc2-urow-sub'))
-    const badge = get(sub, hasCls('fc2-urow-badge'))
-    expect([badge.type, badge.props['type'], cls(badge).split(/[ \t\n\f\r]+/).filter(Boolean).sort(), badge.props['data-action'], normText(badge), normText(sub)])
+    const classes = (n: HostNode) => cls(n).split(/[ \t\n\f\r]+/).filter(Boolean).sort()
+    const sub = get(card(alpha, 'pr:570'), n => classes(n).includes('fc2-urow-sub'))
+    const badge = get(sub, byAttr('data-action', 'why'))
+    expect([badge.type, badge.props['type'], classes(badge), badge.props['data-action'], normText(badge), normText(sub)])
       .toEqual(['button', 'button', ['fc2-link', 'fc2-urow-badge'], 'why', 'Queued', 'Queued'])
-    const plain = get(card(alpha, 'pr:571'), hasCls('fc2-urow-badge'))
+    const plain = get(card(alpha, 'pr:571'), n => classes(n).includes('fc2-urow-badge'))
     expect([plain.type, plain.props['data-action']]).toEqual(['span', undefined])
   })
 
