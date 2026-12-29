@@ -69,6 +69,29 @@ flowchart TB
 | Owner CLI ([commands.py](../src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change`, `land-change`, `countersign`, `retry-decision` (the owner's Retry-limit decision), `plan review` (the owner reads the current Define result, `orchestrator/plan_review.py` over the Pure Core `verification/plan_review.py`; with `--choice` the owner approves it, holds it or returns it to Define, `orchestrator/plan_choice.py` and `orchestrator/plan_revision.py`, and every new Design and Build passes `orchestrator/plan_checkpoint.py` (a Build also `orchestrator/plan_design.py`) under the board's spawn lock and `plan_approval_lock`), `plan policy --set` (`repos/plan_policy.py`) and `done` (manual Workstream Done, both refused inside a worker) |
 | Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check, Formal Check and the Retry assessment, and source and diffs from Behavior Check; a worker-only prompt section ([worker_execution.py](../src/factonio/foundation/worker_execution.py)) says how to get reliable evidence and names [report_field.py](../tools/report_field.py), which reads one field of a complete JSON report from stdin; a Define Card names [define_outcomes.py](../tools/define_outcomes.py) of the installed plugin, which generates `acceptance.md` from `spec.md` by the same pure decision ([define_outputs.py](../src/factonio/verification/define_outputs.py)) the Define handoff gate and the plan review compare the pair with; its best-effort observer (public `pre_llm_call` / `post_compaction` / `post_api_request` hooks) records the run's own primary-loop model-call timings to `observations.db`; at registration it copies the installed package into memory ([agent_tools_revision.py](../src/factonio/entrypoints/agent_tools_revision.py)) and every later Factonio import of the run reads that copy, so an installation updated in place reaches only new workers; when the copy cannot be taken, further imports are refused and the gates fail closed |
 
+### One owner for each decision
+
+Name a decision as the question it answers, such as "may this Unit start another Build now?". Give that question one owner
+within its context. Callers that ask it about the same subject, revision and facts use the same rule and get the same reasons.
+Similar code is not enough to merge two rules: first check that they answer the same question.
+
+These four questions are easy to confuse. An answer to one does not settle another:
+
+| Question | Evidence that answers it |
+| --- | --- |
+| What did the reviewer conclude? | The recorded Verdict, for the head and findings it names. It stays true as history after things move on. |
+| May the Unit retry now? | The rule applied to current facts: which findings are open, by ID, what was repaired and which Retries are spent. A rejection alone does not decide it. |
+| What did the owner authorize? | The recorded choice, for the exact terms it names. It does not show that anything ran. |
+| What happened? | The committed effect or its receipt, such as the Card, branch or landing. Permission to start is not a receipt. |
+
+A heading can group promises for the reader. It does not make a Unit responsible for them, so look for an explicit assignment.
+
+Evidence can change between a check and the write that relies on it. Ask the same rule again at the write, with the facts as
+they are then. An earlier answer can explain or offer an action, but it cannot authorize a write on changed facts.
+
+If a size or layering check leaves no fitting place for a rule, raise the conflict and get it resolved. Do not split the
+decision or hide it in unrelated code to pass the check.
+
 ### Owner decision trust boundary
 
 Who may propose, authorize and execute an owner decision is one server-side rule set, not a button per channel.

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import unittest
 
 from tests._env import isolated_hermes_home
-from tests._repeat_fixtures import LINKED, CONTROLS, repeat_facts
+from tests._repeat_fixtures import BLOCKER, CONTROLS, FIXED, LINKED, repeat_facts
 from tests.test_findings_ledger import REPO, WS, _bodies, _register, _seed, card, run
 from tests.test_orchestrator_unit_guards import _tools
 
@@ -76,3 +77,31 @@ class TestRepeatVerdictParity(unittest.TestCase):
                     bodies = _bodies()
                     self.assertEqual(set(bodies) - set(cards), {wait["assessment_task_id"]})
                     self.assertIn("- Repeated blockers: `t_v1#1`", bodies[wait["assessment_task_id"]])
+
+    def test_a_new_blocker_beside_the_old_one_never_decides_whether_the_old_one_repeated(self):
+        """One rejection reports a new blocker at another location. Only the old one's status, by ID, decides."""
+        old, new = "t_v1#1", "t_v2#1"
+        still_open = [{"id": old, "status": "open", "evidence": "re-ran"}]
+        for case, issue, prior, stamp, ids in (
+            ("described alike, old one open", BLOCKER["issue"], still_open, "Repeated blockers", {old}),
+            ("reworded, old one open", "totals drop the last row", still_open, "Repeated blockers", {old}),
+            ("described alike, old one fixed", BLOCKER["issue"], FIXED, "Mandatory findings", {new}),
+        ):
+            with self.subTest(case=case), isolated_hermes_home() as home:
+                _register(home, max_retries=3)
+                cards, meta = repeat_facts()
+                meta["t_v2"].update(findings=[{**BLOCKER, "location": "b.py:9", "issue": issue}], prior_findings=prior)
+                _seed(list(cards.values()), {cid: [run(**data)] for cid, data in meta.items()})
+                result = json.loads(_tools()["factonio_spawn_build"]["handler"](
+                    {"repo": REPO, "workstream": WS, "unit": "u1", "title": "Retry", "body": "Repair"}))
+                self.assertIs(result["ok"], prior is FIXED, result)
+                if prior is FIXED:
+                    card_id = result["task_id"]
+                else:
+                    wait = result["retry_limit"]
+                    self.assertEqual((wait["awaiting"], wait["retries_used"], wait["max_retries"]), ("assessment", 1, 3))
+                    card_id = wait["assessment_task_id"]
+                bodies = _bodies()
+                self.assertEqual(set(bodies) - set(cards), {card_id})
+                stamps = [line for line in bodies[card_id].splitlines() if line.startswith(f"- {stamp}: ")]
+                self.assertEqual([set(re.findall(r"`([^`]+)`", line)) for line in stamps], [ids])
