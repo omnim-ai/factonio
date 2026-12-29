@@ -166,10 +166,12 @@ def _settled_entries(parent: int, name: str, top: int) -> Optional[Scenarios]:
     """Every entry under the open directory ``top``, still ``name`` in ``parent``, as two listings in a row agree; ``None``
     when they do not or one fails (what was opened is never absent)."""
     try:
-        entries = sorted(_walk_entries(top))
-        again = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=top)  # btrfs hides new entries from a descriptor already listed
+        first, second = list[int](), list[int]()
+        entries = sorted(_walk_entries(top, times=first))
+        # btrfs lists only what was there when a descriptor was opened: a new one, and the times for what came after that.
+        again = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=top)
         try:
-            same = sorted(_walk_entries(again)) == entries \
+            same = sorted(_walk_entries(again, times=second)) == entries and sorted(first) == sorted(second) \
                 and os.path.samestat(os.fstat(top), os.stat(name, dir_fd=parent, follow_symlinks=False))
         finally:
             os.close(again)
@@ -237,8 +239,9 @@ def scan_scenarios(root: Optional[Path]) -> Scenarios:
             from None
 
 
-def _walk_entries(directory: int, prefix: str = "") -> list[tuple[str, str]]:
-    """Every entry below the open ``directory``; each directory in it is listed through its own descriptor, never by path."""
+def _walk_entries(directory: int, prefix: str = "", times: Optional[list[int]] = None) -> list[tuple[str, str]]:
+    """Every entry below the open ``directory``; each directory in it is listed through its own descriptor, never by path.
+    ``times`` gains the modification time of each directory once it is listed."""
     entries: list[tuple[str, str]] = []
     with os.scandir(directory) as listing:
         for entry in listing:
@@ -246,11 +249,13 @@ def _walk_entries(directory: int, prefix: str = "") -> list[tuple[str, str]]:
             if entry.is_dir(follow_symlinks=False):
                 child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
                 try:
-                    entries += [(rel, "dir"), *_walk_entries(child, f"{rel}/")]
+                    entries += [(rel, "dir"), *_walk_entries(child, f"{rel}/", times)]
                 finally:
                     os.close(child)
             elif entry.is_file(follow_symlinks=False):
                 entries.append((rel, "file" if entry.stat(follow_symlinks=False).st_size else "empty"))
             else:
                 entries.append((rel, "other"))
+    if times is not None:
+        times.append(os.fstat(directory).st_mtime_ns)
     return entries

@@ -567,25 +567,30 @@ class TestBoundaries(unittest.TestCase):
             root, real = d.dir / "holdout", documents.private_names
             for path in list(root.iterdir()):
                 path.unlink()
-            for unit in ("u1", "u2"):
-                (root / unit).mkdir()
-                (root / unit / "s1.md").write_text("Given count one, then it shows one.\n")
-            link, cards = root / "u2" / "s2.md", set(limit._cards())
-            changes: tuple[tuple[Callable[[], Any], bool], ...] = (
-                (fail, True), (link.unlink, True), (lambda: link.symlink_to("s1.md"), False), ((root / "late.md").touch, True),
-                (lambda: d.write(B), True))  # the document itself, beside a listing that settles
-            for number, (change, linked) in enumerate(changes):
-                with self.subTest(number):
+            nested = root / "u2" / "deeper"
+            for folder in (root / "u1", nested):
+                folder.mkdir(parents=True)
+                (folder / "s1.md").write_text("Given count one, then it shows one.\n")
+            link, cards = nested / "s2.md", set(limit._cards())
+            changes: list[tuple[Callable[[], Any], bool, Path]] = [
+                (fail, True, root), (link.unlink, True, nested), (lambda: link.symlink_to("s1.md"), False, nested),
+                (lambda: d.write(B), True, root)]  # the document itself, beside a listing that settles
+            changes += [((folder / f"late-{linked}.md").touch, linked, folder)
+                        for folder in (root, root / "u1", root / "u2", nested) for linked in (True, False)]
+            for number, (change, linked, listed) in enumerate(changes):
+                with self.subTest(number, listed=listed.name):
                     link.unlink(missing_ok=True)
                     if linked:
                         link.symlink_to("s1.md")
+                    below = 1 + sum(path.is_dir() for path in listed.rglob("*"))
 
-                    def interrupted(top: Path, change: Callable[[], Any] = change) -> Any:
-                        with interrupted_listing(root, change, 4):  # three directories, so in the second listing
+                    def interrupted(top: Path, change: Callable[[], Any] = change, listed: Path = listed, at: int = below + 1) -> Any:
+                        with interrupted_listing(listed, change, at):  # just before ``listed`` is listed for the second time
                             return real(top)
                     with mock.patch.object(documents, "private_names", side_effect=interrupted) as asked:
                         self.assertIn("Try again", d.amend()["error"])
                     self.assertEqual((asked.call_count, set(limit._cards()), d.records()), (1, cards, set()))
+            link.symlink_to("s1.md")
             self.assertEqual(_sides(d.read(d.issue()))[0], "inconsistent")
             link.unlink()
             self.assertEqual(_sides(d.read(d.issue()))[0], B)
