@@ -1,9 +1,16 @@
-"""How `metrics/` submodules reach their patchable seams, read from the source (for `test_metrics_history`)."""
+"""How `metrics/` submodules reach their patchable seams: read from the source, and seen in what a snapshot does
+(for `test_metrics_history`)."""
 
 from __future__ import annotations
 
 import ast
-from typing import Collection
+import contextlib
+import logging
+import unittest
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Collection, Iterator
+from unittest import mock
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -48,3 +55,42 @@ def facade_seams(tree: ast.Module, seams: Collection[str], originals: Collection
         elif isinstance(n, ast.ImportFrom):
             odd += [f"import {a.name} as {a.asname or a.name}" for a in n.names if a.name in {*seams, *originals}]
     return via, sorted(odd)
+
+
+def check_snapshot_capture(case: unittest.TestCase, metrics: ModuleType, home: Path, binding: int, error: Exception | None) -> None:
+    """One capture must use the seams bound now, all of them distinct per ``binding``, inside one lock budget.
+
+    It writes once and returns what was stored. If the metrics fail with ``error`` it returns and writes nothing and logs that once."""
+    board, trail_db, logger = home / f"board-{binding}.db", home / f"trail-{binding}.db", logging.getLogger(f"snapshot-{binding}")
+    measured, stored = {"totals": {"cards": binding}}, {"id": f"m_{binding}"}
+    tags = {"source": f"s{binding}", "range_key": "7d", "repo_slug": f"acme/r{binding}", "workstream": f"w{binding}", "extra": {"n": binding}}
+    effects: list[tuple[Any, ...]] = []
+
+    @contextlib.contextmanager
+    def budget(seconds: float) -> Iterator[None]:
+        effects.append(("budget opens", seconds))
+        try:
+            yield
+        finally:
+            effects.append(("budget closes",))
+
+    def compute(db_path: Path, *, trail_db: Path, **scope: Any) -> dict[str, Any]:
+        effects.append(("compute", db_path, trail_db, scope))
+        if error is not None:
+            raise error
+        return measured
+
+    def record(snapshot: dict[str, Any], *, db_path: Path, **tagged: Any) -> dict[str, Any]:
+        effects.append(("record", snapshot, db_path, tagged))
+        return stored
+
+    logs = case.assertNoLogs(logger) if error is None else case.assertLogs(logger)
+    with mock.patch.multiple(metrics, best_effort=budget, logger=logger, compute_metrics=compute, record_metric_snapshot=record,
+                             default_kanban_db_path=lambda: board), logs as logged:
+        result = metrics.capture_metrics_snapshot(trail_db=trail_db, lock_budget_s=binding / 10, **tags)
+    case.assertEqual(result, stored if error is None else None)
+    written = [("record", measured, trail_db, tags)] if error is None else []
+    case.assertEqual(effects, [("budget opens", binding / 10), ("compute", board, trail_db, {"range_key": "7d", "workstream": None}),
+                               *written, ("budget closes",)])
+    if error is not None:
+        case.assertEqual([(r.levelname, str(error) in r.getMessage()) for r in logged.records], [("WARNING", True)])

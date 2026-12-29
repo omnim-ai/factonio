@@ -24,7 +24,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, init_trail_store, isolated_hermes_home, write_spec
-from tests._facade_checks import facade_seams
+from tests._facade_checks import check_snapshot_capture, facade_seams
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -1373,6 +1373,9 @@ class TestFacadeSurface(unittest.TestCase):
                     self.assertEqual([seam.call_count for seam in (snapshots, trail, modes)], [1, 1, 1])
                     cols.assert_called_with(mock.ANY, "tasks")
                     self.assertEqual(len(summaries.call_args_list), len(read))
+                for failure in (None, RuntimeError(f"unreadable board {total}")):
+                    with self.subTest(snapshot=total, failure=failure):
+                        check_snapshot_capture(self, metrics, home, total, failure)
 
     def test_kpi_never_imports_arena(self):
         tree = ast.parse((PLUGIN_ROOT / "src/factonio/metrics" / "kpi.py").read_text(encoding="utf-8"))

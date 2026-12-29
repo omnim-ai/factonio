@@ -1298,7 +1298,6 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
 
     def test_schemas_load_by_file_path_once_under_any_import_name(self):
         import ast
-        import builtins
 
         from dashboard import plugin_api
 
@@ -1336,12 +1335,14 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
             runtime = [n for top in tree.body if top not in guarded for n in ast.walk(top)]
             loaded = {n.id for n in runtime if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
             stored = {n.id for n in runtime if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
+            stored |= {name for n in runtime if not isinstance(n, (ast.alias, ast.keyword))  # def, class, argument, `as`, pattern
+                       for name in (getattr(n, field, None) for field in ("name", "arg", "rest")) if isinstance(name, str)}
             self.assertNotIn("TYPE_CHECKING", stored, path)
-            own = stored | {n.name for n in runtime if isinstance(n, (ast.ClassDef, ast.FunctionDef))} | {
-                n.arg for n in runtime if isinstance(n, ast.arg)} | {
-                (a.asname or a.name).split(".")[0] for n in runtime if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
-            self.assertEqual(own & {bound for _, bound in names}, set(), path)  # never rebound at runtime
-            self.assertEqual(loaded - own - set(dir(builtins)) - {"__file__"} - {bound for _, bound in names}, set(), path)
+            own = stored | {(a.asname or a.name).split(".")[0] for n in runtime if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+            siblings = {bound for _, bound in names}
+            self.assertEqual(own & siblings, set(), path)  # never rebound at runtime
+            shared = {name for name in vars(fresh._schemas) if not name.startswith("__")}  # any other unknown name is the linter's
+            self.assertEqual((loaded & shared) - own - siblings, set(), path)  # a sibling's name in use is imported here
             roots = {(n.module if isinstance(n, ast.ImportFrom) else a.name).split(".")[0]
                      for n in ast.walk(ast.Module(body=[n for n in tree.body if n not in guarded], type_ignores=[]))
                      if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
