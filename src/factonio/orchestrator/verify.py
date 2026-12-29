@@ -72,7 +72,7 @@ from .verify_identity import (
 )
 from .verify_prior import guard_recurrences, lane_body, verify_round_inputs
 from .verify_result import LANE_ID_KEYS, round_result
-from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan
+from .specialists import change_pins, policy_reviewers, receipt_stamp, spawn_specialist_cards, specialist_plan
 
 
 def scrub_mechanical_checks_receipt(fast_path: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -201,6 +201,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
         "unit": unit,
         "round": verify_round_inputs(workstream, board, unit),
         "mv_stamps": stamps,
+        "specialist_stamp": receipt_stamp(gate),
         "mv_evidence": {"mechanical_verify_decision_id": gate.get("decision_id"), "mechanical_verify": mv_summary(gate)} if gate else {},
         "diff_forge": diff_forge_kwargs(repo, pr),
         "code_journeys": f"\n{journeys}" if journeys else "",
@@ -580,7 +581,8 @@ def spawn_verification_pair(
     ctx["review_target"] = review_target(ctx, repo, base, pin_change_base(repo, pr, pinned, base))
     ctx["provenance"] = verify_round.provenance(ctx["review_target"].base_commit)
     ctx["review_checks"] = review_checks(ctx, gate, mode, rigor=effective_rigor, has_ui=ui)
-    plan = specialist_plan(ctx, reviewers, base)
+    target = ctx["review_target"]
+    plan = specialist_plan(ctx, reviewers, base, change_pins(ctx, target.base_commit, target.review_base))
     with board_lock(board):
         require_stage(repo, workstream, verify_round.stage)  # an owner's binding change takes this lock too
         receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)

@@ -1,12 +1,17 @@
 """Resolve one gated Change call to its `verification.delivery_target` decision, once and the same way for the
 ``pre_tool_call`` hook and the handler, run a cleared one, and the read-only merge restriction of an inspected
-Change."""
+Change. And what a specialist reviewer's head check returns (`head_only_for_specialists`)."""
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any, Callable, Mapping, NamedTuple, Optional
 
-from ..foundation.vocabulary import DELIVERY_TARGETS, FORGE_IDS
+from ..config.config import is_worker_profile
+from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
+from ..foundation.validators import is_full_sha
+from ..foundation.vocabulary import DELIVERY_TARGETS, FORGE_IDS, SPECIALIST_PHASE
+from ..verification.panel_parts.stamps import parse_json_list
 from .agent_tools_common import flag_problems, refuse_problems, text_problems
 from .agent_tools_policy import (
     EscalationKey, MERGE_FLAGS, OPERATION, consent_kwargs, delivery_decision, escalation_key, needs_approval,
@@ -267,3 +272,34 @@ def bound_gate(found: dict[str, Any], args: Mapping[str, Any], *, card_id: Any, 
     gate = inspect_bound(route, args["change_id"], verified_head_sha=args.get("verified_head_sha") or None, card_id=card_id,
                          actor=actor)
     return {**gate, "workstream": route.workstream, "binding_revision": route.binding_revision, **found}
+
+
+def _sees_only_the_head(plugin_ctx: Any) -> bool:
+    """Whether this caller is a specialist reviewer, or a worker whose Card cannot prove that it is not one: no readable
+    Card, or none of our skills on it. The Card's stored skills decide, never its title or an argument."""
+    if not is_worker_profile(plugin_ctx):
+        return False
+    try:
+        row = read_task_row(resolve_kanban_db_path(), (os.environ.get("HERMES_KANBAN_TASK") or "").strip(), "skills")
+        skills = {str(s).lower() for s in parse_json_list(row["skills"])} if row is not None else set()
+    except Exception:
+        return True
+    return f"factonio:{SPECIALIST_PHASE}" in skills or not any(s.startswith("factonio:") for s in skills)
+
+
+def head_only_for_specialists(gate: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """``gate``, the Change gate tool, as each audience gets it: a specialist reviewer sees the live head alone, because
+    the full result quotes free text of the Change, such as review threads. That head is an observation, not a clearance.
+    The gate itself, and what it records, stay the same."""
+
+    def handler(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if not _sees_only_the_head(kwargs.get("plugin_ctx")):
+            return gate(args, **kwargs)
+        try:
+            found = gate(args, **kwargs)
+        except Exception:  # its text can quote the forge
+            found = {}
+        head = found.get("head_sha") if found.get("ok") is True else None
+        return {"head_sha": head} if is_full_sha(head) else {"ok": False, "error": "head_unavailable"}
+
+    return handler

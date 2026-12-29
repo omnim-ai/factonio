@@ -310,10 +310,10 @@ def local_verify_commands(repo_path: str, local: dict[str, str]) -> dict[str, st
     }
 
 
-def local_diff_against(repo_path: str, local: Mapping[str, str]) -> str:
+def local_diff_against(repo_path: str, local: Mapping[str, str], *, reader: str = "") -> str:
     """The base a local target's reviewers diff against and their command, on the commit `review_key` holds
-    (`verify_identity.pin_review_base`)."""
-    diff = f"git -C {shlex.quote(str(repo_path))} diff {local['review_base']}...{local['head_sha']}"
+    (`verify_identity.pin_review_base`). ``reader``: a command prefix that takes that command as its target."""
+    diff = f"{reader}git -C {shlex.quote(str(repo_path))} diff {local['review_base']}...{local['head_sha']}"
     return (f"against `{local['review_base_ref']}`, pinned to its commit when this round was created "
             f"(do not `git fetch` or use a newer base):\n{shell_block(diff)}")
 

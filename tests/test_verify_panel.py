@@ -7,6 +7,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import shlex
 import sys
 import unittest
 from pathlib import Path
@@ -20,6 +22,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
+from tests._specialist_evidence import PEER_NEW, PEER_OLD, REVIEWERS, ProposingChange, definition
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -1638,6 +1641,255 @@ class TestSpecialistSpawn(unittest.TestCase):
             write_spec("t-sp-cli2")
             code, text, _ = _cli()("verify", "acme/svc", "--workstream", "t-sp-cli2", "--change", "6")
             self.assertIn("Specialist black-box (required): t_", text)
+
+
+class TestSpecialistEvidence(unittest.TestCase):
+    """What a specialist receives through the commands its Card really carries, on real commits."""
+
+    def assert_isolated(self, *texts: str) -> None:
+        for text in texts:
+            self.assertNotIn("PEER-", text, "a proposed reviewer definition reached the specialist")
+
+    def assert_refused(self, answer: tuple[int, str, str], reason: str, fx: ProposingChange) -> None:
+        code, out, err = answer
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertRegex(err, f"^unavailable: .*{reason}.*`inconclusive`")
+        self.assertNotIn(str(fx.home), err)
+        self.assert_isolated(err)
+
+    def assert_mixed(self, fx: ProposingChange, body: str) -> None:
+        code, out, err = fx.run_card(body)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("-VALUE = 1\n+VALUE = 2\n", out)
+        self.assertIn("2 changed file(s): 1 shown, 1 withheld", out)
+        self.assertNotIn("late.py", out, "the comparison starts at the merge base")
+        self.assert_isolated(body, out)
+
+    def test_mixed_change(self):
+        with isolated_hermes_home(stores=True) as home:
+            fx = ProposingChange(home, SPECIALISTS)
+            res = fx.verify("t-ev-mix")
+            for card in res["specialist_cards"]:
+                body = _get_task(card).body
+                code, out, err = fx.run_card(body)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("-VALUE = 1\n+VALUE = 2\n", out)
+                if os.environ.get("FACTONIO_TEST_PEER_COPY") == "1":  # sensitivity: what a leak would look like
+                    out += PEER_NEW
+                self.assert_isolated(body, out)
+                self.assert_mixed(fx, body)
+            # The built-in Code Check keeps the raw comparison, definitions included.
+            code_check = _get_task(res["verify_code_task_id"]).body
+            self.assertNotIn("specialist_evidence", code_check)
+            raw = f"diff {fx.base}...{fx.head}"
+            self.assertIn(f"git -C {fx.repo} {raw}\n", code_check)
+            self.assertIn(PEER_NEW, fx.git(*raw.split()))
+
+    def test_base_and_head(self):
+        with isolated_hermes_home(stores=True) as home:
+            fx = ProposingChange(home, SPECIALISTS)
+            body = _get_task(fx.verify("t-ev-read")["specialist_cards"][0]).body
+            before = fx.git("status", "--porcelain"), fx.git("for-each-ref")
+            for side, value, late in (("head", 2, False), ("base", 1, True), ("diff-base", 1, False)):
+                with self.subTest(side=side):
+                    self.assertEqual(fx.run_card(body, f"show {side} src/app.py"), (0, f"VALUE = {value}\n", ""))
+                    self.assertEqual(fx.run_card(body, f"show {side} .factonio/notes.md")[1], "ordinary notes\n")
+                    code, out, err = fx.run_card(body, f"list {side}")
+                    names = out.splitlines()
+                    self.assertEqual((code, "src/late.py" in names), (0, late))
+                    self.assertTrue({"src/app.py", ".factonio/notes.md"} <= set(names), names)
+                    self.assertFalse([n for n in names if REVIEWERS in n or "alias" in n])
+                    self.assertIn("withheld: 1 file(s) under .factonio/reviewers", err)
+                    for path in (f"{REVIEWERS}/policy.json", REVIEWERS, f"{REVIEWERS}/none", "docs/alias.json"):
+                        self.assert_refused(fx.run_card(body, f"show {side} {path}"), "withheld", fx)
+                    for path in (f"docs/../{REVIEWERS}/policy.json", "docs/alias.json/x", "none", str(fx.repo / "src/app.py")):
+                        self.assert_refused(fx.run_card(body, f"show {side} {path}"), "no file at exactly", fx)
+            self.assert_refused(fx.run_card(body, "show main src/app.py"), "side must be", fx)
+            self.assertEqual((fx.git("status", "--porcelain"), fx.git("for-each-ref")), before, "nothing was written")
+
+    def test_forge_inputs(self):
+        with isolated_hermes_home(stores=True) as home:
+            fx = ProposingChange(home, SPECIALISTS)
+            for forge, diff_base, target in (("github", None, "gh pr diff 5 --repo acme/svc"),
+                                             ("gitlab", fx.fork, "glab mr diff 5 --repo acme/svc")):
+                with self.subTest(forge=forge), fx.forge(forge, diff_base=diff_base):
+                    body = _get_task(fx.verify(f"t-ev-{forge}", 5)["specialist_cards"][0]).body
+                    self.assertIn(f" {target}\n", body)
+                    self.assert_mixed(fx, body)
+                    self.assertIn("src/late.py", fx.run_card(body, "list base")[1])
+                    for other in (target.replace("diff 5", "diff 6"), target.replace("svc", "other"), f"{target} --web",
+                                  target.replace("diff", "view"), f"git -C {fx.repo} diff", ""):
+                        with self.subTest(target=other):
+                            wrong = fx.run_card(body, swap=(target, other))
+                            self.assert_refused(wrong, "not the one", fx)
+                    names = ("GH_HOST=github.com gh pr", "GITLAB_HOST=gitlab.com glab mr")
+                    other_forge = fx.run_card(body, swap=names if forge == "github" else names[::-1])
+                    self.assert_refused(other_forge, "no usable diff base", fx)
+
+    def test_unproven_comparisons_are_refused_whole(self):
+        with isolated_hermes_home(stores=True) as home:
+            fx = ProposingChange(home, SPECIALISTS)
+            with fx.forge("github"):
+                loose = fx.verify("t-ev-unpinned", 5, pinned=False)
+                self.assert_refused(fx.run_card(_get_task(loose["specialist_cards"][0]).body), "no pinned base", fx)
+                body = _get_task(fx.verify("t-ev-missing", 5)["specialist_cards"][0]).body
+            for missing in (fx.base, fx.head):
+                self.assert_refused(fx.run_card(body, swap=(missing, "1" * 40)), "not in the registered checkout", fx)
+            local = _get_task(fx.verify("t-ev-local")["specialist_cards"][0]).body
+            tree = fx.git("rev-parse", f"{fx.head}^{{tree}}")
+            self.assert_refused(fx.run_card(local, swap=(fx.head, tree)), "not in the registered checkout", fx)
+            self.assert_refused(fx.run_card(local, swap=("...", "..")), "not the one", fx)
+            # A criss-cross history: two best merge bases.
+            fx.git("checkout", "-q", "-B", "left", fx.base)
+            fx.git("merge", "-q", "--no-edit", fx.head)
+            left = fx.git("rev-parse", "HEAD")
+            fx.git("checkout", "-q", "-B", "right", fx.head)
+            fx.git("merge", "-q", "--no-edit", fx.base)
+            right = fx.git("rev-parse", "HEAD")
+            crossed = fx.run_card(local, swap=(f"{fx.base}...{fx.head}", f"{left}...{right}"))
+            self.assert_refused(crossed, "several merge bases", fx)
+
+    def test_replacement_inputs(self):
+        """A replacement reads what the first Card reads, and is not planned once a pin changed."""
+        with isolated_hermes_home(stores=True) as home:
+            fx = ProposingChange(home, SPECIALISTS)
+            fx.git("rm", "-q", "-r", REVIEWERS)
+            fx.head = fx.commit("drop the definitions")
+            for ws, forge, change, diff_base in (("t-ev-re-loc", "github", None, None), ("t-ev-re-gh", "github", 5, None),
+                                                 ("t-ev-re-gl", "gitlab", 5, fx.fork)):
+                with self.subTest(ws=ws), fx.forge(forge, diff_base=diff_base):
+                    first = fx.verify(ws, change)["specialist_cards"][0]
+                    _complete(first, "reject", reviewer_id="black-box", head_sha=fx.head, reason="r", findings=["PRIOR-FINDING"])
+                    cards = _task_count()
+                    body = fx.replacement(ws, change, "black-box")
+                    self.assertEqual(body, _get_task(first).body)
+                    self.assertNotIn("PRIOR-FINDING", body)
+                    self.assert_mixed(fx, body)
+                    fx.move_base(fx.fork)
+                    with self.assertRaisesRegex(ValueError, "fresh full Verify"):
+                        fx.replacement(ws, change, "black-box")
+                    fx.move_base(fx.base)
+                    self.assertEqual(_task_count(), cards, "no Card was admitted")
+
+    def test_moves_links_and_hostile_names(self):
+        """Only the definitions, their copies, links and moved versions are withheld, whatever a name or line looks like."""
+        forged = "odd\n+++ b\\src `$(id)`.py"
+        with isolated_hermes_home(stores=True) as home:
+            fx = ProposingChange(home, SPECIALISTS)
+            fx.git("checkout", "-q", "main")
+            fx.git("reset", "-q", "--hard", fx.fork)
+            fx.write({"lab": "LAB-FILE\n", "docs/source.json": definition("PEER-SRC"), f"{REVIEWERS}/type.json": "PEER-TYPE\n"})
+            fx.base = fx.commit("base with more")
+            fx.git("checkout", "-q", "-B", "feat", "main")
+            (fx.repo / "lab").unlink()
+            for gone in ("docs/source.json", f"{REVIEWERS}/type.json", f"{REVIEWERS}/policy.json"):
+                (fx.repo / gone).unlink()
+            fx.link(f"{REVIEWERS}/type.json", "PEER-LINK")
+            fx.write({"docs/moved.json": definition(PEER_OLD, "PEER-EDIT"), f"{REVIEWERS}/taken.json": definition("PEER-SRC", "x"),
+                      f"{REVIEWERS}/broken": "PEER-NOT-JSON\n", "lab/copy.txt": "PEER-NOT-JSON\n", f"{REVIEWERS}/empty": "",
+                      "pkg/__init__.py": "", f"{REVIEWERS}-notes.md": "NEAR-NAME\n", "-dash.txt": "DASH\n", forged: "FORGED-NAME\n",
+                      "naïve.txt": "UNICODE\n", "patch.txt": f"diff --git a/{REVIEWERS}/x b/{REVIEWERS}/x\nPATCH-SHAPED\n"})
+            fx.link("docs/new-alias", str(fx.repo / REVIEWERS / "broken"))
+            fx.link("docs/plain-link", "../src/app.py")
+            fx.head = fx.commit("hostile")
+            body = _get_task(fx.verify("t-ev-names")["specialist_cards"][0]).body
+            code, out, err = fx.run_card(body)
+            self.assertEqual((code, err), (0, ""))
+            self.assert_isolated(out)
+            for seen in ("-LAB-FILE", "+NEAR-NAME", "+DASH", "+FORGED-NAME", "+UNICODE", "+PATCH-SHAPED", "+../src/app.py",
+                         "b/naïve.txt", "b/pkg/__init__.py"):
+                self.assertIn(f"{seen}\n", out)
+            self.assertNotIn("\n+++ b\\src", out)
+            for named in ("docs/moved.json", "docs/source.json", "docs/new-alias", "lab/copy.txt"):
+                self.assertIn(f"withheld: {named} (a copy", out)
+                self.assert_refused(fx.run_card(body, f"show head {named}"), "withheld|no file", fx)
+            self.assertEqual(fx.run_card(body, "show head -dash.txt")[1], "DASH\n")
+            self.assertEqual(fx.run_card(body, f"show head {shlex.quote(forged)}")[1], "FORGED-NAME\n")
+            self.assertIn("not followed", fx.run_card(body, "show head docs/plain-link")[2])
+            names = fx.run_card(body, "list head")[1].splitlines()
+            self.assertIn(r'"odd\012+++ b\134src `$(id)`.py"', names)
+            self.assertFalse([n for n in names if REVIEWERS + "/" in n or "docs/moved" in n], names)
+
+    def test_a_definition_the_base_moved_and_edited_is_withheld(self):
+        with isolated_hermes_home(stores=True) as home:
+            fx = ProposingChange(home, SPECIALISTS)
+            fx.git("checkout", "-q", "main")
+            fx.git("rm", "-q", "-r", REVIEWERS)
+            fx.write({"docs/kept.json": definition(PEER_OLD, "PEER-EDIT")})
+            fx.base = fx.commit("main moves the definition out")
+            body = _get_task(fx.verify("t-ev-moved")["specialist_cards"][0]).body
+            self.assert_refused(fx.run_card(body, "show base docs/kept.json"), "withheld", fx)
+            self.assertNotIn("docs/kept.json", fx.run_card(body, "list base")[1])
+            self.assert_mixed(fx, body)
+
+    def test_a_proposal_only_change_is_not_empty(self):
+        with isolated_hermes_home(stores=True) as home:
+            fx = ProposingChange(home, SPECIALISTS)
+            fx.git("checkout", "-q", "feat", "--")
+            fx.write({"src/app.py": "VALUE = 1\n"})
+            fx.head = fx.commit("only the definition differs")
+            out = fx.run_card(_get_task(fx.verify("t-ev-only")["specialist_cards"][0]).body)[1]
+            self.assertIn("1 changed file(s): 0 shown, 1 withheld. Nothing else changed; this is not an empty Change.", out)
+            self.assert_isolated(out)
+            fx.git("checkout", "-q", "-B", "feat", fx.fork)
+            fx.git("commit", "-q", "--allow-empty", "-m", "empty")
+            fx.head = fx.git("rev-parse", "HEAD")
+            out = fx.run_card(_get_task(fx.verify("t-ev-none")["specialist_cards"][0]).body)[1]
+            self.assertIn("nothing changed", out)
+
+    def test_the_receipt_names_nodefinition(self):
+        from factonio.orchestrator.mechanical_verify import mechanical_verify_sections
+        from factonio.orchestrator.specialists import receipt_stamp
+        from tests._mechanical_verify import _receipt
+
+        def gate(*watched: str) -> dict[str, Any]:
+            return {"status": "pass", "decision_id": "d_1", "receipt": {**_receipt(), "watched_file_changes": list(watched)}}
+
+        mixed = gate("ci.yml", f"{REVIEWERS}/PEER-NAME.json")
+        self.assertIn("PEER-NAME", mechanical_verify_sections(mixed)[0], "the Code Check still sees it")
+        self.assertEqual(receipt_stamp(mixed), mechanical_verify_sections(gate("ci.yml"))[0])
+        self.assertEqual(receipt_stamp(None), "")
+
+    def test_the_head_check_shows_a_specialist_the_head_only(self):
+        from factonio.orchestrator import spawn_verification_pair
+        from tests._repo_fixtures import HEAD_SHA, FakeGh, _page, _pr, _thread
+
+        quoting = [_page([_thread("T1", body=PEER_NEW)])]
+        unavailable = {"ok": False, "error": "head_unavailable"}
+        with isolated_hermes_home(stores=True) as home:
+            _register(home, "acme/sample")
+            _set_repo_field("acme-sample", specialist_reviewers=SPECIALISTS)
+            write_spec("t-ev-head")
+            res = spawn_verification_pair("acme/sample", "t-ev-head", 12, head_sha=HEAD_SHA, session_id="s")
+
+            def check(card: str, gh: Any, **args: Any) -> dict[str, Any]:
+                with mock.patch.dict("os.environ", {"HERMES_KANBAN_TASK": card} if card else {}), \
+                        mock.patch("factonio.repos._run_gh", gh):
+                    return json.loads(_tools()["factonio_change_gate"]["handler"]({"repo": "acme/sample", "change_id": 12, **args}))
+
+            for head in (HEAD_SHA, "c" * 40):  # the expected head, then a Change that moved
+                gh = FakeGh(_pr(thread_pages=quoting, headRefOid=head))
+                for restricted in (*res["specialist_cards"], "t_unknown"):
+                    self.assertEqual(check(restricted, gh), {"head_sha": head})
+                for full in ("", res["verify_code_task_id"], res["verify_behavior_task_id"]):
+                    told = check(full, gh)
+                    self.assertEqual((told["head_sha"], told["unresolved_threads"][0]["body"]), (head, PEER_NEW))
+            # A Card with another of our skills is known; one without any proves nothing, whatever its title says.
+            from hermes_cli import kanban_db as kb
+            from hermes_cli.kanban_db_connect import connect_closing
+            gh = FakeGh(_pr(thread_pages=quoting))
+            for skills, full in ((["factonio:orchestrator"], True), ([], False)):
+                with connect_closing() as conn:
+                    card = kb.create_task(conn, title="[build] x", body="", assignee="factonio", skills=skills)
+                self.assertEqual("unresolved_threads" in check(card, gh), full, skills)
+            specialist = res["specialist_cards"][0]
+            broken = mock.Mock(side_effect=RuntimeError(PEER_NEW))
+            for gh in (broken, FakeGh(_pr(headRefOid="c" * 12))):
+                self.assertEqual(check(specialist, gh), unavailable)
+            self.assertEqual(check(specialist, broken, change_id=None), unavailable)
+            self.assertIn("error", check("", broken))
+            with mock.patch("factonio.entrypoints.agent_tools_delivery.read_task_row", side_effect=OSError("board")):
+                self.assertEqual(check(res["verify_code_task_id"], FakeGh(_pr())), {"head_sha": HEAD_SHA})
 
 
 if __name__ == "__main__":
