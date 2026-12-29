@@ -283,7 +283,7 @@ def generate_contract(spec: Read, scenario_dir: Path, entries: Entries) -> tuple
         return None, ["spec_outline: spec.md needs a first line `# Title`, then exactly these level-2 headings, once each, in "
                       f"this order, as plain unindented lines: {', '.join(f'`## {title}`' for title in _SECTIONS)}. Only "
                       f"{', '.join(f'`## {title}`' for title in _SPEC_ONLY_SECTIONS)} may be added. No other line may start "
-                      "with `##`, also not in code, comments, lists or quotes; use `###` inside a section."]
+                      "with exactly two `#`, also not in code, comments, lists or quotes. `###` and deeper headings are fine."]
     offsets = [0, *(m.end() for m in LINE_BREAK_RE.finditer(text)), len(text)]
     contract = "".join(text[offsets[at.start]:offsets[at.stop]] for at in map(sections.__getitem__, _PUBLIC_SECTIONS))
     if "\0" in text or _LONE_CR_RE.search(contract) or not _certain(text, sections):

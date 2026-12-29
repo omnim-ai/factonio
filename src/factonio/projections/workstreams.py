@@ -690,13 +690,13 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                    shares: Optional[dict[str, metrics.StatusShare]] = None, specs: Optional[Mapping[str, Any]] = None,
                    reviewed: Optional[dict[str, specialists.Reviewed]] = None,
                    published: PublishBases = NO_PUBLISH_BASES,
-                   questions: Optional[owner_gate_reads.Questions] = None) -> dict[str, WorkstreamView]:
+                   gate_reads: owner_gate_reads.GateReads = owner_gate_reads.NO_READS) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share
     (`metrics.thread_cards` ``status_shares``), ``specs`` its `spec_inputs`, ``reviewed`` what each name's
-    `specialists.with_reviews` decided over ``index`` (`specialists.rosters`); ``published``: the read's remote bases; ``questions``: its open
-    merge-only questions."""
+    `specialists.with_reviews` decided over ``index`` (`specialists.rosters`); ``published``: the read's remote bases; ``gate_reads``: what its
+    `owner_gate_reads.gate_tokens` stand for."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys, unread, snapshots = dict[str, Any](), set[str](), dict[str, dict[str, Any]]()  # snapshots: archival-inclusive closure ``cards``
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn, live_checks=live,
@@ -714,7 +714,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     metas = {ws: (result.get("workstreams") or {}).get(ws) or {} for ws in names}
     retry = load_retry_inputs(kconn, tconn, names, {ws: _retry_repo(registry, metas[ws], policies) for ws in names}, reviewed=[
         ws for ws in names if specialists.may_apply(registry, index, (*_card_repos(by_ws.get(ws, [])), metas[ws].get("repo")))])
-    gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, questions or {})
+    gated = owner_gate_reads.load_gates(kconn, tconn, names, registry, cards, reasons, gate_reads)
     links = round_links_on(tconn, names)
     batch, records = dict[str, WorkstreamFacts](), read_retry_records(conn=tconn) if tconn is not None else NO_RECORDS
     for ws in names:
@@ -933,8 +933,8 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 fp, lin = mark.fingerprints(), mark.lineage()
                 extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
                 live, audits, specs = metrics.read_live_check_progress(names_all), ledger.audit_by_workstream(audited), spec_inputs(names_all)
-                questions = owner_gate_reads.load_questions(tconn, registry)
-                gate_tokens = owner_gate_reads.gate_tokens(names_all, registry, questions)
+                gate_tokens, gate_reads = owner_gate_reads.gate_tokens(
+                    names_all, registry, owner_gate_reads.load_questions(tconn, registry))
                 bases: dict[str, Hashable] = {
                     n: (versions[n], *anchors[n], extra, json.dumps(live[n], sort_keys=True) if live.get(n) else "[]",
                         json.dumps(audits[n], sort_keys=True, default=str) if audits.get(n) else "[]", specs[n][1], gate_tokens[n])
@@ -951,7 +951,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 def compute(own: list[str]) -> dict[str, Any]:
                     names_own = [n for n in own if n != _STATUS_SHARES]
                     out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, specs, reviewed, published, questions)) \
+                        o, registry, versions, roots, kconn, tconn, live, audits, index, reads, shares, specs, reviewed, published, gate_reads)) \
                         if kconn is not None and names_own else {}
                     fresh_views.update(out)
                     if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it

@@ -13,8 +13,10 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, Optional
 from unittest import mock
@@ -413,6 +415,25 @@ def unstamp_define(task_id: str) -> str:
         conn.execute("UPDATE tasks SET body = replace(body, ?, '') WHERE id = ?", (CONTRACT_STAMP, task_id))
         conn.commit()
     return task_id
+
+
+@contextlib.contextmanager
+def interrupted_listing(root: Path, act: Callable[[], Any], at: Optional[int] = None) -> Iterator[list[Any]]:
+    """Run ``act`` (which may raise) just before the ``at``-th listing of a directory now at or below ``root``, by whatever
+    path or descriptor, or before every one; yields those listings."""
+    inside = {(st.st_dev, st.st_ino) for st in (os.stat(path) for path in (root, *root.rglob("*"))) if stat.S_ISDIR(st.st_mode)}
+    real, seen = os.scandir, list[Any]()
+
+    def scandir(path: Any = ".") -> Any:
+        st = os.stat(path)
+        if (st.st_dev, st.st_ino) in inside:
+            seen.append(path)
+            if at in (None, len(seen)):
+                act()
+        return real(path)
+
+    with mock.patch.object(os, "scandir", side_effect=scandir):
+        yield seen
 
 
 def _get_task(task_id: str):

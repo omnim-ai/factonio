@@ -31,7 +31,9 @@ from factonio.verification.plan_review import Producer  # noqa: E402
 from tests import test_merge_only_build as mo  # noqa: E402
 from tests import test_plan_review as pr  # noqa: E402
 from tests._plan_confirmations import NOT_REACHED, OBSERVED, ROWS_READ, Confirmations  # noqa: E402
+from tests._repo_fixtures import interrupted_listing  # noqa: E402
 from tests.test_findings_ledger import REPO, WS, _register, _seed  # noqa: E402
+from tests.test_projection_store import _restart  # noqa: E402
 from tests.test_rejection_retry_repos import _register as _register_other  # noqa: E402
 from tests.test_retry_limit import D1, _approve, _db, _rows, amendment_card, at_limit  # noqa: E402
 from tests.test_v2_workstreams import API, _client  # noqa: E402
@@ -250,6 +252,43 @@ class TestPlanGate(_Case):
                     self.assertEqual(self.offers(warm=True), {})
             pr.unstamp_define(fx.card)
             self.assertEqual((fx.status()["state"], [*self.offers(warm=True)]), ("awaiting", [*offers]), "older plans keep their rule")
+
+    def test_a_failed_inventory_read_is_forgotten_by_the_next_healthy_one(self) -> None:
+        """Whichever view reads first and whichever listing fails, without a board or document change in between."""
+        def plans(path: str) -> list[dict[str, Any]]:
+            served = self.api.get(path, warm=True)
+            return [a for i in served.get("items", [served]) for a in i["actions"] if a["kind"] == "plan_decision"]
+
+        views = ("/v2/inbox", f"/v2/workstreams/{pr.WS}")
+        for older in (False, True):
+            with self.ready() as fx:
+                if older:
+                    pr.unstamp_define(fx.card)
+                private = fx.dir / "holdout"
+                (private / "s1.md").write_text("Private steps.\n", encoding="utf-8")
+                offers, before = [*self.offers().values()], self.stored(fx)
+                self.assertEqual(len(offers), 3)
+                error = PermissionError(13, "denied", "/secret/s1.md") if older else FileNotFoundError(2, "gone", "/secret/s1.md")
+                failed = mock.Mock(side_effect=error)  # an older plan reads a vanished directory as an empty one
+                for first, second in (views, views[::-1]):
+                    for at in (None, 1, 2):
+                        for restarted in (False, True):
+                            with self.subTest(older=older, first=first, at=at, restarted=restarted):
+                                memo.clear()
+                                with interrupted_listing(private, failed, at) as seen:
+                                    shown = plans(first)
+                                    self.assertGreaterEqual(len(seen), at or 1, "the failure happened in this very read")
+                                    if at is None or not older:  # an older plan lists again for itself, as it always did
+                                        self.assertEqual(shown, [])
+                                    self.assertEqual(plans(second), [] if at is None else offers)
+                                if restarted:
+                                    _restart()
+                                self.assertEqual((plans(first), plans(second)), (offers, offers))
+                                with mock.patch.object(owner_gate_reads, "observe_plan", side_effect=AssertionError("read again")):
+                                    self.assertEqual((plans(second), plans(first)), (offers, offers))
+                                with interrupted_listing(private, failed):
+                                    self.assertEqual((plans(first), plans(second)), ([], []), "an older offer came back")
+                self.assertEqual(self.stored(fx), before)
 
     def test_an_older_plan_follows_the_names_of_a_linked_inventory_on_a_warm_cache(self) -> None:
         with pr._owner() as fx:

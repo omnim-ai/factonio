@@ -19,6 +19,7 @@ from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import interrupted_listing
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -453,6 +454,93 @@ class TestGeneratedContract(unittest.TestCase):
                 self.assertEqual(check(spec, (f"{COUNT_CONTRACT}{leak}\n", "")), ["acceptance_references_private_material"])
 
 
+class TestPrivateNames(unittest.TestCase):
+    NAMES = (("s1.md", "empty"), ("unit-a", "dir"), ("unit-a/late-count.md", "file"))
+
+    @contextlib.contextmanager
+    def inventory(self) -> Iterator[Path]:
+        def lowest_free() -> int:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            os.close(fd)
+            return fd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "run" / "holdout"
+            (root / "unit-a").mkdir(parents=True)
+            (root / "s1.md").touch()
+            (root / "unit-a" / "late-count.md").write_text("Private steps.\n")
+            (Path(tmp) / "empty").mkdir()
+            free = lowest_free()
+            yield root
+            self.assertEqual(lowest_free(), free, "every descriptor is closed")
+
+    def refused(self, root: Path) -> None:
+        with self.assertRaises(OSError) as stop:
+            run_files.private_names(root)
+        self.assertNotIsInstance(stop.exception, FileNotFoundError)
+        self.assertRegex(str(stop.exception), r"^the hidden scenario directory could not be read \([^/]+\)$")
+        self.assertNotRegex(str(stop.exception), r"late-count|unit-a|s1|secret")
+
+    def test_only_what_was_never_there_is_empty(self):
+        with self.inventory() as root:
+            self.assertEqual((run_files.private_names(root), run_files.scan_scenarios(root)), (self.NAMES, self.NAMES))
+            for absent in (root / "unit-b", root.parent / "none", root.parent / "none" / "holdout"):
+                self.assertEqual(run_files.private_names(absent), ())
+            self.assertEqual(run_files.private_names(root.parents[1] / "empty"), ())
+            (root.parents[1] / "linked").symlink_to(root.parent)
+            self.refused(root.parents[1] / "linked" / "holdout")
+
+    def test_an_opened_inventory_that_fails_or_moves_is_refused_never_empty_or_partial(self):
+        def failing(error: OSError) -> Any:
+            return lambda root: mock.Mock(side_effect=error)
+
+        def gone(root: Path) -> Any:
+            return lambda: root.rename(root.with_name("away"))
+
+        def relinked(root: Path) -> Any:
+            return lambda: (gone(root)(), root.symlink_to(root.parents[1] / "empty"))
+
+        def replaced(root: Path) -> Any:
+            return lambda: (gone(root)(), root.mkdir())
+
+        for make in (failing(FileNotFoundError(2, "secret", "/secret")), failing(PermissionError(13, "secret", "/secret")),
+                     gone, relinked, replaced):
+            for at in range(1, 5):  # both directories, listed twice
+                with self.subTest(make=make, at=at), self.inventory() as root:
+                    with interrupted_listing(root, make(root), at) as seen:
+                        self.refused(root)
+                    self.assertGreaterEqual(len(seen), at)
+
+    def test_a_changing_inventory_is_refused_or_whole(self):
+        def swapped(root: Path) -> None:
+            (root / "unit-a").rename(root.parent / "away")
+            (root / "unit-a").symlink_to(root.parents[1] / "empty")
+
+        def moved(root: Path) -> None:
+            (root / "unit-a" / "late-count.md").rename(root / "late-count.md")
+
+        for change in (swapped, moved, lambda root: (root / "s2.md").touch(), lambda root: (root / "s1.md").unlink()):
+            for at in range(1, 5):
+                with self.subTest(change=change, at=at), self.inventory() as root:
+                    try:
+                        with interrupted_listing(root, lambda change=change, root=root: change(root), at):
+                            names = run_files.private_names(root)
+                    except OSError:
+                        continue
+                    self.assertIn(names, (self.NAMES, run_files.scan_scenarios(root)))
+        with self.inventory() as root:  # between its listing and its own opening
+            real = os.open
+
+            def overtaken(path: Any, *args: Any, **kw: Any) -> int:
+                if path == "unit-a":
+                    swapped(root)
+                return real(path, *args, **kw)
+
+            with mock.patch.object(os, "open", side_effect=overtaken), \
+                    interrupted_listing(root.parents[1] / "empty", mock.Mock(side_effect=AssertionError("a link was followed"))):
+                self.refused(root)
+
+
 class TestContractCommand(unittest.TestCase):
     def setUp(self) -> None:
         self.dir = Path(self.enterContext(tempfile.TemporaryDirectory())) / "secret-run"
@@ -740,6 +828,37 @@ class TestGeneratedContractOnCards(unittest.TestCase):
                 private.unlink()
                 away.rename(private)
                 self.assertEqual((fx.status(), _handoff(card)), (shown, []))
+
+    def test_an_interrupted_scenario_listing_refuses_until_it_is_whole_again(self):
+        from tests._repo_fixtures import unstamp_define
+
+        with self.started() as (fx, card):
+            fx.write(COUNT_SPEC, COUNT_CONTRACT)
+            fx.complete(card)
+            shown, private = fx.status(), fx.dir / "holdout"
+            self.assertEqual((shown["state"], _handoff(card)), ("auto", []))
+            for error in (FileNotFoundError(2, "gone", "/secret/s1.md"), PermissionError(13, "denied", "/secret/s1.md")):
+                with self.subTest(error=error):
+                    with interrupted_listing(private, mock.Mock(side_effect=error)), \
+                            contextlib.redirect_stderr(io.StringIO()) as offline:
+                        self.assertEqual(COMMAND.main(["check", str(fx.dir)]), 1)
+                        [refusal] = _handoff(card)
+                        fx.not_ready(self, "the names of its private scenarios cannot be listed")
+                        self.assertNotRegex(offline.getvalue() + refusal + fx.status()["next_step"], r"secret|s1\.md")
+                    self.assertIn("documents_unverifiable", offline.getvalue())
+                    self.assertIn("define handoff gate failed closed: the hidden scenario directory could not be read", refusal)
+                    self.assertEqual((fx.status(), _handoff(card)), (shown, []), "nothing but the read had failed")
+            unstamp_define(card)
+            self.assertEqual((fx.status(), _handoff(card)), (shown, []))
+            with interrupted_listing(private, mock.Mock(side_effect=PermissionError(13, "denied", "/secret/s1.md"))):
+                unread = fx.status()
+                code, out, err = fx.review()
+                self.assertIn("define handoff gate failed closed", _handoff(card)[0])
+            self.assertEqual((unread["ok"], set(unread), code, out), (False, {"ok", "error"}, 1, ""),
+                             "an older plan is unknown then, not a result to correct")
+            self.assertIn("the plan's state is unknown", unread["error"])
+            self.assertNotRegex(unread["error"] + err, r"secret|s1\.md|Count is one")
+            self.assertEqual((fx.status(), _handoff(card)), (shown, []))
 
     def test_a_plan_revision_keeps_the_format_of_its_workstream(self):
         from tests._repo_fixtures import unstamp_define

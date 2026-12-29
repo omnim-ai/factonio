@@ -17,7 +17,7 @@ from ..arena.arena import MANIFEST_NAME, canonical_changed
 from ..arena.arena.manifests import load_manifest, runs_root
 from ..config.config import PLAN_APPROVAL_INVALID, get_root_hermes_home_path, stored_plan_approval
 from ..foundation.confined_fs import observed_absent, read_confined
-from ..foundation.run_files import DOCUMENT_MAX_BYTES, document_text, private_names, scan_scenarios
+from ..foundation.run_files import DOCUMENT_MAX_BYTES, Scenarios, document_text, private_names, scan_scenarios
 from ..foundation.validators import safe_workstream_dirname
 from ..foundation.vocabulary import (
     ORIGIN_DECISIONS, PLAN_DECISION, WORKSTREAM_PAUSE_DECISIONS, contains_holdout_reference,
@@ -44,6 +44,8 @@ class StoreFacts:
     rows: list[dict[str, Any]]  # `PLAN_ROWS` of the Workstream
     cards: list[dict[str, Any]]
     runs: Mapping[str, list[dict[str, Any]]]
+    scenarios: Optional[Scenarios] = None  # the `private_names` its caller already read, if any
+    unread: bool = False  # its caller could not read them: a generated pair is refused, never read again
 
 
 def recorded_board(rows: list[dict[str, Any]]) -> Optional[Path]:
@@ -135,22 +137,38 @@ def _read_document(run_dir: Path, name: str) -> Union[Document, str]:
         return f"{name} {exc}"
 
 
-def _content_failure(documents: tuple[Document, ...], kind: str, generated: Optional[bool], run_dir: Path) -> Optional[str]:
+def _scenario_names(scenarios: Path, generated: Optional[bool], facts: StoreFacts) -> Optional[Scenarios]:
+    """The private names no document may repeat, as the caller read them or read here; ``None`` when those of a generated
+    pair could not all be listed. For any other plan that is a failed read here (`OSError`), as it always was."""
+    if facts.scenarios is not None:
+        return facts.scenarios
+    if not generated:
+        return scan_scenarios(scenarios)
+    if facts.unread:
+        return None
+    try:
+        return private_names(scenarios)
+    except OSError:
+        return None
+
+
+def _document_failure(doc: Document, kind: str, scenarios: Path, names: Scenarios) -> Optional[str]:
+    if doc.text is None:
+        return f"{doc.name} is missing" if kind == DEFINE or doc.name == SPEC_NAME else None
+    if contains_holdout_reference(doc.text) or references_scenarios(doc.text, scenarios, names):
+        return f"{doc.name} refers to private verification material"
+    return None
+
+
+def _content_failure(documents: tuple[Document, ...], kind: str, generated: Optional[bool], scenarios: Path,
+                     names: Optional[Scenarios]) -> Optional[str]:
     """The first public handoff check the documents fail. An Arena judge's handoff never required use cases, and only a
     Card stamped for it (``generated``) delivers a generated `acceptance.md`."""
-    scenarios = run_dir / "holdout"
-    try:
-        names = private_names(scenarios) if generated else scan_scenarios(scenarios)
-    except OSError:
-        if not generated:
-            raise
+    if names is None:
         return "the names of its private scenarios cannot be listed, so its documents cannot be checked against them"
-    for doc in documents:
-        if doc.text is None:
-            if kind == DEFINE or doc.name == SPEC_NAME:
-                return f"{doc.name} is missing"
-        elif contains_holdout_reference(doc.text) or references_scenarios(doc.text, scenarios, names):
-            return f"{doc.name} refers to private verification material"
+    unusable = next(filter(None, (_document_failure(doc, kind, scenarios, names) for doc in documents)), None)
+    if unusable is not None:
+        return unusable
     spec, acceptance = documents
     failures = spec_failures(scenarios, HandoffState(spec.text, None, False, names))
     failures += use_case_failures(acceptance.name, acceptance.text or "")
@@ -163,14 +181,16 @@ def _content_failure(documents: tuple[Document, ...], kind: str, generated: Opti
     return failures[0].partition(": ")[2].rstrip(".") if failures else None
 
 
-def _documents(producer: Producer, arena_id: Optional[str], generated: Optional[bool], runs: list[dict[str, Any]],
+def _documents(producer: Producer, arena_id: Optional[str], generated: Optional[bool], facts: StoreFacts,
                run_dir: Path) -> Union[tuple[Document, ...], NotReady]:
+    scenarios = run_dir / "holdout"
     read = [_read_document(run_dir, name) for name in (SPEC_NAME, ACCEPTANCE_NAME)]
     documents = tuple(d for d in read if isinstance(d, Document))
-    failure = next((d for d in read if isinstance(d, str)), None) \
-        or _content_failure(documents, producer.kind, generated, run_dir)
+    failure = next((d for d in read if isinstance(d, str)), None)
     if failure is None:
-        failure = _origin_failure(producer, arena_id, runs, documents, run_dir)
+        failure = _content_failure(documents, producer.kind, generated, scenarios, _scenario_names(scenarios, generated, facts))
+    if failure is None:
+        failure = _origin_failure(producer, arena_id, facts.runs[producer.card_id], documents, run_dir)
     if failure is None:
         return documents
     return NotReady(f"The result of Define Card {producer.card_id} cannot be reviewed: {failure}. Ask the Workstream's "
@@ -203,7 +223,7 @@ def observe_plan(repo: Mapping[str, Any], workstream: str, facts: StoreFacts) ->
                                      "Workstream's documents, so its result cannot be verified. Ask the Workstream's "
                                      "driving session for a new Define result."), checkpoint=checkpoint)
     documents = _documents(producer, cards[producer.card_id].arena_id, defines[producer.card_id][1].generated,
-                           facts.runs[producer.card_id], run_dir)
+                           facts, run_dir)
     if isinstance(documents, NotReady):
         return Plan(target, documents, checkpoint=checkpoint)
     return Plan(target, producer, documents, _places(repo), checkpoint)
