@@ -19,7 +19,7 @@ import tempfile
 import unittest
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -161,6 +161,37 @@ def _sides(found: outputs.AmendmentRevision) -> tuple[Any, Any]:
     return side(found.original), side(found.result)
 
 
+@contextlib.contextmanager
+def _recipe() -> Iterator[Callable[..., tuple[Any, Path]]]:
+    """Run the whole documented shell recipe for a Card: its process and the directory it exported to, a new one unless
+    ``into`` names one."""
+    text = (PLUGIN_ROOT / "docs" / "cli-and-tools.md").read_text(encoding="utf-8")
+    [block] = [b for b in re.findall(r"^```sh\n(.+?)^```$", text, re.MULTILINE | re.DOTALL) if "amendment_revision" in b]
+    with tempfile.TemporaryDirectory() as tmp:
+        exports, python = Path(tmp, "exports"), Path(tmp, "bin", "python3")
+        exports.mkdir()
+        python.parent.mkdir()
+        path = os.pathsep.join(["$PYTHONPATH", *filter(None, [os.environ.get("PYTHONPATH")])])
+        python.write_text(f'#!/bin/sh\nPYTHONPATH="{path}" exec "{sys.executable}" "$@"\n')  # the Hermes environment's
+        python.chmod(0o700)
+
+        def run(card: str, into: Optional[Path] = None) -> tuple[Any, Path]:
+            script, before = block.replace("my-workstream t_1234abcd", f"{WS} {card}"), set(exports.iterdir())
+            assert f"{WS} {card}" in script
+            if into is not None:
+                assert "$(mktemp -d)" in script
+                script = script.replace("$(mktemp -d)", str(into))
+            done = subprocess.run(["sh", "-c", script], cwd=PLUGIN_ROOT, capture_output=True, text=True, timeout=60, check=False,
+                                  env={**os.environ, "TMPDIR": str(exports), "PATH": f"{python.parent}{os.pathsep}{os.environ['PATH']}"})
+            [out] = [into] if into is not None else set(exports.iterdir()) - before
+            return done, out
+        yield run
+
+
+def _exported(directory: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in directory.iterdir()}
+
+
 class TestVersions(unittest.TestCase):
     def check(self, found: outputs.AmendmentRevision, before: bytes, after: bytes, comparison: str) -> None:
         self.assertEqual((_sides(found), found.lifecycle, found.comparison), ((before, after), "completed", comparison))
@@ -206,21 +237,46 @@ class TestVersions(unittest.TestCase):
             self.assertEqual({p.read_bytes() for p in (d.dir / "acceptance-versions").iterdir()}, {A, B, C})
             self.assertEqual(len(list((d.dir / "acceptance-versions").iterdir())), 3)
 
-    def test_the_documented_recipe_recovers_both_in_a_new_process(self):
-        text = (PLUGIN_ROOT / "docs" / "cli-and-tools.md").read_text(encoding="utf-8")
-        [script] = re.findall(r"<<'PY'\n(.+?amendment_revision.+?)^PY$", text, re.MULTILINE | re.DOTALL)
-        with desk() as d, tempfile.TemporaryDirectory() as out:
-            card = d.issue()
-            d.finish(card, B)
-            d.write(C)
-            path = os.pathsep.join([str(PLUGIN_ROOT / "src"), *filter(None, [os.environ.get("PYTHONPATH")])])
-            before = d.tree()
-            done = subprocess.run([sys.executable, "-B", "-", WS, card, out], input=script, capture_output=True, text=True,
-                                  timeout=60, check=False, env={**os.environ, "PYTHONPATH": path})
-            self.assertEqual((done.returncode, done.stderr), (0, ""))
-            self.assertEqual(((Path(out) / "before.md").read_bytes(), (Path(out) / "after.md").read_bytes()), (A, B))
-            self.assertRegex(done.stdout, r"^completed run \d+ unit u1 scenario_fix None changed\n")
-            self.assertEqual(d.tree(), before, "recovery writes nothing")
+    def test_the_documented_recipe_recovers_and_compares_both_in_a_new_process(self):
+        with desk() as d, _recipe() as run:
+            for after, code, said in ((B, 1, "changed"), (B, 0, "unchanged")):
+                card = d.issue()
+                before = B if code == 0 else A
+                d.finish(card, after)
+                d.write(C)
+                kept = d.tree()
+                done, out = run(card)
+                self.assertEqual((done.returncode, done.stderr), (code, ""))
+                self.assertEqual(_exported(out), {"before.md": before, "after.md": after})
+                self.assertEqual(out.stat().st_mode & 0o777, 0o700)
+                self.assertRegex(done.stdout, rf"^completed run \d+ unit u1 scenario_fix None {said}\n")
+                self.assertIn(str(out), done.stdout, "the reviewer learns where the copies are")
+                self.assertEqual(re.search("(?m)^[<>] ", done.stdout) is not None, code == 1)
+                self.assertEqual(d.tree(), kept, "recovery writes nothing")
+                d.write(B)
+
+    def test_the_documented_recipe_never_compares_what_it_did_not_export(self):
+        with desk() as d, _recipe() as run:
+            first = d.issue()
+            d.finish(first, B)
+            used = run(first)[1]
+            second = d.issue()
+            d.finish(second, C)
+            (d.dir / "acceptance-versions" / f"{hashlib.sha256(C).hexdigest()}.md").unlink()
+            done, out = run(second)
+            self.assertEqual((done.returncode, _exported(out)), (2, {"before.md": B}), "the sound side is still recovered")
+            self.assertIn("after.md unavailable: unreadable", done.stdout)
+            self.assertEqual(done.stderr, "not compared: a version is unavailable\n", "diff never ran")
+            self.assertNotEqual(out, used)
+            for card, code in ((first, 1), (second, 1), ("t_gone", 1)):
+                with self.subTest("a used directory", card=card):
+                    done, _ = run(card, into=used)
+                    self.assertEqual(done.returncode, code)
+                    self.assertRegex(done.stderr, "(FileExists|Value)Error")
+                    self.assertNotRegex(done.stdout, "(?m)^[<>] ", "nothing was compared")
+                    self.assertEqual(_exported(used), {"before.md": A, "after.md": B}, "nothing there was replaced")
+            done, out = run("t_gone")
+            self.assertEqual((done.returncode, done.stdout, _exported(out)), (1, "", {}))
 
     def test_an_earlier_behavior_check_assignment_keeps_its_version(self):
         with desk() as d:
@@ -386,6 +442,22 @@ def _counted_reads(path: Path, *, grow: bool = False) -> Iterator[list[int]]:
         yield got
 
 
+@contextlib.contextmanager
+def _saved_after_the_first_look(d: Desk, save: Union[bytes, Callable[[], Any]]) -> Iterator[list[int]]:
+    """`acceptance.md` becomes ``save``, or ``save()`` runs, right after the handoff first looked at it; one entry per save."""
+    saves: list[int] = []
+    real = dg.observe_public_document
+
+    def look(directory: Path, name: str) -> Any:
+        found = real(directory, name)
+        if not saves:
+            saves.append(1)
+            d.replace(name, save) if isinstance(save, bytes) else save()
+        return found
+    with mock.patch.object(dg, "observe_public_document", side_effect=look):
+        yield saves
+
+
 class TestBoundaries(unittest.TestCase):
     def test_nothing_is_kept_when_storing_the_original_fails_and_the_same_request_then_works(self):
         faults = {"version": lambda fd, name, *a: name.endswith(".md"), "record": lambda fd, name, *a: name.endswith(".record")}
@@ -485,13 +557,57 @@ class TestBoundaries(unittest.TestCase):
             self.assertIn("must be a JSON object", (d.write(B), d.submit(card, run, metadata="nonsense"))[1]["error"])
             self.assertEqual((d.records(), _sides(d.read(card))), ({f"{card}.record"}, (A, "unfinished")))
 
-    def test_a_linked_older_document_hands_off_without_a_proven_result(self):
+    def test_an_older_document_that_cannot_be_a_version_hands_off_without_a_proven_result(self):
+        def link(path: Path) -> None:
+            path.replace(path.with_name("elsewhere.md"))
+            path.symlink_to(path.with_name("elsewhere.md"))
+
+        cases: dict[str, Callable[[Path], Any]] = {
+            "link": link, "not text": lambda p: p.write_bytes(LEGACY + b"\xff"), "NUL": lambda p: p.write_bytes(LEGACY + b"\0"),
+            "too large": lambda p: p.write_bytes(LEGACY + b"x" * run_files.DOCUMENT_MAX_BYTES)}
+        for name, make in cases.items():
+            with self.subTest(name), desk(generated=False) as d:
+                card = d.issue()
+                make(d.dir / "acceptance.md")
+                self.assertTrue(d.submit(card, d.claim(card))["ok"], "older Workstreams keep their document rules")
+                self.assertEqual(_sides(d.read(card)), (LEGACY, "ineligible"))
+
+    def test_an_older_document_saved_while_it_is_checked_is_refused_until_it_is_stable(self):
         with desk(generated=False) as d:
-            card = d.issue()
-            (d.dir / "acceptance.md").replace(d.dir / "elsewhere.md")
-            (d.dir / "acceptance.md").symlink_to(d.dir / "elsewhere.md")
-            self.assertTrue(d.submit(card, d.claim(card))["ok"], "older Workstreams keep their document rules")
-            self.assertEqual(_sides(d.read(card)), (LEGACY, "ineligible"))
+            card, path = d.issue(), d.dir / "acceptance.md"
+            run = d.claim(card)
+            (d.dir / "elsewhere.md").write_bytes(LEGACY)
+            cases: dict[str, Callable[[], Any]] = {
+                "missing": lambda: None, "empty": path.touch, "blank": lambda: path.write_bytes(b" \r\n"),
+                "not text": lambda: path.write_bytes(LEGACY + b"\xff"), "NUL": lambda: path.write_bytes(LEGACY + b"\0"),
+                "too large": lambda: path.write_bytes(LEGACY + b"x" * run_files.DOCUMENT_MAX_BYTES),
+                "link": lambda: path.symlink_to(d.dir / "elsewhere.md"), "fifo": lambda: os.mkfifo(path)}
+            for name, make in cases.items():
+                with self.subTest(name):
+                    path.unlink(missing_ok=True)
+                    make()
+                    with _saved_after_the_first_look(d, LEGACY_LF) as saves:
+                        self.assertIn("error", d.submit(card, run))
+                    self.assertEqual((saves, path.read_bytes()), ([1], LEGACY_LF))
+                    self.assertEqual((d.records(), limit._cards()[card]["status"]), ({f"{card}.record"}, "running"))
+                    self.assertEqual(_sides(d.read(card)), (LEGACY, "unfinished"))
+            path.unlink()
+            with _saved_after_the_first_look(d, lambda: path.symlink_to(d.dir / "elsewhere.md")):
+                self.assertIn("acceptance_missing", d.submit(card, run)["error"], "a link that came later was not looked at")
+            path.unlink()
+            d.write(LEGACY_LF)
+            self.assertTrue(d.submit(card, run)["ok"])
+            self.assertEqual((_sides(d.read(card)), d.read(card).comparison), ((LEGACY, LEGACY_LF), "changed"))
+
+    def test_an_older_document_replaced_after_it_was_read_hands_over_what_was_checked(self):
+        for later in (LEGACY + b"\n", b"", b"\xff"):
+            with self.subTest(later=later), desk(generated=False) as d:
+                card = d.issue()
+                d.write(LEGACY_LF)
+                run = d.claim(card)
+                with _saved_after_the_first_look(d, later) as saves:
+                    self.assertTrue(d.submit(card, run)["ok"])
+                self.assertEqual((saves, _sides(d.read(card))), ([1], (LEGACY, LEGACY_LF)))
 
     def test_one_damaged_side_is_named_and_the_other_stays(self):
         def alter(path: Path) -> None:

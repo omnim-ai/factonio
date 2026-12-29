@@ -157,10 +157,10 @@ An incomplete `factonio_start`, `factonio_spawn_build`, `factonio_log_decision` 
 Every new amendment Card keeps two versions of the public `acceptance.md`: the one present when the Card was issued and the one its successful handoff delivered. Both stay readable after a restart, later amendments and edits or loss of the working files.
 
 1. Find the Card: `hermes factonio trail --workstream W --json` lists one `spawn_amendment` row per amendment, with its `card_id`.
-2. In the plugin checkout, with the Python of your Hermes environment, set the Workstream, the Card and an existing private directory for the copies. Nothing else is written:
+2. In the plugin checkout, with the Python of your Hermes environment, set the Workstream and the Card. The copies go to a new private directory, which the output names. Nothing else is written:
 
 ```sh
-PYTHONPATH=src python3 -B - my-workstream t_1234abcd ./compare <<'PY'
+out=$(mktemp -d) && PYTHONPATH=src python3 -B - my-workstream t_1234abcd "$out" <<'PY' && diff "$out/before.md" "$out/after.md"
 import sys
 from pathlib import Path
 from factonio.orchestrator.amendment_history import amendment_revision
@@ -168,15 +168,20 @@ from factonio.orchestrator.amendment_history import amendment_revision
 workstream, card_id, target = sys.argv[1:]
 found = amendment_revision(workstream, card_id)  # board="name" for another board
 print(found.lifecycle, "run", found.run_id, "unit", found.unit, found.reason, found.decision_id, found.comparison)
+print("copies in", target)
 for name, side in (("before.md", found.original), ("after.md", found.result)):
     data = getattr(side, "data", None)
     print(name, side.sha256 if data is not None else f"unavailable: {side.reason}")
     if data is not None:
-        Path(target, name).write_bytes(data)
+        with Path(target, name).open("xb") as copy:  # never over an existing file
+            copy.write(data)
+if found.comparison is None:
+    print("not compared: a version is unavailable", file=sys.stderr)
+    sys.exit(2)
 PY
-diff ./compare/before.md ./compare/after.md
 ```
 
+- `diff` runs only when this call exported both intact versions. When the lookup or an export fails, or a version is unavailable, the command ends with an error instead. A sound version is still copied.
 - `lifecycle` is `completed` only when Hermes recorded a completed run of that Card. `comparison` is `changed` or `unchanged` over every byte, and `None` unless both versions are intact.
 - A side that is unavailable names why, and the other side stays readable. Before the amendment, `acceptance.md` can be `missing` (or empty), `ineligible` (a link, no regular file, over 1 MiB, blank or no plain UTF-8 text) or `inconsistent` (not what `spec.md` generated). A record can be `unrecorded` (a Card from before these records), `unreadable` (lost, altered or unsafe) or `conflicting` (made for something else, or more than one completed run). A result can be `unfinished`, or `unlinked` when the Card was completed around the worker's checked `kanban_complete`.
 - A `ValueError` means the board has no such amendment that Factonio issued. An unreadable board or Trail raises `AmendmentStoreUnreadable`: try again.

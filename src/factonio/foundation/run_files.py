@@ -70,6 +70,14 @@ def document_text(raw: bytes) -> str:
     return text
 
 
+def is_public_document(raw: bytes) -> bool:
+    """Whether `observe_public_document` has a text for a regular file holding ``raw``."""
+    try:
+        return "\0" not in document_text(raw)
+    except ValueError:
+        return False
+
+
 def confined_document(root: Path, path: Path) -> tuple[Optional[str], str]:
     """``(text, token)`` of the document ``path`` below ``root``: one regular file reached without following any symlinked
     component and read whole. ``text`` is ``None`` when it is missing, not regular, over `DOCUMENT_MAX_BYTES`, not UTF-8

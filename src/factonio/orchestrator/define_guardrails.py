@@ -21,7 +21,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..foundation.git_cli import clean_git_env, parse_status_z, run_git_ro
-from ..foundation.run_files import observe_public_document, private_names, read_public_pair, scan_scenarios
+from ..foundation.run_files import (
+    DocumentChanged, is_public_document, observe_public_document, private_names, read_public_pair, scan_scenarios,
+)
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.vocabulary import SPEC_MODES, contains_holdout_reference
 from ..verification.define_outputs import (
@@ -180,6 +182,20 @@ def _read_text(path: Optional[Path]) -> Optional[str]:
     return text if text else None
 
 
+def _ineligible_text(path: Path) -> Optional[str]:
+    """What an older amendment is checked against when ``path`` was just observed to be no document that can be kept:
+    links are followed and any bytes are decoded. `DocumentChanged` when it is one by now, which would pass these checks
+    without being the version on record."""
+    entry = Path(os.path.realpath(path.parent.parent), path.parent.name, path.name)
+    real = Path(os.path.realpath(path))
+    if _regular_stat(real) is None:
+        return None
+    raw = real.read_bytes()
+    if real == entry and is_public_document(raw):
+        raise DocumentChanged("acceptance.md changed while it was read")
+    return LINE_BREAK_RE.sub("\n", raw.decode("utf-8", "replace")) or None
+
+
 def read_handoff_state(card: DefineCard) -> HandoffState:
     """Read the Card's declared outputs: a missing file is state, any other `OSError` propagates. The documents of a stamped
     Card are read only by the checked reader, and not at all when its stamp already refuses it."""
@@ -193,8 +209,11 @@ def read_handoff_state(card: DefineCard) -> HandoffState:
         spec_text = _read_text(card.spec_path)
         if card.amendment is not None and card.acceptance_path is not None:  # one read is both checked and kept
             handed_over = observe_public_document(card.acceptance_path.parent, card.acceptance_path.name)
-        exact = handed_over[0] if handed_over else None
-        acceptance_text = _read_text(card.acceptance_path) if exact is None else LINE_BREAK_RE.sub("\n", exact)
+            exact, problem = handed_over
+            acceptance_text = LINE_BREAK_RE.sub("\n", exact) if exact is not None \
+                else _ineligible_text(card.acceptance_path) if problem else None
+        else:
+            acceptance_text = _read_text(card.acceptance_path)
         entries = scan_scenarios(card.scenario_dir)
     else:
         spec_text, acceptance_text, entries = None, None, ()
