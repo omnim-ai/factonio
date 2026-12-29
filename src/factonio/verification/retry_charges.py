@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Mapping, Sequence
-from typing import Any, NamedTuple, Optional
+from typing import Any, Literal, NamedTuple, Optional
 
 from ..foundation.vocabulary import SPECIALIST_PHASE
 from .merge_only import repair_cards
-from .panel import check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries
-from .panel_parts.refs import counted_cards, retry_entry
+from .panel import (
+    BuildCharge, check_unit_retry_budget, classify_phase_from_card, parse_json_dict, parse_unit_slug, summarize_unit_retries,
+)
+from .panel_parts.refs import counted_cards, retry_entry, task_run_count
 from .panel_parts.stamps import REPO_LINE_RE, card_header_block
 from .rounds import RERUN_CHARGE, ReplacedReviewer
 
@@ -114,6 +116,11 @@ def _controlled(reviewer: ReplacedReviewer, seen: Mapping[str, Row], board: Coll
     return ids[:-1] if passed else ()
 
 
+def _card_unit(card: Row) -> Optional[str]:
+    unit: Optional[str] = card["unit"] if "unit" in card else parse_unit_slug(card.get("body"))
+    return unit
+
+
 def _answered(cards: Sequence[Row], runs: Mapping[Any, Any], replaced: Sequence[ReplacedReviewer]) -> dict[str, set[str]]:
     """Per Build that follows a ``replaced`` attempt, the specialist Cards whose rejection does not charge it: a rerun
     replaced each before that Build, and the attempt that controlled the review when it was created had passed. What the
@@ -124,8 +131,7 @@ def _answered(cards: Sequence[Row], runs: Mapping[Any, Any], replaced: Sequence[
     earlier = {i for reviewer in replaced for i in reviewer.card_ids[:-1]}
     since: dict[tuple[str, Any], dict[str, Row]] = {}  # per Unit: its specialist Cards since its newest Build
     for card in counted_cards(cards, runs) if replaced else ():
-        unit = card["unit"] if "unit" in card else parse_unit_slug(card.get("body"))
-        phase, key = classify_phase_from_card(card), (str(card.get("workstream") or ""), unit)
+        phase, key = classify_phase_from_card(card), (str(card.get("workstream") or ""), _card_unit(card))
         if phase == SPECIALIST_PHASE:
             since.setdefault(key, {})[str(card["id"])] = card
         elif phase == "build":
@@ -163,8 +169,17 @@ def _header_repo(card: Row) -> Optional[str]:
     return named[0].lower() if len(named) == 1 else None
 
 
-def unit_retries(tasks: Sequence[Row], runs: Any, records: RetryRecords, *, max_retries: Optional[int] = None,
-                 implicit_unit: bool = False) -> dict[str, Any]:
+class RetryFold(NamedTuple):
+    """The one fold of a Unit's Builds and reruns: the `unit_retries` ``totals``, the decision behind each counted Build
+    (by Card id) and the rerun rows charged to each Unit (by its ``by_unit`` key)."""
+
+    totals: dict[str, Any]
+    builds: Mapping[str, BuildCharge]
+    reruns: Mapping[Any, Sequence[Row]]
+
+
+def fold_retries(tasks: Sequence[Row], runs: Any, records: RetryRecords, *, max_retries: Optional[int] = None,
+                 implicit_unit: bool = False) -> RetryFold:
     """`panel.summarize_unit_retries` without the merge-only Builds, plus one Retry per admitted specialist rerun on its
     Unit's entry and (when it is among ``tasks``) its Card. ``executions``, ``card_ids`` and ``run_count`` stay the
     Builds' own. A Unit with reruns and no Build gets an entry when ``tasks`` are one Workstream's."""
@@ -172,25 +187,68 @@ def unit_retries(tasks: Sequence[Row], runs: Any, records: RetryRecords, *, max_
     if isinstance(runs, Mapping):  # an answered rejection reads as a run without a Verdict; the Card and its charge stay
         answered = _answered(cards, runs, records.replaced).values()
         runs = {**runs, **{cid: [{}] for ids in answered for cid in ids}}
-    out = summarize_unit_retries(cards, runs, max_retries=max_retries, implicit_unit=implicit_unit)
+    builds: dict[str, BuildCharge] = {}
+    out = summarize_unit_retries(cards, runs, max_retries=max_retries, implicit_unit=implicit_unit, charges=builds)
     names = {str(t.get("workstream") or "") for t in cards}
     mine = [r for r in records.reruns or () if str(r.get("workstream") or "") in names]
     if records.reruns is not None and not mine:
-        return out
+        return RetryFold(out, builds, {})
     by_unit, by_card = dict(out["by_unit"]), dict(out["by_card"])
     if len(names) == 1:
         workstream = next(iter(names))
-        for unit in {_unit_of(r) for r in mine} - {_UNKNOWN} - {e["unit"] for e in by_unit.values()}:
+        for unit in sorted({_unit_of(r) for r in mine} - {_UNKNOWN} - {e["unit"] for e in by_unit.values()}, key=str):
             if unit is not None or implicit_unit:
                 by_unit[unit] = {**retry_entry(workstream, unit, [], {}, out["max_retries"], 0), "executions": 0}
+    reruns = {key: [r for r in mine if _charges(r, e["workstream"], e["unit"])] for key, e in by_unit.items()}
     for key, entry in by_unit.items():
-        spent = RERUN_CHARGE * sum(1 for r in mine if _charges(r, entry["workstream"], entry["unit"]))
-        by_unit[key] = _recounted(entry, entry["retries"] + spent, records.reruns is not None)
+        by_unit[key] = _recounted(entry, entry["retries"] + RERUN_CHARGE * len(reruns[key]), records.reruns is not None)
     by_card.update({str(r["card_id"]): RERUN_CHARGE for r in mine if str(r.get("card_id")) in by_card})
     entries = list(by_unit.values())
-    return {**out, "by_unit": by_unit, "by_card": by_card, "units_total": len(entries),
-            "units_with_retries": sum(1 for e in entries if e["retries"] > 0),
-            "total_retries": sum(e["retries"] for e in entries)}
+    return RetryFold({**out, "by_unit": by_unit, "by_card": by_card, "units_total": len(entries),
+                      "units_with_retries": sum(1 for e in entries if e["retries"] > 0),
+                      "total_retries": sum(e["retries"] for e in entries)}, builds, reruns)
+
+
+def unit_retries(tasks: Sequence[Row], runs: Any, records: RetryRecords, *, max_retries: Optional[int] = None,
+                 implicit_unit: bool = False) -> dict[str, Any]:
+    """The totals of `fold_retries`."""
+    return fold_retries(tasks, runs, records, max_retries=max_retries, implicit_unit=implicit_unit).totals
+
+
+class ChargeRow(NamedTuple):
+    """One Build Card (``card_id``, its raw ``run_count``) or rerun (``decision_id``) of a Unit, with ids as recorded."""
+
+    reason: Literal["first_build", "round_passed", "merge_only", "selected_findings", "rejected", "no_pass",
+                    "specialist_rerun", "rerun_scope_unknown"]
+    retries: int
+    card_id: Optional[str] = None
+    decision_id: Any = None
+    run_count: Optional[int] = None
+    check_ids: tuple[str, ...] = ()
+
+
+def _rerun_row(record: Row) -> ChargeRow:
+    return ChargeRow("rerun_scope_unknown" if _unit_of(record) is _UNKNOWN else "specialist_rerun", RERUN_CHARGE,
+                     decision_id=record.get("id"))
+
+
+def charge_rows(fold: RetryFold, tasks: Sequence[Row], runs: Mapping[Any, Any], records: RetryRecords
+                ) -> dict[Any, list[ChargeRow]]:
+    """What ``fold`` (of the same ``tasks``, one Workstream's, ``runs`` and ``records``) decided, per Unit: its Builds in
+    board order, merge-only ones included, then its reruns in Trail order. It decides nothing."""
+    units: dict[Any, list[ChargeRow]] = {unit: [] for unit in fold.totals["by_unit"]}
+    owner = {cid: unit for unit, entry in fold.totals["by_unit"].items() for cid in entry["card_ids"]}
+    for card in counted_cards(tasks, runs):
+        cid = str(card["id"])
+        ran = task_run_count(runs, card["id"])
+        if cid in owner:
+            charge = fold.builds[cid]
+            units[owner[cid]].append(ChargeRow(charge.reason, charge.retries, cid, None, ran, charge.check_ids))
+        elif cid in records.merge_only and _card_unit(card) in units:
+            units[_card_unit(card)].append(ChargeRow("merge_only", 0, cid, None, ran))
+    for unit, rows in fold.reruns.items():
+        units[unit].extend(map(_rerun_row, rows))
+    return units
 
 
 def build_budget(entry: Optional[Row], max_retries: Optional[int]) -> tuple[bool, str]:

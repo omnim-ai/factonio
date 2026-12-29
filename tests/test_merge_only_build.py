@@ -471,7 +471,7 @@ class TestMergeOnlyAccounting(_Case):
             self.assertEqual((retries(), refusal(), _trail_rows("spawn_assessment")), (*before, []))
 
     def test_accounting_after_a_rejection_keeps_the_repair_owed_and_charges_only_it(self):
-        from factonio.orchestrator import spawn_build_card
+        from factonio.orchestrator import spawn_build_card, workstream_status
 
         rejected = {"t_code": [run("reject", [FINDING])], "t_beh": [run("pass", [])]}
         with fixture(CONFLICT, tasks=round_cards(), runs=lambda head: {"t_b1": [handoff(head)], **rejected}) as fx:
@@ -483,6 +483,11 @@ class TestMergeOnlyAccounting(_Case):
             repair = spawn_build_card(REPO, WS, "fix", "fix", unit="u1")["task_id"]
             self.assertIn("`t_code#1`", sql("SELECT body FROM tasks WHERE id = ?", repair)[0][0])
             self.assertEqual(retries(), 1)
+            entry = workstream_status(workstream=WS)["workstreams"][WS]
+            told = entry["retry_explanation"]["units"]["u1"]
+            self.assertEqual([(r["state"], r["reason"], r["card_id"], r["run_count"]) for r in told], [
+                ("exempt", "first_build", None, 1), ("exempt", "merge_only", res["task_id"], 1), ("charged", "rejected", repair, 0)])
+            self.assertEqual((entry["units"]["u1"]["card_ids"], entry["units"]["u1"]["run_count"]), (["t_b1", repair], 1))
 
     def test_accounting_keeps_the_next_build_free_after_a_pass(self):
         from factonio.orchestrator import spawn_build_card

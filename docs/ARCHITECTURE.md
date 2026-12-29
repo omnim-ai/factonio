@@ -198,7 +198,8 @@ in between.
 [verification/specialist_rerun.py](../src/factonio/verification/specialist_rerun.py) (Pure Core) owns the request, the unchanged
 inputs and the allowance. [verification/rerun_proof.py](../src/factonio/verification/rerun_proof.py) (Pure Core) says what the
 recorded receipt, landing and publication rows prove. [verification/retry_charges.py](../src/factonio/verification/retry_charges.py) (Pure Core) is the one
-fold of Builds and reruns into a Unit's Retries. Every reader of a Unit's budget goes through it.
+fold of Builds and reruns into a Unit's Retries. Every reader of a Unit's budget goes through it. [retry_explanation.py](../src/factonio/metrics/retry_explanation.py)
+(Pure Core) renders the decisions of that same fold for `factonio status --workstream`. Nothing reads it back as authority.
 
 `GET /v2/workstreams/{workstream}` offers a rerun per current reviewer. The pure
 [specialist_reruns.py](../src/factonio/projections/specialist_reruns.py) asks the same core rules of what
