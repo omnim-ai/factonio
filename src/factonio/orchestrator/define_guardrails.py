@@ -21,11 +21,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..foundation.git_cli import clean_git_env, parse_status_z, run_git_ro
-from ..foundation.run_files import scan_scenarios
+from ..foundation.run_files import private_names, read_public_pair, scan_scenarios
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.vocabulary import SPEC_MODES, contains_holdout_reference
 from ..verification.define_outputs import (
-    INVESTIGATE_MODE, DefineCard, HandoffState, define_card_from_row, spec_failures, use_case_failures,
+    ACCEPTANCE_MISSING, CONTRACT_STAMP_INVALID, INVESTIGATE_MODE, DefineCard, HandoffState, contract_failures,
+    define_card_from_row, spec_failures, use_case_failures,
 )
 from ..verification.retry_assessment import promise_changed_failures
 from .guards import promise_approval_recorded
@@ -107,6 +108,19 @@ def _not_prose_line(bad: list[tuple[str, str]]) -> str:
     return f"scenarios_not_prose: {len(bad)} {verb} not a prose .md file ({shown})."
 
 
+def _document_failures(card: DefineCard, scenario_dir: Path, state: HandoffState) -> list[str]:
+    """What is wrong with `spec.md` and `acceptance.md`: as one generated pair on a stamped Card, else each by itself."""
+    promise = promise_changed_failures(card.amendment_stamped, card.amendment, state.spec_text, approved=state.promise_approved)
+    if card.generated:
+        assert card.spec_path is not None and state.contract is not None  # `read_handoff_state` reads it for this Card
+        spec, acceptance, entries = state.contract
+        return contract_failures(spec, acceptance, card.spec_path.parent / "holdout", entries) + promise
+    failures = spec_failures(scenario_dir, state) + promise
+    if state.acceptance_text is None:
+        return [*failures, ACCEPTANCE_MISSING]
+    return failures + use_case_failures("acceptance.md", state.acceptance_text)
+
+
 def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str, ...]:
     """The failed check lines (``<check>: <detail>``, empty when the handoff is complete). Lines carry check names,
     counts and extensions only, never a path or file name."""
@@ -114,17 +128,13 @@ def define_handoff_failures(card: DefineCard, state: HandoffState) -> tuple[str,
         mode = card.mode or "unknown"
         return (f"outputs_undeclared: the Card header does not declare every output path of mode `{mode}` as one "
                 f"absolute path.",)
+    if card.generated is False:
+        return (CONTRACT_STAMP_INVALID,)
     if card.mode == INVESTIGATE_MODE:
         return () if state.report_ok else (
             "report_missing: the investigation report is missing or empty at the Investigation report path.",)
     assert card.scenario_dir is not None  # narrowed by _undeclared
-    failures = spec_failures(card.scenario_dir, state)
-    failures += promise_changed_failures(card.amendment_stamped, card.amendment, state.spec_text,
-                                         approved=state.promise_approved)
-    if state.acceptance_text is None:
-        failures.append("acceptance_missing: acceptance.md is missing or empty at the Acceptance Contract output path.")
-    else:
-        failures += use_case_failures("acceptance.md", state.acceptance_text)
+    failures = _document_failures(card, card.scenario_dir, state)
     if not any(kind == "file" and rel.endswith(".md") for rel, kind in state.scenario_entries):
         failures.append("scenarios_missing: the hidden scenario directory holds no non-empty prose .md file.")
     bad = [(rel, kind) for rel, kind in state.scenario_entries if kind != "dir" and not _is_prose(rel, kind)]
@@ -170,13 +180,25 @@ def _read_text(path: Optional[Path]) -> Optional[str]:
 
 
 def read_handoff_state(card: DefineCard) -> HandoffState:
-    """Read the Card's declared outputs: a missing file is state, any other `OSError` propagates."""
+    """Read the Card's declared outputs: a missing file is state, any other `OSError` propagates. The documents of a stamped
+    Card are read only by the checked reader, and not at all when its stamp already refuses it."""
+    contract = None
+    if card.generated and card.spec_path is not None and card.scenario_dir is not None:
+        spec, acceptance, every = read_public_pair(card.spec_path.parent)
+        contract = spec, acceptance, every  # of every Unit: an amendment Card declares only its own Unit's scenarios
+        spec_text, acceptance_text, entries = spec[0], acceptance[0], private_names(card.scenario_dir)
+    elif card.generated is None:
+        spec_text, acceptance_text = _read_text(card.spec_path), _read_text(card.acceptance_path)
+        entries = scan_scenarios(card.scenario_dir)
+    else:
+        spec_text, acceptance_text, entries = None, None, ()
     return HandoffState(
-        spec_text=_read_text(card.spec_path),
-        acceptance_text=_read_text(card.acceptance_path),
+        spec_text=spec_text,
+        acceptance_text=acceptance_text,
         report_ok=_nonempty_readable(card.report_path),
-        scenario_entries=scan_scenarios(card.scenario_dir),
+        scenario_entries=entries,
         promise_approved=promise_approval_recorded(card.card_id, card.workstream, card.unit, card.amendment),
+        contract=contract,
     )
 
 

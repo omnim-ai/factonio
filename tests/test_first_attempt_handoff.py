@@ -180,8 +180,9 @@ def _define() -> Iterator[tuple[str, str]]:
         try:
             _register(home)
             out = start_workstream("acme/sample", "Reject empty bodies", mode="feature", issue_number=101)
-            Path(out["spec_path"]).write_text(COMPLETE + DAG, encoding="utf-8")
-            Path(out["acceptance_path"]).write_text(COMPLETE, encoding="utf-8")
+            commands = "## Verification commands\n- Run: make test\n"
+            Path(out["spec_path"]).write_text(f"{COMPLETE}## Technical approach\n- a\n{commands}{DAG}", encoding="utf-8")
+            Path(out["acceptance_path"]).write_text(f"{COMPLETE.partition('## ')[1]}{COMPLETE.partition('## ')[2]}{commands}\n", encoding="utf-8")
             private = Path(out["holdout_dir"])
             private.mkdir(parents=True, exist_ok=True)
             for name in ("s1.md", "s2.md"):

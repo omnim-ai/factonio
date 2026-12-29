@@ -48,7 +48,7 @@ An `[amend]` Card delivers `spec.md`, `acceptance.md` and the Unit's scenarios a
 
 State the proposed direction, its boundaries and each material trade-off; record a rejected alternative only when one exists.
 
-**API & client work:** when a Workstream changes an HTTP/RPC/IPC API, wire payload, or client data-fetching flow, load [references/api-and-client-design.md](references/api-and-client-design.md) (`skill_view(name="factonio:define", file_path="references/api-and-client-design.md")`), add `### API & Client Contract` to `spec.md` (behavior, failures, compatibility), and pair it with observable `acceptance.md` checks and prose edge-case Holdouts.
+**API & client work:** when a Workstream changes an HTTP/RPC/IPC API, wire payload, or client data-fetching flow, load [references/api-and-client-design.md](references/api-and-client-design.md) (`skill_view(name="factonio:define", file_path="references/api-and-client-design.md")`), add `### API & Client Contract` to `spec.md` (behavior, failures, compatibility), and pair it with observable `acceptance.md` checks authored in Goals and prose edge-case Holdouts.
 
 **Done when** `spec.md` (or the report) states the direction and each material trade-off.
 
@@ -71,7 +71,7 @@ State the proposed direction, its boundaries and each material trade-off; record
 
 ### 2. Write `spec.md`
 
-Write `spec.md` at the Card's path, sections in order: `# <Title>`, `## Goals and acceptance criteria` (observable checkboxes; `### Use cases`: `- Starting state: ... Action: ... Expected: ...` edge cases; no fence/`<`/`&` until Goals ends), `## Non-goals`, `## Technical approach` (verified paths, owner decisions, constraints, §1d), `## Verification commands`, and `## Task DAG` (numbered `` `<unit-slug>`: <deliverable> (depends on: ...) `` lines).
+Write `spec.md` at the Card's path, sections in order: `# <Title>`, `## Goals and acceptance criteria` (observable checkboxes; `### Use cases`: `- Starting state: ... Action: ... Expected: ...` edge cases; no fence/`<`/`&` until Goals ends), `## Non-goals`, `## Technical approach` (verified paths, owner decisions, constraints, §1d), `## Verification commands` (public runnable checks only; engineering checks go under Technical approach), and `## Task DAG` (numbered `` `<unit-slug>`: <deliverable> (depends on: ...) `` lines).
 
 Never mention or leak `holdout/` scenarios inside `spec.md`.
 
@@ -79,15 +79,15 @@ Never mention or leak `holdout/` scenarios inside `spec.md`.
 
 **Rigor:** mark Units touching security, auth, migrations, money or a public API contract `rigor: high recommended`.
 
-**Merge Gate criteria:** local Verify cannot run a criterion needing a published Change, so list it under `### Merge Gate criteria` in Goals (`spec.md`, `acceptance.md`): `` - [ ] `<kind>`: <criterion> ``, kind `forge_checks` / `forge_review`, GitHub / GitLab only (`deferred_criteria`, `inconclusive_cause`: reference).
+**Merge Gate criteria:** local Verify cannot run a criterion needing a published Change, so list it under `### Merge Gate criteria` in Goals: `` - [ ] `<kind>`: <criterion> ``, kind `forge_checks` / `forge_review`, GitHub / GitLab only (`deferred_criteria`, `inconclusive_cause`: reference).
 
 **Done when** `spec.md` holds those sections in order and the Phase receiving each acceptance criterion can check it with its own role: Build runs a named test, Code Check reads the diff, Behavior Check drives a public entrypoint.
 
 ### 2b. Write `acceptance.md`
 
-Write `acceptance.md` (when listed) beside `spec.md`; Behavior Check reads it instead, so it contains ONLY:
+Behavior Check reads `acceptance.md` (when listed) instead of `spec.md`. When the Card gives the command that generates it, edit only `spec.md` and generate again after its last edit: the handoff refuses any difference. A Card without that command needs the file written beside `spec.md`, these sections kept consistent. Either way it contains ONLY these sections of `spec.md`:
 
-- `## Goals and acceptance criteria` (copied from `spec.md`, observable outcomes only)
+- `## Goals and acceptance criteria` (observable outcomes only)
 - `## Non-goals`
 - `## Verification commands` (public build/run/test commands)
 

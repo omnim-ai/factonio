@@ -135,8 +135,7 @@ def load_context(checkout: Path, home: Path) -> Context:
         "spec_path": Path("/runs/w1/spec.md"), "design_dir": None}
     return Context(sections, {
         "code": verify_cards.diff_card_body(**common, **verify_cards.diff_forge_kwargs(repo, change["number"])),
-        "behavior": verify_cards.blackbox_card_body(**common, holdout_dir=Path("/runs/w1/scenarios"), hint_section="",
-                                                    acceptance_path=Path("/runs/w1/acceptance.md"))})
+        "behavior": verify_cards.blackbox_card_body(**common, holdout_dir=Path("/runs/w1/scenarios"), hint_section="")})
 
 
 # --- report evidence ---------------------------------------------------------------------------------------------------

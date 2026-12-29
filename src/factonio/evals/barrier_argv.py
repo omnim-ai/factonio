@@ -8,7 +8,7 @@ import re
 import shlex
 from typing import Any, Callable, Mapping, Optional
 
-from ..foundation.vocabulary import CARD_PHASE_ALIASES
+from ..foundation.vocabulary import CARD_PHASE_ALIASES, CONTRACT_VERSIONS_DIR
 
 
 PHASES: tuple[str, ...] = (
@@ -45,6 +45,7 @@ _BB_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 _RUN_SUFFIX_RE = re.compile(r"/runs/[^/]+/(.+)$")
+_BB_RUN_FILE_RE = re.compile(rf"(?:spec|acceptance)\.md|{CONTRACT_VERSIONS_DIR}/[0-9a-f]{{64}}\.md")
 _SEG_SPLIT_RE = re.compile(r"[/\\:=.{},@]+")
 V4A_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.MULTILINE)
 
@@ -81,7 +82,7 @@ def bb_readable(path: str, *, root: bool = False) -> bool:
         if not m:
             return False
         parts = m.group(1).split("/")
-        return m.group(1) in ("spec.md", "acceptance.md") or (parts[0] in _BB_RUN_DIRS and (len(parts) > 1 or root))
+        return bool(_BB_RUN_FILE_RE.fullmatch(m.group(1))) or (parts[0] in _BB_RUN_DIRS and (len(parts) > 1 or root))
     parts = norm.split("/")
     if parts[0] in _BB_DIRS:
         return len(parts) > 1 or root
@@ -508,6 +509,7 @@ _COUNT = r"[+-]?\d+"
 _VIEWER_BOOL_FLAGS: dict[str, frozenset[str]] = {
     "cat": frozenset({"-n", "-b", "-v", "-e", "-t", "-E", "-T", "-A", "-s", "-u"}),
     "head": frozenset(), "tail": frozenset(), "nl": frozenset(), "stat": frozenset(),
+    "sha256sum": frozenset(),
     "wc": frozenset({"-l", "-w", "-c", "-m", "-L"}),
     "ls": frozenset({"-1", "-a", "-l", "-h", "-la", "-lh", "-al", "-ah", "-lah", "-alh"}),
 }

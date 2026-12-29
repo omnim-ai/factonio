@@ -645,9 +645,13 @@ class TestDefineHandoffGate(unittest.TestCase):
         self.clean = {"summary": "spec written", "metadata": {"holdout_count": 1}}
 
     def _start(self, mode: str, n: int = 1) -> dict:
+        """A Define Card from before `acceptance.md` was generated (`tests.test_define_use_cases` covers new ones)."""
         from factonio.orchestrator import start_workstream
+        from tests._repo_fixtures import unstamp_define
 
-        return start_workstream("acme/sample", f"Request {mode} {n}", mode=mode, issue_number=100 + n)
+        res = start_workstream("acme/sample", f"Request {mode} {n}", mode=mode, issue_number=100 + n)
+        unstamp_define(res["task_id"])
+        return res
 
     def _complete(self, card_id: str, args: Any = None) -> Any:
         from unittest import mock

@@ -8,10 +8,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
+import re
+import stat
 import subprocess
+import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, Optional
 from unittest import mock
@@ -405,6 +410,37 @@ def _set_repo_field(slug: str, **fields: Any) -> None:
     save_repos_store(repos)
 
 
+def unstamp_define(task_id: str) -> str:
+    """Turn a new Define Card into one issued before `acceptance.md` was generated: the same body without the stamp."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    from factonio.verification.define_outputs import CONTRACT_STAMP
+
+    with connect_closing() as conn:
+        conn.execute("UPDATE tasks SET body = replace(body, ?, '') WHERE id = ?", (CONTRACT_STAMP, task_id))
+        conn.commit()
+    return task_id
+
+
+@contextlib.contextmanager
+def interrupted_listing(root: Path, act: Callable[[], Any], at: Optional[int] = None) -> Iterator[list[Any]]:
+    """Run ``act`` (which may raise) just before the ``at``-th listing of a directory now at or below ``root``, by whatever
+    path or descriptor, or before every one; yields those listings."""
+    inside = {(st.st_dev, st.st_ino) for st in (os.stat(path) for path in (root, *root.rglob("*"))) if stat.S_ISDIR(st.st_mode)}
+    real, seen = os.scandir, list[Any]()
+
+    def scandir(path: Any = ".") -> Any:
+        st = os.stat(path)
+        if (st.st_dev, st.st_ino) in inside:
+            seen.append(path)
+            if at in (None, len(seen)):
+                act()
+        return real(path)
+
+    with mock.patch.object(os, "scandir", side_effect=scandir):
+        yield seen
+
+
 def _get_task(task_id: str):
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
@@ -484,6 +520,32 @@ def _sent_body(body: str) -> str:
     """The whole description that the newest direct GitHub publication of ``body`` sends, by the link it recorded for it."""
     link = next(r["evidence"]["direct_publish"]["link"] for r in _trail_rows("publish_intent") if r["result"] == "started")
     return f"<!-- factonio-publish: {link} -->\n\n{body}"
+
+
+def assigned_contract(case: unittest.TestCase, result: dict[str, Any], expected: bytes, source: str) -> Path:
+    """Open the one contract the stored Behavior Check Card of a Verify ``result`` links, as its worker does, and return
+    it: exactly ``expected``, the digest the Card and its receipt name, and no working document anywhere on the Card."""
+    [lane] = [lane for lane in (result.get("panel") or {}).get("lanes") or [result] if lane["verify_behavior_task_id"]]
+    card, digest = lane["verify_behavior_task_id"], hashlib.sha256(expected).hexdigest()
+    body = _get_task(card).body
+    [target] = re.findall(r"^- Acceptance Contract: `([^`]+)`", body, re.MULTILINE)
+    case.assertEqual(Path(target).read_bytes(), expected)
+    case.assertEqual(re.findall(r"^- Acceptance Contract SHA-256: `([^`]+)`", body, re.MULTILINE), [digest])
+    case.assertEqual(body.count(target), 1)
+    for working in ("spec.md", "acceptance.md"):
+        case.assertNotIn(working, body)
+    [receipt] = [r["evidence"] for r in _trail_rows("spawn_verify", result["workstream"])
+                 if card in (r["evidence"]["verify_behavior_task_id"], *(
+                     lane["verify_behavior_task_id"] for lane in r["evidence"].get("panel_lanes") or []))]
+    case.assertEqual(receipt["behavior_assignment"], {
+        "schema_version": 1, "role": "behavior", "card_id": card, "source": source, "sha256": digest,
+        "version": f"sha256:{digest}"})
+    dedicated = source == "acceptance_document"
+    case.assertEqual((result.get("acceptance_path"), receipt.get("acceptance_contract")),
+                     (target, True) if dedicated else (None, None))
+    case.assertEqual("acceptance_path" in result, dedicated)
+    case.assertNotIn("acceptance_path", receipt)
+    return Path(target)
 
 
 # ---------------------------------------------------------------------------

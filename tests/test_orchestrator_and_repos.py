@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home, write_spec
+from tests._repo_fixtures import assigned_contract
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -451,20 +452,20 @@ class TestAcceptanceIsolation(unittest.TestCase):
             for label, kwargs in targets.items():
                 with self.subTest(target=label):
                     ver = spawn_verification_pair("acme/acc", workstream, session_id="s", **kwargs)
-                    self.assertEqual(ver["acceptance_path"], str(acceptance))
+                    target = assigned_contract(self, ver, b"## Goals and acceptance criteria\n- works\n", "acceptance_document")
                     ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
                     self.assertEqual((ev.get("acceptance_contract"), "acceptance_path" in ev), (True, False))
                     diffs, bbs = self._bodies(ver)
                     self.assertEqual((len(diffs), len(bbs)), (2 if "panel" in label else 1, 1))
                     for bb in bbs:
-                        self.assertIn(f"- Acceptance Contract: `{acceptance}` {self._BB_ACCEPTANCE_NOTE}", bb)
+                        self.assertIn(f"- Acceptance Contract: `{target}` {self._BB_ACCEPTANCE_NOTE}\n", bb)
                         self.assertNotIn("spec.md", bb)
                     for diff in diffs:
                         self.assertIn(str(spec_file_path(workstream)), diff)
                         self.assertNotIn("acceptance.md", diff)
 
     def test_blackbox_falls_back_to_spec_md_byte_identically(self):
-        from factonio.orchestrator import acceptance_file_path, spawn_verification_pair, spec_file_path
+        from factonio.orchestrator import acceptance_file_path, spawn_verification_pair
         from factonio.trail import query_decisions
 
         with isolated_hermes_home(stores=True) as home:
@@ -478,6 +479,8 @@ class TestAcceptanceIsolation(unittest.TestCase):
             self.assertNotIn("acceptance_path", baseline)
             ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
             self.assertNotIn("acceptance_contract", ev)
+            goals = b"## Goals and acceptance criteria\n\n- The fixture's change behaves.\n"  # of `write_spec`, whole
+            assigned_contract(self, baseline, goals, "spec_goals")
             base_bb = self._bodies(baseline)[1][0]
             cases = {
                 "empty": lambda: path.write_text("", encoding="utf-8"),
@@ -494,7 +497,8 @@ class TestAcceptanceIsolation(unittest.TestCase):
                         self.assertNotIn("acceptance_path", ver)
                         self.assertEqual(set(ver), set(baseline))
                         bb = self._bodies(ver)[1][0]
-                        self.assertIn(f"- Acceptance Contract: `{spec_file_path(workstream)}` {self._BB_SPEC_NOTE}", bb)
+                        target = assigned_contract(self, ver, goals, "spec_goals")
+                        self.assertIn(f"- Acceptance Contract: `{target}` {self._BB_SPEC_NOTE}\n", bb)
                         self.assertNotIn("acceptance.md", bb)
                         self.assertEqual(bb, base_bb)
                     finally:

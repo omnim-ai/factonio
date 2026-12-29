@@ -22,7 +22,7 @@ from ..foundation.validators import (
     validate_pr_number,
 )
 from .common import facade, shell_block
-from .run_documents import read_run_document
+from .run_documents import AssignedContract, capture_contract, input_sha256, read_run_document
 from .contracts import contract_hooks_line, contract_journey_lines, contract_runtime_lines, safe_inline_token
 
 
@@ -152,25 +152,39 @@ def diff_forge_kwargs(repo: Mapping[str, Any], change_id: Optional[int] = None) 
     return {"local_only": False, "diff_command": snippets.view_diff or None, **stats}
 
 
-def bb_acceptance_line(spec_path: Path, acceptance_path: Optional[Path]) -> str:
-    if acceptance_path is not None:
-        return (
-            f"- Acceptance Contract: `{acceptance_path}` "
-            f"(public Goals, Acceptance Criteria, Non-goals & Verification commands only)\n"
-        )
-    return f"- Acceptance Contract: `{spec_path}` (read ONLY the Goals & Acceptance Criteria sections)\n"
+def bb_acceptance_line(contract: Optional[AssignedContract]) -> str:
+    """The Behavior Check's one contract link and the digest its bytes must have, never a working document."""
+    if contract is None:
+        return "- Acceptance Contract: none assigned; it is unavailable, so the Verdict is `inconclusive`\n"
+    note = ("public Goals, Acceptance Criteria, Non-goals & Verification commands only" if contract.whole_document
+            else "read ONLY the Goals & Acceptance Criteria sections")
+    return (f"- Acceptance Contract: `{contract.path}` ({note})\n"
+            f"- Acceptance Contract SHA-256: `{contract.sha256}` (this round's fixed version: judge only by bytes with this "
+            "digest; when the file is missing, unreadable or differs, the contract is unavailable and the Verdict "
+            "`inconclusive`; no other document replaces it)\n")
 
 
-def has_acceptance_file(workstream: str) -> Optional[Path]:
-    """The run's `acceptance.md` when it is a document (`run_documents.read_run_document`: a regular non-symlink
-    file with non-blank UTF-8 text), else ``None`` (fail closed to legacy behavior: Behavior Check reads `spec.md`)."""
-    path = facade().acceptance_file_path(workstream)
-    return path if read_run_document(path) is not None else None
+def has_acceptance_file(workstream: str) -> Optional[bytes]:
+    """The bytes of the run's `acceptance.md` when it is a document (`run_documents.read_run_document`), else ``None``:
+    a new Behavior Check then gets the Goals of `spec.md`."""
+    return read_run_document(facade().acceptance_file_path(workstream))
 
 
-def acceptance_result(acceptance_path: Optional[Path]) -> dict[str, Any]:
-    """Additive ``acceptance_path`` result key; ``{}`` keeps legacy result keys unchanged."""
-    return {} if acceptance_path is None else {"acceptance_path": str(acceptance_path)}
+def assign_contract(ctx: dict[str, Any]) -> None:
+    """Capture the one Acceptance Contract of the new round's Behavior Check as ``ctx["contract"]``, before any Card. The
+    same read feeds its version, link, digest and receipt and, when it is of the Specification, the round's pinned digest
+    of that. ``ValueError`` when none is certain and stored: never another source instead."""
+    try:
+        contract, spec = capture_contract(ctx["workstream"], has_acceptance_file(ctx["workstream"]),
+                                          ctx["common"]["spec_path"])
+    except (OSError, ValueError, ImportError) as exc:
+        reason = exc.strerror or exc if isinstance(exc, OSError) else exc
+        raise ValueError(f"Verify refused before creating any Card: the Acceptance Contract of the Behavior Check could not "
+                         f"be taken from `acceptance.md` or the Specification `{ctx['common']['spec_path']}` and stored: "
+                         f"{reason}. Repair that, then run Verify again.") from exc
+    ctx["contract"] = contract
+    if spec is not None:
+        ctx["review_inputs"] = {**ctx["review_inputs"], "specification": input_sha256(spec)}
 
 
 FIXTURE_ENTRYPOINT = "tools/verify_fixture.py"
@@ -209,15 +223,15 @@ def blackbox_card_body(
     hint_section: str,
     panel_line: str = "",
     local: Optional[dict[str, str]] = None,
-    acceptance_path: Optional[Path] = None,
+    contract: Optional[AssignedContract] = None,
     unit_line: str = "",
     prior_line: str = "",
     head_sha: Optional[str] = None,
     zero_scope: bool = False,
 ) -> str:
     # Behavior Check: sees acceptance criteria + approved design previews (if any) + holdout + built app;
-    # FORBIDDEN from reading git diff or source files. A linked acceptance.md replaces spec.md entirely.
-    acceptance_line = bb_acceptance_line(spec_path, acceptance_path)
+    # FORBIDDEN from reading git diff or source files. `spec_path` is never linked: only the assigned ``contract`` is.
+    acceptance_line = bb_acceptance_line(contract)
     design_line = f"- Approved Design directory: `{design_dir}`\n" if design_dir else ""
     design_note = f", comparing rendered UI fidelity against `{design_dir}`" if design_dir else ""
     fixture_line = factonio_fixture_line(repo_path, local["head_sha"] if local is not None else head_sha)

@@ -7,7 +7,7 @@ The required output is the observable contract: behavior, failure cases and, whe
 ## When to load and the Information Barrier
 
 - Add an `### API & Client Contract` subsection under `## Technical approach` in `spec.md` (template below).
-- Pair every contract rule with an observable check in `acceptance.md` (public routes, status codes, payload fields, page limits), never internal names.
+- Pair every contract rule with an observable check in the Goals of `spec.md`, which `acceptance.md` repeats (public routes, status codes, payload fields, page limits), never internal names.
 - Author prose edge-case Holdouts for the contract's failure modes (truncation past a page limit, unreadable store, concurrent mutation, rollout skew). Never mention or leak Holdouts inside `spec.md` or `acceptance.md`.
 
 ## 1. Contract-first and evolution
