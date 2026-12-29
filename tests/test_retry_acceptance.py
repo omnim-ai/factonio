@@ -469,7 +469,8 @@ class TestEvidence(AcceptanceCase):
         def under(criterion: str, real: Any = contract) -> str:
             return str(real(criterion)).replace("- [ ] ", f"### {title}\n\n- [ ] ", 1) + rest
         with mock.patch(f"{__name__}.contract", under), self.world(**world):
-            if "validation_task_id" in self.submit():
+            if "validation_task_id" in (first := self.submit()):
+                self.assertEqual((self.submit(), len(_rows(ra.CHECK_DECISION)), len(_rows("spawn_assessment"))), (first, 1, 0))
                 return True
             self.stops("unambiguous public Goals checkbox")
             return False
@@ -481,6 +482,61 @@ class TestEvidence(AcceptanceCase):
             for unit in ("u1", "u2"):
                 with self.subTest(title=title, unit=unit):
                     self.assertEqual(self.started(title, dag, unit=unit), unit in applies)
+
+    def test_only_the_opening_assignment_of_a_heading_owns_it_through_the_tool(self):
+        dag = "\n## Task DAG\n\n1. `alpha`: Contract (depends on: none)\n2. `omega`: Trail UI (depends on: 1)\n"
+        for title, owners in (("Unit 2 — Trail UI (depends on Unit 1 contract)", "omega"), ("Unit 2 — Trail UI, after Unit 1", "omega"),
+                              ("Unit 2: Trail UI (needs Unit 1)", "omega"), ("Unit 2: Trail UI (needs `alpha`)", "omega"),
+                              ("Unit `omega` — Trail UI (depends on Unit `alpha` contract)", "omega"), ("Units 1 and 2", "alpha omega"),
+                              ("Unit 1 `omega`", "")):
+            for unit in ("alpha", "omega"):
+                with self.subTest(title=title, unit=unit):
+                    self.assertEqual(self.started(title, dag, unit=unit), unit in owners.split())
+
+    def test_a_mention_in_a_title_or_promise_assigns_and_excludes_nothing_through_the_tool(self):
+        dag = "\n## Task DAG\n\n1. `u1`: Package (depends on: none)\n2. `u2`: Land (depends on: 1)\n"
+        for title, criterion, starts in (
+                ("Unit 1: status", "A running assessment gives its Unit state and activity running.", True),
+                ("Unit 1: status", "A running assessment gives its Unit `state` and `activity` running.", True),
+                ("Status rail", "Unit summaries (list items) carry a badge: it is visible.", True),
+                ("Unit conversion", "Five miles convert to about eight kilometres.", True),
+                ("Jobs", "A `queued` job shows its reason: the text is visible.", True),
+                ("Jobs", "A `deferred` job shows its reason: the text is visible.", True),
+                ("Docs", "The glossary (`Merge Gate` entry) lists the categories: conflicts and threads.", True),
+                ("Unit 1: sync", "Sync the mirror under the safety rules of Unit 2. A failed sync reports: merged.", True),
+                ("Unit `u2`", "The ZIP lists NOTICE.txt.", False), ("Packaging", "Unit `u2`: the ZIP lists NOTICE.txt.", False),
+                ("Jobs", "Deferred: the text is visible.", False), ("Jobs", "Example: the text is visible.", False),
+                ("Jobs", "Merge Gate: the text is visible.", False), ("Use cases", "The text is visible.", False)):
+            with self.subTest(title=title, criterion=criterion):
+                self.assertEqual(self.started(title, dag, claim={**ZIP, "criterion": criterion}), starts)
+
+    def test_a_mention_is_read_alike_in_any_punctuation(self):
+        units, plan = ("alpha", "omega"), {"1": "alpha", "2": "omega"}
+        headings = {"Unit 2 Trail UI for Unit 1": "omega", "Unit 2 — Trail UI, after `alpha`": "omega", "Unit 2, after Unit 1": "omega",
+                    "`omega` — Trail UI (needs `alpha`)": "omega", "Unit 2 (`omega`) — after `alpha`": "omega", "Units 1 & 2 — shared": "alpha omega",
+                    "Unit 1 (`omega`)": "", "Unit 1: omega": "", "Unit `x`": "", "Unit `x`: release": "", "Trail UI (Unit `x`)": "", "Trail UI (Unit 7)": "",
+                    "Trail UI (Unit 2)": "omega", "Release packaging for Unit 2": "omega", "Unit 1 — examples of `omega`": "", "Examples for Unit 1": "",
+                    **dict.fromkeys(("Unit conversion: metric", "Unit `state` field", "`state`", "Trail UI (needs Unit 1)", "Status of `deferred` jobs",
+                                     "Glossary (`Merge Gate` entry)"), "alpha omega")}
+        labels = {"Unit 2 — it lands (needs Unit 1).": "omega", "Unit 1: it needs Unit 2: yes.": "alpha", "**Unit 2:** it lands.": "omega",
+                  "For Unit 2, it lands.": "omega", "Unit 1 `omega`: it lands.": "", "Unit `state`: running.": "", "Unit 1: deferred: it lands.": "",
+                  **dict.fromkeys(("**Deferred:** it lands.", "`Deferred` — it lands.", "(deferred) it lands.", "Signing (deferred): it lands."), ""),
+                  **dict.fromkeys(("A **deferred** job shows its reason - it is visible.", "A (deferred) job shows its reason — it is visible.",
+                                   "The glossary (Merge Gate) lists: conflicts.", "It follows the rules of Unit 2: a failed sync reports merged.",
+                                   "It follows the rules of Unit `omega` — a failed sync reports merged.", "It calls `omega`: once.",
+                                   "Unit `state` shows running: yes.", "`state`: running."), "alpha omega")}
+        for text, owners in (*((f"### {title}\n\n- [ ] It greets.", who) for title, who in headings.items()), *((f"- [ ] {label}", who) for label, who in labels.items())):
+            with self.subTest(text=text):
+                self.assertEqual([u for u in units if self.found(text, u, text.rpartition("- [ ] ")[2], units, plan)], owners.split())
+
+    def test_a_criterion_that_the_checker_cannot_apply_is_never_assessed(self):
+        with self.world({**ZIP, "criterion": "The ZIP follows the rules of Unit 2. It lists: NOTICE.txt."}):
+            card = self.pending()
+            result = {**self.checker(card).check_zip(), "criterion_applies": False}
+            self.assertIn("criterion_applies", json.dumps(self.hand_over(card, result)))
+            self.assertTrue(self.hand_over(card, {**result, "outcome": "inconclusive"})["ok"])
+            self.stops("inconclusive")
+            self.assertEqual(_rows("spawn_assessment"), [])
 
     def test_a_unit_named_like_an_excluded_section_is_a_unit_through_the_tool(self):
         own = {"define-use-cases": ("Unit 1 `define-use-cases`", "Unit `define-use-cases`", "Unit define-use-cases: packaging",

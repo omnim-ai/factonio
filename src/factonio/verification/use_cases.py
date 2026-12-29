@@ -348,23 +348,32 @@ _REPORT_KEYS = frozenset({"change_id", "head_sha", "behavior_card_id", "criterio
 _REPORTED_CARD_RE = re.compile(r"t_[A-Za-z0-9_]{1,62}")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 _CHECKBOX_RE = re.compile(r"\[[ xX]\][ \t]+(\S.*)")
-# A heading or checkbox label is parted at its code marks, brackets, colons and dashes, so an identifier stands alone in a part.
-_BREAK_RE = re.compile(r"[`\[\]():—–]|-\s")
-_LABEL_RE = re.compile(r"[\s*_]*[\[(][^\])]*[\])]|(?:\W*units?\s+\d+\s*[:—–-]\s*)?[^:—–]*?(?:[:—–]|\s-\s)", re.IGNORECASE)
 # An excluded section is titled by its own name alone; the same word within a topic ("deferred payments") says nothing.
 _EXCLUDED = rf"use[\s-]+cases?|examples?|deferred|merge[\s-]+gate|{'|'.join(DEFERRED_CRITERIA_KINDS)}"
-_EXCLUDED_RE = re.compile(rf"[\W\d]*(?:(?:acceptance|criteria)\s+)*(?:{_EXCLUDED})(?:\W+(?:{_EXCLUDED}|acceptance|criteria|and|to|the))*\W*",
+_EXCLUDED_RE = re.compile(rf"[\W\d]*(?:(?:acceptance|criteria|units?)\W+)*(?:{_EXCLUDED})(?:\W+(?:{_EXCLUDED}|acceptance|criteria|and|to|the))*\W*",
                           re.IGNORECASE)
 # So is a heading of examples or use cases of some kind: that noun ends it, or only "of ..." or "for ..." follows.
-_EXAMPLES_RE = re.compile(r"(?:.*\W)?(?:use[\s-]+cases?|examples?)(?:\s+(?:of|for)\s.*|\W*)", re.IGNORECASE)
+_EXAMPLES_RE = re.compile(r"(?:.*\W)?(?:use[\s-]+cases?|examples?)(?:\s+(?:of|for)\b.*|\W*)", re.IGNORECASE)
+_SEPARATOR = r"[:—–]|\s-\s"
+_BRACKETED = r"[\[(][^\])]*[\])]"
+_PIECE_RE = re.compile(rf"\s*({_BRACKETED})?(.*?)({_BRACKETED})?\s*", re.DOTALL)
 _NAME = r"[a-z0-9][a-z0-9-]*"
-_LISTED = r"\s*[,&/+]\s*|\s+and\s+"
-# "Unit name", "Unit 1", "Unit 1 name", "Units 1 and 2" or "Units one and two"; the names in code marks; a name in code marks as
-# the label. Group 1 is a number before a name. Bare digits are a number of the plan, never a name.
-_UNIT_RE = re.compile(rf"\bunits?\s+(?:(\d+)\s+(?!and\b|[,&/+]))?({_NAME}(?:(?:{_LISTED}){_NAME})*)?", re.IGNORECASE)
-_UNIT_CODE_RE = re.compile(rf"\bunits?[\s:]+(?:\d+\s+)?`{_NAME}`(?:(?:{_LISTED})`{_NAME}`)*", re.IGNORECASE)
-_CODE_RE = re.compile(r"`([^`]*)`")
-_CODE_LABEL_RE = re.compile(rf"\W*?`{_NAME}`[\s*_]*(?:[:—–]|-\s|\Z)")
+_LISTED = r"(?:\s*[,&/+]\s*|\s+and\s+)"
+_NUMBERS = rf"\d+(?:{_LISTED}\d+)*(?![\w-])"
+# Numbers, names in code marks or bare names, each alone or listed ("1 and 2"). A list never mixes them: "Unit 2, after ..." is one Unit.
+_REFERENCE = rf"(?:(?P<numbers>{_NUMBERS})|(?P<coded>`{_NAME}`(?:{_LISTED}`{_NAME}`)*)|(?P<bare>{_NAME}(?:{_LISTED}{_NAME})*))"
+_UNIT_LEAD = rf"\W*(?:\d+[.)]\s+)?(?P<subject>(?:(?!units?\b)\w[\w-]*\s+)%s?for\s+)?units?[\s:]+{_REFERENCE}"
+_HEADING_LEAD_RE = re.compile(_UNIT_LEAD % "*", re.IGNORECASE)  # "Unit 2", or what a whole title is for: "Release for Unit 2"
+_LABEL_LEAD_RE = re.compile(_UNIT_LEAD % "?", re.IGNORECASE)  # a sentence mentions more, so at most one word goes before "for"
+_WHOLE_RE = re.compile(r"\s*(?:\Z|[:—–()\[\]]|-\s|(?<=`)[,.])")  # nothing continues the reference
+_BESIDE_RE = re.compile(rf"(?P<gap>[\s:.(\[—–-]+){_REFERENCE}")
+_NAME_LEAD_RE = re.compile(rf"\W*?{_REFERENCE}(?=\s*(?:\Z|[:—–(]|-\s))")
+_TAG_RE = re.compile(rf"(?:[\[(]|{_SEPARATOR})[\s`]*(?P<unit>[Uu]nits?\s+)?{_REFERENCE}[`\s\])]*\Z")
+_DIRECT_RE = re.compile(r"\s*(?:[:.,—–]|-\s)")  # what parts an opening assignment from the promise
+# A checkbox label ends at its first separator, within its first sentence.
+_LABEL_END_RE = re.compile(rf"(?:(?!{_SEPARATOR}|[.;!?]\s).)*(?={_SEPARATOR})")
+_CODED_NAME_RE = re.compile(rf"(?:\b(?i:units?)[\s:]+(?:{_NUMBERS}\s*)?)?`\W*({_NAME})\W*`")
+_UNIT_NAME_RE = re.compile(rf"\bunits?[\s:]+(?P<numbers>{_NUMBERS}\s*)?(?P<name>{_NAME})?", re.IGNORECASE)
 _CONTRACT_DIGEST_RE = re.compile(r"^- Acceptance Contract SHA-256: `([0-9a-f]{64})`", re.MULTILINE)
 
 
@@ -488,58 +497,76 @@ def _boxes(goals: str) -> list[_Box]:
     return found
 
 
-def _parts(text: str) -> list[str]:
-    return [p for p in (part.strip(" \t*_") for part in _BREAK_RE.split(re.sub(r"(?i)\b(units?)\s*:", r"\1 ", text))) if p]
+def _owners(text: str, lead: Optional[re.Match[str]], units: frozenset[str], plan: Mapping[str, str]) -> Optional[set[str]]:
+    """The Units a heading or label is assigned to: none of them when it cannot be resolved, ``None`` for a topic.
+
+    The reference that opens it decides, and a name right beside a number must agree with it. A later one is a mention that
+    adds and removes nothing; only a text that opens with no assignment can end in one ("Landing page (`u2`)"). Digits after
+    "Unit" are a number of the ``plan``, in code marks a name, and standing alone both. Where the plan names every Unit, another
+    word after "Unit" is a topic, unless it is in code marks and nothing continues it."""
+    def names(ref: re.Match[str]) -> set[str]:
+        return set(re.findall(_NAME, ref["numbers"] or ref["coded"] or ref["bare"])) & units
+
+    def numbered(ref: re.Match[str]) -> set[str]:
+        return {plan[n] for n in re.findall(r"\d+", ref["numbers"] or "") if n in plan}
+
+    def alone(ref: Optional[re.Match[str]]) -> Optional[set[str]]:
+        known = names(ref) if ref else None
+        return (known & numbered(ref) if ref and ref["numbers"] and plan else known) if known else None
+
+    tag = _TAG_RE.search(text)
+    last = alone(tag)
+    if tag and tag["unit"] and not tag["bare"]:
+        last = numbered(tag) if tag["numbers"] else names(tag)
+    if lead is None:
+        first = _NAME_LEAD_RE.match(text)
+        own = alone(first)
+        return own if own is not None else set() if first and first["coded"] and not plan else last
+    if not lead["numbers"]:
+        whole = _WHOLE_RE.match(text, lead.end())
+        unknown = (whole or not plan) if lead["coded"] else (whole and not plan and not lead["subject"])
+        return set(re.findall(_NAME, (lead["coded"] or lead["bare"]).lower())) & units or (set() if unknown else last)
+    if lead["subject"] and not numbered(lead) | names(lead):
+        return last  # "Price for unit 5"
+    beside = _BESIDE_RE.match(text, lead.end())
+    counts = beside and (beside["gap"].isspace() or _WHOLE_RE.match(text, beside.end()) or beside["coded"] and not plan)
+    said = names(beside) if beside and counts else set()
+    if plan:
+        return numbered(lead) & (said or units)
+    return said or last or set()
 
 
-class _Scope(NamedTuple):
-    named: set[str]  # the known Units it names
-    numbered: set[Optional[str]]  # the Units the plan gives its Unit numbers to, ``None`` for a number it does not hold
-    labelled: bool  # whether it is labelled for some Unit at all
-    rest: list[str]  # its parts without the known names marked as such: only these can title a section
-
-    def admits(self, unit: Optional[str]) -> bool:
-        """Whether it can be about ``unit``: a name and a number must both mean that Unit."""
-        said = [units for units in (self.named, self.numbered) if units]
-        return all(unit is not None and unit in units for units in said) and (bool(said) or not self.labelled)
+def _label(text: str) -> str:
+    """The explicit label that opens a checkbox, up to its separator; empty where a sentence begins."""
+    if bracketed := re.match(rf"\s*{_BRACKETED}", text):
+        return bracketed[0]
+    lead = _LABEL_LEAD_RE.match(text)
+    direct = _DIRECT_RE.match(text, lead.end()) if lead else None
+    end = _LABEL_END_RE.match(text, direct.end() if direct else 0)
+    return text[:end.end()] if end else text[:direct.start()] if direct else ""
 
 
-def _listed(found: re.Match[str]) -> list[str]:
-    return re.findall(_NAME, (found[2] or "").lower())
-
-
-def _unit_scope(text: str, units: frozenset[str], plan: Mapping[str, str]) -> _Scope:
-    """What a heading or label says about Units. A name stands alone in its part or follows "Unit"; the same word in running
-    text is only a topic. In code marks or after "Unit" it is certainly a name; a bare one may still title a section. Digits after
-    "Unit" are a number of the ``plan``. Where a Unit's name is all digits, those standing alone could be either, so they count
-    as both; only code marks make them certainly the name."""
-    parts, coded = _parts(text), {m[1].strip(" \t[]()") for m in _CODE_RE.finditer(text)}
-    found = [(m, part) for part in parts for m in _UNIT_RE.finditer(part)]
-    names, numbers = {*parts, *coded}, {p for p in parts if p.isdigit() and p in units - coded}
-    for m, _ in found:
-        names |= {name for name in _listed(m) if m[1] or not name.isdigit()}
-        numbers |= {n for n in (m[1], *_listed(m)) if n and n.isdigit() and (m.start() == 0 or n in plan or n in units)}
-    labelled = any(m.start() == 0 and (m[1] or m[2] and (m.end() == len(part) or _listed(m)[0].isdigit())) for m, part in found)
-
-    def unlabelled(m: re.Match[str]) -> str:
-        return "" if any(name in units or name.isdigit() for name in _listed(m)) else m[2] if m[1] and m[2] else m[0]
-    unmarked = _CODE_RE.sub(lambda m: "``" if m[1].strip(" \t[]()") in units else m[0], text)
-    return _Scope(set(units & names), {plan.get(n) for n in numbers} if plan else set(),
-                  labelled or bool(numbers or _UNIT_CODE_RE.search(text) or _CODE_LABEL_RE.match(text)),
-                  [_UNIT_RE.sub(unlabelled, part).strip() for part in _parts(unmarked)])
+def _titles(text: str, units: frozenset[str]) -> list[str]:
+    """What can title a section in ``text``: each piece between separators and the brackets that open or close it, without the
+    known Units it certainly names. A bare name may still be the title."""
+    def unnamed(m: re.Match[str]) -> str:
+        known = (m["name"] or "").lower() in units
+        return " " if known else f" {m['name'] or ''}" if m["numbers"] else m[0]
+    text = _UNIT_NAME_RE.sub(unnamed, _CODED_NAME_RE.sub(lambda m: " " if m[1] in units else m[0], text)).replace("`", "")
+    return [part for piece in re.split(_SEPARATOR, text) if (m := _PIECE_RE.fullmatch(piece)) for part in m.groups() if part]
 
 
 def _in_scope(box: _Box, unit: Optional[str], units: frozenset[str], plan: Mapping[str, str]) -> bool:
-    """Whether no enclosing heading and no label says the box is something else than a criterion of ``unit``. Knowing more
-    ``units`` never brings another Unit's in. A topic excludes nothing: whether the criterion applies is the checker's judgment."""
+    """Whether no enclosing heading and no label says the box is something else than a criterion of ``unit``. A topic excludes
+    nothing, nor does the sentence of the box: whether the criterion applies is the checker's judgment."""
     known = units if unit is None else units | {unit}
-    found = _LABEL_RE.match(box.text)
-    titles = [_unit_scope(title, known, plan) for title in box.sections]
-    label = _unit_scope(found[0] if found else "", known, plan)
-    mentions = [_unit_scope(text, known, plan) for text in _UNIT_CODE_RE.findall(box.text)]
-    return all(s.admits(unit) for s in (*titles, label, *mentions)) \
-        and not any(_EXCLUDED_RE.fullmatch(part) for s in (*titles, label) for part in s.rest) \
-        and not any(_EXAMPLES_RE.fullmatch(part) for s in titles for part in s.rest)
+    label, *sections = (re.sub(r"\*|(?<!\w)_+|_+(?!\w)", "", text) for text in (box.text, *box.sections))
+    label = _label(label)
+    owners = [_owners(label, _LABEL_LEAD_RE.match(label), known, plan),
+              *(_owners(title, _HEADING_LEAD_RE.match(title), known, plan) for title in sections)]
+    return all(own is None or unit in own for own in owners) \
+        and not any(_EXCLUDED_RE.fullmatch(part) for text in (label, *sections) for part in _titles(text, known)) \
+        and not any(_EXAMPLES_RE.fullmatch(part) for title in sections for part in _titles(title, known))
 
 
 def find_criterion(contract: bytes, criterion: str, unit: Optional[str], units: frozenset[str] = frozenset(),
