@@ -354,6 +354,8 @@ _LABEL_RE = re.compile(r"[\s*_]*[\[(][^\])]*[\])]|(?:\W*units?\s+\d+\s*[:—–-
 _EXCLUDED = rf"use[\s-]+cases?|examples?|deferred|merge[\s-]+gate|{'|'.join(DEFERRED_CRITERIA_KINDS)}"
 _EXCLUDED_RE = re.compile(rf"[\W\d]*(?:(?:acceptance|criteria)\s+)*(?:{_EXCLUDED})(?:\W+(?:{_EXCLUDED}|acceptance|criteria|and|to|the))*\W*",
                           re.IGNORECASE)
+# So is a heading of examples or use cases of some kind: that noun ends it, or only "of ..." or "for ..." follows.
+_EXAMPLES_RE = re.compile(r"(?:.*\W)?(?:use[\s-]+cases?|examples?)(?:\s+(?:of|for)\s.*|\W*)", re.IGNORECASE)
 _NAME = r"[a-z0-9][a-z0-9-]*"
 _LISTED = r"\s*[,&/+]\s*|\s+and\s+"
 # "Unit name", "Unit 1", "Unit 1 name" or "Units one and two"; the names in code marks; a name in code marks as the label.
@@ -507,7 +509,8 @@ def _in_scope(box: _Box, unit: Optional[str], units: frozenset[str]) -> bool:
     known = units if unit is None else units | {unit}
     scopes = [_unit_scope(text, known) for text in (*marks, *_UNIT_CODE_RE.findall(box.text))]
     return all(unit in named or not named and not labelled for named, labelled in scopes) \
-        and not any(_EXCLUDED_RE.fullmatch(part) for text in marks for part in _parts(text))
+        and not any(_EXCLUDED_RE.fullmatch(part) for text in marks for part in _parts(text)) \
+        and not any(_EXAMPLES_RE.fullmatch(part) for title in box.sections for part in _parts(title))
 
 
 def find_criterion(contract: bytes, criterion: str, unit: Optional[str], units: frozenset[str] = frozenset()) -> None:

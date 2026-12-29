@@ -276,10 +276,12 @@ class AcceptanceCase(GateCase):
 # Real failures that differ only in symbols, the case of a key or a separator. A value of symbols alone is not blank.
 DISTINCT = (("[]", "{}"), ("?!", "!?"), ("Returns []", "Returns {}"), ("Returns the key userId", "Returns the key userid"), ("Prints 1,000", "Prints 1.000"))
 GATE = "factonio.foundation.store_kanban._require_card_creation"  # the last step before the creating transaction
-TOPICS = ("Payment receipts", "Receipts for deferred payments", "Delivery of deferred invoices", "Merge Gate display", "Example app")
+TOPICS = ("Payment receipts", "Receipts for deferred payments", "Delivery of deferred invoices", "Merge Gate display", "Example app", "Use case import",
+          "Receipts for example orders")
 OWN_SECTIONS = ("Acceptance criteria", "Release packaging", "All Units", "Unit `u1`", "Unit `u1`: release packaging", "Unit 1: u1", "Unit u1",
                 "Unit 1 (`u1`)", "Unit 1 — Some title (`u1`)", *TOPICS, "`u1`", "Unit `u1` — release", "Units u1 and u2", "Units `u2`, `u1`", "Units of measure", "Price per unit - rounding", "http2 and utf-8")
-OTHER_SECTIONS = ("Use cases", "Use cases and examples", "Examples", "2. Examples: receipts", "**Example**", "Deferred", "Deferred criteria",
+OTHER_SECTIONS = ("Use cases", "Edge use cases", "Use cases and examples", "Use cases for refunds", "Examples", "Worked example", "Examples of receipts",
+                  "2. Examples: receipts", "**Example**", "Deferred", "Deferred criteria",
                   "Deferred to the Merge Gate", "Acceptance criteria (deferred)", "Merge Gate criteria", "Merge Gate acceptance criteria", "Unit `u2`",
                   "Unit u2", "Unit u2: release packaging", "Unit 2: u2", "Unit 2", "Unit 2 `u2`", "Unit 2 `u2` (note)", "Unit: billing", "`u2`", "`u2` — release", "Units u2 and u3",
                   *(f"Unit {name}{rest}" for name in ("billing", "`billing`", "u2") for rest in ("", ": release", " — release", " - release", " (release)")))
@@ -326,8 +328,8 @@ class TestEvidence(AcceptanceCase):
         for label in ("Unit `u2`: ", "Unit u2: ", "`u2`: ", "Unit 2: u2: ", "**Unit u2:** ", "Unit billing — ", "For Unit `u2`, ", "`forge_checks`: ", "Deferred: ", "Example: "):
             for unit in ("u1", None):
                 self.assertFalse(found(f"- [ ] {label}it greets.", unit, f"{label}it greets."), (label, unit))
-        for text in ("Unit u1: it greets.", "`u1`: it greets.", "Unit 1: u1: it greets.", "It shows the unit price: 5.", 
-                     "All Units greet.", "`NOTICE.txt`: listed.", "It lists deferred examples."):
+        for text in ("Unit u1: it greets.", "`u1`: it greets.", "Unit 1: u1: it greets.", "It shows the unit price: 5.",
+                     "All Units greet.", "It shows two examples: a and b.", "`NOTICE.txt`: listed.", "It lists deferred examples."):
             self.assertTrue(found(f"- [ ] {text}", text=text), text)
         for title, applies in (("Release packaging", True), ("All Units", True), ("Unit `u1`", False), ("Unit 1", False)):
             self.assertEqual(found(f"### {title}\n\n- [ ] It greets.", None), applies, title)
@@ -457,7 +459,8 @@ class TestEvidence(AcceptanceCase):
     def test_an_excluded_word_in_a_topic_excludes_nothing_through_the_tool(self):
         receipt = {"criterion": "The customer receipt displays the transaction amount.", "input": "Open the receipt after checkout",
                    "expected": "The amount is visible", "observed": "The amount is blank"}
-        for title, starts in (*((topic, True) for topic in TOPICS[:3]), ("Deferred criteria", False), ("Use cases", False), ("Unit `u2`", False)):
+        for title, starts in (*((topic, True) for topic in TOPICS[:3]), ("Deferred criteria", False), ("Use cases", False), ("Worked example", False),
+                              ("Edge use cases", False), ("Example app", True), ("Unit `u2`", False)):
             with self.subTest(title=title):
                 self.assertEqual(self.started(title, claim=receipt), starts)
 
