@@ -306,10 +306,10 @@ class TestEvidence(AcceptanceCase):
         for expected, observed in (("n < 5", "n > 5"), ("exit 0", "exit 1"), ("one push", "one push, one create"), *DISTINCT):
             ra.parse_report({**GOOD, "expected": expected, "observed": observed})
 
-    def found(self, goals: str, unit: Optional[str] = "u1", text: str = "It greets.", units: Any = ()) -> bool:
+    def found(self, goals: str, unit: Optional[str] = "u1", text: str = "It greets.", units: Any = (), plan: Any = ()) -> bool:
         document = f"## Goals and acceptance criteria\n\n{goals}\n\n## Non-goals\n\n- [ ] Later.\n"
         with contextlib.suppress(ra.AcceptanceRefused):
-            ra.find_criterion(document.encode(), text, unit, frozenset(units))
+            ra.find_criterion(document.encode(), text, unit, frozenset(units), dict(plan))
             return True
         return False
 
@@ -344,6 +344,32 @@ class TestEvidence(AcceptanceCase):
         for title in ("The u2 page", "Unit `u1` before `u2`", "Unit 1 (`u1`)", "Unit 1 — Some title (`u1`)", "Packaging", "Receipt of packaging"):
             self.assertTrue(found(f"### {title}\n\n- [ ] It greets.", units=("u1", "u2", "packaging")), title)
         self.assertTrue(found("- [ ] It calls `u2` once.", text="It calls `u2` once.", units=("u1", "u2")))
+
+    def test_a_unit_number_means_its_place_in_the_plan_never_a_name(self):
+        plans = {("2", "land"): {
+                    "Unit 2": "land", "Unit 2: release": "land", "Unit 2 `land`": "land", "Unit 2: land": "land", "Unit `2`": "2", "`2`": "2",
+                    "Unit `2`: release": "2", "Unit 1": "2", "Unit 1 `2`": "2", "Unit 1: 2": "2", "Unit 1 2": "2", "Units 1 and 2": "2 land",
+                    "Units 1, 2": "2 land", "Units `2` and `land`": "2 land", "Release for Unit 2": "land", "Unit 2. Release": "land",
+                    "Unit 2 `2`": "", "Unit 2: 2": "", "2": "", "Unit 1 `land`": "", "Unit 1: land": "", "Unit 3": "", "Unit 3 `land`": "",
+                    "Unit 2 deferred": "", "Unit 2 examples": "", "Unit 2: Merge Gate criteria": "", "Release packaging": "2 land", "Price per unit 5": "2 land"},
+                 ("u1", "u2"): {"Unit 1": "u1", "Unit 1 release": "u1", "Unit 2": "u2", "Unit 1: u1": "u1", "Unit 2 `u1`": "", "Unit 1: `u1` before `u2`": "u1",
+                                "Units 1 and 2": "u1 u2", "Unit 7: u1": ""}}
+        for units, titles in plans.items():
+            plan = {str(n): unit for n, unit in enumerate(units, 1)}
+            for title, applies in titles.items():
+                for goals, text in ((f"### {title}\n\n- [ ] It greets.", "It greets."), (f"- [ ] {title}: it greets.", f"{title}: it greets.")):
+                    with self.subTest(goals=goals):
+                        self.assertEqual([u for u in units if self.found(goals, u, text, units, plan)], applies.split())
+                        self.assertEqual(self.found(goals, None, text, units, plan), title in ("Release packaging", "Price per unit 5"))
+        for title, applies in (("Unit 2", False), ("Release for Unit 2", False), ("Unit `2`", True), ("Unit 2: `2`", True)):  # no plan, so no number is known
+            self.assertEqual(self.found(f"### {title}\n\n- [ ] It greets.", "2", units=("2", "land")), applies, title)
+
+    def test_a_numbered_heading_is_resolved_by_the_reviewed_plan_through_the_tool(self):
+        dag = "\n## Task DAG\n\n1. `2`: Package (depends on: none)\n2. `land`: Land (depends on: `2`)\n"
+        for title, applies in (("Unit 2", ("land",)), ("Unit 2 `land`", ("land",)), ("Unit `2`", ("2",)), ("Unit 2 `2`", ())):
+            for unit in ("2", "land"):
+                with self.subTest(title=title, unit=unit):
+                    self.assertEqual(self.started(title, dag, unit=unit), unit in applies)
 
     def test_only_whole_assignment_or_a_pinned_older_round_proves_the_contract(self):
         sha, spec = "1" * 64, "2" * 64
@@ -563,6 +589,30 @@ class TestFreshness(AcceptanceCase):
                 self.stops("could not be read")
             self.assertIn("retry_limit", self.submit())
 
+    def test_a_merge_is_refused_when_the_live_read_shows_it_and_by_the_next_call_when_it_comes_later(self):
+        from factonio.orchestrator import retry_acceptance as shell
+
+        real = shell.live_state
+
+        def merged_after(*args: Any) -> Any:
+            out = real(*args)
+            self.change(state="MERGED")
+            return out
+        with self.world():
+            for step, started in (("submission", "validation_task_id"), ("consumption", "retry_limit")):
+                with self.subTest(step=step):
+                    self.change(state="MERGED")
+                    self.stops("not open")
+                    self.change()
+                    with mock.patch.object(shell, "live_state", merged_after):
+                        out = self.submit()
+                    self.assertIn(started, out)
+                    self.stops("not open")
+                    self.change()
+                    if step == "submission":
+                        card = out["validation_task_id"]
+                        self.assertTrue(self.hand_over(card, self.checker(card).check_zip())["ok"])
+
     def test_a_moved_tip_of_the_same_base_changes_nothing_and_the_reviewed_base_is_kept(self):
         with self.world():
             self.confirmed()
@@ -695,14 +745,83 @@ class TestRouting(AcceptanceCase):
             self.assertEqual((link["check_card_id"], link["reference"]), (check, f"{check}#1"))
             self.assertIn(f"{self.lanes['code']}#1", body)  # the advisory stays listed as one
 
-            from factonio.verification.retry_assessment import assessment_handoff_failures, ledger_open_code_ids
+            from factonio.verification.retry_assessment import assessment_handoff_failures, ledger_open_code_ids, required_inventory_ids
             judged = {"outcome": "complete_fix", "why": "w", "recommendation": "r", "inventory": [
                 {"finding_ids": [link["reference"]], "location": "release", "violation": "v", "fix": "f"}]}
-            self.assertEqual((ledger_open_code_ids(body), assessment_handoff_failures(judged, [])), ([], []))
+            self.assertEqual((ledger_open_code_ids(body), required_inventory_ids(body)), ([], [link["reference"]]))
+            self.assertEqual(assessment_handoff_failures(judged, required_inventory_ids(body)), [])
             self.assertTrue(self.hand_over(card, judged)["ok"])
             self.assertEqual(self.submit()["retry_limit"], {**limit, "awaiting": "owner_decision"})
             self.assertEqual((self.state(), self.unit()), ((cards | {card}, builds, 1), unit))
             self.assertIn("only open advisories", self.ask()["error"])  # the ordinary request learns nothing from it
+
+    def test_one_more_build_always_owes_the_confirmed_failure(self):
+        from factonio.orchestrator.retry_limit import read_board, record_retry_decision, registered_repo
+        from factonio.orchestrator.retry_review import review_retry_terms
+        from factonio.projections.retry_limit import RetryInputs, assessments_after
+        from factonio.verification.retry_assessment import FIX_INVENTORY_HEADING, decision_binding_failures
+        from factonio.verification.review_correction import parse_mandatory_findings
+        from tests.test_v2_retry_limit import _Api, _mode, _run_id
+
+        def judged(*ids: str, outcome: str = "complete_fix") -> dict[str, Any]:
+            return {"outcome": outcome, "why": "w", "recommendation": "r", "inventory": [
+                {"finding_ids": [i], "location": "release", "violation": f"broken {i}", "fix": "f"} for i in ids]}
+
+        def decide(choice: str) -> dict[str, Any]:
+            return record_retry_decision(REPO, WS, "u1", card, choice, "w", actor="cli")
+
+        def served() -> tuple[Any, ...]:
+            view, (tasks, runs) = api.unit()["retry_limit"], read_board(WS, None)
+            step = assessments_after(RetryInputs(None, 1, tasks, tasks, runs, {card: "retry-assessment:u1:t_b"}, None, None))
+            return step["t_b"][-1][1], view["label"], [i["finding_ids"] for i in view["assessment"]["inventory"]]
+        api = _Api()
+        with self.world():
+            _mode("feature")
+            ref, card = f"{self.confirmed()}#1", self.submit()["retry_limit"]["assessment_task_id"]
+            advice, unusable = f"{self.lanes['code']}#1", ("warn", "Finished without a usable result", [])
+            wrong: tuple[tuple[str, ...], ...] = ((), (advice,), ("t_other#1",), (ref.replace("#1", "#2"),), (ref.split("#")[0],))
+            for ids in wrong:
+                with self.subTest(handoff=ids):
+                    self.assertIn("BLOCKED", json.dumps(self.hand_over(card, judged(*ids))))
+            for ids in wrong:
+                with self.subTest(stored=ids):
+                    _complete(card, judged(*ids))  # as an older version, or a store edit, would have left it
+                    with self.assertRaisesRegex(ValueError, "holds no valid outcome"):
+                        decide("complete_fix")
+                    self.assertEqual(served(), unusable)
+            _complete(card, judged(advice, outcome="different_approach"))  # another outcome owes no such reference
+            self.assertEqual(served(), ("pass", "Recommends a different approach", []))
+            with self.assertRaisesRegex(ValueError, re.escape(ref)):
+                decide("complete_fix")
+            terms = review_retry_terms(REPO, WS, "u1", card, "different_approach", _run_id(card))["evidence"]["terms_digest"]
+            body = _bodies()[card]
+            self.edit("UPDATE tasks SET body = replace(body, ?, ?) WHERE id = ?", f'- reference: "{ref}"', '- reference: "t_other#1"', card)
+            self.assertNotEqual(review_retry_terms(REPO, WS, "u1", card, "different_approach", _run_id(card))["evidence"]["terms_digest"], terms)
+            self.edit("UPDATE tasks SET body = ? WHERE id = ?", body, card)
+
+            _complete(card, judged(advice, ref))
+            self.assertEqual(served(), ("pass", "Recommends one more Build", [[advice], [ref]]))
+            decide("complete_fix")
+            tasks, runs = read_board(WS, None)
+            row, repo = _rows("retry_limit_decision")[0], registered_repo(REPO)
+            for ids, failures in (((advice, ref), []), ((advice,), [f"inventory finding_ids miss required ids: {ref}"])):  # read again later
+                later = {**runs, card: [{**runs[card][-1], "metadata": json.dumps(judged(*ids))}]}
+                self.assertEqual(decision_binding_failures(row, repo=repo, workstream=WS, unit="u1", tasks=tasks, runs=later), failures)
+            live = mock.Mock(head_sha=self.head, base_branch="main", state="open")
+            with mock.patch("factonio.orchestrator.retry_pins.inspect_forge_change_identity", return_value=live):
+                build = self.ask()
+            self.assertIs(build["ok"], True, build)
+            body = _bodies()[build["task_id"]]
+            fixes = body.split(f"\n{FIX_INVENTORY_HEADING}\n", 1)[1].split("\n## ", 1)[0]
+            self.assertIn(f"- `{ref}` at release: broken {ref}\n  - fix: f", fixes)
+            self.assertEqual(parse_mandatory_findings(body), [])  # it is no finding of the review
+            self.assertNotIn(ref, body.split("\n## Findings Ledger\n", 1)[1])
+
+    def test_an_unreadable_reference_can_be_covered_by_no_inventory(self):
+        section = f"## Card\n\n{ra.CONFIRMED_HEADING}\nGenerated.\n"
+        for body, ids in ((None, []), ("## Card\n", []), (section + '- reference: "t_c#1"\n', ["t_c#1"]), (section, [""]),
+                          ((section + '- reference: "t_c#1"\n').replace("\n", "\r\n"), ["t_c#1"]), (section + '- reference: "x"\n', [""])):
+            self.assertEqual(ra.confirmed_references(body), ids, body)
 
     def test_the_checking_card_can_be_dispatched_and_shows_no_review(self):
         with self.world():

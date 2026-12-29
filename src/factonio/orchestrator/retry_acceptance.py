@@ -127,7 +127,7 @@ def _reviewed(facts: FindingFacts) -> tuple[Mapping[str, Any], ReviewTarget, Map
 def _promise(request: _Request, evidence: Mapping[str, Any], behavior: Mapping[str, Any], units: frozenset[str]
              ) -> tuple[dict[str, Any], bytes]:
     """``(the proof of the reviewed contract, its public bytes)`` while today's documents still make that promise.
-    ``units``: the Units with Cards, beside those the Specification plans."""
+    ``units``: the Units with Cards, beside those the Specification plans and numbers."""
     home, workstream, card_id = get_root_hermes_home_path(), request.workstream, str(behavior["id"])
     history = assignment_history(evidence, lambda sha: intact_version(home, contract_version_path(workstream, sha)))
     pinned = pinned_specification(evidence)
@@ -135,16 +135,18 @@ def _promise(request: _Request, evidence: Mapping[str, Any], behavior: Mapping[s
     spec, acceptance = (read_run_document(p) for p in (spec_file_path(workstream), facade().acceptance_file_path(workstream)))
     if spec is None or pinned is not None and hashlib.sha256(spec).hexdigest() != pinned:
         raise AcceptanceRefused("the Specification is not the one the passing round pinned; run a fresh Verify")
+    plan = dict[str, str]()
     try:
-        units |= {slug for _, slug, _ in parse_task_dag(spec.decode("utf-8")) or ()}
+        plan = {str(number): slug for number, slug, _ in parse_task_dag(spec.decode("utf-8")) or ()}
         goals = goals_span(spec)
     except (ValueError, ImportError):
         goals = None
+    names = units | frozenset(plan.values())
     promised = goals if acceptance is None else acceptance
     if proof.kind == REVIEWED_GOALS:
         contract = goals
         if acceptance is not None:  # generated from those Goals or not, it must still promise the same
-            find_criterion(acceptance, request.report.criterion, request.unit, units)
+            find_criterion(acceptance, request.report.criterion, request.unit, names, plan)
     else:
         contract = read_private(home, contract_version_path(workstream, proof.sha256), DOCUMENT_MAX_BYTES)
         if promised != contract or hashlib.sha256(contract).hexdigest() != proof.sha256:
@@ -152,7 +154,7 @@ def _promise(request: _Request, evidence: Mapping[str, Any], behavior: Mapping[s
                                     "fresh Verify")
     if contract is None:
         raise AcceptanceRefused("the Goals of the reviewed Specification cannot be told for certain")
-    find_criterion(contract, request.report.criterion, request.unit, units)
+    find_criterion(contract, request.report.criterion, request.unit, names, plan)
     return {**proof._asdict(), "specification": pinned}, contract
 
 

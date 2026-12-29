@@ -19,10 +19,8 @@ outcome contract, its trusted header stamps and the Markdown of the assessment C
   The wait outlives later evidence and archival (the Card's ``- Repeated blockers:`` stamp, added to a reused Card by
   `stamp_repeated_blockers`) and ends only with a decision on that assessment.
 - **Assessment** (`assessment_handoff_failures`): exactly one outcome with a non-blank ``why`` and ``recommendation``;
-  ``complete_fix`` also needs an inventory whose ``finding_ids`` cover every open-code id of the Card's own ledger
-  (`ledger_open_code_ids`); any other outcome's inventory, when supplied, must be well formed. The owner's
-  ``complete_fix`` needs that inventory whatever the outcome
-  (`retry_choice_failures`).
+  ``complete_fix`` also needs an inventory that names every `required_inventory_ids`, and so does the owner's whatever
+  the outcome (`retry_choice_failures`). Any other outcome's inventory, when supplied, must be well formed.
 - **Binding** (`decision_binding_failures`): a decision authorizes only the Repository, Workstream and Unit its
   assessment Card is stamped for, and only a choice that Card's outcome backs; checked before it is recorded and
   again whenever the Build guard reads it (`bound_decision`), so a mismatched Trail row authorizes nothing.
@@ -59,9 +57,7 @@ from .findings_ledger import (
     ledger_groups, repair_saw, unfinished_verify_cards, unit_builds,
 )
 from .land_gate import SPECIALIST_VERDICTS
-from .panel import (
-    card_targets, classify_phase_from_card, parse_json_dict, parse_panel_tag, parse_unit_slug,
-)
+from .panel import card_targets, classify_phase_from_card, parse_json_dict, parse_panel_tag, parse_unit_slug
 from .panel_parts.stamps import REPO_LINE_RE, SELECTED_FINDINGS_LABEL, card_header_block
 from .pause import round_card_ids, round_lane_ids
 from .review_correction import (
@@ -71,7 +67,7 @@ from .review_correction import (
 )
 from .retry_charges import UNKNOWN_RETRIES, fresh_budget
 from .rounds import PRIOR_SOURCES_LABEL, board_order, prior_sources_stamp, round_lanes
-from .use_cases import GOALS_TITLE, LINE_BREAK_RE, markdown_headings
+from .use_cases import GOALS_TITLE, LINE_BREAK_RE, confirmed_references, markdown_headings
 
 ASSESS_SKILL = f"factonio:{ASSESS_PHASE}"
 RETRY_LIMIT_DECISION = "retry_limit_decision"
@@ -234,9 +230,8 @@ def amendment_done(tasks: Sequence[Any], decision: Optional[Mapping[str, Any]], 
 def decision_binding_failures(row: Any, *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
                               tasks: Sequence[Any], runs: Mapping[str, Any]) -> list[str]:
     """Why a ``retry_limit_decision`` row does not authorize Builds of ``unit`` in ``workstream`` of ``repo``
-    (``slug`` and full ``repo`` name): its Repository, Workstream and Unit must be the ones its assessment Card (a Card
-    of ``tasks``) is stamped for, and that Card's outcome must back its choice (`retry_choice_failures`). ``[]``: it
-    binds."""
+    (``slug`` and full ``repo`` name): its Repository, Workstream and Unit must be the ones its assessment Card (one of
+    ``tasks``) is stamped for, and that Card's outcome must back its choice (`retry_choice_failures`)."""
     if not valid_retry_decision(row, unit):
         return [f"it is no schema-1 Retry-limit decision of {unit or 'the implicit Unit'}"]
     ev = row["evidence"]
@@ -252,7 +247,7 @@ def decision_binding_failures(row: Any, *, repo: Mapping[str, Any], workstream: 
         out.append(f"assessment Card {card['id']} is stamped for Repository {stamped[0]!r}, Workstream "
                    f"{stamped[1]!r}, Unit {stamped[2]!r}, not {repo['repo']!r}, {workstream!r}, {unit!r}")
     return out + retry_choice_failures(decided_assessment(governing_decision([row], unit), runs),
-                                       ledger_open_code_ids(body), ev["choice"])
+                                       required_inventory_ids(body), ev["choice"])
 
 
 def bound_decision(rows: Sequence[Any], *, repo: Mapping[str, Any], workstream: str, unit: Optional[str],
@@ -534,6 +529,11 @@ def ledger_open_code_ids(body: Any) -> list[str]:
     return _ENTRY_ID_RE.findall(section)
 
 
+def required_inventory_ids(body: Any) -> list[str]:
+    """What a ``complete_fix`` inventory of this assessment Card must cover: open code findings, then a confirmed failure."""
+    return [*ledger_open_code_ids(body), *confirmed_references(body)]
+
+
 def _item_failures(n: int, item: Any) -> list[str]:
     if not isinstance(item, Mapping):
         return [f"inventory[{n}] must be an object with finding_ids, location, violation and fix"]
@@ -543,20 +543,20 @@ def _item_failures(n: int, item: Any) -> list[str]:
     return out + [f"inventory[{n}].{key} must be a non-blank string" for key in INVENTORY_FIELDS if _blank(item.get(key))]
 
 
-def _inventory_failures(inventory: Any, open_code_ids: Sequence[str]) -> list[str]:
+def _inventory_failures(inventory: Any, required_ids: Sequence[str]) -> list[str]:
     if not isinstance(inventory, list) or not inventory:
         return ["complete_fix needs a non-empty inventory of every remaining violation"]
     out = [f for n, item in enumerate(inventory) for f in _item_failures(n, item)]
     covered = {i for item in inventory if isinstance(item, Mapping) and isinstance(item.get("finding_ids"), list)
                for i in item["finding_ids"] if isinstance(i, str)}
-    missing = [i for i in open_code_ids if i not in covered]
-    return out + ([f"inventory finding_ids miss open-code ledger ids: {', '.join(missing)}"] if missing else [])
+    missing = [i for i in required_ids if i not in covered]
+    return out + ([f"inventory finding_ids miss required ids: {', '.join(missing)}"] if missing else [])
 
 
-def assessment_handoff_failures(metadata: Any, open_code_ids: Sequence[str]) -> list[str]:
+def assessment_handoff_failures(metadata: Any, required_ids: Sequence[str]) -> list[str]:
     """Why an assessment Card's completion ``metadata`` is not a valid outcome (``[]`` when it is). Any other
-    outcome's optional ``inventory``, when supplied (not ``None``), must be a list of well-formed items; its ledger
-    coverage only gates a ``complete_fix`` choice (`retry_choice_failures`)."""
+    outcome's optional ``inventory``, when supplied (not ``None``), must be a list of well-formed items; what it
+    covers only gates a ``complete_fix`` choice (`retry_choice_failures`)."""
     meta = metadata if isinstance(metadata, Mapping) else {}
     outcome = meta.get("outcome")
     if outcome not in OUTCOMES:
@@ -564,20 +564,20 @@ def assessment_handoff_failures(metadata: Any, open_code_ids: Sequence[str]) -> 
     out = [f"metadata.{key} must be a non-blank string" for key in ("why", "recommendation") if _blank(meta.get(key))]
     inventory = meta.get("inventory")
     if outcome == "complete_fix":
-        out += _inventory_failures(inventory, open_code_ids)
+        out += _inventory_failures(inventory, required_ids)
     elif inventory is not None:
         out += [f for n, item in enumerate(inventory) for f in _item_failures(n, item)] \
             if isinstance(inventory, list) else ["metadata.inventory must be a list of inventory items"]
     return out
 
 
-def retry_choice_failures(metadata: Any, open_code_ids: Sequence[str], choice: str) -> list[str]:
+def retry_choice_failures(metadata: Any, required_ids: Sequence[str], choice: str) -> list[str]:
     """Why the owner cannot record ``choice`` on an assessment with this completion ``metadata`` (``[]``: can):
     a valid outcome, and for ``complete_fix`` the complete inventory whatever outcome the assessment recommended."""
-    out = assessment_handoff_failures(metadata, open_code_ids)
+    out = assessment_handoff_failures(metadata, required_ids)
     meta = metadata if isinstance(metadata, Mapping) else {}
     if choice == "complete_fix" and meta.get("outcome") != "complete_fix":
-        out += _inventory_failures(meta.get("inventory"), open_code_ids)
+        out += _inventory_failures(meta.get("inventory"), required_ids)
     return out
 
 

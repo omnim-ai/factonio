@@ -316,7 +316,7 @@ class TestAssessmentOutcome(unittest.TestCase):
             "metadata.outcome": [None, {}, {"outcome": "complete_fix,spec_conflict", "why": "w"}, {"why": "w"}],
             "metadata.why": [{**ok, "why": "  "}, {"outcome": "spec_conflict", "recommendation": "r"}],
             "non-empty inventory": [{"outcome": "complete_fix", "why": "w"}, {**ok, "inventory": []}],
-            "miss open-code ledger ids: d_1#2": [{**ok, "inventory": [item("t_c#1")]}],
+            "miss required ids: d_1#2": [{**ok, "inventory": [item("t_c#1")]}],
             "inventory[0] must be an object": [{**ok, "inventory": ["t_c#1", item(*ids)]}],
             "inventory[0].finding_ids": [{**ok, "inventory": [item(), item(*ids)]},
                                          {**ok, "inventory": [{**item(*ids), "finding_ids": ["t_c#1", " "]}]}],
@@ -349,7 +349,7 @@ class TestAssessmentOutcome(unittest.TestCase):
                 self.assertEqual(ra.retry_choice_failures(meta, ids, outcome), [])
                 self.assertIn("non-empty inventory", " ".join(ra.retry_choice_failures(meta, ids, "complete_fix")))
                 partial = {**meta, "inventory": [item("t_c#1")]}
-                self.assertIn("miss open-code ledger ids: d_1#2",
+                self.assertIn("miss required ids: d_1#2",
                               " ".join(ra.retry_choice_failures(partial, ids, "complete_fix")))
                 self.assertEqual(ra.retry_choice_failures({**meta, "inventory": [item(*ids)]}, ids, "complete_fix"), [])
         self.assertIn("metadata.outcome", " ".join(ra.retry_choice_failures({}, ids, "verification_problem")))

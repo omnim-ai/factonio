@@ -27,8 +27,8 @@ from ..verification.panel import classify_phase_from_card, parse_unit_slug
 from ..verification.retry_assessment import (
     OUTCOMES, amendment_done, assessment_awaiting, assessment_handoff_failures, assessment_idempotency_key,
     assessment_metadata, assessment_stamps, bound_amendments, bound_decision, can_assess, decided_assessment, decision_effect,
-    governing_decision, ledger_open_code_ids, newest_assessment, newest_build_rejected, newest_run_id, owner_reason_required, parse_amendment_stamp,
-    parse_retry_decision_stamp, retry_allowance, retry_choice_failures,
+    governing_decision, newest_assessment, newest_build_rejected, newest_run_id, owner_reason_required, parse_amendment_stamp,
+    parse_retry_decision_stamp, required_inventory_ids, retry_allowance, retry_choice_failures,
 )
 from ..verification.rounds import board_order
 from ..verification.retry_charges import NO_RECORDS, RetryRecords, build_budget, epoch_charges, unit_retries
@@ -177,7 +177,7 @@ def assessments_after(inp: Optional[RetryInputs]) -> dict[str, list[tuple[str, s
         cid = str(card.get("id"))
         key, status = inp.keys.get(cid) or "", card_stage(card)
         if status == "pass" and assessment_handoff_failures(assessment_metadata(inp.runs.get(cid)),
-                                                            ledger_open_code_ids(card.get("body"))):
+                                                            required_inventory_ids(card.get("body"))):
             status = "warn"
         if key.startswith("retry-assessment:"):
             out.setdefault(key.rsplit(":", 1)[-1], []).append((cid, status))
@@ -220,7 +220,7 @@ def _result(ctx: _Ctx, card: Card, unit: Optional[str], builds: Sequence[Card]) 
     """The assessment Card's `RetryAssessmentV2`: outcome, why, recommendation and inventory only from a valid
     handoff (`assessment_handoff_failures`), the inventory only when complete (`retry_choice_failures`)."""
     meta = _outcome_metadata(ctx, card, unit)
-    ids = ledger_open_code_ids(card.get("body"))
+    ids = required_inventory_ids(card.get("body"))
     usable = not assessment_handoff_failures(meta, ids)
     failures = {c: retry_choice_failures(meta, ids, c) for c in OUTCOMES}
     full = list(meta["inventory"]) if not failures["complete_fix"] else []

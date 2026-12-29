@@ -36,9 +36,9 @@ from ..verification.retry_assessment import (
     RETRY_LIMIT_DECISION, amendment_binding_failures, amendment_idempotency_key,
     amendment_done, amendment_refusal, amendment_stamp_lines, amendment_stamps, assessment_awaiting, assessment_idempotency_key,
     assessment_metadata, bound_decision, build_assessment, can_assess, change_diff_command, decided_assessment,
-    decision_binding_failures, decision_effect, ledger_open_code_ids, newest_assessment, newest_run_id, owner_reason_failures,
+    decision_binding_failures, decision_effect, newest_assessment, newest_run_id, owner_reason_failures,
     owner_reason_required, promise_approval_failures, promise_digest, render_amendment_card, render_assessment_card,
-    repeat_reason, retry_choice_failures,
+    repeat_reason, required_inventory_ids, retry_choice_failures,
 )
 from ..verification.retry_charges import RetryRecords, answered_stamp_line, build_budget, epoch_charges, unit_retries
 from .common import AutomaticStart, card_reporter, facade, generated_contract_rule, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
@@ -296,7 +296,7 @@ def require_decidable(tasks: list[dict[str, Any]], runs: Mapping[str, Any], unit
         raise ValueError(f"assessment Card {card_id} is not done (status {card.get('status')!r})")
     if expected_run_id is not None and newest_run != expected_run_id:
         raise ValueError(f"assessment Card {card_id} has no run {expected_run_id} to decide on")
-    failures = retry_choice_failures(assessment_metadata(runs.get(card["id"])), ledger_open_code_ids(card.get("body")),
+    failures = retry_choice_failures(assessment_metadata(runs.get(card["id"])), required_inventory_ids(card.get("body")),
                                      choice)
     if failures:
         raise ValueError(f"assessment Card {card_id} holds no valid outcome for {choice}: {'; '.join(failures)}")

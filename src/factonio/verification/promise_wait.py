@@ -19,7 +19,7 @@ from .findings_ledger import (
 from .panel import parse_unit_slug
 from .retry_assessment import (
     AmendmentStamps, amendment_stamps, assesses_build, assessment_idempotency_key, assessment_metadata, can_assess,
-    decision_effect, ledger_open_code_ids, newest_run_id, promise_approval_failures,
+    decision_effect, newest_run_id, promise_approval_failures, required_inventory_ids,
 )
 from .review_correction import (
     FindingFacts, ReviewTarget, assessment_stamps, base_record_ids, completed_run, contradicts_target, delivery_target,
@@ -169,7 +169,7 @@ def retry_terms(facts: RetryFacts, card: Mapping[str, Any], choice: str) -> dict
         "reviewed_head_sha": _reviewed_head(facts, build, target, base, reports, row)}
     raw = ["factonio-retry-terms", 1, facts.repo["slug"], facts.repo["repo"], facts.workstream, facts.unit, choice, reviewed,
            assessment_idempotency_key(facts.workstream, facts.unit, build_id), str(card["id"]), newest_run_id(runs),
-           assessment_metadata(runs), ledger_open_code_ids(card.get("body")),
+           assessment_metadata(runs), required_inventory_ids(card.get("body")),
            [[r["card_id"], r["run_id"], r["lane"], r["verdict"], r["head_sha"]] for r in reports],
            [str(r["id"]) for r in unit_receipts(facts.receipts, facts.unit)],
            base_records, facts.retries_used, facts.max_retries, facts.spec]

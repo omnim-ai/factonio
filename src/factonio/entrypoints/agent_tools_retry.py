@@ -130,13 +130,13 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own assessment Card: block until its
     metadata holds a valid outcome (`retry_assessment.assessment_handoff_failures`); ``None`` for any other Card."""
     from ..orchestrator.retry_limit import load_assessment_card
-    from ..verification.retry_assessment import assessment_handoff_failures, ledger_open_code_ids
+    from ..verification.retry_assessment import assessment_handoff_failures, required_inventory_ids
 
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     card = load_assessment_card(card_id) if card_id else None
     if card is None:
         return None
-    failures = assessment_handoff_failures(completion_metadata(args), ledger_open_code_ids(card.get("body")))
+    failures = assessment_handoff_failures(completion_metadata(args), required_inventory_ids(card.get("body")))
     if not failures:
         return None
     return {"action": "block", "message": (
