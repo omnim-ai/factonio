@@ -249,6 +249,15 @@ class TestAttemptFold(unittest.TestCase):
             with self.subTest(pins=pins):
                 self.assertEqual(sa.recorded_pins({"review_pins": pins, "mechanical_verify_decision_id": 5}), nothing)
 
+    def test_a_pinned_specification_is_read_only_from_a_known_version(self):
+        spec = "2" * 64
+        self.assertEqual(sa.pinned_specification({"review_pins": {"schema_version": 1, "inputs": {"specification": spec}}}), spec)
+        for pins in (None, {"inputs": {"specification": spec}}, {"schema_version": True, "inputs": {"specification": spec}},
+                     {"schema_version": 2, "inputs": {"specification": spec}}, {"schema_version": 1, "inputs": None},
+                     *({"schema_version": 1, "inputs": {"specification": bad}} for bad in (None, 7, "x", spec + "0", spec + "\n"))):
+            with self.subTest(pins=pins):
+                self.assertIsNone(sa.pinned_specification({"review_pins": pins}))
+
     def test_the_comparison_tells_a_match_a_difference_and_an_unknown_apart(self):
         seen = {"head_sha": SHA.upper(), "base_branch": "main", "diff_base_sha": "c" * 40, "policy_revision": None}
 

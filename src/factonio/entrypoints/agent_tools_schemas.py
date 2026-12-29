@@ -62,6 +62,25 @@ SPAWN_BUILD_PARAMETERS: dict[str, Any] = {
             "specialist `reject`, required or advisory. The Build continues the reviewed Change or local branch. Any "
             "ineligible id refuses the whole request; the Retry limit applies.",
         },
+        "acceptance_failure": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "change_id": {"type": "integer", "minimum": 1, "description": "The reviewed PR / MR number."},
+                "head_sha": {"type": "string", "description": "The full reviewed head commit."},
+                "behavior_card_id": {"type": "string", "description": "The Behavior Check Card of the newest review."},
+                "criterion": {"type": "string", "description": "Exact text of one public Goals checkbox, without its marker."},
+                "input": {"type": "string", "description": "What was done, in public words."},
+                "expected": {"type": "string", "description": "The result the criterion promises for that input."},
+                "observed": {"type": "string", "description": "The different result that was seen."},
+            },
+            "required": ["change_id", "head_sha", "behavior_card_id", "criterion", "input", "expected", "observed"],
+            "description": "Assessment only, never a Build: at the spent Retry limit, after a review that passed with only "
+            "optional advice open, report one concrete failure of a public criterion. The first call starts one independent "
+            "read-only check and returns `validation_task_id`. Repeat the same call to follow it: only a reproduced failure on the "
+            "unchanged Change starts the ordinary assessment (`retry_limit`). Combine only with repo, workstream, title, body and "
+            "unit; title and body are not evidence. Use it only when this option is listed here.",
+        },
         "repro_test_path": {
             "type": "string",
             "description": "Optional absolute path of the `bug` regression test from define (metadata.repro_test_path); "

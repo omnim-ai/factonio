@@ -26,25 +26,26 @@ from ..metrics.card_scope import read_retry_records
 from ..trail import log_decision_once, merge_only_card_ids, new_decision_id, record_transition, retry_decided_id, retry_decided_locked
 from ..verification.define_outputs import carry_contract, contract_carried
 from ..verification.findings_ledger import (
-    GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
-    newest_round_verdicts, open_advisories_only, render_findings_ledger, unfinished_verify_cards, unit_builds,
+    GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, render_findings_ledger,
+    unfinished_verify_cards, unit_builds,
 )
 from ..verification.merge_only import repair_cards
 from ..verification.panel import card_targets, classify_phase_from_card
 from ..verification.retry_assessment import (
     AMENDMENT_REASONS, ASSESS_SKILL, DIGEST_REASONS, OUTCOMES, PROMISE_APPROVAL_DECISION, PROMISE_APPROVAL_SURFACE,
-    RETRY_LIMIT_DECISION, advisory_only_retry, amendment_binding_failures, amendment_idempotency_key,
+    RETRY_LIMIT_DECISION, amendment_binding_failures, amendment_idempotency_key,
     amendment_done, amendment_refusal, amendment_stamp_lines, amendment_stamps, assessment_awaiting, assessment_idempotency_key,
     assessment_metadata, bound_decision, build_assessment, can_assess, change_diff_command, decided_assessment,
-    decision_binding_failures, decision_effect, ledger_open_code_ids, newest_assessment, newest_build_rejected, newest_run_id, owner_reason_failures,
+    decision_binding_failures, decision_effect, ledger_open_code_ids, newest_assessment, newest_run_id, owner_reason_failures,
     owner_reason_required, promise_approval_failures, promise_digest, render_amendment_card, render_assessment_card,
-    repeat_reason, retry_allowance, retry_choice_failures,
+    repeat_reason, retry_choice_failures,
 )
 from ..verification.retry_charges import RetryRecords, answered_stamp_line, build_budget, epoch_charges, unit_retries
 from .common import AutomaticStart, card_reporter, facade, generated_contract_rule, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
-    RetryContext, awaited_repeats, current_change, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
-    resolved_mode, restricted_scenario_names, retry_decisions, unit_label, unit_scenario_dir,
+    RetryContext, advisories_alone, awaited_repeats, current_change, decision_section, directed_build, guard_closed_workstream,
+    keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
+    resolved_mode, restricted_scenario_names, retry_decisions, unit_allowance, unit_label, unit_scenario_dir,
 )
 from .run_documents import retain_original
 
@@ -52,6 +53,8 @@ from .run_documents import retain_original
 OWNER_COMMANDS = ("`hermes factonio retry-decision <repo> --workstream W [--unit U] --assessment <card_id> --choice "
                   "<choice> --why <text> --confirm` or the approval-gated `factonio_record_retry_decision` tool")
 OWNER_SURFACES = f"the Desktop Inbox (the dashboard's Retry assessment step), {OWNER_COMMANDS}"
+
+Confirmed = tuple[str, dict[str, Any]]  # `use_cases.ConfirmedFailure`: a Card section and the Trail evidence of it
 
 
 class RetryDecisionConflict(ValueError):
@@ -105,38 +108,38 @@ def guard_retry_limit(workstream: str, board: Optional[str], repo: Mapping[str, 
     reason, all without merge-only Builds (`merge_only.repair_cards`). An automatic ``start`` is allowed only by its own
     decision and never starts an assessment. Must run under `kanban_spawn_lock`.
     """
-    limit, entry, tasks, builds, budget, decision, amended, mode, reruns, answered = load_unit_retry_context(
-        workstream, repo, unit, tasks, runs)
-    reason = None if selected else _refuse_advisory_only(workstream, board, unit, tasks, runs, builds, decision, repair)
-    directed = decision is not None and decision_effect(mode, decision["choice"]) == "directed_build"
-    verdict = retry_allowance(builds, limit, decision, amended, budget=budget, runs=runs, mode=mode,
-                              reruns=reruns, newest_rejected=directed and newest_build_rejected(
-                                  builds, newest_round_verdicts(linked_cards(board, tasks), runs, unit=unit),
-                                  unfinished_verify_cards(tasks, unit)))
+    context = load_unit_retry_context(workstream, repo, unit, tasks, runs)
+    tasks, builds, decision, mode = context.tasks, context.builds, context.decision, context.mode
+    reason = None if selected else _refuse_advisory_only(workstream, board, unit, context, runs, repair)
+    verdict = unit_allowance(board, unit, context, runs)
     repeats = awaited_repeats(workstream, board, repo, unit, tasks, runs, builds, decision, verdict["allowed"])
     allowed = verdict["allowed"] and not repeats
     if start and not (allowed and verdict["decision_id"] == start.decision_id):
         raise ValueError(f"{unit_label(unit)}: the recorded decision {start.decision_id} allows no Build now "
                          f"({verdict['reason'] or 'another decision or blocker governs'})")
     if allowed:
-        return {"entry": entry, "decision_id": verdict["decision_id"], "repair": reason, "answered": answered,
+        return {"entry": context.entry, "decision_id": verdict["decision_id"], "repair": reason, "answered": context.answered,
                 "decision_section": decision_section(decision, runs, mode) if decision else ""}
-    payload = {"unit": unit, "retries_used": (entry or {}).get("retries") or 0, "max_retries": limit,
+    raise limit_reached(workstream, board, repo, unit, context, runs, verdict, repeats)
+
+
+def limit_reached(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str], context: RetryContext,
+                  runs: Mapping[str, Any], verdict: Mapping[str, Any], repeats: list[str],
+                  confirmed: Optional[Confirmed] = None) -> RetryLimitReached:
+    """The refusal of a Build ``verdict`` does not allow, once its one assessment Card exists where one is due;
+    ``confirmed``: the independently checked acceptance failure a new one carries."""
+    payload = {"unit": unit, "retries_used": (context.entry or {}).get("retries") or 0, "max_retries": context.limit,
                "assessment_task_id": None, "decision_id": verdict["decision_id"], "awaiting": verdict["awaiting"]}
     if verdict["limit"] or repeats:
-        payload.update(assessment_state(workstream, board, repo, unit, tasks, runs, builds, payload, mode, repeats))
-    raise RetryLimitReached(_refusal_message(unit, repeat_reason(repeats) or verdict["reason"], payload, early=bool(repeats),
-                                             directed=directed and not verdict["limit"]), payload)
+        payload.update(assessment_state(workstream, board, repo, unit, context.tasks, runs, context.builds, payload, context.mode,
+                                        repeats, confirmed))
+    return RetryLimitReached(_refusal_message(unit, repeat_reason(repeats) or verdict["reason"], payload, early=bool(repeats),
+                                              directed=directed_build(context) and not verdict["limit"]), payload)
 
 
-def _refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[str], tasks: list[dict[str, Any]],
-                          runs: Mapping[str, Any], builds: list[dict[str, Any]],
-                          decision: Optional[Mapping[str, Any]], repair: Callable[[], Any]) -> Any:
-    linked = linked_cards(board, tasks)
-    ids = advisory_only_retry(
-        open_advisories_only(build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit)), builds,
-        round_passed=newest_round_passed(linked, runs, unit=unit), unfinished=unfinished_verify_cards(tasks, unit),
-        decision=decision)
+def _refuse_advisory_only(workstream: str, board: Optional[str], unit: Optional[str], context: RetryContext,
+                          runs: Mapping[str, Any], repair: Callable[[], Any]) -> Any:
+    ids = advisories_alone(workstream, board, unit, context, runs)
     found = repair() if ids else None
     if isinstance(found, str):
         raise ValueError(f"{unit_label(unit)}: only open advisories {', '.join(ids)} remain and no repair is owed; an "
@@ -167,7 +170,8 @@ def _refusal_message(unit: Optional[str], reason: str, payload: Mapping[str, Any
 
 def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                       tasks: list[dict[str, Any]], runs: Mapping[str, Any], builds: list[dict[str, Any]],
-                      payload: Mapping[str, Any], mode: Optional[str], repeats: list[str]) -> dict[str, Any]:
+                      payload: Mapping[str, Any], mode: Optional[str], repeats: list[str],
+                      confirmed: Optional[Confirmed] = None) -> dict[str, Any]:
     """``{awaiting, assessment_task_id}``: ``verify`` with nothing to assess yet, else the one Card (one that ``repeats``
     already waits on stays the answer while a later Verify Card runs or once archived)."""
     linked, receipts = linked_cards(board, tasks), mechanical_receipts(workstream)
@@ -192,7 +196,7 @@ def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, A
                                   restricted_names=restricted_scenario_names(workstream)),
             retry_number=int(payload["retries_used"]), max_retries=payload["max_retries"],
             snapshot=ledger_snapshot(board, str(repo["repo"]), workstream, unit))
-        card_id = _spawn_assessment(workstream, board, repo, unit, builds, runs, ledger, key, payload, mode, repeats)
+        card_id = _spawn_assessment(workstream, board, repo, unit, builds, runs, ledger, key, payload, mode, repeats, confirmed)
     status = next((t.get("status") for t in tasks if str(t.get("id")) == card_id), None)
     return {"awaiting": assessment_awaiting(status), "assessment_task_id": card_id} if card_id not in replaced else \
         {"awaiting": "assessment", "assessment_task_id": card_id, "ended": decided_before(replaced[card_id], card_id, archived_build(replaced[card_id], tasks))}
@@ -200,7 +204,8 @@ def assessment_state(workstream: str, board: Optional[str], repo: Mapping[str, A
 
 def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                       builds: list[dict[str, Any]], runs: Mapping[str, Any], ledger: str, key: str,
-                      payload: Mapping[str, Any], mode: Optional[str], repeats: list[str]) -> str:
+                      payload: Mapping[str, Any], mode: Optional[str], repeats: list[str],
+                      confirmed: Optional[Confirmed]) -> str:
     slug, newest = str(repo["slug"]), builds[-1]
     pr, local = card_targets(newest, list(runs.get(newest["id"]) or []))
     header = {
@@ -211,7 +216,7 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
                                             default_branch=str(repo.get("default_branch") or "main")),
     }
     body = render_assessment_card(header=header, builds=[(str(b["id"]), str(b.get("title") or "")) for b in builds],
-                                  ledger=ledger)
+                                  ledger=ledger + (confirmed[0] if confirmed else ""))
     require_unit_stamp(body, unit, "Generated assessment Card body")
     cause = "Repeated blocker" if repeats else "Retry limit"
     task_id = _create_worker_card(repo, workstream, board, title=f"[assess] {cause}: {unit or workstream}",
@@ -221,7 +226,7 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
                       why=f"{cause} reached at {payload['retries_used']} of {payload['max_retries']} retries",
                       evidence={"idempotency_key": key, "newest_build_id": str(newest["id"]),
                                 "retries_used": payload["retries_used"], "max_retries": payload["max_retries"],
-                                **unit_field(unit)},
+                                **(confirmed[1] if confirmed else {}), **unit_field(unit)},
                       result="spawned")
     return task_id
 

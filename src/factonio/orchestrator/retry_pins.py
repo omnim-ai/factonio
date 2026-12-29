@@ -142,7 +142,8 @@ def _delivery(facts: FindingFacts, repair_id: str, receipts: Sequence[Mapping[st
     return {"target": target._replace(base_branch=base)._asdict(), "route": route._asdict(), "round": review}
 
 
-def _integration(workstream: str) -> Optional[dict[str, Any]]:
+def bound_integration(workstream: str) -> Optional[dict[str, Any]]:
+    """The integration branch ``workstream`` delivers to, ``None`` for none; raises when that cannot be established."""
     bind = current_binding(workstream)
     if bind.state == "unbound":
         return None
@@ -240,7 +241,7 @@ def read_pins(repo: Mapping[str, Any], workstream: str, unit: Optional[str], cho
         pins.update(evidence=_evidence(facts, receipts), findings=[{k: e.get(k) for k in ("id", "kind", "lane")} for e in facts.ledger["entries"]
                               if e["status"] == "open"],
                     owed=[str(e["id"]) for e in groups[GROUP_OPEN_CODE]], receipts=[str(r["id"]) for r in receipts])
-        if _prove(pins, lambda: {"integration": _integration(workstream)}, strict=strict):
+        if _prove(pins, lambda: {"integration": bound_integration(workstream)}, strict=strict):
             _prove(pins, lambda: _delivery(facts, str(builds[-1]["id"]), receipts, pins["integration"]), strict=strict)
         if _prove(pins, lambda: {"spec": spec_token(workstream)}, strict=strict):
             _prove(pins, lambda: _proof(pins, _review(repo, facts, repairs, assessment, choice, mode, mechanical, pins["spec"])),

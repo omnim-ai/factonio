@@ -25,7 +25,7 @@ SUBMODULES = (
     "verify_prior", "verify_identity", "verify_result", "verify_runs", "retry_limit", "retry_review", "retry_wake", "run_documents", "design_decision",
     "plan_review", "plan_checkpoint", "plan_choice", "plan_design", "plan_revision", "guarded_resume", "finding_retry", "gate_retry",
     "integration", "integration_change", "merge_only", "desktop_gates", "plan_feedback", "mechanical_stamp", "worker_answer",
-    "specialist_rerun", "rerun_target", "retry_pins", "retry_continuation", "amendment_history",
+    "specialist_rerun", "rerun_target", "retry_pins", "retry_continuation", "amendment_history", "retry_acceptance",
 )
 SEAMS = {
     "run_mechanical_verify", "acceptance_file_path", "get_repo", "current_plan", "_format_impl_verification_contract",
@@ -65,6 +65,7 @@ PUBLIC = {
     "listed_paused": "panel", "detail_pause_fields": "panel", "current_plan": "plan_review",
     "read_limit_request": "merge_only", "record_desktop_limit_choice": "merge_only", "record_limit_choice": "merge_only",
     "recorded_choice": "merge_only",
+    "request_acceptance_assessment": "retry_acceptance", "checked_handoff": "retry_acceptance",
     "rerun_specialist": "specialist_rerun", "ForgeUnproven": "specialist_rerun", "RerunTargetUnknown": "specialist_rerun",
     "RetryLimitReached": "specialist_rerun",
 }
@@ -140,12 +141,12 @@ class TestFacadeSurface(unittest.TestCase):
         from factonio import orchestrator
 
         reexports = {name for names in LEGACY_REEXPORTS.values() for name in names}
-        self.assertEqual(len(PUBLIC), 32)
+        self.assertEqual(len(PUBLIC), 34)
         self.assertEqual(len(reexports), 89)
         self.assertEqual(len(orchestrator.__all__), len(set(orchestrator.__all__)))
         # The former ``orchestrator.py`` had no ``__all__``: ``import *`` exported every public module name.
         self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports | set(LEGACY_STDLIB) | {"annotations"})
-        self.assertEqual(len(orchestrator.__all__), 137)
+        self.assertEqual(len(orchestrator.__all__), 139)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             target = "run_mechanical_verify" if name == "run_mechanical_verification" else name

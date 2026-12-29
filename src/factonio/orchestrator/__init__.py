@@ -151,6 +151,7 @@ if TYPE_CHECKING:
     )
     from .plan_review import current_plan
     from .mechanical_verify import run_mechanical_verify
+    from .retry_acceptance import checked_handoff, request_acceptance_assessment
     from .specialist_rerun import ForgeUnproven, RerunTargetUnknown, RetryLimitReached, rerun_specialist
     from .start import RECALL_SECTION_MAX_CHARS, start_workstream
     from .verify import spawn_verification_pair
@@ -222,6 +223,7 @@ else:
         ".merge_only": "read_limit_request record_desktop_limit_choice record_limit_choice recorded_choice",
         ".plan_review": "current_plan",
         ".mechanical_verify": "run_mechanical_verify run_mechanical_verification=run_mechanical_verify _mv_log=mv_log",
+        ".retry_acceptance": "checked_handoff request_acceptance_assessment",
         ".specialist_rerun": "ForgeUnproven RerunTargetUnknown RetryLimitReached rerun_specialist",
         ".start": "RECALL_SECTION_MAX_CHARS start_workstream _build_define_card=build_define_card",
         ".verify": "spawn_verification_pair",
@@ -239,6 +241,7 @@ __all__ = [
     "RECALL_SECTION_MAX_CHARS",
     "RerunTargetUnknown",
     "RetryLimitReached",
+    "checked_handoff",
     "current_plan",
     "read_limit_request",
     "record_desktop_limit_choice",
@@ -257,6 +260,7 @@ __all__ = [
     "run_mechanical_verify",
     "spawn_design_card",
     "spawn_build_card",
+    "request_acceptance_assessment",
     "rerun_specialist",
     "spawn_verification_pair",
     "start_workstream",

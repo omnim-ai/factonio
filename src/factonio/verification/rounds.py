@@ -659,15 +659,27 @@ def review_pins(*, base_commit: Optional[str], diff_base_sha: Optional[str], inp
             "inputs": dict(inputs)}
 
 
+def _known_pins(evidence: Row) -> Row:
+    """The round's ``review_pins`` in the one version this code reads, else ``{}``."""
+    pins = _object(evidence.get("review_pins"))
+    return pins if type(pins.get("schema_version")) is int and pins["schema_version"] == PINS_SCHEMA_VERSION else {}
+
+
 def recorded_pins(evidence: Row) -> dict[str, Optional[str]]:
     """``{base_commit, diff_base_sha, mechanical_verify_decision_id}`` as the round recorded them; ``None`` for one it
     did not record (every round before `review_pins`), never inferred."""
-    pins = _object(evidence.get("review_pins"))
-    known = pins if type(pins.get("schema_version")) is int and pins["schema_version"] == PINS_SCHEMA_VERSION else {}
+    known = _known_pins(evidence)
     receipt = evidence.get("mechanical_verify_decision_id")
     return {"base_commit": full_sha_or_none(known.get("base_commit")),
             "diff_base_sha": full_sha_or_none(known.get("diff_base_sha")),
             "mechanical_verify_decision_id": receipt if isinstance(receipt, str) and receipt else None}
+
+
+def pinned_specification(evidence: Row) -> Optional[str]:
+    """The SHA-256 of the Specification a round pinned as reviewed (`review_pins`), ``None`` without a well-formed one."""
+    known = _known_pins(evidence)
+    found = _object(known.get("inputs")).get("specification")
+    return found if isinstance(found, str) and re.fullmatch(r"[0-9a-f]{64}", found) else None
 
 
 def compared_pins(round_: Optional[Row], *, head_sha: Optional[str], base_branch: Optional[str],

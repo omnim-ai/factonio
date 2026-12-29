@@ -81,9 +81,9 @@ def _delivered_change(facts: FindingFacts) -> tuple[Mapping[str, Any], Optional[
     return builds[-1], _published_change(facts, delivered_target(facts, builds[-1]))
 
 
-def _passed_target(facts: FindingFacts, build: Mapping[str, Any], number: int) -> ReviewTarget:
-    """Change ``number`` at the head and base its newest round reviewed (base ``None``: that round recorded none);
-    ``ValueError`` unless that round is ``build``'s and every review of it finished on that target."""
+def _passed_target(facts: FindingFacts, build: Mapping[str, Any], number: int) -> tuple[ReviewTarget, Mapping[str, Any]]:
+    """``(Change `number` at the head and base its newest round reviewed, that round's row)``, base ``None`` when it recorded
+    none; ``ValueError`` unless that round is ``build``'s and every review of it finished on that target."""
     row = next((r for r in reversed(facts.rounds) if r["evidence"].get("unit") == facts.unit
                 and not r.get("is_superseded")), None)
     reviewed = None if row is None else round_target(row["evidence"])
@@ -91,7 +91,39 @@ def _passed_target(facts: FindingFacts, build: Mapping[str, Any], number: int) -
             or not round_reviewed(facts, row, [build], reviewed):
         raise ValueError("the newest round reviewed something else")
     round_reviews(facts, build, row, reviewed)
-    return ReviewTarget(number, None, reviewed.base_branch or row["evidence"].get(REVIEWED_BASE), reviewed.head_sha)
+    return ReviewTarget(number, None, reviewed.base_branch or row["evidence"].get(REVIEWED_BASE), reviewed.head_sha), row
+
+
+def reviewed_change(facts: FindingFacts) -> tuple[Mapping[str, Any], ReviewTarget, Mapping[str, Any]]:
+    """``(newest Build, the numbered Change its finished newest round reviewed, that round's row)``; ``ValueError`` when the
+    records do not name exactly one."""
+    build, number = _delivered_change(facts)
+    if number is None:
+        raise ValueError("no published Change")
+    return build, *_passed_target(facts, build, number)
+
+
+def _read_gate(repo: Mapping[str, Any], number: int) -> Mapping[str, Any]:
+    try:
+        return inspect_pr_gate(str(repo["slug"]), number, record_trail=False, source=None, repair_evidence=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"ok": False}
+
+
+def _names(gate: Mapping[str, Any], repo: Mapping[str, Any], number: int) -> bool:
+    return change_refs({"published_pr": gate["url"]}, repo) == ({registered_repo(repo)}, {number})
+
+
+def live_state(repo: Mapping[str, Any], target: ReviewTarget) -> tuple[str, str]:
+    """``(`repair_state` of the reviewed Change read now, the next step it asks for)``. A read that names another Change is
+    ``doubtful`` whatever it says. The base is compared by branch: a moved tip of the same base changes nothing."""
+    number = target.pr_number
+    assert number is not None
+    gate = _read_gate(repo, number)
+    state = repair_state(gate, number, target.head_sha, target.base_branch)
+    if gate.get("ok") is True and not _names(gate, repo, number):
+        state = "doubtful"
+    return state, _NEXT_STEP.get(state, "").format(change=f"Change `{repo['repo']}#{number}`")
 
 
 def _route(build: Mapping[str, Any], target: ReviewTarget, asked: RetryRoute) -> RetryRoute:
@@ -135,15 +167,12 @@ def gate_repair(workstream: str, board: Optional[str], repo: Mapping[str, Any], 
         return "" if is_local_only_repo(repo) else _UNPUBLISHED
     where = f"{repo['repo']}#{number}"
     try:
-        target = _passed_target(facts, build, number)
+        target, _ = _passed_target(facts, build, number)
     except (sqlite3.Error, OSError, ValueError):
         return _UNREVIEWED.format(change=f"Change `{where}`", build=build["id"])
-    try:
-        gate = inspect_pr_gate(str(repo["slug"]), number, record_trail=False, source=None, repair_evidence=True)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        gate = {"ok": False}
+    gate = _read_gate(repo, number)
     state = repair_state(gate, number, target.head_sha, target.base_branch)
-    if state == "repair" and change_refs({"published_pr": gate["url"]}, repo) != ({registered_repo(repo)}, {number}):
+    if state == "repair" and not _names(gate, repo, number):
         state = "doubtful"
     if state != "repair":
         return _NEXT_STEP[state].format(change=f"Change `{where}`")

@@ -145,6 +145,37 @@ def assessment_handoff_directive(args: Any) -> Optional[dict[str, Any]]:
         "retry kanban_complete.")}
 
 
+def acceptance_handoff_directive(args: Any, run_id: Optional[int]) -> Optional[dict[str, Any]]:
+    """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own acceptance checking Card in run ``run_id``:
+    block until its metadata is a whole result, then have Hermes store the name of this one submission with the run, over any
+    the worker supplied; ``None`` for any other Card."""
+    from ..orchestrator import checked_handoff
+
+    card_id, metadata = (os.environ.get("HERMES_KANBAN_TASK") or "").strip(), completion_metadata(args)
+    found = checked_handoff(card_id, metadata, run_id) if card_id else None
+    if found is None:
+        return None
+    failures, submission = found
+    return {"action": "modify", "args": {"metadata": {**metadata, **submission}}} if not failures else {
+        "action": "block", "message": (
+            f"BLOCKED: kanban_complete of an acceptance checking Card needs the result its Card describes: {'; '.join(failures)}. "
+            "Fix the metadata and retry kanban_complete.")}
+
+
+_ACCEPTANCE_OPTIONS = frozenset({"repo", "workstream", "title", "body", "unit", "acceptance_failure"})
+
+
+def report_acceptance_failure(args: Mapping[str, Any], session_id: Optional[str]) -> dict[str, Any]:
+    """The answer of ``factonio_spawn_build`` to a call that names ``acceptance_failure``, even as null: never a Build."""
+    from ..orchestrator import request_acceptance_assessment
+
+    if args.keys() - _ACCEPTANCE_OPTIONS:
+        raise ValueError("acceptance_failure takes only repo, workstream, title, body and an optional unit beside it; nothing "
+                         "was created.")
+    return request_acceptance_assessment(args["repo"], args["workstream"], args["acceptance_failure"], unit=args.get("unit"),
+                                         session_id=session_id)
+
+
 SPAWN_AMENDMENT = "factonio_spawn_amendment"
 _SPAWN_AMENDMENT_PARAMETERS: dict[str, Any] = {
     "type": "object",

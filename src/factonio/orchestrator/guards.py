@@ -25,11 +25,13 @@ from ..verification.panel import (
 )
 from ..verification.findings_ledger import (
     GROUP_OPEN_CODE, build_findings_ledger, has_build_card, ledger_groups, open_non_code_only,
-    render_findings_ledger, review_reports, unfinished_verify_cards, unit_builds,
+    newest_round_passed, newest_round_verdicts, open_advisories_only, render_findings_ledger, review_reports,
+    unfinished_verify_cards, unit_builds,
 )
 from ..verification.retry_assessment import (
-    PROMISE_APPROVAL_DECISION, RETRY_LIMIT_DECISION, AmendmentStamps, decided_assessment, decision_effect, early_wait,
-    newest_run_id, promise_approved, render_fix_inventory, render_owner_direction, repeated_blockers, stamp_repeated_blockers,
+    PROMISE_APPROVAL_DECISION, RETRY_LIMIT_DECISION, AmendmentStamps, advisory_only_retry, decided_assessment, decision_effect,
+    early_wait, newest_build_rejected, newest_run_id, promise_approved, render_fix_inventory, render_owner_direction, repeated_blockers,
+    retry_allowance, stamp_repeated_blockers,
 )
 from ..verification.retry_wake_notice import pin_gaps
 from .common import facade
@@ -289,6 +291,29 @@ class RetryContext(NamedTuple):
     mode: Optional[str]
     reruns: Optional[int]
     answered: str
+
+
+def directed_build(context: RetryContext) -> bool:
+    """Whether the owner's governing decision directs the next Build without an amendment."""
+    return context.decision is not None and decision_effect(context.mode, context.decision["choice"]) == "directed_build"
+
+
+def unit_allowance(board: Optional[str], unit: Optional[str], context: RetryContext, runs: Mapping[str, Any]) -> dict[str, Any]:
+    """`retry_allowance` of one more Build of ``unit`` on what ``context`` read."""
+    return retry_allowance(context.builds, context.limit, context.decision, context.amended, budget=context.budget, runs=runs,
+                           mode=context.mode, reruns=context.reruns, newest_rejected=directed_build(context) and newest_build_rejected(
+                               context.builds, newest_round_verdicts(linked_cards(board, context.tasks), runs, unit=unit),
+                               unfinished_verify_cards(context.tasks, unit)))
+
+
+def advisories_alone(workstream: str, board: Optional[str], unit: Optional[str], context: RetryContext,
+                     runs: Mapping[str, Any]) -> list[str]:
+    """`advisory_only_retry` of ``unit`` on what ``context`` read."""
+    linked = linked_cards(board, context.tasks)
+    return advisory_only_retry(
+        open_advisories_only(build_findings_ledger(linked, runs, mechanical_receipts(workstream), unit=unit)), context.builds,
+        round_passed=newest_round_passed(linked, runs, unit=unit), unfinished=unfinished_verify_cards(context.tasks, unit),
+        decision=context.decision)
 
 
 def retry_decisions(workstream: str, runs: Mapping[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Ended]]:

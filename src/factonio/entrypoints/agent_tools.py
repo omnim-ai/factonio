@@ -31,8 +31,8 @@ from .agent_tools_delivery import (
 )
 from .agent_tools_intervention import handoff_directive, note_drift_refusal, REQUEST_INTERVENTION_TOOL
 from .agent_tools_retry import (
-    assessment_handoff_directive, RECORD_RETRY_DECISION, RECORD_RETRY_DECISION_DESCRIPTION,
-    RECORD_RETRY_DECISION_PARAMETERS, record_approved_decision, retry_decision_gate, SPAWN_AMENDMENT_TOOL,
+    acceptance_handoff_directive, assessment_handoff_directive, RECORD_RETRY_DECISION, RECORD_RETRY_DECISION_DESCRIPTION,
+    RECORD_RETRY_DECISION_PARAMETERS, record_approved_decision, report_acceptance_failure, retry_decision_gate, SPAWN_AMENDMENT_TOOL,
 )
 from .agent_tools_verify_handoff import amendment_submission, verify_handoff_gate
 from .agent_tools_policy import (
@@ -136,14 +136,13 @@ def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
                          f"Retry-limit decision with {OWNER_SURFACES}; nothing was created.")
     refuse_problems([*text_problems(SPAWN_BUILD_PARAMETERS, args), *slug_problems(args),
                      *flag_problems(args, "allow_closed_workstream")])
+    if "acceptance_failure" in args:  # present, even null: never an ordinary Build
+        return report_acceptance_failure(args, kwargs.get("session_id"))
     # repro_test_path passes through raw so spawn_build_card fails closed on bad input.
     extra = {**passthrough(args, "repro_test_path", "unit"), **present(args, "allow_closed_workstream", "retry_finding_ids")}
     try:
         return spawn_build_card(
-            args["repo"],
-            args["workstream"],
-            args["title"],
-            args["body"],
+            args["repo"], args["workstream"], args["title"], args["body"],
             parents=args.get("parents"),
             session_id=kwargs.get("session_id"),
             idempotency_key=args.get("idempotency_key"),
@@ -520,6 +519,7 @@ def completion_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[s
         ("completion barrier", lambda: completion_barrier_directive(ctx, tool_name, args)),
         ("define handoff", lambda: define_handoff_directive(args)),
         ("assessment handoff", lambda: assessment_handoff_directive(args)),
+        ("acceptance check", lambda: acceptance_handoff_directive(args, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))),
     )
     for label, gate in gates:
         try:
