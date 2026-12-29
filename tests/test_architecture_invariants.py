@@ -1400,7 +1400,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("orchestrator", "fork_land", "fork_publish", "upstream_release", "integration_verify", "integration_workflow", "integration_delivery", "define_executable_tests", "define_use_cases", "direct_build_spec", "gate_retry", "journey_receipts",
               "plan_receipt", "plan_receipt_stages", "plan_review",
               "mechanical_verify_gate", "mechanical_verify_pending_ci",
-              "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs",
+              "orchestrator_and_repos", "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "verify_tool_runs", "code_check_build_count",
               "workstream_modes", "workstream_done", "done_duplicate_side_card", "workstream_pause", "workstream_pause_state", "workstream_pause_stores", "workstream_pause_gate",
               "workstream_pause_resume", "workstream_pause_forge", "intervention_resume_environment", "guarded_resume",
               "guarded_resume_host", "status_native", "sdk_native_reads", "sdk_host_native",
