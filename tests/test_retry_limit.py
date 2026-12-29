@@ -1477,7 +1477,7 @@ class TestAmendmentSpawning(unittest.TestCase):
 
         spec_file_path(WS).write_text(SPEC.replace("plan A", "plan B"), encoding="utf-8")
         (holdout_dir_path(WS) / "s2.md").write_text("Given approach B, then hello.\n", encoding="utf-8")
-        self.assertIsNone(complete())
+        self.assertEqual((complete() or {}).get("action"), "modify")  # passed, and names this submission
         spec_file_path(WS).write_text(SPEC.replace("- [ ] greets", "- [ ] greets twice"), encoding="utf-8")
         out = complete() or {}
         self.assertEqual(out.get("action"), "block", out)
@@ -1551,7 +1551,7 @@ class TestAmendmentSpawning(unittest.TestCase):
         row = _rows("promise_approval")[0]
         self.assertEqual((row["card_id"], row["actor"], row["evidence"]["promise_digest"]),
                          (card_id, "cli", ra.promise_digest(SPEC)))
-        self.assertIsNone(_handoff_directive(card_id))
+        self.assertEqual((_handoff_directive(card_id) or {}).get("action"), "modify")
         self.assertIn("- promise_changed: ", (_handoff_directive(other) or {}).get("message", ""))
         self.assertIn("decided once", _approve(card_id)[1])
         self.assertEqual(len(_rows("promise_approval")), 1)
@@ -1566,7 +1566,7 @@ class TestAmendmentSpawning(unittest.TestCase):
         spec_file_path(WS).write_text(SPEC.replace("- no wave", "- no bow"), encoding="utf-8")
         self.assertIn("- promise_changed: ", (_handoff_directive(card_id) or {}).get("message", ""))
         self.assertEqual(_approve(card_id)[0], 0)
-        self.assertIsNone(_handoff_directive(card_id))
+        self.assertEqual((_handoff_directive(card_id) or {}).get("action"), "modify")
 
     def test_only_a_digest_stamped_amendment_card_can_get_a_promise_approval(self):
         decision_id = _decided(self.tools, "spec_conflict")

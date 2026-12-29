@@ -340,6 +340,17 @@ def promise_approval_recorded(card_id: str, workstream: str, unit: Optional[str]
     return promise_approved(rows, card_id=card_id, workstream=workstream, unit=unit, digest=stamps.digest)
 
 
+def current_change(builds: list[dict[str, Any]], runs: Mapping[str, Any]) -> str:
+    """The Change the Unit's newest Build that recorded one is on: ``owner/repo#N`` or ``branch@head_sha``."""
+    for build in reversed(builds):
+        pr, local = card_targets(build, list(runs.get(build["id"]) or []))
+        if pr is not None:
+            return f"`{pr['repo']}#{int(pr['number'])}`"
+        if local is not None:
+            return f"`{local['branch']}@{local['head_sha']}`"
+    return "none recorded on the Unit's Build Cards"
+
+
 def unit_scenario_dir(workstream: str, unit: Optional[str]) -> Path:
     """The Unit's hidden scenario directory: ``holdout/<unit>`` when the directory is Unit-partitioned, else the flat
     one (`resolve_holdout_scope`); ``ValueError`` when it cannot be resolved."""

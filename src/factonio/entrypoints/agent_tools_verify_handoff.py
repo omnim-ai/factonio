@@ -1,17 +1,22 @@
 """The Verify and Retry correction handoff gates: a worker's ``kanban_complete`` on its own Code Check / Behavior Check
 Card is blocked until its metadata is a complete Verdict report (`findings_ledger.verify_handoff_failures`, plus
 `review_correction.review_report_failures` on a Card under the review contract), and on its own Retry Build Card until
-its ``corrections`` account for every mandatory finding (`review_correction.correction_failures`)."""
+its ``corrections`` account for every mandatory finding (`review_correction.correction_failures`). And what a checked
+handoff of a Define amendment Card adds to it (`amendment_submission`)."""
 
 from __future__ import annotations
 
 import os
-from typing import Any, Optional
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Optional
 
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.vocabulary import VERIFY_HANDOFF_PREFIX, scrub_public
 from ..verification.panel_parts.stamps import classify_phase
 from .agent_tools_common import completion_metadata
+
+if TYPE_CHECKING:
+    from ..verification.define_outputs import DefineCard, Read
 
 _LANE_OF_PHASE = {"verify-code": "code", "verify-behavior": "behavior", "build": "build"}
 
@@ -64,3 +69,23 @@ def verify_handoff_gate(args: Any) -> Optional[dict[str, Any]]:
         return verify_handoff_directive(args)
     except Exception as exc:
         return {"action": "block", "message": f"{VERIFY_HANDOFF_PREFIX} gate failed closed: {scrub_public(str(exc))}"}
+
+
+def amendment_submission(args: Any, card: DefineCard, document: Optional[Read], run_id: Optional[int]) -> Optional[dict[str, Any]]:
+    """The last step of an amendment Card's checked Define handoff: keep the exact contract ``document`` and have Hermes
+    store the name of this one submission with the run it completes, over any the worker supplied. Blocks when either
+    cannot be done; ``None`` for any other Define Card (no ``document``)."""
+    if document is None:
+        return None
+    from ..orchestrator.run_documents import ContractNotRetained, retain_submission
+    from ..verification.define_outputs import SUBMISSION_KEY
+
+    supplied = args.get("metadata") if isinstance(args, Mapping) else None
+    metadata = {} if supplied is None else completion_metadata(args)
+    if not isinstance(metadata, Mapping):
+        return {"action": "block", "message": "BLOCKED: kanban_complete metadata must be a JSON object."}
+    try:
+        name = retain_submission(card, document, run_id)
+    except ContractNotRetained as exc:
+        return {"action": "block", "message": f"BLOCKED: {exc}"}
+    return {"action": "modify", "args": {"metadata": {**metadata, SUBMISSION_KEY: name}}}

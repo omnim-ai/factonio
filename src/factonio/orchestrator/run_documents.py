@@ -1,6 +1,7 @@
 """Run documents Verification Cards link: the direct Build Specification written at start, the Verify preflight that
 refuses a round whose Specification does not exist, the immutable Acceptance Contract version a Behavior Check is
-assigned, and the digests of what a round's reviewers were linked."""
+assigned, the versions an amendment Card starts from and hands over, and the digests of what a round's reviewers were
+linked."""
 
 from __future__ import annotations
 
@@ -8,21 +9,32 @@ import contextlib
 import hashlib
 import os
 import re
+import sqlite3
 import stat
 import uuid
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, contract_version_path, get_root_hermes_home_path
 from ..foundation.confined_fs import open_parent
-from ..foundation.run_files import DOCUMENT_MAX_BYTES, confined_document, document_text, intact_version
+from ..foundation.host_bindings import CardFence
+from ..foundation.run_files import (
+    DOCUMENT_MAX_BYTES, DocumentChanged, ScenariosUnusable, confined_document, document_text, intact_version,
+    observe_public_document, private_names, read_private,
+)
+from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.validators import safe_workstream_dirname
 from ..harness.checked_directory import open_checked_dir, publish_new_file
+from ..verification.define_outputs import (
+    INCONSISTENT, INELIGIBLE, ISSUED, MISSING, SUBMITTED, DefineCard, Gap, Read, Recorded, contract_failures, encode_record,
+)
 from ..verification.use_cases import ACCEPTANCE_DOCUMENT, REQUEST_RECORD, select_contract
 
 DIGEST_MAX_BYTES = 1 << 26  # per file; a larger review input has no digest, so nothing can prove it unchanged
 DIGEST_MAX_FILES = 1000
+RECORD_MAX_BYTES = 1 << 14  # an amendment record holds identities and digests only
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -164,12 +176,10 @@ class AssignedContract:
         return self.source == ACCEPTANCE_DOCUMENT
 
 
-def _publish_version(path: Path, data: bytes) -> None:
-    """Store ``data`` at its content-addressed ``path``: a private directory and a read-only owner-only file whatever the
-    umask, written atomically and never over an existing entry, which counts only when it is that exact version."""
+def publish_private(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path``: a private directory in the run directory and a read-only owner-only file whatever the
+    umask, atomically and never over an existing entry, which is left as it is: read it back."""
     home = get_root_hermes_home_path()
-    if intact_version(home, path):
-        return
     run_fd, folder = open_parent(home, path.parent.relative_to(home).as_posix())
     try:
         with contextlib.suppress(FileExistsError):
@@ -186,8 +196,18 @@ def _publish_version(path: Path, data: bytes) -> None:
         os.fsync(versions)
     finally:
         os.close(versions)
+
+
+def store_contract(workstream: str, data: bytes) -> tuple[str, Path]:
+    """``(SHA-256, private file)`` of the content-addressed version holding ``data``, stored once; `OSError` unless it is
+    that exact version."""
+    home, digest = get_root_hermes_home_path(), hashlib.sha256(data).hexdigest()
+    path = contract_version_path(workstream, digest)
     if not intact_version(home, path):
-        raise OSError(f"the entry {path} is not that exact private version; move it away")
+        publish_private(path, data)
+        if not intact_version(home, path):
+            raise OSError(f"the entry {path} is not that exact private version; move it away")
+    return digest, path
 
 
 def capture_contract(workstream: str, document: Optional[bytes], spec_path: Path
@@ -197,10 +217,119 @@ def capture_contract(workstream: str, document: Optional[bytes], spec_path: Path
     Raises ``ValueError``, `ImportError` or `OSError` when no contract is certain and stored."""
     spec = None if document is not None else _read_observed(spec_path, -1)
     source, data = select_contract(document, spec)
-    digest = hashlib.sha256(data).hexdigest()
-    path = contract_version_path(workstream, digest)
-    _publish_version(path, data)
+    digest, path = store_contract(workstream, data)
     return AssignedContract(source, digest, path), spec
+
+
+# --- The contract an amendment Card starts from and the one it hands over ----------------------------------------------
+#
+# `retain_original` stores the version present when the Card is issued, and its record commits with the Card.
+# `retain_submission` stores what each checked handoff delivers, under a name only that `kanban_complete` stores with its
+# run: whether Hermes accepted a handoff, and which, is then read from the board (`amendment_history`), needs no
+# notification and is never an earlier draft of the same run.
+
+
+class ContractNotRetained(ValueError):
+    """The public contract could not be read or stored for certain; nothing was issued or handed over, so try again."""
+
+
+def board_id(board: Optional[str] = None) -> str:
+    """What a record says instead of the path of its board."""
+    return hashlib.sha256(os.fsencode(os.path.realpath(resolve_kanban_db_path(board)))).hexdigest()
+
+
+def amendment_record_path(workstream: str, name: str) -> Path:
+    """The private record ``name`` of an amendment Card or of one of its handoffs; no directory is created."""
+    return contract_version_path(workstream, name).parents[1] / "amendment-records" / f"{name}.record"
+
+
+def _write_record(workstream: str, name: str, record: bytes) -> None:
+    path = amendment_record_path(workstream, name)
+    publish_private(path, record)
+    if read_private(get_root_hermes_home_path(), path, RECORD_MAX_BYTES) != record:
+        raise OSError("another record is stored there")
+
+
+def _stored(workstream: str, document: Read) -> Recorded:
+    """``document`` as a stored version; one that is missing or unusable is recorded as that."""
+    text, problem = document
+    if text is None:
+        return Gap(INELIGIBLE if problem else MISSING)
+    return store_contract(workstream, text.encode("utf-8"))[0]
+
+
+def _generated_pair(directory: Path, acceptance: Read) -> bool:
+    """Whether ``acceptance`` is shown to be what the Workstream's `spec.md` generates now: never while the hidden scenarios
+    it must not name hold a link or special file, which the amendment may be there to remove."""
+    spec, names = observe_public_document(directory, "spec.md"), None
+    with contextlib.suppress(ScenariosUnusable):
+        names = private_names(directory / "holdout")
+    if observe_public_document(directory, "acceptance.md") != acceptance:
+        raise DocumentChanged("acceptance.md changed while it was read")
+    if names is None:
+        return False
+    failures = contract_failures(spec, acceptance, directory / "holdout", names)
+    if any(line.startswith("use_cases_unverifiable") for line in failures):
+        raise OSError("the documents cannot be parsed here")
+    return not failures
+
+
+def _original(workstream: str, generated: bool) -> Recorded:
+    directory = contract_version_path(workstream, "").parents[1]
+    document = observe_public_document(directory, "acceptance.md")
+    if generated and document[0] is not None and not _generated_pair(directory, document):
+        return Gap(INCONSISTENT)
+    return _stored(workstream, document)
+
+
+def retain_original(identity: Mapping[str, Any], *, board: Optional[str], generated: bool,
+                    fence: Optional[CardFence]) -> CardFence:
+    """Store the contract present now, before the amendment Card of ``identity`` exists. The result is the ``fence`` that
+    Card is created under: its record commits with the Card or neither does. `ContractNotRetained` when a contract that may
+    be sound could not be kept; one that is missing, unsafe or (``generated``) not what `spec.md` generates is recorded as
+    such, since the amendment may repair it."""
+    workstream, refusal = str(identity["workstream"]), ContractNotRetained(
+        "the current Acceptance Contract could not be read and stored for certain, so no amendment Card was created. Try again.")
+    try:
+        contract, here = _original(workstream, generated), board_id(board)
+    except OSError:
+        raise refusal from None
+
+    @contextlib.contextmanager
+    def recorded() -> Iterator[Callable[[Any, str], None]]:
+        with fence() if fence else contextlib.nullcontext() as last:
+            def commit(conn: Any, card_id: str) -> None:
+                try:
+                    _write_record(workstream, card_id, encode_record(
+                        ISSUED, {**identity, "board": here, "card_id": card_id}, contract))
+                except OSError:
+                    raise refusal from None
+                if last is not None:
+                    last(conn, card_id)
+            yield commit
+    return recorded
+
+
+def retain_submission(card: DefineCard, document: Read, run_id: Optional[int]) -> str:
+    """Store the exact ``document`` a checked handoff of the amendment ``card`` delivers and return the name its completion
+    must carry (`SUBMISSION_KEY`). It proves nothing until a completed run does. `ContractNotRetained` when it could not
+    be kept."""
+    name = uuid.uuid4().hex
+    try:
+        if run_id is None:
+            row = read_task_row(resolve_kanban_db_path(), card.card_id, "current_run_id")
+            run_id = row["current_run_id"] if row else None
+        _write_record(card.workstream, name, encode_record(
+            SUBMITTED, submission_binding(card.workstream, card.card_id, board_id(), name, run_id), _stored(card.workstream, document)))
+    except (OSError, sqlite3.Error):
+        raise ContractNotRetained("the amended Acceptance Contract could not be stored for certain, so nothing was handed "
+                                  "off. Call kanban_complete again.") from None
+    return name
+
+
+def submission_binding(workstream: str, card_id: str, board: str, name: str, run_id: Optional[int]) -> dict[str, Any]:
+    """What the record of one handoff is bound to."""
+    return {"workstream": workstream, "card_id": card_id, "board": board, "submission": name, "run_id": run_id}
 
 
 def document_refusal(path: Path) -> Optional[str]:

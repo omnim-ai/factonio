@@ -684,7 +684,7 @@ def _handoff(card_id: str) -> list[str]:
     dg.clear_define_card_cache()
     with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card_id}):
         out = agent_tools.completion_directive(None, "kanban_complete", {"summary": "spec written"})
-    if out is None:
+    if out is None or out["action"] == "modify":  # an amendment's completion also names what it handed over
         return []
     return [line[2:].partition(":")[0] for line in out["message"].splitlines() if line.startswith("- ")] or [out["message"]]
 

@@ -24,7 +24,7 @@ from ..foundation.validators import validate_idempotency_key, validate_workstrea
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..metrics.card_scope import read_retry_records
 from ..trail import log_decision_once, merge_only_card_ids, new_decision_id, record_transition, retry_decided_id, retry_decided_locked
-from ..verification.define_outputs import carry_contract
+from ..verification.define_outputs import carry_contract, contract_carried
 from ..verification.findings_ledger import (
     GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
     newest_round_verdicts, open_advisories_only, render_findings_ledger, unfinished_verify_cards, unit_builds,
@@ -43,9 +43,10 @@ from ..verification.retry_assessment import (
 from ..verification.retry_charges import RetryRecords, answered_stamp_line, build_budget, epoch_charges, unit_retries
 from .common import AutomaticStart, card_reporter, facade, generated_contract_rule, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
-    RetryContext, awaited_repeats, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
+    RetryContext, awaited_repeats, current_change, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
     resolved_mode, restricted_scenario_names, retry_decisions, unit_label, unit_scenario_dir,
 )
+from .run_documents import retain_original
 
 # The Desktop shows no assessment step below the limit, so an early wait names only these two.
 OWNER_COMMANDS = ("`hermes factonio retry-decision <repo> --workstream W [--unit U] --assessment <card_id> --choice "
@@ -469,17 +470,6 @@ def _amendment_inputs(workstream: Any, unit: Any, reason: Any, brief: Any, idemp
     return clean_unit
 
 
-def _current_change(builds: list[dict[str, Any]], runs: Mapping[str, Any]) -> str:
-    """The Change the Unit's newest Build that recorded one is on: ``owner/repo#N`` or ``branch@head_sha``."""
-    for build in reversed(builds):
-        pr, local = card_targets(build, list(runs.get(build["id"]) or []))
-        if pr is not None:
-            return f"`{pr['repo']}#{int(pr['number'])}`"
-        if local is not None:
-            return f"`{local['branch']}@{local['head_sha']}`"
-    return "none recorded on the Unit's Build Cards"
-
-
 def _spec_promise(workstream: str, reason: str) -> Optional[str]:
     """The `promise_digest` of the Workstream's ``spec.md`` (``None`` for ``spec_conflict``); ``ValueError`` without a
     ``spec.md`` to amend, or a digest reason whose promise cannot be read."""
@@ -513,7 +503,7 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
         "unit_line": unit_line(unit), "spec_path": spec_file_path(workstream),
         "acceptance_path": facade().acceptance_file_path(workstream), "scenario_dir": unit_scenario_dir(workstream, unit),
         "reason": reason, "stamps": amendment_stamp_lines(reason, decision["id"] if decision else None, digest) + admitted.continues,
-        "change": admitted.change or _current_change(unit_builds(tasks, unit), runs),
+        "change": admitted.change or current_change(unit_builds(tasks, unit), runs),
     }
     body = render_amendment_card(
         header=carry_contract(header, tasks, generated_contract_rule(facade().acceptance_file_path(workstream))),
@@ -574,9 +564,11 @@ def spawn_amendment_locked(repo: Mapping[str, Any], workstream: str, unit: Optio
     body, digest = _amendment_body(repo, workstream, unit, reason, brief, decision, tasks, runs, ledger, admitted)
     if held:
         return result
+    fence = retain_original({"workstream": workstream, "repo": str(repo["repo"]), "unit": unit, "reason": reason, "decision_id": decision_id},
+                            board=board, generated=contract_carried(tasks), fence=admitted.fence)
     task_id = _create_worker_card(repo, workstream, board, title=f"[define] [amend] {unit or workstream}: {reason}",
                                   body=body, key=key, skill="factonio:define", session_id=session_id, start=start,
-                                  source_card=admitted.source_card, fence=admitted.fence, workspace_kind="worktree", workspace_path=str(repo["path"]), goal_mode=True)
+                                  source_card=admitted.source_card, fence=fence, workspace_kind="worktree", workspace_path=str(repo["path"]), goal_mode=True)
     record_transition("spawn_amendment", workstream=workstream, repo_slug=str(repo["slug"]), phase="define",
                       card_id=task_id, why=f"{reason} amendment of {unit_label(unit)}", result="spawned",
                       evidence={"reason": reason, "decision_id": decision_id, "promise_digest": digest,

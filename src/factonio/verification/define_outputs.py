@@ -4,15 +4,19 @@ output paths from its trusted header, and the public checks of `spec.md` and `ac
 
 On a Card stamped `CONTRACT_STAMP`, `acceptance.md` is generated: `generate_contract` is the one decision on its bytes, and
 `contract_failures` compares a delivered pair with it. `tools/define_outcomes.py` is the worker's command for both.
+
+`judge_amendment` says what the records of an amendment Card prove about the contract before and after it.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence, Union
 
 from ..foundation.store_kanban import task_workstream
 from ..foundation.vocabulary import contains_holdout_reference
@@ -89,6 +93,7 @@ class HandoffState:
     scenario_entries: Entries
     promise_approved: bool = False  # the owner approved this amendment Card's promise change (`promise_approved`)
     contract: Optional[tuple[Read, Read, Entries]] = None  # what `contract_failures` compares, on a stamped Card
+    handed_over: Optional[Read] = None  # the exact `acceptance.md` these checks judge, on an amendment Card
 
 
 def declared_outputs(body: Any) -> dict[str, Optional[Path]]:
@@ -306,3 +311,116 @@ def contract_failures(spec: Read, acceptance: Read, scenario_dir: Path, entries:
         failures.append("acceptance_differs: acceptance.md is not exactly what spec.md generates. Correct spec.md if needed, "
                         "then generate acceptance.md again; never edit it by hand.")
     return failures
+
+
+# --- The contract before and after an amendment -----------------------------------------------------------------------
+
+ISSUED, SUBMITTED = "issued", "submitted"
+SUBMISSION_KEY = "define_submission"  # the completion metadata that names the `SUBMITTED` record of exactly that handoff
+_RECORD_SCHEMA = 1
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_SUBMISSION_RE = re.compile(r"[0-9a-f]{32}")
+MISSING, INELIGIBLE, INCONSISTENT = "missing", "ineligible", "inconsistent"
+# Observed when the record was made: no `acceptance.md`, none that is safe whole text, or one not shown to be what `spec.md` generates.
+OBSERVED_GAPS = frozenset({MISSING, INELIGIBLE, INCONSISTENT})
+# Found when it is read: no record, one that names something else (or two completions), a lost or altered file, a completion
+# that names no submission, or none yet.
+UNRECORDED, CONFLICTING, UNREADABLE, UNLINKED, UNFINISHED = "unrecorded", "conflicting", "unreadable", "unlinked", "unfinished"
+
+
+class Version(NamedTuple):
+    """One contract whose stored bytes were read back and match the digest recorded for it."""
+
+    sha256: str
+    data: bytes
+
+
+class Gap(NamedTuple):
+    """Why a side has no proven version."""
+
+    reason: str
+
+
+Recorded = Union[str, Gap]  # the SHA-256 of a stored version, or why there is none
+
+
+@dataclass(frozen=True)
+class AmendmentRevision:
+    """One authorized amendment Card and the public contract on both sides of it."""
+
+    workstream: str
+    card_id: str
+    repo: Optional[str]
+    unit: Optional[str]  # None: the implicit Unit
+    reason: str
+    decision_id: Optional[str]
+    lifecycle: str  # ``completed`` or ``unfinished``, whatever evidence is left
+    run_id: Optional[int]  # the one completing run
+    original: Union[Version, Gap]
+    result: Union[Version, Gap]
+
+    @property
+    def comparison(self) -> Optional[str]:
+        """``changed`` or ``unchanged``, byte for byte; ``None`` unless both versions are proven."""
+        if isinstance(self.original, Gap) or isinstance(self.result, Gap):
+            return None
+        return "unchanged" if self.original.data == self.result.data else "changed"
+
+
+def encode_record(kind: str, binding: Mapping[str, Any], contract: Recorded) -> bytes:
+    """The private record that binds ``contract`` to ``binding``: its own SHA-256, then one line of JSON."""
+    held = {"gap": contract.reason} if isinstance(contract, Gap) else {"sha256": contract}
+    payload = json.dumps({"schema": _RECORD_SCHEMA, "kind": kind, **binding, "contract": held}, sort_keys=True).encode()
+    return hashlib.sha256(payload).hexdigest().encode() + b"\n" + payload
+
+
+def decode_record(raw: bytes, kind: str, binding: Mapping[str, Any]) -> Recorded:
+    """What a record of ``kind`` made for exactly ``binding`` holds; a `Gap` for an altered record or another binding."""
+    digest, _, payload = raw.partition(b"\n")
+    if hashlib.sha256(payload).hexdigest().encode() != digest:
+        return Gap(UNREADABLE)
+    try:
+        held = json.loads(payload)["contract"]
+        contract = Gap(str(held["gap"])) if "gap" in held else str(held["sha256"])
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return Gap(UNREADABLE)
+    if raw != encode_record(kind, binding, contract):
+        return Gap(CONFLICTING)
+    known = contract.reason in OBSERVED_GAPS if isinstance(contract, Gap) else _SHA256_RE.fullmatch(contract)
+    return contract if known else Gap(UNREADABLE)
+
+
+def submission_name(metadata: Any) -> Optional[str]:
+    """The submission a run's stored completion ``metadata`` (JSON text) names, if any."""
+    try:
+        found = json.loads(metadata)[SUBMISSION_KEY]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
+    return found if isinstance(found, str) and _SUBMISSION_RE.fullmatch(found) else None
+
+
+def _accepted(runs: Sequence[Mapping[str, Any]], submitted: Callable[[str, int], Recorded]) -> tuple[Optional[int], Recorded]:
+    """``(the one completing run, what it handed over)``. Only the run's own outcome proves a completion, and only the
+    submission stored with it says which of the run's handoffs that was."""
+    if not runs:
+        return None, Gap(UNFINISHED)
+    if len(runs) > 1:
+        return None, Gap(CONFLICTING)
+    run_id, name = int(runs[0]["id"]), submission_name(runs[0].get("metadata"))
+    return run_id, Gap(UNLINKED) if name is None else submitted(name, run_id)
+
+
+def judge_amendment(card: Mapping[str, Any], runs: Iterable[Mapping[str, Any]], issued: Recorded,
+                    submitted: Callable[[str, int], Recorded], version: Callable[[str], Optional[bytes]]) -> AmendmentRevision:
+    """The revision of the authorized amendment ``card`` (its identity fields): ``issued`` is its issue record,
+    ``submitted(submission, run id)`` reads a handoff record and ``version(sha256)`` a stored version's bytes."""
+    def side(found: Recorded) -> Union[Version, Gap]:
+        if isinstance(found, Gap):
+            return found
+        data = version(found)
+        return Gap(UNREADABLE) if data is None or hashlib.sha256(data).hexdigest() != found else Version(found, data)
+
+    completed = [run for run in runs if run.get("outcome") == "completed"]
+    run_id, accepted = _accepted(completed, submitted)
+    return AmendmentRevision(**card, lifecycle="completed" if completed else UNFINISHED, run_id=run_id,
+                             original=side(issued), result=side(accepted))
