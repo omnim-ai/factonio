@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import stat
@@ -36,7 +37,10 @@ KEPT = {
     "documents in YAML": b"```yaml\n- a\n---\n- b\n```\n", "indented text": b"```\n    # x\n```\n\n    ## y\n",
     "a rule below a list": b"1. a\n2. b\n---\n- c\n  wrapped\n  twice\n---\n", "a rule below a fence": b"```sh\nx\n```\n---\n",
     "a rule below an indented wrap": b"- a\n    wrapped\n---\n1. b\n   c\n\twrapped\n---\n> d\n    wrapped\n---\n",
-    "a rule below indented code": b"- a\n\ntext\n\n    code\n---\n"}
+    "a rule below indented code": b"- a\n\ntext\n\n    code\n---\n",
+    "a rule below a nested wrap": b"- a\n  - b\n  wrapped\n  2. c\n---\n", "a rule below no title": b"- a\n[x]: /u\n---\n> b\n<span>\n---\n",
+    "an indented fence": b"  ```text\n  - a\n    wrapped\n  b\n  ```\n", "a fence in a list": b"- a\n\n  ```text\n  - b\n  c\n  ```\n",
+    "a list with loose lines": b"- a\nloose\n2. b\nloose\n\n> c\nloose\n"}
 QUOTED = {  # examples whose own text reads like the next section, so nothing tells them from a swallowed one
     "fenced headings": b"````\n```\n## Next\n````\n",
     "shell comments": b"```sh\n# build it\n#!/bin/sh\nmake\n```\n", "front matter": b"```yaml\n---\na: b\n---\n```\n",
@@ -77,6 +81,32 @@ def _wrapped_titles() -> list[bytes]:
     return [BODY + opener + item + b"Implementation\n" + indent + b"details\n" + line + b"\nsecret\n" + closer
             for opener, closer in ((b"", b""), (b"```text\n", b"```\n"), (b"<!--\n", b"-->\n"))
             for item in (b"- item\n", b"> item\n") for indent in (b"    ", b"\t", b"  \t") for line in (b"---", b"===")]
+
+
+WRAPPERS = {"bare": (b"", b""), "fence": (b"```text\n", b"```\n"), "comment": (b"<!--\n", b"-->\n"), "pre": (b"<pre>\n", b"</pre>\n"),
+            "div": (b"<div>\n", b"</div>\n"), **{f"fence after {n}": (b"text\n\n" + b" " * n + b"```text\n", b" " * n + b"```\n") for n in (1, 2, 3)}}
+ENDINGS = (b"2. details", b"<span>", b"[x]: /u")
+
+
+def _absorbed(wrapper: str, item: bytes, more: tuple[bytes, ...], line: bytes) -> bytes:
+    """A title of ``1 + len(more)`` lines, absorbed whole by the list or quote above it."""
+    opener, closer = WRAPPERS[wrapper]
+    return BODY + opener + item + b"\n".join((b"Implementation", *more, line, b"secret\n")) + closer
+
+
+def _reported_titles() -> list[bytes]:
+    return [_absorbed(wrapper, item, (ending,), b"---")
+            for wrapper in ("bare", "fence", "comment") for item in (b"- item\n", b"> item\n") for ending in ENDINGS] + [
+                _absorbed(f"fence after {n}", b"- item\n", (b"    - details",), b"---") for n in (1, 2, 3)]
+
+
+def _titles_of_every_length() -> Iterator[bytes]:
+    lines = (*ENDINGS, b"details", b"10) details", b"2.", b"    details", b"    - details")
+    for length in range(5):
+        tails = itertools.product(lines, repeat=length) if length < 3 else (
+            tuple(lines[(first + step * at) % len(lines)] for at in range(length)) for first in range(len(lines)) for step in (0, 1, 2, 3))
+        for more, wrapper, item, line in itertools.product(tails, WRAPPERS, (b"- item\n", b"> item\n"), (b"---", b"===")):
+            yield _absorbed(wrapper, item, more, line)
 
 
 def _sha(data: bytes) -> str:
@@ -276,6 +306,7 @@ class TestBehaviorAssignment(_Rounds):
             "carriage returns": (b"# T\r\n\r\n", HEADING.replace(b"\n", b"\r\n") + b"- a\r\n\r\n", b"## Next\r\nsecret\r\n"),
             "fenced headings": (b"~~~\n## Goals and acceptance criteria\n~~~\n", HEADING + b"````\n```\n### Next\n````\n", b"## Next\ns"),
             "the first of two": (b"", BODY, HEADING + b"- amended\n"),
+            "next underlined on several lines": (b"", BODY, b"Implementation\n2. details\n---\nsecret\n"),
         }
         for case, (before, span, after) in exact.items():
             with self.subTest(case=case):
@@ -294,6 +325,7 @@ class TestBehaviorAssignment(_Rounds):
             "open fence holding the probe": BODY + b"```\n# End\n",
             "open comment": BODY + b"<!--\n## Technical approach\nsecret\n",
             "quoted end": BODY + b"> ## Technical approach\nsecret\n", "listed end": BODY + b"- ## Technical approach\nsecret\n",
+            "end within an absorbed title": HEADING + b"- a\nImplementation\n2.\ndetails\n---\nsecret\n",
             "NUL": HEADING + b"- a\0\n", "not text": HEADING + b"- \xff\n",
         }
         for case, raw in unsafe.items():
@@ -332,7 +364,7 @@ class TestBehaviorAssignment(_Rounds):
                           TECHNICAL + b"\n<pre>\nnever closed\n"):
                 with self.subTest(quoted=case, later=later), self.assertRaisesRegex(ValueError, HIDES):
                     goals_span(BODY + block + later)
-        for raw in _hidden() + _wrapped_titles():
+        for raw in itertools.chain(_hidden(), _wrapped_titles(), _reported_titles(), _titles_of_every_length()):
             with self.subTest(hidden=raw), self.assertRaisesRegex(ValueError, HIDES):
                 goals_span(raw)
         for edited in (direct.replace(b"Export reports", b"Import reports"), direct.replace(b"Export", b"Import").replace(b"````", b"``````")):
@@ -351,7 +383,7 @@ class TestBehaviorAssignment(_Rounds):
             for raw, reason in ((longer, HIDES), (BODY + b"```\n## Technical approach\nsecret\n", "leaves a code fence or HTML block open"), (hidden[0], HIDES),
                                 (hidden[1], HIDES), (hidden[31], HIDES), (hidden[-1], HIDES), (swallowed, HIDES),
                                 (direct.replace(b"Export reports", b"secret"), HIDES), *((BODY + q, HIDES) for q in QUOTED.values()),
-                                *((raw, HIDES) for raw in _wrapped_titles())):
+                                *((raw, HIDES) for raw in _wrapped_titles() + _reported_titles())):
                 _replace("spec.md", raw)
                 for args in RIGORS.values():
                     refused = _tool(**args)
@@ -366,6 +398,63 @@ class TestBehaviorAssignment(_Rounds):
                     result = _tool(**list(RIGORS.values())[n % 2])
                     assigned_contract(self, result, BODY + block, DOCUMENT)
                     _settle(result)
+
+    def test_a_long_list_is_read_a_fixed_number_of_times(self) -> None:
+        from markdown_it import MarkdownIt
+
+        from factonio.verification.use_cases import goals_span
+
+        reads = []
+        for repeat in (3, 4000):
+            for body in (b"- item\n" * repeat, b"- item\n" + b"continuation\n" * repeat, b"- item\nloose\n" * repeat):
+                with mock.patch.object(MarkdownIt, "parse", autospec=True, side_effect=MarkdownIt.parse) as parse:
+                    self.assertEqual(goals_span(HEADING + body + TECHNICAL), HEADING + body)
+                reads.append(parse.call_count)
+        self.assertEqual(len(set(reads)), 1, reads)
+
+    def test_version_reads_retain_no_descriptor(self) -> None:
+        from factonio.foundation import confined_fs
+        from factonio.foundation.run_files import intact_version
+        from factonio.orchestrator.run_documents import capture_contract
+
+        def held() -> int:
+            return len(os.listdir("/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"))
+
+        with self._home():
+            good, bad = (capture_contract(WS, data, _run_dir() / "spec.md")[0].path for data in (A, B))
+            bad.unlink()
+            bad.mkdir()
+            root, gone = good.parent, good.with_name(f"{LOST}.md")
+            os.mkfifo(root / "pipe")
+            refusals = {bad.name: (IsADirectoryError, False), gone.name: (FileNotFoundError, True),
+                        "pipe": (confined_fs.NotRegularFile, True)}
+            before = held()
+            for _ in range(6):
+                self.assertEqual([intact_version(root, p) for p in (good, bad, gone)], [True, False, False])
+                self.assertEqual(confined_fs.read_confined(root, good.name, 5), A[:5])
+                for name, (kind, absent) in refusals.items():
+                    with self.assertRaises(OSError) as caught:
+                        confined_fs.read_confined(root, name, 5)
+                    self.assertEqual((type(caught.exception), confined_fs.observed_absent(caught.exception)), (kind, absent))
+            for call in ("fdopen", "fstat"):  # wrapping or checking the opened file fails
+                with mock.patch.object(os, call, side_effect=OSError(5, "I/O error")):
+                    self.assertFalse(intact_version(root, good))
+                    with self.assertRaises(OSError):
+                        confined_fs.read_confined(root, good.name, 5)
+            self.assertEqual(held(), before)
+
+            (root / "pipe").unlink()
+            _insert(_row(f"d_{n}", _ts(n), "spawn_verify", workstream=WS, evidence=_receipt(
+                behavior_assignment=_assignment(sha), acceptance_contract=True)) for n, sha in enumerate((_sha(A), _sha(B), LOST)))
+            client, files, counts = _client(), sorted(_run_dir().rglob("*")), []
+            for _ in range(7):
+                page = client.get(f"{API}/v2/trail?workstream={WS}")
+                self.assertEqual(page.status_code, 200, page.text)
+                self.assertEqual({r["id"]: r["evidence"]["behavior_assignment"]["state"] for r in page.json()["items"]},
+                                 {"d_0": "assigned", "d_1": "unavailable", "d_2": "unavailable"})
+                counts.append(held())
+            self.assertEqual(counts[1:], counts[:1] * 6)
+            self.assertEqual(sorted(_run_dir().rglob("*")), files)
 
     def test_assignment_history(self) -> None:
         from factonio.orchestrator.run_documents import capture_contract

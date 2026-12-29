@@ -117,18 +117,69 @@ def _line_offsets(text: str) -> list[int]:
     return [0, *(m.end() for m in LINE_BREAK_RE.finditer(text)), len(text)]
 
 
+def _absorbs_title(text: str, *off: str) -> bool:
+    """Whether a list or quote absorbs a whole underlined title: each line it holds only for want of a blank line above
+    is read again in the block around it, with every line below left as it is, by the parser rules not in ``off``."""
+    from markdown_it import MarkdownIt
+    from markdown_it.rules_block import StateBlock, blockquote, html_block, lheading, list_block, paragraph, reference
+
+    absorbed: list[int] = []
+    found: list[int] = []
+
+    def starts_title(state: StateBlock, line: int) -> bool:
+        whole, at = state.lineMax, state.line
+        state.lineMax = line + 1  # this line alone, so a long run of them is read once
+        other = state.is_code_block(line) or any(rule(state, line, line + 1, False) for name, rule in (
+            ("html_block", html_block), ("reference", reference)) if name not in off)
+        state.lineMax, state.line = whole, at
+        return not other
+
+    def leaf(rule: Callable[..., bool]) -> Callable[..., bool]:
+        def run(state: StateBlock, start: int, end: int, silent: bool) -> bool:
+            done = rule(state, start, end, silent)
+            if done and not silent:
+                absorbed.extend(n for n in range(start + 1, state.line) if state.sCount[n] < state.blkIndent)
+            return done
+        return run
+
+    def container(rule: Callable[..., bool]) -> Callable[..., bool]:
+        def run(state: StateBlock, start: int, end: int, silent: bool) -> bool:
+            done = rule(state, start, end, silent)
+            if done and not silent:
+                here = [n for n in absorbed if n >= start and state.sCount[n] >= state.blkIndent]
+                absorbed[:] = [n for n in absorbed if n < start or state.sCount[n] < state.blkIndent]
+                titles = [n for n in here if starts_title(state, n)]
+                kind, at = state.parentType, state.line
+                # A title that runs into the next candidate is found from there, so no line is read once per candidate.
+                found.extend(n for n, stop in zip(titles, [*(n + 1 for n in titles[1:]), end], strict=False)
+                             if lheading(state, n, stop, False))
+                state.parentType, state.line = kind, at
+            return done
+        return run
+
+    md = MarkdownIt("commonmark").disable([*off, "inline"])
+    md.block.ruler.at("paragraph", leaf(paragraph))
+    md.block.ruler.at("reference", leaf(reference))
+    md.block.ruler.at("list", container(list_block), {"alt": ["paragraph", "reference", "blockquote"]})
+    md.block.ruler.at("blockquote", container(blockquote), {"alt": ["paragraph", "reference", "blockquote", "list"]})
+    md.parse(text)
+    return bool(found)
+
+
 def _holds_section(held: str) -> bool:
     """Whether any line inside a code fence or HTML block would start a level-1 or level-2 section if a closing marker
     were missing somewhere before it: nested fences, HTML, lists and quotes never hide one."""
-    return any(h.level <= 2 for text in (held, *(starts.sub("***\n", held) for starts in _LINE_STARTS))
-               for h in markdown_headings(text, "fence", "html_block", "inline"))
+    return _absorbs_title(held, "fence", "html_block") or any(
+        h.level <= 2 for text in (held, *(starts.sub("***\n", held) for starts in _LINE_STARTS))
+        for h in markdown_headings(text, "fence", "html_block", "inline"))
 
 
-def _may_swallow_section(text: str, start: int, stop: int) -> bool:
-    """Whether these lines of ``text``, from the Goals heading to the end of its section, may hold the start of another:
-    in a code fence or HTML block (`_holds_section`), or as an underlined title a list or quote absorbs because no blank
-    line precedes it. Nothing tells a quoted heading from a swallowed one, except in the fence holding exactly the
-    request the document records."""
+def _may_swallow_section(text: str, start: int, stop: int, closed: int) -> bool:
+    """Whether these lines of ``text``, from the Goals heading to the end of its section, may hold the start of another
+    (the heading ending it runs from ``stop`` to ``closed`` and may be only the rest of a title begun above): in a code
+    fence or HTML block (`_holds_section`), or as an underlined title a list or quote absorbs because no blank line
+    precedes it. Nothing tells a quoted heading from a swallowed one, except in the fence holding exactly the request
+    the document records."""
     from markdown_it import MarkdownIt
 
     offsets = _line_offsets(text)
@@ -137,10 +188,14 @@ def _may_swallow_section(text: str, start: int, stop: int) -> bool:
         held = text[offsets[block.map[0] + 1]:offsets[block.map[1] - 1]].removesuffix("\n")
         return text.startswith(REQUEST_RECORD.format(hashlib.sha256(held.encode("utf-8")).hexdigest()) + "\n")
 
+    def as_written(block: Any) -> str:  # `content` lacks the indentation of the block, which can change what a line is
+        return LINE_BREAK_RE.sub("\n", text[offsets[block.map[0] + (block.type == "fence")]:offsets[block.map[1]]])
+
     span = LINE_BREAK_RE.sub("\n", text[offsets[start]:offsets[stop]])
-    if any(sum(h.level <= 2 for h in markdown_headings(starts.sub("\n", span))) > 1 for starts in _LINE_STARTS):
+    if _absorbs_title(text[offsets[start]:offsets[closed]]) \
+            or any(sum(h.level <= 2 for h in markdown_headings(starts.sub("\n", span))) > 1 for starts in _LINE_STARTS):
         return True
-    return any(_holds_section(tok.content) and (tok.type == "html_block" or not recorded(tok))
+    return any((_holds_section(tok.content) or _holds_section(as_written(tok))) and (tok.type == "html_block" or not recorded(tok))
                for tok in MarkdownIt("commonmark").parse(text)
                if tok.type in ("fence", "html_block") and tok.map and start <= tok.map[0] < stop)
 
@@ -173,7 +228,8 @@ def goals_span(raw: bytes) -> bytes:
         raise ValueError(f"the end of its `## {GOALS_TITLE}` section is not certain")
     if not after and not _ends_open_text(span):
         raise ValueError(f"its `## {GOALS_TITLE}` section leaves a code fence or HTML block open")
-    if _may_swallow_section(text, goals.start, after[0].start if after else len(offsets) - 1):
+    stop, closed = (after[0].start, after[0].stop) if after else (len(offsets) - 1,) * 2
+    if _may_swallow_section(text, goals.start, stop, closed):
         raise ValueError(f"its `## {GOALS_TITLE}` section may hold the start of the next section: a line in a code fence, "
                          "HTML block, list or quote reads as a level-1 or level-2 heading. Supply the public contract as "
                          "`acceptance.md`, or remove that line")
