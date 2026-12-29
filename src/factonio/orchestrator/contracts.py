@@ -249,6 +249,21 @@ def contract_journey_lines(hooks: list[dict[str, Any]], *, forbid_holdout: bool 
     return [*lines, *footer, JOURNEY_BLIND_LINE if not (withheld or invalid) else JOURNEY_RULE]
 
 
+INVENTORY_DECISION_RULE = (
+    "Inventory conflicts: use a cohesive, covered option within scope if one exists; it needs no owner question. If an "
+    "inventory limit (for example, a required check that covers only listed sources) means passing would otherwise "
+    "split, duplicate or misplace a decision, lose coverage or force an unapproved compromise, ask first. A no-edit "
+    "limit restricts editing, not asking. Record `factonio_request_intervention(kind=\"decision\")` with the failing check, the smallest "
+    "exact inventory change, its impact, an alternative with its consequences, and your recommendation with its reason; "
+    "then call `kanban_block(kind=\"needs_input\")` in this run. A comment, a PR tradeoff or a generic blocker does not "
+    "ask, and a weaker check is never an option to offer. Without explicit owner permission for these exact terms, "
+    "neither edit the inventory nor work around it: respect a refusal, read silence as no permission, and ask anew if "
+    "the terms change. Permission already given holds within its scope; do not ask for it again. No agent approves. A "
+    "Retry, an unblock or an unchanged command digest is not edit permission. Edit permission is not the owner-only "
+    "approval to execute Harness commands where that is required; validate-only and already authorized checks need no "
+    "new grant.")
+
+
 def render_impl_verification_contract(
     info: Mapping[str, Any],
     formal_entries: list[FormalContractEntry],
@@ -290,6 +305,7 @@ def render_impl_verification_contract(
         "Before opening or updating the PR (and after every fix round), both validate-only pre-flight commands pass "
         "from the worktree root (neither needs owner approval); fix every failure:",
         shell_block("\n".join(IMPL_PREFLIGHT_COMMANDS)).rstrip("\n"),
+        INVENTORY_DECISION_RULE,
         run_checks + "Never run `hermes factonio harness approve`: it is owner-only, and Mechanical "
         "Verification runs the approved hooks after push.",
         "A failing required hook or a non-clean audit (gate loosening, uncovered changes, stale formal specs) "
