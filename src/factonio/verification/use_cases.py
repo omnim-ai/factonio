@@ -361,6 +361,7 @@ _LISTED = r"\s*[,&/+]\s*|\s+and\s+"
 # "Unit name", "Unit 1", "Unit 1 name" or "Units one and two"; the names in code marks; a name in code marks as the label.
 _UNIT_RE = re.compile(rf"\bunits?\s+(?:(\d+)(?:\s+|\Z))?({_NAME}(?:(?:{_LISTED}){_NAME})*)?", re.IGNORECASE)
 _UNIT_CODE_RE = re.compile(rf"\bunits?[\s:]+(?:\d+\s+)?`{_NAME}`(?:(?:{_LISTED})`{_NAME}`)*", re.IGNORECASE)
+_CODE_RE = re.compile(r"`[\[(\s]*([^`\])\s]*)[\])\s]*`")
 _CODE_LABEL_RE = re.compile(rf"\W*?`{_NAME}`[\s*_]*(?:[:—–]|-\s|\Z)")
 _CONTRACT_DIGEST_RE = re.compile(r"^- Acceptance Contract SHA-256: `([0-9a-f]{64})`", re.MULTILINE)
 
@@ -490,26 +491,25 @@ def _parts(text: str) -> list[str]:
 
 
 class _Scope(NamedTuple):
-    named: set[str]  # the known Units it names as identifiers
+    named: set[str]  # the known Units it names
     labelled: bool  # whether it is labelled for some Unit at all
-    rest: list[str]  # its parts without those identifiers: only these can title a section
+    rest: list[str]  # its parts without the known names marked as such: only these can title a section
+
+
+def _unit_names(found: re.Match[str]) -> set[str]:
+    return {found[1] or "", *re.findall(_NAME, (found[2] or "").lower())}
 
 
 def _unit_scope(text: str, units: frozenset[str]) -> _Scope:
-    """What a heading or label says about Units. An identifier stands alone in its part or follows "Unit"; the same word in
-    running text is only a topic."""
-    named, rest = set[str](), list[str]()
-    labelled = bool(_UNIT_CODE_RE.search(text) or _CODE_LABEL_RE.match(text))
-    for part in _parts(text):
-        left = part
-        for found in _UNIT_RE.finditer(part):
-            known = units & {found[1], *re.findall(_NAME, (found[2] or "").lower())}
-            named |= known
-            left = left.replace(found[0], "", 1) if known else left
-            labelled |= found.start() == 0 and (found[1] is not None or found[2] is not None and found.end() == len(part))
-        named |= units & {part}
-        rest += [] if part in units else [left.strip()]
-    return _Scope(named, labelled, rest)
+    """What a heading or label says about Units. A name stands alone in its part or follows "Unit"; the same word in running
+    text is only a topic. In code marks or after "Unit" it is certainly a name; a bare one may still title a section."""
+    parts = _parts(text)
+    found = [(m, part) for part in parts for m in _UNIT_RE.finditer(part)]
+    labelled = any(m.start() == 0 and (m[1] is not None or m[2] is not None and m.end() == len(part)) for m, part in found)
+    unmarked = _CODE_RE.sub(lambda m: "``" if m[1] in units else m[0], text)
+    return _Scope(set(units & {*parts, *(name for m, _ in found for name in _unit_names(m))}),
+                  labelled or bool(_UNIT_CODE_RE.search(text) or _CODE_LABEL_RE.match(text)),
+                  [_UNIT_RE.sub(lambda m: "" if units & _unit_names(m) else m[0], part).strip() for part in _parts(unmarked)])
 
 
 def _in_scope(box: _Box, unit: Optional[str], units: frozenset[str]) -> bool:
