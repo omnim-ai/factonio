@@ -28,6 +28,46 @@ B = b"## Goals and acceptance criteria\n- B keeps the header\n"
 HEADING = b"## Goals and acceptance criteria\n"
 SPEC_GOALS = HEADING + b"\n- The fixture's change behaves.\n"  # what `write_spec` writes below its title
 RIGORS: dict[str, dict[str, Any]] = {"standard": {}, "high": {"rigor": "high", "panel_models": TWO_VENDORS}}
+BODY = HEADING + b"- a\n\n### Use cases\n- b  \n\n"
+TECHNICAL = b"## Technical approach\nsecret\n\n```python\n# x\nprint(1)\n```\n"
+KEPT = {
+    "a comment": b"<!-- note\nkept -->\n", "preformatted": b"<pre>\nrow 1\n</pre>\n",
+    "shell": b"```sh\n#!/bin/sh\n#build\nmake\n```\n", "a lower heading": b"````markdown\n### Totals\n```sh\nx\n```\n````\n",
+    "documents in YAML": b"```yaml\n- a\n---\n- b\n```\n", "indented text": b"```\n    # x\n```\n\n    ## y\n",
+    "a rule below a list": b"1. a\n2. b\n---\n- c\n  wrapped\n  twice\n---\n", "a rule below a fence": b"```sh\nx\n```\n---\n"}
+QUOTED = {  # examples whose own text reads like the next section, so nothing tells them from a swallowed one
+    "fenced headings": b"````\n```\n## Next\n````\n",
+    "shell comments": b"```sh\n# build it\n#!/bin/sh\nmake\n```\n", "front matter": b"```yaml\n---\na: b\n---\n```\n",
+    "a quoted document": b"```markdown\n# Report\n\n## Totals\n```\n", "a longer fence": b"````\n## Technical approach\n```sh\nx\n```\n````\n",
+    "a longer document fence": b"````markdown\n## Technical approach\n```sh\nx\n```\n````\n",
+    "longer shell comments": b"````sh\n# build\nmake\n````\n", "a longer tilde fence": b"~~~~\n## Rollout\n~~~sh\nx\n~~~\n~~~~\n"}
+HIDES = "may hold the start of the next section.*Supply the public contract as `acceptance.md`"
+FULL = b"```sh\nls\n```\n"
+
+
+def _hidden() -> list[bytes]:
+    """Specifications whose Goals section swallows the start of the next one."""
+    hidden = [BODY + opener + b"\nx\n\n" + section + b"secret\n\n" + closer + rollout
+              for rollout in (b"", b"\n## Rollout\nsecret\n")
+              for opener, section, closer in (
+                  (b"```sh", b"## Technical approach\n", b"```python\nprint(1)\n```\n"),
+                  (b"```sh", b"## Technical approach\n", b"```\n"), (b"```", b"## Design notes\n", b"```\n"),
+                  (b"```sh", b"Technical approach\n---\n", b"```\n"), (b"```sh", b"# Appendix\n", b"```python\nprint(1)\n```\n"),
+                  (b"```text", b"## Technical approach\n", b"```\n"), (b"````", b"## Design\n", b"````python\nprint(1)\n````\n"),
+                  (b"````sh", b"## Technical approach\n", b"````\n"), (b"````", b"## Technical approach\n", b"````\n"),
+                  (b"````sh", b"## Technical approach\n", b"```python\nprint(1)\n```\n````\n"),
+                  (b"~~~~sh", b"## Design\n", b"~~~~\n"), (b"~~~", b"## Technical approach\n", b"~~~python\nprint(1)\n~~~\n"),
+                  (b"~~~sh", b"## Technical approach\n", b"~~~\n"), (b"<!--", b"## Technical approach\n", b"-->\n"),
+                  (b"<pre>", b"## Technical approach\n", b"</pre>\n"), (b"<!-- a", b"Technical approach\n---\n", b"-->\n"))]
+    shorter = b"```sh\n"
+    hidden += [BODY + opener + b"\n" + above + section + b"secret\n" + below + b"````\n"
+               for opener in (b"````", b"````markdown", b"````text", b"````sh")
+               for above, below in ((b"", shorter), (shorter, b""), (b"", FULL), (FULL, b""), (b"- a\n", b""), (b"<!--\n", b""))
+               for section in (b"## Technical approach\n", b"# Appendix\n", b"Implementation details\n---\n", b"Appendix\n===\n",
+                               b"Implementation\ndetails\n  ---\n", b"  ## Notes\n", b"##\n")]
+    hidden += [HEADING + item + b"Implementation details\n" + line + b"\nsecret\n"  # absorbed by the item above it
+               for item in (b"- a\n", b"1. a\n   b\n", b"> a\n", b"- a\nThe\n  ") for line in (b"---", b"===")]
+    return hidden + [raw.replace(b"\n", b"\r\n") for raw in hidden]
 
 
 def _sha(data: bytes) -> str:
@@ -219,55 +259,32 @@ class TestBehaviorAssignment(_Rounds):
         from factonio.orchestrator.run_documents import render_direct_spec
         from factonio.verification.use_cases import goals_span
 
-        body = HEADING + b"- a\n\n### Use cases\n- b  \n\n"
         exact = {
-            "next level two": (b"# T\n\n", body, b"## Technical approach\nsecret\n"),
-            "next level one": (b"intro\n", body, b"# Appendix\nsecret\n"),
-            "next underlined": (b"", body, b"Technical approach\n---\nsecret\n"),
+            "next level two": (b"# T\n\n", BODY, b"## Technical approach\nsecret\n"),
+            "next level one": (b"intro\n", BODY, b"# Appendix\nsecret\n"),
+            "next underlined": (b"", BODY, b"Technical approach\n---\nsecret\n"),
             "end of file": (b"# T\n", HEADING + b"- no newline", b""),
             "carriage returns": (b"# T\r\n\r\n", HEADING.replace(b"\n", b"\r\n") + b"- a\r\n\r\n", b"## Next\r\nsecret\r\n"),
-            "fenced headings": (b"~~~\n## Goals and acceptance criteria\n~~~\n", HEADING + b"````\n```\n## Next\n````\n", b"## Next\ns"),
-            "the first of two": (b"", body, HEADING + b"- amended\n"),
+            "fenced headings": (b"~~~\n## Goals and acceptance criteria\n~~~\n", HEADING + b"````\n```\n### Next\n````\n", b"## Next\ns"),
+            "the first of two": (b"", BODY, HEADING + b"- amended\n"),
         }
         for case, (before, span, after) in exact.items():
             with self.subTest(case=case):
                 self.assertEqual(goals_span(before + span + after), span)
-        kept = {
-            "shell comments": b"```sh\n# build it\n#!/bin/sh\nmake\n```\n", "front matter": b"```yaml\n---\na: b\n---\n```\n",
-            "a quoted document": b"```markdown\n# Report\n\n## Totals\n```\n", "a longer fence": b"````\n## Technical approach\n```sh\nx\n```\n````\n",
-            "a longer document fence": b"````markdown\n## Technical approach\n```sh\nx\n```\n````\n",
-            "longer shell comments": b"````sh\n# build\nmake\n````\n", "a longer tilde fence": b"~~~~\n## Rollout\n~~~sh\nx\n~~~\n~~~~\n", "a comment": b"<!-- note\nkept -->\n",
-            "preformatted": b"<pre>\nrow 1\n</pre>\n"}
-        technical = b"## Technical approach\nsecret\n\n```python\n# x\nprint(1)\n```\n"
-        for case, block in kept.items():
+        for case, block in KEPT.items():
             for later in (b"", b"\n## Rollout\nsecret\n", b"\n```sh\nnever closed\n", b"\n<pre>\nnever closed\n"):
                 with self.subTest(kept=case, later=later):  # nothing past the section decides it
-                    self.assertEqual(goals_span(body + block + technical + later), body + block)
-        hidden = [body + opener + b"\nx\n\n" + section + b"secret\n\n" + closer + rollout
-                  for rollout in (b"", b"\n## Rollout\nsecret\n")
-                  for opener, section, closer in (
-                      (b"```sh", b"## Technical approach\n", b"```python\nprint(1)\n```\n"),
-                      (b"```sh", b"## Technical approach\n", b"```\n"), (b"```", b"## Design notes\n", b"```\n"),
-                      (b"```sh", b"Technical approach\n---\n", b"```\n"), (b"```sh", b"# Appendix\n", b"```python\nprint(1)\n```\n"),
-                      (b"```text", b"## Technical approach\n", b"```\n"), (b"````", b"## Design\n", b"````python\nprint(1)\n````\n"),
-                      (b"````sh", b"## Technical approach\n", b"````\n"), (b"````", b"## Technical approach\n", b"````\n"),
-                      (b"````sh", b"## Technical approach\n", b"```python\nprint(1)\n```\n````\n"),
-                      (b"~~~~sh", b"## Design\n", b"~~~~\n"), (b"~~~", b"## Technical approach\n", b"~~~python\nprint(1)\n~~~\n"),
-                      (b"~~~sh", b"## Technical approach\n", b"~~~\n"), (b"<!--", b"## Technical approach\n", b"-->\n"),
-                      (b"<pre>", b"## Technical approach\n", b"</pre>\n"), (b"<!-- a", b"Technical approach\n---\n", b"-->\n"))]
-        for raw in hidden:
-            with self.subTest(hidden=raw), self.assertRaisesRegex(ValueError, "may hold the start of the next section"):
-                goals_span(raw)
+                    self.assertEqual(goals_span(BODY + block + TECHNICAL + later), BODY + block)
         coinciding = b"- a\n\n### factonio-end-of-section\n"
         self.assertEqual(goals_span(HEADING + coinciding + b"## Technical approach\nsecret\n"), HEADING + coinciding)
         unsafe = {
-            "missing": b"# T\n- a\n", "fenced only": b"```\n" + body + b"```\n", "quoted only": b"> " + HEADING + b"> - a\n",
-            "another level": b"#" + body, "empty": HEADING + b" \n\n## Next\nsecret\n", "nothing after": HEADING,
-            "open fence": body + b"```\n## Technical approach\nsecret\n",
+            "missing": b"# T\n- a\n", "fenced only": b"```\n" + BODY + b"```\n", "quoted only": b"> " + HEADING + b"> - a\n",
+            "another level": b"#" + BODY, "empty": HEADING + b" \n\n## Next\nsecret\n", "nothing after": HEADING,
+            "open fence": BODY + b"```\n## Technical approach\nsecret\n",
             "open fence after a coinciding heading": HEADING + coinciding + b"```\n## Technical approach\nsecret\n",
-            "open fence holding the probe": body + b"```\n# End\n",
-            "open comment": body + b"<!--\n## Technical approach\nsecret\n",
-            "quoted end": body + b"> ## Technical approach\nsecret\n", "listed end": body + b"- ## Technical approach\nsecret\n",
+            "open fence holding the probe": BODY + b"```\n# End\n",
+            "open comment": BODY + b"<!--\n## Technical approach\nsecret\n",
+            "quoted end": BODY + b"> ## Technical approach\nsecret\n", "listed end": BODY + b"- ## Technical approach\nsecret\n",
             "NUL": HEADING + b"- a\0\n", "not text": HEADING + b"- \xff\n",
         }
         for case, raw in unsafe.items():
@@ -292,19 +309,53 @@ class TestBehaviorAssignment(_Rounds):
                     result = _tool()
                     assigned_contract(self, result, expected, source)
                     _settle(result)
+        self._refuses_ambiguous_sections(direct)
+
+    def _refuses_ambiguous_sections(self, direct: bytes) -> None:
+        from factonio.orchestrator.run_documents import render_direct_spec
+        from factonio.verification.use_cases import goals_span
+
+        fenced = b"~~~\n## Goals and acceptance criteria\n~~~\n" + HEADING + QUOTED["fenced headings"] + b"## Next\ns"
+        with self.assertRaisesRegex(ValueError, HIDES):
+            goals_span(fenced)
+        for case, block in QUOTED.items():
+            for later in (b"", TECHNICAL, TECHNICAL + b"\n## Rollout\nsecret\n", TECHNICAL + b"\n```sh\nnever closed\n",
+                          TECHNICAL + b"\n<pre>\nnever closed\n"):
+                with self.subTest(quoted=case, later=later), self.assertRaisesRegex(ValueError, HIDES):
+                    goals_span(BODY + block + later)
+        for raw in _hidden():
+            with self.subTest(hidden=raw), self.assertRaisesRegex(ValueError, HIDES):
+                goals_span(raw)
+        for edited in (direct.replace(b"Export reports", b"Import reports"), direct.replace(b"Export", b"Import").replace(b"````", b"``````")):
+            with self.assertRaisesRegex(ValueError, HIDES):  # nor does a longer fence keep an edited request
+                goals_span(edited)
+        large = render_direct_spec("## Part\n- row {} [a](b) `c`\n".format("x" * 1000) * 1100, title="Rows", mode="quick", workstream=WS).encode()
+        self.assertEqual(goals_span(large), large[large.index(HEADING):large.rindex(b"## Provenance\n")])
+        with self.assertRaisesRegex(ValueError, HIDES):
+            goals_span(large.replace(b"row", b"line", 1))
+        with self._home():
             _replace("acceptance.md", b"")
             before = _board(), _rows(), _versions()
-            hides = "may hold the start of the next section"
-            longer = body + b"````sh\nls\n\n## Technical approach\nsecret\n````\n\n## Rollout\nsecret\n"
-            for raw, reason in ((longer, hides), (unsafe["open fence"], "leaves a code fence or HTML block open"), (hidden[0], hides),
-                                (hidden[1], hides), (hidden[-1], hides)):
+            longer = BODY + b"````sh\nls\n\n## Technical approach\nsecret\n````\n\n## Rollout\nsecret\n"
+            swallowed = BODY + b"````markdown\n" + FULL + b"# Appendix\nsecret\n````\n"
+            hidden = _hidden()
+            for raw, reason in ((longer, HIDES), (BODY + b"```\n## Technical approach\nsecret\n", "leaves a code fence or HTML block open"), (hidden[0], HIDES),
+                                (hidden[1], HIDES), (hidden[31], HIDES), (hidden[-1], HIDES), (swallowed, HIDES),
+                                (direct.replace(b"Export reports", b"secret"), HIDES), *((BODY + q, HIDES) for q in QUOTED.values())):
                 _replace("spec.md", raw)
                 for args in RIGORS.values():
                     refused = _tool(**args)
                     self.assertFalse(refused["ok"])
-                    self.assertIn(reason, refused["error"])
+                    self.assertRegex(refused["error"], reason)
                     self.assertNotIn("secret", json.dumps(refused))
             self.assertEqual((_board(), _rows(), _versions()), before)
+            for n, (case, block) in enumerate(QUOTED.items()):  # each example is still a contract through its own document
+                with self.subTest(dedicated=case):
+                    _replace("spec.md", BODY + block)
+                    _replace("acceptance.md", BODY + block)
+                    result = _tool(**list(RIGORS.values())[n % 2])
+                    assigned_contract(self, result, BODY + block, DOCUMENT)
+                    _settle(result)
 
     def test_assignment_history(self) -> None:
         from factonio.orchestrator.run_documents import capture_contract

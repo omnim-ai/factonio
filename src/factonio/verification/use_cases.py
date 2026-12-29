@@ -44,11 +44,12 @@ class Heading(NamedTuple):
     nested: bool = False  # inside a block quote or list item
 
 
-def markdown_headings(text: str) -> list[Heading]:
-    """Every heading the CommonMark parser reports, in document order. Raises `ImportError` without markdown-it-py."""
+def markdown_headings(text: str, *off: str) -> list[Heading]:
+    """Every heading the CommonMark parser reports, in document order, with the parser rules ``off`` disabled. Raises
+    `ImportError` without markdown-it-py."""
     from markdown_it import MarkdownIt
 
-    tokens = MarkdownIt("commonmark").parse(text)
+    tokens = MarkdownIt("commonmark").disable(list(off)).parse(text)
     return [Heading(int(tok.tag[1:]), tok.map[0], tok.map[1], tokens[i + 1].content, tok.level > 0)
             for i, tok in enumerate(tokens) if tok.type == "heading_open" and tok.map]
 
@@ -105,11 +106,8 @@ _ROUND_KEYS = frozenset({*CODE_TASK_KEYS, *_BEHAVIOR_CARD_KEYS, "panel_lanes", "
 
 # The first line of a direct Build Specification: the digest of the request its Goals fence holds.
 REQUEST_RECORD = "<!-- factonio direct-build request sha256:{} -->"
-_SPEC_SECTIONS = ("non-goals", "technical approach", "verification commands", "task dag", "verification gap analysis",
-                  "provenance")
-_MARKED_RE = re.compile(r"^ {0,3}(#{1,2})(?=[ \t]|$)(.*)$", re.MULTILINE)
-_UNDERLINED_RE = re.compile(rf"^ {{0,3}}(?:{'|'.join(_SPEC_SECTIONS)})[ \t]*\n {{0,3}}(?:-+|=+)[ \t]*$", re.MULTILINE | re.IGNORECASE)
-_DOCUMENT_INFO = frozenset({"text", "markdown", "md"})  # what a fence that quotes a document says it holds
+# The start of every line but a heading underline: a break put there keeps a list or quote from absorbing a title.
+_LINE_START_RE = re.compile(r"^(?! {0,3}(?:-+|=+)[ \t]*$)", re.MULTILINE)
 
 
 def _line_offsets(text: str) -> list[int]:
@@ -117,28 +115,18 @@ def _line_offsets(text: str) -> list[int]:
     return [0, *(m.end() for m in LINE_BREAK_RE.finditer(text)), len(text)]
 
 
-def _may_hide_section(block: Any) -> bool:
-    """Whether a closed code fence or HTML block may be one the author left open, so that it holds the start of the next
-    section and closed only on a later block's marker. Shell ``#`` comments are no such sign, nor are the headings of a
-    quoted document: a fence that says so, or a longer one around a shorter fence."""
-    marked, underlined = _MARKED_RE.findall(block.content), _UNDERLINED_RE.search(block.content)
-    if not marked and not underlined:
-        return False
-    if block.type == "html_block":
-        return True
-    mark, info = block.markup[0], block.info.strip().lower()
-    inner = re.findall(rf"^ {{0,3}}({mark}{{3,}})", block.content, re.MULTILINE)
-    if inner and info in {"", *_DOCUMENT_INFO}:
-        return any(len(run) >= len(block.markup) for run in inner)  # a fence never holds an opening marker of its own length
-    return bool(inner or underlined) or any(
-        marks == "##" and (info not in _DOCUMENT_INFO or title.strip(" \t#").lower() in _SPEC_SECTIONS)
-        for marks, title in marked)
+def _holds_section(held: str) -> bool:
+    """Whether any line inside a code fence or HTML block would start a level-1 or level-2 section if a closing marker
+    were missing somewhere before it: nested fences, HTML, lists and quotes never hide one."""
+    return any(h.level <= 2 for text in (held, _LINE_START_RE.sub("***\n", held))
+               for h in markdown_headings(text, "fence", "html_block", "inline"))
 
 
-def _certain_blocks(text: str, start: int, stop: int) -> bool:
-    """Whether every code fence and HTML block between these lines of ``text`` ends where its author meant it to, as far
-    as `_may_hide_section` can tell: its text cannot tell a quoted document, or only ``#`` lines, from a section swallowed
-    the same way. A fence holding exactly the request the document records is certain."""
+def _may_swallow_section(text: str, start: int, stop: int) -> bool:
+    """Whether these lines of ``text``, from the Goals heading to the end of its section, may hold the start of another:
+    in a code fence or HTML block (`_holds_section`), or as an underlined title a list or quote absorbs because no blank
+    line precedes it. Nothing tells a quoted heading from a swallowed one, except in the fence holding exactly the
+    request the document records."""
     from markdown_it import MarkdownIt
 
     offsets = _line_offsets(text)
@@ -147,9 +135,12 @@ def _certain_blocks(text: str, start: int, stop: int) -> bool:
         held = text[offsets[block.map[0] + 1]:offsets[block.map[1] - 1]].removesuffix("\n")
         return text.startswith(REQUEST_RECORD.format(hashlib.sha256(held.encode("utf-8")).hexdigest()) + "\n")
 
-    blocks = [tok for tok in MarkdownIt("commonmark").parse(text)
-              if tok.type in ("fence", "html_block") and tok.map and start <= tok.map[0] < stop]
-    return not any(_may_hide_section(b) and (b.type == "html_block" or not recorded(b)) for b in blocks)
+    span = LINE_BREAK_RE.sub("\n", text[offsets[start]:offsets[stop]])
+    if sum(h.level <= 2 for h in markdown_headings(_LINE_START_RE.sub("\n", span))) > 1:
+        return True
+    return any(_holds_section(tok.content) and (tok.type == "html_block" or not recorded(tok))
+               for tok in MarkdownIt("commonmark").parse(text)
+               if tok.type in ("fence", "html_block") and tok.map and start <= tok.map[0] < stop)
 
 
 def _ends_open_text(span: str) -> bool:
@@ -162,8 +153,8 @@ def _ends_open_text(span: str) -> bool:
 def goals_span(raw: bytes) -> bytes:
     """The exact bytes of the first top-level ``## Goals and acceptance criteria`` of a Specification, heading included,
     up to the next level-1 or level-2 heading or the end of the file. ``ValueError`` when that span is missing, empty or
-    not certain: a quoted or listed heading could end it, or a code fence or HTML block left open holds what follows, to
-    the end of the file or up to a later block's marker.
+    not certain: a quoted or listed heading could end it, a code fence or HTML block is left open, or a line in it may
+    start another section (`_may_swallow_section`).
     Raises `ImportError` without markdown-it-py."""
     text = raw.decode("utf-8")
     headings = [h for h in markdown_headings(text) if h.level <= 2]
@@ -180,9 +171,10 @@ def goals_span(raw: bytes) -> bytes:
         raise ValueError(f"the end of its `## {GOALS_TITLE}` section is not certain")
     if not after and not _ends_open_text(span):
         raise ValueError(f"its `## {GOALS_TITLE}` section leaves a code fence or HTML block open")
-    if not _certain_blocks(text, goals.start, after[0].start if after else len(offsets)):
-        raise ValueError(f"a code fence or HTML block of its `## {GOALS_TITLE}` section may hold the start of the next "
-                         "section: close it, mark a fence that quotes a document `markdown`, or supply `acceptance.md`")
+    if _may_swallow_section(text, goals.start, after[0].start if after else len(offsets) - 1):
+        raise ValueError(f"its `## {GOALS_TITLE}` section may hold the start of the next section: a line in a code fence, "
+                         "HTML block, list or quote reads as a level-1 or level-2 heading. Supply the public contract as "
+                         "`acceptance.md`, or remove that line")
     return span.encode("utf-8")
 
 
