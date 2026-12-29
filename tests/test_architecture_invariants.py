@@ -1363,7 +1363,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "decision_host_page", "decision_host_dashboard", "decision_host_desktop", "resource_status", "orchestrator_tool_calls"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard", "v2_interventions",
               "mechanical_verify_live_progress", "v2_foundation", "v2_insights", "insights_observation",
-              "insights_performance_summary", "insights_performance_detail", "insights_hook_isolation",
+              "insights_performance_summary", "insights_performance_detail", "insights_hook_isolation", "report_build_charges",
               "v2_taxonomy", "v2_repos_policy", "v2_trail_ledger", "v2_workstreams", "v2_inbox", "v2_evidence_draft",
               "v2_unit_rail", "projection_store", "v2_specialists", "v2_workstream_pause", "v2_live_reads", "recheck_snapshot",
               "v2_retry_history", "v2_retry_rounds", "v2_retry_limit", "v2_workstreams_dependencies", "ci_snapshot_freshness", "v2_ci_freshness",

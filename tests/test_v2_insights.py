@@ -169,6 +169,19 @@ class TestCardFacts(unittest.TestCase):
                        if f.kind == "unit")
         self.assertEqual(units, [Fact("unit", 300_000, "ws-b", 2.0), Fact("unit", 500_000, "ws-a", 1.0)])
 
+    def test_the_passes_among_the_cards_decide_a_charge_nobody_supplied(self):
+        for name, ended, selected, executions in (("timely, in the same second", 100.0, "", 1.0), ("a second late", 101.0, "", 2.0),
+                                                  ("selected findings", 100.0, "- Selected findings: `t_x#1`\n", 2.0)):
+            tasks = [self._task("b1", "[build] a", "factonio:build", created=10.0, body=_unit_body("u1")),
+                     self._task("c1", "[verify:code] a", "factonio:verify-code", created=20.0, body=_unit_body("u1")),
+                     self._task("v1", "[verify:behavior] a", "factonio:verify-behavior", created=20.0, body=_unit_body("u1")),
+                     self._task("b2", "[build] a again", "factonio:build", created=100.0, body=_unit_body("u1") + selected)]
+            done = {"started_at": 90.0, "ended_at": ended, "outcome": "completed", "metadata": json.dumps({"verdict": "pass"})}
+            runs = {"b1": [{**done, "ended_at": 15.0, "started_at": 11.0, "metadata": "{}"}], "c1": [done], "v1": [done]}
+            with self.subTest(name):
+                units = [f for f in insights.card_facts(iter(tasks), runs) if f.kind == "unit"]
+                self.assertEqual(units, [Fact("unit", 10_000, "ws-a", executions)])
+
     def test_bad_timestamps_never_date_a_fact(self):
         for bad in (None, True, "5", float("nan"), float("inf")):
             task = self._task("c", "[verify:code] x", "factonio:verify-code", created=bad, completed=bad)
