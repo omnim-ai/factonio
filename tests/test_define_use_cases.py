@@ -529,16 +529,19 @@ class TestPrivateNames(unittest.TestCase):
                         continue
                     self.assertIn(names, (self.NAMES, run_files.scan_scenarios(root)))
         with self.inventory() as root:  # between its listing and its own opening
-            real = os.open
+            real, opened = os.open, []
 
             def overtaken(path: Any, *args: Any, **kw: Any) -> int:
                 if path == "unit-a":
                     swapped(root)
+                    opened.append(path)
                 return real(path, *args, **kw)
 
-            with mock.patch.object(os, "open", side_effect=overtaken), \
+            with mock.patch.object(os, "open", overtaken), \
+                    mock.patch.object(os, "supports_dir_fd", os.supports_dir_fd | {overtaken}), \
                     interrupted_listing(root.parents[1] / "empty", mock.Mock(side_effect=AssertionError("a link was followed"))):
                 self.refused(root)
+            self.assertEqual(opened, ["unit-a"], "swapped once, just before its own opening")
 
 
 class TestContractCommand(unittest.TestCase):
