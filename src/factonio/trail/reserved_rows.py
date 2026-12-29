@@ -105,12 +105,15 @@ def merge_only_rows(*, db_path: Optional[Path] = None) -> list[dict[str, Any]]:
     return _read_reserved_rows(merge_only_rows_on, [], db_path)
 
 
-def merge_only_card_ids(*, conn: Optional[sqlite3.Connection] = None, db_path: Optional[Path] = None) -> frozenset[str]:
+def merge_only_card_ids(*, conn: Optional[sqlite3.Connection] = None, db_path: Optional[Path] = None,
+                        strict: bool = False) -> frozenset[str]:
     """The Cards admitted as merge-only Builds, read on ``conn`` when lent. A store that cannot be read exempts none, so
-    its Cards are charged as ordinary Builds."""
+    its Cards are charged as ordinary Builds; ``strict`` raises its ``sqlite3.Error`` or ``OSError`` instead."""
     try:
         rows = merge_only_rows(db_path=db_path) if conn is None else merge_only_rows_on(conn)
-    except (sqlite3.Error, OSError, ValueError):
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        if strict and not isinstance(exc, ValueError):
+            raise
         return frozenset()
     return frozenset(str(r["card_id"]) for r in rows
                      if r["decision"] == "spawn_build" and r["evidence"].get("merge_only") is True)

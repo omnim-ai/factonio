@@ -518,6 +518,32 @@ class TestMergeOnlyAccounting(_Case):
             self.assertEqual(len(trail.merge_only_card_ids()), 1)
             with mock.patch("factonio.trail.reserved_rows.query_trail_ro", side_effect=sqlite3.OperationalError("gone")):
                 self.assertEqual(trail.merge_only_card_ids(), frozenset())
+                with self.assertRaises(sqlite3.OperationalError):
+                    trail.merge_only_card_ids(strict=True)
+            with mock.patch("factonio.trail.reserved_rows.merge_only_rows_on", side_effect=ValueError("torn")):
+                self.assertEqual(trail.merge_only_card_ids(strict=True), frozenset(), "a torn record is no failed read")
+
+    def test_accounting_loses_only_what_the_failed_connection_was_reading(self):
+        from factonio.metrics.card_scope import read_retry_records
+        from factonio.trail import reserved_rows
+
+        with fixture(CONFLICT) as fx:
+            fx.move_base(TRUNK)
+            admitted, opened = {ask(fx)["task_id"]}, reserved_rows.query_trail_ro
+            gone = sqlite3.OperationalError("gone")
+            for name, outcomes, want in (("neither", [None, None], (admitted, [], True)), ("reruns, read first", [gone, None], (admitted, None, False)),
+                                         ("merge-only", [None, gone], (set(), [], False)), ("both", [gone, gone], (set(), None, False))):
+                left = iter(outcomes)
+
+                def once(path: Any, left: Any = left) -> Any:
+                    failure = next(left)
+                    if failure is not None:
+                        raise failure
+                    return opened(path)
+
+                with self.subTest(name), mock.patch.object(reserved_rows, "query_trail_ro", once):
+                    got = read_retry_records()
+                    self.assertEqual((set(got.merge_only), got.reruns, got.complete), want)
 
     def test_accounting_keeps_the_last_repairs_corrections_for_the_next_review(self):
         from factonio.orchestrator import verify_prior

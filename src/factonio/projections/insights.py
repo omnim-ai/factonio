@@ -91,7 +91,7 @@ def _workstream(task: Mapping[str, Any]) -> Optional[str]:
 
 
 def _unit_facts(builds: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
-                charges: Optional[Mapping[str, int]]) -> list[Fact]:
+                charges: Mapping[str, int]) -> list[Fact]:
     """One ``unit`` fact per executed Build Unit (`kpi.executed_units`), dated by its earliest counted Build card."""
     out = []
     for group, executions in executed_units(builds, runs_by_task, charges):
@@ -126,7 +126,9 @@ def _card_fact(task: dict[str, Any], runs: list[dict[str, Any]]) -> list[Fact]:
 def card_facts(tasks: Iterable[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
                charges: Optional[Mapping[str, int]] = None) -> list[Fact]:
     """Every fact of ``tasks`` (chronological Factonio cards, archived included) and their ``runs_by_task``;
-    ``charges`` (`kpi.build_charges`) are the Retries of their Builds."""
+    ``charges`` (`kpi.build_charges`) are the Retries of their Builds, by default what ``tasks`` themselves prove."""
+    tasks = list(tasks)
+    charges = build_charges(tasks, runs_by_task) if charges is None else charges
     facts: list[Fact] = []
     first: dict[Optional[str], int] = {}
     started: dict[str, int] = {}
@@ -438,9 +440,10 @@ def _read_board(with_performance: bool) -> Board:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
-def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[PerformanceInputs]]:
-    """The quality `Snapshot` and, ``with_performance``, its `PerformanceInputs`: the registry, `kanban.db` and
-    `trail.db` are each read once, so both halves come from the same per-store revisions."""
+def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[PerformanceInputs], bool]:
+    """The quality `Snapshot`, ``with_performance`` its `PerformanceInputs`, and whether its charge evidence is
+    ``complete`` (`RetryRecords`): the registry, `kanban.db` and `trail.db` are each read once, so both halves come from
+    the same per-store revisions."""
     repos = read_registry()
     tasks, history, workers, runs, events, generation = _read_board(with_performance)
     quality_runs = {t["id"]: runs[t["id"]] for t in tasks if t["id"] in runs}
@@ -453,22 +456,48 @@ def _read_stores(with_performance: bool) -> tuple[Snapshot, Optional[Performance
     workstream_repos = {ws: resolve_workstream_repo(ws, cards, newest.get(ws), repos) for ws, cards in by_ws.items()}
     quality = (card_facts(tasks, quality_runs, build_charges(history, runs, records)), workstream_repos, repos)
     if not with_performance:
-        return quality, None
+        return quality, None, records.complete
     cards = [c for group in worker_ws.values() for c in group]
     worker = performance.worker_runs(workers, runs, events, board=current_board(), generation=generation)
     return quality, PerformanceInputs(worker, cards, {w["id"]: _workstream(w) for w in workers}, newest,
-                                      observation_workstream_repos(cards, newest, repos), receipts)
+                                      observation_workstream_repos(cards, newest, repos), receipts), records.complete
+
+
+_T = TypeVar("_T")
+
+
+class _IncompleteReadError(Exception):
+    """Carries a ``value`` read without all its charge evidence past the memo, which never stores an exception: no
+    watermark moves when the evidence is readable again."""
+
+    def __init__(self, value: Any) -> None:
+        super().__init__("charge evidence was unreadable")
+        self.value = value
+
+
+def _keep_complete(value: _T, complete: bool) -> _T:
+    if not complete:
+        raise _IncompleteReadError(value)
+    return value
+
+
+def _quality() -> Snapshot:
+    quality, _, complete = _read_stores(False)
+    return _keep_complete(quality, complete)
 
 
 def load_snapshot() -> Snapshot:
-    """``(facts, {workstream: owner/repo or None}, registry)`` read-only, memoized per store watermark;
-    `StoreUnavailableError` when a store exists but cannot be read."""
+    """``(facts, {workstream: owner/repo or None}, registry)`` read-only, memoized per store watermark once its charge
+    evidence is complete; `StoreUnavailableError` when a store exists but cannot be read."""
     mark = read_watermark()
-    return memo.get_or_compute(("insights",), mark.token(), lambda: _read_stores(False)[0])
+    try:
+        return memo.get_or_compute(("insights",), mark.token(), _quality)
+    except _IncompleteReadError as exc:
+        served: Snapshot = exc.value
+        return served
 
 
 PAIRED_READ_ATTEMPTS = 3
-_T = TypeVar("_T")
 
 
 class _TornReadError(StoreUnavailableError):
@@ -476,16 +505,20 @@ class _TornReadError(StoreUnavailableError):
 
 
 def _checked_paired(mark: str) -> tuple[Snapshot, PerformanceInputs]:
-    quality, inputs = _read_stores(True)
+    quality, inputs, complete = _read_stores(True)
     if inputs is None or read_watermark().token() != mark:
         raise _TornReadError(STORE_UNAVAILABLE)
-    return quality, inputs
+    return _keep_complete((quality, inputs), complete)
 
 
 def load_paired(mark: str) -> tuple[Snapshot, PerformanceInputs]:
     """The quality `Snapshot` and its `PerformanceInputs` from one read per store, memoized only when the store
-    watermark ``mark`` held across the whole read (`_TornReadError` otherwise)."""
-    return memo.get_or_compute(("insights-paired",), mark, lambda: _checked_paired(mark))
+    watermark ``mark`` held across the whole read (`_TornReadError` otherwise) and its charge evidence is complete."""
+    try:
+        return memo.get_or_compute(("insights-paired",), mark, lambda: _checked_paired(mark))
+    except _IncompleteReadError as exc:
+        served: tuple[Snapshot, PerformanceInputs] = exc.value
+        return served
 
 
 def _scoped_runs(inputs: PerformanceInputs, registry: Mapping[str, Any], repo_slug: Optional[str]

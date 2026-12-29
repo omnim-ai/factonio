@@ -392,6 +392,18 @@ class TestRecoveredEvidence(unittest.TestCase):
             self.assertTrue(reruns._build()["ok"])
             self._recovers(reruns.WS, "factonio.metrics.card_scope.specialist_reruns_on", "factonio.metrics.card_scope.rerun_rounds")
 
+    def test_a_board_without_a_trail_is_read_once(self):
+        from factonio.projections import insights, memo
+
+        with isolated_hermes_home(stores=True) as home:
+            (home / "plugin-data" / "factonio" / "trail.db").unlink()
+            for mode in self.MODES:
+                memo.clear()
+                with self.subTest(mode), mock.patch.object(insights, "_read_stores", wraps=insights._read_stores) as read:
+                    for _ in range(2):
+                        self.assertEqual(_api().get(f"{API}/{mode}").status_code, 200)
+                    self.assertEqual(read.call_count, 1)
+
     def test_a_failed_merge_only_read_charges_only_the_request_it_failed(self):
         from factonio.orchestrator import spawn_build_card
 

@@ -211,6 +211,9 @@ class TestRerunCore(unittest.TestCase):
                                    implicit_unit=True)["by_unit"][None]
         self.assertEqual(implicit["retries"], 1)
 
+    def test_a_trail_with_nothing_to_say_is_complete(self):
+        self.assertIs(rc.NO_RECORDS.complete, True)
+
     def test_unreadable_reruns_never_grant_capacity(self):
         entry = rc.unit_retries([_task("t_b1", 1)], {}, rc.RetryRecords(reruns=None), max_retries=3)["by_unit"][UNIT]
         self.assertEqual((entry["retries_remaining"], entry["budget_exhausted"]), (None, None))

@@ -27,11 +27,13 @@ Row = Mapping[str, Any]
 class RetryRecords(NamedTuple):
     """What the Decision Trail says about the Retries of the Units a caller counts: the Cards of ``merge_only`` Builds
     (no Retry), every ``rerun_specialist`` row (one each; ``None``: unreadable, so what is left is unknown) and the
-    reviewers those rows ``replaced`` (`rounds.replaced_reviewers`)."""
+    reviewers those rows ``replaced`` (`rounds.replaced_reviewers`). Not ``complete``: a store read failed, so a later read
+    of the same rows may free a Build these charge."""
 
     merge_only: Collection[str] = frozenset()
     reruns: Optional[Sequence[Row]] = ()
     replaced: Sequence[ReplacedReviewer] = ()
+    complete: bool = True
 
 
 NO_RECORDS = RetryRecords()
