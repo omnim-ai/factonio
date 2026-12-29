@@ -34,12 +34,15 @@ _DOUBLE = rf"\"(?:[^\"\\$`]|\\.|{_EXPR}|{_VAR}|{_CALL}|\$(?![\w?#@*!{{(]))*\""
 _PIECE = re.compile(
     rf"(?P<single>'[^']*')|(?P<double>{_DOUBLE})|\\(?P<escaped>[^\n])|(?P<expr>{_EXPR})"
     rf"|\$\{{(?P<name>\w+):\+(?P<alt>(?:[^{{}}\"'`\\]|{_DOUBLE})*)\}}|(?P<var>{_VAR})"
-    rf"|(?P<call>{_CALL}|\$\([^()\"'`\\#<]*<<'(?P<tag>\w+)'\n.*?\n(?P=tag)\n\s*\))"
+    rf"|(?P<call>{_CALL}|\$\([^()\"'`\\#<]*<<'(?P<tag>\w+)'\n(?:(?!(?P=tag)\n)[^\n]*\n)*(?P=tag)\n\s*\))"
     r"|(?P<plain>[^\s;&|()<>\"'`\\$]+)", re.DOTALL)
 _WORD = re.sub(r"\?P<(?!tag)\w+>", "?:", _PIECE.pattern)
+# One whole quoted heredoc, up to its first closing line; any other `<<` is unsupported.
+_DATA = (r"<<[ \t]*(?P<quote>['\"])(?P<end>\w+)(?P=quote)(?:[ \t]+(?:#[^\n]*)?)?\n"
+         r"(?:(?!(?P=end)\n)[^\n]*\n)*(?P=end)(?=\n|\Z)")
 # In order: a `#` only starts a comment where a word could start; `opaque` is everything after unsupported text.
 _TOKEN = re.compile(
-    rf"(?P<gap>[ \t](?:[ \t]|\\\n)*)|(?P<comment>#[^\n]*)|(?P<data><<\s*'(?P<end>\w+)'\n(?:[^\n]*\n)*?(?P=end)(?=\n|\Z))"
+    rf"(?P<gap>[ \t](?:[ \t]|\\\n)*)|(?P<comment>#[^\n]*)|(?P<data>{_DATA})"
     rf"|(?P<op>\n|&&|\|\||>>|<(?![<(])|>(?!\()|[;&|()])|(?P<word>(?:{_WORD})+)|(?P<opaque>.+)", re.DOTALL)
 _KEYWORD_OR_ASSIGNMENT = re.compile(r"(?:if|then|elif|else|fi|for|do|done|while|until|case|esac)\Z|[A-Za-z_]\w*\+?=")
 _STARTS = (";", "then", "do", "else", "{", "&&", "||", "|")  # a command, so a keyword, may follow
@@ -107,7 +110,6 @@ def statements(run: str) -> list[list[str]]:
 
 
 _ARGS = r"(?!.*\$\{\w+:?=)(?:\\.|[^;&|()<>`\n\\])*"  # plain words: no operator, substitution or `${NAME:=...}`
-_DATA = r"<<(?s:.*)"
 _SETUP = (rf"echo {_ARGS}", rf"mkdir {_ARGS}")
 
 
@@ -168,6 +170,8 @@ class Workflow:
         ran = [p for p in parsed if any(f" {tool} " in f" {' '.join(s)} " and not _prints(s) for s in p[2])]
         self.case.assertEqual(len(ran), 1, f"{name}: effective blocking steps that run {tool!r}")
         n, step, lines = ran[0]
+        self.case.assertNotIn("opaque", [t.lastgroup for t in _TOKEN.finditer(_expressions(str(step["run"])))],
+                              f"{tool}: unsupported shell text can hide later statements")
         self.case.assertEqual(step.get("working-directory", "."), cwd, f"{tool}: directory")
         actual = {**self.doc.get("env", {}), **self.doc["jobs"][name].get("env", {}), **step.get("env", {})}
         self.case.assertEqual({k: _expressions(str(actual.get(k))) for k in env}, env, f"{tool}: step environment")
@@ -177,7 +181,8 @@ class Workflow:
                 python = line[0][3:]
                 continue
             line = [python if w == '"$py"' else w for w in line]
-            if not any(re.fullmatch(p, " ".join(line)) for p in (*_SETUP, *setup)):
+            text = " ".join("<<" if w.startswith("<<") else w for w in line)  # setup patterns name a heredoc by `<<`
+            if not any(re.fullmatch(p, text) for p in (*_SETUP, *setup)):
                 left.append(line)
         self.case.assertTrue(left, f"{name}: {tool!r} never runs")
         return n, left
@@ -208,9 +213,10 @@ def check_full_verification(case: unittest.TestCase) -> None:
             case.assertFalse(_mentions(step.get("run", ""), r"\bdesktop:test\b"),
                              f"{name}: {step.get('name')!r} repeats desktop:test, which the required Harness runs")
     _check_suite(ci)
+    program = re.escape(_word(PYTHON))
     _, probes = ci.step(
-        "benchmarks", "tools/journeys/cold_sidebar_probe.py", r"contracts \( \) \{ (?s:.*) \}",
-        r"(?:cold|history)=\$\(contracts [\w./-]+\)", re.escape(_word(PYTHON)) + f" - {_DATA}",
+        "benchmarks", "tools/journeys/cold_sidebar_probe.py", rf"contracts \( \) \{{ {program} - {_ARGS}<< ; \}}",
+        r"(?:cold|history)=\$\(contracts [\w./-]+\)", f"{program} - <<",
         condition=FULL, REPORTS="${{runner.temp}}/sidebar-reports")
     case.assertEqual(probes, statements(
         f'FACTONIO_JOURNEY_CONTRACTS="$cold" {PYTHON} tools/journeys/cold_sidebar_probe.py --scale proposal'
@@ -246,7 +252,7 @@ def check_coverage_reaches_code_health(case: unittest.TestCase) -> None:
     case.assertEqual([_expressions(str(w["path"])) for _, w in fetched], [COV_DIR], "one blocking shard download")
     case.assertTrue(str(fetched[0][1]["pattern"]).startswith("coverage-shard-*"), fetched)
     combined, combine = ci.step("code-health", "tools/run_tests.py", rf"for shard in {_ARGS} ; do test {_ARGS} ; done",
-                                rf"python3 - {_ARGS}{_DATA}", COV_DIR=COV_DIR)
+                                rf"python3 - {_ARGS}<<", COV_DIR=COV_DIR)
     case.assertEqual(combine, statements(
         "uv run --no-project --with coverage==7.18.0 python tools/run_tests.py"
         ' --combine-coverage-dir "$COV_DIR" --coverage-json "$COV_DIR/coverage.json"'))
