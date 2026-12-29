@@ -353,3 +353,50 @@ class TestSpecialistBuildCharges(unittest.TestCase):
             self.assertEqual((self._reported(merge_only.WS), merge_only.retries()), ((0, 1), 0))
             with mock.patch("factonio.trail.reserved_rows.query_trail_ro", side_effect=sqlite3.OperationalError("gone")):
                 self.assertEqual(_get("metrics?range=all")["rework"]["total_retries"], 1, "an unreadable Trail exempts nothing")
+
+
+class TestRecoveredEvidence(unittest.TestCase):
+    """A charge decided while the Decision Trail could not be read lasts only as long as the failure."""
+
+    MODES = ("v2/insights?range=all", "v2/insights?range=all&performance=1")
+
+    def _recovers(self, workstream: str, *reads: str) -> None:
+        """Each of ``reads`` fails during one cold Insights request, in either mode; no store changes afterwards."""
+        from factonio.projections import insights, memo
+        from factonio.projections.watermark import read_watermark
+
+        client, mark = _api(), read_watermark()
+
+        def counted(path: str) -> tuple[int, int]:
+            payload = client.get(f"{API}/{path}").raise_for_status().json()
+            if path.startswith("metrics"):
+                return payload["rework"]["total_retries"], payload["rework"]["units_total"]
+            return _tile(payload)["numerator"], _tile(payload)["denominator"]
+
+        for read in reads:
+            for first, other in (self.MODES, self.MODES[::-1]):
+                with self.subTest(read=read, first=first), mock.patch("time.time", return_value=time.time()):
+                    memo.clear()  # a cold start; nothing is cleared between the requests below
+                    with mock.patch(read, side_effect=sqlite3.OperationalError("disk I/O error")) as failed:
+                        self.assertEqual(counted(first), (1, 1), "unproven evidence frees nothing")
+                    failed.assert_called()
+                    after = [counted(path) for path in (first, other, f"metrics?range=all&workstream={workstream}", first)]
+                    self.assertEqual(after, [(0, 1)] * 4)
+                    with mock.patch.object(insights, "_read_stores", side_effect=AssertionError("read again")):
+                        self.assertEqual([counted(first), counted(other)], [(0, 1)] * 2, "a complete read is kept")
+                    self.assertEqual(read_watermark(), mark)
+
+    def test_a_failed_replacement_read_charges_only_the_request_it_failed(self):
+        with reruns.fixture(max_retries=5) as fx:
+            reruns.TestSharedRetries._reviewed(self, fx, "reject", "pass")  # type: ignore[arg-type]
+            self.assertTrue(reruns._build()["ok"])
+            self._recovers(reruns.WS, "factonio.metrics.card_scope.specialist_reruns_on", "factonio.metrics.card_scope.rerun_rounds")
+
+    def test_a_failed_merge_only_read_charges_only_the_request_it_failed(self):
+        from factonio.orchestrator import spawn_build_card
+
+        with merge_only.fixture(merge_only.CONFLICT, tasks=merge_only.round_cards(), runs=merge_only.verified) as fx:
+            fx.move_base(merge_only.TRUNK)
+            merge_only.finish(merge_only.ask(fx)["task_id"], merge_only.integrate(fx))
+            self.assertTrue(spawn_build_card(merge_only.REPO, merge_only.WS, "more", "more", unit="u1")["ok"])
+            self._recovers(merge_only.WS, "factonio.trail.reserved_rows.merge_only_rows_on")
