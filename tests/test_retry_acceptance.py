@@ -361,9 +361,13 @@ class TestEvidence(AcceptanceCase):
         for status in ("ready", "running", "blocked"):
             self.assertEqual(ra.check_route(done._replace(status=status, finished=False)), "wait")
         for changes in ({"issued": False}, {"current": False}, {"result": None}, {"run_id": None}, {"finished": False},
-                        {"finished": False, "status": "archived"}, *({"result": result._replace(outcome=o)} for o in ra.OUTCOMES[1:])):
+                        {"finished": False, "status": "archived"}):
             with self.subTest(changes=changes), self.assertRaises(ra.AcceptanceRefused):
                 ra.check_route(done._replace(**changes))
+        for outcome, needle in ((ra.NOT_REPRODUCED, "observed the promised behavior"), (ra.INCONCLUSIVE, "was inconclusive")):
+            check = done._replace(result=result._replace(outcome=outcome))
+            self.assertEqual(ra.check_route(check), "unconfirmed")
+            self.assertIn(needle, str(ra.unconfirmed(check)))
 
     def test_private_text_and_a_wrong_criterion_start_nothing(self):
         with self.world():
@@ -663,6 +667,58 @@ class TestRouting(AcceptanceCase):
                 self.assertIn("repeat the request", self.submit()["error"])
             card = self.submit()["retry_limit"]["assessment_task_id"]
             self.assertEqual((set(_bodies()), len(_rows("spawn_assessment"))), (cards | {card}, 1))
+
+    def unrecorded(self) -> str:
+        """The one checking Card of a request whose Trail write failed after that Card was committed."""
+        from factonio.orchestrator import retry_acceptance as shell
+
+        before = set(_bodies())
+        with mock.patch.object(shell, "log_decision_once", side_effect=OSError("disk")):
+            self.assertIn("repeat the request", self.submit()["error"])
+        [check] = set(_bodies()) - before
+        self.assertEqual(_rows(ra.CHECK_DECISION), [])
+        return check
+
+    def test_a_check_that_finished_unrecorded_is_recorded_before_its_result_counts(self):
+        from factonio.orchestrator import retry_acceptance as shell
+
+        for files, outcome in ((None, "reproduced"), ({"NOTICE.txt": "n\n"}, "not_reproduced"), (None, "inconclusive")):
+            with self.subTest(outcome=outcome), self.world(files=files):
+                check = self.unrecorded()
+                self.assertTrue(self.hand_over(check, {**self.checker(check).check_zip(), "outcome": outcome})["ok"])
+                with mock.patch.object(shell, "log_decision_once", side_effect=OSError("disk")):
+                    self.stops("repeat the request")  # still unwritable: no assessment either
+                cards, first = set(_bodies()), self.submit()
+                [logged] = _rows(ra.CHECK_DECISION)
+                report, issued = ra.parse_report(self.sent), shell._read_record(WS, check, ra.ISSUED)
+                self.assertEqual((logged["card_id"], logged["evidence"]["idempotency_key"], logged["evidence"]["binding_sha256"]),
+                                 (check, ra.check_key(WS, "u1", report), ra.digest(issued["binding"])))
+                assessments = [r["card_id"] for r in _rows("spawn_assessment")]
+                self.assertEqual(set(_bodies()) - cards, set(assessments))
+                if outcome == "reproduced":
+                    self.assertEqual(assessments, [first["retry_limit"]["assessment_task_id"]])
+                    order = [r["decision"] for r in shell.query_decisions_in_append_order(
+                        (ra.CHECK_DECISION, "spawn_assessment"), workstream=WS)]
+                    self.assertEqual(order, [ra.CHECK_DECISION, "spawn_assessment"])
+                else:
+                    self.assertEqual((assessments, "not confirmed" in first["error"]), ([], True), first)
+                after = self.everything()
+                self.assertEqual((self.submit(), self.everything()), (first, after))
+
+    def test_an_unrecorded_check_that_is_not_proven_stays_unrecorded(self):
+        with self.world():
+            check = self.unrecorded()
+            result = self.checker(check).check_zip()
+            body = _bodies()[check]
+            self.edit("UPDATE tasks SET body = ? WHERE id = ?", body + "\nmore", check)
+            self.stops("not provably the one Factonio issued")
+            self.edit("UPDATE tasks SET body = ? WHERE id = ?", body, check)
+            self.assertTrue(self.hand_over(check, result)["ok"])
+            self.edit("UPDATE task_runs SET metadata = replace(metadata, 'The archive lists', 'Edited') WHERE task_id = ?", check)
+            self.stops("without a checked result")
+            self.edit("UPDATE task_runs SET metadata = replace(metadata, 'Edited', 'The archive lists') WHERE task_id = ?", check)
+            _complete(self.lanes["code2"], {"verdict": "pass", "findings": [], "head_sha": self.head, "prior_findings": self.fixed})
+            self.stops("changed since")
 
     def test_archived_cards_are_restored_never_replaced(self):
         with self.world():

@@ -650,8 +650,8 @@ class CheckState(NamedTuple):
 
 
 def check_route(check: Optional[CheckState]) -> str:
-    """The next step: ``issue`` the check, ``wait`` for it or ``assess`` its confirmed result. Anything else is
-    `AcceptanceRefused`, and never a second check."""
+    """The next step: ``issue`` the check, ``wait`` for it, ``assess`` its confirmed result or answer `unconfirmed`. Each
+    needs the issuance on the Decision Trail first. Anything else is `AcceptanceRefused`, and never a second check."""
     if check is None:
         return "issue"
     card = f"checking Card {check.card_id}"
@@ -669,12 +669,17 @@ def check_route(check: Optional[CheckState]) -> str:
     if check.result is None or check.run_id is None:
         raise AcceptanceRefused(f"{card} finished without a checked result that still matches its record; reopen it so it can "
                                 "report again, then repeat the request")
-    if check.result.outcome != REPRODUCED:
-        raise AcceptanceRefused(f"{card} observed the promised behavior, so the failure was not confirmed; read its result there. "
-                                "The passing review stands" if check.result.outcome == NOT_REPRODUCED else
-                                f"{card} was inconclusive, so the failure was not confirmed; read what was missing there, provide it "
-                                "and reopen that Card to check again")
-    return "assess"
+    return "assess" if check.result.outcome == REPRODUCED else "unconfirmed"
+
+
+def unconfirmed(check: CheckState) -> AcceptanceRefused:
+    """The answer to a ``check`` whose own result does not confirm the failure."""
+    card = f"checking Card {check.card_id}"
+    return AcceptanceRefused(
+        f"{card} observed the promised behavior, so the failure was not confirmed; read its result there. The passing review stands"
+        if check.result is not None and check.result.outcome == NOT_REPRODUCED else
+        f"{card} was inconclusive, so the failure was not confirmed; read what was missing there, provide it and reopen that Card "
+        "to check again")
 
 
 # --- What the checker and the assessor read ------------------------------------------------------------------------------

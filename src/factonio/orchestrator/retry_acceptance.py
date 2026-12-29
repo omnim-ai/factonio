@@ -36,7 +36,7 @@ from ..verification.use_cases import (
     CHECK_DECISION, CHECK_KEY_PREFIX, CHECK_TITLE, CHECKED, ISSUED, REVIEWED_GOALS, SUBMISSION_KEY, AcceptanceRefused,
     AcceptanceReport, CheckedResult, CheckState, ConfirmedFailure, Standing, check_key, check_route, checked_result, confirmed_failure,
     assignment_history, contract_proof, digest, find_criterion, goals_span, parse_report, render_check_card, result_failures, seal,
-    standing_refusal, unsafe_fields, unseal,
+    standing_refusal, unconfirmed, unsafe_fields, unseal,
 )
 from .common import card_reporter, facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .finding_retry import finding_facts
@@ -348,16 +348,18 @@ def _answer(request: _Request, session_id: Optional[str]) -> ValidationPending |
     review, key = _current_review(request), check_key(request.workstream, request.unit, request.report)
     check = _check_state(request, review.binding, key)
     step = check_route(check)
-    if step == "assess":
-        assert check is not None
-        return _assess(request, review, confirmed_failure(request.report, check, review.binding))
-    _require_own_assessment(request, review, None)
+    if step in ("issue", "wait"):
+        _require_own_assessment(request, review, None)
     card_id = _issue(request, review, key, session_id) if check is None else check.card_id
     _record_once(request, CHECK_DECISION, card_id, "A reported acceptance failure needs an independent check", {
         "idempotency_key": key, "report_sha256": digest(request.report._asdict()), "binding_sha256": digest(review.binding),
         "change_id": request.report.change_id, "head_sha": request.report.head_sha, "round_id": review.binding["round"]["id"],
         "base_branch": review.binding["base"]["branch"], "contract_sha256": review.binding["contract"]["sha256"]})
-    return ValidationPending(card_id, "ready" if check is None else check.status)
+    if check is None or step == "wait":
+        return ValidationPending(card_id, "ready" if check is None else check.status)
+    if step == "unconfirmed":
+        raise unconfirmed(check)
+    return _assess(request, review, confirmed_failure(request.report, check, review.binding))
 
 
 def request_acceptance_assessment(repo_spec: Any, workstream: Any, acceptance_failure: Any, *, unit: Any = None,
