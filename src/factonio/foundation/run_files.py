@@ -167,8 +167,12 @@ def _settled_entries(parent: int, name: str, top: int) -> Optional[Scenarios]:
     when they do not or one fails (what was opened is never absent)."""
     try:
         entries = sorted(_walk_entries(top))
-        same = sorted(_walk_entries(top)) == entries \
-            and os.path.samestat(os.fstat(top), os.stat(name, dir_fd=parent, follow_symlinks=False))
+        again = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=top)  # btrfs hides new entries from a descriptor already listed
+        try:
+            same = sorted(_walk_entries(again)) == entries \
+                and os.path.samestat(os.fstat(top), os.stat(name, dir_fd=parent, follow_symlinks=False))
+        finally:
+            os.close(again)
     except (OSError, RecursionError):
         return None
     return tuple(entries) if same else None
