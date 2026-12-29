@@ -22,7 +22,7 @@ from tests._desktop_plan_cases import DesktopPlanCases
 from tests._env import PLUGIN_ROOT, WORKER_ORIGINS, isolated_hermes_home, worker_origin
 from tests._mechanical_verify import change_base_stub, skipped_mechanical_verify
 from tests._repo_fixtures import (
-    TWO_VENDORS, _cli, _complete, _get_task, _register, _set_repo_field, _store, _task_count, _tools, _trail_rows,
+    TWO_VENDORS, _cli, _complete, _get_task, _register, _set_repo_field, _store, _task_count, _tools, _trail_rows, unstamp_define,
 )
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -38,8 +38,8 @@ WS = "acme-svc-ledger-migration"
 GOALS = ("## Goals and acceptance criteria\n\n- [ ] Rows move to the new ledger.\n\n### Use cases\n"
          "- Starting state: an old row. Action: migrate. Expected: the row is in the new ledger.\n\n"
          "## Non-goals\n\n- No new formats.\n")
-SPEC = f"# Ledger migration\n\n{GOALS}\n## Technical approach\n\nCopy, then switch.\n\n## Task DAG\n\n1. `ledger-copy`: copy rows\n"
-ACCEPTANCE = f"# Acceptance\n\n{GOALS}"
+SPEC = f"# Ledger migration\n\n{GOALS}\n## Technical approach\n\nCopy, then switch.\n\n## Verification commands\n\n- Run: `ledger check`\n\n## Task DAG\n\n1. `ledger-copy`: copy rows\n"
+ACCEPTANCE = f"{GOALS}\n## Verification commands\n\n- Run: `ledger check`\n\n"
 
 
 def _files(home: Path) -> dict[str, tuple[int, bytes]]:
@@ -611,7 +611,7 @@ class TestReview(unittest.TestCase):
 
     def test_the_version_binds_both_documents_and_the_producing_run(self) -> None:
         with _owner() as fx:
-            card = fx.defined()
+            card = unstamp_define(fx.defined())  # only an older Card's acceptance.md changes by itself
             seen = [fx.status()["version"]]
             fx.write(spec=SPEC.replace("Copy, then switch.", "Copy, verify, then switch."))
             seen.append(fx.status()["version"])
@@ -836,7 +836,7 @@ class TestReview(unittest.TestCase):
             with _owner() as fx:
                 fx.defined()
                 fx.write(acceptance=ACCEPTANCE + "\nEarlier contract.\n")
-                card = fx.start() if kind == core.DEFINE else fx.arena()[1]
+                card = unstamp_define(fx.start()) if kind == core.DEFINE else fx.arena()[1]
                 fx.write(spec=SPEC + "\nReplacement.\n", acceptance=None)
                 started = fx.complete(card) * second
                 for name in ("acceptance.md", "spec.md"):
@@ -1059,7 +1059,7 @@ class TestCheckpoint(_Refusals):
     def test_approval_ends_with_a_new_define_a_changed_document_or_a_new_enabling_period(self) -> None:
         with _owner() as fx:
             fx.policy("ask")
-            fx.defined()
+            unstamp_define(fx.defined())
             fx.choose("approve")
             fx.write(acceptance=ACCEPTANCE + "\n- One more.\n")
             self.assertEqual(fx.status()["state"], "awaiting")

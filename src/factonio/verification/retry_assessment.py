@@ -867,7 +867,7 @@ def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mappi
     decision with its assessment, the brief, then the full ledger.
 
     ``header`` carries ``full_repo``, ``repo_path``, ``workstream``, ``mode``, ``unit_line``, ``spec_path``,
-    ``acceptance_path``, ``scenario_dir``, ``reason``, ``stamps`` (`amendment_stamp_lines`) and ``change``.
+    ``acceptance_path``, ``scenario_dir``, ``reason``, ``stamps`` (`amendment_stamp_lines`), ``change`` and any ``contract_rule``.
     """
     h = header
     return (
@@ -884,7 +884,7 @@ def render_amendment_card(*, header: Mapping[str, Any], decision: Optional[Mappi
         "## Amendment\n"
         "Follow the Amendment section of `factonio:define`: amend the existing Specification, Acceptance Contract and "
         "this Unit's hidden scenarios (paths above) together so they stay consistent with each other, and keep every "
-        f"other Unit's content. Read the Repository in this Card's own worktree. {_promise_rule(h['reason'], is_reviewed(decision))} {_continuation(h['reason'])} "
+        f"other Unit's content. Read the Repository in this Card's own worktree. {_promise_rule(h['reason'], is_reviewed(decision))} {_continuation(h['reason'])} {h.get('contract_rule', '')}"
         "Complete as §4, with `planned_units` counting the whole Task DAG.\n\n"
         f"{render_decision(decision, assessment)}"
         f"## Brief\n{brief.strip()}\n"

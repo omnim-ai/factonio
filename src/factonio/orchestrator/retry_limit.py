@@ -24,6 +24,7 @@ from ..foundation.validators import validate_idempotency_key, validate_workstrea
 from ..foundation.vocabulary import ASSESS_PHASE, SPEC_MODES
 from ..metrics.card_scope import read_retry_records
 from ..trail import log_decision_once, merge_only_card_ids, new_decision_id, record_transition, retry_decided_id, retry_decided_locked
+from ..verification.define_outputs import carry_contract
 from ..verification.findings_ledger import (
     GROUP_OPEN_NON_CODE, build_findings_ledger, ledger_groups, newest_round_has_evidence, newest_round_passed,
     newest_round_verdicts, open_advisories_only, render_findings_ledger, unfinished_verify_cards, unit_builds,
@@ -40,7 +41,7 @@ from ..verification.retry_assessment import (
     repeat_reason, retry_allowance, retry_choice_failures,
 )
 from ..verification.retry_charges import RetryRecords, answered_stamp_line, build_budget, epoch_charges, unit_retries
-from .common import AutomaticStart, card_reporter, facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
+from .common import AutomaticStart, card_reporter, facade, generated_contract_rule, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
     RetryContext, awaited_repeats, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
     resolved_mode, restricted_scenario_names, retry_decisions, unit_label, unit_scenario_dir,
@@ -510,14 +511,13 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
     header = {
         "full_repo": repo["repo"], "repo_path": repo["path"], "workstream": workstream, "mode": mode,
         "unit_line": unit_line(unit), "spec_path": spec_file_path(workstream),
-        "acceptance_path": facade().acceptance_file_path(workstream),
-        "scenario_dir": unit_scenario_dir(workstream, unit),
+        "acceptance_path": facade().acceptance_file_path(workstream), "scenario_dir": unit_scenario_dir(workstream, unit),
         "reason": reason, "stamps": amendment_stamp_lines(reason, decision["id"] if decision else None, digest) + admitted.continues,
         "change": admitted.change or _current_change(unit_builds(tasks, unit), runs),
     }
     body = render_amendment_card(
-        header=header, decision=decision, brief=brief,
-        assessment=decided_assessment(decision, runs),
+        header=carry_contract(header, tasks, generated_contract_rule(facade().acceptance_file_path(workstream))),
+        decision=decision, brief=brief, assessment=decided_assessment(decision, runs),
         ledger=render_findings_ledger(ledger, retry_number=int((entry or {}).get("retries") or 0), max_retries=limit))
     require_unit_stamp(body, unit, "Generated amendment Card body")
     return body, digest

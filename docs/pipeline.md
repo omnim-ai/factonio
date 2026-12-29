@@ -14,7 +14,7 @@ Canonical domain terms and pipeline boundaries are enforced in `vocabulary.py` a
 
 Each Workstream runs Define, an optional Design, Build and Verify. The [Manual](https://factonio.omnim.ai/docs/learn/how-factonio-works/#the-four-phases) explains each Phase, Specification, Acceptance Contract, Holdout, Unit, Card and Change.
 
-1. **Define (`factonio:define`)** writes the **Specification** `spec.md` (criteria, plan, Unit DAG), the public **Acceptance Contract** `acceptance.md` and hidden prose **Holdouts** in `holdout/`.
+1. **Define (`factonio:define`)** writes the **Specification** `spec.md` (criteria, plan, Unit DAG), the public **Acceptance Contract** `acceptance.md` (on new Workstreams [generated from `spec.md`](#generated-acceptance-contract)) and hidden prose **Holdouts** in `holdout/`.
    - Read the result with `hermes factonio plan review <repo> <workstream>` in your own terminal, with or without a Design. `plan status` says where the plan stands. A review alone is a preview and changes nothing.
    - **Plan approval** (off by default): after `hermes factonio plan policy <repo> --set ask`, no new Design or Build starts until you approve its exact plan with `plan review <repo> <workstream> --choice approve`, or directly in the Desktop Inbox, Sidebar or Inspector. This covers a Design Arena, further Units, stacked Builds and Retries. A Define Arena can still write the plan. Quick and skip-Define starts are refused.
      - `--choice hold` keeps the plan waiting until you choose again. One approval covers every Unit of the unchanged plan.
@@ -85,6 +85,7 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
   - `acceptance_missing`: a non-empty `acceptance.md`.
   - `use_cases_missing`: `spec.md` and `acceptance.md` each need a plain-text `## Goals and acceptance criteria` holding a `### Use cases` heading (level 3 to 6). At least one unindented one-line entry `- Starting state: ... Action: ... Expected: ...` must follow it, each label once, in that case and order, each value with a letter or digit. Other lines are ignored. From the top of the file to the end of that section, no code fence, `<` or `&` is allowed. Headings are those the CommonMark parser markdown-it-py reports, and only the first Goals section counts. The line names the file and the expected shape.
   - `use_cases_unverifiable`: markdown-it-py cannot be imported, so the use cases cannot be checked. The line names the missing module.
+  - `acceptance_differs`, `spec_outline`, `spec_boundary_uncertain`, `spec_section_blank`, `spec_criterion_missing`, `spec_invalid`, `acceptance_invalid`, `spec_references_private_material`, `acceptance_references_private_material`, `contract_format_invalid`: only on Cards with a [generated contract](#generated-acceptance-contract). Each line says what to correct.
   - `scenarios_missing`, `scenarios_not_prose`: one or more non-empty prose `.md` scenarios and nothing else.
   - `report_missing`: `investigate` needs only the report.
   - `outputs_undeclared`: the Card header is malformed. Restart the Workstream.
@@ -99,6 +100,21 @@ A rejected **Verdict** starts a bounded Retry, and a Change lands only at its ex
   - A worker ending its turn without `kanban_block` is respawned and refused. Three in a row park the Card `blocked` (sticky) with a `protocol_violation` error.
   - The `role_drift` row carries the worker's run id, so the block that follows is served as a guard `blocker` that names what the guard reported: modified tracked files, the missed output deadline or both. Only reported files offer `Check again`, which does not check the output.
 - **`kanban_block` handoff check:** on a Card carrying a `factonio:*` skill, a worker's `kanban_block` with kind `needs_input` is refused, with instructions, until `factonio_request_intervention` recorded a request in the same run. It refuses at most twice per worker process (overlapping checks run one at a time, so the count and numbering stay exact), then the block proceeds. Hermes tells overlapping hook calls apart by their `tool_call_id`. Calls sent without one are one call to Hermes, and Hermes refuses the overlapping ones itself (`timed out or is still running`) before Factonio sees them. It never refuses other kinds, a run without `HERMES_KANBAN_RUN_ID`, a process whose calls the `role_drift` guard refused, or when its own read fails.
+
+## Generated Acceptance Contract
+
+A new `feature`, `bug`, `refactor` or `perf` Define Card is stamped `- Acceptance Contract format:`. Its author edits only `spec.md` and generates `acceptance.md` with the command on the Card. Every later plan revision and amendment of that Workstream carries the stamp. Older Workstreams, quick and skip-Define starts, investigations and Arena Cards keep their rules.
+
+```sh
+python3 -B tools/define_outcomes.py render DIR   # create or atomically replace DIR/acceptance.md
+python3 -B tools/define_outcomes.py check DIR    # compare the pair, write nothing
+```
+
+- **Content:** the Goals and acceptance criteria, Non-goals and Verification commands sections of `spec.md`, byte for byte and in that order.
+- **Accepted `spec.md`:** a `# Title` line, then `## Goals and acceptance criteria`, `## Non-goals`, `## Technical approach`, `## Verification commands` and `## Task DAG`, once each and with content. `## Failing Regression Test`, `## Verification Gap Analysis` and `## Arena Synthesis` may be added and stay out of the contract. No other level-2 heading is accepted: no other line may start with exactly two `#`, code blocks included. `### Use cases` and other `###` or deeper headings are fine.
+- **Refusal:** exit 1 with a reason that quotes neither the documents nor a path. The previous `acceptance.md` stays as it was.
+- **Handoff and plan review:** both refuse a pair that is not exactly this, even when each document looks valid alone, and repair nothing. Agreement approves nothing: promise and plan approvals still apply.
+- **Assigned rounds:** a Behavior Check keeps the version it was assigned.
 
 ## Needs you: intervention cards
 

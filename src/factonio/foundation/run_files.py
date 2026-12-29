@@ -1,17 +1,22 @@
 """Reads of a Workstream's run directory shared by its handoff, its plan review and its Card links: the public document
-rules and the names of the private scenarios a public document must never repeat."""
+rules, the names of the private scenarios a public document must never repeat, and the one atomic write of a generated
+document."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import stat
+import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
 
-from .confined_fs import open_confined, read_confined
+from .confined_fs import NotRegularFile, open_confined, open_parent, read_confined
 
 DOCUMENT_MAX_BYTES = 1 << 20
+Scenarios = tuple[tuple[str, str], ...]  # ``(path below the scenario directory, dir / file / empty / other)``, sorted
 
 
 def intact_version(root: Path, path: Path) -> bool:
@@ -59,7 +64,105 @@ def confined_document(root: Path, path: Path) -> tuple[Optional[str], str]:
     return text, hashlib.sha256(raw).hexdigest()
 
 
-def scan_scenarios(root: Optional[Path]) -> tuple[tuple[str, str], ...]:
+def _beside(directory: Path, name: str) -> tuple[Path, str]:
+    return directory.parent, f"{directory.name}/{name}"
+
+
+def read_public_document(directory: Path, name: str) -> tuple[Optional[str], str]:
+    """``(exact text, "")`` of ``name`` in the run ``directory``, neither reached through a symlink, else ``(None, a fixed
+    public predicate)``, empty when the file is missing or empty. A file that changes while it is read has no text."""
+    try:
+        with open_confined(*_beside(directory, name)) as (_, fd), os.fdopen(fd, "rb", closefd=False) as fh:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                return None, "is not a readable regular file"
+            raw, after = fh.read(DOCUMENT_MAX_BYTES + 1), os.fstat(fd)
+    except FileNotFoundError:
+        return None, ""
+    except (OSError, ValueError):
+        return None, "is not a readable regular file"
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) \
+            or len(raw) != min(before.st_size, DOCUMENT_MAX_BYTES + 1):
+        return None, "changed while it was read"
+    if not raw:
+        return None, ""
+    try:
+        text = document_text(raw)
+    except ValueError as exc:
+        return None, str(exc)
+    return (None, "holds a NUL character") if "\0" in text else (text, "")
+
+
+def private_names(root: Path) -> Scenarios:
+    """The entries of `scan_scenarios` for a decision that needs every name: ``()`` only when nothing is there. ``root``,
+    its parent and every directory below are each opened without following a link and listed through that descriptor.
+    `OSError`, naming no path, unless ``root`` is a real directory that holds only directories and regular files and stays
+    the same while it is read."""
+    try:
+        with open_confined(*_beside(root.parent, root.name)) as (parent, top):
+            entries = _settled_entries(parent, root.name, top)
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        entries = None
+    if entries is None:
+        raise OSError("the hidden scenario directory could not be read (it is or holds a link or special file, cannot be "
+                      "listed or changed meanwhile)")
+    return entries
+
+
+def _settled_entries(parent: int, name: str, top: int) -> Optional[Scenarios]:
+    """Every entry under the open directory ``top``, still ``name`` in ``parent``, as two listings in a row agree; ``None``
+    when they do not, one fails (what was opened is never absent) or an entry is a link or special file."""
+    try:
+        entries = sorted(_walk_entries(top))
+        same = sorted(_walk_entries(top)) == entries \
+            and os.path.samestat(os.fstat(top), os.stat(name, dir_fd=parent, follow_symlinks=False))
+    except (OSError, RecursionError):
+        return None
+    return tuple(entries) if same and all(kind != "other" for _, kind in entries) else None
+
+
+def read_public_pair(directory: Path) -> tuple[tuple[Optional[str], str], tuple[Optional[str], str], Scenarios]:
+    """`spec.md` and `acceptance.md` of the run ``directory`` as one state (`read_public_document`), and its
+    `private_names`."""
+    entries = private_names(directory / "holdout")
+    spec, acceptance = (read_public_document(directory, name) for name in ("spec.md", "acceptance.md"))
+    if read_public_document(directory, "spec.md") != spec:
+        spec = None, "changed while it was read"
+    return spec, acceptance, entries
+
+
+def replace_public_document(directory: Path, name: str, text: str, current: Callable[[], bool]) -> None:
+    """Create or atomically replace the regular file ``name`` in the run ``directory`` with ``text``, once it is on disk
+    whole and ``current()`` still holds. Any other kind of entry is refused. `OSError`: nothing was replaced and no partial
+    file is left."""
+    parent, leaf = open_parent(*_beside(directory, name))
+    partial = f".{leaf}.{uuid.uuid4().hex}.partial"
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            if not stat.S_ISREG(os.stat(leaf, dir_fd=parent, follow_symlinks=False).st_mode):
+                raise NotRegularFile(f"{name} is not a regular file")
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(text.encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            if not current():
+                raise OSError("the source changed")
+            os.replace(partial, leaf, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(partial, dir_fd=parent)
+            raise
+        with contextlib.suppress(OSError):  # the new file is already in place and whole
+            os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def scan_scenarios(root: Optional[Path]) -> Scenarios:
     """Every entry under ``root`` (no symlink followed); ``()`` when ``root`` is undeclared, missing or not a
     directory. Any other `OSError` is re-raised without the path, so a refusal never names a scenario."""
     if root is None:
@@ -67,7 +170,11 @@ def scan_scenarios(root: Optional[Path]) -> tuple[tuple[str, str], ...]:
     try:
         if not stat.S_ISDIR(os.stat(root).st_mode):
             return ()
-        return tuple(sorted(_walk_entries(root)))
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return tuple(sorted(_walk_entries(fd)))
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         return ()
     except OSError as exc:
@@ -75,19 +182,20 @@ def scan_scenarios(root: Optional[Path]) -> tuple[tuple[str, str], ...]:
             from None
 
 
-def _walk_entries(root: Path) -> list[tuple[str, str]]:
+def _walk_entries(directory: int, prefix: str = "") -> list[tuple[str, str]]:
+    """Every entry below the open ``directory``; each directory in it is listed through its own descriptor, never by path."""
     entries: list[tuple[str, str]] = []
-    pending = [(root, "")]
-    while pending:
-        directory, prefix = pending.pop()
-        with os.scandir(directory) as listing:
-            for entry in listing:
-                rel = f"{prefix}{entry.name}"
-                if entry.is_dir(follow_symlinks=False):
-                    entries.append((rel, "dir"))
-                    pending.append((Path(entry.path), f"{rel}/"))
-                elif entry.is_file(follow_symlinks=False):
-                    entries.append((rel, "file" if entry.stat(follow_symlinks=False).st_size else "empty"))
-                else:
-                    entries.append((rel, "other"))
+    with os.scandir(directory) as listing:
+        for entry in listing:
+            rel = f"{prefix}{entry.name}"
+            if entry.is_dir(follow_symlinks=False):
+                child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                try:
+                    entries += [(rel, "dir"), *_walk_entries(child, f"{rel}/")]
+                finally:
+                    os.close(child)
+            elif entry.is_file(follow_symlinks=False):
+                entries.append((rel, "file" if entry.stat(follow_symlinks=False).st_size else "empty"))
+            else:
+                entries.append((rel, "other"))
     return entries

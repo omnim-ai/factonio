@@ -10,15 +10,16 @@ import hashlib
 import json
 import os
 import sqlite3
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from .. import trail
 from ..arena.arena import MANIFEST_NAME
 from ..arena.arena.manifests import runs_root
 from ..config.config import stored_plan_approval
-from ..foundation.run_files import scan_scenarios
+from ..foundation.run_files import Scenarios, private_names
 from ..foundation.store_kanban import (
     chunked_in_query, query_workstreams_cards, resolve_kanban_db_path, table_columns,
 )
@@ -36,6 +37,16 @@ from .owner_gates import GateInputs
 from .plan_source import PLAN_ROWS, StoreFacts, belongs, observe_plan, origin_slugs, recorded_board
 
 Questions = dict[str, list[Mapping[str, Any]]]  # Workstream -> its open merge-only questions, oldest first
+
+
+class GateReads(NamedTuple):
+    """What `gate_tokens` keyed the memo with and `load_gates` therefore decides on, never on a second read."""
+
+    questions: Questions = {}
+    scenarios: Mapping[str, Optional[Scenarios]] = {}  # Workstream -> its private scenario names; ``None``: not readable
+
+
+NO_READS = GateReads()
 
 
 def load_questions(tconn: Optional[sqlite3.Connection], registry: Mapping[str, Any]) -> Questions:
@@ -62,31 +73,40 @@ def _stat(path: Path) -> Optional[list[int]]:
     return [st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
 
-def _plan_files(name: str) -> Any:
+def _plan_files(name: str) -> tuple[Any, Optional[Scenarios]]:
     """What a plan is judged from in ``name``'s run directory, by identity and time only: both documents, the private
-    scenario names no document may repeat, and the Arena manifests."""
+    scenario names no document may repeat, and the Arena manifests; then those names. When something could not be read, a
+    one-use token that matches no memoized answer, and ``None``: a generated plan is refused and an older one reads for
+    itself, and neither answer outlives this read."""
     try:
         run_dir = runs_root() / safe_workstream_dirname(name)
+        scenarios = private_names(run_dir / "holdout")
         arenas = sorted((run_dir / "arena").glob(f"*/{MANIFEST_NAME}"))
-        return [_stat(run_dir / SPEC_NAME), _stat(run_dir / ACCEPTANCE_NAME), scan_scenarios(run_dir / "holdout"),
-                [[str(path), _stat(path)] for path in arenas]]
-    except (OSError, ValueError):
-        return "unreadable"
+        return [_stat(run_dir / SPEC_NAME), _stat(run_dir / ACCEPTANCE_NAME), scenarios,
+                [[str(path), _stat(path)] for path in arenas]], scenarios
+    except ValueError:
+        return "unreadable", None
+    except OSError:
+        return uuid.uuid4().hex, None
 
 
 def _asks(entry: Any) -> bool:
     return isinstance(entry, Mapping) and stored_plan_approval(entry).policy == ASK
 
 
-def gate_tokens(names: Sequence[str], registry: Mapping[str, Any], questions: Questions) -> dict[str, str]:
-    """The memo token of each Workstream's gates: its plan files (while any Repository asks) and open questions."""
+def gate_tokens(names: Sequence[str], registry: Mapping[str, Any], questions: Questions) -> tuple[dict[str, str], GateReads]:
+    """The memo token of each Workstream's gates: its plan files (while any Repository asks) and open questions; and the
+    reads they stand for."""
     ask = any(_asks(entry) for entry in registry.values())
-    out = {}
+    out, scenarios = dict[str, str](), dict[str, Optional[Scenarios]]()
     for name in names:
-        raw = [_plan_files(name) if ask else None, [[q["id"], q["evidence"]] for q in questions.get(name, ())]]
+        files = None
+        if ask:
+            files, scenarios[name] = _plan_files(name)
+        raw = [files, [[q["id"], q["evidence"]] for q in questions.get(name, ())]]
         out[name] = "" if raw == [None, []] else hashlib.sha256(
             json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest()
-    return out
+    return out, GateReads(questions, scenarios)
 
 
 def _plan_rows(tconn: sqlite3.Connection, names: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
@@ -124,12 +144,12 @@ def _plan(repo: Mapping[str, Any], name: str, facts: StoreFacts) -> Optional[Pla
 
 def load_gates(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], names: Sequence[str],
                registry: Mapping[str, Any], cards: Sequence[Mapping[str, Any]],
-               blocks: Mapping[str, Mapping[str, Any]], questions: Questions) -> dict[str, GateInputs]:
+               blocks: Mapping[str, Mapping[str, Any]], reads: GateReads) -> dict[str, GateInputs]:
     """The `GateInputs` of each Workstream that has any. A Workstream can hold Cards of several Repositories, so each gate
     is judged with its own ``registry`` entry, as its write is: a plan with the one its Workstream belongs to
     (`plan_source.belongs`), an amendment with the one its Card is stamped for. ``cards``: the read's live Cards;
-    ``blocks``: their `intervention_reads.load_blocks` facts. ``sqlite3.Error`` when a store cannot be read; an absent
-    Decision Trail offers nothing."""
+    ``blocks``: their `intervention_reads.load_blocks` facts; ``reads``: those of `gate_tokens`. ``sqlite3.Error`` when a
+    store cannot be read; an absent Decision Trail offers nothing."""
     if tconn is None or not table_columns(tconn, "decisions", strict=True):
         return {}
     repos = [{**entry, "slug": slug} for slug, entry in registry.items()
@@ -147,7 +167,8 @@ def load_gates(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], n
     out = {}
     for name in names:
         mine = tasks.get(name, [])
-        facts = StoreFacts(board, rows.get(name, []), mine, runs)
+        facts = StoreFacts(board, rows.get(name, []), mine, runs, reads.scenarios.get(name),
+                           unread=reads.scenarios.get(name, ()) is None)
         owner = _only([repo for repo in asking.values() if belongs(facts, repo)]) if name in planned else None
         plan = None if owner is None else _plan(owner, name, facts)
         promises = {}
@@ -159,7 +180,7 @@ def load_gates(kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection], n
                 event=(blocks.get(card_id) or {}).get("event"))
             if repo is not None and pins is not None:
                 promises[card_id] = (str(repo["repo"]), pins)
-        if plan is not None or promises or questions.get(name):
+        if plan is not None or promises or reads.questions.get(name):
             out[name] = GateInputs(plan, None if owner is None else str(owner["slug"]), promises,
-                                   tuple(questions.get(name, ())))
+                                   tuple(reads.questions.get(name, ())))
     return out
