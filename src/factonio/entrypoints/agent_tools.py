@@ -34,7 +34,7 @@ from .agent_tools_retry import (
     assessment_handoff_directive, RECORD_RETRY_DECISION, RECORD_RETRY_DECISION_DESCRIPTION,
     RECORD_RETRY_DECISION_PARAMETERS, record_approved_decision, retry_decision_gate, SPAWN_AMENDMENT_TOOL,
 )
-from .agent_tools_verify_handoff import verify_handoff_gate
+from .agent_tools_verify_handoff import amendment_submission, verify_handoff_gate
 from .agent_tools_policy import (
     approval_message,
     approve_directive,
@@ -421,10 +421,10 @@ def completion_barrier_directive(ctx: Any, tool_name: str, args: Any) -> Optiona
     return decide_completion_barrier_gate(is_worker=is_worker_profile(ctx), args=args)
 
 
-def define_handoff_directive() -> Optional[dict[str, Any]]:
+def define_handoff_directive(args: Any = None) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``kanban_complete`` of the worker's own factory Define Card (non-Arena, carrying
-    the Define skill): block until every declared output passes `define_guardrails.define_handoff_failures` (``None``
-    for any other Card, a title-only Define Card included, or none)."""
+    the Define skill): block until every declared output passes `define_guardrails.define_handoff_failures`, then
+    `amendment_submission` (``None`` for any other Card, a title-only Define Card included, or none)."""
     from ..orchestrator import define_guardrails
 
     card_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
@@ -433,9 +433,10 @@ def define_handoff_directive() -> Optional[dict[str, Any]]:
     card = define_guardrails.load_define_card(card_id)
     if card is None or card.arena or not card.factory:
         return None
-    failures = define_guardrails.define_handoff_failures(card, define_guardrails.read_handoff_state(card))
+    state = define_guardrails.read_handoff_state(card)
+    failures = define_guardrails.define_handoff_failures(card, state)
     if not failures:
-        return None
+        return amendment_submission(args, card, state.handed_over, parse_run_id(os.environ.get("HERMES_KANBAN_RUN_ID")))
     return {"action": "block", "message": define_guardrails.handoff_message(failures)}
 
 
@@ -517,7 +518,7 @@ def completion_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[s
     """The ``kanban_complete`` gates in order (barrier, Define, assessment and Verify handoff); each fails closed."""
     gates: tuple[tuple[str, Callable[[], Optional[dict[str, Any]]]], ...] = (
         ("completion barrier", lambda: completion_barrier_directive(ctx, tool_name, args)),
-        ("define handoff", define_handoff_directive),
+        ("define handoff", lambda: define_handoff_directive(args)),
         ("assessment handoff", lambda: assessment_handoff_directive(args)),
     )
     for label, gate in gates:

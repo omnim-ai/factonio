@@ -9,26 +9,49 @@ import hashlib
 import os
 import stat
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from io import BufferedReader
 from pathlib import Path
 from typing import Optional
 
-from .confined_fs import NotRegularFile, open_confined, open_parent, read_confined
+from .confined_fs import NotRegularFile, observed_absent, open_confined, open_parent, read_confined
 
 DOCUMENT_MAX_BYTES = 1 << 20
 Scenarios = tuple[tuple[str, str], ...]  # ``(path below the scenario directory, dir / file / empty / other)``, sorted
 
 
+class DocumentChanged(OSError):
+    """A document that changed while it was read: its bytes are no one version."""
+
+
+@contextlib.contextmanager
+def _open_private(root: Path, path: Path) -> Iterator[BufferedReader]:
+    """``path`` below ``root``, open for reading: a private, unaliased regular file in a private directory reached without
+    following a symlink; else `OSError` (`FileNotFoundError` when it is missing)."""
+    with open_confined(root, path.relative_to(root).as_posix()) as (parent, fd), os.fdopen(fd, "rb", closefd=False) as fh:
+        folder, info = os.fstat(parent), os.fstat(fd)
+        if not (folder.st_uid == info.st_uid == os.getuid() and not folder.st_mode & 0o077
+                and stat.S_ISREG(info.st_mode) and not stat.S_IMODE(info.st_mode) & ~0o600 and info.st_nlink == 1):
+            raise NotRegularFile("not a private regular file")
+        yield fh
+
+
+def read_private(root: Path, path: Path, limit: int) -> bytes:
+    """The whole private file ``path`` (`_open_private`), of which at most ``limit`` bytes and one more are ever read, also
+    while it grows; `OSError` when it holds more."""
+    with _open_private(root, path) as fh:
+        raw = fh.read(limit + 1)
+    if len(raw) > limit:
+        raise OSError("the private file is larger than its limit")
+    return raw
+
+
 def intact_version(root: Path, path: Path) -> bool:
-    """Whether ``path`` below ``root`` is a private, unaliased regular file holding exactly the bytes its name digests,
-    in a private directory reached without following a symlink. Reads only; any failure is ``False``."""
+    """Whether ``path`` is a private file (`_open_private`) holding exactly the bytes its name digests, read in small pieces
+    whatever its size. Reads only; any failure is ``False``."""
     try:
-        with open_confined(root, path.relative_to(root).as_posix()) as (parent, fd), \
-                os.fdopen(fd, "rb", closefd=False) as fh:
-            folder, info = os.fstat(parent), os.fstat(fd)
-            private = (folder.st_uid == info.st_uid == os.getuid() and not folder.st_mode & 0o077
-                       and stat.S_ISREG(info.st_mode) and not stat.S_IMODE(info.st_mode) & ~0o600 and info.st_nlink == 1)
-            return private and hashlib.file_digest(fh, "sha256").hexdigest() == path.stem
+        with _open_private(root, path) as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest() == path.stem
     except (OSError, ValueError):
         return False
 
@@ -69,8 +92,19 @@ def _beside(directory: Path, name: str) -> tuple[Path, str]:
 
 
 def read_public_document(directory: Path, name: str) -> tuple[Optional[str], str]:
+    """`observe_public_document`, a failed read being no text too."""
+    try:
+        return observe_public_document(directory, name)
+    except DocumentChanged:
+        return None, "changed while it was read"
+    except (OSError, ValueError):
+        return None, "is not a readable regular file"
+
+
+def observe_public_document(directory: Path, name: str) -> tuple[Optional[str], str]:
     """``(exact text, "")`` of ``name`` in the run ``directory``, neither reached through a symlink, else ``(None, a fixed
-    public predicate)``, empty when the file is missing or empty. A file that changes while it is read has no text."""
+    public predicate)``, empty when the file is missing or empty. `OSError` when it could not be read or changed
+    meanwhile (`DocumentChanged`), which says nothing about the document."""
     try:
         with open_confined(*_beside(directory, name)) as (_, fd), os.fdopen(fd, "rb", closefd=False) as fh:
             before = os.fstat(fd)
@@ -79,11 +113,13 @@ def read_public_document(directory: Path, name: str) -> tuple[Optional[str], str
             raw, after = fh.read(DOCUMENT_MAX_BYTES + 1), os.fstat(fd)
     except FileNotFoundError:
         return None, ""
-    except (OSError, ValueError):
+    except OSError as exc:
+        if not observed_absent(exc) and not isinstance(exc, IsADirectoryError):
+            raise
         return None, "is not a readable regular file"
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) \
             or len(raw) != min(before.st_size, DOCUMENT_MAX_BYTES + 1):
-        return None, "changed while it was read"
+        raise DocumentChanged(f"{name} changed while it was read")
     if not raw:
         return None, ""
     try:
