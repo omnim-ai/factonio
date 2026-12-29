@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -272,13 +273,15 @@ class AcceptanceCase(GateCase):
         self.edit("UPDATE tasks SET body = ? WHERE id = ?", body, self.lanes["behavior"])
 
 
-# Real failures that differ only in brackets, the case of a key or a separator.
-DISTINCT = (("Returns []", "Returns {}"), ("Returns the key userId", "Returns the key userid"), ("Prints 1,000", "Prints 1.000"))
+# Real failures that differ only in symbols, the case of a key or a separator. A value of symbols alone is not blank.
+DISTINCT = (("[]", "{}"), ("?!", "!?"), ("Returns []", "Returns {}"), ("Returns the key userId", "Returns the key userid"), ("Prints 1,000", "Prints 1.000"))
 GATE = "factonio.foundation.store_kanban._require_card_creation"  # the last step before the creating transaction
+TOPICS = ("Payment receipts", "Receipts for deferred payments", "Delivery of deferred invoices", "Merge Gate display", "Example app")
 OWN_SECTIONS = ("Acceptance criteria", "Release packaging", "All Units", "Unit `u1`", "Unit `u1`: release packaging", "Unit 1: u1", "Unit u1",
-                "`u1`", "Unit `u1` — release", "Units u1 and u2", "Units `u2`, `u1`", "Units of measure", "Price per unit - rounding", "http2 and utf-8")
-OTHER_SECTIONS = ("Use cases", "Edge use cases", "Examples", "Worked example", "Deferred", "Deferred to the Merge Gate", "Merge Gate criteria", "Unit `u2`",
-                  "Unit u2", "Unit u2: release packaging", "Unit 2: u2", "Unit 2", "Unit: billing", "`u2`", "`u2` — release", "Units u2 and u3",
+                "Unit 1 (`u1`)", "Unit 1 — Some title (`u1`)", *TOPICS, "`u1`", "Unit `u1` — release", "Units u1 and u2", "Units `u2`, `u1`", "Units of measure", "Price per unit - rounding", "http2 and utf-8")
+OTHER_SECTIONS = ("Use cases", "Use cases and examples", "Examples", "2. Examples: receipts", "**Example**", "Deferred", "Deferred criteria",
+                  "Deferred to the Merge Gate", "Acceptance criteria (deferred)", "Merge Gate criteria", "Merge Gate acceptance criteria", "Unit `u2`",
+                  "Unit u2", "Unit u2: release packaging", "Unit 2: u2", "Unit 2", "Unit 2 `u2`", "Unit 2 `u2` (note)", "Unit: billing", "`u2`", "`u2` — release", "Units u2 and u3",
                   *(f"Unit {name}{rest}" for name in ("billing", "`billing`", "u2") for rest in ("", ": release", " — release", " - release", " (release)")))
 GOOD = {"change_id": 7, "head_sha": "a" * 40, "behavior_card_id": "t_beh", **ZIP}
 
@@ -289,7 +292,7 @@ class TestEvidence(AcceptanceCase):
         cases: list[Any] = [None, [], "x", {}, {**GOOD, "command": "SECRET"}, *({k: v for k, v in GOOD.items() if k != gone} for gone in GOOD)]
         bad: dict[str, tuple[Any, ...]] = {
             "change_id": (True, 0, -1, "7", 7.0, None), "head_sha": ("a" * 39, "main", None, 7), "behavior_card_id": ("x", "", None, "t_a b"),
-            **{k: (None, "", " \t", 7, ["SECRET"], "SECRET\0", "SECRET\x1b[0m", "SECRET" * 400, "\ud800 SECRET", "?!")
+            **{k: (None, "", " \t", 7, ["SECRET"], "SECRET\0", "SECRET\x1b[0m", "SECRET" * 400, "\ud800 SECRET", "\u3000\xa0", "\u200b")
                for k in ("criterion", "input", "expected", "observed")}}
         cases += [{**GOOD, k: v} for k, values in bad.items() for v in values]
         cases += [{**GOOD, "criterion": "SECRET\nline"}, {**GOOD, "observed": " NOTICE.txt   present\n"},
@@ -301,14 +304,15 @@ class TestEvidence(AcceptanceCase):
         for expected, observed in (("n < 5", "n > 5"), ("exit 0", "exit 1"), ("one push", "one push, one create"), *DISTINCT):
             ra.parse_report({**GOOD, "expected": expected, "observed": observed})
 
-    def test_only_one_plain_checkbox_of_this_unit_counts(self):
-        def found(goals: str, unit: Optional[str] = "u1", text: str = "It greets.") -> bool:
-            try:
-                ra.find_criterion(f"## Goals and acceptance criteria\n\n{goals}\n\n## Non-goals\n\n- [ ] Later.\n".encode(), text, unit)
-            except ra.AcceptanceRefused:
-                return False
+    def found(self, goals: str, unit: Optional[str] = "u1", text: str = "It greets.", units: Any = ()) -> bool:
+        document = f"## Goals and acceptance criteria\n\n{goals}\n\n## Non-goals\n\n- [ ] Later.\n"
+        with contextlib.suppress(ra.AcceptanceRefused):
+            ra.find_criterion(document.encode(), text, unit, frozenset(units))
             return True
+        return False
 
+    def test_only_one_plain_checkbox_of_this_unit_counts(self):
+        found = self.found
         for goals in ("- [ ] It greets.", "- [x] It greets.\n- [ ] Other.", "### Acceptance criteria\n\n- [ ] It greets.",
                       "* [ ] It greets.", *(f"### {title}\n\n- [ ] It greets." for title in OWN_SECTIONS),
                       "### Unit u1\n\n#### Packaging\n\n- [ ] It greets.", "### Unit `u2`\n\n- [ ] Other.\n\n### Packaging\n\n- [ ] It greets."):
@@ -329,6 +333,15 @@ class TestEvidence(AcceptanceCase):
             self.assertEqual(found(f"### {title}\n\n- [ ] It greets.", None), applies, title)
         self.assertFalse(found("### Unit u2: x\n\n- [ ] It greets.", "unit"))
         self.assertFalse(found("- [ ] It greets.", text="Later."))
+
+    def test_a_known_unit_is_matched_as_an_identifier_never_as_a_word(self):
+        found = self.found
+        for title in ("Unit 2 `u2`", "Unit 2 `u2` (note)", "Landing Page `[u2]`", "Landing page (u2)", "Unit u2 packaging", "u2", "u2: packaging"):
+            for goals, text in ((f"### {title}\n\n- [ ] It greets.", "It greets."), (f"- [ ] {title}: it greets.", f"{title}: it greets.")):
+                self.assertEqual([found(goals, unit, text, ("u1", "u2")) for unit in ("u1", "u2", None)], [False, True, False], goals)
+        for title in ("The u2 page", "Unit `u1` before `u2`", "Unit 1 (`u1`)", "Unit 1 — Some title (`u1`)", "Packaging", "Receipt of packaging"):
+            self.assertTrue(found(f"### {title}\n\n- [ ] It greets.", units=("u1", "u2", "packaging")), title)
+        self.assertTrue(found("- [ ] It calls `u2` once.", text="It calls `u2` once.", units=("u1", "u2")))
 
     def test_only_whole_assignment_or_a_pinned_older_round_proves_the_contract(self):
         sha, spec = "1" * 64, "2" * 64
@@ -363,6 +376,8 @@ class TestEvidence(AcceptanceCase):
                         {"not_confirmed": [7]}, {"clean_checkout": 1},
                         *({k: False} for k in ("criterion_applies", "expectation_follows", "same_failure", "clean_checkout"))):
             self.assertTrue(failures(**changes), changes)
+        for result, blank in (("{}", False), ("[]", False), ("", True), (" \t", True), ("\u200b", True)):
+            self.assertEqual(bool(failures(evidence=[{"action": "ran", "result": result}], observed=result)), blank, repr(result))
         for expected, observed in DISTINCT:
             self.assertEqual(failures(expected=expected, observed=observed), [], observed)
             self.assertTrue(failures(expected=expected, observed=expected.replace(" ", "  ")), expected)
@@ -421,12 +436,37 @@ class TestEvidence(AcceptanceCase):
                 self.assertTrue(self.hand_over(card, {**result, "observed": observed})["ok"])
                 self.assertIn(json.dumps(observed), self.assessed())
 
-    def test_the_scope_of_a_heading_is_judged_through_the_tool(self):
-        def under(title: str, criterion: str, real: Any = contract) -> str:
-            return str(real(criterion)).replace("- [ ] ", f"### {title}\n\n- [ ] ", 1)
-        for title, starts in (("Release packaging", True), ("Unit 1: u1", True), ("Unit u2", False)):
-            with self.subTest(title=title), mock.patch(f"{__name__}.contract", partial(under, title)), self.world():
-                self.pending() if starts else self.stops("unambiguous public Goals checkbox")
+    def started(self, title: str, rest: str = "", **world: Any) -> bool:
+        """Whether the report starts its check when only the heading above the one criterion (and what follows it) differs."""
+        def under(criterion: str, real: Any = contract) -> str:
+            return str(real(criterion)).replace("- [ ] ", f"### {title}\n\n- [ ] ", 1) + rest
+        with mock.patch(f"{__name__}.contract", under), self.world(**world):
+            if "validation_task_id" in self.submit():
+                return True
+            self.stops("unambiguous public Goals checkbox")
+            return False
+
+    def test_a_heading_scopes_by_the_reviewed_units_through_the_tool(self):
+        dag = "\n## Task DAG\n\n1. `u1`: Package (depends on: none)\n2. `u2`: Land (depends on: 1)\n"
+        for title, applies in (("Release packaging", ("u1", "u2")), ("Unit 1 (`u1`)", ("u1",)), ("Unit 1 — Some title (`u1`)", ("u1",)),
+                               ("Unit 2 `u2`", ("u2",)), ("Unit 2 `u2` (note)", ("u2",)), ("Landing Page `[u2]`", ("u2",)), ("Unit `x`", ())):
+            for unit in ("u1", "u2"):
+                with self.subTest(title=title, unit=unit):
+                    self.assertEqual(self.started(title, dag, unit=unit), unit in applies)
+
+    def test_an_excluded_word_in_a_topic_excludes_nothing_through_the_tool(self):
+        receipt = {"criterion": "The customer receipt displays the transaction amount.", "input": "Open the receipt after checkout",
+                   "expected": "The amount is visible", "observed": "The amount is blank"}
+        for title, starts in (*((topic, True) for topic in TOPICS[:3]), ("Deferred criteria", False), ("Use cases", False), ("Unit `u2`", False)):
+            with self.subTest(title=title):
+                self.assertEqual(self.started(title, claim=receipt), starts)
+
+    def test_a_unit_with_cards_is_known_without_a_task_dag(self):
+        def under(criterion: str, real: Any = contract) -> str:
+            return str(real(criterion)).replace("- [ ] ", "### Landing Page `[u2]`\n\n- [ ] ", 1)
+        with mock.patch(f"{__name__}.contract", under), self.world():
+            self.build(unit="u2")
+            self.stops("unambiguous public Goals checkbox")
 
     def test_a_conforming_artifact_with_the_same_allegation_is_not_confirmed(self):
         with self.world(files={"NOTICE.txt": "n\n"}):
@@ -774,7 +814,7 @@ class TestRouting(AcceptanceCase):
         """One submission with ``change`` committed around the first matching call of ``target``: it is refused, and right
         after it, before any other request, no Card or spawn row exists that was not there before."""
         module, name = target.rsplit(".", 1)
-        real, fired = getattr(sys.modules[module], name), list[bool]()
+        real, fired = getattr(importlib.import_module(module), name), list[bool]()
 
         def around(*args: Any, **kwargs: Any) -> Any:
             out = real(*args, **kwargs) if after else None

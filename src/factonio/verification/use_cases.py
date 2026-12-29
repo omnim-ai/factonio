@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple, Optional
 
@@ -346,18 +347,19 @@ _REPORT_KEYS = frozenset({"change_id", "head_sha", "behavior_card_id", "criterio
 _REPORTED_CARD_RE = re.compile(r"t_[A-Za-z0-9_]{1,62}")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 _CHECKBOX_RE = re.compile(r"\[[ xX]\][ \t]+(\S.*)")
-# What marks a heading, or a label that starts a checkbox, as no criterion of any Unit.
-_NO_CRITERION = r"use[\s-]+cases?|examples?|deferred|merge[\s-]+gate"
-_NO_CRITERION_RE = re.compile(rf"\b(?:{_NO_CRITERION})\b", re.IGNORECASE)
-_NO_CRITERION_LABEL_RE = re.compile(rf"\W*(?:{_NO_CRITERION}|{'|'.join(DEFERRED_CRITERIA_KINDS)})\b[^\w:]*[:)\]]", re.IGNORECASE)
-# The one explicit Unit scope of a heading or checkbox: it starts with "Unit name" ("Unit 1: name", "Units one and two") or `name`
-# and then ends or goes on after a colon, dash or bracket; or it says "Unit" before a name in backticks anywhere. A number that
-# no such name follows is itself the name. Everything else is a topic: a name is never guessed from its look or meaning.
-_NAME, _LABEL_END = r"[a-z0-9][a-z0-9-]*", r"[\s*_]*(?:[:(—–]|-\s|\Z)"
-_NAMES = r"{0}(?:(?:\s*[,&/+]\s*|\s+and\s+){0})*"
-_UNIT_SCOPE_RE = re.compile(
-    rf"\A\W*?(?:units?[\s:]+(?:\d+{_LABEL_END}\s*)?({_NAMES.format(f'`?{_NAME}`?')})|`({_NAME})`)(?={_LABEL_END})"
-    rf"|\bunits?[\s:]+({_NAMES.format(f'`{_NAME}`')})", re.IGNORECASE)
+# A heading or checkbox label is parted at its code marks, brackets, colons and dashes, so an identifier stands alone in a part.
+_BREAK_RE = re.compile(r"[`\[\]():—–]|-\s")
+_LABEL_RE = re.compile(r"[\s*_]*[\[(][^\])]*[\])]|(?:\W*units?\s+\d+\s*[:—–-]\s*)?[^:—–]*?(?:[:—–]|\s-\s)", re.IGNORECASE)
+# An excluded section is titled by its own name alone; the same word within a topic ("deferred payments") says nothing.
+_EXCLUDED = rf"use[\s-]+cases?|examples?|deferred|merge[\s-]+gate|{'|'.join(DEFERRED_CRITERIA_KINDS)}"
+_EXCLUDED_RE = re.compile(rf"[\W\d]*(?:(?:acceptance|criteria)\s+)*(?:{_EXCLUDED})(?:\W+(?:{_EXCLUDED}|acceptance|criteria|and|to|the))*\W*",
+                          re.IGNORECASE)
+_NAME = r"[a-z0-9][a-z0-9-]*"
+_LISTED = r"\s*[,&/+]\s*|\s+and\s+"
+# "Unit name", "Unit 1", "Unit 1 name" or "Units one and two"; the names in code marks; a name in code marks as the label.
+_UNIT_RE = re.compile(rf"\bunits?\s+(?:(\d+)(?:\s+|\Z))?({_NAME}(?:(?:{_LISTED}){_NAME})*)?", re.IGNORECASE)
+_UNIT_CODE_RE = re.compile(rf"\bunits?[\s:]+(?:\d+\s+)?`{_NAME}`(?:(?:{_LISTED})`{_NAME}`)*", re.IGNORECASE)
+_CODE_LABEL_RE = re.compile(rf"\W*?`{_NAME}`[\s*_]*(?:[:—–]|-\s|\Z)")
 _CONTRACT_DIGEST_RE = re.compile(r"^- Acceptance Contract SHA-256: `([0-9a-f]{64})`", re.MULTILINE)
 
 
@@ -390,7 +392,7 @@ def _same(one: str, other: str) -> bool:
 
 def text_failure(value: Any, *, one_line: bool = False) -> Optional[str]:
     """Why ``value`` is no bounded plain description."""
-    if not isinstance(value, str) or not _WORD_RE.search(value):
+    if not isinstance(value, str) or all(unicodedata.category(c)[0] in "ZCM" for c in value):
         return "must be a nonblank string"
     if len(value) > TEXT_LIMIT:
         return f"must be at most {TEXT_LIMIT} characters"
@@ -481,24 +483,44 @@ def _boxes(goals: str) -> list[_Box]:
     return found
 
 
-def _in_scope(box: _Box, unit: Optional[str]) -> bool:
-    """Whether no enclosing heading and no label says the box is something else than a criterion of ``unit``. A topic says
-    nothing about that; whether the criterion really applies is the checker's judgment."""
-    scopes = ["".join(found).lower() for text in (*box.sections, box.text) for found in _UNIT_SCOPE_RE.findall(text)]
-    return all(unit in re.findall(_NAME, scope) for scope in scopes) and not any(_NO_CRITERION_RE.search(t) for t in box.sections) \
-        and not _NO_CRITERION_LABEL_RE.match(box.text)
+def _parts(text: str) -> list[str]:
+    return [p for p in (part.strip(" \t*_") for part in _BREAK_RE.split(re.sub(r"(?i)\b(units?)\s*:", r"\1 ", text))) if p]
 
 
-def find_criterion(contract: bytes, criterion: str, unit: Optional[str]) -> None:
+def _unit_scope(text: str, units: frozenset[str]) -> tuple[set[str], bool]:
+    """``(the known Units that ``text`` names as identifiers, whether it is labelled for some Unit at all)``. An identifier
+    stands alone in its part or follows "Unit"; the same word in running text is only a topic."""
+    parts = _parts(text)
+    named, labelled = set(units.intersection(parts)), bool(_UNIT_CODE_RE.search(text) or _CODE_LABEL_RE.match(text))
+    for part in parts:
+        for found in _UNIT_RE.finditer(part):
+            named |= units & {found[1], *re.findall(_NAME, (found[2] or "").lower())}
+            labelled |= found.start() == 0 and (found[1] is not None or found[2] is not None and found.end() == len(part))
+    return named, labelled
+
+
+def _in_scope(box: _Box, unit: Optional[str], units: frozenset[str]) -> bool:
+    """Whether no enclosing heading and no label says the box is something else than a criterion of ``unit``. Knowing more
+    ``units`` only ever excludes more. A topic excludes nothing: whether the criterion applies is the checker's judgment."""
+    label = _LABEL_RE.match(box.text)
+    marks = [*box.sections, *([label[0]] if label else [])]
+    known = units if unit is None else units | {unit}
+    scopes = [_unit_scope(text, known) for text in (*marks, *_UNIT_CODE_RE.findall(box.text))]
+    return all(unit in named or not named and not labelled for named, labelled in scopes) \
+        and not any(_EXCLUDED_RE.fullmatch(part) for text in marks for part in _parts(text))
+
+
+def find_criterion(contract: bytes, criterion: str, unit: Optional[str], units: frozenset[str] = frozenset()) -> None:
     """`AcceptanceRefused` unless ``criterion`` is exactly one plain checkbox of the Goals in ``contract`` that applies to
-    ``unit``: not part of one, an example, a comment, a Merge Gate criterion or another Unit's."""
+    ``unit``: not part of one, an example, a comment, a Merge Gate criterion or another Unit's
+    (``units``: the names of the reviewed ones)."""
     try:
         boxes = [b for b in _boxes(goals_span(contract).decode("utf-8")) if b.text == criterion]
     except ImportError:
         raise AcceptanceRefused("the contract cannot be read without markdown-it-py; install it, then repeat the request") from None
     except ValueError:
         raise AcceptanceRefused("the Goals of the reviewed contract cannot be told for certain") from None
-    if len(boxes) != 1 or not boxes[0].plain or not _in_scope(boxes[0], unit) or "<!--" in criterion:
+    if len(boxes) != 1 or not boxes[0].plain or not _in_scope(boxes[0], unit, units) or "<!--" in criterion:
         raise AcceptanceRefused("criterion is not the exact text of one unambiguous public Goals checkbox of this Unit in the "
                                 "reviewed contract; copy that line without its marker")
 

@@ -28,9 +28,11 @@ from ..foundation.store_kanban import (
 )
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import hidden_names
+from ..projections.dependencies import parse_task_dag
 from ..repos.git_ops import is_local_only_repo
 from ..trail import log_decision_once, query_decisions_in_append_order, retry_decided_id
 from ..trail.reserved_rows import trail_held
+from ..verification.panel import parse_unit_slug
 from ..verification.pause import round_card_ids
 from ..verification.retry_assessment import build_assessment, newest_run_id
 from ..verification.review_correction import FindingFacts, ReviewTarget, lane_cards, parse_json_dict
@@ -122,8 +124,10 @@ def _reviewed(facts: FindingFacts) -> tuple[Mapping[str, Any], ReviewTarget, Map
                                 "delivered; finish or run that Verify first") from None
 
 
-def _promise(request: _Request, evidence: Mapping[str, Any], behavior: Mapping[str, Any]) -> tuple[dict[str, Any], bytes]:
-    """``(the proof of the reviewed contract, its public bytes)`` while today's documents still make that promise."""
+def _promise(request: _Request, evidence: Mapping[str, Any], behavior: Mapping[str, Any], units: frozenset[str]
+             ) -> tuple[dict[str, Any], bytes]:
+    """``(the proof of the reviewed contract, its public bytes)`` while today's documents still make that promise.
+    ``units``: the Units with Cards, beside those the Specification plans."""
     home, workstream, card_id = get_root_hermes_home_path(), request.workstream, str(behavior["id"])
     history = assignment_history(evidence, lambda sha: intact_version(home, contract_version_path(workstream, sha)))
     pinned = pinned_specification(evidence)
@@ -132,6 +136,7 @@ def _promise(request: _Request, evidence: Mapping[str, Any], behavior: Mapping[s
     if spec is None or pinned is not None and hashlib.sha256(spec).hexdigest() != pinned:
         raise AcceptanceRefused("the Specification is not the one the passing round pinned; run a fresh Verify")
     try:
+        units |= {slug for _, slug, _ in parse_task_dag(spec.decode("utf-8")) or ()}
         goals = goals_span(spec)
     except (ValueError, ImportError):
         goals = None
@@ -139,7 +144,7 @@ def _promise(request: _Request, evidence: Mapping[str, Any], behavior: Mapping[s
     if proof.kind == REVIEWED_GOALS:
         contract = goals
         if acceptance is not None:  # generated from those Goals or not, it must still promise the same
-            find_criterion(acceptance, request.report.criterion, request.unit)
+            find_criterion(acceptance, request.report.criterion, request.unit, units)
     else:
         contract = read_private(home, contract_version_path(workstream, proof.sha256), DOCUMENT_MAX_BYTES)
         if promised != contract or hashlib.sha256(contract).hexdigest() != proof.sha256:
@@ -147,7 +152,7 @@ def _promise(request: _Request, evidence: Mapping[str, Any], behavior: Mapping[s
                                     "fresh Verify")
     if contract is None:
         raise AcceptanceRefused("the Goals of the reviewed Specification cannot be told for certain")
-    find_criterion(contract, request.report.criterion, request.unit)
+    find_criterion(contract, request.report.criterion, request.unit, units)
     return {**proof._asdict(), "specification": pinned}, contract
 
 
@@ -206,7 +211,8 @@ def _read_review(request: _Request) -> _Review:
         raise AcceptanceRefused(refusal)
     behavior = next(t for t in facts.tasks if str(t["id"]) == report.behavior_card_id)
     try:
-        proof, contract = _promise(request, row["evidence"], behavior)
+        units = frozenset(slug for t in facts.tasks if (slug := parse_unit_slug(t.get("body"))) is not None)
+        proof, contract = _promise(request, row["evidence"], behavior, units)
     except OSError:
         raise AcceptanceRefused("the reviewed contract cannot be read whole; restore it, then repeat the request") from None
     return _Review(context, runs, target, verdict, _binding(request, facts, build, target, row, context, proof), contract)
