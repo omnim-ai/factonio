@@ -72,8 +72,9 @@ def _marker(link: str) -> str:
 
 
 def outgoing_body(body: str, link: str) -> str:
-    """The description as sent: ``body`` untouched, a blank line, and the marker as an HTML comment of its own."""
-    return f"{body}\n\n{_marker(link)}"
+    """The description as sent: the marker as an HTML comment of its own, a blank line, and ``body`` untouched. The marker
+    comes first because a code fence that ``body`` leaves open would display anything after it."""
+    return f"{_marker(link)}\n\n{body}"
 
 
 def carries_link(live: Any, link: str, body: str) -> bool:

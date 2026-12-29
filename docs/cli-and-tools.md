@@ -69,10 +69,10 @@ This covers direct publishing to GitHub from the CLI, the Dashboard or an agent.
   missing. A commit that is already on the branch is not pushed again.
 - A pull request whose number GitHub returned is read back and recorded, never requested again. It must still be open with
   the same branches, commit and draft state. Until it is confirmed, other terms for the branch are refused.
-- The description sent to GitHub is your text, a blank line and one HTML comment, `<!-- factonio-publish: … -->`. Its random
-  value is recorded before the request and differs for every request. It is public and grants nothing. GitHub does not
-  display it, except after a code block that your text leaves open. It counts toward GitHub's length limit, and it reaches the
-  commit message if the Repository merges with the pull request description.
+- The description sent to GitHub is one HTML comment, `<!-- factonio-publish: … -->`, a blank line and your unchanged text.
+  The comment comes first so that nothing in your text, such as a code block left open, can make it visible. Its random value
+  is recorded before the request and differs for every request. It is public and grants nothing. It counts toward GitHub's
+  length limit, and it reaches the commit message if the Repository merges with the pull request description.
 - If GitHub's answer never arrived, repeat the same command. It confirms the pull request only if that comment is in it once
   and unchanged, and if no other pull request ever came from this branch, whatever its state or base. The title and the rest
   of the description may have been edited, and stay as they are.

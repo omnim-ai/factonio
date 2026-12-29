@@ -483,7 +483,7 @@ def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[st
 def _sent_body(body: str) -> str:
     """The whole description that the newest direct GitHub publication of ``body`` sends, by the link it recorded for it."""
     link = next(r["evidence"]["direct_publish"]["link"] for r in _trail_rows("publish_intent") if r["result"] == "started")
-    return f"{body}\n\n<!-- factonio-publish: {link} -->"
+    return f"<!-- factonio-publish: {link} -->\n\n{body}"
 
 
 # ---------------------------------------------------------------------------

@@ -614,7 +614,7 @@ class TestAttribution(_Case):
         edits: dict[str, tuple[str, Callable[[str], str]]] = {
             "bot footer": ("Why", lambda b: b + "\n\n<!-- bot:footer -->\n---\n<a href='https://x.example'>x</a>\n"),
             "bot header": ("Why", lambda b: "> summary\n\n" + b), "prose": ("Why", lambda b: b.replace("Why", "Because")),
-            "prose removed": ("Why", lambda b: b.replace("Why\n\n", "")), "line ends": ("Why", lambda b: b.replace("\n", "\r\n")),
+            "prose removed": ("Why", lambda b: b.removesuffix("\n\nWhy")), "line ends": ("Why", lambda b: b.replace("\n", "\r\n")),
             "a marker in the text": (copied, lambda b: b), "the text's marker removed": (copied, lambda b: b.replace(copied, ""))}
         for name, (body, edit) in edits.items():
             with self.subTest(name), _world() as world:
@@ -622,9 +622,9 @@ class TestAttribution(_Case):
                 pr.update(title="Edited on GitHub", body=edit(pr["body"]))
                 self.assertConfirmedOnce(world, body=body)
 
-    def test_the_whole_description_is_the_text_a_blank_line_and_a_link_recorded_before(self) -> None:
+    def test_the_whole_description_is_a_link_recorded_before_a_blank_line_and_the_text(self) -> None:
         for from_file, body in ((False, "Why"), (False, ""), (True, "# Ünï\r\n\n<!-- kept -->  \n"), (True, "no line end"),
-                                (True, "```\nopen fence"), (True, "<!-- factonio-publish: caller -->\n")):
+                                (True, "```\nopen fence"), (False, "Why\n\n~~~~ text\nopen fence\n"), (True, "<!-- factonio-publish: caller -->\n")):
             with self.subTest(body=body, from_file=from_file), _world() as world:
                 (world.fx.local / "body.md").write_bytes(body.encode("utf-8"))
                 terms = {"body": None, "body_file": "body.md"} if from_file else {"body": body}
@@ -637,7 +637,9 @@ class TestAttribution(_Case):
 
                 self._lost(world, create, **terms)
                 self.assertEqual(world.creates, [{"title": "Add x", "body": recorded[0]}])
-                self.assertRegex(recorded[0].removeprefix(body), r"\A\n\n<!-- factonio-publish: [0-9a-f]{32} -->\Z")
+                # On the first line, where nothing in the text can turn the comment into visible code.
+                self.assertRegex(recorded[0], r"\A<!-- factonio-publish: [0-9a-f]{32} -->\n\n")
+                self.assertEqual(recorded[0].split("\n\n", 1)[1], body)
                 self.assertConfirmedOnce(world, **terms)
 
     def test_every_request_has_a_link_of_its_own(self) -> None:
@@ -651,7 +653,7 @@ class TestAttribution(_Case):
     def test_evidence_that_does_not_prove_the_pull_request_stops(self) -> None:
         with _world() as world:
             right = dict(self._lost(world))
-            sent, marker = right["body"], right["body"].removeprefix("Why\n\n")
+            sent, marker = right["body"], right["body"].removesuffix("\n\nWhy")
             other = {**right, "number": 43, "url": f"{URL}43"}
             fork = {**other, "isCrossRepository": True, "headRepository": {"name": "sample", "nameWithOwner": "evil/sample"},
                     "headRepositoryOwner": {"login": "evil"}}
@@ -659,7 +661,7 @@ class TestAttribution(_Case):
             unproven: dict[str, list[dict[str, Any]]] = {
                 "missing": [{**right, "body": "Why"}], "changed": [{**right, "body": f"Why\n\n{changed}"}],
                 "upper case": [{**right, "body": sent.replace(marker, marker.upper())}],
-                "cut": [{**right, "body": sent[:-4]}], "twice": [{**right, "body": f"{sent}\n\n{marker}"}],
+                "cut": [{**right, "body": sent.replace(" -->", "")}], "twice": [{**right, "body": f"{sent}\n\n{marker}"}],
                 "twice, once cut": [{**right, "body": f"{sent}\n\n{marker[:-4]}"}],
                 "beside another": [{**right, "body": f"{sent}\n\n{changed}"}],
                 "copied": [right, {**other, "body": f"Mine\n\n{marker}"}],
