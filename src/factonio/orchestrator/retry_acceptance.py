@@ -11,14 +11,16 @@ import hashlib
 import shlex
 import sqlite3
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
 from ..config.config import (
     PLUGIN_ID, WORKER_PROFILE, contract_version_path, get_root_hermes_home_path, kanban_spawn_lock, plan_approval_lock,
-    spec_file_path,
+    repos_store_lock, settings_lock, spec_file_path,
 )
+from ..foundation.host_bindings import CardFence
 from ..foundation.run_files import DOCUMENT_MAX_BYTES, intact_version, read_private
 from ..foundation.store_kanban import (
     WORKSTREAM_SELECT, create_workstream_task, load_runs_by_task, open_board, open_board_ro, preflight_card_creation,
@@ -28,6 +30,7 @@ from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import hidden_names
 from ..repos.git_ops import is_local_only_repo
 from ..trail import log_decision_once, query_decisions_in_append_order, retry_decided_id
+from ..trail.reserved_rows import trail_held
 from ..verification.pause import round_card_ids
 from ..verification.retry_assessment import build_assessment, newest_run_id
 from ..verification.review_correction import FindingFacts, ReviewTarget, lane_cards, parse_json_dict
@@ -35,8 +38,8 @@ from ..verification.rounds import pinned_specification, recorded_pins
 from ..verification.use_cases import (
     CHECK_DECISION, CHECK_KEY_PREFIX, CHECK_TITLE, CHECKED, ISSUED, REVIEWED_GOALS, SUBMISSION_KEY, AcceptanceRefused,
     AcceptanceReport, CheckedResult, CheckState, ConfirmedFailure, Standing, check_key, check_route, checked_result, confirmed_failure,
-    assignment_history, contract_proof, digest, find_criterion, goals_span, parse_report, render_check_card, result_failures, seal,
-    standing_refusal, unconfirmed, unsafe_fields, unseal,
+    assignment_history, contract_proof, digest, find_criterion, goals_span, parse_report, render_check_card, report_unsafe, result_failures,
+    seal, standing_refusal, unconfirmed, unseal,
 )
 from .common import card_reporter, facade, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .finding_retry import finding_facts
@@ -185,9 +188,9 @@ def _read_review(request: _Request) -> _Review:
         facts = finding_facts(workstream, board, repo, unit, tasks, runs)
     except _UNREADABLE:
         raise AcceptanceRefused("the Unit's review records cannot be read; restore them, then repeat the request") from None
-    if unsafe_fields(report._asdict() | {"change_id": ""}, hidden_names(list(report[3:]), facts.restricted_names)):
-        raise AcceptanceRefused("its text holds a path, URL, credential or restricted name, or that cannot be ruled out; describe "
-                                "the public behavior in plain words")
+    unsafe = report_unsafe(report, facts.restricted_names)
+    if unsafe is not None:
+        raise AcceptanceRefused(unsafe)
     verdict = unit_allowance(board, unit, context, runs)
     repeats = awaited_repeats(workstream, board, repo, unit, context.tasks, runs, context.builds, context.decision, verdict["allowed"])
     build, target, row = _reviewed(facts)
@@ -210,16 +213,24 @@ def _read_review(request: _Request) -> _Review:
 
 
 def _current_review(request: _Request) -> _Review:
-    """`_read_review` around one fresh read of the live Change: the records must say the same before and after it."""
-    first = _read_review(request)
-    state, step = live_state(request.repo, first.target)
+    """`_read_review`, then one fresh read of the live Change, which the records must outlast."""
+    review = _read_review(request)
+    state, step = live_state(request.repo, review.target)
     if state != "clean":
         raise AcceptanceRefused(step.rstrip(".") if step else "the live Change has a confirmed failed check or an unresolved "
                                 "review thread; request an ordinary Build for that repair")
-    second = _read_review(request)
-    if second.binding != first.binding:
-        raise AcceptanceRefused("the review records changed while the live Change was read; repeat the request")
-    return second
+    return _require_unchanged(request, review)
+
+
+def _require_unchanged(request: _Request, review: _Review) -> _Review:
+    """The records as they are now, in the one comparison of ``review`` with them. `_read_review` decides again whether the report
+    counts at all; what it was judged on must be the same too."""
+    def judged(found: _Review) -> tuple[Any, ...]:
+        context = found.context
+        return found.binding, found.verdict, context.limit, context.entry, context.decision
+    if registered_repo(request.repo["slug"]) == request.repo and judged(now := _read_review(request)) == judged(review):
+        return now
+    raise AcceptanceRefused("the review records or settings changed while this request was handled; repeat the request")
 
 
 # --- The checking Card ---------------------------------------------------------------------------------------------------
@@ -261,15 +272,35 @@ def _check_state(request: _Request, binding: Mapping[str, Any], key: str) -> Opt
     return CheckState(card_id, status, issued, record.get("binding") == binding, finished, result, last.get("id"))
 
 
-def _issue_fence(request: _Request, binding: Mapping[str, Any], body: str, contract_sha256: str) -> Callable[[Any, str], None]:
-    def commit(_conn: Any, card_id: str) -> None:
+def _fence(request: _Request, review: _Review, key: str, check: Optional[CheckState],
+           record: Callable[[str], None] = lambda _: None) -> CardFence:
+    """The last step of the transaction that creates a Card for this report: whatever ``review`` and ``check`` said must still
+    hold, or that Card is rolled back; then ``record`` it. The board, the Decision Trail, the registration and the settings
+    take no other write until the commit; a pause waits for the request's `kanban_spawn_lock`. The run documents have no lock,
+    and the forge is not read again."""
+    @contextmanager
+    def held() -> Iterator[Callable[[Any, str], None]]:
+        with settings_lock(), repos_store_lock(), ExitStack() as until_commit:
+            def last(_conn: Any, card_id: str) -> None:
+                until_commit.enter_context(trail_held(request.workstream))
+                now = _require_unchanged(request, review)
+                if _check_state(request, review.binding, key) != check:  # reads what is committed, so never the new Card
+                    raise AcceptanceRefused("the checking Card changed while this request was handled; repeat the request")
+                _require_own_assessment(request, now, None)
+                record(card_id)
+            yield last
+    return held
+
+
+def _issue_record(request: _Request, binding: Mapping[str, Any], body: str, contract_sha256: str) -> Callable[[str], None]:
+    def write(card_id: str) -> None:
         try:
             _write_record(request.workstream, card_id, seal(ISSUED, {
                 "card_id": card_id, "body_sha256": _body_sha256(body), "report": request.report._asdict(), "binding": binding,
                 "contract_sha256": contract_sha256}))
         except OSError:
             raise AcceptanceRefused("its record could not be stored for certain; repeat the request") from None
-    return commit
+    return write
 
 
 def _issue(request: _Request, review: _Review, key: str, session_id: Optional[str]) -> str:
@@ -284,14 +315,15 @@ def _issue(request: _Request, review: _Review, key: str, session_id: Optional[st
                              unit_line=unit_line(unit), contract_path=str(path), contract_sha256=sha256, checkout=checkout)
     require_unit_stamp(body, unit, "Generated checking Card body")
     model = phase_model_kwargs("verify", str(repo["slug"]), subphase="verify_behavior")
-    with open_board(board) as conn:
+    fence = _fence(request, review, key, None, _issue_record(request, review.binding, body, sha256))
+    with open_board(board) as conn, fence() as last:
         session, subscribe = card_reporter(conn, session_id, None)
         card_id = create_workstream_task(
             conn, title=CHECK_TITLE, body=body, assignee=WORKER_PROFILE, created_by=PLUGIN_ID, project_id="",
             workstream=workstream, idempotency_key=key, skills=[], model_override=model["model_override"],
             provider_override=model["provider_override"], reasoning_effort=model["reasoning_effort"], session_id=session,
             board=board, completion_contract="local-only", workspace_kind="scratch", goal_mode=False,
-            fence=_issue_fence(request, review.binding, body, sha256))
+            fence=last)
         subscribe(card_id)
     return str(card_id)
 
@@ -326,11 +358,11 @@ def _require_own_assessment(request: _Request, review: _Review, confirmed: Optio
         raise AcceptanceRefused(f"assessment Card {card['id']} already carries this failure but is archived; restore it to Ready")
 
 
-def _assess(request: _Request, review: _Review, confirmed: ConfirmedFailure) -> RetryLimitReached:
+def _assess(request: _Request, review: _Review, confirmed: ConfirmedFailure, fence: CardFence) -> RetryLimitReached:
     """The ordinary Retry-limit answer, with its one assessment Card proven to carry ``confirmed``."""
     _require_own_assessment(request, review, confirmed)
     reached = limit_reached(request.workstream, request.board, request.repo, request.unit, review.context, review.runs,
-                            review.verdict, [], confirmed)
+                            review.verdict, [], (*confirmed, fence))
     card_id = reached.retry_limit["assessment_task_id"]
     if card_id is None:
         return reached
@@ -348,7 +380,7 @@ def _answer(request: _Request, session_id: Optional[str]) -> ValidationPending |
     review, key = _current_review(request), check_key(request.workstream, request.unit, request.report)
     check = _check_state(request, review.binding, key)
     step = check_route(check)
-    if step in ("issue", "wait"):
+    if step == "wait":  # `_fence` asks the same before a new Card
         _require_own_assessment(request, review, None)
     card_id = _issue(request, review, key, session_id) if check is None else check.card_id
     _record_once(request, CHECK_DECISION, card_id, "A reported acceptance failure needs an independent check", {
@@ -359,7 +391,7 @@ def _answer(request: _Request, session_id: Optional[str]) -> ValidationPending |
         return ValidationPending(card_id, "ready" if check is None else check.status)
     if step == "unconfirmed":
         raise unconfirmed(check)
-    return _assess(request, review, confirmed_failure(request.report, check, review.binding))
+    return _assess(request, review, confirmed_failure(request.report, check, review.binding), _fence(request, review, key, check))
 
 
 def request_acceptance_assessment(repo_spec: Any, workstream: Any, acceptance_failure: Any, *, unit: Any = None,

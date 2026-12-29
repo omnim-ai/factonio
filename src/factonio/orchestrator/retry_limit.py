@@ -54,7 +54,8 @@ OWNER_COMMANDS = ("`hermes factonio retry-decision <repo> --workstream W [--unit
                   "<choice> --why <text> --confirm` or the approval-gated `factonio_record_retry_decision` tool")
 OWNER_SURFACES = f"the Desktop Inbox (the dashboard's Retry assessment step), {OWNER_COMMANDS}"
 
-Confirmed = tuple[str, dict[str, Any]]  # `use_cases.ConfirmedFailure`: a Card section and the Trail evidence of it
+# A `use_cases.ConfirmedFailure` (a Card section and the Trail evidence of it) and the last check its new Card commits under.
+Confirmed = tuple[str, dict[str, Any], CardFence]
 
 
 class RetryDecisionConflict(ValueError):
@@ -221,7 +222,7 @@ def _spawn_assessment(workstream: str, board: Optional[str], repo: Mapping[str, 
     cause = "Repeated blocker" if repeats else "Retry limit"
     task_id = _create_worker_card(repo, workstream, board, title=f"[assess] {cause}: {unit or workstream}",
                                   body=body, key=key, skill=ASSESS_SKILL, session_id=None, workspace_kind="scratch",
-                                  goal_mode=False)
+                                  goal_mode=False, fence=confirmed[2] if confirmed else None)
     record_transition("spawn_assessment", workstream=workstream, repo_slug=slug, phase="build", card_id=task_id,
                       why=f"{cause} reached at {payload['retries_used']} of {payload['max_retries']} retries",
                       evidence={"idempotency_key": key, "newest_build_id": str(newest["id"]),

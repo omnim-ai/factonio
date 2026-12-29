@@ -30,7 +30,7 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.vocabulary import BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY, barrier_text
+from ..foundation.vocabulary import BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY, DEFERRED_CRITERIA_KINDS, barrier_text, hidden_names
 from .findings_ledger import inert_literal
 from .panel import FULL_SHA_RE
 from .panel_parts.stamps import BEHAVIOR_TASK_KEYS, CODE_TASK_KEYS, card_header_block, panel_roster
@@ -346,10 +346,19 @@ _REPORT_KEYS = frozenset({"change_id", "head_sha", "behavior_card_id", "criterio
 _REPORTED_CARD_RE = re.compile(r"t_[A-Za-z0-9_]{1,62}")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 _CHECKBOX_RE = re.compile(r"\[[ xX]\][ \t]+(\S.*)")
-_WORDS_RE = re.compile(r"[^\W_]+")
-_UNIT_NAME_RE = re.compile(r"\bunits?\b[\s:]*`([a-z0-9][a-z0-9-]*)`", re.IGNORECASE)
+# What marks a heading, or a label that starts a checkbox, as no criterion of any Unit.
+_NO_CRITERION = r"use[\s-]+cases?|examples?|deferred|merge[\s-]+gate"
+_NO_CRITERION_RE = re.compile(rf"\b(?:{_NO_CRITERION})\b", re.IGNORECASE)
+_NO_CRITERION_LABEL_RE = re.compile(rf"\W*(?:{_NO_CRITERION}|{'|'.join(DEFERRED_CRITERIA_KINDS)})\b[^\w:]*[:)\]]", re.IGNORECASE)
+# The one explicit Unit scope of a heading or checkbox: it starts with "Unit name" ("Unit 1: name", "Units one and two") or `name`
+# and then ends or goes on after a colon, dash or bracket; or it says "Unit" before a name in backticks anywhere. A number that
+# no such name follows is itself the name. Everything else is a topic: a name is never guessed from its look or meaning.
+_NAME, _LABEL_END = r"[a-z0-9][a-z0-9-]*", r"[\s*_]*(?:[:(—–]|-\s|\Z)"
+_NAMES = r"{0}(?:(?:\s*[,&/+]\s*|\s+and\s+){0})*"
+_UNIT_SCOPE_RE = re.compile(
+    rf"\A\W*?(?:units?[\s:]+(?:\d+{_LABEL_END}\s*)?({_NAMES.format(f'`?{_NAME}`?')})|`({_NAME})`)(?={_LABEL_END})"
+    rf"|\bunits?[\s:]+({_NAMES.format(f'`{_NAME}`')})", re.IGNORECASE)
 _CONTRACT_DIGEST_RE = re.compile(r"^- Acceptance Contract SHA-256: `([0-9a-f]{64})`", re.MULTILINE)
-_NEUTRAL_SECTIONS = frozenset({"acceptance criteria", "criteria", "goals", "requirements"})
 
 
 class AcceptanceRefused(ValueError):
@@ -374,20 +383,14 @@ class AcceptanceReport(NamedTuple):
     observed: str
 
 
-def _words(text: str) -> list[str]:
-    return _WORDS_RE.findall(text.casefold())
-
-
 def _same(one: str, other: str) -> bool:
-    """Whether two descriptions say the same apart from case, spacing and punctuation. Symbols count when no word does."""
-    if one.split() == other.split():
-        return True
-    return _words(one) == _words(other) and [c for c in one if c in "<>=!+-*/%"] == [c for c in other if c in "<>=!+-*/%"]
+    """Whether two descriptions are equal apart from spacing. Case, brackets and separators can be the whole failure."""
+    return one.split() == other.split()
 
 
 def text_failure(value: Any, *, one_line: bool = False) -> Optional[str]:
     """Why ``value`` is no bounded plain description."""
-    if not isinstance(value, str) or not _words(value):
+    if not isinstance(value, str) or not _WORD_RE.search(value):
         return "must be a nonblank string"
     if len(value) > TEXT_LIMIT:
         return f"must be at most {TEXT_LIMIT} characters"
@@ -427,6 +430,21 @@ def unsafe_fields(texts: Mapping[str, str], hidden: Optional[frozenset[str]]) ->
     return [name for name, text in texts.items() if barrier_text(text, hidden) != text]
 
 
+def report_unsafe(report: AcceptanceReport, restricted_names: Any) -> Optional[str]:
+    """Why the Information Barrier refuses the texts of ``report``, naming fields, never values. The criterion is the contract's
+    own text and judged alone first: when it is the problem, no rewording can help."""
+    texts = {k: getattr(report, k) for k in ("criterion", *_DESCRIPTIONS)}
+    if hidden_names([], restricted_names) is None:
+        return "the restricted names cannot be read, so no text can be cleared; restore the Workstream's run directory"
+    kind = "holds a path, URL, credential or restricted name"
+    if unsafe_fields({"criterion": report.criterion}, hidden_names([report.criterion], restricted_names)):
+        return (f"criterion {kind}. It must stay the exact contract text, so rewording cannot help: such a criterion is not "
+                "supported here; tell the owner about this failure instead")
+    unsafe = unsafe_fields(texts, hidden_names(list(texts.values()), restricted_names))
+    editable = [name for name in unsafe if name != "criterion"]  # one of these taught the barrier what the criterion then shows
+    return f"{', '.join(editable or unsafe)} {kind}; describe the public behavior there in plain words" if unsafe else None
+
+
 def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
 
@@ -464,11 +482,11 @@ def _boxes(goals: str) -> list[_Box]:
 
 
 def _in_scope(box: _Box, unit: Optional[str]) -> bool:
-    """Whether the criterion is stated for the whole Workstream or exactly for ``unit``."""
-    def neutral(title: str) -> bool:
-        name = title.replace("`", "").strip().rstrip(":").casefold()
-        return name in _NEUTRAL_SECTIONS or unit is not None and name in (unit, f"unit {unit}", f"unit: {unit}")
-    return all(neutral(t) for t in box.sections) and all(n == unit for n in _UNIT_NAME_RE.findall(box.text))
+    """Whether no enclosing heading and no label says the box is something else than a criterion of ``unit``. A topic says
+    nothing about that; whether the criterion really applies is the checker's judgment."""
+    scopes = ["".join(found).lower() for text in (*box.sections, box.text) for found in _UNIT_SCOPE_RE.findall(text)]
+    return all(unit in re.findall(_NAME, scope) for scope in scopes) and not any(_NO_CRITERION_RE.search(t) for t in box.sections) \
+        and not _NO_CRITERION_LABEL_RE.match(box.text)
 
 
 def find_criterion(contract: bytes, criterion: str, unit: Optional[str]) -> None:

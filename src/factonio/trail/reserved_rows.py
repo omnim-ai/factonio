@@ -9,8 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple, Optional, TypeVar
@@ -20,7 +20,7 @@ from ..foundation.vocabulary import (
     SPECIALIST_RESULT_DECISION, stored_text,
 )
 from .audit import evidence_object
-from .store import enrich, facade, query_trail_ro, resolve_db_path, trail_db_exists, with_retry, workstream_column
+from .store import enrich, facade, query_trail_ro, resolve_db_path, store_errors, trail_db_exists, with_retry, workstream_column
 
 _T = TypeVar("_T")
 
@@ -45,6 +45,24 @@ def retry_decided_locked(card_id: str, *, db_path: Optional[Path] = None) -> Opt
             finally:
                 conn.rollback()
     return with_retry(read)
+
+
+@contextmanager
+def trail_held(workstream: str) -> Iterator[None]:
+    """Hold the `trail.db` write lock, writing nothing: reads go on, and no row is appended until this ends. For the last
+    check inside a board transaction, so the board's lock is always the first of the two."""
+    def begin() -> sqlite3.Connection:
+        conn: sqlite3.Connection = facade()._connect(None, retry=False)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+    with store_errors(workstream):
+        held = with_retry(begin)
+    with closing(held):  # closing rolls the empty transaction back
+        yield
 
 
 _DESIGN_NAMES = tuple(DESIGN_DECISION_CHOICES)

@@ -18,6 +18,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
@@ -271,6 +272,14 @@ class AcceptanceCase(GateCase):
         self.edit("UPDATE tasks SET body = ? WHERE id = ?", body, self.lanes["behavior"])
 
 
+# Real failures that differ only in brackets, the case of a key or a separator.
+DISTINCT = (("Returns []", "Returns {}"), ("Returns the key userId", "Returns the key userid"), ("Prints 1,000", "Prints 1.000"))
+GATE = "factonio.foundation.store_kanban._require_card_creation"  # the last step before the creating transaction
+OWN_SECTIONS = ("Acceptance criteria", "Release packaging", "All Units", "Unit `u1`", "Unit `u1`: release packaging", "Unit 1: u1", "Unit u1",
+                "`u1`", "Unit `u1` — release", "Units u1 and u2", "Units `u2`, `u1`", "Units of measure", "Price per unit - rounding", "http2 and utf-8")
+OTHER_SECTIONS = ("Use cases", "Edge use cases", "Examples", "Worked example", "Deferred", "Deferred to the Merge Gate", "Merge Gate criteria", "Unit `u2`",
+                  "Unit u2", "Unit u2: release packaging", "Unit 2: u2", "Unit 2", "Unit: billing", "`u2`", "`u2` — release", "Units u2 and u3",
+                  *(f"Unit {name}{rest}" for name in ("billing", "`billing`", "u2") for rest in ("", ": release", " — release", " - release", " (release)")))
 GOOD = {"change_id": 7, "head_sha": "a" * 40, "behavior_card_id": "t_beh", **ZIP}
 
 
@@ -283,12 +292,13 @@ class TestEvidence(AcceptanceCase):
             **{k: (None, "", " \t", 7, ["SECRET"], "SECRET\0", "SECRET\x1b[0m", "SECRET" * 400, "\ud800 SECRET", "?!")
                for k in ("criterion", "input", "expected", "observed")}}
         cases += [{**GOOD, k: v} for k, values in bad.items() for v in values]
-        cases += [{**GOOD, "criterion": "SECRET\nline"}, {**GOOD, "observed": " notice.TXT   present. "}]
+        cases += [{**GOOD, "criterion": "SECRET\nline"}, {**GOOD, "observed": " NOTICE.txt   present\n"},
+                  {**GOOD, "observed": GOOD["expected"]}]
         for case in cases:
             with self.subTest(case=case), self.assertRaises(ra.AcceptanceRefused) as caught:
                 ra.parse_report(case)
             self.assertNotIn("SECRET", str(caught.exception))
-        for expected, observed in (("n < 5", "n > 5"), ("exit 0", "exit 1"), ("one push", "one push, one create")):
+        for expected, observed in (("n < 5", "n > 5"), ("exit 0", "exit 1"), ("one push", "one push, one create"), *DISTINCT):
             ra.parse_report({**GOOD, "expected": expected, "observed": observed})
 
     def test_only_one_plain_checkbox_of_this_unit_counts(self):
@@ -300,15 +310,24 @@ class TestEvidence(AcceptanceCase):
             return True
 
         for goals in ("- [ ] It greets.", "- [x] It greets.\n- [ ] Other.", "### Acceptance criteria\n\n- [ ] It greets.",
-                      "### Unit `u1`\n\n- [ ] It greets.", "* [ ] It greets."):
+                      "* [ ] It greets.", *(f"### {title}\n\n- [ ] It greets." for title in OWN_SECTIONS),
+                      "### Unit u1\n\n#### Packaging\n\n- [ ] It greets.", "### Unit `u2`\n\n- [ ] Other.\n\n### Packaging\n\n- [ ] It greets."):
             self.assertTrue(found(goals), goals)
         for goals in ("- [ ] It greets. Twice.", "- It greets.", "- [ ] It greets.\n- [ ] It greets.", "```\n- [ ] It greets.\n```",
                       "<!--\n- [ ] It greets.\n-->", "> - [ ] It greets.", "- a\n  - [ ] It greets.", "- [ ] It greets.\n  Unless late.",
-                      "- [ ] It greets.\n  - only here", "### Merge Gate criteria\n\n- [ ] It greets.", "### Use cases\n\n- [ ] It greets.",
-                      "### Unit `u2`\n\n- [ ] It greets.", "### Unit `u2`\n\n#### Acceptance criteria\n\n- [ ] It greets."):
+                      "- [ ] It greets.\n  - only here", *(f"### {title}\n\n- [ ] It greets." for title in OTHER_SECTIONS),
+                      *(f"### {title}\n\n#### Acceptance criteria\n\n- [ ] It greets." for title in OTHER_SECTIONS),
+                      *(f"### Unit `u1`\n\n#### {title}\n\n- [ ] It greets." for title in OTHER_SECTIONS)):
             self.assertFalse(found(goals), goals)
-        self.assertFalse(found("- [ ] Unit `u2`: it greets.", text="Unit `u2`: it greets."))
-        self.assertFalse(found("- [ ] Unit `u2`: it greets.", None, "Unit `u2`: it greets."))
+        for label in ("Unit `u2`: ", "Unit u2: ", "`u2`: ", "Unit 2: u2: ", "**Unit u2:** ", "Unit billing — ", "For Unit `u2`, ", "`forge_checks`: ", "Deferred: ", "Example: "):
+            for unit in ("u1", None):
+                self.assertFalse(found(f"- [ ] {label}it greets.", unit, f"{label}it greets."), (label, unit))
+        for text in ("Unit u1: it greets.", "`u1`: it greets.", "Unit 1: u1: it greets.", "It shows the unit price: 5.", 
+                     "All Units greet.", "`NOTICE.txt`: listed.", "It lists deferred examples."):
+            self.assertTrue(found(f"- [ ] {text}", text=text), text)
+        for title, applies in (("Release packaging", True), ("All Units", True), ("Unit `u1`", False), ("Unit 1", False)):
+            self.assertEqual(found(f"### {title}\n\n- [ ] It greets.", None), applies, title)
+        self.assertFalse(found("### Unit u2: x\n\n- [ ] It greets.", "unit"))
         self.assertFalse(found("- [ ] It greets.", text="Later."))
 
     def test_only_whole_assignment_or_a_pinned_older_round_proves_the_contract(self):
@@ -329,9 +348,9 @@ class TestEvidence(AcceptanceCase):
                 "expectation_follows": True, "same_failure": True, "clean_checkout": True, "observed": "Two entries only",
                 "evidence": [{"action": "listed", "result": "two"}], "fault": None, "not_confirmed": []}
 
-        def failures(hidden: Any = frozenset({"secret-case.md"}), **changes: Any) -> list[str]:
+        def failures(hidden: Any = frozenset({"secret-case.md"}), expected: str = "NOTICE.txt present", **changes: Any) -> list[str]:
             meta = {k: v for k, v in {**good, **changes}.items() if v is not ...}
-            return ra.result_failures(meta, head_sha="a" * 40, contract_sha256="c" * 64, expected="NOTICE.txt present", hidden=hidden)
+            return ra.result_failures(meta, head_sha="a" * 40, contract_sha256="c" * 64, expected=expected, hidden=hidden)
 
         fault = {k: "seen" for k in ra.FAULT_FIELDS}
         for changes in ({}, {"fault": fault}, {"outcome": "not_reproduced", "same_failure": False},
@@ -340,10 +359,13 @@ class TestEvidence(AcceptanceCase):
         for changes in ({"outcome": "pass"}, {"outcome": ...}, *({k: ...} for k in good if k != "outcome"), {"head_sha": "b" * 40},
                         {"contract_sha256": "d" * 64}, {"evidence": []}, {"evidence": ["ran it"]}, {"evidence": [{"action": "a"}]},
                         {"evidence": good["evidence"] * 13}, {"fault": {**fault, "fired": " "}}, {"fault": {"fired": "yes"}}, {"fault": "fired"},
-                        {"observed": "notice.txt PRESENT"}, {"observed": "see /home/me/x"}, {"observed": "secret-case.md failed"},
+                        {"observed": "NOTICE.txt present"}, {"observed": "NOTICE.txt\t present "}, {"observed": "see /home/me/x"}, {"observed": "secret-case.md failed"},
                         {"not_confirmed": [7]}, {"clean_checkout": 1},
                         *({k: False} for k in ("criterion_applies", "expectation_follows", "same_failure", "clean_checkout"))):
             self.assertTrue(failures(**changes), changes)
+        for expected, observed in DISTINCT:
+            self.assertEqual(failures(expected=expected, observed=observed), [], observed)
+            self.assertTrue(failures(expected=expected, observed=expected.replace(" ", "  ")), expected)
         self.assertTrue(failures(None))
         self.assertTrue(failures(outcome="not_reproduced", same_failure=False, criterion_applies=False))
         self.assertNotIn("/home/me", " ".join(failures(observed="see /home/me/x")))
@@ -375,8 +397,36 @@ class TestEvidence(AcceptanceCase):
             hidden.mkdir(parents=True, exist_ok=True)
             (hidden / "zebra-case.md").write_text("private")
             for text in ("see holdout/x", "the zebra-case.md scenario", "in /home/me/app", "at https://x.example/a", "token=abcdef123456"):
-                self.assertNotIn(text, self.stops("restricted name", observed=text))
+                said = self.stops("restricted name", observed=text)
+                self.assertEqual((text in said, "observed holds a path" in said, "in plain words" in said, "criterion holds" in said),
+                                 (False, True, True, False), said)
+            with mock.patch("factonio.orchestrator.finding_retry.restricted_scenario_names", return_value=None):
+                self.assertNotIn("plain words", self.stops("restricted names cannot be read"))
             self.stops("unambiguous public Goals checkbox", criterion="The release ZIP includes NOTICE.txt")
+
+    def test_a_criterion_the_barrier_withholds_is_called_unsupported_not_reworded(self):
+        with self.world({**ZIP, "criterion": "The `/status` page lists NOTICE.txt."}):
+            said = self.stops("rewording cannot help")
+            self.assertEqual(("criterion holds" in said, "not supported here" in said, "/status" in said, "plain words" in said),
+                             (True, True, False, False))
+
+    def test_a_failure_in_case_brackets_or_separators_passes_both_handoffs(self):
+        for expected, observed in DISTINCT:
+            with self.subTest(expected=expected), self.world():
+                self.stops("must describe different results", expected=expected, observed=expected.replace(" ", " \t"))
+                self.sent |= {"expected": expected, "observed": observed}
+                card = self.pending()
+                result = self.checker(card).check_zip()
+                self.assertIn("nothing was reproduced", json.dumps(self.hand_over(card, {**result, "observed": expected})))
+                self.assertTrue(self.hand_over(card, {**result, "observed": observed})["ok"])
+                self.assertIn(json.dumps(observed), self.assessed())
+
+    def test_the_scope_of_a_heading_is_judged_through_the_tool(self):
+        def under(title: str, criterion: str, real: Any = contract) -> str:
+            return str(real(criterion)).replace("- [ ] ", f"### {title}\n\n- [ ] ", 1)
+        for title, starts in (("Release packaging", True), ("Unit 1: u1", True), ("Unit u2", False)):
+            with self.subTest(title=title), mock.patch(f"{__name__}.contract", partial(under, title)), self.world():
+                self.pending() if starts else self.stops("unambiguous public Goals checkbox")
 
     def test_a_conforming_artifact_with_the_same_allegation_is_not_confirmed(self):
         with self.world(files={"NOTICE.txt": "n\n"}):
@@ -502,7 +552,7 @@ class TestFreshness(AcceptanceCase):
                 return real(*args)
             cards = len(_bodies())
             with mock.patch.object(shell, "live_state", slow):
-                self.assertIn("changed while the live Change was read", self.submit()["error"])
+                self.assertIn("changed while this request was handled", self.submit()["error"])
             self.assertEqual((len(_bodies()), _rows(ra.CHECK_DECISION)), (cards, []))
 
     def test_a_panel_from_before_contract_versions_counts_by_its_pinned_specification(self):
@@ -719,6 +769,90 @@ class TestRouting(AcceptanceCase):
             self.edit("UPDATE task_runs SET metadata = replace(metadata, 'Edited', 'The archive lists') WHERE task_id = ?", check)
             _complete(self.lanes["code2"], {"verdict": "pass", "findings": [], "head_sha": self.head, "prior_findings": self.fixed})
             self.stops("changed since")
+
+    def raced(self, target: str, change: Any, *, after: bool = True) -> dict[str, Any]:
+        """One submission with ``change`` committed around the first matching call of ``target``: it is refused, and right
+        after it, before any other request, no Card or spawn row exists that was not there before."""
+        module, name = target.rsplit(".", 1)
+        real, fired = getattr(sys.modules[module], name), list[bool]()
+
+        def around(*args: Any, **kwargs: Any) -> Any:
+            out = real(*args, **kwargs) if after else None
+            if not fired and (name != GATE.rsplit(".", 1)[1] or kwargs.get("card") is not None):  # the creation, no preflight
+                fired.append(True)
+                change()
+            return out if after else real(*args, **kwargs)
+        before = set(_bodies()), len(_rows(ra.CHECK_DECISION)), len(_rows("spawn_assessment"))
+        with mock.patch(target, around):
+            out = self.submit()
+        self.assertEqual((set(_bodies()), len(_rows(ra.CHECK_DECISION)), len(_rows("spawn_assessment"))), before, out)
+        self.assertEqual((fired, out["ok"], {"validation_task_id", "retry_limit"} & out.keys()), ([True], False, set()), out)
+        return out
+
+    def rerun(self) -> None:
+        """The second Code Check passes again, with the same Verdict, in a newer run."""
+        _complete(self.lanes["code2"], {"verdict": "pass", "findings": [], "head_sha": self.head, "prior_findings": self.fixed})
+
+    def undo_rerun(self) -> None:
+        self.edit("DELETE FROM task_runs WHERE id = (SELECT MAX(id) FROM task_runs WHERE task_id = ?)", self.lanes["code2"])
+
+    def test_a_review_that_changes_before_the_check_commits_starts_none(self):
+        shell = "factonio.orchestrator.retry_acceptance."
+        for target, after in ((shell + "_check_state", True), (shell + "store_contract", True), (GATE, True), (shell + "create_workstream_task", False)):
+            with self.subTest(target=target), self.world():
+                self.raced(target, self.rerun, after=after)
+                check = self.pending()  # the rolled-back key is free, and the report now rests on the newer run
+                self.assertEqual((self.pending(), len(_rows(ra.CHECK_DECISION))), (check, 1))
+                self.assertTrue(self.hand_over(check, self.checker(check).check_zip())["ok"])
+                first = self.submit()
+                self.assertEqual((self.submit(), len(_rows("spawn_assessment"))), (first, 1))
+
+    def test_a_review_or_check_that_changes_before_the_assessment_commits_starts_none(self):
+        shell, create = "factonio.orchestrator.retry_acceptance.", "factonio.orchestrator.retry_limit.create_workstream_task"
+        for target, after in ((shell + "_check_state", True), (shell + "log_decision_once", True), (GATE, True), (create, False)):
+            with self.subTest(target=target), self.world():
+                check = self.confirmed()
+                self.raced(target, self.rerun, after=after)
+                self.stops("changed since")
+                self.undo_rerun()
+                self.raced(target, partial(_complete, check, {"outcome": "inconclusive"}), after=after)
+                self.stops("without a checked result")
+                self.edit("DELETE FROM task_runs WHERE id = (SELECT MAX(id) FROM task_runs WHERE task_id = ?)", check)
+                unit, first = self.unit(), self.submit()
+                self.assertEqual((self.submit(), self.unit(), len(_rows("spawn_assessment"))), (first, unit, 1))
+
+    def test_what_else_a_report_rests_on_is_checked_at_both_commits(self):
+        def ends_the_build() -> None:
+            _complete(self.newest, {"repo": REPO, "pr_number": 7, "head_sha": self.head, "published_pr": f"https://github.com/{REPO}/pull/7"})
+        changes = {"budget": lambda: _set_repo_field("acme-svc", max_retries=2), "still spent": lambda: _set_repo_field("acme-svc", max_retries=0),
+                   "contract": lambda: self.acceptance.write_text("other"), "Build run": ends_the_build}
+        for name, change in changes.items():
+            for create in ("retry_acceptance", "retry_limit"):
+                with self.subTest(name=name, create=create), self.world():
+                    if create == "retry_limit":
+                        self.confirmed()
+                    self.raced(f"factonio.orchestrator.{create}.create_workstream_task", change, after=False)
+
+    def test_nothing_is_recorded_between_the_last_check_and_the_commit(self):
+        from factonio import trail
+        from factonio.orchestrator import retry_acceptance as shell
+
+        with self.world():
+            real, refused = shell._require_own_assessment, list[str]()
+
+            def last(*args: Any) -> None:
+                real(*args)
+                with contextlib.closing(_db()) as board:
+                    board.execute("PRAGMA busy_timeout = 50")
+                    with self.assertRaisesRegex(Exception, "locked"):
+                        board.execute("UPDATE tasks SET status = status")
+                with self.assertRaisesRegex(Exception, "locked"), trail.best_effort(0.1):
+                    trail.log_decision("note", workstream=WS, why="late")
+                refused.append("both")
+            with mock.patch.object(shell, "_require_own_assessment", last):
+                self.pending()
+            self.assertEqual(refused, ["both"])
+            trail.log_decision("note", workstream=WS, why="later")  # and released with the commit
 
     def test_archived_cards_are_restored_never_replaced(self):
         with self.world():
