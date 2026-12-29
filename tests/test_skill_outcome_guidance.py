@@ -210,6 +210,21 @@ class TestRenderedGuidanceStatesOutcomes(unittest.TestCase):
                 with self.subTest(card=name, needle=needle):
                     self.assertIn(needle, cards[name])
 
+    def test_behavior_check_opens_only_its_assigned_contract_and_legacy_cards_keep_their_rule(self):
+        text = (PLUGIN_ROOT / "skills" / "verify-behavior" / "SKILL.md").read_text(encoding="utf-8")
+        never = "no working `acceptance.md` or `spec.md` replaces it"
+        for start, end, split, exact in (
+                ("- **Allowed:** ", "Also approved", "Legacy Cards link a working document and have neither mark:",
+                 (never, "a link under `acceptance-versions/` or an", "only bytes with that digest count", "file or the digest is missing, unreadable or does not match")),
+                ("\n1. Read the Card's Acceptance Contract.", "\n2. ", "For a legacy link to a working document:",
+                 ("bytes you judge by must themselves match", "text and its digest from one read, with any tool", "no other document read for criteria"))):
+            with self.subTest(rule=start):
+                assigned, legacy = text.split(start, 1)[1].split(end, 1)[0].split(split)
+                for needle in (*exact, "`Acceptance Contract SHA-256`", "the contract is unavailable", "`inconclusive`"):
+                    self.assertIn(needle, assigned)
+                self.assertNotRegex(assigned.replace(never, ""), r"spec\.md|acceptance\.md|sha256sum")  # no working file, no fixed tool
+                self.assertRegex(legacy, r"(?s)`acceptance\.md` when .*otherwise .*`spec\.md`")
+
     def test_spawned_cards_and_fresh_profile_soul_as_workers_receive_them(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing

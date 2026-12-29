@@ -1,19 +1,25 @@
-"""Run documents Verification Cards link: the direct Build Specification written at start and the Verify preflight
-that refuses a round whose linked document does not exist, and the digests of what a round's reviewers were linked."""
+"""Run documents Verification Cards link: the direct Build Specification written at start, the Verify preflight that
+refuses a round whose Specification does not exist, the immutable Acceptance Contract version a Behavior Check is
+assigned, and the digests of what a round's reviewers were linked."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
 import stat
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from ..foundation.run_files import DOCUMENT_MAX_BYTES, confined_document, document_text
+from ..config.config import PLUGIN_ID, contract_version_path, get_root_hermes_home_path
+from ..foundation.confined_fs import open_parent
+from ..foundation.run_files import DOCUMENT_MAX_BYTES, confined_document, document_text, intact_version
 from ..foundation.validators import safe_workstream_dirname
-from ..harness.checked_directory import publish_new_file
+from ..harness.checked_directory import open_checked_dir, publish_new_file
+from ..verification.use_cases import ACCEPTANCE_DOCUMENT, REQUEST_RECORD, select_contract
 
 DIGEST_MAX_BYTES = 1 << 26  # per file; a larger review input has no digest, so nothing can prove it unchanged
 DIGEST_MAX_FILES = 1000
@@ -21,39 +27,54 @@ DIGEST_MAX_FILES = 1000
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-def _read_regular_prefix(path: Path, byte_count: int) -> Optional[bytes]:
-    """At most the first ``byte_count`` bytes of ``path`` when it is a regular non-symlink file in a non-symlink
-    directory (opened with ``O_NOFOLLOW``, checked with ``fstat``), else ``None``."""
+class DocumentUnreadable(OSError):
+    """A run document that exists but cannot be read whole as text."""
+
+
+def _read_observed(path: Path, byte_count: int) -> Optional[bytes]:
+    """At most the first ``byte_count`` bytes (all of them when negative) of ``path`` when it is a regular non-symlink
+    file in a non-symlink directory (opened with ``O_NOFOLLOW``, checked with ``fstat``), else ``None``. A file that
+    opened but failed or changed while it was read raises `OSError`: its bytes are no one version."""
     try:
         if path.parent.is_symlink():
             return None
         fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
     except (OSError, ValueError):
         return None
+    before = os.fstat(fd)
+    if not stat.S_ISREG(before.st_mode):
+        os.close(fd)
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        raw = fh.read(byte_count)
+        after = os.fstat(fd)
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) \
+            or len(raw) != (before.st_size if byte_count < 0 else min(byte_count, before.st_size)):
+        raise DocumentUnreadable(f"{path.name} changed while it was read")
+    return raw
+
+
+def _read_regular_prefix(path: Path, byte_count: int) -> Optional[bytes]:
+    """`_read_observed`, ``None`` for a failed read too."""
     try:
-        with os.fdopen(fd, "rb") as fh:
-            return fh.read(byte_count) if stat.S_ISREG(os.fstat(fh.fileno()).st_mode) else None
+        return _read_observed(path, byte_count)
     except OSError:
         return None
 
 
-def read_run_document(path: Path) -> Optional[str]:
-    """The optional `acceptance.md` candidate check. The non-blank UTF-8 text of ``path`` when it is a regular
-    non-symlink file of at most `DOCUMENT_MAX_BYTES` in a
-    non-symlink directory, else ``None``. Opened with ``O_NOFOLLOW`` and checked with ``fstat``, so a symlink, a
-    directory, a FIFO, an unreadable, malformed-path, empty, whitespace-only, oversized or non-UTF-8 file is no
-    document."""
-    raw = _read_regular_prefix(path, DOCUMENT_MAX_BYTES + 1)
+def read_run_document(path: Path) -> Optional[bytes]:
+    """The optional `acceptance.md` candidate check. The bytes of ``path`` when it is a regular non-symlink file of
+    non-blank UTF-8 text and at most `DOCUMENT_MAX_BYTES` in a non-symlink directory, else ``None``. Opened with
+    ``O_NOFOLLOW`` and checked with ``fstat``, so a symlink, a directory, a FIFO, an unreadable, malformed-path, empty,
+    whitespace-only, oversized or non-UTF-8 file is no document. A file that changes while it is read raises `OSError`."""
+    raw = _read_observed(path, DOCUMENT_MAX_BYTES + 1)
     if raw is None:
         return None
     try:
-        return document_text(raw)
+        document_text(raw)
     except ValueError:
         return None
-
-
-class DocumentUnreadable(OSError):
-    """A run document that exists but cannot be read whole as text."""
+    return raw
 
 
 def spec_token(workstream: str) -> str:
@@ -78,7 +99,7 @@ def _request_record(request: str) -> str:
     """The first line of a direct Build Specification: the digest of the owner's original (stripped) request, which
     identifies a retried start without reading the request back from document text."""
     digest = hashlib.sha256(request.strip().encode("utf-8")).hexdigest()
-    return f"<!-- factonio direct-build request sha256:{digest} -->"
+    return REQUEST_RECORD.format(digest)
 
 
 def render_direct_spec(request: str, *, title: str, mode: str, workstream: str) -> str:
@@ -129,17 +150,57 @@ def publish_direct_spec(path: Path, request: str, *, title: str, mode: str, work
     return True
 
 
-def linked_documents(ctx: Mapping[str, Any], *, behavior: bool) -> list[tuple[Path, str]]:
-    """``(path, role)`` of every document the round's Cards link: Code Check (and every specialist) the Specification,
-    Behavior Check (when ``behavior``) its selected Acceptance Contract, which falls back to the Specification."""
-    spec = Path(ctx["common"]["spec_path"])
-    acceptance = ctx.get("acceptance_path")
-    if not behavior:
-        return [(spec, "Specification linked by Code Check")]
-    if acceptance is None:
-        return [(spec, "Specification linked by Code Check and as the Behavior Check Acceptance Contract")]
-    return [(spec, "Specification linked by Code Check"),
-            (Path(acceptance), "Acceptance Contract linked by Behavior Check")]
+@dataclass(frozen=True)
+class AssignedContract:
+    """The one immutable Acceptance Contract of a new Behavior Check: where it came from, its bytes' SHA-256 and the
+    private version file the Card links."""
+
+    source: str
+    sha256: str
+    path: Path
+
+    @property
+    def whole_document(self) -> bool:
+        return self.source == ACCEPTANCE_DOCUMENT
+
+
+def _publish_version(path: Path, data: bytes) -> None:
+    """Store ``data`` at its content-addressed ``path``: a private directory and a read-only owner-only file whatever the
+    umask, written atomically and never over an existing entry, which counts only when it is that exact version."""
+    home = get_root_hermes_home_path()
+    if intact_version(home, path):
+        return
+    run_fd, folder = open_parent(home, path.parent.relative_to(home).as_posix())
+    try:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(folder, 0o700, dir_fd=run_fd)
+            os.chmod(folder, 0o700, dir_fd=run_fd)
+            os.fsync(run_fd)
+        versions = open_checked_dir(run_fd, folder, 0o077, None, 0o700, f"{folder} is not a private directory")
+    finally:
+        os.close(run_fd)
+    try:
+        with contextlib.suppress(FileExistsError):
+            publish_new_file(versions, path.name, data, partial=f".{path.name}.{uuid.uuid4().hex}.partial", mode=0o400,
+                             exact_mode=True)
+        os.fsync(versions)
+    finally:
+        os.close(versions)
+    if not intact_version(home, path):
+        raise OSError(f"the entry {path} is not that exact private version; move it away")
+
+
+def capture_contract(workstream: str, document: Optional[bytes], spec_path: Path
+                     ) -> tuple[AssignedContract, Optional[bytes]]:
+    """The contract of a new Behavior Check, stored before any Card links it, and the Specification bytes it was taken
+    from (``None`` when ``document``, the eligible `acceptance.md`, supplied it). ``spec_path`` is read at most once.
+    Raises ``ValueError``, `ImportError` or `OSError` when no contract is certain and stored."""
+    spec = None if document is not None else _read_observed(spec_path, -1)
+    source, data = select_contract(document, spec)
+    digest = hashlib.sha256(data).hexdigest()
+    path = contract_version_path(workstream, digest)
+    _publish_version(path, data)
+    return AssignedContract(source, digest, path), spec
 
 
 def document_refusal(path: Path) -> Optional[str]:
@@ -168,21 +229,24 @@ _REFUSAL_ACTIONS = {
 }
 
 
-def require_linked_documents(ctx: Mapping[str, Any], *, behavior: bool) -> None:
-    """``ValueError`` before any Card exists, naming the real reason (`document_refusal`), when a document the round
-    would link does not exist as a non-empty regular file."""
-    for path, role in linked_documents(ctx, behavior=behavior):
-        reason = document_refusal(path)
-        if reason is not None:
-            action = _REFUSAL_ACTIONS.get(reason, "Make its path readable" if reason.startswith("could not") else
-                                          "Replace it with a regular file holding the intended document")
-            raise ValueError(f"Verify refused before creating any Card: the {role} `{path}` {reason}. {action}, then "
-                             "run Verify again.")
+def require_specification(path: Path) -> None:
+    """``ValueError`` before any Card exists, naming the real reason (`document_refusal`), when the Specification every
+    round links does not exist as a non-empty regular file."""
+    reason = document_refusal(path)
+    if reason is not None:
+        action = _REFUSAL_ACTIONS.get(reason, "Make its path readable" if reason.startswith("could not") else
+                                      "Replace it with a regular file holding the intended document")
+        raise ValueError(f"Verify refused before creating any Card: the Specification linked by Code Check `{path}` "
+                         f"{reason}. {action}, then run Verify again.")
+
+
+def input_sha256(raw: Optional[bytes]) -> Optional[str]:
+    """The digest of one review input read up to one byte past `DIGEST_MAX_BYTES`; ``None``: it proves nothing."""
+    return None if raw is None or len(raw) > DIGEST_MAX_BYTES else hashlib.sha256(raw).hexdigest()
 
 
 def _file_sha256(path: Path) -> Optional[str]:
-    raw = _read_regular_prefix(path, DIGEST_MAX_BYTES + 1)
-    return None if raw is None or len(raw) > DIGEST_MAX_BYTES else hashlib.sha256(raw).hexdigest()
+    return input_sha256(_read_regular_prefix(path, DIGEST_MAX_BYTES + 1))
 
 
 def _raise(error: OSError) -> None:

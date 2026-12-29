@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
+import re
 import subprocess
+import unittest
 from pathlib import Path
 from typing import Any, Callable, Optional
 from unittest import mock
@@ -473,6 +476,32 @@ def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[st
     from factonio.trail import query_decisions
 
     return [r for r in query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
+
+
+def assigned_contract(case: unittest.TestCase, result: dict[str, Any], expected: bytes, source: str) -> Path:
+    """Open the one contract the stored Behavior Check Card of a Verify ``result`` links, as its worker does, and return
+    it: exactly ``expected``, the digest the Card and its receipt name, and no working document anywhere on the Card."""
+    [lane] = [lane for lane in (result.get("panel") or {}).get("lanes") or [result] if lane["verify_behavior_task_id"]]
+    card, digest = lane["verify_behavior_task_id"], hashlib.sha256(expected).hexdigest()
+    body = _get_task(card).body
+    [target] = re.findall(r"^- Acceptance Contract: `([^`]+)`", body, re.MULTILINE)
+    case.assertEqual(Path(target).read_bytes(), expected)
+    case.assertEqual(re.findall(r"^- Acceptance Contract SHA-256: `([^`]+)`", body, re.MULTILINE), [digest])
+    case.assertEqual(body.count(target), 1)
+    for working in ("spec.md", "acceptance.md"):
+        case.assertNotIn(working, body)
+    [receipt] = [r["evidence"] for r in _trail_rows("spawn_verify", result["workstream"])
+                 if card in (r["evidence"]["verify_behavior_task_id"], *(
+                     lane["verify_behavior_task_id"] for lane in r["evidence"].get("panel_lanes") or []))]
+    case.assertEqual(receipt["behavior_assignment"], {
+        "schema_version": 1, "role": "behavior", "card_id": card, "source": source, "sha256": digest,
+        "version": f"sha256:{digest}"})
+    dedicated = source == "acceptance_document"
+    case.assertEqual((result.get("acceptance_path"), receipt.get("acceptance_contract")),
+                     (target, True) if dedicated else (None, None))
+    case.assertEqual("acceptance_path" in result, dedicated)
+    case.assertNotIn("acceptance_path", receipt)
+    return Path(target)
 
 
 # ---------------------------------------------------------------------------

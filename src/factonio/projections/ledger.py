@@ -31,6 +31,7 @@ from ..trail.audit import audit_trail_on_conn, findings_stored_under, is_non_ena
 from ..trail.store import COLUMNS, decode_evidence, read_trail_snapshot, row_to_dict
 from .. import trail
 from . import memo, taxonomy
+from .assignments import with_assignments
 from .evidence import finding_resolution
 from .intervention_reads import saved_answer_ids
 from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_anchor, trail_max_rowid
@@ -590,12 +591,15 @@ def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]])
                 rows = list(_items(conn, "SELECT * FROM decisions" + where + _ORDER, params,
                                    sup=_superseded_map(conn), registered=slugs, flags=_audit_flags(conn),
                                    public=public, preset=query.preset))
+                items, next_cursor, has_more = page(rows, query)
+                rounds = chunked_in_query(conn, "SELECT * FROM decisions WHERE id IN ({placeholders})",
+                                          [i["id"] for i in items if i["code"] == "spawn_verify"])
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     filtered = [i for _, i in rows if matches(i, query)]
-    items, next_cursor, has_more = page(rows, query)
-    return {"items": items, "next_cursor": next_cursor, "has_more": has_more, "total_count": len(filtered),
-            "facets": facets(filtered)}
+    items = with_assignments(items, stored={str(r["id"]): row_to_dict(r) for r in rounds})
+    return {"items": items, "next_cursor": next_cursor, "has_more": has_more,
+            "total_count": len(filtered), "facets": facets(filtered)}
 
 
 def load_item(decision_id: str, registered: Mapping[str, Mapping[str, Any]]) -> Optional[dict[str, Any]]:

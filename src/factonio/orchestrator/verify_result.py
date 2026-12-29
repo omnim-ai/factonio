@@ -3,10 +3,14 @@ created the round and one that got it back read the same Cards."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..config.config import contract_version_path, get_root_hermes_home_path
+from ..foundation.run_files import intact_version
+from ..verification.use_cases import ACCEPTANCE_DOCUMENT, assignment_history
 from .common import facade, mapping_or_empty, unit_field
-from .verify_cards import acceptance_result, mode_result
+from .verify_cards import mode_result
 
 LANE_ID_KEYS = ("verify_code_task_id", "verify_behavior_task_id")
 LANE_MODEL_KEYS = ("code_model", "behavior_model")
@@ -15,7 +19,18 @@ _PROVENANCE_KEYS = ("stage", "scope", "base_sha", "binding_revision", "round_id"
 _BLACKBOX_KEYS = ("blackbox_card_id", "blackbox_mode", "mechanical_checks_receipt")
 
 
-def base_result(ctx: Mapping[str, Any], rigor: str) -> dict[str, Any]:
+def acceptance_result(workstream: str, evidence: Mapping[str, Any]) -> dict[str, Any]:
+    """The additive ``acceptance_path``: the round's assigned `acceptance.md` version while it is intact. ``{}`` for one
+    taken from the Specification and for a round that proves none."""
+    def path(sha256: str) -> Path:
+        return contract_version_path(workstream, sha256)
+
+    found = assignment_history(evidence, lambda sha256: intact_version(get_root_hermes_home_path(), path(sha256))) or {}
+    dedicated = found.get("state") == "assigned" and found["source"] == ACCEPTANCE_DOCUMENT
+    return {"acceptance_path": str(path(found["sha256"]))} if dedicated else {}
+
+
+def base_result(ctx: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "workstream": ctx["workstream"],
@@ -24,8 +39,8 @@ def base_result(ctx: Mapping[str, Any], rigor: str) -> dict[str, Any]:
         **ctx["target_info"],
         "harness_present": ctx["harness_present"],
         "harness_path": ctx["harness_path"],
-        "rigor": rigor,
-        **acceptance_result(ctx["acceptance_path"]),
+        "rigor": evidence["rigor"],
+        **acceptance_result(ctx["workstream"], evidence),
         **unit_field(ctx.get("unit")),
     }
 
@@ -77,7 +92,7 @@ def round_result(ctx: Mapping[str, Any], conn: Any, evidence: Mapping[str, Any],
     subscribed = all([_subscribe(ctx, conn, card) for card in specialists.get("specialist_cards", [])]) and subscribed
     receipt = mapping_or_empty(evidence.get("mechanical_verify")) or {**ctx["mv_summary"], "decision_id": None}
     return {
-        **base_result(ctx, evidence["rigor"]),
+        **base_result(ctx, evidence),
         **{k: evidence[k] for k in (*LANE_ID_KEYS, *LANE_MODEL_KEYS)},
         "panel": _panel_result(evidence, panel),
         **{k: evidence[k] for k in _BLACKBOX_KEYS if k in evidence},
