@@ -28,6 +28,7 @@ from factonio.foundation.vocabulary import StateUnknown
 from tests import test_cli_and_tools as cli_tests
 from tests import test_merge_method_and_ask_defaults as ask_suite
 from tests._env import WORKER_ORIGINS, isolated_hermes_home, worker_origin
+from tests._gate_retry_fixtures import ADVICE
 from tests._repo_fixtures import _commit, _complete, _git, _git_env, _no_plugin_scan, _trail_rows, seed_local_verification
 from tests.test_fork_registration import _client
 from tests.test_target_consent import GITLAB
@@ -115,7 +116,7 @@ class _Flow:
 
         return start_workstream(self.slug, f"{title} the work", title=title, **{"integration_branch": "integ", **kw})
 
-    def build(self, ws: str, unit: str = "one", **kw: Any) -> dict[str, Any]:
+    def build(self, ws: str, unit: Optional[str] = "one", **kw: Any) -> dict[str, Any]:
         from factonio.orchestrator import spawn_build_card
 
         return spawn_build_card(self.slug, ws, f"Unit {unit}", "Do it.", unit=unit, **kw)
@@ -746,11 +747,15 @@ class TestIntegrationWorkflowFlow(_RequestCase):
         from factonio.verification.review_correction import RetryRoute
 
         repair = SelectedRetry(RetryRoute("main", None, None), "", "", "")  # of a Change its Build once delivered to `main`
-        with _flow() as fx, mock.patch("factonio.orchestrator.retry_limit.advisory_only_retry", return_value=["t_a#1"]), \
-                mock.patch("factonio.orchestrator.build.gate_repair", return_value=repair) as asked:
+        with _flow() as fx, mock.patch("factonio.orchestrator.build.gate_repair", return_value=repair) as asked:
             ws = fx.start()["workstream"]
-            with self.assertRaisesRegex(ValueError, "no repair is owed"):
-                fx.build(ws)
+            first = fx.build(ws, unit=None)  # the round below names no Unit either
+            fx.finish(first["task_id"], repo="acme/app", branch=first["branch_name"], base_branch="integ", head_sha=fx.main)
+            code, behavior = _round(fx, ws, first["branch_name"], fx.main, None)
+            fx.finish(behavior, verdict="pass", findings=[], head_sha=fx.main)
+            fx.finish(code, verdict="pass", findings=[ADVICE], head_sha=fx.main)
+            with self.assertRaisesRegex(ValueError, f"only open advisories {code}#1 remain and no repair is owed"):
+                fx.build(ws, unit=None)
             self.assertFalse(asked.called)
 
     def test_the_owner_attaches_changes_and_clears_from_cli_and_dashboard(self) -> None:
