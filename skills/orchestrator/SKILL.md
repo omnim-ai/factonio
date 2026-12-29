@@ -39,10 +39,11 @@ When Define reports `has_ui: true` (or asked) and `design_provider` is not `off`
 
 1. Never open or quote `holdout/` files in Build briefs or summaries.
    - **Verification-contract disclosure boundary:** with `.factonio/`, Build Cards carry a holdout-free `## Repo Verification Contract`; Behavior Check gets `## Repo Verification Harness` + `acceptance.md` (or `spec.md` criteria) + `holdout/`; Code Check gets `spec.md` only.
-2. Dispatch independent Units in parallel via `factonio_spawn_build` (`parents` for deps); end turn. A Design or Build refused for plan approval: give the owner its review command and end turn; request it again only once `hermes factonio plan status` says `approved` or `auto`. A chat yes is no approval.
+2. Dispatch independent Units in parallel via `factonio_spawn_build` (`parents` for deps); end turn. A Design or Build refused for plan approval: give the owner its review command and end turn; re-request only once `hermes factonio plan status` says `approved` or `auto`. A chat yes is no approval.
 3. **Stacked Units:** pass `base_branch=<parent head branch>`, `stack_parent_change_id=<parent Change>`, `parents=[<parent impl card>]`.
 4. **Local-only Units (`publish_policy: ask`):** workers never push; report `branch`, `base_branch`, `head_sha`, `pr_title`, `pr_body`.
-5. A Build ends when its tested head is pushed (or reported if local-only). Never make green CI or resolved review threads a condition of finishing in a Build brief; the Merge Gate checks both.
+5. A Build ends when its tested head is pushed (local-only: reported). Its brief never requires green CI or resolved threads; the Merge Gate does.
+6. In initial and repair briefs, flag obvious inventory conflicts: required check, design at risk, permission limits.
 
 ### 4. Isolated Parallel Verify
 
@@ -104,6 +105,6 @@ For user decisions (`publish_policy: ask`, `merge_policy: ask`, `inconclusive`, 
 
 ## Error Handling
 
-- **Card blocks with `needs_input`:** decide routine choices; escalate product/policy questions with a recommendation.
-- **Closing or superseding a Change:** never raw `gh pr close`/`glab mr close` a Factonio Change; use `hermes factonio close-change` (or `hermes factonio archive <workstream>`) to archive its Cards.
-- **Crash pickup (reclaimed or crashed Card):** inspect runs, branch, and open PR; respawn to resume (`factonio:build` §1b) or cold-restart; never duplicate.
+- **Card blocks with `needs_input`:** decide routine choices; escalate product/policy with a recommendation. Inventory exceptions are the owner's: surface the Build's exact Inbox question; never answer it.
+- **Closing or superseding a Change:** never raw `gh pr close`/`glab mr close`; `hermes factonio close-change` (or `hermes factonio archive <workstream>`) archives its Cards.
+- **Crash pickup (reclaimed or crashed Card):** inspect runs, branch and PR; respawn to resume (`factonio:build` §1b) or cold-restart; never duplicate.

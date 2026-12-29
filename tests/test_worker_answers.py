@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import json
 import os
 import sqlite3
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -192,6 +194,235 @@ class TestRefusals(_Boards):
 
     def test_agent_resume_is_refused_403_before_the_body_is_read_and_changes_nothing(self):
         self._refused(self.AGENT, "resume")
+
+# The Build instruction as a worker needs it: stated here, never read from the renderer.
+INVENTORY_RULE = {
+    "a sound covered option proceeds": "use a cohesive, covered option within scope if one exists; it needs no owner question",
+    "ask before the compromise": "split, duplicate or misplace a decision, lose coverage or force an unapproved compromise, ask first",
+    "a no-edit limit still permits asking": "A no-edit limit restricts editing, not asking",
+    "what the owner sees": "the failing check, the smallest exact inventory change, its impact, an alternative with its consequences, "
+                           "and your recommendation with its reason",
+    "request, then wait in this run": "Record `factonio_request_intervention(kind=\"decision\")`",
+    "the wait": "then call `kanban_block(kind=\"needs_input\")` in this run",
+    "no substitute": "A comment, a PR tradeoff or a generic blocker does not ask",
+    "no weaker check": "a weaker check is never an option to offer",
+    "exact terms only": "Without explicit owner permission for these exact terms, neither edit the inventory nor work around it",
+    "refusal, silence and drift": "respect a refusal, read silence as no permission, and ask anew if the terms change",
+    "existing permission": "Permission already given holds within its scope; do not ask for it again",
+    "no agent approval": "No agent approves",
+    "no implied permission": "A Retry, an unblock or an unchanged command digest is not edit permission",
+    "execution is separate": "Edit permission is not the owner-only approval to execute Harness commands where that is required",
+    "no fresh grant for normal checks": "validate-only and already authorized checks need no new grant",
+    "kept: clean preflight": "fix every failure:",
+    "kept: owner-only approval": "Never run `hermes factonio harness approve`: it is owner-only",
+    "kept: no loosening": "Never loosen a hook, threshold, baseline or `sync_commit` to pass"}
+
+
+def _undelivered(body: str) -> list[str]:
+    """The parts of `INVENTORY_RULE` that the verification contract of a Card ``body`` does not state."""
+    contract = body.partition("## Repo Verification Contract\n")[2].partition("## Information Barrier\n")[0]
+    return [name for name, text in INVENTORY_RULE.items() if text not in contract]
+
+
+def _show(title: str, **values: Any) -> None:
+    sys.stderr.write(f"\n  [{title}]\n" + "".join(f"    {k}: {v}\n" for k, v in values.items()))
+
+
+class TestInventoryHandoff(_Boards):
+    """An inventory limit against the design: what the PM and each Build are told, and what the owner is then asked. Both
+    prove delivery only: not that a model notices the conflict, nor that the owner can answer from this host."""
+
+    LISTED, UNLISTED = "app/pricing.py", "app/rounding.py"
+    KNOWN = ("Repair the rounding decision. Known conflict: the required inventory check lists only app/pricing.py; a separate "
+             "app/rounding.py would be unlisted. Inventory edits are not authorized.")
+    LATE = "Round every price the same way."  # names no inventory, check or permission
+    TERMS: dict[str, Any] = {
+        "headline": "Add app/rounding.py to the pricing inventory, or hold for a revised scope?",
+        "why": "The required inventory check fails: app/rounding.py is not listed. Moving rounding into the API adapter would pass "
+               "but split the pricing decision.",
+        "options": [{"id": "add-one-source", "label": "Add only app/rounding.py to the pricing paths",
+                     "consequence": "The check covers one more source. Every other path, hook and threshold stays."},
+                    {"id": "hold", "label": "Hold for a revised scope, inventory unchanged",
+                     "consequence": "The repair waits. Coverage and the current module boundaries stay."}],
+        "recommendation": {"option_id": "add-one-source", "why": "It keeps rounding in one covered core module."},
+        "evidence": [{"label": "Failing check", "detail": "inventory: app/rounding.py is outside every feature path"},
+                     {"label": "Smallest change", "detail": "harness.json, feature_map pricing, paths: add app/rounding.py"}]}
+
+    def setUp(self) -> None:
+        super().setUp()
+        from factonio.harness import bootstrap_verify_harness
+        from tests._harness_fixtures import _commit_all, _write
+
+        self.repo = self.home / "dev" / "sample"
+        _write(self.repo, self.LISTED, "def price(x):\n    return x\n")
+        bootstrap_verify_harness("acme/sample", hooks=[{"name": "inventory", "kind": "static_check", "command": "true", "optional": False}])
+        self.manifest = self.repo / ".factonio" / "harness.json"
+        data = json.loads(self.manifest.read_text(encoding="utf-8"))
+        data["feature_map"] = [{**data["feature_map"][0], "id": "pricing", "paths": [self.LISTED]}]
+        self.manifest.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        _commit_all(self.repo, "harness")
+
+    def _build(self, brief: str, workstream: str = "") -> tuple[str, str, str]:
+        """``(Card, its persisted body, Workstream)`` of a Build from the normal spawn path."""
+        from factonio.orchestrator import spawn_build_card
+        from tests._env import write_spec
+
+        if not workstream:
+            workstream = str(self._read("tasks", self._card())[0]["tenant"])
+            write_spec(workstream)
+        card = str(spawn_build_card("acme/sample", workstream, "Rounding", brief, unit="rounding")["task_id"])
+        return card, str(self._read("tasks", card)[0]["body"]), workstream
+
+    def _repair(self, brief: str) -> tuple[str, str, str]:
+        """``(Card, its persisted body, finding id)`` of the Retry that a rejected first Build gets."""
+        first, _, workstream = self._build(self.LATE)
+        self._finish(first, {"phase": "build", "head_sha": "1" * 40})
+        review = self._kb("create_task", title="[verify:code] rounding", body="## Factonio Code Check Card\n- Unit: `rounding`\n", assignee="factonio",
+                          tenant=workstream, skills=["factonio:verify-code"], parents=[first])
+        self._finish(review, {"verdict": "reject", "head_sha": "1" * 40, "findings": [
+            {"rule": "one rounding rule", "kind": "code", "severity": "blocking", "location": self.LISTED, "issue": "refunds round differently"}]})
+        card, body, _ = self._build(brief, workstream)
+        return card, body, f"{review}#1"
+
+    def _finish(self, card: str, metadata: dict[str, Any]) -> None:
+        from tests._repo_fixtures import _no_plugin_scan
+
+        run = int(self._kb("claim_task", card).current_run_id)
+        with _no_plugin_scan():
+            self.assertTrue(self._kb("complete_task", card, summary="done", metadata=metadata, expected_run_id=run))
+
+    def _requests(self, card: str) -> list[dict[str, Any]]:
+        from factonio import trail
+
+        return [r for r in trail.query_decisions(card_id=card) if r["decision"] == "intervention_request"]
+
+    def _audit(self) -> tuple[list[str], bool]:
+        """``(changed sources outside the inventory, a gate was loosened)`` from the real audit of the checkout."""
+        from factonio.harness import audit_harness
+
+        found = audit_harness(str(self.repo), base_ref="HEAD")
+        return found["uncovered_changed_files"], found["gate_loosening"]["loosened"]
+
+    def test_briefs(self):
+        skill = self.mgr.find_plugin_skill("factonio:orchestrator").read_text(encoding="utf-8")
+        fan_out = skill.partition("### 3. Fan-Out Build\n")[2].partition("\n### ")[0]
+        errors = skill.partition("## Error Handling\n")[2]
+        (flag,) = [line for line in fan_out.splitlines() if "inventory conflicts" in line]
+        (waits,) = [line for line in errors.splitlines() if "`needs_input`" in line]
+        for text in ("initial and repair briefs", "required check, design at risk, permission limits"):
+            self.assertIn(text, flag)
+        for text in ("decide routine choices", "Inventory exceptions are the owner's", "exact Inbox question; never answer it"):
+            self.assertIn(text, waits)
+        _show("PM guidance from the plugin", brief=flag, blocked_card=waits)
+
+        first, first_body, _ = self._build(self.LATE)
+        repair, repair_body, finding = self._repair(self.LATE)
+        known, known_body, known_finding = self._repair(self.KNOWN)
+        for name, card, body, brief, found in (("first Build, found late", first, first_body, self.LATE, None),
+                                               ("repair, found late", repair, repair_body, self.LATE, finding),
+                                               ("repair, flagged by the PM", known, known_body, self.KNOWN, known_finding)):
+            with self.subTest(name):
+                self.assertEqual(body.partition("## Unit\n")[2].partition("\n")[0], brief)
+                self.assertEqual("## Findings Ledger" in body, found is not None)
+                self.assertEqual(_undelivered(body), [])
+                if found:
+                    self.assertIn(f"- Mandatory findings: `{found}`", body)
+                (rule,) = [line for line in body.splitlines() if line.startswith("Inventory conflicts:")]
+                _show(name, card=card, supplied_brief=brief, mandatory_finding=found or "none (first Build)", delivered_rule=rule)
+        for name, text in INVENTORY_RULE.items():  # each part lost from a repair is noticed, whatever else it says
+            with self.subTest(lost=name):
+                self.assertIn(name, _undelivered(repair_body.replace(text, "")))
+        stripped = "\n".join(line for line in repair_body.splitlines() if not line.startswith("Inventory conflicts:"))
+        self.assertEqual(_undelivered(stripped), [name for name in INVENTORY_RULE if not name.startswith("kept: ")])
+
+        # The options such a Build weighs, under the real audit. The covered one asks nothing and nothing stops it.
+        self._kb("claim_task", repair)
+        manifest, listed = self.manifest.read_text(encoding="utf-8"), self.repo / self.LISTED
+        listed.write_text(listed.read_text(encoding="utf-8") + "\n\ndef rounded(x):\n    return round(x, 2)\n", encoding="utf-8")
+        covered = self._audit()
+        (self.repo / self.UNLISTED).write_text("def rounded(x):\n    return round(x, 2)\n", encoding="utf-8")
+        unlisted = self._audit()
+        weaker = json.loads(manifest)
+        weaker["hooks"] = [{**hook, "optional": True} for hook in weaker["hooks"]]
+        self.manifest.write_text(json.dumps(weaker, indent=2), encoding="utf-8")
+        weakened = self._audit()
+        self.assertEqual((covered, unlisted, weakened), (([], False), ([self.UNLISTED], False), ([self.UNLISTED], True)))
+        self.assertEqual((self._read("tasks", repair)[0]["status"], self._requests(repair), self._item(repair)), ("running", [], None))
+        _show("options under the real audit (uncovered sources, gate loosened)", covered_module=covered, unlisted_source=unlisted,
+              weaker_check=weakened, covered_card="running, no request, not in the Inbox")
+
+    def test_question(self):
+        card, body, finding = self._repair(self.KNOWN)
+        self.assertEqual(_undelivered(body), [])
+        run = int(self._kb("claim_task", card).current_run_id)
+        before = self.manifest.read_bytes()
+        self.assertFalse(self._ask(card, run + 1, **self.TERMS)["ok"])  # another run cannot supply the question
+        self._kb("add_comment", card, "factonio", self.TERMS["headline"])
+        with self._worker(card, run):
+            (refused,) = self._block_check()
+        self.assertEqual(refused["action"], "block")  # nor does a comment stand in for it
+        self.assertEqual((self._requests(card), self._item(card)), ([], None))
+
+        receipt = self._ask(card, run, **self.TERMS)
+        self.assertEqual((receipt["ok"], receipt["card_id"], receipt["run_id"], receipt["kind"]), (True, card, run, "decision"))
+        self.assertIsNone(self._item(card))  # asked, not yet waiting
+        with self._worker(card, run):
+            self.assertEqual(self._block_check(), [])
+        self.assertTrue(self._kb("block_task", card, reason="Inventory decision", kind="needs_input", expected_run_id=run))
+
+        task, item, detail = self._waiting(card, run, self.TERMS)
+        sends = {a["pins"]["option_id"]: (a["enabled"], a["disabled_reason"]) for a in item["actions"]}
+        _show("claimed repair", card=card, run=run, mandatory_finding=finding, delivered_rule="complete")
+        _show("request sent by the fixture", **self.TERMS)
+        _show("receipt", **{k: receipt[k] for k in ("request_id", "card_id", "run_id", "kind")})
+        _show("board", status=task["status"], block_kind=task["block_kind"])
+        _show("Inbox item", id=item["id"], kind=item["kind"], needs_you=item["needs_you"], **{
+            k: item["intervention"][k] for k in ("type", "who_can_act", "headline", "why", "options", "recommendation", "answer", "request_key")})
+        _show("Inbox detail", id=detail["item"]["id"], request_key=detail["request_key"], evidence=detail["evidence"])
+        _show("direct Send (separate from visibility; may be off here)", **sends)
+
+        # Drift: the same run corrects its terms. The question is a new one, and what was served for the old one no longer fits.
+        drifted = {**self.TERMS, "headline": "Add app/money.py to the pricing inventory, or hold for a revised scope?"}
+        again = self._ask(card, run, **drifted)
+        self.assertEqual((again["ok"], again["supersedes_id"]), (True, receipt["request_id"]))
+        _, moved, _ = self._waiting(card, run, drifted)
+        self.assertNotEqual(moved["intervention"]["request_key"], item["intervention"]["request_key"])
+        old, now = ({a["pins"]["intent"] for a in i["actions"]} for i in (item, moved))
+        self.assertEqual((len(old), len(now), old & now), (2, 2, set()))
+        with self.assertRaises(AssertionError):  # the check itself tells these terms from the earlier ones
+            self._waiting(card, run, self.TERMS)
+        with self.assertRaises(AssertionError):  # and this run from another
+            self._waiting(card, run + 1, drifted)
+
+        self.assertEqual(self._effects(card), ("blocked", [], [], 0))
+        self.assertEqual(self.manifest.read_bytes(), before)
+        from factonio.harness import get_harness_approval_status
+
+        self.assertFalse(get_harness_approval_status(str(self.repo))["approved"])
+        _show("after a changed proposal", request_key=moved["intervention"]["request_key"], status="blocked", answers=0,
+              inventory="unchanged", command_approval="none")
+
+    def _worker(self, card: str, run: int) -> Any:
+        return mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run)})
+
+    def _block_check(self) -> list[Any]:
+        return self.mgr.invoke_hook("pre_tool_call", tool_name="kanban_block", args={"reason": "Inventory decision", "kind": "needs_input"})
+
+    def _waiting(self, card: str, run: int, terms: dict[str, Any]) -> tuple[dict[str, Any], Any, Any]:
+        """``(board row, Inbox item, detail)`` once each shows ``card`` waiting in ``run`` for the owner on exactly ``terms``."""
+        task, blocked = self._read("tasks", card)[0], [e for e in self._read("task_events", card) if e["kind"] == "blocked"][-1]
+        self.assertEqual((task["status"], task["block_kind"], blocked["run_id"]), ("blocked", "needs_input", run))
+        item = self._item(card)
+        res = fx._client()[1].get(f"{fx.API}/v2/inbox/{item['id']}")
+        self.assertEqual(res.status_code, 200, res.text)
+        detail, asked = res.json(), item["intervention"]
+        self.assertEqual((item["kind"], item["needs_you"], asked["type"], asked["who_can_act"], asked["answer"]),
+                         ("reply_blocked", True, "decision", interventions.OWNER, None))
+        self.assertEqual({k: asked[k] for k in ("headline", "why", "recommendation")}, {k: terms[k] for k in ("headline", "why", "recommendation")})
+        self.assertEqual(asked["options"], [{**o, "recommended": o["id"] == terms["recommendation"]["option_id"]} for o in terms["options"]])
+        self.assertEqual((detail["item"]["id"], detail["request_key"], detail["evidence"]), (item["id"], asked["request_key"], terms["evidence"]))
+        self.assertEqual(detail["item"]["intervention"], asked)
+        return task, item, detail
 
 
 class TestPriorAnswers(unittest.TestCase):
