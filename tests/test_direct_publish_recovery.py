@@ -59,7 +59,7 @@ class _World:
 
         def effect() -> Any:
             pr = self.open(42 + len(self.prs), baseRefName=value["--base"], headRefName=value["--head"], body=body,
-                           title=value["--title"], isDraft="--draft" in args)
+                           headRefOid=self.fx.origin_ref(value["--head"]), title=value["--title"], isDraft="--draft" in args)
             return subprocess.CompletedProcess(args, 0, pr["url"] + "\n", "")
 
         return self.on["create"](effect) if "create" in self.on else effect()
@@ -691,6 +691,29 @@ class TestAttribution(_Case):
             world.prs[:] = [right]
             self.assertConfirmedOnce(world)
 
+    def test_a_listing_that_shows_one_number_twice_proves_nothing(self) -> None:
+        """The second row would drop out as somebody else's, but both cannot be true of one pull request."""
+        from factonio import repos
+
+        with _world() as world:
+            right = dict(self._lost(world))
+
+            def listed(*rows: dict[str, Any]) -> Any:
+                return lambda _: subprocess.CompletedProcess([], 0, json.dumps(rows), "")
+
+            sources: tuple[dict[str, Any], ...] = ({"isCrossRepository": True}, {"headRefName": "feat/y"})
+            others = [{**right, "body": "Unrelated", **source, **also} for source in sources
+                      for also in ({}, {"state": "CLOSED"}, {"baseRefName": "release"})]
+            with mock.patch.object(repos, "_branch_housekeeping") as cleanup:
+                for other in (*others, right):
+                    for rows in ((right, other), (other, right)):
+                        with self.subTest(rows=rows):
+                            world.on["list"] = listed(*rows)
+                            self.assertFalse(self.assertStopped(world, "change_check_failed", sent=(1, 1))["refused"])
+                cleanup.assert_not_called()
+            world.on["list"] = listed({**others[0], "number": 43}, right)  # a fork's own pull request contradicts nothing
+            self.assertConfirmedOnce(world)
+
     def test_reads_that_fail_or_disagree_stop(self) -> None:
         with _world() as world:
             right = dict(self._lost(world))
@@ -755,6 +778,9 @@ class TestResumption(_Case):
                         self.assertEqual((world.publish()["check"], world.sent), ("unrecorded", sent))
                     self.assertEqual(_stages()[-1], step)
                     if outcome_kept:
+                        world.open(77)
+                        self.assertStopped(world, "change_conflict", sent=sent)
+                        world.prs.clear()
                         self.assertRecovered(world, world.publish())
                     else:  # nothing durable tells this from a call that died after the write
                         self.assertStopped(world, f"{step}_unconfirmed".replace("create", "change"), sent=sent)
@@ -858,6 +884,7 @@ class TestResumption(_Case):
         many = [{"number": n, "state": "OPEN", "headRefName": "feat/x", "baseRefName": "main", "isCrossRepository": True}
                 for n in range(1, 1002)]
         own = {**many[0], "isCrossRepository": False}
+        released = {**own, "baseRefName": "release/1.x"}
         listings: dict[str, tuple[str, str, int]] = {
             "failed": ("change_check_failed", "[]", 1), "not JSON": ("change_check_failed", "[", 0),
             "no list": ("change_check_failed", "{}", 0), "partial row": ("change_check_failed", '[{"number": 7}]', 0),
@@ -867,9 +894,11 @@ class TestResumption(_Case):
                 ("baseRefName", "main~1"), ("baseRefName", "a..b"), ("baseRefName", "HEAD"), ("headRefName", "feat//x"),
                 ("headRefName", "feat/x^"), ("headRefName", "@{-1}"), ("baseRefName", "x.lock"),
                 ("isCrossRepository", None), ("isCrossRepository", "false"), ("number", 0), ("number", True))},
-            "a conflict after a bad row": ("change_check_failed", json.dumps([{**own, "state": "UNKNOWN"}, own]), 0),
-            "too many names": ("change_check_failed", json.dumps([{**own, "baseRefName": f"b{n}"} for n in range(21)]), 0),
+            "a conflict after a bad row": ("change_check_failed", json.dumps([{**own, "state": "UNKNOWN"}, {**own, "number": 2}]), 0),
+            "too many names": ("change_check_failed", json.dumps([{**own, "number": n, "baseRefName": f"b{n}"} for n in range(1, 22)]), 0),
             "too many": ("change_check_failed", json.dumps(many), 0),
+            **{f"one number, two pull requests: {rows}": ("change_check_failed", json.dumps(rows), 0) for rows in (
+                [released, many[0]], [many[0], released], [released, {**released, "headRefName": "feat/y"}], [released, released])},
             "one of somebody": ("change_conflict", json.dumps([own]), 0)}
         with _world() as world:
             world.on["create"] = lambda _: subprocess.CompletedProcess([], 1, "", "HTTP 403: denied")
@@ -879,7 +908,9 @@ class TestResumption(_Case):
                     world.on["list"] = lambda _, out=out, code=code: subprocess.CompletedProcess([], code, out, "")
                     res = self.assertStopped(world, check, sent=(1, 1))
                     self.assertEqual(res["refused"], check == "change_conflict")
-        absent = {"none": [], "all of forks": many[:1000], "another base": [{**own, "baseRefName": "release/1.x"}],
+            world.on.clear()
+            self.assertRecovered(world, world.publish(), sent=(1, 2))
+        absent = {"none": [], "all of forks": many[:1000], "another base": [released], "another base and a fork": [released, many[1]],
                   "closed": [{**own, "state": "CLOSED"}]}
         for name, rows in absent.items():
             with self.subTest(name), _world() as world:
@@ -887,6 +918,46 @@ class TestResumption(_Case):
                 world.publish()
                 world.on = {"list": lambda _, rows=rows: subprocess.CompletedProcess([], 0, json.dumps(rows), "")}
                 self.assertRecovered(world, world.publish(), sent=(1, 2))
+
+    def test_a_push_is_only_repeated_when_no_pull_request_is_in_its_way(self) -> None:
+        """Somebody else put an earlier commit on the branch and opened #77 from it: a refusal after the push is too late."""
+        refused = {"hook": ("push", 1, "! [remote rejected] feat/x (hook declined)"), "branch gone": ("create", 1, "HTTP 403: denied"),
+                   "no name lookup": ("push", 128, "fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com")}
+        for name, (step, code, said) in refused.items():
+            with _world() as world:
+                _git(world.fx.local, "checkout", "-q", "feat/x")
+                tip = _commit(world.fx.local, {"y.txt": "y\n"}, "more")
+                world.fx.verify(sha=tip)
+                world.on[step] = lambda _, code=code, said=said: subprocess.CompletedProcess([], code, "", said)
+                self.assertEqual(world.publish(expected_head_sha=tip)["check"], f"{step}_failed")
+                there = None if step == "create" else world.fx.sha
+                _git(world.fx.origin, "update-ref", "-d", "refs/heads/feat/x")
+                if there:
+                    _git(world.fx.local, "push", "-q", "origin", f"{there}:refs/heads/feat/x")
+                sent, theirs = world.sent, world.open(77)
+                fork = {**theirs, "isCrossRepository": True}
+                for check, rows, status in (("change_conflict", [theirs], 0), ("change_conflict", [{**theirs, "baseRefName": "release"}], 0),
+                                            ("change_check_failed", [], 1),
+                                            ("change_check_failed", [{**theirs, "baseRefName": "release"}, fork], 0)):
+                    with self.subTest(name, check=check, rows=rows):
+                        world.on = {"list": lambda _, rows=rows, status=status: subprocess.CompletedProcess(
+                            [], status, json.dumps(rows), "")}
+                        res = self.assertStopped(world, check, sent=sent, expected_head_sha=tip)
+                        self.assertEqual((res["pushed"], res["refused"], world.fx.origin_ref("feat/x")),
+                                         (False, check == "change_conflict", there))
+                with self.subTest(name, rows="only a fork's own"):
+                    world.on.clear()
+                    theirs.update(fork)
+                    res = world.publish(expected_head_sha=tip)
+                    self.assertEqual((res["published"], res["pushed"], res["head_sha"], world.sent), (True, True, tip, (2, sent[1] + 1)), res)
+                    self.assertEqual((world.fx.origin_ref("feat/x"), world.prs[-1]["headRefOid"], world.receipts()), (tip, tip, [res["change_id"]]))
+
+    def test_a_pull_request_opened_during_a_repeated_push_stops_the_creation(self) -> None:
+        with _world() as world:
+            world.on["push"] = lambda _: subprocess.CompletedProcess([], 1, "", "! [remote rejected] feat/x (hook declined)")
+            world.publish()
+            world.on["push"] = lambda effect: (effect(), world.open(77))[0]
+            self.assertTrue(self.assertStopped(world, "change_conflict", sent=(2, 0))["pushed"])
 
     def test_the_earlier_attempt_is_no_permission(self) -> None:
         from factonio.orchestrator.pause_actions import pause_workstream
@@ -943,13 +1014,6 @@ class TestResumption(_Case):
             _git(world.fx.local, "checkout", "-q", "feat/x")
             moved = _commit(world.fx.local, {"y.txt": "y\n"}, "more")
             world.fx.verify(sha=moved)
-
-            def create(effect: Callable[[], Any]) -> Any:
-                done = effect()
-                world.prs[-1]["headRefOid"] = moved
-                return done
-
-            world.on["create"] = create
             res = world.publish(expected_head_sha=moved)
             self.assertEqual((res["published"], res["change_id"], world.sent), (True, 43, (2, 2)), res)
             self.assertEqual(sorted(world.receipts()), [42, 43])

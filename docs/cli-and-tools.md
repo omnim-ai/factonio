@@ -67,6 +67,10 @@ This covers direct publishing to GitHub from the CLI, the Dashboard or an agent.
 
 - Run the same command again after a failure or an interruption. It is authorized afresh, then sends only what is certainly
   missing. A commit that is already on the branch is not pushed again.
+- Once anything was recorded for a branch, a later push or request is only sent after GitHub's list of its open pull requests
+  was read. If the list is incomplete or shows a number twice, nothing more is sent (`change_check_failed`). Any open pull
+  request from the branch stops a push, because the push would change it. A request is stopped only by one to the same base
+  (`change_conflict`).
 - A pull request whose number GitHub returned is read back and recorded, never requested again. It must still be open with
   the same branches, commit and draft state. Until it is confirmed, other terms for the branch are refused.
 - The description sent to GitHub is one HTML comment, `<!-- factonio-publish: … -->`, a blank line and your unchanged text.

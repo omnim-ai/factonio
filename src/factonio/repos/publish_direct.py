@@ -93,7 +93,8 @@ class _Publication:
             return self._stop(earlier)
         if earlier is not None:
             return self._continue(earlier)
-        return self._push(history.push) or self._recheck(resumed=history.push is not None) or self._create()
+        resumed = bool(history.announced)
+        return self._push(history.push, resumed=resumed) or self._recheck(resumed=resumed) or self._create()
 
     # --- records -----------------------------------------------------------------------------------------------------
 
@@ -142,13 +143,16 @@ class _Publication:
     def _look(self, branch: str) -> tuple[str, Optional[str]]:
         return lookup_remote_branch(self.req.cwd, self.req.destination, branch, LOOKUP_TIMEOUT_S)
 
-    def _push(self, earlier: Optional[core.Push]) -> Optional[Result]:
+    def _push(self, earlier: Optional[core.Push], *, resumed: bool) -> Optional[Result]:
         state, tip = (core.UNKNOWN, None) if earlier is None else self._look(self.req.branch)
         step = core.push_step(earlier, self.terms, state, tip)
         if isinstance(step, core.Stop):
             return self._stop(step)
         if not step:
             return None
+        blocked = self._open_change_stop(None) if resumed else None  # a refusal after the push could not undo it
+        if blocked is not None:
+            return self._stop(blocked._replace(reason=f"{blocked.reason} Nothing was pushed."))
         if not self._announce(core.PUSH):
             return self._unrecorded("nothing was pushed")
         stop = self.steps.push(self.finish, self._push_failed)
@@ -159,12 +163,15 @@ class _Publication:
     def _push_failed(self, pushed: Pushed) -> None:
         self.settles = core.PUSH_REFUSED if pushed.refused or pushed.unsent else core.UNSETTLED
 
+    def _open_change_stop(self, base: Optional[str]) -> Optional[core.Stop]:
+        return core.listing_stop(self._listed("open", _LIST_FIELDS), self.req.branch, base)
+
     def _recheck(self, *, resumed: bool) -> Optional[Result]:
         """The remote right before the creation is requested. Only a resumed publication lists the pull requests: a first
         one leaves a duplicate to the forge, which refuses it."""
         stop = core.create_stop(self.terms, self._look(self.req.branch), self._look(self.req.base)[0])
         if stop is None and resumed:
-            stop = core.listing_stop(self._listed("open", _LIST_FIELDS), self.req.branch, self.req.base)
+            stop = self._open_change_stop(self.req.base)
         return None if stop is None else self._stop(stop)
 
     def _create(self) -> Result:

@@ -323,25 +323,30 @@ def create_stop(terms: Terms, head: tuple[str, Optional[str]], base_state: str) 
 
 
 def names_to_check(listed: Any, branch: str, base: str) -> Optional[list[str]]:
-    """The branch names in ``listed`` that Git has not accepted yet; ``None`` for a listing that is malformed, or too long to
-    be complete or to be checked."""
-    if not isinstance(listed, list) or len(listed) > LIST_LIMIT or not all(map(_is_listed, listed)):
+    """The branch names in ``listed`` that Git has not accepted yet; ``None`` for a listing that is malformed, too long to be
+    complete or to be checked, or that shows a number twice: which of the two rows is true is unknown."""
+    if not isinstance(listed, list) or len(listed) > LIST_LIMIT or not all(map(_is_listed, listed)) \
+            or len({pr["number"] for pr in listed}) != len(listed):
         return None
     names = {pr[key] for pr in listed for key in ("headRefName", "baseRefName")} - {branch, base}
     return sorted(names) if len(names) <= NAME_LIMIT else None
 
 
-def listing_stop(listed: Optional[list[dict[str, Any]]], branch: str, base: str) -> Optional[Stop]:
+def listing_stop(listed: Optional[list[dict[str, Any]]], branch: str, base: Optional[str]) -> Optional[Stop]:
     """Why the open pull requests ``listed`` for ``branch`` (``None``: not all usable) do not prove that none leads from it to
-    ``base``."""
+    ``base``, or to any base (``None``): a push changes every one of them."""
     if listed is None:
         return Stop("change_check_failed", "The open pull requests of this branch could not all be read, so whether there is "
                                            "one already is unknown. No pull request was requested.", failed=True)
     found = next((pr["number"] for pr in listed if pr["state"] == "OPEN" and not pr["isCrossRepository"]
-                  and (pr["headRefName"], pr["baseRefName"]) == (branch, base)), None)
-    return None if found is None else Stop(
-        "change_conflict", f"Pull request #{found} is already open between these branches, and nothing recorded shows that this "
-                           "request opened it. It was not taken for it, and no second one was requested.")
+                  and pr["headRefName"] == branch and base in (None, pr["baseRefName"])), None)
+    if found is None:
+        return None
+    if base is None:
+        return Stop("change_conflict", f"Pull request #{found} is open from this branch, and a push would change it. No pull "
+                                       "request was requested.")
+    return Stop("change_conflict", f"Pull request #{found} is already open between these branches, and nothing recorded shows "
+                                   "that this request opened it. It was not taken for it, and no second one was requested.")
 
 
 def linked_change(listed: Optional[list[dict[str, Any]]], link: str, body: str, branch: str, base: str) -> Stop | int:
