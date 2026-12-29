@@ -24,6 +24,11 @@ class DocumentChanged(OSError):
     """A document that changed while it was read: its bytes are no one version."""
 
 
+class ScenariosUnusable(OSError):
+    """The hidden scenario directory was listed whole and did not change: it holds a link or special file, so trying again
+    cannot help. Any other `OSError` of `private_names` says nothing about it."""
+
+
 @contextlib.contextmanager
 def _open_private(root: Path, path: Path) -> Iterator[BufferedReader]:
     """``path`` below ``root``, open for reading: a private, unaliased regular file in a private directory reached without
@@ -140,8 +145,8 @@ def observe_public_document(directory: Path, name: str) -> tuple[Optional[str], 
 def private_names(root: Path) -> Scenarios:
     """The entries of `scan_scenarios` for a decision that needs every name: ``()`` only when nothing is there. ``root``,
     its parent and every directory below are each opened without following a link and listed through that descriptor.
-    `OSError`, naming no path, unless ``root`` is a real directory that holds only directories and regular files and stays
-    the same while it is read."""
+    `OSError`, naming no path, unless ``root`` is a real directory that holds only directories and regular files
+    (`ScenariosUnusable`) and stays the same while it is read."""
     try:
         with open_confined(*_beside(root.parent, root.name)) as (parent, top):
             entries = _settled_entries(parent, root.name, top)
@@ -149,22 +154,24 @@ def private_names(root: Path) -> Scenarios:
         return ()
     except OSError:
         entries = None
-    if entries is None:
-        raise OSError("the hidden scenario directory could not be read (it is or holds a link or special file, cannot be "
-                      "listed or changed meanwhile)")
+    unusable = entries is not None and any(kind == "other" for _, kind in entries)
+    if entries is None or unusable:
+        raise (ScenariosUnusable if unusable else OSError)(
+            "the hidden scenario directory could not be read (it is or holds a link or special file, cannot be listed or "
+            "changed meanwhile)")
     return entries
 
 
 def _settled_entries(parent: int, name: str, top: int) -> Optional[Scenarios]:
     """Every entry under the open directory ``top``, still ``name`` in ``parent``, as two listings in a row agree; ``None``
-    when they do not, one fails (what was opened is never absent) or an entry is a link or special file."""
+    when they do not or one fails (what was opened is never absent)."""
     try:
         entries = sorted(_walk_entries(top))
         same = sorted(_walk_entries(top)) == entries \
             and os.path.samestat(os.fstat(top), os.stat(name, dir_fd=parent, follow_symlinks=False))
     except (OSError, RecursionError):
         return None
-    return tuple(entries) if same and all(kind != "other" for _, kind in entries) else None
+    return tuple(entries) if same else None
 
 
 def read_public_pair(directory: Path) -> tuple[tuple[Optional[str], str], tuple[Optional[str], str], Scenarios]:

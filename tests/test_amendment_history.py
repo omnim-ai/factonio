@@ -23,6 +23,7 @@ from typing import Any, Optional, Union
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import interrupted_listing
 from tests.test_define_use_cases import COUNT_CONTRACT, COUNT_SPEC
 
 from factonio.foundation import run_files
@@ -523,6 +524,71 @@ class TestBoundaries(unittest.TestCase):
                 d.finish(card, after := B if generated else LEGACY)
                 found = d.read(card)
                 self.assertEqual((_sides(found), found.lifecycle, found.comparison), ((reason, after), "completed", None))
+
+    def test_a_link_or_special_file_among_the_scenarios_does_not_stop_the_repair(self):
+        cases: tuple[tuple[Optional[str], str, Callable[[Path], Any]], ...] = (
+            ("u1", "u1", lambda p: p.symlink_to("s1.md")), ("u1", "u2", lambda p: p.symlink_to("nowhere")),
+            ("u1", "u2/deeper", os.mkfifo), (None, "", lambda p: p.symlink_to("..")))
+        for unit, where, make in cases:
+            with self.subTest(unit=unit, where=where), desk(unit=unit) as d:
+                root = d.dir / "holdout"
+                for path in list(root.iterdir()):
+                    path.unlink()
+                for folder in ("u1", "u2/deeper") if unit else ("",):
+                    (root / folder).mkdir(parents=True, exist_ok=True)
+                    (root / folder / "s1.md").write_text("Given count one, then it shows one.\n")
+                stopped = d.issue()
+                run, bad = d.claim(stopped), root / where / "leftover.md"
+                make(bad)
+                self.assertIn("hidden scenario directory could not be read", d.submit(stopped, run)["error"])
+                _host(lambda kb, conn, c=stopped: (kb.block_task(conn, c, reason="stopped"), kb.archive_task(conn, c)))
+                card = d.issue(idempotency_key="k")
+                kept = d.records()
+                self.assertEqual((d.amend(idempotency_key="k")["task_id"], d.records()), (card, kept))
+                self.assertEqual(_sides(d.read(card)), ("inconsistent", "unfinished"))
+                self.assertNotIn("leftover", (d.dir / "amendment-records" / f"{card}.record").read_text())
+                d.write(B)
+                run = d.claim(card)
+                refused = d.submit(card, run)["error"]
+                self.assertIn("hidden scenario directory could not be read", refused)
+                self.assertNotIn("leftover", refused)
+                self.assertEqual(d.records(), kept)
+                bad.unlink()
+                self.assertTrue(d.submit(card, run)["ok"])
+                found = d.read(card)
+                self.assertEqual((_sides(found), found.lifecycle, found.comparison), (("inconsistent", B), "completed", None))
+                self.assertEqual(_sides(d.read(stopped)), (A, "unfinished"))
+
+    def test_a_link_among_scenarios_that_fail_or_change_while_listed_is_no_gap_yet(self):
+        def fail() -> None:
+            raise PermissionError(13, "secret", "/secret")
+
+        with desk() as d:
+            root, real = d.dir / "holdout", documents.private_names
+            for path in list(root.iterdir()):
+                path.unlink()
+            for unit in ("u1", "u2"):
+                (root / unit).mkdir()
+                (root / unit / "s1.md").write_text("Given count one, then it shows one.\n")
+            link, cards = root / "u2" / "s2.md", set(limit._cards())
+            changes: tuple[tuple[Callable[[], Any], bool], ...] = (
+                (fail, True), (link.unlink, True), (lambda: link.symlink_to("s1.md"), False), ((root / "late.md").touch, True),
+                (lambda: d.write(B), True))  # the document itself, beside a listing that settles
+            for number, (change, linked) in enumerate(changes):
+                with self.subTest(number):
+                    link.unlink(missing_ok=True)
+                    if linked:
+                        link.symlink_to("s1.md")
+
+                    def interrupted(top: Path, change: Callable[[], Any] = change) -> Any:
+                        with interrupted_listing(root, change, 4):  # three directories, so in the second listing
+                            return real(top)
+                    with mock.patch.object(documents, "private_names", side_effect=interrupted) as asked:
+                        self.assertIn("Try again", d.amend()["error"])
+                    self.assertEqual((asked.call_count, set(limit._cards()), d.records()), (1, cards, set()))
+            self.assertEqual(_sides(d.read(d.issue()))[0], "inconsistent")
+            link.unlink()
+            self.assertEqual(_sides(d.read(d.issue()))[0], B)
 
     def test_a_generated_original_that_cannot_be_checked_for_certain_issues_nothing(self):
         with desk() as d:

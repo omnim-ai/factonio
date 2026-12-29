@@ -21,8 +21,8 @@ from ..config.config import PLUGIN_ID, contract_version_path, get_root_hermes_ho
 from ..foundation.confined_fs import open_parent
 from ..foundation.host_bindings import CardFence
 from ..foundation.run_files import (
-    DOCUMENT_MAX_BYTES, DocumentChanged, confined_document, document_text, intact_version, observe_public_document, private_names,
-    read_private,
+    DOCUMENT_MAX_BYTES, DocumentChanged, ScenariosUnusable, confined_document, document_text, intact_version,
+    observe_public_document, private_names, read_private,
 )
 from ..foundation.store_kanban import read_task_row, resolve_kanban_db_path
 from ..foundation.validators import safe_workstream_dirname
@@ -259,10 +259,15 @@ def _stored(workstream: str, document: Read) -> Recorded:
 
 
 def _generated_pair(directory: Path, acceptance: Read) -> bool:
-    """Whether ``acceptance`` is what the Workstream's `spec.md` generates now."""
-    spec, names = observe_public_document(directory, "spec.md"), private_names(directory / "holdout")
+    """Whether ``acceptance`` is shown to be what the Workstream's `spec.md` generates now: never while the hidden scenarios
+    it must not name hold a link or special file, which the amendment may be there to remove."""
+    spec, names = observe_public_document(directory, "spec.md"), None
+    with contextlib.suppress(ScenariosUnusable):
+        names = private_names(directory / "holdout")
     if observe_public_document(directory, "acceptance.md") != acceptance:
         raise DocumentChanged("acceptance.md changed while it was read")
+    if names is None:
+        return False
     failures = contract_failures(spec, acceptance, directory / "holdout", names)
     if any(line.startswith("use_cases_unverifiable") for line in failures):
         raise OSError("the documents cannot be parsed here")

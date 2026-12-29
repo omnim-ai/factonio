@@ -321,7 +321,7 @@ _RECORD_SCHEMA = 1
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _SUBMISSION_RE = re.compile(r"[0-9a-f]{32}")
 MISSING, INELIGIBLE, INCONSISTENT = "missing", "ineligible", "inconsistent"
-# Observed when the record was made: no `acceptance.md`, none that is safe whole text, or one its `spec.md` does not generate.
+# Observed when the record was made: no `acceptance.md`, none that is safe whole text, or one not shown to be what `spec.md` generates.
 OBSERVED_GAPS = frozenset({MISSING, INELIGIBLE, INCONSISTENT})
 # Found when it is read: no record, one that names something else (or two completions), a lost or altered file, a completion
 # that names no submission, or none yet.
