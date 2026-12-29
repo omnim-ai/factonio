@@ -134,9 +134,9 @@ def review_report_failures(metadata: Any) -> list[str]:
 
 
 def surface_rule_section(builds: int) -> str:
-    """The Code Check section of a Retry round (decision 7)."""
-    return ("\n## Retry Round: No Unrequested Public Surface\n"
-            f"This Unit has {builds} Build Cards, so this Change is a Retry. Any public parameter, route, agent tool "
+    """The Code Check section of a repeat Build (decision 7), whether or not it was charged as a Retry."""
+    return ("\n## Multiple Build Cards: No Unrequested Public Surface\n"
+            f"This Unit has {builds} Build Cards. Any public parameter, route, agent tool "
             "or CLI flag the Change adds and `spec.md` does not ask for is a blocking `code` finding with rule "
             f"`{SURFACE_RULE}`.\n")
 

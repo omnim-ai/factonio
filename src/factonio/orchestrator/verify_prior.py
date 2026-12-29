@@ -1,5 +1,5 @@
 """Read-only inputs of a new Code Check / Behavior Check Card: its lane's ``## Prior Findings`` and, apart from them,
-its ``## Prior Review History``, the Retry-round public-surface rule and the recurring non-code findings that refuse
+its ``## Prior Review History``, the repeat-Build public-surface rule and the recurring non-code findings that refuse
 Verify (kanban.db and trail.db reads only; the rules live in `verification.findings_ledger` and
 `verification.review_correction`)."""
 
@@ -54,7 +54,7 @@ def verify_round_inputs(workstream: str, board: Optional[str], unit: Optional[st
 def lane_additions(inputs: dict[str, Any], lane: str) -> tuple[str, str]:
     """``(header stamp lines, trailing sections)`` a ``lane`` Card adds: the Prior findings stamp, the source run and
     head each listed id was read from and the section when the lane has earlier Verdicts, then its review history,
-    plus (Code Check) the ``repro_detail`` and review contract stamps and, in a Retry round, the public-surface rule."""
+    plus (Code Check) the ``repro_detail`` and review contract stamps and, on a repeat Build, the public-surface rule."""
     entries = inputs.get(lane)
     stamp, sections = ("", "") if entries is None else (
         prior_findings_stamp(entries) + prior_sources_stamp(finding_sources(entries)), render_prior_findings(entries))
