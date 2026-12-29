@@ -43,7 +43,7 @@ from ..verification.retry_assessment import (
 from ..verification.retry_charges import RetryRecords, answered_stamp_line, build_budget, epoch_charges, unit_retries
 from .common import AutomaticStart, card_reporter, facade, generated_contract_rule, optional_unit, phase_model_kwargs, require_unit_stamp, unit_field, unit_line
 from .guards import (
-    RetryContext, awaited_repeats, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
+    RetryContext, awaited_repeats, current_change, decision_section, guard_closed_workstream, keep_wait, ledger_snapshot, linked_cards, mechanical_receipts,
     resolved_mode, restricted_scenario_names, retry_decisions, unit_label, unit_scenario_dir,
 )
 from .run_documents import retain_original
@@ -470,17 +470,6 @@ def _amendment_inputs(workstream: Any, unit: Any, reason: Any, brief: Any, idemp
     return clean_unit
 
 
-def _current_change(builds: list[dict[str, Any]], runs: Mapping[str, Any]) -> str:
-    """The Change the Unit's newest Build that recorded one is on: ``owner/repo#N`` or ``branch@head_sha``."""
-    for build in reversed(builds):
-        pr, local = card_targets(build, list(runs.get(build["id"]) or []))
-        if pr is not None:
-            return f"`{pr['repo']}#{int(pr['number'])}`"
-        if local is not None:
-            return f"`{local['branch']}@{local['head_sha']}`"
-    return "none recorded on the Unit's Build Cards"
-
-
 def _spec_promise(workstream: str, reason: str) -> Optional[str]:
     """The `promise_digest` of the Workstream's ``spec.md`` (``None`` for ``spec_conflict``); ``ValueError`` without a
     ``spec.md`` to amend, or a digest reason whose promise cannot be read."""
@@ -514,7 +503,7 @@ def _amendment_body(repo: Mapping[str, Any], workstream: str, unit: Optional[str
         "unit_line": unit_line(unit), "spec_path": spec_file_path(workstream),
         "acceptance_path": facade().acceptance_file_path(workstream), "scenario_dir": unit_scenario_dir(workstream, unit),
         "reason": reason, "stamps": amendment_stamp_lines(reason, decision["id"] if decision else None, digest) + admitted.continues,
-        "change": admitted.change or _current_change(unit_builds(tasks, unit), runs),
+        "change": admitted.change or current_change(unit_builds(tasks, unit), runs),
     }
     body = render_amendment_card(
         header=carry_contract(header, tasks, generated_contract_rule(facade().acceptance_file_path(workstream))),
