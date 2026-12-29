@@ -28,6 +28,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.adapters.forges.github import GitHubForgeAdapter
 from factonio.foundation.ports import ChangeBase, ForgeError
+from factonio.metrics.retry_explanation import explain_retries
 from factonio.verification import rerun_proof as rp
 from factonio.verification import retry_assessment as ra
 from factonio.verification import retry_charges as rc
@@ -375,6 +376,70 @@ class TestRerunCore(unittest.TestCase):
                 ("the first attempt passed", 0, charge(passed, first="pass"))):
             with self.subTest(name):
                 self.assertEqual(got, want)
+
+    def _explained(self, tasks: Any, runs: Any, records: rc.RetryRecords) -> Any:
+        """``{unit: [(state, reason, card or decision, runs, checks)]}``, its charges checked against the totals."""
+        fold = rc.fold_retries(tasks, runs, records, max_retries=3)
+        self.assertEqual(fold.totals, rc.unit_retries(tasks, runs, records, max_retries=3))
+        told = explain_retries(fold, tasks, runs, records)
+        if told["units"] is None:
+            return told
+        self.assertEqual((told["state"], told["reason"]), ("known", None))
+        for unit, rows in told["units"].items():
+            self.assertEqual(sum(r["state"] == "charged" for r in rows), fold.totals["by_unit"][unit]["retries"])
+        return {unit: [(r["state"], r["reason"], r["card_id"] or r["decision_id"], r["run_count"], r["check_ids"])
+                       for r in rows] for unit, rows in told["units"].items()}
+
+    def test_an_explanation_lists_builds_then_every_rerun_that_was_charged(self):
+        b1, b2, other, code = "t_00000001", "t_00000002", "t_00000003", "t_00000004"
+        tasks = [_task(b1, 1), _task(other, 2, "u2"), _task(code, 3, phase="verify-code"), _task(b2, 4), _task("t_00000005", 5, None)]
+        runs = {b1: [{}, {}], code: [{"metadata": {"verdict": "pass"}}]}
+        torn = {"id": "d_00000000000b", "workstream": WS, "card_id": "t_t", "evidence": None}
+        rows = [{**_row(card="t_gone"), "id": "d_00000000000a"}, torn, {**_row("u3"), "id": "d_00000000000c"},
+                {**_row(None), "id": "d_00000000000d"}, {**_row(ws="t-elsewhere"), "id": "d_00000000000e"},
+                {**_row(), "id": "PRIVATE"}]
+        builds = [("exempt", "first_build", b1, 2, []), ("exempt", "round_passed", b2, 0, [code])]
+        self.assertEqual(self._explained(tasks, runs, rc.NO_RECORDS), {UNIT: builds, "u2": [("exempt", "first_build", other, 0, [])]})
+        unknown_scope = ("charged", "rerun_scope_unknown", torn["id"], None, [])
+        self.assertEqual(self._explained(tasks, runs, rc.RetryRecords(reruns=rows)), {
+            UNIT: [*builds, ("charged", "specialist_rerun", "d_00000000000a", None, []), unknown_scope,
+                   ("charged", "specialist_rerun", None, None, [])],
+            "u2": [("exempt", "first_build", other, 0, []), unknown_scope],
+            "u3": [unknown_scope, ("charged", "specialist_rerun", "d_00000000000c", None, [])]})
+
+    def test_an_explanation_is_unknown_when_a_charge_could_not_be_shown(self):
+        unknown = {"state": "unknown", "reason": "history_unavailable", "units": None}
+        tasks = [_task("t_00000001", 1)]
+        self.assertEqual(self._explained(tasks, {}, rc.RetryRecords(reruns=None)), unknown)
+        for unit in ("../etc", "Demo", "holdout", ""):
+            with self.subTest(unit=unit):
+                self.assertEqual(self._explained(tasks, {}, rc.RetryRecords(reruns=[_row(unit)])), unknown)
+        self.assertEqual(self._explained([], {}, rc.NO_RECORDS), {})
+
+    def test_an_explanation_shows_merge_only_builds_without_splitting_the_round(self):
+        b1, code, merge, b2 = "t_00000001", "t_00000002", "t_00000003", "t_00000004"
+        tasks = [_task(b1, 1), _task(code, 2, phase="verify-code"), _task(merge, 3), _task("t_00000006", 3, "u2"),
+                 {**_task("t_00000007", 3), "status": "cancelled"}, _task(b2, 4)]
+        runs = {code: [{"metadata": {"verdict": "reject"}}], merge: [{}, {}]}
+        admitted = rc.RetryRecords(merge_only={merge, "t_00000006", "t_00000007"})
+        self.assertEqual(self._explained(tasks, runs, admitted), {UNIT: [
+            ("exempt", "first_build", b1, 0, []), ("exempt", "merge_only", merge, 2, []), ("charged", "rejected", b2, 0, [code])]})
+
+    def test_an_explanation_cites_the_regular_lanes_once_a_replacement_answered_the_rejection(self):
+        header = "- Repository: `acme/svc` (`/x`)\n" + ps.specialist_stamp_line("sdk", "required", "1" * 64, "2" * 64)
+        b1, code, first, second, b2 = (f"t_0000000{n}" for n in range(1, 6))
+        tasks = [_task(b1, 1), _task(code, 2, phase="verify-code"), _task(first, 3, body=header, phase="verify-specialist"),
+                 _task(second, 4, body=header, phase="verify-specialist"), _task(b2, 9)]
+        meta = {"reviewer_id": "sdk", "head_sha": "a" * 40, "reason": "r", "findings": []}
+        records = rc.RetryRecords(reruns=[{**_row(card=second), "id": "d_00000000000a"}],
+                                  replaced=[rn.ReplacedReviewer("acme/svc", "a" * 40, "sdk", (first, second), (3, 4))])
+        for ended, want in ((9, ("exempt", "round_passed", b2, 0, [code])), (10, ("charged", "rejected", b2, 0, [first]))):
+            with self.subTest(ended=ended):
+                runs = {code: [{"metadata": {"verdict": "pass"}}],
+                        first: [{"outcome": "completed", "started_at": 3, "ended_at": 3, "metadata": {**meta, "verdict": "reject"}}],
+                        second: [{"outcome": "completed", "started_at": 4, "ended_at": ended, "metadata": {**meta, "verdict": "pass"}}]}
+                self.assertEqual(self._explained(tasks, runs, records)[UNIT][1:],
+                                 [want, ("charged", "specialist_rerun", "d_00000000000a", None, [])])
 
     def test_a_full_verify_waits_only_for_an_active_rerun_of_its_own_subject_and_head(self):
         head, subject = "a" * 40, rn.RoundSubject(rn.RoundTarget("acme-svc", 7, None), WS, None)
@@ -1138,8 +1203,12 @@ class TestSharedRetries(_Case):
             card = fx.tool(reviewer_id="maint")["card_id"]
             with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
                 conn.execute("DELETE FROM tasks WHERE id = ?", (card,))
-            unit = workstream_status(workstream=WS)["workstreams"][WS]["units"][UNIT]
+            entry = workstream_status(workstream=WS)["workstreams"][WS]
+            unit = entry["units"][UNIT]
             self.assertEqual((unit["retries"], unit["retries_remaining"], unit["max_retries"]), (2, 1, 3))
+            self.assertEqual([(r["reason"], r["card_id"], r["decision_id"]) for r in entry["retry_explanation"]["units"][UNIT]],
+                             [("first_build", fx.build, None),
+                              *(("specialist_rerun", None, r["id"]) for r in sorted(_rows(), key=lambda r: r["card_id"] == card))])
             res = _client()[1].get(f"{API}/v2/workstreams/{WS}")
             self.assertEqual(res.status_code, 200, res.text)
             [shown] = [u["retry_summary"] for u in res.json()["units"]]

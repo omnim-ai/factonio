@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Collection, Mapping, Optional
+from typing import Any, Collection, Literal, Mapping, NamedTuple, Optional
 
 # `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
 # reaches the thin `store_kanban` / `trail` query shells.
@@ -718,27 +718,50 @@ def _ended_after(run: Mapping[str, Any], cutoff: Any) -> bool:
     return isinstance(ended, (int, float)) and isinstance(cutoff, (int, float)) and ended > cutoff
 
 
-def _round_passed(checks: list[Mapping[str, Any]], runs: Mapping[Any, Any], cutoff: Any) -> bool:
-    """Did the Verify Cards that followed a Build Card pass it, so the next Build Card (created at ``cutoff``) is free?
+class BuildCharge(NamedTuple):
+    """Why one counted Build Card does or does not cost a Retry, and the Verify Cards that decided it."""
 
-    Any recorded rejection (a required specialist's too) says no, whatever passed later. Otherwise the newest
+    reason: Literal["first_build", "round_passed", "selected_findings", "rejected", "no_pass"]
+    check_ids: tuple[str, ...] = ()
+
+    @property
+    def retries(self) -> int:
+        return int(self.reason not in ("first_build", "round_passed"))
+
+
+def _round_charge(checks: list[Mapping[str, Any]], runs: Mapping[Any, Any], cutoff: Any) -> BuildCharge:
+    """What the Verify Cards that followed a Build Card make the next Build Card (created at ``cutoff``) cost.
+
+    Any recorded rejection (a required specialist's too) charges it, whatever passed later. Otherwise the newest
     uncancelled Card of every lane (phase, plus vendor in a panel) must have recorded an explicit pass, and there must
     be one. Runs decide, never whether the Card is open: reopening it changes no charge. A run that ended after
     ``cutoff`` never counts as a pass: it cannot refund the charge.
     """
-    lanes: dict[tuple[str, Optional[str]], bool] = {}
+    lanes: dict[tuple[str, Optional[str]], tuple[str, bool]] = {}
     for card in checks:
         phase = classify_phase_from_card(card)
         if phase == SPECIALIST_PHASE and (_parse_specialist_stamp(card.get("body")) or {}).get("role") != "required":
             continue
         _, _, listed = newest_verdict_run(runs.get(card["id"]))
         if any(verdict_bucket(explicit_verify_verdict([run])) == "reject" for run in listed):
-            return False
+            return BuildCharge("rejected", (str(card["id"]),))
         if phase in VERIFY_PHASES and _card_status(card) != "cancelled":
             panel = parse_panel_tag(card.get("body"))
             verdict, _, _ = newest_verdict_run([run for run in listed if not _ended_after(run, cutoff)])
-            lanes[phase, panel["vendor"] if panel else None] = verdict_bucket(verdict) == "pass"
-    return bool(lanes) and all(lanes.values())
+            lanes[phase, panel["vendor"] if panel else None] = str(card["id"]), verdict_bucket(verdict) == "pass"
+    failing = sorted(cid for cid, passed in lanes.values() if not passed)
+    if failing or not lanes:
+        return BuildCharge("no_pass", tuple(failing))
+    return BuildCharge("round_passed", tuple(sorted(cid for cid, _ in lanes.values())))
+
+
+def _build_charge(build: Mapping[str, Any], before: Optional[list[Mapping[str, Any]]], runs: Mapping[Any, Any]) -> BuildCharge:
+    """The charge of ``build``, given the round ``before`` it (that Build Card, then its Verify Cards)."""
+    if before is None:
+        return BuildCharge("first_build")
+    if _selected_finding_ids(build.get("body")):
+        return BuildCharge("selected_findings")
+    return _round_charge(before[1:], runs, build.get("created_at"))
 
 
 def summarize_unit_retries(
@@ -747,19 +770,20 @@ def summarize_unit_retries(
     *,
     max_retries: Optional[int] = None,
     implicit_unit: bool = False,
+    charges: Optional[dict[str, BuildCharge]] = None,
 ) -> dict[str, Any]:
     """`Retry` accounting per ``(workstream, unit)``: Build Cards are counted, never their runs.
 
     Build cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one Unit per
     ``(workstream, unit)``. The first is free; each later one is charged once unless the Unit's Verify Cards between
-    the Build Card before it and itself passed (`_round_passed`), so a caller supplying Build Cards alone shows no
+    the Build Card before it and itself passed (`_round_charge`), so a caller supplying Build Cards alone shows no
     pass. A Retry requested for named findings (`selected_finding_ids`) is charged once whatever that round's Verdict.
     A later pass never refunds a charge. ``executions = retries + 1``, budgeted against a positive-int
     ``max_retries`` (else ``None``); ``run_count`` stays raw. ``by_unit`` is keyed by slug when every Unit shares one
     workstream, else by ``(workstream, unit)``. ``by_card`` holds every counted card's own charge: 1 for a charged Build Card, else 0.
     Cancelled cards that never ran are excluded; ``tasks`` are expected in chronological order. ``implicit_unit``
     also groups unstamped cards into their workstream's implicit Unit (``unit: None``); stamped Units are
-    unchanged either way.
+    unchanged either way. ``charges`` receives the decision behind each counted Build Card's charge.
     """
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
     limit = _positive_int(max_retries)
@@ -779,9 +803,11 @@ def summarize_unit_retries(
         elif key in groups:
             groups[key][-1].append(task)
     for rounds in groups.values():
-        for (_, *checks), (build, *_) in zip(rounds, rounds[1:], strict=False):
-            by_card[str(build["id"])] = int(
-                bool(_selected_finding_ids(build.get("body"))) or not _round_passed(checks, runs, build.get("created_at")))
+        for before, (build, *_) in zip([None, *rounds], rounds, strict=False):
+            charge = _build_charge(build, before, runs)
+            by_card[str(build["id"])] = charge.retries
+            if charges is not None:
+                charges[str(build["id"])] = charge
     single_workstream = len({workstream for workstream, _ in groups}) <= 1
     by_unit: dict[Any, dict[str, Any]] = {
         (unit if single_workstream else (workstream, unit)): _retry_entry(

@@ -293,9 +293,11 @@ def workstream_status(
     board: Optional[str] = None,
 ) -> dict[str, Any]:
     """Return current Kanban cards, phase counts, and live high-rigor panel consensus for a workstream; with a named
-    ``workstream``, its read-only ``paused`` flag, ``pause`` summary and integration binding (`integration_fields`) too."""
+    ``workstream``, its read-only ``paused`` flag, ``pause`` summary, integration binding (`integration_fields`) and
+    ``retry_explanation`` too."""
     db_path = resolve_kanban_db_path(board)
-    data = thread_cards(db_path, session_id=session_id, workstream=workstream)
+    data = thread_cards(db_path, session_id=session_id, workstream=workstream,
+                        explain=isinstance(workstream, str) and bool(workstream.strip()))
     findings = status_findings(db_path, runs_root=default_runs_root())
     progress = build_progress_for_cards(db_path, data.get("cards", []))
     for card in data.get("cards", []):
