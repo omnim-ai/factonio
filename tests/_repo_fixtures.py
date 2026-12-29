@@ -212,7 +212,7 @@ class Gh:
 
 
 class PublishGh:
-    """Fake `gh` for `pr create` / `pr view`; snapshots the --body-file content during the call."""
+    """Fake `gh` for `pr create` / `pr view`, with no other open pull request; snapshots the --body-file content during the call."""
 
     def __init__(self, *, head: Optional[str] = None, base: str = "main", number: int = 42,
                  create_rc: int = 0, view_rc: int = 0, view_stdout: Optional[str] = None) -> None:
@@ -226,13 +226,14 @@ class PublishGh:
         self.body_path: Optional[str] = None
         self.body_text: Optional[str] = None
         self.draft = False
+        self.branch: Optional[str] = None
 
     def __call__(self, args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
         self.calls.append(list(args))
         if args[:2] == ["pr", "create"]:
             self.body_path = args[args.index("--body-file") + 1]
             self.body_text = Path(self.body_path).read_text(encoding="utf-8")
-            self.draft = "--draft" in args
+            self.draft, self.branch = "--draft" in args, args[args.index("--head") + 1]
             if self.create_rc:
                 return _proc("", rc=self.create_rc, stderr=f"pull request create failed: GraphQL: No commits between "
                              f"{self.base} and feat/x (createPullRequest)\n")
@@ -249,7 +250,11 @@ class PublishGh:
                 "baseRefName": self.base,
                 "state": "OPEN",
                 "isDraft": self.draft,
+                "headRefName": self.branch, "isCrossRepository": False,
+                "headRepository": {"name": "sample", "nameWithOwner": "acme/sample"},
             }))
+        if args[:2] == ["pr", "list"]:
+            return _proc("[]")
         raise AssertionError(f"unexpected gh call {args}")
 
 

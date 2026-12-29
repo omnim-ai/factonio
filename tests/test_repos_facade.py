@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SUBMODULES = (
     "registry", "git_ops", "pr_gate", "publish_merge", "close_archive", "restack", "rebase_only", "worktrees", "generated",
     "gate_refresh", "countersign", "publish_change", "publish_body", "publish_fork", "publish_verify",
-    "publish_remote", "publish_rules", "base_refresh",
+    "publish_remote", "publish_rules", "publish_attempt", "publish_direct", "base_refresh",
     "integration_fork", "repo_fields", "delivery_target",
 )
 SEAMS = {

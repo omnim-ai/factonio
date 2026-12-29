@@ -1759,8 +1759,9 @@ class TestGhesPropagation(unittest.TestCase):
             _ghes_entry(home, repo_dir=repo)
             gh = _RecordingGh({
                 "pr create": _proc(f"https://{GHE}/acme/app/pull/9\n"),
-                "number,url,headRefOid": {"number": 9, "url": "u", "headRefOid": sha, "baseRefName": "trunk",
-                                          "state": "OPEN", "isDraft": False},
+                "number,url,headRefOid": {"number": 9, "url": f"https://{GHE}/acme/app/pull/9", "headRefOid": sha, "baseRefName": "trunk",
+                                          "state": "OPEN", "isDraft": False, "headRefName": "feat/x",
+                                          "isCrossRepository": False, "headRepository": {"nameWithOwner": "acme/app"}},
                 "pr list": [],
                 "issues/5": {"number": 5, "title": "x", "state": "open"},
                 "issues?state": [],

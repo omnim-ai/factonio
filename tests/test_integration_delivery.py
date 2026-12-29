@@ -593,7 +593,7 @@ class TestIntegrationWorkflowGuardDelivery(unittest.TestCase):
                         during.pop()()
                     return subprocess.CompletedProcess(args, 0, "", "")
                 if args[0] == "ls-remote" and "--" in args and "://" in args[args.index("--") + 1]:
-                    return subprocess.CompletedProcess(args, 0, f"{fx.main}\trefs/heads/main\n", "")
+                    return subprocess.CompletedProcess(args, 0, f"{fx.main}\t{args[-1]}\n", "")
                 return git(args, **kw)
 
             asked: dict[str, dict[str, Any]] = {

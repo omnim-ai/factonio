@@ -595,19 +595,18 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual(_publish_rows()[0]["result"], "error")
 
     def test_readback_failure_or_mismatch_is_not_published(self):
-        with isolated_hermes_home(stores=True) as home, _git_env():
-            fx = PublishFixture(home)
-            for name, gh in {
-                "view fails": PublishGh(head=fx.sha, view_rc=1),
-                "invalid json": PublishGh(head=fx.sha, view_stdout="not json"),
-                "head mismatch": PublishGh(head=fx.base_sha),
-                "base mismatch": PublishGh(head=fx.sha, base="develop"),
-            }.items():
-                with self.subTest(case=name):
-                    res, _ = self._publish(fx, gh)
-                    self.assertEqual((res["ok"], res["published"], res["created"]), (False, False, True))
-                    self.assertTrue(res["error"])
-            self.assertEqual({r["result"] for r in _publish_rows()}, {"error"})
+        for name, live in {
+            "view fails": lambda fx: PublishGh(head=fx.sha, view_rc=1),
+            "invalid json": lambda fx: PublishGh(head=fx.sha, view_stdout="not json"),
+            "head mismatch": lambda fx: PublishGh(head=fx.base_sha),
+            "base mismatch": lambda fx: PublishGh(head=fx.sha, base="develop"),
+        }.items():  # each a first publication: repeating one continues it (`test_direct_publish_recovery`)
+            with self.subTest(case=name), isolated_hermes_home(stores=True) as home, _git_env():
+                fx = PublishFixture(home)
+                res, _ = self._publish(fx, live(fx))
+                self.assertEqual((res["ok"], res["published"], res["created"]), (False, False, True))
+                self.assertTrue(res["error"])
+                self.assertEqual({r["result"] for r in _publish_rows()}, {"error"})
 
     def test_unverified_or_rebased_target_is_refused_before_push(self):
         with isolated_hermes_home(stores=True) as home, _git_env():

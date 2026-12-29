@@ -1414,7 +1414,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "owner_release_workflows", "verify_fixture", "bench_scope", "sdk_advisory", "sdk_inspection", "sdk_host_evidence", "sdk_host_reads", "sdk_host_observers"),
     **_domain("repos", "archive_board", "closure_board", "change_diff", "land_stacked_parent", "land_child_protection", "absorbed_stack", "absorbed_stack_readback", "absorbed_publication", "close_archive", "countersign",
               "fork_registration", "target_consent", "generated_drift_restack", "local_and_ghes_repos",
-              "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "direct_publish_readback", "publish_pr", "publish_round_isolation", "registry_rulesets_and_clone_paths",
+              "land_gate_wiring", "governing_round", "local_landing_release", "deferred_criteria", "post_publication_criteria", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "direct_publish_readback", "direct_publish_recovery", "publish_pr", "publish_round_isolation", "registry_rulesets_and_clone_paths",
               "rebase_only", "merge_only_build", "preview_material", "preview_state", "preview_host", "repos_facade", "stacked_prs", "superseded_checks", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc",
               "specialist_examples", "specialist_attempts", "specialist_rerun", "specialist_rerun_api"),
     **_domain("setup", "config_settings_save", "profile_and_models", "specialist_reviewers"),
