@@ -1726,6 +1726,52 @@ class TestSpecialistEvidence(unittest.TestCase):
                     other_forge = fx.run_card(body, swap=names if forge == "github" else names[::-1])
                     self.assert_refused(other_forge, "no usable diff base", fx)
 
+    def test_the_target_command_selects_one_pinned_comparison(self):
+        from factonio.repos.evidence_scope import Comparison, EvidenceUnavailable, Pins, comparison
+
+        base, head, fork = "a" * 40, "b" * 40, "c" * 40
+        local = ["git", "-C", "/own/checkout", "diff", f"{base}...{head}"]
+        github = "GH_HOST=github.com gh pr diff 5 --repo acme/svc".split()
+        enterprise = "GH_HOST=ghe.test gh pr diff 5 --repo ghe.test/acme/svc".split()
+        gitlab = "GITLAB_HOST=gitlab.com glab mr diff 5 --repo acme/svc".split()
+        hub = Pins("acme/svc#5", "/registered", base, head)
+        lab = hub._replace(diff_base=fork)
+        for selector, pins, expected in (
+            (local, Pins(), Comparison("/own/checkout", base, head, None)),
+            (github, hub, Comparison("/registered", base, head, None)),
+            (enterprise, hub, Comparison("/registered", base, head, None)),
+            (gitlab, lab, Comparison("/registered", base, head, fork)),
+        ):
+            with self.subTest(selector=selector):
+                self.assertEqual(comparison(selector, pins), expected)
+
+        other, unpinned, no_diff_base = "not the one", "no pinned base and head", "no usable diff base"
+        for selector, pins, reason in (
+            ([], hub, other),
+            ([*github, "--web"], hub, other),
+            ([*github[:3], "view", *github[4:]], hub, other),
+            ([*github[:5], "--web", github[6]], hub, other),
+            (["GITLAB_HOST=github.com", *github[1:]], hub, other),
+            (["GH_HOST=gitlab.com", *gitlab[1:]], lab, other),
+            ([*github[:4], "6", *github[5:]], hub, other),
+            ([*gitlab[:6], "acme/other"], lab, other),
+            (local, hub, other),
+            ([*local, "--stat"], Pins(), other),
+            ([*local[:3], "show", local[4]], Pins(), other),
+            ([*local[:4], f"{base}..{head}"], Pins(), other),
+            ([*local[:4], f"main...{head}"], Pins(), other),
+            ([*local[:4], f"{base}...feat"], Pins(), other),
+            (github, hub._replace(target=None), unpinned),
+            (github, hub._replace(checkout=None), unpinned),
+            (github, hub._replace(base=None), unpinned),
+            (gitlab, lab._replace(head=head[:12]), unpinned),
+            (github, lab, no_diff_base),
+            (gitlab, hub, no_diff_base),
+            (gitlab, lab._replace(diff_base=fork[:12]), no_diff_base),
+        ):
+            with self.subTest(selector=selector, pins=pins), self.assertRaisesRegex(EvidenceUnavailable, reason):
+                comparison(selector, pins)
+
     def test_unproven_comparisons_are_refused_whole(self):
         with isolated_hermes_home(stores=True) as home:
             fx = ProposingChange(home, SPECIALISTS)
