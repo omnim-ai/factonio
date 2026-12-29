@@ -111,7 +111,7 @@ python3 -B tools/define_outcomes.py check DIR    # compare the pair, write nothi
 ```
 
 - **Content:** the Goals and acceptance criteria, Non-goals and Verification commands sections of `spec.md`, byte for byte and in that order.
-- **Accepted `spec.md`:** a `# Title` line, then `## Goals and acceptance criteria`, `## Non-goals`, `## Technical approach`, `## Verification commands` and `## Task DAG`, once each and with content. `## Failing Regression Test`, `## Verification Gap Analysis` and `## Arena Synthesis` may be added and stay out of the contract. No other line may start with `##`, code blocks included.
+- **Accepted `spec.md`:** a `# Title` line, then `## Goals and acceptance criteria`, `## Non-goals`, `## Technical approach`, `## Verification commands` and `## Task DAG`, once each and with content. `## Failing Regression Test`, `## Verification Gap Analysis` and `## Arena Synthesis` may be added and stay out of the contract. No other level-2 heading is accepted: no other line may start with exactly two `#`, code blocks included. `### Use cases` and other `###` or deeper headings are fine.
 - **Refusal:** exit 1 with a reason that quotes neither the documents nor a path. The previous `acceptance.md` stays as it was.
 - **Handoff and plan review:** both refuse a pair that is not exactly this, even when each document looks valid alone, and repair nothing. Agreement approves nothing: promise and plan approvals still apply.
 - **Assigned rounds:** a Behavior Check keeps the version it was assigned.
